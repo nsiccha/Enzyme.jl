@@ -1440,6 +1440,7 @@ function emit_zero_shadow!(
         args::Vector{LLVM.Value},
         @nospecialize(ty::LLVM.LLVMType),
         created::Vector{LLVM.Instruction},
+        location::Union{DILocation, Nothing},
     )::LLVM.Value
     res = if callee === nothing
         emit_apply_generic!(B, args)
@@ -1447,12 +1448,13 @@ function emit_zero_shadow!(
         call = LLVM.call!(B, callee.function_type, callee, args)
         call.callconv = callee.callconv
         copy_abi_attrs!(call, callee)
-        if call.debug_location === nothing
+        if location === nothing && call.debug_location === nothing
             sp = B.insert_block.parent.subprogram
             sp === nothing || (call.debug_location = DILocation(0, 0, sp))
         end
         call
     end
+    location === nothing || (res.debug_location = location)
     push!(created, res)
     if res.value_type != ty
         res = bitcast!(B, res, ty)
@@ -1479,6 +1481,9 @@ function emit_zero_shadows!(
         @nospecialize(taken::Union{Nothing, LLVM.Value}) = nothing,
     )::Union{Nothing, LLVM.Value}
     start = length(created) + 1
+    # A phi's edge may end outside the inlined function that allocated its
+    # array. Keep that allocation's inline chain, including across an ABI cast.
+    location = prim isa LLVM.Instruction ? prim.debug_location : nothing
     f = err === nothing ? make_zero : empty_array_shadow
     callee = nothing
     if isconcretetype(TT) && (is_array_type(TT) || ismutabletype(TT))
@@ -1513,7 +1518,7 @@ function emit_zero_shadows!(
         end
     end
     err === nothing || push!(args, unsafe_to_llvm(B, err))
-    return emit_zero_shadow_calls!(B, callee, args, ty, width, created, start)
+    return emit_zero_shadow_calls!(B, callee, args, ty, width, created, start, location)
 end
 
 # Whether `callee`, `shadow_if_taken` compiled for a tracked object `prim`, takes
@@ -1544,13 +1549,14 @@ function emit_zero_shadow_calls!(
         width::Integer,
         created::Vector{LLVM.Instruction},
         start::Int = length(created) + 1,
+        location::Union{DILocation, Nothing} = nothing,
     )::Union{Nothing, LLVM.Value}
     sres = if width == 1
-        emit_zero_shadow!(B, callee, args, ty, created)
+        emit_zero_shadow!(B, callee, args, ty, created, location)
     else
         agg = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, ty)))
         for idx in 1:width
-            res = emit_zero_shadow!(B, callee, args, ty, created)
+            res = emit_zero_shadow!(B, callee, args, ty, created, location)
             agg = insert_value!(B, agg, res, idx - 1)
             if agg isa LLVM.Instruction
                 push!(created, agg)

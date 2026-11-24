@@ -1,0 +1,2 @@
+summary = "Reverse builds zero shadows for standalone arrays of scalar tuples without identity-table dispatch and attributes the shadow call to the allocation"
+tests = ["test/make_zero.jl"]
