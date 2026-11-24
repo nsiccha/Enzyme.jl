@@ -3746,6 +3746,7 @@ function enzyme!(
     relax_empty_array_types!(mod, enzyme_ctx)
     if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
         split_record_merges!(mod)
+        split_record_loads!(mod)
     end
     if DumpPreEnzyme[]
         API.EnzymeDumpModuleRef(mod.ref)

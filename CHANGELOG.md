@@ -16,6 +16,16 @@
   ordinary call instead of inside its reverse pass. The native repair is
   available as `Enzyme.has_dogfood_repair(:combined_moved_users)`.
 
+- On Julia 1.10, Reverse mode keeps the derivative through a function that
+  copies a whole record holding a `Float16` or `Float32` value and an array or
+  other reference, such as `(r, x)` or `Base.broadcasted` holding a nested
+  `Broadcasted`. It returned zero with no error, for example for
+  `t -> (A .+ t .* D)[2, 1]` with `A` and `D` non-const global `Float32` or
+  `ComplexF32` matrices. Before differentiating, Enzyme loads such a record
+  field by field. The repair is available as
+  `Enzyme.has_dogfood_repair(:mixed_record_loads)`, and
+  `Enzyme.Compiler.SplitRecordLoads[] = false` turns it off.
+
 - A custom reverse rule can reread a wrapper around numeric arrays or a
   dictionary after the caller stores its result in a separate `Ref`. The
   compiler checks where each later store writes before setting

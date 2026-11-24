@@ -1,0 +1,2 @@
+summary = "Reverse keeps the derivative through a copy of a whole record that holds a Float16 or Float32 value and an array, such as a nested broadcast of non-const globals (Julia 1.10)"
+tests = ["test/record_loads.jl"]
