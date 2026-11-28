@@ -196,10 +196,49 @@ dc_case(value::Symbol) = last(only(filter(c -> first(c) === value, collect(DC_CA
     end
 end
 
+# `deepcopy` itself as the differentiated function, with an argument and a result that
+# hold a number beside an array. The forward thunk returns the copy and its shadow box;
+# the reverse thunk takes the copy's derivative, array and number, and adds both to
+# the argument's shadow box.
+@testset "deepcopy itself, split mode" begin
+    mixed = Tuple{Vector{Float64}, Float64}
+    forward, reverse = autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(deepcopy)}, MixedDuplicated, MixedDuplicated{mixed},
+    )
+    value = ([1.0, 2.0], 0.3)
+    dvalue = Ref(([0.5, 0.5], 0.25))
+    tape, copied, shadow = forward(Const(deepcopy), MixedDuplicated(value, dvalue))
+    @test copied == value
+    @test copied[1] !== value[1]
+    @test shadow isa Base.RefValue{mixed}
+    shadow[][1] .= [1.0, 2.0]
+    reverse(Const(deepcopy), MixedDuplicated(value, dvalue), (shadow[][1], 4.0), tape)
+    @test dvalue[] == ([1.5, 2.5], 4.25)
+    @test value == ([1.0, 2.0], 0.3)
+end
+
 # Two derivative lanes at once. Constant data copied through a dynamically dispatched
-# call is copied once, with a zero shadow per lane. A value that holds its own shadow
-# per lane does not differentiate in a batch yet, before or with this repair: the rule
-# receives only the first lane's shadow for a boxed argument.
+# call is copied once, with a zero shadow per lane. A value that holds numbers beside
+# mutable data, copied by such a call, reaches the rule as `BatchMixedDuplicated`: one
+# shadow box per lane, and the copy's derivative per lane. A value passed boxed does not
+# differentiate in a batch yet: the rule receives only the first lane's shadow for a
+# boxed argument.
+@testset "batches of values that hold numbers beside arrays" begin
+    for value in (:active_float, :active_both, :active_record, :active_named, :active_nested),
+            mode in (Reverse, set_runtime_activity(Reverse))
+
+        f = getfield(@__MODULE__, Symbol(:dc_, value, :_hidden_function))
+        d, gradient = dc_case(value)
+        dx1 = [0.5, -0.25]
+        dx2 = zero(DC_X)
+        d0 = deepcopy(d)
+        autodiff(mode, Const(f), Active, BatchDuplicated(copy(DC_X), (dx1, dx2)), Const(d))
+        @test dx1 ≈ [0.5, -0.25] .+ gradient(DC_X) atol = 1.0e-12
+        @test dx2 ≈ gradient(DC_X) atol = 1.0e-12
+        @test dc_unchanged(d, d0)
+    end
+end
+
 @testset "batches of constant data" begin
     for value in (:const_arrays_float, :const_arrays, :const_field),
             form in (:hidden_function, :hidden_splat, :invokelatest)
