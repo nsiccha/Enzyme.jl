@@ -404,9 +404,12 @@ end
 
 # A value that holds differentiable numbers directly, copied by a rule compiled for its
 # own type: the argument's shadow is a `Ref` box, and the copy's derivative `from` is a
-# value of that type (see the `dret::Active` reverse methods below). Its mutable data
-# accumulates in place, and its numbers are replaced in the box.
-@inline function accumulate_copy!(
+# value of that type, with the derivatives of the copy's numbers in place (the
+# `dret::Active` reverse methods below). Its mutable data accumulates in place, and
+# its numbers are replaced in the box. This is not a method of `accumulate_copy!`: the
+# shadow a rule returned holds no derivative of its numbers, and passing that one must
+# stay an error.
+@inline function accumulate_mixed_copy!(
         into::Base.RefValue{RT},
         from::RT,
         primal::RT,
@@ -473,7 +476,7 @@ function EnzymeRules.reverse(
         shadow,
         x::MixedDuplicated{Ty},
     ) where {Ty}
-    accumulate_copy!(x.dval, dret.val, x.val, Val(EnzymeRules.runtime_activity(config)))
+    accumulate_mixed_copy!(x.dval, dret.val, x.val, Val(EnzymeRules.runtime_activity(config)))
     return (nothing,)
 end
 
@@ -486,7 +489,7 @@ function EnzymeRules.reverse(
     ) where {Ty, N}
     rtact = Val(EnzymeRules.runtime_activity(config))
     for i in 1:N
-        accumulate_copy!(x.dval[i], dret[i].val, x.val, rtact)
+        accumulate_mixed_copy!(x.dval[i], dret[i].val, x.val, rtact)
     end
     return (nothing,)
 end
