@@ -173,6 +173,11 @@ function __init__()
         ptr = Compiler.unsafe_to_ptr(Compiler.unbind(v))
         push!(pairs, mangle(lljit, "ejl_" * k) => ptr)
     end
+    # The pool of large Reverse caches (repair `tape_pool`), which derivatives call by name.
+    if Compiler.tape_pool_supported()
+        push!(pairs, mangle(lljit, "enzyme_tape_pool_malloc") => @cfunction(Compiler.tape_pool_malloc, Ptr{Cvoid}, (Csize_t,)))
+        push!(pairs, mangle(lljit, "enzyme_tape_pool_free") => @cfunction(Compiler.tape_pool_free, Cvoid, (Ptr{Cvoid},)))
+    end
     define!(jd_globals, absolute_symbols(pairs))
 
     return atexit() do

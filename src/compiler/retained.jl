@@ -533,6 +533,8 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
     symbolic_inserted_values!(mod, meta.value_table.inserted, symbols)
     symbolic_addresses!(mod, symbols)
 
+    # As in `_link`: the code takes its large caches from the pool of large Reverse caches.
+    mark_tape_pool!(mod)
     post_optimize!(mod, JIT.get_tm(); callconv = false)
 
     # What the code calls. An address is still the global `symbolic_addresses!` gave it.

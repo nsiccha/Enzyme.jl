@@ -1,0 +1,2 @@
+summary = "A Reverse cache of at least 8 MiB that a derivative frees goes to a bounded pool, and the next derivative takes it back instead of new pages from the kernel"
+tests = ["test/tape_pool.jl"]

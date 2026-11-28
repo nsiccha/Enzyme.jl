@@ -288,6 +288,11 @@ function called_function(
     callee = strip_constant_casts(callee)
     if callee isa LLVM.Function
         name = callee.name
+        # The functions through which a derivative takes its large caches from the pool of
+        # large Reverse caches (repair `tape_pool`) stand for the `malloc` and `free` they
+        # replace.
+        reported = get(TAPE_POOL_FUNCTIONS, name, nothing)
+        reported === nothing || return (:named, reported, 0)
         idx = get(defined, name, 0)
         idx == 0 || return (:internal, name, idx)
         startswith(name, "llvm.") && return (:skip, "", 0)

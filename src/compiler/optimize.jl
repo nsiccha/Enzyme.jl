@@ -695,6 +695,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, RestoreAllocaType())
         register!(pb, RemoveAlwaysInlineRootsPass())
         register!(pb, RestoreSafepointEffectsPass())
+        register!(pb, TapePoolPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -702,6 +703,8 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         end
         add!(pb, ModulePassManager()) do mpm
             addOptimizationPasses!(mpm)
+            # Before `RestoreSafepointEffectsPass`: the calls it adds are safepoints.
+            add!(mpm, TapePoolPass())
             add!(mpm, RestoreSafepointEffectsPass())
             if machine
                 # TODO enable validate_return_roots
