@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse no longer follows the wrong arm for one iteration of a loop
+  in which several paths merge and a block either jumps to the merge or goes
+  on to a later arm, as in `sum` of an array whose length picks between an
+  empty, a one-element and a longer sum. libEnzyme records the path each
+  iteration took in a cache, and each predecessor of the merge stores its
+  index before its terminator, so such an iteration stores two or three
+  indices into one slot. All of them, and the load in the reverse pass,
+  carried one `!invariant.group`, which tells LLVM that they hold the same
+  value. Where loop unrolling peeled the first reverse iteration off, LLVM
+  replaced that load by the first store, and the derivative of the last
+  iteration was lost without an error. It showed for an odd number of
+  iterations on CPUs for which LLVM unrolls such a loop (`znver3`, but not a
+  CPU that LLVM names `generic`): a ReactiveKernels kernel with two summed
+  plates lost the last cell of one plate at every odd cell count. Forward
+  mode and runtime activity were right. Such a cache now carries no invariant
+  group. The native repair is available as
+  `Enzyme.has_dogfood_repair(:overwritten_branch_cache)`.
 - On Julia 1.12 and 1.13, a Reverse gradient no longer kills the process in
   the garbage collector (`gc_mark_obj8`, or "GC error (probable corruption)")
   when a function with a custom rule, called through run-time dispatch,

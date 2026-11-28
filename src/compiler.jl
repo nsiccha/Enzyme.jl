@@ -5756,9 +5756,11 @@ end
 # Enzyme tags the loads and stores of its caches with `!invariant.group`, which
 # lets LLVM assume that every access to the same cache slot sees the same value.
 # The cache that records which branch a loop iteration took breaks that
-# assumption: the iteration's first block stores a default into the slot and
-# the branch taken overwrites it, all under one tag. That is harmless while LLVM
-# cannot tell that two accesses hit the same slot.
+# assumption where a block stores its index into the slot and a later block of
+# the same iteration overwrites it, all under one tag. LLVM acts on it once it
+# can tell that two accesses hit the same slot. libEnzyme no longer tags such a
+# cache from the repair `overwritten_branch_cache` on; this pass stays for a
+# library without it, such as Enzyme_jll's own.
 #
 # An error inserted by `emit_error` into a block that would otherwise continue
 # (for example the runtime-activity error on the constant edge of a phi) makes
