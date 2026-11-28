@@ -48,8 +48,20 @@ const tape_free_distance = r"define[^\n]*void @augmented_julia_fresh_buffer_dist
 const memory_repair = isdefined(Enzyme, :has_dogfood_repair) &&
     Enzyme.has_dogfood_repair(:unexposed_memory_storage)
 const forced_bounds = Base.JLOptions().check_bounds == 1
-const channel_losses = (:doses_buffer_loss, :readout_buffer_loss)
-const call_written_losses = (:rowsum_buffer_loss, :second_field_loss, :structured_field_loss)
+# With repair `const_origin_writes` (libEnzyme 1d733454), a later write of
+# differentiable data cannot overwrite a Const input: `_mapreducedim!` fills
+# its result with sums of active data, so the row sum keeps a tape only where
+# its channels do. The fields fill a matrix with a constant and multiply
+# through BLAS, writes that may still overwrite x. Measured on Julia 1.10.12,
+# 1.12.7 and 1.13.1.
+const const_origin_writes = isdefined(Enzyme, :has_dogfood_repair) &&
+    Enzyme.has_dogfood_repair(:const_origin_writes)
+const channel_losses = const_origin_writes ?
+    (:doses_buffer_loss, :readout_buffer_loss, :rowsum_buffer_loss) :
+    (:doses_buffer_loss, :readout_buffer_loss)
+const call_written_losses = const_origin_writes ?
+    (:second_field_loss, :structured_field_loss) :
+    (:rowsum_buffer_loss, :second_field_loss, :structured_field_loss)
 
 function tape_free_expected(loss::Symbol)
     VERSION < v"1.11-" && return true
@@ -216,11 +228,27 @@ function doubled_operand_loss(x, m)
     return distance + sum(fresh_buffer_double!(x))
 end
 
-# A later call that writes an array allocated before the call.
+# A later call that writes an array allocated before the call. Its values
+# depend on m, so with `const_origin_writes` the write cannot overwrite x.
 function doubled_prior_loss(x, m)
     prior = x .+ m
     distance = fresh_buffer_distance(x, m)
     return distance + sum(fresh_buffer_double!(prior))
+end
+
+@noinline function fresh_buffer_fill!(y)
+    for i in eachindex(y)
+        y[i] = 1.0
+    end
+    return y
+end
+
+# The same call storing a constant instead, which Const memory may hold: it
+# may overwrite x.
+function filled_prior_loss(x, m)
+    prior = x .+ m
+    distance = fresh_buffer_distance(x, m)
+    return distance + sum(fresh_buffer_fill!(prior))
 end
 
 @testset "Calls that write only new arrays after the call preserve earlier reads" begin
@@ -234,6 +262,7 @@ end
         # (x + m) + (x - m) does not depend on m.
         @test autodiff(Reverse, rowsum_buffer_loss, Active, Const(x), Active(m))[1][2] ≈ d
         @test autodiff(Reverse, doubled_prior_loss, Active, Const(x), Active(m))[1][2] ≈ d + 2length(x)
+        @test autodiff(Reverse, filled_prior_loss, Active, Const(x), Active(m))[1][2] ≈ d
         # A genuine overwrite must retain the old values for the reverse pass.
         overwritten = copy(x)
         @test autodiff(Reverse, doubled_operand_loss, Active, Const(overwritten), Active(m))[1][2] ≈ d
@@ -242,7 +271,13 @@ end
 
     argtypes = Tuple{Const{Vector{Float64}}, Active{Float64}}
     @test !occursin(tape_free_distance, fresh_buffer_ir(doubled_operand_loss, argtypes))
-    @test !occursin(tape_free_distance, fresh_buffer_ir(doubled_prior_loss, argtypes))
+    @test !occursin(tape_free_distance, fresh_buffer_ir(filled_prior_loss, argtypes))
+    doubled_prior = fresh_buffer_ir(doubled_prior_loss, argtypes)
+    if const_origin_writes
+        test_tape_free(:doubled_prior_loss, doubled_prior)
+    else
+        @test !occursin(tape_free_distance, doubled_prior)
+    end
     for loss in (doses_buffer_loss, readout_buffer_loss, rowsum_buffer_loss)
         test_tape_free(nameof(loss), fresh_buffer_ir(loss, argtypes))
     end

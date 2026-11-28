@@ -59,6 +59,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   libEnzyme moved to the heap is read through a derived pointer, not one the
   GC verifier refuses ("Illegal address space cast from tracked ptr"). The
   repair is available as `Enzyme.has_dogfood_repair(:mixed_return_active)`.
+- A Reverse gradient no longer copies a `Const` matrix on every call when the
+  function, after a product with it, writes differentiable values into another
+  array that existed before the product, as `mul!(y, X, u)` followed by a call
+  that stores `exp.(y)` into a buffer `z` does. Alias analysis cannot tell
+  `z`'s data from `X`'s, so the reverse pass of the BLAS call copied `X`.
+  Under static activity a `Const` argument's memory holds no differentiable
+  values (Enzyme's contract for `Const` storage). So storing a value that
+  activity analysis holds active, through a pointer it holds active, cannot
+  reach it, and neither can a later call that only makes such stores. A later
+  write of a constant or an integer, a later `mul!`, or any other call into a
+  library keeps the copy. On Julia 1.11 and later, so does a broadcast into an
+  existing array, such as `z .= 2.0 .* y`: Julia compiles it into a call that
+  may first copy `y` into new memory, writes libEnzyme does not yet classify.
+  So do runtime activity and a derivative that
+  another derivative differentiates again (the inner gradient of a
+  Hessian-vector product): an outer derivative cannot yet differentiate a
+  tape that holds a pointer into `Const` memory. The native repair is
+  available as `Enzyme.has_dogfood_repair(:const_origin_writes)`.
 - Static Forward over Reverse can differentiate a gather through a reshaped
   array when the inner reverse pass saves its computed index alongside a
   floating-point value. Previously this could raise `EnzymeRuntimeActivityError`
