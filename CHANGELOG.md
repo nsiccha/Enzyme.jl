@@ -178,6 +178,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   repairs are available as
   `Enzyme.has_dogfood_repair(:unexposed_memory_storage)` and
   `Enzyme.has_dogfood_repair(:unchanged_slot_stores)`.
+- Reverse mode can build the zero shadow of an array of floating-point tuples
+  without run-time dispatch when a branch selects a fresh array. For tuples
+  that mix floating-point values with integers, each shadow retains the
+  corresponding integer fields. The generated shadow call carries the source
+  location and inlined frames of the allocation when available. Query
+  `Enzyme.has_dogfood_repair(:tuple_array_zero_shadow)`.
 - Forward mode through complex BLAS and LAPACK calls gives the right tangent.
   libEnzyme wrote every constant of its BLAS rules as `v + v*im` for a complex
   routine, so with two or more active arguments the Forward rules of `gemv`,

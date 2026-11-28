@@ -913,6 +913,83 @@ struct VectorAndScalar
     s::Float64
 end
 
+square_first(x) = abs2(first(x))
+@noinline sum_first(xs) = sum(square_first, xs; init = 0.0)
+@inline allocate_empty_tuples(xs) = similar(xs, 0)
+empty_or_input(xs, fresh) = sum_first(fresh ? similar(xs, 0) : xs)
+filled_or_input(xs, fresh) = sum_first(fresh ? fill((2.0, 3.0), length(xs)) : xs)
+
+function empty_across_safepoint(xs, fresh)
+    buf = if fresh
+        empty = allocate_empty_tuples(xs)
+        GC.safepoint()
+        empty
+    else
+        xs
+    end
+    return sum_first(buf)
+end
+
+struct OffsetScalar
+    value::Float64
+end
+
+# This scalar represents zero by 1.0. Its array shadow must use its own rule.
+Enzyme.EnzymeCore.make_zero(::Type{OffsetScalar}, ::IdDict, ::OffsetScalar, ::Val) = OffsetScalar(1.0)
+
+@testset "Zero shadows for arrays of tuples" begin
+    xs = [(2.0, 7.0), (3.0, 8.0)]
+    triples = [(2.0, 7.0, 1.0), (3.0, 8.0, 2.0)]
+    cases = (
+        (empty_or_input, [2.0, 3.0], [4.0, 6.0]),
+        (empty_or_input, xs, [(4.0, 0.0), (6.0, 0.0)]),
+        (empty_across_safepoint, triples, [(4.0, 0.0, 0.0), (6.0, 0.0, 0.0)]),
+        (filled_or_input, xs, [(4.0, 0.0), (6.0, 0.0)]),
+    )
+    for (f, x, active_gradient) in cases, fresh in (false, true)
+        dx = make_zero(x)
+        report = Enzyme.derivative_report() do
+            autodiff(ReverseWithPrimal, f, Active, Duplicated(x, dx), Const(fresh))
+        end
+        @test report.value[2] == f(x, fresh)
+        @test dx == (fresh ? general_make_zero(x) : active_gradient)
+        derivative = only(d for d in report.derivatives if d.func === typeof(f))
+        findings = filter(derivative.findings) do finding
+            !finding.throw_only && finding.kind in (:dynamic_dispatch, :enzyme_runtime_fallback, :box)
+        end
+        @test isempty(findings)
+        if f === empty_across_safepoint && fresh
+            # Follow the allocation of the shadow through the generated helper
+            # to the inlined source of the original empty array.
+            @test any(derivative.findings) do finding
+                finding.kind === :gc_allocation && !finding.throw_only &&
+                    any(s -> s.func === :make_zero, finding.frames) &&
+                    any(s -> s.func === :allocate_empty_tuples, finding.frames)
+            end
+        end
+    end
+
+    # Zero the active fields, retaining each element's own inactive fields.
+    mixed = [(tag = i, data = (Float32(i), ComplexF64(i, i))) for i in 1:2, j in 1:3]
+    shadow = @inferred make_zero(mixed)
+    @test shadow !== mixed
+    @test shadow == general_make_zero(mixed)
+    @test shadow == [(tag = i, data = (0.0f0, 0.0im)) for i in 1:2, j in 1:3]
+    @test make_zero(mixed, Val(true)) == shadow
+    inactive = [(1, false)]
+    @test make_zero(inactive) === inactive
+    @test make_zero(inactive, Val(true)) !== inactive
+    @test make_zero([(OffsetScalar(7.0), 2.5)]) == [(OffsetScalar(1.0), 0.0)]
+
+    # The array itself may be shared, and so may its elements' references.
+    a, b = make_zero((xs, xs))
+    @test a === b && a !== xs
+    r = Ref(3.0)
+    refs = make_zero([(1, r), (2, r)])
+    @test refs[1][2] === refs[2][2] && refs[1][2] !== r
+    @test refs[1][2][] == 0.0
+end
+
 @testset "make_zero of a small point skips the seen table" begin
     v = [1.0, 2.0, 3.0]
     w = [4.0f0]

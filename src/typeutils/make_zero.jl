@@ -87,6 +87,18 @@ end
 @inline make_zero_flat(x::Tuple) = ntuple(MakeZeroFlatField(x), Val(length(x)))
 @inline make_zero_flat(x::NamedTuple{A}) where {A} = NamedTuple{A}(make_zero_flat(values(x)))
 
+# A standalone array with only scalar leaves in each element cannot contain
+# aliases. Use the same field-wise zeros as for a tuple point. Recursive
+# calls with a shared IdDict must still register the array itself.
+@inline function EnzymeCore.make_zero(
+        prev::Array{T}, copy_if_inactive::Val,
+    ) where {T <: Union{Tuple, NamedTuple}}
+    if make_zero_flat_leaves(T, true) == 0 && !guaranteed_const(typeof(prev))
+        return map!(make_zero_flat, similar(prev), prev)
+    end
+    return EnzymeCore.make_zero(typeof(prev), IdDict(), prev, copy_if_inactive)
+end
+
 # Field `i` of such a tuple, zeroed: `ntuple` with a callable unrolls at every
 # length the fast path takes, where Base's `map` stops at 32 fields.
 struct MakeZeroFlatField{P}
