@@ -77,6 +77,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Hessian-vector product): an outer derivative cannot yet differentiate a
   tape that holds a pointer into `Const` memory. The native repair is
   available as `Enzyme.has_dogfood_repair(:const_origin_writes)`.
+- A Reverse cache of at least 8 MiB that a derivative frees, such as the copy
+  of a matrix that a later write of a constant may overwrite, goes to a
+  process-wide pool, and the next derivative that needs a cache of a fitting
+  size takes it back instead of new pages from the kernel. The pool keeps at
+  most 32 blocks and 1 GiB by default; `Enzyme.Compiler.tape_pool_limit!(bytes)`
+  changes the limit (0 turns the pool off) and `Enzyme.Compiler.tape_pool_stats()`
+  reports what it holds. A derivative that another derivative may
+  differentiate again keeps `malloc` and `free`. Linux only. Available as
+  `Enzyme.has_dogfood_repair(:tape_pool)`.
+
 - Static Forward over Reverse can differentiate a gather through a reshaped
   array when the inner reverse pass saves its computed index alongside a
   floating-point value. Previously this could raise `EnzymeRuntimeActivityError`

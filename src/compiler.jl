@@ -473,6 +473,8 @@ import ..Enzyme: @safe_debug, @safe_info, @safe_warn, @safe_error
 
 include("compiler/utils.jl")
 
+# Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
+include("compiler/tape_pool.jl")
 include("compiler/orcv2.jl")
 
 include("gradientutils.jl")
@@ -9223,6 +9225,9 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
         # optimized.
         link_julia_values!(mod, meta)
         if job.config.params.ABI <: FFIABI || job.config.params.ABI <: NonGenABI
+            # The code that runs takes its large caches from the pool of large Reverse caches;
+            # the bitcode kept above does not (repair `tape_pool`).
+            mark_tape_pool!(mod)
             if DumpPrePostOpt[]
                 API.EnzymeDumpModuleRef(mod.ref)
             end
