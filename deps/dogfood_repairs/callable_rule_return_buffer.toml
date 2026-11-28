@@ -1,0 +1,2 @@
+summary = "Reverse through a custom rule on a callable that holds data (a struct with fields, a closure with captures) whose Active result comes back in a return buffer, such as a tuple of five numbers: the reverse method receives the result's derivative, where a constant callable failed an assertion while compiling, a mutable one raised a MethodError and one that holds an array gave a wrong gradient without an error"
+tests = ["test/rules/callable_return_buffer.jl"]

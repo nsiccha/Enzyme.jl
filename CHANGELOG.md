@@ -26,6 +26,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   for the rest of the process; on Julia 1.12 it overwrote the first word of
   the empty `Symbol`. Gradients were right. The repair is available as
   `Enzyme.has_dogfood_repair(:undefined_shadow_stores)`.
+- A custom rule on a callable that holds data, such as a struct with fields or
+  a closure that captures an array, receives the derivative of a result Julia
+  returns in a buffer, such as a tuple of five numbers. The rule handler read
+  that derivative from the callable's own shadow instead of the shadow of the
+  return buffer. A constant callable failed an assertion while the derivative
+  was compiled ("Handle constant RT, but active roots"), a mutable callable
+  with a shadow raised a `MethodError` from `addrspacecast!`, and an immutable
+  one with a shadow gave a wrong gradient without an error, or crashed once
+  the rule used the callable's shadow, which had a zero result stored over it.
+  Rules on functions that hold no data were not affected. The repair is
+  available as `Enzyme.has_dogfood_repair(:callable_rule_return_buffer)`.
 - A custom rule whose result holds references and numbers together, such as
   `(A, s)` with an array `A` and a number `s`, or a struct of both, can
   receive the derivatives of those numbers. A `reverse` method that takes the
