@@ -25,8 +25,9 @@ using LLVM
 # The first needs a collection while the call runs and shows as a crash, so it runs in a
 # child process. The second is silent and is checked here by reading the word back.
 #
-# Julia 1.10 returns such a record in the buffer alone, references included, and Enzyme
-# refuses a rule that returns one, so neither defect can arise there.
+# Julia 1.10 returns such a record in the buffer alone, references included, so neither
+# defect can arise there. Since repair `mixed_return_active` it differentiates such a
+# rule instead of refusing it, so the gradients are checked on every version.
 const SPLIT_RETURN_ROOTS = VERSION >= v"1.12"
 
 # The word that follows `nothing` in the system image.
@@ -101,15 +102,11 @@ end
     @test Enzyme.has_dogfood_repair(:undefined_shadow_stores)
     # In libEnzyme: without it the child process below dies in the collector.
     @test Enzyme.has_dogfood_repair(:heap_slot_zero_init)
+    # Julia 1.10 refused these rules before it.
+    @test Enzyme.has_dogfood_repair(:mixed_return_active)
 end
 
-SPLIT_RETURN_ROOTS || @testset "Julia 1.10 refuses a rule that returns references and numbers together" begin
-    @test_throws Enzyme.Compiler.MixedReturnException gradient_of(dynamic, Reverse, (A, 0.3))
-    @test_throws Enzyme.Compiler.MixedReturnException gradient_of(direct, Reverse, (A, 0.3))
-    @test gradient_of(dynamic, Reverse, (A, [0.1 0.2])) ≈ expected((A, [0.1 0.2]))
-end
-
-SPLIT_RETURN_ROOTS && @testset "a rule's shadow of a returned record stays out of the system image" begin
+@testset "a rule's shadow of a returned record stays out of the system image" begin
     before = word_after_nothing()
     @testset "$fname, $sname, $mname" for (fname, f) in (("dynamic call", dynamic), ("direct call", direct)),
             (sname, data) in SHAPES, (mname, mode) in MODES

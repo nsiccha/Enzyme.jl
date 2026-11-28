@@ -87,14 +87,11 @@ end
 F_good(x) = outer(y -> [cos(x * y)], 0.0, 1.0)[1][1]
 F_bad(x) = outer(y -> [cos(y)], 0.0, x)[1][1]
 
+# The rule's `reverse` takes the return as `Active`, so it is called, and it returns
+# the argument annotations instead of their derivatives.
 @testset "Mixed Return Rule Error" begin
-    @static if VERSION < v"1.12"
-        @test_throws Enzyme.Compiler.MixedReturnException autodiff(Reverse, F_good, Active(0.3))
-        @test_throws Enzyme.Compiler.MixedReturnException autodiff(Reverse, F_bad, Active(0.3))
-    else
-        @test_throws MethodError autodiff(Reverse, F_good, Active(0.3))
-        @test_throws MethodError autodiff(Reverse, F_bad, Active(0.3))
-    end
+    @test_throws Enzyme.Compiler.ReverseRuleReturnError autodiff(Reverse, F_good, Active(0.3))
+    @test_throws Enzyme.Compiler.ReverseRuleReturnError autodiff(Reverse, F_bad, Active(0.3))
 end
 
 end # MixedRuleError

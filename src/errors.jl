@@ -568,7 +568,10 @@ function Base.showerror(io::IO, ece::ReverseRuleReturnError{C, ArgAct, rev_RT}) 
     return Base.println(io, Base.unsafe_string(ece.backtrace))
 end
 
-struct MixedReturnException{RT} <: CustomRuleError
+# `Dropped` is false when Enzyme cannot call the rule for such a return at all,
+# and true when a number of the result received a derivative that is not zero
+# and the rule's `reverse` method takes the return only as a type.
+struct MixedReturnException{RT, Dropped} <: CustomRuleError
     backtrace::Cstring
     mi::Core.MethodInstance
     world::UInt
@@ -576,11 +579,22 @@ end
 
 InteractiveUtils.code_typed(ece::MixedReturnException; kwargs...) = code_typed_helper(ece.mi, ece.world; kwargs...)
 
-function Base.showerror(io::IO, ece::MixedReturnException{RT}) where {RT}
+function Base.showerror(io::IO, ece::MixedReturnException{RT, Dropped}) where {RT, Dropped}
     if isdefined(Base.Experimental, :show_error_hints)
         Base.Experimental.show_error_hints(io, ece)
     end
-    print(io, "MixedReturnException: Custom Rule for method returns type $(RT), which has mixed internal activity types. This is not presently supported.\n")
+    if Dropped
+        print(io, "MixedReturnException: Custom Rule for method returns type $(RT), which holds numbers beside references. A number of this result received a derivative that is not zero, and the rule's `EnzymeRules.reverse` method takes the return only as a type, so it would drop that derivative.\n")
+        println(io)
+        printstyled(io, "Hint"; bold = true, color = :cyan)
+        printstyled(
+            io,
+            ": add a method `EnzymeRules.reverse(config, func, dret::Active, tape, args...)` (a batch takes `dret::NTuple{N, <:Active}`). Its `dret.val` has the result's type: the references are the shadows `augmented_primal` returned, and the numbers are their derivatives.\n";
+            color = :cyan,
+        )
+    else
+        print(io, "MixedReturnException: Custom Rule for method returns type $(RT), which has mixed internal activity types. This is not presently supported.\n")
+    end
     print(io, "See https://enzyme.mit.edu/julia/stable/faq/#Mixed-activity for more information.\n")
     println(io)
     printstyled(io, "Hint"; bold = true, color = :cyan)

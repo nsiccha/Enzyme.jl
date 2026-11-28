@@ -439,6 +439,27 @@ end
 Enzyme.autodiff(Reverse, f2, Active, Active(3.1))
 ```
 
+### Custom rules that return references and numbers together
+
+A custom rule's result can hold both, such as the tuple `(A, s)` of an array and a number. Its shadow lives in memory, so in Reverse mode `augmented_primal` is called with a `Duplicated` return type and returns a shadow of the result's type. The numbers in that shadow are ignored: their derivatives accumulate after the call. To receive them, give the rule a `reverse` method that takes the return as `dret::Active`. Its `dret.val` has the result's type: the references are the shadows `augmented_primal` returned, and the numbers are their derivatives. A batch passes `dret::NTuple{N, <:Active}`, one per derivative. Each call, in a loop or in split mode too, receives the shadow its own `augmented_primal` returned, and where nothing after the call uses a number, its derivative is zero.
+
+```julia
+@noinline wrap(A, s) = (A, s)
+
+function EnzymeRules.augmented_primal(config::RevConfigWidth{1}, ::Const{typeof(wrap)}, ::Type, A::Duplicated, s::Active)
+    primal = needs_primal(config) ? wrap(A.val, s.val) : nothing
+    shadow = needs_shadow(config) ? (A.dval, 0.0) : nothing
+    return AugmentedReturn(primal, shadow, nothing)
+end
+
+function EnzymeRules.reverse(config::RevConfigWidth{1}, ::Const{typeof(wrap)}, dret::Active, tape, A::Duplicated, s::Active)
+    # dret.val[1] === A.dval, and dret.val[2] is the derivative with respect to the result's number.
+    return (nothing, dret.val[2])
+end
+```
+
+A rule whose `reverse` method takes the return only as a type, `::Type{<:Duplicated}`, cannot receive these derivatives. It is called as before, and Enzyme raises `MixedReturnException` when a number of the result received a derivative that is not zero, rather than drop it. Enzyme cannot tell a number that depends on no differentiated argument from one whose derivative the rule would drop, so this also raises for a constant number that later code multiplies with differentiated data. When the function and all its arguments are `Const`, nothing can receive a derivative, and no check runs. A `reverse` method that declares the return without a type receives `dret::Active` and is not checked.
+
 ## [Strong Zero](@id faq-strong-zero)
 
 By default, Enzyme (and essentially all other) AD tools may assume that intermediate values are finite and not nan. This is beneficial for performance, but also can lead to some non-intuitive behaviors.

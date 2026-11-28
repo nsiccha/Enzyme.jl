@@ -1295,6 +1295,14 @@ function enzyme_custom_setup_ret(
         activep = API.EnzymeGradientUtilsGetDiffeType(gutils, orig.operands[1 + swiftself], false) #=isforeign=#
         needsPrimal = activep == API.DFT_DUP_ARG || activep == API.DFT_CONSTANT
         needsShadowP[] = activep == API.DFT_DUP_ARG || activep == API.DFT_DUP_NONEED
+        # A result that holds references and numbers together comes back in a
+        # buffer with roots, on every Julia version, and its shadow lives in
+        # memory. The rule sees a Duplicated return; the derivatives of its
+        # numbers accumulate in the shadow buffer, and the reverse pass hands
+        # them to the rule or checks them (`mixed_sret_result`).
+        if returnRoots !== nothing && active_reg(RealRt, world) == MixedState
+            may_have_active_reg = false
+        end
         if returnRoots !== nothing && VERSION >= v"1.12"
             roots_activep = API.EnzymeGradientUtilsGetDiffeType(gutils, orig.operands[2 + swiftself], false) #=isforeign=#
             may_have_active_reg = false
@@ -1339,7 +1347,7 @@ function enzyme_custom_setup_ret(
                 B,
                 orig,
                 (msg2, mi, world),
-                MixedReturnException{RealRt}
+                MixedReturnException{RealRt, false}
             )
         end
         RT = Active{RealRt}
@@ -1994,6 +2002,201 @@ function extract_rule_return!(B::LLVM.IRBuilder, val::LLVM.Value, idx::Integer)
     return extract_value!(B, val, idx)
 end
 
+# A rule result that holds references and numbers together, returned in a
+# buffer plus roots, whose shadow the rule returns (see
+# `enzyme_custom_setup_ret`).
+function mixed_sret_result(
+        @nospecialize(RT::Type),
+        @nospecialize(RealRt::Type),
+        world::UInt,
+    )::Bool
+    RT <: Union{Duplicated, DuplicatedNoNeed, BatchDuplicated, BatchDuplicatedNoNeed} || return false
+    _, sret, roots = get_return_info(RealRt)
+    (sret === nothing || roots === nothing) && return false
+    return active_reg(RealRt, world) == MixedState
+end
+
+# Whether the result's buffer has a shadow, in which the reverse pass of the code
+# after the call accumulates the derivatives of its numbers. When it does not, no
+# number of the result has a derivative (from Julia 1.12 the references come back
+# apart from the numbers, and may be differentiated alone).
+mixed_shadow_buffer(gutils::GradientUtils, orig::LLVM.CallInst)::Bool =
+    !is_constant_value(gutils, orig.operands[1 + has_swiftself(orig.called_operand)])
+
+# The argument types of `EnzymeRules.reverse` for a rule, with `dretT` in the
+# return slot.
+function custom_reverse_tt(
+        activity::Vector{Type},
+        isKWCall::Bool,
+        @nospecialize(kwtup),
+        @nospecialize(C::Type),
+        @nospecialize(dretT::Type),
+        @nospecialize(TapeT::Type),
+    )
+    tt = copy(activity)
+    if isKWCall
+        popfirst!(tt)
+        insert!(tt, 1, kwtup)
+        insert!(tt, 2, Core.typeof(EnzymeRules.reverse))
+        insert!(tt, 3, C)
+        insert!(tt, 5, dretT)
+        insert!(tt, 6, TapeT)
+    else
+        insert!(tt, 1, C)
+        insert!(tt, 3, dretT)
+        insert!(tt, 4, TapeT)
+    end
+    return Tuple{tt...}
+end
+
+custom_reverse_functy(isKWCall::Bool) =
+    isKWCall ? typeof(Core.kwfunc(EnzymeRules.reverse)) : typeof(EnzymeRules.reverse)
+
+mixed_return_seed_type(@nospecialize(RealRt::Type), width::Integer) =
+    width == 1 ? Active{RealRt} : NTuple{Int(width), Active{RealRt}}
+
+# The paths of the numbers in `ty`: floating-point fields, and vectors of them,
+# whose shadow in memory accumulates a derivative in the reverse pass.
+function inline_float_paths!(
+        paths::Vector{Tuple{Vector{Cuint}, LLVM.LLVMType}},
+        path::Vector{Cuint},
+        @nospecialize(ty::LLVM.LLVMType),
+    )
+    if ty isa LLVM.FloatingPointType ||
+            (ty isa LLVM.VectorType && ty.element_type isa LLVM.FloatingPointType)
+        push!(paths, (path, ty))
+    elseif ty isa LLVM.ArrayType
+        for i in 1:ty.length
+            inline_float_paths!(paths, Cuint[path..., i - 1], ty.element_type)
+        end
+    elseif ty isa LLVM.StructType
+        for (i, t) in enumerate(ty.elements)
+            inline_float_paths!(paths, Cuint[path..., i - 1], t)
+        end
+    end
+    return paths
+end
+
+inline_float_paths(@nospecialize(ty::LLVM.LLVMType)) =
+    inline_float_paths!(Tuple{Vector{Cuint}, LLVM.LLVMType}[], Cuint[], ty)
+
+function inline_float_ptr!(B::LLVM.IRBuilder, @nospecialize(jltype::LLVM.LLVMType), ptr::LLVM.Value, path::Vector{Cuint})
+    if !LLVM.isopaque(ptr.value_type) && ptr.value_type.element_type != jltype
+        ptr = bitcast!(B, ptr, LLVM.PointerType(jltype, ptr.value_type.addrspace))
+    end
+    return inbounds_gep!(B, jltype, ptr, to_llvm(path))
+end
+
+function inline_float_nonzero!(B::LLVM.IRBuilder, val::LLVM.Value)::LLVM.Value
+    ty = val.value_type
+    if ty isa LLVM.VectorType
+        any_nz = nothing
+        for i in 1:ty.length
+            ev = extract_element!(B, val, LLVM.ConstantInt(LLVM.Int32Type(), i - 1))
+            nz = fcmp!(B, LLVM.RealPredicate.UNE, ev, LLVM.null(ty.element_type))
+            any_nz = any_nz === nothing ? nz : or!(B, any_nz, nz)
+        end
+        return any_nz
+    end
+    return fcmp!(B, LLVM.RealPredicate.UNE, val, LLVM.null(ty))
+end
+
+# Whether any number in the `jltype` value at `ptr` is not zero; `nothing` when
+# it holds no numbers.
+function any_inline_float_nonzero!(B::LLVM.IRBuilder, @nospecialize(jltype::LLVM.LLVMType), ptr::LLVM.Value)
+    any_nz = nothing
+    for (path, ty) in inline_float_paths(jltype)
+        ld = load!(B, ty, inline_float_ptr!(B, jltype, ptr, path), "mixed_sret_dnumber")
+        nz = inline_float_nonzero!(B, ld)
+        any_nz = any_nz === nothing ? nz : or!(B, any_nz, nz)
+    end
+    return any_nz
+end
+
+function zero_inline_floats_at!(B::LLVM.IRBuilder, @nospecialize(jltype::LLVM.LLVMType), ptr::LLVM.Value)
+    for (path, ty) in inline_float_paths(jltype)
+        store!(B, LLVM.null(ty), inline_float_ptr!(B, jltype, ptr, path))
+    end
+    return nothing
+end
+
+function insert_at_path!(B::LLVM.IRBuilder, agg::LLVM.Value, path::Vector{Cuint}, depth::Int, val::LLVM.Value)::LLVM.Value
+    depth > length(path) && return val
+    sub = extract_value!(B, agg, path[depth])
+    return insert_value!(B, agg, insert_at_path!(B, sub, path, depth + 1, val), path[depth])
+end
+
+# `val` with every number replaced by zero, keeping its references.
+function zero_inline_floats(B::LLVM.IRBuilder, val::LLVM.Value)::LLVM.Value
+    for (path, ty) in inline_float_paths(val.value_type)
+        val = insert_at_path!(B, val, path, 1, LLVM.null(ty))
+    end
+    return val
+end
+
+# `val` with every number replaced by the number at the same place of the
+# `jltype` value at `ptr`, keeping the references of `val`.
+function load_inline_floats_into(B::LLVM.IRBuilder, val::LLVM.Value, @nospecialize(jltype::LLVM.LLVMType), ptr::LLVM.Value)::LLVM.Value
+    for (path, ty) in inline_float_paths(jltype)
+        ld = load!(B, ty, inline_float_ptr!(B, jltype, ptr, path), "mixed_sret_dnumber")
+        val = insert_at_path!(B, val, path, 1, ld)
+    end
+    return val
+end
+
+function tracked_pointers!(out::Vector{LLVM.Value}, B::LLVM.IRBuilder, val::LLVM.Value)
+    ty = val.value_type
+    if ty isa LLVM.PointerType
+        ty.addrspace == Tracked && push!(out, val)
+    elseif ty isa LLVM.ArrayType || ty isa LLVM.StructType
+        any_jltypes(ty) || return out
+        count = ty isa LLVM.StructType ? length(ty.elements) : ty.length
+        for i in 1:count
+            tracked_pointers!(out, B, extract_value!(B, val, i - 1))
+        end
+    end
+    return out
+end
+
+function emit_gc_preserve_begin!(B::LLVM.IRBuilder, vals::Vector{LLVM.Value})::LLVM.Value
+    mod = B.insert_block.parent.parent
+    FT = LLVM.FunctionType(LLVM.TokenType(), LLVM.LLVMType[]; vararg = true)
+    fn = if haskey(mod.functions, "llvm.julia.gc_preserve_begin")
+        mod.functions["llvm.julia.gc_preserve_begin"]
+    else
+        LLVM.Function(mod, "llvm.julia.gc_preserve_begin", FT)
+    end
+    return call!(B, FT, fn, vals)
+end
+
+function emit_gc_preserve_end!(B::LLVM.IRBuilder, token::LLVM.Value)
+    mod = B.insert_block.parent.parent
+    FT = LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[LLVM.TokenType()])
+    fn = if haskey(mod.functions, "llvm.julia.gc_preserve_end")
+        mod.functions["llvm.julia.gc_preserve_end"]
+    else
+        LLVM.Function(mod, "llvm.julia.gc_preserve_end", FT)
+    end
+    call!(B, FT, fn, LLVM.Value[token])
+    return nothing
+end
+
+# Whether a shadow pointer is undefined. In split mode the augmented forward pass
+# of a call that returns in a buffer can get no shadow buffer: the reverse pass
+# makes its own, zeroed, for the derivatives of the numbers. A store through the
+# undefined pointer is undefined behaviour, which the optimizer turns into
+# `unreachable`.
+undef_or_poison(v::LLVM.Value) = v isa LLVM.UndefValue || v isa LLVM.PoisonValue
+
+function all_const_from(activity::Vector{Type}, first::Int)::Bool
+    for i in first:length(activity)
+        activity[i] <: Const || return false
+    end
+    return true
+end
+
+const MIXED_RETURN_CHECK_MSG = "A number of this rule's result received a derivative that is not zero, and its `EnzymeRules.reverse` method takes the return only as a type. Give the rule a `reverse` method that takes the return as `dret::Active`."
+
 function enzyme_custom_common_rev(
         forward::Bool,
         B::LLVM.IRBuilder,
@@ -2133,34 +2336,44 @@ function enzyme_custom_common_rev(
 
     final_mi = nothing
 
+    # A result holding references and numbers: when the rule has a `reverse`
+    # method that takes the return as `dret::Active`, it receives the shadow
+    # `augmented_primal` returned with the derivatives of the numbers in place.
+    # The forward pass keeps that shadow on the tape, since the shadow buffer
+    # is reused by every execution of the call (a loop). Otherwise the rule is
+    # called with the return type, and a nonzero number derivative raises.
+    # Without a shadow buffer (`mixed_numbers` false) the numbers' derivatives
+    # are zero, and the rule is still called the same way.
+    mixed_return = mixed_sret_result(RT, RealRt, world)
+    mixed_numbers = mixed_return && mixed_shadow_buffer(gutils, orig)
+    mixed_active = mixed_return && my_methodinstance(
+        Reverse,
+        custom_reverse_functy(isKWCall),
+        custom_reverse_tt(activity, isKWCall, kwtup, C, mixed_return_seed_type(RealRt, width), TapeT),
+        world,
+    ) !== nothing
+    @assert !mixed_return || needsShadowJL
+    reverse_RT = mixed_active ? Active{RealRt} : RT
+    mixed_shadow = nothing
+    preserve_vals = LLVM.Value[]
+
     if forward
         llvmf = invoke_codegen!(mode, mod, ami, true)
         @assert llvmf !== nothing
         rev_RT = nothing
         final_mi = ami
     else
-        tt = copy(activity)
-        if isKWCall
-            popfirst!(tt)
-            @assert kwtup !== nothing
-            insert!(tt, 1, kwtup)
-            insert!(tt, 2, Core.typeof(EnzymeRules.reverse))
-            insert!(tt, 3, C)
-            insert!(tt, 5, RT <: Active ? (width == 1 ? RT : NTuple{Int(width), RT}) : TypeEgal{RT})
-            insert!(tt, 6, TapeT)
-        else
-            @assert kwtup === nothing
-            insert!(tt, 1, C)
-            insert!(tt, 3, RT <: Active ? (width == 1 ? RT : NTuple{Int(width), RT}) : TypeEgal{RT})
-            insert!(tt, 4, TapeT)
-        end
-        rev_TT = Tuple{tt...}
+        @assert isKWCall == (kwtup !== nothing)
+        rev_TT = custom_reverse_tt(
+            activity,
+            isKWCall,
+            kwtup,
+            C,
+            reverse_RT <: Active ? (width == 1 ? reverse_RT : NTuple{Int(width), reverse_RT}) : TypeEgal{RT},
+            TapeT,
+        )
 
-        functy = if isKWCall
-            rkwfunc = typeof(Core.kwfunc(EnzymeRules.reverse))
-        else
-            typeof(EnzymeRules.reverse)
-        end
+        functy = custom_reverse_functy(isKWCall)
 
         @safe_debug "Applying custom reverse rule" TT = rev_TT, functy = functy
         rmi = my_methodinstance(Reverse, functy, rev_TT, world)
@@ -2186,9 +2399,14 @@ function enzyme_custom_common_rev(
 
     needsTape = !isghostty(TapeT) && !Core.Compiler.isconstType(TapeT)
 
+    # The tape is a struct of the cached arguments, the rule's own tape and,
+    # for `mixed_active`, the shadow the rule returned, in this order.
+    tape_struct = length(byval_tapes) != 0 || mixed_active
+    mixed_shadow_idx = length(byval_tapes) + needsTape
+
     tapeV = C_NULL
     if forward
-        if length(byval_tapes) == 0
+        if !tape_struct
             if needsTape
                 tapeV = LLVM.UndefValue(convert(LLVMType, TapeT; allow_boxed = true)).ref
             else
@@ -2203,20 +2421,28 @@ function enzyme_custom_common_rev(
                 jltapeType = convert(LLVMType, TapeT; allow_boxed = true)
                 push!(tapetys, jltapeType)
             end
+            if mixed_active
+                push!(tapetys, LLVM.LLVMType(API.EnzymeGetShadowType(width, convert(LLVMType, RealRt))))
+            end
             tapeV = LLVM.UndefValue(LLVM.StructType(tapetys))
             for (i, v) in enumerate(byval_tapes)
                 tapeV = LLVM.insert_value!(B, tapeV, v, i - 1)
             end
             tapeV = tapeV.ref
         end
-    elseif tape isa LLVM.Value && length(byval_tapes) != 0
+    elseif tape isa LLVM.Value && tape_struct
+        tape_all = tape
+        @assert length(tape_all.value_type.elements) == length(byval_tapes) + needsTape + mixed_active
         if needsTape
-            @assert length(tape.value_type.elements) == length(byval_tapes) + 1
-            tape = extract_value!(B, tape, length(byval_tapes))
+            tape = extract_value!(B, tape_all, length(byval_tapes))
         else
             tape = nothing
         end
+        if mixed_active
+            mixed_shadow = extract_value!(B, tape_all, mixed_shadow_idx)
+        end
     end
+    @assert forward || !mixed_active || mixed_shadow !== nothing
 
     # if !forward
     #     argTys = copy(activity)
@@ -2273,9 +2499,9 @@ function enzyme_custom_common_rev(
                 (returnRoots !== nothing) +
                 gcstack_arg
 
-            if (RT <: Active)
+            if reverse_RT <: Active
                 trueidx += 1
-                if inline_roots_type(RT) != 0
+                if inline_roots_type(reverse_RT) != 0
                     trueidx += 1
                 end
             end
@@ -2340,20 +2566,58 @@ function enzyme_custom_common_rev(
                 insert!(args, tape_idx + 1, tape_al)
             end
         end
-        if RT <: Active
+        if mixed_numbers && !mixed_active && !all_const_from(activity, 1 + isKWCall) &&
+                !occursin("ptx", mod.triple) && !occursin("amdgcn", mod.triple)
+            # The rule cannot receive the derivatives of the result's numbers.
+            # Raise when one is not zero rather than drop it. With a constant
+            # function and constant arguments nothing can depend on them.
+            llety = convert(LLVMType, RealRt)
+            sret_dptr = lookup_value(gutils, invert_pointer(gutils, orig.operands[1 + orig_swiftself], B), B)
+            any_nz = nothing
+            for idx in 1:width
+                ev = (width == 1) ? sret_dptr : extract_value!(B, sret_dptr, idx - 1)
+                nz = any_inline_float_nonzero!(B, llety, ev)
+                nz === nothing && continue
+                any_nz = any_nz === nothing ? nz : or!(B, any_nz, nz)
+            end
+            if any_nz !== nothing
+                bt = GPUCompiler.backtrace(orig)
+                msg2 = MIXED_RETURN_CHECK_MSG * "\n" * sprint(Base.Fix2(Base.show_backtrace, bt))
+                emit_error(B, orig, (msg2, final_mi, world), MixedReturnException{RealRt, true}, any_nz)
+            end
+        end
+
+        if reverse_RT <: Active
             nRT = if width == 1
-                RT
+                reverse_RT
             else
-                NTuple{Int(width), RT}
+                NTuple{Int(width), reverse_RT}
             end
 
             llty = convert(LLVMType, nRT)
 
-            active_roots = inline_roots_type(RT)
+            active_roots = inline_roots_type(reverse_RT)
 
             ral = nothing
 
-            if API.EnzymeGradientUtilsGetDiffeType(gutils, orig, false) == API.DFT_OUT_DIFF #=isforeign=#
+            if mixed_active && !mixed_numbers
+                # No shadow buffer: the shadow `augmented_primal` returned, whose
+                # numbers the forward pass set to zero, their derivatives.
+                val = mixed_shadow
+            elseif mixed_active
+                # The shadow `augmented_primal` returned, with the derivatives
+                # of its numbers from the shadow buffer, which is then cleared.
+                llety = convert(LLVMType, RealRt)
+                sret_dptr = lookup_value(gutils, invert_pointer(gutils, orig.operands[1 + orig_swiftself], B), B)
+                val = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, llety)))
+                for idx in 1:width
+                    ev = (width == 1) ? sret_dptr : extract_value!(B, sret_dptr, idx - 1)
+                    sh = (width == 1) ? mixed_shadow : extract_value!(B, mixed_shadow, idx - 1)
+                    sh = load_inline_floats_into(B, sh, llety, ev)
+                    zero_inline_floats_at!(B, llety, ev)
+                    val = (width == 1) ? sh : insert_value!(B, val, sh, idx - 1)
+                end
+            elseif API.EnzymeGradientUtilsGetDiffeType(gutils, orig, false) == API.DFT_OUT_DIFF #=isforeign=#
                 @assert active_roots == 0
                 val = LLVM.Value(API.EnzymeGradientUtilsDiffe(gutils, orig, B))
                 API.EnzymeGradientUtilsSetDiffe(gutils, orig, LLVM.null(val.value_type), B)
@@ -2396,8 +2660,20 @@ function enzyme_custom_common_rev(
 
             # Like the other rule arguments, the immutable seed is passed by
             # reference as readonly nocapture. Its storage need only live for
-            # the call, even when the reverse rule is not inlined.
-            al = alloca!(alloctx, llty, "activeRT.$RT")
+            # the call, even when the reverse rule is not inlined. A seed with
+            # references (`mixed_active`) passes them in a rooted array on
+            # Julia 1.12+; before that they are kept alive across the call.
+            if active_roots != 0
+                @assert mixed_active
+                al = alloca!(alloctx, strip_tracked_pointers(llty), "activeRT.$reverse_RT")
+                ral = create_rooted_array(alloctx, Int(width) * active_roots)
+                extract_roots_from_value!(B, val, ral)
+            else
+                al = alloca!(alloctx, llty, "activeRT.$reverse_RT")
+                if mixed_active
+                    tracked_pointers!(preserve_vals, B, val)
+                end
+            end
             al = addrspacecast!(B, al, LLVM.PointerType(llty, Derived))
 
             if width == 1
@@ -2411,11 +2687,15 @@ function enzyme_custom_common_rev(
                     ],
                 )
             else
-                llety = convert(LLVMType, eltype(RT); allow_boxed = true)
+                llety = convert(LLVMType, eltype(reverse_RT); allow_boxed = true)
                 pty = LLVM.LLVMType(API.EnzymeGetShadowType(width, llety))
                 ptr = bitcast!(B, al, LLVM.PointerType(pty, Derived))
             end
-            store!(B, val, ptr)
+            if active_roots != 0
+                extract_nonjlvalues_into!(B, val.value_type, ptr, val)
+            else
+                store!(B, val, ptr)
+            end
 
             active_idx = 1
 
@@ -2543,12 +2823,16 @@ function enzyme_custom_common_rev(
         )
     end
 
+    preserve_token = isempty(preserve_vals) ? nothing : emit_gc_preserve_begin!(B, preserve_vals)
     res = LLVM.call!(B, llvmf.function_type, llvmf, args)
     ncall = res
     debug_from_orig!(gutils, res, orig)
 
     res.callconv = llvmf.callconv
     copy_abi_attrs!(res, llvmf)
+    if preserve_token !== nothing
+        emit_gc_preserve_end!(B, preserve_token)
+    end
 
     hasNoRet = haskey(llvmf.function_attributes, :noreturn)
 
@@ -2804,6 +3088,16 @@ function enzyme_custom_common_rev(
                 @assert !isghostty(RealRt)
                 shadowV = extract_rule_return!(B, resV, idx)
                 _, prim_sret, prim_roots = get_return_info(RealRt)
+                if mixed_return
+                    # The shadow buffer accumulates the numbers' derivatives
+                    # from zero; the numbers the rule's shadow holds are not
+                    # derivatives.
+                    shadowV = zero_inline_floats(B, shadowV)
+                    if mixed_active
+                        @assert shadowV.value_type == LLVM.LLVMType(API.EnzymeGetShadowType(width, convert(LLVMType, RealRt)))
+                        tapeV = insert_value!(B, LLVM.Value(tapeV), shadowV, mixed_shadow_idx).ref
+                    end
+                end
                 if prim_sret !== nothing
                     dval = if is_constant_value(gutils, orig.operands[1 + orig_swiftself])
                         @assert prim_roots !== nothing && VERSION >= v"1.12"
@@ -2826,7 +3120,9 @@ function enzyme_custom_common_rev(
                         if prim_roots !== nothing && VERSION >= v"1.12"
                             if !is_constant_value(gutils, orig.operands[1 + orig_swiftself])
                                 store_ptr = (width == 1) ? dval : extract_value!(B, dval, idx - 1)
-                                extract_nonjlvalues_into!(B, to_store.value_type, store_ptr, to_store)
+                                if !undef_or_poison(store_ptr)
+                                    extract_nonjlvalues_into!(B, to_store.value_type, store_ptr, to_store)
+                                end
                             end
 
                             rval = (width == 1) ? droots : extract_value!(B, droots, idx - 1)
@@ -2835,7 +3131,9 @@ function enzyme_custom_common_rev(
                         else
                             @assert dval !== nothing
                             store_ptr = (width == 1) ? dval : extract_value!(B, dval, idx - 1)
-                            store!(B, to_store, store_ptr)
+                            if !undef_or_poison(store_ptr)
+                                store!(B, to_store, store_ptr)
+                            end
                         end
                     end
                     shadowV = C_NULL
@@ -2867,7 +3165,7 @@ function enzyme_custom_common_rev(
             else
                 extract_rule_return!(B, res, idx)
             end
-            if length(byval_tapes) == 0
+            if !tape_struct
                 tapeV = tapeV0.ref
             else
                 tapeV = insert_value!(B, LLVM.Value(tapeV), tapeV0, length(byval_tapes)).ref
