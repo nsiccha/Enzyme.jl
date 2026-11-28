@@ -5507,7 +5507,7 @@ function extract_nonjlvalues_into!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMTyp
         else
             LLVM.PointerType(dst.value_type.element_type, 11)
         end
-        dst = addrspacecast!(builder, PT2, dst)
+        dst = addrspacecast!(builder, dst, PT2)
     end
 
     while length(todo) != 0
@@ -5572,7 +5572,7 @@ function extract_struct_into!(builder::LLVM.IRBuilder, dst::LLVM.Value, src::LLV
         else
             LLVM.PointerType(dst.value_type.element_type, 11)
         end
-        dst = addrspacecast!(builder, PT2, dst)
+        dst = addrspacecast!(builder, dst, PT2)
     end
 
     while length(todo) != 0
