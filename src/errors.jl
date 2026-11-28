@@ -2392,6 +2392,13 @@ function julia_error(
                 end
             end
 
+            if isa(cur, LLVM.CallInst)
+                _, callRT = enzyme_custom_extract_mi(cur, false)
+                if callRT !== nothing && get_return_info(callRT)[2] === nothing && guaranteed_const_nongen(callRT, world)
+                    return make_batched(ncur, prevbb)
+                end
+            end
+
             # The run-time `make_zero` needs no static type, which the walk's loads
             # (for instance a field of a struct stored inline in an array) may lack.
             constant_element = constant_argument_data(gutils, cur, enzyme_ctx)
