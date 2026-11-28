@@ -18,6 +18,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   buffer's zeroing together with the zeroing of its shadow, so the collector
   followed the buffer's unwritten reference slot. The native repair is
   available as `Enzyme.has_dogfood_repair(:heap_slot_zero_init)`.
+- A custom rule can take a batched argument that holds numbers beside
+  references, such as a tuple of a float and an array
+  (`BatchMixedDuplicated`). The rule receives one shadow box per lane, and
+  what it leaves in each box goes back to that lane. Before, the code that
+  calls a rule made a single box of all lanes: compiling such a call raised
+  `AssertionError: n_shadow_roots == n_primal_roots + 1` on Julia 1.12 and
+  later, and on Julia 1.10 the process aborted in the LLVM verifier ("Stored
+  value type does not match pointer operand type!"). A single lane
+  (`MixedDuplicated`) is unchanged. The repair is available as
+  `Enzyme.has_dogfood_repair(:batch_mixed_rule_argument)`.
 - For the same calls, a custom rule's shadow is no longer written eight bytes
   past `nothing` in the system image. The numbers of the shadow the rule
   returned were stored through the shadow of the return buffer, which exists
@@ -76,14 +86,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   raised `AssertionError: !(x isa Active)`. The copy of a `Const` value now
   takes a zero shadow of its own and nothing is written back; where Enzyme
   dispatches the call at run time it makes that copy without compiling a
-  derivative. A value that holds differentiable numbers directly is copied
-  inside a `Ref` box wherever Enzyme dispatches `deepcopy` at run time, and
-  has a `Ref` box as its shadow where it is passed boxed, so the derivative
-  of those numbers reaches the copied value. Copies of arrays and of mutable
-  structs are unchanged, and so is Forward mode. A rule compiled for such a
-  value's own type with a `MixedDuplicated` argument, which only `autodiff`
-  with `deepcopy` itself as the differentiated function reaches, raises
-  `Enzyme.DeepcopyMixedArgument` instead of losing that derivative.
+  derivative. A value that holds differentiable numbers directly has a `Ref`
+  box as its shadow where it is passed boxed. Where Enzyme dispatches
+  `deepcopy` at run time, the rule is compiled for the value's own type, and
+  its `reverse` takes the copy's derivative as `dret::Active` (the entry
+  above). Either way the derivative of those numbers reaches the copied
+  value, also where `deepcopy` itself is the differentiated function of a
+  split-mode thunk with a `MixedDuplicated` argument, and in a batch for a
+  call dispatched at run time (`batch_mixed_rule_argument` above). Copies of
+  arrays and of mutable structs are unchanged, and so is Forward mode.
   Registered Enzyme has the same rule. The repair is available as
   `Enzyme.has_dogfood_repair(:deepcopy_reverse_activities)`.
 - `make_zero` no longer dispatches at run time when it reads or fills its
