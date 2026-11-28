@@ -208,21 +208,6 @@ end
 @inline (lane::DeepcopyShadow{Declared})(::Int) where {Declared} =
     deepcopy_shadow(Declared, lane.source, lane.copy_if_inactive)
 
-struct DeepcopyMixedArgument{T} <: Enzyme.Compiler.EnzymeError end
-
-function Base.showerror(io::IO, ::DeepcopyMixedArgument{T}) where {T}
-    print(
-        io,
-        "Enzyme: the reverse rule of `deepcopy` was compiled for an argument of type ", T,
-        ", which holds differentiable numbers directly beside mutable data. ",
-        "It would return the copy as an immutable value, and this rule's `reverse` takes such a ",
-        "result only as a type, without the derivative of its numbers, so that derivative would be lost. ",
-        "Enzyme copies such a value inside a `Ref` box wherever it dispatches `deepcopy` itself; ",
-        "this rule is reached only where `deepcopy` itself is the function being differentiated.",
-    )
-    return
-end
-
 function EnzymeRules.augmented_primal(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(Base.deepcopy)},
@@ -243,9 +228,6 @@ function EnzymeRules.augmented_primal(
 
     shadow = if EnzymeRules.needs_shadow(config)
         @assert !(x isa Active)
-        if x isa Union{MixedDuplicated, BatchMixedDuplicated}
-            throw(DeepcopyMixedArgument{Ty}())
-        end
         copy_if_inactive = Val(!EnzymeRules.needs_primal(config))
         if EnzymeRules.width(config) == 1
             deepcopy_shadow(eltype(RT), source, copy_if_inactive)
@@ -420,6 +402,20 @@ end
     return nothing
 end
 
+# A value that holds differentiable numbers directly, copied by a rule compiled for its
+# own type: the argument's shadow is a `Ref` box, and the copy's derivative `from` is a
+# value of that type (see the `dret::Active` reverse methods below). Its mutable data
+# accumulates in place, and its numbers are replaced in the box.
+@inline function accumulate_copy!(
+        into::Base.RefValue{RT},
+        from::RT,
+        primal::RT,
+        rtact::Val,
+    ) where {RT}
+    into[] = accumulate_into(into[], IdDict(), from, primal, rtact)[1]
+    return nothing
+end
+
 @inline deepcopy_no_derivative(x, ::Val{1}) = Enzyme.make_zero(x)
 @inline deepcopy_no_derivative(x, ::Val{W}) where {W} = ntuple(Returns(Enzyme.make_zero(x)), Val(W))
 
@@ -454,8 +450,7 @@ function EnzymeRules.reverse(
     return (nothing,)
 end
 
-# The copy of an active value. A result that holds numbers beside references
-# is not `Active`, and its reverse rule is the method above.
+# The copy of an active value.
 function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(Base.deepcopy)},
@@ -464,6 +459,36 @@ function EnzymeRules.reverse(
         x::Active,
     )
     return (dret.val,)
+end
+
+# The copy of a value that holds numbers beside references, made by a rule compiled for
+# the value's own type. Such a result is not `Active`, but its reverse rule receives
+# the copy's derivative the same way: `dret.val` is the shadow `augmented_primal`
+# returned, with the derivatives of the copy's numbers in place. Both go to the
+# argument's shadow box.
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(Base.deepcopy)},
+        dret::Active{Ty},
+        shadow,
+        x::MixedDuplicated{Ty},
+    ) where {Ty}
+    accumulate_copy!(x.dval, dret.val, x.val, Val(EnzymeRules.runtime_activity(config)))
+    return (nothing,)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(Base.deepcopy)},
+        dret::NTuple{N, Active{Ty}},
+        shadow,
+        x::BatchMixedDuplicated{Ty, N},
+    ) where {Ty, N}
+    rtact = Val(EnzymeRules.runtime_activity(config))
+    for i in 1:N
+        accumulate_copy!(x.dval[i], dret[i].val, x.val, rtact)
+    end
+    return (nothing,)
 end
 
 # Julia 1.11+ builds a reshaped Array by copying its MemoryRef fields into a new
