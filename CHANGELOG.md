@@ -21,6 +21,28 @@
   for the rest of the process; on Julia 1.12 it overwrote the first word of
   the empty `Symbol`. Gradients were right. The repair is available as
   `Enzyme.has_dogfood_repair(:undefined_shadow_stores)`.
+- A custom rule whose result holds references and numbers together, such as
+  `(A, s)` with an array `A` and a number `s`, or a struct of both, can
+  receive the derivatives of those numbers. A `reverse` method that takes the
+  return as `dret::Active` (a batch: `dret::NTuple{N, <:Active}`) is called
+  with `dret.val` of the result's type: its references are the shadows
+  `augmented_primal` returned, and its numbers are their derivatives. A rule
+  whose `reverse` takes the return only as a type is called as before, and
+  raises `MixedReturnException` when a number of the result received a
+  derivative that is not zero; on Julia 1.12 and later that derivative was
+  dropped without an error. This also raises for a number that is constant
+  but multiplies differentiated data, until the rule gets the method. The
+  check is skipped when the function and all its arguments are constant.
+  Julia 1.10 now accepts such rules instead of refusing every one of them. A
+  `reverse` method that declares the return without a type receives the new
+  value and is not checked. Numbers in the shadow `augmented_primal` returns
+  are ignored. This works in split mode too: the augmented forward pass no
+  longer stores into a shadow buffer that only the reverse pass has, a store
+  through an undefined pointer that the optimizer may turn into a jump past
+  the end of the function. On Julia 1.10, the field of a stack slot that
+  libEnzyme moved to the heap is read through a derived pointer, not one the
+  GC verifier refuses ("Illegal address space cast from tracked ptr"). The
+  repair is available as `Enzyme.has_dogfood_repair(:mixed_return_active)`.
 - Static Forward over Reverse can differentiate a gather through a reshaped
   array when the inner reverse pass saves its computed index alongside a
   floating-point value. Previously this could raise `EnzymeRuntimeActivityError`

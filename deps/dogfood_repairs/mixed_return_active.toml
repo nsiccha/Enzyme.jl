@@ -1,0 +1,2 @@
+summary = "A custom rule whose result holds references and numbers together, such as (A, s), receives the derivatives of its numbers: a reverse method that takes the return as dret::Active gets the shadow augmented_primal returned with those derivatives in place, and a rule that takes the return only as a type raises MixedReturnException where one is not zero instead of dropping it (Julia 1.12 and later returned zero without an error); Julia 1.10 accepts such rules instead of refusing all of them"
+tests = ["test/rules/mixed_return_active.jl"]
