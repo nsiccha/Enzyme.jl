@@ -60,14 +60,14 @@
   raised `AssertionError: !(x isa Active)`. The copy of a `Const` value now
   takes a zero shadow of its own and nothing is written back; where Enzyme
   dispatches the call at run time it makes that copy without compiling a
-  derivative. A value that holds differentiable numbers directly is copied
-  inside a `Ref` box wherever Enzyme dispatches `deepcopy` at run time, and
-  has a `Ref` box as its shadow where it is passed boxed, so the derivative
-  of those numbers reaches the copied value. Copies of arrays and of mutable
-  structs are unchanged, and so is Forward mode. A rule compiled for such a
-  value's own type with a `MixedDuplicated` argument, which only `autodiff`
-  with `deepcopy` itself as the differentiated function reaches, raises
-  `Enzyme.DeepcopyMixedArgument` instead of losing that derivative.
+  derivative. A value that holds differentiable numbers directly has a `Ref`
+  box as its shadow where it is passed boxed. Where Enzyme dispatches
+  `deepcopy` at run time, the rule is compiled for the value's own type, and
+  its `reverse` takes the copy's derivative as `dret::Active` (the entry
+  above). Either way the derivative of those numbers reaches the copied
+  value, also where `deepcopy` itself is the differentiated function of a
+  split-mode thunk with a `MixedDuplicated` argument. Copies of arrays and of
+  mutable structs are unchanged, and so is Forward mode.
   Registered Enzyme has the same rule. The repair is available as
   `Enzyme.has_dogfood_repair(:deepcopy_reverse_activities)`.
 - `make_zero` no longer dispatches at run time when it reads or fills its

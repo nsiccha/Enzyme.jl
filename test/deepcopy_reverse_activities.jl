@@ -9,9 +9,10 @@ using Enzyme: EnzymeRules
 # boxed. The rule is then compiled for the value's own type, or for `Any`:
 #
 #   * for its own type, a value that holds differentiable numbers directly beside mutable
-#     data (a tuple of an array and a float) arrives as `MixedDuplicated`. The rule would
-#     return the copy as an immutable value and never see the derivative of the numbers
-#     the copy holds. Enzyme compiles such a call as a deep copy of a `Ref` box instead;
+#     data (a tuple of an array and a float) arrives as `MixedDuplicated`, and the rule
+#     returns the copy as an immutable value. Its `reverse` method takes that result as
+#     `dret::Active`, so it receives the derivative of the numbers the copy holds, and
+#     adds it to the argument's shadow box;
 #   * for `Any`, such a value and its copy have `Ref` boxes as shadows, and the rule
 #     accumulates box to box;
 #   * a `Const` value can still be asked for a copy with a shadow. That shadow is a zero
@@ -220,14 +221,15 @@ end
     C = Enzyme.Compiler
     mixed = Tuple{Vector{Float64}, Float64}
     hook(f, T, Annotation) = C.reverse_runtime_function(f, Tuple{T}, Tuple{Annotation{T}})
-    # A constant value is copied by the runtime rule itself, whatever its type. An
-    # active one is copied inside a box only when it holds numbers beside mutable data.
+    # A constant value is copied by the runtime rule itself, whatever its type. For any
+    # other value the rule of `deepcopy` is compiled, also for one that holds numbers
+    # beside mutable data.
     @test hook(deepcopy, mixed, Const) isa C.ConstantDeepcopy
     @test hook(deepcopy, Vector{Float64}, Const) isa C.ConstantDeepcopy
     @test hook(deepcopy, Tuple{Matrix{Float64}, Matrix{Float64}}, Const) isa C.ConstantDeepcopy
-    @test hook(deepcopy, mixed, MixedDuplicated) isa C.BoxedDeepcopy
-    @test hook(deepcopy, DeepcopyRecord, MixedDuplicated) isa C.BoxedDeepcopy
-    @test C.reverse_runtime_function(deepcopy, Tuple{mixed}, Tuple{BatchMixedDuplicated{mixed, 2}}) isa C.BoxedDeepcopy
+    @test hook(deepcopy, mixed, MixedDuplicated) === deepcopy
+    @test hook(deepcopy, DeepcopyRecord, MixedDuplicated) === deepcopy
+    @test C.reverse_runtime_function(deepcopy, Tuple{mixed}, Tuple{BatchMixedDuplicated{mixed, 2}}) === deepcopy
     @test hook(deepcopy, Vector{Float64}, Duplicated) === deepcopy
     @test hook(deepcopy, Tuple{Float64, Float64}, Active) === deepcopy
     @test hook(deepcopy, Base.RefValue{mixed}, Duplicated) === deepcopy
@@ -235,10 +237,9 @@ end
     @test hook(copy, mixed, Const) === copy
     @test C.runtime_function(deepcopy, Tuple{mixed}) === deepcopy
     value = ([1.0, 2.0], 3.0)
-    for copied in (C.BoxedDeepcopy()(value), C.ConstantDeepcopy()(value))
-        @test copied == value
-        @test copied[1] !== value[1]
-    end
+    copied = C.ConstantDeepcopy()(value)
+    @test copied == value
+    @test copied[1] !== value[1]
 
     config = EnzymeRules.RevConfig{true, true, 1, (false, false), false, false}()
     func = Const(deepcopy)
@@ -268,14 +269,49 @@ end
     aug = EnzymeRules.augmented_primal(config, func, Duplicated{Any}, Duplicated{Any}(array, [0.0, 0.0], false))
     @test aug.shadow isa Vector{Float64}
 
-    # Compiled for the value's own type, the rule cannot return the derivative of the
-    # numbers the copy holds, and says so instead of dropping it.
-    @test_throws Enzyme.DeepcopyMixedArgument{mixed} EnzymeRules.augmented_primal(
-        config, func, Duplicated{mixed}, MixedDuplicated(value, Ref(([0.0, 0.0], 0.0))),
+    # Compiled for the value's own type, the copy's shadow is a value of that type. The
+    # reverse rule takes it back in `dret`, with the derivatives of the numbers the copy
+    # holds in place, and adds both to the argument's shadow box. The copy's own shadow
+    # array is cleared, and nothing is written into the value.
+    dvalue = Ref(([0.5, 0.5], 0.25))
+    aug = EnzymeRules.augmented_primal(config, func, Duplicated{mixed}, MixedDuplicated(value, dvalue))
+    @test aug.primal == value
+    @test aug.primal[1] !== value[1]
+    @test aug.shadow isa mixed
+    @test aug.shadow == ([0.0, 0.0], 0.0)
+    aug.shadow[1] .= [1.0, 2.0]
+    dret = Active((aug.shadow[1], 4.0))
+    @test EnzymeRules.reverse(config, func, dret, aug.tape, MixedDuplicated(value, dvalue)) === (nothing,)
+    @test dvalue[] == ([1.5, 2.5], 4.25)
+    @test aug.shadow[1] == [0.0, 0.0]
+    @test value == ([1.0, 2.0], 3.0)
+
+    # With runtime activity, an array whose shadow is the array itself is inactive: its
+    # copy's derivative goes nowhere, and the numbers still accumulate.
+    rtconfig = EnzymeRules.RevConfig{true, true, 1, (false, false), true, false}()
+    dvalue = Ref((value[1], 0.25))
+    aug = EnzymeRules.augmented_primal(rtconfig, func, Duplicated{mixed}, MixedDuplicated(value, dvalue, false))
+    aug.shadow[1] .= [1.0, 2.0]
+    dret = Active((aug.shadow[1], 4.0))
+    @test EnzymeRules.reverse(rtconfig, func, dret, aug.tape, MixedDuplicated(value, dvalue, false)) === (nothing,)
+    @test dvalue[][1] === value[1]
+    @test dvalue[][2] == 4.25
+    @test value == ([1.0, 2.0], 3.0)
+
+    # Two lanes: one shadow box and one copy derivative per lane.
+    config2 = EnzymeRules.RevConfig{true, true, 2, (false, false), false, false}()
+    dvalues = (Ref(([0.5, 0.5], 0.25)), Ref(([0.0, 1.0], -1.0)))
+    aug = EnzymeRules.augmented_primal(
+        config2, func, BatchDuplicated{mixed, 2}, BatchMixedDuplicated(value, dvalues),
     )
-    message = sprint(showerror, Enzyme.DeepcopyMixedArgument{mixed}())
-    @test occursin("Tuple{Vector{Float64}, Float64}", message)
-    @test occursin("Ref", message)
+    @test aug.shadow isa NTuple{2, mixed}
+    @test aug.shadow[1][1] !== aug.shadow[2][1]
+    aug.shadow[1][1] .= [1.0, 2.0]
+    aug.shadow[2][1] .= [3.0, 4.0]
+    drets = (Active((aug.shadow[1][1], 4.0)), Active((aug.shadow[2][1], 5.0)))
+    @test EnzymeRules.reverse(config2, func, drets, aug.tape, BatchMixedDuplicated(value, dvalues)) === (nothing,)
+    @test dvalues[1][] == ([1.5, 2.5], 4.25)
+    @test dvalues[2][] == ([3.0, 5.0], 4.0)
 
     # A number whose copy is differentiated takes the copy's derivative. One whose copy
     # is not differentiated takes none, in each lane.
