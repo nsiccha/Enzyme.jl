@@ -1,0 +1,2 @@
+summary = "A custom rule takes a batched argument that holds numbers beside references, such as a tuple of a float and an array (BatchMixedDuplicated), with one shadow box per lane; before, compiling such a call raised AssertionError (n_shadow_roots == n_primal_roots + 1) on Julia 1.12 and later and aborted the process in the LLVM verifier on Julia 1.10"
+tests = ["test/mixedrrule.jl", "test/deepcopy_reverse_activities.jl"]

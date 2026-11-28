@@ -50,6 +50,52 @@ end
     @test x[1] ≈ 0.0
 end
 
+# The same argument in a batch of two: the rule takes one shadow box per lane, and what it
+# leaves in each box goes back to that lane.
+function batchmixfnc(tup)
+    return tup[1] * tup[2][1]
+end
+
+batchmixouter(x, y) = batchmixfnc((x, y))
+
+function EnzymeRules.augmented_primal(
+        config::RevConfigWidth{2}, func::Const{typeof(batchmixfnc)},
+        ::Type{<:Active}, tup::BatchMixedDuplicated{Tuple{Float64, Vector{Float64}}, 2}
+    )
+    primal = if EnzymeRules.needs_primal(config)
+        func.val(tup.val)
+    else
+        nothing
+    end
+    return AugmentedReturn(primal, nothing, copy(tup.val[2]))
+end
+
+function EnzymeRules.reverse(
+        config::RevConfigWidth{2}, func::Const{typeof(batchmixfnc)},
+        dret, tape, tup::BatchMixedDuplicated{Tuple{Float64, Vector{Float64}}, 2}
+    )
+    for lane in 1:2
+        prev = tup.dval[lane][]
+        # Each lane's rule derivative is scaled by its lane number, so a lane that
+        # received the other lane's box shows.
+        tup.dval[lane][] = (prev[1] + lane * tape[1] * dret[lane].val, prev[2])
+        prev[2][1] += lane * tup.val[1] * dret[lane].val
+    end
+    return (nothing,)
+end
+
+@testset "Mixed activity rule in a batch" begin
+    x = [3.14]
+    dx1 = [0.5]
+    dx2 = [0.0]
+    res = autodiff(Reverse, batchmixouter, Active, Active(2.7), BatchDuplicated(x, (dx1, dx2)))[1][1]
+    @test res[1] ≈ 3.14
+    @test res[2] ≈ 2 * 3.14
+    @test dx1[1] ≈ 0.5 + 2.7
+    @test dx2[1] ≈ 2 * 2.7
+    @test x[1] ≈ 3.14
+end
+
 
 function recmixfnc(tup)
     return sum(tup[1]) * tup[2][1]

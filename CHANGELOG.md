@@ -13,6 +13,16 @@
   buffer's zeroing together with the zeroing of its shadow, so the collector
   followed the buffer's unwritten reference slot. The native repair is
   available as `Enzyme.has_dogfood_repair(:heap_slot_zero_init)`.
+- A custom rule can take a batched argument that holds numbers beside
+  references, such as a tuple of a float and an array
+  (`BatchMixedDuplicated`). The rule receives one shadow box per lane, and
+  what it leaves in each box goes back to that lane. Before, the code that
+  calls a rule made a single box of all lanes: compiling such a call raised
+  `AssertionError: n_shadow_roots == n_primal_roots + 1` on Julia 1.12 and
+  later, and on Julia 1.10 the process aborted in the LLVM verifier ("Stored
+  value type does not match pointer operand type!"). A single lane
+  (`MixedDuplicated`) is unchanged. The repair is available as
+  `Enzyme.has_dogfood_repair(:batch_mixed_rule_argument)`.
 - For the same calls, a custom rule's shadow is no longer written eight bytes
   past `nothing` in the system image. The numbers of the shadow the rule
   returned were stored through the shadow of the return buffer, which exists
@@ -66,8 +76,9 @@
   its `reverse` takes the copy's derivative as `dret::Active` (the entry
   above). Either way the derivative of those numbers reaches the copied
   value, also where `deepcopy` itself is the differentiated function of a
-  split-mode thunk with a `MixedDuplicated` argument. Copies of arrays and of
-  mutable structs are unchanged, and so is Forward mode.
+  split-mode thunk with a `MixedDuplicated` argument, and in a batch for a
+  call dispatched at run time (`batch_mixed_rule_argument` above). Copies of
+  arrays and of mutable structs are unchanged, and so is Forward mode.
   Registered Enzyme has the same rule. The repair is available as
   `Enzyme.has_dogfood_repair(:deepcopy_reverse_activities)`.
 - `make_zero` no longer dispatches at run time when it reads or fills its
