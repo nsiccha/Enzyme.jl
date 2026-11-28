@@ -132,7 +132,7 @@ run() {
   shift
   : > "$STUB_LOG"
   : > "$STUB_ARTIFACTS"
-  out=$(env -u BASH_ENV -u KB_DOGFOOD_ROOT -u KB_DOGFOOD_SRC -u KB_DOGFOOD_OUT -u STUB_HELPERS \
+  out=$(env -u BASH_ENV -u KB_DOGFOOD_ROOT -u KB_DOGFOOD_SRC -u KB_DOGFOOD_OUT -u KB_DOGFOOD_DEBUG -u CXXFLAGS -u STUB_HELPERS \
         -u STUB_REGRESSION -u STUB_FAIL_BUILD -u STUB_LIT_NO_REPORT -u STUB_ARTIFACT_RC HOME="$home" PATH="$tmp/bin:$PATH" \
         KB_DOGFOOD_JOBS=2 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "${settings[@]}" bash "$D/build.sh" "$@" 2>&1)
   rc=$?
@@ -155,6 +155,7 @@ run --
 O=$D/$c1
 ok "default targets: exit status 0" [ $rc -eq 0 ]
 ok "default targets: ends with BUILD_OK" last_line_is BUILD_OK
+ok "all four default targets use line tables" [ "$(grep -c -- '-DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-g1 ' "$STUB_LOG")" -eq 4 ]
 ok "artifact root in the build directory" grep -Fxq "$D/Artifacts.toml" "$STUB_ARTIFACTS"
 ok "default targets need all four trees" grep -Fxq "llvm15 llvm18 llvm20 llvm16" "$STUB_ARTIFACTS"
 for v in 15 16 18 20; do
@@ -175,6 +176,34 @@ for v in 15 18 20; do
   ok "llvm$v libraries installed with matching SHA256SUMS" bash -c "cd $O/llvm$v && sha256sum -c SHA256SUMS"
 done
 ok "BUILD_INFO records the commit" grep -q "sha=$c1" $O/BUILD_INFO
+ok "BUILD_INFO records line tables" grep -q ' debug=lines ' $O/BUILD_INFO
+
+run KB_DOGFOOD_DEBUG=full -- lib15
+ok "full debug: exit status 0" [ $rc -eq 0 ]
+ok "full debug uses the native RelWithDebInfo flags" grep -q -- '-DCMAKE_BUILD_TYPE=RelWithDebInfo -DENZYME_ENABLE_BENCHMARKS=' "$STUB_LOG"
+ok "full debug uses its own build tree" grep -Fq -- "--build $D/full-debug/build/$c1-lib15 " "$STUB_LOG"
+ok "full debug has a separate install with matching checksums" bash -c "cd $D/full-debug/$c1/llvm15 && sha256sum -c SHA256SUMS"
+ok "full-debug BUILD_INFO records the mode" grep -q ' debug=full ' "$D/full-debug/$c1/BUILD_INFO"
+ok "default install still has only its original build record" [ "$(wc -l < "$O/BUILD_INFO")" -eq 1 ]
+
+echo 'previously published with full debug info' > "$O/llvm15/libEnzyme-15.so"
+(cd "$O/llvm15" && sha256sum *.so > SHA256SUMS)
+cp "$O/llvm15/SHA256SUMS" "$tmp/published-sums"
+run 'CXXFLAGS=-fPIC -pipe' -- lib15
+ok "line tables preserve caller CXXFLAGS" grep -Fq -- '-DCMAKE_CXX_FLAGS=-fPIC -pipe -g1 ' "$STUB_LOG"
+ok "rebuilding a published target succeeds" [ $rc -eq 0 ]
+ok "published manifest is preserved" cmp "$O/llvm15/SHA256SUMS" "$tmp/published-sums"
+ok "published libraries match their original checksums" bash -c "cd $O/llvm15 && sha256sum -c '$tmp/published-sums'"
+run KB_DOGFOOD_OUT="$tmp/staging" -- lib15
+ok "staging receives the newly built library" grep -Fxq 'enzyme 15' "$tmp/staging/$c1/llvm15/libEnzyme-15.so"
+echo 'bad library' >> "$O/llvm15/libEnzyme-15.so"
+run -- lib15
+ok "a corrupt published library fails verification" [ $rc -eq 1 ]
+mv "$O/llvm15" "$tmp/old-llvm15"
+echo 'archived target' > "$O/llvm15.tar.zst"
+run -- lib15
+ok "an archived target stays archived" [ ! -e "$O/llvm15" ]
+ok "the original archive is preserved" grep -Fxq 'archived target' "$O/llvm15.tar.zst"
 
 # 2. The next commit adds a failure in a directory outside the gate.
 git_ -C "$D/src" checkout -q --detach "$c2"
@@ -224,6 +253,9 @@ ok "lit20-failed.txt lists the failing test" grep -q stub_regression $O/lit20-fa
 ok "lit20 still runs test/Enzyme alone" [ "$(passed $O/lit20-summary.txt)" = 1194 ]
 
 # 8. Refusals.
+run KB_DOGFOOD_DEBUG=typo -- lib15
+ok "unknown debug mode: exit status 2" [ $rc -eq 2 ]
+ok "unknown debug mode: nothing is configured" [ ! -s "$STUB_LOG" ]
 run STUB_ARTIFACT_RC=1 -- lib15
 ok "artifact failure: exit status 1" [ $rc -eq 1 ]
 ok "artifact failure: ends with BUILD_FAIL" last_line_is BUILD_FAIL

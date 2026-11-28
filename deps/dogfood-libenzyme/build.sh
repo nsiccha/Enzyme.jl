@@ -22,12 +22,18 @@
 #                    (<sha>-lit16.lit.log is the gate's log, <sha>-lit16.lit-broad.log the broad run's)
 #   KB_DOGFOOD_SRC   source checkout (default <D>/src; must be a clean tree, enzyme/ inside)
 #   KB_DOGFOOD_OUT   install root <O> (default <D>; a staging root installs nothing the resolver reads)
+#                    Set a staging root to collect rebuilt libraries for an already published target.
 #   KB_DOGFOOD_JOBS  compiler and lit jobs (default 16)
+#   KB_DOGFOOD_DEBUG lines (default) keeps file and line numbers in backtraces.
+#                    For local variables and types, run KB_DOGFOOD_DEBUG=full build.sh lib15
+#                    (or another target). Full-debug trees and installs go under <D>/full-debug;
+#                    KB_DOGFOOD_OUT still overrides the install root.
 # exit status: 0 after BUILD_OK, which needs every requested target built and installed and the
-# lit16 gate passed; 1 after BUILD_FAIL; 2 when the source checkout is missing or dirty.
+# lit16 gate passed; 1 after BUILD_FAIL; 2 for a missing/dirty source or invalid debug mode.
 # The build host runs an installed copy of this file as <D>/build.sh; this file is its source.
 set -o pipefail
-D=${KB_DOGFOOD_ROOT:-$HOME/.local/state/kb-agents/libenzyme-dogfood}
+published_root=$HOME/.local/state/kb-agents/libenzyme-dogfood
+D=${KB_DOGFOOD_ROOT:-$published_root}
 S=${KB_DOGFOOD_SRC:-$D/src}
 SRC=$S/enzyme
 SHA=$(git -C $S rev-parse HEAD) || { echo "refusing: $S is not a git checkout"; exit 2; }
@@ -40,9 +46,21 @@ LLVM18=$A/4b10dbd3635fbac231d39dcaf88b394ccf5ebd9c
 LLVM20=$A/0f9628f1ffef5adbbde95d9a1e7006b3fc7433d0   # LLVM_full_jll 20.1.8+2, x86_64-linux-gnu-cxx11
 J=${KB_DOGFOOD_JOBS:-16}
 WHAT=${*:-"lib15 lib18 lib20 lit16"}
-O=${KB_DOGFOOD_OUT:-$D}
-OUT=$O/$SHA; mkdir -p $OUT $D/build
-echo "host=${KB_HOST:-?} branch=$(git -C $S rev-parse --abbrev-ref HEAD) sha=$SHA src=$S targets=[$WHAT] script=$(sha256sum < "$0" | cut -c1-12) $(date -u +%FT%TZ)" | tee -a $OUT/BUILD_INFO
+debug=${KB_DOGFOOD_DEBUG:-lines}
+case "$debug" in
+  lines)
+    build_root=$D
+    cmake_flags=(-DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS=${CXXFLAGS:+$CXXFLAGS }-g1")
+    ;;
+  full)
+    build_root=$D/full-debug
+    cmake_flags=(-DCMAKE_BUILD_TYPE=RelWithDebInfo)
+    ;;
+  *) echo "unknown KB_DOGFOOD_DEBUG: $debug (expected lines or full)"; exit 2;;
+esac
+O=${KB_DOGFOOD_OUT:-$build_root}
+OUT=$O/$SHA; mkdir -p "$OUT" "$build_root/build"
+echo "host=${KB_HOST:-?} branch=$(git -C $S rev-parse --abbrev-ref HEAD) sha=$SHA src=$S targets=[$WHAT] debug=$debug script=$(sha256sum < "$0" | cut -c1-12) $(date -u +%FT%TZ)" | tee -a $OUT/BUILD_INFO
 
 # Pkg.gc follows registered Artifacts.toml files. Root the whole toolchain before
 # downloading anything, but only restore trees needed by the requested targets.
@@ -89,7 +107,7 @@ lit_failed() {
 
 fail=0
 for w in $WHAT; do
-  B=$D/build/$SHA-$w
+  B=$build_root/build/$SHA-$w
   case $w in
     lib15) LL=$LLVM15; FLAGS="-DENZYME_EXTERNAL_SHARED_LIB=ON"; T="Enzyme-15 EnzymeBCLoad-15"; V=15; H=;;
     lib18) LL=$LLVM18; FLAGS="-DENZYME_EXTERNAL_SHARED_LIB=ON"; T="Enzyme-18 EnzymeBCLoad-18"; V=18; H=;;
@@ -102,7 +120,7 @@ for w in $WHAT; do
   esac
   [ -d $LL/lib/cmake/llvm ] || { echo "missing LLVM cmake directory for $w: $LL/lib/cmake/llvm"; fail=1; continue; }
   echo "== $w ($T) $(date +%T)"
-  cmake -DLLVM_DIR=$LL/lib/cmake/llvm -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENZYME_ENABLE_BENCHMARKS=OFF $FLAGS -B$B -S$SRC > $B.cmake.log 2>&1 || { echo "cmake FAILED $w"; tail -20 $B.cmake.log; fail=1; continue; }
+  cmake -DLLVM_DIR=$LL/lib/cmake/llvm "${cmake_flags[@]}" -DENZYME_ENABLE_BENCHMARKS=OFF $FLAGS -B$B -S$SRC > $B.cmake.log 2>&1 || { echo "cmake FAILED $w"; tail -20 $B.cmake.log; fail=1; continue; }
   if [ -n "$H" ]; then  # a source older than a helper's tests does not define that helper
     defined=$(cmake --build $B --target help 2>/dev/null)
     for h in $H; do
@@ -146,6 +164,16 @@ for w in $WHAT; do
       [ -f $D/lit20-baseline-v0.0.301-failed.txt ] && { echo "failing here but passing on v0.0.301:"; LC_ALL=C comm -13 $D/lit20-baseline-v0.0.301-failed.txt $OUT/lit20-failed.txt | tee $OUT/lit20-new-failures.txt; }
       ;;
     *)
+      if [[ $OUT -ef $published_root/$SHA ]]; then
+        if [[ -f $OUT/llvm$V/SHA256SUMS ]]; then
+          echo "Keeping published llvm$V libraries for $SHA"
+          (cd "$OUT/llvm$V" && sha256sum -c SHA256SUMS) || fail=1
+          continue
+        elif [[ -f $OUT/llvm$V.tar.zst ]]; then
+          echo "Keeping archived llvm$V libraries for $SHA"
+          continue
+        fi
+      fi
       mkdir -p $OUT/llvm$V &&
         cp $B/Enzyme/libEnzyme-$V.so $B/BCLoad/libEnzymeBCLoad-$V.so $OUT/llvm$V/ &&
         cp $B.build.log $OUT/llvm$V/build.log &&
