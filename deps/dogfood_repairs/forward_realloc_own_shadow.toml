@@ -1,0 +1,3 @@
+summary = "Forward mode no longer reallocates a buffer twice when the buffer realloc grows is its own shadow: Forward over Reverse of a column slice of a reshaped view (the integer loop cache of the inner reverse pass, grown with realloc and returned in a tape) aborted with glibc's double free or corruption"
+libenzyme_build = "7a3fde6ff2c03f5134bfe70c5bf10b7fc772d3db"
+tests = ["test/forward_realloc_own_shadow.jl"]
