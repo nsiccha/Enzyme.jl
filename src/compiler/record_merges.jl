@@ -98,3 +98,106 @@ function split_record_merges!(mod::LLVM.Module)
     end
     return nothing
 end
+
+# Whether `split_record_loads!` splits a load of a whole mixed record (see its docstring).
+const SplitRecordLoads = Ref(true)
+
+function record_field_offset(dl::LLVM.DataLayout, @nospecialize(ty::LLVM.LLVMType), path::Vector{Cuint})
+    offset = 0
+    for idx in path
+        if ty isa LLVM.StructType
+            offset += LLVM.offsetof(dl, ty, Int(idx) + 1)
+            ty = ty.elements[Int(idx) + 1]
+        else
+            ty = ty.element_type
+            offset += Int(idx) * LLVM.abi_size(dl, ty)
+        end
+    end
+    return offset
+end
+
+function split_record_load!(builder::IRBuilder, dl::LLVM.DataLayout, inst::LLVM.LoadInst)
+    ty = inst.value_type
+    fields = Tuple{Vector{Cuint}, LLVM.LLVMType}[]
+    record_merge_fields!(fields, Cuint[], ty)
+    length(fields) > 1 || return false
+    ptr = LLVM.operands(inst)[1]
+    align = Int(LLVM.alignment(inst))
+    i32 = LLVM.Int32Type()
+    position!(builder, LLVM.before(inst))
+    record = LLVM.UndefValue(ty)
+    for (path, fieldty) in fields
+        indices = LLVM.Value[LLVM.ConstantInt(i32, 0)]
+        for idx in path
+            push!(indices, LLVM.ConstantInt(i32, idx))
+        end
+        addr = inbounds_gep!(builder, ty, ptr, indices)
+        field = load!(builder, fieldty, addr)
+        offset = record_field_offset(dl, ty, path)
+        align != 0 && LLVM.alignment!(field, offset == 0 ? align : gcd(align, offset))
+        for key in ("tbaa", "alias.scope", "noalias")
+            haskey(inst.metadata, key) && (field.metadata[key] = inst.metadata[key])
+        end
+        record = insert_value!(builder, record, field, path)
+    end
+    if record isa LLVM.Instruction
+        for key in ("enzyme_type", "enzyme_truetype", "enzyme_active")
+            haskey(inst.metadata, key) && (record.metadata[key] = inst.metadata[key])
+        end
+    end
+    replace_uses!(inst, record)
+    erase!(inst)
+    return true
+end
+
+"""
+    split_record_loads!(mod::LLVM.Module)
+
+Before reverse differentiation, replace a load of a whole inline record that holds both a
+floating-point value and a GC-tracked pointer by one load per field, joined with
+`insertvalue`, as `split_record_merges!` does for a PHI or select of such a record.
+
+libEnzyme differentiates such a load as one instruction. On Julia 1.10, when padding follows
+a `Float16` or `Float32` field, its reverse pass did not add the adjoint the loaded value
+received back into the shadow of the memory it was read from, so the derivative of
+everything upstream came back zero with no error (Julia 1.12 and 1.13 were not affected).
+Julia copies a record argument into its result this way, as in
+`f(m, D) = (m, D)` or `Base.broadcasted(op, bc::Broadcasted, x)`, which holds the nested
+`Broadcasted` of `t .* D` in the outer one's arguments. A load per field is what Julia emits
+for a field-wise copy (`(m.t, m.a)`), which libEnzyme already differentiated.
+
+Only non-volatile, non-atomic loads of a struct or array type that holds a floating-point
+leaf and a tracked pointer, and is not homogeneous floating-point data, are rewritten. Each
+field keeps the record's TBAA and alias metadata and an alignment implied by the record's
+alignment and the field's offset. `SplitRecordLoads[] = false` before a derivative compiles
+leaves such loads whole.
+"""
+function split_record_loads!(mod::LLVM.Module)
+    SplitRecordLoads[] || return nothing
+    dl = LLVM.datalayout(mod)
+    pending = LLVM.LoadInst[]
+    @dispose builder = IRBuilder() begin
+        for f in mod.functions
+            for bb in f.blocks, inst in bb.instructions
+                inst isa LLVM.LoadInst || continue
+                ty = inst.value_type
+                ty isa Union{LLVM.StructType, LLVM.ArrayType} || continue
+                record_has_float(ty) || continue
+                floating_point_aggregate_type(ty) === nothing || continue
+                tracked = CountTrackedPointers(ty)
+                tracked.count != 0 && !tracked.derived || continue
+                LLVM.API.LLVMGetVolatile(inst) == 0 || continue
+                LLVM.API.LLVMGetOrdering(inst) == LLVM.API.LLVMAtomicOrderingNotAtomic || continue
+                haskey(inst.metadata, "enzyme_inactive") || push!(pending, inst)
+            end
+            changed = false
+            for inst in pending
+                changed |= split_record_load!(builder, dl, inst)
+            end
+            empty!(pending)
+            # Fold field reads of the rebuilt record into the loads of those fields.
+            changed && run!(InstSimplifyPass(), f)
+        end
+    end
+    return nothing
+end
