@@ -1,0 +1,131 @@
+using Enzyme, Test
+
+# The reverse of a block that several paths merge in branches to the reverse of
+# the path the forward pass took. Where the branch conditions cannot be computed
+# again, libEnzyme records the choice: each predecessor of the merge stores its
+# index into a cache, one slot per loop iteration, before its terminator.
+#
+# A predecessor that either jumps to the merge or goes on to a later arm stores
+# its index on both paths, and the later arm then stores another index into the
+# same slot. The reverse pass must read the last one. libEnzyme tagged all of
+# these stores, and the load, with one `!invariant.group`, which tells LLVM that
+# every load and store through one pointer carries the same value. LLVM could
+# then take the first store for the value of the slot. It did so where the
+# address of the load and of that store became the same value, as in a first
+# reverse iteration that loop unrolling peels off: the derivative of that one
+# iteration followed the wrong arm, without an error, and only for some loop
+# lengths and some target CPUs.
+#
+# With the repair `overwritten_branch_cache` such a cache carries no invariant
+# group. A cache that each iteration stores once keeps it.
+
+const OVERWRITE_REPAIRED = Enzyme.has_dogfood_repair(:overwritten_branch_cache)
+
+# The first two conditions' blocks branch either to the merge or on to a later
+# arm. `k[i]` is read on some paths only, so the choice of arm is cached.
+function early_arms(x, k, s)
+    acc = 0.0
+    @inbounds for i in eachindex(x)
+        t = x[i] * s
+        v = if t < 0.0
+            t
+        elseif k[i] == 0
+            t * t
+        elseif t < 33.0
+            exp(t)
+        else
+            t * t * t
+        end
+        acc += v
+    end
+    return acc
+end
+
+function early_arms_derivative(x, k, s)
+    d = 0.0
+    for i in eachindex(x)
+        t = x[i] * s
+        d += t < 0.0 ? x[i] : k[i] == 0 ? 2 * t * x[i] : t < 33.0 ? exp(t) * x[i] : 3 * t^2 * x[i]
+    end
+    return d
+end
+
+# Every arm is a call Julia does not inline, so each predecessor of the merge
+# branches to the merge only, and each iteration stores one index.
+@noinline arm_a(t) = 2 * t
+@noinline arm_b(t) = t * t
+@noinline arm_c(t) = exp(t)
+@noinline arm_d(t) = t * t * t
+
+function late_arms(x, k, s)
+    acc = 0.0
+    @inbounds for i in eachindex(x)
+        t = x[i] * s
+        v = if t < 0.0
+            arm_a(t)
+        elseif k[i] == 0
+            arm_b(t)
+        elseif t < 33.0
+            arm_c(t)
+        else
+            arm_d(t)
+        end
+        acc += v
+    end
+    return acc
+end
+
+function late_arms_derivative(x, k, s)
+    d = 0.0
+    for i in eachindex(x)
+        t = x[i] * s
+        d += t < 0.0 ? 2 * x[i] : k[i] == 0 ? 2 * t * x[i] : t < 33.0 ? exp(t) * x[i] : 3 * t^2 * x[i]
+    end
+    return d
+end
+
+# Each of the four arms is the last one for some length.
+const ARM_X = [-1.0, 0.5, 2.0, 40.0, 0.25, -3.0, 1.5, 50.0, 0.75, 2.5, 35.0]
+const ARM_K = [1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1]
+const ARM_TYPES = Tuple{Const{Vector{Float64}}, Const{Vector{Int}}, Active{Float64}}
+
+# The stores of a constant index or flag into a cache, in the derivative as
+# libEnzyme leaves it, before LLVM optimizes it again.
+function branch_cache_stores(f)
+    io = IOBuffer()
+    Enzyme.Compiler.enzyme_code_llvm(
+        io, f, Active, ARM_TYPES;
+        raw = true, dump_module = true, second_stage = false, debuginfo = :none
+    )
+    stores = filter(contains(r"store i(1|8) (\d+|true|false), "), split(String(take!(io)), '\n'))
+    return (total = length(stores), tagged = count(contains("!invariant.group"), stores))
+end
+
+@testset "Arms that a block reaches directly or through a later block" begin
+    for (f, derivative) in ((early_arms, early_arms_derivative), (late_arms, late_arms_derivative))
+        for n in 0:length(ARM_X), s in (1.0, 0.9)
+            x = ARM_X[1:n]
+            k = ARM_K[1:n]
+            expected = derivative(x, k, s)
+            @test autodiff(Reverse, f, Active, Const(x), Const(k), Active(s))[1][3] ≈ expected rtol = 1.0e-12
+            (_, _, gradient), primal = autodiff(ReverseWithPrimal, f, Active, Const(x), Const(k), Active(s))
+            @test gradient ≈ expected rtol = 1.0e-12
+            @test primal == f(x, k, s)
+            @test autodiff(set_runtime_activity(Reverse), f, Active, Const(x), Const(k), Active(s))[1][3] ≈ expected rtol = 1.0e-12
+            @test autodiff(Forward, f, Const(x), Const(k), Duplicated(s, 1.0))[1] ≈ expected rtol = 1.0e-12
+        end
+    end
+end
+
+@testset "A cache slot stored more than once carries no invariant group" begin
+    early = branch_cache_stores(early_arms)
+    # The choice of arm is cached, by more than one block.
+    @test early.total >= 3
+    if OVERWRITE_REPAIRED
+        @test early.tagged == 0
+    end
+    # Where each iteration stores one index the group holds and stays.
+    late = branch_cache_stores(late_arms)
+    @test late.total >= 3
+    @test late.tagged > 0
+end

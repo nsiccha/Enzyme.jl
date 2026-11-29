@@ -1,6 +1,6 @@
 # The branch contains the source history for dogfood's native Enzyme builds.
 # The resolver uses the exact commit to select libEnzyme and libEnzymeBCLoad
 # for the host Julia's LLVM version.
-commit = "1d7334547281980ad429a2d344dce9595cd3d625"
+commit = "7eda089c5f91fb78549b95ff5f103874fddb4ece"
 branch = "dogfood"
 repository = "https://github.com/nsiccha/Enzyme"
