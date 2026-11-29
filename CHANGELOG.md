@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward over Reverse (a Hessian-vector product) no longer aborts the process
+  with `double free or corruption` when the inner reverse pass keeps an integer
+  cache that grows with `realloc` and hands it on in a tape. Base copies a
+  column slice such as `eta[:, j]` of a reshaped view with a loop that has an
+  early exit, so its reverse pass caches the loop's index in a buffer it grows
+  as the loop runs, and LLVM unrolls that loop for a short column of known
+  length. In the outer Forward pass the first buffer holds integers only and
+  is its own shadow, while the grown buffer, which the tape returns, has a
+  shadow. libEnzyme's Forward rule for `realloc` reallocated the old buffer's
+  shadow, here the old buffer itself, right after the primal call had
+  reallocated it, and where that call had moved the buffer the second one
+  freed it again. The rule now checks for a buffer that is its own shadow, as
+  the rule for `free` already did, and the grown buffer is then its own
+  shadow too. A ReactiveKernels kernel whose plate cell reads `eta[:, j]` met
+  it in `prepare_ad_hvp` with a Forward over Reverse backend. First-order
+  derivatives were not affected. The native repair is available as
+  `Enzyme.has_dogfood_repair(:forward_realloc_own_shadow)`.
 - Static Reverse no longer follows the wrong arm for one iteration of a loop
   in which several paths merge and a block either jumps to the merge or goes
   on to a later arm, as in `sum` of an array whose length picks between an
