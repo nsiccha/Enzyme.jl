@@ -153,6 +153,8 @@ function cow_gradient(f, mode = Reverse)
     return du, COW_LIVE_IN_REVERSE[] - before
 end
 
+const COW_REPAIR = isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:const_origin_writes)
+
 # The gradient of sum(abs2, X * u) with respect to u.
 cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
 
@@ -185,10 +187,21 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
 
     if COW_MALLINFO2[] != C_NULL
         matrix_bytes = COW_N * COW_D * sizeof(Float64)
-        @testset "matrix not copied: $f" for f in (cow_direct, cow_slots, cow_activestore)
-            cow_gradient(f)
-            _, live = cow_gradient(f)
-            @test live < matrix_bytes ÷ 2
+        # Enzyme.jl switches the option off by default (a Const argument may hold a
+        # reference to memory the function writes, last testset), and the repair then
+        # reads absent from the registry.
+        if COW_REPAIR
+            @testset "matrix not copied: $f" for f in (cow_direct, cow_slots, cow_activestore)
+                cow_gradient(f)
+                _, live = cow_gradient(f)
+                @test live < matrix_bytes ÷ 2
+            end
+        else
+            @testset "matrix copied while the option is off: $f" for f in (cow_direct, cow_slots, cow_activestore)
+                cow_gradient(f)
+                _, live = cow_gradient(f)
+                @test live >= matrix_bytes
+            end
         end
         # Writes of constants keep the copy, and cow_overwrite needs it; these
         # are also the control that the measurement sees a copy.
@@ -235,4 +248,35 @@ cow_direct_plain(u, X, y, z) = (mul!(y, X, u); cow_finish!(z, y))
     e = exp.(1.0e-3 .* (X * u))
     @test du ≈ 1.0e-3 .* (X' * e) rtol = 1.0e-12
     @test ddu ≈ 1.0e-6 .* (X' * (e .* (X * v))) rtol = 1.0e-10
+end
+
+# A Const argument that holds a reference to the buffer the function writes later:
+# the coefficients read through `data` are overwritten by the write into `scratch`,
+# so the reverse pass must keep what it read. With `EnzymeConstOriginWrites` on,
+# libEnzyme 1d733454 reread them after the write.
+@noinline function cow_alias_coefficients(u, data, scratch)
+    a = data[1]
+    s = 0.0
+    for i in eachindex(u)
+        s += a[i] * u[i]^2
+    end
+    for i in eachindex(scratch)
+        scratch[i] = u[i]^2
+    end
+    return s + sum(scratch)
+end
+
+@testset "A Const argument that holds a buffer the function writes" begin
+    for n in (1, 3, 8)
+        u = [0.3 + 0.1k for k in 1:n]
+        a0 = [1.0 + 0.5k for k in 1:n]
+        scratch = copy(a0)
+        du, dscratch = zero(u), zero(scratch)
+        autodiff(
+            Reverse, Const(cow_alias_coefficients), Active, Duplicated(u, du),
+            Const((scratch,)), Duplicated(scratch, dscratch),
+        )
+        @test du ≈ 2 .* a0 .* u .+ 2 .* u rtol = 1.0e-12
+        @test scratch ≈ u .^ 2
+    end
 end

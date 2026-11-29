@@ -1554,6 +1554,14 @@ function __init__()
         option = Libdl.dlsym_e(handle, name)
         option == C_NULL || ccall((:EnzymeSetCLBool, libEnzyme), Cvoid, (Ptr{Cvoid}, UInt8), option, true)
     end
+    # libEnzyme 1d733454 does not count a store of active data through an active pointer as
+    # overwriting memory a Const argument points to. A Const argument that holds a reference
+    # to a buffer the function writes breaks that premise, and the reverse pass then rereads
+    # overwritten values (test/broadcast_ragged_cache.jl, test/const_origin_writes.jl). Off
+    # until the proof excludes such memory; `EnzymeSetCLBool(:EnzymeConstOriginWrites, true)`
+    # turns it on for derivatives compiled afterwards.
+    option = Libdl.dlsym_e(handle, :EnzymeConstOriginWrites)
+    option == C_NULL || ccall((:EnzymeSetCLBool, libEnzyme), Cvoid, (Ptr{Cvoid}, UInt8), option, false)
     return zcache!(true)
 end
 

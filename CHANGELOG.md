@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse gradients are right again when a `Const` argument holds a reference
+  to a buffer the function writes later, as when bound data and a `Duplicated`
+  scratch buffer share an array. Since libEnzyme `1d733454` the reverse pass
+  assumed that a write of differentiable data could not reach memory a `Const`
+  argument points to, and reread values that write had overwritten:
+  `test/broadcast_ragged_cache.jl` lost 6 of its checks without an error.
+  Enzyme.jl now switches that libEnzyme option off. A later write after a BLAS
+  product therefore copies a `Const` matrix again, as before `1d733454`
+  (the large-cache pool still reuses the copy's memory), and
+  `Enzyme.has_dogfood_repair(:const_origin_writes)` reads `false`.
+  `Enzyme.API.EnzymeSetCLBool(:EnzymeConstOriginWrites, true)` before the
+  first derivative turns it on again, for code in which no `Const` argument
+  reaches memory the function writes.
 - Forward over Reverse (a Hessian-vector product) no longer aborts the process
   with `double free or corruption` when the inner reverse pass keeps an integer
   cache that grows with `realloc` and hands it on in a tape. Base copies a
