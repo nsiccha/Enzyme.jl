@@ -1,0 +1,3 @@
+summary = "Under static activity, a later write of differentiable data, such as exp.(y) stored into another buffer after a BLAS product, no longer makes the call copy what it read from Const memory, in calls whose Const arguments share no memory with the others (checked before each call)"
+libenzyme_build = "74208295ba97a93bd032a355442e35fc9d126892"
+tests = ["test/const_origin_writes.jl", "test/broadcast_ragged_cache.jl"]

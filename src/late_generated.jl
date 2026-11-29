@@ -44,7 +44,8 @@ end
         erriffuncwritten::Val{ErrIfFuncWritten},
         runtimeactivity::Val{RuntimeActivity},
         strongzero::Val{StrongZero},
-        atomicadd::Val{AtomicAdd}
+        atomicadd::Val{AtomicAdd},
+        constargsdisjoint::Val{ConstArgsDisjoint}
     ) where {
         FA <: Annotation,
         A <: Annotation,
@@ -59,6 +60,7 @@ end
         RuntimeActivity,
         StrongZero,
         AtomicAdd,
+        ConstArgsDisjoint,
     }
     $(Expr(:meta, :generated_only))
     $(Expr(:meta, :generated, Compiler.thunk_generator))
@@ -78,7 +80,8 @@ end
         erriffuncwritten::Val{ErrIfFuncWritten},
         runtimeactivity::Val{RuntimeActivity},
         strongzero::Val{StrongZero},
-        atomicadd::Val{AtomicAdd}
+        atomicadd::Val{AtomicAdd},
+        constargsdisjoint::Val{ConstArgsDisjoint}
     ) where {
         FA <: Annotation,
         A <: Annotation,
@@ -93,6 +96,7 @@ end
         RuntimeActivity,
         StrongZero,
         AtomicAdd,
+        ConstArgsDisjoint,
     }
     $(Expr(:meta, :generated_only))
     $(Expr(:meta, :generated, Compiler.runtime_thunk_generator))

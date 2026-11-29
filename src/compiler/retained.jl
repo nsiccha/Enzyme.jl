@@ -763,7 +763,7 @@ function with_atomic_add(@nospecialize(job::CompilerJob), setting::Union{AtomicA
     params = EnzymeCompilerParams(
         p.params, p.TT, p.mode, p.width, p.rt, p.run_enzyme, p.abiwrap, p.modifiedBetween,
         p.returnPrimal, p.shadowInit, p.expectedTapeType, p.ABI, p.err_if_func_written,
-        p.runtimeActivity, p.strongZero, setting,
+        p.runtimeActivity, p.strongZero, setting, p.constArgsDisjoint,
     )
     return CompilerJob(job.source, CompilerConfig(job.config; params), job.world)
 end

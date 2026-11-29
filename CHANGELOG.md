@@ -7,6 +7,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient no longer copies a `Const` matrix on every call when a
+  later write stores differentiable data into another existing array, while
+  the gradient stays right when a `Const` argument holds a reference to a
+  buffer the function writes. This switches the repair `const_origin_writes`
+  back on (entry below), now for calls whose `Const` arguments share no memory
+  with the others: before each call of a derivative that relies on that,
+  `autodiff` collects the memory reachable from the `Const` arguments and from
+  the other arguments' values (fields, array elements, the bytes each array's
+  data spans) and checks that the two share no byte. When they do, as with
+  `Const(data)` holding a `Duplicated` scratch buffer, or with `Const(X)` and
+  `Duplicated(vec(X))`, it runs the ordinary derivative, which copies. A raw
+  pointer, a `Task` or a value nested more than 1000 levels deep also counts as
+  shared. The check runs only for a derivative whose caching relied on it, as
+  libEnzyme reports. Split mode (`autodiff_thunk`), runtime activity and
+  nested derivatives keep the copy. libEnzyme build `74208295` takes the rule only in a
+  module that carries the flag `enzyme_const_args_disjoint`, which Enzyme.jl
+  sets for these derivatives; `Enzyme.has_dogfood_repair(:const_origin_writes)`
+  reads `true` again.
 - Reverse gradients are right again when a `Const` argument holds a reference
   to a buffer the function writes later, as when bound data and a `Duplicated`
   scratch buffer share an array. Since libEnzyme `1d733454` the reverse pass
