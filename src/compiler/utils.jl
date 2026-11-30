@@ -393,14 +393,15 @@ function is_write_barrier(call::LLVM.CallInst)::Bool
     return isa(fn, LLVM.Function) && fn.name == "julia.write_barrier"
 end
 
+# The runtime functions that read a caught exception.
+const CAUGHT_EXCEPTION_READS = ("jl_current_exception", "ijl_current_exception", "jl_get_excstack", "ijl_get_excstack")
+
 """
     caught_exception_reads(mod::LLVM.Module)::Vector{LLVM.Value}
 
 The calls in `mod` that read a caught exception: `jl_current_exception` (`catch e`)
 and `jl_get_excstack` (`current_exceptions()`).
 """
-const CAUGHT_EXCEPTION_READS = ("jl_current_exception", "ijl_current_exception", "jl_get_excstack", "ijl_get_excstack")
-
 function caught_exception_reads(mod::LLVM.Module)::Vector{LLVM.Value}
     reads = LLVM.Value[]
     fns = mod.functions
