@@ -2317,6 +2317,9 @@ function julia_error(
         # Positioned at the mixed activity site: for a phi, before the terminator of
         # the incoming block (`mixed_activity_condition`).
         b = IRBuilder(B)
+        # Whatever this handler returns, the active value may be the inactive operand at run
+        # time (see `record_mixed_activity!`).
+        record_mixed_activity!(b)
 
         # A field that only holds constant data, and whose every load is inactive
         # (`mark_constant_fields!`): no derivative is read from or accumulated into

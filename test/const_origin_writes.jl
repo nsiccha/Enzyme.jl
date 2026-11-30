@@ -271,6 +271,93 @@ end
     end
 end
 
+# A merge of a vector a Const argument holds with a Duplicated one, written after the read:
+# disjoint arguments, but the active merge is the Const memory when `flag` holds, and dogfood's
+# mixed-activity handler gives it a zero shadow instead of raising. `autodiff` must then run
+# the ordinary derivative (`Enzyme.Compiler.record_mixed_activity!`).
+struct COWMergeHolder
+    B::Matrix{Float64}
+    b::Vector{Float64}   # vec(B): the same memory
+end
+COWMergeHolder(B::Matrix{Float64}) = COWMergeHolder(B, vec(B))
+
+@noinline function cow_merge_store!(p, y)
+    @inbounds for i in eachindex(y)
+        p[i] = exp(1.0e-3 * y[i])
+    end
+    return nothing
+end
+
+# The product reads B, a callee writes the merge.
+function cow_merge_call(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    p = flag ? h.b : z
+    cow_merge_store!(p, y)
+    s = 0.0
+    @inbounds for i in eachindex(y)
+        s += y[i] + p[i]
+    end
+    return s
+end
+
+# The product reads B, this function writes the merge.
+function cow_merge_store(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    p = flag ? h.b : z
+    @inbounds for i in eachindex(y)
+        p[i] = exp(1.0e-3 * y[i])
+    end
+    s = 0.0
+    @inbounds for i in eachindex(y)
+        s += y[i] + p[i]
+    end
+    return s
+end
+
+# Loads read B's first column, this function writes the merge.
+function cow_merge_loads(u, y, z, h, flag)
+    b = h.b
+    t = 0.0
+    @inbounds for i in eachindex(y)
+        t += b[i] * u[1] * u[2]
+    end
+    p = flag ? h.b : z
+    @inbounds for i in eachindex(y)
+        p[i] = exp(1.0e-3 * u[1] * i)
+    end
+    s = t
+    @inbounds for i in eachindex(y)
+        s += p[i]
+    end
+    return s
+end
+
+@testset "A Const vector merged with a Duplicated one and written after the read" begin
+    n, d = 50, 4
+    B0 = [sin(0.37i + 1.3j) / 4 for i in 1:n, j in 1:d]
+    u = [0.3 + 0.1 * sin(k) for k in 1:d]
+    y0 = B0 * u
+    product_gradient = B0' * (1 .+ 1.0e-3 .* exp.(1.0e-3 .* y0))
+    c = sum(B0[:, 1])
+    loads_gradient = zeros(d)
+    loads_gradient[1] = u[2] * c + sum(1.0e-3 * i * exp(1.0e-3 * u[1] * i) for i in 1:n)
+    loads_gradient[2] = u[1] * c
+    @testset "$f flag=$flag" for (f, reference) in (
+                (cow_merge_call, product_gradient),
+                (cow_merge_store, product_gradient),
+                (cow_merge_loads, loads_gradient),
+            ), flag in (false, true)
+        h = COWMergeHolder(copy(B0))
+        y, dy, z, dz = zeros(n), zeros(n), zeros(n), zeros(n)
+        du = zero(u)
+        @test Enzyme.Compiler.const_args_disjoint(
+            Const(f), Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(flag)
+        )
+        autodiff(Reverse, f, Active, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(flag))
+        @test du ≈ reference rtol = 1.0e-10
+    end
+end
+
 # The check `autodiff` makes before a call of a derivative that relies on it.
 @testset "Const arguments that share memory with the others" begin
     disjoint = Enzyme.Compiler.const_args_disjoint

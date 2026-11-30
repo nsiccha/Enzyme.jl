@@ -21,7 +21,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   pointer, a `Task` or a value nested more than 1000 levels deep also counts as
   shared. The check runs only for a derivative whose caching relied on it, as
   libEnzyme reports. Split mode (`autodiff_thunk`), runtime activity and
-  nested derivatives keep the copy. libEnzyme build `cb32abec` takes the rule only in a
+  nested derivatives keep the copy. So does a function where the mixed-activity
+  handler gives `Const` data a shadow, such as `flag ? h.b : z` merging a vector
+  of `Const(h)` with a `Duplicated` one: a write through the merge can land in
+  `h`'s memory although the arguments are disjoint, so Enzyme.jl compiles the
+  ordinary derivative in its place. libEnzyme build `cb32abec` takes the rule only in a
   module that carries the flag `enzyme_const_args_disjoint`, which Enzyme.jl
   sets for these derivatives; `Enzyme.has_dogfood_repair(:const_origin_writes)`
   reads `true` again.

@@ -278,3 +278,37 @@ caching did not rely on it. A derivative linked from a package image is checked.
 @inline needs_disjoint_check(ptr::Ptr{Cvoid}) = !(ptr in (@atomic :acquire NO_DISJOINT_CHECK.ptrs))
 
 EnzymeRules.inactive(::typeof(needs_disjoint_check), args...) = true
+
+# The premise above, that a differentiable pointer cannot reach memory of constant origin, holds
+# only where activity analysis decides alone. A mixed-activity site that the handler in
+# `julia_error` resolves instead of raising, such as `flag ? h.b : z` merging a vector a `Const`
+# argument holds with a `Duplicated` one (`constant_argument_data`), is an active value that may
+# be the inactive operand at run time: active data written through it lands in the `Const`
+# argument's memory, behind any read libEnzyme took the write not to overwrite. The check before
+# the call cannot see that, since the arguments are disjoint. So the handler marks the module
+# (`record_mixed_activity!`), and `_thunk` compiles the ordinary derivative in place of one
+# whose caching relied on the premise in a marked module (`relied_beside_mixed_activity`).
+function record_mixed_activity!(B::LLVM.IRBuilder)
+    mod = LLVM.parent(LLVM.parent(LLVM.position(B)))
+    flags = LLVM.flags(mod)
+    haskey(flags, "enzyme_const_args_disjoint") || return nothing
+    haskey(flags, "enzyme_mixed_activity") && return nothing
+    flags["enzyme_mixed_activity", LLVM.API.LLVMModuleFlagBehaviorWarning] =
+        LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
+    return nothing
+end
+
+relied_beside_mixed_activity(mod::LLVM.Module) =
+    haskey(LLVM.flags(mod), "enzyme_const_origin_relied") &&
+    haskey(LLVM.flags(mod), "enzyme_mixed_activity")
+
+# `job` without `ConstArgsDisjoint`: the ordinary derivative.
+function without_const_args_disjoint(@nospecialize(job::CompilerJob))
+    p = job.config.params
+    params = EnzymeCompilerParams(
+        p.params, p.TT, p.mode, p.width, p.rt, p.run_enzyme, p.abiwrap, p.modifiedBetween,
+        p.returnPrimal, p.shadowInit, p.expectedTapeType, p.ABI, p.err_if_func_written,
+        p.runtimeActivity, p.strongZero, p.atomicAdd, false,
+    )
+    return CompilerJob(job.source, CompilerConfig(job.config; params), job.world)
+end

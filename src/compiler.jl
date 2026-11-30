@@ -9208,6 +9208,13 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     config = CompilerConfig(job.config; optimize = false)
     job = CompilerJob(job.source, config, job.world)
     mod, meta = compile(:llvm, job)
+    # A derivative compiled with `ConstArgsDisjoint` whose caching relied on it in a module where
+    # the mixed-activity handler resolved a site is not right even for disjoint arguments
+    # (`record_mixed_activity!`): the ordinary derivative takes its place, and needs no check.
+    if job.config.params.constArgsDisjoint && relied_beside_mixed_activity(mod)
+        LLVM.dispose(mod)
+        return _thunk(without_const_args_disjoint(job), postopt)
+    end
     adjointf, augmented_primalf = meta.adjointf, meta.augmented_primalf
     modern_write_barriers!(mod)
     value_table = meta.value_table
