@@ -1,0 +1,3 @@
+summary = "The reverse pass no longer caches a loop's loads with one copy made ahead of the loop when an earlier iteration writes what a later one reads, as in out[i] = out[i - 1] * q: the check for writes compared the store's and the load's address within one iteration, where they never overlap, so the copy held the array as it was before the loop and every derivative term that passed through a value the loop had computed was lost without an error; the check now covers the whole array the load reads from and keeps the single copy for loops that write other arrays or another type"
+libenzyme_build = "563f9e22eccdb447aee2ab51d95c5783e87bba1c"
+tests = ["test/memcpy_cache_recurrence.jl"]
