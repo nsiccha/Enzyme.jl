@@ -7,6 +7,31 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- C and C++ code differentiated through libEnzyme's clang or `opt` plugin keeps
+  the data of an `enzyme_const` argument unchanged when a pointer to it sits in
+  memory beside active pointers, as in a C++ lambda that captures by reference.
+  Activity is decided per argument, so a function that receives such a closure
+  treats every pointer in it as active, and without runtime activity libEnzyme
+  used the constant data as its own derivative storage. Static Reverse returned
+  the right gradient and added derivatives into the constant data: a log
+  density written in portable C++ came back with a constant probability vector
+  `[0, 0.2, 0.5, 0.3]` changed to `[0, 1.869, 0.624, -1.020]`, and its next
+  value was `-258.17` where `-29.27` is right. Static Forward read the constant
+  data as its own tangent. libEnzyme build `952fea4f` changes two things in the
+  plugin. Julia code, for which Enzyme.jl handles these cases itself, is
+  compiled as before.
+  - A request that meets such a pointer is differentiated again from copies of
+    its functions in which the slots that only ever hold data of `enzyme_const`
+    arguments are proven and marked: stack and heap memory allocated in the
+    differentiated code whose every read and write is seen. Loads from those
+    slots are inactive and nothing is written through them. A request that
+    meets no such pointer is compiled exactly as before.
+  - Where that is not proven and the pointer leads to data of an
+    `enzyme_const` argument of the request, the plugin stops with an error
+    where it printed a warning and went on. `-enzyme-mixed-activity-error=0`
+    gives the warning back. Other mismatches stay warnings. Upstream libEnzyme
+    warns in every case.
+  `Enzyme.has_dogfood_repair(:constant_argument_slots)` reports it.
 - A local that a branch fills with a float on one side and an integer on the
   other, and that is then converted to one float type, differentiates in
   Forward and Reverse instead of raising `IllegalTypeAnalysisException`:
