@@ -345,7 +345,9 @@ end
         @test (instructions["bits"]).operands[1] == payload
         @test (instructions["number"]).operands[1] == payload
         @test ((instructions["known"]).operands[2]).operands[1] == (mod.functions["test"]).parameters[3]
-        @test ((instructions["known"]).operands[3]).operands[1] isa LLVM.ConstantInt
+        # The constant side is folded to the number its bits stand for.
+        constant = (instructions["known"]).operands[3]
+        @test constant isa LLVM.ConstantFP && convert(Float64, constant) == 1.0
 
         # A finite domain through a call, aggregate and cyclic PHI proves both
         # arms. An interposable definition, unknown value or exhausted search
@@ -437,7 +439,12 @@ end
         C.specialize_conditioned_select!, C.known_condition_at_use, C.cached_select_condition,
         C.implied_select_condition, C.evaluate_select_condition, C.select_condition_leaf,
         C.select_condition_expression, C.finite_select_values, C.available_conditioned_value!,
-        C.record_conditioned_phis!,
+        C.record_conditioned_phis!, C.conditioned_diamond, C.conditioned_arm_edges!,
+        C.conditioned_arm_entry, C.conditioned_block_dominates, C.conditioned_predecessors!,
+        C.conditioned_edge_side, C.conditioned_edge_value, C.conditioned_edge_phi!,
+        C.recast_conditioned_value!, C.record_conditioned_tests!, C.conditioned_select_load,
+        C.split_conditioned_select_loads!, C.number_payload, C.number_bitcast, C.payload_read,
+        C.payload_write,
     )
     x = [0.3, -0.2, 0.1]
     @test autodiff(Reverse, selects_branchy, Active(2.0))[1][1] ≈ 0.5

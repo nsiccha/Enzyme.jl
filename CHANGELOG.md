@@ -7,6 +7,39 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A local that a branch fills with a float on one side and an integer on the
+  other, and that is then converted to one float type, differentiates in
+  Forward and Reverse instead of raising `IllegalTypeAnalysisException`:
+
+  ```julia
+  y::Float64 = active[i] ? sqrt(xs[i]) : 0   # also convert(Float64, c ? 2 : exp(x))
+  ```
+
+  Julia keeps both values in one payload, and the conversion reads it as an
+  integer and as a float, each behind a select on the branch's own condition.
+  Each read now takes the payload of its own outcome before type analysis runs
+  (`src/compiler/conditioned_selects.jl`):
+  - A payload merged from the edges of one branch is read one outcome at a
+    time. Until now only a closed diamond of two single blocks was recognized,
+    and only where the selected value was still available after the merge. For
+    a number that is read as both an integer and a float, one side may now jump
+    straight to the merge, and an arm may hold calls, loops, branches of its
+    own and exits that never return, and may reach the merge on several edges:
+    the dominator tree proves that only its branch edge enters it. A selected
+    value that its arm computes, such as a call's result or a loaded number, is
+    read through a PHI that carries only that outcome's edges. Every other
+    merge is treated as before.
+  - A constant side is folded to the number it stands for. LLVM 18 and later
+    (Julia 1.12 and 1.13) carry the integer as the `double` constant with its
+    bits.
+  - Where both sides read an array (`c ? xs[i] : counts[i]`), LLVM loads the
+    payload through a select of the two addresses. That load goes back on a
+    branch, one load per side, when reads prove both outcomes.
+  `Enzyme.has_dogfood_repair(:branch_union_payloads)` reports it. Not covered:
+  on Julia 1.12 and 1.13, a `Float32` constant beside a `Float64` inside a loop
+  (`y::Float64 = c ? exp(x) : 1.5f0`) still fails, now with `EnzymeNoTypeError`;
+  on Julia 1.12 under `--check-bounds=yes`, two array reads
+  (`c ? xs[i] : counts[i]`) still raise `IllegalTypeAnalysisException`.
 - An unannotated callable that holds a matrix and multiplies by it twice,
   as in `z = h.A * u; ...; h.A' * w`, differentiates again instead of raising
   `EnzymeMutabilityException` at LinearAlgebra's `gemv!`. Two repairs of the
