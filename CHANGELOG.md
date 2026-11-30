@@ -7,6 +7,26 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- libEnzyme's `-enzyme-max-cache` option sizes the reverse caches of a loop
+  whose exact trip count is unknown from the smallest of its exits' counts. A
+  counted loop that also leaves through an error return or an index check has
+  no exact count, so without the option its caches grow by `realloc` as it runs,
+  on every entry of the loop: a C++ Gaussian-process model differentiated
+  through the `opt` plugin made 2,370 `realloc` calls per gradient, 1,188 of
+  them for three caches of a 16-term inner loop, each grown four times in each
+  of 99 rows. The option sizes such caches
+  once from an upper bound on the count, but took the largest of the exits'
+  counts: an index check bounded a row by the whole array, and an exit that is
+  never taken has a count of -1, for which the cache was allocated with
+  `malloc(0)` and then overrun, so the same model segfaulted. libEnzyme build
+  `62d62215` is `94b786e4` plus the fix: the bound is the sequential minimum of
+  the exits' counts, as ScalarEvolution's symbolic maximum trip count is, and a
+  loop with no usable bound keeps growing its caches. With the option that
+  model's gradient makes 9 `realloc` and 106 `malloc` calls where it made 2,370
+  and 20, and returns the same gradient bit for bit. Without the option nothing
+  changes, and Enzyme.jl does not set it.
+  `Enzyme.has_dogfood_repair(:max_cache_tightest_exit)` reports it; the test is
+  libEnzyme's `ReverseMode/loop_max_cache_tightest_exit.ll`.
 - With runtime activity (`set_runtime_activity`), Reverse mode no longer changes a
   `Const` struct that a function Julia does not inline writes into, and no longer
   reads the value stored there as a derivative. It took a struct that is `Const`
