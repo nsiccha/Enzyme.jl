@@ -7,6 +7,26 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- C and C++ code differentiated through libEnzyme's clang or `opt` plugin no
+  longer stops with `cannot handle unknown binary operator` at integer
+  arithmetic with the length of an empty array. A container factory returns
+  `{ data, length }`, and a caller that builds an empty array passes it a
+  literal 0 length. Type analysis types an integer 0 `Anything`, since it may
+  be a null pointer or the bits of `0.0`, and `Anything` absorbs every later
+  fact, so the length came back from the call as `Anything`. Taken out of the
+  active `{ data, length }`, it could then be a pointer as far as activity
+  analysis could tell, and static Reverse refused the subtraction that turns
+  the length into a read index, such as `sub i64 %937, %iv103`, in a log
+  density written in portable C++. libEnzyme build `0b9a5f0e` is `94b786e4`
+  plus the fix. An integer return or argument already becomes an integer when
+  every use of it must remain one; an integer field of an aggregate that a
+  call returns or an argument receives now does too, when the aggregate is
+  only taken apart. For such a value that crosses a call, the index of a GEP
+  without `inbounds`, which LLVM emits for a 1-based read through a hoisted
+  `data - 1`, counts as such a use when the GEP's base is an object, not
+  null or an integer cast to a pointer.
+  Upstream libEnzyme `main` refuses the same code.
+  `Enzyme.has_dogfood_repair(:aggregate_integer_fields)` reports it.
 - With runtime activity (`set_runtime_activity`), Reverse mode no longer changes a
   `Const` struct that a function Julia does not inline writes into, and no longer
   reads the value stored there as a derivative. It took a struct that is `Const`
