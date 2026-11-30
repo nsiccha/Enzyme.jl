@@ -1,3 +1,3 @@
 summary = "With runtime activity, the reverse of a call gets the primal of a pointer argument the callee only writes through, where it got an undefined value: a Const struct that a non-inlined function writes on one path is no longer zeroed and its stored value read as a derivative, and C or C++ derivatives keep what a callee returns through a pointer once the module is optimized after differentiation"
-libenzyme_build = "35d8eb9fd278370b9914acd953b17d56cdcb8219"
+libenzyme_build = "94b786e47f5ed752b68ad5c5f6965f88ad9ba87f"
 tests = ["test/runtime_activity_writeonly_arguments.jl"]

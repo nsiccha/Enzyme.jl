@@ -1,3 +1,3 @@
 summary = "Preserve Julia GC allocation initialization bundles through forward and reverse differentiation, including zero initialization of shadow allocations"
-libenzyme_build = "77a03738accde662b1e19ae490ddc8c5ea1a73c0"
+libenzyme_build = "342bcb7a0f5a742ee8e52943225bb6870c64c39e"
 tests = ["test/gc_alloc_bundles.jl"]
