@@ -4,6 +4,12 @@
 # payload must be selected before its sitofp/bitcast, not after both casts.
 # The same proof removes contradictory tag branches, whose unreachable boxing
 # paths would otherwise merge incompatible layouts into a pointer PHI.
+#
+# The payload reaches its uses in three forms, and each is read one outcome at a
+# time: a select; a PHI of the two edges of one branch, whether or not the
+# selected input is available at the use (`y::Float64 = c ? sqrt(x) : 0` merges
+# the bits of a call's result with an integer); and a load through a select of
+# two addresses (`c ? ks[i] : xs[i]`).
 
 function select_condition_expression(@nospecialize(value::LLVM.Value))
     return value isa LLVM.ICmpInst || value isa LLVM.TruncInst ||
@@ -179,36 +185,151 @@ function known_condition_at_use(@nospecialize(condition), @nospecialize(user), @
     return selected
 end
 
-# Recognize only a closed two-arm diamond. Its PHIs have the same selection
-# condition as a select, even when calls or stores prevent LLVM from folding
-# the diamond itself. No loop-carried or extra-predecessor edge is admitted.
-function record_conditioned_phis!(phis, term::LLVM.BrInst, @nospecialize(condition), unique_predecessors)
-    left = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(term, 0))
-    right = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(term, 1))
-    left == right && return
-    for arm in (left, right)
-        if !haskey(unique_predecessors, arm)
-            unique_predecessors[arm] = length(LLVM.predecessors(arm)) == 1
-        end
-        unique_predecessors[arm] || return
-        branch = arm.terminator
-        branch isa LLVM.BrInst && LLVM.API.LLVMGetNumSuccessors(branch) == 1 || return
+function conditioned_predecessors!(predecessors, block::LLVM.BasicBlock)
+    if !haskey(predecessors, block)
+        predecessors[block] = collect(LLVM.predecessors(block))
     end
-    merge = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(left.terminator, 0))
-    merge == LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(right.terminator, 0)) || return
-    merge in (left, right, term.parent) && return
-    for phi in merge.instructions
-        phi isa LLVM.PHIInst || break
-        incoming = phi.incoming
-        length(incoming) == 2 || return
-        a, b = incoming
-        if a[2] == left && b[2] == right
-            phis[phi] = (condition, a[1], b[1])
-        elseif b[2] == left && a[2] == right
-            phis[phi] = (condition, b[1], a[1])
+    return predecessors[block]
+end
+
+# Whether every path to the end of `block` passes through `above`.
+function conditioned_block_dominates(tree, above::LLVM.BasicBlock, block::LLVM.BasicBlock)
+    above == block && return true
+    for anchor in above.instructions
+        return LLVM.dominates(tree, anchor, block.terminator)
+    end
+    return false
+end
+
+# Whether `entry` starts an arm of the branch that ends `from`: nothing but that
+# branch enters it from outside. Its other predecessors, if any, are the latches
+# of a loop it heads.
+function conditioned_arm_entry(tree, predecessors, from::LLVM.BasicBlock, entry::LLVM.BasicBlock)
+    for candidate in conditioned_predecessors!(predecessors, entry)
+        candidate == from && continue
+        conditioned_block_dominates(tree, entry, candidate) || return false
+    end
+    return true
+end
+
+# The edges of conditional branches that reach `merge` through `pred` alone: the
+# edge from the branching block straight into the merge, or an edge into an arm.
+# An arm starts at a block that only this edge enters and that every path to
+# `pred` passes, so it runs only after its edge was taken. It may hold calls,
+# loads, loops, branches of its own and exits that never return (a bounds or a
+# domain error).
+#
+# The walk up from `pred` only proposes edges, and the dominator tree accepts
+# them. It leaves a loop through its entry and an inner merge through one of its
+# sides, and it is bounded, so the cost of a function stays linear in its size.
+function conditioned_arm_edges!(edges, pred::LLVM.BasicBlock, merge::LLVM.BasicBlock, predecessors, tree)
+    empty!(edges)
+    block, target = pred, merge
+    for _ in 1:32
+        term = block.terminator
+        if term isa LLVM.BrInst && LLVM.API.LLVMGetNumSuccessors(term) == 2
+            taken = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(term, 0))
+            other = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(term, 1))
+            if taken != other && (taken == target || other == target)
+                proven = target == merge ||
+                    (conditioned_arm_entry(tree, predecessors, block, target) && conditioned_block_dominates(tree, target, pred))
+                proven && push!(edges, (term, taken == target))
+            end
         end
+        above = conditioned_predecessors!(predecessors, block)
+        next = nothing
+        for candidate in above
+            # A predecessor the block does not dominate lies outside its loop.
+            if length(above) == 1 || !conditioned_block_dominates(tree, block, candidate)
+                next = candidate
+                break
+            end
+        end
+        (next === nothing || next == merge) && break
+        block, target = next, block
+    end
+    return edges
+end
+
+# Recognize a merge whose every predecessor lies behind one edge of the same
+# conditional branch, with at least one predecessor on each edge: a diamond, a
+# branch that jumps to the merge on one side (`y = c ? f(x) : 0` with a constant
+# arm), or an arm that reaches the merge from several of its own blocks. Its PHIs
+# have the same selection condition as a select, even when calls or stores
+# prevent LLVM from folding the branch itself. No loop-carried or unrelated edge
+# is admitted.
+#
+# A path that took the other edge has to pass the branch again before it can
+# arrive through an arm's predecessor, because it has to enter the arm first, and
+# only the branch enters it. The merge therefore runs with the decision the
+# branch made last, also inside a loop.
+function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, edges, tree)
+    has_phi = false
+    for inst in merge.instructions
+        has_phi = inst isa LLVM.PHIInst
+        break
+    end
+    has_phi || return
+    preds = conditioned_predecessors!(predecessors, merge)
+    2 <= length(preds) <= length(edges) && allunique(preds) || return
+    for index in 1:length(preds)
+        isempty(conditioned_arm_edges!(edges[index], preds[index], merge, predecessors, tree)) && return
+    end
+    for (branch, taken) in edges[1]
+        sides = Bool[taken]
+        for index in 2:length(preds)
+            for (other, other_taken) in edges[index]
+                if other == branch
+                    push!(sides, other_taken)
+                    break
+                end
+            end
+            length(sides) == index || break
+        end
+        length(sides) == length(preds) && any(sides) && !all(sides) || continue
+        condition = LLVM.Value(LLVM.API.LLVMGetCondition(branch))
+        for phi in merge.instructions
+            phi isa LLVM.PHIInst || break
+            phis[phi] = (condition, preds, sides)
+        end
+        return
     end
     return
+end
+
+# Whether the edge from `block` into the merge is taken when the condition holds.
+function conditioned_edge_side(blocks::Vector{LLVM.BasicBlock}, sides::Vector{Bool}, block::LLVM.BasicBlock)
+    for index in 1:length(blocks)
+        blocks[index] == block && return sides[index]
+    end
+    return false
+end
+
+# The value a PHI takes when the condition is `selected`, where a single edge
+# carries it.
+function conditioned_edge_value(phi::LLVM.PHIInst, blocks::Vector{LLVM.BasicBlock}, sides::Vector{Bool}, selected::Bool)
+    found = nothing
+    for (value, block) in phi.incoming
+        conditioned_edge_side(blocks, sides, block) == selected || continue
+        found === nothing || return nothing
+        found = value
+    end
+    return found
+end
+
+# Recreate `cast` on another input, at the builder's position. A constant input
+# is folded, so that the payload of a constant arm becomes the number it stands
+# for. LLVM 18 and later carry the integer arm of a floating-point union as the
+# `double` constant with the integer's bits. A cast instruction that read it back
+# as an integer would give that one value both layouts again.
+function recast_conditioned_value!(builder, @nospecialize(cast::LLVM.Instruction), @nospecialize(input::LLVM.Value), name::String)
+    if input isa LLVM.ConstantInt || input isa LLVM.ConstantFP
+        return LLVM.Value(LLVM.API.LLVMBuildCast(builder, LLVM.API.LLVMGetInstructionOpcode(cast), input, cast.value_type, name))
+    end
+    clone = LLVM.Instruction(LLVM.API.LLVMInstructionClone(cast))
+    LLVM.API.LLVMSetOperand(clone, 0, input)
+    LLVM.API.LLVMInsertIntoBuilderWithName(builder, clone, name)
+    return clone
 end
 
 # A selected PHI input need not dominate the use. Only recreate casts whose
@@ -221,13 +342,34 @@ function available_conditioned_value!(builder, @nospecialize(value), @nospeciali
     LLVM.API.LLVMIsACastInst(value) != C_NULL || return nothing
     input = available_conditioned_value!(builder, value.operands[1], user, tree, depth - 1)
     input === nothing && return nothing
-    clone = LLVM.Instruction(LLVM.API.LLVMInstructionClone(value))
-    LLVM.API.LLVMSetOperand(clone, 0, input)
-    LLVM.API.LLVMInsertIntoBuilderWithName(builder, clone, "phi.cast")
-    return clone
+    return recast_conditioned_value!(builder, value, input, "phi.cast")
 end
 
-function specialize_conditioned_select!(builder, @nospecialize(value), @nospecialize(user), @nospecialize(local_condition), local_taken::Bool, tree, tests, domains, proofs, phis, depth::Int = 8)
+# The value a PHI takes on the edges of one outcome, for an input that its arm
+# computes (the result of a call or a load) and that is therefore not available
+# at the use, or for an arm that reaches the merge on several edges. Nothing
+# moves and nothing is speculated: the arm still computes the value where it
+# did. The edges of the other outcome contribute a placeholder, which no use that
+# proved the selection observes, so the new PHI carries one layout where the
+# original merged two.
+function conditioned_edge_phi!(edge_phis, phi::LLVM.PHIInst, blocks::Vector{LLVM.BasicBlock}, sides::Vector{Bool}, selected::Bool)
+    key = (phi, selected)
+    haskey(edge_phis, key) && return edge_phis[key]
+    ty = phi.value_type
+    # A null reference is safe for the garbage collector to visit.
+    placeholder = ty isa LLVM.PointerType ? LLVM.null(ty) : LLVM.UndefValue(ty)
+    builder = IRBuilder()
+    position!(builder, LLVM.before(phi))
+    edge = phi!(builder, ty, "phi.edge")
+    for (value, block) in phi.incoming
+        push!(edge.incoming, (conditioned_edge_side(blocks, sides, block) == selected ? value : placeholder, block))
+    end
+    dispose(builder)
+    edge_phis[key] = edge
+    return edge
+end
+
+function specialize_conditioned_select!(builder, @nospecialize(value), @nospecialize(user), @nospecialize(local_condition), local_taken::Bool, tree, tests, domains, proofs, phis, edge_phis, depth::Int = 8)
     depth == 0 && return value
     if value.value_type == LLVM.Int1Type() && !(value isa LLVM.ConstantInt)
         known = known_condition_at_use(value, user, local_condition, local_taken, tree, tests, domains, proofs)
@@ -236,25 +378,152 @@ function specialize_conditioned_select!(builder, @nospecialize(value), @nospecia
     if value isa LLVM.SelectInst && (value.operands[1]).value_type == LLVM.Int1Type()
         selected = known_condition_at_use(value.operands[1], user, local_condition, local_taken, tree, tests, domains, proofs)
         selected === nothing && return value
-        return specialize_conditioned_select!(builder, value.operands[selected ? 2 : 3], user, local_condition, local_taken, tree, tests, domains, proofs, phis, depth - 1)
+        return specialize_conditioned_select!(builder, value.operands[selected ? 2 : 3], user, local_condition, local_taken, tree, tests, domains, proofs, phis, edge_phis, depth - 1)
     elseif value isa LLVM.PHIInst && haskey(phis, value)
-        condition, left, right = phis[value]
+        condition, blocks, sides = phis[value]
         selected = known_condition_at_use(condition, user, local_condition, local_taken, tree, tests, domains, proofs)
         selected === nothing && return value
-        replacement = available_conditioned_value!(builder, selected ? left : right, user, tree, depth - 1)
-        return replacement === nothing ? value : replacement
+        input = conditioned_edge_value(value, blocks, sides, selected)
+        if input !== nothing
+            replacement = available_conditioned_value!(builder, input, user, tree, depth - 1)
+            replacement === nothing || return replacement
+        end
+        return conditioned_edge_phi!(edge_phis, value, blocks, sides, selected)
     elseif value isa LLVM.Instruction && LLVM.API.LLVMIsACastInst(value) != C_NULL
         input = value.operands[1]
-        replacement = specialize_conditioned_select!(builder, input, user, local_condition, local_taken, tree, tests, domains, proofs, phis, depth - 1)
+        replacement = specialize_conditioned_select!(builder, input, user, local_condition, local_taken, tree, tests, domains, proofs, phis, edge_phis, depth - 1)
         replacement == input && return value
         # Clone only casts. Loads and calls must retain their execution order,
         # and other users must keep the original (potentially mixed) value.
-        clone = LLVM.Instruction(LLVM.API.LLVMInstructionClone(value))
-        LLVM.API.LLVMSetOperand(clone, 0, replacement)
-        LLVM.API.LLVMInsertIntoBuilderWithName(builder, clone, "select.cast")
-        return clone
+        return recast_conditioned_value!(builder, value, replacement, "select.cast")
     end
     return value
+end
+
+# The branches that test each condition leaf, with the first instruction that
+# their edge alone reaches.
+function record_conditioned_tests!(tests, predecessors, fn::LLVM.Function)
+    for bb in fn.blocks
+        term = bb.terminator
+        term isa LLVM.BrInst && LLVM.API.LLVMGetNumSuccessors(term) == 2 || continue
+        condition = LLVM.Value(LLVM.API.LLVMGetCondition(term))
+        leaf = something(select_condition_leaf(condition), condition)
+        entries = get!(tests, leaf, Tuple{LLVM.Value, LLVM.Instruction, Bool}[])
+        for edge in 0:1
+            # Bound the number of dominance queries per operand. Additional
+            # branches only provide opportunities; ignoring them is safe.
+            length(entries) < 16 || break
+            succ = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(term, edge))
+            length(conditioned_predecessors!(predecessors, succ)) == 1 || continue
+            for anchor in succ.instructions
+                anchor isa LLVM.PHIInst && continue
+                push!(entries, (condition, anchor, edge == 0))
+                break
+            end
+        end
+    end
+    return
+end
+
+# The select of two addresses that `value` is loaded through, behind any casts.
+function conditioned_select_load(@nospecialize(value::LLVM.Value), depth::Int = 8)
+    while depth > 0 && value isa LLVM.Instruction && LLVM.API.LLVMIsACastInst(value) != C_NULL
+        value = value.operands[1]
+        depth -= 1
+    end
+    value isa LLVM.LoadInst || return nothing
+    sel = value.operands[1]
+    sel isa LLVM.SelectInst && (sel.operands[1]).value_type == LLVM.Int1Type() || return nothing
+    return constant_select_load(sel) == value ? sel : nothing
+end
+
+# LLVM folds two reads that a branch chooses between into one load through a
+# select of their addresses, as for `c ? ks[i] : xs[i]` with an integer and a
+# floating-point array. Where uses prove both outcomes of the condition, the
+# value has one layout per outcome, and no single load can carry both. Put the
+# load back on a branch, one load per side: its PHI is then read one edge at a
+# time like any other. Loading both sides instead would read an address the
+# program does not read.
+function split_conditioned_select_loads!(original_instructions, tree, tests, domains, proofs)
+    selects = LLVM.SelectInst[]
+    outcomes = Dict{LLVM.SelectInst, Int}()
+    for user in original_instructions
+        user isa LLVM.PHIInst && continue
+        for index in 1:length(user.operands)
+            sel = conditioned_select_load(user.operands[index])
+            sel === nothing && continue
+            local_condition = user isa LLVM.SelectInst && index in (2, 3) &&
+                (user.operands[1]).value_type == LLVM.Int1Type() ? user.operands[1] : nothing
+            known = known_condition_at_use(sel.operands[1], user, local_condition, index == 2, tree, tests, domains, proofs)
+            known === nothing && continue
+            haskey(outcomes, sel) || push!(selects, sel)
+            outcomes[sel] = get(outcomes, sel, 0) | (known ? 1 : 2)
+        end
+    end
+    split = 0
+    for sel in selects
+        outcomes[sel] == 3 || continue
+        split += unselect_constant_load!(sel)
+    end
+    return split
+end
+
+# Returns how many loads it put back on a branch (only with `split_loads`, and
+# then nothing else was done: the caller runs it again on the new blocks), how
+# many operands it specialized, and whether a branch condition became a constant.
+function simplify_conditioned_selects!(fn::LLVM.Function, split_loads::Bool)
+    original_instructions = LLVM.Instruction[]
+    has_control = false
+    for bb in fn.blocks, inst in bb.instructions
+        push!(original_instructions, inst)
+        has_control |= inst isa LLVM.SelectInst || (inst isa LLVM.BrInst && LLVM.API.LLVMGetNumSuccessors(inst) == 2)
+    end
+    has_control || return (0, 0, false)
+    tests = Dict{LLVM.Value, Vector{Tuple{LLVM.Value, LLVM.Instruction, Bool}}}()
+    predecessors = Dict{LLVM.BasicBlock, Vector{LLVM.BasicBlock}}()
+    record_conditioned_tests!(tests, predecessors, fn)
+    tree = isempty(tests) ? nothing : LLVM.DomTree(fn)
+    domains = Dict{LLVM.Value, Union{Nothing, Vector{LLVM.ConstantInt}}}()
+    proofs = Dict{Tuple{LLVM.Value, LLVM.Value, Bool}, Union{Nothing, Bool}}()
+    if split_loads
+        split = split_conditioned_select_loads!(original_instructions, tree, tests, domains, proofs)
+        if split != 0
+            tree === nothing || dispose(tree)
+            return (split, 0, false)
+        end
+    end
+    phis = Dict{LLVM.PHIInst, Tuple{LLVM.Value, Vector{LLVM.BasicBlock}, Vector{Bool}}}()
+    edge_phis = Dict{Tuple{LLVM.PHIInst, Bool}, LLVM.PHIInst}()
+    # One list of proposed edges per predecessor of a merge: merges with more
+    # predecessors than this are left alone.
+    edges = [Tuple{LLVM.BrInst, Bool}[] for _ in 1:8]
+    # Without a two-way branch there is no tree, and no PHI to read by its edge.
+    if tree !== nothing
+        for bb in fn.blocks
+            record_conditioned_phis!(phis, bb, predecessors, edges, tree)
+        end
+    end
+    changed = 0
+    cfg_changed = false
+    builder = IRBuilder()
+    for user in original_instructions
+        # PHI operands are evaluated on incoming edges, not in this block.
+        user isa LLVM.PHIInst && continue
+        position!(builder, LLVM.before(user))
+        for index in 1:length(user.operands)
+            value = user.operands[index]
+            local_condition = user isa LLVM.SelectInst && index in (2, 3) &&
+                (user.operands[1]).value_type == LLVM.Int1Type() ? user.operands[1] : nothing
+            replacement = specialize_conditioned_select!(builder, value, user, local_condition, index == 2, tree, tests, domains, proofs, phis, edge_phis)
+            replacement == value && continue
+            LLVM.API.LLVMSetOperand(user, index - 1, replacement)
+            cfg_changed |= user isa LLVM.BrInst && index == 1
+            changed += 1
+        end
+    end
+    dispose(builder)
+    tree === nothing || dispose(tree)
+    return (0, changed, cfg_changed)
 end
 
 function simplify_conditioned_selects!(mod::LLVM.Module)
@@ -262,60 +531,12 @@ function simplify_conditioned_selects!(mod::LLVM.Module)
     cfg_changed = false
     for fn in mod.functions
         isempty(fn.blocks) && continue
-        original_instructions = LLVM.Instruction[]
-        has_control = false
-        for bb in fn.blocks, inst in bb.instructions
-            push!(original_instructions, inst)
-            has_control |= inst isa LLVM.SelectInst || (inst isa LLVM.BrInst && LLVM.API.LLVMGetNumSuccessors(inst) == 2)
+        split, specialized, folded = simplify_conditioned_selects!(fn, true)
+        if split != 0
+            _, specialized, folded = simplify_conditioned_selects!(fn, false)
         end
-        has_control || continue
-        tests = Dict{LLVM.Value, Vector{Tuple{LLVM.Value, LLVM.Instruction, Bool}}}()
-        unique_predecessors = Dict{LLVM.BasicBlock, Bool}()
-        phis = Dict{LLVM.PHIInst, Tuple{LLVM.Value, LLVM.Value, LLVM.Value}}()
-        for bb in fn.blocks
-            term = bb.terminator
-            term isa LLVM.BrInst && LLVM.API.LLVMGetNumSuccessors(term) == 2 || continue
-            condition = LLVM.Value(LLVM.API.LLVMGetCondition(term))
-            record_conditioned_phis!(phis, term, condition, unique_predecessors)
-            leaf = something(select_condition_leaf(condition), condition)
-            entries = get!(tests, leaf, Tuple{LLVM.Value, LLVM.Instruction, Bool}[])
-            for edge in 0:1
-                # Bound the number of dominance queries per operand. Additional
-                # branches only provide opportunities; ignoring them is safe.
-                length(entries) < 16 || break
-                succ = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(term, edge))
-                if !haskey(unique_predecessors, succ)
-                    unique_predecessors[succ] = length(LLVM.predecessors(succ)) == 1
-                end
-                unique_predecessors[succ] || continue
-                for anchor in succ.instructions
-                    anchor isa LLVM.PHIInst && continue
-                    push!(entries, (condition, anchor, edge == 0))
-                    break
-                end
-            end
-        end
-        tree = isempty(tests) ? nothing : LLVM.DomTree(fn)
-        builder = IRBuilder()
-        domains = Dict{LLVM.Value, Union{Nothing, Vector{LLVM.ConstantInt}}}()
-        proofs = Dict{Tuple{LLVM.Value, LLVM.Value, Bool}, Union{Nothing, Bool}}()
-        for user in original_instructions
-            # PHI operands are evaluated on incoming edges, not in this block.
-            user isa LLVM.PHIInst && continue
-            position!(builder, LLVM.before(user))
-            for index in 1:length(user.operands)
-                value = user.operands[index]
-                local_condition = user isa LLVM.SelectInst && index in (2, 3) &&
-                    (user.operands[1]).value_type == LLVM.Int1Type() ? user.operands[1] : nothing
-                replacement = specialize_conditioned_select!(builder, value, user, local_condition, index == 2, tree, tests, domains, proofs, phis)
-                replacement == value && continue
-                LLVM.API.LLVMSetOperand(user, index - 1, replacement)
-                cfg_changed |= user isa LLVM.BrInst && index == 1
-                changed += 1
-            end
-        end
-        dispose(builder)
-        tree === nothing || dispose(tree)
+        changed += split + specialized
+        cfg_changed |= folded
     end
     cfg_changed && run!(SimplifyCFGPass(), mod)
     changed == 0 || run!(DCEPass(), mod)
