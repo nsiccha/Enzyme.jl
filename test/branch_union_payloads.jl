@@ -169,22 +169,24 @@ end
             merge:
                 %number = phi double [ %value, %arm ], [ 1.0, %entry ]
                 %reference = phi i8* [ %fresh, %arm ], [ %existing, %entry ]
-                %scaled = fmul double %number, 2.0
-                %chosen = select i1 %condition, double %x, double %scaled
                 br i1 %condition, label %done, label %used
             used:
                 %contents = call double @read(i8* %reference)
-                %sum = fadd double %chosen, %contents
+                %sum = fadd double %number, %contents
                 ret double %sum
             done:
-                ret double %chosen
+                %kept = fmul double %number, 2.0
+                ret double %kept
             }
             """
         )
+        # Both PHIs are read behind a branch on their own condition, and the constant
+        # side would even be available there.
         @test Enzyme.Compiler.simplify_conditioned_selects!(mod) == 0
         LLVM.verify(mod)
         insts = named_instructions(mod)
-        @test (insts["scaled"]).operands[1] == insts["number"]
+        @test (insts["sum"]).operands[1] == insts["number"]
+        @test (insts["kept"]).operands[1] == insts["number"]
         @test (insts["contents"]).operands[1] == insts["reference"]
         @test count_instructions(mod, LLVM.PHIInst) == 2
     end
