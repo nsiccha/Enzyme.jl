@@ -309,6 +309,33 @@ Enzyme.autodiff(Reverse, f, Active(1.2), Duplicated(Vector{Float64}(undef, 1), z
 ((10.367999999999999, nothing, nothing, nothing),)
 ```
 
+A callable object can hold temporary storage too. Here the first call allocates the buffer. Later calls can reuse it.
+
+```julia
+struct Buffered
+    slot::Base.RefValue{Union{Nothing, Vector{Float64}}}
+end
+
+function (b::Buffered)(u, x)
+    z = b.slot[]
+    if !(z isa Vector{Float64}) || length(z) != length(x)
+        z = similar(x)
+        b.slot[] = z
+    end
+    z .= exp.(u .* x)
+    return sum(z)
+end
+
+b = Buffered(Ref{Union{Nothing, Vector{Float64}}}(nothing))
+x = [0.0, 0.5, -0.25]
+b(0.3, x)
+Enzyme.autodiff(Reverse, Duplicated(b, Enzyme.make_zero(b)), Active, Active(0.3), Const(x))
+```
+
+With `Const(b)`, the reused buffer has no derivative storage. When a branch chooses between constant and active storage, Enzyme can raise `EnzymeRuntimeActivityError` on the constant branch if it sees a possible write of differentiated values and a read of the same data. The write and read can occur in separate helpers. The error identifies the argument when the compiler can trace it.
+
+This check cannot catch every misuse. If the function always takes the same buffer, as in the `tmp` example above, or if a call hides the write, the derivative can still be wrong. Turning on runtime activity can also silently lose the derivative. Pass the object that owns the buffer as `Duplicated`.
+
 ## Reused zero shadows of constant data
 
 A function can store constant data into a `Duplicated` argument, for example a view of a struct that holds a `Const` array beside active data, assigned to a `Duplicated` `Ref`. The stored struct then needs a shadow, and Enzyme gives the constant array a zero-filled copy as its part of that shadow. Derivatives written into that copy are discarded.

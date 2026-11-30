@@ -343,10 +343,10 @@ end
     end
 end
 
-# A merge of a vector a Const argument holds with a Duplicated one, written after the read:
-# disjoint arguments, but the active merge is the Const memory when `flag` holds, and dogfood's
-# mixed-activity handler gives it a zero shadow instead of raising. `autodiff` must then run
-# the ordinary derivative (`Enzyme.Compiler.record_mixed_activity!`).
+# The arguments are disjoint, but when `flag` holds the merge writes active values
+# into the Const matrix after the product and then reads them back. Decision
+# 1bz5l37 requires an error on that path. Giving the aliased fields a shared
+# derivative buffer must recover the gradient, including the original product.
 struct COWMergeHolder
     B::Matrix{Float64}
     b::Vector{Float64}   # vec(B): the same memory
@@ -425,7 +425,13 @@ end
         @test Enzyme.Compiler.const_args_disjoint(
             Const(f), Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(flag)
         )
-        autodiff(Reverse, f, Active, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(flag))
+        if flag
+            @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(
+                Reverse, f, Active, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(flag),
+            )
+        end
+        holder = flag ? Duplicated(COWMergeHolder(copy(B0)), COWMergeHolder(zero(B0))) : Const(h)
+        autodiff(Reverse, f, Active, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), holder, Const(flag))
         @test du ≈ reference rtol = 1.0e-10
     end
 end
@@ -495,16 +501,17 @@ function cow_mixed_fresh(u, y, z, h, flag)
     return cow_probe(cow_finish!(z, y) + t)
 end
 
-# The control: the merge is written after the product (as `cow_merge_store`).
+# The control writes the merge after the product. Sum the computed values
+# directly so the log remains write-only on either path. The possible write
+# through the mixed pointer must still force a copy of the matrix.
 function cow_mixed_written(u, y, z, h, flag)
     mul!(y, h.B, u)
     p = flag ? h.b : z
-    @inbounds for i in eachindex(y)
-        p[i] = exp(1.0e-3 * y[i])
-    end
     s = 0.0
     @inbounds for i in eachindex(y)
-        s += y[i] + p[i]
+        value = exp(1.0e-3 * y[i])
+        p[i] = value
+        s += y[i] + value
     end
     return cow_probe(s)
 end

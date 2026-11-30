@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A branch that reuses a `Const` buffer or allocates fresh storage can now
+  raise `EnzymeRuntimeActivityError` when it reuses the buffer. If the call
+  writes differentiated values and reads them back, separate zero shadows
+  could silently lose part or all of the derivative in Forward and Reverse.
+  The check also covers visible helper calls and can reject code that happened
+  to share one shadow and give the right answer. Pass the buffer owner as
+  `Duplicated(x, make_zero(x))`. The check runs at mixed-activity sites only.
+  A function that always uses the same `Const` buffer can still give a wrong
+  derivative. See the FAQ on temporary storage and repair `const_storage_error`.
+
 - On Julia 1.10, Forward over Reverse through `push!` or `append!` again computes
   correct Hessian-vector products in combined and split mode at batch widths 1 and 2.
   Since the grow-storage repair (`array_grow_storage_adjoints`), the outer Forward
