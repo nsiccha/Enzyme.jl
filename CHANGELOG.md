@@ -26,6 +26,35 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     module's own size (at least 10 000 instructions) keep the throw before the
     call.
   `Enzyme.has_dogfood_repair(:readonly_callee_copies)` reports both.
+- Reverse gradients are right for a loop that fills an array from its own earlier
+  elements, as in `a[i] = a[i - 1] * q`, where the array is overwritten or freed
+  afterwards. To cache what such a loop reads, libEnzyme can copy the whole range
+  with one `memcpy` ahead of the loop. That copy holds the array as it was before
+  the loop, and libEnzyme made it although each iteration stores what the next
+  one loads: its check compared the two addresses within one iteration, where
+  they never overlap. Every derivative term that passed through an element the
+  loop had computed was lost, without an error. On Julia 1.10, 1.12 and 1.13
+
+  ```julia
+  function running!(a, q)
+      s = 0.0
+      for i in 2:length(a)
+          a[i] = a[i - 1] * q
+          s += a[i] * a[i]
+      end
+      a[1] = 1.0
+      return s
+  end
+  ```
+
+  with `a = [1.5, 0, 0, 0]` and `q = 0.8` returned a derivative of 3.6 with
+  respect to `q` where 12.63168 is right; registered Enzyme 0.13.221 returns the
+  same on Julia 1.10. The same recurrence in C++ behind a bounds-checked
+  accessor lost its derivatives too. libEnzyme build `563f9e22` checks the
+  loop's writes against the whole array the load reads from. A loop that writes
+  other arrays, or another type, keeps the single copy.
+  `Enzyme.has_dogfood_repair(:memcpy_cache_recurrence)` reports it, and
+  `test/memcpy_cache_recurrence.jl` is the canary.
 - Reverse gradients are right again when a `Const` argument holds a reference
   to a buffer the function writes later, as when bound data and a `Duplicated`
   scratch buffer share an array. Since libEnzyme `1d733454` the reverse pass
