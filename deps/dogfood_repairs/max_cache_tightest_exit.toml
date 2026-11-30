@@ -1,0 +1,2 @@
+summary = "With libEnzyme's -enzyme-max-cache option, a loop whose exact trip count is unknown (a counted loop that also leaves through error returns or index checks) sizes its reverse caches once from the smallest of its exits' counts instead of the largest; the largest was as loose as an index check against a whole array, and an exit that is never taken (count -1) sized the cache with malloc(0), which the loop then overran; Julia code does not set the option and compiles as before"
+libenzyme_build = "aca9f597cae8d2c93a39d7934ef1d7ee57487d46"
