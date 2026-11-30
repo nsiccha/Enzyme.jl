@@ -55,45 +55,17 @@ function conditioned_phi_fixture(; load_input = false, extra_predecessor = false
     )
 end
 
-# The value `phi` takes on the edge from the block named `block`.
-function conditioned_incoming(phi, block)
-    for (value, bb) in phi.incoming
-        bb.name == block && return value
-    end
-    return nothing
-end
-
 @testset "Conditioned PHIs preserve effects and unproven uses" begin
     LLVM.Context() do ctx
         mod = conditioned_phi_fixture()
-        @test Enzyme.Compiler.simplify_conditioned_selects!(mod) == 2
+        @test Enzyme.Compiler.simplify_conditioned_selects!(mod) == 1
         LLVM.verify(mod)
         insts = Dict(inst.name => inst for bb in (mod.functions["test"]).blocks for inst in bb.instructions)
         @test ((insts["readptr"]).operands[1]).operands[1] == insts["scalar"]
         @test (insts["unproven"]).operands[1] == insts["payload"]
-        # The boxed side is a call's result, which is not available after the merge:
-        # its use reads a PHI that carries only that edge.
-        boxed = (insts["other"]).operands[1]
-        @test boxed isa LLVM.PHIInst && boxed != insts["payload"]
-        @test conditioned_incoming(boxed, "right") == insts["boxed"]
-        @test conditioned_incoming(boxed, "left") isa LLVM.PointerNull
+        @test (insts["other"]).operands[1] == insts["payload"]
         @test count(inst isa LLVM.CallInst for bb in (mod.functions["test"]).blocks for inst in bb.instructions) == 4
-
-        # A loaded input is not available either. Its load stays in its arm and still
-        # runs once.
-        mod = conditioned_phi_fixture(; load_input = true)
-        @test Enzyme.Compiler.simplify_conditioned_selects!(mod) == 2
-        LLVM.verify(mod)
-        insts = Dict(inst.name => inst for bb in (mod.functions["test"]).blocks for inst in bb.instructions)
-        loaded = (insts["readptr"]).operands[1]
-        @test loaded isa LLVM.PHIInst && loaded != insts["payload"]
-        @test conditioned_incoming(loaded, "left") == insts["pointer"]
-        @test conditioned_incoming(loaded, "right") isa LLVM.PointerNull
-        @test (insts["pointer"]).parent.name == "left"
-        @test (insts["unproven"]).operands[1] == insts["payload"]
-        @test count(inst isa LLVM.LoadInst for bb in (mod.functions["test"]).blocks for inst in bb.instructions) == 2
-
-        for options in ((; extra_predecessor = true), (; loop_backedge = true), (; unrelated_condition = true))
+        for options in ((; load_input = true), (; extra_predecessor = true), (; loop_backedge = true), (; unrelated_condition = true))
             mod = conditioned_phi_fixture(; options...)
             @test Enzyme.Compiler.simplify_conditioned_selects!(mod) == 0
             LLVM.verify(mod)
@@ -467,10 +439,12 @@ end
         C.specialize_conditioned_select!, C.known_condition_at_use, C.cached_select_condition,
         C.implied_select_condition, C.evaluate_select_condition, C.select_condition_leaf,
         C.select_condition_expression, C.finite_select_values, C.available_conditioned_value!,
-        C.record_conditioned_phis!, C.conditioned_arm_edges!, C.conditioned_arm_entry,
-        C.conditioned_block_dominates, C.conditioned_predecessors!, C.conditioned_edge_side,
-        C.conditioned_edge_value, C.conditioned_edge_phi!, C.recast_conditioned_value!,
-        C.record_conditioned_tests!, C.conditioned_select_load, C.split_conditioned_select_loads!,
+        C.record_conditioned_phis!, C.conditioned_diamond, C.conditioned_arm_edges!,
+        C.conditioned_arm_entry, C.conditioned_block_dominates, C.conditioned_predecessors!,
+        C.conditioned_edge_side, C.conditioned_edge_value, C.conditioned_edge_phi!,
+        C.recast_conditioned_value!, C.record_conditioned_tests!, C.conditioned_select_load,
+        C.split_conditioned_select_loads!, C.number_payload, C.number_bitcast, C.payload_read,
+        C.payload_write,
     )
     x = [0.3, -0.2, 0.1]
     @test autodiff(Reverse, selects_branchy, Active(2.0))[1][1] ≈ 0.5

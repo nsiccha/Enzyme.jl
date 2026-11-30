@@ -5,11 +5,14 @@
 # The same proof removes contradictory tag branches, whose unreachable boxing
 # paths would otherwise merge incompatible layouts into a pointer PHI.
 #
-# The payload reaches its uses in three forms, and each is read one outcome at a
-# time: a select; a PHI of the two edges of one branch, whether or not the
-# selected input is available at the use (`y::Float64 = c ? sqrt(x) : 0` merges
-# the bits of a call's result with an integer); and a load through a select of
-# two addresses (`c ? ks[i] : xs[i]`).
+# The payload of a union of numbers reaches its uses in three forms, and each is
+# read one outcome at a time: a select; a PHI of the edges of one branch, whether
+# or not the selected input is available at the use (`y::Float64 = c ? sqrt(x) :
+# 0` merges the bits of a call's result with an integer); and a load through a
+# select of two addresses (`c ? ks[i] : xs[i]`). The last two only apply to a
+# number that is demonstrably read as both an integer and a float. Any other PHI
+# is treated as before: only a closed diamond of two blocks, and only where the
+# selected input is available at the use.
 
 function select_condition_expression(@nospecialize(value::LLVM.Value))
     return value isa LLVM.ICmpInst || value isa LLVM.TruncInst ||
@@ -185,6 +188,74 @@ function known_condition_at_use(@nospecialize(condition), @nospecialize(user), @
     return selected
 end
 
+# A bitcast between an integer and a floating-point number: the same bits read
+# as the other class.
+function number_bitcast(@nospecialize(value::LLVM.Value))
+    value isa LLVM.BitCastInst || return false
+    from, to = (value.operands[1]).value_type, value.value_type
+    return (from isa LLVM.IntegerType && to isa LLVM.FloatingPointType) ||
+        (from isa LLVM.FloatingPointType && to isa LLVM.IntegerType)
+end
+
+# Whether a use of `value` reads its bits as the other class of number, also
+# behind a change of integer width (a `Float32` in a wider payload).
+function payload_read(@nospecialize(value::LLVM.Value), depth::Int)
+    for use in value.uses
+        user = use.user
+        number_bitcast(user) && return true
+        if depth > 0 && (user isa LLVM.TruncInst || user isa LLVM.ZExtInst || user isa LLVM.SExtInst)
+            payload_read(user, depth - 1) && return true
+        end
+    end
+    return false
+end
+
+# Whether `value` holds the bits of the other class of number.
+function payload_write(@nospecialize(value::LLVM.Value), depth::Int)
+    number_bitcast(value) && return true
+    if depth > 0 && (value isa LLVM.TruncInst || value isa LLVM.ZExtInst || value isa LLVM.SExtInst)
+        return payload_write(value.operands[1], depth - 1)
+    end
+    return false
+end
+
+# Whether `value`, a PHI or a load, is the payload of a union of numbers: an
+# integer or a float that also holds, or is also read as, the other class. Only
+# such a value has two layouts for type analysis to confuse, so only it is given
+# more than the closed diamond below.
+function number_payload(@nospecialize(value::LLVM.Instruction))
+    ty = value.value_type
+    ty isa LLVM.IntegerType || ty isa LLVM.FloatingPointType || return false
+    payload_read(value, 3) && return true
+    if value isa LLVM.PHIInst
+        for (incoming, _) in value.incoming
+            payload_write(incoming, 3) && return true
+        end
+    end
+    return false
+end
+
+# The conditional branch of a closed diamond: its two successors are the only
+# predecessors of `merge`, each entered by the branch alone and each ending in a
+# jump to `merge`.
+function conditioned_diamond(merge::LLVM.BasicBlock, preds::Vector{LLVM.BasicBlock}, predecessors)
+    length(preds) == 2 && preds[1] != preds[2] || return nothing
+    above = conditioned_predecessors!(predecessors, preds[1])
+    length(above) == 1 || return nothing
+    other = conditioned_predecessors!(predecessors, preds[2])
+    length(other) == 1 && other[1] == above[1] || return nothing
+    above[1] == merge && return nothing
+    for arm in preds
+        jump = arm.terminator
+        jump isa LLVM.BrInst && LLVM.API.LLVMGetNumSuccessors(jump) == 1 || return nothing
+    end
+    branch = above[1].terminator
+    branch isa LLVM.BrInst && LLVM.API.LLVMGetNumSuccessors(branch) == 2 || return nothing
+    taken = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(branch, 0))
+    taken in preds && LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(branch, 1)) in preds || return nothing
+    return (branch, taken == preds[1])
+end
+
 function conditioned_predecessors!(predecessors, block::LLVM.BasicBlock)
     if !haskey(predecessors, block)
         predecessors[block] = collect(LLVM.predecessors(block))
@@ -251,17 +322,18 @@ function conditioned_arm_edges!(edges, pred::LLVM.BasicBlock, merge::LLVM.BasicB
     return edges
 end
 
-# Recognize a merge whose every predecessor lies behind one edge of the same
-# conditional branch, with at least one predecessor on each edge: a diamond, a
-# branch that jumps to the merge on one side (`y = c ? f(x) : 0` with a constant
-# arm), or an arm that reaches the merge from several of its own blocks. Its PHIs
-# have the same selection condition as a select, even when calls or stores
-# prevent LLVM from folding the branch itself. No loop-carried or unrelated edge
-# is admitted.
+# Recognize a merge whose PHIs have the same selection condition as a select,
+# even when calls or stores prevent LLVM from folding the branch itself. No
+# loop-carried or unrelated edge is admitted.
 #
-# A path that took the other edge has to pass the branch again before it can
-# arrive through an arm's predecessor, because it has to enter the arm first, and
-# only the branch enters it. The merge therefore runs with the decision the
+# Every PHI of a closed diamond is recorded. The payload of a union of numbers
+# (`number_payload`) is also recorded where every predecessor of its merge lies
+# behind one edge of the same conditional branch, with at least one predecessor
+# on each edge: a branch that jumps to the merge on one side (`y = c ? f(x) : 0`
+# with a constant arm), or an arm that reaches the merge from several of its own
+# blocks. A path that took the other edge has to pass the branch again before it
+# can arrive through an arm's predecessor, because it has to enter the arm first,
+# and only the branch enters it. The merge therefore runs with the decision the
 # branch made last, also inside a loop.
 function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, edges, tree)
     has_phi = false
@@ -271,7 +343,23 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
     end
     has_phi || return
     preds = conditioned_predecessors!(predecessors, merge)
-    2 <= length(preds) <= length(edges) && allunique(preds) || return
+    diamond = conditioned_diamond(merge, preds, predecessors)
+    if diamond !== nothing
+        branch, first_taken = diamond
+        condition = LLVM.Value(LLVM.API.LLVMGetCondition(branch))
+        sides = Bool[first_taken, !first_taken]
+        for phi in merge.instructions
+            phi isa LLVM.PHIInst || break
+            phis[phi] = (condition, preds, sides, number_payload(phi))
+        end
+        return
+    end
+    payloads = false
+    for phi in merge.instructions
+        phi isa LLVM.PHIInst || break
+        payloads |= number_payload(phi)
+    end
+    payloads && 2 <= length(preds) <= length(edges) && allunique(preds) || return
     for index in 1:length(preds)
         isempty(conditioned_arm_edges!(edges[index], preds[index], merge, predecessors, tree)) && return
     end
@@ -290,7 +378,7 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
         condition = LLVM.Value(LLVM.API.LLVMGetCondition(branch))
         for phi in merge.instructions
             phi isa LLVM.PHIInst || break
-            phis[phi] = (condition, preds, sides)
+            number_payload(phi) && (phis[phi] = (condition, preds, sides, true))
         end
         return
     end
@@ -380,7 +468,7 @@ function specialize_conditioned_select!(builder, @nospecialize(value), @nospecia
         selected === nothing && return value
         return specialize_conditioned_select!(builder, value.operands[selected ? 2 : 3], user, local_condition, local_taken, tree, tests, domains, proofs, phis, edge_phis, depth - 1)
     elseif value isa LLVM.PHIInst && haskey(phis, value)
-        condition, blocks, sides = phis[value]
+        condition, blocks, sides, payload = phis[value]
         selected = known_condition_at_use(condition, user, local_condition, local_taken, tree, tests, domains, proofs)
         selected === nothing && return value
         input = conditioned_edge_value(value, blocks, sides, selected)
@@ -388,7 +476,7 @@ function specialize_conditioned_select!(builder, @nospecialize(value), @nospecia
             replacement = available_conditioned_value!(builder, input, user, tree, depth - 1)
             replacement === nothing || return replacement
         end
-        return conditioned_edge_phi!(edge_phis, value, blocks, sides, selected)
+        return payload ? conditioned_edge_phi!(edge_phis, value, blocks, sides, selected) : value
     elseif value isa LLVM.Instruction && LLVM.API.LLVMIsACastInst(value) != C_NULL
         input = value.operands[1]
         replacement = specialize_conditioned_select!(builder, input, user, local_condition, local_taken, tree, tests, domains, proofs, phis, edge_phis, depth - 1)
@@ -434,16 +522,16 @@ function conditioned_select_load(@nospecialize(value::LLVM.Value), depth::Int = 
     value isa LLVM.LoadInst || return nothing
     sel = value.operands[1]
     sel isa LLVM.SelectInst && (sel.operands[1]).value_type == LLVM.Int1Type() || return nothing
-    return constant_select_load(sel) == value ? sel : nothing
+    return constant_select_load(sel) == value && number_payload(value) ? sel : nothing
 end
 
 # LLVM folds two reads that a branch chooses between into one load through a
 # select of their addresses, as for `c ? ks[i] : xs[i]` with an integer and a
-# floating-point array. Where uses prove both outcomes of the condition, the
-# value has one layout per outcome, and no single load can carry both. Put the
-# load back on a branch, one load per side: its PHI is then read one edge at a
-# time like any other. Loading both sides instead would read an address the
-# program does not read.
+# floating-point array. Where the loaded number is read as both classes and uses
+# prove both outcomes of the condition, it has one layout per outcome, and no
+# single load can carry both. Put the load back on a branch, one load per side:
+# its PHI is then read one outcome at a time like any other payload. Loading
+# both sides instead would read an address the program does not read.
 function split_conditioned_select_loads!(original_instructions, tree, tests, domains, proofs)
     selects = LLVM.SelectInst[]
     outcomes = Dict{LLVM.SelectInst, Int}()
@@ -492,7 +580,7 @@ function simplify_conditioned_selects!(fn::LLVM.Function, split_loads::Bool)
             return (split, 0, false)
         end
     end
-    phis = Dict{LLVM.PHIInst, Tuple{LLVM.Value, Vector{LLVM.BasicBlock}, Vector{Bool}}}()
+    phis = Dict{LLVM.PHIInst, Tuple{LLVM.Value, Vector{LLVM.BasicBlock}, Vector{Bool}, Bool}}()
     edge_phis = Dict{Tuple{LLVM.PHIInst, Bool}, LLVM.PHIInst}()
     # One list of proposed edges per predecessor of a merge: merges with more
     # predecessors than this are left alone.
