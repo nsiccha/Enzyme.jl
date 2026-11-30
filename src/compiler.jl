@@ -7093,9 +7093,12 @@ A callee with a body is walked from the parameters that receive the data. With a
 single call site, its body is part of this walk. A callee called from several sites
 is walked separately without `emit`, since a throw in its body would also fire for
 callers that pass other data. `state` caches that walk per callee and parameter
-positions. If it finds a possible write, the throw goes before the call. Otherwise
-the call only reads the data, and its result holds the data if the data reaches the
-callee's `ret`.
+positions. If it finds no possible write, the call only reads the data, and its
+result holds the data if the data reaches the callee's `ret`. If it finds one, the
+walk with `emit` gives the call a copy of the callee of its own
+(`readonly_callee_copy!`) and walks the copy as a callee with a single call site, so
+each throw sits where the body may write and fires only on a path that reaches it.
+Where no copy is made, and in a walk without `emit`, the throw goes before the call.
 
 Data that may have been thrown can come back through a `catch`: once the walk has met
 that, the walk with `emit` follows what the module's `catch` blocks read as well.
@@ -7163,6 +7166,12 @@ function readonly_walk!(
                 # Throwing writes nothing, and nothing follows it here.
                 if is_throw_runtime_call(user)
                     state.thrown[] = true
+                    continue
+                end
+                # The store the GC barrier follows is judged on its own. Julia
+                # boxes the parts of an error message (`gemv!`'s sizes in a
+                # `DimensionMismatch`) and puts a barrier after storing them.
+                if is_write_barrier(user)
                     continue
                 end
             end
@@ -7373,6 +7382,23 @@ function readonly_walk!(
                                     end
                                 end
                                 continue
+                            end
+                            # The body may write the data, perhaps only on a path
+                            # this call never takes (a fallback of `gemv!`). A throw
+                            # before the call would fire every time. Give the call a
+                            # copy of the callee of its own, and walk the copy as a
+                            # callee with one call site.
+                            if emit
+                                dup = readonly_callee_copy!(user, called, state)
+                                if dup !== nothing
+                                    for (parm, op) in zip(dup.parameters, user.arguments)
+                                        if op == cur
+                                            push!(todo, parm)
+                                        end
+                                    end
+                                    callsites[dup] = user
+                                    continue
+                                end
                             end
                         end
                     end

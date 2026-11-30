@@ -382,15 +382,29 @@ function is_throw_runtime_call(call::LLVM.CallInst)::Bool
 end
 
 """
+    is_write_barrier(call::LLVM.CallInst)::Bool
+
+Whether `call` is Julia's GC write barrier (`julia.write_barrier`), which tells the
+collector that a reference was stored into an object. It writes no memory the program
+reads: the store itself is a separate instruction.
+"""
+function is_write_barrier(call::LLVM.CallInst)::Bool
+    fn = call.called_operand
+    return isa(fn, LLVM.Function) && fn.name == "julia.write_barrier"
+end
+
+"""
     caught_exception_reads(mod::LLVM.Module)::Vector{LLVM.Value}
 
 The calls in `mod` that read a caught exception: `jl_current_exception` (`catch e`)
 and `jl_get_excstack` (`current_exceptions()`).
 """
+const CAUGHT_EXCEPTION_READS = ("jl_current_exception", "ijl_current_exception", "jl_get_excstack", "ijl_get_excstack")
+
 function caught_exception_reads(mod::LLVM.Module)::Vector{LLVM.Value}
     reads = LLVM.Value[]
     fns = mod.functions
-    for nm in ("jl_current_exception", "ijl_current_exception", "jl_get_excstack", "ijl_get_excstack")
+    for nm in CAUGHT_EXCEPTION_READS
         haskey(fns, nm) || continue
         for u in (fns[nm]).uses
             call = u.user
@@ -413,15 +427,124 @@ What the walks of one readonly check share (`readonly_walk!`).
 - `caught`: the calls that read a caught exception, not yet followed.
 - `thrown`: whether data may have been thrown, by a runtime call or by the method a
   dynamic call reaches. A `catch` can then read it, so `caught` is followed too.
+- `recursive`: per function with a body, whether it can call itself through direct
+  calls (`calls_itself`).
+- `copy_budget`: how many more instructions copies of callees may add to the module
+  (`readonly_callee_copy!`); `-1` until the first copy sets it.
 """
 struct ReadonlyWalkState
     shared::Dict{Tuple{LLVM.Function, Vector{Int}}, Tuple{Bool, Bool}}
     caught::Vector{LLVM.Value}
     thrown::Base.RefValue{Bool}
+    recursive::Dict{LLVM.Function, Bool}
+    copy_budget::Base.RefValue{Int}
 end
 ReadonlyWalkState(mod::LLVM.Module) = ReadonlyWalkState(
     Dict{Tuple{LLVM.Function, Vector{Int}}, Tuple{Bool, Bool}}(), caught_exception_reads(mod), Ref(false),
+    Dict{LLVM.Function, Bool}(), Ref(-1),
 )
+
+"""
+    instruction_count(fn::LLVM.Function)::Int
+
+The number of instructions in the body of `fn`.
+"""
+function instruction_count(fn::LLVM.Function)::Int
+    n = 0
+    for bb in fn.blocks
+        for _ in bb.instructions
+            n += 1
+        end
+    end
+    return n
+end
+
+"""
+    calls_itself(fn::LLVM.Function, state::ReadonlyWalkState)::Bool
+
+Whether `fn` can reach a call of itself through direct calls of functions with a
+body: recursion, also through other functions. Cached in `state`.
+"""
+function calls_itself(fn::LLVM.Function, state::ReadonlyWalkState)::Bool
+    cached = get(state.recursive, fn, nothing)
+    cached === nothing || return cached
+    found = false
+    todo = LLVM.Function[fn]
+    seen = Set{LLVM.Function}(todo)
+    while !found && !isempty(todo)
+        cur = pop!(todo)
+        for bb in cur.blocks, inst in bb.instructions
+            isa(inst, LLVM.CallBase) || continue
+            callee = inst.called_operand
+            isa(callee, LLVM.Function) || continue
+            if callee == fn
+                found = true
+                break
+            end
+            if !isempty(callee.blocks) && !(callee in seen)
+                push!(seen, callee)
+                push!(todo, callee)
+            end
+        end
+    end
+    state.recursive[fn] = found
+    return found
+end
+
+"""
+    READONLY_COPY_FLOOR
+
+The fewest instructions copies of callees may add during one readonly check
+(`readonly_callee_copy!`), however small the module.
+"""
+const READONLY_COPY_FLOOR = 10_000
+
+"""
+    readonly_callee_copy!(call, fn, state)::Union{Nothing, LLVM.Function}
+
+Make `call` call a copy of `fn`, its callee, which no other call reaches, and return
+the copy. The readonly walk gives a call the copy when `fn` has several call sites
+and its body may write the data `call` passes: walked like a callee with one call
+site, the copy gets each throw where it may write that data, so the throw fires on
+the paths that reach the write, and other callers keep `fn` unchanged. The copy
+computes what `fn` computes.
+
+`nothing`, with nothing changed, when `fn` is not copied: when Enzyme handles its
+calls by its name (`enzyme_math`, a custom derivative rule among them), since the copy
+would not be that function; when `fn` can call itself (`calls_itself`), since each copy
+would call `fn` again; and once the copies made during one check would add more
+instructions than the module had when they began, or than `READONLY_COPY_FLOOR` in a
+smaller module. That bounds the code a chain of shared callees, each copied for every
+call of the one above, can add.
+"""
+function readonly_callee_copy!(call::LLVM.CallInst, fn::LLVM.Function, state::ReadonlyWalkState)::Union{Nothing, LLVM.Function}
+    haskey(fn.function_attributes, "enzyme_math") && return nothing
+    calls_itself(fn, state) && return nothing
+    if state.copy_budget[] < 0
+        total = 0
+        for f in LLVM.parent(fn).functions
+            total += instruction_count(f)
+        end
+        state.copy_budget[] = max(total, READONLY_COPY_FLOOR)
+    end
+    n = instruction_count(fn)
+    n <= state.copy_budget[] || return nothing
+    state.copy_budget[] -= n
+    # Both functions stay in the module, so its debug information is copied too.
+    dup = LLVM.clone(fn; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
+    dup.linkage = LLVM.Linkage.Internal
+    call.called_function = dup
+    # The `catch` blocks of the copy can read data thrown in it, like those of
+    # the module that `state.caught` started with.
+    for bb in dup.blocks, inst in bb.instructions
+        isa(inst, LLVM.CallInst) || continue
+        callee = inst.called_operand
+        if isa(callee, LLVM.Function) && callee.name in CAUGHT_EXCEPTION_READS
+            push!(state.caught, inst)
+        end
+    end
+    return dup
+end
 
 const READONLY_OPERANDS_MD = "enzymejl_readonly_operands"
 

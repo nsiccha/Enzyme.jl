@@ -7,6 +7,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- An unannotated callable that holds a matrix and multiplies by it twice,
+  as in `z = h.A * u; ...; h.A' * w`, differentiates again instead of raising
+  `EnzymeMutabilityException` at LinearAlgebra's `gemv!`. Two repairs of the
+  readonly check:
+  - Julia's GC write barrier (`julia.write_barrier`) is no longer taken for a
+    write: the store it follows is judged on its own. `gemv!` boxes the sizes it
+    reports in a `DimensionMismatch` and puts a barrier after storing them, so
+    the check saw a write on that error path. With two products `gemv!` has
+    two call sites, and the check raised before both, also when a vector of
+    the wrong length should have raised `DimensionMismatch`.
+  - A function called from more than one site that may write the data it
+    receives on some path no longer makes the check raise before each call.
+    Each such call gets a copy of the function of its own, with the throw
+    inside the copy where it may write, so it raises only when that write is
+    reached, as for a function called from one site. A function that can call
+    itself, one Enzyme handles by name (a custom rule), and copies past the
+    module's own size (at least 10 000 instructions) keep the throw before the
+    call.
+  `Enzyme.has_dogfood_repair(:readonly_callee_copies)` reports both.
 - Reverse gradients are right again when a `Const` argument holds a reference
   to a buffer the function writes later, as when bound data and a `Duplicated`
   scratch buffer share an array. Since libEnzyme `1d733454` the reverse pass
