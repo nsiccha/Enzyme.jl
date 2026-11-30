@@ -695,8 +695,9 @@ end
 
 # Whether every use of `val`, a pointer read from a constant field (or derived
 # from one), stays away from active data: a load or store through it, a store
-# into a constant field, a comparison, or an argument of an internal function
-# whose parameter is used likewise. A phi or select that also merges active data
+# into a constant field, a comparison, an argument of an internal function whose
+# parameter is used likewise, or a `nocapture` argument of a call libEnzyme never
+# differentiates (`inactive_call_arguments`). A phi or select that also merges active data
 # must be one `split_constant_merges!` splits. Anything else would merge the
 # pointer with active data where it has no shadow, so the mixed-activity handler
 # would copy the whole array there, possibly in a loop, while without the tag one
@@ -799,6 +800,31 @@ function never_pointer_again(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Valu
     return true
 end
 
+# Whether `call` is one libEnzyme never differentiates, a function or call marked
+# `enzyme_inactive` (the `enz_noop` of an `EnzymeRules.inactive` rule, such as an
+# input check that only reads a length), and every argument position that receives
+# `val` is `nocapture`. Such a call reads no shadow of its arguments and writes none,
+# and the pointer does not outlive it, so passing a constant field's pointer to it
+# needs no shadow of the field. Its body is not followed: being external, with a
+# special handler, it is never a `constant_field_callee`.
+function inactive_call_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
+    callee = call.called_operand
+    isa(callee, LLVM.Function) || return false
+    (
+        haskey(callee.function_attributes, "enzyme_inactive") ||
+            haskey(call.function_attributes, "enzyme_inactive")
+    ) || return false
+    found = false
+    for (i, arg) in enumerate(call.arguments)
+        arg == val || continue
+        found = true
+        attrs = collect(call.argument_attributes[i])
+        i <= length(callee.parameters) && append!(attrs, collect(callee.parameter_attributes[i]))
+        any(is_nocapture_attr, attrs) || return false
+    end
+    return found
+end
+
 function constant_field_call_safe(cf::ConstantFields, call::LLVM.CallInst, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value})::Bool
     callee = call.called_operand
     (isa(callee, LLVM.Function) && callee != val) || return false
@@ -811,6 +837,7 @@ function constant_field_call_safe(cf::ConstantFields, call::LLVM.CallInst, @nosp
     nm == "julia.gc_loaded" && return constant_field_uses_safe(cf, call, visited)
     nm == "julia.write_barrier" && return true
     nm in OBJECT_ID_FUNCTIONS && return true
+    inactive_call_arguments(call, val) && return true
     constant_field_callee(cf, callee) || return false
     params = callee.parameters
     for (i, arg) in enumerate(call.arguments)

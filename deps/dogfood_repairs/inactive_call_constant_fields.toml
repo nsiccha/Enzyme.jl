@@ -1,0 +1,2 @@
+summary = "Static Reverse of a struct holding Const data beside active data gives the Const field no zero-filled copy per call when the Const array's pointer, read back from a stack slot, also reaches a call Enzyme never differentiates (an EnzymeRules.inactive rule) that does not capture it"
+tests = ["test/inactive_call_constant_fields.jl"]
