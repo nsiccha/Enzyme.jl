@@ -115,6 +115,11 @@ end
     return false
 end
 
+# Whether a value of type `T` may hold memory. Defined before the generator of
+# `const_args_disjoint_candidate`, which calls it: a generator runs in the world of its own
+# definition and sees no method defined after it.
+holds_memory(@nospecialize(T)) = !isbitstype(T) || holds_refs(T)
+
 @inline walk!(w::DisjointWalk, x) = (w.unknown || walk_value!(w, x); nothing)
 
 # Values that hold no memory a derivative writes.
@@ -244,8 +249,6 @@ the flag, and the ordinary derivative needs no check.
     end
     return consts && others
 end
-
-holds_memory(@nospecialize(T)) = !isbitstype(T) || holds_refs(T)
 
 # Addresses of derivatives compiled with `ConstArgsDisjoint` whose caching did not rely on it.
 # The set is replaced on each addition and never changed in place, so a call reads it without
