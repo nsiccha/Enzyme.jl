@@ -289,7 +289,7 @@ EnzymeRules.inactive(::typeof(needs_disjoint_check), args...) = true
 # (`record_mixed_activity!`), and `_thunk` compiles the ordinary derivative in place of one
 # whose caching relied on the premise in a marked module (`relied_beside_mixed_activity`).
 function record_mixed_activity!(B::LLVM.IRBuilder)
-    mod = LLVM.parent(LLVM.parent(LLVM.position(B)))
+    mod = LLVM.parent(LLVM.parent(LLVM.insert_block(B)))
     flags = LLVM.flags(mod)
     haskey(flags, "enzyme_const_args_disjoint") || return nothing
     haskey(flags, "enzyme_mixed_activity") && return nothing
