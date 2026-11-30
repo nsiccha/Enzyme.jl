@@ -111,6 +111,36 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     module's own size (at least 10 000 instructions) keep the throw before the
     call.
   `Enzyme.has_dogfood_repair(:readonly_callee_copies)` reports both.
+- Reverse gradients are right for a loop in which a later iteration overwrites
+  an array element that an earlier iteration read, as in
+
+  ```julia
+  function shifted!(a, q)
+      s = 0.0
+      for i in 2:length(a)
+          x = a[i]
+          s += x * x * q
+          a[i - 1] = 0.0
+      end
+      return s
+  end
+  ```
+
+  To decide whether the reverse pass may read the array again instead of
+  keeping what the forward pass read, libEnzyme compared the store's and the
+  load's address within one iteration, where they never overlap. The reverse
+  pass then read the elements after the loop had cleared them: with
+  `a = [1.5, 0.7, -1.2, 2.0, 0.9]` and `q = 0.8`, Reverse returned
+  `[0, 0, 0, 0, 1.44]` for the gradient in `a` where `[0, 1.12, -1.92, 3.2, 1.44]`
+  is right, without an error. Registered Enzyme 0.13.221 returns the same on
+  Julia 1.10. libEnzyme build `28b9c67f` carries upstream's pull request
+  [EnzymeAD/Enzyme#3589](https://github.com/EnzymeAD/Enzyme/pull/3589), which
+  asks about the whole array whenever both addresses change from one iteration
+  to the next. It also takes over the check that build `563f9e22` had added for
+  the entry below, so for this check the line carries upstream's code and none
+  of its own.
+  `Enzyme.has_dogfood_repair(:cross_iteration_overwrites)` reports it, and
+  `test/cross_iteration_overwrites.jl` is the canary.
 - Reverse gradients are right for a loop that fills an array from its own earlier
   elements, as in `a[i] = a[i - 1] * q`, where the array is overwritten or freed
   afterwards. To cache what such a loop reads, libEnzyme can copy the whole range
