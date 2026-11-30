@@ -108,3 +108,63 @@ end
     @test readonly_operand_case(form = :loop)
     @test !readonly_operand_case(form = :loop, T = Ptr{Ptr{Float64}})
 end
+
+# A call to a callee with several call sites that may write the data gets a copy
+# of the callee of its own (`readonly_callee_copy!`), except for a callee that
+# calls itself, one Enzyme handles by name, and once the copies' budget is spent.
+@testset "Readonly check: copies of callees with several call sites" begin
+    LLVM.Context() do ctx
+        mod = parse(
+            LLVM.Module, """
+            define double @leaf(double %x) {
+                ret double %x
+            }
+            define double @rec(double %x) {
+                %r = call double @rec(double %x)
+                ret double %r
+            }
+            define double @named(double %x) #0 {
+                ret double %x
+            }
+            define double @caller(double %x) {
+                %a = call double @leaf(double %x)
+                %b = call double @leaf(double %a)
+                %c = call double @rec(double %b)
+                %d = call double @named(double %c)
+                %e = call double @rec(double %d)
+                %f = call double @named(double %e)
+                ret double %f
+            }
+            attributes #0 = { "enzyme_math"="named" }
+            """
+        )
+        try
+            fns = mod.functions
+            leaf, rec, named = fns["leaf"], fns["rec"], fns["named"]
+            calls = [inst for bb in fns["caller"].blocks for inst in bb.instructions if inst isa LLVM.CallInst]
+            state = Enzyme.Compiler.ReadonlyWalkState(mod)
+
+            dup = Enzyme.Compiler.readonly_callee_copy!(calls[1], leaf, state)
+            @test dup isa LLVM.Function && dup != leaf
+            @test calls[1].called_operand == dup
+            @test length(collect(LLVM.uses(dup))) == 1
+            @test length(collect(LLVM.uses(leaf))) == 1
+            @test LLVM.linkage(dup) == LLVM.API.LLVMInternalLinkage
+            @test state.copy_budget[] >= Enzyme.Compiler.READONLY_COPY_FLOOR - 1
+
+            @test Enzyme.Compiler.calls_itself(rec, state)
+            @test !Enzyme.Compiler.calls_itself(leaf, state)
+            @test Enzyme.Compiler.readonly_callee_copy!(calls[3], rec, state) === nothing
+            @test calls[3].called_operand == rec
+            @test Enzyme.Compiler.readonly_callee_copy!(calls[4], named, state) === nothing
+            @test calls[4].called_operand == named
+
+            state.copy_budget[] = 0
+            @test Enzyme.Compiler.readonly_callee_copy!(calls[2], leaf, state) === nothing
+            @test calls[2].called_operand == leaf
+            LLVM.verify(mod)
+        finally
+            LLVM.dispose(mod)
+        end
+    end
+end

@@ -1,0 +1,2 @@
+summary = "The readonly proof skips Julia's GC write barrier and gives a call its own copy of a callee called from several sites that may write the held data, so two gemv! products through one held matrix differentiate"
+tests = ["test/readonly_blas.jl", "test/readonly_argument.jl"]
