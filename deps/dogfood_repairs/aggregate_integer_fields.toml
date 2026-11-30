@@ -1,0 +1,2 @@
+summary = "Type analysis types an integer field of an aggregate that a call returns or an argument receives as an integer when the field holds a literal 0 the caller passed and every value taken from it stays an integer, so static Reverse through the clang or opt plugin no longer refuses integer arithmetic with the length a container factory returns for an empty array (cannot handle unknown binary operator: sub i64); a GEP index without inbounds counts as an integer use when the GEP's base is an object"
+libenzyme_build = "0b9a5f0e9e4bb30a9ed91d40cfee98273b85f108"
