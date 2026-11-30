@@ -402,6 +402,56 @@ end
     @test f.v == [1.0, 2.0]
 end
 
+# A callee with several call sites that may write the data only on a path these
+# calls take for a huge `x`. Each call gets a copy of the callee of its own, with the
+# throw on that path, so the callable differentiates while no call writes. Also two
+# levels down, where the inner callee gets a copy for each copy of the outer one.
+@noinline ro_rare_bump!(v, x) = (abs(x) > 1.0e300 && (v[1] = x); sum(v) * x)
+struct RORareWrite{V}
+    v::V
+end
+(c::RORareWrite)(x) = ro_rare_bump!(c.v, x) + ro_rare_bump!(c.v, 2x) + ro_rare_bump!([1.0, x], x)
+
+@noinline ro_rare_inner!(v, x) = (abs(x) > 1.0e300 && (v[1] = x); sum(v))
+@noinline ro_rare_outer(v, x) = ro_rare_inner!(v, x) * x
+struct RORareDeep{V}
+    v::V
+end
+(c::RORareDeep)(x) = ro_rare_outer(c.v, x) + ro_rare_outer(c.v, -x) + ro_rare_inner!([x], x)
+
+# A copy's own `catch` blocks are followed too: data the copy throws and then writes
+# through `catch e` still raises, before the write.
+@noinline function ro_rare_catch!(v, x)
+    abs(x) > 1.0e300 && (v[2] = x)
+    try
+        x > 0 && throw(v)
+        return sum(v) * x
+    catch e
+        e[1] = x
+        return x
+    end
+end
+struct RORareCatch{V}
+    v::V
+end
+(c::RORareCatch)(x) = ro_rare_catch!(c.v, x) + ro_rare_catch!(c.v, -x)
+
+@testset "Readonly check: a write on a path the calls of a shared callee do not take" begin
+    for f in (RORareWrite([1.0, 2.0]), RORareDeep([1.0, 2.0]))
+        expected = autodiff(ReverseWithPrimal, Const(f), Active, Active(0.7))
+        @test autodiff(ReverseWithPrimal, f, Active, Active(0.7)) == expected
+        dexpected = autodiff(ForwardWithPrimal, Const(f), Duplicated(0.7, 1.0))
+        @test autodiff(ForwardWithPrimal, f, Duplicated(0.7, 1.0)) == dexpected
+        @test f.v == [1.0, 2.0]
+        # The path that writes still raises, before the write.
+        @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(Reverse, f, Active, Active(1.0e301))
+        @test f.v == [1.0, 2.0]
+    end
+    f = RORareCatch([1.0, 2.0])
+    @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(Reverse, f, Active, Active(0.7))
+    @test f.v == [1.0, 2.0]
+end
+
 # Dynamic calls (`Base.inferencebarrier`, or any call whose result Julia cannot
 # infer) reach a method known only at run time. When data the callable holds
 # reaches one, as the called function (a field Julia boxes to pass it) or as an
