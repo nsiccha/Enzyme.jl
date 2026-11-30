@@ -24,7 +24,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   with its shadow to see whether the memory is active. The caller passed no primal
   for an argument the callee only writes through, so that comparison ran against
   an undefined value: the address of `nothing` for a Julia object, which always
-  compared as active. libEnzyme build `a672faf2` is `305dfc1f` plus the fix: the
+  compared as active. libEnzyme build `35d8eb9f` is `563f9e22` plus the fix: the
   reverse call gets the primal pointer wherever the callee may compare it, and the
   reverse pass keeps that pointer. For a buffer on the stack the undefined value
   is LLVM's `undef`. Julia's own optimization left that comparison alone, but C
