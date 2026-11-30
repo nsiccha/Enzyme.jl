@@ -7,6 +7,33 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- With runtime activity (`set_runtime_activity`), Reverse mode no longer changes a
+  `Const` struct that a function Julia does not inline writes into, and no longer
+  reads the value stored there as a derivative. It took a struct that is `Const`
+  on one path and new on another (`target = fresh ? Cell(0.0) : cell`), a callee
+  that only assigns a field of it (`cell.value = x[1]^2`), and a caller that
+  compares the field it reads back. On the `Const` path the gradient came out as the
+  stored value times the later derivative (54 at `x[1] = 3`) and the field was
+  left at zero, without an error. Runtime activity treats what is stored into
+  `Const` memory as inactive, so that path now contributes no derivative and the
+  field keeps the value the function stored. Static activity gives the written
+  struct a shadow of its own and returned the whole derivative (18) before and
+  after.
+
+  Under runtime activity the reverse of a function compares a pointer argument
+  with its shadow to see whether the memory is active. The caller passed no primal
+  for an argument the callee only writes through, so that comparison ran against
+  an undefined value: the address of `nothing` for a Julia object, which always
+  compared as active. libEnzyme build `35d8eb9f` is `563f9e22` plus the fix: the
+  reverse call gets the primal pointer wherever the callee may compare it, and the
+  reverse pass keeps that pointer. For a buffer on the stack the undefined value
+  is LLVM's `undef`. Julia's own optimization left that comparison alone, but C
+  and C++ code differentiated with the same library through the clang or opt
+  plugin lost the derivative of everything a callee returned through a pointer
+  once the module was optimized after differentiation, and a larger program freed
+  memory twice.
+  `Enzyme.has_dogfood_repair(:runtime_activity_writeonly_arguments)` reports it,
+  and `test/runtime_activity_writeonly_arguments.jl` is its test.
 - C and C++ code differentiated through libEnzyme's clang or `opt` plugin keeps
   the data of an `enzyme_const` argument unchanged when a pointer to it sits in
   memory beside active pointers, as in a C++ lambda that captures by reference.
