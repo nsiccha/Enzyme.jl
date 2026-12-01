@@ -1,0 +1,3 @@
+summary = "In a loop nest, a loop whose trip count is only known when it exits (a while loop, a loop with a break, a counted loop with an error return) appends its reverse caches to one growing buffer for the nest instead of growing a buffer of its own on every entry"
+libenzyme_build = "6290f193c6291f064194fa641aa2a6455230706e"
+tests = ["test/packed_dynamic_caches.jl"]
