@@ -214,10 +214,26 @@ end
 @thrice sc_nested(x) = sc_outer(x[1], x[2]) * x[3]
 @thrice sc_nested_both(x) = sc_inner(x[4]) + sc_outer(x[2], x[3])
 
+# A parameter the callee never reads. The view reaches `sc_total` as a pointer to the
+# caller's stack and the roots of its arrays, and `sc_total` reads only the roots. Without
+# sharing, dead argument elimination removes the pointer; a shared callee keeps its type, and
+# the pointer is `readnone`. libEnzyme dropped the pointer from the caller, then passed it to
+# the combined derivative of the call: "Illegal replace ficticious phi".
+@noinline function sc_total(v)
+    s = 0.0
+    for a in v
+        s += a * a
+    end
+    return s
+end
+const SC_ROWS = [2, 3, 4]
+@thrice sc_view_total(x) = sc_total(Base.unsafe_view(x, SC_ROWS))
+
 const SC_CASES = (
     :sc_chain, :sc_loop_once, :sc_loop_many, :sc_mutating, :sc_mutating_once, :sc_flags_two,
     :sc_flags_one, :sc_pair_active, :sc_pair_mixed, :sc_const_array, :sc_const_and_active,
     :sc_array_sum, :sc_array_index, :sc_callable, :sc_callable_mixed, :sc_nested, :sc_nested_both,
+    :sc_view_total,
 )
 
 sc_variant(name::Symbol, tag::Symbol) = getfield(@__MODULE__, Symbol(name, :_, tag))
@@ -244,6 +260,26 @@ sc_variant(name::Symbol, tag::Symbol) = getfield(@__MODULE__, Symbol(name, :_, t
     else
         @test after.compiled == before.compiled
     end
+end
+
+# The same call in a callee, with the rows a field of a `Const` argument, as in
+# `test/const_element_store.jl`. With runtime activity both callees are shared, and libEnzyme
+# deleted the placeholder in the shared derivative of `sc_rows_total` while it still held a
+# handle to it: the process aborted (`AssertingReplacingVH`, Julia 1.12 and 1.13). Without,
+# the proof of constant fields keeps `sc_rows_total` with its caller, but it has kept its
+# parameters as well, and failed like `sc_view_total`.
+struct ScRows
+    rows::Vector{Int}
+end
+@noinline sc_rows_total(x, p) = sc_total(Base.unsafe_view(x, p.rows))
+sc_rows_caller(x, p) = sc_rows_total(x, p)
+
+@testset "a parameter the callee never reads, in a callee: $(runtime ? "runtime activity" : "static activity")" for runtime in (true, false)
+    p = ScRows([2, 3, 5])
+    x = [0.5, 1.0, 1.5, 2.0, 2.5]
+    dx = zero(x)
+    autodiff(set_runtime_activity(Reverse, runtime), sc_rows_caller, Active, Duplicated(x, dx), Const(p))
+    @test dx == [0.0, 2.0, 3.0, 0.0, 5.0]
 end
 
 # ---------------------------------------------------------------------------------------------

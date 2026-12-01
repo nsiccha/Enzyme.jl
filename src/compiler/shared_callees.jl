@@ -390,18 +390,35 @@ function mark_shared_callee!(state::HandlerState, llvmfn::LLVM.Function, mi::Cor
     return nothing
 end
 
+# The value of `enzyme_preserve_primal` on a callee `mark_shared_callee!` marked, which tells
+# it from the one a function with a rule has.
+const SHARED_CALLEE_PRESERVE = "enzymejl_shared_callee"
+
 """
     restore_shared_callee_linkage!(mod)
 
 Give the callees `mark_shared_callee!` marked the linkage they had: what follows `optimize!`
 looks at the functions of the module as before, including the proof of constant fields,
 which only follows callees that nothing outside the module can call.
+
+Each of them also keeps the primal of every argument at its calls while libEnzyme
+differentiates the module (`enzyme_preserve_primal`, until `strip_shared_callee_marks!`).
+Being external, a marked callee kept the parameters that dead argument elimination removes
+from a callee of one caller, and those it never reads are `readnone`. libEnzyme keeps no
+primal of an argument its callee only writes, `readnone` included, yet passes it where it
+moves the call into the reverse pass (a combined forward and reverse call): there it found
+the placeholder of a value it had removed, and failed ("Illegal replace ficticious phi"),
+or deleted the placeholder while it still held a handle to it (`AssertingReplacingVH`)
+when that happened in a shared derivative. A callee whose mark is withdrawn later has
+kept its parameters as well, and keeps the attribute.
 """
 function restore_shared_callee_linkage!(mod::LLVM.Module)::Nothing
     for f in LLVM.functions(mod)
         for attr in collect(f.function_attributes)
             (attr isa LLVM.StringAttribute && attr.kind == SHARED_CALLEE_ATTR) || continue
             LLVM.linkage!(f, attr.value == "private" ? LLVM.API.LLVMPrivateLinkage : LLVM.API.LLVMInternalLinkage)
+            haskey(f.function_attributes, PRESERVEPRIMAL_ATTR_KIND) ||
+                push!(f.function_attributes, StringAttribute(PRESERVEPRIMAL_ATTR_KIND, SHARED_CALLEE_PRESERVE))
         end
     end
     return nothing
@@ -423,10 +440,20 @@ function withdraw_shared_callee!(f::LLVM.Function, reason::String)::Nothing
 end
 
 # The marks mean nothing once the module is differentiated, and must not ask for shared
-# derivatives where a later compilation imports its code.
+# derivatives where a later compilation imports its code. Nor may the primals
+# `restore_shared_callee_linkage!` kept change what follows (`removeDeadArgs!`), wherever
+# the attribute is now.
 function strip_shared_callee_marks!(mod::LLVM.Module)::Nothing
     for f in LLVM.functions(mod)
         is_shared_callee(f) && delete!(f.function_attributes, SHARED_CALLEE_ATTR)
+        attrs = f.function_attributes
+        haskey(attrs, PRESERVEPRIMAL_ATTR_KIND) || continue
+        for attr in collect(attrs)
+            if attr isa LLVM.StringAttribute && attr.kind == PRESERVEPRIMAL_ATTR_KIND &&
+                    attr.value == SHARED_CALLEE_PRESERVE
+                delete!(attrs, PRESERVEPRIMAL_ATTR_KIND)
+            end
+        end
     end
     return nothing
 end

@@ -41,6 +41,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     call's constant with the activity the augmented forward pass had given the
     wrapped rule. It keeps the constant now and wraps the reverse pass the same
     way, as combined mode did.
+- A Reverse derivative that calls a function declared `@noinline` with an argument
+  the function never reads compiles again. Since shared callee derivatives (repair
+  `shared_callee_derivatives`) it failed with "Illegal replace ficticious phi", and
+  where the call was in a callee that was shared itself, the process aborted on
+  libEnzyme's assertion "attempted to delete value with remaining handle use":
+  `test/const_element_store.jl` did on Julia 1.12 and 1.13. A view passed by
+  reference is such an argument, since the callee reads its arrays through their GC
+  roots.
+
+  A shared callee keeps every parameter, because its derivative serves other callers
+  too, while dead argument elimination removes an unread one from a callee that is
+  not shared; LLVM marks the parameter it keeps `readnone`. libEnzyme keeps no value
+  of an argument its callee only writes, `readnone` included, but passes it where it
+  runs the callee in the reverse pass, and found only the placeholder of the value it
+  had removed. Calls to a callee marked for sharing, also one that stays with its
+  caller for the proof of constant fields, now keep the value of every argument while
+  libEnzyme differentiates the module (`enzyme_preserve_primal`). libEnzyme is
+  unchanged. Repair `shared_callee_unread_parameters`; tests in
+  `test/shared_callee_derivatives.jl` and `test/const_element_store.jl`.
 - libEnzyme writes the same derivative IR every time it differentiates the same
   input. Before, the order of a split derivative's reverse code, the numbering
   of its branch caches, the choice between caching and recomputing a value, and
