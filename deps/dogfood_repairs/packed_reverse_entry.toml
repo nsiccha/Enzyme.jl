@@ -1,0 +1,3 @@
+summary = "The reverse pass reads where a packed cache's entry starts, and its buffer, once per entry of the reverse of the loop it belongs to, instead of from the cache's table at every use"
+libenzyme_build = "b0d5e146313fed1c9f8ce32ca659c01e0bf0b598"
+tests = ["test/packed_reverse_entry.jl"]
