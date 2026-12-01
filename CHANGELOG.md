@@ -56,6 +56,28 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:packed_dynamic_caches)` reports it; the tests are
   `test/packed_dynamic_caches.jl` and libEnzyme's
   `ReverseMode/packed-dynamic-*.ll`.
+- Julia 1.10: static Reverse no longer makes a zero-filled copy of each `Const`
+  operand and seed vector, on every call, where a vararg method reads them back
+  from its argument tuple and hands them to BLAS. A pullback over several
+  outputs, as a compiled model prepares it, takes its `Const` design matrices, a
+  `Duplicated` box for the outputs and a `Const` seed tuple in one vararg tuple
+  after the active argument; a wide tuple stays on the stack, and the seed is
+  passed on by reference into it, so `X * u` and the seeded `dot` read the
+  operands back from it. Enzyme gave each such field a zero copy, because the
+  constant-field proof took three uses of the reloaded array for ones that could
+  meet active data: `GC.@preserve`, `pointer_from_objref` (how `pointer(x)` reads
+  an array's address on Julia 1.10), and a `nocapture` `readonly` argument of a
+  BLAS routine libEnzyme differentiates itself, such as `cblas_ddot64_` or
+  `dgemv_64_`. None can: preserving only roots its operands, the address is the
+  same object's, and a BLAS array argument points to numbers that the routine
+  only reads. With two 40,000-row matrices and a two-vector seed, a gradient
+  allocated 5.1 MB, against 3.2 MB with runtime activity; it now allocates
+  3.2 MB, with the same gradient. Julia 1.12 keeps the tuple's pointers in a
+  separate slot and made no copy. Registered Enzyme 0.13.216 and 0.13.221 raise
+  `EnzymeRuntimeActivityError` on this shape on Julia 1.10, as dogfood did
+  before `078538b9` (2026-10-12), which gave such stores the zero copy this
+  removes. `Enzyme.has_dogfood_repair(:constant_field_blas_reads)` reports it;
+  the test is `test/const_slot_blas.jl`.
 - C and C++ code differentiated through libEnzyme's clang or `opt` plugin no
   longer stops with `cannot handle unknown binary operator` at integer
   arithmetic with the length of an empty array. A container factory returns
