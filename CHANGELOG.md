@@ -7,6 +7,22 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- libEnzyme writes the type an `enzyme_sret` or `enzyme_sret_v` attribute names as
+  the type's LLVM text, such as `{ [2 x double], double, i64 }` or
+  `%"struct.std::array"`, instead of the type's heap address. Before, a derivative of
+  a function that returns a struct through `sret` held a different decimal number
+  in those attributes on every run of the C++ plugin, and a written module named no
+  type in another process. libEnzyme build `04f3546b` is `71799732` plus three
+  commits: `convertSRetTypeToString` prints the type, and `convertSRetTypeFromString`
+  reads it back with LLVM's type parser against the module, resolving each named
+  struct in the module's context, so within one process it is the same type as
+  before. A decimal value is still read as an address, which the stock `Enzyme_jll`
+  writes, and a type holding an identified struct without a name, which has no text,
+  keeps that form. `EnzymeSRetTypeFromString` exposes the reader to Enzyme.jl, whose
+  `sret_ty` uses it. `deps/dogfood-libenzyme/check-heap-order.sh` no longer counts
+  `enzyme_sret` differences apart. `Enzyme.has_dogfood_repair(:sret_type_text)`
+  reports the repair; the tests are `test/sret_type_text.jl` and libEnzyme's
+  `JuliaCallingConvention/sret_type_text.ll`.
 - libEnzyme writes the same derivative IR every time it differentiates the same
   input. Before, the order of a split derivative's reverse code, the numbering
   of its branch caches, the choice between caching and recomputing a value, and
