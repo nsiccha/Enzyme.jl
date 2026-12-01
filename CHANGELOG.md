@@ -14,8 +14,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   instructions, blocks and types, so the C++ plugin wrote a different module on
   every run of `opt` (five runs, five hashes, for ReactiveKernels' static
   Gaussian-process model) and a package could not check a regenerated
-  derivative against a committed one by its hash. libEnzyme build `ec839b10` is
-  `6290f193` plus six commits: the reverse pass restores its caches in program
+  derivative against a committed one by its hash. libEnzyme build `f7d12dec` is
+  `6290f193` plus six commits and a test: the reverse pass restores its caches in program
   order (`restoreCache`); a cached branch numbers its targets, picks the forward
   terminator it replays and emits its stores in block order
   (`branchToCorrespondingTarget`); `minCut` orders its graph by program
