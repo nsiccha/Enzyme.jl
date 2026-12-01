@@ -20,7 +20,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Duplicated(vec(X))`, it runs the ordinary derivative, which copies. A raw
   pointer, a `Task` or a value nested more than 1000 levels deep also counts as
   shared. The check runs only for a derivative whose caching relied on it, as
-  libEnzyme reports. Split mode (`autodiff_thunk`), runtime activity and
+  libEnzyme reports, and passes at once when no argument but the `Const` ones
+  holds memory, as in `autodiff(Reverse, f, Active, Const(x), Active(m))`.
+  Split mode (`autodiff_thunk`), runtime activity and
   nested derivatives keep the copy. So does a function where the mixed-activity
   handler gives `Const` data a shadow, such as `flag ? h.b : z` merging a vector
   of `Const(h)` with a `Duplicated` one: a write through the merge can land in
