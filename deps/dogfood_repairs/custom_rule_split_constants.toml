@@ -1,0 +1,2 @@
+summary = "A C or C++ custom rule registered with __enzyme_register_gradient and called with a constant argument inside a function Enzyme differentiates as an augmented forward pass and a separate reverse pass (one that writes through a pointer argument and whose result its caller reads) gets the rule's gradient there, as in combined mode; before, the reverse pass aborted on the assertion argsInverted[i] == DIFFE_TYPE::DUP_NONEED"
+libenzyme_build = "1150858cc821f2b4268ca0a70bc3c5ed25c09bd7"
