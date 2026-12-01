@@ -97,6 +97,27 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `test/shared_callee_derivatives.jl` and libEnzyme's
   `test/Enzyme/ReverseMode/external-derivative.ll`.
 
+- The reverse pass reads where a packed cache's current entry starts in its
+  buffer, and the buffer's address, once where the reverse of the loop around
+  the entry is entered, instead of from the cache's table at every use. That
+  was three or four loads per cached value and iteration, which LLVM could not
+  move out of the loop: the adjoint's stores may alias the table, and a loop
+  with several exits is entered in reverse at several points. libEnzyme build
+  `ced27221` is `71799732` plus the change. Each exit of a loop reads the table
+  once for the caches of that loop, and the loop then reads its values
+  directly. In the C++ Gaussian-process model of the `-enzyme-max-cache` entry
+  the hot reversed loop no longer reads the table (12 loads per iteration
+  before), and its 48 test gradients are the same bit for bit; its gradient
+  time did not change measurably (medians of 32 to 38 µs either way, in two
+  runs on a shared host), so the
+  table reads are not where that model's remaining gap to `-enzyme-max-cache`
+  goes. `Enzyme.API.EnzymeSetCLBool(:EnzymePackedReverseEntry, false)` before
+  the first derivative (`-enzyme-packed-reverse-entry=0` for the plugins)
+  restores the previous reads for a comparison.
+  `Enzyme.has_dogfood_repair(:packed_reverse_entry)` reports it; the tests are
+  `test/packed_reverse_entry.jl` and libEnzyme's
+  `ReverseMode/packed-reverse-entry.ll`.
+
 - libEnzyme's `-enzyme-max-cache` option sizes the reverse caches of a loop
   whose exact trip count is unknown from the smallest of its exits' counts. A
   counted loop that also leaves through an error return or an index check has
