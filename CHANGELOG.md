@@ -15,12 +15,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   such a callee compiles it with its own code, as before, and every later derivative
   calls that machine code.
 
-  Measured on Julia 1.10.12 with a `@noinline` callee of 200 statements, on a loaded
-  host (three runs each): the first gradients of eight functions that call it take 5.2
-  to 5.6 s together, against 7.9 to 8.6 s before. The third and each later one takes
-  0.4 to 0.55 s instead of 0.9 to 1.2 s; the first two, which need the callee's
-  derivative in two different forms, take what they took. Running a gradient costs
-  what it cost: six kinds of callers agree within 2 % and allocate the same.
+  Measured on Julia 1.10.12 on gordito, three runs each, against the dogfood tip
+  before it: the first gradients of eight functions that call one `@noinline` callee of
+  200 statements take 2.7 to 2.8 s together instead of 4.0 to 4.5 s. The third and
+  each later one takes 0.25 to 0.29 s instead of 0.46 to 0.60 s; the first two, which
+  need the callee's derivative in two different forms, take what they took. Running
+  a gradient costs what it cost: six kinds of callers take 0.99 to 1.03 times as long
+  and allocate the same. A callee with one caller is where it costs: making a
+  derivative shareable adds about 2 ms to the compile that defines it. A function
+  that calls 30 two-operation callees once each takes 0.28 s instead of 0.22 s for
+  its first gradient, and a second function that calls them 0.12 s instead of 0.20 s.
 
   libEnzyme decides call by call in which form it needs the derivative of a callee:
   one function that runs the callee and its reverse pass, or an augmented forward pass
