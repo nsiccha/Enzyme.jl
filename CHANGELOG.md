@@ -43,7 +43,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   their position back from the table. Without any option, the C++
   Gaussian-process model of the `-enzyme-max-cache` entry makes 328 `realloc`
   and 98 `malloc` calls per gradient where it made 2,370 and 20, returns the
-  same gradient bit for bit, and takes 29 µs where it took 62 µs (medians on a
+  same gradient bit for bit, and takes 31 µs where it took 62 µs (medians on a
   shared host; 16 µs with `-enzyme-max-cache`). The `realloc` calls that remain
   belong to caches of the outermost loop alone, which grow with the logarithm
   of its trip count. A loop over 100 rows that scans up to n entries per row
