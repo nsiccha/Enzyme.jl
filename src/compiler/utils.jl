@@ -535,6 +535,8 @@ function readonly_callee_copy!(call::LLVM.CallInst, fn::LLVM.Function, state::Re
     dup = LLVM.clone(fn; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
     dup.linkage = LLVM.Linkage.Internal
     call.called_function = dup
+    # The copy is this call's own: its derivative is no one else's (`mark_shared_callee!`).
+    haskey(dup.function_attributes, SHARED_CALLEE_ATTR) && delete!(dup.function_attributes, SHARED_CALLEE_ATTR)
     # The `catch` blocks of the copy can read data thrown in it, like those of
     # the module that `state.caught` started with.
     for bb in dup.blocks, inst in bb.instructions

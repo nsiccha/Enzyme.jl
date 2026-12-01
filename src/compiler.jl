@@ -2008,6 +2008,7 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
 
     name, _, T = find_math_method(func, sparam_vals)
     if name === nothing
+        mark_shared_callee!(state, llvmfn, mi, rettype, enzyme_ctx)
         return
     end
 
@@ -3622,6 +3623,7 @@ function __init__()
         )
     )
     register_alloc_rules()
+    register_shared_callees!()
     return register_llvm_rules()
 end
 
@@ -3732,6 +3734,7 @@ include("compiler/narrow_tuple_fields.jl")
 include("compiler/fold_type_tests.jl")
 include("compiler/conditioned_selects.jl")
 include("compiler/constant_fields.jl")
+include("compiler/shared_callees.jl")
 include("compiler/empty_array_types.jl")
 include("compiler/record_merges.jl")
 include("compiler/retained_shadows.jl")
@@ -3915,6 +3918,9 @@ function enzyme!(
         restore_boxed_reference_copies!(mod, enzyme_ctx)
         mark_constant_fields!(mod, primalf, args_activity)
     end
+    # A callee whose code now carries facts that hold for this differentiation only keeps
+    # the derivative libEnzyme makes of it here.
+    keep_context_free_shared_callees!(mod)
 
     # The return of createprimal and gradient has this ABI
     #  It returns a struct containing the following values
@@ -6913,6 +6919,8 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     # its own and hands the outer one back when it returns.
     enzyme_ctx = EnzymeContext(job.world)
     enzyme_ctx.without_tape_arena = isassigned(ENZYME_CONTEXT) || WITHOUT_TAPE_ARENA[]
+    enzyme_ctx.job = job
+    enzyme_ctx.share_callees = shares_callee_derivatives(job, enzyme_ctx)
     mod, meta = @with ENZYME_CONTEXT => enzyme_ctx begin
         compile_unhooked_impl(output, job)
     end
@@ -7422,6 +7430,8 @@ function readonly_walk!(
                 resstr *= "of type " * string(foundv)
             end
             emit_error(builder, user, resstr, EnzymeMutabilityException)
+            # The throw is for this differentiation only.
+            withdraw_shared_callee!(user.parent.parent, "the readonly check of its caller guards a write in it")
             # Optimization may have proven the function `nounwind`
             # before the throw existed. Left in place, that would
             # let LLVM delete the throw and the write it guards.
@@ -7833,6 +7843,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if process_module
         GPUCompiler.optimize_module!(primal_job, mod)
     end
+    restore_shared_callee_linkage!(mod)
 
     # The Julia pipeline above folds a phi of loaded roots into a load through a
     # phi of the root arrays; undo that before Enzyme promotes the allocas among
@@ -8145,6 +8156,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         )
         # The activity hints that must not reach an outer differentiation of the result.
         strip_activity_inactive_md!(mod)
+        strip_shared_callee_marks!(mod)
         # Nor may libEnzyme's marks of the stack slots of the function it differentiated.
         strip_stack_slot_markers!(mod)
 
@@ -8291,6 +8303,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         # declarations of natively called rules stay symbolic until `_thunk`
         # compiles the module, so that an outer differentiation can still
         # recognize them (see `materialize_native_invokes!`).
+        annotate_shared_callee_calls!(mod)
         restore_lookups(mod; native_invokes = false)
     end
 
@@ -8311,6 +8324,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         fn == adjointf && continue
         augmented_primalf !== nothing && fn === augmented_primalf && continue
         isempty(fn.blocks) && continue
+        # The derivative of a callee that later derivatives call at its address.
+        is_defined_shared_callee(fn) && continue
         fn.linkage = LLVM.Linkage.LinkerPrivate
     end
     # The same goes for the globals the module defines: their names come from counters that
@@ -9175,6 +9190,7 @@ function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module
     # Now invoke the JIT
     jit_dylib = JIT.add!(mod)
     adjoint_addr = JIT.lookup(jit_dylib, adjoint_name)
+    publish_defined_shared_callees!(mod, jit_dylib, job.world)
 
     adjoint_ptr = pointer(adjoint_addr)
     if adjoint_ptr === C_NULL
@@ -9316,7 +9332,10 @@ end
 # `cached_autodiff_without_tape_arena`).
 const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 
-uses_tape_arena(mod::LLVM.Module) = haskey(LLVM.functions(mod), "__enzyme_caller_tape_reserve")
+# A module that calls shared derivatives of its callees is compiled again for that as well:
+# an outer derivative cannot differentiate a call by address (`calls_shared_callees`).
+uses_tape_arena(mod::LLVM.Module) =
+    haskey(LLVM.functions(mod), "__enzyme_caller_tape_reserve") || calls_shared_callees(mod)
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()
@@ -9482,12 +9501,12 @@ locks of its own, held without blocking.
     if may_wait
         lock(cache_lock)
     elseif !trylock(cache_lock)
-        return compile_and_publish(job, key)
+        return compile_without_waiting(job, key)
     end
     try
         obj = compiled_result(key)
         obj === nothing || return obj
-        return compile_and_publish(job, key)
+        return may_wait ? compile_and_publish(job, key) : compile_without_waiting(job, key)
     finally
         unlock(cache_lock)
     end
@@ -9530,6 +9549,7 @@ function clear_caches!()
     empty!(inlined_derivative_records)
     unrecorded_derivative_calls[] = 0
     compiled_derivatives[] = 0
+    clear_shared_callees!()
     reset_retained_statistics!()
 
     # Which rules apply, memoized against the world the methods were read in.
@@ -10283,6 +10303,38 @@ function runtime_thunk_generator(world::UInt, source::Union{Method, LineNumberNo
 end
 
 # The body of the generators of `thunk` and `runtime_thunk`.
+"""
+    add_rule_edges!(edges, Mode)
+
+Add to `edges` what invalidates a derivative compiled in `Mode` when a rule or a declaration
+of inactivity is defined: `thunk`'s generator gives them to the code that holds the
+derivative, and a shared derivative of a callee is dropped with them (`track_validity`).
+"""
+function add_rule_edges!(edges::Vector{Any}, Mode::API.CDerivativeMode)::Vector{Any}
+    if Mode == API.DEM_ForwardMode
+        fwd_sig = Tuple{typeof(EnzymeRules.forward), <:EnzymeRules.FwdConfig, <:Enzyme.EnzymeCore.Annotation, Type{<:Enzyme.EnzymeCore.Annotation}, Vararg{Enzyme.EnzymeCore.Annotation}}
+        add_edge!(edges, fwd_sig)
+    else
+        rev_sig = Tuple{typeof(EnzymeRules.augmented_primal), <:EnzymeRules.RevConfig, <:Enzyme.EnzymeCore.Annotation, Type{<:Enzyme.EnzymeCore.Annotation}, Vararg{Enzyme.EnzymeCore.Annotation}}
+        add_edge!(edges, rev_sig)
+
+        rev_sig = Tuple{typeof(EnzymeRules.reverse), <:EnzymeRules.RevConfig, <:Enzyme.EnzymeCore.Annotation, Union{Type{<:Enzyme.EnzymeCore.Annotation}, Enzyme.EnzymeCore.Active}, Any, Vararg{Enzyme.EnzymeCore.Annotation}}
+        add_edge!(edges, rev_sig)
+    end
+
+    for gen_sig in (
+            Tuple{typeof(EnzymeRules.inactive), Vararg{Any}},
+            Tuple{typeof(EnzymeRules.inactive_noinl), Vararg{Any}},
+            Tuple{typeof(EnzymeRules.inactive_arg), Vararg{Any}},
+            Tuple{typeof(EnzymeRules.inactive_kwarg), Vararg{Any}},
+            Tuple{typeof(EnzymeRules.noalias), Vararg{Any}},
+            Tuple{typeof(EnzymeRules.inactive_type), Type},
+        )
+        add_edge!(edges, gen_sig)
+    end
+    return edges
+end
+
 function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting)
 
     slotnames = Core.svec(
@@ -10431,27 +10483,7 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
     end
 
 
-    if Mode == API.DEM_ForwardMode
-        fwd_sig = Tuple{typeof(EnzymeRules.forward), <:EnzymeRules.FwdConfig, <:Enzyme.EnzymeCore.Annotation, Type{<:Enzyme.EnzymeCore.Annotation}, Vararg{Enzyme.EnzymeCore.Annotation}}
-        add_edge!(edges, fwd_sig)
-    else
-        rev_sig = Tuple{typeof(EnzymeRules.augmented_primal), <:EnzymeRules.RevConfig, <:Enzyme.EnzymeCore.Annotation, Type{<:Enzyme.EnzymeCore.Annotation}, Vararg{Enzyme.EnzymeCore.Annotation}}
-        add_edge!(edges, rev_sig)
-
-        rev_sig = Tuple{typeof(EnzymeRules.reverse), <:EnzymeRules.RevConfig, <:Enzyme.EnzymeCore.Annotation, Union{Type{<:Enzyme.EnzymeCore.Annotation}, Enzyme.EnzymeCore.Active}, Any, Vararg{Enzyme.EnzymeCore.Annotation}}
-        add_edge!(edges, rev_sig)
-    end
-
-    for gen_sig in (
-            Tuple{typeof(EnzymeRules.inactive), Vararg{Any}},
-            Tuple{typeof(EnzymeRules.inactive_noinl), Vararg{Any}},
-            Tuple{typeof(EnzymeRules.inactive_arg), Vararg{Any}},
-            Tuple{typeof(EnzymeRules.inactive_kwarg), Vararg{Any}},
-            Tuple{typeof(EnzymeRules.noalias), Vararg{Any}},
-            Tuple{typeof(EnzymeRules.inactive_type), Type},
-        )
-        add_edge!(edges, gen_sig)
-    end
+    add_rule_edges!(edges, Mode)
 
     ci.edges = edges
     return ci
