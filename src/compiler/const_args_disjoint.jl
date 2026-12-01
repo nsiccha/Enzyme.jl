@@ -251,18 +251,21 @@ the flag, and the ordinary derivative needs no check.
 end
 
 # Addresses of derivatives compiled with `ConstArgsDisjoint` whose caching did not rely on it.
-# The set is replaced on each addition and never changed in place, so a call reads it without
+# The table is replaced on each addition and never changed in place, so a call reads it without
 # a lock. Enzyme's JIT never frees code, so an address names one derivative for the session.
+# The field holds a `Dict`, not a `Set`: Julia 1.10.12 stores an immutable that holds a
+# reference (`Set` wraps its `Dict`) inline in an `@atomic` field without the GC write barrier
+# (fixed in 1.10.13), so the collector freed the table while this field still pointed at it.
 mutable struct NoDisjointCheck
-    @atomic ptrs::Set{Ptr{Cvoid}}
+    @atomic ptrs::Dict{Ptr{Cvoid}, Nothing}
     const lock::ReentrantLock
 end
-const NO_DISJOINT_CHECK = NoDisjointCheck(Set{Ptr{Cvoid}}(), ReentrantLock())
+const NO_DISJOINT_CHECK = NoDisjointCheck(Dict{Ptr{Cvoid}, Nothing}(), ReentrantLock())
 
 function no_disjoint_check!(ptr::Ptr{Cvoid})
     @lock NO_DISJOINT_CHECK.lock begin
         ptrs = copy(@atomic :acquire NO_DISJOINT_CHECK.ptrs)
-        push!(ptrs, ptr)
+        ptrs[ptr] = nothing
         @atomic :release NO_DISJOINT_CHECK.ptrs = ptrs
     end
     return nothing
@@ -275,7 +278,7 @@ Whether a call of the derivative at `ptr`, compiled with `ConstArgsDisjoint`, is
 when [`const_args_disjoint`](@ref) holds for its arguments: unless libEnzyme reported that its
 caching did not rely on it. A derivative linked from a package image is checked.
 """
-@inline needs_disjoint_check(ptr::Ptr{Cvoid}) = !(ptr in (@atomic :acquire NO_DISJOINT_CHECK.ptrs))
+@inline needs_disjoint_check(ptr::Ptr{Cvoid}) = !haskey((@atomic :acquire NO_DISJOINT_CHECK.ptrs), ptr)
 
 EnzymeRules.inactive(::typeof(needs_disjoint_check), args...) = true
 

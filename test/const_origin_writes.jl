@@ -372,7 +372,7 @@ end
     # The same memory reached from both sides, directly or through references.
     @test !disjoint(f, Duplicated(u, du), Const((u,)))
     @test !disjoint(f, Const(X), Duplicated(vec(X), zeros(24)))
-    @test !disjoint(f, Const(X), Duplicated(view(X, :, 2), zeros(6)))
+    @test !disjoint(f, Const(X), Duplicated(view(X, :, 2), view(zero(X), :, 2)))
     @test !disjoint(f, Const(view(X, 2:3, 1)), Duplicated(X, zero(X)))
     @test !disjoint(f, Const(X), Duplicated((Ref(X),), (Ref(zero(X)),)))
     @test disjoint(f, Const(Ref(1.0)), Duplicated(Ref(1.0), Ref(0.0)))
@@ -396,6 +396,24 @@ end
         nested = Any[nested]
     end
     @test !disjoint(f, Const(nested), Duplicated(u, du))
+end
+
+# The table of derivatives that need no check survives collections while it grows. Julia
+# 1.10.12 lost the table when it was a `Set` in an `@atomic` field: the first addition after
+# a collection then segfaulted in `copy`, and writing a package image aborted in the GC.
+@testset "Derivatives that need no check stay recorded across collections" begin
+    # Low addresses, where no derivative's code can be.
+    addresses = [Ptr{Cvoid}(UInt(16) * i) for i in 1:4000]
+    for (i, ptr) in enumerate(addresses)
+        Enzyme.Compiler.no_disjoint_check!(ptr)
+        if i % 50 == 0
+            [Vector{Float64}(undef, 8) for _ in 1:2000]
+            GC.gc(false)
+        end
+    end
+    GC.gc(false)
+    @test !any(Enzyme.Compiler.needs_disjoint_check, addresses)
+    @test Enzyme.Compiler.needs_disjoint_check(Ptr{Cvoid}(UInt(8)))
 end
 
 # The shapes above whose matrix stays uncopied, called with a Const argument that
