@@ -7,6 +7,22 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The packed buffer of a ragged reverse cache grows only after libEnzyme has
+  checked that the new capacity fits in `PTRDIFF_MAX` bytes. The growth helper
+  received byte counts that its callers had formed without a check, and where
+  the capacity could not be doubled nothing bounded the size of the copy. C
+  lowered from a derivative showed this: GCC 15 printed two
+  `-Wstringop-overflow` warnings ("'memcpy' writing between
+  9223372036854775808 and 18446744073709551608 bytes") on a C++ model
+  differentiated through the `opt` plugin and lowered with llvm-cbe. The helper
+  now takes element counts and the element size. It traps where the new
+  capacity is too large and where `malloc` fails, as the caller tape arena
+  does, and only then forms the byte counts. The same model compiles with no
+  GCC warnings, and its values and gradients are bit-identical at 57 of 57
+  points. The checks run only when the buffer grows. Build `a7119af7` is
+  `dad5cdd1` plus this change. Repair `ragged_cache_growth_bounds`; lit test
+  `test/Enzyme/ReverseMode/ragged-cache-growth-bounds.ll` in libEnzyme.
+
 - Reverse mode compiles the derivative of a function declared `@noinline` once per
   process, and no longer once for every function that calls it. A derivative used to
   hold a derivative of its own for everything its function calls, so each of several

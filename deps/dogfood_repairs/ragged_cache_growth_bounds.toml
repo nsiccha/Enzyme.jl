@@ -1,0 +1,2 @@
+summary = "The packed buffer of a ragged reverse cache grows only after the new capacity is known to fit PTRDIFF_MAX bytes, and a failed malloc traps, so derivative code lowered to C (llvm-cbe, then GCC) no longer draws -Wstringop-overflow on the growth memcpy; the byte counts were formed unchecked by the callers, and gradients are unchanged"
+libenzyme_build = "a7119af7147f4e65aa2f1825b4ff16253f2f2881"
