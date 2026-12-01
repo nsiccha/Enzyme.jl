@@ -398,6 +398,25 @@ end
     @test !disjoint(f, Const(nested), Duplicated(u, du))
 end
 
+# The check before each call compares the arrays' byte ranges in code generated for the
+# argument types, without allocating, when all memory is arrays of plain values.
+plain_check(f, u, du, X, cs) =
+    Enzyme.Compiler.const_args_disjoint(f, Duplicated(u, du), Const(X), map(Const, cs)...)
+
+@testset "The check allocates nothing for arrays of plain values" begin
+    X = [sin(0.37i + 1.3j) for i in 1:6, j in 1:4]
+    u = collect(1.0:4.0)
+    du = zero(u)
+    cs = Tuple([0.1i, 0.2i] for i in 1:3)
+    f = Const(cow_direct)
+    @test plain_check(f, u, du, X, cs)
+    @test !plain_check(f, u, du, X, (cs..., u))
+    @test (@allocated plain_check(f, u, du, X, cs)) == 0
+    @test Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const((X, view(X, :, 1)))))
+    @test !Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const(Ref(1.0))))
+    @test !Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const([u])))
+end
+
 # The table of derivatives that need no check survives collections while it grows. Julia
 # 1.10.12 lost the table when it was a `Set` in an `@atomic` field: the first addition after
 # a collection then segfaulted in `copy`, and writing a package image aborted in the GC.

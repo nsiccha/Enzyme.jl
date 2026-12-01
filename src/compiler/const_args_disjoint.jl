@@ -34,6 +34,8 @@ raw pointer, a `Task`, or a value nested more than `DISJOINT_WALK_MAX_DEPTH` lev
 the answer `false`, as does any overlap.
 """
 function const_args_disjoint(f::Annotation, args::Vararg{Annotation, N}) where {N}
+    # `args` is passed whole: a call that splats more than 32 values is not inferred.
+    plain_annotations(f, args) && return plain_args_disjoint(f, args)
     others = DisjointWalk()
     walk_others!(others, f)
     walk_others!(others, args)
@@ -119,6 +121,115 @@ end
 # `const_args_disjoint_candidate`, which calls it: a generator runs in the world of its own
 # definition and sees no method defined after it.
 holds_memory(@nospecialize(T)) = !isbitstype(T) || holds_refs(T)
+
+# Arguments whose memory is the data of arrays of plain values (no references), reached through
+# immutable values only: tuples, named tuples, views, reshapes, closures. Which arrays a value of
+# such a type reaches is known from its type, so the check compares their byte ranges pairwise in
+# code generated for the argument types, without allocating (`plain_args_disjoint`). Anything
+# else (a mutable object, an array of references, an abstract field) takes the walk below.
+
+@static if VERSION >= v"1.11"
+    plain_array_type(@nospecialize(T)) = T <: Union{Array, Memory}
+else
+    plain_array_type(@nospecialize(T)) = T <: Array
+end
+
+# Whether all memory reachable from a value of type `T` is plain-array data, as above.
+function plain_memory(@nospecialize(T))
+    isconcretetype(T) || return false
+    isbitstype(T) && return !holds_refs(T)
+    if plain_array_type(T)
+        E = eltype(T)
+        return isbitstype(E) && !holds_refs(E)
+    end
+    ismutabletype(T) && return false
+    for i in 1:fieldcount(T)
+        plain_memory(fieldtype(T, i)) || return false
+    end
+    return true
+end
+
+# Push onto `leaves` one expression per array reachable from `ex`, a value of type `T` for which
+# `plain_memory` holds; each evaluates to the byte range of that array's data (`plain_range`).
+# A field that holds a reference may be undefined in an immutable value: its arrays then count
+# as empty.
+function plain_leaves!(leaves::Vector{Any}, ex, @nospecialize(T))
+    if plain_array_type(T)
+        push!(leaves, :(plain_range($ex)))
+    elseif !isbitstype(T)
+        for i in 1:fieldcount(T)
+            FT = fieldtype(T, i)
+            isbitstype(FT) && continue
+            nested = Any[]
+            plain_leaves!(nested, :(getfield($ex, $i)), FT)
+            for leaf in nested
+                push!(leaves, :(isdefined($ex, $i) ? $leaf : (UInt(0), UInt(0))))
+            end
+        end
+    end
+    return leaves
+end
+
+# The leaves of the `Const` annotations among `types` and of the others, as `plain_leaves!`
+# builds them for `values` (expressions of the annotations).
+function plain_annotation_leaves(values, types)
+    consts = Any[]
+    others = Any[]
+    for (v, A) in zip(values, types)
+        plain_leaves!(A <: Const ? consts : others, :($v.val), eltype(A))
+    end
+    return consts, others
+end
+
+# More comparisons than this generate too much code; such calls take the walk.
+const PLAIN_DISJOINT_MAX_PAIRS = 4096
+
+@generated function plain_annotations(f::Annotation, args::Tuple)
+    types = (f, args.parameters...)
+    all(A -> plain_memory(eltype(A)), types) || return false
+    values = (:f, (:(getfield(args, $i)) for i in eachindex(args.parameters))...)
+    consts, others = plain_annotation_leaves(values, types)
+    return length(consts) * length(others) <= PLAIN_DISJOINT_MAX_PAIRS
+end
+
+@static if VERSION >= v"1.11"
+    @inline function plain_range(m::Memory)
+        d = UInt(pointer(m))
+        return isempty(m) ? (d, d) : (d, d + UInt(sizeof(m)))
+    end
+    # The whole memory the array uses, not only the part its elements span.
+    @inline plain_range(a::Array) = plain_range(a.ref.mem)
+else
+    @inline function plain_range(a::Array)
+        d = UInt(pointer(a))
+        return isempty(a) ? (d, d) : (d, d + UInt(length(a) * Base.elsize(a)))
+    end
+end
+
+@inline ranges_overlap(a::Tuple{UInt, UInt}, b::Tuple{UInt, UInt}) =
+    a[1] < a[2] && b[1] < b[2] && a[1] < b[2] && b[1] < a[2]
+
+# `const_args_disjoint` for arguments that `plain_annotations` accepts.
+@generated function plain_args_disjoint(f::Annotation, args::Tuple)
+    values = (:f, (:(getfield(args, $i)) for i in eachindex(args.parameters))...)
+    consts, others = plain_annotation_leaves(values, (f, args.parameters...))
+    body = Expr(:block)
+    names = Symbol[]
+    for leaf in others
+        name = gensym(:other)
+        push!(names, name)
+        push!(body.args, :($name = $leaf))
+    end
+    for leaf in consts
+        name = gensym(:const)
+        push!(body.args, :($name = $leaf))
+        for other in names
+            push!(body.args, :(ranges_overlap($name, $other) && return false))
+        end
+    end
+    push!(body.args, :(return true))
+    return body
+end
 
 @inline walk!(w::DisjointWalk, x) = (w.unknown || walk_value!(w, x); nothing)
 
