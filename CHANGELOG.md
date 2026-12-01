@@ -25,10 +25,135 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   handler gives `Const` data a shadow, such as `flag ? h.b : z` merging a vector
   of `Const(h)` with a `Duplicated` one: a write through the merge can land in
   `h`'s memory although the arguments are disjoint, so Enzyme.jl compiles the
-  ordinary derivative in its place. libEnzyme build `cb32abec` takes the rule only in a
-  module that carries the flag `enzyme_const_args_disjoint`, which Enzyme.jl
-  sets for these derivatives; `Enzyme.has_dogfood_repair(:const_origin_writes)`
-  reads `true` again.
+  ordinary derivative in its place. libEnzyme build `8c5647cd` (`aca9f597`
+  plus the rule) takes the rule only in a module that carries the flag
+  `enzyme_const_args_disjoint`, which Enzyme.jl sets for these derivatives;
+  `Enzyme.has_dogfood_repair(:const_origin_writes)` reads `true` again.
+- libEnzyme's `-enzyme-max-cache` option sizes the reverse caches of a loop
+  whose exact trip count is unknown from the smallest of its exits' counts. A
+  counted loop that also leaves through an error return or an index check has
+  no exact count, so without the option its caches grow by `realloc` as it runs,
+  on every entry of the loop: a C++ Gaussian-process model differentiated
+  through the `opt` plugin made 2,370 `realloc` calls per gradient, 1,188 of
+  them for three caches of a 16-term inner loop, each grown four times in each
+  of 99 rows. The option sizes such caches
+  once from an upper bound on the count, but took the largest of the exits'
+  counts: an index check bounded a row by the whole array, and an exit that is
+  never taken has a count of -1, for which the cache was allocated with
+  `malloc(0)` and then overrun, so the same model segfaulted. libEnzyme build
+  `62d62215` is `94b786e4` plus the fix: the bound is the sequential minimum of
+  the exits' counts, as ScalarEvolution's symbolic maximum trip count is, and a
+  loop with no usable bound keeps growing its caches. With the option that
+  model's gradient makes 9 `realloc` and 106 `malloc` calls where it made 2,370
+  and 20, and returns the same gradient bit for bit. Without the option nothing
+  changes, and Enzyme.jl does not set it.
+  `Enzyme.has_dogfood_repair(:max_cache_tightest_exit)` reports it; the test is
+  libEnzyme's `ReverseMode/loop_max_cache_tightest_exit.ll`.
+- C and C++ code differentiated through libEnzyme's clang or `opt` plugin no
+  longer stops with `cannot handle unknown binary operator` at integer
+  arithmetic with the length of an empty array. A container factory returns
+  `{ data, length }`, and a caller that builds an empty array passes it a
+  literal 0 length. Type analysis types an integer 0 `Anything`, since it may
+  be a null pointer or the bits of `0.0`, and `Anything` absorbs every later
+  fact, so the length came back from the call as `Anything`. Taken out of the
+  active `{ data, length }`, it could then be a pointer as far as activity
+  analysis could tell, and static Reverse refused the subtraction that turns
+  the length into a read index, such as `sub i64 %937, %iv103`, in a log
+  density written in portable C++. libEnzyme build `0b9a5f0e` is `94b786e4`
+  plus the fix. An integer return or argument already becomes an integer when
+  every use of it must remain one; an integer field of an aggregate that a
+  call returns or an argument receives now does too, when the aggregate is
+  only taken apart. For such a value that crosses a call, the index of a GEP
+  without `inbounds`, which LLVM emits for a 1-based read through a hoisted
+  `data - 1`, counts as such a use when the GEP's base is an object, not
+  null or an integer cast to a pointer.
+  Upstream libEnzyme `main` refuses the same code.
+  `Enzyme.has_dogfood_repair(:aggregate_integer_fields)` reports it.
+- With runtime activity (`set_runtime_activity`), Reverse mode no longer changes a
+  `Const` struct that a function Julia does not inline writes into, and no longer
+  reads the value stored there as a derivative. It took a struct that is `Const`
+  on one path and new on another (`target = fresh ? Cell(0.0) : cell`), a callee
+  that only assigns a field of it (`cell.value = x[1]^2`), and a caller that
+  compares the field it reads back. On the `Const` path the gradient came out as the
+  stored value times the later derivative (54 at `x[1] = 3`) and the field was
+  left at zero, without an error. Runtime activity treats what is stored into
+  `Const` memory as inactive, so that path now contributes no derivative and the
+  field keeps the value the function stored. Static activity gives the written
+  struct a shadow of its own and returned the whole derivative (18) before and
+  after.
+
+  Under runtime activity the reverse of a function compares a pointer argument
+  with its shadow to see whether the memory is active. The caller passed no primal
+  for an argument the callee only writes through, so that comparison ran against
+  an undefined value: the address of `nothing` for a Julia object, which always
+  compared as active. libEnzyme build `35d8eb9f` is `563f9e22` plus the fix: the
+  reverse call gets the primal pointer wherever the callee may compare it, and the
+  reverse pass keeps that pointer. For a buffer on the stack the undefined value
+  is LLVM's `undef`. Julia's own optimization left that comparison alone, but C
+  and C++ code differentiated with the same library through the clang or opt
+  plugin lost the derivative of everything a callee returned through a pointer
+  once the module was optimized after differentiation, and a larger program freed
+  memory twice.
+  `Enzyme.has_dogfood_repair(:runtime_activity_writeonly_arguments)` reports it,
+  and `test/runtime_activity_writeonly_arguments.jl` is its test.
+- C and C++ code differentiated through libEnzyme's clang or `opt` plugin keeps
+  the data of an `enzyme_const` argument unchanged when a pointer to it sits in
+  memory beside active pointers, as in a C++ lambda that captures by reference.
+  Activity is decided per argument, so a function that receives such a closure
+  treats every pointer in it as active, and without runtime activity libEnzyme
+  used the constant data as its own derivative storage. Static Reverse returned
+  the right gradient and added derivatives into the constant data: a log
+  density written in portable C++ came back with a constant probability vector
+  `[0, 0.2, 0.5, 0.3]` changed to `[0, 1.869, 0.624, -1.020]`, and its next
+  value was `-258.17` where `-29.27` is right. Static Forward read the constant
+  data as its own tangent. libEnzyme build `952fea4f` changes two things in the
+  plugin. Julia code, for which Enzyme.jl handles these cases itself, is
+  compiled as before.
+  - A request that meets such a pointer is differentiated again from copies of
+    its functions in which the slots that only ever hold data of `enzyme_const`
+    arguments are proven and marked: stack and heap memory allocated in the
+    differentiated code whose every read and write is seen. Loads from those
+    slots are inactive and nothing is written through them. A request that
+    meets no such pointer is compiled exactly as before.
+  - Where that is not proven and the pointer leads to data of an
+    `enzyme_const` argument of the request, the plugin stops with an error
+    where it printed a warning and went on. `-enzyme-mixed-activity-error=0`
+    gives the warning back. Other mismatches stay warnings. Upstream libEnzyme
+    warns in every case.
+  `Enzyme.has_dogfood_repair(:constant_argument_slots)` reports it.
+- A local that a branch fills with a float on one side and an integer on the
+  other, and that is then converted to one float type, differentiates in
+  Forward and Reverse instead of raising `IllegalTypeAnalysisException`:
+
+  ```julia
+  y::Float64 = active[i] ? sqrt(xs[i]) : 0   # also convert(Float64, c ? 2 : exp(x))
+  ```
+
+  Julia keeps both values in one payload, and the conversion reads it as an
+  integer and as a float, each behind a select on the branch's own condition.
+  Each read now takes the payload of its own outcome before type analysis runs
+  (`src/compiler/conditioned_selects.jl`):
+  - A payload merged from the edges of one branch is read one outcome at a
+    time. Until now only a closed diamond of two single blocks was recognized,
+    and only where the selected value was still available after the merge. For
+    a number that is read as both an integer and a float, one side may now jump
+    straight to the merge, and an arm may hold calls, loops, branches of its
+    own and exits that never return, and may reach the merge on several edges:
+    the dominator tree proves that only its branch edge enters it. A selected
+    value that its arm computes, such as a call's result or a loaded number, is
+    read through a PHI that carries only that outcome's edges. Every other
+    merge is treated as before.
+  - A constant side is folded to the number it stands for. LLVM 18 and later
+    (Julia 1.12 and 1.13) carry the integer as the `double` constant with its
+    bits.
+  - Where both sides read an array (`c ? xs[i] : counts[i]`), LLVM loads the
+    payload through a select of the two addresses. That load goes back on a
+    branch, one load per side, when reads prove both outcomes.
+  `Enzyme.has_dogfood_repair(:branch_union_payloads)` reports it. Not covered:
+  on Julia 1.12 and 1.13, a `Float32` constant beside a `Float64` inside a loop
+  (`y::Float64 = c ? exp(x) : 1.5f0`) still fails, now with `EnzymeNoTypeError`;
+  on Julia 1.12 under `--check-bounds=yes`, two array reads
+  (`c ? xs[i] : counts[i]`) still raise `IllegalTypeAnalysisException`.
 - An unannotated callable that holds a matrix and multiplies by it twice,
   as in `z = h.A * u; ...; h.A' * w`, differentiates again instead of raising
   `EnzymeMutabilityException` at LinearAlgebra's `gemv!`. Two repairs of the
@@ -48,6 +173,65 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     module's own size (at least 10 000 instructions) keep the throw before the
     call.
   `Enzyme.has_dogfood_repair(:readonly_callee_copies)` reports both.
+- Reverse gradients are right for a loop in which a later iteration overwrites
+  an array element that an earlier iteration read, as in
+
+  ```julia
+  function shifted!(a, q)
+      s = 0.0
+      for i in 2:length(a)
+          x = a[i]
+          s += x * x * q
+          a[i - 1] = 0.0
+      end
+      return s
+  end
+  ```
+
+  To decide whether the reverse pass may read the array again instead of
+  keeping what the forward pass read, libEnzyme compared the store's and the
+  load's address within one iteration, where they never overlap. The reverse
+  pass then read the elements after the loop had cleared them: with
+  `a = [1.5, 0.7, -1.2, 2.0, 0.9]` and `q = 0.8`, Reverse returned
+  `[0, 0, 0, 0, 1.44]` for the gradient in `a` where `[0, 1.12, -1.92, 3.2, 1.44]`
+  is right, without an error. Registered Enzyme 0.13.221 returns the same on
+  Julia 1.10. libEnzyme build `28b9c67f` carries upstream's pull request
+  [EnzymeAD/Enzyme#3589](https://github.com/EnzymeAD/Enzyme/pull/3589), which
+  asks about the whole array whenever both addresses change from one iteration
+  to the next. It also takes over the check that build `563f9e22` had added for
+  the entry below, so for this check the line carries upstream's code and none
+  of its own.
+  `Enzyme.has_dogfood_repair(:cross_iteration_overwrites)` reports it, and
+  `test/cross_iteration_overwrites.jl` is the canary.
+- Reverse gradients are right for a loop that fills an array from its own earlier
+  elements, as in `a[i] = a[i - 1] * q`, where the array is overwritten or freed
+  afterwards. To cache what such a loop reads, libEnzyme can copy the whole range
+  with one `memcpy` ahead of the loop. That copy holds the array as it was before
+  the loop, and libEnzyme made it although each iteration stores what the next
+  one loads: its check compared the two addresses within one iteration, where
+  they never overlap. Every derivative term that passed through an element the
+  loop had computed was lost, without an error. On Julia 1.10, 1.12 and 1.13
+
+  ```julia
+  function running!(a, q)
+      s = 0.0
+      for i in 2:length(a)
+          a[i] = a[i - 1] * q
+          s += a[i] * a[i]
+      end
+      a[1] = 1.0
+      return s
+  end
+  ```
+
+  with `a = [1.5, 0, 0, 0]` and `q = 0.8` returned a derivative of 3.6 with
+  respect to `q` where 12.63168 is right; registered Enzyme 0.13.221 returns the
+  same on Julia 1.10. The same recurrence in C++ behind a bounds-checked
+  accessor lost its derivatives too. libEnzyme build `563f9e22` checks the
+  loop's writes against the whole array the load reads from. A loop that writes
+  other arrays, or another type, keeps the single copy.
+  `Enzyme.has_dogfood_repair(:memcpy_cache_recurrence)` reports it, and
+  `test/memcpy_cache_recurrence.jl` is the canary.
 - Reverse gradients are right again when a `Const` argument holds a reference
   to a buffer the function writes later, as when bound data and a `Duplicated`
   scratch buffer share an array. Since libEnzyme `1d733454` the reverse pass

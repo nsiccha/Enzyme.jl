@@ -1,0 +1,2 @@
+summary = "The clang and opt plugins keep the data of an enzyme_const argument unchanged when a pointer to it sits in memory beside active pointers (a C++ lambda that captures by reference): static Reverse added derivatives into the constant data and static Forward read it as its own tangent; where the proof does not reach, the plugin stops with an error"
+libenzyme_build = "952fea4f5fd736bd1093cd3781d4f393fc1012b6"

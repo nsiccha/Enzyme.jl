@@ -1,0 +1,2 @@
+summary = "A local that a branch fills with a float on one side and an integer on the other, converted to one float type (`y::Float64 = c ? sqrt(x) : 0`), differentiates: each read of the union's payload takes the value of its own outcome, for a payload merged from the edges of one branch and for one loaded through a select of two addresses"
+tests = ["test/branch_union_payloads.jl"]
