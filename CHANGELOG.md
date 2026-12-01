@@ -7,6 +7,34 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- libEnzyme writes the same derivative IR every time it differentiates the same
+  input. Before, the order of a split derivative's reverse code, the numbering
+  of its branch caches, the choice between caching and recomputing a value, and
+  some names and metadata followed where the allocator happened to put
+  instructions, blocks and types, so the C++ plugin wrote a different module on
+  every run of `opt` (five runs, five hashes, for ReactiveKernels' static
+  Gaussian-process model) and a package could not check a regenerated
+  derivative against a committed one by its hash. libEnzyme build `71799732` is
+  `a7119af7` plus six commits and a test: the reverse pass restores its caches in program
+  order (`restoreCache`); a cached branch numbers its targets, picks the forward
+  terminator it replays and emits its stores in block order
+  (`branchToCorrespondingTarget`); `minCut` orders its graph by program
+  position; the `enzyme_fromstack` marker records the moved slot's type as a
+  `poison` value of that type instead of the type's address, which also no
+  longer names a dead object when a written module is differentiated again; a
+  custom exponential allocator is named by its type; and an erased cache's
+  invariant groups are forgotten, so a later cache at the same address does not
+  inherit them.
+  Build `71799732` is the same patch as `f7d12dec`, cut on `6290f193`; a measurement that names `f7d12dec` ran on that cut.
+  The model's derivative now hashes the same under 10 runs,
+  6 stack positions and 9 heap layouts, and its library returns bit-identical
+  values and gradients at all 48 fixture/cut pairs. Two kinds of difference
+  remain: the `enzyme_sret` attribute still holds a type's address (derivatives
+  of functions that return through `sret`), and two Julia runtime-activity
+  inputs of libEnzyme's tests still depend on absolute addresses.
+  `deps/dogfood-libenzyme/check-heap-order.sh` runs an input under four heap
+  layouts and reports what differs. `Enzyme.has_dogfood_repair(:deterministic_derivative_ir)`
+  reports the repair; the test is libEnzyme's `ReverseMode/fromstack-slot-type.ll`.
 - The packed buffer of a ragged reverse cache grows only after libEnzyme has
   checked that the new capacity fits in `PTRDIFF_MAX` bytes. The growth helper
   received byte counts that its callers had formed without a check, and where
