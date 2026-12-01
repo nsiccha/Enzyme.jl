@@ -33,9 +33,19 @@ share data (`vec`, `reshape`, views and `unsafe_wrap` of the same memory) overla
 raw pointer, a `Task`, or a value nested more than `DISJOINT_WALK_MAX_DEPTH` levels deep makes
 the answer `false`, as does any overlap.
 """
-function const_args_disjoint(f::Annotation, args::Vararg{Annotation, N}) where {N}
-    # `args` is passed whole: a call that splats more than 32 values is not inferred.
+const_args_disjoint(f::Annotation, args::Vararg{Annotation, N}) where {N} =
+    const_args_disjoint(f, args)
+
+# `autodiff` calls this method, inlined. For arguments that `plain_annotations` accepts it reads
+# them field by field; a call that took `args` whole would make the caller build the tuple on the
+# heap on every call. `args` is passed on whole only to the walk (a call that splats more than 32
+# values is not inferred).
+@inline function const_args_disjoint(f::Annotation, args::Tuple{Vararg{Annotation}})
     plain_annotations(f, args) && return plain_args_disjoint(f, args)
+    return walk_args_disjoint(f, args)
+end
+
+@noinline function walk_args_disjoint(f::Annotation, args::Tuple{Vararg{Annotation}})
     others = DisjointWalk()
     walk_others!(others, f)
     walk_others!(others, args)
@@ -183,6 +193,8 @@ end
 
 # More comparisons than this generate too much code; such calls take the walk.
 const PLAIN_DISJOINT_MAX_PAIRS = 4096
+# Up to this many comparisons, the comparison is inlined into its caller.
+const PLAIN_DISJOINT_INLINE_PAIRS = 256
 
 @generated function plain_annotations(f::Annotation, args::Tuple)
     types = (f, args.parameters...)
@@ -214,6 +226,8 @@ end
     values = (:f, (:(getfield(args, $i)) for i in eachindex(args.parameters))...)
     consts, others = plain_annotation_leaves(values, (f, args.parameters...))
     body = Expr(:block)
+    # Inlined into `autodiff` unless the comparisons are many (see `const_args_disjoint`).
+    length(consts) * length(others) <= PLAIN_DISJOINT_INLINE_PAIRS && push!(body.args, Expr(:meta, :inline))
     names = Symbol[]
     for leaf in others
         name = gensym(:other)
