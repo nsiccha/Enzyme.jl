@@ -1,0 +1,2 @@
+summary = "libEnzyme writes the same derivative IR on every run for the same input: the reverse pass of a split derivative restores its caches, numbers the targets of its branch caches, takes its minimum cut and names its custom allocators in program order or by type instead of by heap address, records a moved stack slot's type as a value instead of its address, and forgets the invariant groups of an erased cache"
+libenzyme_build = "ec839b104fd7cc93ff414d49b7d8c8f243338afd"
