@@ -27,6 +27,35 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   changes, and Enzyme.jl does not set it.
   `Enzyme.has_dogfood_repair(:max_cache_tightest_exit)` reports it; the test is
   libEnzyme's `ReverseMode/loop_max_cache_tightest_exit.ll`.
+- In a loop nest, a loop whose trip count is only known when it exits appends
+  its reverse caches to one growing buffer for the nest. Such a loop (a `while`,
+  a loop with a `break`, a counted C or C++ loop that can also leave through an
+  error return) used to grow one buffer per cached value with `realloc` as it
+  ran, and again on every entry: inside another loop that is one chain of
+  `realloc` calls per cached value and per outer iteration. libEnzyme build
+  `6290f193` is `aca9f597` plus the change. Each entry of such a loop records
+  where it starts in the nest's buffer and reserves room for one more iteration
+  with a single comparison; the buffer doubles when it is full, so its size
+  follows the iterations that ran, whichever exit the loop takes. When the
+  outermost loop of the nest has no trip count either, the cache's table keeps a
+  fixed size, so the tape of a split derivative still carries one address.
+  Stores of the forward pass into the packed caches of any nest no longer read
+  their position back from the table. Without any option, the C++
+  Gaussian-process model of the `-enzyme-max-cache` entry makes 328 `realloc`
+  and 98 `malloc` calls per gradient where it made 2,370 and 20, returns the
+  same gradient bit for bit, and takes 29 µs where it took 62 µs (medians on a
+  shared host; 16 µs with `-enzyme-max-cache`). The `realloc` calls that remain
+  belong to caches of the outermost loop alone, which grow with the logarithm
+  of its trip count. A loop over 100 rows that scans up to n entries per row
+  and leaves after ten requests 18 KB per gradient where it requested 25.8 KB,
+  at n = 1,000 and at n = 100,000. Nests of a single loop, caches of pointers
+  and OpenMP worksharing loops are unchanged.
+  `Enzyme.API.EnzymeSetCLBool(:EnzymePackDynamicCaches, false)` before the first
+  derivative (`-enzyme-pack-dynamic-caches=0` for the plugins) restores the
+  previous caches for a comparison.
+  `Enzyme.has_dogfood_repair(:packed_dynamic_caches)` reports it; the tests are
+  `test/packed_dynamic_caches.jl` and libEnzyme's
+  `ReverseMode/packed-dynamic-*.ll`.
 - C and C++ code differentiated through libEnzyme's clang or `opt` plugin no
   longer stops with `cannot handle unknown binary operator` at integer
   arithmetic with the length of an empty array. A container factory returns
