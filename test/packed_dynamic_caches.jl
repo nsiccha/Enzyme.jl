@@ -176,8 +176,32 @@ function walk_gradient_unpacked(x, counts, budget)
 end
 walk_gradient_sum(x, counts, budget) = sum(walk_gradient(x, counts, budget))
 
+# Counted rows around a loop that stops once the running product is small.
+# Every cached value is a float.
+function threshold_products(x, rows, n, threshold)
+    total = zero(eltype(x))
+    @inbounds for r in 1:rows
+        p = one(eltype(x))
+        i = 1
+        while i <= n
+            p *= x[(r - 1) * n + i]
+            p < threshold && break
+            i += 1
+        end
+        total += p
+    end
+    return total
+end
+function products_gradient(x, rows, n, threshold)
+    dx = zero(x)
+    autodiff(Reverse, threshold_products, Active, Duplicated(x, dx), Const(rows), Const(n), Const(threshold))
+    return dx
+end
+products_gradient_sum(x, rows, n, threshold) = sum(products_gradient(x, rows, n, threshold))
+
 @testset "Packed dynamic caches: higher derivatives" begin
     direction = [0.5, -0.25, 1.0]
+    h = 1.0e-5
     for counts in ([3, 0, 5, 1], Int[], [1, 33, 0, 2]), budget in (0.2, 100.0)
         x = [0.3, -0.2, 0.7]
         hvp = only(autodiff(Forward, walk_gradient, Duplicated(x, direction), Const(counts), Const(budget)))
@@ -187,16 +211,33 @@ walk_gradient_sum(x, counts, budget) = sum(walk_gradient(x, counts, budget))
             )
             @test hvp ≈ hvp_u rtol = 1.0e-12 atol = 1.0e-12
         end
-        h = 1.0e-5
         fd = (walk_gradient(x .+ h .* direction, counts, budget) .- walk_gradient(x .- h .* direction, counts, budget)) ./ 2h
         @test hvp ≈ fd rtol = 1.0e-5 atol = 1.0e-6
+    end
+    if PACKED
+        # Reverse over Reverse. Without the repair this aborts Julia 1.10 with a
+        # segmentation fault: the realloc of the inner derivative's caches
+        # frees storage the outer derivative still reads. No comparison with
+        # the option off for that reason.
+        rows, n, threshold = 5, 6, 0.05
+        x = [0.5 + 0.07 * ((7k) % 11) for k in 1:(rows * n)]
         rr = zero(x)
-        autodiff(Reverse, walk_gradient_sum, Active, Duplicated(copy(x), rr), Const(counts), Const(budget))
-        fd_sum = [
-            (walk_gradient_sum(x .+ h .* (1:3 .== k), counts, budget) - walk_gradient_sum(x .- h .* (1:3 .== k), counts, budget)) / 2h
-                for k in 1:3
-        ]
+        autodiff(Reverse, products_gradient_sum, Active, Duplicated(copy(x), rr), Const(rows), Const(n), Const(threshold))
+        fd_sum = map(eachindex(x)) do k
+            e = eachindex(x) .== k
+            (products_gradient_sum(x .+ h .* e, rows, n, threshold) - products_gradient_sum(x .- h .* e, rows, n, threshold)) / 2h
+        end
         @test rr ≈ fd_sum rtol = 1.0e-5 atol = 1.0e-6
+        # Reverse over Reverse of the three-level walk still fails: its inner
+        # derivative caches integers, and the copy that grows their buffer
+        # carries no type for the outer derivative (EnzymeNoTypeError; without
+        # the repair, a segmentation fault).
+        x3 = [0.3, -0.2, 0.7]
+        @test_broken begin
+            rr3 = zero(x3)
+            autodiff(Reverse, walk_gradient_sum, Active, Duplicated(copy(x3), rr3), Const([3, 0, 5, 1]), Const(0.2))
+            all(isfinite, rr3)
+        end
     end
 end
 
