@@ -1,0 +1,2 @@
+summary = "A C or C++ custom reverse pass registered with __enzyme_register_gradient is accepted when it returns its gradients through an sret pointer or in any form its target's C ABI returns a struct of them (vectors, arrays, structs of other name, integers holding their bytes), and with a constant floating-point argument the reverse pass Enzyme builds from it returns only the active arguments' gradients, in order; a return whose bytes do not hold the gradients is refused with an error naming both types"
+libenzyme_build = "1150858cc821f2b4268ca0a70bc3c5ed25c09bd7"

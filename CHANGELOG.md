@@ -7,6 +7,40 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- C and C++ custom rules registered with `__enzyme_register_gradient_<f>`
+  failed in four shapes the rule code is written for. libEnzyme build
+  `1150858c` is `71799732` plus three commits that repair them. Enzyme.jl does
+  not register custom rules this way, so Julia code compiles as before.
+  `Enzyme.has_dogfood_repair(:custom_reverse_abi)` and
+  `Enzyme.has_dogfood_repair(:custom_rule_split_constants)` report them; the
+  tests are libEnzyme's `ReverseMode/custom-reverse-abi.ll`,
+  `ReverseMode/custom-reverse-bad-return.ll` and
+  `ReverseMode/custom-augment-const-split.ll`.
+  - A custom reverse pass returns one gradient per active by-value argument
+    as a struct, which its target's C ABI returns in its own form. libEnzyme
+    accepted only a struct of exactly the gradients' types. Three doubles come
+    back through an `sret` pointer on x86-64 and were refused as a bad function
+    type; two floats come back as `<2 x float>` on x86-64 and aborted the
+    plugin on the assertion `illegal type for reverse`. An `sret` reverse pass
+    is now wrapped as an augmented forward pass already was, a return that
+    holds the gradients' bytes as the C ABI lays out the struct (vectors,
+    arrays, structs of other name, integers) is read back field by field, and
+    one that does not is refused with an error naming both types.
+  - With a constant floating-point argument, the reverse pass Enzyme builds
+    from the registered one returned every argument's gradient: LLVM's verifier
+    rejected the module (`Function return type does not match operand type of
+    return inst!`), and where the constant came before an active argument an
+    assertion fired, or, without assertions, the active argument received the
+    constant's gradient. Only the active arguments' gradients are returned now,
+    in order.
+  - A rule called with a constant argument inside a function that Enzyme
+    differentiates as an augmented forward pass and a separate reverse pass
+    (one that writes through a pointer argument and whose result its caller
+    reads, as a C export returning a status does) aborted on the assertion
+    `argsInverted[i] == DIFFE_TYPE::DUP_NONEED`: the reverse pass compared the
+    call's constant with the activity the augmented forward pass had given the
+    wrapped rule. It keeps the constant now and wraps the reverse pass the same
+    way, as combined mode did.
 - libEnzyme writes the same derivative IR every time it differentiates the same
   input. Before, the order of a split derivative's reverse code, the numbering
   of its branch caches, the choice between caching and recomputing a value, and
