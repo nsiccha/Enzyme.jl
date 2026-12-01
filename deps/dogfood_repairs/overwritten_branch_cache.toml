@@ -1,3 +1,3 @@
 summary = "The cache that records which of several merging paths a loop iteration took carries no invariant group when one iteration can store into a slot more than once (a block that either jumps to the merge or goes on to a later arm); with the group LLVM could replace the reverse pass's load by the first store once loop unrolling peeled the first reverse iteration off, and static Reverse lost that iteration's derivative without an error, for odd iteration counts on CPUs whose cost model unrolls the loop"
-libenzyme_build = "0b02a24c01ec74f0a9252bbdcbd111b6b25fda81"
+libenzyme_build = "7eda089c5f91fb78549b95ff5f103874fddb4ece"
 tests = ["test/overwritten_branch_cache.jl"]
