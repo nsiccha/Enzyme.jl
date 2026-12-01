@@ -696,8 +696,10 @@ end
 # Whether every use of `val`, a pointer read from a constant field (or derived
 # from one), stays away from active data: a load or store through it, a store
 # into a constant field, a comparison, an argument of an internal function whose
-# parameter is used likewise, or a `nocapture` argument of a call libEnzyme never
-# differentiates (`inactive_call_arguments`). A phi or select that also merges active data
+# parameter is used likewise, a `nocapture` argument of a call libEnzyme never
+# differentiates (`inactive_call_arguments`), an operand of `GC.@preserve`, or a
+# `nocapture` `readonly` argument of a BLAS routine (`blas_read_arguments`), the
+# data pointer `pointer_from_objref` leads to. A phi or select that also merges active data
 # must be one `split_constant_merges!` splits. Anything else would merge the
 # pointer with active data where it has no shadow, so the mixed-activity handler
 # would copy the whole array there, possibly in a loop, while without the tag one
@@ -825,6 +827,29 @@ function inactive_call_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Va
     return found
 end
 
+# Whether every argument position of `call` that receives `val` is a `nocapture`
+# and `readonly` (or `readnone`) parameter of a BLAS or LAPACK routine that
+# libEnzyme differentiates itself (`API.supports_blas_library_call`), as the data
+# pointers `dot` hands to `cblas_ddot64_` and `gemv!` to `dgemv_64_`. A BLAS array
+# argument points to numbers, never to Julia objects: the routine only reads them
+# and keeps no copy of the pointer, and libEnzyme's rule gives a constant argument
+# no derivative. So the pointer meets no active data there.
+function blas_read_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
+    callee = call.called_operand
+    (isa(callee, LLVM.Function) && isempty(callee.blocks)) || return false
+    API.supports_blas_library_call(LLVM.name(callee)) === true || return false
+    found = false
+    for (i, arg) in enumerate(call.arguments)
+        arg == val || continue
+        found = true
+        attrs = collect(call.argument_attributes[i])
+        i <= length(callee.parameters) && append!(attrs, collect(callee.parameter_attributes[i]))
+        any(is_nocapture_attr, attrs) || return false
+        any(is_readonly, attrs) || return false
+    end
+    return found
+end
+
 function constant_field_call_safe(cf::ConstantFields, call::LLVM.CallInst, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value})::Bool
     callee = call.called_operand
     (isa(callee, LLVM.Function) && callee != val) || return false
@@ -835,9 +860,15 @@ function constant_field_call_safe(cf::ConstantFields, call::LLVM.CallInst, @nosp
     end
     nm = callee.name
     nm == "julia.gc_loaded" && return constant_field_uses_safe(cf, call, visited)
+    # The address of the same object, as `pointer(x)` takes it on Julia 1.10.
+    nm == "julia.pointer_from_objref" && return constant_field_uses_safe(cf, call, visited)
     nm == "julia.write_barrier" && return true
+    # `GC.@preserve` only keeps its operands alive; libEnzyme roots the shadows of
+    # the active ones beside them.
+    nm == "llvm.julia.gc_preserve_begin" && return true
     nm in OBJECT_ID_FUNCTIONS && return true
     inactive_call_arguments(call, val) && return true
+    blas_read_arguments(call, val) && return true
     constant_field_callee(cf, callee) || return false
     params = callee.parameters
     for (i, arg) in enumerate(call.arguments)
