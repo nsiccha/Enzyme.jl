@@ -14,4 +14,7 @@ const READONLY_ATTR_KIND = :readonly
 const READNONE_ATTR_KIND = :readnone
 const WRITEONLY_ATTR_KIND = :writeonly
 const PRESERVEPRIMAL_ATTR_KIND = "enzyme_preserve_primal"
+# libEnzyme asks for a separately compiled derivative of a function with this attribute
+# (see `src/compiler/shared_callees.jl`).
+const SHARED_CALLEE_ATTR = "enzyme_external_derivative"
 const LOWERED_CONVENTION_ATTR_KIND = "enzyme_lowered_convention"

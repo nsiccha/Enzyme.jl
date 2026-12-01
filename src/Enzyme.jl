@@ -201,6 +201,18 @@ mutable struct EnzymeContext
     # Compile without libEnzyme's tape arena: another compilation is in progress, which may
     # differentiate what this one compiles again (repair `tape_arena`).
     without_tape_arena::Bool
+    # Shared derivatives of `@noinline` callees (repair `shared_callee_derivatives`, see
+    # `src/compiler/shared_callees.jl`): the job of this compilation (a `CompilerJob`),
+    # whether it may call them, the ones its module calls or defines by what libEnzyme asked
+    # for (`Compiler.SharedCalleeKey` to `Compiler.SharedCalleeUse`) and by the name of their
+    # augmented forward pass, the keys of the shared derivatives it is making, and the
+    # options of the process the code depends on, once something asked for them.
+    job::Any
+    share_callees::Bool
+    shared_callees::Dict{Any, Any}
+    shared_augmented::Dict{String, Any}
+    shared_in_progress::Vector{Any}
+    shared_conditions::String
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -216,6 +228,12 @@ mutable struct EnzymeContext
         false,
         false,
         false,
+        nothing,
+        false,
+        Dict{Any, Any}(),
+        Dict{String, Any}(),
+        Any[],
+        "",
     )
 end
 

@@ -7,6 +7,52 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse mode compiles the derivative of a function declared `@noinline` once per
+  process, and no longer once for every function that calls it. A derivative used to
+  hold a derivative of its own for everything its function calls, so each of several
+  functions that call one expensive function paid for differentiating that function
+  and for compiling the result. Now the first derivative that needs the derivative of
+  such a callee compiles it with its own code, as before, and every later derivative
+  calls that machine code.
+
+  Measured on Julia 1.10.12 on gordito, three runs each, against the dogfood tip
+  before it: the first gradients of eight functions that call one `@noinline` callee of
+  200 statements take 2.7 to 2.8 s together instead of 4.0 to 4.5 s. The third and
+  each later one takes 0.25 to 0.29 s instead of 0.46 to 0.60 s; the first two, which
+  need the callee's derivative in two different forms, take what they took. Running
+  a gradient costs what it cost: six kinds of callers take 0.99 to 1.03 times as long
+  and allocate the same. A callee with one caller is where it costs: making a
+  derivative shareable adds about 2 ms to the compile that defines it. A function
+  that calls 30 two-operation callees once each takes 0.28 s instead of 0.22 s for
+  its first gradient, and a second function that calls them 0.12 s instead of 0.20 s.
+
+  libEnzyme decides call by call in which form it needs the derivative of a callee:
+  one function that runs the callee and its reverse pass, or an augmented forward pass
+  and a reverse pass that share a tape, each with or without the callee's value. Each
+  form, with the activities of the arguments at the call, is one shared derivative.
+  What cannot be shared is differentiated with its caller, as before: a callee that
+  returns a struct through memory, a callee that calls itself where its tape is
+  needed, a callee whose code depends on which data of this caller is constant or
+  guarded by this caller's readonly check, and every callee in Forward mode, in a
+  batch, in a derivative with the inline ABI, in a derivative that another derivative
+  differentiates again, in one compiled inside a generator (split-mode thunks from
+  `autodiff_thunk`), or while Julia writes a package image.
+
+  `Enzyme.Compiler.SharedCalleeDerivatives[] = false` makes derivatives compiled
+  afterwards hold their own again, and `Enzyme.Compiler.shared_callee_stats()` counts
+  what was compiled, reused and not shared, with the reason. A shared derivative is
+  dropped when its callee, a function that callee calls, or a rule is redefined.
+  `Enzyme.derivative_report` lists what a shared derivative calls with each derivative
+  that calls it.
+
+  libEnzyme asks for these derivatives through two callbacks it did not have. Build
+  `34ed787e` is `aca9f597` plus those callbacks (`EnzymeExternalAugmented` and
+  `EnzymeExternalGradient` in `CApi.h`), which it calls for a function with the
+  attribute `enzyme_external_derivative`, and without which the attribute changes
+  nothing. Repair `shared_callee_derivatives`; tests in
+  `test/shared_callee_derivatives.jl` and libEnzyme's
+  `test/Enzyme/ReverseMode/external-derivative.ll`.
+
 - libEnzyme's `-enzyme-max-cache` option sizes the reverse caches of a loop
   whose exact trip count is unknown from the smallest of its exits' counts. A
   counted loop that also leaves through an error return or an index check has

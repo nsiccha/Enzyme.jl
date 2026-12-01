@@ -1,0 +1,3 @@
+summary = "Compile the Reverse derivative of a callee declared @noinline once, as a module of its own, and let every derivative that calls the callee call that code instead of holding a derivative of its own"
+libenzyme_build = "dad5cdd111402b0086c1d68ef7c3d35af8be59cf"
+tests = ["test/shared_callee_derivatives.jl"]

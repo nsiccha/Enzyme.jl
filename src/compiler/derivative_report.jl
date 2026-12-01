@@ -303,6 +303,9 @@ function called_function(
         addr = callee.operands[1]
         addr isa LLVM.ConstantInt || return (:indirect, "", 0)
         address = convert(UInt, addr)
+        # The shared derivative of a callee is compiled code like the caller's own: what it
+        # calls is reported with the caller (`shared_callee_findings!`).
+        shared_callee_at(address) === nothing || return (:shared, "", 0)
         name = get(address_names, address, nothing)
         if name === nothing
             name = address_callee_name(address)
@@ -787,12 +790,16 @@ function scan_derivative(mod::LLVM.Module, global_names::Union{Nothing, Dict{Str
     loop_calls = Tuple{Int, Int}[]
     roots = falses(nf)
     external = Tuple{Int, Int, LLVM.Instruction, String}[]
+    shared_calls = Tuple{Int, Int, LLVM.Instruction}[]
     incoming = Vector{Tuple{Int, Int, LLVM.Instruction}}[Tuple{Int, Int, LLVM.Instruction}[] for _ in 1:nf]
     address_names = Dict{UInt, String}()
     for (k, sf) in enumerate(scanned)
         # A local definition with no callers can survive optimization. Only exported
         # or indirectly callable functions need to be treated as independent entries.
-        roots[k] = !(sf.fn.linkage in (LLVM.Linkage.Internal, LLVM.Linkage.Private)) || has_indirect_callers(sf.fn)
+        # The derivative of a callee that this module defines for others to share
+        # (`define_shared_callee!`) is exported, and reported where this module calls it.
+        roots[k] = (!(sf.fn.linkage in (LLVM.Linkage.Internal, LLVM.Linkage.Private)) && !is_defined_shared_callee(sf.fn)) ||
+            has_indirect_callers(sf.fn)
         for (b, bb) in enumerate(sf.blocks)
             sf.reachable[b] || continue
             for inst in bb.instructions
@@ -807,6 +814,8 @@ function scan_derivative(mod::LLVM.Module, global_names::Union{Nothing, Dict{Str
                     push!(external, (k, b, inst, name))
                 elseif how === :indirect
                     push!(external, (k, b, inst, ""))
+                elseif how === :shared
+                    push!(shared_calls, (k, b, inst))
                 end
             end
         end
@@ -854,8 +863,85 @@ function scan_derivative(mod::LLVM.Module, global_names::Union{Nothing, Dict{Str
     for f in order
         push!(findings, DerivativeFinding(f.kind, f.callee, f.in_function, f.sweep, f.frames, f.in_loop, f.throw_only, f.bytes, counts[f], call_sites(graph, stops[f.in_function])))
     end
+    shared_callee_findings!(findings, graph, shared_calls, reachable, returning, in_loop)
     sort!(findings; lt = finding_isless)
     return findings
+end
+
+# The shared derivative of a callee that `call` calls at its address.
+function called_shared_callee(call::LLVM.Instruction)::Union{Nothing, SharedCalleeDerivative}
+    callee = strip_constant_casts(call.called_operand)
+    (callee isa LLVM.ConstantExpr && callee.opcode == LLVM.Opcode.IntToPtr) || return nothing
+    addr = callee.operands[1]
+    addr isa LLVM.ConstantInt || return nothing
+    return shared_callee_at(convert(UInt, addr))
+end
+
+"""
+    shared_callee_findings!(findings, graph, calls, reachable, returning, in_loop)
+
+Add to `findings` what the shared derivatives of callees call that the scanned code calls at
+their addresses (`calls`), as if their code were in the module: a derivative is reported with
+everything it runs, whichever module holds the code. The lines of a finding go on to the one
+place that calls the derivative, or, called from several places, the finding lists them, as
+for a callee in the module. A finding that the shared code itself reaches from several
+places keeps the places it has.
+"""
+function shared_callee_findings!(
+        findings::Vector{DerivativeFinding}, graph::CallSiteGraph, calls::Vector{Tuple{Int, Int, LLVM.Instruction}},
+        reachable::BitVector, returning::BitVector, in_loop::BitVector,
+    )::Nothing
+    isempty(calls) && return nothing
+    entries = SharedCalleeDerivative[]
+    sites = Vector{DerivativeCallSite}[]
+    for (k, b, inst) in calls
+        reachable[k] || continue
+        entry = called_shared_callee(inst)
+        entry === nothing && continue
+        at = 0
+        for (i, other) in enumerate(entries)
+            other === entry && (at = i)
+        end
+        if at == 0
+            push!(entries, entry)
+            push!(sites, DerivativeCallSite[])
+            at = length(entries)
+        end
+        sf = graph.scanned[k]
+        frames, stop = walked_frames(graph, inst, k)
+        # The forward and the reverse pass of one call are one place.
+        known = false
+        for site in sites[at]
+            known |= site.frames == frames
+        end
+        known && continue
+        sweep = sf.sweep === :combined && sf.reverse[b] ? :reverse : sf.sweep
+        push!(
+            sites[at],
+            DerivativeCallSite(sf.name, sweep, frames, in_loop[k] || sf.cyclic[b], !returning[k] || !sf.returns[b], 1, call_sites(graph, stop)),
+        )
+    end
+    for (entry, places) in zip(entries, sites)
+        theirs = entry.findings
+        theirs isa Vector{DerivativeFinding} || error("the scan of the shared derivative `$(entry.gradient)` it calls failed")
+        for f in theirs
+            if !isempty(f.call_sites) || isempty(places)
+                push!(findings, f)
+            elseif length(places) == 1
+                place = places[1]
+                push!(
+                    findings,
+                    DerivativeFinding(
+                        f.kind, f.callee, f.in_function, f.sweep, vcat(f.frames, place.frames), f.in_loop || place.in_loop,
+                        f.throw_only || place.throw_only, f.bytes, f.count, place.call_sites,
+                    ),
+                )
+            else
+                push!(findings, DerivativeFinding(f.kind, f.callee, f.in_function, f.sweep, f.frames, f.in_loop, f.throw_only, f.bytes, f.count, places))
+            end
+        end
+    end
+    return nothing
 end
 
 """

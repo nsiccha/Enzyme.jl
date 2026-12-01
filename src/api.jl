@@ -1138,6 +1138,91 @@ function EnzymeExtractUnderlyingTapeTypeFromAugmentation(ret)
     )
 end
 
+# Separately compiled derivatives of callees (see `src/compiler/shared_callees.jl`). These
+# entry points exist from the libEnzyme build that carries repair `shared_callee_derivatives`.
+
+"""
+    CExternalAugmentedReturn
+
+What a provider of separately compiled derivatives returns for an augmented forward pass:
+libEnzyme's `struct CExternalAugmentedReturn` (CApi.h).
+"""
+struct CExternalAugmentedReturn
+    fn::LLVMValueRef
+    tapeIdx::Int64
+    returnIdx::Int64
+    differetIdx::Int64
+    hasTape::UInt8
+    hasReturn::UInt8
+    hasDifferet::UInt8
+    usesCallerTapeArena::UInt8
+end
+
+"""
+    external_derivatives_supported()
+
+Whether the libEnzyme that loaded asks providers for separately compiled derivatives.
+"""
+function external_derivatives_supported()::Bool
+    handle = Libdl.dlopen(libEnzyme)
+    return Libdl.dlsym(handle, :EnzymeExternalAugmented; throw_error = false) !== nothing &&
+        Libdl.dlsym(handle, :EnzymeCreateAugmentedPrimalForCaller; throw_error = false) !== nothing
+end
+
+function EnzymeSetExternalDerivativeProviders(augmented, gradient)
+    unsafe_store!(cglobal((:EnzymeExternalAugmented, libEnzyme), Ptr{Ptr{Cvoid}}), augmented)
+    unsafe_store!(cglobal((:EnzymeExternalGradient, libEnzyme), Ptr{Ptr{Cvoid}}), gradient)
+    return nothing
+end
+
+# `EnzymeCreateAugmentedPrimal` with every key of a callee's augmented forward pass.
+function EnzymeCreateAugmentedPrimalForCaller(
+        logic, todiff, retType, constant_args, TA, returnUsed, shadowReturnUsed, typeInfo,
+        subsequent_calls_may_write, uncacheable_args, nowrite_shadows, runtimeActivity,
+        strongZero, width, atomicAdd, callerProvidesStorage,
+    )
+    return ccall(
+        (:EnzymeCreateAugmentedPrimalForCaller, libEnzyme),
+        EnzymeAugmentedReturnPtr,
+        (
+            EnzymeLogicRef, LLVMValueRef, LLVM.API.LLVMBuilderRef, LLVMValueRef, CDIFFE_TYPE,
+            Ptr{CDIFFE_TYPE}, Csize_t, EnzymeTypeAnalysisRef, UInt8, UInt8, CFnTypeInfo, UInt8,
+            Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t, UInt8, UInt8, UInt8, Cuint, UInt8, UInt8,
+        ),
+        logic, C_NULL, C_NULL, todiff, retType, constant_args, length(constant_args), TA,
+        returnUsed, shadowReturnUsed, typeInfo, subsequent_calls_may_write, uncacheable_args,
+        length(uncacheable_args), nowrite_shadows, length(nowrite_shadows),
+        false, runtimeActivity, strongZero, width, atomicAdd, callerProvidesStorage,
+    )
+end
+
+EnzymeAugmentationUsesCallerTapeArena(ret) = ccall(
+    (:EnzymeAugmentationUsesCallerTapeArena, libEnzyme), UInt8, (EnzymeAugmentedReturnPtr,), ret,
+) != 0
+
+# `EnzymeCreatePrimalAndGradient` with every key of a callee's reverse pass or combined
+# derivative, where the wrapper above fixes `freeMemory` and `subsequent_calls_may_write`.
+function EnzymeCreatePrimalAndGradientForCaller(
+        logic, todiff, retType, constant_args, TA, returnValue, dretUsed, mode, runtimeActivity,
+        strongZero, width, freeMemory, additionalArg, typeInfo, subsequent_calls_may_write,
+        uncacheable_args, augmented, atomicAdd,
+    )
+    return ccall(
+        (:EnzymeCreatePrimalAndGradient, libEnzyme),
+        LLVMValueRef,
+        (
+            EnzymeLogicRef, LLVMValueRef, LLVM.API.LLVMBuilderRef, LLVMValueRef, CDIFFE_TYPE,
+            Ptr{CDIFFE_TYPE}, Csize_t, EnzymeTypeAnalysisRef, UInt8, UInt8, CDerivativeMode,
+            UInt8, UInt8, Cuint, UInt8, LLVMTypeRef, UInt8, CFnTypeInfo, UInt8, Ptr{UInt8},
+            Csize_t, EnzymeAugmentedReturnPtr, UInt8,
+        ),
+        logic, C_NULL, C_NULL, todiff, retType, constant_args, length(constant_args), TA,
+        returnValue, dretUsed, mode, runtimeActivity, strongZero, width, freeMemory,
+        additionalArg, false, typeInfo, subsequent_calls_may_write, uncacheable_args,
+        length(uncacheable_args), augmented, atomicAdd,
+    )
+end
+
 import Libdl
 function EnzymeSetCLBool(name, val)
     handle = Libdl.dlopen(libEnzyme)

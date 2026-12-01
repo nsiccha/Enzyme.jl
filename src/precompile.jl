@@ -59,3 +59,49 @@ end
     precompile(Compiler.compile_lazy_thunk!, (Compiler.LazySplitThunks,))
     precompile(Compiler.lazy_compilation, (Compiler.CompilerJob, Compiler.RetainedDerivatives))
 end
+
+# The first derivative that shares the derivative of a callee (repair
+# `shared_callee_derivatives`) spends its compilation on these as well. No derivative is
+# shared while an image is written, so the workload above does not reach them.
+@setup_workload begin
+    LLVMFunction = Compiler.LLVM.Function
+    LLVMModule = Compiler.LLVM.Module
+    precompile(Compiler.shared_callee_conditions, ())
+    precompile(Compiler.shares_callee_derivatives, (Compiler.CompilerJob, EnzymeContext))
+    precompile(Compiler.mark_shared_callee!, (Compiler.HandlerState, LLVMFunction, Core.MethodInstance, Type, EnzymeContext))
+    precompile(Compiler.restore_shared_callee_linkage!, (LLVMModule,))
+    precompile(Compiler.keep_context_free_shared_callees!, (LLVMModule,))
+    precompile(Compiler.strip_shared_callee_marks!, (LLVMModule,))
+    precompile(Compiler.annotate_shared_callee_calls!, (LLVMModule,))
+    precompile(
+        Compiler.shared_callee_key,
+        (
+            LLVMFunction, Bool, API.CDIFFE_TYPE, Ptr{API.CDIFFE_TYPE}, Csize_t, UInt8, UInt8, UInt8,
+            Ptr{UInt8}, Ptr{UInt8}, Csize_t, UInt8, UInt8, UInt8, UInt8, UInt8,
+        ),
+    )
+    precompile(Compiler.shared_callee_use, (LLVMFunction, Compiler.SharedCalleeKey, EnzymeContext))
+    precompile(Compiler.try_define_shared_callee!, (LLVMFunction, Compiler.SharedCalleeKey, EnzymeContext))
+    precompile(Compiler.define_shared_callee!, (LLVMFunction, Compiler.SharedCalleeKey, EnzymeContext))
+    precompile(Compiler.import_shared_callee!, (LLVMFunction, Compiler.SharedCalleeDerivative, EnzymeContext))
+    precompile(Compiler.publish_defined_shared_callees!, (LLVMModule, Compiler.LLVM.JITDylib, UInt))
+    precompile(Compiler.shared_callee_findings, (LLVMModule, Vector{Compiler.DefinedSharedCallee}))
+    precompile(Compiler.shared_callee_declarations, (LLVMModule, Vector{Pair{String, Ptr{Cvoid}}}))
+    precompile(Compiler.track_validity, (Vector{Any},))
+    precompile(
+        Compiler.external_augmented,
+        (
+            Compiler.LLVM.API.LLVMValueRef, API.CDIFFE_TYPE, Ptr{API.CDIFFE_TYPE}, Csize_t, UInt8, UInt8,
+            UInt8, Ptr{UInt8}, Ptr{UInt8}, Csize_t, UInt8, UInt8, Cuint, UInt8, UInt8,
+            Ptr{API.CExternalAugmentedReturn},
+        ),
+    )
+    precompile(
+        Compiler.external_gradient,
+        (
+            Compiler.LLVM.API.LLVMValueRef, API.CDIFFE_TYPE, Ptr{API.CDIFFE_TYPE}, Csize_t, UInt8, UInt8,
+            API.CDerivativeMode, UInt8, Ptr{UInt8}, UInt8, UInt8, Cuint, UInt8, UInt8,
+            Compiler.LLVM.API.LLVMTypeRef, Compiler.LLVM.API.LLVMValueRef,
+        ),
+    )
+end
