@@ -230,24 +230,18 @@ end
     const_args_disjoint_candidate(FA, TT, Val(RuntimeActivity), ABI)
 
 Whether a combined Reverse derivative of these annotation types can be compiled with
-`ConstArgsDisjoint`: under static activity and the FFI ABI, when some `Const` annotation and
-some other annotation have values that may hold memory. Otherwise no write of differentiable
-data can reach memory of constant origin through another argument, or libEnzyme would not use
-the flag, and the ordinary derivative needs no check.
+`ConstArgsDisjoint`: under static activity and the FFI ABI, when some `Const` annotation has a
+value that may hold memory. Otherwise libEnzyme has nothing of constant origin to take a write
+not to overwrite, and the ordinary derivative needs no check. When no other annotation may hold
+memory, as in `autodiff(Reverse, f, Active, Const(x), Active(m))`, the check before each call
+holds without looking at the `Const` values.
 """
 @generated function const_args_disjoint_candidate(::Type{FA}, ::Type{TT}, ::Val{RuntimeActivity}, ::Type{ABI}) where {FA, TT, RuntimeActivity, ABI}
     (RuntimeActivity || !(ABI <: FFIABI)) && return false
-    consts = false
-    others = false
     for A in (FA, TT.parameters...)
-        holds_memory(eltype(A)) || continue
-        if A <: Const
-            consts = true
-        else
-            others = true
-        end
+        A <: Const && holds_memory(eltype(A)) && return true
     end
-    return consts && others
+    return false
 end
 
 # Addresses of derivatives compiled with `ConstArgsDisjoint` whose caching did not rely on it.

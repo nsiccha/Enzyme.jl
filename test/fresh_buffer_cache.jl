@@ -25,10 +25,14 @@ function overwritten_buffer_loss(x, m)
     return distance + sum(x)
 end
 
+# Every loss here takes a `Const` vector, so with repair `const_origin_writes` `autodiff`
+# runs the derivative compiled with `ConstArgsDisjoint` (its other arguments hold no memory,
+# so the check before the call holds); the IR is that derivative's.
 fresh_buffer_ir(f, argtypes) = sprint() do io
     Enzyme.Compiler.enzyme_code_llvm(
         io, f, Active, argtypes;
-        dump_module = true, second_stage = false, debuginfo = :none
+        dump_module = true, second_stage = false, debuginfo = :none,
+        ConstArgsDisjoint = const_origin_writes
     )
 end
 
@@ -130,13 +134,7 @@ end
         @test autodiff(Reverse, overwritten_buffer_loss, Active, Const(copy(x)), Active(m))[1][2] ≈ expected
     end
 
-    io = IOBuffer()
-    Enzyme.Compiler.enzyme_code_llvm(
-        io, fresh_buffer_loss, Active,
-        Tuple{Const{Vector{Float64}}, Active{Float64}};
-        dump_module = true, second_stage = false, debuginfo = :none
-    )
-    ir = String(take!(io))
+    ir = fresh_buffer_ir(fresh_buffer_loss, Tuple{Const{Vector{Float64}}, Active{Float64}})
     # The split callee rereads x in reverse, so its augmented forward pass has
     # no tape to return (on Julia 1.11 and later with the repair).
     test_tape_free(:fresh_buffer_loss, ir)
