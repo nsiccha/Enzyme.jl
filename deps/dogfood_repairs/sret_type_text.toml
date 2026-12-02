@@ -1,0 +1,3 @@
+summary = "libEnzyme writes the enzyme_sret and enzyme_sret_v attributes of an argument that returns a struct as the struct type's LLVM text instead of its heap address, so a derivative of a function that returns through sret is the same on every run, and a written module still names its sret types in another process; Enzyme.jl reads the text back through libEnzyme's reader, EnzymeSRetTypeFromString"
+libenzyme_build = "c14995561aa9ee93c2704a2cf364509a2bc2a2a1"
+tests = ["test/sret_type_text.jl"]

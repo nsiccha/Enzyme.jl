@@ -774,6 +774,22 @@ function reports_subsequent_writes()
     end
 end
 
+# The type that an `"enzyme_sret"` or `"enzyme_sret_v"` attribute value of `mod` names,
+# read by libEnzyme's own reader (`EnzymeSRetTypeFromString`), or `nothing` if the value
+# names no type of `mod`'s context or the loaded libEnzyme has no such reader.
+function EnzymeSRetTypeFromString(mod::LLVM.Module, str::AbstractString)
+    handle = Libdl.dlopen(libEnzyme)
+    try
+        fn = Libdl.dlsym_e(handle, :EnzymeSRetTypeFromString)
+        fn == C_NULL && return nothing
+        ref = ccall(fn, LLVMTypeRef, (LLVMModuleRef, Cstring), mod, str)
+        ref == C_NULL && return nothing
+        return LLVM.LLVMType(ref)
+    finally
+        Libdl.dlclose(handle)
+    end
+end
+
 # Query both parts of one call-site record. Older libraries report only the
 # combined write kind through EnzymeGradientUtilsGetSubsequentWrites.
 function EnzymeGradientUtilsGetSubsequentStores(gutils, orig)

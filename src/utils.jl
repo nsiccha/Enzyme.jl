@@ -581,6 +581,22 @@ export typed_fieldtype
 export typed_fieldcount
 export typed_fieldoffset
 
+# The type that the `"enzyme_sret"` attribute value `value` of argument `idx` of `fn`
+# names. libEnzyme writes the type in LLVM's type syntax, which only libEnzyme reads
+# back (`API.EnzymeSRetTypeFromString`); a library without that text writes the type's
+# address in the running process as a decimal integer.
+function enzyme_sret_type(fn::LLVM.Function, idx::Int, value::String)::LLVM.LLVMType
+    addr = tryparse(UInt, value)
+    if addr !== nothing
+        return LLVM.LLVMType(Base.reinterpret(LLVM.API.LLVMTypeRef, addr))
+    end
+    ety = API.EnzymeSRetTypeFromString(LLVM.parent(fn), value)
+    if ety === nothing
+        throw(AssertionError("\"enzyme_sret\"=$(repr(value)) of argument $idx of $(LLVM.name(fn)) names no type the loaded libEnzyme can read"))
+    end
+    return ety
+end
+
 # returns the inner type of an sret/enzyme_sret/enzyme_sret_v
 function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruction} = nothing, throw_error = true)::Union{Nothing, LLVM.LLVMType}
 
@@ -628,9 +644,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
         end
 
         if ekind == "enzyme_sret"
-            ety = parse(UInt, attr.value)
-            ety = Base.reinterpret(LLVM.API.LLVMTypeRef, ety)
-            ety = LLVM.LLVMType(ety)
+            ety = enzyme_sret_type(fn, idx, attr.value)
             if !LLVM.isopaque(vt)
                 @assert ety == vt.element_type "Mismatched sret type $(string(fn))\nidx=$idx\nety ($(string(ety))) != eltype(vt) (vt = $(string(vt)))"
             end
