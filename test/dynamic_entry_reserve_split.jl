@@ -16,8 +16,8 @@ using Enzyme: EnzymeRules
     unsafe_store!(p, n)
     return p
 end
-@noinline function release_length(p)
-    unsafe_store!(p, -1)
+@noinline function release_length(p, last)
+    unsafe_store!(p, -last)
     Libc.free(p)
     return nothing
 end
@@ -27,7 +27,9 @@ EnzymeRules.inactive(::typeof(release_length), args...) = nothing
 # Squares each of the first n - 1 entries until it is at most `limit` and adds
 # the squares. The count of squarings differs between entries, so the reverse
 # pass caches it per entry, in a loop whose length it does not have. The tape
-# holds the value the loop's test uses, `last`.
+# holds the value the loop's test uses, `last`. Passing `last` on as well keeps
+# LLVM from rewriting the test to compare with `n - 2`: the bound would then be
+# the very value on the tape, and the reverse pass would not need to rebuild it.
 function released_length(x, n, limit)
     p = acquire_length(n)
     last = unsafe_load(p) - 1
@@ -41,13 +43,13 @@ function released_length(x, n, limit)
             sq > limit || break
         end
         if total > 1.0e30
-            release_length(p)
+            release_length(p, last)
             return total
         end
         i += 1
         i == last && break
     end
-    release_length(p)
+    release_length(p, last)
     return total
 end
 
