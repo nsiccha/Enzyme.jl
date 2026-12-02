@@ -9,4 +9,4 @@ Enzyme = {path = "../../.."}
 EnzymeCore = {path = "../../../lib/EnzymeCore"}
 
 [compat]
-Gen = "=0.4.9"
+Gen = "0.4.9"

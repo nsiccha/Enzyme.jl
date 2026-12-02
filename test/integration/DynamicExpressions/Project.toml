@@ -8,4 +8,4 @@ Enzyme = { path = "../../.." }
 EnzymeCore = { path = "../../../lib/EnzymeCore" }
 
 [compat]
-DynamicExpressions = "=0.18.5"
+DynamicExpressions = "2.14"

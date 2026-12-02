@@ -5,7 +5,7 @@ EnzymeCore = "f151be2c-9106-41f4-ab19-57ee4f262869"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 
 [compat]
-Checkpointing = "0.11"
+Checkpointing = "0.13"
 
 [sources.Enzyme]
 path = "../../.."
