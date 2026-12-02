@@ -7,18 +7,16 @@ using InteractiveUtils
 # ╔═╡ b72e9218-81ba-11f0-1eba-5bd949c7ade4
 begin
     import Pkg
-    # careful: this is _not_ a reproducible environment
-    # activate the local environment
-    Pkg.activate(".")
+    Pkg.activate(@__DIR__)
     Pkg.instantiate()
-    using PlutoUI, PlutoLinks
+    using PlutoUI
 end
 
 # ╔═╡ 9f5c0822-a19a-4c63-95e7-d2f066a7440f
-@revise using Enzyme
+using Enzyme
 
 # ╔═╡ a4453d23-6e31-451f-b2cd-97346accac82
-@revise using EnzymeCore
+using EnzymeCore
 
 # ╔═╡ bd0352c3-1b3c-42f5-ab93-7ca4cb67b9ad
 begin
