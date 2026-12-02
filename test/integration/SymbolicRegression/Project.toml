@@ -9,4 +9,4 @@ Enzyme = {path = "../../.."}
 EnzymeCore = {path = "../../../lib/EnzymeCore"}
 
 [compat]
-SymbolicRegression = "2.7"
+SymbolicRegression = "=1.12.0"

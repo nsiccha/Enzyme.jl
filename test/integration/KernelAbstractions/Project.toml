@@ -8,4 +8,4 @@ Enzyme = {path = "../../.."}
 EnzymeCore = {path = "../../../lib/EnzymeCore"}
 
 [compat]
-KernelAbstractions = "0.10"
+KernelAbstractions = "0.9"

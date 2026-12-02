@@ -14,7 +14,7 @@ ChainRulesCore = "1"
 Changelog = "1"
 # Documenter 1.18 regressed on large `@raw` blocks (see #3494), which the Pluto
 # notebook page generates.
-Documenter = "1.20"
+Documenter = "~1.17"
 EnzymeTestUtils = "0.2"
 Literate = "2"
 PlutoStaticHTML = "7, 8"
