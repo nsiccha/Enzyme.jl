@@ -10,7 +10,7 @@ using Enzyme: LLVM, GPUCompiler
             handle = if Sys.iswindows()
                 nothing
             else
-                cp(Libdl.dlpath(Base.libm_name), library)
+                cp(Libdl.dlpath(Base.libm_name), library; follow_symlinks = true)
                 Libdl.dlopen(library)
             end
             try
