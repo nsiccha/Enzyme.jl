@@ -7,6 +7,33 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A reverse derivative no longer ends in a segmentation fault at the first
+  iteration of a loop that has no trip count at its entry (a `while` loop, a
+  retry loop, a loop with a `break` or an error return), lies inside another
+  loop, carries a value from one iteration to the next (a step size, a running
+  state) and needs a value of another type in its reverse (an index, a count).
+  Since build `6290f193` such a loop appends the values its reverse needs to the
+  packed buffers of its loop nest, one buffer per element type, and each buffer
+  reserves the elements of one more iteration where the loop begins one. A
+  carried value is defined above those reserves. Where the loop had cached a
+  value of another type between that buffer's first value and the carried one,
+  the carried value was stored before its own buffer's reserve, through the
+  address the buffer had before the iteration, which is null in the loop's
+  first iteration. libEnzyme build `640ddd66` is `c1499556` plus the change: a
+  value is stored after the reserve of the buffer it belongs to. Julia and
+  static C or C++ were both affected. The reported case is C++ through the
+  LLVM 21 `opt` plugin: an adaptive ODE loop whose inner loop calls
+  Boost.odeint's `try_step` until the step is accepted and gives up after 500
+  tries. Its derivative faulted with the builds from `6290f193` to `c1499556`
+  and returns `1.0352867810538673` with `640ddd66`, as it did with `404f3acb`
+  and `952fea4f` (central differences: `1.03528678108`). On the affected builds
+  `-enzyme-group-packed-caches=0` or `-enzyme-pack-dynamic-caches=0`
+  (`Enzyme.API.EnzymeSetCLBool(:EnzymeGroupPackedCaches, false)` or
+  `:EnzymePackDynamicCaches` in Julia, before the first derivative) avoided the
+  fault. `Enzyme.has_dogfood_repair(:packed_carried_values)` reports the
+  repair; the tests are `test/packed_carried_values.jl`, which ended in a
+  segmentation fault on Julia 1.10.12 with build `c1499556`, and libEnzyme's
+  `ReverseMode/packed-dynamic-header-phi.ll`.
 - libEnzyme writes the type an `enzyme_sret` or `enzyme_sret_v` attribute names as
   the type's LLVM text, such as `{ [2 x double], double, i64 }` or
   `%"struct.std::array"`, instead of the type's heap address. Before, a derivative of

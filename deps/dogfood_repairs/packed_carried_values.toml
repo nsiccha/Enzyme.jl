@@ -1,0 +1,3 @@
+summary = "A value that a loop without a trip count at its entry carries from one iteration to the next is cached after its packed buffer reserved that iteration, also where the loop cached a value of another type first (a segmentation fault in the derivative before)"
+libenzyme_build = "640ddd66ff106dec161cee5cd4dc349790e10964"
+tests = ["test/packed_carried_values.jl"]
