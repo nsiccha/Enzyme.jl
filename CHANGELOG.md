@@ -7,6 +7,26 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A split derivative (an augmented forward pass, then a reverse pass that reads
+  its tape) with a loop that is only bounded by its exits compiles again, and
+  its reverse pass no longer reads memory the program has released. Since build
+  `fb66e8f3` such a loop's caches reserve room where the loop is entered, for
+  the number of iterations its exits allow. The reverse pass has caches of its
+  own, such as the iteration counts of inner loops, and reserved those too. It
+  keeps only the values it needs and reads the rest from the tape, so it could
+  not compute the number again. Compilation stopped with "Illegal replace
+  ficticious phi", or the reverse pass read the loop's length a second time from
+  memory that may have changed or been freed. The reported case is a C++
+  EpiNow2 model through the LLVM 21 `opt` plugin.
+  libEnzyme build `124ddb22` is `fb66e8f3` plus the change: only passes that
+  compute the function reserve (the augmented forward pass and combined
+  derivatives). Caches that a reverse pass makes for itself grow as they did
+  before `fb66e8f3`. On `fb66e8f3`,
+  `Enzyme.API.EnzymeSetCLBool(:EnzymeReserveDynamicCaches, false)` before the
+  first derivative (`-enzyme-reserve-dynamic-caches=0` for the plugins) avoids
+  the failure. `Enzyme.has_dogfood_repair(:dynamic_entry_reserve_split)` reports
+  the repair; the tests are `test/dynamic_entry_reserve_split.jl` and
+  libEnzyme's `ReverseMode/dynamic-entry-reserve-released.ll`.
 - A loop whose trip count is only known when it exits, such as a counted loop
   that can also return early or a loop with a `break`, grows its reverse caches
   while it runs: a cache of its own from two elements, reallocated at
