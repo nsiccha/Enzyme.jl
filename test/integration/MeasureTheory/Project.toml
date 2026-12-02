@@ -10,4 +10,4 @@ MeasureTheory = "0.19.1"
 [sources]
 Enzyme = {path = "../../.."}
 EnzymeCore = {path = "../../../lib/EnzymeCore"}
-MeasureTheory = {url = "https://github.com/nsiccha/MeasureTheory.jl", rev = "7b4a78b4d8c49eb55afc82ccb6771711545ef278"}
+MeasureTheory = {url = "https://github.com/nsiccha/MeasureTheory.jl", rev = "57147de822899fecd649f8b51fbad8696cc0f165"}
