@@ -60,7 +60,7 @@ end
 
 function fix_ptr_lookup(name)
     if startswith(name, "ejlstr\$") || startswith(name, "ejlptr\$")
-        _, fname, arg1 = split(name, "\$")
+        _, fname, arg1 = split(name, "\$"; limit = 3)
         if startswith(name, "ejlstr\$")
             hnd_cache = handle_cell!(hnd_string_map, String(arg1))
         else

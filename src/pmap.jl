@@ -1,24 +1,25 @@
 function pmap(body::Body, count, args::Vararg{Any, N}) where {Body, N}
+    count == 0 && return nothing
     ccall(:jl_enter_threaded_region, Cvoid, ())
-    n_threads = Base.Threads.nthreads()
-    n_gen = min(n_threads, count)
-    tasks = Vector{Task}(undef, n_gen)
-    cnt = (count + n_gen - 1) ÷ n_gen
-    for i in 0:(n_gen - 1)
-        let start = i * cnt, endv = min(count, (i + 1) * cnt) - 1
-            t = Task() do
-                for j in start:endv
-                    body(j + 1, args...)
-                end
-                nothing
-            end
-            t.sticky = true
-            ccall(:jl_set_task_tid, Cint, (Any, Cint), t, i)
-            @inbounds tasks[i + 1] = t
-            schedule(t)
-        end
-    end
     return try
+        n_threads = Base.Threads.nthreads()
+        n_gen = min(n_threads, count)
+        tasks = Vector{Task}(undef, n_gen)
+        cnt = (count + n_gen - 1) ÷ n_gen
+        for i in 0:(n_gen - 1)
+            let start = i * cnt, endv = min(count, (i + 1) * cnt) - 1
+                t = Task() do
+                    for j in start:endv
+                        body(j + 1, args...)
+                    end
+                    nothing
+                end
+                t.sticky = true
+                ccall(:jl_set_task_tid, Cint, (Any, Cint), t, i)
+                @inbounds tasks[i + 1] = t
+                schedule(t)
+            end
+        end
         for t in tasks
             wait(t)
         end
