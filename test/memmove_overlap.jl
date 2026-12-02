@@ -1,9 +1,11 @@
 using Enzyme, Test
 
-@noinline function move_within!(x::Vector{T}, dst::Int, src::Int, n::Int) where {T}
+# A constant transfer size gives Julia's frontend enough layout information.
+# The native IR regressions also exercise runtime lengths.
+@noinline function move_within!(x::Vector{T}, dst::Int, src::Int, ::Val{N}) where {T, N}
     GC.@preserve x ccall(
         :memmove, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t),
-        pointer(x, dst), pointer(x, src), n * sizeof(T),
+        pointer(x, dst), pointer(x, src), N * sizeof(T),
     )
     return nothing
 end
@@ -33,7 +35,7 @@ end
             for mode in (Reverse, set_runtime_activity(Reverse), set_atomic_add(Reverse, true))
                 x = T.(1:8)
                 dx = zeros(T, 8)
-                Enzyme.autodiff(mode, moved_weighted_sum, Active, Duplicated(x, dx), Const(dst), Const(src), Const(n))
+                Enzyme.autodiff(mode, moved_weighted_sum, Active, Duplicated(x, dx), Const(dst), Const(src), Const(Val(n)))
                 @test dx == expected
             end
 
@@ -46,7 +48,7 @@ end
             expected_dx[dst:(dst + n - 1)] = dx[src:(src + n - 1)]
             expected_dy = copy(dy)
             expected_dy[dst:(dst + n - 1)] = dy[src:(src + n - 1)]
-            Enzyme.autodiff(Forward, move_within!, BatchDuplicated(x, (dx, dy)), Const(dst), Const(src), Const(n))
+            Enzyme.autodiff(Forward, move_within!, BatchDuplicated(x, (dx, dy)), Const(dst), Const(src), Const(Val(n)))
             @test x == expected_x
             @test dx == expected_dx
             @test dy == expected_dy
