@@ -33,6 +33,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `test/dynamic_entry_reserve.jl` and libEnzyme's
   `ReverseMode/dynamic-entry-reserve.ll` and
   `ReverseMode/dynamic-entry-reserve-split.ll`.
+- `Enzyme.pmap` waits for every scheduled task before returning a body failure
+  or a task-setup error. Surviving tasks finish before Julia's threaded region
+  is left, and body failures retain their `TaskFailedException` type. Query
+  `Enzyme.has_dogfood_repair(:pmap_task_join)` for this repair.
 - A reverse derivative no longer ends in a segmentation fault at the first
   iteration of a loop that has no trip count at its entry (a `while` loop, a
   retry loop, a loop with a `break` or an error return), lies inside another
