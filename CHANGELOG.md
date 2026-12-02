@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Public Linux x86_64 consumers on official Julia 1.10 can install the declared
+  LLVM 15 native repair build with `deps/dogfood-libenzyme/install.jl`.
+  The installer verifies the artifact tree and both library checksums before
+  setting preferences, checks that EnzymeCore comes from the same checkout,
+  and fails when the declared build or platform has no published artifact.
+  See `deps/dogfood-libenzyme/README.md` for the setup and provenance checks.
 - A loop whose trip count is only known when it exits, such as a counted loop
   that can also return early or a loop with a `break`, grows its reverse caches
   while it runs: a cache of its own from two elements, reallocated at
