@@ -7,6 +7,32 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A loop whose trip count is only known when it exits, such as a counted loop
+  that can also return early or a loop with a `break`, grows its reverse caches
+  while it runs: a cache of its own from two elements, reallocated at
+  iterations 1, 3, 5, 9, 17, …, about log2(n) `realloc` calls per cached value
+  and entry. Such a loop's exits that have a computable count still bound it.
+  libEnzyme build `fb66e8f3` is `640ddd66` plus the change: where the loop is
+  entered, its caches reserve room for that many iterations, at most 256 bytes
+  per buffer (32 iterations of a `Float64`), and grow only past that.
+  Build `fb66e8f3` is the same patch as `9e216b77`, cut on `c1499556`; a measurement that names `9e216b77` ran on that cut.
+  The
+  reservation is small because every entry of a loop keeps its buffers until
+  the reverse pass: a capped convergence loop in a function that is called
+  once per data point would pay a large one for every call. A loop that leaves
+  early pays at most 256 bytes per buffer, never its counted bound, and a loop
+  without such an exit (a convergence loop) is unchanged. In the C++
+  Gaussian-process model of the `-enzyme-max-cache` entry a gradient makes 41
+  `realloc` calls instead of 328, and in an EpiNow2 observation model 8 to 52
+  instead of 234 to 402; gradients are unchanged.
+  `Enzyme.API.EnzymeSetCLBool(:EnzymeReserveDynamicCaches, false)` before the
+  first derivative (`-enzyme-reserve-dynamic-caches=0` for the plugins)
+  restores the previous allocation for a comparison, and the plugins'
+  `-enzyme-reserve-dynamic-cache-bytes` sets the size.
+  `Enzyme.has_dogfood_repair(:dynamic_entry_reserve)` reports it; the tests are
+  `test/dynamic_entry_reserve.jl` and libEnzyme's
+  `ReverseMode/dynamic-entry-reserve.ll` and
+  `ReverseMode/dynamic-entry-reserve-split.ll`.
 - A reverse derivative no longer ends in a segmentation fault at the first
   iteration of a loop that has no trip count at its entry (a `while` loop, a
   retry loop, a loop with a `break` or an error return), lies inside another
