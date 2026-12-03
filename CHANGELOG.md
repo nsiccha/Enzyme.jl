@@ -33,6 +33,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `test/dynamic_entry_reserve.jl` and libEnzyme's
   `ReverseMode/dynamic-entry-reserve.ll` and
   `ReverseMode/dynamic-entry-reserve-split.ll`.
+- Filling an array held in a union reference, such as
+  `Ref{Union{Nothing,Vector{Float64}}}`, preserves its element type during
+  differentiation. Previously, `fill!(slot[], 1.0)` followed by
+  `slot[][2] = x[1]^2` could return a Reverse gradient of `0.4` for
+  `x = [0.1]`, instead of `0.2`, and leave `1.0` in the buffer's shadow.
+  Payload loads now ignore empty isbits union alternatives, whose objects
+  have no data to load. Ambiguous nonempty layouts and type-tag loads stay
+  uninferred. `Enzyme.has_dogfood_repair(:union_payload_loads)` reports the
+  repair; `test/union_ref_fill.jl` covers Forward and Reverse, absent buffers,
+  seeded shadows, and the inference boundaries.
 - A reverse derivative no longer ends in a segmentation fault at the first
   iteration of a loop that has no trip count at its entry (a `while` loop, a
   retry loop, a loop with a `break` or an error return), lies inside another
