@@ -1088,7 +1088,7 @@ end
 
 # Nothing here is about derivatives: a real number type with generic conversions, each of which
 # matches calls Enzyme's compiler makes with an argument it could not infer. The `convert` methods
-# invalidate the compiler on Julia 1.12 and 1.13, as ReactiveKernelsPPL's `_AbsentNumber` does, and
+# invalidate the compiler on Julia 1.12 and 1.13, as a missing-value number type can, and
 # the `cconvert` method does on 1.10, as StaticArrays' does.
 const RETAINED_INVALIDATOR = """
 module EnzymeRetainedInvalidator
