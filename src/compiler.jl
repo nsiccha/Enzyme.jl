@@ -8882,8 +8882,11 @@ const DumpLLVMCall = Ref(false)
 
     jlRT = eltype(rettype)
     if typeof(jlRT) == UnionAll
+        # A value of a type inferred only as a `UnionAll`, such as `Vector` or an opaque
+        # closure whose return type is unbound, is returned boxed; so is a type (`Type{T}
+        # where T`), which need not be a `DataType` either.
         # Future improvement, add type assertion on load
-        jlRT = DataType
+        jlRT = Any
     end
 
     if is_sret_union(jlRT)

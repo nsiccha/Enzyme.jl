@@ -1,0 +1,2 @@
+summary = "Forward autodiff returns a value whose type is inferred only as a UnionAll, such as a Vector or an opaque closure, with that type rather than declared a DataType"
+tests = ["test/unionall_return.jl"]

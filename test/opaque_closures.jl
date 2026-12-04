@@ -69,6 +69,7 @@ function test_opaque_closures(scalar, generator, collected, vector, mixed, typed
     @test autodiff(Forward, dynamic, Duplicated(3.0, 1.0))[1] == 2.0
 
     @test autodiff(Reverse, nested, Active, Active(3.0)) == ((3.0,),)
+    @test autodiff(Forward, nested, Duplicated(3.0, 1.0))[1] == 3.0
     return nothing
 end
 
@@ -102,7 +103,12 @@ end
 oc_make(x) = Base.Experimental.@opaque((i::Float64) -> x * i)
 
 @testset "Shadow of a returned opaque closure" begin
+    # Inferred as a `UnionAll`: the closure's return type is unbound.
     shadow = autodiff(Forward, oc_make, Duplicated, Duplicated(2.0, 1.0))[1]
     @test shadow isa Core.OpaqueClosure
+    @test shadow.captures == (1.0,)
     @test shadow(3.0) == 3.0
+    shadow, primal = autodiff(ForwardWithPrimal, oc_make, Duplicated, Duplicated(2.0, 1.0))
+    @test shadow.captures == (1.0,)
+    @test primal(3.0) == 6.0
 end

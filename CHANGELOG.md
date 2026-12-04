@@ -7,12 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward `autodiff` with a `Duplicated` or batch return of a value whose type is
+  inferred only as a `UnionAll`, such as `Vector` or an opaque closure whose return
+  type is unbound, no longer hands back the value in a result that declares it a
+  `DataType`, where using it failed (`MethodError` on printing) or read the wrong type.
+  `Enzyme.has_dogfood_repair(:unionall_return_values)` reports the repair; the test is
+  `test/unionall_return.jl`.
 - Forward and Reverse `autodiff` through a `Base.Experimental.@opaque` closure no longer
   stop with `jl_call calling convention not implemented … jl_new_opaque_closure_jlcall`
   or `No derivative available for indirect call`. RuntimeGeneratedFunctions turns every
   closure, generator and comprehension of a generated body into an opaque closure (its
-  default `opaque_closures = true`), so this reached any comprehension in such a body,
-  WrenCore `@wren` models included. Construction: the shadow of a closure the runtime
+  default `opaque_closures = true`), so this reached any comprehension in such a body.
+  Construction: the shadow of a closure the runtime
   builds is a closure of the same method that captures the shadows of the captured
   values, and Reverse accumulates the captured values' derivatives back. Julia's codegen
   builds a closure in place instead once the closure's method has inferred code (always
