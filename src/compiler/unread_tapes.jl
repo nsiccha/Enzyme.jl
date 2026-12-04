@@ -10,6 +10,10 @@
 # The removal cannot free an object early. GC lowering roots a cache up to its last use, so one
 # that is only written is not a root once the forward sweep has stored into it.
 
+# Whether `name` is the write barrier Enzyme emits: `julia.write_barrier`, or the name Julia
+# gives it since julia#62737 (`WRITE_BARRIER`).
+is_object_write_barrier(name::String) = name == "julia.write_barrier" || name == WRITE_BARRIER
+
 # Whether `call`, which takes `val`, a pointer into a cache, only writes that cache.
 function only_writes_tape(call::LLVM.CallInst, val::LLVM.Value)::Bool
     fn = call.called_operand
@@ -20,7 +24,7 @@ function only_writes_tape(call::LLVM.CallInst, val::LLVM.Value)::Bool
         args[i] == val && return false
     end
     name = fn.name
-    name == "julia.write_barrier" && return true
+    is_object_write_barrier(name) && return true
     if startswith(name, "llvm.memset.")
         volatile = args[end]
         return volatile isa LLVM.ConstantInt && iszero(convert(Int, volatile))
@@ -35,16 +39,39 @@ function only_writes_tape(call::LLVM.CallInst, val::LLVM.Value)::Bool
     return false
 end
 
+# Append to `dead` `val`, a phi or select over a cache, after the releases of the cache it
+# reaches through other phis and selects (`tracked_tape_free!`). Whether it reaches nothing else.
+function collect_tape_releases!(dead::Vector{LLVM.Instruction}, val::LLVM.Instruction, seen::Set{LLVM.Value})::Bool
+    val in seen && return true
+    push!(seen, val)
+    for u in val.uses
+        user = u.user
+        if user isa LLVM.CallInst && is_tracked_tape_free(user)
+            push!(dead, user)
+        elseif user isa LLVM.PHIInst || user isa LLVM.SelectInst && user.operands[1] != val
+            collect_tape_releases!(dead, user, seen) || return false
+        else
+            return false
+        end
+    end
+    push!(dead, val)
+    return true
+end
+
 # Append to `dead` the instructions that use `val`, a pointer into a cache, each after its own
-# users. Whether all of them only write the cache.
-function collect_tape_writes!(dead::Vector{LLVM.Instruction}, val::LLVM.Value)::Bool
+# users. Whether all of them only write the cache, or release it.
+function collect_tape_writes!(dead::Vector{LLVM.Instruction}, val::LLVM.Value, seen::Set{LLVM.Value})::Bool
     for u in val.uses
         user = u.user
         if user isa LLVM.StoreInst
             (user.operands[1] == val || user.volatile) && return false
         elseif user isa LLVM.BitCastInst || user isa LLVM.AddrSpaceCastInst ||
                 user isa LLVM.GetElementPtrInst
-            collect_tape_writes!(dead, user) || return false
+            collect_tape_writes!(dead, user, seen) || return false
+        elseif user isa LLVM.PHIInst || user isa LLVM.SelectInst && user.operands[1] != val
+            collect_tape_releases!(dead, user, seen) || return false
+            continue
+        elseif user isa LLVM.CallInst && is_tracked_tape_free(user)
         elseif !(user isa LLVM.CallInst && only_writes_tape(user, val))
             return false
         end
@@ -62,6 +89,7 @@ and the type tag nothing else uses. A cache stored in another one goes once the 
 function remove_unread_tracked_tapes!(f::LLVM.Function)::Bool
     changed = false
     dead = LLVM.Instruction[]
+    seen = Set{LLVM.Value}()
     while true
         removed = false
         tapes = LLVM.CallInst[]
@@ -72,7 +100,13 @@ function remove_unread_tracked_tapes!(f::LLVM.Function)::Bool
         end
         for tape in tapes
             empty!(dead)
-            collect_tape_writes!(dead, tape) || continue
+            empty!(seen)
+            collect_tape_writes!(dead, tape, seen) || continue
+            # A phi over the cache may use another phi that goes too.
+            for inst in dead
+                LLVM.value_type(inst) isa LLVM.VoidType ||
+                    LLVM.replace_uses!(inst, LLVM.UndefValue(LLVM.value_type(inst)))
+            end
             for inst in dead
                 LLVM.erase!(inst)
             end
