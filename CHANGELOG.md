@@ -2112,6 +2112,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the shadow the callee's derivative gave it, a tape member no reverse pass
   reads needs none, and a merge of `true` and `false` is known to be a `Bool`.
 
+## 0.13.223
+
+- Extend the public native artifact installer to official Julia 1.13 with
+  LLVM 20.1.8 on Linux x86_64. The installer selects and verifies the matching
+  library pair, while retaining the published Julia 1.10 / LLVM 15 bundle.
+
 ## 0.13.222
 
 - Public Linux x86_64 consumers on official Julia 1.10 can install the declared

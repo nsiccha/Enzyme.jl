@@ -14,7 +14,8 @@ function summed_running_max(x)
 end
 
 const SOURCE = normpath(joinpath(@__DIR__, "..", ".."))
-const SPEC = TOML.parsefile(joinpath(@__DIR__, "bundle.toml"))
+const BUNDLE_FILE = VERSION.major == 1 && VERSION.minor == 13 ? "bundle-llvm20.toml" : "bundle.toml"
+const SPEC = TOML.parsefile(joinpath(@__DIR__, BUNDLE_FILE))
 const JLL = Enzyme.Compiler.Enzyme_jll
 
 @testset "public libEnzyme provenance and derivatives" begin
@@ -25,7 +26,7 @@ const JLL = Enzyme.Compiler.Enzyme_jll
     for path in (JLL.libEnzyme_path, JLL.libEnzymeBCLoad_path)
         digest = bytes2hex(open(sha256, path))
         @test digest == SPEC["libraries"][basename(path)]
-        @test basename(dirname(path)) == "llvm15"
+        @test basename(dirname(path)) == "llvm$(VersionNumber(SPEC["llvm"]).major)"
         @test basename(dirname(dirname(path))) == SPEC["commit"]
         println("LOADED_LIBRARY_SHA256 ", digest, " ", path)
     end

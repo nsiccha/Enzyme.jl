@@ -6,6 +6,13 @@ using .DogfoodArtifact
 
 @testset "public artifact selection and integrity" begin
     spec = DogfoodArtifact.select_bundle()
+    llvm15 = DogfoodArtifact.select_bundle(; julia_version = v"1.10.13", llvm_version = v"15.0.7")
+    llvm20 = DogfoodArtifact.select_bundle(; julia_version = v"1.13.4", llvm_version = v"20.1.8")
+    @test endswith(DogfoodArtifact.artifact_name(llvm15), "-llvm15-x86_64-linux-gnu")
+    @test endswith(DogfoodArtifact.artifact_name(llvm20), "-llvm20-x86_64-linux-gnu")
+    @test haskey(llvm20["libraries"], "libEnzyme-20.so")
+    @test_throws "official Julia 1.10" DogfoodArtifact.select_bundle(; julia_version = v"1.13.4", llvm_version = v"15.0.7")
+    @test_throws "official Julia 1.10" DogfoodArtifact.select_bundle(; julia_version = v"1.10.13", llvm_version = v"20.1.8")
     @test_throws "official Julia 1.10" DogfoodArtifact.select_bundle(; llvm_version = v"18.1.7")
     @test_throws "official Julia 1.10" DogfoodArtifact.select_bundle(; julia_version = v"1.12.0")
     @test_throws "official Julia 1.10" DogfoodArtifact.select_bundle(; platform = Platform("aarch64", "linux"))
@@ -13,6 +20,7 @@ using .DogfoodArtifact
     mktempdir() do directory
         mkpath(joinpath(directory, "deps", "dogfood-libenzyme"))
         cp(joinpath(@__DIR__, "bundle.toml"), joinpath(directory, "deps", "dogfood-libenzyme", "bundle.toml"))
+        cp(joinpath(@__DIR__, "bundle-llvm20.toml"), joinpath(directory, "deps", "dogfood-libenzyme", "bundle-llvm20.toml"))
         write(joinpath(directory, "deps", "dogfood_libenzyme.toml"), "commit = \"$(repeat("0", 40))\"\nrepository = \"$(spec["repository"])\"\n")
         @test_throws "No public artifact" DogfoodArtifact.select_bundle(; source = directory)
     end
