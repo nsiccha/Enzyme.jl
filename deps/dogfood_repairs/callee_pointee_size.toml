@@ -1,0 +1,3 @@
+summary = "A function that is not inlined and is called on each element of a large tuple of immutable records, each passed by reference as a pointer into the tuple, gets one type analysis and one derivative for all of those calls instead of one per call, so the first gradient of a model that holds such a tuple compiles instead of running out of memory"
+libenzyme_build = "f75e3a17dad3b164f304f581c52ef5642975d3f5"
+tests = ["test/pointee_size.jl"]

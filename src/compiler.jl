@@ -2288,6 +2288,17 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                             sizeof(arg.typ)
                         end
                         shift!(rest, dl, 0, sz, 0)
+                        if byref == GPUCompiler.BITS_REF
+                            # The callee reaches only these bytes of the immutable behind
+                            # the pointer. libEnzyme drops what a caller knows past them
+                            # (often the next element of a tuple the pointer points into),
+                            # so that a call into each element of a large record does not
+                            # get its own type analysis and derivative of the callee.
+                            push!(
+                                f.parameter_attributes[arg.codegen.i],
+                                StringAttribute("enzyme_pointee_size", string(sz)),
+                            )
+                        end
                     end
                     merge!(rest, TypeTree(API.DT_Pointer, ctx))
                     only!(rest, -1)
