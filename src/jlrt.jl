@@ -567,7 +567,7 @@ function byref_from_val_if_mixed(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Valu
 end
 
 # Largest `count` for which `define_ntuple_type!` builds `NTuple{count, T}`
-# from a stack array; larger counts go through a heap-allocated svec.
+# from a stack array; larger counts use an array from `malloc`.
 const NTUPLE_TYPE_STACK_SIZE = 64
 
 """
@@ -606,9 +606,12 @@ end
     define_ntuple_type!(mod::LLVM.Module)
 
 Give `julia.enzyme.ntuple_type`, if `mod` declares it, an `alwaysinline` body.
-For `count <= NTUPLE_TYPE_STACK_SIZE` it fills a stack array with `T` and calls
-`jl_apply_tuple_type_v`; otherwise it calls
-`jl_apply_tuple_type(jl_svec_fill(count, T))`. Both find the interned type
+It fills an array with `T` and calls `jl_apply_tuple_type_v`: a stack array for
+`count <= NTUPLE_TYPE_STACK_SIZE`, and otherwise one from `malloc`, which it
+frees, so that finding the interned type allocates no Julia object (a cache of
+references with more slots is a Julia object per call otherwise, even where it
+comes from the pool of such caches). Only where `malloc` fails does it call
+`jl_apply_tuple_type(jl_svec_fill(count, T))`. Each finds the interned type
 several times faster than `jl_f_apply_type(NTuple, count, T)`, which first
 instantiates the `NTuple` `UnionAll`. Call this once differentiation is done,
 after the module for nested differentiation has been saved.
@@ -632,24 +635,34 @@ function define_ntuple_type!(mod::LLVM.Module)
         loop = BasicBlock(fn, "fill")
         stack = BasicBlock(fn, "stack")
         heap = BasicBlock(fn, "heap")
+        heap_loop = BasicBlock(fn, "heap_fill")
+        heap_done = BasicBlock(fn, "heap_apply")
+        svec = BasicBlock(fn, "svec")
         eltype, n = collect(fn.parameters)
 
         position!(builder, LLVM.at_end(entry))
+        # `T` is a type, which is never freed, so the untracked slots need no rooting
+        # of their own; `T` itself is rooted across the call by `jl_roots`.
+        raw = emit_pointerfromobjref!(builder, addrspacecast!(builder, eltype, LLVM.PointerType(T_jlvalue, Derived)))
         br!(builder, icmp!(builder, LLVM.IntPredicate.ULE, n, LLVM.ConstantInt(T_size, NTUPLE_TYPE_STACK_SIZE)), prefill, heap)
 
         position!(builder, LLVM.at_end(prefill))
-        # `T` is a type, which is never freed, so the untracked slots need no rooting
-        # of their own; `T` itself is rooted across the call by `jl_roots`.
         buf = array_alloca!(builder, T_pjlvalue, n, "ntuple_params")
-        raw = emit_pointerfromobjref!(builder, addrspacecast!(builder, eltype, LLVM.PointerType(T_jlvalue, Derived)))
         br!(builder, icmp!(builder, LLVM.IntPredicate.EQ, n, LLVM.ConstantInt(T_size, 0)), stack, loop)
 
         position!(builder, LLVM.at_end(loop))
-        idx = LLVM.phi!(builder, T_size, "idx")
-        store!(builder, raw, inbounds_gep!(builder, T_pjlvalue, buf, LLVM.Value[idx]))
-        next = add!(builder, idx, LLVM.ConstantInt(T_size, 1))
-        append!(idx.incoming, [(LLVM.ConstantInt(T_size, 0), prefill), (next, loop)])
-        br!(builder, icmp!(builder, LLVM.IntPredicate.ULT, next, n), loop, stack)
+        emit_ntuple_params_fill!(builder, buf, raw, n, prefill, stack)
+
+        # More than `NTUPLE_TYPE_STACK_SIZE` slots: the array comes from `malloc`.
+        position!(builder, LLVM.at_end(heap))
+        ptr8 = LLVM.PointerType(LLVM.IntType(8))
+        mallocF, malloc_FT = get_function!(mod, "malloc", LLVM.FunctionType(ptr8, [T_size]))
+        bytes = mul!(builder, n, LLVM.ConstantInt(T_size, sizeof(Ptr{Cvoid})))
+        heap_buf = pointercast!(builder, call!(builder, malloc_FT, mallocF, LLVM.Value[bytes]), LLVM.PointerType(T_pjlvalue))
+        br!(builder, icmp!(builder, LLVM.IntPredicate.EQ, heap_buf, LLVM.null(LLVM.PointerType(T_pjlvalue))), svec, heap_loop)
+
+        position!(builder, LLVM.at_end(heap_loop))
+        emit_ntuple_params_fill!(builder, heap_buf, raw, n, heap, heap_done)
 
         position!(builder, LLVM.at_end(stack))
         memory = if LLVM.version().major <= 15
@@ -668,7 +681,14 @@ function define_ntuple_type!(mod::LLVM.Module)
         roots = [LLVM.OperandBundle("jl_roots", LLVM.Value[eltype])]
         ret!(builder, call!(builder, apply_tuple_v_FT, apply_tuple_v, LLVM.Value[buf, n], roots))
 
-        position!(builder, LLVM.at_end(heap))
+        position!(builder, LLVM.at_end(heap_done))
+        heap_tag = call!(builder, apply_tuple_v_FT, apply_tuple_v, LLVM.Value[heap_buf, n], roots)
+        freeF, free_FT = get_function!(mod, "free", LLVM.FunctionType(LLVM.VoidType(), [ptr8]))
+        call!(builder, free_FT, freeF, LLVM.Value[pointercast!(builder, heap_buf, ptr8)])
+        ret!(builder, heap_tag)
+
+        # Where `malloc` fails.
+        position!(builder, LLVM.at_end(svec))
         svec_fill, svec_fill_FT = get_function!(mod, "ijl_svec_fill", LLVM.FunctionType(T_prjlvalue, [T_size, T_prjlvalue]))
         params = call!(builder, svec_fill_FT, svec_fill, LLVM.Value[n, eltype])
         tag = @static if VERSION >= v"1.11"
@@ -684,6 +704,23 @@ function define_ntuple_type!(mod::LLVM.Module)
         dispose(builder)
     end
     return
+end
+
+# The body of the block `B` is in: store `raw` into the first `n` slots of `buf`, one per
+# iteration of that block, which `from` enters, and then go to `done`. `n` is not 0.
+function emit_ntuple_params_fill!(
+        B::LLVM.IRBuilder, @nospecialize(buf::LLVM.Value), @nospecialize(raw::LLVM.Value),
+        @nospecialize(n::LLVM.Value), from::LLVM.BasicBlock, done::LLVM.BasicBlock,
+    )
+    loop = B.insert_block
+    T_size = LLVM.value_type(n)
+    T_pjlvalue = LLVM.value_type(raw)
+    idx = LLVM.phi!(B, T_size, "idx")
+    store!(B, raw, inbounds_gep!(B, T_pjlvalue, buf, LLVM.Value[idx]))
+    next = add!(B, idx, LLVM.ConstantInt(T_size, 1))
+    append!(idx.incoming, [(LLVM.ConstantInt(T_size, 0), from), (next, loop)])
+    br!(B, icmp!(B, LLVM.IntPredicate.ULT, next, n), loop, done)
+    return nothing
 end
 
 """

@@ -1,0 +1,2 @@
+summary = "Reverse reuses its caches of Julia references from a pool instead of allocating them on every gradient"
+tests = ["test/tracked_tape_pool.jl"]

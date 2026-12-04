@@ -324,6 +324,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         add!(fpm, DCEPass())
         add!(fpm, SROAPass())
         # The slots that held the caches are gone. Before the type tags are inlined.
+        add!(fpm, KeepUnpooledTapesPass())
         add!(fpm, RemoveUnreadTrackedTapesPass())
     end
     add!(mpm, RemoveAlwaysInlineRootsPass())
@@ -353,6 +354,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
 
         # Load forwarding above can expose allocations that aren't actually used
         # remove those before optimizing loops.
+        add!(fpm, KeepUnpooledTapesPass())
         add!(fpm, RemoveUnreadTrackedTapesPass())
         add!(fpm, StashGCAllocTypes())
         add!(fpm, AllocOptPass())
@@ -712,6 +714,8 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, RestoreSafepointEffectsPass())
         register!(pb, TapePoolPass())
         register!(pb, RemoveUnreadTrackedTapesPass())
+        register!(pb, KeepUnpooledTapesPass())
+        register!(pb, TrackedTapePoolPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -721,6 +725,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
             addOptimizationPasses!(mpm)
             # Before `RestoreSafepointEffectsPass`: the calls it adds are safepoints.
             add!(mpm, TapePoolPass())
+            add!(mpm, TrackedTapePoolPass())
             add!(mpm, RestoreSafepointEffectsPass())
             if machine
                 # TODO enable validate_return_roots
