@@ -1,0 +1,2 @@
+summary = "Implicit shape and probability partials of the inverse regularized incomplete gamma function"
+tests = ["test/ext/specialfunctions.jl"]

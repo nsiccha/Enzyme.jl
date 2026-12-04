@@ -77,6 +77,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   failures. `Enzyme.has_dogfood_repair(:integer_address_checks)` reports the
   repair. Native regression tests are `TypeAnalysis/ptrtoint_address_only.ll`
   and `ReverseMode/ptrtoint_address_checks.ll`.
+- On Julia 1.10 a gradient that takes a Reverse cache from the pool of large
+  caches (`tape_pool`) no longer allocates 48 bytes of Julia memory per cache.
+  On Julia 1.10 and 1.11 a `@cfunction` compiled into a package image calls
+  its function through dynamic dispatch and boxes every argument that is not
+  a Julia object, here the size and both pointers. Enzyme's JIT now makes the
+  pool's entry points when Enzyme loads on these versions, from code lowered
+  when the image is written, in about 10 to 20 ms (measured with Julia
+  1.10.12 on a loaded host). Julia 1.11 was not measured with Enzyme. Julia
+  1.12 and later are unchanged.
+  `Enzyme.has_dogfood_repair(:unboxed_tape_pool_calls)` reports it; the test
+  is in `test/tape_pool.jl`.
 - Type analysis of a function that builds or reads a large tuple or struct no
   longer slows down with the square of the aggregate's size. A type tree has
   one entry per field, and per byte for integers; each instruction used to
@@ -204,6 +215,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   or a task-setup error. Surviving tasks finish before Julia's threaded region
   is left, and body failures retain their `TaskFailedException` type. Query
   `Enzyme.has_dogfood_repair(:pmap_task_join)` for this repair.
+- Respect method-lookup world bounds in generated derivative wrappers. If the
+  first derivative call runs in an older world, a later call now differentiates
+  that later world's method instead of reusing the old derivative. For example,
+  an older `x^2` method gives `6` at `x = 3`, while a newer `x^3` method gives
+  `27`, in both Reverse and Forward mode and in either call order. Current-world
+  wrappers remain eligible for package images. The capability is
+  `thunk_world_bounds`; the regressions are in `test/lazy_thunk.jl` and the
+  package-image coverage is in `test/precompile.jl`.
 - A reverse derivative no longer ends in a segmentation fault at the first
   iteration of a loop that has no trip count at its entry (a `while` loop, a
   retry loop, a loop with a `break` or an error return), lies inside another

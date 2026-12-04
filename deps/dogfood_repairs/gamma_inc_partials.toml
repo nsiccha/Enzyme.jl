@@ -1,0 +1,2 @@
+summary = "Analytic shape and argument partials of the regularized incomplete gamma functions, including integer and half-integer shapes"
+tests = ["test/ext/specialfunctions.jl"]

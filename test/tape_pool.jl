@@ -54,6 +54,39 @@ const TP = Enzyme.Compiler
     end
 end
 
+# Derivatives call the pool through C entry points that Enzyme's JIT defines at load. Before
+# Julia 1.12, a `@cfunction` compiled into Enzyme's package image boxed the size and both
+# pointers on every call (48 bytes per malloc/free pair).
+const TPE_MALLOC = Ref(C_NULL)
+const TPE_FREE = Ref(C_NULL)
+
+tpe_pair(n::Csize_t) = ccall(TPE_FREE[], Cvoid, (Ptr{Cvoid},), ccall(TPE_MALLOC[], Ptr{Cvoid}, (Csize_t,), n))
+
+function tpe_pair_bytes(n::Csize_t)
+    for _ in 1:3
+        tpe_pair(n)
+    end
+    return @allocated tpe_pair(n)
+end
+
+@testset "The pool's entry points in the JIT allocate nothing" begin
+    if !TP.tape_pool_supported()
+        @test_skip TP.tape_pool_supported()
+    else
+        TPE_MALLOC[] = pointer(TP.JIT.lookup("enzyme_tape_pool_malloc"))
+        TPE_FREE[] = pointer(TP.JIT.lookup("enzyme_tape_pool_free"))
+        previous = TP.tape_pool_limit!(0)
+        TP.tape_pool_limit!(64 << 20)
+        try
+            # A size above the values that `jl_box_uint64` caches, so boxing would show.
+            @test tpe_pair_bytes(Csize_t(20 << 20)) == 0
+            @test TP.tape_pool_stats().blocks == 1
+        finally
+            TP.tape_pool_limit!(previous)
+        end
+    end
+end
+
 # A 36 MB matrix: above glibc's largest mmap threshold (32 MiB), which serves a
 # smaller block from its heap once a block that large was freed.
 const TPD_N, TPD_D = 45_000, 100

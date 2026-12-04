@@ -10509,6 +10509,10 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
         end
     end
     ci = create_fresh_codeinfo(fn, source, world, slotnames, code)
+    # A lookup in an older world may already have a newer, more specific method.
+    # Its edge cannot invalidate this wrapper retroactively, so retain the lookup's
+    # upper bound. Current-world lookups remain unbounded and can enter package images.
+    ci.max_world = max_world[]
     if holds_address && generating_output()
         # The address means nothing outside this process, so the code must not be written
         # into the image being generated. That leaves the inner derivative of a nested one,
