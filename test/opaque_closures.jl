@@ -73,42 +73,99 @@ function test_opaque_closures(scalar, generator, collected, vector, mixed, typed
     return nothing
 end
 
-@testset "Opaque closures built by the runtime" begin
-    test_opaque_closures(oc_scalar_rt, oc_generator_rt, oc_collected_rt, oc_vector_rt, oc_mixed_rt, oc_typed_rt, oc_nocapture_rt, oc_dynamic_rt, oc_nested_rt)
-end
-
-@testset "Opaque closures built in place" begin
-    @test oc_scalar_inline(3.0) == 9.0
-    @test oc_generator_inline(3.0) == 9.0
-    @test oc_collected_inline(0.1, [0.1, 0.2, 0.3]) ≈ 1.5
-    @test oc_vector_inline([3.0]) == 9.0
-    @test oc_mixed_inline(2.0, [3.0]) == 18.0
-    @test oc_typed_inline(2.0, 1.0) == 10.0
-    @test oc_nocapture_inline(1.0) == 6.0
-    @test oc_dynamic_inline(3.0) == 6.0
-    @test oc_nested_inline(3.0) == 9.0
-    test_opaque_closures(oc_scalar_inline, oc_generator_inline, oc_collected_inline, oc_vector_inline, oc_mixed_inline, oc_typed_inline, oc_nocapture_inline, oc_dynamic_inline, oc_nested_inline)
-end
-
 @noinline oc_shadow_apply(g) = g(1) + g(2)
-
-@testset "Opaque closure passed in with a shadow" begin
-    v = [3.0]
-    oc = Base.Experimental.@opaque i -> v[1] * i
-    doc = make_zero(oc)
-    @test autodiff(Reverse, oc_shadow_apply, Active, Duplicated(oc, doc)) == ((nothing,),)
-    @test doc.captures[1] == [3.0]
-end
 
 oc_make(x) = Base.Experimental.@opaque((i::Float64) -> x * i)
 
-@testset "Shadow of a returned opaque closure" begin
-    # Inferred as a `UnionAll`: the closure's return type is unbound.
-    shadow = autodiff(Forward, oc_make, Duplicated, Duplicated(2.0, 1.0))[1]
-    @test shadow isa Core.OpaqueClosure
-    @test shadow.captures == (1.0,)
-    @test shadow(3.0) == 3.0
-    shadow, primal = autodiff(ForwardWithPrimal, oc_make, Duplicated, Duplicated(2.0, 1.0))
-    @test shadow.captures == (1.0,)
-    @test primal(3.0) == 6.0
+if Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED
+    @testset "Opaque closures built by the runtime" begin
+        test_opaque_closures(oc_scalar_rt, oc_generator_rt, oc_collected_rt, oc_vector_rt, oc_mixed_rt, oc_typed_rt, oc_nocapture_rt, oc_dynamic_rt, oc_nested_rt)
+    end
+
+    @testset "Opaque closures built in place" begin
+        @test oc_scalar_inline(3.0) == 9.0
+        @test oc_generator_inline(3.0) == 9.0
+        @test oc_collected_inline(0.1, [0.1, 0.2, 0.3]) ≈ 1.5
+        @test oc_vector_inline([3.0]) == 9.0
+        @test oc_mixed_inline(2.0, [3.0]) == 18.0
+        @test oc_typed_inline(2.0, 1.0) == 10.0
+        @test oc_nocapture_inline(1.0) == 6.0
+        @test oc_dynamic_inline(3.0) == 6.0
+        @test oc_nested_inline(3.0) == 9.0
+        test_opaque_closures(oc_scalar_inline, oc_generator_inline, oc_collected_inline, oc_vector_inline, oc_mixed_inline, oc_typed_inline, oc_nocapture_inline, oc_dynamic_inline, oc_nested_inline)
+    end
+
+    @testset "Opaque closure passed in with a shadow" begin
+        v = [3.0]
+        oc = Base.Experimental.@opaque i -> v[1] * i
+        doc = make_zero(oc)
+        @test autodiff(Reverse, oc_shadow_apply, Active, Duplicated(oc, doc)) == ((nothing,),)
+        @test doc.captures[1] == [3.0]
+    end
+
+    @testset "Shadow of a returned opaque closure" begin
+        # Inferred as a `UnionAll`: the closure's return type is unbound.
+        shadow = autodiff(Forward, oc_make, Duplicated, Duplicated(2.0, 1.0))[1]
+        @test shadow isa Core.OpaqueClosure
+        @test shadow.captures == (1.0,)
+        @test shadow(3.0) == 3.0
+        shadow, primal = autodiff(ForwardWithPrimal, oc_make, Duplicated, Duplicated(2.0, 1.0))
+        @test shadow.captures == (1.0,)
+        @test primal(3.0) == 6.0
+    end
+else
+    # Julia 1.11+: Enzyme does not differentiate opaque closures there (see
+    # `Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED`). Whatever it does instead, it must
+    # not return a wrong derivative: each case gives the right one or throws.
+    function correct_or_refused(f, expected)
+        result = try
+            f()
+        catch
+            return true
+        end
+        return result == expected
+    end
+
+    @testset "Opaque closures: a right derivative or an error, $suffix" for suffix in (:_rt, :_inline)
+        fn(name) = getfield(@__MODULE__, Symbol(name, suffix))
+        if suffix === :_inline
+            fn(:oc_scalar)(3.0)
+            fn(:oc_generator)(3.0)
+            fn(:oc_collected)(0.1, [0.1, 0.2, 0.3])
+            fn(:oc_vector)([3.0])
+            fn(:oc_dynamic)(3.0)
+            fn(:oc_nested)(3.0)
+        end
+        @test correct_or_refused(() -> autodiff(Reverse, fn(:oc_scalar), Active, Active(3.0)), ((3.0,),))
+        @test correct_or_refused(() -> autodiff(Forward, fn(:oc_scalar), Duplicated(3.0, 1.0))[1], 3.0)
+        @test correct_or_refused(() -> autodiff(set_runtime_activity(Reverse), fn(:oc_scalar), Active, Active(3.0)), ((3.0,),))
+        @test correct_or_refused(() -> autodiff(Reverse, fn(:oc_generator), Active, Active(3.0)), ((3.0,),))
+        @test correct_or_refused(((3.0, nothing), [2.0, 2.0, 2.0])) do
+            dx = zeros(3)
+            (autodiff(Reverse, fn(:oc_collected), Active, Active(0.1), Duplicated([0.1, 0.2, 0.3], dx)), dx)
+        end
+        @test correct_or_refused([3.0]) do
+            dv = [0.0]
+            autodiff(Reverse, fn(:oc_vector), Active, Duplicated([3.0], dv))
+            dv
+        end
+        # On Julia 1.12, Reverse of `oc_dynamic_inline` aborts the process in libEnzyme
+        # (`CreateAugmentedPrimal`: a tape value without a mapped instruction), as it did
+        # before Enzyme handled opaque closures at all; it is left out here.
+        if suffix === :_rt
+            @test correct_or_refused(() -> autodiff(Reverse, fn(:oc_dynamic), Active, Active(3.0)), ((2.0,),))
+        end
+        @test correct_or_refused(() -> autodiff(Reverse, fn(:oc_nested), Active, Active(3.0)), ((3.0,),))
+    end
+
+    @testset "Opaque closures passed in or returned: a right derivative or an error" begin
+        @test correct_or_refused([3.0]) do
+            v = [3.0]
+            oc = Base.Experimental.@opaque i -> v[1] * i
+            doc = make_zero(oc)
+            autodiff(Reverse, oc_shadow_apply, Active, Duplicated(oc, doc))
+            doc.captures[1]
+        end
+        @test correct_or_refused(() -> autodiff(Forward, oc_make, Duplicated, Duplicated(2.0, 1.0))[1].captures, (1.0,))
+    end
 end

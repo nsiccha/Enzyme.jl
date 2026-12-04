@@ -179,7 +179,7 @@ include("parallelrules.jl")
         if in(name, ("ijl_f_tuple", "jl_f_tuple"))
             return common_f_tuple_fwd(2, B, orig, gutils, normalR, shadowR)
         end
-        if in(name, ("ijl_new_opaque_closure_jlcall", "jl_new_opaque_closure_jlcall"))
+        if OPAQUE_CLOSURES_DIFFERENTIATED && in(name, ("ijl_new_opaque_closure_jlcall", "jl_new_opaque_closure_jlcall"))
             return common_new_opaque_closure_fwd(OPAQUE_CLOSURE_CAPTURES_OFFSET, B, orig, gutils, normalR, shadowR)
         end
         if in(name, ("ijl_f_getfield", "jl_f_getfield", "ijl_f_getglobal", "jl_f_getglobal"))
@@ -281,7 +281,7 @@ end
         if in(name, ("ijl_f_tuple", "jl_f_tuple"))
             return common_f_tuple_augfwd(2, B, orig, gutils, normalR, shadowR, tapeR)
         end
-        if in(name, ("ijl_new_opaque_closure_jlcall", "jl_new_opaque_closure_jlcall"))
+        if OPAQUE_CLOSURES_DIFFERENTIATED && in(name, ("ijl_new_opaque_closure_jlcall", "jl_new_opaque_closure_jlcall"))
             return common_new_opaque_closure_augfwd(OPAQUE_CLOSURE_CAPTURES_OFFSET, B, orig, gutils, normalR, shadowR, tapeR)
         end
         if in(name, ("ijl_f_getfield", "jl_f_getfield", "ijl_f_getglobal", "jl_f_getglobal"))
@@ -386,7 +386,7 @@ end
             common_f_tuple_rev(2, B, orig, gutils, tape)
             return nothing
         end
-        if in(name, ("ijl_new_opaque_closure_jlcall", "jl_new_opaque_closure_jlcall"))
+        if OPAQUE_CLOSURES_DIFFERENTIATED && in(name, ("ijl_new_opaque_closure_jlcall", "jl_new_opaque_closure_jlcall"))
             common_new_opaque_closure_rev(OPAQUE_CLOSURE_CAPTURES_OFFSET, B, orig, gutils, tape)
             return nothing
         end

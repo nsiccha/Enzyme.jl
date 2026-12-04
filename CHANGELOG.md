@@ -13,15 +13,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `DataType`, where using it failed (`MethodError` on printing) or read the wrong type.
   `Enzyme.has_dogfood_repair(:unionall_return_values)` reports the repair; the test is
   `test/unionall_return.jl`.
-- Forward and Reverse `autodiff` through a `Base.Experimental.@opaque` closure no longer
-  stop with `jl_call calling convention not implemented … jl_new_opaque_closure_jlcall`
+- On Julia 1.10, Forward and Reverse `autodiff` through a `Base.Experimental.@opaque`
+  closure no longer stop with `jl_call calling convention not implemented … jl_new_opaque_closure_jlcall`
   or `No derivative available for indirect call`. RuntimeGeneratedFunctions turns every
   closure, generator and comprehension of a generated body into an opaque closure (its
   default `opaque_closures = true`), so this reached any comprehension in such a body.
   A closure the runtime builds gets as shadow a closure of the same method that captures
   the shadows of the captured values, and Reverse accumulates the captured values'
   derivatives back. Julia's codegen builds a closure in place instead once the closure's
-  method has inferred code (always on Julia 1.12): its world, method and entry-point
+  method has inferred code: its world, method and entry-point
   fields go to the shadow unchanged, each load of the task's world age is typed as an
   integer, and GPUCompiler no longer erases the `jfptr_` wrapper the `invoke` field points
   to, which left a dangling pointer that crashed the compiler. Codegen calls a closure of
@@ -30,8 +30,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   run-time rules differentiate the closure's own method instance with the closure as the
   annotated function. Also: under runtime activity the rule for `tuple` no longer throws
   `UndefRefError` for a tuple whose type is inferred only abstractly. Still unsupported:
-  a closure with a vararg signature. `Enzyme.has_dogfood_repair(:opaque_closures)`
-  reports the repair; the test is `test/opaque_closures.jl`.
+  a closure with a vararg signature, and any closure on Julia 1.11 and later, which still
+  stops with the error it gave before: there GPUCompiler refuses to compile a closure's
+  method, whose `primary_world` is `typemax(UInt)`, and on Julia 1.12, with that worked
+  around, static Reverse returned a zero derivative for the captured values in several of
+  the tested cases (`Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED`).
+  `Enzyme.has_dogfood_repair(:opaque_closures)` reports the repair; the test is
+  `test/opaque_closures.jl`, which on Julia 1.11 and later checks that no case returns a
+  wrong derivative.
 - Static Reverse of C++ stopped with `Enzyme: Cannot deduce type of copy … llvm.memcpy`
   in a function that only moves a `std::vector<double>`'s buffer, such as the copy
   constructor when clang does not inline it, if no caller types the buffer either.

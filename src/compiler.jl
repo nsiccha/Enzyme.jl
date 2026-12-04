@@ -3911,8 +3911,10 @@ function enzyme!(
     @assert length(args_typeInfo) == length(collect(primalf.parameters))
 
     type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
-    type_world_age_loads!(mod, ctx)
-    mark_opaque_closure_fields!(mod, enzyme_ctx)
+    if OPAQUE_CLOSURES_DIFFERENTIATED
+        type_world_age_loads!(mod, ctx)
+        mark_opaque_closure_fields!(mod, enzyme_ctx)
+    end
     if !runtimeActivity
         if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModePrimal, API.DEM_ReverseModeGradient)
             if eltype(TT.parameters[1]) <: PropertyCall
@@ -7787,7 +7789,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     # Before `lower_convention` moves arguments into stack slots: the rewrite reads the
     # type of the closure off the argument that passes it.
-    if params.run_enzyme
+    if params.run_enzyme && OPAQUE_CLOSURES_DIFFERENTIATED
         rewrite_opaque_closure_calls!(mod, mode)
     end
 

@@ -14,6 +14,23 @@
 # closure with the same method that captures the shadows of the captured values.
 
 """
+    OPAQUE_CLOSURES_DIFFERENTIATED
+
+Whether Enzyme differentiates opaque closures on this Julia: on Julia 1.10 only. Elsewhere
+the rules, the rewrite of calls and the other steps in this file stay out, and
+differentiating code that builds or calls a closure fails as it did before: with an error,
+or in one case of `test/opaque_closures.jl` on Julia 1.12 with an abort in libEnzyme.
+
+From Julia 1.11 a closure's method is valid from no world (its `primary_world` is
+`typemax(UInt)`, as it is never added to a method table), and GPUCompiler refuses to compile
+it. On Julia 1.12, with that worked around, static Reverse returned a zero derivative for
+the captured values in several cases of `test/opaque_closures.jl`, such as a closure built
+in one function and called in another whose result is the closure's undeclared (`Any`)
+return, and differentiating `collect` over a generator of a closure crashed.
+"""
+const OPAQUE_CLOSURES_DIFFERENTIATED = VERSION < v"1.11-"
+
+"""
     opaque_closure_call(oc, args...)
 
 Call the opaque closure `oc` with `args` by dynamic dispatch. `invokelatest` keeps the call
@@ -366,8 +383,10 @@ for the type of `f`, and for an opaque closure, the return type of its own metho
 # `Core.Typeof`: a callee that is a type is dispatched on as `Type{T}`, not by its own type.
 @inline callee_primal_return_type(mode::Mode, f, ::Type{TT}) where {TT} = primal_return_type(mode, Core.Typeof(f), TT)
 
-function callee_primal_return_type(mode::Mode, f::Core.OpaqueClosure, ::Type{TT}) where {TT}
-    return primal_return_type_world(mode, GPUCompiler.tls_world_age(), opaque_closure_mi(f, TT))
+@static if OPAQUE_CLOSURES_DIFFERENTIATED
+    function callee_primal_return_type(mode::Mode, f::Core.OpaqueClosure, ::Type{TT}) where {TT}
+        return primal_return_type_world(mode, GPUCompiler.tls_world_age(), opaque_closure_mi(f, TT))
+    end
 end
 
 """
@@ -389,17 +408,19 @@ dispatch: compiled for the type of `f`, and for an opaque closure, for its own m
     )
 end
 
-function callee_thunk(
-        f::Core.OpaqueClosure, fakeworld::Val{0}, fa::Type{FA}, a::Type{A}, tt::Type{TT},
-        mode::Val, width::Val, modifiedbetween::Val, returnprimal::Val, shadowinit::Val,
-        abi::Type{ABI}, erriffuncwritten::Val, runtimeactivity::Val, strongzero::Val,
-        atomicadd::Val = Val(nothing),
-    ) where {FA, A, TT, ABI}
-    mi = opaque_closure_mi(f, Tuple{map(eltype, TT.parameters)...})
-    return thunk(
-        mi, fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, abi,
-        erriffuncwritten, runtimeactivity, strongzero, atomicadd,
-    )
+@static if OPAQUE_CLOSURES_DIFFERENTIATED
+    function callee_thunk(
+            f::Core.OpaqueClosure, fakeworld::Val{0}, fa::Type{FA}, a::Type{A}, tt::Type{TT},
+            mode::Val, width::Val, modifiedbetween::Val, returnprimal::Val, shadowinit::Val,
+            abi::Type{ABI}, erriffuncwritten::Val, runtimeactivity::Val, strongzero::Val,
+            atomicadd::Val = Val(nothing),
+        ) where {FA, A, TT, ABI}
+        mi = opaque_closure_mi(f, Tuple{map(eltype, TT.parameters)...})
+        return thunk(
+            mi, fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, abi,
+            erriffuncwritten, runtimeactivity, strongzero, atomicadd,
+        )
+    end
 end
 
 """
@@ -419,16 +440,18 @@ end
     )
 end
 
-function callee_runtime_thunk(
-        f::Core.OpaqueClosure, fakeworld::Val{0}, fa::Type{FA}, a::Type{A}, tt::Type{TT},
-        mode::Val, width::Val, modifiedbetween::Val, returnprimal::Val, shadowinit::Val,
-        abi::Type{ABI}, erriffuncwritten::Val, runtimeactivity::Val, strongzero::Val,
-        atomicadd::Val = Val(nothing),
-    ) where {FA, A, TT, ABI}
-    return callee_thunk(
-        f, fakeworld, fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, abi,
-        erriffuncwritten, runtimeactivity, strongzero, atomicadd,
-    )
+@static if OPAQUE_CLOSURES_DIFFERENTIATED
+    function callee_runtime_thunk(
+            f::Core.OpaqueClosure, fakeworld::Val{0}, fa::Type{FA}, a::Type{A}, tt::Type{TT},
+            mode::Val, width::Val, modifiedbetween::Val, returnprimal::Val, shadowinit::Val,
+            abi::Type{ABI}, erriffuncwritten::Val, runtimeactivity::Val, strongzero::Val,
+            atomicadd::Val = Val(nothing),
+        ) where {FA, A, TT, ABI}
+        return callee_thunk(
+            f, fakeworld, fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, abi,
+            erriffuncwritten, runtimeactivity, strongzero, atomicadd,
+        )
+    end
 end
 
 # Construction. Before Julia 1.12 a closure is made by `jl_new_opaque_closure_jlcall`, whose
@@ -675,10 +698,12 @@ function keep_referenced_jlcall_wrappers!(mod::LLVM.Module)::Nothing
     return nothing
 end
 
-function GPUCompiler.compile_method_instance(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
-    result = invoke(GPUCompiler.compile_method_instance, Tuple{CompilerJob}, job)
-    keep_referenced_jlcall_wrappers!(first(result)::LLVM.Module)
-    return result
+@static if OPAQUE_CLOSURES_DIFFERENTIATED
+    function GPUCompiler.compile_method_instance(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
+        result = invoke(GPUCompiler.compile_method_instance, Tuple{CompilerJob}, job)
+        keep_referenced_jlcall_wrappers!(first(result)::LLVM.Module)
+        return result
+    end
 end
 
 """
