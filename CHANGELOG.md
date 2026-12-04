@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static C/C++ derivatives can prove constant pointers safe when the same
+  function is differentiated both directly and through another function.
+  The independent request no longer makes the callee appear to accept
+  unknown pointers; actual function-address escapes remain conservative.
+  Build `fee7ce81` is `2d4e6132` plus this repair. It fixes the compile-time
+  `Mismatched activity` error in the portable ReactiveKernels ODE benchmark
+  with its lambda inlining hint disabled. Static Reverse passes the same 27
+  gradient checks with and without the hint; 36 repeated gradient calls in
+  each build leave every input byte unchanged. The native regression checks
+  both Reverse and Forward and retains refusal for an escaped callee.
+  `Enzyme.has_dogfood_repair(:constant_argument_independent_requests)` reports
+  the build; the regression is libEnzyme's
+  `ReverseMode/constplace-independent-requests.ll`.
 - A loop whose trip count is only known when it exits, such as a counted loop
   that can also return early or a loop with a `break`, grows its reverse caches
   while it runs: a cache of its own from two elements, reallocated at
