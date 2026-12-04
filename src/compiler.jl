@@ -875,7 +875,9 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
                 continue
             end
             # Julia's AllocOpt copies this metadata to the alloca it may turn the
-            # allocation into, including (Julia 1.14+) that of a `Memory`.
+            # allocation into, including (Julia 1.14+) that of a `Memory`. Where it
+            # does not (Julia 1.12.0–1.12.4, 1.13.0–1.13.1), `stash_gc_alloc_types!`
+            # and `restore_alloca_type!` carry it over.
             if fn.name == "julia.gc_alloc_obj" || fn.name == "julia.gc_alloc_memory"
                 legal, RT, _ = abs_typeof(inst, enzyme_ctx)
                 if legal

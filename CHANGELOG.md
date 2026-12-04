@@ -38,6 +38,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:constant_aggregate_argument)`; the tests are
   `test/constant_aggregate_argument.jl` and the source-load case in
   `test/precompile.jl`.
+- On Julia 1.12.0–1.12.4 and 1.13.0–1.13.1, static Reverse no longer raises
+  `EnzymeNoTypeError` ("Cannot deduce type of memset") for a small `Memory`
+  that does not escape and whose elements are only read at a run-time index,
+  such as a two-element buffer filled and read in a loop (ReactiveKernels'
+  nested event likelihoods on Julia 1.13.1). Julia allocates such a `Memory`
+  with its elements inline, and its AllocOpt pass moves it to the stack as an
+  untyped `alloca`, zeroing the elements with a `memset`. Later Julia versions
+  give the `alloca` the allocation's metadata, among it the Julia type Enzyme
+  records for every allocation; these versions dropped it, which left the
+  elements' type unknown. Enzyme now records the type of each allocation by
+  name right before AllocOpt and gives it to the `alloca` of that name right
+  after. `Enzyme.has_dogfood_repair(:stack_memory_type)` reports it; the test
+  is `test/stack_memory_type.jl`.
 - A loop whose trip count is only known when it exits, such as a counted loop
   that can also return early or a loop with a `break`, grows its reverse caches
   while it runs: a cache of its own from two elements, reallocated at

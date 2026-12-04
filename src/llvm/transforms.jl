@@ -1,4 +1,57 @@
+# Julia's AllocOpt turns an allocation that does not escape into an `alloca`, which
+# takes the allocation's name and, except on Julia 1.12.0–1.12.4 and 1.13.0–1.13.1,
+# its metadata, among it the `enzymejl_gc_alloc_rt` type that `prepare_llvm` records.
+# Without that type, the alloca of a small `Memory` with its data inline is untyped,
+# and Enzyme cannot type the zero `memset` of that data (EnzymeNoTypeError "Cannot
+# deduce type of memset"). On those versions `stash_gc_alloc_types!` runs right
+# before each AllocOpt and records on the function the type of each allocation by
+# name, and `restore_alloca_type!`, right after it, gives it to the alloca of that
+# name, as later Julia versions do.
+const ALLOC_OPT_DROPS_METADATA = (v"1.12.0-" <= VERSION < v"1.12.5") ||
+    (v"1.13.0-" <= VERSION < v"1.13.2")
+
+function stash_gc_alloc_types!(f::LLVM.Function)
+    ALLOC_OPT_DROPS_METADATA || return false
+    types = LLVM.Metadata[]
+    for bb in f.blocks, inst in bb.instructions
+        inst isa LLVM.CallInst || continue
+        haskey(inst.metadata, "enzymejl_gc_alloc_rt") || continue
+        called_function_name(inst) == "julia.gc_alloc_obj" || continue
+        nm = LLVM.name(inst)
+        isempty(nm) && continue
+        push!(types, MDString(nm), inst.metadata["enzymejl_gc_alloc_rt"].operands[1]::MDString)
+    end
+    if isempty(types)
+        delete!(f.metadata, "enzymejl_gc_alloc_types")
+    else
+        f.metadata["enzymejl_gc_alloc_types"] = MDNode(types)
+    end
+    return false
+end
+
+function restore_gc_alloc_types!(f::LLVM.Function)
+    ALLOC_OPT_DROPS_METADATA || return
+    stash = get(f.metadata, "enzymejl_gc_alloc_types", nothing)
+    stash === nothing && return
+    delete!(f.metadata, "enzymejl_gc_alloc_types")
+    ops = (stash::MDNode).operands
+    types = Dict{String, MDString}()
+    for i in 1:2:length(ops)
+        types[Base.convert(String, ops[i]::MDString)] = ops[i + 1]::MDString
+    end
+    for inst in LLVM.entry(f).instructions
+        inst isa LLVM.AllocaInst || continue
+        haskey(inst.metadata, "enzymejl_gc_alloc_rt") && continue
+        haskey(inst.metadata, "enzymejl_allocart") && continue
+        rt = get(types, LLVM.name(inst), nothing)
+        rt === nothing && continue
+        inst.metadata["enzymejl_gc_alloc_rt"] = MDNode(LLVM.Metadata[rt])
+    end
+    return
+end
+
 function restore_alloca_type!(f::LLVM.Function)
+    restore_gc_alloc_types!(f)
     replaceAndErase = Tuple{LLVM.AllocaInst, LLVMType}[]
     dl = f.parent.datalayout
     for bb in f.blocks, inst in bb.instructions
@@ -4468,11 +4521,13 @@ function removeDeadArgs!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
     propagate_returned!(mod; keep_return_roots = post_gc_fixup)
     LLVM.@dispose pb = PassBuilder() begin
         registerEnzymeAndPassPipeline!(pb)
+        register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
         add!(pb, ModulePassManager()) do mpm
             add!(mpm, FunctionPassManager()) do fpm
                 add!(fpm, InstCombinePass())
                 add!(fpm, JLInstSimplifyPass())
+                add!(fpm, StashGCAllocTypes())
                 add!(fpm, AllocOptPass())
                 add!(fpm, RestoreAllocaType())
                 add!(fpm, SROAPass())
@@ -4497,11 +4552,13 @@ function removeDeadArgs!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
     LLVM.@dispose pb = PassBuilder() begin
         registerEnzymeAndPassPipeline!(pb)
         register!(pb, EnzymeAttributorPass())
+        register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
         add!(pb, ModulePassManager()) do mpm
             add!(mpm, FunctionPassManager()) do fpm
                 add!(fpm, InstCombinePass())
                 add!(fpm, JLInstSimplifyPass())
+                add!(fpm, StashGCAllocTypes())
                 add!(fpm, AllocOptPass())
                 add!(fpm, RestoreAllocaType())
                 add!(fpm, SROAPass())
