@@ -875,7 +875,9 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
                 continue
             end
             # Julia's AllocOpt copies this metadata to the alloca it may turn the
-            # allocation into, including (Julia 1.14+) that of a `Memory`.
+            # allocation into, including (Julia 1.14+) that of a `Memory`. Where it
+            # does not (Julia 1.12.0–1.12.4, 1.13.0–1.13.1), `stash_gc_alloc_types!`
+            # and `restore_alloca_type!` carry it over.
             if fn.name == "julia.gc_alloc_obj" || fn.name == "julia.gc_alloc_memory"
                 legal, RT, _ = abs_typeof(inst, enzyme_ctx)
                 if legal
@@ -8014,6 +8016,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 ec = typetree_in_world(job.world, source_typ, ctx, dl, seen)
                 if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
                     ec = copy(ec)
+                    @static if VERSION >= v"1.11-"
+                        if byref == GPUCompiler.MUT_REF && source_typ <: GenericMemory
+                            nbytes = allocation_size(inst, DL)
+                            if nbytes !== nothing
+                                Enzyme.inline_memory_elements!(ec, job.world, source_typ, nbytes, ctx, dl, seen)
+                            end
+                        end
+                    end
                     merge!(ec, TypeTree(API.DT_Pointer, ctx))
                     only!(ec, -1)
                 end
