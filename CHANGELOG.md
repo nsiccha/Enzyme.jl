@@ -11,10 +11,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   shifts in place. Previously, a reverse pass could repeatedly propagate the
   same adjoint along the overlapping region: a left shift followed by a weighted
   sum returned `[0, 0, 0, 10]` instead of `[0, 1, 2, 7]`. The same defect affected
-  C++ `std::vector<double>::erase`. libEnzyme build `e8484da2` is `640ddd66` plus
+  C++ `std::vector<double>::erase`. libEnzyme build `ae06f9b1` is `9b12ed29` plus
   the repair: the float adjoint traverses the overlap in the required direction,
   and transfers split into typed regions preserve their order in forward,
-  reverse and split modes. This incorporates EnzymeAD/Enzyme PRs #3257 and #3258
+  reverse and split modes. It is the same patch as `e8484da2`, which was cut on
+  `640ddd66`. This incorporates EnzymeAD/Enzyme PRs #3257 and #3258
   with additional split-forward and pointer-offset corrections.
   `Enzyme.has_dogfood_repair(:memmove_overlap)` reports the repair; the Julia
   regression is `test/memmove_overlap.jl`. The exported `EnzymeMemmoveWarning`
