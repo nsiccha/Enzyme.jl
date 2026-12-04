@@ -1,0 +1,2 @@
+summary = "Forward and Reverse differentiate Base.Experimental.@opaque closures: their construction, by the runtime or in place, and calls into them, so generators and comprehensions in a RuntimeGeneratedFunction no longer raise `jl_call calling convention not implemented … jl_new_opaque_closure_jlcall`"
+tests = ["test/opaque_closures.jl"]

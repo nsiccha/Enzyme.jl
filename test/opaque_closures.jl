@@ -1,0 +1,108 @@
+using Enzyme, Test
+
+# `Base.Experimental.@opaque` builds a `Core.OpaqueClosure`, and Julia's codegen calls a
+# closure of known type through its `specptr` field. It builds the closure either by calling
+# `jl_new_opaque_closure_jlcall` or, once the closure's method has inferred code (always on
+# Julia 1.12), in place. Each set of functions below is made twice: the `_rt` copies are
+# differentiated before they ever run, the `_inline` copies after a plain call.
+
+@noinline oc_apply2(g) = g(1) + g(2)
+@noinline oc_apply2y(g, y) = g(y) + g(2y)
+
+for suffix in (:_rt, :_inline)
+    scalar = Symbol(:oc_scalar, suffix)
+    generator = Symbol(:oc_generator, suffix)
+    collected = Symbol(:oc_collected, suffix)
+    vector = Symbol(:oc_vector, suffix)
+    mixed = Symbol(:oc_mixed, suffix)
+    typed = Symbol(:oc_typed, suffix)
+    nocapture = Symbol(:oc_nocapture, suffix)
+    dynamic = Symbol(:oc_dynamic, suffix)
+    nested = Symbol(:oc_nested, suffix)
+    @eval begin
+        $scalar(x) = oc_apply2(Base.Experimental.@opaque i -> x * i)
+        $generator(x) = sum(Base.Generator(Base.Experimental.@opaque(i -> x * i), 1:2))
+        $collected(a, x) = sum(collect(Base.Generator(Base.Experimental.@opaque(i -> a + 2.0 * x[i]), eachindex(x))))
+        $vector(v) = oc_apply2(Base.Experimental.@opaque i -> v[1] * i)
+        $mixed(x, v) = oc_apply2(Base.Experimental.@opaque i -> x * v[1] * i)
+        $typed(x, y) = oc_apply2y(Base.Experimental.@opaque((i::Float64) -> x * i * i), y)
+        $nocapture(y) = oc_apply2y(Base.Experimental.@opaque((i::Float64) -> 2.0 * i), y)
+        $dynamic(x) = Base.inferencebarrier(Base.Experimental.@opaque((i::Float64) -> x * i))(2.0)
+        function $nested(x)
+            inner = Base.Experimental.@opaque (j::Float64) -> x * j
+            return oc_apply2(Base.Experimental.@opaque i -> inner(Float64(i)))
+        end
+    end
+end
+
+function test_opaque_closures(scalar, generator, collected, vector, mixed, typed, nocapture, dynamic, nested)
+    @test autodiff(Reverse, scalar, Active, Active(3.0)) == ((3.0,),)
+    @test autodiff(Forward, scalar, Duplicated(3.0, 1.0))[1] == 3.0
+    @test autodiff(set_runtime_activity(Reverse), scalar, Active, Active(3.0)) == ((3.0,),)
+    @test collect(autodiff(Forward, scalar, BatchDuplicated(3.0, (1.0, 2.0)))[1]) == [3.0, 6.0]
+
+    @test autodiff(Reverse, generator, Active, Active(3.0)) == ((3.0,),)
+    @test autodiff(Forward, generator, Duplicated(3.0, 1.0))[1] == 3.0
+
+    dx = zeros(3)
+    @test autodiff(Reverse, collected, Active, Active(0.1), Duplicated([0.1, 0.2, 0.3], dx)) == ((3.0, nothing),)
+    @test dx == [2.0, 2.0, 2.0]
+
+    dv = [0.0]
+    autodiff(Reverse, vector, Active, Duplicated([3.0], dv))
+    @test dv == [3.0]
+    @test autodiff(Forward, vector, Duplicated([3.0], [1.0]))[1] == 3.0
+    d1, d2 = [0.0], [0.0]
+    autodiff(Reverse, vector, Active, BatchDuplicated([3.0], (d1, d2)))
+    @test d1 == [3.0] && d2 == [3.0]
+
+    dv = [0.0]
+    @test autodiff(Reverse, mixed, Active, Active(2.0), Duplicated([3.0], dv)) == ((9.0, nothing),)
+    @test dv == [6.0]
+
+    @test autodiff(Reverse, typed, Active, Active(2.0), Active(1.0)) == ((5.0, 20.0),)
+    @test autodiff(Forward, typed, Duplicated(2.0, 1.0), Const(1.0))[1] == 5.0
+
+    @test autodiff(Reverse, nocapture, Active, Active(1.0)) == ((6.0,),)
+
+    @test autodiff(Reverse, dynamic, Active, Active(3.0)) == ((2.0,),)
+    @test autodiff(Forward, dynamic, Duplicated(3.0, 1.0))[1] == 2.0
+
+    @test autodiff(Reverse, nested, Active, Active(3.0)) == ((3.0,),)
+    return nothing
+end
+
+@testset "Opaque closures built by the runtime" begin
+    test_opaque_closures(oc_scalar_rt, oc_generator_rt, oc_collected_rt, oc_vector_rt, oc_mixed_rt, oc_typed_rt, oc_nocapture_rt, oc_dynamic_rt, oc_nested_rt)
+end
+
+@testset "Opaque closures built in place" begin
+    @test oc_scalar_inline(3.0) == 9.0
+    @test oc_generator_inline(3.0) == 9.0
+    @test oc_collected_inline(0.1, [0.1, 0.2, 0.3]) ≈ 1.5
+    @test oc_vector_inline([3.0]) == 9.0
+    @test oc_mixed_inline(2.0, [3.0]) == 18.0
+    @test oc_typed_inline(2.0, 1.0) == 10.0
+    @test oc_nocapture_inline(1.0) == 6.0
+    @test oc_dynamic_inline(3.0) == 6.0
+    @test oc_nested_inline(3.0) == 9.0
+    test_opaque_closures(oc_scalar_inline, oc_generator_inline, oc_collected_inline, oc_vector_inline, oc_mixed_inline, oc_typed_inline, oc_nocapture_inline, oc_dynamic_inline, oc_nested_inline)
+end
+
+@noinline oc_shadow_apply(g) = g(1) + g(2)
+
+@testset "Opaque closure passed in with a shadow" begin
+    v = [3.0]
+    oc = Base.Experimental.@opaque i -> v[1] * i
+    doc = make_zero(oc)
+    @test autodiff(Reverse, oc_shadow_apply, Active, Duplicated(oc, doc)) == ((nothing,),)
+    @test doc.captures[1] == [3.0]
+end
+
+oc_make(x) = Base.Experimental.@opaque((i::Float64) -> x * i)
+
+@testset "Shadow of a returned opaque closure" begin
+    shadow = autodiff(Forward, oc_make, Duplicated, Duplicated(2.0, 1.0))[1]
+    @test shadow isa Core.OpaqueClosure
+    @test shadow(3.0) == 3.0
+end
