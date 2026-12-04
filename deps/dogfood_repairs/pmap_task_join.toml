@@ -1,0 +1,2 @@
+summary = "Parallel work joins every scheduled task before propagating a body or setup failure and leaving the threaded region"
+tests = ["test/pmap_lifecycle.jl"]

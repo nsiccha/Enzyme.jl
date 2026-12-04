@@ -477,7 +477,9 @@ function newstruct_common(fwd, run, offset, B, orig, gutils, normalR, shadowR, e
                     # stored.
                     if !guaranteed_nonactive(typ_partial, world; AbstractIsMixed = true)
                         bypass = false
-                        if legalRT
+                        # Only a concrete type has a field layout: a tuple of values
+                        # inferred abstractly, such as `Tuple{Any}`, has none.
+                        if legalRT && isconcretetype(structRT)
                             desc = Base.DataTypeFieldDesc(structRT)
                             if desc[idx].isptr
                                 bypass = true
