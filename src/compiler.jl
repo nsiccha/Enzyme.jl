@@ -2221,7 +2221,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
         world = enzyme_world()
 
         jlargs = classify_arguments(
-            mi.specTypes,
+            codegen_signature(mi),
             ftype,
             sret !== nothing,
             returnRoots !== nothing,
@@ -3750,6 +3750,7 @@ include("compiler/memory_lengths.jl")
 include("compiler/undefined_shadow_stores.jl")
 include("compiler/bitcode_wrappers.jl")
 include("compiler/property_calls.jl")
+include("compiler/opaque_closures.jl")
 
 function enzyme!(
         job::CompilerJob,
@@ -3917,6 +3918,10 @@ function enzyme!(
     @assert length(args_typeInfo) == length(collect(primalf.parameters))
 
     type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
+    if OPAQUE_CLOSURES_DIFFERENTIATED
+        type_world_age_loads!(mod, ctx)
+        mark_opaque_closure_fields!(mod, enzyme_ctx)
+    end
     if !runtimeActivity
         if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModePrimal, API.DEM_ReverseModeGradient)
             if eltype(TT.parameters[1]) <: PropertyCall
@@ -6025,7 +6030,8 @@ function lower_convention(
             else
 
                 elty = convert(LLVMType, arg.typ)
-                if !LLVM.isopaque(typ)
+                # An opaque closure's method gets the closure through a `{}` pointer.
+                if !LLVM.isopaque(typ) && !is_opaque_closure_self(mi, arg.arg_jl_i, arg.typ)
                     @assert elty == typ.element_type
                 end
 
@@ -6253,7 +6259,9 @@ function lower_convention(
                 end
 
                 elty = convert(LLVMType, arg.typ)
-                if !LLVM.isopaque(ty)
+                # An opaque closure's method gets the closure through a `{}` pointer;
+                # the bitcast below gives it that type.
+                if !LLVM.isopaque(ty) && !is_opaque_closure_self(mi, arg.arg_jl_i, arg.typ)
                     @assert elty == ty.element_type
                 end
 
@@ -7786,7 +7794,15 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         primalf = wrapper_f
     end
 
-    source_sig = job.source.specTypes
+    # Before `lower_convention` moves arguments into stack slots: the rewrite reads the
+    # type of the closure off the argument that passes it.
+    if params.run_enzyme && OPAQUE_CLOSURES_DIFFERENTIATED
+        rewrite_opaque_closure_calls!(mod, mode)
+    end
+
+    # The derivative of an opaque closure's method receives the closure, whose type
+    # the function annotation names.
+    source_sig = codegen_signature(job.source, eltype(TT.parameters[1]))
 
 
     returnRoots = false
@@ -8875,8 +8891,11 @@ const DumpLLVMCall = Ref(false)
 
     jlRT = eltype(rettype)
     if typeof(jlRT) == UnionAll
+        # A value of a type inferred only as a `UnionAll`, such as `Vector` or an opaque
+        # closure whose return type is unbound, is returned boxed; so is a type (`Type{T}
+        # where T`), which need not be a `DataType` either.
         # Future improvement, add type assertion on load
-        jlRT = DataType
+        jlRT = Any
     end
 
     if is_sret_union(jlRT)
@@ -10500,6 +10519,10 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
         end
     end
     ci = create_fresh_codeinfo(fn, source, world, slotnames, code)
+    # A lookup in an older world may already have a newer, more specific method.
+    # Its edge cannot invalidate this wrapper retroactively, so retain the lookup's
+    # upper bound. Current-world lookups remain unbounded and can enter package images.
+    ci.max_world = max_world[]
     if holds_address && generating_output()
         # The address means nothing outside this process, so the code must not be written
         # into the image being generated. That leaves the inner derivative of a nested one,

@@ -7,6 +7,37 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward `autodiff` with a `Duplicated` or batch return of a value whose type is
+  inferred only as a `UnionAll`, such as `Vector` or an opaque closure whose return
+  type is unbound, no longer hands back the value in a result that declares it a
+  `DataType`, where using it failed (`MethodError` on printing) or read the wrong type.
+  `Enzyme.has_dogfood_repair(:unionall_return_values)` reports the repair; the test is
+  `test/unionall_return.jl`.
+- On Julia 1.10, Forward and Reverse `autodiff` through a `Base.Experimental.@opaque`
+  closure no longer stop with `jl_call calling convention not implemented … jl_new_opaque_closure_jlcall`
+  or `No derivative available for indirect call`. RuntimeGeneratedFunctions turns every
+  closure, generator and comprehension of a generated body into an opaque closure (its
+  default `opaque_closures = true`), so this reached any comprehension in such a body.
+  A closure the runtime builds gets as shadow a closure of the same method that captures
+  the shadows of the captured values, and Reverse accumulates the captured values'
+  derivatives back. Julia's codegen builds a closure in place instead once the closure's
+  method has inferred code: its world, method and entry-point
+  fields go to the shadow unchanged, each load of the task's world age is typed as an
+  integer, and GPUCompiler no longer erases the `jfptr_` wrapper the `invoke` field points
+  to, which left a dangling pointer that crashed the compiler. Codegen calls a closure of
+  known type through its `specptr` field, which Enzyme cannot differentiate; Enzyme calls
+  it by dynamic dispatch instead, including a closure another closure captures, and its
+  run-time rules differentiate the closure's own method instance with the closure as the
+  annotated function. Also: under runtime activity the rule for `tuple` no longer throws
+  `UndefRefError` for a tuple whose type is inferred only abstractly. Still unsupported:
+  a closure with a vararg signature, and any closure on Julia 1.11 and later, which still
+  stops with the error it gave before: there GPUCompiler refuses to compile a closure's
+  method, whose `primary_world` is `typemax(UInt)`, and on Julia 1.12, with that worked
+  around, static Reverse returned a zero derivative for the captured values in several of
+  the tested cases (`Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED`).
+  `Enzyme.has_dogfood_repair(:opaque_closures)` reports the repair; the test is
+  `test/opaque_closures.jl`, which on Julia 1.11 and later checks that no case returns a
+  wrong derivative.
 - A Reverse derivative of a loop over buffers that the function reuses no
   longer allocates, on every gradient, the caches in which it keeps Julia
   references per iteration: the arrays an iteration reads or writes, or the
@@ -78,6 +109,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   failures. `Enzyme.has_dogfood_repair(:integer_address_checks)` reports the
   repair. Native regression tests are `TypeAnalysis/ptrtoint_address_only.ll`
   and `ReverseMode/ptrtoint_address_checks.ll`.
+- On Julia 1.10 a gradient that takes a Reverse cache from the pool of large
+  caches (`tape_pool`) no longer allocates 48 bytes of Julia memory per cache.
+  On Julia 1.10 and 1.11 a `@cfunction` compiled into a package image calls
+  its function through dynamic dispatch and boxes every argument that is not
+  a Julia object, here the size and both pointers. Enzyme's JIT now makes the
+  pool's entry points when Enzyme loads on these versions, from code lowered
+  when the image is written, in about 10 to 20 ms (measured with Julia
+  1.10.12 on a loaded host). Julia 1.11 was not measured with Enzyme. Julia
+  1.12 and later are unchanged.
+  `Enzyme.has_dogfood_repair(:unboxed_tape_pool_calls)` reports it; the test
+  is in `test/tape_pool.jl`.
 - Type analysis of a function that builds or reads a large tuple or struct no
   longer slows down with the square of the aggregate's size. A type tree has
   one entry per field, and per byte for integers; each instruction used to
@@ -205,6 +247,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   or a task-setup error. Surviving tasks finish before Julia's threaded region
   is left, and body failures retain their `TaskFailedException` type. Query
   `Enzyme.has_dogfood_repair(:pmap_task_join)` for this repair.
+- Respect method-lookup world bounds in generated derivative wrappers. If the
+  first derivative call runs in an older world, a later call now differentiates
+  that later world's method instead of reusing the old derivative. For example,
+  an older `x^2` method gives `6` at `x = 3`, while a newer `x^3` method gives
+  `27`, in both Reverse and Forward mode and in either call order. Current-world
+  wrappers remain eligible for package images. The capability is
+  `thunk_world_bounds`; the regressions are in `test/lazy_thunk.jl` and the
+  package-image coverage is in `test/precompile.jl`.
 - A reverse derivative no longer ends in a segmentation fault at the first
   iteration of a loop that has no trip count at its entry (a `while` loop, a
   retry loop, a loop with a `break` or an error return), lies inside another
@@ -2143,6 +2193,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `EnzymeRuntimeActivityError`. A member of an active call's result now takes
   the shadow the callee's derivative gave it, a tape member no reverse pass
   reads needs none, and a merge of `true` and `false` is known to be a `Bool`.
+
+## 0.13.223
+
+- Extend the public native artifact installer to official Julia 1.13 with
+  LLVM 20.1.8 on Linux x86_64. The installer selects and verifies the matching
+  library pair, while retaining the published Julia 1.10 / LLVM 15 bundle.
 
 ## 0.13.222
 

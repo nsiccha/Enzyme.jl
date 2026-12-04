@@ -1,0 +1,2 @@
+summary = "Derivative wrappers respect method lookup world bounds when first called in an older world"
+tests = ["test/lazy_thunk.jl", "test/precompile.jl"]

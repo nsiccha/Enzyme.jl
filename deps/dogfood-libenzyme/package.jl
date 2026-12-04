@@ -1,14 +1,16 @@
 # Package an existing, verified library pair. This script never builds native code.
-# Usage: julia --startup-file=no package.jl LIBRARY_DIRECTORY NATIVE_GIT_DIRECTORY OUTPUT_DIRECTORY
+# Usage: julia --startup-file=no package.jl LIBRARY_DIRECTORY NATIVE_GIT_DIRECTORY OUTPUT_DIRECTORY [BUNDLE_FILE]
 using Pkg.Artifacts, SHA, TOML
 
-length(ARGS) == 3 || error("Expected LIBRARY_DIRECTORY NATIVE_GIT_DIRECTORY OUTPUT_DIRECTORY")
-const LIBRARY_DIRECTORY, NATIVE_GIT_DIRECTORY, OUTPUT_DIRECTORY = abspath.(ARGS)
-const BUNDLE = TOML.parsefile(joinpath(@__DIR__, "bundle.toml"))
-const NAME = "libenzyme-$(BUNDLE["commit"])-llvm15-x86_64-linux-gnu"
+length(ARGS) in (3, 4) || error("Expected LIBRARY_DIRECTORY NATIVE_GIT_DIRECTORY OUTPUT_DIRECTORY [BUNDLE_FILE]")
+const LIBRARY_DIRECTORY, NATIVE_GIT_DIRECTORY, OUTPUT_DIRECTORY = abspath.(ARGS[1:3])
+const BUNDLE_FILE = length(ARGS) == 4 ? abspath(ARGS[4]) : joinpath(@__DIR__, "bundle.toml")
+const BUNDLE = TOML.parsefile(BUNDLE_FILE)
+const LLVM_MAJOR = VersionNumber(BUNDLE["llvm"]).major
+const NAME = "libenzyme-$(BUNDLE["commit"])-llvm$LLVM_MAJOR-x86_64-linux-gnu"
 
 function stage_bundle(root)
-    directory = joinpath(root, BUNDLE["commit"], "llvm15")
+    directory = joinpath(root, BUNDLE["commit"], "llvm$LLVM_MAJOR")
     mkpath(directory)
     sums = String[]
     for name in sort!(collect(keys(BUNDLE["libraries"])))
@@ -19,7 +21,7 @@ function stage_bundle(root)
         push!(sums, "$actual  $name\n")
     end
     write(joinpath(directory, "SHA256SUMS"), join(sums))
-    cp(joinpath(@__DIR__, "bundle.toml"), joinpath(directory, "BUILD_INFO.toml"))
+    cp(BUNDLE_FILE, joinpath(directory, "BUILD_INFO.toml"))
     license = read(`git --git-dir=$NATIVE_GIT_DIRECTORY show $(BUNDLE["commit"]):LICENSE`, String)
     write(joinpath(directory, "LICENSE"), license)
     return nothing

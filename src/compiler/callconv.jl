@@ -115,6 +115,8 @@ The arguments:
 - Aggregates go by reference in the derived address space. On 1.12+ a
   pointer to their inline roots follows.
 - Scalars go by value.
+- The first argument of an opaque closure's method is the closure, through
+  one derived pointer without roots (see [`codegen_signature`](@ref)).
 
 With `gcstack_arg` set, `pgcstack` follows the return parameters, with the
 `swiftself` attribute where [`jit_uses_swiftcc`](@ref) holds. It always
@@ -178,9 +180,13 @@ function specsig(mi::Core.MethodInstance, @nospecialize(RT::Type); gcstack_arg::
         push!(param_attrs, attrs)
     end
 
-    for T in (mi.specTypes::DataType).parameters
+    for (i, T) in enumerate((codegen_signature(mi)::DataType).parameters)
         kind = arg_kind(T)
-        if kind === :ghost
+        if is_opaque_closure_self(mi, i, T)
+            # The closure itself, through one derived pointer and without roots.
+            push!(params, LLVM.PointerType(T_jlvalue, Derived))
+            push!(param_attrs, LLVM.Attribute[])
+        elseif kind === :ghost
             continue
         elseif kind === :boxed
             push!(params, T_prjlvalue)
@@ -289,7 +295,7 @@ function specsig_function!(mod::LLVM.Module, mi::Core.MethodInstance, @nospecial
     # parameter only when the JIT passes one, so tell `classify_arguments`
     # the same.
     _, sret, returnRoots = get_return_info(RT)
-    jlargs = classify_arguments(mi.specTypes, fn.function_type, sret !== nothing, returnRoots !== nothing, jit_gcstack_arg(), UInt64[], mi, world)
+    jlargs = classify_arguments(codegen_signature(mi), fn.function_type, sret !== nothing, returnRoots !== nothing, jit_gcstack_arg(), UInt64[], mi, world)
     for arg in jlargs
         if arg.cc == GPUCompiler.GHOST || arg.cc == RemovedParam
             continue

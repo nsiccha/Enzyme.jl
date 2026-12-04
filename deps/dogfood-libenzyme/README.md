@@ -1,8 +1,8 @@
 # Public dogfood libEnzyme artifacts
 
 `install.jl` provisions the native repair build declared by this Enzyme.jl
-checkout. It supports official Julia 1.10 (LLVM 15.0.7), Linux x86_64 with
-glibc; the acceptance target is Ubuntu 24.04. Other Julia versions,
+checkout. It supports official Julia 1.10 (LLVM 15.0.7) and Julia 1.13
+(LLVM 20.1.8), Linux x86_64 with glibc; the acceptance target is Ubuntu 24.04. Other Julia versions,
 architectures and operating systems currently have no public artifact here.
 Fleet builds and the separate aarch64 build recipe retain their own setup.
 
@@ -47,7 +47,9 @@ the installer verifies cached bytes on every run. Do not copy local preference
 files between machines: rerun the installer to write paths for that depot.
 
 The archive URL, SHA256 and artifact tree hash are pinned in `Artifacts.toml`.
-`bundle.toml` pins the native source and each library's SHA256. A changed native
+`bundle.toml` (LLVM 15) and `bundle-llvm20.toml` pin the native source and each
+library's SHA256. The running Julia minor version selects its bundle; the
+exact LLVM version must match too. A changed native
 declaration without a matching bundle fails before preferences change. The
 installer never substitutes the stock JLL or an older repair build. Support for
 a new declaration requires a new verified artifact and updated metadata in the
@@ -55,17 +57,22 @@ same source change.
 
 ## Preparing the next artifact
 
-The release archive contains `<native-commit>/llvm15/`, with both shared
+The release archive contains `<native-commit>/llvm<major>/`, with both shared
 libraries, `SHA256SUMS`, `BUILD_INFO.toml` and the license from that native
 source commit. `package.jl` packages existing libraries; it does not compile
-them. First update `bundle.toml` from verified build records, then run:
+them. First update the matching bundle file from verified build records, then run:
 
 ```sh
 julia --startup-file=no deps/dogfood-libenzyme/package.jl \
     /path/to/verified/llvm15 /path/to/native/repository.git /path/to/new/output
+# For Julia 1.13, select the LLVM 20 metadata explicitly:
+julia --startup-file=no deps/dogfood-libenzyme/package.jl \
+    /path/to/verified/llvm20 /path/to/native/repository.git /path/to/new/output \
+    deps/dogfood-libenzyme/bundle-llvm20.toml
 ```
 
-Review the generated `Artifacts.toml` and copy it into this directory. Validate
+Review the generated `Artifacts.toml` and add its binding to this directory's
+file, retaining bindings for other supported runtimes. Validate
 the archive with official Julia in a clean Ubuntu 24.04 environment that has
 neither the build store nor a fleet depot mounted. Test the installer, cache
 reuse, integrity failures (`test_artifact.jl`) and `canaries.jl`. Before
