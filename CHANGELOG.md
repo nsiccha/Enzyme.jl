@@ -7,6 +7,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Type analysis of a function that builds or reads a large tuple or struct no
+  longer slows down with the square of the aggregate's size. A type tree has
+  one entry per field, and per byte for integers; each instruction used to
+  scan or copy the whole tree. Now insertion and merging seek past entries
+  that cannot match, as in EnzymeAD/Enzyme#3682; an instruction's previous
+  tree is copied only when an update adds something or is illegal; a
+  `getelementptr` with one known offset takes only the entries it uses; and
+  lookups and index shifts seek to their range. Build `8778f07b` is
+  `fee7ce81` plus this repair. In the frozen RxInfer GARCH(1,1) model (Julia
+  1.13.1, RxInfer `3987c0d8`) the first reverse gradient compiles in 77 s
+  instead of 246 s for 33 observations and in 129 s instead of 1494 s for 65.
+  For 129 it compiles in 669 s, where the parent build was still in type
+  analysis when a 70-minute limit stopped it. Every gradient matches finite
+  differences to 3e-9. At 129 observations the gradient's compile takes about
+  as long as Julia's own compile of the model (676 s).
+  `Enzyme.has_dogfood_repair(:large_aggregate_type_trees)` reports the build;
+  the regression is libEnzyme's `TypeAnalysis/tree_insertion.cpp`, which
+  `deps/dogfood-libenzyme/build.sh` now builds for the LLVM 16 check.
 - Static C/C++ derivatives can prove constant pointers safe when the same
   function is differentiated both directly and through another function.
   The independent request no longer makes the callee appear to accept
