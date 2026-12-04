@@ -8,6 +8,7 @@ testsuite = find_tests(@__DIR__)
 # `test_worker`).
 testsuite["threads/2"] = :(include($(joinpath(@__DIR__, "threads.jl"))))
 testsuite["nested_threads/2"] = :(include($(joinpath(@__DIR__, "nested_threads.jl"))))
+testsuite["tracked_tape_pool/2"] = :(include($(joinpath(@__DIR__, "tracked_tape_pool.jl"))))
 # Exclude integration tests, they're handled differently (they each run in their
 # own environment)
 for (k, _) in testsuite
@@ -31,7 +32,7 @@ if filter_tests!(testsuite, args)
 end
 
 function test_worker(name)
-    if name == "threads/2" || name == "nested_threads/2"
+    if name == "threads/2" || name == "nested_threads/2" || name == "tracked_tape_pool/2"
         # Run these testsets with multiple threads.
         return addworker(; exeflags = ["--threads=2"])
     end

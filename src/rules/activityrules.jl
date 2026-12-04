@@ -20,7 +20,7 @@ function julia_activity_rule(f::LLVM.Function, method_table)
     world = enzyme_world()
 
     jlargs = classify_arguments(
-        mi.specTypes,
+        codegen_signature(mi),
         ftype,
         sret !== nothing,
         returnRoots !== nothing,

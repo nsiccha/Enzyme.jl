@@ -33,6 +33,7 @@ import Enzyme:
     to_fullmd,
     fullmd_entries,
     fullmd_entries_to_md,
+    is_reference_typetree,
     TypeAnalysis,
     FnTypeInfo,
     Logic,
@@ -475,6 +476,8 @@ include("compiler/utils.jl")
 
 # Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
 include("compiler/tape_pool.jl")
+include("compiler/unread_tapes.jl")
+include("compiler/tracked_tape_pool.jl")
 include("compiler/orcv2.jl")
 
 include("gradientutils.jl")
@@ -873,7 +876,9 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
                 continue
             end
             # Julia's AllocOpt copies this metadata to the alloca it may turn the
-            # allocation into, including (Julia 1.14+) that of a `Memory`.
+            # allocation into, including (Julia 1.14+) that of a `Memory`. Where it
+            # does not (Julia 1.12.0–1.12.4, 1.13.0–1.13.1), `stash_gc_alloc_types!`
+            # and `restore_alloca_type!` carry it over.
             if fn.name == "julia.gc_alloc_obj" || fn.name == "julia.gc_alloc_memory"
                 legal, RT, _ = abs_typeof(inst, enzyme_ctx)
                 if legal
@@ -2216,7 +2221,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
         world = enzyme_world()
 
         jlargs = classify_arguments(
-            mi.specTypes,
+            codegen_signature(mi),
             ftype,
             sret !== nothing,
             returnRoots !== nothing,
@@ -3449,7 +3454,9 @@ function julia_deallocator(B::LLVM.IRBuilder, @nospecialize(Obj::LLVM.Value))
 
     T_void = LLVM.VoidType()
     if any_jltypes(Obj.value_type)
-        return LLVM.API.LLVMValueRef(C_NULL)
+        # A cache of Julia references goes back to the pool (repair `tracked_tape_pool`).
+        callf = tracked_tape_free!(B, Obj)
+        callf === nothing && return LLVM.API.LLVMValueRef(C_NULL)
     else
         ptr8 = LLVM.PointerType(LLVM.IntType(8))
         freeF, fty = get_function!(mod, "free", LLVM.FunctionType(T_void, [ptr8]))
@@ -3743,6 +3750,7 @@ include("compiler/memory_lengths.jl")
 include("compiler/undefined_shadow_stores.jl")
 include("compiler/bitcode_wrappers.jl")
 include("compiler/property_calls.jl")
+include("compiler/opaque_closures.jl")
 
 function enzyme!(
         job::CompilerJob,
@@ -3774,6 +3782,10 @@ function enzyme!(
             !haskey(LLVM.flags(mod), "enzyme_no_tape_arena")
         LLVM.flags(mod)["enzyme_no_tape_arena", LLVM.API.LLVMModuleFlagBehaviorWarning] =
             LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
+    end
+    # Where the caches of Julia references may come from their pool (repair `tracked_tape_pool`).
+    if tracked_tape_pool_allowed(job, mode, mod)
+        mark_tracked_tape_pool!(mod, "enzyme_tracked_tape_pool")
     end
     fold_type_tests!(mod, enzyme_ctx)
     simplify_conditioned_selects!(mod)
@@ -3906,6 +3918,10 @@ function enzyme!(
     @assert length(args_typeInfo) == length(collect(primalf.parameters))
 
     type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
+    if OPAQUE_CLOSURES_DIFFERENTIATED
+        type_world_age_loads!(mod, ctx)
+        mark_opaque_closure_fields!(mod, enzyme_ctx)
+    end
     if !runtimeActivity
         if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModePrimal, API.DEM_ReverseModeGradient)
             if eltype(TT.parameters[1]) <: PropertyCall
@@ -6014,7 +6030,8 @@ function lower_convention(
             else
 
                 elty = convert(LLVMType, arg.typ)
-                if !LLVM.isopaque(typ)
+                # An opaque closure's method gets the closure through a `{}` pointer.
+                if !LLVM.isopaque(typ) && !is_opaque_closure_self(mi, arg.arg_jl_i, arg.typ)
                     @assert elty == typ.element_type
                 end
 
@@ -6242,7 +6259,9 @@ function lower_convention(
                 end
 
                 elty = convert(LLVMType, arg.typ)
-                if !LLVM.isopaque(ty)
+                # An opaque closure's method gets the closure through a `{}` pointer;
+                # the bitcast below gives it that type.
+                if !LLVM.isopaque(ty) && !is_opaque_closure_self(mi, arg.arg_jl_i, arg.typ)
                     @assert elty == ty.element_type
                 end
 
@@ -7076,6 +7095,11 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
             (is_concrete_tuple(jTy) && any(T2 isa Core.TypeofVararg for T2 in jTy.parameters))
         return nothing
     end
+    # `get_offsets` describes these as the reference they are when stored in a field,
+    # not the memory of the object itself.
+    if byref != GPUCompiler.BITS_VALUE && is_reference_typetree(jTy)
+        return nothing
+    end
     size = Compiler.datatype_layoutsize(jTy)
     @assert offset >= 0
     if offset < size && nbytes !== nothing && size - offset >= nbytes
@@ -7770,7 +7794,15 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         primalf = wrapper_f
     end
 
-    source_sig = job.source.specTypes
+    # Before `lower_convention` moves arguments into stack slots: the rewrite reads the
+    # type of the closure off the argument that passes it.
+    if params.run_enzyme && OPAQUE_CLOSURES_DIFFERENTIATED
+        rewrite_opaque_closure_calls!(mod, mode)
+    end
+
+    # The derivative of an opaque closure's method receives the closure, whose type
+    # the function annotation names.
+    source_sig = codegen_signature(job.source, eltype(TT.parameters[1]))
 
 
     returnRoots = false
@@ -8007,6 +8039,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 ec = typetree_in_world(job.world, source_typ, ctx, dl, seen)
                 if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
                     ec = copy(ec)
+                    @static if VERSION >= v"1.11-"
+                        if byref == GPUCompiler.MUT_REF && source_typ <: GenericMemory
+                            nbytes = allocation_size(inst, DL)
+                            if nbytes !== nothing
+                                Enzyme.inline_memory_elements!(ec, job.world, source_typ, nbytes, ctx, dl, seen)
+                            end
+                        end
+                    end
                     merge!(ec, TypeTree(API.DT_Pointer, ctx))
                     only!(ec, -1)
                 end
@@ -8851,8 +8891,11 @@ const DumpLLVMCall = Ref(false)
 
     jlRT = eltype(rettype)
     if typeof(jlRT) == UnionAll
+        # A value of a type inferred only as a `UnionAll`, such as `Vector` or an opaque
+        # closure whose return type is unbound, is returned boxed; so is a type (`Type{T}
+        # where T`), which need not be a `DataType` either.
         # Future improvement, add type assertion on load
-        jlRT = DataType
+        jlRT = Any
     end
 
     if is_sret_union(jlRT)
@@ -9334,8 +9377,11 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 
 # A module that calls shared derivatives of its callees is compiled again for that as well:
 # an outer derivative cannot differentiate a call by address (`calls_shared_callees`).
+# So is a module whose caches of Julia references go back to their pool (repair
+# `tracked_tape_pool`): the bitcode an outer derivative would import releases them.
 uses_tape_arena(mod::LLVM.Module) =
-    haskey(LLVM.functions(mod), "__enzyme_caller_tape_reserve") || calls_shared_callees(mod)
+    haskey(LLVM.functions(mod), "__enzyme_caller_tape_reserve") || calls_shared_callees(mod) ||
+    haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees")
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()
@@ -10473,6 +10519,10 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
         end
     end
     ci = create_fresh_codeinfo(fn, source, world, slotnames, code)
+    # A lookup in an older world may already have a newer, more specific method.
+    # Its edge cannot invalidate this wrapper retroactively, so retain the lookup's
+    # upper bound. Current-world lookups remain unbounded and can enter package images.
+    ci.max_world = max_world[]
     if holds_address && generating_output()
         # The address means nothing outside this process, so the code must not be written
         # into the image being generated. That leaves the inner derivative of a nested one,

@@ -114,7 +114,7 @@ function get_offsets(@nospecialize(T::Type))
     @static if VERSION < v"1.11-"
         TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, Array)
     else
-        TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, Array, GenericMemory)
+        TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, GenericMemory)
     end
     for sT in TypeTreePtrs
         if T <: sT
@@ -144,6 +144,27 @@ function get_offsets(@nospecialize(T::Type))
         end
     end
     return results
+end
+
+"""
+    is_reference_typetree(T)
+
+Whether [`get_offsets`](@ref) describes a `T` as a single pointer without looking at
+its fields, i.e. as a reference to the object rather than as its contents.
+"""
+function is_reference_typetree(@nospecialize(T::Type))
+    T <: DataType && return true
+    T <: AbstractString && return true
+    T <: Core.SimpleVector && return true
+    @static if VERSION < v"1.11-"
+        T <: Array && return true
+    else
+        T <: GenericMemory && return true
+    end
+    for sT in TypeTreeEmptyPointers
+        T == sT && return true
+    end
+    return false
 end
 
 function push_offset_md!(mds::Vector{LLVM.Metadata}, sT::API.CConcreteType, rel_off::Int)
@@ -456,6 +477,38 @@ else
         end
         canonicalize!(tt, sizeof(AT), dl)
 
+        return tt
+    end
+
+    # Julia allocates a `Memory` of a small constant length as one object: its header (the
+    # length and the data pointer), then its elements, from the header's size rounded up to
+    # 16 bytes (`emit_const_len_memorynew` in Julia's cgutils.cpp). The type tree of a
+    # `GenericMemory` describes only the header, since the elements of a `Memory` of any
+    # other length lie elsewhere.
+    const INLINE_MEMORY_DATA_OFFSET = cld(2 * sizeof(Int), 16) * 16
+
+    """
+        inline_memory_elements!(tt, world, MT, nbytes, ctx, dl, seen)
+
+    Add to `tt`, the type tree of what an allocation of the `GenericMemory` type `MT` holds,
+    the elements that an allocation of `nbytes` bytes holds inline after the header. The
+    types of the elements otherwise come only from the data pointer the header stores,
+    which the optimizer can remove once the allocation is on the stack: every read then
+    takes the elements' address directly, and the `memset` that zeroes them is untyped.
+    """
+    function inline_memory_elements!(tt::TypeTree, world::UInt, @nospecialize(MT::Type), nbytes::Integer, ctx, dl, seen::TypeTreeTable)
+        (MT isa DataType && MT <: GenericMemory) || return tt
+        kind, T, addrspace = MT.parameters
+        (kind === :not_atomic && addrspace === Core.CPU) || return tt
+        (T isa Type && allocatedinline(T) && !Base.isbitsunion(T)) || return tt
+        elsize = Base.elsize(MT)
+        (elsize > 0 && nbytes > INLINE_MEMORY_DATA_OFFSET) || return tt
+        elt = typetree_in_world(world, T, ctx, dl, seen)
+        for i in 0:(div(nbytes - INLINE_MEMORY_DATA_OFFSET, elsize) - 1)
+            sub = copy(elt)
+            shift!(sub, dl, 0, sizeof(T), INLINE_MEMORY_DATA_OFFSET + i * elsize)
+            merge!(tt, sub)
+        end
         return tt
     end
 end

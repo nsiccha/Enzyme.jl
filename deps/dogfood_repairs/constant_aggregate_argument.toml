@@ -1,0 +1,2 @@
+summary = "Inline constant aggregates receive whole-value zero shadows when stored into active results"
+tests = ["test/constant_aggregate_argument.jl", "test/precompile.jl"]

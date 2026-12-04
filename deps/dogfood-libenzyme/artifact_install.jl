@@ -1,0 +1,87 @@
+module DogfoodArtifact
+
+using Pkg, Preferences, SHA, TOML
+using Pkg.Artifacts
+using Base.BinaryPlatforms: HostPlatform, arch, os, libc
+
+const SOURCE = normpath(joinpath(@__DIR__, "..", ".."))
+const ENZYME = Base.UUID("7da242da-08ed-463a-9acd-ee780be4f1d9")
+const CORE = Base.UUID("f151be2c-9106-41f4-ab19-57ee4f262869")
+const JLL = Base.UUID("7cc45869-7501-5eee-bdea-0790c847d4ef")
+
+function select_bundle(;
+        source = SOURCE, julia_version = VERSION,
+        llvm_version = Base.libllvm_version, platform = HostPlatform(),
+    )
+    filename = julia_version.major == 1 && julia_version.minor == 13 ? "bundle-llvm20.toml" : "bundle.toml"
+    spec = TOML.parsefile(joinpath(source, "deps", "dogfood-libenzyme", filename))
+    declaration = TOML.parsefile(joinpath(source, "deps", "dogfood_libenzyme.toml"))
+    declaration["commit"] == spec["commit"] && declaration["repository"] == spec["repository"] ||
+        error("No public artifact for this checkout's declared libEnzyme build: $(declaration["commit"])")
+    supported_julia = VersionNumber(spec["julia"])
+    julia_version.major == supported_julia.major && julia_version.minor == supported_julia.minor &&
+        llvm_version == VersionNumber(spec["llvm"]) &&
+        arch(platform) == "x86_64" && os(platform) == "linux" && libc(platform) == "glibc" ||
+        error("Public libEnzyme artifacts support official Julia 1.10 / LLVM 15.0.7 and Julia 1.13 / LLVM 20.1.8 on x86_64 Linux glibc (validated on Ubuntu 24.04)")
+    return spec
+end
+
+llvm_major(spec) = VersionNumber(spec["llvm"]).major
+artifact_name(spec) = "libenzyme-$(spec["commit"])-llvm$(llvm_major(spec))-x86_64-linux-gnu"
+
+function verify_libraries(directory, spec)
+    for (name, expected) in spec["libraries"]
+        path = joinpath(directory, name)
+        isfile(path) || error("Missing libEnzyme artifact library: $path")
+        actual = bytes2hex(open(sha256, path))
+        actual == expected || error("SHA256 mismatch for $path: expected $expected, got $actual")
+    end
+    return directory
+end
+
+function provision(spec; artifacts_toml = joinpath(@__DIR__, "Artifacts.toml"))
+    name = artifact_name(spec)
+    hash = artifact_hash(name, artifacts_toml)
+    hash === nothing && error("No public artifact binding for $name")
+    ensure_artifact_installed(name, artifacts_toml)
+    # Verify existing cache entries and overrides too; a directory name is not proof.
+    verify_artifact(hash; honor_overrides = true) || error("libEnzyme artifact tree hash mismatch: $hash")
+    directory = joinpath(artifact_path(hash), spec["commit"], "llvm$(llvm_major(spec))")
+    return verify_libraries(directory, spec)
+end
+
+function check_checkout(source)
+    dependencies = Pkg.dependencies()
+    for (uuid, name, path) in (
+            (ENZYME, "Enzyme", source),
+            (CORE, "EnzymeCore", joinpath(source, "lib", "EnzymeCore")),
+        )
+        info = get(dependencies, uuid, nothing)
+        info !== nothing && info.source !== nothing && isdir(info.source) &&
+            realpath(info.source) == realpath(path) ||
+            error("Develop $name from $path in the target environment before installing libEnzyme")
+    end
+    return nothing
+end
+
+function install(environment; source = SOURCE, artifacts_toml = joinpath(@__DIR__, "Artifacts.toml"))
+    spec = select_bundle(; source)
+    isdir(environment) || error("Target environment does not exist: $environment")
+    Pkg.activate(environment)
+    check_checkout(source)
+    directory = provision(spec; artifacts_toml)
+    Preferences.set_preferences!(
+        (JLL, "Enzyme_jll"),
+        "libEnzyme_path" => joinpath(directory, "libEnzyme-$(llvm_major(spec)).so"),
+        "libEnzymeBCLoad_path" => joinpath(directory, "libEnzymeBCLoad-$(llvm_major(spec)).so");
+        force = true,
+    )
+    println("LIBENZYME_ARTIFACT ", spec["commit"], " ", directory)
+    for name in sort!(collect(keys(spec["libraries"])))
+        println("LIBRARY_SHA256 ", spec["libraries"][name], " ", name)
+    end
+    println("Preferences installed in ", Base.active_project(), "; start a new Julia process before importing Enzyme.")
+    return directory
+end
+
+end

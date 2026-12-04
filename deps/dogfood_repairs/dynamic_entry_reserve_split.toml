@@ -1,0 +1,3 @@
+summary = "In a split derivative only the forward pass reserves the caches of a loop whose exits bound it; the reverse pass, which reads the tape, no longer asks for the values that bound is computed from (an \"Illegal replace ficticious phi\" compile error, or a second read of memory released since)"
+libenzyme_build = "9b12ed29b1f2f463c5fa2e3da4977b6f5b57ae66"
+tests = ["test/dynamic_entry_reserve_split.jl"]

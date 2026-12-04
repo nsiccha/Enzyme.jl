@@ -7,8 +7,8 @@ using Enzyme, Test
 # libEnzyme took that operand attribute to mean that nothing wrote the
 # allocation, recreated it uninitialized in the reverse pass, and the reverse
 # of the reader read that memory: the gradient of everything upstream of the
-# filled array came back as whatever the allocator handed out (snag
-# rkppl-mvnormal-s-1df3d9b3, an RKPPL MvNormal slice prior).
+# filled array came back as whatever the allocator handed out. The regression
+# uses a multivariate normal log density with a non-inlined forward substitution.
 
 @noinline function owned_lower_solve!(
         Z::Matrix{Float64}, X::Matrix{Float64},

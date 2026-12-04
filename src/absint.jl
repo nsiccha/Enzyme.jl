@@ -663,6 +663,19 @@ function merged_global_slots_type(phi::LLVM.PHIInst, enzyme_ctx::Union{EnzymeCon
     return typ
 end
 
+# Empty isbits alternatives have no object payload. A load from the data of a
+# boxed union can only access one of its nonempty alternatives. Keep every
+# other alternative, including abstract types, so a conflicting layout stays
+# unknown. This does not narrow the boxed value itself or its type tag.
+function union_load_payload_type(@nospecialize(T::Type))::Type
+    if T isa Union
+        return Union{union_load_payload_type(T.a), union_load_payload_type(T.b)}
+    elseif isbitstype(T) && sizeof(T) == 0
+        return Union{}
+    end
+    return T
+end
+
 function abs_typeof(
         @nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing},
         partial::Bool = false, seenphis = Set{LLVM.PHIInst}()
@@ -1002,6 +1015,11 @@ function abs_typeof(
                 sz = max(1, actual_size(ET))
                 offset = Base.mod(offset, sz)
             end
+        end
+
+        if legal && shouldLoad && typ isa Union && offset >= 0 &&
+                (byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF)
+            typ = union_load_payload_type(typ)
         end
 
         if legal && (byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF) && Base.isconcretetype(typ)

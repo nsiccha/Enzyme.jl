@@ -53,7 +53,9 @@ One kind of call in the compiled code of a derivative, found by [`derivative_rep
 
 - `kind`: `:dynamic_dispatch` (Julia looks the method up when the call runs),
   `:enzyme_runtime_fallback` (Enzyme differentiates the callee when the call runs, and compiles
-  a further derivative for it then), `:box`, `:gc_allocation` (Julia's heap),
+  a further derivative for it then), `:box`, `:gc_allocation` (Julia's heap; a Reverse cache
+  of Julia references that may come from the pool of such caches is the callee
+  `enzyme_tracked_tape_take`),
   `:native_allocation` (`malloc` and friends: Enzyme's tape and caches, and temporaries of
   foreign calls), or `:runtime_call` (any other call that leaves the derivative's code: into
   the Julia runtime, a native library such as BLAS, or separately compiled Julia code; a call
@@ -367,6 +369,9 @@ function classify_callee(call::LLVM.Instruction, name::String)::Tuple{Symbol, St
         return (:runtime_call, reported_callee_name(name))
     end
     name in NATIVE_ALLOCATION_FUNCTIONS && return (:native_allocation, name)
+    # A Reverse cache of Julia references from their pool (repair `tracked_tape_pool`): a new
+    # Julia object where the pool holds none of its type.
+    name == TRACKED_TAPE_TAKE && return (:gc_allocation, name)
     return (:runtime_call, name)
 end
 
