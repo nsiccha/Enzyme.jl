@@ -30,6 +30,90 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:declared_pointee_copies)` reports the repair; the tests
   are libEnzyme's `TypeAnalysis/declared_pointee_copy.ll` and
   `ReverseMode/declared-pointee-copy.ll`.
+- Differentiate an inverse computed from a Cholesky factorization: `inv` and
+  `LinearAlgebra.inv!` of a dense `Cholesky`, and anything built on them, such
+  as FastCholesky's `cholinv`, which ExponentialFamily's
+  `MvNormalMeanCovariance` (RxInfer's `MvNormal(mean = ..., covariance = ...)`)
+  uses for its precision matrix. They call LAPACK's `potri`, which libEnzyme
+  has no rule for, so Forward and Reverse raised `EnzymeNoDerivativeError`
+  ("No augmented forward pass found for ejlstr$dpotri_64_$libblastrampoline.so.5"),
+  also when the matrix was constant and only, for example, the mean of the
+  distribution was active. Enzyme.jl now has Forward and Reverse rules for
+  `LAPACK.potri!` for `Float32`, `Float64`, `ComplexF32` and `ComplexF64`,
+  either storage triangle and any batch width. For the factor `F` and
+  `X = (F Fᴴ)⁻¹`, the tangent is `-(W + Wᴴ)` with `W = X dF F⁻¹`, and the
+  adjoint of `F` is `-X S F⁻ᴴ` with `S = X̄ + X̄ᴴ`, each restricted to the stored
+  triangle; the other triangle passes through unchanged. A complex factor's
+  diagonal is taken as real, as a Cholesky factor's is: the rules ignore the
+  imaginary part of its tangent and give it a real adjoint, as the rule for
+  complex `potrf!` does. A Reverse pass copies the factor, and the inverse too
+  when a later write overwrites it. `Enzyme.has_dogfood_repair(:cholesky_inverse)`
+  reports the repair; the tests are
+  `test/rules/internal_rules/cholesky_inverse.jl`. Not covered: `inv` of a
+  `CholeskyPivoted`, which stops earlier, at the pivoted factorization `pstrf`,
+  which has no rule either.
+- A constant tuple of arrays passed into a dynamically called constructor can
+  supply the zero shadow of its result when Julia passes the tuple inline.
+  Previously this raised `EnzymeRuntimeActivityError`, including on Julia 1.10
+  for a filtered tuple captured by a differentiated closure. Enzyme copies the
+  whole tuple, preserving repeated references within that copy and giving each
+  batch lane its own copy. The constant input stays unchanged. Check
+  `Enzyme.has_dogfood_repair(:constant_aggregate_argument)`; the tests are
+  `test/constant_aggregate_argument.jl` and the source-load case in
+  `test/precompile.jl`.
+- A loop whose trip count is only known when it exits, such as a counted loop
+  that can also return early or a loop with a `break`, grows its reverse caches
+  while it runs: a cache of its own from two elements, reallocated at
+  iterations 1, 3, 5, 9, 17, …, about log2(n) `realloc` calls per cached value
+  and entry. Such a loop's exits that have a computable count still bound it.
+  libEnzyme build `fb66e8f3` is `640ddd66` plus the change: where the loop is
+  entered, its caches reserve room for that many iterations, at most 256 bytes
+  per buffer (32 iterations of a `Float64`), and grow only past that.
+  Build `fb66e8f3` is the same patch as `9e216b77`, cut on `c1499556`; a measurement that names `9e216b77` ran on that cut.
+  The
+  reservation is small because every entry of a loop keeps its buffers until
+  the reverse pass: a capped convergence loop in a function that is called
+  once per data point would pay a large one for every call. A loop that leaves
+  early pays at most 256 bytes per buffer, never its counted bound, and a loop
+  without such an exit (a convergence loop) is unchanged. In the C++
+  Gaussian-process model of the `-enzyme-max-cache` entry a gradient makes 41
+  `realloc` calls instead of 328, and in an EpiNow2 observation model 8 to 52
+  instead of 234 to 402; gradients are unchanged.
+  `Enzyme.API.EnzymeSetCLBool(:EnzymeReserveDynamicCaches, false)` before the
+  first derivative (`-enzyme-reserve-dynamic-caches=0` for the plugins)
+  restores the previous allocation for a comparison, and the plugins'
+  `-enzyme-reserve-dynamic-cache-bytes` sets the size.
+  `Enzyme.has_dogfood_repair(:dynamic_entry_reserve)` reports it; the tests are
+  `test/dynamic_entry_reserve.jl` and libEnzyme's
+  `ReverseMode/dynamic-entry-reserve.ll` and
+  `ReverseMode/dynamic-entry-reserve-split.ll`.
+- A reverse derivative no longer ends in a segmentation fault at the first
+  iteration of a loop that has no trip count at its entry (a `while` loop, a
+  retry loop, a loop with a `break` or an error return), lies inside another
+  loop, carries a value from one iteration to the next (a step size, a running
+  state) and needs a value of another type in its reverse (an index, a count).
+  Since build `6290f193` such a loop appends the values its reverse needs to the
+  packed buffers of its loop nest, one buffer per element type, and each buffer
+  reserves the elements of one more iteration where the loop begins one. A
+  carried value is defined above those reserves. Where the loop had cached a
+  value of another type between that buffer's first value and the carried one,
+  the carried value was stored before its own buffer's reserve, through the
+  address the buffer had before the iteration, which is null in the loop's
+  first iteration. libEnzyme build `640ddd66` is `c1499556` plus the change: a
+  value is stored after the reserve of the buffer it belongs to. Julia and
+  static C or C++ were both affected. The reported case is C++ through the
+  LLVM 21 `opt` plugin: an adaptive ODE loop whose inner loop calls
+  Boost.odeint's `try_step` until the step is accepted and gives up after 500
+  tries. Its derivative faulted with the builds from `6290f193` to `c1499556`
+  and returns `1.0352867810538673` with `640ddd66`, as it did with `404f3acb`
+  and `952fea4f` (central differences: `1.03528678108`). On the affected builds
+  `-enzyme-group-packed-caches=0` or `-enzyme-pack-dynamic-caches=0`
+  (`Enzyme.API.EnzymeSetCLBool(:EnzymeGroupPackedCaches, false)` or
+  `:EnzymePackDynamicCaches` in Julia, before the first derivative) avoided the
+  fault. `Enzyme.has_dogfood_repair(:packed_carried_values)` reports the
+  repair; the tests are `test/packed_carried_values.jl`, which ended in a
+  segmentation fault on Julia 1.10.12 with build `c1499556`, and libEnzyme's
+  `ReverseMode/packed-dynamic-header-phi.ll`.
 - libEnzyme writes the type an `enzyme_sret` or `enzyme_sret_v` attribute names as
   the type's LLVM text, such as `{ [2 x double], double, i64 }` or
   `%"struct.std::array"`, instead of the type's heap address. Before, a derivative of
@@ -1942,6 +2026,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the shadow the callee's derivative gave it, a tape member no reverse pass
   reads needs none, and a merge of `true` and `false` is known to be a `Bool`.
 
+## 0.13.222
+
+- Public Linux x86_64 consumers on official Julia 1.10 can install the declared
+  LLVM 15 native repair build with `deps/dogfood-libenzyme/install.jl`.
+  The installer verifies the artifact tree and both library checksums before
+  setting preferences, checks that EnzymeCore comes from the same checkout,
+  and fails when the declared build or platform has no published artifact.
+  See `deps/dogfood-libenzyme/README.md` for the setup and provenance checks.
+
 ## 0.13.221
 
 - Let independent Reverse adjoint sums inherit explicit reassociation permission
@@ -1996,6 +2089,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Julia 1.14: the lookup of the CHOLMOD struct types of SparseArrays [#4075].
 - LLVM 21 and later: the error `Unknown attribute kind: nocapture` [#4076].
 - LLVM 21 and later: an assertion failure when Enzyme imports a cached autodiff thunk [#4079].
+- Julia 1.12 and later: `UndefVarError: vaEltypes not defined` when Enzyme is loaded without a package image, for example under `--compiled-modules=no` [#4151].
 - LLVM 22: the new form of the lifetime intrinsics [#4077].
 
 
@@ -2014,3 +2108,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4081]: https://github.com/EnzymeAD/Enzyme.jl/issues/4081
 [#4097]: https://github.com/EnzymeAD/Enzyme.jl/issues/4097
 [#4105]: https://github.com/EnzymeAD/Enzyme.jl/issues/4105
+[#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151
