@@ -7,6 +7,28 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Differentiate an inverse computed from a Cholesky factorization: `inv` and
+  `LinearAlgebra.inv!` of a dense `Cholesky`, and anything built on them, such
+  as FastCholesky's `cholinv`, which ExponentialFamily's
+  `MvNormalMeanCovariance` (RxInfer's `MvNormal(mean = ..., covariance = ...)`)
+  uses for its precision matrix. They call LAPACK's `potri`, which libEnzyme
+  has no rule for, so Forward and Reverse raised `EnzymeNoDerivativeError`
+  ("No augmented forward pass found for ejlstr$dpotri_64_$libblastrampoline.so.5"),
+  also when the matrix was constant and only, for example, the mean of the
+  distribution was active. Enzyme.jl now has Forward and Reverse rules for
+  `LAPACK.potri!` for `Float32`, `Float64`, `ComplexF32` and `ComplexF64`,
+  either storage triangle and any batch width. For the factor `F` and
+  `X = (F Fᴴ)⁻¹`, the tangent is `-(W + Wᴴ)` with `W = X dF F⁻¹`, and the
+  adjoint of `F` is `-X S F⁻ᴴ` with `S = X̄ + X̄ᴴ`, each restricted to the stored
+  triangle; the other triangle passes through unchanged. A complex factor's
+  diagonal is taken as real, as a Cholesky factor's is: the rules ignore the
+  imaginary part of its tangent and give it a real adjoint, as the rule for
+  complex `potrf!` does. A Reverse pass copies the factor, and the inverse too
+  when a later write overwrites it. `Enzyme.has_dogfood_repair(:cholesky_inverse)`
+  reports the repair; the tests are
+  `test/rules/internal_rules/cholesky_inverse.jl`. Not covered: `inv` of a
+  `CholeskyPivoted`, which stops earlier, at the pivoted factorization `pstrf`,
+  which has no rule either.
 - A loop whose trip count is only known when it exits, such as a counted loop
   that can also return early or a loop with a `break`, grows its reverse caches
   while it runs: a cache of its own from two elements, reallocated at
