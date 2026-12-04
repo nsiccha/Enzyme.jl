@@ -45,6 +45,7 @@ passes = 1402 if broad else sum(suite_passes[suite] for suite in suites)
 helpers_defined = os.environ.get("STUB_HELPERS", "1") == "1"
 handler_built = any(f.startswith("EnzymeTestCallHandler-") for f in os.listdir(test_dir))
 reeval_built = os.path.exists(os.path.join(test_dir, "ActivityAnalysis", "EnzymeActivityReEvaluationTest"))
+tree_built = os.path.exists(os.path.join(test_dir, "TypeAnalysis", "EnzymeTypeTreeInsertionTest"))
 if os.environ.get("STUB_LIT_NO_REPORT") == "1":
     print("stub lit: killed before its report")
     sys.exit(2)
@@ -53,6 +54,8 @@ if helpers_defined and not handler_built:
     regressions.append("Enzyme/ReverseMode/cache_for_reverse_arg.ll")
 if helpers_defined and not reeval_built:
     regressions.append("ActivityAnalysis/reevaluation.cpp")
+if helpers_defined and not tree_built:
+    regressions.append("TypeAnalysis/tree_insertion.cpp")
 if os.environ.get("STUB_REGRESSION"):
     regressions.append(os.environ["STUB_REGRESSION"])
 failed = ["Enzyme :: " + test for test in regressions if broad or test.split("/")[0] in suites]
@@ -109,7 +112,7 @@ case " $* " in
   *" --target help "*)
     echo "The following are some of the valid targets for this Makefile:"
     echo "... all (the default if no target is provided)"
-    [ "${STUB_HELPERS:-1}" = 1 ] && echo "... EnzymeActivityReEvaluationTest" && echo "... EnzymeTestCallHandler-$V"
+    [ "${STUB_HELPERS:-1}" = 1 ] && echo "... EnzymeActivityReEvaluationTest" && echo "... EnzymeTestCallHandler-$V" && echo "... EnzymeTypeTreeInsertionTest"
     echo "... LLVMEnzyme-$V"
     exit 0;;
 esac
@@ -118,7 +121,8 @@ case $name in
   lib*) mkdir -p $B/Enzyme $B/BCLoad; echo "enzyme $V" > $B/Enzyme/libEnzyme-$V.so; echo "bcload $V" > $B/BCLoad/libEnzymeBCLoad-$V.so;;
   lit*) mkdir -p $B/test/{Enzyme,TypeAnalysis,ActivityAnalysis}
         case " $* " in *" EnzymeTestCallHandler-$V "*) : > $B/test/EnzymeTestCallHandler-$V.so;; esac
-        case " $* " in *" EnzymeActivityReEvaluationTest "*) : > $B/test/ActivityAnalysis/EnzymeActivityReEvaluationTest;; esac;;
+        case " $* " in *" EnzymeActivityReEvaluationTest "*) : > $B/test/ActivityAnalysis/EnzymeActivityReEvaluationTest;; esac
+        case " $* " in *" EnzymeTypeTreeInsertionTest "*) : > $B/test/TypeAnalysis/EnzymeTypeTreeInsertionTest;; esac;;
 esac
 exit 0
 STUB_CMAKE
@@ -162,7 +166,7 @@ for v in 15 16 18 20; do
   hash=$(sed -En "s|^LLVM$v=.*/([0-9a-f]{40}).*|\\1|p" "$script")
   ok "rooted llvm$v matches its toolchain" grep -Fxq "llvm$v=$hash" "$STUB_ARTIFACTS"
 done
-ok "lit16 builds both test helpers beside the plugin" built_with $c1 lit16 "LLVMEnzyme-16 EnzymeTestCallHandler-16 EnzymeActivityReEvaluationTest"
+ok "lit16 builds the three test helpers beside the plugin" built_with $c1 lit16 "LLVMEnzyme-16 EnzymeTestCallHandler-16 EnzymeActivityReEvaluationTest EnzymeTypeTreeInsertionTest"
 ok "lit16-summary.txt opens by naming all gated directories" grep -Fxq "lit16 gate: test/Enzyme test/TypeAnalysis test/ActivityAnalysis on the LLVM 16 plugin, commit $c1, lit exit 0" <(head -1 $O/lit16-summary.txt)
 ok "lit16-summary.txt reports the gate's combined passes" [ "$(passed $O/lit16-summary.txt)" = 1328 ]
 ok "lit16-summary.txt reports no failure" [ "$(failed $O/lit16-summary.txt)" = 0 ]
@@ -170,7 +174,7 @@ ok "lit16-broad-summary.txt reports the broad passes" [ "$(passed $O/lit16-broad
 ok "lit16-broad-summary.txt reports the broad failures" [ "$(failed $O/lit16-broad-summary.txt)" = 3 ]
 ok "lit16-broad-failed.txt lists the failed and unresolved tests" [ "$(cat $O/lit16-broad-failed.txt 2> /dev/null | wc -l)" -eq 4 ]
 ok "lit16-broad-failed.txt is sorted" env LC_ALL=C sort -c $O/lit16-broad-failed.txt
-ok "no helper-dependent test is among the broad failures" bash -c "[ -f $O/lit16-broad-failed.txt ] && ! grep -q -e cache_for_reverse_arg -e reevaluation $O/lit16-broad-failed.txt"
+ok "no helper-dependent test is among the broad failures" bash -c "[ -f $O/lit16-broad-failed.txt ] && ! grep -q -e cache_for_reverse_arg -e reevaluation -e tree_insertion $O/lit16-broad-failed.txt"
 ok "no comparison without a built ancestor" [ ! -e $O/lit16-broad-new-failures.txt ]
 for v in 15 18 20; do
   ok "llvm$v libraries installed with matching SHA256SUMS" bash -c "cd $O/llvm$v && sha256sum -c SHA256SUMS"

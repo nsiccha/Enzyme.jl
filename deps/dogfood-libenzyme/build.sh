@@ -113,8 +113,8 @@ for w in $WHAT; do
     lib18) LL=$LLVM18; FLAGS="-DENZYME_EXTERNAL_SHARED_LIB=ON"; T="Enzyme-18 EnzymeBCLoad-18"; V=18; H=;;
     lib20) LL=$LLVM20; FLAGS="-DENZYME_EXTERNAL_SHARED_LIB=ON"; T="Enzyme-20 EnzymeBCLoad-20"; V=20; H=;;
     # H: test helpers. test/Enzyme loads the call handler plugin (%loadTestCallHandler);
-    # test/ActivityAnalysis runs the re-evaluation program.
-    lit16) LL=$LLVM16; FLAGS="-DENZYME_CLANG=OFF -DENZYME_EXTERNAL_SHARED_LIB=OFF -DLLVM_EXTERNAL_LIT=$LLVM16/tools/lit"; T="LLVMEnzyme-16"; V=16; H="EnzymeTestCallHandler-16 EnzymeActivityReEvaluationTest";;
+    # test/ActivityAnalysis runs the re-evaluation program; test/TypeAnalysis runs the type-tree program.
+    lit16) LL=$LLVM16; FLAGS="-DENZYME_CLANG=OFF -DENZYME_EXTERNAL_SHARED_LIB=OFF -DLLVM_EXTERNAL_LIT=$LLVM16/tools/lit"; T="LLVMEnzyme-16"; V=16; H="EnzymeTestCallHandler-16 EnzymeActivityReEvaluationTest EnzymeTypeTreeInsertionTest";;
     lit20) LL=$LLVM20; FLAGS="-DENZYME_CLANG=OFF -DENZYME_EXTERNAL_SHARED_LIB=OFF -DLLVM_EXTERNAL_LIT=$LLVM20/tools/lit"; T="LLVMEnzyme-20"; V=20; H="EnzymeTestCallHandler-20";;
     *) echo "unknown target $w"; fail=1; continue;;
   esac

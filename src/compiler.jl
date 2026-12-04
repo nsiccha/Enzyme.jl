@@ -33,6 +33,7 @@ import Enzyme:
     to_fullmd,
     fullmd_entries,
     fullmd_entries_to_md,
+    is_reference_typetree,
     TypeAnalysis,
     FnTypeInfo,
     Logic,
@@ -475,6 +476,7 @@ include("compiler/utils.jl")
 
 # Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
 include("compiler/tape_pool.jl")
+include("compiler/unread_tapes.jl")
 include("compiler/orcv2.jl")
 
 include("gradientutils.jl")
@@ -873,7 +875,9 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
                 continue
             end
             # Julia's AllocOpt copies this metadata to the alloca it may turn the
-            # allocation into, including (Julia 1.14+) that of a `Memory`.
+            # allocation into, including (Julia 1.14+) that of a `Memory`. Where it
+            # does not (Julia 1.12.0–1.12.4, 1.13.0–1.13.1), `stash_gc_alloc_types!`
+            # and `restore_alloca_type!` carry it over.
             if fn.name == "julia.gc_alloc_obj" || fn.name == "julia.gc_alloc_memory"
                 legal, RT, _ = abs_typeof(inst, enzyme_ctx)
                 if legal
@@ -7076,6 +7080,11 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
             (is_concrete_tuple(jTy) && any(T2 isa Core.TypeofVararg for T2 in jTy.parameters))
         return nothing
     end
+    # `get_offsets` describes these as the reference they are when stored in a field,
+    # not the memory of the object itself.
+    if byref != GPUCompiler.BITS_VALUE && is_reference_typetree(jTy)
+        return nothing
+    end
     size = Compiler.datatype_layoutsize(jTy)
     @assert offset >= 0
     if offset < size && nbytes !== nothing && size - offset >= nbytes
@@ -8007,6 +8016,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 ec = typetree_in_world(job.world, source_typ, ctx, dl, seen)
                 if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
                     ec = copy(ec)
+                    @static if VERSION >= v"1.11-"
+                        if byref == GPUCompiler.MUT_REF && source_typ <: GenericMemory
+                            nbytes = allocation_size(inst, DL)
+                            if nbytes !== nothing
+                                Enzyme.inline_memory_elements!(ec, job.world, source_typ, nbytes, ctx, dl, seen)
+                            end
+                        end
+                    end
                     merge!(ec, TypeTree(API.DT_Pointer, ctx))
                     only!(ec, -1)
                 end

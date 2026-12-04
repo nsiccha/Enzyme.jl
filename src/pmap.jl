@@ -6,18 +6,28 @@ function pmap(body::Body, count, args::Vararg{Any, N}) where {Body, N}
         n_gen = min(n_threads, count)
         tasks = Vector{Task}(undef, n_gen)
         cnt = (count + n_gen - 1) ÷ n_gen
-        for i in 0:(n_gen - 1)
-            let start = i * cnt, endv = min(count, (i + 1) * cnt) - 1
-                t = Task() do
-                    for j in start:endv
-                        body(j + 1, args...)
+        n_scheduled = 0
+        try
+            for i in 0:(n_gen - 1)
+                let start = i * cnt, endv = min(count, (i + 1) * cnt) - 1
+                    t = Task() do
+                        for j in start:endv
+                            body(j + 1, args...)
+                        end
+                        nothing
                     end
-                    nothing
+                    t.sticky = true
+                    ccall(:jl_set_task_tid, Cint, (Any, Cint), t, i)
+                    @inbounds tasks[i + 1] = t
+                    schedule(t)
+                    n_scheduled += 1
                 end
-                t.sticky = true
-                ccall(:jl_set_task_tid, Cint, (Any, Cint), t, i)
-                @inbounds tasks[i + 1] = t
-                schedule(t)
+            end
+        finally
+            # Join every scheduled task before propagating a body or setup error.
+            # _wait does not throw for a failed task, including on Julia 1.10.
+            for i in 1:n_scheduled
+                Base._wait(@inbounds tasks[i])
             end
         end
         for t in tasks

@@ -1,0 +1,2 @@
+summary = "Static reverse differentiation preserves integer address checks without propagating their integer storage type into the pointed-to record or array, while retaining pointer facts for address round-trips and comparisons"
+libenzyme_build = "2d4e613229ef801933359774d0666eefd9972911"
