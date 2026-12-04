@@ -1,0 +1,2 @@
+summary = "Type analysis of a function over a large tuple or struct reads and copies only the part of the type tree each step uses, so the first gradient's compile time no longer grows with the square of the aggregate's size"
+libenzyme_build = "8778f07bdf3e94f47ef167362e21b0902c23b0fd"

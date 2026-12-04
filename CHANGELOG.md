@@ -30,6 +30,52 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:declared_pointee_copies)` reports the repair; the tests
   are libEnzyme's `TypeAnalysis/declared_pointee_copy.ll` and
   `ReverseMode/declared-pointee-copy.ll`.
+- Static Reverse through output-record overlap and address-overflow checks no
+  longer stops at `ptrtoint` with `Illegal updateAnalysis prev:Integer new:Pointer`.
+  Type analysis can already know that an address saved in a `uintptr_t` field
+  is an integer from its type-based alias metadata. When every use remains an
+  integer, the cast now keeps that fact without propagating it back into the
+  pointed-to record or array. Other casts keep pointer propagation, including
+  comparisons with other addresses and conversion back to a pointer.
+  libEnzyme build `2d4e6132` is `fb66e8f3` plus this change. The C++ output record,
+  layout and safety checks need no change, and the derivative needs no custom
+  rule or runtime activity. The LLVM 21 reproducer returns derivative 5 at
+  input 2; 32 full aggregate cases agree with analytic and finite-difference
+  derivatives. The LLVM 16 regression gate passes 1,550 tests with 11 expected
+  failures. `Enzyme.has_dogfood_repair(:integer_address_checks)` reports the
+  repair. Native regression tests are `TypeAnalysis/ptrtoint_address_only.ll`
+  and `ReverseMode/ptrtoint_address_checks.ll`.
+- Type analysis of a function that builds or reads a large tuple or struct no
+  longer slows down with the square of the aggregate's size. A type tree has
+  one entry per field, and per byte for integers; each instruction used to
+  scan or copy the whole tree. Now insertion and merging seek past entries
+  that cannot match, as in EnzymeAD/Enzyme#3682; an instruction's previous
+  tree is copied only when an update adds something or is illegal; a
+  `getelementptr` with one known offset takes only the entries it uses; and
+  lookups and index shifts seek to their range. Build `8778f07b` is
+  `fee7ce81` plus this repair. In the frozen RxInfer GARCH(1,1) model (Julia
+  1.13.1, RxInfer `3987c0d8`) the first reverse gradient compiles in 77 s
+  instead of 246 s for 33 observations and in 129 s instead of 1494 s for 65.
+  For 129 it compiles in 669 s, where the parent build was still in type
+  analysis when a 70-minute limit stopped it. Every gradient matches finite
+  differences to 3e-9. At 129 observations the gradient's compile takes about
+  as long as Julia's own compile of the model (676 s).
+  `Enzyme.has_dogfood_repair(:large_aggregate_type_trees)` reports the build;
+  the regression is libEnzyme's `TypeAnalysis/tree_insertion.cpp`, which
+  `deps/dogfood-libenzyme/build.sh` now builds for the LLVM 16 check.
+- Static C/C++ derivatives can prove constant pointers safe when the same
+  function is differentiated both directly and through another function.
+  The independent request no longer makes the callee appear to accept
+  unknown pointers; actual function-address escapes remain conservative.
+  Build `fee7ce81` is `2d4e6132` plus this repair. It fixes the compile-time
+  `Mismatched activity` error in the portable ReactiveKernels ODE benchmark
+  with its lambda inlining hint disabled. Static Reverse passes the same 27
+  gradient checks with and without the hint; 36 repeated gradient calls in
+  each build leave every input byte unchanged. The native regression checks
+  both Reverse and Forward and retains refusal for an escaped callee.
+  `Enzyme.has_dogfood_repair(:constant_argument_independent_requests)` reports
+  the build; the regression is libEnzyme's
+  `ReverseMode/constplace-independent-requests.ll`.
 - Differentiate an inverse computed from a Cholesky factorization: `inv` and
   `LinearAlgebra.inv!` of a dense `Cholesky`, and anything built on them, such
   as FastCholesky's `cholinv`, which ExponentialFamily's
@@ -87,6 +133,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `test/dynamic_entry_reserve.jl` and libEnzyme's
   `ReverseMode/dynamic-entry-reserve.ll` and
   `ReverseMode/dynamic-entry-reserve-split.ll`.
+- Filling an array held in a union reference, such as
+  `Ref{Union{Nothing,Vector{Float64}}}`, preserves its element type during
+  differentiation. Previously, `fill!(slot[], 1.0)` followed by
+  `slot[][2] = x[1]^2` could return a Reverse gradient of `0.4` for
+  `x = [0.1]`, instead of `0.2`, and leave `1.0` in the buffer's shadow.
+  Payload loads now ignore empty isbits union alternatives, whose objects
+  have no data to load. Ambiguous nonempty layouts and type-tag loads stay
+  uninferred. `Enzyme.has_dogfood_repair(:union_payload_loads)` reports the
+  repair; `test/union_ref_fill.jl` covers Forward and Reverse, absent buffers,
+  seeded shadows, and the inference boundaries.
 - A reverse derivative no longer ends in a segmentation fault at the first
   iteration of a loop that has no trip count at its entry (a `while` loop, a
   retry loop, a loop with a `break` or an error return), lies inside another

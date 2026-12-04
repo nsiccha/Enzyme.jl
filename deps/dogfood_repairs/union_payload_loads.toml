@@ -1,0 +1,2 @@
+summary = "Loads from boxed unions retain the layout of their nonempty payload, so filling an array behind Ref{Union{Nothing,Vector{Float64}}} no longer copies constant values into its shadow or doubles a Reverse gradient"
+tests = ["test/union_ref_fill.jl"]
