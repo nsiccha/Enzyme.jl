@@ -277,8 +277,9 @@ end
 # the write, which is right only for calls `autodiff` checked. So a derivative compiled
 # without the flag (the aliasing calls) must not call it, and one compiled with the flag that
 # calls it must keep the check (`Enzyme.Compiler.SharedCalleeKey`, `import_shared_callee!`).
-@noinline function cow_shared_coefficients!(scratch, data, u)
-    a = data[1]
+# The callee takes the coefficient array itself: one that read it from a field of the `Const`
+# argument would carry its caller's activity facts and would not be shared.
+@noinline function cow_shared_coefficients!(scratch, a, u)
     s = 0.0
     for i in eachindex(u)
         s += a[i] * u[i]^2
@@ -288,15 +289,19 @@ end
     end
     return s
 end
-cow_shared_first(u, data, scratch) = cow_shared_coefficients!(scratch, data, u) + 1.0
-cow_shared_second(u, data, scratch) = 2.0 * cow_shared_coefficients!(scratch, data, u)
+# `data` is the coefficient array, or a tuple that holds it.
+cow_shared_array(data::Tuple) = data[1]
+cow_shared_array(data::Vector{Float64}) = data
+cow_shared_first(u, data, scratch) = cow_shared_coefficients!(scratch, cow_shared_array(data), u) + 1.0
+cow_shared_second(u, data, scratch) = 2.0 * cow_shared_coefficients!(scratch, cow_shared_array(data), u)
 
-function cow_shared_gradient(f, aliased::Bool)
+function cow_shared_gradient(f, aliased::Bool, wrap::Bool)
     n = 4
     u = [0.3 + 0.1k for k in 1:n]
     a0 = [1.0 + 0.5k for k in 1:n]
     scratch = aliased ? copy(a0) : zeros(n)
-    data = (aliased ? scratch : copy(a0),)
+    a = aliased ? scratch : copy(a0)
+    data = wrap ? (a,) : a
     du, dscratch = zero(u), zero(scratch)
     autodiff(Reverse, Const(f), Active, Duplicated(u, du), Const(data), Duplicated(scratch, dscratch))
     return du, 2 .* a0 .* u
@@ -305,14 +310,18 @@ end
 @testset "A shared derivative of a callee that reads a Const argument before a write" begin
     stats = Enzyme.Compiler.shared_callee_stats()
     # Disjoint calls first, so the callee's derivative is shared from a module with the flag;
-    # then the same functions with `data` holding `scratch`.
-    @testset "aliased=$aliased $f" for aliased in (false, true), (f, c) in ((cow_shared_first, 1.0), (cow_shared_second, 2.0))
-        du, reference = cow_shared_gradient(f, aliased)
+    # then the same functions with the coefficients in `scratch`. Before the repair, all four
+    # aliasing calls returned wrong gradients: `cow_shared_first`'s ordinary derivative called
+    # the shared one, and `cow_shared_second` ran without the check.
+    @testset "wrap=$wrap aliased=$aliased $f" for wrap in (true, false), aliased in (false, true),
+            (f, c) in ((cow_shared_first, 1.0), (cow_shared_second, 2.0))
+        du, reference = cow_shared_gradient(f, aliased, wrap)
         @test du ≈ c .* reference rtol = 1.0e-12
     end
     if Enzyme.has_dogfood_repair(:shared_callee_derivatives) && Enzyme.Compiler.SHARED_CALLEES_SUPPORTED[]
         after = Enzyme.Compiler.shared_callee_stats()
-        @test after.compiled > stats.compiled
+        # Shared, once for the checked calls and once for the others.
+        @test after.compiled - stats.compiled >= 2
         @test after.reused > stats.reused
     end
 end
