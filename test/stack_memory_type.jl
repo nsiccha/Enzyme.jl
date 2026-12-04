@@ -8,10 +8,13 @@ const LLVM = Enzyme.Compiler.LLVM
 # the stack, as an untyped `[4 x i64]` alloca for two `Float64`s, and zeroes the elements
 # with a `memset`. Enzyme records the type of every allocation before optimization
 # (`enzymejl_gc_alloc_rt`), and the alloca gets it from the allocation, except on Julia
-# 1.12.0–1.12.4 and 1.13.0–1.13.1, whose AllocOpt drops the allocation's metadata. When
-# nothing else typed the elements, as here, where they are read at a run-time index, static
-# Reverse raised EnzymeNoTypeError ("Cannot deduce type of memset"), as it did for
-# ReactiveKernels' nested event likelihoods on Julia 1.13.1.
+# 1.12.0–1.12.4 and 1.13.0–1.13.1, whose AllocOpt drops the allocation's metadata. The type
+# of a `GenericMemory` describes only the header, so the elements were typed only through
+# the data pointer stored in the header, and on Julia 1.13.3 the optimizer removes that
+# store, as every read takes the elements' address directly. Either way, when nothing else
+# typed the elements, as here, where they are read at a run-time index, static Reverse
+# raised EnzymeNoTypeError ("Cannot deduce type of memset"), as it did for ReactiveKernels'
+# nested event likelihoods on Julia 1.13.1.
 function stack_memory_loop(x::Vector{Float64}, idx::Vector{Int}, m::Int)
     acc = 0.0
     @inbounds for g in eachindex(x, idx)
@@ -77,6 +80,33 @@ end
 end
 
 @static if VERSION >= v"1.11-"
+    # The type tree of what an allocation of `nbytes` bytes of the `GenericMemory` type `MT`
+    # holds, as a string.
+    function memory_tree(MT, nbytes)
+        dl = string(LLVM.DataLayout(LLVM.JITTargetMachine()))
+        world = Base.get_world_counter()
+        return LLVM.Context() do ctx
+            tt = copy(Enzyme.typetree_in_world(world, MT, ctx, dl, Enzyme.TypeTreeTable()))
+            Enzyme.inline_memory_elements!(tt, world, MT, nbytes, ctx, dl, Enzyme.TypeTreeTable())
+            string(tt)
+        end
+    end
+
+    @testset "the type of a Memory allocation includes its inline elements" begin
+        header = join(("[$i]:Integer" for i in 0:7), ", ")
+        # Two `Float64` after the 16-byte header.
+        @test memory_tree(Memory{Float64}, 32) ==
+            "{$header, [8]:Pointer, [8,-1]:Float@double, [16]:Float@double, [24]:Float@double}"
+        # Only the header: the elements lie elsewhere.
+        @test memory_tree(Memory{Float64}, 16) == "{$header, [8]:Pointer, [8,-1]:Float@double}"
+        # Each element laid out by its fields.
+        @test occursin("[16]:Float@float, [20]:Integer", memory_tree(Memory{Tuple{Float32, Int32}}, 40))
+        @test occursin("[32]:Float@float, [36]:Integer", memory_tree(Memory{Tuple{Float32, Int32}}, 40))
+        # Elements of a union (with their type tags after them) or boxed are left out.
+        @test memory_tree(Memory{Union{Nothing, Float64}}, 48) == "{$header, [8]:Pointer}"
+        @test !occursin("[16]", memory_tree(Memory{Vector{Float64}}, 32))
+    end
+
     @testset "Reverse through a Memory read at a run-time index" begin
         x = [0.5, -1.25, 2.0, 0.75]
         for idx in ([1, 2, 1, 2], [2, 2, 1, 1]), m in (1, 2)

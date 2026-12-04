@@ -1,2 +1,2 @@
-summary = "Julia 1.12.0-1.12.4 and 1.13.0-1.13.1: a small Memory that Julia's AllocOpt moves to the stack keeps its type, so static Reverse does not raise EnzymeNoTypeError (Cannot deduce type of memset)"
+summary = "A small Memory that Julia's AllocOpt moves to the stack keeps the types of its inline elements (and, on Julia 1.12.0-1.12.4 and 1.13.0-1.13.1, its own type), so static Reverse does not raise EnzymeNoTypeError (Cannot deduce type of memset)"
 tests = ["test/stack_memory_type.jl"]

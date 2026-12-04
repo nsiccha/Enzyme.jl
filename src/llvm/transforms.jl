@@ -50,6 +50,21 @@ function restore_gc_alloc_types!(f::LLVM.Function)
     return
 end
 
+# The size in bytes of what an `alloca` or a `julia.gc_alloc_obj` call allocates, or
+# `nothing` when it is not a constant.
+function allocation_size(inst::LLVM.Instruction, DL::LLVM.DataLayout)
+    if inst isa LLVM.AllocaInst
+        cnt = inst.operands[1]
+        cnt isa LLVM.ConstantInt || return nothing
+        return Int(LLVM.storage_size(DL, inst.allocated_type)) * convert(Int, cnt)
+    elseif inst isa LLVM.CallInst && called_function_name(inst) == "julia.gc_alloc_obj"
+        sz = inst.operands[2]
+        sz isa LLVM.ConstantInt || return nothing
+        return convert(Int, sz)
+    end
+    return nothing
+end
+
 function restore_alloca_type!(f::LLVM.Function)
     restore_gc_alloc_types!(f)
     replaceAndErase = Tuple{LLVM.AllocaInst, LLVMType}[]

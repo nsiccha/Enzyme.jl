@@ -8016,6 +8016,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 ec = typetree_in_world(job.world, source_typ, ctx, dl, seen)
                 if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
                     ec = copy(ec)
+                    @static if VERSION >= v"1.11-"
+                        if byref == GPUCompiler.MUT_REF && source_typ <: GenericMemory
+                            nbytes = allocation_size(inst, DL)
+                            if nbytes !== nothing
+                                Enzyme.inline_memory_elements!(ec, job.world, source_typ, nbytes, ctx, dl, seen)
+                            end
+                        end
+                    end
                     merge!(ec, TypeTree(API.DT_Pointer, ctx))
                     only!(ec, -1)
                 end
