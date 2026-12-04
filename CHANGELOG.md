@@ -7,6 +7,35 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse derivative of a loop over buffers that the function reuses no
+  longer allocates, on every gradient, the caches in which it keeps Julia
+  references per iteration: the arrays an iteration reads or writes, or the
+  tape of a call that is not inlined. Where the reverse pass reads such a cache
+  for the last time, a combined Reverse derivative that runs on the host gives
+  it back, emptied, to a process-wide pool, and the next derivative that needs a
+  cache of that type takes it instead of a new one (repair `tracked_tape_pool`).
+  A cache that nothing reads is no longer made at all (repair
+  `unread_tracked_tapes`), and a cache of more than 64 slots no longer
+  allocates its type on every call. The pool holds Julia objects, so the
+  garbage collector sees what a cache holds while a gradient runs, and a cache
+  is emptied as it goes back, so the pool keeps nothing alive. The example is a
+  loop over rows that reads `Base.Broadcast._broadcast_getindex(rows, i)`,
+  broadcasts into one scratch vector and copies it into preallocated rows. On
+  Julia 1.10 its gradient allocated 480 bytes with 4 rows; after the first
+  repair (dogfood `fca125e2`) it allocated 384 bytes with 4 rows and 10,880
+  with 128. It now allocates none on Julia 1.10, 1.12 and 1.13; with the pool
+  turned off, 1.12 and 1.13 allocate 1,424 bytes with 4 rows and 41,168 with
+  128. Gradients are unchanged. The pool keeps at most 4096 caches and 256 MiB by default;
+  `Enzyme.Compiler.tracked_tape_pool_limit!(bytes)` changes the limit (0 turns
+  the pool off) and returns the previous one, and
+  `Enzyme.Compiler.tracked_tape_pool_stats()` reports what it holds. A split
+  derivative, a derivative that another derivative may differentiate again, a
+  GPU target, and a cache of constant size (which Julia may place on the stack)
+  keep their allocations. So does a cache into which a reference is stored
+  without a write barrier naming it. Available as
+  `Enzyme.has_dogfood_repair(:tracked_tape_pool)` and
+  `Enzyme.has_dogfood_repair(:unread_tracked_tapes)`; the tests are
+  `test/tracked_tape_pool.jl` and `test/unread_tracked_tapes.jl`.
 - Static Reverse of C++ stopped with `Enzyme: Cannot deduce type of copy … llvm.memcpy`
   in a function that only moves a `std::vector<double>`'s buffer, such as the copy
   constructor when clang does not inline it, if no caller types the buffer either.
