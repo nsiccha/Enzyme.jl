@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A constant tuple of arrays passed into a dynamically called constructor can
+  supply the zero shadow of its result when Julia passes the tuple inline.
+  Previously this raised `EnzymeRuntimeActivityError`, including on Julia 1.10
+  for a filtered tuple captured by a differentiated closure. Enzyme copies the
+  whole tuple, preserving repeated references within that copy and giving each
+  batch lane its own copy. The constant input stays unchanged. Check
+  `Enzyme.has_dogfood_repair(:constant_aggregate_argument)`; the tests are
+  `test/constant_aggregate_argument.jl` and the source-load case in
+  `test/precompile.jl`.
 - A loop whose trip count is only known when it exits, such as a counted loop
   that can also return early or a loop with a `break`, grows its reverse caches
   while it runs: a cache of its own from two elements, reallocated at
