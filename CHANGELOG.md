@@ -1808,8 +1808,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   recreated it uninitialized in the reverse pass, and the reverse of a later
   reader of the array read that memory. The gradient of everything upstream of
   the array came back as whatever the allocator handed out, beside a right
-  primal, as for an RKPPL MvNormal slice prior whose `Matrix{Float64}(undef, k,
-  G)` a non-inlined forward substitution fills. Such a call now counts as
+  primal, as for a multivariate normal log density whose
+  `Matrix{Float64}(undef, k, G)` a non-inlined forward substitution fills. Such a call now counts as
   writing the array unless the callee's body shows it writes no storage the
   array owns, so the reverse pass keeps the filled array.
 - Stop allocating a tape per call, on Julia 1.12 and 1.13, in Reverse of a
