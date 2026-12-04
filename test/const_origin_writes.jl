@@ -472,6 +472,39 @@ plain_check(f, u, du, X, cs) =
     @test !Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const([u])))
 end
 
+# Other arguments are walked. The walk keeps its state per task, so a check that reaches no
+# more objects than an earlier one of its task allocates nothing, and each check starts afresh.
+mutable struct COWWalked
+    X::Matrix{Float64}
+    next::Any
+end
+
+walked_check(f, u, du, h, rows) =
+    Enzyme.Compiler.const_args_disjoint(f, Duplicated(u, du), Const(h), Const(rows))
+
+@testset "The walk allocates nothing once warm" begin
+    f = Const(cow_direct)
+    u = collect(1.0:4.0)
+    du = zero(u)
+    h = COWWalked([sin(0.37i + 1.3j) for i in 1:6, j in 1:4], nothing)
+    h.next = h
+    rows = [collect(0.1:0.1:0.3) for _ in 1:4]
+    shared = [rows; [u]]
+    @test !Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const(h), Const(rows)))
+    @test walked_check(f, u, du, h, rows)
+    @test !walked_check(f, u, du, h, shared)
+    @test walked_check(f, u, du, h, rows)
+    @test (@allocated walked_check(f, u, du, h, rows)) == 0
+    # Enough objects that the set of objects reached grows; later checks reuse it.
+    many = [COWWalked(fill(Float64(i), 2, 2), nothing) for i in 1:3000]
+    @test walked_check(f, u, du, many, rows)
+    @test (@allocated walked_check(f, u, du, many, rows)) == 0
+    @test (@allocated walked_check(f, u, du, h, rows)) == 0
+    X = many[2999].X
+    @test !walked_check(f, vec(X), zeros(4), many, rows)
+    @test walked_check(f, u, du, many, rows)
+end
+
 # The table of derivatives that need no check survives collections while it grows. Julia
 # 1.10.12 lost the table when it was a `Set` in an `@atomic` field: the first addition after
 # a collection then segfaulted in `copy`, and writing a package image aborted in the GC.

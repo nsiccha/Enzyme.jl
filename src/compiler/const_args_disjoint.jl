@@ -46,16 +46,21 @@ const_args_disjoint(f::Annotation, args::Vararg{Annotation, N}) where {N} =
 end
 
 @noinline function walk_args_disjoint(f::Annotation, args::Tuple{Vararg{Annotation}})
-    others = DisjointWalk()
+    walks = disjoint_walks()
+    others = reset!(walks.others, nothing)
+    walks.busy = true
     walk_others!(others, f)
     walk_others!(others, args)
-    others.unknown && return false
-    isempty(others.ranges) && return true
-    sort_ranges!(others.ranges)
-    consts = DisjointWalk(others.ranges)
-    walk_consts!(consts, f)
-    walk_consts!(consts, args)
-    return !consts.unknown
+    disjoint = !others.unknown
+    if disjoint && !isempty(others.ranges)
+        sort_ranges!(others.ranges, walks.scratch)
+        consts = reset!(walks.consts, others.ranges)
+        walk_consts!(consts, f)
+        walk_consts!(consts, args)
+        disjoint = !consts.unknown
+    end
+    walks.busy = false
+    return disjoint
 end
 
 EnzymeRules.inactive(::typeof(const_args_disjoint), args...) = true
@@ -75,14 +80,93 @@ const DISJOINT_WALK_MAX_DEPTH = 1000
 # The memory reachable from some values: half-open byte ranges, one per array's data and per
 # mutable object. With `against` set (the sorted ranges of the other side, see `sort_ranges!`)
 # a range is not kept but checked, and an overlap sets `unknown`, which ends the walk.
+# `seen` holds the addresses of the objects reached that may lead back to themselves (mutable
+# objects, arrays of references): a set by open addressing (0 marks a free slot; its length is a
+# power of two), whose slots in use are listed in `used`, so that `reset!` clears only those.
 mutable struct DisjointWalk
     ranges::Vector{Tuple{UInt, UInt}}
     against::Union{Nothing, Vector{Tuple{UInt, UInt}}}
-    seen::IdDict{Any, Nothing}
+    seen::Vector{UInt}
+    used::Vector{Int}
     depth::Int
     unknown::Bool
 end
-DisjointWalk(against = nothing) = DisjointWalk(Tuple{UInt, UInt}[], against, IdDict{Any, Nothing}(), 0, false)
+DisjointWalk() = DisjointWalk(Tuple{UInt, UInt}[], nothing, zeros(UInt, 64), Int[], 0, false)
+
+function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt}}})
+    empty!(w.ranges)
+    w.against = against
+    seen = w.seen
+    for i in w.used
+        @inbounds seen[i] = UInt(0)
+    end
+    empty!(w.used)
+    w.depth = 0
+    w.unknown = false
+    return w
+end
+
+# The two walks of a check and the scratch space of its sort, kept per task and reused: a check
+# allocates only when it reaches more memory than every earlier check of its task. `busy` is
+# set during a check; a check that starts while it is set (in a finalizer that runs during one)
+# takes new ones.
+mutable struct DisjointWalks
+    others::DisjointWalk
+    consts::DisjointWalk
+    scratch::Vector{Tuple{UInt, UInt}}
+    busy::Bool
+end
+DisjointWalks() = DisjointWalks(DisjointWalk(), DisjointWalk(), Tuple{UInt, UInt}[], false)
+
+const DISJOINT_WALKS_KEY = :enzyme_const_args_disjoint_walks
+
+function disjoint_walks()::DisjointWalks
+    storage = task_local_storage()
+    walks = get(storage, DISJOINT_WALKS_KEY, nothing)
+    if walks === nothing
+        walks = DisjointWalks()
+        storage[DISJOINT_WALKS_KEY] = walks
+    end
+    walks = walks::DisjointWalks
+    walks.busy && return DisjointWalks()
+    return walks
+end
+
+@inline seen_slot(address::UInt, mask::Int) = Int(hash(address) & (mask % UInt)) + 1
+
+# Whether the object `x` was reached before in this walk; records it if not.
+function seen!(w::DisjointWalk, @nospecialize(x))::Bool
+    address = UInt(pointer_from_objref(x))
+    2 * (length(w.used) + 1) > length(w.seen) && grow_seen!(w)
+    seen = w.seen
+    mask = length(seen) - 1
+    i = seen_slot(address, mask)
+    while (s = @inbounds seen[i]) != UInt(0)
+        s == address && return true
+        i = (i & mask) + 1
+    end
+    @inbounds seen[i] = address
+    push!(w.used, i)
+    return false
+end
+
+function grow_seen!(w::DisjointWalk)
+    old = w.seen
+    seen = zeros(UInt, 2 * length(old))
+    mask = length(seen) - 1
+    used = w.used
+    for k in eachindex(used)
+        address = @inbounds old[used[k]]
+        i = seen_slot(address, mask)
+        while @inbounds(seen[i]) != UInt(0)
+            i = (i & mask) + 1
+        end
+        @inbounds seen[i] = address
+        @inbounds used[k] = i
+    end
+    w.seen = seen
+    return nothing
+end
 
 function add_range!(w::DisjointWalk, start::UInt, stop::UInt)
     against = w.against
@@ -96,8 +180,8 @@ end
 
 # Sorts ranges by start, then replaces each end by the largest end so far, so that one binary
 # search answers whether a range overlaps any of them (`overlaps`).
-function sort_ranges!(ranges::Vector{Tuple{UInt, UInt}})
-    sort!(ranges; by = first)
+function sort_ranges!(ranges::Vector{Tuple{UInt, UInt}}, scratch::Vector{Tuple{UInt, UInt}})
+    sort!(ranges; by = first, scratch)
     stop = UInt(0)
     for i in eachindex(ranges)
         start, e = ranges[i]
@@ -259,8 +343,7 @@ function walk_value!(w::DisjointWalk, x::T) where {T}
     end
     holds_refs(T) || ismutabletype(T) || return nothing
     if ismutabletype(T)
-        haskey(w.seen, x) && return nothing
-        w.seen[x] = nothing
+        seen!(w, x) && return nothing
         p = UInt(pointer_from_objref(x))
         add_range!(w, p, p + UInt(max(sizeof(T), 1)))
     end
@@ -297,8 +380,7 @@ end
 @static if VERSION >= v"1.11"
     function walk_value!(w::DisjointWalk, m::Memory{T}) where {T}
         if holds_refs(T)
-            haskey(w.seen, m) && return nothing
-            w.seen[m] = nothing
+            seen!(w, m) && return nothing
         end
         n = length(m)
         n == 0 && return nothing
@@ -310,8 +392,7 @@ end
     # The whole memory the array uses, not only the part its elements span.
     function walk_value!(w::DisjointWalk, a::Array{T}) where {T}
         if holds_refs(T)
-            haskey(w.seen, a) && return nothing
-            w.seen[a] = nothing
+            seen!(w, a) && return nothing
         end
         walk!(w, a.ref.mem)
         return nothing
@@ -319,8 +400,7 @@ end
 else
     function walk_value!(w::DisjointWalk, a::Array{T}) where {T}
         if holds_refs(T)
-            haskey(w.seen, a) && return nothing
-            w.seen[a] = nothing
+            seen!(w, a) && return nothing
         end
         n = length(a)
         n == 0 && return nothing
