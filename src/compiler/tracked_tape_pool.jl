@@ -308,12 +308,102 @@ end
 
 KeepUnpooledTapesPass() = FunctionPass("keep_unpooled_tapes", keep_unpooled_tapes!)
 
-# Whether the instructions after `store` in its block include the write barrier for the
-# reference it stores.
-function stored_with_barrier(store::LLVM.StoreInst)
+# The most references one stored aggregate may hold for `stored_with_barrier` to check them.
+const TRACKED_TAPE_STORE_REFERENCES = 64
+
+# Push onto `paths` the index path of each Julia reference in a value of type `T`, below
+# `path`: an empty path for a reference itself. `false` if there are too many to check.
+function tracked_paths!(paths::Vector{Vector{Cuint}}, T::LLVM.LLVMType, path::Vector{Cuint})::Bool
+    any_jltypes(T) || return true
+    if T isa LLVM.PointerType
+        push!(paths, copy(path))
+        return length(paths) <= TRACKED_TAPE_STORE_REFERENCES
+    elseif T isa LLVM.StructType
+        elements = collect(T.elements)
+    elseif T isa LLVM.ArrayType && T.length <= TRACKED_TAPE_STORE_REFERENCES
+        elements = fill(T.element_type, T.length)
+    else
+        return false
+    end
+    for (i, E) in enumerate(elements)
+        push!(path, Cuint(i - 1))
+        ok = tracked_paths!(paths, E, path)
+        pop!(path)
+        ok || return false
+    end
+    return true
+end
+
+value_indices(val::Union{LLVM.ExtractValueInst, LLVM.InsertValueInst}) =
+    copy(unsafe_wrap(Array, LLVM.API.LLVMGetIndices(val), Int(LLVM.API.LLVMGetNumIndices(val))))
+
+"""
+    value_member(val, path)::Tuple{LLVM.Value, Vector{Cuint}}
+
+The member at index path `path` of `val`, as the value it is taken from and the index path
+there: through each `insertvalue` that built `val`, each `extractvalue` that took it from a
+larger aggregate and each constant aggregate. A member with no value of its own (part of what
+an `insertvalue` changed) stays a member of that `insertvalue`.
+"""
+function value_member(@nospecialize(val::LLVM.Value), path::Vector{Cuint})
+    path = copy(path)
+    while true
+        if val isa LLVM.ExtractValueInst
+            path = vcat(value_indices(val), path)
+            val = LLVM.operands(val)[1]
+        elseif val isa LLVM.InsertValueInst && !isempty(path)
+            indices = value_indices(val)
+            common = min(length(indices), length(path))
+            if indices[1:common] != path[1:common]
+                val = LLVM.operands(val)[1]
+            elseif length(indices) <= length(path)
+                val = LLVM.operands(val)[2]
+                path = path[(length(indices) + 1):end]
+            else
+                return (val, path)
+            end
+        elseif val isa LLVM.ConstantAggregate && !isempty(path)
+            val = LLVM.operands(val)[popfirst!(path) + 1]
+        else
+            return (val, path)
+        end
+    end
+    return
+end
+
+# Whether the member `(val, path)` of `value_member` is a constant reference or none at all: a
+# constant object is rooted for good, so storing it needs no write barrier.
+constant_member(@nospecialize(val::LLVM.Value), path::Vector{Cuint}) =
+    val isa LLVM.Constant && (isempty(path) || val isa LLVM.ConstantAggregateZero || val isa LLVM.UndefValue || val isa LLVM.PoisonValue)
+
+# The value `val` is, with casts and address computations taken off.
+function tape_base(@nospecialize(val::LLVM.Value))
+    while val isa LLVM.BitCastInst || val isa LLVM.AddrSpaceCastInst || val isa LLVM.GetElementPtrInst
+        val = LLVM.operands(val)[1]
+    end
+    return val
+end
+
+"""
+    stored_with_barrier(store, tape)::Bool
+
+Whether each Julia reference that `store` writes into the cache `tape` is a constant, or is
+named by a write barrier with `tape` as its parent after `store` in its block: the stored
+reference itself, or each member of a stored aggregate that is one (Enzyme stores the tape of
+a call whole, and gives the barrier each of its references).
+"""
+function stored_with_barrier(store::LLVM.StoreInst, tape::LLVM.Value)
     val = LLVM.operands(store)[1]
+    paths = Vector{Cuint}[]
+    tracked_paths!(paths, LLVM.value_type(val), Cuint[]) || return false
+    members = Tuple{LLVM.Value, Vector{Cuint}}[]
+    for path in paths
+        member = value_member(val, path)
+        constant_member(member...) || push!(members, member)
+    end
     after = false
     for I in LLVM.instructions(LLVM.parent(store))
+        isempty(members) && return true
         if !after
             after = I == store
             continue
@@ -322,16 +412,17 @@ function stored_with_barrier(store::LLVM.StoreInst)
         fn = I.called_operand
         fn isa LLVM.Function && is_object_write_barrier(LLVM.name(fn)) || continue
         args = collect(I.arguments)
+        (isempty(args) || tape_base(args[1]) != tape) && continue
         for i in 2:length(args)
-            args[i] == val && return true
+            filter!(!=(value_member(args[i], Cuint[])), members)
         end
     end
-    return false
+    return isempty(members)
 end
 
-# Whether the derivative only reads, writes and releases the cache `val` points into, and
-# stores each reference into it with a write barrier: a pooled cache may be old.
-function pooled_tape_uses(val::LLVM.Value, seen::Set{LLVM.Value})::Bool
+# Whether the derivative only reads, writes and releases the cache `tape`, which `val` points
+# into, and stores each reference into it with a write barrier: a pooled cache may be old.
+function pooled_tape_uses(val::LLVM.Value, seen::Set{LLVM.Value}, tape::LLVM.Value = val)::Bool
     val in seen && return true
     push!(seen, val)
     for u in val.uses
@@ -339,18 +430,13 @@ function pooled_tape_uses(val::LLVM.Value, seen::Set{LLVM.Value})::Bool
         if user isa LLVM.BitCastInst || user isa LLVM.AddrSpaceCastInst ||
                 user isa LLVM.GetElementPtrInst || user isa LLVM.PHIInst || user isa LLVM.SelectInst
             user isa LLVM.SelectInst && LLVM.operands(user)[1] == val && return false
-            pooled_tape_uses(user, seen) || return false
+            pooled_tape_uses(user, seen, tape) || return false
         elseif user isa LLVM.LoadInst || user isa LLVM.ICmpInst
             continue
         elseif user isa LLVM.StoreInst
             stored = LLVM.operands(user)[1]
             stored == val && return false
-            T = LLVM.value_type(stored)
-            if T isa LLVM.PointerType && any_jltypes(T)
-                stored isa LLVM.Constant || stored_with_barrier(user) || return false
-            elseif any_jltypes(T)
-                return false
-            end
+            any_jltypes(LLVM.value_type(stored)) && !stored_with_barrier(user, tape) && return false
         elseif user isa LLVM.CallInst
             is_tracked_tape_free(user) && continue
             # A write barrier with the cache as its parent, `memset` or `zero_allocation`.

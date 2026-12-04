@@ -38,9 +38,13 @@ end
         @test previous > 0
         @test TTP.tracked_tape_pool_stats() == (; caches = 0, bytes = 0, limit = 0)
         TTP.tracked_tape_pool_limit!(1 << 20)
+        # Each cache is passed to a call outside `@test`: since Julia 1.13 `@test f(cache)`
+        # copies its arguments into a tuple, where a cache whose first slot is empty reads as
+        # undefined.
         a = TTP.tracked_tape_take(TTP_TAG)
         @test typeof(a) === TTP_TAG
-        @test ttp_empty(a)
+        no_slot_held = ttp_empty(a)
+        @test no_slot_held
         TTP.tracked_tape_give(a)
         @test TTP.tracked_tape_pool_stats() == (; caches = 1, bytes = sizeof(TTP_TAG), limit = 1 << 20)
         # A cache given back twice is pooled once.
@@ -65,7 +69,8 @@ end
         @test TTP.tracked_tape_pool_stats().caches == 1
         GC.gc(true)
         @test held.value === nothing
-        @test ttp_empty(TTP.tracked_tape_take(TTP_TAG))
+        no_slot_held = ttp_empty(TTP.tracked_tape_take(TTP_TAG))
+        @test no_slot_held
 
         # The limit holds, and lowering it empties the pool.
         TTP.tracked_tape_pool_limit!(2 * sizeof(TTP_TAG))
@@ -81,6 +86,83 @@ end
     finally
         TTP.tracked_tape_pool_limit!(previous)
     end
+end
+
+# A cache that holds the tape of a call per iteration: Enzyme stores each tape whole and gives
+# the write barrier each reference in it. `barrier` lists what the barrier after the store
+# names, `parent` its parent.
+const TTP_TYPED_POINTERS = TTP.LLVM.version() < v"17"
+ttp_pointer(pointee, space = 0) =
+    (TTP_TYPED_POINTERS ? pointee : "ptr") * (space == 0 ? "" : " addrspace($space)") *
+    (TTP_TYPED_POINTERS ? "*" : "")
+const TTP_OBJECT = ttp_pointer("{}", 10)
+const TTP_ROW = "{ $TTP_OBJECT, i64, $TTP_OBJECT }"
+
+function ttp_row_module(; value = "%value = call $TTP_ROW @callee()", barrier = ["%a", "%b"], parent = "%tape")
+    task = ttp_pointer(ttp_pointer("{}"))
+    slots = TTP_TYPED_POINTERS ? "%slots = bitcast $TTP_OBJECT %tape to $(ttp_pointer(TTP_ROW, 10))" :
+        "%slots = getelementptr i8, $TTP_OBJECT %tape, i64 0"
+    names = join(("$TTP_OBJECT $name" for name in barrier), ", ")
+    return """
+    declare $TTP_OBJECT @julia.gc_alloc_obj($task, i64, $TTP_OBJECT)
+    declare void @julia.write_barrier($TTP_OBJECT, ...)
+    declare $TTP_ROW @callee()
+    declare $TTP_OBJECT @object()
+
+    define void @sweep($task %task, i64 %n, $TTP_OBJECT %tag, $TTP_OBJECT %other) {
+    entry:
+      %bytes = mul i64 %n, 24
+      %tape = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($task %task, i64 %bytes, $TTP_OBJECT %tag), !enzyme_cache_alloc !0
+      $slots
+      br label %loop
+    loop:
+      %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+      %x = call $TTP_OBJECT @object()
+      $value
+      %slot = getelementptr inbounds $TTP_ROW, $(ttp_pointer(TTP_ROW, 10)) %slots, i64 %i
+      store $TTP_ROW %value, $(ttp_pointer(TTP_ROW, 10)) %slot
+      %a = extractvalue $TTP_ROW %value, 0
+      %b = extractvalue $TTP_ROW %value, 2
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT $parent$(isempty(barrier) ? "" : ", ")$names)
+      %next = add i64 %i, 1
+      %done = icmp eq i64 %next, %n
+      br i1 %done, label %exit, label %loop
+    exit:
+      ret void
+    }
+    !0 = distinct !{}
+    """
+end
+
+# Whether the pool may give the derivative the cache of `ir`.
+function ttp_row_poolable(ir::String)
+    return TTP.LLVM.Context() do _
+        mod = parse(TTP.LLVM.Module, ir)
+        try
+            TTP.LLVM.verify(mod)
+            f = mod.functions["sweep"]
+            tape = collect(TTP.LLVM.instructions(first(TTP.LLVM.blocks(f))))[2]
+            return TTP.poolable_tape(tape) && TTP.pooled_tape_uses(tape, Set{TTP.LLVM.Value}())
+        finally
+            TTP.LLVM.dispose(mod)
+        end
+    end
+end
+
+@testset "A cache of whole tapes is pooled only with a barrier for each reference" begin
+    @test ttp_row_poolable(ttp_row_module())
+    # A reference without a barrier, or a barrier for another object.
+    @test !ttp_row_poolable(ttp_row_module(barrier = ["%a"]))
+    @test !ttp_row_poolable(ttp_row_module(barrier = ["%b"]))
+    @test !ttp_row_poolable(ttp_row_module(parent = "%other"))
+    # A tape built member by member: each reference stored is named, or is a constant.
+    built = "%v0 = insertvalue $TTP_ROW undef, $TTP_OBJECT %x, 0\n  %value = insertvalue $TTP_ROW %v0, i64 %i, 1"
+    @test ttp_row_poolable(ttp_row_module(value = built, barrier = ["%x"]))
+    @test !ttp_row_poolable(ttp_row_module(value = built, barrier = String[]))
+    built = "%v0 = insertvalue $TTP_ROW undef, $TTP_OBJECT %x, 0\n  %value = insertvalue $TTP_ROW %v0, $TTP_OBJECT %x, 2"
+    @test ttp_row_poolable(ttp_row_module(value = built, barrier = ["%x"]))
+    built = "%value = insertvalue $TTP_ROW zeroinitializer, i64 %i, 1"
+    @test ttp_row_poolable(ttp_row_module(value = built, barrier = String[]))
 end
 
 mutable struct TTPBuffers
