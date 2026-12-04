@@ -69,11 +69,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   differentiation. Previously, `fill!(slot[], 1.0)` followed by
   `slot[][2] = x[1]^2` could return a Reverse gradient of `0.4` for
   `x = [0.1]`, instead of `0.2`, and leave `1.0` in the buffer's shadow.
+  On Julia 1.10, `fill!(slot[], 0.0)` instead stopped with
+  `EnzymeNoTypeError` ("Enzyme cannot statically prove the type of a value
+  being differentiated"), which names `Cannot deduce type of memset` with
+  `Enzyme.Compiler.VERBOSE_ERRORS[] = true`.
   Payload loads now ignore empty isbits union alternatives, whose objects
   have no data to load. Ambiguous nonempty layouts and type-tag loads stay
   uninferred. `Enzyme.has_dogfood_repair(:union_payload_loads)` reports the
-  repair; `test/union_ref_fill.jl` covers Forward and Reverse, absent buffers,
-  seeded shadows, and the inference boundaries.
+  repair; `test/union_ref_fill.jl` covers zero and one fills, Forward and
+  Reverse, absent buffers, seeded shadows, and the inference boundaries.
 - A reverse derivative no longer ends in a segmentation fault at the first
   iteration of a loop that has no trip count at its entry (a `while` loop, a
   retry loop, a loop with a `break` or an error return), lies inside another

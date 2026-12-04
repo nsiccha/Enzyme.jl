@@ -92,17 +92,30 @@ function union_reference_fill_square(x, slot)
     return out[2]
 end
 
-@testset "Union reference fill gradient" begin
+# LLVM turns a zero fill into `llvm.memset`; without the payload layout, Julia
+# 1.10 stopped with `EnzymeNoTypeError` (`Cannot deduce type of memset`)
+# instead of returning a wrong gradient.
+function union_reference_zero_fill_square(x, slot)
+    out = fill!(slot[], 0.0)
+    out[2] = x[1]^2
+    return out[2]
+end
+
+@testset "Union reference fill gradient: $(nameof(f)), shadow seed $seed" for f in (union_reference_fill_square, union_reference_zero_fill_square), seed in (0.0, 3.0)
     x = [0.1]
     dx = zero(x)
     slot = Ref{Union{Nothing, Vector{Float64}}}(zeros(2))
     shadow = make_zero(slot)
+    # A nonzero seed is a derivative on the buffer's final contents: it adds to
+    # the gradient through `out[2]`, and the fill must still clear the
+    # derivative of the overwritten values.
+    fill!(shadow[], seed)
     result = autodiff(
-        ReverseWithPrimal, union_reference_fill_square, Active,
+        ReverseWithPrimal, f, Active,
         Duplicated(x, dx), Duplicated(slot, shadow),
     )
     @test result[2] == x[1]^2
-    @test dx == [0.2]
+    @test dx == [2x[1] * (1 + seed)]
     @test shadow[] == zeros(2)
 end
 
