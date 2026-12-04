@@ -7,6 +7,30 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse of C++ stopped with `Enzyme: Cannot deduce type of copy … llvm.memcpy`
+  in a function that only moves a `std::vector<double>`'s buffer, such as the copy
+  constructor when clang does not inline it, if no caller types the buffer either.
+  Such a function loads the begin and end pointers, allocates, and copies bytes of a
+  length known at run time: it reads and writes no element, and the reverse of a copy
+  has to know whether it moves floating-point values. libEnzyme build `ea50a848` is
+  `8778f07b` plus one commit. Build `ea50a848` is the same patch as `c2dc27a7`, cut on
+  `c1499556`. Clang 20 and later name the TBAA type of a pointer after
+  what it points to (`p1 double` is a `double *`). Once type analysis of a function has
+  converged, it now takes that declared type for the first element of each `memcpy` or
+  `memmove` nothing else types: from the load that produced a pointer of the copy or a
+  store that put it in memory, through casts, phis and selects. `p1 double`,
+  `p1 float`, `p1 int`, `p1 long`, `p1 long long`, `p1 bool` and pointers to
+  pointers (`p2 …` and deeper) are read; a pointer to a record, to a character type
+  or to any other type declares nothing.
+  A copy that any access or caller already types is analysed as before, and so is IR
+  without pointer TBAA: clang 19 and earlier, and all Julia code, so Enzyme.jl compiles
+  as before. `-enzyme-declared-pointee-types=0` turns the step off.
+  Still refused: a copy at an offset computed at run time inside the buffer (such as
+  the tail `std::vector::insert` moves) when nothing else types it, and a buffer of
+  records such as `std::array<double, 2>` that only its pointer declares.
+  `Enzyme.has_dogfood_repair(:declared_pointee_copies)` reports the repair; the tests
+  are libEnzyme's `TypeAnalysis/declared_pointee_copy.ll` and
+  `ReverseMode/declared-pointee-copy.ll`.
 - Static Reverse through output-record overlap and address-overflow checks no
   longer stops at `ptrtoint` with `Illegal updateAnalysis prev:Integer new:Pointer`.
   Type analysis can already know that an address saved in a `uintptr_t` field
