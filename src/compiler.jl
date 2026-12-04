@@ -477,6 +477,7 @@ include("compiler/utils.jl")
 # Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
 include("compiler/tape_pool.jl")
 include("compiler/unread_tapes.jl")
+include("compiler/tracked_tape_pool.jl")
 include("compiler/orcv2.jl")
 
 include("gradientutils.jl")
@@ -3453,7 +3454,9 @@ function julia_deallocator(B::LLVM.IRBuilder, @nospecialize(Obj::LLVM.Value))
 
     T_void = LLVM.VoidType()
     if any_jltypes(Obj.value_type)
-        return LLVM.API.LLVMValueRef(C_NULL)
+        # A cache of Julia references goes back to the pool (repair `tracked_tape_pool`).
+        callf = tracked_tape_free!(B, Obj)
+        callf === nothing && return LLVM.API.LLVMValueRef(C_NULL)
     else
         ptr8 = LLVM.PointerType(LLVM.IntType(8))
         freeF, fty = get_function!(mod, "free", LLVM.FunctionType(T_void, [ptr8]))
@@ -3778,6 +3781,10 @@ function enzyme!(
             !haskey(LLVM.flags(mod), "enzyme_no_tape_arena")
         LLVM.flags(mod)["enzyme_no_tape_arena", LLVM.API.LLVMModuleFlagBehaviorWarning] =
             LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
+    end
+    # Where the caches of Julia references may come from their pool (repair `tracked_tape_pool`).
+    if tracked_tape_pool_allowed(job, mode, mod)
+        mark_tracked_tape_pool!(mod, "enzyme_tracked_tape_pool")
     end
     fold_type_tests!(mod, enzyme_ctx)
     simplify_conditioned_selects!(mod)
@@ -9351,8 +9358,11 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 
 # A module that calls shared derivatives of its callees is compiled again for that as well:
 # an outer derivative cannot differentiate a call by address (`calls_shared_callees`).
+# So is a module whose caches of Julia references go back to their pool (repair
+# `tracked_tape_pool`): the bitcode an outer derivative would import releases them.
 uses_tape_arena(mod::LLVM.Module) =
-    haskey(LLVM.functions(mod), "__enzyme_caller_tape_reserve") || calls_shared_callees(mod)
+    haskey(LLVM.functions(mod), "__enzyme_caller_tape_reserve") || calls_shared_callees(mod) ||
+    haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees")
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()

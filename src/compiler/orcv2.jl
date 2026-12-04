@@ -178,6 +178,9 @@ function __init__()
         push!(pairs, mangle(lljit, "enzyme_tape_pool_malloc") => @cfunction(Compiler.tape_pool_malloc, Ptr{Cvoid}, (Csize_t,)))
         push!(pairs, mangle(lljit, "enzyme_tape_pool_free") => @cfunction(Compiler.tape_pool_free, Cvoid, (Ptr{Cvoid},)))
     end
+    # The pool of Reverse caches of Julia references (repair `tracked_tape_pool`).
+    push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_TAKE) => @cfunction(Compiler.tracked_tape_take, Any, (Any,)))
+    push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_GIVE) => @cfunction(Compiler.tracked_tape_give, Cvoid, (Any,)))
     define!(jd_globals, absolute_symbols(pairs))
 
     return atexit() do
