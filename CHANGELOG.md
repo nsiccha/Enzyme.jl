@@ -7,6 +7,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse through output-record overlap and address-overflow checks no
+  longer stops at `ptrtoint` with `Illegal updateAnalysis prev:Integer new:Pointer`.
+  Type analysis can already know that an address saved in a `uintptr_t` field
+  is an integer from its type-based alias metadata. When every use remains an
+  integer, the cast now keeps that fact without propagating it back into the
+  pointed-to record or array. Other casts keep pointer propagation, including
+  comparisons with other addresses and conversion back to a pointer.
+  libEnzyme build `2d4e6132` is `fb66e8f3` plus this change. The C++ output record,
+  layout and safety checks need no change, and the derivative needs no custom
+  rule or runtime activity. The LLVM 21 reproducer returns derivative 5 at
+  input 2; 32 full aggregate cases agree with analytic and finite-difference
+  derivatives. The LLVM 16 regression gate passes 1,550 tests with 11 expected
+  failures. `Enzyme.has_dogfood_repair(:integer_address_checks)` reports the
+  repair. Native regression tests are `TypeAnalysis/ptrtoint_address_only.ll`
+  and `ReverseMode/ptrtoint_address_checks.ll`.
 - Type analysis of a function that builds or reads a large tuple or struct no
   longer slows down with the square of the aggregate's size. A type tree has
   one entry per field, and per byte for integers; each instruction used to
