@@ -1587,6 +1587,69 @@ function emit_zero_shadow_calls!(
     return nothing
 end
 
+# A constant argument can arrive as an inline aggregate of references, rather
+# than one tracked pointer. Box the whole value before making its zero copy so
+# repeated references within it retain their aliasing. Copying fields separately
+# would give two shadows to an array held in two fields.
+function emit_aggregate_zero_shadows!(
+        B::LLVM.IRBuilder,
+        @nospecialize(TT::DataType),
+        @nospecialize(prim::LLVM.Value),
+        width::Integer,
+        created::Vector{LLVM.Instruction},
+        @nospecialize(taken::Union{Nothing, LLVM.Value}),
+    )::Union{Nothing, LLVM.Value}
+    ty = prim.value_type
+    anchor = B.position.anchor
+    previous = anchor == C_NULL ? LLVM.API.LLVMGetLastInstruction(B.insert_block) :
+        LLVM.API.LLVMGetPreviousInstruction(anchor)
+    boxed = emit_allocobj!(B, TT)
+    ptr = bitcast!(B, boxed, LLVM.PointerType(ty, Tracked))
+    ptr = addrspacecast!(B, ptr, LLVM.PointerType(ty, Derived))
+    store!(B, prim, ptr)
+    emit_writebarrier!(B, get_julia_inner_types(B, boxed, prim))
+
+    args = LLVM.Value[unsafe_to_llvm(B, make_zero), boxed]
+    if taken !== nothing
+        flag = select!(B, taken, unsafe_to_llvm(B, true), unsafe_to_llvm(B, false))
+        args = LLVM.Value[unsafe_to_llvm(B, shadow_if_taken), flag, args...]
+    end
+    result = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, ty)))
+    for lane in 1:width
+        shadow = emit_apply_generic!(B, args)
+        ptr = bitcast!(B, shadow, LLVM.PointerType(ty, Tracked))
+        ptr = addrspacecast!(B, ptr, LLVM.PointerType(ty, Derived))
+        value = load!(B, ty, ptr)
+        result = width == 1 ? value : insert_value!(B, result, value, lane - 1)
+    end
+
+    start = length(created) + 1
+    ref = previous == C_NULL ? LLVM.API.LLVMGetFirstInstruction(B.insert_block) :
+        LLVM.API.LLVMGetNextInstruction(previous)
+    while ref != anchor
+        inst = LLVM.Instruction(ref)
+        push!(created, inst)
+        ref = LLVM.API.LLVMGetNextInstruction(inst)
+    end
+    emitted = created[start:end]
+    hoist_before_initialization!(B, emitted) && return result
+    for inst in reverse(emitted)
+        LLVM.API.LLVMInstructionEraseFromParent(inst)
+    end
+    resize!(created, start - 1)
+    return nothing
+end
+
+# Only a value read directly from a Const argument (possibly a field of an inline
+# argument) qualifies. An aggregate assembled from active and constant values
+# must still be checked member by member.
+function constant_aggregate_argument(gutils::GradientUtils, @nospecialize(cur::LLVM.Value))::Bool
+    while isa(cur, LLVM.ExtractValueInst)
+        cur = cur.operands[1]
+    end
+    return isa(cur, LLVM.Argument) && is_constant_value(gutils, cur)
+end
+
 # Forget the shadows that the walk emitted for one incoming edge of a phi, from
 # `created[first]` on. They sit at the end of that edge's block, which another
 # block need not see, so an edge that meets the same value again emits its own. A
@@ -2437,6 +2500,21 @@ function julia_error(
                         TT <: AbstractFloat && cur.value_type isa LLVM.FloatingPointType &&
                         is_constant_value(gutils, cur)
                     return make_batched(LLVM.null(cur.value_type), prevbb)
+                end
+
+                if byref == GPUCompiler.BITS_VALUE && TT isa DataType && isconcretetype(TT) &&
+                        !ismutabletype(TT) && cur.value_type isa Union{LLVM.ArrayType, LLVM.StructType} &&
+                        any_jltypes(cur.value_type) &&
+                        cur.value_type == convert(LLVM.LLVMType, TT; allow_boxed = true) &&
+                        constant_aggregate_argument(gutils, cur)
+                    shadowres = emit_aggregate_zero_shadows!(
+                        prevbb, TT, ncur, width, created,
+                        zero_shadow_condition(prevbb, b, gutils, val),
+                    )
+                    if shadowres !== nothing
+                        seen[cur] = shadowres
+                        return shadowres
+                    end
                 end
 
                 legal2, obj = absint(cur, enzyme_ctx)

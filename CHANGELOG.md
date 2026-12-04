@@ -29,6 +29,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `test/rules/internal_rules/cholesky_inverse.jl`. Not covered: `inv` of a
   `CholeskyPivoted`, which stops earlier, at the pivoted factorization `pstrf`,
   which has no rule either.
+- A constant tuple of arrays passed into a dynamically called constructor can
+  supply the zero shadow of its result when Julia passes the tuple inline.
+  Previously this raised `EnzymeRuntimeActivityError`, including on Julia 1.10
+  for a filtered tuple captured by a differentiated closure. Enzyme copies the
+  whole tuple, preserving repeated references within that copy and giving each
+  batch lane its own copy. The constant input stays unchanged. Check
+  `Enzyme.has_dogfood_repair(:constant_aggregate_argument)`; the tests are
+  `test/constant_aggregate_argument.jl` and the source-load case in
+  `test/precompile.jl`.
 - A loop whose trip count is only known when it exits, such as a counted loop
   that can also return early or a loop with a `break`, grows its reverse caches
   while it runs: a cache of its own from two elements, reallocated at
@@ -2057,6 +2066,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Julia 1.14: the lookup of the CHOLMOD struct types of SparseArrays [#4075].
 - LLVM 21 and later: the error `Unknown attribute kind: nocapture` [#4076].
 - LLVM 21 and later: an assertion failure when Enzyme imports a cached autodiff thunk [#4079].
+- Julia 1.12 and later: `UndefVarError: vaEltypes not defined` when Enzyme is loaded without a package image, for example under `--compiled-modules=no` [#4151].
 - LLVM 22: the new form of the lifetime intrinsics [#4077].
 
 
@@ -2075,3 +2085,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4081]: https://github.com/EnzymeAD/Enzyme.jl/issues/4081
 [#4097]: https://github.com/EnzymeAD/Enzyme.jl/issues/4097
 [#4105]: https://github.com/EnzymeAD/Enzyme.jl/issues/4105
+[#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151
