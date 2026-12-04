@@ -132,11 +132,13 @@ pool off), free pooled blocks beyond it, and return the previous limit.
 """
 function tape_pool_limit!(bytes::Integer)
     bytes >= 0 || throw(ArgumentError("the pool limit must not be negative, got $bytes"))
+    # Statistics and the returned previous limit use Int. Check before changing the pool.
+    limit = UInt(Int(bytes))
     pool = tape_pool
     lock(pool.lock)
     previous = pool.limit
     try
-        pool.limit = UInt(bytes)
+        pool.limit = limit
         while pool.count > 0 && pool.bytes > pool.limit
             old = pool.ptrs[1]
             pool.bytes -= pool.sizes[1]

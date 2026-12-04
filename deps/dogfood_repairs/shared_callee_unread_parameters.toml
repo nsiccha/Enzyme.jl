@@ -1,0 +1,2 @@
+summary = "A Reverse derivative compiles when it calls a shared @noinline callee with an argument the callee never reads, such as a view passed by reference, instead of failing with \"Illegal replace ficticious phi\" or aborting the process"
+tests = ["test/shared_callee_derivatives.jl", "test/const_element_store.jl"]

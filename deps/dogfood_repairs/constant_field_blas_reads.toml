@@ -1,0 +1,2 @@
+summary = "Julia 1.10: Const operands and a seed tuple that a vararg method reads back from its argument tuple and hands to BLAS (dot, matrix-vector products) through GC.@preserve and pointer get no zero-filled copy per static Reverse call"
+tests = ["test/const_slot_blas.jl"]

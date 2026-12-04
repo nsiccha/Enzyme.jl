@@ -1,0 +1,2 @@
+summary = "Static C/C++ derivatives preserve constant-pointer proofs when a callee is also differentiated in an independent request, including ODE kernels compiled without a lambda inlining hint"
+libenzyme_build = "fee7ce811a3074339665ae961165f99000dd0bde"

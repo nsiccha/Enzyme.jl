@@ -640,6 +640,59 @@ Two things are not inspected. A derivative nested in another one, such as the in
 
 A derivative compiled before the block ran is seen when the block asks Enzyme for it, which every call of `autodiff`, `autodiff_thunk`, `gradient` and `jacobian` does. Two uses of such a derivative are not seen: a call through `autodiff_deferred`, and a call of a split-mode thunk that the caller got from `autodiff_thunk` before the report and kept. Code that runs on a device shares the code of these calls, and it cannot ask the host whether a report is running. Take the report around the first call to see them.
 
+## [Derivatives of `@noinline` functions are compiled once](@id faq-shared-callees)
+
+Enzyme compiles the derivative of a function together with the derivatives of everything
+that function calls. Functions that call the same expensive function therefore used to pay
+for differentiating it once each:
+
+```julia
+@noinline heavy(x) = ...          # expensive to differentiate
+f1(x) = heavy(x) + x[1]
+f2(x) = heavy(x) * x[2]
+f3(x) = 2 * heavy(x) - x[3]
+
+Enzyme.gradient(Reverse, f1, x)   # differentiates heavy
+Enzyme.gradient(Reverse, f2, x)   # differentiates heavy in a second form
+Enzyme.gradient(Reverse, f3, x)   # calls the derivative that f1 compiled
+```
+
+In Reverse mode, the derivative of a function that is declared `@noinline` is compiled once
+per process. The first derivative that needs it compiles it with its own code, as before, and
+every later derivative calls that machine code. A function that Julia inlines into its caller
+has no derivative of its own to share, so declare the functions your gradients have in common
+`@noinline` where compiling their derivatives takes long.
+
+Enzyme decides call by call in which form it needs the derivative of a callee: one function
+that runs the callee and its reverse pass together, or a forward pass and a reverse pass that
+share a tape, each with or without the value the callee returns. `f1` and `f2` above need two
+different forms, and `f3` needs the one `f1` did. Each form, for the activities the arguments
+have at the call, is compiled once.
+
+What is not shared is differentiated with its caller, as before:
+
+- a callee that returns a struct through memory, which is how Julia returns most structs and
+  tuples larger than a pointer;
+- a callee that calls itself, in the form with a tape;
+- a callee whose code depends on which data of this caller is constant, or in which the
+  check that a `Const` function argument is not written guards a write;
+- every callee in Forward mode, in a batch, in a derivative that another derivative
+  differentiates again, in a derivative with the inline ABI, in the split-mode thunks of
+  `autodiff_thunk`, and while Julia writes a package image.
+
+A shared derivative is dropped, and compiled again when it is needed, once its callee, a
+function that callee calls, or a rule is redefined.
+
+```julia
+Enzyme.Compiler.shared_callee_stats()
+# (compiled = 2, reused = 1, declined = Dict{String, Int64}())
+```
+
+counts the shared derivatives this process compiled, how often a derivative called one that
+existed already, and how often a callee was differentiated with its caller instead, by
+reason. `Enzyme.Compiler.SharedCalleeDerivatives[] = false` makes every derivative compiled
+afterwards hold derivatives of its own for its callees again.
+
 ## Complex numbers
 
 Differentiation of a function which returns a complex number is ambiguous, because there are several different gradients which may be desired. Rather than assume a specific of these conventions and potentially result in user error when the resulting derivative is not the desired one, Enzyme forces users to specify the desired convention by returning a real number instead.

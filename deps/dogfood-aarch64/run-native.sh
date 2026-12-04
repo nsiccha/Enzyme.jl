@@ -9,9 +9,9 @@ source_sha=$(sed -n 's/^source_commit=//p' "$run/PROVENANCE")
 backend_sha=$(sed -n 's/^backend_commit=//p' "$run/PROVENANCE")
 [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
 [[ "$backend_sha" =~ ^[0-9a-f]{40}$ ]]
-# Kitware's official CMake 3.28.3 macOS build (the Mac VM's version), pinned by its published SHA-256.
-cmake_url=https://github.com/Kitware/CMake/releases/download/v3.28.3/cmake-3.28.3-macos-universal.tar.gz
-cmake_sha256=d9e2c22fec920a4d1f6b0d0683c035d799475c179c91e41e1a7fbfab610a0305
+# Kitware's official macOS build, pinned by its published SHA-256.
+cmake_url=https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-macos-universal.tar.gz
+cmake_sha256=e1fb288543e4eb2a410e385ecebc64323bda51f0205782f2b094ccd5d572ca2d
 printf 'NATIVE_HOST %s %s macOS %s bash %s\n' "$(uname -s)" "$(uname -m)" "$(sw_vers -productVersion 2>/dev/null || echo unknown)" "$BASH_VERSION"
 test "$(uname -s)" = Darwin
 test "$(uname -m)" = arm64
@@ -80,7 +80,7 @@ if ! command -v cmake >/dev/null 2>&1; then
     curl -sSL --fail -o "$run/cmake.tar.gz" "$cmake_url"
     printf '%s  %s\n' "$cmake_sha256" "$run/cmake.tar.gz" | shasum -a 256 -c -
     tar -xzf "$run/cmake.tar.gz" -C "$run"
-    ln -s "$run/cmake-3.28.3-macos-universal/CMake.app/Contents/bin/cmake" "$run/bin/cmake"
+    ln -s "$run/cmake-4.5.1-macos-universal/CMake.app/Contents/bin/cmake" "$run/bin/cmake"
 fi
 printf 'CMAKE %s %s\n' "$(command -v cmake)" "$(cmake --version | head -1)"
 

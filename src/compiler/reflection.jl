@@ -76,7 +76,8 @@ function reflect(
     job = get_job(func, A, types; optimize, kwargs...)
     # Run Enzyme's `compile_unhooked` on the job: the primal and every dependency land in
     # one module, differentiated. (GPUCompiler 1.x's `codegen` is a thin alias of this.)
-    mod, meta = GPUCompiler.compile_unhooked(:llvm, job)
+    # No derivative of a callee is shared here (`compile_unshared`): what is shown holds them all.
+    mod, meta = compile_unshared(job)
     # Link the module's Julia values as `_thunk` does, so that what is shown is the code that
     # runs: the slots left symbolic until then would otherwise stay declarations, and the loads
     # through them unfolded.

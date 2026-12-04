@@ -1,0 +1,494 @@
+using Enzyme, Test
+
+# The derivative of a callee that is declared `@noinline` is compiled once, as a module of
+# its own, and every derivative that calls the callee calls that code (repair
+# `shared_callee_derivatives`). Before, each derivative held one of its own: two functions
+# that call the same expensive callee each paid for differentiating it.
+#
+# Each case compares the gradient with shared derivatives against the same code compiled
+# with `Enzyme.Compiler.SharedCalleeDerivatives[] = false`, and counts what was compiled.
+
+const SC = Enzyme.Compiler
+const SHARED = Enzyme.has_dogfood_repair(:shared_callee_derivatives) && SC.SHARED_CALLEES_SUPPORTED[]
+
+# A failure to make a shared derivative is an error in this file, not a fallback. The other
+# files of a test worker get the default back at the end.
+SC.SharedCalleeStrict[] = true
+
+shared_stats() = SC.shared_callee_stats()
+ndeclined() = sum(values(shared_stats().declined); init = 0)
+
+function without_sharing(f)
+    SC.SharedCalleeDerivatives[] = false
+    try
+        return f()
+    finally
+        SC.SharedCalleeDerivatives[] = true
+    end
+end
+
+reverse_gradient(f, x) = Enzyme.gradient(Reverse, f, x)[1]
+
+function central(f, x; h = 1.0e-6)
+    g = similar(x)
+    for i in eachindex(x)
+        up = copy(x); up[i] += h
+        dn = copy(x); dn[i] -= h
+        g[i] = (f(up) - f(dn)) / 2h
+    end
+    return g
+end
+
+const X4 = [0.1, 0.2, 0.3, 0.4]
+
+# ---------------------------------------------------------------------------------------------
+# One callee, several callers.
+
+@noinline function sc_heavy(x)
+    s = 0.0
+    for k in 1:8
+        s += log1p(exp(x[mod1(k, 4)] * 0.1k)) * sin(x[mod1(k + 1, 4)])^2 / (1 + x[mod1(k + 2, 4)]^2)
+    end
+    return s
+end
+# libEnzyme asks for the derivative of a call in the form its caller needs: the first two
+# callers need the value of `sc_heavy` for their own derivative or not, and each later one is
+# like one of them.
+sc_f1(x) = sc_heavy(x) + x[1]
+sc_f2(x) = sc_heavy(x) * x[2]
+sc_f3(x) = 2 * sc_heavy(x) - x[3]^2
+sc_f4(x) = sc_heavy(x) * x[4] + x[1]
+# The same functions, for the comparison: a derivative that is compiled stays as it is.
+sc_g1(x) = sc_heavy(x) + x[1]
+sc_g2(x) = sc_heavy(x) * x[2]
+sc_g3(x) = 2 * sc_heavy(x) - x[3]^2
+sc_g4(x) = sc_heavy(x) * x[4] + x[1]
+
+@testset "one callee, several callers" begin
+    before = shared_stats()
+    g1 = reverse_gradient(sc_f1, X4)
+    g2 = reverse_gradient(sc_f2, X4)
+    first = shared_stats()
+    # Another world age: nothing the shared derivative was compiled from changed.
+    @eval sc_unrelated() = 1
+    g3 = Base.invokelatest(reverse_gradient, sc_f3, X4)
+    g4 = Base.invokelatest(reverse_gradient, sc_f4, X4)
+    after = shared_stats()
+    @test g1 ≈ central(sc_f1, X4) rtol = 1.0e-6
+    @test g2 ≈ central(sc_f2, X4) rtol = 1.0e-6
+    @test g3 ≈ central(sc_f3, X4) rtol = 1.0e-6
+    @test g4 ≈ central(sc_f4, X4) rtol = 1.0e-6
+    plain = without_sharing() do
+        map(f -> reverse_gradient(f, X4), (sc_g1, sc_g2, sc_g3, sc_g4))
+    end
+    @test shared_stats().compiled == after.compiled
+    @test g1 ≈ plain[1] rtol = 1.0e-12
+    @test g2 ≈ plain[2] rtol = 1.0e-12
+    @test g3 ≈ plain[3] rtol = 1.0e-12
+    @test g4 ≈ plain[4] rtol = 1.0e-12
+    if SHARED
+        @test 1 <= first.compiled - before.compiled <= 2
+        @test after.compiled == first.compiled
+        @test after.reused - first.reused == 2
+        @test isempty(shared_stats().declined)
+    else
+        @test after.compiled == before.compiled
+    end
+end
+
+@testset "a caller of a shared derivative allocates nothing" begin
+    dx = zero(X4)
+    autodiff(Reverse, sc_f1, Active, Duplicated(X4, dx))
+    fill!(dx, 0)
+    @test (@allocated autodiff(Reverse, sc_f1, Active, Duplicated(X4, dx))) == 0
+    @test dx ≈ central(sc_f1, X4) rtol = 1.0e-6
+end
+
+# ---------------------------------------------------------------------------------------------
+# The forms libEnzyme asks for.
+
+# Define a caller three times: `name_first` compiles the shared derivatives it needs,
+# `name_again` is the same code and compiles none, and `name_plain` is compiled without
+# sharing.
+macro thrice(def)
+    name = def.args[1].args[1]
+    out = Expr(:block)
+    for tag in (:first, :again, :plain)
+        copy = deepcopy(def)
+        copy.args[1].args[1] = Symbol(name, :_, tag)
+        push!(out.args, copy)
+    end
+    return esc(out)
+end
+
+# Called in a loop, with a result the reverse pass needs: an augmented forward pass and a
+# reverse pass, with a tape per call.
+@noinline sc_step(a, b) = sin(a * b) + a^2
+@thrice function sc_chain(x)
+    acc = x[1]
+    for i in 2:length(x)
+        acc = sc_step(acc, x[i]) * x[i]
+    end
+    return acc
+end
+
+# A loop in the callee whose reverse pass needs what each iteration computed: a cache, for
+# one call and for calls in a loop.
+@noinline function sc_loop(x, n)
+    s = one(eltype(x))
+    for i in 1:n
+        s = s * x[mod1(i, length(x))] + cos(s)
+    end
+    return s
+end
+@thrice sc_loop_once(x) = sc_loop(x, 7) + x[1]
+@thrice function sc_loop_many(x)
+    t = 0.0
+    for n in 2:5
+        t += sc_loop(x, n) * x[2]
+    end
+    return t
+end
+
+# A callee that writes its argument, with a constant the caller knows.
+@noinline function sc_scale!(y, x, c)
+    for i in eachindex(y, x)
+        y[i] = c * x[i]^2 + y[i]
+    end
+    return nothing
+end
+@thrice function sc_mutating(x)
+    y = zero(x)
+    sc_scale!(y, x, 3.0)
+    sc_scale!(y, x, 0.5)
+    return sum(abs2, y)
+end
+@thrice function sc_mutating_once(x)
+    y = copy(x)
+    sc_scale!(y, x, -1.5)
+    return y[1] * y[end]
+end
+
+# Arguments of other kinds: a flag and integers, an immutable struct, a constant array.
+@noinline sc_flags(a, flag::Bool, n::Int32, k::UInt8) = flag ? a^n + k : a * n - k
+@thrice sc_flags_two(x) = sc_flags(x[1], x[2] > 0, Int32(3), 0x02) + sc_flags(x[2], x[1] > 1, Int32(2), 0x05)
+@thrice sc_flags_one(x) = sc_flags(x[3], true, Int32(4), 0x01) * x[1]
+
+struct ScPair
+    a::Float64
+    b::Float64
+    n::Int
+end
+@noinline sc_pair(p::ScPair, w) = (p.a * w + p.b)^p.n
+@thrice sc_pair_active(x) = sc_pair(ScPair(x[1], x[2], 2), x[3])
+@thrice sc_pair_mixed(x) = sc_pair(ScPair(x[2], 1.5, 3), x[4]) + x[1]
+
+const SC_WEIGHTS = [1.5, -0.5, 2.0, 0.25]
+@noinline function sc_dot(w, x)
+    s = 0.0
+    for i in eachindex(w, x)
+        s += w[i] * x[i]^2
+    end
+    return s
+end
+@thrice sc_const_array(x) = sc_dot(SC_WEIGHTS, x) + x[1]
+@thrice sc_const_and_active(x) = sc_dot(x, x) * sc_dot(SC_WEIGHTS, x)
+
+# A callee that returns an array.
+@noinline sc_squares(x) = x .^ 2 .+ 1
+@thrice sc_array_sum(x) = sum(sc_squares(x)) * x[1]
+@thrice sc_array_index(x) = sc_squares(x)[2] + sc_squares(x)[3]
+
+# A callable struct.
+struct ScAffine
+    slope::Float64
+    offset::Float64
+end
+@noinline (f::ScAffine)(x) = f.slope * x^3 + f.offset
+@thrice sc_callable(x) = ScAffine(x[1], x[2])(x[3])
+@thrice sc_callable_mixed(x) = ScAffine(2.0, x[4])(x[1]) * x[2]
+
+# A callee that calls another one.
+@noinline sc_inner(a) = exp(a) / (1 + a^2)
+@noinline sc_outer(a, b) = sc_inner(a * b) + sc_inner(a + b)
+@thrice sc_nested(x) = sc_outer(x[1], x[2]) * x[3]
+@thrice sc_nested_both(x) = sc_inner(x[4]) + sc_outer(x[2], x[3])
+
+# A parameter the callee never reads. The view reaches `sc_total` as a pointer to the
+# caller's stack and the roots of its arrays, and `sc_total` reads only the roots. Without
+# sharing, dead argument elimination removes the pointer; a shared callee keeps its type, and
+# the pointer is `readnone`. libEnzyme dropped the pointer from the caller, then passed it to
+# the combined derivative of the call: "Illegal replace ficticious phi".
+@noinline function sc_total(v)
+    s = 0.0
+    for a in v
+        s += a * a
+    end
+    return s
+end
+const SC_ROWS = [2, 3, 4]
+@thrice sc_view_total(x) = sc_total(Base.unsafe_view(x, SC_ROWS))
+
+const SC_CASES = (
+    :sc_chain, :sc_loop_once, :sc_loop_many, :sc_mutating, :sc_mutating_once, :sc_flags_two,
+    :sc_flags_one, :sc_pair_active, :sc_pair_mixed, :sc_const_array, :sc_const_and_active,
+    :sc_array_sum, :sc_array_index, :sc_callable, :sc_callable_mixed, :sc_nested, :sc_nested_both,
+    :sc_view_total,
+)
+
+sc_variant(name::Symbol, tag::Symbol) = getfield(@__MODULE__, Symbol(name, :_, tag))
+
+@testset "forms of a shared derivative: $name" for name in SC_CASES
+    x = [0.7, 1.3, 0.4, 0.9]
+    declined = ndeclined()
+    before = shared_stats()
+    first = reverse_gradient(sc_variant(name, :first), x)
+    compiled = shared_stats()
+    again = reverse_gradient(sc_variant(name, :again), x)
+    after = shared_stats()
+    plain = without_sharing() do
+        reverse_gradient(sc_variant(name, :plain), x)
+    end
+    @test first ≈ central(sc_variant(name, :plain), x) rtol = 1.0e-5
+    @test first ≈ plain rtol = 1.0e-12
+    @test again == first
+    if SHARED
+        # The same code again compiles no derivative of a callee.
+        @test after.compiled == compiled.compiled
+        @test after.reused > compiled.reused
+        @test ndeclined() == declined
+    else
+        @test after.compiled == before.compiled
+    end
+end
+
+# The same call in a callee, with the rows a field of a `Const` argument, as in
+# `test/const_element_store.jl`. With runtime activity both callees are shared, and libEnzyme
+# deleted the placeholder in the shared derivative of `sc_rows_total` while it still held a
+# handle to it: the process aborted (`AssertingReplacingVH`, Julia 1.12 and 1.13). Without,
+# the proof of constant fields keeps `sc_rows_total` with its caller, but it has kept its
+# parameters as well, and failed like `sc_view_total`.
+struct ScRows
+    rows::Vector{Int}
+end
+@noinline sc_rows_total(x, p) = sc_total(Base.unsafe_view(x, p.rows))
+sc_rows_caller(x, p) = sc_rows_total(x, p)
+
+@testset "a parameter the callee never reads, in a callee: $(runtime ? "runtime activity" : "static activity")" for runtime in (true, false)
+    p = ScRows([2, 3, 5])
+    x = [0.5, 1.0, 1.5, 2.0, 2.5]
+    dx = zero(x)
+    autodiff(set_runtime_activity(Reverse, runtime), sc_rows_caller, Active, Duplicated(x, dx), Const(p))
+    @test dx == [0.0, 2.0, 3.0, 0.0, 5.0]
+end
+
+# ---------------------------------------------------------------------------------------------
+# What is not shared computes what it did.
+
+# A callee that calls itself.
+@noinline sc_power(a, n) = n == 0 ? one(a) : a * sc_power(a, n - 1)
+sc_recursive_a(x) = sc_power(x[1], 3) + x[2]
+function sc_recursive_b(x)
+    t = 0.0
+    for n in 1:3
+        t += sc_power(x[2], n) * x[1]
+    end
+    return t
+end
+
+# Two callees that call each other.
+@noinline sc_even(a, n) = n == 0 ? a : sin(sc_odd(a, n - 1))
+@noinline sc_odd(a, n) = n == 0 ? a^2 : cos(sc_even(a, n - 1)) * a
+sc_mutual_a(x) = sc_even(x[1], 4) + x[2]
+sc_mutual_b(x) = sc_odd(x[2], 3) * x[1]
+
+# A callee that returns a struct through memory.
+@noinline sc_three(a, b) = (a * b, a + b, a - b^2)
+function sc_tuple_a(x)
+    p, q, r = sc_three(x[1], x[2])
+    return p * q + r
+end
+function sc_tuple_b(x)
+    p, q, r = sc_three(x[3], x[4])
+    return p - q * r
+end
+
+# A callee with a rule.
+@noinline sc_ruled(a) = a^2
+function Enzyme.EnzymeRules.augmented_primal(config::Enzyme.EnzymeRules.RevConfigWidth{1}, func::Const{typeof(sc_ruled)}, ::Type{<:Active}, a::Active)
+    primal = Enzyme.EnzymeRules.needs_primal(config) ? func.val(a.val) : nothing
+    return Enzyme.EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+end
+function Enzyme.EnzymeRules.reverse(config::Enzyme.EnzymeRules.RevConfigWidth{1}, func::Const{typeof(sc_ruled)}, dret::Active, tape, a::Active)
+    # Not the derivative of `a^2`: the rule is what must run.
+    return (100 * dret.val,)
+end
+sc_ruled_a(x) = sc_ruled(x[1]) + x[2]
+@noinline sc_calls_ruled(a, b) = sc_ruled(a) * b
+sc_ruled_b(x) = sc_calls_ruled(x[1], x[2]) + x[3]
+sc_ruled_c(x) = sc_calls_ruled(x[2], x[3]) * x[1]
+
+@testset "what is not shared" begin
+    x = [0.7, 1.3, 0.4, 0.9]
+    for f in (sc_recursive_a, sc_recursive_b, sc_mutual_a, sc_mutual_b, sc_tuple_a, sc_tuple_b)
+        @test reverse_gradient(f, x) ≈ central(f, x) rtol = 1.0e-5
+    end
+    @test reverse_gradient(sc_ruled_a, x) ≈ [100.0, 1.0, 0.0, 0.0]
+    @test reverse_gradient(sc_ruled_b, x) ≈ [100 * x[2], x[1]^2, 1.0, 0.0]
+    @test reverse_gradient(sc_ruled_c, x) ≈ [x[2]^2 * x[3], 100 * x[3] * x[1], x[2]^2 * x[1], 0.0]
+end
+
+# ---------------------------------------------------------------------------------------------
+# A shared derivative follows the code it was compiled from.
+
+@noinline sc_redefined(a) = a^2
+sc_calls_redefined(x) = sc_redefined(x[1]) + x[2]
+sc_calls_redefined2(x) = sc_redefined(x[2]) * x[1]
+
+@noinline sc_base(a) = 2a
+@noinline sc_over_base(a) = sc_base(a)^2
+sc_calls_over_base(x) = sc_over_base(x[1]) + x[2]
+
+@noinline sc_later_rule(a) = a^3
+@noinline sc_over_later_rule(a) = sc_later_rule(a) + a
+sc_calls_later_rule(x) = sc_over_later_rule(x[1]) * x[2]
+
+@testset "invalidation" begin
+    x = [0.7, 1.3, 0.4, 0.9]
+    @test reverse_gradient(sc_calls_redefined, x) ≈ [2 * x[1], 1.0, 0.0, 0.0]
+    @eval @noinline sc_redefined(a) = a^3
+    @test Base.invokelatest(reverse_gradient, sc_calls_redefined, x) ≈ [3 * x[1]^2, 1.0, 0.0, 0.0]
+    @test Base.invokelatest(reverse_gradient, sc_calls_redefined2, x) ≈ [x[2]^3, 3 * x[2]^2 * x[1], 0.0, 0.0]
+
+    # The callee of a shared callee changes.
+    @test reverse_gradient(sc_calls_over_base, x) ≈ [8 * x[1], 1.0, 0.0, 0.0]
+    @eval @noinline sc_base(a) = 3a
+    @test Base.invokelatest(reverse_gradient, sc_calls_over_base, x) ≈ [18 * x[1], 1.0, 0.0, 0.0]
+
+    # A rule appears for a function a shared callee calls.
+    @test reverse_gradient(sc_calls_later_rule, x) ≈ [(3 * x[1]^2 + 1) * x[2], x[1]^3 + x[1], 0.0, 0.0]
+    @eval begin
+        function Enzyme.EnzymeRules.augmented_primal(config::Enzyme.EnzymeRules.RevConfigWidth{1}, func::Const{typeof(sc_later_rule)}, ::Type{<:Active}, a::Active)
+            primal = Enzyme.EnzymeRules.needs_primal(config) ? func.val(a.val) : nothing
+            return Enzyme.EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+        end
+        function Enzyme.EnzymeRules.reverse(config::Enzyme.EnzymeRules.RevConfigWidth{1}, func::Const{typeof(sc_later_rule)}, dret::Active, tape, a::Active)
+            return (10 * dret.val,)
+        end
+    end
+    @test Base.invokelatest(reverse_gradient, sc_calls_later_rule, x) ≈ [11 * x[2], x[1]^3 + x[1], 0.0, 0.0]
+end
+
+# ---------------------------------------------------------------------------------------------
+# Other ways to differentiate a function that calls a shared callee.
+
+@noinline sc_cube(a) = a^3 + sin(a)
+sc_poly(x) = sc_cube(x[1]) * x[2] + sc_cube(x[2])
+sc_scalar(a) = sc_cube(a) * a
+
+@testset "other modes and forms" begin
+    x = [0.7, 1.3]
+    expected = [(3 * x[1]^2 + cos(x[1])) * x[2], x[1]^3 + sin(x[1]) + 3 * x[2]^2 + cos(x[2])]
+    @test reverse_gradient(sc_poly, x) ≈ expected
+
+    # Forward mode differentiates the callee with its caller.
+    @test Enzyme.gradient(Forward, sc_poly, x)[1] ≈ expected
+
+    # Split mode.
+    forward, reverse = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(sc_poly)}, Active, Duplicated{Vector{Float64}})
+    dx = zero(x)
+    tape, primal, _ = forward(Const(sc_poly), Duplicated(x, dx))
+    reverse(Const(sc_poly), Duplicated(x, dx), 1.0, tape)
+    @test primal ≈ sc_poly(x)
+    @test dx ≈ expected
+
+    # Runtime activity.
+    @test Enzyme.gradient(set_runtime_activity(Reverse), sc_poly, x)[1] ≈ expected
+
+    # The primal with the gradient.
+    res = Enzyme.gradient(ReverseWithPrimal, sc_poly, x)
+    @test res.val ≈ sc_poly(x)
+    @test res.derivs[1] ≈ expected
+
+    # A batch of seeds.
+    dxs = (zero(x), zero(x))
+    @test_nowarn autodiff(Forward, sc_poly, BatchDuplicated(x, ([1.0, 0.0], [0.0, 1.0])))
+
+    # A second derivative: the inner derivative is differentiated again, so it holds no
+    # call by address.
+    d2(a) = autodiff(Forward, b -> autodiff(Reverse, sc_scalar, Active, Active(b))[1][1], Duplicated(a, 1.0))[1]
+    a = 0.7
+    @test d2(a) ≈ 12 * a^2 + 2 * cos(a) - a * sin(a) rtol = 1.0e-10
+end
+
+# ---------------------------------------------------------------------------------------------
+# `Enzyme.derivative_report` lists what a derivative calls, whichever module holds the code.
+
+const SC_UNTYPED = Any[2.5]
+# The global is untyped: Julia dispatches `+` and `*` at run time.
+@noinline sc_dispatches(a) = sin(a) * (SC_UNTYPED[1] + 1)
+sc_reported(x) = sc_dispatches(x[1]) + x[2]
+sc_reported_again(x) = sc_dispatches(x[2]) + x[1]
+sc_reported_plain(x) = sc_dispatches(x[1]) + x[2]
+
+report_findings(report) = [f for d in report.derivatives for f in something(d.findings, [])]
+
+@testset "the report of a caller holds what a shared derivative calls" begin
+    x = [0.7, 1.3]
+    shared = Enzyme.derivative_report() do
+        @test reverse_gradient(sc_reported, x) ≈ [3.5 * cos(x[1]), 1.0]
+    end
+    plain = without_sharing() do
+        Enzyme.derivative_report() do
+            @test reverse_gradient(sc_reported_plain, x) ≈ [3.5 * cos(x[1]), 1.0]
+        end
+    end
+    kinds(report) = sort!(unique!(Symbol[f.kind for f in report_findings(report)]))
+    @test all(d -> d.findings !== nothing, shared.derivatives)
+    @test kinds(shared) == kinds(plain)
+    @test !isempty(kinds(shared))
+    # The call of the shared derivative itself is no finding.
+    @test !any(f -> occursin("_shared_", f.callee) || occursin("unknown address", f.callee), report_findings(shared))
+
+    # A second caller calls the derivative at its address. Its report holds the same calls,
+    # and their lines go on to the caller's own.
+    again = Enzyme.derivative_report() do
+        @test reverse_gradient(sc_reported_again, x) ≈ [1.0, 3.5 * cos(x[2])]
+    end
+    @test kinds(again) == kinds(shared)
+    in_callee(report) = [f for f in report_findings(report) if any(frame -> frame.func === :sc_dispatches, f.frames)]
+    @test !isempty(in_callee(shared))
+    @test length(in_callee(again)) == length(in_callee(shared))
+    @test all(f -> last(f.frames).func === :sc_reported, in_callee(shared))
+    @test all(f -> last(f.frames).func === :sc_reported_again, in_callee(again))
+end
+
+# ---------------------------------------------------------------------------------------------
+# Reflection shows a derivative whole, also where a compiled one calls shared code.
+
+@testset "reflection holds the derivative of the callee" begin
+    reverse_gradient(sc_f1, X4)
+    before = shared_stats()
+    ir = sprint() do io
+        Enzyme.Compiler.enzyme_code_llvm(io, sc_f1, Active, Tuple{Duplicated{Vector{Float64}}}; dump_module = true)
+    end
+    @test occursin(r"define [^\n]*@(diffe|augmented_)julia_sc_heavy", ir)
+    @test !occursin("_shared_", ir)
+    @test shared_stats() == before
+end
+
+@testset "several tasks compile at once" begin
+    x = [0.7, 1.3, 0.4, 0.9]
+    fs = [@eval(x -> sc_heavy(x) * $(Float64(i)) + x[$(mod1(i, 4))]) for i in 1:8]
+    results = Vector{Vector{Float64}}(undef, length(fs))
+    @sync for (i, f) in enumerate(fs)
+        Threads.@spawn results[$i] = Base.invokelatest(reverse_gradient, $f, x)
+    end
+    base = reverse_gradient(sc_heavy, x)
+    for i in eachindex(fs)
+        e = zeros(4); e[mod1(i, 4)] = 1
+        @test results[i] ≈ base .* i .+ e
+    end
+end
+
+SC.SharedCalleeStrict[] = false

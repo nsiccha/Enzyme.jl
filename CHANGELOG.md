@@ -7,6 +7,30 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse of C++ stopped with `Enzyme: Cannot deduce type of copy … llvm.memcpy`
+  in a function that only moves a `std::vector<double>`'s buffer, such as the copy
+  constructor when clang does not inline it, if no caller types the buffer either.
+  Such a function loads the begin and end pointers, allocates, and copies bytes of a
+  length known at run time: it reads and writes no element, and the reverse of a copy
+  has to know whether it moves floating-point values. libEnzyme build `ea50a848` is
+  `8778f07b` plus one commit. Build `ea50a848` is the same patch as `c2dc27a7`, cut on
+  `c1499556`. Clang 20 and later name the TBAA type of a pointer after
+  what it points to (`p1 double` is a `double *`). Once type analysis of a function has
+  converged, it now takes that declared type for the first element of each `memcpy` or
+  `memmove` nothing else types: from the load that produced a pointer of the copy or a
+  store that put it in memory, through casts, phis and selects. `p1 double`,
+  `p1 float`, `p1 int`, `p1 long`, `p1 long long`, `p1 bool` and pointers to
+  pointers (`p2 …` and deeper) are read; a pointer to a record, to a character type
+  or to any other type declares nothing.
+  A copy that any access or caller already types is analysed as before, and so is IR
+  without pointer TBAA: clang 19 and earlier, and all Julia code, so Enzyme.jl compiles
+  as before. `-enzyme-declared-pointee-types=0` turns the step off.
+  Still refused: a copy at an offset computed at run time inside the buffer (such as
+  the tail `std::vector::insert` moves) when nothing else types it, and a buffer of
+  records such as `std::array<double, 2>` that only its pointer declares.
+  `Enzyme.has_dogfood_repair(:declared_pointee_copies)` reports the repair; the tests
+  are libEnzyme's `TypeAnalysis/declared_pointee_copy.ll` and
+  `ReverseMode/declared-pointee-copy.ll`.
 - A Reverse gradient no longer copies a `Const` matrix on every call when a
   later write stores differentiable data into another existing array, while
   the gradient stays right when a `Const` argument holds a reference to a
@@ -27,10 +51,359 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   handler gives `Const` data a shadow, such as `flag ? h.b : z` merging a vector
   of `Const(h)` with a `Duplicated` one: a write through the merge can land in
   `h`'s memory although the arguments are disjoint, so Enzyme.jl compiles the
-  ordinary derivative in its place. libEnzyme build `8c5647cd` (`aca9f597`
+  ordinary derivative in its place. libEnzyme build `d0d78812` (`ea50a848`
   plus the rule) takes the rule only in a module that carries the flag
   `enzyme_const_args_disjoint`, which Enzyme.jl sets for these derivatives;
   `Enzyme.has_dogfood_repair(:const_origin_writes)` reads `true` again.
+- Static Reverse through output-record overlap and address-overflow checks no
+  longer stops at `ptrtoint` with `Illegal updateAnalysis prev:Integer new:Pointer`.
+  Type analysis can already know that an address saved in a `uintptr_t` field
+  is an integer from its type-based alias metadata. When every use remains an
+  integer, the cast now keeps that fact without propagating it back into the
+  pointed-to record or array. Other casts keep pointer propagation, including
+  comparisons with other addresses and conversion back to a pointer.
+  libEnzyme build `2d4e6132` is `fb66e8f3` plus this change. The C++ output record,
+  layout and safety checks need no change, and the derivative needs no custom
+  rule or runtime activity. The LLVM 21 reproducer returns derivative 5 at
+  input 2; 32 full aggregate cases agree with analytic and finite-difference
+  derivatives. The LLVM 16 regression gate passes 1,550 tests with 11 expected
+  failures. `Enzyme.has_dogfood_repair(:integer_address_checks)` reports the
+  repair. Native regression tests are `TypeAnalysis/ptrtoint_address_only.ll`
+  and `ReverseMode/ptrtoint_address_checks.ll`.
+- Type analysis of a function that builds or reads a large tuple or struct no
+  longer slows down with the square of the aggregate's size. A type tree has
+  one entry per field, and per byte for integers; each instruction used to
+  scan or copy the whole tree. Now insertion and merging seek past entries
+  that cannot match, as in EnzymeAD/Enzyme#3682; an instruction's previous
+  tree is copied only when an update adds something or is illegal; a
+  `getelementptr` with one known offset takes only the entries it uses; and
+  lookups and index shifts seek to their range. Build `8778f07b` is
+  `fee7ce81` plus this repair. In the frozen RxInfer GARCH(1,1) model (Julia
+  1.13.1, RxInfer `3987c0d8`) the first reverse gradient compiles in 77 s
+  instead of 246 s for 33 observations and in 129 s instead of 1494 s for 65.
+  For 129 it compiles in 669 s, where the parent build was still in type
+  analysis when a 70-minute limit stopped it. Every gradient matches finite
+  differences to 3e-9. At 129 observations the gradient's compile takes about
+  as long as Julia's own compile of the model (676 s).
+  `Enzyme.has_dogfood_repair(:large_aggregate_type_trees)` reports the build;
+  the regression is libEnzyme's `TypeAnalysis/tree_insertion.cpp`, which
+  `deps/dogfood-libenzyme/build.sh` now builds for the LLVM 16 check.
+- Static C/C++ derivatives can prove constant pointers safe when the same
+  function is differentiated both directly and through another function.
+  The independent request no longer makes the callee appear to accept
+  unknown pointers; actual function-address escapes remain conservative.
+  Build `fee7ce81` is `2d4e6132` plus this repair. It fixes the compile-time
+  `Mismatched activity` error in the portable ReactiveKernels ODE benchmark
+  with its lambda inlining hint disabled. Static Reverse passes the same 27
+  gradient checks with and without the hint; 36 repeated gradient calls in
+  each build leave every input byte unchanged. The native regression checks
+  both Reverse and Forward and retains refusal for an escaped callee.
+  `Enzyme.has_dogfood_repair(:constant_argument_independent_requests)` reports
+  the build; the regression is libEnzyme's
+  `ReverseMode/constplace-independent-requests.ll`.
+- Differentiate an inverse computed from a Cholesky factorization: `inv` and
+  `LinearAlgebra.inv!` of a dense `Cholesky`, and anything built on them, such
+  as FastCholesky's `cholinv`, which ExponentialFamily's
+  `MvNormalMeanCovariance` (RxInfer's `MvNormal(mean = ..., covariance = ...)`)
+  uses for its precision matrix. They call LAPACK's `potri`, which libEnzyme
+  has no rule for, so Forward and Reverse raised `EnzymeNoDerivativeError`
+  ("No augmented forward pass found for ejlstr$dpotri_64_$libblastrampoline.so.5"),
+  also when the matrix was constant and only, for example, the mean of the
+  distribution was active. Enzyme.jl now has Forward and Reverse rules for
+  `LAPACK.potri!` for `Float32`, `Float64`, `ComplexF32` and `ComplexF64`,
+  either storage triangle and any batch width. For the factor `F` and
+  `X = (F Fᴴ)⁻¹`, the tangent is `-(W + Wᴴ)` with `W = X dF F⁻¹`, and the
+  adjoint of `F` is `-X S F⁻ᴴ` with `S = X̄ + X̄ᴴ`, each restricted to the stored
+  triangle; the other triangle passes through unchanged. A complex factor's
+  diagonal is taken as real, as a Cholesky factor's is: the rules ignore the
+  imaginary part of its tangent and give it a real adjoint, as the rule for
+  complex `potrf!` does. A Reverse pass copies the factor, and the inverse too
+  when a later write overwrites it. `Enzyme.has_dogfood_repair(:cholesky_inverse)`
+  reports the repair; the tests are
+  `test/rules/internal_rules/cholesky_inverse.jl`. Not covered: `inv` of a
+  `CholeskyPivoted`, which stops earlier, at the pivoted factorization `pstrf`,
+  which has no rule either.
+- A constant tuple of arrays passed into a dynamically called constructor can
+  supply the zero shadow of its result when Julia passes the tuple inline.
+  Previously this raised `EnzymeRuntimeActivityError`, including on Julia 1.10
+  for a filtered tuple captured by a differentiated closure. Enzyme copies the
+  whole tuple, preserving repeated references within that copy and giving each
+  batch lane its own copy. The constant input stays unchanged. Check
+  `Enzyme.has_dogfood_repair(:constant_aggregate_argument)`; the tests are
+  `test/constant_aggregate_argument.jl` and the source-load case in
+  `test/precompile.jl`.
+- Static Reverse no longer raises `EnzymeNoTypeError` ("Cannot deduce type of
+  memset") for a small `Memory` that does not escape and whose elements are
+  only read at a run-time index, such as a two-element buffer filled and read
+  in a loop (ReactiveKernels' nested event likelihoods on Julia 1.13.1; also
+  Julia 1.13.3). Julia allocates such a `Memory` with its elements inline, and
+  its AllocOpt pass moves it to the stack as an untyped `alloca`, zeroing the
+  elements with a `memset`. Two things left the elements' type unknown:
+  - The type Enzyme gives a `GenericMemory` describes only its header (the
+    length and the data pointer), so the elements were typed only through the
+    data pointer stored in the header. Once the `Memory` is on the stack, the
+    optimizer can remove that store, as Julia 1.13.3 does here. The type of an
+    allocation of a `GenericMemory` whose size is known now includes the
+    elements it holds after the header.
+  - Julia 1.12.0–1.12.4 and 1.13.0–1.13.1 do not give the `alloca` the
+    allocation's metadata, among it the Julia type Enzyme records for every
+    allocation, as later versions do. On those versions Enzyme now records the
+    type of each allocation by name right before AllocOpt and gives it to the
+    `alloca` of that name right after.
+
+  `Enzyme.has_dogfood_repair(:stack_memory_type)` reports it; the test is
+  `test/stack_memory_type.jl`.
+- A loop whose trip count is only known when it exits, such as a counted loop
+  that can also return early or a loop with a `break`, grows its reverse caches
+  while it runs: a cache of its own from two elements, reallocated at
+  iterations 1, 3, 5, 9, 17, …, about log2(n) `realloc` calls per cached value
+  and entry. Such a loop's exits that have a computable count still bound it.
+  libEnzyme build `fb66e8f3` is `640ddd66` plus the change: where the loop is
+  entered, its caches reserve room for that many iterations, at most 256 bytes
+  per buffer (32 iterations of a `Float64`), and grow only past that.
+  Build `fb66e8f3` is the same patch as `9e216b77`, cut on `c1499556`; a measurement that names `9e216b77` ran on that cut.
+  The
+  reservation is small because every entry of a loop keeps its buffers until
+  the reverse pass: a capped convergence loop in a function that is called
+  once per data point would pay a large one for every call. A loop that leaves
+  early pays at most 256 bytes per buffer, never its counted bound, and a loop
+  without such an exit (a convergence loop) is unchanged. In the C++
+  Gaussian-process model of the `-enzyme-max-cache` entry a gradient makes 41
+  `realloc` calls instead of 328, and in an EpiNow2 observation model 8 to 52
+  instead of 234 to 402; gradients are unchanged.
+  `Enzyme.API.EnzymeSetCLBool(:EnzymeReserveDynamicCaches, false)` before the
+  first derivative (`-enzyme-reserve-dynamic-caches=0` for the plugins)
+  restores the previous allocation for a comparison, and the plugins'
+  `-enzyme-reserve-dynamic-cache-bytes` sets the size.
+  `Enzyme.has_dogfood_repair(:dynamic_entry_reserve)` reports it; the tests are
+  `test/dynamic_entry_reserve.jl` and libEnzyme's
+  `ReverseMode/dynamic-entry-reserve.ll` and
+  `ReverseMode/dynamic-entry-reserve-split.ll`.
+- Filling an array held in a union reference, such as
+  `Ref{Union{Nothing,Vector{Float64}}}`, preserves its element type during
+  differentiation. Previously, `fill!(slot[], 1.0)` followed by
+  `slot[][2] = x[1]^2` could return a Reverse gradient of `0.4` for
+  `x = [0.1]`, instead of `0.2`, and leave `1.0` in the buffer's shadow.
+  On Julia 1.10, `fill!(slot[], 0.0)` instead stopped with
+  `EnzymeNoTypeError` ("Enzyme cannot statically prove the type of a value
+  being differentiated"), which names `Cannot deduce type of memset` with
+  `Enzyme.Compiler.VERBOSE_ERRORS[] = true`.
+  Payload loads now ignore empty isbits union alternatives, whose objects
+  have no data to load. Ambiguous nonempty layouts and type-tag loads stay
+  uninferred. `Enzyme.has_dogfood_repair(:union_payload_loads)` reports the
+  repair; `test/union_ref_fill.jl` covers zero and one fills, Forward and
+  Reverse, absent buffers, seeded shadows, and the inference boundaries.
+- A reverse derivative no longer ends in a segmentation fault at the first
+  iteration of a loop that has no trip count at its entry (a `while` loop, a
+  retry loop, a loop with a `break` or an error return), lies inside another
+  loop, carries a value from one iteration to the next (a step size, a running
+  state) and needs a value of another type in its reverse (an index, a count).
+  Since build `6290f193` such a loop appends the values its reverse needs to the
+  packed buffers of its loop nest, one buffer per element type, and each buffer
+  reserves the elements of one more iteration where the loop begins one. A
+  carried value is defined above those reserves. Where the loop had cached a
+  value of another type between that buffer's first value and the carried one,
+  the carried value was stored before its own buffer's reserve, through the
+  address the buffer had before the iteration, which is null in the loop's
+  first iteration. libEnzyme build `640ddd66` is `c1499556` plus the change: a
+  value is stored after the reserve of the buffer it belongs to. Julia and
+  static C or C++ were both affected. The reported case is C++ through the
+  LLVM 21 `opt` plugin: an adaptive ODE loop whose inner loop calls
+  Boost.odeint's `try_step` until the step is accepted and gives up after 500
+  tries. Its derivative faulted with the builds from `6290f193` to `c1499556`
+  and returns `1.0352867810538673` with `640ddd66`, as it did with `404f3acb`
+  and `952fea4f` (central differences: `1.03528678108`). On the affected builds
+  `-enzyme-group-packed-caches=0` or `-enzyme-pack-dynamic-caches=0`
+  (`Enzyme.API.EnzymeSetCLBool(:EnzymeGroupPackedCaches, false)` or
+  `:EnzymePackDynamicCaches` in Julia, before the first derivative) avoided the
+  fault. `Enzyme.has_dogfood_repair(:packed_carried_values)` reports the
+  repair; the tests are `test/packed_carried_values.jl`, which ended in a
+  segmentation fault on Julia 1.10.12 with build `c1499556`, and libEnzyme's
+  `ReverseMode/packed-dynamic-header-phi.ll`.
+- libEnzyme writes the type an `enzyme_sret` or `enzyme_sret_v` attribute names as
+  the type's LLVM text, such as `{ [2 x double], double, i64 }` or
+  `%"struct.std::array"`, instead of the type's heap address. Before, a derivative of
+  a function that returns a struct through `sret` held a different decimal number
+  in those attributes on every run of the C++ plugin, and a written module named no
+  type in another process. libEnzyme build `c1499556` is `b0d5e146` plus three
+  commits: `convertSRetTypeToString` prints the type, and `convertSRetTypeFromString`
+  reads it back with LLVM's type parser against the module, resolving each named
+  struct in the module's context, so within one process it is the same type as
+  before.
+  Build `c1499556` is the same patch as `04f3546b`, cut on `71799732`; a measurement that names `04f3546b` ran on that cut.
+  A decimal value is still read as an address, which the stock `Enzyme_jll`
+  writes, and a type holding an identified struct without a name, which has no text,
+  keeps that form. `EnzymeSRetTypeFromString` exposes the reader to Enzyme.jl, whose
+  `sret_ty` uses it. `deps/dogfood-libenzyme/check-heap-order.sh` no longer counts
+  `enzyme_sret` differences apart. `Enzyme.has_dogfood_repair(:sret_type_text)`
+  reports the repair; the tests are `test/sret_type_text.jl` and libEnzyme's
+  `JuliaCallingConvention/sret_type_text.ll`.
+- C and C++ custom rules registered with `__enzyme_register_gradient_<f>`
+  failed in four shapes the rule code is written for. libEnzyme build
+  `1150858c` is `71799732` plus three commits that repair them. Enzyme.jl does
+  not register custom rules this way, so Julia code compiles as before.
+  `Enzyme.has_dogfood_repair(:custom_reverse_abi)` and
+  `Enzyme.has_dogfood_repair(:custom_rule_split_constants)` report them; the
+  tests are libEnzyme's `ReverseMode/custom-reverse-abi.ll`,
+  `ReverseMode/custom-reverse-bad-return.ll` and
+  `ReverseMode/custom-augment-const-split.ll`.
+  - A custom reverse pass returns one gradient per active by-value argument
+    as a struct, which its target's C ABI returns in its own form. libEnzyme
+    accepted only a struct of exactly the gradients' types. Three doubles come
+    back through an `sret` pointer on x86-64 and were refused as a bad function
+    type; two floats come back as `<2 x float>` on x86-64 and aborted the
+    plugin on the assertion `illegal type for reverse`. An `sret` reverse pass
+    is now wrapped as an augmented forward pass already was, a return that
+    holds the gradients' bytes as the C ABI lays out the struct (vectors,
+    arrays, structs of other name, integers) is read back field by field, and
+    one that does not is refused with an error naming both types.
+  - With a constant floating-point argument, the reverse pass Enzyme builds
+    from the registered one returned every argument's gradient: LLVM's verifier
+    rejected the module (`Function return type does not match operand type of
+    return inst!`), and where the constant came before an active argument an
+    assertion fired, or, without assertions, the active argument received the
+    constant's gradient. Only the active arguments' gradients are returned now,
+    in order.
+  - A rule called with a constant argument inside a function that Enzyme
+    differentiates as an augmented forward pass and a separate reverse pass
+    (one that writes through a pointer argument and whose result its caller
+    reads, as a C export returning a status does) aborted on the assertion
+    `argsInverted[i] == DIFFE_TYPE::DUP_NONEED`: the reverse pass compared the
+    call's constant with the activity the augmented forward pass had given the
+    wrapped rule. It keeps the constant now and wraps the reverse pass the same
+    way, as combined mode did.
+- A Reverse derivative that calls a function declared `@noinline` with an argument
+  the function never reads compiles again. Since shared callee derivatives (repair
+  `shared_callee_derivatives`) it failed with "Illegal replace ficticious phi", and
+  where the call was in a callee that was shared itself, the process aborted on
+  libEnzyme's assertion "attempted to delete value with remaining handle use":
+  `test/const_element_store.jl` did on Julia 1.12 and 1.13. A view passed by
+  reference is such an argument, since the callee reads its arrays through their GC
+  roots.
+
+  A shared callee keeps every parameter, because its derivative serves other callers
+  too, while dead argument elimination removes an unread one from a callee that is
+  not shared; LLVM marks the parameter it keeps `readnone`. libEnzyme keeps no value
+  of an argument its callee only writes, `readnone` included, but passes it where it
+  runs the callee in the reverse pass, and found only the placeholder of the value it
+  had removed. Calls to a callee marked for sharing, also one that stays with its
+  caller for the proof of constant fields, now keep the value of every argument while
+  libEnzyme differentiates the module (`enzyme_preserve_primal`). libEnzyme is
+  unchanged. Repair `shared_callee_unread_parameters`; tests in
+  `test/shared_callee_derivatives.jl` and `test/const_element_store.jl`.
+- libEnzyme writes the same derivative IR every time it differentiates the same
+  input. Before, the order of a split derivative's reverse code, the numbering
+  of its branch caches, the choice between caching and recomputing a value, and
+  some names and metadata followed where the allocator happened to put
+  instructions, blocks and types, so the C++ plugin wrote a different module on
+  every run of `opt` (five runs, five hashes, for ReactiveKernels' static
+  Gaussian-process model) and a package could not check a regenerated
+  derivative against a committed one by its hash. libEnzyme build `71799732` is
+  `a7119af7` plus six commits and a test: the reverse pass restores its caches in program
+  order (`restoreCache`); a cached branch numbers its targets, picks the forward
+  terminator it replays and emits its stores in block order
+  (`branchToCorrespondingTarget`); `minCut` orders its graph by program
+  position; the `enzyme_fromstack` marker records the moved slot's type as a
+  `poison` value of that type instead of the type's address, which also no
+  longer names a dead object when a written module is differentiated again; a
+  custom exponential allocator is named by its type; and an erased cache's
+  invariant groups are forgotten, so a later cache at the same address does not
+  inherit them.
+  Build `71799732` is the same patch as `f7d12dec`, cut on `6290f193`; a measurement that names `f7d12dec` ran on that cut.
+  The model's derivative now hashes the same under 10 runs,
+  6 stack positions and 9 heap layouts, and its library returns bit-identical
+  values and gradients at all 48 fixture/cut pairs. Two kinds of difference
+  remain: the `enzyme_sret` attribute still holds a type's address (derivatives
+  of functions that return through `sret`), and two Julia runtime-activity
+  inputs of libEnzyme's tests still depend on absolute addresses.
+  `deps/dogfood-libenzyme/check-heap-order.sh` runs an input under four heap
+  layouts and reports what differs. `Enzyme.has_dogfood_repair(:deterministic_derivative_ir)`
+  reports the repair; the test is libEnzyme's `ReverseMode/fromstack-slot-type.ll`.
+- The packed buffer of a ragged reverse cache grows only after libEnzyme has
+  checked that the new capacity fits in `PTRDIFF_MAX` bytes. The growth helper
+  received byte counts that its callers had formed without a check, and where
+  the capacity could not be doubled nothing bounded the size of the copy. C
+  lowered from a derivative showed this: GCC 15 printed two
+  `-Wstringop-overflow` warnings ("'memcpy' writing between
+  9223372036854775808 and 18446744073709551608 bytes") on a C++ model
+  differentiated through the `opt` plugin and lowered with llvm-cbe. The helper
+  now takes element counts and the element size. It traps where the new
+  capacity is too large and where `malloc` fails, as the caller tape arena
+  does, and only then forms the byte counts. The same model compiles with no
+  GCC warnings, and its values and gradients are bit-identical at 57 of 57
+  points. The checks run only when the buffer grows. Build `a7119af7` is
+  `dad5cdd1` plus this change. Repair `ragged_cache_growth_bounds`; lit test
+  `test/Enzyme/ReverseMode/ragged-cache-growth-bounds.ll` in libEnzyme.
+
+- Reverse mode compiles the derivative of a function declared `@noinline` once per
+  process, and no longer once for every function that calls it. A derivative used to
+  hold a derivative of its own for everything its function calls, so each of several
+  functions that call one expensive function paid for differentiating that function
+  and for compiling the result. Now the first derivative that needs the derivative of
+  such a callee compiles it with its own code, as before, and every later derivative
+  calls that machine code.
+
+  Measured on Julia 1.10.12 on gordito, three runs each, against the dogfood tip
+  before it: the first gradients of eight functions that call one `@noinline` callee of
+  200 statements take 2.7 to 2.8 s together instead of 4.0 to 4.5 s. The third and
+  each later one takes 0.25 to 0.29 s instead of 0.46 to 0.60 s; the first two, which
+  need the callee's derivative in two different forms, take what they took. Running
+  a gradient costs what it cost: six kinds of callers take 0.99 to 1.03 times as long
+  and allocate the same. A callee with one caller is where it costs: making a
+  derivative shareable adds about 2 ms to the compile that defines it. A function
+  that calls 30 two-operation callees once each takes 0.28 s instead of 0.22 s for
+  its first gradient, and a second function that calls them 0.12 s instead of 0.20 s.
+
+  libEnzyme decides call by call in which form it needs the derivative of a callee:
+  one function that runs the callee and its reverse pass, or an augmented forward pass
+  and a reverse pass that share a tape, each with or without the callee's value. Each
+  form, with the activities of the arguments at the call, is one shared derivative.
+  What cannot be shared is differentiated with its caller, as before: a callee that
+  returns a struct through memory, a callee that calls itself where its tape is
+  needed, a callee whose code depends on which data of this caller is constant or
+  guarded by this caller's readonly check, and every callee in Forward mode, in a
+  batch, in a derivative with the inline ABI, in a derivative that another derivative
+  differentiates again, in one compiled inside a generator (split-mode thunks from
+  `autodiff_thunk`), or while Julia writes a package image.
+
+  `Enzyme.Compiler.SharedCalleeDerivatives[] = false` makes derivatives compiled
+  afterwards hold their own again, and `Enzyme.Compiler.shared_callee_stats()` counts
+  what was compiled, reused and not shared, with the reason. A shared derivative is
+  dropped when its callee, a function that callee calls, or a rule is redefined.
+  `Enzyme.derivative_report` lists what a shared derivative calls with each derivative
+  that calls it.
+
+  libEnzyme asks for these derivatives through two callbacks it did not have. Build
+  `34ed787e` is `aca9f597` plus those callbacks (`EnzymeExternalAugmented` and
+  `EnzymeExternalGradient` in `CApi.h`), which it calls for a function with the
+  attribute `enzyme_external_derivative`, and without which the attribute changes
+  nothing. Repair `shared_callee_derivatives`; tests in
+  `test/shared_callee_derivatives.jl` and libEnzyme's
+  `test/Enzyme/ReverseMode/external-derivative.ll`.
+
+- The reverse pass reads where a packed cache's current entry starts in its
+  buffer, and the buffer's address, once where the reverse of the loop around
+  the entry is entered, instead of from the cache's table at every use. That
+  was three or four loads per cached value and iteration, which LLVM could not
+  move out of the loop: the adjoint's stores may alias the table, and a loop
+  with several exits is entered in reverse at several points. libEnzyme build
+  `b0d5e146` is `1150858c` plus the change.
+  Build `b0d5e146` is the same patch as `ced27221`, cut on `71799732`; a measurement that names `ced27221` ran on that cut.
+  Each exit of a loop reads the table
+  once for the caches of that loop, and the loop then reads its values
+  directly. In the C++ Gaussian-process model of the `-enzyme-max-cache` entry
+  the hot reversed loop no longer reads the table (12 loads per iteration
+  before), and its 48 test gradients are the same bit for bit; its gradient
+  time did not change measurably (medians of 32 to 38 µs either way, in two
+  runs on a shared host), so the
+  table reads are not where that model's remaining gap to `-enzyme-max-cache`
+  goes. `Enzyme.API.EnzymeSetCLBool(:EnzymePackedReverseEntry, false)` before
+  the first derivative (`-enzyme-packed-reverse-entry=0` for the plugins)
+  restores the previous reads for a comparison.
+  `Enzyme.has_dogfood_repair(:packed_reverse_entry)` reports it; the tests are
+  `test/packed_reverse_entry.jl` and libEnzyme's
+  `ReverseMode/packed-reverse-entry.ll`.
+
 - libEnzyme's `-enzyme-max-cache` option sizes the reverse caches of a loop
   whose exact trip count is unknown from the smallest of its exits' counts. A
   counted loop that also leaves through an error return or an index check has
@@ -51,6 +424,57 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   changes, and Enzyme.jl does not set it.
   `Enzyme.has_dogfood_repair(:max_cache_tightest_exit)` reports it; the test is
   libEnzyme's `ReverseMode/loop_max_cache_tightest_exit.ll`.
+- In a loop nest, a loop whose trip count is only known when it exits appends
+  its reverse caches to one growing buffer for the nest. Such a loop (a `while`,
+  a loop with a `break`, a counted C or C++ loop that can also leave through an
+  error return) used to grow one buffer per cached value with `realloc` as it
+  ran, and again on every entry: inside another loop that is one chain of
+  `realloc` calls per cached value and per outer iteration. libEnzyme build
+  `6290f193` is `aca9f597` plus the change. Each entry of such a loop records
+  where it starts in the nest's buffer and reserves room for one more iteration
+  with a single comparison; the buffer doubles when it is full, so its size
+  follows the iterations that ran, whichever exit the loop takes. When the
+  outermost loop of the nest has no trip count either, the cache's table keeps a
+  fixed size, so the tape of a split derivative still carries one address.
+  Stores of the forward pass into the packed caches of any nest no longer read
+  their position back from the table. Without any option, the C++
+  Gaussian-process model of the `-enzyme-max-cache` entry makes 328 `realloc`
+  and 98 `malloc` calls per gradient where it made 2,370 and 20, returns the
+  same gradient bit for bit, and takes 31 µs where it took 62 µs (medians on a
+  shared host; 16 µs with `-enzyme-max-cache`). The `realloc` calls that remain
+  belong to caches of the outermost loop alone, which grow with the logarithm
+  of its trip count. A loop over 100 rows that scans up to n entries per row
+  and leaves after ten requests 18 KB per gradient where it requested 25.8 KB,
+  at n = 1,000 and at n = 100,000. Nests of a single loop, caches of pointers
+  and OpenMP worksharing loops are unchanged.
+  `Enzyme.API.EnzymeSetCLBool(:EnzymePackDynamicCaches, false)` before the first
+  derivative (`-enzyme-pack-dynamic-caches=0` for the plugins) restores the
+  previous caches for a comparison.
+  `Enzyme.has_dogfood_repair(:packed_dynamic_caches)` reports it; the tests are
+  `test/packed_dynamic_caches.jl` and libEnzyme's
+  `ReverseMode/packed-dynamic-*.ll`.
+- Julia 1.10: static Reverse no longer makes a zero-filled copy of each `Const`
+  operand and seed vector, on every call, where a vararg method reads them back
+  from its argument tuple and hands them to BLAS. A pullback over several
+  outputs, as a compiled model prepares it, takes its `Const` design matrices, a
+  `Duplicated` box for the outputs and a `Const` seed tuple in one vararg tuple
+  after the active argument; a wide tuple stays on the stack, and the seed is
+  passed on by reference into it, so `X * u` and the seeded `dot` read the
+  operands back from it. Enzyme gave each such field a zero copy, because the
+  constant-field proof took three uses of the reloaded array for ones that could
+  meet active data: `GC.@preserve`, `pointer_from_objref` (how `pointer(x)` reads
+  an array's address on Julia 1.10), and a `nocapture` `readonly` argument of a
+  BLAS routine libEnzyme differentiates itself, such as `cblas_ddot64_` or
+  `dgemv_64_`. None can: preserving only roots its operands, the address is the
+  same object's, and a BLAS array argument points to numbers that the routine
+  only reads. With two 40,000-row matrices and a two-vector seed, a gradient
+  allocated 5.1 MB, against 3.2 MB with runtime activity; it now allocates
+  3.2 MB, with the same gradient. Julia 1.12 keeps the tuple's pointers in a
+  separate slot and made no copy. Registered Enzyme 0.13.216 and 0.13.221 raise
+  `EnzymeRuntimeActivityError` on this shape on Julia 1.10, as dogfood did
+  before `078538b9` (2026-10-12), which gave such stores the zero copy this
+  removes. `Enzyme.has_dogfood_repair(:constant_field_blas_reads)` reports it;
+  the test is `test/const_slot_blas.jl`.
 - C and C++ code differentiated through libEnzyme's clang or `opt` plugin no
   longer stops with `cannot handle unknown binary operator` at integer
   arithmetic with the length of an empty array. A container factory returns
@@ -1708,6 +2132,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the shadow the callee's derivative gave it, a tape member no reverse pass
   reads needs none, and a merge of `true` and `false` is known to be a `Bool`.
 
+## 0.13.222
+
+- Public Linux x86_64 consumers on official Julia 1.10 can install the declared
+  LLVM 15 native repair build with `deps/dogfood-libenzyme/install.jl`.
+  The installer verifies the artifact tree and both library checksums before
+  setting preferences, checks that EnzymeCore comes from the same checkout,
+  and fails when the declared build or platform has no published artifact.
+  See `deps/dogfood-libenzyme/README.md` for the setup and provenance checks.
+
 ## 0.13.221
 
 - Let independent Reverse adjoint sums inherit explicit reassociation permission
@@ -1762,6 +2195,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Julia 1.14: the lookup of the CHOLMOD struct types of SparseArrays [#4075].
 - LLVM 21 and later: the error `Unknown attribute kind: nocapture` [#4076].
 - LLVM 21 and later: an assertion failure when Enzyme imports a cached autodiff thunk [#4079].
+- Julia 1.12 and later: `UndefVarError: vaEltypes not defined` when Enzyme is loaded without a package image, for example under `--compiled-modules=no` [#4151].
 - LLVM 22: the new form of the lifetime intrinsics [#4077].
 
 
@@ -1780,3 +2214,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4081]: https://github.com/EnzymeAD/Enzyme.jl/issues/4081
 [#4097]: https://github.com/EnzymeAD/Enzyme.jl/issues/4097
 [#4105]: https://github.com/EnzymeAD/Enzyme.jl/issues/4105
+[#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151

@@ -339,7 +339,7 @@ function finish_retained_module!(mod::LLVM.Module, symbols::RetainedSymbols, rel
     for fn in mod.functions
         name = fn.name
         if startswith(name, "ejlstr\$") || startswith(name, "ejlptr\$")
-            _, fname, lib = split(name, "\$")
+            _, fname, lib = split(name, "\$"; limit = 3)
             library = startswith(name, "ejlstr\$") ? String(lib) : unsafe_string(reinterpret(Ptr{UInt8}, parse(Int, lib)))
             new = prefix * name
             fn.name = new
