@@ -1,0 +1,2 @@
+summary = "Forward and Reverse rules for LAPACK.potri!, which inv and inv! of a dense Cholesky factorization call, for real and complex matrices"
+tests = ["test/rules/internal_rules/cholesky_inverse.jl"]
