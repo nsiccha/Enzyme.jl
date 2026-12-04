@@ -335,6 +335,53 @@ function handle_param(args, codegen_types, @nospecialize(source_typ::Type), @nos
     return (orig_i, codegen_i, last_cc)
 end
 
+"""
+    is_opaque_closure_method(mi::MethodInstance) -> Bool
+
+Say if `mi` specializes the method of an opaque closure. Julia's codegen passes
+such a function the closure object itself as its first argument, through one
+derived pointer without inline roots, while `mi.specTypes` names the type of the
+captured values there (`is_opaque_closure` in `get_specsig_function`).
+"""
+function is_opaque_closure_method(mi::Core.MethodInstance)::Bool
+    method = mi.def
+    return method isa Method && method.is_for_opaque_closure
+end
+
+"""
+    GenericOpaqueClosure
+
+The type given to the first argument of an opaque closure's method when nothing
+names the closure's own type. Every `Core.OpaqueClosure{A, R}` has the same
+layout, so it describes the memory that argument points to.
+"""
+const GenericOpaqueClosure = Core.OpaqueClosure{Tuple{Vararg{Any}}, Any}
+
+"""
+    codegen_signature(mi::MethodInstance, self_type = GenericOpaqueClosure)
+
+The argument types of the function Julia compiles for `mi`: `mi.specTypes`,
+except that the first argument of an opaque closure's method (see
+[`is_opaque_closure_method`](@ref)) is the closure, of type `self_type`.
+"""
+function codegen_signature(mi::Core.MethodInstance, @nospecialize(self_type::Type = GenericOpaqueClosure))
+    sig = mi.specTypes
+    is_opaque_closure_method(mi) || return sig
+    return Tuple{self_type, (sig::DataType).parameters[2:end]...}
+end
+
+"""
+    is_opaque_closure_self(mi, arg_jl_i, source_typ) -> Bool
+
+Say if the argument `arg_jl_i` of type `source_typ` in [`codegen_signature`](@ref)`(mi)`
+is the closure an opaque closure's method receives: one derived pointer to the
+closure, which codegen passes without the inline roots an aggregate of that type
+otherwise gets.
+"""
+function is_opaque_closure_self(mi::Core.MethodInstance, arg_jl_i::Int, @nospecialize(source_typ::Type))::Bool
+    return arg_jl_i == 1 && source_typ <: Core.OpaqueClosure && is_opaque_closure_method(mi)
+end
+
 # Modified from GPUCompiler classify_arguments
 function classify_arguments(
         @nospecialize(source_sig::Type),
@@ -377,7 +424,7 @@ function classify_arguments(
         rooted_typ = nothing
         orig_i, codegen_i, last_cc = handle_param(args, codegen_types, source_typ, rooted_typ, source_i, orig_i, arg_jl_i, codegen_i, last_cc, parmsRemoved, source_sig)
 
-        roots = inline_roots_type(source_typ)
+        roots = is_opaque_closure_self(mi, arg_jl_i, source_typ) ? 0 : inline_roots_type(source_typ)
         if roots != 0
             byref = true
             if last_cc == RemovedParam
