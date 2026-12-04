@@ -169,6 +169,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   uninferred. `Enzyme.has_dogfood_repair(:union_payload_loads)` reports the
   repair; `test/union_ref_fill.jl` covers zero and one fills, Forward and
   Reverse, absent buffers, seeded shadows, and the inference boundaries.
+- `Enzyme.pmap` waits for every scheduled task before returning a body failure
+  or a task-setup error. Surviving tasks finish before Julia's threaded region
+  is left, and body failures retain their `TaskFailedException` type. Query
+  `Enzyme.has_dogfood_repair(:pmap_task_join)` for this repair.
 - A reverse derivative no longer ends in a segmentation fault at the first
   iteration of a loop that has no trip count at its entry (a `while` loop, a
   retry loop, a loop with a `break` or an error return), lies inside another
