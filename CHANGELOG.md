@@ -18,21 +18,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   or `No derivative available for indirect call`. RuntimeGeneratedFunctions turns every
   closure, generator and comprehension of a generated body into an opaque closure (its
   default `opaque_closures = true`), so this reached any comprehension in such a body.
-  Construction: the shadow of a closure the runtime
-  builds is a closure of the same method that captures the shadows of the captured
-  values, and Reverse accumulates the captured values' derivatives back. Julia's codegen
-  builds a closure in place instead once the closure's method has inferred code (always
-  on Julia 1.12); Enzyme differentiates that like any struct, and no longer lets
-  GPUCompiler erase the `jfptr_` wrapper its `invoke` field points to, which left a
-  dangling pointer that crashed the compiler. Calls: codegen calls a closure of known
-  type through its `specptr` field, which Enzyme cannot differentiate. Enzyme now calls
-  it by dynamic dispatch instead, and its run-time rules differentiate the closure's own
-  method instance, with the closure as the annotated function.
-  Also: under runtime activity the rule for `tuple` no longer throws `UndefRefError`
-  for a tuple whose type is inferred only abstractly.
-  Still unsupported: a closure with a vararg signature.
-  `Enzyme.has_dogfood_repair(:opaque_closures)` reports the repair; the test is
-  `test/opaque_closures.jl`.
+  A closure the runtime builds gets as shadow a closure of the same method that captures
+  the shadows of the captured values, and Reverse accumulates the captured values'
+  derivatives back. Julia's codegen builds a closure in place instead once the closure's
+  method has inferred code (always on Julia 1.12): its world, method and entry-point
+  fields go to the shadow unchanged, each load of the task's world age is typed as an
+  integer, and GPUCompiler no longer erases the `jfptr_` wrapper the `invoke` field points
+  to, which left a dangling pointer that crashed the compiler. Codegen calls a closure of
+  known type through its `specptr` field, which Enzyme cannot differentiate; Enzyme calls
+  it by dynamic dispatch instead, including a closure another closure captures, and its
+  run-time rules differentiate the closure's own method instance with the closure as the
+  annotated function. Also: under runtime activity the rule for `tuple` no longer throws
+  `UndefRefError` for a tuple whose type is inferred only abstractly. Still unsupported:
+  a closure with a vararg signature. `Enzyme.has_dogfood_repair(:opaque_closures)`
+  reports the repair; the test is `test/opaque_closures.jl`.
 - Static Reverse of C++ stopped with `Enzyme: Cannot deduce type of copy … llvm.memcpy`
   in a function that only moves a `std::vector<double>`'s buffer, such as the copy
   constructor when clang does not inline it, if no caller types the buffer either.
