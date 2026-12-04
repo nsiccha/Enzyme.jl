@@ -173,6 +173,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   or a task-setup error. Surviving tasks finish before Julia's threaded region
   is left, and body failures retain their `TaskFailedException` type. Query
   `Enzyme.has_dogfood_repair(:pmap_task_join)` for this repair.
+- Respect method-lookup world bounds in generated derivative wrappers. If the
+  first derivative call runs in an older world, a later call now differentiates
+  that later world's method instead of reusing the old derivative. For example,
+  an older `x^2` method gives `6` at `x = 3`, while a newer `x^3` method gives
+  `27`, in both Reverse and Forward mode and in either call order. Current-world
+  wrappers remain eligible for package images. The capability is
+  `thunk_world_bounds`; the regressions are in `test/lazy_thunk.jl` and the
+  package-image coverage is in `test/precompile.jl`.
 - A reverse derivative no longer ends in a segmentation fault at the first
   iteration of a loop that has no trip count at its entry (a `while` loop, a
   retry loop, a loop with a `break` or an error return), lies inside another
