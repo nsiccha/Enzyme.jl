@@ -656,6 +656,160 @@ function _lapack_inplace_forward_return(config::EnzymeRules.FwdConfig, X, B)
     end
 end
 
+# LAPACK.potri!(uplo, A) reads from the uplo triangle of A the Cholesky factor F of a
+# Hermitian positive-definite matrix (F = L for 'L', of L Lᴴ; F = Uᴴ for 'U', of Uᴴ U),
+# overwrites that triangle with the same triangle of X = (F Fᴴ)⁻¹, and leaves the other
+# triangle unchanged. `inv` and `inv!` of a dense `Cholesky` and `inv` of a
+# `CholeskyPivoted` call it. libEnzyme has no rule for potri in either mode.
+#
+# With W = X dF F⁻¹ the tangent is dX = -(W + Wᴴ). Given the adjoint X̄ of the stored
+# triangle and S = X̄ + X̄ᴴ, the adjoint of F is -X S F⁻ᴴ, of which the stored triangle is
+# kept. A Cholesky factor has a real diagonal, which LAPACK's complex potri does not
+# assume: it inverts the factor with its complex diagonal, then uses only the real part of
+# the diagonal of that inverse. These rules differentiate (F Fᴴ)⁻¹ for a factor with a real
+# diagonal, so they ignore the imaginary part of a diagonal tangent and give the diagonal a
+# real adjoint, as the complex potrf! rule does. The rules call BLAS for the products and
+# triangular solves, so nested modes differentiate those calls, not potri.
+
+# Whether A has a shadow of its own in some batch lane.
+function _lapack_has_shadow(A::Annotation, N)
+    for b in 1:N
+        _lapack_shadow(A, b, N) === nothing || return true
+    end
+    return false
+end
+
+# The leading square block of A, which potri! reads and writes, as a new matrix.
+_potri_block(A::AbstractMatrix) = A[:, 1:size(A, 1)]
+
+# The full Hermitian matrix of which the leading square block of M holds the uplo triangle.
+function _potri_hermitian(uplo::AbstractChar, M::AbstractMatrix)
+    n = size(M, 1)
+    return Matrix(Hermitian(view(M, :, 1:n), uplo == 'L' ? :L : :U))
+end
+
+# The lower triangular matrix, with a real diagonal, that the uplo triangle of dA holds in
+# the coordinates of F: the triangle itself for 'L', its adjoint for 'U'.
+function _potri_lower(uplo::AbstractChar, dA::AbstractMatrix{T}) where {T}
+    n = size(dA, 1)
+    M = zeros(T, n, n)
+    @inbounds for j in 1:n
+        M[j, j] = real(dA[j, j])
+        for i in (j + 1):n
+            M[i, j] = uplo == 'L' ? dA[i, j] : conj(dA[j, i])
+        end
+    end
+    return M
+end
+
+# Write the lower triangle of G, in the coordinates of F, into the uplo triangle of dA, with
+# a real diagonal. The inverse of `_potri_lower`.
+function _potri_store_lower!(uplo::AbstractChar, dA::AbstractMatrix, G::AbstractMatrix)
+    n = size(dA, 1)
+    @inbounds for j in 1:n
+        dA[j, j] = real(G[j, j])
+        for i in (j + 1):n
+            if uplo == 'L'
+                dA[i, j] = G[i, j]
+            else
+                dA[j, i] = conj(G[i, j])
+            end
+        end
+    end
+    return dA
+end
+
+# Replace the tangent of F in the stored triangle of dA with that of X, for the full
+# inverse X and the lower triangular factor F.
+function _potri_tangent!(uplo::AbstractChar, F::AbstractMatrix, X::Matrix, dA::AbstractMatrix)
+    W = X * _potri_lower(uplo, dA)
+    rdiv!(W, F)
+    return _potri_store_lower!(uplo, dA, -(W + W'))
+end
+
+# Replace the adjoint of X in the stored triangle of dA with that of F.
+function _potri_adjoint!(uplo::AbstractChar, F::AbstractMatrix, X::Matrix, dA::AbstractMatrix)
+    X̄ = _potri_lower(uplo, dA)
+    G = X * (X̄ + X̄')
+    rdiv!(G, F')
+    return _potri_store_lower!(uplo, dA, rmul!(G, -1))
+end
+
+# f(uplo, F, X, dA) for the factor that the uplo triangle of M stores, as a lower triangular
+# matrix F. Each branch calls f with a concrete type.
+function _potri_with_factor(f::Fn, uplo::AbstractChar, M::Matrix, X::Matrix, dA) where {Fn}
+    if uplo == 'L'
+        return f(uplo, LowerTriangular(M), X, dA)
+    else
+        return f(uplo, UpperTriangular(M)', X, dA)
+    end
+end
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
+        func::Const{typeof(LinearAlgebra.LAPACK.potri!)},
+        ::Type{RT},
+        uplo::Const{<:AbstractChar},
+        A::Annotation{<:AbstractMatrix{T}},
+    ) where {RT, T <: LinearAlgebra.BlasFloat}
+    N = EnzymeRules.width(config)
+    # potri! overwrites the factor, which the tangent needs.
+    factor = _lapack_has_shadow(A, N) ? _potri_block(A.val) : nothing
+    X = func.val(uplo.val, A.val)
+    if factor !== nothing
+        Xfull = _potri_hermitian(uplo.val, X)
+        for b in 1:N
+            dA = _lapack_shadow(A, b, N)
+            dA === nothing || _potri_with_factor(_potri_tangent!, uplo.val, factor, Xfull, dA)
+        end
+    end
+    return _lapack_inplace_forward_return(config, X, A)
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(LinearAlgebra.LAPACK.potri!)},
+        ::Type{RT},
+        uplo::Const{<:AbstractChar},
+        A::Annotation{<:AbstractMatrix{T}},
+    ) where {RT, T <: LinearAlgebra.BlasFloat}
+    N = EnzymeRules.width(config)
+    active = _lapack_has_shadow(A, N)
+    # The adjoint needs the factor, which potri! overwrites, and X, which A holds unless a
+    # later write overwrites it.
+    factor = active ? _potri_block(A.val) : nothing
+    result = func.val(uplo.val, A.val)
+    X = active && EnzymeRules.overwritten(config)[3] ? _potri_block(result) : nothing
+    primal = EnzymeRules.needs_primal(config) ? result : nothing
+    shadow = if !EnzymeRules.needs_shadow(config)
+        nothing
+    elseif A isa Const
+        N == 1 ? result : ntuple(Returns(result), Val(N))
+    else
+        A.dval
+    end
+    return EnzymeRules.AugmentedReturn(primal, shadow, (factor, X))
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(LinearAlgebra.LAPACK.potri!)},
+        ::Type{RT},
+        tape,
+        uplo::Const{<:AbstractChar},
+        A::Annotation{<:AbstractMatrix{T}},
+    ) where {RT, T <: LinearAlgebra.BlasFloat}
+    factor, X = tape
+    factor === nothing && return (nothing, nothing)
+    N = EnzymeRules.width(config)
+    Xfull = _potri_hermitian(uplo.val, X === nothing ? A.val : X)
+    for b in 1:N
+        dA = _lapack_shadow(A, b, N)
+        dA === nothing || _potri_with_factor(_potri_adjoint!, uplo.val, factor, Xfull, dA)
+    end
+    return (nothing, nothing)
+end
+
 # The part of dA that trtrs! reads.
 function _trtrs_used_part(uplo::AbstractChar, diag::AbstractChar, dA::AbstractMatrix)
     M = copyto!(similar(dA, size(dA)), dA)

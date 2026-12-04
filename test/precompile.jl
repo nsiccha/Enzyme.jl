@@ -1088,7 +1088,7 @@ end
 
 # Nothing here is about derivatives: a real number type with generic conversions, each of which
 # matches calls Enzyme's compiler makes with an argument it could not infer. The `convert` methods
-# invalidate the compiler on Julia 1.12 and 1.13, as ReactiveKernelsPPL's `_AbsentNumber` does, and
+# invalidate the compiler on Julia 1.12 and 1.13, as a missing-value number type can, and
 # the `cconvert` method does on 1.10, as StaticArrays' does.
 const RETAINED_INVALIDATOR = """
 module EnzymeRetainedInvalidator
@@ -1383,4 +1383,34 @@ end
             @test fields[9] == "0"
         end
     end
+end
+
+# A generated function runs its generator in the world of its method's definition (Julia
+# 1.12+), where a helper defined later in `Enzyme.jl` does not exist yet when Enzyme is loaded
+# from source instead of from a package image. `runtime_iterate_rev` calls `vaEltypes` from
+# its generator, and iterating a tuple of run-time length is what reaches it.
+@testset "Enzyme loaded without a package image" begin
+    code = """
+    using Enzyme
+    apply(v, f) = f(v)
+    energy(t, v) = sum(b -> (b[1] - v[1])^2, t)
+    closure(m) = v -> energy(Tuple(a for a in Base.inferencebarrier(m) if length(a) == 1), v)
+    v = [0.3]
+    dv = zero(v)
+    autodiff(Reverse, apply, Active, Duplicated(v, dv), Const(closure(([0.8], [1.8], [1.0, 2.0]))))
+    print(dv[1])
+    """
+    exec = String[arg for arg in Base.julia_cmd().exec if !ignores_pkgimages(arg)]
+    push!(exec, "--compiled-modules=no")
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(
+        pipeline(
+            `$(Cmd(exec)) --project=$(Base.active_project()) --startup-file=no -e $code`;
+            stdout = out, stderr = err,
+        )
+    )
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+    ok && @test parse(Float64, String(take!(out))) ≈ -4.0
 end

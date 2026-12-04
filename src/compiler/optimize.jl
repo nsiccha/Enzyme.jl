@@ -35,6 +35,7 @@ end
 
 EnzymeAttributorPass() = ModulePass("enzyme_attributor", enzyme_attributor_pass!)
 ReinsertGCMarkerPass() = FunctionPass("reinsert_gcmarker", reinsert_gcmarker_pass!; required = true)
+StashGCAllocTypes() = FunctionPass("stash_gc_alloc_types", stash_gc_alloc_types!)
 RestoreAllocaType() = FunctionPass("restore_alloca_type", restore_alloca_type!)
 SafeAtomicToRegularStorePass() = FunctionPass("safe_atomic_to_regular_store", safe_atomic_to_regular_store!)
 Addr13NoAliasPass() = ModulePass("addr13_noalias", addr13NoAlias)
@@ -82,6 +83,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         end
         registerEnzymeAndPassPipeline!(pb)
         register!(pb, Addr13NoAliasPass())
+        register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
         register!(pb, RemoveAlwaysInlineRootsPass())
         add!(pb, AAManager()) do aam
@@ -105,6 +107,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             add!(mpm, RemoveAlwaysInlineRootsPass())
             add!(mpm, AlwaysInlinerPass())
             add!(mpm, FunctionPassManager()) do fpm
+                add!(fpm, StashGCAllocTypes())
                 add!(fpm, AllocOptPass())
                 add!(fpm, RestoreAllocaType())
             end
@@ -145,6 +148,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                 LLVM.target_transform_info!(pb, tti)
             end
             registerEnzymeAndPassPipeline!(pb)
+            register!(pb, StashGCAllocTypes())
             register!(pb, RestoreAllocaType())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
             add!(pb, AAManager()) do aam
@@ -168,6 +172,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     add!(fpm, JLInstSimplifyPass())
                     add!(fpm, ReassociatePass())
                     add!(fpm, EarlyCSEPass())
+                    add!(fpm, StashGCAllocTypes())
                     add!(fpm, AllocOptPass())
                     add!(fpm, RestoreAllocaType())
 
@@ -196,6 +201,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     # which the reverse pass inherits and the vectorizer after AD turns
                     # into gathers and scatters.
                     add!(fpm, LoopUnrollPass(opt_level = 2, partial = false, runtime = false)) # what opt level?
+                    add!(fpm, StashGCAllocTypes())
                     add!(fpm, AllocOptPass())
                     add!(fpm, RestoreAllocaType())
                     add!(fpm, SROAPass())
@@ -211,6 +217,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     add!(fpm, JLInstSimplifyPass())
                     add!(fpm, JumpThreadingPass())
                     add!(fpm, DSEPass())
+                    add!(fpm, StashGCAllocTypes())
                     add!(fpm, AllocOptPass())
                     add!(fpm, RestoreAllocaType())
                     add!(fpm, SimplifyCFGPass())
@@ -316,6 +323,8 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         add!(fpm, SimplifyCFGPass())
         add!(fpm, DCEPass())
         add!(fpm, SROAPass())
+        # The slots that held the caches are gone. Before the type tags are inlined.
+        add!(fpm, RemoveUnreadTrackedTapesPass())
     end
     add!(mpm, RemoveAlwaysInlineRootsPass())
     add!(mpm, AlwaysInlinerPass())
@@ -325,6 +334,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         # merging the `alloca` for the unboxed data and the `alloca` created by the `alloc_opt`
         # pass.
 
+        add!(fpm, StashGCAllocTypes())
         add!(fpm, AllocOptPass())
         add!(fpm, RestoreAllocaType())
         # consider AggressiveInstCombinePass at optlevel > 2
@@ -343,6 +353,8 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
 
         # Load forwarding above can expose allocations that aren't actually used
         # remove those before optimizing loops.
+        add!(fpm, RemoveUnreadTrackedTapesPass())
+        add!(fpm, StashGCAllocTypes())
         add!(fpm, AllocOptPass())
         add!(fpm, RestoreAllocaType())
 
@@ -374,6 +386,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         end
 
         # Run our own SROA on heap objects before LLVM's
+        add!(fpm, StashGCAllocTypes())
         add!(fpm, AllocOptPass())
         add!(fpm, RestoreAllocaType())
         # Re-run SROA after loop-unrolling (useful for small loops that operate,
@@ -397,6 +410,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
 
         # More dead allocation (store) deletion before loop optimization
         # consider removing this:
+        add!(fpm, StashGCAllocTypes())
         add!(fpm, AllocOptPass())
         add!(fpm, RestoreAllocaType())
 
@@ -692,10 +706,12 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         registerEnzymeAndPassPipeline!(pb)
         register!(pb, ReinsertGCMarkerPass())
         register!(pb, SafeAtomicToRegularStorePass())
+        register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
         register!(pb, RemoveAlwaysInlineRootsPass())
         register!(pb, RestoreSafepointEffectsPass())
         register!(pb, TapePoolPass())
+        register!(pb, RemoveUnreadTrackedTapesPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
