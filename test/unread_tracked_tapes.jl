@@ -21,11 +21,11 @@ function utt_module(after::String; outer::Bool = false, fill = "store $UTT_OBJEC
         "%$name = getelementptr i8, $UTT_OBJECT %$object, i64 0"
     alloc = "call noalias nonnull $UTT_OBJECT @julia.gc_alloc_obj($UTT_TASK %task, i64 %bytes, $UTT_OBJECT %tag), !enzyme_cache_alloc !0"
     nested = outer ? """
-      %outer = $alloc
-      $(as_slots("outer", "outer_slots"))
-      store $UTT_OBJECT %tape, $UTT_SLOT %outer_slots
-      call void ($UTT_OBJECT, ...) @julia.write_barrier($UTT_OBJECT %outer, $UTT_OBJECT %tape)
-    """ : ""
+          %outer = $alloc
+          $(as_slots("outer", "outer_slots"))
+          store $UTT_OBJECT %tape, $UTT_SLOT %outer_slots
+          call void ($UTT_OBJECT, ...) @julia.write_barrier($UTT_OBJECT %outer, $UTT_OBJECT %tape)
+        """ : ""
     return """
     declare $UTT_OBJECT @julia.gc_alloc_obj($UTT_TASK, i64, $UTT_OBJECT)
     declare $UTT_OBJECT @julia.enzyme.ntuple_type($UTT_OBJECT, i64)
