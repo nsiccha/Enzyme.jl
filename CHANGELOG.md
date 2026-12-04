@@ -25,7 +25,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   repair (dogfood `fca125e2`) it allocated 384 bytes with 4 rows and 10,880
   with 128. It now allocates none on Julia 1.10, 1.12 and 1.13; with the pool
   turned off, 1.12 and 1.13 allocate 1,424 bytes with 4 rows and 41,168 with
-  128. Gradients are unchanged. The pool keeps at most 4096 caches and 256 MiB by default;
+  128. Gradients are unchanged. On Julia 1.12 and 1.13 the first gradient after
+  a new method or a new top-level global still allocates 224 bytes once, as
+  Julia looks up the pool's two `@cfunction` entry points again after the world
+  age changes. The pool keeps at most 4096 caches and 256 MiB by default;
   `Enzyme.Compiler.tracked_tape_pool_limit!(bytes)` changes the limit (0 turns
   the pool off) and returns the previous one, and
   `Enzyme.Compiler.tracked_tape_pool_stats()` reports what it holds. A split
