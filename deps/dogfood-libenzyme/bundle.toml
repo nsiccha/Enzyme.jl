@@ -1,5 +1,5 @@
 repository = "https://github.com/nsiccha/Enzyme"
-commit = "fee7ce811a3074339665ae961165f99000dd0bde"
+commit = "8778f07bdf3e94f47ef167362e21b0902c23b0fd"
 julia = "1.10"
 llvm = "15.0.7"
 platform = "x86_64-linux-gnu"
@@ -9,8 +9,8 @@ build_type = "Release"
 cxx_flags = "-g1 -O3 -DNDEBUG"
 llvm_full_jll_tree = "bc00f0454c7a931d3b569ad1fec7ede3b8ff9788"
 external_shared_lib = true
-build_time_utc = "2026-12-04T01:53:23Z"
+build_time_utc = "2026-12-04T07:42:58Z"
 
 [libraries]
-"libEnzyme-15.so" = "fb8de46e35222b371dd75ecee948112d1a91c64deb3b380191edefa2e9cea82f"
-"libEnzymeBCLoad-15.so" = "9091cf9343b23ce740c75e6106b5f7b83ca68dff3f8233b6d2553bd5db226574"
+"libEnzyme-15.so" = "e92ba6848253bc1f443085ae17432b9ea6805a489925018e926743933006a39e"
+"libEnzymeBCLoad-15.so" = "bb4fbba0e62adbdca6f717faf17e83f5406fea8fddb6f596c650c804f55554d2"
