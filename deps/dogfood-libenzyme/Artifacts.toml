@@ -1,7 +1,7 @@
-[libenzyme-fb66e8f3d71e82eebdf7c1a918cf1975a0cf775d-llvm15-x86_64-linux-gnu]
-git-tree-sha1 = "a4fbca5bb291782d276f693369745b86328ad172"
+[libenzyme-2d4e613229ef801933359774d0666eefd9972911-llvm15-x86_64-linux-gnu]
+git-tree-sha1 = "d706d55f6183255ea4df18de8f3e9a954c676d05"
 lazy = true
 
-    [[libenzyme-fb66e8f3d71e82eebdf7c1a918cf1975a0cf775d-llvm15-x86_64-linux-gnu.download]]
-    sha256 = "dfe8413fe1ff45a9eb39d9374e38f2d0fe4810e11431758e90fa297edc17a740"
-    url = "https://github.com/nsiccha/Enzyme/releases/download/dogfood-fb66e8f3d71e82eebdf7c1a918cf1975a0cf775d/libenzyme-fb66e8f3d71e82eebdf7c1a918cf1975a0cf775d-llvm15-x86_64-linux-gnu.tar.gz"
+    [[libenzyme-2d4e613229ef801933359774d0666eefd9972911-llvm15-x86_64-linux-gnu.download]]
+    sha256 = "4c4e986b16936eb9fff9690da18c19784b4f74f9dfa456ac32c60c139c2e1fef"
+    url = "https://github.com/nsiccha/Enzyme/releases/download/dogfood-2d4e613229ef801933359774d0666eefd9972911/libenzyme-2d4e613229ef801933359774d0666eefd9972911-llvm15-x86_64-linux-gnu.tar.gz"
