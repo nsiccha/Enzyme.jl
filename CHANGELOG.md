@@ -18,10 +18,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   ficticious phi", or the reverse pass read the loop's length a second time from
   memory that may have changed or been freed. The reported case is a C++
   EpiNow2 model through the LLVM 21 `opt` plugin.
-  libEnzyme build `124ddb22` is `fb66e8f3` plus the change: only passes that
+  libEnzyme build `9b12ed29` is `ea50a848` plus the change: only passes that
   compute the function reserve (the augmented forward pass and combined
-  derivatives). Caches that a reverse pass makes for itself grow as they did
-  before `fb66e8f3`. On `fb66e8f3`,
+  derivatives). It is the same patch as `124ddb22`, which was cut on
+  `fb66e8f3`. Caches that a reverse pass makes for itself grow as they did
+  before `fb66e8f3`. On builds `fb66e8f3` through `ea50a848`,
   `Enzyme.API.EnzymeSetCLBool(:EnzymeReserveDynamicCaches, false)` before the
   first derivative (`-enzyme-reserve-dynamic-caches=0` for the plugins) avoids
   the failure. `Enzyme.has_dogfood_repair(:dynamic_entry_reserve_split)` reports
