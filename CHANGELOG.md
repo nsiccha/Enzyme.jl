@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse `autodiff` no longer stop with `EnzymeRuntimeActivityError`
+  (`Mismatched activity for: … phi`) where a type that `Base._return_type` or
+  `Core.Compiler.return_type` computes at run time meets, in one variable, the result of
+  a dynamic call that Enzyme cannot prove inactive, and that variable then reaches
+  another dynamic call. Generated code that checks argument types before an arithmetic
+  arm does this, for instance over tuples whose length is known only at run time.
+  `return_type` is inactive, but its shadow in that variable needs its result's type,
+  which Enzyme could not tell. It now types the result of such a dynamic call (through
+  `jl_apply_generic` or `invokelatest`) as a `Type`, which carries no derivative and
+  serves as its own shadow. Still unsupported: the same join through an explicit
+  `invoke(Core.Compiler.return_type, …)`, which stops at run time with `jl_call calling
+  convention not implemented` for `jl_f_invoke`, with or without this repair.
+  `Enzyme.has_dogfood_repair(:return_type_results)` reports the repair; the test is
+  `test/return_type_join.jl`.
 - A split derivative (an augmented forward pass, then a reverse pass that reads
   its tape) with a loop that is only bounded by its exits compiles again, and
   its reverse pass no longer reads memory the program has released. Since build

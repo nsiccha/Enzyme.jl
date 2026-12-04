@@ -890,6 +890,17 @@ function abs_typeof(
                     end
                 end
             end
+
+            # A dynamic call of `Core.Compiler.return_type` (which `Base._return_type`
+            # is) returns a Julia type, whatever it is asked about. Only the kind of
+            # type is unknown, so the answer is partial, as `Core.apply_type`'s above.
+            if partial && haskey(generic_method_offsets, nm)
+                offset, _ = generic_method_offsets[nm]
+                legal, callee = absint(arg.operands[index + offset - 1], enzyme_ctx)
+                if legal && unbind(callee) === Core.Compiler.return_type
+                    return (true, Type, GPUCompiler.BITS_REF)
+                end
+            end
         end
 
         if nm == "julia.call"
