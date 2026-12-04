@@ -51,8 +51,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   handler gives `Const` data a shadow, such as `flag ? h.b : z` merging a vector
   of `Const(h)` with a `Duplicated` one: a write through the merge can land in
   `h`'s memory although the arguments are disjoint, so Enzyme.jl compiles the
-  ordinary derivative in its place. libEnzyme build `d0d78812` (`ea50a848`
-  plus the rule) takes the rule only in a module that carries the flag
+  ordinary derivative in its place. The shared derivative of a `@noinline`
+  callee (repair `shared_callee_derivatives`) compiled for a checked call is
+  called only by derivatives compiled for checked calls, and those keep the
+  check. libEnzyme build `d0d78812` is `ea50a848` plus the rule, which it
+  takes only in a module that carries the flag
   `enzyme_const_args_disjoint`, which Enzyme.jl sets for these derivatives;
   `Enzyme.has_dogfood_repair(:const_origin_writes)` reads `true` again.
 - Static Reverse through output-record overlap and address-overflow checks no

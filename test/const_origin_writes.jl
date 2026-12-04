@@ -271,6 +271,52 @@ end
     end
 end
 
+# The same read and write in a `@noinline` callee, whose derivative is compiled once and
+# called by every later derivative that calls the callee (repair `shared_callee_derivatives`).
+# Compiled in a module with `enzyme_const_args_disjoint`, it rereads the coefficients after
+# the write, which is right only for calls `autodiff` checked. So a derivative compiled
+# without the flag (the aliasing calls) must not call it, and one compiled with the flag that
+# calls it must keep the check (`Enzyme.Compiler.SharedCalleeKey`, `import_shared_callee!`).
+@noinline function cow_shared_coefficients!(scratch, data, u)
+    a = data[1]
+    s = 0.0
+    for i in eachindex(u)
+        s += a[i] * u[i]^2
+    end
+    for i in eachindex(scratch)
+        scratch[i] = u[i]^2
+    end
+    return s
+end
+cow_shared_first(u, data, scratch) = cow_shared_coefficients!(scratch, data, u) + 1.0
+cow_shared_second(u, data, scratch) = 2.0 * cow_shared_coefficients!(scratch, data, u)
+
+function cow_shared_gradient(f, aliased::Bool)
+    n = 4
+    u = [0.3 + 0.1k for k in 1:n]
+    a0 = [1.0 + 0.5k for k in 1:n]
+    scratch = aliased ? copy(a0) : zeros(n)
+    data = (aliased ? scratch : copy(a0),)
+    du, dscratch = zero(u), zero(scratch)
+    autodiff(Reverse, Const(f), Active, Duplicated(u, du), Const(data), Duplicated(scratch, dscratch))
+    return du, 2 .* a0 .* u
+end
+
+@testset "A shared derivative of a callee that reads a Const argument before a write" begin
+    stats = Enzyme.Compiler.shared_callee_stats()
+    # Disjoint calls first, so the callee's derivative is shared from a module with the flag;
+    # then the same functions with `data` holding `scratch`.
+    @testset "aliased=$aliased $f" for aliased in (false, true), (f, c) in ((cow_shared_first, 1.0), (cow_shared_second, 2.0))
+        du, reference = cow_shared_gradient(f, aliased)
+        @test du ≈ c .* reference rtol = 1.0e-12
+    end
+    if Enzyme.has_dogfood_repair(:shared_callee_derivatives) && Enzyme.Compiler.SHARED_CALLEES_SUPPORTED[]
+        after = Enzyme.Compiler.shared_callee_stats()
+        @test after.compiled > stats.compiled
+        @test after.reused > stats.reused
+    end
+end
+
 # A merge of a vector a Const argument holds with a Duplicated one, written after the read:
 # disjoint arguments, but the active merge is the Const memory when `flag` holds, and dogfood's
 # mixed-activity handler gives it a zero shadow instead of raising. `autodiff` must then run
