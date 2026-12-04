@@ -12,8 +12,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   constructor when clang does not inline it, if no caller types the buffer either.
   Such a function loads the begin and end pointers, allocates, and copies bytes of a
   length known at run time: it reads and writes no element, and the reverse of a copy
-  has to know whether it moves floating-point values. libEnzyme build `c2dc27a7` is
-  `c1499556` plus one commit. Clang 20 and later name the TBAA type of a pointer after
+  has to know whether it moves floating-point values. libEnzyme build `ea50a848` is
+  `8778f07b` plus one commit. Build `ea50a848` is the same patch as `c2dc27a7`, cut on
+  `c1499556`. Clang 20 and later name the TBAA type of a pointer after
   what it points to (`p1 double` is a `double *`). Once type analysis of a function has
   converged, it now takes that declared type for the first element of each `memcpy` or
   `memmove` nothing else types: from the load that produced a pointer of the copy or a

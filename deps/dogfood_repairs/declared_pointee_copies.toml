@@ -1,2 +1,2 @@
 summary = "Static Reverse of C or C++ compiled by clang 20 or later differentiates a memcpy or memmove whose buffer no load, store or caller types, as in a std::vector<double> copy constructor that is not inlined, from the pointee type clang's pointer TBAA declares for its pointers (p1 double, p1 float, p1 int, p1 long, p1 long long, p1 bool, and pointers to pointers); before, it stopped with Enzyme: Cannot deduce type of copy"
-libenzyme_build = "c2dc27a78a9dac57106577d1420f15d938bb9a53"
+libenzyme_build = "ea50a84846f7af34ac47dd0da3a1f3910b784bba"
