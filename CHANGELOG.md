@@ -7,6 +7,30 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The first Reverse gradient of a function that calls a function that is not inlined
+  on each element of a long tuple of immutable records no longer runs out of memory
+  while compiling. Julia passes such a record by reference, as a pointer into the
+  tuple, and libEnzyme gave the called function everything the caller knew about the
+  bytes past that pointer: the rest of the tuple, different at every call. Each call
+  therefore got its own type analysis and its own derivative of the same function.
+  A log density whose code keeps a 402-element tuple of 35 KB of operation batches
+  (ARMA(1,1), T = 200, Julia 1.13.1) had no first gradient after 29 minutes, and a
+  reproduction was stopped at 27 GiB. It now compiles its first gradient in 161.2 s
+  with a peak of 3.5 GiB, against 54.7 s and 88.7 s for registered Enzyme 0.13.221 in
+  the same job, before and after it. The gradient matches registered's and central
+  differences (1.7e-10); a warm gradient takes 145 µs (registered: 102 µs and 152 µs).
+  Enzyme.jl now gives each argument passed by reference its size
+  (`"enzyme_pointee_size"`), and libEnzyme build `dec6550f` is `bd648461` plus one
+  commit that keeps only what the caller knows within that size. It is the same
+  patch as `f75e3a17`, which was cut on `9b12ed29`; the times above were measured
+  with `f75e3a17`. Its base `bd648461` also brings what native `dogfood` gained after
+  `ae06f9b1`, the build declared before: EnzymeAD/Enzyme `main` through `00bc436d`
+  (31 commits) and seven native commits of its own (repairs and test updates). The
+  remaining difference is type analysis of the tuple's layout past 500 bytes, which
+  dogfood keeps (`explicit_type_layouts`) and registered drops.
+  `Enzyme.has_dogfood_repair(:callee_pointee_size)` reports the repair; the tests are
+  `test/pointee_size.jl` (40 calls share 2 derivatives instead of getting 40) and
+  libEnzyme's `ReverseMode/pointee_size.ll`.
 - Overlapping `memmove` calls preserve first-order derivatives when a buffer
   shifts in place. Previously, a reverse pass could repeatedly propagate the
   same adjoint along the overlapping region: a left shift followed by a weighted
