@@ -20,10 +20,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the same job, before and after it. The gradient matches registered's and central
   differences (1.7e-10); a warm gradient takes 145 µs (registered: 102 µs and 152 µs).
   Enzyme.jl now gives each argument passed by reference its size
-  (`"enzyme_pointee_size"`), and libEnzyme build `f75e3a17` is `9b12ed29` plus one
-  commit that keeps only what the caller knows within that size. The remaining
-  difference is type analysis of the tuple's layout past 500 bytes, which dogfood
-  keeps (`explicit_type_layouts`) and registered drops.
+  (`"enzyme_pointee_size"`), and libEnzyme build `dec6550f` is `bd648461` plus one
+  commit that keeps only what the caller knows within that size. It is the same
+  patch as `f75e3a17`, which was cut on `9b12ed29`; the times above were measured
+  with `f75e3a17`. Its base `bd648461` also brings what native `dogfood` gained after
+  `ae06f9b1`, the build declared before: EnzymeAD/Enzyme `main` through `00bc436d`
+  (31 commits) and seven native commits of its own (repairs and test updates). The
+  remaining difference is type analysis of the tuple's layout past 500 bytes, which
+  dogfood keeps (`explicit_type_layouts`) and registered drops.
   `Enzyme.has_dogfood_repair(:callee_pointee_size)` reports the repair; the tests are
   `test/pointee_size.jl` (40 calls share 2 derivatives instead of getting 40) and
   libEnzyme's `ReverseMode/pointee_size.ll`.
