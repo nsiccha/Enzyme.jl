@@ -778,7 +778,10 @@ end
         for lengths in shapes
             bytes, right = ttp_groups_bytes([ttp_rows(l) for l in lengths], group!)
             @test right
-            @test bytes == 0
+            # Since Julia 1.12 each group is a call, whose augmented forward pass also
+            # allocates two objects of one slot (`AnyArray(1)`, 16 bytes each) that are no
+            # Reverse cache: it returns them in its tape, and its reverse pass never reads them.
+            @test bytes == (VERSION >= v"1.12" ? 32 * length(lengths) : 0)
         end
         # Rows of several lengths in one group, for which the function allocates new scratch.
         _, right = ttp_groups_bytes([ttp_rows(l) for l in ([2, 3], [4], [1, 5, 2])], group!)
