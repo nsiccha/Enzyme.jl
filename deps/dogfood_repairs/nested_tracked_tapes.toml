@@ -1,0 +1,2 @@
+summary = "Reverse also takes from the pool the caches of Julia references that an inner loop or a callee makes on every call, so a loop over groups of reused buffers no longer allocates on every gradient, also where each group is a call that is not inlined"
+tests = ["test/tracked_tape_pool.jl", "test/unread_tracked_tapes.jl"]
