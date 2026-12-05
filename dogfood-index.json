@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "dd9b5a1eb3c649e00b1eeb0fc30d7e84e087a8b0"
+    "sha": "93fe0bcacfa29887beca6503240aa202398f5edb"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
-    "sha": "9560a9e61e89a62b3d9143d9e8f8bcb9f6e12b85"
+    "sha": "1ec10f8b3f9f8c8bf560f169e472f79659ca4b91"
   },
-  "prepared_at": "2026-11-28T17:06:17Z",
+  "prepared_at": "2026-12-05T07:50:22Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -4242,7 +4242,22 @@
       "role": "fix",
       "title": "Differentiate the incomplete gamma function and its inverse with respect to shape",
       "summary": "A scalar objective can use both components of gamma_inc or the inverse function. Shape and argument derivatives should agree with analytic partials and finite differences, including when the result is composed with the inverse. Upstream issue #3580 reports zero shape derivatives at integer and half-integer shapes. The inverse-function cases extend that report. PR #3599 is related.",
-      "repairs": [],
+      "repairs": [
+        {
+          "id": "gamma_inc_partials",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        },
+        {
+          "id": "gamma_inc_inv_partials",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
       "upstream_refs": [
         {
           "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3580",
@@ -7179,15 +7194,697 @@
       "fix": {
         "originals": [
           "07cf61eca66272f9d4dedef1774d3d7ee80ddbd0",
-          "0aa37896a014eec20e91108f0c9a2a006066779b"
+          "0aa37896a014eec20e91108f0c9a2a006066779b",
+          "24b90a526a902ea88ac6c881782a04bb2dbfa98e",
+          "be1bdadad7f6be1c162d98522210285c4422ff6a",
+          "9440d8be0df3f01dcb6bee7611ff8f7f49571d28"
         ],
         "commits": [],
-        "why_together": "The landing carries a one-line fix ahead of the repair: fix_decayaddr! casts to a derived pointer with typed pointers too, where it built an address-space-0 pointer that Julia 1.10's GC verifier refuses (upstream main has the same line). The second commit passes the derivatives to a dret::Active reverse method, with the regression file and an FAQ entry. It edits the custom-rule return code as the return-buffer repair left it and the deepcopy rule as its repair left it."
+        "why_together": "The landing carries a one-line fix ahead of the repair: fix_decayaddr! casts to a derived pointer with typed pointers too, where it built an address-space-0 pointer that Julia 1.10's GC verifier refuses (upstream main has the same line). The second commit passes the derivatives to a dret::Active reverse method, with the regression file and an FAQ entry. It edits the custom-rule return code as the return-buffer repair left it and the deepcopy rule as its repair left it. Three later commits move deepcopy onto it: deepcopy's reverse rule takes a MixedDuplicated argument with dret::Active and adds the copy's derivative to the argument's shadow box, the run-time dispatch compiles deepcopy itself for such a value, and the error type for a MixedDuplicated argument is removed."
       },
       "depends_on": [
         "undefined-shadow-stores",
         "deepcopy-reverse-activities"
       ],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "batch-mixed-rule-argument",
+      "role": "fix",
+      "title": "A custom rule with a BatchMixedDuplicated argument fails to compile (n_shadow_roots == n_primal_roots + 1)",
+      "summary": "A rule receives the shadow of an argument that holds numbers beside references, such as a tuple of a float and an array, in a Ref box (MixedDuplicated), and in a batch in one box per lane (BatchMixedDuplicated). The code that calls the rule made one box for all lanes: compiling such a call raised AssertionError n_shadow_roots == n_primal_roots + 1 on Julia 1.12 and later, and the LLVM verifier aborted the process on Julia 1.10. The fork allocates and roots one box per lane, passes the tuple of boxes and stores each back to its lane's shadow. Upstream issue #3559 reports the assertion; open pull request #3939 proposes a fix of the same allocation and write-back.",
+      "repairs": [
+        {
+          "id": "batch_mixed_rule_argument",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3559",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3939",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "ac42b3cb9d1f7aee917d0e79073428241312e9f7",
+          "391e90f88d6f08884771c69104fbd218528d950d"
+        ],
+        "commits": [],
+        "why_together": "The first commit changes enzyme_custom_setup_args and extends the deepcopy regression file; the second adds a user rule with a batch of two whose lanes are told apart, and registers the repair. On upstream 1ec10f8b its commits conflict in test/deepcopy_reverse_activities.jl, code earlier fork repairs changed. The deepcopy cases also rely on deepcopy's dret::Active reverse methods, listed with the mixed-return topic."
+      },
+      "depends_on": [
+        "mixed-return-active"
+      ],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "branch-union-payloads",
+      "role": "fix",
+      "title": "A local filled with a float on one branch and an integer on the other raises IllegalTypeAnalysisException",
+      "summary": "`y::Float64 = c ? sqrt(x) : 0` keeps both outcomes in one payload, which the conversion reads as an integer (sitofp) and as a float (a bitcast), each behind a select on the branch's own condition. When one arm holds a call, the branch jumps straight to the merge on the constant side and neither read had a value of its own outcome, so Forward and Reverse raised IllegalTypeAnalysisException. The fork reads such a payload one outcome at a time through a PHI that carries only that outcome's edges, for a merge of one branch's edges and for a load through a select of two addresses, and only for payloads of numbers read in both classes. Still failing on the fork: a Float32 constant beside a Float64 inside a loop on Julia 1.12 and 1.13, and two array reads on Julia 1.12 under forced bounds checks; the regression file pins both.",
+      "repairs": [
+        {
+          "id": "branch_union_payloads",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "289d197e81cfedbf22ce55a2a0771da8871ccf9a",
+          "1796773ed6f08c0a768dd8e37e58697df3e9e55f",
+          "44ca127eb76eeb0e4ea9851813360092c4f97556"
+        ],
+        "commits": [],
+        "why_together": "The first commit generalises the fork's conditioned-select pass to merges behind one branch; the second limits that to number payloads after it was seen rewriting code that already differentiated; the third makes the control fixture test only the PHI rule. On upstream 1ec10f8b its commits conflict in src/compiler/conditioned_selects.jl, a pass upstream does not have, code earlier fork repairs changed."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "callable-rule-return-buffer",
+      "role": "fix",
+      "title": "Reverse through a custom rule on a callable that holds data reads the result's derivative from the callable when the result comes back in a return buffer",
+      "summary": "The rule handler took the return buffer from an operand index that counts the callable, so for a callable that holds data it read the callable itself: a constant callable failed an assertion while compiling, a mutable one raised a MethodError, and one that holds an array got a wrong gradient without an error. Upstream main has the same lines. A second commit passes the value before the type in the two addrspacecast! calls of extract_nonjlvalues_into! and extract_struct_into!, which open upstream pull request #4070 also swaps.",
+      "repairs": [
+        {
+          "id": "callable_rule_return_buffer",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4070",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "c986711cc111b1f7c2082aecb5d0c50638853cce",
+          "5cb553ddb963cd03ef5f940a3f5f05d61048c7a2"
+        ],
+        "commits": [],
+        "why_together": "The first commit reads the buffer at the operand every other place in the file uses and adds the regression file (functions, numbers, mutable callables, arrays and closures, Const and with a shadow, Reverse, ReverseWithPrimal and split mode). The second fixes the swapped arguments the first one's mutable case reached. Its commits apply to upstream 1ec10f8b without a source conflict (CHANGELOG.md aside); they have not been built or tested there."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "cholesky-inverse",
+      "role": "fix",
+      "title": "inv of a dense Cholesky factorization raises EnzymeNoDerivativeError: no rule for LAPACK potri",
+      "summary": "inv and LinearAlgebra.inv! of a dense Cholesky call LAPACK's potri, which libEnzyme has no rule for, so Forward and Reverse failed for every such inverse, also when the matrix was constant and only another argument was active. The fork adds Forward and Reverse rules for LAPACK.potri! for every BLAS element type, both storage triangles and any batch width. No upstream issue or pull request about potri was found.",
+      "repairs": [
+        {
+          "id": "cholesky_inverse",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "63e079f372cc85628002fdeae7ca3a324f239fed"
+        ],
+        "commits": [],
+        "why_together": "One commit adds both rules and the regression file. On upstream 1ec10f8b its commits conflict in src/internal_rules/linalg.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "constant-aggregate-argument",
+      "role": "fix",
+      "title": "A constant tuple of arrays that Julia passes inline to a dynamically called constructor raises EnzymeRuntimeActivityError",
+      "summary": "When a constant tuple of arrays reaches a dynamically called constructor inline and is stored into an active result, the zero shadow of the stored value had no source. The fork copies the whole constant value once per batch lane as its zero shadow, keeping repeated references within the copy and leaving the constant input unchanged. The source-load case in the fork's precompile test (a filtered tuple captured by a differentiated closure) failed on the fork on Julia 1.10 before the repair; unmodified upstream passed that same case. Whether upstream fails other shapes of this has not been measured.",
+      "repairs": [
+        {
+          "id": "constant_aggregate_argument",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "baf537a2b8b6e9539e358b4f7a60a8a50afad042"
+        ],
+        "commits": [],
+        "why_together": "One commit adds the zero-shadow code to the fork's error handler and the regression file. On upstream 1ec10f8b its commits conflict in src/errors.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "constant-field-blas-reads",
+      "role": "fix",
+      "title": "Julia 1.10: static Reverse copies Const operands that a vararg method hands to BLAS through GC.@preserve and pointer",
+      "summary": "A vararg method that keeps its argument tuple on the stack reads its Const operands and seed back from it and hands them to BLAS (dot, matrix-vector products) through GC.@preserve and pointer. The fork's proof that a Const field needs no shadow treated three of those uses as possibly meeting active data, so static Reverse made a zero-filled copy of each operand per call. None can: gc_preserve_begin only roots, pointer_from_objref is the object's own address, and a nocapture readonly argument of a BLAS routine libEnzyme differentiates is only read. Per the commit, registered Enzyme raises EnzymeRuntimeActivityError on this shape.",
+      "repairs": [
+        {
+          "id": "constant_field_blas_reads",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "6dd3b96d2dd8ffef9fbf3480cb66c648a300c153"
+        ],
+        "commits": [],
+        "why_together": "One commit extends the constant-field proof and adds the regression file. The proof is the fork's own; on upstream 1ec10f8b its commits conflict in src/compiler/constant_fields.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [
+        "byref-const-field-shadow"
+      ],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "gvn-invariant-group-loads",
+      "role": "fix",
+      "title": "A large Reverse derivative crashes with SIGSEGV in GVN, InstCombine or the verifier: GVN reuses an erased invariant.group load",
+      "summary": "libEnzyme tags the loads and stores of its caches with !invariant.group. When GVN erases such a load of a non-pointer type, LLVM 15 through 23 keep it in MemoryDependenceAnalysis's cache (llvm/llvm-project#219885, fixed after LLVM 23 branched), and GVN later replaces another load with the freed one. The reverse derivative of an 80-statement broadcast chain crashed in the post-AD pipeline on Julia 1.13.1. The fork strips the tag from non-pointer loads before every GVN of Enzyme's pipelines. Upstream issues #4074 and #4153 report crashes in the post-AD GVN around invariant.group loads; whether they share this cause has not been checked.",
+      "repairs": [
+        {
+          "id": "gvn_erased_invariant_group_load",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4074",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4153",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/llvm/llvm-project/issues/219885",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "f274dc2f7a411ea3c833945cd604ac9a532b1545",
+          "9142f314b0daf382d5443400177d2a5fd8442e5d",
+          "4d1769134e05339eb137ebae5aa67973f26ee8a3"
+        ],
+        "commits": [],
+        "why_together": "The first commit routes every GVN through add_gvn!, which strips the tag first; the second tests that a derivative's cache loads leave the post-AD pipeline untagged (the crash itself depends on the heap); the third runs the reduced crash input through Enzyme's GVN. Its commits apply to upstream 1ec10f8b without a source conflict (CHANGELOG.md aside); they have not been built or tested there."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "inactive-call-constant-fields",
+      "role": "fix",
+      "title": "Static Reverse copies a Const array whose pointer also reaches a call marked inactive",
+      "summary": "The fork's constant-field proof dropped a field whose loaded pointer was passed to any call outside the module, so a Const array read back from a stack slot and passed to a function with an EnzymeRules.inactive rule got a zero-filled copy on every call. A call to a function or call site marked enzyme_inactive, with the pointer only in nocapture argument positions, reads and writes no shadow and keeps no pointer, so the fork now counts it as a safe use.",
+      "repairs": [
+        {
+          "id": "inactive_call_constant_fields",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "ac1e45e557ba9c633e14cae9827520cc43d04c1f"
+        ],
+        "commits": [],
+        "why_together": "One commit extends the constant-field proof and adds an IR-level regression with capturing and differentiated-call controls. The proof is the fork's own; on upstream 1ec10f8b its commits conflict in src/compiler/constant_fields.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [
+        "byref-const-field-shadow"
+      ],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "mixed-record-loads",
+      "role": "fix",
+      "title": "Julia 1.10: Reverse returns zero without an error through a copy of a record holding a Float16 or Float32 and an array",
+      "summary": "Julia 1.10 emits the copy of a whole record argument into a result as one load of the LLVM struct, and libEnzyme's reverse pass did not carry that load's adjoint back to the memory it read when the record holds a Float16 or Float32 value beside a reference. Everything upstream of such a copy got a zero derivative. A broadcast of non-const globals has this shape: `(A .+ t .* D)[2, 1]` nests the inner Broadcasted whole in the outer one. The fork splits such loads field by field before reverse differentiation, as Julia emits a field-wise copy. Julia 1.12 and 1.13 were not affected by the reported shapes.",
+      "repairs": [
+        {
+          "id": "mixed_record_loads",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "f6da6739bad0792d8b8cc8661d13bc476ce98795"
+        ],
+        "commits": [],
+        "why_together": "One commit adds split_record_loads! beside the fork's split_record_merges! and the regression file. On upstream 1ec10f8b its commits conflict in src/compiler.jl, src/compiler/record_merges.jl and src/compiler/retained.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [
+        "mixed-record-merges"
+      ],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "opaque-closures",
+      "role": "fix",
+      "title": "Julia 1.10: differentiating an opaque closure raises jl_call calling convention not implemented",
+      "summary": "Forward and Reverse through Base.Experimental.@opaque raised `jl_call calling convention not implemented ... jl_new_opaque_closure_jlcall`; RuntimeGeneratedFunctions turns every closure, generator and comprehension of a generated body into one. On Julia 1.10 the fork differentiates a closure's construction, by the runtime or in place, and calls into it, including closures it captures. From Julia 1.11 an opaque closure's method has primary_world == typemax(UInt); with that worked around on Julia 1.12, static Reverse returned zero derivatives for captured values in several cases, so the fork keeps the rules off from Julia 1.11 and differentiating a closure fails there as on upstream. Upstream issue #3551 (closed) reported the Julia 1.12 failure, and open pull request #3588 differentiates calls through an opaque closure's specptr.",
+      "repairs": [
+        {
+          "id": "opaque_closures",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3551",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3588",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "b06647c6f5d38fad7d816fb07c92f5e2051a7df9",
+          "7cfe5ff9ac209990f10eeafbbd73ebdc6918afcc",
+          "0e407cce3178d9c050a925f47bbb165b3816a318"
+        ],
+        "commits": [],
+        "why_together": "The first commit adds the construction rules, the call rewrite and the regression file; the second describes the in-place and captured closures it covers; the third limits the repair to Julia 1.10 and tests that later versions give the right derivative or throw. On upstream 1ec10f8b its commits conflict in src/compiler.jl, src/rules/jitrules.jl and src/rules/llvmrules.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "unionall-return-values",
+      "role": "fix",
+      "title": "Forward returns a value whose type is inferred only as a UnionAll in a field declared DataType",
+      "summary": "enzyme_call declared the result of a function whose return type is inferred only as a UnionAll a DataType. That holds only for a returned type; an instance of Vector, of a parametric struct, or an opaque closure with an unbound return type came back in a field declared DataType. Such a value is returned boxed, so the fork declares it Any, which has the same layout.",
+      "repairs": [
+        {
+          "id": "unionall_return_values",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "062ff083fbeb4555505b30cab9c9e4aeac2bd99f"
+        ],
+        "commits": [],
+        "why_together": "One commit changes the declared type in enzyme_call, adds the regression file and adds two checks to the opaque-closure tests. On upstream 1ec10f8b only that test file conflicts."
+      },
+      "depends_on": [
+        "opaque-closures"
+      ],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "pmap-task-join",
+      "role": "fix",
+      "title": "Enzyme.pmap propagates a task failure before the other scheduled tasks have finished",
+      "summary": "When a body or a task setup failed, Enzyme.pmap returned the failure while other scheduled tasks were still running inside Julia's threaded region. The fork joins every scheduled task before propagating a body or setup failure, leaves the threaded region balanced for empty and failing setups, and keeps a body failure's TaskFailedException type.",
+      "repairs": [
+        {
+          "id": "pmap_task_join",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "8cb6581fe905c61221ceacbf65e1f8b56d695f6c",
+          "3cc0b026f760ad55ced685f54ab09aae1c406b61"
+        ],
+        "commits": [],
+        "why_together": "The first commit balances the threaded region for empty and failing setup; the second joins all scheduled tasks before propagating a failure and registers the repair. Both extend the same regression file. Its commits apply to upstream 1ec10f8b without a source conflict (CHANGELOG.md aside); they have not been built or tested there."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "readonly-callee-copies",
+      "role": "fix",
+      "title": "Julia 1.10: a callable that multiplies by a held matrix twice raises EnzymeMutabilityException at gemv!",
+      "summary": "An unannotated callable with `z = h.A * u; ...; h.A' * w` raised EnzymeMutabilityException at LinearAlgebra's gemv!, which then has two call sites. The readonly walk of gemv!'s body stopped at the julia.write_barrier after the boxing of the sizes in its DimensionMismatch message, a write on an error path neither call takes. The fork skips write barriers in the walk (the store before one is judged on its own), and gives a call to a callee with several call sites that may write its own copy, so the throw sits on the writing path only.",
+      "repairs": [
+        {
+          "id": "readonly_callee_copies",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "174843dc59a5a54b0788ddf466a83ad9f0a53db6",
+          "b6105984949ba3a7ebe52c474ceca0bbc26cc89a"
+        ],
+        "commits": [],
+        "why_together": "The first commit makes both changes and adds three regression files; skipping the barrier alone repairs the reported callable. The second moves a docstring back onto its function. On upstream 1ec10f8b its commits conflict in src/compiler.jl, src/compiler/utils.jl and the readonly test files, code earlier fork repairs changed."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "return-type-results",
+      "role": "fix",
+      "title": "A run-time return_type result joined with a dynamic call's result raises EnzymeRuntimeActivityError",
+      "summary": "Core.Compiler.return_type (which Base._return_type is) is inactive, so a dynamic call of it is constant. When its result meets the result of a dynamic call Enzyme cannot prove inactive in one PHI, and the PHI reaches another dynamic call, the mixed-activity handler needs a shadow for the constant input, and abs_typeof could not type it. Generated code that checks argument types over tuples of run-time length does this. The fork types such a call as Type, so the handler uses the primal as its own shadow. Measured on Julia 1.10.12 per the commit: jl_apply_generic and invokelatest calls, with and without a world argument, failed in both modes and pass; an explicit invoke still fails at run time.",
+      "repairs": [
+        {
+          "id": "return_type_results",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "fef68bad3f87a6b7b19b6a690e5dc7fba4e06736"
+        ],
+        "commits": [],
+        "why_together": "One commit adds the case to abs_typeof and the regression file. Its commits apply to upstream 1ec10f8b without a source conflict (CHANGELOG.md aside); they have not been built or tested there."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "shared-callee-unread-parameters",
+      "role": "fix",
+      "title": "A Reverse derivative fails with Illegal replace ficticious phi when it calls a shared callee with an argument the callee never reads",
+      "summary": "The fork compiles the Reverse derivative of a @noinline callee once per process and shares it. Such a callee stays external during optimization, so dead argument elimination keeps a parameter it never reads and LLVM marks it readnone; a view passed by reference is one. Where libEnzyme moves the call into the reverse pass it passed that argument and found the placeholder of the value it had removed: \"Illegal replace ficticious phi\", or an abort inside a shared derivative on Julia 1.12 and 1.13. The fork gives every shared callee enzyme_preserve_primal for the time of differentiation.",
+      "repairs": [
+        {
+          "id": "shared_callee_unread_parameters",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "ae908a7f3bbcebf8044bd7ad562672a90b3a1adf"
+        ],
+        "commits": [],
+        "why_together": "One commit sets and later strips the attribute and adds regressions. It repairs the fork's shared callee derivatives, which need their native change; on upstream 1ec10f8b its commits conflict in src/compiler/shared_callees.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [
+        "nsiccha/Enzyme#native-shared-callee-derivatives"
+      ],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "stack-memory-type",
+      "role": "fix",
+      "title": "Julia 1.12/1.13: static Reverse raises EnzymeNoTypeError (Cannot deduce type of memset) for a small Memory moved to the stack",
+      "summary": "Julia 1.12 and later allocate a small constant-length Memory as one object with its elements inline, and AllocOpt moves one that does not escape to the stack as an untyped alloca whose elements a memset zeroes. Julia 1.12.0-1.12.4 and 1.13.0-1.13.1 drop the allocation's type metadata there, and the type tree of a GenericMemory described only the header, so when nothing else typed the elements static Reverse raised EnzymeNoTypeError. The fork carries each allocation's type across AllocOpt on those versions and types the inline elements of a Memory of constant size; per the commits the gradients also pass on Julia 1.13.3.",
+      "repairs": [
+        {
+          "id": "stack_memory_type",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "d023a4edbb5399fd36765d6b35fe1aeeec49995a",
+          "0b7e47dc3ddae84dada8117f4e10f4fa3cad1e1b"
+        ],
+        "commits": [],
+        "why_together": "The first commit restores the type across AllocOpt; the second adds the inline elements to the type tree, which Julia 1.13.3 needed even with the type kept. On upstream 1ec10f8b its commits conflict in src/compiler/optimize.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "large-cache-pool",
+      "role": "fix",
+      "title": "Every Reverse gradient page-faults through fresh memory for a large cache",
+      "summary": "A numeric Reverse cache is native memory the derivative mallocs and frees on every call. glibc serves a block above its mmap threshold with fresh pages from the kernel, so a large cache, such as a BLAS rule's copy of a matrix, page-faults through new memory on every gradient. The fork sends caches of at least 8 MiB to a bounded process-wide pool (Linux only; at most 32 blocks and 1 GiB) that the next derivative takes from; on Julia 1.10.12 a 173 MB Const matrix copy took 196 ms per gradient without it and 135 ms with it. On Julia 1.10 and 1.11 the pool's entry points are made at load so that calling them boxes nothing (48 bytes per malloc/free pair before, measured on 1.10.12).",
+      "repairs": [
+        {
+          "id": "tape_pool",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        },
+        {
+          "id": "unboxed_tape_pool_calls",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "c599bc5d38c61e36e59a69e2fab937dbb2e81733",
+          "0994c38bee5b509e060cded21f0eb922b8e61b86",
+          "8f2120e868c349b7414a2eb038066da7459a4b55",
+          "f030cf64792e990df563780ebdced701c670ad8b"
+        ],
+        "commits": [],
+        "why_together": "The first commit adds the pool and its limit and statistics functions; the second validates a new limit before changing state; the third makes the entry points allocation-free before Julia 1.12; the fourth corrects the versions the changelog names. On upstream 1ec10f8b its commits conflict in src/compiler/derivative_report.jl, src/compiler/optimize.jl and src/compiler/retained.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "thunk-world-bounds",
+      "role": "fix",
+      "title": "A derivative first called in an older world keeps differentiating the old method after a new one is defined",
+      "summary": "Generated derivative wrappers did not respect the world bounds of the primal's method lookup, so after a first call in an older world a later call reused the old derivative. With an older `x^2` method and a newer `x^3` one, the fork now gives 6 and 27 at x = 3 in Reverse and Forward and in either call order. Wrappers of the current world can still go into package images.",
+      "repairs": [
+        {
+          "id": "thunk_world_bounds",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "d8eb7ad2be715c37d3689588c25d4ac6a3585480"
+        ],
+        "commits": [],
+        "why_together": "One commit bounds the wrappers and extends the lazy-thunk regression file. On upstream 1ec10f8b its commits conflict in src/compiler.jl and test/lazy_thunk.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "unread-tracked-tapes",
+      "role": "fix",
+      "title": "Reverse keeps caches of Julia references that nothing reads",
+      "summary": "A Reverse cache whose elements hold Julia references is a Julia object with one slot per iteration. When no read of it is left after differentiation, LLVM may delete neither its julia.gc_alloc_obj nor its write barriers, and AllocOpt handles only objects of constant size, so the allocation stays. The fork removes such a cache, its writes and its type tag in a function pass.",
+      "repairs": [
+        {
+          "id": "unread_tracked_tapes",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "a4c6305a688a023e05fa7d52ff21cafcd072da3f",
+          "05826c861c6f28d4cf9589d39b5ec2ede9c08546"
+        ],
+        "commits": [],
+        "why_together": "One commit adds the pass and the regression file; the second formats the test. On upstream 1ec10f8b its commits conflict in src/compiler.jl and src/compiler/optimize.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "tracked-cache-pool",
+      "role": "fix",
+      "title": "Reverse allocates its caches of Julia references anew on every gradient",
+      "summary": "A Reverse cache that holds Julia references is an NTuple with one slot per iteration, allocated on every call; in a loop over buffers the function reuses, these caches are a gradient's only allocations. The fork gives such a cache back, emptied, to a bounded process-wide pool where the reverse sweep reads it for the last time, and the next derivative that needs a cache of that type takes it. Only caches of non-constant size whose every use is a read, a write followed by a write barrier, or the release are pooled; split derivatives, derivatives differentiated again, GPU targets and the inline ABI do not use it. The type tag of a cache with more than 64 slots no longer allocates an svec as large as the cache. Julia 1.12 and 1.13 still allocate once after a world-age change.",
+      "repairs": [
+        {
+          "id": "tracked_tape_pool",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "e8f8b96db8e06ee610440b0953e630d375b8dbc7",
+          "2e69d2fb4c7926c0ae385d92d9e3853410490f4e",
+          "ae7e46ef3f5b6cff9a5367e5fef3dc6b10781c81",
+          "fd55a4d05ff2110192f5b3b9cb675412a8958ddf",
+          "1ec92e5e7a74aba6a66f04ffc725e0433ed028c0"
+        ],
+        "commits": [],
+        "why_together": "The first commit builds large type tags without a Julia allocation; the second adds the pool; the third accepts aggregate stores of whole call tapes; the last two are changelog text. It is reached by name like the pool of large native caches and changes the files of that pool and of the unread-cache pass, so it is listed after both; whether it applies without them has not been tried."
+      },
+      "depends_on": [
+        "unread-tracked-tapes",
+        "large-cache-pool"
+      ],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "undef-cache-barriers",
+      "role": "fix",
+      "title": "Julia 1.10: a Reverse cache that keeps an #undef slot segfaults in the write barrier once the cache is old",
+      "summary": "A Reverse cache keeps what the reverse sweep reads, also a reference loaded from an array slot or field that may be #undef. julia_post_cache_store passed each stored reference to the write barrier as it was, NULL included, and Julia 1.10 lowers a barrier whose parent is old and marked to a read of each child's tag without a null check. A cache is old and marked when the GC runs twice while the forward sweep fills it, or when it comes from the fork's pool of reference caches. The fork names nothing in the barrier where the reference is NULL.",
+      "repairs": [
+        {
+          "id": "undef_cache_barriers",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "caeb3eb3706d291546719bbc31ccdf24c02da069",
+          "53ab92ef72205ab665c46d0f924ed58584615078"
+        ],
+        "commits": [],
+        "why_together": "The first commit guards the barrier in julia_post_cache_store, lets the reference-cache pool recognise the guarded barrier, and tests both in the pool's regression file; the second registers the repair. The guard itself is in code upstream also has, but the commit and its tests build on the reference-cache pool. Whether unmodified upstream crashes without the pool has not been measured."
+      },
+      "depends_on": [
+        "tracked-cache-pool"
+      ],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "tuple-array-zero-shadow",
+      "role": "fix",
+      "title": "Reverse dispatches at run time to build the zero shadow of an array of scalar tuples that a branch selects",
+      "summary": "When a branch selects a fresh array of floating-point tuples, Reverse built its zero shadow through the identity-table path and a run-time dispatch. The fork builds the shadow of a standalone array of scalar tuples without the table, keeps the integer fields of tuples that mix floats and integers, and attributes the generated shadow call to the allocation's source location.",
+      "repairs": [
+        {
+          "id": "tuple_array_zero_shadow",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "0b11d284631bebf495b57886917a97d8a80cee1e"
+        ],
+        "commits": [],
+        "why_together": "One commit changes make_zero and the error handler's shadow call and extends the make_zero tests. On upstream 1ec10f8b its commits conflict in src/errors.jl, src/typeutils/make_zero.jl and test/make_zero.jl, code earlier fork repairs changed. Replaying the tuple-zero topic first still leaves the conflict in src/errors.jl."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "union-payload-loads",
+      "role": "fix",
+      "title": "Filling an array held in a Ref{Union{Nothing,Vector{Float64}}} doubles the Reverse gradient",
+      "summary": "Loads from a boxed union did not keep the layout of its one nonempty payload. After `fill!(slot[], 1.0)` and `slot[][2] = x[1]^2`, Reverse returned 0.4 at x = [0.1] instead of 0.2 and left 1.0 in the buffer's shadow; on Julia 1.10 a zero fill stopped with EnzymeNoTypeError (Cannot deduce type of memset). The fork ignores empty isbits alternatives when typing a payload load; ambiguous nonempty layouts and type-tag loads stay untyped.",
+      "repairs": [
+        {
+          "id": "union_payload_loads",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "c3c63dc8efd39059a03ea1f54aef29f02a9a87e9",
+          "b9c32a61fe74c17268e759bad2c96caa11d28c1d"
+        ],
+        "commits": [],
+        "why_together": "The first commit changes abs_typeof's payload loads and adds the regression file; the second adds the zero fill with zero and nonzero seeds. On upstream 1ec10f8b its commits conflict in src/absint.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [],
       "requires": [],
       "validation": []
     }
