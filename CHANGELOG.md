@@ -18,7 +18,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   reads it never released. The pool took none of these caches. On Julia 1.10 the
   gradient allocated 2,544 bytes with 4 groups of 2 rows and 19,776 with 32 groups
   (2,672 and 20,800 with the pool off), for an inlined group and a call alike. It now
-  allocates none, and the gradient is unchanged. A released cache is followed into the
+  allocates none, and the gradient is unchanged. Since Julia 1.12 each group is a
+  call even when inlining is asked for, and its augmented forward pass also allocates
+  two objects of one slot (16 bytes each) that are not Reverse caches. It returns
+  them in its tape, and its reverse pass never reads them. These 32 bytes per group
+  remain (128 with 4 groups on Julia 1.12.7, 6,800 with the pool off). A released cache is followed into the
   slot it is loaded from, field by field and up to 8 caches deep, and through the tape
   of a callee whose passes only this derivative calls, or that is a shared derivative
   (`shared_callee_derivatives`); the reverse pass releases an unread cache of its tape
