@@ -9,6 +9,14 @@
 # instead of allocating one. The pool holds Julia objects, so the GC sees every reference a cache
 # holds while a gradient runs; emptying a cache as it returns keeps nothing alive.
 #
+# A cache may pass between the functions of a derivative: the augmented forward pass of a callee
+# returns the caches its reverse pass reads in its tape, and the reverse pass releases them. The
+# pool takes such a cache where the augmented pass allocates it, when every caller of the reverse
+# pass gives it that tape (`tape_callers`): its callers are in the module, or it is a shared
+# derivative (repair `shared_callee_derivatives`), which libEnzyme calls from any derivative as
+# from this one. A cache that a loop makes on each iteration and keeps in a cache of its own is
+# released where the reverse sweep loads it from there (`tape_sources`).
+#
 # Only a combined Reverse derivative that runs on the host, and that no outer derivative
 # differentiates again, does this (`tracked_tape_pool_allowed`): the tape of a split derivative
 # leaves it, and an outer derivative cannot differentiate the pool's calls. A module that gave a
@@ -78,10 +86,10 @@ function tracked_tape_take(@nospecialize(tag))::Any
     if !(tag isa DataType && tag <: Tuple && isconcretetype(tag))
         error("Enzyme: a Reverse cache cannot have the type $tag (repair `tracked_tape_pool`)")
     end
-    size = sizeof(tag)
     lock(pool.lock)
     try
-        pool.sizes[tag] = size
+        # Once per type, as boxing the size of a large cache allocates (as does `haskey`).
+        get(pool.sizes, tag, 0) == 0 && (pool.sizes[tag] = sizeof(tag))
     finally
         unlock(pool.lock)
     end
@@ -211,14 +219,21 @@ end
 is_tracked_tape_free(call::LLVM.CallInst) =
     (fn = call.called_operand; fn isa LLVM.Function && LLVM.name(fn) == TRACKED_TAPE_FREE)
 
-# Whether `call` allocates a Reverse cache of Julia references whose size is not a constant.
-function poolable_tape(@nospecialize(call::LLVM.Value))
+# Whether `call` allocates a Reverse cache of Julia references.
+function tape_allocation(@nospecialize(call::LLVM.Value))
     call isa LLVM.CallInst || return false
     fn = call.called_operand
     fn isa LLVM.Function && LLVM.name(fn) == "julia.gc_alloc_obj" || return false
-    haskey(LLVM.metadata(call), "enzyme_cache_alloc") || return false
-    return !(call.arguments[2] isa LLVM.ConstantInt)
+    return haskey(LLVM.metadata(call), "enzyme_cache_alloc")
 end
+
+# Whether `call` allocates a Reverse cache of Julia references whose size is not a constant.
+poolable_tape(@nospecialize(call::LLVM.Value)) =
+    tape_allocation(call) && !(call.arguments[2] isa LLVM.ConstantInt)
+
+# How many caches deep `tape_sources` looks for the cache a loaded value is: a loop nest that
+# deep keeps the caches of its innermost loop in caches of caches.
+const TRACKED_TAPE_NESTING = 8
 
 # `nothing`, which a path that made no cache passes to the release.
 function no_tape(@nospecialize(val::LLVM.Value))
@@ -229,10 +244,395 @@ function no_tape(@nospecialize(val::LLVM.Value))
     return val isa LLVM.GlobalVariable && LLVM.name(val) == "ejl_jl_nothing"
 end
 
-# The caches `val`, the operand of a release, may be: casts, phis and selects are looked
-# through. `nothing` if it may be anything else.
-function released_tapes(@nospecialize(val::LLVM.Value))::Union{Nothing, Vector{LLVM.CallInst}}
+# The function `call` calls, if the module has its code.
+function defined_callee(call::LLVM.CallInst)::Union{Nothing, LLVM.Function}
+    fn = call.called_operand
+    return fn isa LLVM.Function && !LLVM.isdeclaration(fn) ? fn : nothing
+end
+
+"""
+    tape_callers(f)::Union{Nothing, Vector{LLVM.CallInst}}
+
+The calls of `f`, a function of the module, if they are all that may call it: a cache that `f`
+returns in its tape goes to each of them, and one that `f` takes in its tape argument comes
+from each of them. `nothing` if `f` may be called otherwise: its address is taken, or another
+module may call it. Another module calls a shared derivative (`is_defined_shared_callee`) as
+this one does, though: libEnzyme gives its reverse pass the tape of its augmented forward
+pass, made with it in this module.
+"""
+function tape_callers(f::LLVM.Function)::Union{Nothing, Vector{LLVM.CallInst}}
+    linkage = LLVM.linkage(f)
+    linkage == LLVM.API.LLVMInternalLinkage || linkage == LLVM.API.LLVMPrivateLinkage ||
+        is_defined_shared_callee(f) || return nothing
+    calls = LLVM.CallInst[]
+    for u in LLVM.uses(f)
+        call = LLVM.user(u)
+        call isa LLVM.CallInst && call.called_operand == f || return nothing
+        for arg in call.arguments
+            arg == f && return nothing
+        end
+        push!(calls, call)
+    end
+    return calls
+end
+
+# Whether the index path `path` starts with `prefix`.
+starts_with_path(path::Vector{Cuint}, prefix::Vector{Cuint}) =
+    length(prefix) <= length(path) && view(path, 1:length(prefix)) == prefix
+
+"""
+    tape_sources(val; into = false, depth = 0, across = true, path = [])::Union{Nothing, Vector{LLVM.CallInst}}
+
+The allocations of the Reverse caches of Julia references that `val` may be, or with `into` may
+point into: casts, phis and selects are looked through, with `into` address computations too.
+A value loaded from a slot of such a cache may be any value stored into that cache. That is how
+a derivative releases the cache of an inner loop, which it makes on each iteration of the outer
+loop and keeps in a cache of the outer loop (`tape_contents`). A member of a tape may be what
+the function that made the tape put there: a member of the value of a call is that member of
+what the callee returns, and a member of an argument that member of what each caller gives
+(`tape_callers`). That is how a callee's reverse pass releases the caches of its augmented
+forward pass. With `path`, the sources of that member of `val`. Without `across`, a member
+that comes from another function is taken to be none. `nothing` if `val` may be anything
+else, or if that takes loads `TRACKED_TAPE_NESTING` levels deep (`depth` is the level).
+"""
+function tape_sources(
+        @nospecialize(val::LLVM.Value); into::Bool = false, depth::Int = 0, across::Bool = true,
+        path::Vector{Cuint} = Cuint[],
+    )::Union{Nothing, Vector{LLVM.CallInst}}
+    depth > TRACKED_TAPE_NESTING && return nothing
     tapes = LLVM.CallInst[]
+    seen = Set{Tuple{LLVM.Value, Vector{Cuint}}}()
+    # Each value with the index path of the member that may be the cache.
+    todo = Tuple{LLVM.Value, Vector{Cuint}}[(val, path)]
+    while !isempty(todo)
+        item = pop!(todo)
+        item in seen && continue
+        push!(seen, item)
+        v, path = item
+        if v isa LLVM.PHIInst
+            for (incoming, _) in LLVM.incoming(v)
+                push!(todo, (incoming, path))
+            end
+        elseif v isa LLVM.SelectInst
+            push!(todo, (LLVM.operands(v)[2], path), (LLVM.operands(v)[3], path))
+        elseif v isa LLVM.ExtractValueInst || v isa LLVM.InsertValueInst || !isempty(path) && v isa LLVM.ConstantAggregate
+            member = value_member(v, path)
+            # Part of the member is what an `insertvalue` changed.
+            member == item && return nothing
+            push!(todo, member)
+        elseif v isa LLVM.Argument
+            across || continue
+            f = LLVM.parent(v)
+            callers = tape_callers(f)
+            callers === nothing && return nothing
+            i = findfirst(==(v), collect(LLVM.parameters(f)))
+            for call in callers
+                push!(todo, (call.arguments[i], path))
+            end
+        elseif v isa LLVM.CallInst && !tape_allocation(v)
+            callee = defined_callee(v)
+            callee === nothing && return nothing
+            across || continue
+            for bb in LLVM.blocks(callee)
+                term = LLVM.terminator(bb)
+                term isa LLVM.RetInst && push!(todo, (LLVM.operands(term)[1], path))
+            end
+        elseif !isempty(path)
+            return nothing
+        elseif v isa LLVM.BitCastInst || v isa LLVM.AddrSpaceCastInst || into && v isa LLVM.GetElementPtrInst
+            push!(todo, (LLVM.operands(v)[1], path))
+        elseif no_tape(v)
+            continue
+        elseif tape_allocation(v)
+            v in tapes || push!(tapes, v)
+        elseif v isa LLVM.LoadInst && !v.volatile
+            outers = tape_sources(LLVM.operands(v)[1]; into = true, depth = depth + 1, across)
+            outers === nothing && return nothing
+            for outer in outers
+                dl = LLVM.datalayout(LLVM.parent(LLVM.parent(LLVM.parent(outer))))
+                at = tape_offset(dl, LLVM.operands(v)[1], outer)
+                stored = tape_contents(outer, LLVM.value_type(v), depth + 1; across, at = at isa Tuple ? at : nothing)
+                stored === nothing && return nothing
+                for value in stored
+                    push!(todo, (value, Cuint[]))
+                end
+            end
+        else
+            return nothing
+        end
+    end
+    return tapes
+end
+
+"""
+    tape_uses(check, tape; across = true)::Bool
+
+Whether `check` accepts each use of `tape`, the allocation of a Reverse cache, and of each
+value the derivative may reach the cache as (`tape_use`). Those values are followed here:
+casts, address computations, phis and selects of it; an aggregate that holds it, and the
+member taken out of one (`extractvalue`); the value of each call of a function that returns it
+(`tape_callers`), and the argument of a function of the module that a call gives it. Only the
+cache itself, not a pointer into it, may be held in an aggregate, returned or passed (`whole`).
+A value loaded from another cache that holds it is not followed: the derivative only reads its
+caches. Without `across`, what another function does with the cache is taken to be fine.
+"""
+function tape_uses(check, tape::LLVM.Value; across::Bool = true)::Bool
+    seen = Set{Tuple{LLVM.Value, Vector{Cuint}, Bool}}()
+    # Each value with the index path of its member that is the cache, and whether it is the
+    # whole cache.
+    todo = Tuple{LLVM.Value, Vector{Cuint}, Bool}[(tape, Cuint[], true)]
+    while !isempty(todo)
+        item = pop!(todo)
+        item in seen && continue
+        push!(seen, item)
+        val, path, whole = item
+        for u in LLVM.uses(val)
+            user = LLVM.user(u)
+            if user isa LLVM.PHIInst || user isa LLVM.SelectInst && LLVM.operands(user)[1] != val
+                push!(todo, (user, path, whole))
+            elseif isempty(path) && (user isa LLVM.BitCastInst || user isa LLVM.AddrSpaceCastInst)
+                push!(todo, (user, path, whole))
+            elseif isempty(path) && user isa LLVM.GetElementPtrInst && LLVM.operands(user)[1] == val
+                push!(todo, (user, path, false))
+            elseif user isa LLVM.InsertValueInst
+                aggregate, member = LLVM.operands(user)
+                indices = value_indices(user)
+                # Unless the cache's place is what changes.
+                aggregate == val && !starts_with_path(path, indices) && push!(todo, (user, path, whole))
+                if member == val
+                    whole || return false
+                    push!(todo, (user, vcat(indices, path), whole))
+                end
+            elseif user isa LLVM.ExtractValueInst
+                indices = value_indices(user)
+                # Or another member.
+                starts_with_path(path, indices) && push!(todo, (user, path[(length(indices) + 1):end], whole))
+            elseif user isa LLVM.RetInst
+                whole || return false
+                across || continue
+                callers = tape_callers(LLVM.parent(LLVM.parent(user)))
+                callers === nothing && return false
+                for call in callers
+                    push!(todo, (call, path, whole))
+                end
+            elseif user isa LLVM.CallInst && defined_callee(user) !== nothing
+                whole || return false
+                across || continue
+                params = collect(LLVM.parameters(defined_callee(user)))
+                passed = false
+                for (i, arg) in enumerate(collect(user.arguments))
+                    arg == val || continue
+                    i <= length(params) || return false
+                    push!(todo, (params[i], path, whole))
+                    passed = true
+                end
+                # In an operand bundle.
+                passed || return false
+            elseif isempty(path)
+                tape_use(check, user, val, whole) || return false
+            else
+                # An aggregate that holds the cache, stored or given to a declaration.
+                return false
+            end
+        end
+    end
+    return true
+end
+
+# `idx`, an index of an address computation, as `(c, s)`: `c` plus a multiple of `s` (0 for a
+# constant), through additions, multiplications and shifts by constants and extensions.
+function index_multiple(@nospecialize(idx::LLVM.Value))::Tuple{Int, Int}
+    idx isa LLVM.ConstantInt && return (convert(Int, idx), 0)
+    if idx isa LLVM.SExtInst || idx isa LLVM.ZExtInst
+        return index_multiple(LLVM.operands(idx)[1])
+    elseif idx isa LLVM.AddInst
+        ca, sa = index_multiple(LLVM.operands(idx)[1])
+        cb, sb = index_multiple(LLVM.operands(idx)[2])
+        return (ca + cb, gcd(sa, sb))
+    elseif (idx isa LLVM.MulInst || idx isa LLVM.ShlInst) && LLVM.operands(idx)[2] isa LLVM.ConstantInt
+        k = convert(Int, LLVM.operands(idx)[2])
+        idx isa LLVM.ShlInst && (k = 0 <= k < 62 ? 1 << k : 0)
+        k == 0 && return (0, 1)
+        ca, sa = index_multiple(LLVM.operands(idx)[1])
+        return (ca * k, sa * k)
+    end
+    return (0, 1)
+end
+
+# What the address computation `gep` adds to its pointer, as `(c, s)`: `c` bytes plus a
+# multiple of `s` (0 for a constant offset). `nothing` for an index into a type it cannot size.
+function gep_offset(dl::LLVM.DataLayout, gep::LLVM.GetElementPtrInst)::Union{Nothing, Tuple{Int, Int}}
+    T = LLVM.source_element_type(gep)
+    indices = collect(LLVM.operands(gep))[2:end]
+    c = 0
+    s = 0
+    for (i, idx) in enumerate(indices)
+        if i == 1
+            size = Int(LLVM.API.LLVMABISizeOfType(dl, T))
+        elseif T isa LLVM.StructType
+            idx isa LLVM.ConstantInt || return nothing
+            field = convert(Int, idx)
+            c += Int(LLVM.API.LLVMOffsetOfElement(dl, T, field))
+            T = collect(LLVM.elements(T))[field + 1]
+            continue
+        elseif T isa LLVM.ArrayType || T isa LLVM.VectorType
+            T = eltype(T)
+            size = Int(LLVM.API.LLVMABISizeOfType(dl, T))
+        else
+            return nothing
+        end
+        ci, si = index_multiple(idx)
+        c += ci * size
+        s = gcd(s, si * size)
+    end
+    return (c, s)
+end
+
+# The offsets `(c, s)` and `(d, t)` from `tape_offset` merged: either of them.
+function merge_offsets(a::Tuple{Int, Int}, b::Tuple{Int, Int})::Tuple{Int, Int}
+    s = gcd(gcd(a[2], b[2]), abs(a[1] - b[1]))
+    return (s == 0 ? a[1] : mod(a[1], s), s)
+end
+
+"""
+    tape_offset(dl, ptr, tape)
+
+Where `ptr` points into the cache `tape`: `(c, s)` for `c` bytes from its start plus a multiple
+of `s` (0 if exact), through casts, address computations, phis and selects. `:none` if `ptr`
+cannot point into `tape` (another cache, `nothing`), `nothing` if it is not known.
+"""
+function tape_offset(dl::LLVM.DataLayout, @nospecialize(ptr::LLVM.Value), tape::LLVM.Value, seen::Set{LLVM.Value} = Set{LLVM.Value}())
+    ptr == tape && return (0, 0)
+    ptr in seen && return nothing
+    push!(seen, ptr)
+    if ptr isa LLVM.BitCastInst || ptr isa LLVM.AddrSpaceCastInst
+        return tape_offset(dl, LLVM.operands(ptr)[1], tape, seen)
+    elseif ptr isa LLVM.GetElementPtrInst
+        base = tape_offset(dl, LLVM.operands(ptr)[1], tape, seen)
+        base isa Tuple || return base
+        step = gep_offset(dl, ptr)
+        step === nothing && return nothing
+        c = base[1] + step[1]
+        s = gcd(base[2], step[2])
+        return (s == 0 ? c : mod(c, s), s)
+    elseif ptr isa LLVM.PHIInst || ptr isa LLVM.SelectInst
+        incoming = ptr isa LLVM.PHIInst ? LLVM.Value[v for (v, _) in LLVM.incoming(ptr)] :
+            LLVM.Value[LLVM.operands(ptr)[2], LLVM.operands(ptr)[3]]
+        merged = :none
+        for v in incoming
+            offset = tape_offset(dl, v, tape, seen)
+            offset === nothing && return nothing
+            offset === :none && continue
+            merged = merged === :none ? offset : merge_offsets(merged, offset)
+        end
+        return merged
+    elseif tape_allocation(ptr) || no_tape(ptr) || ptr isa LLVM.UndefValue
+        return :none
+    end
+    return nothing
+end
+
+# Whether `n` bytes at `a` and `m` bytes at `b`, offsets `(c, s)` into one cache
+# (`tape_offset`), may overlap.
+function may_overlap(a::Tuple{Int, Int}, n::Int, b::Tuple{Int, Int}, m::Int)::Bool
+    g = gcd(a[2], b[2])
+    g == 0 && return -m < b[1] - a[1] < n
+    r = mod(b[1] - a[1], g)
+    return r < n || g - r < m
+end
+
+# The values stored into the cache `tape` where a load of type `T` from it may read them, as
+# `tape_use` finds them. `at` is where the load reads (`tape_offset`), if known: a store
+# elsewhere writes another member of a slot. `depth` is how many caches deep the load is
+# (`tape_sources`).
+struct LoadableStores
+    T::LLVM.LLVMType
+    depth::Int
+    across::Bool
+    tape::LLVM.Value
+    at::Union{Nothing, Tuple{Int, Int}}
+    dl::Union{Nothing, LLVM.DataLayout}
+    stored::Vector{LLVM.Value}
+end
+
+function tape_use(check::LoadableStores, user::LLVM.Value, val::LLVM.Value, whole::Bool)::Bool
+    (user isa LLVM.LoadInst || user isa LLVM.ICmpInst) && return true
+    if user isa LLVM.StoreInst
+        value, ptr = LLVM.operands(user)
+        # The cache itself, kept in another cache.
+        value == val && return whole && tape_sources(ptr; into = true, check.depth, check.across) !== nothing
+        user.volatile && return false
+        # No cache, as `zero_allocation` fills a slot once inlined.
+        no_tape(value) && return true
+        T = LLVM.value_type(value)
+        if check.at !== nothing
+            offset = tape_offset(check.dl, ptr, check.tape)
+            offset === :none && return true
+            offset isa Tuple && !may_overlap(
+                check.at, Int(LLVM.storage_size(check.dl, check.T)), offset, Int(LLVM.storage_size(check.dl, T)),
+            ) && return true
+        end
+        # A load of a Julia reference reads a slot that holds one, which the GC scans: no slot
+        # where the derivative stores anything else.
+        T == check.T || return any_jltypes(check.T) && !any_jltypes(T)
+        push!(check.stored, value)
+        return true
+    elseif user isa LLVM.CallInst
+        fn = user.called_operand
+        fn isa LLVM.Function || return false
+        is_tracked_tape_free(user) && return true
+        # A barrier writes nothing, whichever reference it names.
+        is_object_write_barrier(LLVM.name(fn)) && return true
+        return fills_tape_with_zeros(user, val)
+    end
+    return false
+end
+
+"""
+    tape_contents(tape, T, depth = 0; across = true, at = nothing)::Union{Nothing, Vector{LLVM.Value}}
+
+The values that the derivative stores into `tape`, the allocation of a Reverse cache of Julia
+references, where a load of type `T` from it may read them (`tape_uses`); at `at`, if that is
+known (`tape_offset`), as a slot holds members of a tape, of their own types. `nothing` if
+anything else may write it there: a store of another type, or a call other than a write
+barrier, a release, or a fill with zeros (which leaves no cache in a slot). A pointer into
+`tape` stored anywhere may be written through, so it is `nothing` too; `tape` itself stored
+into another cache is not.
+"""
+function tape_contents(
+        tape::LLVM.CallInst, @nospecialize(T::LLVM.LLVMType), depth::Int = 0;
+        across::Bool = true, at::Union{Nothing, Tuple{Int, Int}} = nothing,
+    )::Union{Nothing, Vector{LLVM.Value}}
+    dl = at === nothing ? nothing : LLVM.datalayout(LLVM.parent(LLVM.parent(LLVM.parent(tape))))
+    check = LoadableStores(T, depth, across, tape, at, dl, LLVM.Value[])
+    tape_uses(check, tape; across) || return nothing
+    return check.stored
+end
+
+# Whether `call`, which takes `val`, a pointer into a cache, only fills it with zeros: `memset`
+# to zero or `zero_allocation`.
+function fills_tape_with_zeros(call::LLVM.CallInst, val::LLVM.Value)
+    only_writes_tape(call, val) || return false
+    fn = call.called_operand
+    is_object_write_barrier(LLVM.name(fn)) && return false
+    startswith(LLVM.name(fn), "llvm.memset.") || return true
+    byte = call.arguments[2]
+    return byte isa LLVM.ConstantInt && iszero(convert(Int, byte))
+end
+
+# The caches `val`, the operand of a release, may be (`tape_sources`), if the pool may take
+# each of them; `nothing` if it may be anything else.
+function released_tapes(
+        @nospecialize(val::LLVM.Value); across::Bool = true, path::Vector{Cuint} = Cuint[],
+    )::Union{Nothing, Vector{LLVM.CallInst}}
+    tapes = tape_sources(val; across, path)
+    tapes === nothing && return nothing
+    return all(poolable_tape, tapes) ? tapes : nothing
+end
+
+# Whether `val`, the operand of a release, may be NULL: anything but an allocation or
+# `nothing`, such as a cache loaded from a slot the forward sweep did not fill.
+function maybe_null_tape(@nospecialize(val::LLVM.Value))
     seen = Set{LLVM.Value}()
     todo = LLVM.Value[val]
     while !isempty(todo)
@@ -247,22 +647,19 @@ function released_tapes(@nospecialize(val::LLVM.Value))::Union{Nothing, Vector{L
             end
         elseif v isa LLVM.SelectInst
             push!(todo, LLVM.operands(v)[2], LLVM.operands(v)[3])
-        elseif no_tape(v)
-            continue
-        elseif poolable_tape(v)
-            push!(tapes, v)
-        else
-            return nothing
+        elseif !tape_allocation(v) && !(no_tape(v) && !(v isa LLVM.PointerNull))
+            return true
         end
     end
-    return tapes
+    return false
 end
 
 """
     keep_unpooled_tapes!(f::LLVM.Function)::Bool
 
 Remove each release of a cache in `f` that may be one the pool does not take, of constant size
-or of unknown origin, before Julia's `AllocOpt` decides whether a cache escapes.
+or of unknown origin, before Julia's `AllocOpt` decides whether a cache escapes. A cache that
+`f` takes from another function's tape escapes anyway, and stays for `use_tracked_tape_pool!`.
 """
 function keep_unpooled_tapes!(f::LLVM.Function)::Bool
     releases = LLVM.CallInst[]
@@ -271,8 +668,9 @@ function keep_unpooled_tapes!(f::LLVM.Function)::Bool
     end
     changed = false
     for call in releases
-        tapes = released_tapes(call.arguments[1])
-        tapes === nothing || all(poolable_tape, tapes) && continue
+        # A cache from another function is left to `use_tracked_tape_pool!`, which sees the
+        # whole module.
+        released_tapes(call.arguments[1]; across = false) === nothing || continue
         operand = call.arguments[1]
         LLVM.erase!(call)
         erase_unused_tape_lookup!(operand)
@@ -371,6 +769,17 @@ function value_member(@nospecialize(val::LLVM.Value), path::Vector{Cuint})
     return
 end
 
+# The member `value_member` gives, of a whole reference through its casts: a barrier names the
+# reference cast to the type of an object, a store writes it as the type of its slot.
+function reference_member(@nospecialize(val::LLVM.Value), path::Vector{Cuint})
+    while true
+        val, path = value_member(val, path)
+        isempty(path) && (val isa LLVM.BitCastInst || val isa LLVM.AddrSpaceCastInst) || return (val, path)
+        val = LLVM.operands(val)[1]
+    end
+    return
+end
+
 # Whether the member `(val, path)` of `value_member` is a constant reference or none at all: a
 # constant object is rooted for good, so storing it needs no write barrier.
 constant_member(@nospecialize(val::LLVM.Value), path::Vector{Cuint}) =
@@ -385,20 +794,56 @@ function tape_base(@nospecialize(val::LLVM.Value))
 end
 
 """
-    stored_with_barrier(store, tape)::Bool
+    same_object(a, b, assumed = Set())::Bool
 
-Whether each Julia reference that `store` writes into the cache `tape` is a constant, or is
-named by a write barrier with `tape` as its parent after `store` in its block: the stored
-reference itself, or each member of a stored aggregate that is one (Enzyme stores the tape of
-a call whole, and gives the barrier each of its references).
+Whether `a` and `b` are pointers to the same object wherever both are defined: the same value
+through casts, or phis of one block that take the same object from each predecessor, or selects
+on one condition between the same objects. A loop's phis may take each other back: a pair met
+again is assumed (`assumed`), as on the first iteration it holds.
 """
-function stored_with_barrier(store::LLVM.StoreInst, tape::LLVM.Value)
-    val = LLVM.operands(store)[1]
+function same_object(@nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value), assumed::Set{Tuple{LLVM.Value, LLVM.Value}} = Set{Tuple{LLVM.Value, LLVM.Value}}())::Bool
+    a = pointer_cast_source(a)
+    b = pointer_cast_source(b)
+    a == b && return true
+    (a, b) in assumed && return true
+    if a isa LLVM.PHIInst && b isa LLVM.PHIInst && LLVM.parent(a) == LLVM.parent(b)
+        push!(assumed, (a, b))
+        from = Dict{LLVM.BasicBlock, LLVM.Value}()
+        for (incoming, block) in LLVM.incoming(b)
+            from[block] = incoming
+        end
+        for (incoming, block) in LLVM.incoming(a)
+            other = get(from, block, nothing)
+            other === nothing && return false
+            same_object(incoming, other, assumed) || return false
+        end
+        return true
+    elseif a isa LLVM.SelectInst && b isa LLVM.SelectInst && LLVM.operands(a)[1] == LLVM.operands(b)[1]
+        push!(assumed, (a, b))
+        return same_object(LLVM.operands(a)[2], LLVM.operands(b)[2], assumed) &&
+            same_object(LLVM.operands(a)[3], LLVM.operands(b)[3], assumed)
+    end
+    return false
+end
+
+"""
+    stored_with_barrier(store)::Bool
+
+Whether each Julia reference that `store` writes into a cache is a constant, or is named by a
+write barrier with that cache as its parent after `store` in its block: the stored reference
+itself, or each member of a stored aggregate that is one (Enzyme stores the tape of a call
+whole, or member by member, and gives the barrier each of its references). The parent is the
+object `store` writes into (`same_object`): where a cache is allocated on two paths, a phi of
+the cache may feed the store and another phi the barrier.
+"""
+function stored_with_barrier(store::LLVM.StoreInst)
+    val, ptr = LLVM.operands(store)
+    tape = tape_base(ptr)
     paths = Vector{Cuint}[]
     tracked_paths!(paths, LLVM.value_type(val), Cuint[]) || return false
     members = Tuple{LLVM.Value, Vector{Cuint}}[]
     for path in paths
-        member = value_member(val, path)
+        member = reference_member(val, path)
         constant_member(member...) || push!(members, member)
     end
     after = false
@@ -412,46 +857,117 @@ function stored_with_barrier(store::LLVM.StoreInst, tape::LLVM.Value)
         fn = I.called_operand
         fn isa LLVM.Function && is_object_write_barrier(LLVM.name(fn)) || continue
         args = collect(I.arguments)
-        (isempty(args) || tape_base(args[1]) != tape) && continue
+        (isempty(args) || !same_object(tape_base(args[1]), tape)) && continue
         for i in 2:length(args)
-            filter!(!=(value_member(barrier_child(args[i]), Cuint[])), members)
+            filter!(!=(reference_member(barrier_child(args[i]), Cuint[])), members)
         end
     end
     return isempty(members)
 end
 
-# Whether the derivative only reads, writes and releases the cache `tape`, which `val` points
-# into, and stores each reference into it with a write barrier: a pooled cache may be old.
-function pooled_tape_uses(val::LLVM.Value, seen::Set{LLVM.Value}, tape::LLVM.Value = val)::Bool
-    val in seen && return true
-    push!(seen, val)
-    for u in val.uses
-        user = u.user
-        if user isa LLVM.BitCastInst || user isa LLVM.AddrSpaceCastInst ||
-                user isa LLVM.GetElementPtrInst || user isa LLVM.PHIInst || user isa LLVM.SelectInst
-            user isa LLVM.SelectInst && LLVM.operands(user)[1] == val && return false
-            pooled_tape_uses(user, seen, tape) || return false
-        elseif user isa LLVM.LoadInst || user isa LLVM.ICmpInst
-            continue
-        elseif user isa LLVM.StoreInst
-            stored = LLVM.operands(user)[1]
-            stored == val && return false
-            any_jltypes(LLVM.value_type(stored)) && !stored_with_barrier(user, tape) && return false
-        elseif user isa LLVM.CallInst
-            is_tracked_tape_free(user) && continue
-            # A write barrier with the cache as its parent, `memset` or `zero_allocation`.
-            only_writes_tape(user, val) || return false
-        else
-            return false
-        end
+# What the pool needs of each use of a cache (`tape_uses`): that the derivative only reads,
+# writes and releases it, and stores each reference into it with a write barrier, as a pooled
+# cache may be old. It may also keep the cache itself in another cache, as a loop keeps the
+# cache of an inner loop.
+struct PooledUses end
+
+function tape_use(::PooledUses, user::LLVM.Value, val::LLVM.Value, whole::Bool)::Bool
+    (user isa LLVM.LoadInst || user isa LLVM.ICmpInst) && return true
+    if user isa LLVM.StoreInst
+        stored, ptr = LLVM.operands(user)
+        stored == val && return whole && tape_sources(ptr; into = true) !== nothing
+        return !any_jltypes(LLVM.value_type(stored)) || stored_with_barrier(user)
+    elseif user isa LLVM.CallInst
+        is_tracked_tape_free(user) && return true
+        # A write barrier that names the cache as the reference stored into another one.
+        fn = user.called_operand
+        fn isa LLVM.Function && is_object_write_barrier(LLVM.name(fn)) &&
+            LLVM.operands(user)[1] != val && return true
+        # A write barrier with the cache as its parent, `memset` or `zero_allocation`.
+        return only_writes_tape(user, val)
     end
-    return true
+    return false
 end
+
+# Whether the pool may take the cache `tape` allocates, and have it back where the derivative
+# releases it (`tape_uses`).
+pooled_tape_uses(tape::LLVM.Value) = tape_uses(PooledUses(), tape)
 
 # Whether the pool is used where the code runs: on the host.
 tracked_tape_pool_enabled(mod::LLVM.Module) =
     haskey(LLVM.flags(mod), "enzyme_tracked_tape_pool") &&
     !occursin(r"nvptx|amdgcn|spir|air|wasm", LLVM.triple(mod))
+
+# Whether `f` releases a member of its argument `arg` (`free` is `TRACKED_TAPE_FREE`): the
+# reverse pass that the tape `arg` is for, where libEnzyme releases the caches it holds.
+function releases_member_of(f::LLVM.Function, arg::LLVM.Argument, free::LLVM.Function)::Bool
+    for u in LLVM.uses(free)
+        call = LLVM.user(u)
+        call isa LLVM.CallInst && LLVM.parent(LLVM.parent(call)) == f || continue
+        base, _ = value_member(pointer_cast_source(call.arguments[1]), Cuint[])
+        base == arg && return true
+    end
+    return false
+end
+
+"""
+    release_unread_tape_members!(mod)
+
+Release, where it begins, each cache that a reverse pass in `mod` takes in its tape and never
+reads (`mod` has releases, `TRACKED_TAPE_FREE`). libEnzyme releases a cache where the reverse
+pass reads it for the last time, and the reverse pass of a callee need not read every cache its
+augmented forward pass returns: one it does not read it never releases, and the augmented
+forward pass allocates it anew on every call. A reverse pass is a function that releases
+another member of the same argument. Such a release is decided as any other
+(`use_tracked_tape_pool!`): it stays only if the member may only be caches that the pool may
+take, through the callers of the function (`tape_callers`). Nothing reads the cache once the
+augmented forward pass returned it: its callers only pass it on to the reverse pass.
+"""
+function release_unread_tape_members!(mod::LLVM.Module)
+    T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Tracked)
+    free = mod.functions[TRACKED_TAPE_FREE]
+    @dispose builder = LLVM.IRBuilder() begin
+        for f in LLVM.functions(mod)
+            LLVM.isdeclaration(f) && continue
+            for arg in LLVM.parameters(f)
+                T = LLVM.value_type(arg)
+                T isa LLVM.StructType || continue
+                paths = Vector{Cuint}[]
+                tracked_paths!(paths, T, Cuint[]) || continue
+                # The members the function reads: all that it does with its tape.
+                read = Vector{Cuint}[]
+                for u in LLVM.uses(arg)
+                    user = LLVM.user(u)
+                    if !(user isa LLVM.ExtractValueInst)
+                        empty!(paths)
+                        break
+                    end
+                    push!(read, value_indices(user))
+                end
+                isempty(paths) || releases_member_of(f, arg, free) || continue
+                for path in paths
+                    unread = true
+                    for indices in read
+                        starts_with_path(path, indices) && (unread = false)
+                    end
+                    unread || continue
+                    tapes = released_tapes(arg; path)
+                    (tapes === nothing || isempty(tapes)) && continue
+                    LLVM.position!(builder, LLVM.before(LLVM.terminator(first(LLVM.blocks(f)))))
+                    member = arg
+                    for index in path
+                        member = LLVM.extract_value!(builder, member, index)
+                    end
+                    LLVM.call!(
+                        builder, LLVM.function_type(free), free,
+                        LLVM.Value[pointercast!(builder, member, T_prjlvalue)],
+                    )
+                end
+            end
+        end
+    end
+    return nothing
+end
 
 """
     use_tracked_tape_pool!(mod)::Bool
@@ -464,6 +980,7 @@ used. Runs after the optimizations and before GC lowering: the calls it adds are
 """
 function use_tracked_tape_pool!(mod::LLVM.Module)::Bool
     haskey(mod.functions, TRACKED_TAPE_FREE) || return false
+    tracked_tape_pool_enabled(mod) && release_unread_tape_members!(mod)
     freeF = mod.functions[TRACKED_TAPE_FREE]
     releases = LLVM.CallInst[]
     for u in freeF.uses
@@ -472,20 +989,22 @@ function use_tracked_tape_pool!(mod::LLVM.Module)::Bool
     end
     enabled = tracked_tape_pool_enabled(mod)
     pooled = Dict{LLVM.CallInst, Bool}()
-    lowered = Tuple{LLVM.CallInst, Vector{LLVM.CallInst}}[]
+    # Each release that gives its cache back, the caches it may give, and whether it may give
+    # NULL, before any of them is taken from the pool.
+    lowered = Tuple{LLVM.CallInst, Vector{LLVM.CallInst}, Bool}[]
     for call in releases
         tapes = enabled ? released_tapes(call.arguments[1]) : nothing
         keep = tapes !== nothing && !isempty(tapes)
         if keep
             for tape in tapes
                 if !haskey(pooled, tape)
-                    pooled[tape] = pooled_tape_uses(tape, Set{LLVM.Value}())
+                    pooled[tape] = pooled_tape_uses(tape)
                 end
                 keep &= pooled[tape]
             end
         end
         if keep
-            push!(lowered, (call, tapes))
+            push!(lowered, (call, tapes, maybe_null_tape(call.arguments[1])))
         else
             LLVM.erase!(call)
         end
@@ -500,7 +1019,7 @@ function use_tracked_tape_pool!(mod::LLVM.Module)::Bool
         )
         taken = Set{LLVM.CallInst}()
         @dispose builder = LLVM.IRBuilder() begin
-            for (call, tapes) in lowered
+            for (call, tapes, maybe_null) in lowered
                 for tape in tapes
                     tape in taken && continue
                     push!(taken, tape)
@@ -514,7 +1033,14 @@ function use_tracked_tape_pool!(mod::LLVM.Module)::Bool
                     LLVM.erase!(tape)
                 end
                 LLVM.position!(builder, LLVM.before(call))
-                released = LLVM.call!(builder, give_ty, give, LLVM.Value[call.arguments[1]])
+                operand = call.arguments[1]
+                if maybe_null
+                    # The pool takes `nothing` for a slot that holds no cache (NULL).
+                    operand = pointercast!(builder, operand, T_prjlvalue)
+                    isnull = LLVM.icmp!(builder, LLVM.IntPredicate.EQ, operand, LLVM.PointerNull(T_prjlvalue))
+                    operand = LLVM.select!(builder, isnull, unsafe_nothing_to_llvm(mod), operand)
+                end
+                released = LLVM.call!(builder, give_ty, give, LLVM.Value[operand])
                 released.debug_location = call.debug_location
                 LLVM.erase!(call)
             end

@@ -31,6 +31,7 @@ function utt_module(after::String; outer::Bool = false, fill = "store $UTT_OBJEC
     declare $UTT_OBJECT @julia.enzyme.ntuple_type($UTT_OBJECT, i64)
     declare void @julia.write_barrier($UTT_OBJECT, ...)
     declare void @read_tape($UTT_OBJECT)
+    declare void @julia.enzyme.tracked_tape_free($UTT_OBJECT)
 
     define $UTT_OBJECT @sweeps($UTT_TASK %task, i64 %n, $UTT_OBJECT %value, $UTT_OBJECT %type) {
     entry:
@@ -97,6 +98,15 @@ end
     result = utt_run(utt_module("call void @read_tape($UTT_OBJECT %tape)\n ret $UTT_OBJECT %value"; outer = true))
     @test result.changed
     @test result.caches == 1
+    # An outer cache read only to release the inner one goes, and then the inner one.
+    release = "%held = load $UTT_OBJECT, $UTT_SLOT %outer_slots\n call void @julia.enzyme.tracked_tape_free($UTT_OBJECT %held)"
+    result = utt_run(utt_module("$release\n ret $UTT_OBJECT %value"; outer = true))
+    @test result.changed
+    @test isempty(result.names)
+    # Both stay where the inner one is read.
+    result = utt_run(utt_module("$release\n call void @read_tape($UTT_OBJECT %held)\n ret $UTT_OBJECT %value"; outer = true))
+    @test !result.changed
+    @test result.caches == 2
     # Volatile stores stay.
     result = utt_run(utt_module("ret $UTT_OBJECT %value"; fill = "store volatile $UTT_OBJECT %value, $UTT_SLOT %slot"))
     @test !result.changed

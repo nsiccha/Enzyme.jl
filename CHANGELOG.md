@@ -7,6 +7,34 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A combined Reverse gradient over groups of reused buffers no longer allocates on
+  every call (repair `nested_tracked_tapes`). The example is a loop over groups of
+  rows, where each group fills its own preallocated buffers with the loop over rows
+  that `tracked_tape_pool` made allocation-free. The derivative makes the caches of a
+  group's loop over rows on every iteration of the loop over groups and keeps them in a
+  cache of that loop; the reverse sweep releases each one where it loads it from there.
+  Where a group is a call that is not inlined, the callee's augmented forward pass
+  returns its caches in its tape, its reverse pass releases them, and a cache it never
+  reads it never released. The pool took none of these caches. On Julia 1.10 the
+  gradient allocated 2,544 bytes with 4 groups of 2 rows and 19,776 with 32 groups
+  (2,672 and 20,800 with the pool off), for an inlined group and a call alike. It now
+  allocates none, and the gradient is unchanged. Since Julia 1.12 each group is a
+  call even when inlining is asked for, and its augmented forward pass also allocates
+  two objects of one slot (16 bytes each) that are not Reverse caches. It returns
+  them in its tape, and its reverse pass never reads them. These 32 bytes per group
+  remain (128 with 4 groups on Julia 1.12.7, 6,800 with the pool off). A released cache is followed into the
+  slot it is loaded from, field by field and up to 8 caches deep, and through the tape
+  of a callee whose passes only this derivative calls, or that is a shared derivative
+  (`shared_callee_derivatives`); the reverse pass releases an unread cache of its tape
+  where it begins. A cache keeps its allocation where the slot it is loaded from may
+  also hold another value, where a pointer into that slot reaches any call other than
+  a write barrier or a release, and where the callee's reverse pass may be called from
+  another module or through its address. An outer cache that the reverse sweep reads
+  only to release the caches it holds still goes when they are unread
+  (`unread_tracked_tapes`), and a cache the pool does not have no longer allocates the
+  boxed size of a cache type of more than 512 bytes. Available as
+  `Enzyme.has_dogfood_repair(:nested_tracked_tapes)`; the tests are
+  `test/tracked_tape_pool.jl` and `test/unread_tracked_tapes.jl`.
 - Forward and Reverse `autodiff` no longer stop with `EnzymeRuntimeActivityError`
   (`Mismatched activity for: … phi`) where a type that `Base._return_type` or
   `Core.Compiler.return_type` computes at run time meets, in one variable, the result of
