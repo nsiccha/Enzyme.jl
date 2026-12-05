@@ -41,7 +41,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   of non-pointer types; loads of pointers and stores keep it. On LLVM 24 and
   later, which have the fix, it removes nothing.
   `Enzyme.has_dogfood_repair(:gvn_erased_invariant_group_load)` reports the
-  repair; the test is `test/gvn_erased_invariant_group_load.jl`.
+  repair; the test is `test/gvn_erased_invariant_group_load.jl`, with the
+  reduced crash input `test/gvn_erased_invariant_group_load.ll`.
 - Forward `autodiff` with a `Duplicated` or batch return of a value whose type is
   inferred only as a `UnionAll`, such as `Vector` or an opaque closure whose return
   type is unbound, no longer hands back the value in a result that declares it a

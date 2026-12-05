@@ -108,6 +108,35 @@ end
     @test dx ≈ want
 end
 
+@testset "The reduced crash input passes through Enzyme's GVN" begin
+    # `gvn_erased_invariant_group_load.ll` is the 80-statement chain's derivative, reduced
+    # by llvm-reduce to a function GVN alone crashes on (value names stripped). Inside
+    # Julia, GVN without the strip died with SIGSEGV in 3 of 3 processes on Julia 1.13.1
+    # and in 1 of 1 on 1.12.7; `add_gvn!` passed every time.
+    LLVM.Context() do ctx
+        mod = parse(LLVM.Module, read(joinpath(@__DIR__, "gvn_erased_invariant_group_load.ll"), String))
+        @test tagged_loads(string(mod)).nonpointer > 0
+        LLVM.@dispose pb = LLVM.PassBuilder(; verify_each = true) begin
+            LLVM.register!(pb, Enzyme.Compiler.StripNonPointerLoadInvariantGroups())
+            LLVM.add!(pb, LLVM.AAManager()) do aam
+                LLVM.add!(aam, LLVM.ScopedNoAliasAA())
+                LLVM.add!(aam, LLVM.TypeBasedAA())
+                LLVM.add!(aam, LLVM.BasicAA())
+            end
+            LLVM.add!(pb, LLVM.ModulePassManager()) do mpm
+                LLVM.add!(mpm, LLVM.FunctionPassManager()) do fpm
+                    Enzyme.Compiler.add_gvn!(fpm)
+                end
+            end
+            LLVM.run!(pb, mod, Enzyme.Compiler.JIT.get_tm())
+        end
+        LLVM.verify(mod)
+        if STRIPS
+            @test tagged_loads(string(mod)).nonpointer == 0
+        end
+    end
+end
+
 @testset "Every GVN of Enzyme's pipelines runs after the strip" begin
     # An upstream merge that adds `add!(fpm, GVNPass())` directly would bypass it.
     gvn = r"(?<![A-Za-z_])GVNPass\(\)"
