@@ -2670,6 +2670,10 @@ function julia_post_cache_store(
         p = pn
 
         vals = get_julia_inner_types(B, p, v, added = added)
+        # A value the reverse sweep reads may be an `#undef` slot or field, i.e. NULL.
+        for i in 2:length(vals)
+            vals[i] = null_safe_barrier_child!(B, vals[i], added)
+        end
         r = emit_writebarrier!(B, vals)
         @assert isa(r, LLVM.Instruction)
         push!(added, r.ref)

@@ -391,11 +391,29 @@ end
 @inline same_or_one_width(::Type{<:BatchDuplicatedNoNeed{<:Any, N}}) where {N} = N
 @inline same_or_one_width(::Type{Type{A}}) where {A} = A isa DataType ? same_or_one_width(A) : -1
 
-# Whether `same_or_one_width` can read the width from the type `T` alone: not for a type
-# passed as a value of unknown identity (`DataType`, `UnionAll`, ...).
-same_or_one_known(::Type) = true
+# The annotations Enzyme defines; `same_or_one_width` gives the width each of them fixes.
+const SameOrOneEnzymeAnnotation = Union{
+    Const, Active, Duplicated, DuplicatedNoNeed, MixedDuplicated, BatchDuplicated,
+    BatchDuplicatedNoNeed, BatchDuplicatedFunc, BatchMixedDuplicated,
+}
+
+# Whether Enzyme alone defines the width a value of type `A` fixes: not when `A` is an
+# annotation another package defines. That package may carry the width in a value and give
+# it through its own `same_or_one_rec` method, as Reactant does for `StackedBatchDuplicated`
+# (the size of the tangent's last dimension).
+same_or_one_enzyme_width(::Type) = true
+same_or_one_enzyme_width(::Type{<:Annotation}) = false
+same_or_one_enzyme_width(::Type{<:SameOrOneEnzymeAnnotation}) = true
+
+# Whether `same_or_one` can read the width an argument of type `T` fixes from `T` alone when
+# it is generated: not for a type passed as a value of unknown identity (`DataType`,
+# `UnionAll`, ...), and not for another package's annotation (or that annotation type passed
+# as a value), since only the run-time fold calls that package's `same_or_one_rec` method.
+# The generator runs in the world in which `same_or_one` was defined, so it would not see
+# such a method, nor a method another package adds to this predicate.
+same_or_one_known(::Type{T}) where {T} = same_or_one_enzyme_width(T)
 same_or_one_known(::Type{<:Type}) = false
-same_or_one_known(::Type{Type{A}}) where {A} = true
+same_or_one_known(::Type{Type{A}}) where {A} = same_or_one_enzyme_width(A)
 
 # Combines the width found so far with the next argument's (-1: none yet, -2: conflict).
 @inline function same_or_one_helper(current, next)
@@ -425,13 +443,22 @@ end
 # The batch width shared by the arguments, or `defaultVal` if none is batched. It is read
 # from the argument types when the method is generated: a recursion over the arguments
 # stops inferring to a constant beyond about 33 of them on Julia 1.12, which would leave
-# the width, and with it every thunk type, to run time.
+# the width, and with it every thunk type, to run time. The arguments whose width the
+# types do not give (`same_or_one_known`) are folded at run time, starting from the width
+# the others fix.
 @inline function same_or_one(defaultVal, args::Vararg{Any, N}) where {N}
     if @generated
-        all(same_or_one_known, args) ||
-            return :(same_or_one_result(defaultVal, same_or_one_rec(-1, args...)))
-        width = foldl(same_or_one_helper, map(same_or_one_width, args); init = -1)
-        return :(same_or_one_result(defaultVal, $width))
+        width = -1
+        deferred = Expr[]
+        for i in 1:N
+            if same_or_one_known(args[i])
+                width = same_or_one_helper(width, same_or_one_width(args[i]))
+            else
+                push!(deferred, :(args[$i]))
+            end
+        end
+        isempty(deferred) && return :(same_or_one_result(defaultVal, $width))
+        return :(same_or_one_result(defaultVal, same_or_one_rec($width, $(deferred...))))
     else
         return same_or_one_result(defaultVal, same_or_one_rec(-1, args...))
     end

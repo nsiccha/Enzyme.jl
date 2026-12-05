@@ -150,3 +150,42 @@ many_args_dynamic_width(T::DataType) = Enzyme.same_or_one(1, T)
     @test many_args_dynamic_width(typeof(b3)) == 3
     @test many_args_dynamic_width(Float64) == 1
 end
+
+# An annotation another package defines, which carries its width in a value and gives it
+# through its own `same_or_one_rec` methods, as Reactant's `StackedBatchDuplicated` does
+# (the size of the tangent's last dimension).
+struct ValueWidthDuplicated{T, N, M, V <: AbstractArray{T, N}, W <: AbstractArray{T, M}} <:
+    Annotation{V}
+    val::V
+    dval::W
+end
+@inline Enzyme.same_or_one_rec(current, arg::ValueWidthDuplicated, args...) =
+    Enzyme.same_or_one_rec(
+    Enzyme.same_or_one_helper(current, size(arg.dval, ndims(arg.dval))), args...
+)
+@inline Enzyme.same_or_one_rec(current, ::Type{<:ValueWidthDuplicated}, args...) =
+    throw(AssertionError("ValueWidthDuplicated passed as a type"))
+
+# Another package's annotation with no such method fixes no width.
+struct NoWidthAnnotation{T} <: Annotation{T}
+    val::T
+end
+
+@testset "Batch width of an annotation another package defines" begin
+    x = [1.0 2.0]
+    a6 = ValueWidthDuplicated(x, zeros(1, 2, 6))
+    b6 = BatchDuplicated(x, ntuple(Returns(x), 6))
+    b2 = BatchDuplicated(x, (x, x))
+    n = NoWidthAnnotation(x)
+    cs = ntuple(Returns(Const(x)), MANY_ARGS_N)
+    @test Enzyme.same_or_one(1, a6) == 6
+    @test Enzyme.same_or_one(1, cs..., a6) == 6
+    @test Enzyme.same_or_one(1, b6, cs..., a6) == 6
+    @test_throws ErrorException Enzyme.same_or_one(1, b2, a6)
+    @test_throws ErrorException Enzyme.same_or_one(1, a6, cs..., b2)
+    @test_throws AssertionError Enzyme.same_or_one(1, typeof(a6))
+    @test Enzyme.same_or_one(1, n) == 1
+    @test Enzyme.same_or_one(3, n, cs...) == 3
+    # The widths Enzyme defines stay constant beside an annotation it does not define.
+    @test only(Base.return_types(many_args_width, typeof((b2, cs..., n)))) === Val{2}
+end

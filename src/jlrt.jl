@@ -951,6 +951,73 @@ function emit_writebarrier!(B::LLVM.IRBuilder, T::Vector{LLVM.Value})
     return call!(B, FT, func, T)
 end
 
+# The pointer that `val` casts, through any number of pointer casts.
+function pointer_cast_source(@nospecialize(val::LLVM.Value))::LLVM.Value
+    while val isa LLVM.BitCastInst || val isa LLVM.AddrSpaceCastInst
+        val = LLVM.operands(val)[1]
+    end
+    return val
+end
+
+# Whether `val`, a Julia reference, may be NULL: anything but a constant other than NULL or a
+# load that Julia marks `!nonnull`, through casts.
+function maybe_null_reference(@nospecialize(val::LLVM.Value))::Bool
+    val = pointer_cast_source(val)
+    val isa LLVM.PointerNull && return true
+    val isa LLVM.Constant && return false
+    val isa LLVM.Instruction && haskey(LLVM.metadata(val), "nonnull") && return false
+    return true
+end
+
+"""
+    null_safe_barrier_child!(B, child, added)::LLVM.Value
+
+`child`, a Julia reference that a store into a Reverse cache writes, as the write barrier after
+the store names it: `nothing` where `child` is NULL. A cache keeps what the reverse sweep reads,
+also a value loaded from an array slot or a field that may be `#undef` (`isassigned`). Julia
+lowers a barrier whose parent is old and marked to a read of each child's tag, which for NULL
+reads below address 0. A cache is old and marked when it comes from the pool of such caches
+(repair `tracked_tape_pool`), or when the GC runs twice while the forward sweep fills it. A
+barrier naming `nothing`, which the GC never frees, does nothing. Pushes the instructions it
+adds onto `added`, in order.
+"""
+function null_safe_barrier_child!(B::LLVM.IRBuilder, @nospecialize(child::LLVM.Value), added::Vector{LLVM.API.LLVMValueRef})
+    maybe_null_reference(child) || return child
+    mod = LLVM.parent(LLVM.parent(B.insert_block))
+    isnull = icmp!(B, LLVM.IntPredicate.EQ, child, LLVM.PointerNull(LLVM.value_type(child)))
+    guarded = select!(B, isnull, unsafe_nothing_to_llvm(mod), child)
+    for inst in (isnull, guarded)
+        inst isa LLVM.Instruction && push!(added, inst.ref)
+    end
+    return guarded
+end
+
+"""
+    barrier_child(val)::LLVM.Value
+
+The reference that `val`, an operand of a write barrier, names: the reference itself where `val`
+is the guard `null_safe_barrier_child!` made for it (a constant where the reference is NULL, as
+the optimizer may have rewritten it), else `val`.
+"""
+function barrier_child(@nospecialize(val::LLVM.Value))::LLVM.Value
+    val isa LLVM.SelectInst || return val
+    cond, iftrue, iffalse = LLVM.operands(val)
+    cond isa LLVM.ICmpInst || return val
+    if cond.predicate == LLVM.IntPredicate.EQ
+        ref, other = iffalse, iftrue
+    elseif cond.predicate == LLVM.IntPredicate.NE
+        ref, other = iftrue, iffalse
+    else
+        return val
+    end
+    other isa LLVM.Constant || return val
+    a, b = LLVM.operands(cond)
+    tested = b isa LLVM.PointerNull ? a : a isa LLVM.PointerNull ? b : nothing
+    tested === nothing && return val
+    pointer_cast_source(tested) == pointer_cast_source(ref) || return val
+    return ref
+end
+
 
 # Cast `ptr` to a pointer to `ST`, for a GEP into the fields of `ST`. Julia does not allow
 # a GEP on a GC-tracked pointer. Thus, a tracked pointer also gets a cast to the derived
