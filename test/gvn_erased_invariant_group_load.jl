@@ -9,7 +9,10 @@ import LLVM
 # replaces another load with the erased one. The derivative then refers to freed
 # memory: GVN, the verifier or InstCombine crash with SIGSEGV. A reverse derivative of
 # an 80-statement broadcast chain (4035 tagged cache accesses in one function) crashed
-# that way on Julia 1.13.1 in every run.
+# that way on Julia 1.13.1 in every run, and so did a plain 24-statement chain
+# `m_k = m_{k-1} .+ q[k] .* xs[k]` (in SimplifyCFG). Which pass reads the freed load
+# first, and whether the run crashes at all, depends on the heap, so these tests check
+# the strip itself, not the crash.
 #
 # Before each GVN, Enzyme removes the tag from the loads of non-pointer types
 # (`strip_nonpointer_load_invariant_groups!`). Loads of pointers and stores keep it.
@@ -50,6 +53,59 @@ has_group(inst) = haskey(inst.metadata, LLVM.MD_invariant_group)
         @test !Enzyme.Compiler.strip_nonpointer_load_invariant_groups!(f)
         LLVM.verify(mod)
     end
+end
+
+function gvn_cache_loop(x)
+    s = 0.0
+    @inbounds for i in 2:length(x)
+        t = x[i] * x[i - 1]
+        s += t > 0 ? sin(t) : t * t
+    end
+    return s
+end
+
+# Loads tagged `!invariant.group` in printed IR, by whether they load a pointer.
+function tagged_loads(ir::AbstractString)
+    nonpointer = pointer = 0
+    for line in eachline(IOBuffer(ir))
+        m = match(r"= load (?:atomic )?(?:volatile )?([^,]+),.*!invariant\.group", line)
+        m === nothing && continue
+        ty = strip(m.captures[1])
+        if endswith(ty, "*") || startswith(ty, "ptr")
+            pointer += 1
+        else
+            nonpointer += 1
+        end
+    end
+    return (; nonpointer, pointer)
+end
+
+# The derivative's module before (`second_stage = false`) or after `post_optimize!`,
+# metadata kept (`raw = true`).
+derivative_ir(second_stage) = sprint() do io
+    Enzyme.Compiler.enzyme_code_llvm(
+        io, gvn_cache_loop, Active, Tuple{Duplicated{Vector{Float64}}};
+        dump_module = true, second_stage, raw = true, debuginfo = :none
+    )
+end
+
+@testset "A Reverse derivative's cache loads leave the post-AD pipeline untagged" begin
+    # Julia 1.13.1: 10 tagged non-pointer loads before `post_optimize!`; after it none
+    # with the strip, and 2 with the strip made a no-op.
+    @test tagged_loads(derivative_ir(false)).nonpointer > 0
+    after = tagged_loads(derivative_ir(true)).nonpointer
+    STRIPS ? (@test after == 0) : (@test after > 0)
+    x = [0.5, -1.0, 2.0, 0.25, 3.0]
+    dx = zero(x)
+    autodiff(Reverse, gvn_cache_loop, Active, Duplicated(x, dx))
+    want = zero(x)
+    for i in 2:length(x)
+        t = x[i] * x[i - 1]
+        g = t > 0 ? cos(t) : 2t
+        want[i] += g * x[i - 1]
+        want[i - 1] += g * x[i]
+    end
+    @test dx ≈ want
 end
 
 @testset "Every GVN of Enzyme's pipelines runs after the strip" begin

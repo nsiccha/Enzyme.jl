@@ -29,14 +29,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the repair; the tests are `test/dynamic_entry_reserve_split.jl` and
   libEnzyme's `ReverseMode/dynamic-entry-reserve-released.ll`.
 - A large reverse derivative no longer crashes with SIGSEGV while it is
-  optimized (in GVN, the verifier or InstCombine). libEnzyme gives the loads and
+  optimized (in GVN or a later pass that reads the freed load, such as the
+  verifier, InstCombine or SimplifyCFG). libEnzyme gives the loads and
   stores of its caches `!invariant.group`. When GVN erased such a load of a
   non-pointer type, LLVM 15 through 23 kept it cached as the value of a later
   load of the same cache slot (llvm/llvm-project#219885, fixed upstream after
   LLVM 23 branched), and GVN replaced that later load with the erased one. The
   reported case is the reverse derivative of an 80-statement broadcast chain on
-  Julia 1.13.1. Before each GVN, Enzyme now removes the tag from loads of
-  non-pointer types; loads of pointers and stores keep it.
+  Julia 1.13.1; a plain 24-statement chain `m_k = m_{k-1} .+ q[k] .* xs[k]`
+  crashed the same way. Before each GVN, Enzyme now removes the tag from loads
+  of non-pointer types; loads of pointers and stores keep it. On LLVM 24 and
+  later, which have the fix, it removes nothing.
   `Enzyme.has_dogfood_repair(:gvn_erased_invariant_group_load)` reports the
   repair; the test is `test/gvn_erased_invariant_group_load.jl`.
 - Forward `autodiff` with a `Duplicated` or batch return of a value whose type is
