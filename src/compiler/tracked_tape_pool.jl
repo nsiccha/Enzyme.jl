@@ -414,7 +414,7 @@ function stored_with_barrier(store::LLVM.StoreInst, tape::LLVM.Value)
         args = collect(I.arguments)
         (isempty(args) || tape_base(args[1]) != tape) && continue
         for i in 2:length(args)
-            filter!(!=(value_member(args[i], Cuint[])), members)
+            filter!(!=(value_member(barrier_child(args[i]), Cuint[])), members)
         end
     end
     return isempty(members)

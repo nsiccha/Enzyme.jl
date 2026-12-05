@@ -90,7 +90,7 @@ end
 
 # A cache that holds the tape of a call per iteration: Enzyme stores each tape whole and gives
 # the write barrier each reference in it. `barrier` lists what the barrier after the store
-# names, `parent` its parent.
+# names, `parent` its parent, and `guards` the instructions before it that compute what it names.
 const TTP_TYPED_POINTERS = TTP.LLVM.version() < v"17"
 ttp_pointer(pointee, space = 0) =
     (TTP_TYPED_POINTERS ? pointee : "ptr") * (space == 0 ? "" : " addrspace($space)") *
@@ -98,7 +98,7 @@ ttp_pointer(pointee, space = 0) =
 const TTP_OBJECT = ttp_pointer("{}", 10)
 const TTP_ROW = "{ $TTP_OBJECT, i64, $TTP_OBJECT }"
 
-function ttp_row_module(; value = "%value = call $TTP_ROW @callee()", barrier = ["%a", "%b"], parent = "%tape")
+function ttp_row_module(; value = "%value = call $TTP_ROW @callee()", barrier = ["%a", "%b"], parent = "%tape", guards = "")
     task = ttp_pointer(ttp_pointer("{}"))
     slots = TTP_TYPED_POINTERS ? "%slots = bitcast $TTP_OBJECT %tape to $(ttp_pointer(TTP_ROW, 10))" :
         "%slots = getelementptr i8, $TTP_OBJECT %tape, i64 0"
@@ -108,6 +108,7 @@ function ttp_row_module(; value = "%value = call $TTP_ROW @callee()", barrier = 
     declare void @julia.write_barrier($TTP_OBJECT, ...)
     declare $TTP_ROW @callee()
     declare $TTP_OBJECT @object()
+    @nothing = external addrspace(10) global {}
 
     define void @sweep($task %task, i64 %n, $TTP_OBJECT %tag, $TTP_OBJECT %other) {
     entry:
@@ -123,6 +124,7 @@ function ttp_row_module(; value = "%value = call $TTP_ROW @callee()", barrier = 
       store $TTP_ROW %value, $(ttp_pointer(TTP_ROW, 10)) %slot
       %a = extractvalue $TTP_ROW %value, 0
       %b = extractvalue $TTP_ROW %value, 2
+      $guards
       call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT $parent$(isempty(barrier) ? "" : ", ")$names)
       %next = add i64 %i, 1
       %done = icmp eq i64 %next, %n
@@ -165,16 +167,41 @@ end
     @test ttp_row_poolable(ttp_row_module(value = built, barrier = String[]))
 end
 
+# The guard `null_safe_barrier_child!` puts before a barrier: `%g<name>` is `nothing` where
+# `%<ref>` is NULL, else `%<ref>`, tested for NULL with `pred`.
+function ttp_guard(name, ref; pred = "eq")
+    arms = pred == "eq" ? "$TTP_OBJECT @nothing, $TTP_OBJECT %$ref" : "$TTP_OBJECT %$ref, $TTP_OBJECT @nothing"
+    return "%n$name = icmp $pred $TTP_OBJECT %$ref, null\n  %g$name = select i1 %n$name, $arms"
+end
+
+@testset "A barrier names a reference that may be NULL through its guard" begin
+    for pred in ("eq", "ne")
+        guards = ttp_guard("a", "a"; pred) * "\n  " * ttp_guard("b", "b"; pred)
+        @test ttp_row_poolable(ttp_row_module(; guards, barrier = ["%ga", "%gb"]))
+    end
+    # A guard of another reference names that one.
+    guards = ttp_guard("a", "b") * "\n  " * ttp_guard("b", "b")
+    @test !ttp_row_poolable(ttp_row_module(; guards, barrier = ["%ga", "%gb"]))
+    # A select between two references names neither.
+    guards = "%ga = select i1 true, $TTP_OBJECT %a, $TTP_OBJECT %b"
+    @test !ttp_row_poolable(ttp_row_module(; guards, barrier = ["%ga", "%b"]))
+end
+
 mutable struct TTPBuffers
     scratch::Vector{Float64}
     out::Vector{Vector{Float64}}
 end
 
+# Two collections, which leave the caches a forward sweep has allocated so far old and marked.
+@noinline ttp_collect() = (GC.gc(false); GC.gc(false); nothing)
+Enzyme.EnzymeRules.inactive(::typeof(ttp_collect)) = nothing
+
 # Fills and reuses one vector per row; the reverse sweep reads per-row caches of references.
-# With `stop > 0` it throws at that row.
-function ttp_nested!(cache, u, rows, stop = 0)
+# With `stop > 0` it throws at that row, and with `collect` it collects at the first row.
+function ttp_nested!(cache, u, rows, stop = 0, collect = false)
     for i in CartesianIndices(axes(rows))
         i[1] == stop && throw(ArgumentError("row $stop"))
+        collect && i[1] == 1 && ttp_collect()
         row = Base.Broadcast._broadcast_getindex(rows, i)
         bc = Base.Broadcast.instantiate(Base.Broadcast.broadcasted(sin, Base.Broadcast.broadcasted(*, u[1], row)))
         value = axes(cache.scratch) == axes(bc) ? Base.Broadcast.materialize!(cache.scratch, bc) : Base.Broadcast.materialize(bc)
@@ -249,6 +276,45 @@ end
         @test right
         @test bytes >= 128 * sizeof(Ptr{Cvoid})
         @test TTP.tracked_tape_pool_stats().caches == 0
+    finally
+        TTP.tracked_tape_pool_limit!(previous)
+    end
+end
+
+# Buffers whose result array holds no vector yet: every slot is `#undef`.
+ttp_undef_buffers(n) =
+    (TTPBuffers(zeros(3), Vector{Vector{Float64}}(undef, n)), TTPBuffers(zeros(3), Vector{Vector{Float64}}(undef, n)))
+
+@testset "A cache that holds #undef slots is safe once it is old" begin
+    # The forward sweep reads each `#undef` slot (`isassigned`), and its caches keep the NULL it
+    # read. The write barrier after each store into an old and marked cache reads the tag of
+    # what it names, which must not be NULL. A cache from the pool is old and marked after two
+    # collections (snag `tracked-tape-poo-df6ade14`, where this crashed).
+    for n in (4, 128)
+        rows = ttp_rows(fill(3, n))
+        u = [0.7]
+        du = zero(u)
+        for _ in 1:3
+            cache, dcache = ttp_undef_buffers(n)
+            ttp_gradient!(cache, dcache, u, du, rows)
+            @test du[1] ≈ ttp_expected(u, rows)
+            GC.gc(false)
+            GC.gc(false)
+        end
+    end
+    @test TTP.tracked_tape_pool_stats().caches > 0
+
+    # So is a new cache after two collections in its forward sweep, without the pool.
+    previous = TTP.tracked_tape_pool_limit!(0)
+    try
+        for n in (4, 128)
+            rows = ttp_rows(fill(3, n))
+            u = [0.7]
+            du = zero(u)
+            cache, dcache = ttp_undef_buffers(n)
+            Enzyme.autodiff(ReverseWithPrimal, ttp_nested!, Active, Duplicated(cache, dcache), Duplicated(u, du), Const(rows), Const(0), Const(true))
+            @test du[1] ≈ ttp_expected(u, rows)
+        end
     finally
         TTP.tracked_tape_pool_limit!(previous)
     end
