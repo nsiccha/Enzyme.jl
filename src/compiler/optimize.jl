@@ -37,6 +37,18 @@ EnzymeAttributorPass() = ModulePass("enzyme_attributor", enzyme_attributor_pass!
 ReinsertGCMarkerPass() = FunctionPass("reinsert_gcmarker", reinsert_gcmarker_pass!; required = true)
 StashGCAllocTypes() = FunctionPass("stash_gc_alloc_types", stash_gc_alloc_types!)
 RestoreAllocaType() = FunctionPass("restore_alloca_type", restore_alloca_type!)
+StripNonPointerLoadInvariantGroups() =
+    FunctionPass("strip_nonpointer_load_invariant_groups", strip_nonpointer_load_invariant_groups!)
+
+# Every GVN in Enzyme's pipelines is added through this, after
+# `strip_nonpointer_load_invariant_groups!`, which keeps GVN from replacing a load
+# with one it erased (llvm/llvm-project#219885). The pass builder must
+# `register!` `StripNonPointerLoadInvariantGroups()`.
+function add_gvn!(fpm)
+    add!(fpm, StripNonPointerLoadInvariantGroups())
+    add!(fpm, GVNPass())
+    return
+end
 SafeAtomicToRegularStorePass() = FunctionPass("safe_atomic_to_regular_store", safe_atomic_to_regular_store!)
 Addr13NoAliasPass() = ModulePass("addr13_noalias", addr13NoAlias)
 RemoveAlwaysInlineRootsPass() = ModulePass("remove_alwaysinline_roots", remove_alwaysinline_roots!)
@@ -121,6 +133,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         if tti !== nothing
             LLVM.target_transform_info!(pb, tti)
         end
+        register!(pb, StripNonPointerLoadInvariantGroups())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -130,7 +143,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             add!(mpm, CPUFeaturesPass()) # why is this duplicated?
             add!(mpm, GlobalOptPass())
             add!(mpm, FunctionPassManager()) do fpm
-                add!(fpm, GVNPass())
+                add_gvn!(fpm)
             end
         end
         run!(pb, mod, tm)
@@ -150,6 +163,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             registerEnzymeAndPassPipeline!(pb)
             register!(pb, StashGCAllocTypes())
             register!(pb, RestoreAllocaType())
+            register!(pb, StripNonPointerLoadInvariantGroups())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
             add!(pb, AAManager()) do aam
                 add!(aam, ScopedNoAliasAA())
@@ -205,7 +219,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     add!(fpm, AllocOptPass())
                     add!(fpm, RestoreAllocaType())
                     add!(fpm, SROAPass())
-                    add!(fpm, GVNPass())
+                    add_gvn!(fpm)
 
                     # This InstCombine needs to be after GVN
                     # Otherwise it will generate load chains in GPU code...
@@ -263,6 +277,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         if tti !== nothing
             LLVM.target_transform_info!(pb, tti)
         end
+        register!(pb, StripNonPointerLoadInvariantGroups())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -271,7 +286,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         add!(pb, ModulePassManager()) do mpm
             add!(mpm, GlobalOptPass())
             add!(mpm, FunctionPassManager()) do fpm
-                add!(fpm, GVNPass())
+                add_gvn!(fpm)
             end
         end
         run!(pb, mod, tm)
@@ -396,7 +411,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         add!(fpm, SROAPass())
         add!(fpm, InstSimplifyPass())
 
-        add!(fpm, GVNPass())
+        add_gvn!(fpm)
         add!(fpm, MemCpyOptPass())
         add!(fpm, SCCPPass())
 
@@ -465,7 +480,7 @@ function addMachinePasses!(mpm::LLVM.PassManager)
     end
     return add!(mpm, FunctionPassManager()) do fpm
         add!(fpm, DemoteFloat16Pass())
-        add!(fpm, GVNPass())
+        add_gvn!(fpm)
     end
 end
 
@@ -498,7 +513,7 @@ function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bo
         # after GC lowering to let LLVM do some constant propagation on the tags.
         # and remove some unnecessary write barrier checks.
         add!(mpm, FunctionPassManager()) do fpm
-            add!(fpm, GVNPass())
+            add_gvn!(fpm)
             add!(fpm, SCCPPass())
             # Remove dead use of ptls
             add!(fpm, DCEPass())
@@ -710,6 +725,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, SafeAtomicToRegularStorePass())
         register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
+        register!(pb, StripNonPointerLoadInvariantGroups())
         register!(pb, RemoveAlwaysInlineRootsPass())
         register!(pb, RestoreSafepointEffectsPass())
         register!(pb, TapePoolPass())
