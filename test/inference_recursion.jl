@@ -93,3 +93,107 @@ end
     @test recursion_growing_value(Val(1), 3) == 4
     @test recursion_growing_arity(RecursionOuterCell(1.0), 3) == 3
 end
+
+# An ODE adapter packs a right-hand side and its arguments into a parameter
+# vector plus a nested layout, and unpacks them with a recursive `map` inside
+# the right-hand side. Cold Julia 1.10 inference widened the unpacked tuple
+# against `map`'s unspecialized signature, so the right-hand side was called
+# dynamically and the `Vector{Int}` field met active data untyped
+# (EnzymeRuntimeActivityError on registered Enzyme).
+struct RecursionScalarLayout
+    offset::Int
+end
+struct RecursionArrayLayout{N}
+    offset::Int
+    dims::NTuple{N, Int}
+end
+struct RecursionConstantLayout{T}
+    value::T
+end
+
+function recursion_pack!(p, x::AbstractFloat)
+    push!(p, x)
+    return RecursionScalarLayout(length(p))
+end
+function recursion_pack!(p, x::AbstractArray{<:AbstractFloat})
+    offset = length(p)
+    for v in x
+        push!(p, v)
+    end
+    return RecursionArrayLayout(offset, size(x))
+end
+recursion_pack!(p, x::AbstractArray{<:Integer}) = RecursionConstantLayout(copy(x))
+recursion_pack!(p, x::Function) = RecursionConstantLayout(x)
+recursion_pack!(p, x::Tuple) = map(v -> recursion_pack!(p, v), x)
+recursion_pack!(p, x::NamedTuple) = map(v -> recursion_pack!(p, v), x)
+
+recursion_unpack(s::RecursionScalarLayout, p) = p[s.offset]
+function recursion_unpack(s::RecursionArrayLayout, p)
+    return reshape(p[(s.offset + 1):(s.offset + prod(s.dims))], s.dims)
+end
+recursion_unpack(s::RecursionConstantLayout, p) = s.value
+recursion_unpack(s::Tuple, p) = map(v -> recursion_unpack(v, p), s)
+recursion_unpack(s::NamedTuple, p) = map(v -> recursion_unpack(v, p), s)
+
+struct RecursionPackedRHS{S}
+    layout::S
+end
+function (r::RecursionPackedRHS)(du, u, p, s)
+    a, b = p[1], p[2]
+    width = b - a
+    f, args = recursion_unpack(r.layout, p)
+    dy = f(a + s * width, u, args...)
+    for j in eachindex(du)
+        du[j] = width * dy[j]
+    end
+    return nothing
+end
+
+function recursion_decay(t, u, gain, cfg)
+    dy = similar(u)
+    for i in eachindex(u)
+        dy[i] = -gain * cfg.rates[cfg.order[i]] * u[i]
+    end
+    return dy
+end
+
+@noinline function recursion_sample(u, rhs, p, s)
+    d = similar(u)
+    rhs(d, u, p, s)
+    return d
+end
+
+function recursion_packed_loss(u, rates, gain)
+    p = [0.0, 1.4]
+    args = (gain, (rates = rates, order = [2, 1]))
+    rhs = RecursionPackedRHS(recursion_pack!(p, (recursion_decay, args)))
+    d0 = recursion_sample(u, rhs, p, 0.3)
+    d1 = recursion_sample(u, rhs, p, 0.7)
+    return d0[1] + 2 * d0[2] + 3 * d1[1] + 4 * d1[2]
+end
+
+@testset "Recursive map over a nested layout keeps the unpacked types" begin
+    p = [0.0, 1.4]
+    layout = recursion_pack!(p, (recursion_decay, (1.3, (rates = [0.5, 0.8], order = [2, 1]))))
+    # The query Enzyme makes when it compiles: an unoptimized code_typed stays
+    # concrete even without the repair.
+    interp = recursion_fresh_interp()
+    mi = Enzyme.Compiler.my_methodinstance(interp, typeof(recursion_unpack), Tuple{typeof(layout), Vector{Float64}})
+    unpacked = Tuple{typeof(recursion_decay), Tuple{Float64, @NamedTuple{rates::Vector{Float64}, order::Vector{Int}}}}
+    @test Enzyme.Compiler.return_type(interp, mi) === unpacked
+
+    # loss = 1.4 * sum_i w[i] * (-gain * rates[order[i]] * u[i]), w = (4, 6), order = (2, 1)
+    u, rates, gain = [1.0, 2.0], [0.5, 0.8], 1.3
+    du, drates = zero(u), zero(rates)
+    report = Enzyme.derivative_report() do
+        autodiff(Reverse, recursion_packed_loss, Active, Duplicated(u, du), Duplicated(rates, drates), Active(gain))
+    end
+    @test report.value[1][3] ≈ -1.4 * (4 * 0.8 * 1.0 + 6 * 0.5 * 2.0)
+    @test du ≈ [-1.4 * 4 * 1.3 * 0.8, -1.4 * 6 * 1.3 * 0.5]
+    @test drates ≈ [-1.4 * 6 * 1.3 * 2.0, -1.4 * 4 * 1.3 * 1.0]
+    @test u == [1.0, 2.0]
+    @test rates == [0.5, 0.8]
+    for d in report.derivatives
+        @test !any(f -> !f.throw_only && f.kind in (:dynamic_dispatch, :enzyme_runtime_fallback), d.findings)
+    end
+end
