@@ -133,6 +133,38 @@ function restore_alloca_type!(f::LLVM.Function)
     return true
 end
 
+# libEnzyme gives the loads and stores of its caches `!invariant.group`. For a load
+# with that tag, LLVM's MemoryDependenceAnalysis caches the dominating load or store
+# of the same pointer in another block as the value it equals (`NonLocalDefsCache`).
+# When GVN erases an instruction, `MemoryDependenceResults::removeInstruction` drops
+# the cache entries that refer to it only if the instruction is a pointer. An erased
+# load of a non-pointer type (a cached `double`, a loop count) stays cached as the
+# value of a later load of the same slot. GVN then replaces that later load with the
+# erased one: the IR refers to freed memory, and GVN, the verifier or InstCombine
+# crashes (SIGSEGV), or the program computes with freed memory. This is LLVM issue
+# llvm/llvm-project#219885, fixed by llvm/llvm-project#219929 (`a3b12f0c`, 2026-09-08)
+# after LLVM 23 branched. LLVM 15 through 23 and Julia's LLVM forks do not have it.
+#
+# So before each GVN, `strip_nonpointer_load_invariant_groups!` removes the tag from
+# every load whose type is not a pointer. Loads of pointers and all stores keep it:
+# the entries that refer to an erased pointer are dropped, and GVN never erases a
+# store. A later load of a slot is still forwarded the value of a store to that slot.
+const MEMDEP_KEEPS_ERASED_INVARIANT_GROUP_DEFS = LLVM.version().major < 24
+
+function strip_nonpointer_load_invariant_groups!(f::LLVM.Function)::Bool
+    MEMDEP_KEEPS_ERASED_INVARIANT_GROUP_DEFS || return false
+    changed = false
+    for bb in f.blocks, inst in bb.instructions
+        inst isa LLVM.LoadInst || continue
+        inst.value_type isa LLVM.PointerType && continue
+        md = inst.metadata
+        haskey(md, LLVM.MD_invariant_group) || continue
+        delete!(md, LLVM.MD_invariant_group)
+        changed = true
+    end
+    return changed
+end
+
 # Rewrite calls with "jl_roots" to only have the jl_value_t attached and not  { { {} addrspace(10)*, [1 x [2 x i64]], i64, i64 }, [2 x i64] } %unbox110183_replacementA
 function rewrite_ccalls!(mod::LLVM.Module)
     @dispose B = IRBuilder() begin

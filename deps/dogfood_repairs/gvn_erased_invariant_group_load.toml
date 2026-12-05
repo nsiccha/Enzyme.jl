@@ -1,0 +1,2 @@
+summary = "Before each GVN, loads of non-pointer types lose libEnzyme's !invariant.group: LLVM 15 through 23 keep an erased such load cached as the value of a later load of the same cache slot (llvm/llvm-project#219885), so GVN replaced that load with freed memory and a large reverse derivative crashed with SIGSEGV in GVN, the verifier or InstCombine"
+tests = ["test/gvn_erased_invariant_group_load.jl"]
