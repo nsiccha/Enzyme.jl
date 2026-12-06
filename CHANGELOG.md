@@ -7,6 +7,29 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A convergence loop with no computable exit bound starts its standalone
+  reverse caches with sixteen iterations instead of two. libEnzyme build
+  `710a638b` is `dec6550f` plus this change. The initial capacity is limited by
+  the existing 256-byte target, preserves the minimum of two iterations, and
+  grows geometrically afterward. Bounded reservations and packed groups keep
+  their existing policy. A pass that reads the tape (the reverse pass of a
+  split derivative, split forward mode) computes no exit bound, so a cache it
+  makes for itself, such as an inner loop's iteration counts, also takes this
+  start; it reads no primal value and is freed before that pass returns.
+  Ordinary static Enzyme's gamma log-CDF gradients make 5 to 16 allocator
+  calls instead of 11 to 31 in the measured cases, with identical results. A
+  short loop can retain up to fourteen extra iterations of storage per cache
+  until its reverse runs: one million one-iteration calls with two cached
+  values held 298 MB live instead of 74 MB. Zero-iteration calls reserve
+  nothing. The hidden plugin option
+  `-enzyme-unbounded-cache-initial-iterations=0` restores the previous
+  allocation; `Enzyme.has_dogfood_repair(:unbounded_cache_start)` reports the
+  repair. Tests cover zero and short loops, growth past the initial capacity,
+  combined and split derivatives, and Forward over Reverse. The public
+  artifact bindings and library hashes for Julia 1.10 / LLVM 15 and
+  Julia 1.13 / LLVM 20 advance with the declared native build.
+  Build `710a638b` carries the code change of `3bb33a8b`, cut on `fb66e8f3`;
+  a measurement that names `3bb33a8b` ran on that cut.
 - The Reverse derivative of a loop that calls a math function Enzyme differentiates
   itself (`exp`, `log1p`, `tanh`, ...) no longer calls that function's compiled body
   once per element. Enzyme keeps such a call through differentiation and marks the body
