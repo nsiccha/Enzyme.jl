@@ -598,6 +598,8 @@ const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol,
     return nothing, nothing, nothing
 end
 
+include("compiler/known_math_inline.jl")
+
 const JuliaGlobalNameMap = Dict{String, Any}(
     "jl_type_type" => Type,
     "jl_any_type" => Any,
@@ -9331,6 +9333,9 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
             # The code that runs takes its large caches from the pool of large Reverse caches;
             # the bitcode kept above does not (repair `tape_pool`).
             mark_tape_pool!(mod)
+            # It also inlines the Julia bodies of known math functions, which the bitcode
+            # kept above keeps as calls for an outer derivative (repair `known_math_inlined`).
+            inline_known_math!(mod)
             if DumpPrePostOpt[]
                 API.EnzymeDumpModuleRef(mod.ref)
             end

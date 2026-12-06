@@ -82,6 +82,8 @@ function reflect(
     link_julia_values!(mod, meta)
 
     if second_stage
+        # As the code that runs (`_thunk`).
+        inline_known_math!(mod)
         post_optimize!(mod, JIT.get_tm())
     end
 
