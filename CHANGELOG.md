@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The Reverse derivative of a loop that calls a math function Enzyme differentiates
+  itself (`exp`, `log1p`, `tanh`, ...) no longer calls that function's compiled body
+  once per element. Enzyme keeps such a call through differentiation and marks the body
+  `noinline`, and nothing inlined it afterwards, so the loop stayed scalar even where
+  the primal inlined `exp` and vectorized. The code that runs now inlines these bodies
+  after differentiation, without the GC safepoint at their entry, so the reverse loop
+  can vectorize as the primal does; the bitcode kept for an outer derivative keeps the
+  calls. On a `@simd` sum of `max(x, 0) + SLEEFPirates.log1p(exp(-abs(x)))` over 5,000
+  rows (Julia 1.13.1, one thread), the gradient takes 4.5 ns per row instead of 46.3,
+  and value and gradient 6.1 instead of 66.0 (the value takes 1.7). The same sum
+  differentiated with respect to two scalars that every row uses gains little (64.9 to
+  49.4 ns per row): its adjoint sums are not reassociated, so that loop stays scalar.
+  The repair is available as `Enzyme.has_dogfood_repair(:known_math_inlined)`.
 - Derivatives of `x^y` with a `Float64` or `Float32` exponent no longer evaluate the
   power again. The native rule took the base's partial from a second power,
   `y * x^(y - 1)`, and the exponent's from a third, `x^y * log(x)`, and a Reverse pass
