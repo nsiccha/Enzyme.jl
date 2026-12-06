@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Derivatives of `x^y` with a `Float64` or `Float32` exponent no longer evaluate the
+  power again. The native rule took the base's partial from a second power,
+  `y * x^(y - 1)`, and the exponent's from a third, `x^y * log(x)`, and a Reverse pass
+  that needed the value recomputed the power instead of keeping it. Julia's power
+  costs about 15 ns, so a gradient of `lambda^x[i]` summed over 20 rows took 2.3 times
+  the value (760 ns against 323 ns, Julia 1.13.1), and 3.2 times where the reverse pass
+  also needs the power, as in a least-squares loop (1,134 ns against 353 ns). Forward
+  and reverse rules for `^` now evaluate the power once, keep it for the reverse pass,
+  and take the base's partial as `y * (x^y / x)`, one division, wherever the power and
+  the quotient are normal numbers; elsewhere (zero, subnormal, infinite or NaN) they
+  use the native formula, so those cases give what they gave before. The two
+  gradients now take 1.35 and 1.39 times the value. The repair is available as
+  `Enzyme.has_dogfood_repair(:pow_reuses_power)`.
+
 - The first Reverse gradient of a function that calls a function that is not inlined
   on each element of a long tuple of immutable records no longer runs out of memory
   while compiling. Julia passes such a record by reference, as a pointer into the

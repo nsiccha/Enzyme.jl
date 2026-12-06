@@ -148,3 +148,142 @@ end
         end
     end
 end
+
+# x^y with a floating-point exponent: the rules take both partials from the one
+# power they evaluate.
+pow_native_dbase(x, y) = y * x^(y - one(y))
+pow_native_dexp(x, y) = iszero(x) ? zero(x) : x^y * (x < 0 ? oftype(x, NaN) : log(x))
+
+function pow_sum(lambda, x)
+    s = zero(lambda)
+    @inbounds for i in eachindex(x)
+        s += lambda^x[i]
+    end
+    return s
+end
+function pow_sum_explog(lambda, x)
+    l = log(lambda)
+    s = zero(lambda)
+    @inbounds for i in eachindex(x)
+        s += exp(x[i] * l)
+    end
+    return s
+end
+# The power's value is needed again in the reverse pass.
+function pow_lsq(p, x, y)
+    alpha, beta, lambda = p[1], p[2], p[3]
+    s = 0.0
+    @inbounds for i in eachindex(x)
+        s += (y[i] - (alpha - beta * lambda^x[i]))^2
+    end
+    return s
+end
+function pow_lsq_explog(p, x, y)
+    alpha, beta, l = p[1], p[2], log(p[3])
+    s = 0.0
+    @inbounds for i in eachindex(x)
+        s += (y[i] - (alpha - beta * exp(x[i] * l)))^2
+    end
+    return s
+end
+pow_scaled(x, y) = 0.0 * x^y
+function pow_batch!(out, p)
+    out[1] = p[1]^p[2]
+    return nothing
+end
+
+@testset "x^y with a floating-point exponent" begin
+    @testset "rules for $T" for T in (Float32, Float64)
+        @test EnzymeRules.has_frule_from_sig(Tuple{typeof(^), T, T})
+        @test EnzymeRules.has_rrule_from_sig(Tuple{typeof(^), T, T})
+    end
+    @testset "against finite differences" begin
+        for (x, y) in ((0.86, 3.5), (2.0, 0.3), (1.7, -2.25), (-1.5, 3.0), (0.5, 1.0))
+            # The partial in the exponent is NaN at a negative base, where a
+            # finite difference in the exponent throws.
+            @testset for Tx in (Const, Duplicated), Ty in (Const, Duplicated), RT in (Const, Duplicated, DuplicatedNoNeed)
+                x < 0 && Ty === Duplicated && continue
+                test_forward(^, RT, (x, Tx), (y, Ty))
+            end
+            @testset for Tx in (Const, Active), Ty in (Const, Active), RT in (Const, Active)
+                x < 0 && Ty === Active && continue
+                test_reverse(^, RT, (x, Tx), (y, Ty))
+            end
+        end
+        # Float32 finite differences take steps large enough to cross zero near it.
+        test_reverse(^, Active, (2.5f0, Active), (1.5f0, Active); atol = 1.0e-3, rtol = 1.0e-3)
+        test_forward(^, Duplicated, (2.5f0, Duplicated), (1.5f0, Duplicated); atol = 1.0e-3, rtol = 1.0e-3)
+    end
+    @testset "the base's partial reuses the power" begin
+        for T in (Float32, Float64), (x, y) in ((0.86, 3.5), (2.0, 0.3), (1.7, -2.25), (-1.5, 3.0), (3.0, 1.0), (1.0e10, 2.5))
+            x, y = T(x), T(y)
+            z = x^y
+            @test Enzyme._pow_dbase(x, y, z) === y * (z / x)
+            @test autodiff(Reverse, ^, Active(x), Const(y))[1][1] === y * (z / x)
+            @test autodiff(Forward, ^, Duplicated(x, one(T)), Const(y))[1] === y * (z / x)
+            @test isapprox(y * (z / x), pow_native_dbase(big(x), big(y)); rtol = 4 * eps(T))
+            @test autodiff(Reverse, ^, Const(x), Active(y))[1][2] === z * log(abs(x)) || x < 0
+        end
+        # A subnormal base whose power and quotient are normal.
+        x, y = 1.0e-310, 0.5
+        z = x^y
+        @test autodiff(Reverse, ^, Active(x), Const(y))[1][1] === y * (z / x)
+        @test isapprox(y * (z / x), pow_native_dbase(big(x), big(y)); rtol = 4 * eps())
+    end
+    @testset "the native partial where the power or the quotient is not normal" begin
+        # zero, subnormal, overflowing, infinite and NaN powers and quotients
+        edges = (
+            (0.0, 0.5), (0.0, 1.0), (0.0, 2.0), (0.0, 0.0), (-0.0, 3.0), (1.0e-300, 1.5),
+            (1.0e200, 1.6), (Inf, 2.0), (Inf, 0.0), (NaN, 2.0), (NaN, 0.0), (2.0, NaN),
+            (2.0, 1100.0), (2.0, -1100.0), (1.0e-308, -1.0001),
+        )
+        for (x, y) in edges
+            @test isequal(autodiff(Reverse, ^, Active(x), Const(y))[1][1], pow_native_dbase(x, y))
+            @test isequal(autodiff(Forward, ^, Duplicated(x, 1.0), Const(y))[1], pow_native_dbase(x, y))
+            @test isequal(autodiff(Reverse, ^, Const(x), Active(y))[1][2], pow_native_dexp(x, y))
+            @test isequal(autodiff(Forward, ^, Const(x), Duplicated(y, 1.0))[1], pow_native_dexp(x, y))
+        end
+    end
+    @testset "strong zero" begin
+        @test isnan(autodiff(Reverse, pow_scaled, Active(0.0), Const(0.5))[1][1])
+        @test autodiff(Enzyme.set_strong_zero(Reverse), pow_scaled, Active(0.0), Const(0.5))[1][1] === 0.0
+        @test isnan(autodiff(Forward, ^, Duplicated(0.0, 0.0), Const(0.5))[1])
+        @test autodiff(Enzyme.set_strong_zero(Forward), ^, Duplicated(0.0, 0.0), Const(0.5))[1] === 0.0
+    end
+    @testset "a negative base with a non-integer exponent still throws" begin
+        @test_throws DomainError autodiff(Reverse, ^, Active(-2.0), Const(0.5))
+        @test_throws DomainError autodiff(Forward, ^, Duplicated(-2.0, 1.0), Const(0.5))
+        @test_throws DomainError autodiff(Reverse, ^, Const(-2.0), Active(0.5))
+    end
+    @testset "batches" begin
+        p = [0.86, 3.5]
+        dz = pow_native_dbase(p[1], p[2])
+        dy = pow_native_dexp(p[1], p[2])
+        res = autodiff(Forward, ^, BatchDuplicated(p[1], (1.0, 2.0)), BatchDuplicated(p[2], (0.0, 1.0)))[1]
+        @test res[1] ≈ dz
+        @test res[2] ≈ 2dz + dy
+        out = [0.0]
+        dps = ([0.0, 0.0], [0.0, 0.0])
+        autodiff(Reverse, pow_batch!, Const, BatchDuplicated(out, ([1.0], [3.0])), BatchDuplicated(p, dps))
+        @test dps[1] ≈ [dz, dy]
+        @test dps[2] ≈ [3dz, 3dy]
+    end
+    @testset "in a loop" begin
+        x = collect(range(1.0, 31.5; length = 20))
+        lambda = 0.86
+        exact = Float64(sum(big(xi) * big(lambda)^(big(xi) - 1) for xi in x))
+        g = autodiff(Reverse, pow_sum, Active, Active(lambda), Const(x))[1][1]
+        @test isapprox(g, exact; rtol = 8 * eps())
+        @test isapprox(g, autodiff(Reverse, pow_sum_explog, Active, Active(lambda), Const(x))[1][1]; rtol = 8 * eps())
+        @test isapprox(autodiff(Forward, pow_sum, Duplicated(lambda, 1.0), Const(x))[1], exact; rtol = 8 * eps())
+        res = autodiff(ReverseWithPrimal, pow_sum, Active, Active(lambda), Const(x))
+        @test res[2] == pow_sum(lambda, x)
+
+        y = 2.6 .- 0.97 .* lambda .^ x .+ 0.01 .* sin.(x)
+        p = [2.65, 0.97, lambda]
+        g, gexp = zero(p), zero(p)
+        autodiff(Reverse, pow_lsq, Active, Duplicated(p, g), Const(x), Const(y))
+        autodiff(Reverse, pow_lsq_explog, Active, Duplicated(p, gexp), Const(x), Const(y))
+        @test isapprox(g, gexp; rtol = 1.0e-12)
+    end
+end
