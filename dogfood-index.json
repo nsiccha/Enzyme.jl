@@ -10,7 +10,7 @@
     "ref": "main",
     "sha": "1ec10f8b3f9f8c8bf560f169e472f79659ca4b91"
   },
-  "prepared_at": "2026-12-06T10:52:37Z",
+  "prepared_at": "2026-12-06T10:54:42Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -6444,7 +6444,7 @@
           "36739095af778f509b1d2f0845e361a1b91190d9"
         ],
         "commits": [],
-        "why_together": "One commit keeps the possibly aliased broadcast loop out of line on Julia versions with Memory-backed arrays and adds the allocation regression. Julia 1.10 keeps its single preprocessing path. The commit applies to upstream 9560a9e6 without a source conflict; it has not been run there, so whether it alone removes upstream's error is not established."
+        "why_together": "One commit keeps the possibly aliased broadcast loop out of line on Julia versions with Memory-backed arrays and adds the allocation regression. Julia 1.10 keeps its single preprocessing path. Measured as a standalone set on unmodified upstream 1ec10f8b with Enzyme_jll 0.0.312, Julia 1.10.12, 1.12.7 and 1.13.1: on Julia 1.12.7 and 1.13.1 it removes upstream's EnzymeRuntimeActivityError from the four reproducer cases, but one testset of broadcast_unalias_allocations.jl, \"A broadcast reads its overlapping view before overwriting it\", still raises EnzymeRuntimeActivityError (36 passes and 1 error; upstream 2 errors of 2). The set also needs the fork's separate repair for an overlapping view, so no fix-set branch is published. On Julia 1.10.12 upstream has no defect here: both testsets pass on upstream and on the set (40 of 40), at 0 bytes."
       },
       "depends_on": [],
       "requires": [],
@@ -6589,7 +6589,7 @@
           "5c36e934e554839655e351a526daee9f52e9df6d"
         ],
         "commits": [],
-        "why_together": "One commit keeps the factorization in fields of concrete types, one per structure the solve can pick, and adds the dispatch regression. It edits the rule as the dense-solve view change left it."
+        "why_together": "One commit keeps the factorization in fields of concrete types, one per structure the solve can pick, and adds the dispatch regression. It edits the rule as the dense-solve view change left it. Measured as a standalone set on unmodified upstream 1ec10f8b with Enzyme_jll 0.0.312, Julia 1.10.12, 1.12.7 and 1.13.1 (with the dense-solve-views commit below it): the solves are right and dense_solve_views.jl passes 19 of 19, but the set's own dense_solve_dispatch.jl gives 12 passes and 7 errors on every version, all UndefVarError: derivative_report. A set whose regression file passes on upstream also needs the derivative report (topic derivative-report, fork commit bccbfbcb) with the findings added by ac07b121 and bda7fa08, so no fix-set branch is published."
       },
       "depends_on": [
         "dense-solve-views"
@@ -6659,7 +6659,7 @@
           "d52cedba63a64448e20ec31afc11ef98f30ce707"
         ],
         "commits": [],
-        "why_together": "The first commit asserts the key's type on every read of the table and inlines every insertion. The second adds the case that showed it in a model: a branch between an empty and a filled fresh Vector{NTuple{3, Float64}}."
+        "why_together": "The first commit asserts the key's type on every read of the table and inlines every insertion. The second adds the case that showed it in a model: a branch between an empty and a filled fresh Vector{NTuple{3, Float64}}. Measured as a standalone set on unmodified upstream 1ec10f8b with Enzyme_jll 0.0.312, Julia 1.10.12, 1.12.7 and 1.13.1: make_zero keeps no call dispatched at run time, and make_zero.jl and rules/make_zero pass, but the set's own nested_array_zero_shadow.jl has 7 errors (8 on Julia 1.10.12), all UndefVarError: derivative_report. A set whose regression file passes on upstream also needs the derivative report (topic derivative-report, fork commit bccbfbcb) with the findings added by ac07b121 and bda7fa08, so no fix-set branch is published."
       },
       "depends_on": [],
       "requires": [],
