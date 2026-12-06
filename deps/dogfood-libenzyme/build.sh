@@ -31,6 +31,15 @@
 # exit status: 0 after BUILD_OK, which needs every requested target built and installed and the
 # lit16 gate passed; 1 after BUILD_FAIL; 2 for a missing/dirty source or invalid debug mode.
 # The build host runs an installed copy of this file as <D>/build.sh; this file is its source.
+#
+# Compile trees under the shared root (~/.local/state/kb-agents/libenzyme-dogfood, full-debug
+# included) are left read-only once their target's build and lit runs finish, and made writable
+# again before cmake reconfigures them. A stray compile into a finished tree then fails with
+# "Permission denied" instead of leaving an object that a later build of the same tree, or a
+# diagnostic relink, links without notice (snag shared-libenzyme-773561d8). A lane-private
+# KB_DOGFOOD_ROOT keeps writable trees. To delete a shared tree by hand, chmod -R u+w it first
+# (the fleet sweep does). To try a changed source against a finished tree, use relink.py beside
+# this file: it reads the tree and writes only to a scratch directory.
 set -o pipefail
 published_root=$HOME/.local/state/kb-agents/libenzyme-dogfood
 D=${KB_DOGFOOD_ROOT:-$published_root}
@@ -105,8 +114,21 @@ lit_failed() {
   grep -E '^  Enzyme :: ' "$1" | sed 's/^  //' | LC_ALL=C sort
 }
 
+# Seal finished trees in the shared root (see the header); `sealing` names the tree this run is
+# building, sealed when the next target starts or after the last one, whichever path it left by.
+case "$(realpath -m "$build_root")/" in
+  "$(realpath -m "$published_root")"/*) seal=1;;
+  *) seal=0;;
+esac
+seal_tree() {
+  [ "$seal" = 1 ] && [ -n "$1" ] && [ -d "$1" ] || return 0
+  chmod -R a-w "$1/" || { echo "seal FAILED: $1 is still writable"; fail=1; }
+}
+
 fail=0
+sealing=
 for w in $WHAT; do
+  seal_tree "$sealing"; sealing=
   B=$build_root/build/$SHA-$w
   case $w in
     lib15) LL=$LLVM15; FLAGS="-DENZYME_EXTERNAL_SHARED_LIB=ON"; T="Enzyme-15 EnzymeBCLoad-15"; V=15; H=;;
@@ -119,6 +141,10 @@ for w in $WHAT; do
     *) echo "unknown target $w"; fail=1; continue;;
   esac
   [ -d $LL/lib/cmake/llvm ] || { echo "missing LLVM cmake directory for $w: $LL/lib/cmake/llvm"; fail=1; continue; }
+  if [ -d "$B" ]; then
+    chmod -R u+w "$B/" || { echo "cannot make $B writable for $w"; fail=1; continue; }
+  fi
+  sealing=$B
   echo "== $w ($T) $(date +%T)"
   cmake -DLLVM_DIR=$LL/lib/cmake/llvm "${cmake_flags[@]}" -DENZYME_ENABLE_BENCHMARKS=OFF $FLAGS -B$B -S$SRC > $B.cmake.log 2>&1 || { echo "cmake FAILED $w"; tail -20 $B.cmake.log; fail=1; continue; }
   if [ -n "$H" ]; then  # a source older than a helper's tests does not define that helper
@@ -181,5 +207,6 @@ for w in $WHAT; do
       ;;
   esac
 done
+seal_tree "$sealing"
 [ $fail -eq 0 ] && echo BUILD_OK || echo BUILD_FAIL
 exit $fail
