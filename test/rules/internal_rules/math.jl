@@ -1,5 +1,6 @@
 using Enzyme
 using EnzymeTestUtils
+import FiniteDifferences
 import Random
 using Test
 
@@ -210,9 +211,15 @@ end
                 test_reverse(^, RT, (x, Tx), (y, Ty))
             end
         end
-        # Float32 finite differences take steps large enough to cross zero near it.
-        test_reverse(^, Active, (2.5f0, Active), (1.5f0, Active); atol = 1.0e-3, rtol = 1.0e-3)
-        test_forward(^, Duplicated, (2.5f0, Duplicated), (1.5f0, Duplicated); atol = 1.0e-3, rtol = 1.0e-3)
+        # Float32 finite differences take large steps, and the forward check moves the
+        # base by the step times a random tangent of up to 9, out of the power's domain.
+        # Bound the step and give small tangents, so the base stays above 2.25.
+        fdm = FiniteDifferences.central_fdm(5, 1; max_range = 0.5)
+        test_reverse(^, Active, (2.5f0, Active), (1.5f0, Active); fdm, atol = 1.0e-3, rtol = 1.0e-3)
+        test_forward(
+            ^, Duplicated, Duplicated(2.5f0, 0.5f0), Duplicated(1.5f0, 0.5f0);
+            fdm, atol = 1.0e-3, rtol = 1.0e-3,
+        )
     end
     @testset "the base's partial reuses the power" begin
         for T in (Float32, Float64), (x, y) in ((0.86, 3.5), (2.0, 0.3), (1.7, -2.25), (-1.5, 3.0), (3.0, 1.0), (1.0e10, 2.5))
