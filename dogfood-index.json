@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "93fe0bcacfa29887beca6503240aa202398f5edb"
+    "sha": "d03d05206bb7753cf74256286dc9c26ff7b353d6"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1ec10f8b3f9f8c8bf560f169e472f79659ca4b91"
   },
-  "prepared_at": "2026-12-05T07:50:22Z",
+  "prepared_at": "2026-12-06T10:52:37Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -3647,7 +3647,7 @@
       ],
       "fix": {
         "commits": [],
-        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone.",
+        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone. Measured on 2026-12-05 and 2026-12-06 on dogfood 54d62782 with upstream #4113's form of `abs_typeof` in place of the fork's typing of a call's returned value: the integer-array example and its 15 variants give the same results as with the fork's typing on Julia 1.10.12, 1.12.7 and 1.13.1, and so does unmodified upstream 1ec10f8b. `test/fresh_data_merge.jl` does not: on Julia 1.10.12, 822 of its checks pass and 3 testsets error under default and forced bounds checks (852 of 852 pass with the fork's typing). There the array that a gather `b[r]` returns from a call Julia does not inline is selected against active data, and static Reverse raises `EnzymeRuntimeActivityError`. The fork keeps its typing for that case. On Julia 1.12.7 and 1.13.1 the twelve files that exercise this code give the same counts with either form under default bounds checks (`fresh_data_merge.jl` 846 of 846 on 1.12.7).",
         "originals": [
           "de5bc5a6a299c5f4c256a945158349e65cc206b1",
           "afa716866723a75b8ae13c5fb66c1b346fcbcb07",
@@ -6511,12 +6511,58 @@
         "originals": [
           "f94b9a92aaca181c0c2013fdbb70bc286ea4b7bc"
         ],
-        "commits": [],
-        "why_together": "One commit applies the dense-solve pullback to strided vector views, accumulating into the parent's shadow, and gives a rectangular real system the least-squares or minimum-norm derivative, with the regression file."
+        "commits": [
+          {
+            "sha": "2fac3e49513a66d25cc4b3921b1f525df61b179f",
+            "title": "Differentiate dense real solves with strided right-hand-side views",
+            "original": [
+              "f94b9a92aaca181c0c2013fdbb70bc286ea4b7bc"
+            ]
+          }
+        ],
+        "why_together": "One commit applies the dense-solve pullback to strided vector views, accumulating into the parent's shadow, and gives a rectangular real system the least-squares or minimum-norm derivative, with the regression file.",
+        "branch": "rebase/dense-solve-views"
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "1ec10f8b3f9f8c8bf560f169e472f79659ca4b91",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "Enzyme_jll 0.0.312+0",
+          "tests": [
+            "test/rules/internal_rules/dense_solve_views.jl",
+            "test/rules/internal_rules/linear_algebra_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "Upstream 1ec10f8b with the commits of rebase/dense-solve-views (2fac3e49) and the registered Enzyme_jll 0.0.312+0, each file in a process of its own on x86-64 Linux. test/rules/internal_rules/dense_solve_views.jl: 19 of 19 passed; test/rules/internal_rules/linear_algebra_rules.jl: 6010 of 6010 passed."
+        },
+        {
+          "base": "1ec10f8b3f9f8c8bf560f169e472f79659ca4b91",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "Enzyme_jll 0.0.312+0",
+          "tests": [
+            "test/rules/internal_rules/dense_solve_views.jl",
+            "test/rules/internal_rules/linear_algebra_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "Upstream 1ec10f8b with the commits of rebase/dense-solve-views (2fac3e49) and the registered Enzyme_jll 0.0.312+0, each file in a process of its own on x86-64 Linux. test/rules/internal_rules/dense_solve_views.jl: 19 of 19 passed; test/rules/internal_rules/linear_algebra_rules.jl: 6010 of 6010 passed."
+        },
+        {
+          "base": "1ec10f8b3f9f8c8bf560f169e472f79659ca4b91",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "Enzyme_jll 0.0.312+0",
+          "tests": [
+            "test/rules/internal_rules/dense_solve_views.jl",
+            "test/rules/internal_rules/linear_algebra_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "Upstream 1ec10f8b with the commits of rebase/dense-solve-views (2fac3e49) and the registered Enzyme_jll 0.0.312+0, each file in a process of its own on x86-64 Linux. test/rules/internal_rules/dense_solve_views.jl: 19 of 19 passed; test/rules/internal_rules/linear_algebra_rules.jl: 6010 of 6010 passed."
+        }
+      ]
     },
     {
       "id": "typed-dense-solve-cache",
@@ -7245,7 +7291,80 @@
         "mixed-return-active"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/mixedrrule.jl",
+            "test/deepcopy_reverse_activities.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/mixedrrule.jl: 12 of 12 passed; test/deepcopy_reverse_activities.jl: 1350 of 1350 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/mixedrrule.jl",
+            "test/deepcopy_reverse_activities.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/mixedrrule.jl: 12 of 12 passed; test/deepcopy_reverse_activities.jl: 1350 of 1350 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/mixedrrule.jl",
+            "test/deepcopy_reverse_activities.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/mixedrrule.jl: 12 of 12 passed; test/deepcopy_reverse_activities.jl: 1376 of 1376 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/mixedrrule.jl",
+            "test/deepcopy_reverse_activities.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/mixedrrule.jl: 12 of 12 passed; test/deepcopy_reverse_activities.jl: 1376 of 1376 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/mixedrrule.jl",
+            "test/deepcopy_reverse_activities.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/mixedrrule.jl: 12 of 12 passed; test/deepcopy_reverse_activities.jl: 1376 of 1376 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/mixedrrule.jl",
+            "test/deepcopy_reverse_activities.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/mixedrrule.jl: 12 of 12 passed; test/deepcopy_reverse_activities.jl: 1376 of 1376 passed."
+        }
+      ]
     },
     {
       "id": "branch-union-payloads",
@@ -7273,7 +7392,74 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/branch_union_payloads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/branch_union_payloads.jl: 324 of 324 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/branch_union_payloads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/branch_union_payloads.jl: 324 of 324 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/branch_union_payloads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/branch_union_payloads.jl: 312 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/branch_union_payloads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/branch_union_payloads.jl: 299 passed and 2 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/branch_union_payloads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/branch_union_payloads.jl: 312 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/branch_union_payloads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/branch_union_payloads.jl: 312 passed and 1 are pinned broken."
+        }
+      ]
     },
     {
       "id": "callable-rule-return-buffer",
@@ -7305,7 +7491,74 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/rules/callable_return_buffer.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/callable_return_buffer.jl: 62 of 62 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/rules/callable_return_buffer.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/callable_return_buffer.jl: 62 of 62 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/rules/callable_return_buffer.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/callable_return_buffer.jl: 62 of 62 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/rules/callable_return_buffer.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/callable_return_buffer.jl: 62 of 62 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/rules/callable_return_buffer.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/callable_return_buffer.jl: 62 of 62 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/rules/callable_return_buffer.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/callable_return_buffer.jl: 62 of 62 passed."
+        }
+      ]
     },
     {
       "id": "cholesky-inverse",
@@ -7331,13 +7584,80 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/rules/internal_rules/cholesky_inverse.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/internal_rules/cholesky_inverse.jl: 679 of 679 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/rules/internal_rules/cholesky_inverse.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/internal_rules/cholesky_inverse.jl: 679 of 679 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/rules/internal_rules/cholesky_inverse.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/internal_rules/cholesky_inverse.jl: 679 of 679 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/rules/internal_rules/cholesky_inverse.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/internal_rules/cholesky_inverse.jl: 679 of 679 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/rules/internal_rules/cholesky_inverse.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/internal_rules/cholesky_inverse.jl: 679 of 679 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/rules/internal_rules/cholesky_inverse.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/internal_rules/cholesky_inverse.jl: 679 of 679 passed."
+        }
+      ]
     },
     {
       "id": "constant-aggregate-argument",
       "role": "fix",
       "title": "A constant tuple of arrays that Julia passes inline to a dynamically called constructor raises EnzymeRuntimeActivityError",
-      "summary": "When a constant tuple of arrays reaches a dynamically called constructor inline and is stored into an active result, the zero shadow of the stored value had no source. The fork copies the whole constant value once per batch lane as its zero shadow, keeping repeated references within the copy and leaving the constant input unchanged. The source-load case in the fork's precompile test (a filtered tuple captured by a differentiated closure) failed on the fork on Julia 1.10 before the repair; unmodified upstream passed that same case. Whether upstream fails other shapes of this has not been measured.",
+      "summary": "When a constant tuple of arrays reaches a dynamically called constructor inline and is stored into an active result, the zero shadow of the stored value had no source. The fork copies the whole constant value once per batch lane as its zero shadow, keeping repeated references within the copy and leaving the constant input unchanged. The source-load case in the fork's precompile test (a filtered tuple captured by a differentiated closure) failed on the fork on Julia 1.10 before the repair; unmodified upstream passed that same case. Measured against the fork at 54d62782: on unmodified upstream 1ec10f8b both cases of the fork's regression file (split mode on the constructor, and a constructor dispatched at run time inside a Reverse gradient) raise EnzymeRuntimeActivityError on Julia 1.10.12, 1.12.7 and 1.13.1. Upstream has no zero shadow for constant argument data stored into active memory at all, so this shows that broader limitation; the fork's repair extends its zero shadows for constant arguments to an inline aggregate.",
       "repairs": [
         {
           "id": "constant_aggregate_argument",
@@ -7357,13 +7677,86 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/constant_aggregate_argument.jl",
+            "test/precompile.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/constant_aggregate_argument.jl: 44 of 44 passed; test/precompile.jl: 257 of 257 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/constant_aggregate_argument.jl",
+            "test/precompile.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/constant_aggregate_argument.jl: 44 of 44 passed; test/precompile.jl: 257 of 257 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/constant_aggregate_argument.jl",
+            "test/precompile.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/constant_aggregate_argument.jl: 44 of 44 passed; test/precompile.jl: 257 of 257 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/constant_aggregate_argument.jl",
+            "test/precompile.jl"
+          ],
+          "result": "failed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/constant_aggregate_argument.jl: 44 of 44 passed; test/precompile.jl: did not pass (Pass 252, Fail 5, Total 257)."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/constant_aggregate_argument.jl",
+            "test/precompile.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/constant_aggregate_argument.jl: 44 of 44 passed; test/precompile.jl: 256 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/constant_aggregate_argument.jl",
+            "test/precompile.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/constant_aggregate_argument.jl: 44 of 44 passed; test/precompile.jl: 256 passed and 1 are pinned broken."
+        }
+      ]
     },
     {
       "id": "constant-field-blas-reads",
-      "role": "fix",
+      "role": "regression",
       "title": "Julia 1.10: static Reverse copies Const operands that a vararg method hands to BLAS through GC.@preserve and pointer",
-      "summary": "A vararg method that keeps its argument tuple on the stack reads its Const operands and seed back from it and hands them to BLAS (dot, matrix-vector products) through GC.@preserve and pointer. The fork's proof that a Const field needs no shadow treated three of those uses as possibly meeting active data, so static Reverse made a zero-filled copy of each operand per call. None can: gc_preserve_begin only roots, pointer_from_objref is the object's own address, and a nocapture readonly argument of a BLAS routine libEnzyme differentiates is only read. Per the commit, registered Enzyme raises EnzymeRuntimeActivityError on this shape.",
+      "summary": "A vararg method that keeps its argument tuple on the stack reads its Const operands and seed back from it and hands them to BLAS (dot, matrix-vector products) through GC.@preserve and pointer. The fork's proof that a Const field needs no shadow treated three of those uses as possibly meeting active data, so static Reverse made a zero-filled copy of each operand per call. None can: gc_preserve_begin only roots, pointer_from_objref is the object's own address, and a nocapture readonly argument of a BLAS routine libEnzyme differentiates is only read. The copy is a cost of the fork's own constant-field proof and zero shadows for constant data, which upstream does not have. Measured against the fork at 54d62782: unmodified upstream 1ec10f8b raises EnzymeRuntimeActivityError for this shape on Julia 1.10.12 and gives the right gradient on 1.12.7 and 1.13.1, with the same allocation as the fork (3,201,040 bytes per gradient at n = 40,000).",
       "repairs": [
         {
           "id": "constant_field_blas_reads",
@@ -7385,13 +7778,80 @@
         "byref-const-field-shadow"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/const_slot_blas.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/const_slot_blas.jl: 9 of 9 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/const_slot_blas.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/const_slot_blas.jl: 9 of 9 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/const_slot_blas.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/const_slot_blas.jl: 9 of 9 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/const_slot_blas.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/const_slot_blas.jl: 9 of 9 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/const_slot_blas.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/const_slot_blas.jl: 9 of 9 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/const_slot_blas.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/const_slot_blas.jl: 9 of 9 passed."
+        }
+      ]
     },
     {
       "id": "gvn-invariant-group-loads",
       "role": "fix",
       "title": "A large Reverse derivative crashes with SIGSEGV in GVN, InstCombine or the verifier: GVN reuses an erased invariant.group load",
-      "summary": "libEnzyme tags the loads and stores of its caches with !invariant.group. When GVN erases such a load of a non-pointer type, LLVM 15 through 23 keep it in MemoryDependenceAnalysis's cache (llvm/llvm-project#219885, fixed after LLVM 23 branched), and GVN later replaces another load with the freed one. The reverse derivative of an 80-statement broadcast chain crashed in the post-AD pipeline on Julia 1.13.1. The fork strips the tag from non-pointer loads before every GVN of Enzyme's pipelines. Upstream issues #4074 and #4153 report crashes in the post-AD GVN around invariant.group loads; whether they share this cause has not been checked.",
+      "summary": "libEnzyme tags the loads and stores of its caches with !invariant.group. When GVN erases such a load of a non-pointer type, LLVM 15 through 23 keep it in MemoryDependenceAnalysis's cache (llvm/llvm-project#219885, fixed after LLVM 23 branched), and GVN later replaces another load with the freed one. The reverse derivative of an 80-statement broadcast chain crashed in the post-AD pipeline on Julia 1.13.1. The fork strips the tag from non-pointer loads before every GVN of Enzyme's pipelines. Upstream issue #4074 reports this crash. Measured against the fork at 54d62782: the issue's reduced IR crashes in upstream's Enzyme GVN step and passes the fork's on Julia 1.10.12, 1.12.7 and 1.13.1 (its full example was not run). On Julia 1.12.7 a 24-statement broadcast chain segfaults on upstream and gives the right gradient on the fork; on 1.13.1 that chain timed out after 600 s on both. Issue #4153's reduced IR crashes on both builds on Julia 1.13.1, so this repair does not fix it.",
       "repairs": [
         {
           "id": "gvn_erased_invariant_group_load",
@@ -7404,7 +7864,7 @@
       "upstream_refs": [
         {
           "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4074",
-          "relation": "related"
+          "relation": "reports"
         },
         {
           "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4153",
@@ -7426,13 +7886,80 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/gvn_erased_invariant_group_load.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/gvn_erased_invariant_group_load.jl: 90 of 90 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/gvn_erased_invariant_group_load.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/gvn_erased_invariant_group_load.jl: 90 of 90 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/gvn_erased_invariant_group_load.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/gvn_erased_invariant_group_load.jl: 90 of 90 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/gvn_erased_invariant_group_load.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/gvn_erased_invariant_group_load.jl: 90 of 90 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/gvn_erased_invariant_group_load.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/gvn_erased_invariant_group_load.jl: 90 of 90 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/gvn_erased_invariant_group_load.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/gvn_erased_invariant_group_load.jl: 90 of 90 passed."
+        }
+      ]
     },
     {
       "id": "inactive-call-constant-fields",
-      "role": "fix",
+      "role": "regression",
       "title": "Static Reverse copies a Const array whose pointer also reaches a call marked inactive",
-      "summary": "The fork's constant-field proof dropped a field whose loaded pointer was passed to any call outside the module, so a Const array read back from a stack slot and passed to a function with an EnzymeRules.inactive rule got a zero-filled copy on every call. A call to a function or call site marked enzyme_inactive, with the pointer only in nocapture argument positions, reads and writes no shadow and keeps no pointer, so the fork now counts it as a safe use.",
+      "summary": "The fork's constant-field proof dropped a field whose loaded pointer was passed to any call outside the module, so a Const array read back from a stack slot and passed to a function with an EnzymeRules.inactive rule got a zero-filled copy on every call. A call to a function or call site marked enzyme_inactive, with the pointer only in nocapture argument positions, reads and writes no shadow and keeps no pointer, so the fork now counts it as a safe use. The copy is a cost of the fork's own constant-field proof, which upstream does not have. Measured against the fork at 54d62782: unmodified upstream 1ec10f8b raises EnzymeRuntimeActivityError for the callable with and without the inactive call on Julia 1.10.12, 1.12.7 and 1.13.1; the fork returns the gradient with 96 bytes per call.",
       "repairs": [
         {
           "id": "inactive_call_constant_fields",
@@ -7454,13 +7981,80 @@
         "byref-const-field-shadow"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/inactive_call_constant_fields.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/inactive_call_constant_fields.jl: 83 of 83 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/inactive_call_constant_fields.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/inactive_call_constant_fields.jl: 83 of 83 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/inactive_call_constant_fields.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/inactive_call_constant_fields.jl: 83 of 83 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/inactive_call_constant_fields.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/inactive_call_constant_fields.jl: 83 of 83 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/inactive_call_constant_fields.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/inactive_call_constant_fields.jl: 83 of 83 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/inactive_call_constant_fields.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/inactive_call_constant_fields.jl: 83 of 83 passed."
+        }
+      ]
     },
     {
       "id": "mixed-record-loads",
       "role": "fix",
       "title": "Julia 1.10: Reverse returns zero without an error through a copy of a record holding a Float16 or Float32 and an array",
-      "summary": "Julia 1.10 emits the copy of a whole record argument into a result as one load of the LLVM struct, and libEnzyme's reverse pass did not carry that load's adjoint back to the memory it read when the record holds a Float16 or Float32 value beside a reference. Everything upstream of such a copy got a zero derivative. A broadcast of non-const globals has this shape: `(A .+ t .* D)[2, 1]` nests the inner Broadcasted whole in the outer one. The fork splits such loads field by field before reverse differentiation, as Julia emits a field-wise copy. Julia 1.12 and 1.13 were not affected by the reported shapes.",
+      "summary": "Julia 1.10 emits the copy of a whole record argument into a result as one load of the LLVM struct, and libEnzyme's reverse pass did not carry that load's adjoint back to the memory it read when the record holds a Float16 or Float32 value beside a reference. Everything upstream of such a copy got a zero derivative. A broadcast of non-const globals has this shape: `(A .+ t .* D)[2, 1]` nests the inner Broadcasted whole in the outer one. The fork splits such loads field by field before reverse differentiation, as Julia emits a field-wise copy. On the fork, Julia 1.12 and 1.13 did not return the zero for the reported shapes. Measured against the fork at 54d62782: unmodified upstream 1ec10f8b stops earlier with EnzymeRuntimeActivityError in Reverse and Forward, for the record copy on Julia 1.10.12 and for the broadcast on 1.10.12, 1.12.7 and 1.13.1; the record copy is right on upstream on 1.12.7 and 1.13.1. The fork returns 1 in every measured case.",
       "repairs": [
         {
           "id": "mixed_record_loads",
@@ -7482,13 +8076,80 @@
         "mixed-record-merges"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/record_loads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/record_loads.jl: 81 of 81 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/record_loads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/record_loads.jl: 81 of 81 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/record_loads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/record_loads.jl: 75 passed and 6 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/record_loads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/record_loads.jl: 75 passed and 6 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/record_loads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/record_loads.jl: 75 passed and 6 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/record_loads.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/record_loads.jl: 75 passed and 6 are pinned broken."
+        }
+      ]
     },
     {
       "id": "opaque-closures",
       "role": "fix",
       "title": "Julia 1.10: differentiating an opaque closure raises jl_call calling convention not implemented",
-      "summary": "Forward and Reverse through Base.Experimental.@opaque raised `jl_call calling convention not implemented ... jl_new_opaque_closure_jlcall`; RuntimeGeneratedFunctions turns every closure, generator and comprehension of a generated body into one. On Julia 1.10 the fork differentiates a closure's construction, by the runtime or in place, and calls into it, including closures it captures. From Julia 1.11 an opaque closure's method has primary_world == typemax(UInt); with that worked around on Julia 1.12, static Reverse returned zero derivatives for captured values in several cases, so the fork keeps the rules off from Julia 1.11 and differentiating a closure fails there as on upstream. Upstream issue #3551 (closed) reported the Julia 1.12 failure, and open pull request #3588 differentiates calls through an opaque closure's specptr.",
+      "summary": "Forward and Reverse through Base.Experimental.@opaque raised `jl_call calling convention not implemented ... jl_new_opaque_closure_jlcall`; RuntimeGeneratedFunctions turns every closure, generator and comprehension of a generated body into one. On Julia 1.10 the fork differentiates a closure's construction, by the runtime or in place, and calls into it, including closures it captures. From Julia 1.11 an opaque closure's method has primary_world == typemax(UInt); with that worked around on Julia 1.12, static Reverse returned zero derivatives for captured values in several cases, so the fork keeps the rules off from Julia 1.11 and differentiating a closure fails there as on upstream. Upstream issue #3551 (closed) reported the Julia 1.12 failure, and open pull request #3588 differentiates calls through an opaque closure's specptr. Measured against the fork at 54d62782: the example of #3551 and a captured-array example from its discussion fail on unmodified upstream 1ec10f8b on Julia 1.10.12, 1.12.7 and 1.13.1 and pass on the fork on Julia 1.10.12 only; its constant-closure example returns ((0.0,),) without an error on upstream and raises EnzymeNoDerivativeError on the fork on all three versions, where ((3.0,),) is right.",
       "repairs": [
         {
           "id": "opaque_closures",
@@ -7519,7 +8180,74 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/opaque_closures.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/opaque_closures.jl: 56 of 56 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/opaque_closures.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/opaque_closures.jl: 56 of 56 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/opaque_closures.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/opaque_closures.jl: 17 of 17 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/opaque_closures.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/opaque_closures.jl: 17 of 17 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/opaque_closures.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/opaque_closures.jl: 17 of 17 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/opaque_closures.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/opaque_closures.jl: 17 of 17 passed."
+        }
+      ]
     },
     {
       "id": "unionall-return-values",
@@ -7547,7 +8275,74 @@
         "opaque-closures"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/unionall_return.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unionall_return.jl: 9 of 9 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/unionall_return.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unionall_return.jl: 9 of 9 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/unionall_return.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unionall_return.jl: 9 of 9 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/unionall_return.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unionall_return.jl: 9 of 9 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/unionall_return.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unionall_return.jl: 9 of 9 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/unionall_return.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unionall_return.jl: 9 of 9 passed."
+        }
+      ]
     },
     {
       "id": "pmap-task-join",
@@ -7574,13 +8369,80 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/pmap_lifecycle.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/pmap_lifecycle.jl: 10 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/pmap_lifecycle.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/pmap_lifecycle.jl: 10 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/pmap_lifecycle.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/pmap_lifecycle.jl: 10 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/pmap_lifecycle.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/pmap_lifecycle.jl: 10 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/pmap_lifecycle.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/pmap_lifecycle.jl: 10 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/pmap_lifecycle.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/pmap_lifecycle.jl: 10 passed and 1 are pinned broken."
+        }
+      ]
     },
     {
       "id": "readonly-callee-copies",
       "role": "fix",
-      "title": "Julia 1.10: a callable that multiplies by a held matrix twice raises EnzymeMutabilityException at gemv!",
-      "summary": "An unannotated callable with `z = h.A * u; ...; h.A' * w` raised EnzymeMutabilityException at LinearAlgebra's gemv!, which then has two call sites. The readonly walk of gemv!'s body stopped at the julia.write_barrier after the boxing of the sizes in its DimensionMismatch message, a write on an error path neither call takes. The fork skips write barriers in the walk (the store before one is judged on its own), and gives a call to a callee with several call sites that may write its own copy, so the throw sits on the writing path only.",
+      "title": "A callable that multiplies by a held matrix twice raises EnzymeMutabilityException",
+      "summary": "An unannotated callable with `z = h.A * u; ...; h.A' * w` raised EnzymeMutabilityException at LinearAlgebra's gemv!, which then has two call sites. The readonly walk of gemv!'s body stopped at the julia.write_barrier after the boxing of the sizes in its DimensionMismatch message, a write on an error path neither call takes. The fork skips write barriers in the walk (the store before one is judged on its own), and gives a call to a callee with several call sites that may write its own copy, so the throw sits on the writing path only. Measured against the fork at 54d62782: unmodified upstream 1ec10f8b raises EnzymeMutabilityException on Julia 1.10.12, 1.12.7 and 1.13.1 for a non-inlined callee with three call sites that writes the held vector only for |x| > 1e300 (its readonly check walks a callee only when it has one call site), and also for one and for two products with a held matrix. The fork returns the same gradients as with Const annotations, and still raises when the write is reached.",
       "repairs": [
         {
           "id": "readonly_callee_copies",
@@ -7601,13 +8463,86 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/readonly_blas.jl",
+            "test/readonly_argument.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/readonly_blas.jl: 48 of 48 passed; test/readonly_argument.jl: 177 of 177 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/readonly_blas.jl",
+            "test/readonly_argument.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/readonly_blas.jl: 48 of 48 passed; test/readonly_argument.jl: 177 of 177 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/readonly_blas.jl",
+            "test/readonly_argument.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/readonly_blas.jl: 48 of 48 passed; test/readonly_argument.jl: 177 of 177 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/readonly_blas.jl",
+            "test/readonly_argument.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/readonly_blas.jl: 48 of 48 passed; test/readonly_argument.jl: 177 of 177 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/readonly_blas.jl",
+            "test/readonly_argument.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/readonly_blas.jl: 48 of 48 passed; test/readonly_argument.jl: 177 of 177 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/readonly_blas.jl",
+            "test/readonly_argument.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/readonly_blas.jl: 48 of 48 passed; test/readonly_argument.jl: 177 of 177 passed."
+        }
+      ]
     },
     {
       "id": "return-type-results",
       "role": "fix",
       "title": "A run-time return_type result joined with a dynamic call's result raises EnzymeRuntimeActivityError",
-      "summary": "Core.Compiler.return_type (which Base._return_type is) is inactive, so a dynamic call of it is constant. When its result meets the result of a dynamic call Enzyme cannot prove inactive in one PHI, and the PHI reaches another dynamic call, the mixed-activity handler needs a shadow for the constant input, and abs_typeof could not type it. Generated code that checks argument types over tuples of run-time length does this. The fork types such a call as Type, so the handler uses the primal as its own shadow. Measured on Julia 1.10.12 per the commit: jl_apply_generic and invokelatest calls, with and without a world argument, failed in both modes and pass; an explicit invoke still fails at run time.",
+      "summary": "Core.Compiler.return_type (which Base._return_type is) is inactive, so a dynamic call of it is constant. When its result meets the result of a dynamic call Enzyme cannot prove inactive in one PHI, and the PHI reaches another dynamic call, the mixed-activity handler needs a shadow for the constant input, and abs_typeof could not type it. Generated code that checks argument types over tuples of run-time length does this. The fork types such a call as Type, so the handler uses the primal as its own shadow. Per the commit, on Julia 1.10.12 jl_apply_generic and invokelatest calls, with and without a world argument, failed in both modes and pass; an explicit invoke still fails at run time. Measured against the fork at 54d62782: with Base._return_type and with Core.Compiler.return_type, unmodified upstream 1ec10f8b raises EnzymeRuntimeActivityError in Reverse and Forward on Julia 1.10.12, 1.12.7 and 1.13.1, and the fork returns the right derivative.",
       "repairs": [
         {
           "id": "return_type_results",
@@ -7627,13 +8562,80 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/return_type_join.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/return_type_join.jl: 27 of 27 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/return_type_join.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/return_type_join.jl: 27 of 27 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/return_type_join.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/return_type_join.jl: 27 of 27 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/return_type_join.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/return_type_join.jl: 27 of 27 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/return_type_join.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/return_type_join.jl: 27 of 27 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/return_type_join.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/return_type_join.jl: 27 of 27 passed."
+        }
+      ]
     },
     {
       "id": "shared-callee-unread-parameters",
-      "role": "fix",
+      "role": "regression",
       "title": "A Reverse derivative fails with Illegal replace ficticious phi when it calls a shared callee with an argument the callee never reads",
-      "summary": "The fork compiles the Reverse derivative of a @noinline callee once per process and shares it. Such a callee stays external during optimization, so dead argument elimination keeps a parameter it never reads and LLVM marks it readnone; a view passed by reference is one. Where libEnzyme moves the call into the reverse pass it passed that argument and found the placeholder of the value it had removed: \"Illegal replace ficticious phi\", or an abort inside a shared derivative on Julia 1.12 and 1.13. The fork gives every shared callee enzyme_preserve_primal for the time of differentiation.",
+      "summary": "The fork compiles the Reverse derivative of a @noinline callee once per process and shares it. Such a callee stays external during optimization, so dead argument elimination keeps a parameter it never reads and LLVM marks it readnone; a view passed by reference is one. Where libEnzyme moves the call into the reverse pass it passed that argument and found the placeholder of the value it had removed: \"Illegal replace ficticious phi\", or an abort inside a shared derivative on Julia 1.12 and 1.13. The fork gives every shared callee enzyme_preserve_primal for the time of differentiation. Measured against the fork at 54d62782: unmodified upstream 1ec10f8b gives the right gradients for these examples on Julia 1.10.12, 1.12.7 and 1.13.1, so the failure belongs to the fork's shared derivatives and is not one to report upstream.",
       "repairs": [
         {
           "id": "shared_callee_unread_parameters",
@@ -7655,13 +8657,86 @@
         "nsiccha/Enzyme#native-shared-callee-derivatives"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/shared_callee_derivatives.jl",
+            "test/const_element_store.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/shared_callee_derivatives.jl: 173 of 173 passed; test/const_element_store.jl: 658 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/shared_callee_derivatives.jl",
+            "test/const_element_store.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/shared_callee_derivatives.jl: 173 of 173 passed; test/const_element_store.jl: 658 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/shared_callee_derivatives.jl",
+            "test/const_element_store.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/shared_callee_derivatives.jl: 173 of 173 passed; test/const_element_store.jl: 711 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/shared_callee_derivatives.jl",
+            "test/const_element_store.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/shared_callee_derivatives.jl: 173 of 173 passed; test/const_element_store.jl: 711 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/shared_callee_derivatives.jl",
+            "test/const_element_store.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/shared_callee_derivatives.jl: 173 of 173 passed; test/const_element_store.jl: 711 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/shared_callee_derivatives.jl",
+            "test/const_element_store.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/shared_callee_derivatives.jl: 173 of 173 passed; test/const_element_store.jl: 711 passed and 1 are pinned broken."
+        }
+      ]
     },
     {
       "id": "stack-memory-type",
       "role": "fix",
-      "title": "Julia 1.12/1.13: static Reverse raises EnzymeNoTypeError (Cannot deduce type of memset) for a small Memory moved to the stack",
-      "summary": "Julia 1.12 and later allocate a small constant-length Memory as one object with its elements inline, and AllocOpt moves one that does not escape to the stack as an untyped alloca whose elements a memset zeroes. Julia 1.12.0-1.12.4 and 1.13.0-1.13.1 drop the allocation's type metadata there, and the type tree of a GenericMemory described only the header, so when nothing else typed the elements static Reverse raised EnzymeNoTypeError. The fork carries each allocation's type across AllocOpt on those versions and types the inline elements of a Memory of constant size; per the commits the gradients also pass on Julia 1.13.3.",
+      "title": "Julia 1.12.0-1.12.4 and 1.13.0-1.13.1: static Reverse raises EnzymeNoTypeError (Cannot deduce type of memset) for a small Memory moved to the stack",
+      "summary": "Julia 1.12 and later allocate a small constant-length Memory as one object with its elements inline, and AllocOpt moves one that does not escape to the stack as an untyped alloca whose elements a memset zeroes. Julia 1.12.0-1.12.4 and 1.13.0-1.13.1 drop the allocation's type metadata there, and the type tree of a GenericMemory described only the header, so when nothing else typed the elements static Reverse raised EnzymeNoTypeError. The fork carries each allocation's type across AllocOpt on those versions and types the inline elements of a Memory of constant size; per the commits the gradients also pass on Julia 1.13.3. Measured against the fork at 54d62782: on unmodified upstream 1ec10f8b both examples raise EnzymeNoTypeError on Julia 1.13.1 and give the right gradients on 1.12.7; the fork gives them on both.",
       "repairs": [
         {
           "id": "stack_memory_type",
@@ -7682,7 +8757,74 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/stack_memory_type.jl"
+          ],
+          "result": "not-run",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/stack_memory_type.jl: ran no tests on this Julia version."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/stack_memory_type.jl"
+          ],
+          "result": "not-run",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/stack_memory_type.jl: ran no tests on this Julia version."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/stack_memory_type.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/stack_memory_type.jl: 11 of 11 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/stack_memory_type.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/stack_memory_type.jl: 11 of 11 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/stack_memory_type.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/stack_memory_type.jl: 12 of 12 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/stack_memory_type.jl"
+          ],
+          "result": "failed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/stack_memory_type.jl: did not pass (Pass 11, Fail 1, Total 12)."
+        }
+      ]
     },
     {
       "id": "large-cache-pool",
@@ -7718,7 +8860,74 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tape_pool.jl: 28 of 28 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tape_pool.jl: 28 of 28 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tape_pool.jl: 28 of 28 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tape_pool.jl: 28 of 28 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tape_pool.jl: 28 of 28 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tape_pool.jl: 28 of 28 passed."
+        }
+      ]
     },
     {
       "id": "thunk-world-bounds",
@@ -7744,7 +8953,80 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/lazy_thunk.jl",
+            "test/precompile.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/lazy_thunk.jl: 40 of 40 passed; test/precompile.jl: 257 of 257 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/lazy_thunk.jl",
+            "test/precompile.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/lazy_thunk.jl: 40 of 40 passed; test/precompile.jl: 257 of 257 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/lazy_thunk.jl",
+            "test/precompile.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/lazy_thunk.jl: 40 of 40 passed; test/precompile.jl: 257 of 257 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/lazy_thunk.jl",
+            "test/precompile.jl"
+          ],
+          "result": "failed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/lazy_thunk.jl: 40 of 40 passed; test/precompile.jl: did not pass (Pass 252, Fail 5, Total 257)."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/lazy_thunk.jl",
+            "test/precompile.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/lazy_thunk.jl: 40 of 40 passed; test/precompile.jl: 256 passed and 1 are pinned broken."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/lazy_thunk.jl",
+            "test/precompile.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/lazy_thunk.jl: 40 of 40 passed; test/precompile.jl: 256 passed and 1 are pinned broken."
+        }
+      ]
     },
     {
       "id": "unread-tracked-tapes",
@@ -7771,7 +9053,74 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unread_tracked_tapes.jl: 29 of 29 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unread_tracked_tapes.jl: 29 of 29 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unread_tracked_tapes.jl: 28 of 28 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unread_tracked_tapes.jl: 28 of 28 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unread_tracked_tapes.jl: 28 of 28 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/unread_tracked_tapes.jl: 28 of 28 passed."
+        }
+      ]
     },
     {
       "id": "tracked-cache-pool",
@@ -7785,6 +9134,13 @@
             "implementation",
             "regression"
           ]
+        },
+        {
+          "id": "nested_tracked_tapes",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
         }
       ],
       "upstream_refs": [],
@@ -7794,23 +9150,98 @@
           "2e69d2fb4c7926c0ae385d92d9e3853410490f4e",
           "ae7e46ef3f5b6cff9a5367e5fef3dc6b10781c81",
           "fd55a4d05ff2110192f5b3b9cb675412a8958ddf",
-          "1ec92e5e7a74aba6a66f04ffc725e0433ed028c0"
+          "1ec92e5e7a74aba6a66f04ffc725e0433ed028c0",
+          "920d2b74da531caea77a732f824b35c319761cf4",
+          "36431614bb7a7ffd0824e40e80fa3e3567e00146"
         ],
         "commits": [],
-        "why_together": "The first commit builds large type tags without a Julia allocation; the second adds the pool; the third accepts aggregate stores of whole call tapes; the last two are changelog text. It is reached by name like the pool of large native caches and changes the files of that pool and of the unread-cache pass, so it is listed after both; whether it applies without them has not been tried."
+        "why_together": "The first commit builds large type tags without a Julia allocation; the second adds the pool; the third accepts aggregate stores of whole call tapes; the last two are changelog text. It is reached by name like the pool of large native caches and changes the files of that pool and of the unread-cache pass, so it is listed after both; whether it applies without them has not been tried. The sixth commit lets the pool take the caches of an inner loop and of a callee that is not inlined, which a loop over groups of reused buffers makes on every call; the seventh expects the 32 bytes per group that a group call still keeps outside the caches on Julia 1.12."
       },
       "depends_on": [
         "unread-tracked-tapes",
         "large-cache-pool"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/tracked_tape_pool.jl",
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed; test/unread_tracked_tapes.jl: 29 of 29 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/tracked_tape_pool.jl",
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed; test/unread_tracked_tapes.jl: 29 of 29 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/tracked_tape_pool.jl",
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed; test/unread_tracked_tapes.jl: 28 of 28 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/tracked_tape_pool.jl",
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed; test/unread_tracked_tapes.jl: 28 of 28 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/tracked_tape_pool.jl",
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed; test/unread_tracked_tapes.jl: 28 of 28 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/tracked_tape_pool.jl",
+            "test/unread_tracked_tapes.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed; test/unread_tracked_tapes.jl: 28 of 28 passed."
+        }
+      ]
     },
     {
       "id": "undef-cache-barriers",
       "role": "fix",
-      "title": "Julia 1.10: a Reverse cache that keeps an #undef slot segfaults in the write barrier once the cache is old",
-      "summary": "A Reverse cache keeps what the reverse sweep reads, also a reference loaded from an array slot or field that may be #undef. julia_post_cache_store passed each stored reference to the write barrier as it was, NULL included, and Julia 1.10 lowers a barrier whose parent is old and marked to a read of each child's tag without a null check. A cache is old and marked when the GC runs twice while the forward sweep fills it, or when it comes from the fork's pool of reference caches. The fork names nothing in the barrier where the reference is NULL.",
+      "title": "Julia 1.10 and 1.12: Reverse segfaults when a cache keeps an #undef slot and the cache is old",
+      "summary": "A Reverse cache keeps what the reverse sweep reads, also a reference loaded from an array slot or field that may be #undef. julia_post_cache_store passed each stored reference to the write barrier as it was, NULL included, and Julia 1.10 lowers a barrier whose parent is old and marked to a read of each child's tag without a null check. A cache is old and marked when the GC runs twice while the forward sweep fills it, or when it comes from the fork's pool of reference caches. The fork names nothing in the barrier where the reference is NULL. Measured against the fork at 54d62782, on unmodified upstream 1ec10f8b, which has no pool: Reverse through a collection with an #undef slot segfaults in the derivative on Julia 1.10.12 (static activity) and on 1.12.7 (with set_runtime_activity; static activity raises EnzymeRuntimeActivityError there), while the same collection with every slot assigned gives the right gradient. On 1.13.1 upstream raises IllegalTypeAnalysisException before reaching this point. The fork gives the right gradients on all three.",
       "repairs": [
         {
           "id": "undef_cache_barriers",
@@ -7827,13 +9258,80 @@
           "53ab92ef72205ab665c46d0f924ed58584615078"
         ],
         "commits": [],
-        "why_together": "The first commit guards the barrier in julia_post_cache_store, lets the reference-cache pool recognise the guarded barrier, and tests both in the pool's regression file; the second registers the repair. The guard itself is in code upstream also has, but the commit and its tests build on the reference-cache pool. Whether unmodified upstream crashes without the pool has not been measured."
+        "why_together": "The first commit guards the barrier in julia_post_cache_store, lets the reference-cache pool recognise the guarded barrier, and tests both in the pool's regression file; the second registers the repair. The guard itself is in code upstream also has, but the commit and its tests build on the reference-cache pool. Unmodified upstream, which has no pool, crashes on this shape on Julia 1.10.12 and 1.12.7."
       },
       "depends_on": [
         "tracked-cache-pool"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/tracked_tape_pool.jl: 152 of 152 passed."
+        }
+      ]
     },
     {
       "id": "tuple-array-zero-shadow",
@@ -7859,7 +9357,74 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/make_zero.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/make_zero.jl: 110360 of 110360 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/make_zero.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/make_zero.jl: 110360 of 110360 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/make_zero.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/make_zero.jl: 157742 of 157742 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/make_zero.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/make_zero.jl: 157742 of 157742 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/make_zero.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/make_zero.jl: 157742 of 157742 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/make_zero.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/make_zero.jl: 157742 of 157742 passed."
+        }
+      ]
     },
     {
       "id": "union-payload-loads",
@@ -7883,6 +9448,269 @@
         ],
         "commits": [],
         "why_together": "The first commit changes abs_typeof's payload loads and adds the regression file; the second adds the zero fill with zero and nonzero seeds. On upstream 1ec10f8b its commits conflict in src/absint.jl, code earlier fork repairs changed."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/union_ref_fill.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/union_ref_fill.jl: 382 of 382 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/union_ref_fill.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/union_ref_fill.jl: 382 of 382 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/union_ref_fill.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/union_ref_fill.jl: 382 of 382 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/union_ref_fill.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/union_ref_fill.jl: 382 of 382 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/union_ref_fill.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/union_ref_fill.jl: 382 of 382 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/union_ref_fill.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/union_ref_fill.jl: 382 of 382 passed."
+        }
+      ]
+    },
+    {
+      "id": "overlapping-memmove",
+      "role": "regression",
+      "title": "A memmove within one buffer loses or misplaces derivatives when source and destination overlap",
+      "summary": "libEnzyme differentiated a memmove whose source and destination overlap within one buffer like a memcpy, front to back, so in Reverse an adjoint already moved along the overlap is moved again. Measured against the fork at 54d62782 on unmodified upstream 1ec10f8b with Enzyme_jll 0.0.312, Julia 1.10.12, 1.12.7 and 1.13.1: shifting a Float64 vector left by one in place gives the adjoint [0, 0, 0, 10] instead of [0, 1, 2, 7], and for records of floats and integers moved down within one buffer the adjoint of one field is [0, 0, 6] instead of [0, 1, 5]; the fork gives the right values. The repair is in libEnzyme; this topic holds the fork's regression file and the native build it declares.",
+      "repairs": [
+        {
+          "id": "memmove_overlap",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "2d20207da66e82d3155b452220cab248f376045c",
+          "59bea9325a85be8ea392d241938f563884b75c76",
+          "2bf72c7e1d8809ec38e925d2442bb62c233fe12a",
+          "75e3f9ff7ee19be521767f96f019dab3529d9b45",
+          "8f5fec687cd9638fd00061807e99e33e09867437"
+        ],
+        "commits": [],
+        "why_together": "The first and third commits add the regression file; the second declares the repair and the native build that carries it; the fourth names that build after it was cut again unchanged on the native line; the fifth binds its LLVM 15 and LLVM 20 archives. The repair itself is in the Enzyme compiler."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "Preserve typed memmove ordering in split forward mode",
+          "repo": "nsiccha/Enzyme",
+          "sha": "ae06f9b19a37fefa524436b700abd2eac88d57d3",
+          "build": "ae06f9b19a37fefa524436b700abd2eac88d57d3",
+          "why": "The repair is in libEnzyme's handling of memmove; the Julia change adds the regression and selects the native build."
+        }
+      ],
+      "validation": [
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/memmove_overlap.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/memmove_overlap.jl: 114 of 114 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.10.12",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 15)",
+          "tests": [
+            "test/memmove_overlap.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/memmove_overlap.jl: 114 of 114 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/memmove_overlap.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/memmove_overlap.jl: 114 of 114 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.12.7",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 18)",
+          "tests": [
+            "test/memmove_overlap.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/memmove_overlap.jl: 114 of 114 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "default",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/memmove_overlap.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/memmove_overlap.jl: 114 of 114 passed."
+        },
+        {
+          "base": "54d6278294f2c3f49840385d19a68184fe0689f7",
+          "julia": "1.13.1",
+          "bounds": "forced",
+          "native_build": "libEnzyme ae06f9b19a37fefa524436b700abd2eac88d57d3 (LLVM 20)",
+          "tests": [
+            "test/memmove_overlap.jl"
+          ],
+          "result": "passed",
+          "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/memmove_overlap.jl: 114 of 114 passed."
+        }
+      ]
+    },
+    {
+      "id": "callee-pointee-size",
+      "role": "fix",
+      "title": "The first Reverse gradient through a non-inlined function called on each record of a long tuple runs out of memory while compiling",
+      "summary": "Julia passes an immutable record held in a tuple by reference, as a pointer into the tuple, and libEnzyme gave a callee that is not inlined everything the caller knew past that pointer: the rest of the tuple, different at every call. So each call into a long tuple of records got its own type analysis and its own derivative of the same function, and the first gradient of a model holding such a tuple ran out of memory while compiling. The fork marks each argument passed by reference with its size (enzyme_pointee_size), and its libEnzyme build keeps only what the caller knows below that size; in the regression file 40 calls into a tuple of (Float64, Int64) records make 2 derivatives instead of 40. Not yet measured on unmodified upstream; a search of upstream issues and pull requests on 2026-12-06 found no report of it.",
+      "repairs": [
+        {
+          "id": "callee_pointee_size",
+          "covers": [
+            "implementation",
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "1c48ae574bec96054b73198fac5764079de4089d",
+          "da87f3e13f2cf5c1200e906b4606c66fb77ef5e7",
+          "eaca303a987a3632a8c1bae047dfd83ac631ea7e"
+        ],
+        "commits": [],
+        "why_together": "The first commit adds the parameter attribute and the regression file and declares the libEnzyme build that reads it; the second names the build re-cut unchanged on a later native base; the third binds its LLVM 15 and LLVM 20 archives."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "Keep only what the caller knows below a by-reference argument's size",
+          "repo": "nsiccha/Enzyme",
+          "sha": "dec6550f806d6f6525086316b5db3f3e6df0ce83",
+          "build": "dec6550f806d6f6525086316b5db3f3e6df0ce83",
+          "why": "libEnzyme reads the enzyme_pointee_size attribute when it builds a callee's type information."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "pow-reuses-power",
+      "role": "fix",
+      "title": "Forward and Reverse derivatives of x^y evaluate the power up to three times",
+      "summary": "The native rule for a Float32 or Float64 power takes the base's partial from a second power, y * x^(y - 1), and the exponent's from a third, x^y * log(x), and a reverse pass that needs the value recomputes it; per the commit, the gradient of a sum of lambda^x[i] over 20 rows took 2.5 times the primal, and 3.2 to 3.7 times in a least-squares loop. The fork's Forward and Reverse rules for ^ evaluate the power once, keep it on the tape and take the base's partial as y * (x^y / x) while the power and the quotient are normal numbers; zero, subnormal, infinite and NaN cases keep the native formula. Not yet measured on unmodified upstream; a search of upstream issues and pull requests on 2026-12-06 found no report of it.",
+      "repairs": [
+        {
+          "id": "pow_reuses_power",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "580faf9c3117f4a30b1e5d570783d01c1a78dc1a",
+          "c36c4ffd3e9111aeb9a7560edfa3ac0f824a9e67",
+          "65b343c6244935768f8b8cdd1b5df4ad9b468584"
+        ],
+        "commits": [],
+        "why_together": "The first commit adds the rules and their tests and registers the repair; the second keeps the Float32 finite-difference checks inside the power's domain; the third gives the changelog note its measured timings."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "known-math-inlined",
+      "role": "fix",
+      "title": "Reverse calls the body of exp and other known math functions once per element behind a GC safepoint, so a loop that vectorizes in its primal stays scalar",
+      "summary": "Enzyme keeps a call of a math function it differentiates itself (exp, log1p, tanh, ...) through differentiation and marks its body noinline, and nothing inlined it afterwards: a @simd loop whose primal inlines exp and vectorizes called the body once per element in Reverse, behind the body's entry GC safepoint, and stayed scalar. The fork removes the entry safepoint from those bodies and marks them alwaysinline in the module that runs, after the bitcode an outer derivative imports is kept, so nested differentiation still sees the calls. Not yet measured on unmodified upstream; a search of upstream issues and pull requests on 2026-12-06 found no report of it.",
+      "repairs": [
+        {
+          "id": "known_math_inlined",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "4f34b9bb1ccf3b2a1b44da1ae5ab98d1ffc4c645"
+        ],
+        "commits": [],
+        "why_together": "One commit adds the inlining pass, its switch for comparisons and the regression file."
       },
       "depends_on": [],
       "requires": [],
