@@ -152,6 +152,8 @@ negzero_times_strict(x) = -0.0 * x
     @test occursin("nsz contract", ir)
     @test !occursin("reassoc", ir)
     @test !occursin(" fast ", ir)
+    @test !occursin("nnan", ir)
+    @test !occursin("ninf", ir)
     # So an adjoint's `+ 0.0` folds away, and the reverse loop vectorizes without
     # reassociation.
     @test !occursin(plain_zero_add, ir)
@@ -169,5 +171,29 @@ negzero_times_strict(x) = -0.0 * x
         @test !signbit(gradient(Reverse, negzero_times_strict, 1.0)[1])
     finally
         Enzyme.API.fast_math_flags!(nsz = true, contract = true)
+    end
+end
+
+# x^2 / Inf is zero for every finite x, so these sums are 0 and so is their gradient.
+# With every fast-math flag on derivative arithmetic (registered Enzyme's default),
+# LLVM merged the adjoint's divisions by 1 + x^2 / df and by df into one division by
+# their product, which `ninf` makes poison for an infinite df: NaN for most entries
+# once a loop ran five or more iterations (Enzyme snag enzyme-reverse-v-ed079951).
+log1p_ratio_sum(x, df) = sum(p -> (df == Inf ? 0.0 : log(df + 1.0)) - log1p(p^2 / df), x)
+function log1p_ratio_loop(x, df)
+    t = 0.0
+    @inbounds for i in eachindex(x)
+        t += (df == Inf ? 0.0 : log(df + 1.0)) - log1p(x[i]^2 / df)
+    end
+    return t
+end
+
+@testset "Reverse gradients through a constant infinite divisor" begin
+    for f in (log1p_ratio_sum, log1p_ratio_loop), n in (2, 5, 9, 64)
+        x = collect(range(0.1, 0.5; length = n))
+        @test f(x, Inf) == 0.0
+        @test all(iszero, gradient(Reverse, Const(f), x, Const(Inf))[1])
+        df = 3.0
+        @test gradient(Reverse, Const(f), x, Const(df))[1] ≈ @. -(2x / df) / (1 + x^2 / df)
     end
 end
