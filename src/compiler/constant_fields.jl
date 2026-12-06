@@ -515,8 +515,28 @@ function constant_field_data(cf::ConstantFields, @nospecialize(val::LLVM.Value),
             return get(cf.constant, key, false)
         end
     end
-    # Memory reached from constant data (a field of a `Const` struct argument).
-    return constant_field_data(cf, base, seen)
+    # Memory reached from constant data: a field of a `Const` struct argument, or an
+    # element of a `Const` array, as `for row in rows` reads each row of a `Const`
+    # `rows::Vector{Vector{Float64}}`.
+    return constant_field_data(cf, constant_data_source(base), seen)
+end
+
+# The pointer `val` is computed from, through casts, GEPs at any offset and
+# `julia.gc_loaded`: an element of an array is read at an index known only at run
+# time, and on Julia 1.11+ through `julia.gc_loaded` of the array's memory and data
+# pointers. Data read through such a pointer comes from the memory it points into.
+function constant_data_source(@nospecialize(val::LLVM.Value))::LLVM.Value
+    while true
+        if isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) ||
+                isa(val, LLVM.GetElementPtrInst)
+            val = val.operands[1]
+        elseif isa(val, LLVM.CallInst) && called_function_name(val) == "julia.gc_loaded"
+            val = val.operands[2]
+        else
+            break
+        end
+    end
+    return val
 end
 
 # The instructions of the block of `phi` that compute loads through it: casts,
@@ -880,19 +900,8 @@ end
 
 # Whether `val`, a pointer, points into constant data: casts, GEPs and
 # `julia.gc_loaded` of a value `constant_field_data` accepts.
-function constant_field_derived(cf::ConstantFields, @nospecialize(val::LLVM.Value))::Bool
-    while true
-        if isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) ||
-                isa(val, LLVM.GetElementPtrInst)
-            val = val.operands[1]
-        elseif isa(val, LLVM.CallInst) && called_function_name(val) == "julia.gc_loaded"
-            val = val.operands[2]
-        else
-            break
-        end
-    end
-    return constant_field_data(cf, val, Set{LLVM.Value}())
-end
+constant_field_derived(cf::ConstantFields, @nospecialize(val::LLVM.Value))::Bool =
+    constant_field_data(cf, constant_data_source(val), Set{LLVM.Value}())
 
 # `:constant` if every pointer a phi or select merges is constant data, `:mixed` if
 # only some are, `:active` if none is.
