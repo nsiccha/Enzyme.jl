@@ -2036,6 +2036,7 @@ function constant_argument_memory(gutils, @nospecialize(ptr::LLVM.Value), enzyme
             return ptr isa LLVM.Argument && is_constant_value(gutils, ptr)
         end
     end
+    return
 end
 
 # Julia boxes an inline immutable before a dynamic call. When the box is
