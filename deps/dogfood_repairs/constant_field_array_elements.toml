@@ -1,0 +1,2 @@
+summary = "Static Reverse of a tuple holding a Const array of arrays beside active data, passed by reference to a non-inlined call or forwarded by a vararg method, gives the Const field no zero-filled copy per call when the callee reads the inner arrays at indices known only at run time"
+tests = ["test/const_element_store.jl"]

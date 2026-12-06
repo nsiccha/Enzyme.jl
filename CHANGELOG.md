@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse no longer copies a `Const` array of arrays that travels beside active
+  data in a tuple passed by reference to a non-inlined call, or that a vararg method's
+  generated body forwards. The constant-field proof followed `Const` data only through
+  fields at constant offsets. A callee's `for row in rows` reads each row at an index
+  known only at run time, through `julia.gc_loaded` on Julia 1.11 and later, so the
+  proof dropped the tuple's field. The mixed-activity handler then gave that field a
+  zero-filled deep copy of `rows` on every call. The proof now also follows reads at any
+  offset and through `julia.gc_loaded`, under its existing contract that memory reached
+  from `Const` holds no derivatives. Warm allocation per gradient call drops to 0 B, as
+  with runtime activity or the direct call: from 512 B for 2 rows, 624 B for 4 rows and
+  16,744 B for 2,011 elements. Gradients are unchanged.
+  `Enzyme.has_dogfood_repair(:constant_field_array_elements)` reports the repair. Tests
+  cover the direct call, a `@noinline` tuple helper and a vararg wrapper in Reverse,
+  Forward, batched Reverse and split Reverse, on Julia 1.10, 1.12 and 1.13.
 - A convergence loop with no computable exit bound starts its standalone
   reverse caches with sixteen iterations instead of two. libEnzyme build
   `710a638b` is `dec6550f` plus this change. The initial capacity is limited by
