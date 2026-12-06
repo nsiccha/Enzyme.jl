@@ -1,0 +1,2 @@
+summary = "Forward and Reverse derivatives of x^y with a Float32 or Float64 exponent evaluate the power once and take both partials from it"
+tests = ["test/rules/internal_rules/math.jl"]
