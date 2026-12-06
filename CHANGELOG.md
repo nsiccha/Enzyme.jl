@@ -7,6 +7,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse mode without runtime activity no longer writes derivatives into `Const`
+  data when a call dispatched at run time receives an immutable record copied from
+  inside a `Const` argument. Julia boxes such a record for the call with one `memcpy`,
+  here from an element of a tuple passed by reference. The repair for boxes filled
+  from a `Const` argument accepted only a copy of the whole argument, so the callee
+  received the box as `Duplicated`. Its shadow came from the shadow of constant
+  memory, which is that memory itself. The callee's reverse pass therefore added its
+  derivatives to the arrays the record refers to. The gradient was right, but the
+  constant data changed on every call. A copy from any offset in memory that only
+  holds `Const` data now keeps the box `Const`. An RxInfer batched log-density with
+  `C := Matrix(L)` returned the correct gradient but changed four constant columns:
+  afterwards it evaluated to 9811.673 instead of -278.921. It now keeps the columns
+  and returns the same gradient, -25.8469.
+  `Enzyme.has_dogfood_repair(:boxed_constant_record)` reports the repair. A test in
+  `test/typeunstable.jl` covers the shape without packages.
 - Static Reverse no longer copies a `Const` array of arrays that travels beside active
   data in a tuple passed by reference to a non-inlined call, or that a vararg method's
   generated body forwards. The constant-field proof followed `Const` data only through

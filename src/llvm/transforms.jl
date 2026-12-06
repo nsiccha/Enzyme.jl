@@ -578,14 +578,23 @@ function dereferenceable_root_ptr(@nospecialize(v::LLVM.Value))::Bool
     return false
 end
 
-# Julia may box a by-reference argument for a dynamic call with one full memcpy.
-function boxed_argument_copy(inst::LLVM.CallInst)
+# Julia may box an immutable for a dynamic call with one full memcpy of its
+# payload. Returns the box and the pointer the payload is copied from.
+function boxed_payload_copy(inst::LLVM.CallInst)
     fn = inst.called_operand
     fn isa LLVM.Function && fn.intrinsic == LLVM.Intrinsic("llvm.memcpy") || return nothing
     dst, src, len, volatile = inst.arguments
     len isa LLVM.ConstantInt && is_zero(volatile) || return nothing
     box, _ = get_base_and_offset(dst; offsetAllowed = false)
     called_function_name(box) == "julia.gc_alloc_obj" && len == box.arguments[2] || return nothing
+    return box, src
+end
+
+# Julia may box a by-reference argument for a dynamic call with one full memcpy.
+function boxed_argument_copy(inst::LLVM.CallInst)
+    pair = boxed_payload_copy(inst)
+    pair === nothing && return nothing
+    box, src = pair
     arg, _ = get_base_and_offset(src; offsetAllowed = false)
     arg isa LLVM.Argument || return nothing
     return box, arg

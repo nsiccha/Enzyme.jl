@@ -2016,9 +2016,36 @@ differentiates_callee(@nospecialize(func)) =
     func === runtime_generic_augfwd || func === runtime_generic_rev ||
     func === runtime_iterate_augfwd || func === runtime_iterate_rev
 
+# Whether `ptr` points into memory that only holds constant data: a constant
+# argument passed by reference, or the object of a tracked pointer that is constant
+# argument data (`constant_argument_data`), at any offset, also through the raw
+# data pointers such an object holds. Activity analysis gives such memory no shadow
+# of its own: the shadow of a pointer into it is the pointer itself.
+function constant_argument_memory(gutils, @nospecialize(ptr::LLVM.Value), enzyme_ctx)::Bool
+    while true
+        ty = ptr.value_type
+        if ptr isa LLVM.GetElementPtrInst
+            ptr = ptr.operands[1]
+        elseif ty isa LLVM.PointerType && ty.addrspace == Tracked
+            return constant_argument_data(gutils, ptr, enzyme_ctx)
+        elseif ptr isa Union{LLVM.BitCastInst, LLVM.AddrSpaceCastInst, LLVM.LoadInst}
+            ptr = ptr.operands[1]
+        elseif called_function_name(ptr) == "julia.gc_loaded"
+            ptr = ptr.operands[2]
+        else
+            return ptr isa LLVM.Argument && is_constant_value(gutils, ptr)
+        end
+    end
+    return
+end
+
 # Julia boxes an inline immutable before a dynamic call. When the box is
 # filled exclusively from a Const argument, the callee must see that argument
 # as Const as well, including any abstract fields whose values contain floats.
+# The payload may also be copied from inside a constant argument, such as an
+# element of a tuple passed by reference: libEnzyme copies the shadow of that
+# memory, which is the primal itself, into the shadow box, so a callee that saw
+# the box as active would accumulate its derivatives into the constant data.
 function boxed_constant_argument(gutils, @nospecialize(box::LLVM.Value), call::LLVM.CallInst, enzyme_ctx)
     called_function_name(box) == "julia.gc_alloc_obj" || return false
     known, T, _ = abs_typeof(box, enzyme_ctx)
@@ -2046,10 +2073,10 @@ function boxed_constant_argument(gutils, @nospecialize(box::LLVM.Value), call::L
                 copied = true
             elseif inst isa LLVM.CallInst
                 # Preprocessing may retain or re-form the full payload copy.
-                pair = boxed_argument_copy(inst)
+                pair = boxed_payload_copy(inst)
                 pair === nothing && return false
                 dst, src = pair
-                dst == box && is_constant_value(gutils, src) || return false
+                dst == box && constant_argument_memory(gutils, src, enzyme_ctx) || return false
                 inst.parent == bb && comes_before(inst, call) || return false
                 copied = true
             else
