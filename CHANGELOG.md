@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `vcat` and `hcat` of numbers are differentiated statically however many numbers they
+  take. Base copies the arguments through a tuple, and with SparseArrays loaded (as it
+  is with Enzyme) its scalar methods first splat all but one of them into `invoke`.
+  Past the 512-element splat limit that splat stayed a call dispatched at run time,
+  which Enzyme differentiated through a wrapper compiled at run time and specialized
+  on every argument; Julia's escape analysis of that wrapper is quadratic in their
+  number. The concatenation now stores each argument into the fresh output, with
+  Base's result type and conversion, and calls nothing at run time that Enzyme
+  differentiates. A synthetic 640-argument `vcat` of gathered array elements took
+  about 1,100 s to its first gradient and now takes 81 s. An RxInfer batched
+  log-density (BYM2) whose areas are joined by one `vcat` took 786 s to its first
+  gradient at 641 areas and 23 ms per later gradient; it now takes 181 s and 0.43 ms.
+  At its full 1,921 areas, where the earlier run was stopped after 55 minutes, the
+  first gradient now completes in 3,233 s. What remains of that time is in libEnzyme's
+  type and activity analyses, which still grow faster than linearly with the number
+  of pointers derived from one array. `Enzyme.has_dogfood_repair(:scalar_concatenation)`
+  reports the repair; the tests are in `test/scalar_concat.jl`.
 - Reverse mode without runtime activity no longer writes derivatives into `Const`
   data when a call dispatched at run time receives an immutable record copied from
   inside a `Const` argument. Julia boxes such a record for the call with one `memcpy`,
