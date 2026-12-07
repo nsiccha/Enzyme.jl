@@ -315,11 +315,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   ordinary derivative in its place. The shared derivative of a `@noinline`
   callee (repair `shared_callee_derivatives`) compiled for a checked call is
   called only by derivatives compiled for checked calls, and those keep the
-  check. libEnzyme build `6b2d53f1` is `710a638b` plus the rule (the same
-  patch as `2b24b9cc` on `9b12ed29`), which it takes only in a module that
-  carries the flag
+  check. libEnzyme build `818a096d` is `710a638b` plus the rule, which it
+  takes only in a module that carries the flag
   `enzyme_const_args_disjoint`, which Enzyme.jl sets for these derivatives;
-  `Enzyme.has_dogfood_repair(:const_origin_writes)` reads `true` again.
+  `Enzyme.has_dogfood_repair(:const_origin_writes)` reads `true` again. To
+  decide whether a later call writes differentiable data alone, it analyzes the
+  callee's code only where the callee stores into memory it did not create and
+  its derivative is made from that code, so a gradient through a function with
+  a custom rule never analyzes that function's code: with the earlier cut
+  `6b2d53f1`, Julia 1.10's `x^y` stopped such a gradient with an
+  `IllegalTypeAnalysisException`.
 - Static Reverse through output-record overlap and address-overflow checks no
   longer stops at `ptrtoint` with `Illegal updateAnalysis prev:Integer new:Pointer`.
   Type analysis can already know that an address saved in a `uintptr_t` field

@@ -553,3 +553,27 @@ end
     end
     # The same function on memory that is not shared stays uncopied (testset above).
 end
+
+# A later call of a function with a custom rule. Whether the call writes differentiable data
+# alone depends on what the callee stores; Enzyme takes the callee's types from the rule and
+# never analyzes its code. Julia 1.10's `x^y` reinterprets its operands, which libEnzyme's type
+# analysis rejects: with libEnzyme `6b2d53f1`, which analyzed every such callee, this gradient
+# stopped with an `IllegalTypeAnalysisException` in `^`.
+function cow_pow_sum(lambda, x)
+    s = zero(lambda)
+    @inbounds for i in eachindex(x)
+        s += lambda^x[i]
+    end
+    return s
+end
+
+@testset "A later call of a function with a custom rule" begin
+    x = collect(range(1.0, 31.5; length = 20))
+    lambda = 0.86
+    exact = Float64(sum(big(xi) * big(lambda)^(big(xi) - 1) for xi in x))
+    @test Enzyme.Compiler.const_args_disjoint_candidate(
+        Const{typeof(cow_pow_sum)}, Tuple{Active{Float64}, Const{Vector{Float64}}}, Val(false), Enzyme.DefaultABI,
+    )
+    g = autodiff(Reverse, cow_pow_sum, Active, Active(lambda), Const(x))[1][1]
+    @test isapprox(g, exact; rtol = 8 * eps())
+end
