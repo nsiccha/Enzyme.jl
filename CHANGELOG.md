@@ -16,14 +16,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   A sum that subtracts therefore kept its adjoint sums in strict order and a scalar
   reverse loop. The proof now walks the sum itself and accepts `fsub` links that
   subtract a term; a recurrence that subtracts the running sum (`s = t - s`) stays
-  conservative. libEnzyme build `3c2697e2` is `cb5597b1` plus this change, and
-  declaring it also brings `cb5597b1`'s repair of a frozen pointer-holding aggregate.
+  conservative. libEnzyme build `3c2697e2` is `cb5597b1` plus this change.
   On Julia 1.10.12 with 2,000 rows, value and gradient of `s += -0.5 * z^2` with a
   location and a scale took 3.42 µs on `cb5597b1` and 0.66 µs with the change; the
   additive form takes 0.63 µs. Gradients agree to the last few bits, as the summation
   order changes. `Enzyme.has_dogfood_repair(:simd_subtractive_reduction)` reports the
   repair. `test/simd_adjoint_reduction.jl` covers the gradients, split Reverse, atomic
   accumulation and the emitted permission.
+- The libEnzyme build declared above also brings `cb5597b1`'s repair to Julia: Reverse
+  mode through a `freeze` of a value that may hold a pointer, such as a returned
+  `{data, length}` pair that LLVM freezes at `-O2`, keeps the operand's shadow.
+  Before, `invertPointerM` asserted (`cannot find deal with ptr that isnt arg`) or the
+  generated rule reported `Shadow of instruction is not phi`. The repair was measured
+  through the C and C++ plugin; no Julia case of it is known.
+  `Enzyme.has_dogfood_repair(:shadow_through_pointer_freeze)` reports it.
 - Reverse mode without runtime activity no longer writes derivatives into `Const`
   data when a call dispatched at run time receives an immutable record copied from
   inside a `Const` argument. Julia boxes such a record for the call with one `memcpy`,
