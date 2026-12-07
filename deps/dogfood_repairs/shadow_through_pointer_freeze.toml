@@ -1,0 +1,2 @@
+summary = "Reverse mode through a freeze of a value that may hold a pointer, such as a returned {data, length} pair frozen at -O2, keeps the operand's shadow"
+libenzyme_build = "cb5597b1a6fd92966768267cb17a181dd5190075"
