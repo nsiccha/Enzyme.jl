@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- In a large function, Reverse no longer copies the inputs of a call, such as the
+  `Const` matrix of a `mul!` (BLAS `gemv!`), because of an array the function allocates
+  after the call and zeroes or fills. libEnzyme proves that such writes cannot overwrite
+  what the call read by checking that no use of the new array can run before the call.
+  It asked LLVM's `isPotentiallyReachable`, which answers "reachable" once it has
+  explored 32 blocks. With about 30 blocks or more after the array's last use, the
+  proof failed and the reverse pass copied every pointer argument of the call, with
+  `EnzymeConstOriginWrites` on or off. In ReactiveKernels' non-allocating program for
+  EpiNow2's GP model, that was a 760 × 760 basis copied on every gradient. libEnzyme
+  build `189a238f` is `c53a0ea0` plus the native change: the cache proofs answer that
+  question exactly, finding once per block the blocks that lead to it.
+  `Enzyme.has_dogfood_repair(:fresh_buffer_large_function)` reports the repair.
+  `test/fresh_buffer_cache.jl` checks that the callee of a function with 40 branches
+  after the array's last use keeps no tape, as one with 2 branches already did.
 - The augmented pass of a split Reverse derivative (`ReverseSplit`, `autodiff_thunk`)
   now stores the packed ragged caches of one element type and loop nest as records of
   one growing buffer with one offset table, as a combined derivative has since repair
