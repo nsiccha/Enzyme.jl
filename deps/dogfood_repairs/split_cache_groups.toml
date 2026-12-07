@@ -1,0 +1,3 @@
+summary = "Store the packed ragged caches of one element type and loop nest of a split Reverse derivative's augmented pass as records of one growing buffer with one offset table, read as fields by the reverse pass"
+libenzyme_build = "c53a0ea02390102e7987c23773974c64c4637278"
+tests = ["test/split_cache_groups.jl"]
