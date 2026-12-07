@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The Reverse derivative of a `@simd` sum that subtracts its terms (`s = s - t`) now
+  vectorizes like an additive one. LLVM writes `s + (-c) * t` and `s + -t` in that form,
+  so a sum with a negative coefficient, such as `s += -0.5 * z^2`, lands there. The
+  `simd_adjoint_reduction` repair gives the independent adjoint sums of values loaded
+  before the loop the primal sum's `reassoc` permission, but its proof took the
+  reduction's operations from LLVM's reduction analysis, which lists only `fadd` links.
+  A sum that subtracts therefore kept its adjoint sums in strict order and a scalar
+  reverse loop. The proof now walks the sum itself and accepts `fsub` links that
+  subtract a term; a recurrence that subtracts the running sum (`s = t - s`) stays
+  conservative. libEnzyme build `3c2697e2` is `cb5597b1` plus this change, and
+  declaring it also brings `cb5597b1`'s repair of a frozen pointer-holding aggregate.
+  On Julia 1.10.12 with 2,000 rows, value and gradient of `s += -0.5 * z^2` with a
+  location and a scale took 3.42 µs on `cb5597b1` and 0.66 µs with the change; the
+  additive form takes 0.63 µs. Gradients agree to the last few bits, as the summation
+  order changes. `Enzyme.has_dogfood_repair(:simd_subtractive_reduction)` reports the
+  repair. `test/simd_adjoint_reduction.jl` covers the gradients, split Reverse, atomic
+  accumulation and the emitted permission.
 - Reverse mode without runtime activity no longer writes derivatives into `Const`
   data when a call dispatched at run time receives an immutable record copied from
   inside a `Const` argument. Julia boxes such a record for the call with one `memcpy`,
