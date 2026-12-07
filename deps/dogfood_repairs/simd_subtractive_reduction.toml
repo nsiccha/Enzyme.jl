@@ -1,0 +1,3 @@
+summary = "Independent Reverse adjoint sums also inherit reassociation permission from an eligible primal reduction that subtracts its terms (s = s - t)"
+libenzyme_build = "3c2697e2e1defe8e320f5be60dbea05b30bd6969"
+tests = ["test/simd_adjoint_reduction.jl"]

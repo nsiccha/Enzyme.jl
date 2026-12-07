@@ -94,6 +94,44 @@ end
     return copy_matrix_vcat!(out, 1, arrays)
 end
 
+# Concatenating numbers. Base copies the arguments through a tuple: from a
+# comprehension over the vararg tuple, or, behind SparseArrays' scalar methods,
+# from a splat that stays a dynamic `Core._apply_iterate` past the splat limit.
+# Each argument is stored into the fresh output directly instead, so the
+# derivative's size and compile time grow linearly with the number of
+# arguments. The element type is Base's `promote_typeof(xs...)`, spelled out as
+# its right fold of two-argument `promote_type` calls, which inference folds
+# without a splat or a recursion as deep as the argument list.
+function scalar_concat_body(xs, out)
+    n = length(xs)
+    types = [Symbol(:T, i) for i in 1:n]
+    body = Expr[:($(types[n]) = typeof(xs[$n]))]
+    for i in (n - 1):-1:1
+        push!(body, :($(types[i]) = promote_type(typeof(xs[$i]), $(types[i + 1]))))
+    end
+    push!(body, :(out = $out))
+    for i in 1:n
+        push!(body, :(@inbounds out[$i] = xs[$i]))
+    end
+    return quote
+        Base.@_inline_meta
+        $(body...)
+        return out
+    end
+end
+
+@generated override_scalar_vcat(xs::Number...) =
+    scalar_concat_body(xs, :(Vector{T1}(undef, $(length(xs)))))
+
+@generated override_scalar_hcat(xs::Number...) =
+    scalar_concat_body(xs, :(Matrix{T1}(undef, 1, $(length(xs)))))
+
+# The methods a call on numbers selects: SparseArrays' when it is loaded (as it
+# is with Enzyme), Base's otherwise. One takes arguments of one type, the
+# other promotes mixed ones.
+const SCALAR_VCAT_METHODS = (which(Base.vcat, Tuple{Float64, Float64}), which(Base.vcat, Tuple{Float64, Int}))
+const SCALAR_HCAT_METHODS = (which(Base.hcat, Tuple{Float64, Float64}), which(Base.hcat, Tuple{Float64, Int}))
+
 const DENSE_HCAT_METHOD = which(Base.hcat, Tuple{Vararg{Vector{T}}} where {T})
 const DENSE_TYPED_HCAT_METHOD = which(Base._typed_hcat, Tuple{Type{Float64}, Tuple{Matrix{Float64}, Vector{Float64}}})
 const DENSE_TYPED_VCAT_METHOD = which(Base._typed_vcat, Tuple{Type{Float64}, Tuple{Matrix{Float64}, Vector{Float64}}})
@@ -116,11 +154,15 @@ concat_operands(types) = all(concat_operand, types)
 concat_replacement(f, sig) = nothing
 
 function concat_replacement(::typeof(Base.vcat), sig)
+    sig <: Tuple{typeof(Base.vcat), Number, Vararg{Number}} &&
+        return SCALAR_VCAT_METHODS, override_scalar_vcat
     sig <: (Tuple{typeof(Base.vcat), Vararg{Vector{T}}} where {T}) || return nothing
     return DENSE_VCAT_METHOD, override_vcat
 end
 
 function concat_replacement(::typeof(Base.hcat), sig)
+    sig <: Tuple{typeof(Base.hcat), Number, Vararg{Number}} &&
+        return SCALAR_HCAT_METHODS, override_scalar_hcat
     sig <: (Tuple{typeof(Base.hcat), Vararg{Vector{T}}} where {T}) || return nothing
     return DENSE_HCAT_METHOD, override_hcat
 end

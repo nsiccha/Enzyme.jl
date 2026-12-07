@@ -1342,6 +1342,10 @@ function concat_rewrite(interp::EnzymeInterpreter, f::DenseConcatFunction, argty
     return checked_method_rewrite(interp, f, sig, sv, replacement)
 end
 
+# A replacement names the one method it reimplements, or a tuple of them.
+replaces_method(method::Method, expected::Method) = method === expected
+replaces_method(method::Method, expected::Tuple) = method in expected
+
 function checked_method_rewrite(interp::EnzymeInterpreter, f, sig, sv::AbsIntState, replacement)
     # Keep user rules and more-specific methods authoritative, and invalidate
     # rewritten callers when method selection changes.
@@ -1356,7 +1360,7 @@ function checked_method_rewrite(interp::EnzymeInterpreter, f, sig, sv::AbsIntSta
     end
     Core.Compiler.length(matches) == 1 || return nothing
     match = Core.Compiler.getindex(matches, 1)
-    match.method === first(replacement) || return nothing
+    replaces_method(match.method, first(replacement)) || return nothing
     @static if isdefined(Core.Compiler, :add_mt_backedge!)
         Core.Compiler.add_mt_backedge!(sv, typeof(f).name.mt, sig)
         Core.Compiler.add_backedge!(sv, Core.Compiler.specialize_method(match))

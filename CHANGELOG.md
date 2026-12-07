@@ -7,6 +7,64 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The augmented pass of a split Reverse derivative (`ReverseSplit`, `autodiff_thunk`)
+  now stores the packed ragged caches of one element type and loop nest as records of
+  one growing buffer with one offset table, as a combined derivative has since repair
+  `packed_cache_groups`. Before, it kept one table and one growing buffer per cache,
+  because the reverse pass read each tape slot as a cache of its own. The augmented
+  pass now tells the reverse pass, and the split forward pass, which tape slots hold
+  which field of which group. They read each cache as its field of the group's records
+  and free each group once. A reverse pass that caches a value itself before the tape
+  supplies it, to replay a loop for its trip counts, follows the group's records too.
+  In a static C++ Gaussian-process model's split gradient (100 time points, 16 basis
+  functions), malloc calls per gradient fall from 143 to 103 and peak heap from
+  106,496 to 102,304 bytes; all 48 fixture gradients are unchanged. libEnzyme build
+  `c53a0ea0` is `3c2697e2` plus the native change; the hidden option
+  `-enzyme-group-split-caches` (`EnzymeGroupSplitCaches`) turns it off.
+  `Enzyme.has_dogfood_repair(:split_cache_groups)` reports the repair.
+  `test/split_cache_groups.jl` compares split gradients with combined ones and with
+  split grouping off, over ragged nests with empty and large events, and with tapes
+  kept across a second augmented call.
+- The Reverse derivative of a `@simd` sum that subtracts its terms (`s = s - t`) now
+  vectorizes like an additive one. LLVM writes `s + (-c) * t` and `s + -t` in that form,
+  so a sum with a negative coefficient, such as `s += -0.5 * z^2`, lands there. The
+  `simd_adjoint_reduction` repair gives the independent adjoint sums of values loaded
+  before the loop the primal sum's `reassoc` permission, but its proof took the
+  reduction's operations from LLVM's reduction analysis, which lists only `fadd` links.
+  A sum that subtracts therefore kept its adjoint sums in strict order and a scalar
+  reverse loop. The proof now walks the sum itself and accepts `fsub` links that
+  subtract a term; a recurrence that subtracts the running sum (`s = t - s`) stays
+  conservative. libEnzyme build `3c2697e2` is `cb5597b1` plus this change.
+  On Julia 1.10.12 with 2,000 rows, value and gradient of `s += -0.5 * z^2` with a
+  location and a scale took 3.42 µs on `cb5597b1` and 0.66 µs with the change; the
+  additive form takes 0.63 µs. Gradients agree to the last few bits, as the summation
+  order changes. `Enzyme.has_dogfood_repair(:simd_subtractive_reduction)` reports the
+  repair. `test/simd_adjoint_reduction.jl` covers the gradients, split Reverse, atomic
+  accumulation and the emitted permission.
+- The libEnzyme build declared above also brings `cb5597b1`'s repair to Julia: Reverse
+  mode through a `freeze` of a value that may hold a pointer, such as a returned
+  `{data, length}` pair that LLVM freezes at `-O2`, keeps the operand's shadow.
+  Before, `invertPointerM` asserted (`cannot find deal with ptr that isnt arg`) or the
+  generated rule reported `Shadow of instruction is not phi`. The repair was measured
+  through the C and C++ plugin; no Julia case of it is known.
+  `Enzyme.has_dogfood_repair(:shadow_through_pointer_freeze)` reports it.
+- `vcat` and `hcat` of numbers are differentiated statically however many numbers they
+  take. Base copies the arguments through a tuple, and with SparseArrays loaded (as it
+  is with Enzyme) its scalar methods first splat all but one of them into `invoke`.
+  Past the 512-element splat limit that splat stayed a call dispatched at run time,
+  which Enzyme differentiated through a wrapper compiled at run time and specialized
+  on every argument; Julia's escape analysis of that wrapper is quadratic in their
+  number. The concatenation now stores each argument into the fresh output, with
+  Base's result type and conversion, and calls nothing at run time that Enzyme
+  differentiates. A synthetic 640-argument `vcat` of gathered array elements took
+  about 1,100 s to its first gradient and now takes 81 s. An RxInfer batched
+  log-density (BYM2) whose areas are joined by one `vcat` took 786 s to its first
+  gradient at 641 areas and 23 ms per later gradient; it now takes 181 s and 0.43 ms.
+  At its full 1,921 areas, where the earlier run was stopped after 55 minutes, the
+  first gradient now completes in 3,233 s. What remains of that time is in libEnzyme's
+  type and activity analyses, which still grow faster than linearly with the number
+  of pointers derived from one array. `Enzyme.has_dogfood_repair(:scalar_concatenation)`
+  reports the repair; the tests are in `test/scalar_concat.jl`.
 - Reverse mode without runtime activity no longer writes derivatives into `Const`
   data when a call dispatched at run time receives an immutable record copied from
   inside a `Const` argument. Julia boxes such a record for the call with one `memcpy`,
@@ -315,7 +373,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   ordinary derivative in its place. The shared derivative of a `@noinline`
   callee (repair `shared_callee_derivatives`) compiled for a checked call is
   called only by derivatives compiled for checked calls, and those keep the
-  check. libEnzyme build `818a096d` is `710a638b` plus the rule, which it
+  check. libEnzyme build `4d664f86` is `c53a0ea0` plus the rule, which it
   takes only in a module that carries the flag
   `enzyme_const_args_disjoint`, which Enzyme.jl sets for these derivatives;
   `Enzyme.has_dogfood_repair(:const_origin_writes)` reads `true` again. To

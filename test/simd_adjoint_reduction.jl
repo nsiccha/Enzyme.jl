@@ -45,6 +45,34 @@ function simd_scalar_gradient(x, data)
     return autodiff(Reverse, simd_scalar_residual, Active, Active(x), Const(data))[1][1]
 end
 
+# A sum that subtracts its terms is the same independent reduction. LLVM writes
+# `total + -0.5 * z^2` as `total - 0.5 * z^2`, an fsub in the primal sum.
+function simd_scaled_subtract(u, data)
+    location = u[1]
+    scale = exp(u[2])
+    total = 0.0
+    @inbounds @simd for i in eachindex(data)
+        z = (data[i] - location) / scale
+        total += -0.5 * z^2
+    end
+    return total
+end
+
+function simd_scaled_subtract_reference(u, data)
+    scale = exp(u[2])
+    z = (data .- u[1]) ./ scale
+    return [sum(z) / scale, sum(abs2, z)]
+end
+
+function simd_scalar_subtract(x, data)
+    total = 0.0
+    @inbounds @simd for i in eachindex(data)
+        r = data[i] - x
+        total -= r * r
+    end
+    return total
+end
+
 function simd_tiny_sum(t, data)
     total = 0.0
     @inbounds @simd for i in eachindex(data)
@@ -126,6 +154,47 @@ end
     # across iterations or pack the independent coefficient sums together.
     vector_adjoint = r"(?:call reassoc nsz contract double @llvm.vector.reduce.fadd|f(?:add|sub) reassoc nsz contract <\d+ x double>)"
     @test occursin(vector_adjoint, rows_after)
+end
+
+@testset "Sums that subtract their terms inherit SIMD permission" begin
+    for n in (0, 1, 2, 3, 7, 8, 9, 17, 1192)
+        data = [sin(0.37 * i) + 0.1 * cos(1.3 * i) for i in 1:n]
+        u = [0.1, -0.2]
+        expected = simd_scaled_subtract_reference(u, data)
+        for mode in (Reverse, set_atomic_add(Reverse, true))
+            du = fill(0.25, 2)
+            autodiff(mode, simd_scaled_subtract, Active, Duplicated(u, du), Const(data))
+            @test du ≈ expected .+ 0.25 rtol = 2.0e-12 atol = 2.0e-12
+        end
+        fw, rv = autodiff_thunk(
+            ReverseSplitWithPrimal, Const{typeof(simd_scaled_subtract)}, Active,
+            Duplicated{Vector{Float64}}, Const{Vector{Float64}},
+        )
+        du = zeros(2)
+        args = (Duplicated(u, du), Const(data))
+        tape, primal, _ = fw(Const(simd_scaled_subtract), args...)
+        rv(Const(simd_scaled_subtract), args..., 1.0, tape)
+        @test du ≈ expected rtol = 2.0e-12 atol = 2.0e-12
+        @test primal ≈ simd_scaled_subtract(u, data)
+
+        x = 0.3
+        @test autodiff(Reverse, simd_scalar_subtract, Active, Active(x), Const(data))[1][1] ≈ 2 * sum(data .- x) rtol = 2.0e-12 atol = 2.0e-12
+    end
+
+    types = Tuple{Active{Float64}, Const{Vector{Float64}}}
+    subtract = simd_adjoint_ir(simd_scalar_subtract, types)
+    @test occursin(r"f(?:add|sub) reassoc nsz contract double", subtract)
+    @test !occursin(r"f(?:mul|div) reassoc", subtract)
+    atomic = simd_adjoint_ir(simd_scalar_subtract, types; AtomicAdd = true)
+    @test !occursin(r"f(?:add|sub) reassoc nsz contract double", atomic)
+
+    scaled_types = Tuple{Duplicated{Vector{Float64}}, Const{Vector{Float64}}}
+    scaled = simd_adjoint_ir(simd_scaled_subtract, scaled_types)
+    @test occursin(r"f(?:add|sub) reassoc nsz contract double", scaled)
+    @test !occursin(r"f(?:mul|div) reassoc", scaled)
+    scaled_after = simd_adjoint_ir(simd_scaled_subtract, scaled_types; second_stage = true)
+    vector_adjoint = r"(?:call reassoc nsz contract double @llvm.vector.reduce.fadd|f(?:add|sub) reassoc nsz contract <\d+ x double>)"
+    @test occursin(vector_adjoint, scaled_after)
 end
 
 @testset "SIMD preserves tiny per-iteration gradients" begin
