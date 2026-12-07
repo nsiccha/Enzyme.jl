@@ -329,3 +329,54 @@ end
     test_tape_free(:structured_field_loss, fresh_buffer_ir(structured_field_loss, structured))
     test_tape_free(:grouped_buffer_loss, fresh_buffer_ir(grouped_buffer_loss, grouped))
 end
+
+# A fresh buffer allocated after either of two calls and passed to a later call
+# that Julia does not inline, followed by many branches. libEnzyme asked whether
+# that later call can run before the differentiated call with a walk that gave
+# up after about 30 blocks and then answered yes, so in a large function the
+# zeroing of the buffer counted as a write that may overwrite x, and x was
+# taped (repair `fresh_buffer_large_function`). The branches only read the
+# Const weights w.
+@noinline fresh_buffer_head(y, n) = y[1:n]
+
+macro fresh_buffer_branches(t, w, k)
+    ex = Expr(:block)
+    for i in 1:k
+        push!(
+            ex.args, :(
+                if $(esc(w))[$i] > 0.0
+                    $(esc(t)) += log($(esc(w))[$i])
+                end
+            )
+        )
+    end
+    return ex
+end
+
+for (name, k) in ((:near_use_buffer_loss, 2), (:far_use_buffer_loss, 40))
+    @eval function $name(x, m, w)
+        distance = length(w) > length(x) ? fresh_buffer_distance(x, m) : fresh_buffer_distance(x, -m)
+        scratch = zeros(length(x) + 1)
+        for i in eachindex(x)
+            scratch[i + 1] = x[i] + m
+        end
+        head = fresh_buffer_head(scratch, length(x))
+        t = 0.0
+        @fresh_buffer_branches t w $k
+        return distance + sum(head) + t
+    end
+end
+
+@testset "Fresh buffer writes preserve earlier reads in a large function" begin
+    w = fill(2.0, 40)
+    for x in (Float64[], [0.4], [0.4, -0.7, 1.3])
+        m = 0.2
+        expected = 2sum(m .- x) + max(length(x) - 1, 0)
+        @test autodiff(Reverse, near_use_buffer_loss, Active, Const(x), Active(m), Const(w))[1][2] ≈ expected
+        @test autodiff(Reverse, far_use_buffer_loss, Active, Const(x), Active(m), Const(w))[1][2] ≈ expected
+    end
+
+    argtypes = Tuple{Const{Vector{Float64}}, Active{Float64}, Const{Vector{Float64}}}
+    test_tape_free(:near_use_buffer_loss, fresh_buffer_ir(near_use_buffer_loss, argtypes))
+    test_tape_free(:far_use_buffer_loss, fresh_buffer_ir(far_use_buffer_loss, argtypes))
+end
