@@ -308,12 +308,14 @@ if ARENA
         leaf = r"^define [^\n]*@augmented_julia_arena_expm_\d+[^\n]*\n(.*?)^}"ms
         on = eachmatch(leaf, arena_derivative_ir(arena_nested_expm, types))
         off = with_arena(() -> eachmatch(leaf, arena_derivative_ir(arena_nested_expm, types)), false)
-        alloc = r"call[^\n]*@malloc\("
+        # Only bounded caches carry this metadata. A growable cache's initial
+        # allocation must remain separate so that realloc can replace it.
+        alloc = r"call[^\n]*@malloc\([^\n]*!enzyme_cache_alloc\b"
         reserve = r"call[^\n]*@__enzyme_caller_tape_reserve\("
         baseline = maximum((count(alloc, m.captures[1]) for m in off); init = 0)
         @test baseline >= 9
         # Peeling can emit a separate leaf for calls outside the loop. The
-        # leaf for the loop body must replace every baseline malloc with a
+        # leaf for the loop body must replace every bounded malloc with a
         # reservation, regardless of which specialization is printed first.
         @test any(m -> !occursin(alloc, m.captures[1]) && count(reserve, m.captures[1]) == baseline, on)
     end

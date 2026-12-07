@@ -1,0 +1,3 @@
+summary = "Preserve first-order derivatives when memmove shifts floating-point data or mixed records within one buffer"
+libenzyme_build = "ae06f9b19a37fefa524436b700abd2eac88d57d3"
+tests = ["test/memmove_overlap.jl"]

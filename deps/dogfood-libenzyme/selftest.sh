@@ -1,14 +1,17 @@
 #!/bin/bash
-# Check build.sh's control flow, exit status and lit reports without LLVM and without compiling
-# anything: stub julia, cmake and lit inside a throwaway HOME.
-# usage: selftest.sh [path/to/build.sh]     (default: the build.sh beside this file)
+# Check build.sh's control flow, exit status, lit reports and read-only trees, and relink.py's
+# selection, outputs and refusals, without LLVM and without compiling anything: stub julia, cmake,
+# lit and a stub compiler inside a throwaway HOME.
+# usage: selftest.sh [path/to/build.sh] [path/to/relink.py]   (default: the files beside this one)
 # Prints one line per failed check and ends with SELFTEST_OK or SELFTEST_FAIL; exit status 0 or 1.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 script=${1:-$here/build.sh}
+relink=${2:-$here/relink.py}
 [ -f "$script" ] || { echo "no such script: $script"; exit 2; }
+[ -f "$relink" ] || { echo "no such script: $relink"; exit 2; }
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/dogfood-build-selftest.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+w "$tmp" 2> /dev/null; rm -rf "$tmp"' EXIT
 
 home=$tmp/home
 D=$home/.local/state/kb-agents/libenzyme-dogfood
@@ -117,9 +120,11 @@ case " $* " in
     exit 0;;
 esac
 [ "$name" = "${STUB_FAIL_BUILD:-}" ] && { echo "stub.cpp:1:1: error: stub compile failure"; exit 1; }
+# A write the tree refuses fails the build, as a real compile into a read-only tree does.
 case $name in
-  lib*) mkdir -p $B/Enzyme $B/BCLoad; echo "enzyme $V" > $B/Enzyme/libEnzyme-$V.so; echo "bcload $V" > $B/BCLoad/libEnzymeBCLoad-$V.so;;
-  lit*) mkdir -p $B/test/{Enzyme,TypeAnalysis,ActivityAnalysis}
+  lib*) { mkdir -p $B/Enzyme $B/BCLoad && echo "enzyme $V" > $B/Enzyme/libEnzyme-$V.so &&
+          echo "bcload $V" > $B/BCLoad/libEnzymeBCLoad-$V.so; } || exit 1;;
+  lit*) mkdir -p $B/test/{Enzyme,TypeAnalysis,ActivityAnalysis} && : > $B/test/plugin-$V.so || exit 1
         case " $* " in *" EnzymeTestCallHandler-$V "*) : > $B/test/EnzymeTestCallHandler-$V.so;; esac
         case " $* " in *" EnzymeActivityReEvaluationTest "*) : > $B/test/ActivityAnalysis/EnzymeActivityReEvaluationTest;; esac
         case " $* " in *" EnzymeTypeTreeInsertionTest "*) : > $B/test/TypeAnalysis/EnzymeTypeTreeInsertionTest;; esac;;
@@ -152,6 +157,10 @@ passed() { grep -m1 -E '^\s*Passed\s*:\s*[0-9]+' "$1" 2> /dev/null | grep -oE '[
 failed() { local f; f=$(grep -m1 -E '^\s*Failed\s*:\s*[0-9]+' "$1" 2> /dev/null | grep -oE '[0-9]+$'); echo "${f:-0}"; }
 built_with() { grep -qE -- "--build $D/build/$1-$2 .* -t $3\$" "$STUB_LOG"; }
 last_line_is() { [ "$(printf '%s\n' "$out" | tail -1)" = "$1" ]; }
+# sealed: no entry has a write bit. writable: every entry has the owner's.
+sealed() { [ -d "$1" ] && [ -z "$(find "$1" -perm /222 -print -quit)" ]; }
+writable() { [ -d "$1" ] && [ -z "$(find "$1" ! -perm -u+w -print -quit)" ]; }
+refuses_write() { ! (: > "$1/stray.o") 2> /dev/null && [ ! -e "$1/stray.o" ]; }
 
 # 1. Every default target on the first commit.
 git_ -C "$D/src" checkout -q --detach "$c1"
@@ -181,9 +190,14 @@ for v in 15 18 20; do
 done
 ok "BUILD_INFO records the commit" grep -q "sha=$c1" $O/BUILD_INFO
 ok "BUILD_INFO records line tables" grep -q ' debug=lines ' $O/BUILD_INFO
+for t in lib15 lib18 lib20 lit16; do
+  ok "the finished $t tree in the shared root is read-only" sealed "$D/build/$c1-$t"
+done
+ok "a stray write into a finished tree is refused" refuses_write "$D/build/$c1-lib20/Enzyme"
 
 run KB_DOGFOOD_DEBUG=full -- lib15
 ok "full debug: exit status 0" [ $rc -eq 0 ]
+ok "the full-debug tree is read-only too" sealed "$D/full-debug/build/$c1-lib15"
 ok "full debug uses the native RelWithDebInfo flags" grep -q -- '-DCMAKE_BUILD_TYPE=RelWithDebInfo -DENZYME_ENABLE_BENCHMARKS=' "$STUB_LOG"
 ok "full debug uses its own build tree" grep -Fq -- "--build $D/full-debug/build/$c1-lib15 " "$STUB_LOG"
 ok "full debug has a separate install with matching checksums" bash -c "cd $D/full-debug/$c1/llvm15 && sha256sum -c SHA256SUMS"
@@ -196,6 +210,8 @@ cp "$O/llvm15/SHA256SUMS" "$tmp/published-sums"
 run 'CXXFLAGS=-fPIC -pipe' -- lib15
 ok "line tables preserve caller CXXFLAGS" grep -Fq -- '-DCMAKE_CXX_FLAGS=-fPIC -pipe -g1 ' "$STUB_LOG"
 ok "rebuilding a published target succeeds" [ $rc -eq 0 ]
+ok "the rebuild wrote into its read-only tree" grep -Fxq 'enzyme 15' "$D/build/$c1-lib15/Enzyme/libEnzyme-15.so"
+ok "the rebuilt tree is read-only again" sealed "$D/build/$c1-lib15"
 ok "published manifest is preserved" cmp "$O/llvm15/SHA256SUMS" "$tmp/published-sums"
 ok "published libraries match their original checksums" bash -c "cd $O/llvm15 && sha256sum -c '$tmp/published-sums'"
 run KB_DOGFOOD_OUT="$tmp/staging" -- lib15
@@ -247,6 +263,14 @@ ok "compile failure: ends with BUILD_FAIL" last_line_is BUILD_FAIL
 ok "compile failure: the failed target installs nothing" [ ! -e $O/llvm18 ]
 ok "compile failure: the other library is installed" [ -f $O/llvm15/SHA256SUMS ]
 ok "compile failure: the gate still ran" [ "$(passed $O/lit16-summary.txt)" = 1328 ]
+ok "compile failure: the failed target's tree is read-only too" sealed "$D/build/$c2-lib18"
+ok "compile failure: a later target's tree is read-only" sealed "$D/build/$c2-lit16"
+
+# 6b. A lane-private build root keeps writable trees (the sweep compresses lane scratch in place).
+run KB_DOGFOOD_ROOT="$tmp/lane" KB_DOGFOOD_SRC="$D/src" -- lib15
+ok "lane root: exit status 0" [ $rc -eq 0 ]
+ok "lane root: its tree stays writable" writable "$tmp/lane/build/$c2-lib15"
+ok "lane root: the shared tree of the same commit is untouched" sealed "$D/build/$c2-lib18"
 
 # 7. lit20 builds the helper test/Enzyme needs, and stays informational.
 run STUB_REGRESSION=Enzyme/ReverseMode/stub_regression.ll -- lit20
@@ -271,6 +295,195 @@ run -- lit16
 ok "dirty source: exit status 2" [ $rc -eq 2 ]
 ok "dirty source: nothing is configured" [ ! -s "$STUB_LOG" ]
 
-echo "$checks checks, $bad failed ($script)"
+# 9. relink.py against a finished, read-only tree in the shared root, built with a stub compiler.
+# The stub compiler writes its -D flags, the source and the headers beside it that the source
+# names, the way a quoted #include resolves; as a linker it concatenates its objects.
+cat > "$tmp/bin/stubcc" <<'STUB_CC'
+#!/bin/bash
+out= src= dep= defs= objs=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -o) out=$2; shift;;
+    -c) src=$2; shift;;
+    -D*) defs="$defs $1";;
+    -Wl,--dependency-file=*) dep=${1#-Wl,--dependency-file=};;
+    *.o) objs+=("$1");;
+  esac
+  shift
+done
+if [ -n "$src" ]; then
+  grep -q '#error' "$src" && { echo "$src:1:1: error: stub"; exit 1; }
+  { echo "obj$defs"; cat "$src"
+    for h in $(grep -o '#include "[^"]*"' "$src" | cut -d'"' -f2); do cat "$(dirname "$src")/$h"; done; } > "$out" || exit 1
+else
+  cat "${objs[@]}" > "$out" || exit 1
+  [ -z "$dep" ] || : > "$dep" || exit 1
+fi
+STUB_CC
+chmod +x "$tmp/bin/stubcc"
+# The fake build: compile_commands.json with the plugin's entries for the same sources (other
+# flags), the libEnzyme-20 objects with their dependency files, its link line and library.
+cat > "$tmp/mktree.py" <<'MKTREE'
+import json, os, re, subprocess, sys
+tree, src, cc = sys.argv[1:4]
+E = os.path.join(tree, 'Enzyme')
+sources = ['A.cpp', 'B.cpp', 'TypeAnalysis/T.cpp']
+entries = []
+for target, define in (('LLVMEnzyme-20', '-DENZYME_RUNPASS'), ('Enzyme-20', '-DEnzyme_20_EXPORTS')):
+    for s in sources:
+        obj = f'CMakeFiles/{target}.dir/{s}.o'
+        os.makedirs(os.path.join(E, os.path.dirname(obj)), exist_ok=True)
+        f = os.path.join(src, 'Enzyme', s)
+        entries.append(dict(directory=E, command=f'{cc} {define} -O2 -fPIC -o {obj} -c {f}', file=f, output=f'Enzyme/{obj}'))
+f = os.path.join(src, 'BCLoad', 'L.cpp')
+os.makedirs(os.path.join(tree, 'BCLoad'), exist_ok=True)
+entries.append(dict(directory=os.path.join(tree, 'BCLoad'), command=f'{cc} -o CMakeFiles/EnzymeBCLoad-20.dir/L.cpp.o -c {f}',
+                    file=f, output='BCLoad/CMakeFiles/EnzymeBCLoad-20.dir/L.cpp.o'))
+with open(os.path.join(tree, 'compile_commands.json'), 'w') as fh:
+    json.dump(entries, fh, indent=1)
+with open(os.path.join(tree, 'CMakeCache.txt'), 'w') as fh:
+    fh.write(f'CMAKE_HOME_DIRECTORY:INTERNAL={src}\nCMAKE_GENERATOR:INTERNAL=Unix Makefiles\n')
+for e in entries:
+    if '/Enzyme-20.dir/' not in e['output']:
+        continue
+    subprocess.run(e['command'].split(), cwd=E, check=True)
+    with open(e['file']) as fh:
+        heads = re.findall(r'#include "([^"]*)"', fh.read())
+    deps = [e['file']] + [os.path.normpath(os.path.join(os.path.dirname(e['file']), h)) for h in heads] + ['/usr/include/stub.h']
+    with open(os.path.join(tree, e['output']) + '.d', 'w') as fh:
+        fh.write(e['output'] + ': \\\n ' + ' \\\n '.join(deps) + '\n')
+link = (f'{cc} -shared -Wl,--dependency-file=CMakeFiles/Enzyme-20.dir/link.d -Wl,-soname,libEnzyme-20.so '
+        f'-o libEnzyme-20.so ' + ' '.join(f'"CMakeFiles/Enzyme-20.dir/{s}.o"' for s in sources))
+with open(os.path.join(E, 'CMakeFiles/Enzyme-20.dir/link.txt'), 'w') as fh:
+    fh.write(link + '\n')
+subprocess.run(['bash', '-c', link], cwd=E, check=True)
+with open(os.path.join(tree, 'BCLoad', 'libEnzymeBCLoad-20.so'), 'w') as fh:
+    fh.write('bcload 20\n')
+MKTREE
+nat=$tmp/native
+mkdir -p "$nat/enzyme/Enzyme/TypeAnalysis" "$nat/enzyme/BCLoad" "$nat/enzyme/test"
+echo 'project(Enzyme)' > "$nat/enzyme/CMakeLists.txt"
+printf '#include "A.h"\nint a() { return A; }\n' > "$nat/enzyme/Enzyme/A.cpp"
+printf '#define A 1\n' > "$nat/enzyme/Enzyme/A.h"
+printf '#include "A.h"\nint b() { return A + 1; }\n' > "$nat/enzyme/Enzyme/B.cpp"
+printf 'int t() { return 2; }\n' > "$nat/enzyme/Enzyme/TypeAnalysis/T.cpp"
+printf 'def X;\n' > "$nat/enzyme/Enzyme/Defs.td"
+printf 'int l() { return 3; }\n' > "$nat/enzyme/BCLoad/L.cpp"
+printf '; RUN: true\n' > "$nat/enzyme/test/x.ll"
+git_ init -q "$nat" && git_ -C "$nat" add enzyme && git_ -C "$nat" commit -q -m native
+nc=$(git_ -C "$nat" rev-parse HEAD)
+T=$D/build/$nc-lib20
+mkdir -p "$T"
+PATH="$tmp/bin:$PATH" python3 -I "$tmp/mktree.py" "$T" "$nat/enzyme" "$tmp/bin/stubcc"
+mkdir -p "$D/$nc/llvm20"
+cp "$T/Enzyme/libEnzyme-20.so" "$T/BCLoad/libEnzymeBCLoad-20.so" "$D/$nc/llvm20/"
+(cd "$D/$nc/llvm20" && sha256sum *.so > SHA256SUMS)
+chmod -R a-w "$T/"
+fingerprint() { (cd "$1" && find . -printf '%p %m %s %T@\n' | LC_ALL=C sort && find . -type f -exec sha256sum {} + | LC_ALL=C sort) | sha256sum; }
+tree_print=$(fingerprint "$T")
+# lane <name>: a clone of the native source at its commit, for one change.
+lane() { git_ clone -q "$nat" "$tmp/$1"; echo "$tmp/$1"; }
+rl() { out=$(env -u BASH_ENV HOME="$home" PATH="$tmp/bin:$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 python3 -I "$relink" "$@" 2>&1); rc=$?; }
+objd=$T/Enzyme/CMakeFiles/Enzyme-20.dir
+rc_is() { [ "$rc" -eq "$1" ]; }
+says() { grep -q -- "$1" <<< "$out"; }
+
+# A changed .cpp, the list taken from git.
+src=$(lane a); echo '// lane change' >> "$src/enzyme/Enzyme/A.cpp"; echo '; new test' >> "$src/enzyme/test/x.ll"
+rl "$T" "$src" "$tmp/out-a"
+L=$tmp/out-a/$nc/llvm20
+ok "relink: exit status 0" [ $rc -eq 0 ]
+ok "relink: ends with RELINK_OK" last_line_is RELINK_OK
+ok "relink: only the changed source's object is recompiled" says 'recompiling 1 of 3 objects with -j 1: A.cpp.o$'
+ok "relink: a changed test file is ignored and named" says '^ignored, not part of libEnzyme-20: test/x.ll$'
+ok "relink: the object has the change" grep -Fxq '// lane change' "$tmp/out-a/obj/llvm20/A.cpp.o"
+ok "relink: libEnzyme-20's compile command, not the plugin's" grep -Fxq 'obj -DEnzyme_20_EXPORTS' <(head -1 "$tmp/out-a/obj/llvm20/A.cpp.o")
+ok "relink: the library links the new object and the tree's others" bash -c "cat '$tmp/out-a/obj/llvm20/A.cpp.o' '$objd/B.cpp.o' '$objd/TypeAnalysis/T.cpp.o' | cmp -s - '$L/libEnzyme-20.so'"
+ok "relink: libEnzymeBCLoad-20 is the tree's" cmp -s "$T/BCLoad/libEnzymeBCLoad-20.so" "$L/libEnzymeBCLoad-20.so"
+ok "relink: SHA256SUMS verifies" bash -c "cd '$L' && sha256sum -c SHA256SUMS"
+ok "relink: the tree check ran against the installed build" says "^tree check: the unchanged objects reproduce $D/$nc/llvm20/SHA256SUMS"
+ok "relink: RELINK_INFO names the changed file" grep -q '  Enzyme/A.cpp$' "$L/RELINK_INFO"
+ok "relink: the tree is unchanged and still read-only" bash -c "[ '$(fingerprint "$T")' = '$tree_print' ]"
+
+# A header: every object whose dependency file names it.
+src=$(lane h); echo '#define H 2' >> "$src/enzyme/Enzyme/A.h"
+rl "$T" "$src" "$tmp/out-h"
+ok "relink header: exit status 0" [ $rc -eq 0 ]
+ok "relink header: recompiles both objects that include it, not the third" says 'recompiling 2 of 3 objects with -j 1: A.cpp.o, B.cpp.o$'
+ok "relink header: the objects read the changed header" grep -Fxq '#define H 2' "$tmp/out-h/obj/llvm20/B.cpp.o"
+
+# Named files, --as, -j.
+src=$(lane n); echo '// n' >> "$src/enzyme/Enzyme/TypeAnalysis/T.cpp"
+rl -j 2 --as "$c1" "$T" "$src" "$tmp/out-n" enzyme/Enzyme/TypeAnalysis/T.cpp
+ok "relink --as: exit status 0" [ $rc -eq 0 ]
+ok "relink --as: installed under the named commit" [ -f "$tmp/out-n/$c1/llvm20/SHA256SUMS" ]
+ok "relink --as: nothing under the tree's commit" [ ! -e "$tmp/out-n/$nc" ]
+ok "relink: a subdirectory's object" grep -Fxq '// n' "$tmp/out-n/obj/llvm20/TypeAnalysis/T.cpp.o"
+
+# Refusals, each leaving no install behind.
+refused() { rc_is 2 && says "^refusing: .*$1" && [ ! -e "$2/$nc" ]; }
+src=$(lane two); echo '// 1' >> "$src/enzyme/Enzyme/A.cpp"; echo '// 2' >> "$src/enzyme/Enzyme/B.cpp"
+rl "$T" "$src" "$tmp/out-r1" Enzyme/A.cpp
+ok "refusal: a changed libEnzyme file left off the list" refused 'also differs .* in Enzyme/B.cpp' "$tmp/out-r1"
+rl "$T" "$src" "$D/diag"
+ok "refusal: an output inside the shared build root" refused 'inside the shared build root' "$D/diag"
+ok "refusal: nothing is written there" [ ! -e "$D/diag" ]
+rl "$T" "$src" "$src/out"
+ok "refusal: an output inside the source checkout" refused 'inside the source checkout' "$src/out"
+src=$(lane td); echo 'def Y;' >> "$src/enzyme/Enzyme/Defs.td"
+rl "$T" "$src" "$tmp/out-r2"
+ok "refusal: a TableGen change" refused 'Enzyme/Defs.td is a build input' "$tmp/out-r2"
+src=$(lane cm); echo '// c' >> "$src/enzyme/Enzyme/A.cpp"; echo '# flags' >> "$src/enzyme/CMakeLists.txt"
+rl "$T" "$src" "$tmp/out-r7" Enzyme/A.cpp
+ok "refusal: a changed CMake file left off the list" refused 'also differs .* in CMakeLists.txt' "$tmp/out-r7"
+src=$(lane bc); echo '// bc' >> "$src/enzyme/BCLoad/L.cpp"
+rl "$T" "$src" "$tmp/out-r3"
+ok "refusal: a libEnzymeBCLoad source" refused 'libEnzymeBCLoad-20' "$tmp/out-r3"
+src=$(lane none)
+rl "$T" "$src" "$tmp/out-r4" test/x.ll
+ok "refusal: a named file nothing in libEnzyme depends on" refused 'no libEnzyme-20 object depends on test/x.ll' "$tmp/out-r4"
+rl "$T" "$src" "$tmp/out-r5"
+ok "refusal: a source with no change" refused 'does not differ' "$tmp/out-r5"
+cp -r "$nat/enzyme" "$tmp/plain-enzyme"; echo '// p' >> "$tmp/plain-enzyme/Enzyme/A.cpp"
+rl "$T" "$tmp/plain-enzyme" "$tmp/out-r6"
+ok "refusal: a source outside git with no list" refused 'not a git checkout' "$tmp/out-r6"
+rl "$T" "$tmp/plain-enzyme" "$tmp/out-p" Enzyme/A.cpp
+ok "a source outside git with a list: relinked" rc_is 0
+ok "a source outside git with a list: provenance flagged" says '^warning: unverified'
+rl "$T" "$src"
+ok "refusal: missing arguments" [ $rc -eq 2 ]
+
+# A lane-private copy of the tree: a stray object fails the tree check; no manifest, no check.
+P=$tmp/lroot/build/$nc-lib20
+mkdir -p "$tmp/lroot/build" "$tmp/lroot/$nc"; cp -a "$T" "$P"; chmod -R u+w "$P"; cp -a "$D/$nc/llvm20" "$tmp/lroot/$nc/"
+sed -i "s|$T|$P|g" "$P/compile_commands.json"
+echo stray > "$P/Enzyme/CMakeFiles/Enzyme-20.dir/B.cpp.o"
+src=$(lane drift); echo '// d' >> "$src/enzyme/Enzyme/A.cpp"
+rl "$P" "$src" "$tmp/out-d"
+ok "tree check: a stray object fails the relink" rc_is 1
+ok "tree check: says the tree no longer reproduces the install" says 'no longer reproduces'
+ok "tree check: ends with RELINK_FAIL" last_line_is RELINK_FAIL
+ok "tree check: nothing is installed" [ ! -e "$tmp/out-d/$nc" ]
+rm -r "$tmp/lroot/$nc/llvm20"
+rl "$P" "$src" "$tmp/out-d2"
+ok "tree check: without a manifest the relink goes ahead" rc_is 0
+ok "tree check: reported as not run without a manifest" says '^tree check: not run'
+python3 -I - "$P/compile_commands.json" <<'DUP'
+import json, sys
+p = sys.argv[1]; cc = json.load(open(p))
+cc.append(next(e for e in cc if e['output'] == 'Enzyme/CMakeFiles/Enzyme-20.dir/A.cpp.o'))
+json.dump(cc, open(p, 'w'))
+DUP
+rl "$P" "$src" "$tmp/out-d3"
+ok "refusal: two compile commands for one object" refused 'more than one entry' "$tmp/out-d3"
+src=$(lane err); echo '#error broken' >> "$src/enzyme/Enzyme/A.cpp"
+rl "$T" "$src" "$tmp/out-e"
+ok "relink compile failure: exit status 1" rc_is 1
+ok "relink compile failure: ends with RELINK_FAIL" last_line_is RELINK_FAIL
+ok "relink compile failure: nothing installed" [ ! -e "$tmp/out-e/$nc" ]
+ok "relink compile failure: the compiler's message is shown" says 'error: stub'
+ok "after every relink the shared tree is unchanged" bash -c "[ '$(fingerprint "$T")' = '$tree_print' ]"
+
+echo "$checks checks, $bad failed ($script, $relink)"
 [ $bad -eq 0 ] && echo SELFTEST_OK || echo SELFTEST_FAIL
 [ $bad -eq 0 ]

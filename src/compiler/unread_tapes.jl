@@ -39,8 +39,9 @@ function only_writes_tape(call::LLVM.CallInst, val::LLVM.Value)::Bool
     return false
 end
 
-# Append to `dead` `val`, a phi or select over a cache, after the releases of the cache it
-# reaches through other phis and selects (`tracked_tape_free!`). Whether it reaches nothing else.
+# Append to `dead` `val`, a phi or select over a cache, or a cache loaded from a slot of this
+# one, after the releases of the cache it reaches through casts and other phis and selects
+# (`tracked_tape_free!`). Whether it reaches nothing else.
 function collect_tape_releases!(dead::Vector{LLVM.Instruction}, val::LLVM.Instruction, seen::Set{LLVM.Value})::Bool
     val in seen && return true
     push!(seen, val)
@@ -48,7 +49,8 @@ function collect_tape_releases!(dead::Vector{LLVM.Instruction}, val::LLVM.Instru
         user = u.user
         if user isa LLVM.CallInst && is_tracked_tape_free(user)
             push!(dead, user)
-        elseif user isa LLVM.PHIInst || user isa LLVM.SelectInst && user.operands[1] != val
+        elseif user isa LLVM.BitCastInst || user isa LLVM.AddrSpaceCastInst ||
+                user isa LLVM.PHIInst || user isa LLVM.SelectInst && user.operands[1] != val
             collect_tape_releases!(dead, user, seen) || return false
         else
             return false
@@ -71,6 +73,10 @@ function collect_tape_writes!(dead::Vector{LLVM.Instruction}, val::LLVM.Value, s
         elseif user isa LLVM.PHIInst || user isa LLVM.SelectInst && user.operands[1] != val
             collect_tape_releases!(dead, user, seen) || return false
             continue
+        elseif user isa LLVM.LoadInst && !user.volatile
+            # The cache of an inner loop, looked up in this one only to release it.
+            collect_tape_releases!(dead, user, seen) || return false
+            continue
         elseif user isa LLVM.CallInst && is_tracked_tape_free(user)
         elseif !(user isa LLVM.CallInst && only_writes_tape(user, val))
             return false
@@ -84,7 +90,8 @@ end
     remove_unread_tracked_tapes!(f::LLVM.Function)::Bool
 
 Remove each Reverse cache of Julia objects that `f` allocates and only writes, with those writes
-and the type tag nothing else uses. A cache stored in another one goes once the outer one has.
+and the type tag nothing else uses. A cache stored in another one goes once the outer one has,
+when the outer one is read only to release it.
 """
 function remove_unread_tracked_tapes!(f::LLVM.Function)::Bool
     changed = false

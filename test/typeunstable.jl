@@ -597,3 +597,57 @@ end
     @test value ≈ 1.36
     @test dx ≈ [3.8]
 end
+
+struct BatchColumn
+    values::Vector{Float64}
+end
+
+struct BatchScore{N}
+    weights::Vector{Float64}
+    columns::NTuple{N, BatchColumn}
+end
+
+struct BatchNode{F}
+    f::F
+end
+
+struct BatchDensity{B}
+    batches::B
+end
+
+@noinline function batch_score(arrays, s::BatchScore)
+    r = arrays[1][1]
+    total = 0.0
+    for i in eachindex(s.weights)
+        total += s.weights[i] * abs2(s.columns[1].values[i] - r * s.columns[end].values[i])
+    end
+    return total
+end
+
+# The first node's function is a `UnionAll`, so its result, and with it the call to
+# `batch_score`, is dispatched at run time. Julia boxes the record of constant columns
+# for that call with one copy from inside the tuple, which is passed by reference.
+@noinline function evaluate_batches(batches::Tuple, x)
+    arrays = (batches[1].f(x),)
+    return batch_score(arrays, batches[3])::Float64
+end
+
+batch_density(d::BatchDensity, x) = evaluate_batches(d.batches, x)
+
+batch_record() = BatchScore([0.5, 0.25, 2.0], (BatchColumn([1.0, -2.0, 0.5]), BatchColumn([0.3, 0.7, -1.1])))
+
+@testset "Boxing a constant record copied from inside a tuple at a dynamic call" begin
+    d = BatchDensity((BatchNode{UnionAll}(Vector), batch_record(), batch_record()))
+    x = [0.3, 0.2]
+    dx = zero(x)
+    _, value = autodiff(ReverseWithPrimal, batch_density, Active, Const(d), Duplicated(x, dx))
+    s = batch_record()
+    w, a, b = s.weights, s.columns[1].values, s.columns[2].values
+    @test value ≈ sum(w .* abs2.(a .- x[1] .* b))
+    @test dx ≈ [sum(-2 .* w .* b .* (a .- x[1] .* b)), 0.0]
+    # The callee saw the box as active, with the constant columns as their own shadow,
+    # and accumulated its derivatives into them.
+    @test d.batches[3].weights == w
+    @test d.batches[3].columns[1].values == a
+    @test d.batches[3].columns[2].values == b
+end

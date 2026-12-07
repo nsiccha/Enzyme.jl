@@ -1,0 +1,2 @@
+summary = "A Reverse cache that keeps an #undef array slot or field it read stays safe once old: the write barrier after the store names nothing in place of NULL, so a cache from the pool, or one filled across two collections, no longer segfaults"
+tests = ["test/tracked_tape_pool.jl"]

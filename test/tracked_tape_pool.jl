@@ -32,6 +32,12 @@ end
     return held, filled && ttp_empty(cache)
 end
 
+# The bytes a cache that the pool does not have costs, beyond the new cache itself.
+function ttp_miss_bytes(tag)
+    TTP.tracked_tape_take(tag)
+    return (@allocated TTP.tracked_tape_take(tag)) - (@allocated ccall(:jl_new_struct_uninit, Any, (Any,), tag))
+end
+
 @testset "The pool of Reverse caches of Julia references" begin
     previous = TTP.tracked_tape_pool_limit!(0)
     try
@@ -80,6 +86,11 @@ end
         TTP.tracked_tape_pool_limit!(sizeof(TTP_TAG))
         @test TTP.tracked_tape_pool_stats().caches == 0
         @test_throws ArgumentError TTP.tracked_tape_pool_limit!(-1)
+        # A cache the pool does not have costs no more than a new one, also of a type whose
+        # size is boxed (more than 512 bytes).
+        TTP.tracked_tape_pool_limit!(0)
+        @test sizeof(TTP_TAG) > 512
+        @test ttp_miss_bytes(TTP_TAG) == 0
         # A type a Reverse cache cannot have.
         @test_throws ErrorException TTP.tracked_tape_take(NTuple{2, Any})
         @test_throws ErrorException TTP.tracked_tape_take(Vector{Float64})
@@ -90,7 +101,7 @@ end
 
 # A cache that holds the tape of a call per iteration: Enzyme stores each tape whole and gives
 # the write barrier each reference in it. `barrier` lists what the barrier after the store
-# names, `parent` its parent.
+# names, `parent` its parent, and `guards` the instructions before it that compute what it names.
 const TTP_TYPED_POINTERS = TTP.LLVM.version() < v"17"
 ttp_pointer(pointee, space = 0) =
     (TTP_TYPED_POINTERS ? pointee : "ptr") * (space == 0 ? "" : " addrspace($space)") *
@@ -98,7 +109,7 @@ ttp_pointer(pointee, space = 0) =
 const TTP_OBJECT = ttp_pointer("{}", 10)
 const TTP_ROW = "{ $TTP_OBJECT, i64, $TTP_OBJECT }"
 
-function ttp_row_module(; value = "%value = call $TTP_ROW @callee()", barrier = ["%a", "%b"], parent = "%tape")
+function ttp_row_module(; value = "%value = call $TTP_ROW @callee()", barrier = ["%a", "%b"], parent = "%tape", guards = "")
     task = ttp_pointer(ttp_pointer("{}"))
     slots = TTP_TYPED_POINTERS ? "%slots = bitcast $TTP_OBJECT %tape to $(ttp_pointer(TTP_ROW, 10))" :
         "%slots = getelementptr i8, $TTP_OBJECT %tape, i64 0"
@@ -108,6 +119,7 @@ function ttp_row_module(; value = "%value = call $TTP_ROW @callee()", barrier = 
     declare void @julia.write_barrier($TTP_OBJECT, ...)
     declare $TTP_ROW @callee()
     declare $TTP_OBJECT @object()
+    @nothing = external addrspace(10) global {}
 
     define void @sweep($task %task, i64 %n, $TTP_OBJECT %tag, $TTP_OBJECT %other) {
     entry:
@@ -123,6 +135,7 @@ function ttp_row_module(; value = "%value = call $TTP_ROW @callee()", barrier = 
       store $TTP_ROW %value, $(ttp_pointer(TTP_ROW, 10)) %slot
       %a = extractvalue $TTP_ROW %value, 0
       %b = extractvalue $TTP_ROW %value, 2
+      $guards
       call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT $parent$(isempty(barrier) ? "" : ", ")$names)
       %next = add i64 %i, 1
       %done = icmp eq i64 %next, %n
@@ -142,7 +155,7 @@ function ttp_row_poolable(ir::String)
             TTP.LLVM.verify(mod)
             f = mod.functions["sweep"]
             tape = collect(TTP.LLVM.instructions(first(TTP.LLVM.blocks(f))))[2]
-            return TTP.poolable_tape(tape) && TTP.pooled_tape_uses(tape, Set{TTP.LLVM.Value}())
+            return TTP.poolable_tape(tape) && TTP.pooled_tape_uses(tape)
         finally
             TTP.LLVM.dispose(mod)
         end
@@ -165,16 +178,336 @@ end
     @test ttp_row_poolable(ttp_row_module(value = built, barrier = String[]))
 end
 
+# The guard `null_safe_barrier_child!` puts before a barrier: `%g<name>` is `nothing` where
+# `%<ref>` is NULL, else `%<ref>`, tested for NULL with `pred`.
+function ttp_guard(name, ref; pred = "eq")
+    arms = pred == "eq" ? "$TTP_OBJECT @nothing, $TTP_OBJECT %$ref" : "$TTP_OBJECT %$ref, $TTP_OBJECT @nothing"
+    return "%n$name = icmp $pred $TTP_OBJECT %$ref, null\n  %g$name = select i1 %n$name, $arms"
+end
+
+@testset "A barrier names a reference that may be NULL through its guard" begin
+    for pred in ("eq", "ne")
+        guards = ttp_guard("a", "a"; pred) * "\n  " * ttp_guard("b", "b"; pred)
+        @test ttp_row_poolable(ttp_row_module(; guards, barrier = ["%ga", "%gb"]))
+    end
+    # A guard of another reference names that one.
+    guards = ttp_guard("a", "b") * "\n  " * ttp_guard("b", "b")
+    @test !ttp_row_poolable(ttp_row_module(; guards, barrier = ["%ga", "%gb"]))
+    # A select between two references names neither.
+    guards = "%ga = select i1 true, $TTP_OBJECT %a, $TTP_OBJECT %b"
+    @test !ttp_row_poolable(ttp_row_module(; guards, barrier = ["%ga", "%b"]))
+end
+
+# Caches that pass between loops and functions of a derivative (snag
+# `nested-plate-rev-141f5397`). In each module `@sweep` is the derivative.
+const TTP_TASK = ttp_pointer(ttp_pointer("{}"))
+const TTP_PAIR = "{ $TTP_OBJECT, $TTP_OBJECT }"
+const TTP_DECLARATIONS = """
+declare $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK, i64, $TTP_OBJECT)
+declare void @julia.write_barrier($TTP_OBJECT, ...)
+declare void @julia.enzyme.tracked_tape_free($TTP_OBJECT)
+declare $TTP_OBJECT @object()
+"""
+
+# `%<name>p`, the object `%<name>` as a pointer of type `T` (`ttp_ref`): with typed pointers a
+# cast, with opaque pointers the object itself.
+ttp_cast(name, T) = TTP_TYPED_POINTERS ? "%$(name)p = bitcast $TTP_OBJECT %$name to $T" : ""
+ttp_ref(name) = TTP_TYPED_POINTERS ? "%$(name)p" : "%$name"
+
+# A cache that the outer loop makes on each iteration for its inner loop, and keeps in a cache of
+# its own: the reverse sweep releases each inner cache where it loads it from that slot. The
+# outer loop stores `%<content>` into its cache, and with `escape` a pointer into that cache
+# also goes elsewhere. With typed pointers the outer cache holds the inner one as a pointer to
+# its slots, and the barrier names it as an object.
+function ttp_nest_module(; content = "inner", escape = false)
+    slots = ttp_pointer(TTP_OBJECT, 10)
+    slotsp = ttp_pointer(slots, 10)
+    return """
+    $TTP_DECLARATIONS
+    declare void @keep($slotsp)
+
+    define void @sweep($TTP_TASK %task, i64 %n, i64 %m, $TTP_OBJECT %tag, $TTP_OBJECT %innertag) {
+    entry:
+      %bytes = mul i64 %n, 8
+      %outer = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %bytes, $TTP_OBJECT %tag), !enzyme_cache_alloc !0
+      $(ttp_cast("outer", slotsp))
+      br label %loop
+    loop:
+      %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+      %innerbytes = mul i64 %m, 8
+      %inner = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %innerbytes, $TTP_OBJECT %innertag), !enzyme_cache_alloc !0
+      $(ttp_cast("inner", slots))
+      %x = call $TTP_OBJECT @object()
+      store $TTP_OBJECT %x, $slots $(ttp_ref("inner"))
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %inner, $TTP_OBJECT %x)
+      %other = call $TTP_OBJECT @object()
+      $(ttp_cast("other", slots))
+      %slot = getelementptr inbounds $slots, $slotsp $(ttp_ref("outer")), i64 %i
+      store $slots $(ttp_ref(content)), $slotsp %slot
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %outer, $TTP_OBJECT %$content)
+      $(escape ? "call void @keep($slotsp %slot)" : "")
+      %next = add i64 %i, 1
+      %done = icmp eq i64 %next, %n
+      br i1 %done, label %reverse, label %loop
+    reverse:
+      %j = phi i64 [ %n, %loop ], [ %prev, %reverse ]
+      %prev = sub i64 %j, 1
+      %rslot = getelementptr inbounds $slots, $slotsp $(ttp_ref("outer")), i64 %prev
+      %held = load $slots, $slotsp %rslot
+      %read = load $TTP_OBJECT, $slots %held
+      $(TTP_TYPED_POINTERS ? "%heldobj = bitcast $slots %held to $TTP_OBJECT" : "")
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT $(TTP_TYPED_POINTERS ? "%heldobj" : "%held"))
+      %first = icmp eq i64 %prev, 0
+      br i1 %first, label %exit, label %reverse
+    exit:
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %outer)
+      ret void
+    }
+    !0 = distinct !{}
+    """
+end
+
+# As `ttp_nest_module`, with a slot of the outer cache that holds the inner cache in its first
+# field and another object in its second. The reverse sweep releases what it loads from field
+# `field`.
+function ttp_pair_module(; field = 0)
+    pairs = ttp_pointer(TTP_PAIR, 10)
+    slot = ttp_pointer(TTP_OBJECT, 10)
+    return """
+    $TTP_DECLARATIONS
+
+    define void @sweep($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag, $TTP_OBJECT %innertag) {
+    entry:
+      %bytes = mul i64 %n, 16
+      %outer = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %bytes, $TTP_OBJECT %tag), !enzyme_cache_alloc !0
+      $(ttp_cast("outer", pairs))
+      br label %loop
+    loop:
+      %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+      %inner = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %n, $TTP_OBJECT %innertag), !enzyme_cache_alloc !0
+      %x = call $TTP_OBJECT @object()
+      %held0 = getelementptr inbounds $TTP_PAIR, $pairs $(ttp_ref("outer")), i64 %i, i32 0
+      store $TTP_OBJECT %inner, $slot %held0
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %outer, $TTP_OBJECT %inner)
+      %held1 = getelementptr inbounds $TTP_PAIR, $pairs $(ttp_ref("outer")), i64 %i, i32 1
+      store $TTP_OBJECT %x, $slot %held1
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %outer, $TTP_OBJECT %x)
+      %next = add i64 %i, 1
+      %done = icmp eq i64 %next, %n
+      br i1 %done, label %reverse, label %loop
+    reverse:
+      %j = phi i64 [ %n, %loop ], [ %prev, %reverse ]
+      %prev = sub i64 %j, 1
+      %rslot = getelementptr inbounds $TTP_PAIR, $pairs $(ttp_ref("outer")), i64 %prev, i32 $field
+      %held = load $TTP_OBJECT, $slot %rslot
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %held)
+      %first = icmp eq i64 %prev, 0
+      br i1 %first, label %exit, label %reverse
+    exit:
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %outer)
+      ret void
+    }
+    !0 = distinct !{}
+    """
+end
+
+# A cache allocated on either of two paths and written through a phi of both, with the barrier
+# after the store on another phi, which takes `right` from the right path.
+function ttp_phis_module(; right = "%tb")
+    slot = ttp_pointer(TTP_OBJECT, 10)
+    return """
+    $TTP_DECLARATIONS
+
+    define void @sweep($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag, i1 %c) {
+    entry:
+      br i1 %c, label %left, label %right
+    left:
+      %ta = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag), !enzyme_cache_alloc !0
+      br label %join
+    right:
+      %tb = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag), !enzyme_cache_alloc !0
+      br label %join
+    join:
+      %tape = phi $TTP_OBJECT [ %ta, %left ], [ %tb, %right ]
+      %parent = phi $TTP_OBJECT [ %ta, %left ], [ $right, %right ]
+      %x = call $TTP_OBJECT @object()
+      $(ttp_cast("tape", slot))
+      store $TTP_OBJECT %x, $slot $(ttp_ref("tape"))
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %parent, $TTP_OBJECT %x)
+      %read = load $TTP_OBJECT, $slot $(ttp_ref("tape"))
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %tape)
+      ret void
+    }
+    !0 = distinct !{}
+    """
+end
+
+# The attributes of the `role` pass of a shared derivative (`is_defined_shared_callee`).
+ttp_shared_attribute(shared, role) = shared ? "\"$(TTP.SHARED_CALLEE_DEFINED_ATTR)\"=\"$role\"" : ""
+
+# A derivative that calls the augmented forward pass and the reverse pass of a callee: the
+# augmented pass returns two caches in its tape, of which the reverse pass reads and releases the
+# first, and never reads the second. `linkage` is that of both passes, `shared` whether they are a
+# shared derivative, `taken` whether the derivative also passes the address of the reverse pass
+# on, and `release` whether the reverse pass releases the cache it reads.
+function ttp_callee_module(; linkage = "private", shared = false, taken = false, release = true)
+    slot = ttp_pointer(TTP_OBJECT, 10)
+    reverse_type = ttp_pointer("void ($TTP_PAIR)")
+    return """
+    $TTP_DECLARATIONS
+    declare void @keep($reverse_type)
+
+    define $linkage $TTP_PAIR @augmented($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag) $(ttp_shared_attribute(shared, "augmented")) {
+    entry:
+      %read = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag), !enzyme_cache_alloc !0
+      %unread = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag), !enzyme_cache_alloc !0
+      %x = call $TTP_OBJECT @object()
+      $(ttp_cast("read", slot))
+      store $TTP_OBJECT %x, $slot $(ttp_ref("read"))
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %read, $TTP_OBJECT %x)
+      %t0 = insertvalue $TTP_PAIR undef, $TTP_OBJECT %read, 0
+      %t1 = insertvalue $TTP_PAIR %t0, $TTP_OBJECT %unread, 1
+      ret $TTP_PAIR %t1
+    }
+
+    define $linkage void @reverse($TTP_PAIR %tape) $(ttp_shared_attribute(shared, "gradient")) {
+    entry:
+      %member = extractvalue $TTP_PAIR %tape, 0
+      $(ttp_cast("member", slot))
+      %x = load $TTP_OBJECT, $slot $(ttp_ref("member"))
+      $(release ? "call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %member)" : "")
+      ret void
+    }
+
+    define void @sweep($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag) {
+    entry:
+      %tape = call $TTP_PAIR @augmented($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag)
+      call void @reverse($TTP_PAIR %tape)
+      $(taken ? "call void @keep($reverse_type @reverse)" : "")
+      ret void
+    }
+    !0 = distinct !{}
+    """
+end
+
+# The allocation of the cache named `name` in `mod`.
+function ttp_tape(mod, name)
+    for f in TTP.LLVM.functions(mod), bb in TTP.LLVM.blocks(f), inst in TTP.LLVM.instructions(bb)
+        TTP.tape_allocation(inst) && TTP.LLVM.name(inst) == name && return inst
+    end
+    return error("no cache $name")
+end
+
+# The number of calls in `mod` of the function named `name`.
+function ttp_calls(mod, name)
+    n = 0
+    for f in TTP.LLVM.functions(mod), bb in TTP.LLVM.blocks(f), inst in TTP.LLVM.instructions(bb)
+        inst isa TTP.LLVM.CallInst || continue
+        fn = inst.called_operand
+        fn isa TTP.LLVM.Function && TTP.LLVM.name(fn) == name && (n += 1)
+    end
+    return n
+end
+
+# The names of the caches the first release in the function `fn` of `ir` may give back, or
+# `nothing`, and whether the pool may take each cache named in `poolable`.
+function ttp_released(ir::String; fn = "sweep", poolable = String[])
+    return TTP.LLVM.Context() do _
+        mod = parse(TTP.LLVM.Module, ir)
+        try
+            TTP.LLVM.verify(mod)
+            release = nothing
+            for bb in TTP.LLVM.blocks(mod.functions[fn]), inst in TTP.LLVM.instructions(bb)
+                if release === nothing && inst isa TTP.LLVM.CallInst && TTP.is_tracked_tape_free(inst)
+                    release = inst
+                end
+            end
+            tapes = TTP.released_tapes(release.arguments[1])
+            names = tapes === nothing ? nothing : sort!([TTP.LLVM.name(t) for t in tapes])
+            return names, [TTP.pooled_tape_uses(ttp_tape(mod, name)) for name in poolable]
+        finally
+            TTP.LLVM.dispose(mod)
+        end
+    end
+end
+
+# How many caches of `ir` the pool takes, and how many releases give one back
+# (`use_tracked_tape_pool!`).
+function ttp_pool_calls(ir::String)
+    return TTP.LLVM.Context() do _
+        mod = parse(TTP.LLVM.Module, ir)
+        try
+            TTP.mark_tracked_tape_pool!(mod, "enzyme_tracked_tape_pool")
+            TTP.use_tracked_tape_pool!(mod)
+            TTP.LLVM.verify(mod)
+            return ttp_calls(mod, TTP.TRACKED_TAPE_TAKE), ttp_calls(mod, TTP.TRACKED_TAPE_GIVE)
+        finally
+            TTP.LLVM.dispose(mod)
+        end
+    end
+end
+
+@testset "The cache of an inner loop, kept in a cache of the outer loop, is pooled" begin
+    @test ttp_released(ttp_nest_module(); poolable = ["inner", "outer"]) == (["inner"], [true, true])
+    @test ttp_pool_calls(ttp_nest_module()) == (2, 2)
+    # The outer cache holds another object too, which the reverse sweep may load.
+    @test ttp_released(ttp_nest_module(content = "other"))[1] === nothing
+    @test ttp_pool_calls(ttp_nest_module(content = "other")) == (1, 1)
+    # A pointer into the outer cache goes elsewhere, and may be written through.
+    @test ttp_released(ttp_nest_module(escape = true))[1] === nothing
+    @test ttp_pool_calls(ttp_nest_module(escape = true)) == (0, 0)
+end
+
+@testset "A load from one field of a slot is what was stored into that field" begin
+    @test ttp_released(ttp_pair_module(field = 0); poolable = ["inner"]) == (["inner"], [true])
+    @test ttp_pool_calls(ttp_pair_module(field = 0)) == (2, 2)
+    @test ttp_released(ttp_pair_module(field = 1))[1] === nothing
+    @test ttp_pool_calls(ttp_pair_module(field = 1)) == (1, 1)
+end
+
+@testset "A barrier on a phi of the caches a store writes through another phi" begin
+    @test ttp_released(ttp_phis_module(); poolable = ["ta", "tb"]) == (["ta", "tb"], [true, true])
+    @test ttp_pool_calls(ttp_phis_module()) == (2, 1)
+    # On the right path the barrier names another object.
+    @test ttp_released(ttp_phis_module(right = "%tag"); poolable = ["ta", "tb"])[2] == [false, false]
+    @test ttp_pool_calls(ttp_phis_module(right = "%tag")) == (0, 0)
+end
+
+@testset "The caches a callee's tape holds are pooled when the derivative alone calls it" begin
+    for (linkage, shared) in (("private", false), ("internal", false), ("", true))
+        ir = ttp_callee_module(; linkage, shared)
+        @test ttp_released(ir; fn = "reverse", poolable = ["read", "unread"]) == (["read"], [true, true])
+        # The reverse pass releases the cache it never reads where it begins.
+        @test ttp_pool_calls(ir) == (2, 2)
+    end
+    # Another module may call both passes.
+    ir = ttp_callee_module(; linkage = "")
+    @test ttp_released(ir; fn = "reverse", poolable = ["read"]) == (nothing, [false])
+    @test ttp_pool_calls(ir) == (0, 0)
+    # The reverse pass may be called through its address.
+    ir = ttp_callee_module(; taken = true)
+    @test ttp_released(ir; fn = "reverse")[1] === nothing
+    @test ttp_pool_calls(ir) == (0, 0)
+    # A function that releases no member of its tape argument is no reverse pass to release
+    # them in.
+    @test ttp_pool_calls(ttp_callee_module(; release = false)) == (0, 0)
+end
+
 mutable struct TTPBuffers
     scratch::Vector{Float64}
     out::Vector{Vector{Float64}}
 end
 
+# Two collections, which leave the caches a forward sweep has allocated so far old and marked.
+@noinline ttp_collect() = (GC.gc(false); GC.gc(false); nothing)
+Enzyme.EnzymeRules.inactive(::typeof(ttp_collect)) = nothing
+
 # Fills and reuses one vector per row; the reverse sweep reads per-row caches of references.
-# With `stop > 0` it throws at that row.
-function ttp_nested!(cache, u, rows, stop = 0)
+# With `stop > 0` it throws at that row, and with `collect` it collects at the first row.
+function ttp_nested!(cache, u, rows, stop = 0, collect = false)
     for i in CartesianIndices(axes(rows))
         i[1] == stop && throw(ArgumentError("row $stop"))
+        collect && i[1] == 1 && ttp_collect()
         row = Base.Broadcast._broadcast_getindex(rows, i)
         bc = Base.Broadcast.instantiate(Base.Broadcast.broadcasted(sin, Base.Broadcast.broadcasted(*, u[1], row)))
         value = axes(cache.scratch) == axes(bc) ? Base.Broadcast.materialize!(cache.scratch, bc) : Base.Broadcast.materialize(bc)
@@ -249,6 +582,45 @@ end
         @test right
         @test bytes >= 128 * sizeof(Ptr{Cvoid})
         @test TTP.tracked_tape_pool_stats().caches == 0
+    finally
+        TTP.tracked_tape_pool_limit!(previous)
+    end
+end
+
+# Buffers whose result array holds no vector yet: every slot is `#undef`.
+ttp_undef_buffers(n) =
+    (TTPBuffers(zeros(3), Vector{Vector{Float64}}(undef, n)), TTPBuffers(zeros(3), Vector{Vector{Float64}}(undef, n)))
+
+@testset "A cache that holds #undef slots is safe once it is old" begin
+    # The forward sweep reads each `#undef` slot (`isassigned`), and its caches keep the NULL it
+    # read. The write barrier after each store into an old and marked cache reads the tag of
+    # what it names, which must not be NULL. A cache from the pool is old and marked after two
+    # collections (snag `tracked-tape-poo-df6ade14`, where this crashed).
+    for n in (4, 128)
+        rows = ttp_rows(fill(3, n))
+        u = [0.7]
+        du = zero(u)
+        for _ in 1:3
+            cache, dcache = ttp_undef_buffers(n)
+            ttp_gradient!(cache, dcache, u, du, rows)
+            @test du[1] ≈ ttp_expected(u, rows)
+            GC.gc(false)
+            GC.gc(false)
+        end
+    end
+    @test TTP.tracked_tape_pool_stats().caches > 0
+
+    # So is a new cache after two collections in its forward sweep, without the pool.
+    previous = TTP.tracked_tape_pool_limit!(0)
+    try
+        for n in (4, 128)
+            rows = ttp_rows(fill(3, n))
+            u = [0.7]
+            du = zero(u)
+            cache, dcache = ttp_undef_buffers(n)
+            Enzyme.autodiff(ReverseWithPrimal, ttp_nested!, Active, Duplicated(cache, dcache), Duplicated(u, du), Const(rows), Const(0), Const(true))
+            @test du[1] ≈ ttp_expected(u, rows)
+        end
     finally
         TTP.tracked_tape_pool_limit!(previous)
     end
@@ -350,4 +722,93 @@ end
     findings = [f for d in report.derivatives if d.findings !== nothing for f in d.findings]
     @test any(f -> f.kind === :gc_allocation && f.callee == TTP.TRACKED_TAPE_TAKE, findings)
     @test !any(f -> f.callee == "julia.enzyme.tracked_tape_free", findings)
+end
+
+mutable struct TTPGroups
+    groups::Vector{TTPBuffers}
+end
+
+# A group of rows, filled in the loop over groups, or by a call that is not inlined: the
+# derivative of that call returns the caches of its loop over rows in its tape.
+ttp_group_inline!(cache, u, rows) = @inline ttp_nested!(cache, u, rows, 0, false)
+@noinline ttp_group_call!(cache, u, rows) = @inline ttp_nested!(cache, u, rows, 0, false)
+
+# A loop over groups of rows that each keep their own buffers (snag `nested-plate-rev-141f5397`):
+# the derivative keeps the caches of each group's loop over rows in caches of the loop over
+# groups.
+function ttp_groups!(cache, u, groups, group!::F) where {F}
+    total = 0.0
+    for j in eachindex(groups)
+        total += group!(cache.groups[j], u, groups[j])
+    end
+    return total
+end
+
+function ttp_groups_gradient!(cache, dcache, u, du, groups, group!::F) where {F}
+    fill!(du, 0)
+    Enzyme.autodiff(ReverseWithPrimal, ttp_groups!, Active, Duplicated(cache, dcache), Duplicated(u, du), Const(groups), Const(group!))
+    return nothing
+end
+
+function ttp_groups_buffers(groups)
+    cache = TTPGroups([TTPBuffers(zeros(3), map(zero, rows)) for rows in groups])
+    return cache, Enzyme.make_zero(cache)
+end
+
+ttp_groups_expected(u, groups) = sum((ttp_expected(u, rows) for rows in groups); init = 0.0)
+
+# The bytes a gradient over `groups` allocates once it has run twice.
+function ttp_groups_bytes(groups, group!::F) where {F}
+    u = [0.7]
+    du = zero(u)
+    cache, dcache = ttp_groups_buffers(groups)
+    ttp_groups_gradient!(cache, dcache, u, du, groups, group!)
+    ttp_groups_gradient!(cache, dcache, u, du, groups, group!)
+    bytes = @allocated ttp_groups_gradient!(cache, dcache, u, du, groups, group!)
+    return bytes, du[1] ≈ ttp_groups_expected(u, groups)
+end
+
+@testset "A loop over groups of reused buffers takes each group's caches from the pool" begin
+    # The rows of a group have one length: the scratch buffer of a group is reused.
+    shapes = (
+        [[3, 3] for _ in 1:4], [[3, 3] for _ in 1:32], [fill(3, 8) for _ in 1:4],
+        [[2, 2], [4], Int[], [1, 1, 1], [3, 3]], [Int[]], Vector{Int}[],
+    )
+    for group! in (ttp_group_inline!, ttp_group_call!)
+        for lengths in shapes
+            bytes, right = ttp_groups_bytes([ttp_rows(l) for l in lengths], group!)
+            @test right
+            # Since Julia 1.12 each group is a call, whose augmented forward pass also
+            # allocates two objects of one slot (`AnyArray(1)`, 16 bytes each) that are no
+            # Reverse cache: it returns them in its tape, and its reverse pass never reads them.
+            @test bytes == (VERSION >= v"1.12" ? 32 * length(lengths) : 0)
+        end
+        # Rows of several lengths in one group, for which the function allocates new scratch.
+        _, right = ttp_groups_bytes([ttp_rows(l) for l in ([2, 3], [4], [1, 5, 2])], group!)
+        @test right
+    end
+    # Collections between gradients.
+    groups = [ttp_rows([3, 3]) for _ in 1:8]
+    u = [0.7]
+    du = zero(u)
+    for group! in (ttp_group_inline!, ttp_group_call!)
+        cache, dcache = ttp_groups_buffers(groups)
+        for _ in 1:3
+            ttp_groups_gradient!(cache, dcache, u, du, groups, group!)
+            @test du[1] ≈ ttp_groups_expected(u, groups)
+            GC.gc(false)
+            GC.gc(false)
+        end
+    end
+    # Without the pool each group's caches are allocated on every gradient.
+    previous = TTP.tracked_tape_pool_limit!(0)
+    try
+        for group! in (ttp_group_inline!, ttp_group_call!)
+            bytes, right = ttp_groups_bytes([ttp_rows([3, 3]) for _ in 1:32], group!)
+            @test right
+            @test bytes >= 32 * sizeof(Ptr{Cvoid})
+        end
+    finally
+        TTP.tracked_tape_pool_limit!(previous)
+    end
 end

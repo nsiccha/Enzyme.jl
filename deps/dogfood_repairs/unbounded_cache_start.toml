@@ -1,0 +1,3 @@
+summary = "Standalone caches of a loop with no computable exit bound start with sixteen iterations, limited by the 256-byte reservation target and preserving the existing minimum capacity, then grow geometrically"
+libenzyme_build = "710a638b3081b5b3398f87dfd4dcdb91eb049138"
+tests = ["test/unbounded_cache_start.jl"]

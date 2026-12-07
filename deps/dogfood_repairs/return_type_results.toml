@@ -1,0 +1,2 @@
+summary = "A type that Base._return_type or Core.Compiler.return_type computes at run time, joined with the result of a dynamic call, no longer raises EnzymeRuntimeActivityError in Forward or Reverse"
+tests = ["test/return_type_join.jl"]

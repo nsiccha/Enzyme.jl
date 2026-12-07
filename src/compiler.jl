@@ -606,6 +606,8 @@ const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol,
     return nothing, nothing, nothing
 end
 
+include("compiler/known_math_inline.jl")
+
 const JuliaGlobalNameMap = Dict{String, Any}(
     "jl_type_type" => Type,
     "jl_any_type" => Any,
@@ -2296,6 +2298,17 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                             sizeof(arg.typ)
                         end
                         shift!(rest, dl, 0, sz, 0)
+                        if byref == GPUCompiler.BITS_REF
+                            # The callee reaches only these bytes of the immutable behind
+                            # the pointer. libEnzyme drops what a caller knows past them
+                            # (often the next element of a tuple the pointer points into),
+                            # so that a call into each element of a large record does not
+                            # get its own type analysis and derivative of the callee.
+                            push!(
+                                f.parameter_attributes[arg.codegen.i],
+                                StringAttribute("enzyme_pointee_size", string(sz)),
+                            )
+                        end
                     end
                     merge!(rest, TypeTree(API.DT_Pointer, ctx))
                     only!(rest, -1)
@@ -2667,6 +2680,10 @@ function julia_post_cache_store(
         p = pn
 
         vals = get_julia_inner_types(B, p, v, added = added)
+        # A value the reverse sweep reads may be an `#undef` slot or field, i.e. NULL.
+        for i in 2:length(vals)
+            vals[i] = null_safe_barrier_child!(B, vals[i], added)
+        end
         r = emit_writebarrier!(B, vals)
         @assert isa(r, LLVM.Instruction)
         push!(added, r.ref)
@@ -9348,6 +9365,9 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
             # The code that runs takes its large caches from the pool of large Reverse caches;
             # the bitcode kept above does not (repair `tape_pool`).
             mark_tape_pool!(mod)
+            # It also inlines the Julia bodies of known math functions, which the bitcode
+            # kept above keeps as calls for an outer derivative (repair `known_math_inlined`).
+            inline_known_math!(mod)
             if DumpPrePostOpt[]
                 API.EnzymeDumpModuleRef(mod.ref)
             end

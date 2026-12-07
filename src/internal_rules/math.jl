@@ -215,3 +215,130 @@ function EnzymeRules.reverse(
     w = Val(EnzymeRules.width(config))
     return map(HypotReverse(w, dret, n), args)
 end
+
+# x^y with a floating-point base and exponent of one type. The native rule
+# evaluates the power again for each partial, x^(y - 1) for the base and x^y for
+# the exponent, and the reverse pass recomputes x^y where it needs the value. Each
+# is a full power, so a derivative of x^y cost about three times its value. These
+# rules evaluate the power once and take both partials from it.
+const PowFloat = Union{Float32, Float64}
+
+_pow_normal(v) = floatmin(v) <= abs(v) <= floatmax(v)
+
+# x^(y - 1) is x^y / x to within a rounding while the power and the quotient are
+# normal numbers, so one division replaces the second power. Elsewhere (a zero,
+# subnormal, infinite or NaN power or quotient) evaluate x^(y - 1), as the native
+# rule does.
+function _pow_dbase(x::T, y::T, z::T) where {T <: PowFloat}
+    q = z / x
+    if _pow_normal(z) && _pow_normal(q)
+        return y * q
+    end
+    return y * x^(y - one(T))
+end
+
+# The native rule's partial in the exponent: zero at x == 0 and z * log(x)
+# elsewhere, NaN for a negative x (whose power has an integer exponent).
+function _pow_dexp(x::T, z::T) where {T <: PowFloat}
+    iszero(x) && return zero(T)
+    x < zero(T) && return T(NaN)
+    return z * log(x)
+end
+
+# The native rules multiply a seed into a partial with checkedMul: with strong
+# zero, a zero seed gives zero even where the partial is infinite or NaN.
+_pow_scale(::Val{SZ}, d::T, p::T) where {SZ, T} = (SZ && iszero(d)) ? zero(T) : d * p
+
+_pow_dval(x, ::Nothing) = x.dval
+_pow_dval(x, i::Int) = x.dval[i]
+
+_pow_tangent(x::Const, i, p, sz) = nothing
+_pow_tangent(x::Annotation, i, p, sz) = _pow_scale(sz, _pow_dval(x, i), p)
+
+_pow_sum(::Type{T}, ::Nothing, ::Nothing) where {T} = zero(T)
+_pow_sum(::Type, a, ::Nothing) = a
+_pow_sum(::Type, ::Nothing, b) = b
+_pow_sum(::Type, a, b) = a + b
+
+struct PowForward{X, Y, T, SZ}
+    x::X
+    y::Y
+    px::T
+    py::T
+end
+(f::PowForward{X, Y, T, SZ})(i) where {X, Y, T, SZ} = _pow_sum(
+    T, _pow_tangent(f.x, i, f.px, Val(SZ)), _pow_tangent(f.y, i, f.py, Val(SZ)),
+)
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
+        func::Const{typeof(Base.:^)},
+        ::Type{RT},
+        x::Annotation{T},
+        y::Annotation{T},
+    ) where {RT, T <: PowFloat}
+    # Evaluated whether or not the value is needed: it throws for a negative base
+    # with a non-integer exponent, as the primal does.
+    z = func.val(x.val, y.val)
+    if EnzymeRules.needs_shadow(config)
+        px = x isa Const ? zero(T) : _pow_dbase(x.val, y.val, z)
+        py = y isa Const ? zero(T) : _pow_dexp(x.val, z)
+        tangent = PowForward{typeof(x), typeof(y), T, EnzymeRules.strong_zero(config)}(x, y, px, py)
+        if EnzymeRules.width(config) == 1
+            dz = tangent(nothing)
+            return EnzymeRules.needs_primal(config) ? Duplicated(z, dz) : dz
+        else
+            dz = ntuple(tangent, Val(EnzymeRules.width(config)))
+            return EnzymeRules.needs_primal(config) ? BatchDuplicated(z, dz) : dz
+        end
+    elseif EnzymeRules.needs_primal(config)
+        return z
+    else
+        return nothing
+    end
+end
+
+struct PowReverse{SZ, T}
+    p::T
+end
+(r::PowReverse{SZ, T})(d::Active) where {SZ, T} = _pow_scale(Val(SZ), d.val, r.p)
+
+_pow_partial(x::Const, w, dret, p, sz) = nothing
+_pow_partial(x::Annotation, w, dret, p, sz) = _pow_seeded(w, dret, p, sz)
+
+function _pow_seeded(::Val{W}, ::Type{<:Const}, p::T, ::Val) where {W, T}
+    return W == 1 ? zero(T) : ntuple(Returns(zero(T)), Val(W))
+end
+function _pow_seeded(::Val{W}, dret, p::T, ::Val{SZ}) where {W, T, SZ}
+    return W == 1 ? PowReverse{SZ, T}(p)(dret) : map(PowReverse{SZ, T}(p), dret)
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(Base.:^)},
+        ::Type{RT},
+        x::Annotation{T},
+        y::Annotation{T},
+    ) where {RT, T <: PowFloat}
+    z = func.val(x.val, y.val)
+    primal = EnzymeRules.needs_primal(config) ? z : nothing
+    # The reverse pass takes both partials from the power, so keep it, rather than
+    # evaluating it again, whenever a partial is needed.
+    tape = (RT <: Active && !(x isa Const && y isa Const)) ? z : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, tape)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(Base.:^)},
+        dret,
+        tape,
+        x::Annotation{T},
+        y::Annotation{T},
+    ) where {T <: PowFloat}
+    w = Val(EnzymeRules.width(config))
+    sz = Val(EnzymeRules.strong_zero(config))
+    px = (x isa Const || tape === nothing) ? zero(T) : _pow_dbase(x.val, y.val, tape)
+    py = (y isa Const || tape === nothing) ? zero(T) : _pow_dexp(x.val, tape)
+    return (_pow_partial(x, w, dret, px, sz), _pow_partial(y, w, dret, py, sz))
+end

@@ -767,6 +767,63 @@ overlay_written(active, base, slots) = overlay_write(ConstFieldOverlay(base, act
     end
 end
 
+# A tuple of an active array and a `Const` array of arrays, passed by reference to a
+# non-inlined call, directly or through a vararg callable whose generated body
+# forwards the tuple's elements (snag `static-reverse-m-1215b9bc`). The callee reads
+# each row's pointer from the `Const` array at an index known only at run time, so
+# the tuple's field that holds the rows only ever holds constant data and static
+# Reverse copies none of them.
+@noinline function rows_affine(u, rows)
+    total = 0.0
+    for row in rows, x in row
+        total += u[1] * x + u[2]
+    end
+    return total
+end
+@noinline rows_affine_tuple(args) = rows_affine(args[1], args[2])
+rows_through_tuple(u, rows) = rows_affine_tuple((u, rows))
+struct RowsForward{F}
+    f::F
+end
+@inline (k::RowsForward)(args::Vararg{Any, N}) where {N} = rows_forward_body(k, args, Val(N))
+@generated function rows_forward_body(k::RowsForward, args::Tuple, ::Val{N}) where {N}
+    arguments = [:(getfield(args, $i)) for i in 1:N]
+    return :(Base.@inline k.f($(arguments...)))
+end
+
+@testset "Constant arrays of arrays beside active data in a by-reference tuple" begin
+    rows = [collect(0.5 .+ 0.25 .* (1:n)) for n in (1, 3, 0, 2000, 7)]
+    rows0 = deepcopy(rows)
+    want = [sum(sum, rows), sum(length, rows)]
+    @testset "$label" for (label, f) in (
+            ("direct", rows_affine), ("tuple", rows_through_tuple),
+            ("vararg wrapper", RowsForward(rows_affine)),
+        )
+        u = [0.7, -0.3]
+        da = zero(u)
+        g() = (fill!(da, 0); autodiff(Reverse, Const(f), Active, Duplicated(u, da), Const(rows)))
+        g()
+        @test da ≈ want
+        @test rows == rows0
+        @test (@allocated g()) < Base.summarysize(rows) ÷ 10
+        v = [0.25, -1.5]
+        @test autodiff(Forward, Const(f), Duplicated(u, v), Const(rows))[1] ≈ sum(want .* v)
+        d1, d2 = zero(u), zero(u)
+        autodiff(Reverse, Const(f), Active, BatchDuplicated(u, (d1, d2)), Const(rows))
+        @test d1 ≈ want && d2 ≈ want
+        fwd, rev = autodiff_thunk(
+            ReverseSplitWithPrimal, Const{typeof(f)}, Active, Duplicated{typeof(u)},
+            Const{typeof(rows)},
+        )
+        ds = zero(u)
+        tape, prim, _ = fwd(Const(f), Duplicated(u, ds), Const(rows))
+        rev(Const(f), Duplicated(u, ds), Const(rows), 1.0, tape)
+        @test ds ≈ want
+        @test prim ≈ f(u, rows)
+        @test rows == rows0
+    end
+end
+
 # A read that picks a constant or an active entry by a branch. LLVM folds the two
 # loads into one load through a select (or phi) of the two pointers, which merges
 # a pointer into the `Const` array with an active one.
