@@ -7,6 +7,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The augmented pass of a split Reverse derivative (`ReverseSplit`, `autodiff_thunk`)
+  now stores the packed ragged caches of one element type and loop nest as records of
+  one growing buffer with one offset table, as a combined derivative has since repair
+  `packed_cache_groups`. Before, it kept one table and one growing buffer per cache,
+  because the reverse pass read each tape slot as a cache of its own. The augmented
+  pass now tells the reverse pass, and the split forward pass, which tape slots hold
+  which field of which group. They read each cache as its field of the group's records
+  and free each group once. A reverse pass that caches a value itself before the tape
+  supplies it, to replay a loop for its trip counts, follows the group's records too.
+  In a static C++ Gaussian-process model's split gradient (100 time points, 16 basis
+  functions), malloc calls per gradient fall from 143 to 103 and peak heap from
+  106,496 to 102,304 bytes; all 48 fixture gradients are unchanged. libEnzyme build
+  `c53a0ea0` is `3c2697e2` plus the native change; the hidden option
+  `-enzyme-group-split-caches` (`EnzymeGroupSplitCaches`) turns it off.
+  `Enzyme.has_dogfood_repair(:split_cache_groups)` reports the repair.
+  `test/split_cache_groups.jl` compares split gradients with combined ones and with
+  split grouping off, over ragged nests with empty and large events, and with tapes
+  kept across a second augmented call.
 - The Reverse derivative of a `@simd` sum that subtracts its terms (`s = s - t`) now
   vectorizes like an additive one. LLVM writes `s + (-c) * t` and `s + -t` in that form,
   so a sum with a negative coefficient, such as `s += -0.5 * z^2`, lands there. The

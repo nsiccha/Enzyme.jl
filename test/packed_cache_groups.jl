@@ -105,7 +105,8 @@ const EVENT_CASES = (
         h = 1.0e-6
         fd = (event_walk(x .+ h .* direction, data...) - event_walk(x .- h .* direction, data...)) / 2h
         @test sum(g .* direction) ≈ fd rtol = 1.0e-6 atol = 1.0e-8
-        # Split mode passes caches on a tape and keeps one table per cache.
+        # Split mode passes the caches on a tape, grouped as well where the
+        # build carries repair `split_cache_groups` (test/split_cache_groups.jl).
         split_value, split = walk_split_gradient(event_walk, x, data)
         @test split_value ≈ value rtol = 1.0e-14
         @test split ≈ g rtol = 1.0e-12 atol = 1.0e-12
