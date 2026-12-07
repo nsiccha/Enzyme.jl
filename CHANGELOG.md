@@ -7,6 +7,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse through the clang or `opt` plugin of C or C++ that owns arrays of
+  different element types through one type-erased list, such as
+  `struct owner { void* data; owner* next; }` holding a `double` array and an
+  `int64_t` array from one context, no longer stops with `Illegal updateAnalysis` in
+  the function that adds the second array. Type analysis keeps one type per place:
+  storing the first node's `double` array put the `double` layout at the list head,
+  and storing the next node's `int64_t` array conflicted with it there. Clang 20 and
+  later name the TBAA type of a pointer after its pointee (`p1 double`, the default
+  `-fpointer-tbaa`) and tag `any pointer` only a `void *`, a function pointer or a
+  pointer to an unnamed record. In a module whose TBAA names pointees, storing a
+  pointer through an `any pointer` access now tells the field only that it holds a
+  pointer. The stored pointer still takes the field's type, and loads through the
+  field are unchanged, so a generic `void *` container that a typed read types, such
+  as a vector grown with `memcpy`, still differentiates. Without such names (Clang 19
+  and earlier, `-fno-pointer-tbaa`) every pointer is `any pointer` and the analysis is
+  unchanged, so such a list still stops there, as does a list that reads one `void *`
+  field back as different types. Julia's own modules carry no such tags, so their
+  derivatives are unchanged. libEnzyme build `221d36ac` is `189a238f` plus the fix.
+  `Enzyme.has_dogfood_repair(:type_erased_pointer_fields)` reports it.
 - In a large function, Reverse no longer copies the inputs of a call, such as the
   `Const` matrix of a `mul!` (BLAS `gemv!`), because of an array the function allocates
   after the call and zeroes or fills. libEnzyme proves that such writes cannot overwrite
