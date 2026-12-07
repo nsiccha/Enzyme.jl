@@ -1,0 +1,3 @@
+summary = "The fresh-buffer saving also holds in a large function: a later use of a fresh array far after a call no longer counts as one that can run before it"
+libenzyme_build = "189a238f60de01b68cc98176b8271b3594932e23"
+tests = ["test/fresh_buffer_cache.jl"]
