@@ -1,0 +1,2 @@
+summary = "vcat and hcat of numbers store each argument into the fresh output instead of copying the arguments through a tuple, so a concatenation of more numbers than the 512 splat limit is differentiated statically instead of by a wrapper compiled at run time"
+tests = ["test/scalar_concat.jl"]
