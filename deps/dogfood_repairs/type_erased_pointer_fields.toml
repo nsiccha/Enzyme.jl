@@ -1,0 +1,2 @@
+summary = "A pointer stored through a void * field, an access that a module with pointee-named pointer TBAA (Clang 20 and later) tags any pointer, tells type analysis only that the field holds a pointer, so static Reverse through the clang or opt plugin of C or C++ that owns arrays of different element types through one void * list no longer stops with Illegal updateAnalysis"
+libenzyme_build = "221d36aca1d4382fdfc0ad65834a77024ee5d67a"
