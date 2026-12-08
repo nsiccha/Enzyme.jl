@@ -19,6 +19,7 @@ function get_job(
         RuntimeActivity = false,
         StrongZero = false,
         AtomicAdd = nothing,
+        ConstArgsDisjoint::Bool = false,
         kwargs...,
     )
 
@@ -53,7 +54,8 @@ function get_job(
         ErrIfFuncWritten,
         RuntimeActivity,
         StrongZero,
-        AtomicAdd
+        AtomicAdd,
+        ConstArgsDisjoint
     )
     return GPUCompiler.CompilerJob(
         primal,

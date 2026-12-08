@@ -730,22 +730,68 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
         )
     end
 
-    thunk = Enzyme.Compiler.thunk(
-        opt_mi,
-        FA,
-        A,
-        tt′,
-        Val(API.DEM_ReverseModeCombined),
-        Val(width),
-        ModifiedBetween,
-        Val(ReturnPrimal),
-        Val(false),
-        RABI,
-        Val(ErrIfFuncWritten),
-        Val(RuntimeActivity),
-        Val(StrongZero),
-        Val(AtomicAdd)
-    ) #=ShadowInit=#
+    thunk = if Compiler.const_args_disjoint_candidate(FA, tt′, Val(RuntimeActivity), RABI) &&
+            !within_autodiff()
+        # A derivative that may take a later write of differentiable data not to overwrite
+        # memory read through a `Const` argument, right when that memory is not reachable from
+        # another argument (repair `const_origin_writes`, see `Compiler.const_args_disjoint`).
+        disjoint = Enzyme.Compiler.thunk(
+            opt_mi,
+            FA,
+            A,
+            tt′,
+            Val(API.DEM_ReverseModeCombined),
+            Val(width),
+            ModifiedBetween,
+            Val(ReturnPrimal),
+            Val(false),
+            RABI,
+            Val(ErrIfFuncWritten),
+            Val(RuntimeActivity),
+            Val(StrongZero),
+            Val(AtomicAdd),
+            Val(true)
+        ) #=ShadowInit=#
+        if Compiler.needs_disjoint_check(disjoint.adjoint) &&
+                !Compiler.const_args_disjoint(f, args)
+            Enzyme.Compiler.thunk(
+                opt_mi,
+                FA,
+                A,
+                tt′,
+                Val(API.DEM_ReverseModeCombined),
+                Val(width),
+                ModifiedBetween,
+                Val(ReturnPrimal),
+                Val(false),
+                RABI,
+                Val(ErrIfFuncWritten),
+                Val(RuntimeActivity),
+                Val(StrongZero),
+                Val(AtomicAdd),
+                Val(false)
+            ) #=ShadowInit=#
+        else
+            disjoint
+        end
+    else
+        Enzyme.Compiler.thunk(
+            opt_mi,
+            FA,
+            A,
+            tt′,
+            Val(API.DEM_ReverseModeCombined),
+            Val(width),
+            ModifiedBetween,
+            Val(ReturnPrimal),
+            Val(false),
+            RABI,
+            Val(ErrIfFuncWritten),
+            Val(RuntimeActivity),
+            Val(StrongZero),
+            Val(AtomicAdd)
+        ) #=ShadowInit=#
+    end
 
     if A0 <: Active
         return splatcall(thunk, (f,), args, (Compiler.default_adjoint(rt, Val(width)),))

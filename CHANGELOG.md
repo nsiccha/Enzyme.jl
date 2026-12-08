@@ -564,6 +564,42 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:declared_pointee_copies)` reports the repair; the tests
   are libEnzyme's `TypeAnalysis/declared_pointee_copy.ll` and
   `ReverseMode/declared-pointee-copy.ll`.
+- A Reverse gradient no longer copies a `Const` matrix on every call when a
+  later write stores differentiable data into another existing array, while
+  the gradient stays right when a `Const` argument holds a reference to a
+  buffer the function writes. This switches the repair `const_origin_writes`
+  back on (entry below), now for calls whose `Const` arguments share no memory
+  with the others: before each call of a derivative that relies on that,
+  `autodiff` collects the memory reachable from the `Const` arguments and from
+  the other arguments' values (fields, array elements, the bytes each array's
+  data spans) and checks that the two share no byte. When they do, as with
+  `Const(data)` holding a `Duplicated` scratch buffer, or with `Const(X)` and
+  `Duplicated(vec(X))`, it runs the ordinary derivative, which copies. A raw
+  pointer, a `Task` or a value nested more than 1000 levels deep also counts as
+  shared. The check runs only for a derivative whose caching relied on it, as
+  libEnzyme reports, and passes at once when no argument but the `Const` ones
+  holds memory, as in `autodiff(Reverse, f, Active, Const(x), Active(m))`.
+  It allocates nothing once warm: arrays of plain values are compared in code
+  generated for their types, and the walk over other values keeps its state
+  per task. Split mode (`autodiff_thunk`), runtime activity and
+  nested derivatives keep the copy. So does a function where the mixed-activity
+  handler gives `Const` data a shadow, such as `flag ? h.b : z` merging a vector
+  of `Const(h)` with a `Duplicated` one: a write through the merge can land in
+  `h`'s memory although the arguments are disjoint, so Enzyme.jl compiles the
+  ordinary derivative in its place. The shared derivative of a `@noinline`
+  callee (repair `shared_callee_derivatives`) compiled for a checked call is
+  called only by derivatives compiled for checked calls, and those keep the
+  check. libEnzyme build `f50f62ed` is `56290163` plus the rule, which it
+  takes only in a module that carries the flag
+  `enzyme_const_args_disjoint`, which Enzyme.jl sets for these derivatives;
+  `Enzyme.has_dogfood_repair(:const_origin_writes)` reads `true` again.
+  Build `f50f62ed` is the same patch as `ad4ffc1a`, which was cut on
+  `189a238f`. To decide whether a later call writes differentiable data alone, it analyzes the
+  callee's code only where the callee stores into memory it did not create and
+  its derivative is made from that code, so a gradient through a function with
+  a custom rule never analyzes that function's code: with the earlier cut
+  `6b2d53f1`, Julia 1.10's `x^y` stopped such a gradient with an
+  `IllegalTypeAnalysisException`.
 - Static Reverse through output-record overlap and address-overflow checks no
   longer stops at `ptrtoint` with `Illegal updateAnalysis prev:Integer new:Pointer`.
   Type analysis can already know that an address saved in a `uintptr_t` field
