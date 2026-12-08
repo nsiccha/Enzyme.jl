@@ -12,6 +12,16 @@
 #                                         a host without the MLIR, clang and Fortran tools.
 #   <O>/<sha>/lit16-broad-failed.txt      the broad run's failed and unresolved tests, sorted
 #   <O>/<sha>/lit16-broad-new-failures.txt  those that the nearest built ancestor's list lacks
+#   <O>/<sha>/lit16-results.txt           every gate test's result, "<code> <name>" sorted by name
+#   <O>/<sha>/lit16-broad-results.txt     the same for the broad run
+#   <O>/<sha>/lit16-changed-tests.txt     the files under enzyme/test the commit adds (A) or modifies (M)
+#                                         since that ancestor (its parent without one), each as
+#                                         "<A|M> <code> <name>": the gate's code, else the broad run's,
+#                                         else NOT RUN (no test of that name ran: a helper, or a test
+#                                         neither run reached). Files in Inputs/, which lit never runs,
+#                                         are left out.
+#   lit's own JSON (each test's code, time and output) stays beside the logs below:
+#   <sha>-lit16.lit.json and <sha>-lit16.lit-broad.json.
 # lit20 runs test/Enzyme on an LLVM 20 plugin (the LLVM a Julia 1.13 consumer loads), informational.
 # Both lit targets also build the helper programs their tests run (H below), where the source
 # defines them: the default "all" target leaves them out, and a test whose helper is missing fails.
@@ -39,7 +49,8 @@
 # diagnostic relink, links without notice (snag shared-libenzyme-773561d8). A lane-private
 # KB_DOGFOOD_ROOT keeps writable trees. To delete a shared tree by hand, chmod -R u+w it first
 # (the fleet sweep does). To try a changed source against a finished tree, use relink.py beside
-# this file: it reads the tree and writes only to a scratch directory.
+# this file; to run named lit tests against a finished lit tree, lit.sh. Both read the tree and
+# write only to a scratch directory.
 set -o pipefail
 published_root=$HOME/.local/state/kb-agents/libenzyme-dogfood
 D=${KB_DOGFOOD_ROOT:-$published_root}
@@ -113,6 +124,37 @@ lit_counts() {
 lit_failed() {
   grep -E '^  Enzyme :: ' "$1" | sed 's/^  //' | LC_ALL=C sort
 }
+# Every test in lit's -o JSON as "<code> <name>", sorted by name; nothing, and a note on stderr,
+# when lit wrote no JSON (it was killed, or never started).
+lit_results() {
+  python3 -I -c '
+import json, sys
+try:
+    tests = json.load(open(sys.argv[1]))["tests"]
+except (OSError, ValueError, KeyError) as e:
+    sys.exit("no per-test results: %s" % e)
+for t in sorted(tests, key=lambda t: t["name"]):
+    print(t["code"], t["name"])' "$1"
+}
+# The files under enzyme/test that HEAD adds or modifies since commit $1, as "<A|M> <code> <name>":
+# the code from the first of the JSON files $2... that names the test, else NOT RUN.
+lit_changed() {
+  local since=$1; shift
+  git -C $S diff -z --no-renames --diff-filter=AM --name-status "$since" HEAD -- enzyme/test | python3 -I -c '
+import json, sys
+codes = {}
+for path in reversed(sys.argv[1:]):  # the first file named wins
+    try:
+        codes.update((t["name"], t["code"]) for t in json.load(open(path))["tests"])
+    except (OSError, ValueError, KeyError):
+        pass
+fields = sys.stdin.buffer.read().decode().split("\0")
+for status, path in sorted(zip(fields[0::2], fields[1::2]), key=lambda f: f[1]):
+    rel = path[len("enzyme/test/"):]
+    if "Inputs" not in rel.split("/")[:-1]:  # lit.cfg.py excludes Inputs directories
+        name = "Enzyme :: " + rel
+        print(status, codes.get(name, "NOT RUN"), name)' "$@"
+}
 
 # Seal finished trees in the shared root (see the header); `sealing` names the tree this run is
 # building, sealed when the next target starts or after the last one, whichever path it left by.
@@ -159,14 +201,18 @@ for w in $WHAT; do
   case $w in
     lit16)
       gate=(test/Enzyme test/TypeAnalysis test/ActivityAnalysis)
-      (cd "$B" && timeout 3600 $LIT "${gate[@]}") > $B.lit.log 2>&1; rc=$?
+      rm -f $B.lit.json $B.lit-broad.json
+      json=$(realpath -m $B.lit.json)   # lit runs inside the tree
+      (cd "$B" && timeout 3600 $LIT -o "$json" "${gate[@]}") > $B.lit.log 2>&1; rc=$?
       { echo "lit16 gate: ${gate[*]} on the LLVM 16 plugin, commit $SHA, lit exit $rc"; lit_report $B.lit.log; } | tee $OUT/lit16-summary.txt
       [ $rc -eq 0 ] || { echo "lit16 gate FAILED (lit exit $rc), log $B.lit.log"; fail=1; }
+      lit_results $B.lit.json > $OUT/lit16-results.txt
       # The whole tree also exercises BCLoader, MLIR, clang Integration and Fortran.
       # Missing tools can cause failures here; the broad run is informational.
-      timeout 3600 $LIT $B/test > $B.lit-broad.log 2>&1; rc=$?
+      timeout 3600 $LIT -o $B.lit-broad.json $B/test > $B.lit-broad.log 2>&1; rc=$?
       { echo "lit16 broad suite: the whole test tree, informational, commit $SHA, lit exit $rc"; lit_counts $B.lit-broad.log; } | tee $OUT/lit16-broad-summary.txt
       lit_failed $B.lit-broad.log > $OUT/lit16-broad-failed.txt
+      lit_results $B.lit-broad.json > $OUT/lit16-broad-results.txt
       # Compare with the nearest ancestor that has a list, in this install root or the default one.
       rm -f $OUT/lit16-broad-new-failures.txt
       base=
@@ -175,9 +221,16 @@ for w in $WHAT; do
           [ -f $r/$a/lit16-broad-failed.txt ] && { base=$r/$a/lit16-broad-failed.txt; break 2; }
         done
       done
+      since=$(git -C $S rev-parse -q --verify HEAD^)
       if [ -n "$base" ]; then
         echo "broad suite, failing here but not on ${a:0:8}:"
         LC_ALL=C comm -13 $base $OUT/lit16-broad-failed.txt | tee $OUT/lit16-broad-new-failures.txt
+        since=$a
+      fi
+      rm -f $OUT/lit16-changed-tests.txt
+      if [ -n "$since" ]; then
+        echo "tests added (A) or modified (M) since ${since:0:8}:"
+        lit_changed $since $B.lit.json $B.lit-broad.json | tee $OUT/lit16-changed-tests.txt
       fi
       ;;
     lit20)   # test/Enzyme on LLVM 20, informational: the tests' CHECK lines are written for LLVM 15/16

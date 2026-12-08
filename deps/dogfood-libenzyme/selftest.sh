@@ -1,15 +1,18 @@
 #!/bin/bash
-# Check build.sh's control flow, exit status, lit reports and read-only trees, and relink.py's
-# selection, outputs and refusals, without LLVM and without compiling anything: stub julia, cmake,
-# lit and a stub compiler inside a throwaway HOME.
-# usage: selftest.sh [path/to/build.sh] [path/to/relink.py]   (default: the files beside this one)
+# Check build.sh's control flow, exit status, lit reports and read-only trees, relink.py's
+# selection, outputs and refusals, and lit.sh's test sources, site config and refusals, without LLVM
+# and without compiling anything: stub julia, cmake, lit and a stub compiler inside a throwaway HOME.
+# usage: selftest.sh [path/to/build.sh] [path/to/relink.py] [path/to/lit.sh]
+#        (default: the files beside this one)
 # Prints one line per failed check and ends with SELFTEST_OK or SELFTEST_FAIL; exit status 0 or 1.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 script=${1:-$here/build.sh}
 relink=${2:-$here/relink.py}
+litsh=${3:-$here/lit.sh}
 [ -f "$script" ] || { echo "no such script: $script"; exit 2; }
 [ -f "$relink" ] || { echo "no such script: $relink"; exit 2; }
+[ -f "$litsh" ] || { echo "no such script: $litsh"; exit 2; }
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/dogfood-build-selftest.XXXXXX")
 trap 'chmod -R u+w "$tmp" 2> /dev/null; rm -rf "$tmp"' EXIT
 
@@ -19,14 +22,21 @@ mkdir -p "$D" "$tmp/bin"
 cp "$script" "$D/build.sh"
 git_() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c user.name=selftest -c user.email=selftest@example.invalid "$@"; }
 
-# A source checkout with two commits, so the second has a built ancestor to compare with.
+# A source checkout with two commits, so the second has a built ancestor to compare with. The second
+# adds a gated test, a test only the broad run reaches, a file no run names and an Inputs helper,
+# and modifies a test of the first.
 git_ init -q "$D/src"
-mkdir "$D/src/enzyme"
+mkdir -p "$D/src/enzyme/test/Enzyme/ReverseMode" "$D/src/enzyme/test/BCLoader" "$D/src/enzyme/test/Integration/ReverseMode/Inputs"
 echo "project(Enzyme)" > "$D/src/enzyme/CMakeLists.txt"
+echo "; RUN: true" > "$D/src/enzyme/test/Enzyme/ReverseMode/old_rule.ll"
 git_ -C "$D/src" add enzyme && git_ -C "$D/src" commit -q -m first
 c1=$(git_ -C "$D/src" rev-parse HEAD)
 echo "# second" >> "$D/src/enzyme/CMakeLists.txt"
-git_ -C "$D/src" commit -q -a -m second
+echo "; CHECK: changed" >> "$D/src/enzyme/test/Enzyme/ReverseMode/old_rule.ll"
+for f in Enzyme/ReverseMode/new_rule.ll BCLoader/new_bc.ll Integration/ReverseMode/not_run.c Integration/ReverseMode/Inputs/helper.h; do
+  echo "// $f" > "$D/src/enzyme/test/$f"
+done
+git_ -C "$D/src" add enzyme && git_ -C "$D/src" commit -q -m second
 c2=$(git_ -C "$D/src" rev-parse HEAD)
 
 # The LLVM_full_jll artifact directories the script names, each with a stub lit.
@@ -38,8 +48,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument("-s", action="store_true")
 parser.add_argument("-j", type=int)
 parser.add_argument("--no-progress-bar", action="store_true")
+parser.add_argument("-o", dest="output", type=Path)
 parser.add_argument("roots", nargs="+", type=Path)
-roots = [root.resolve() for root in parser.parse_args().roots]
+args = parser.parse_args()
+roots = [root.resolve() for root in args.roots]
 broad = len(roots) == 1 and roots[0].name == "test"
 test_dir = roots[0] if broad else roots[0].parent
 suites = [root.name for root in roots]
@@ -61,6 +73,8 @@ if helpers_defined and not tree_built:
     regressions.append("TypeAnalysis/tree_insertion.cpp")
 if os.environ.get("STUB_REGRESSION"):
     regressions.append(os.environ["STUB_REGRESSION"])
+if broad and os.environ.get("STUB_BROAD_REGRESSION"):  # a test that fails only in the broad run
+    regressions.append(os.environ["STUB_BROAD_REGRESSION"])
 failed = ["Enzyme :: " + test for test in regressions if broad or test.split("/")[0] in suites]
 passes -= len(failed)
 unresolved = []
@@ -68,6 +82,14 @@ if broad:
     failed += ["Enzyme :: MLIR/ReverseMode/square.mlir", "Enzyme :: Integration/ReverseMode/sum.c",
                "Enzyme :: Fortran/ForwardMode/square.f90"]
     unresolved = ["Enzyme :: test_find_package/main.c"]
+# Per-test results (-o): the failures, and as passing the tests STUB_LIT_PASS names that this run reaches.
+named = os.environ.get("STUB_LIT_PASS", "Enzyme/ReverseMode/new_rule.ll Enzyme/ReverseMode/old_rule.ll BCLoader/new_bc.ll").split()
+results = [("PASS", "Enzyme :: " + t) for t in named if (broad or t.split("/")[0] in suites) and t not in regressions]
+results += [("FAIL", t) for t in failed] + [("UNRESOLVED", t) for t in unresolved]
+if args.output:
+    import json
+    args.output.write_text(json.dumps({"__version__": [16, 0, 6], "elapsed": 0.01, "tests": [
+        {"name": name, "code": code, "elapsed": 0.01, "output": ""} for code, name in reversed(results)]}))
 for t in failed:
     print("FAIL: %s (1 of 1)" % t)
 for name, tests in (("Unresolved", unresolved), ("Failed", sorted(failed))):
@@ -142,7 +164,8 @@ run() {
   : > "$STUB_LOG"
   : > "$STUB_ARTIFACTS"
   out=$(env -u BASH_ENV -u KB_DOGFOOD_ROOT -u KB_DOGFOOD_SRC -u KB_DOGFOOD_OUT -u KB_DOGFOOD_DEBUG -u CXXFLAGS -u STUB_HELPERS \
-        -u STUB_REGRESSION -u STUB_FAIL_BUILD -u STUB_LIT_NO_REPORT -u STUB_ARTIFACT_RC HOME="$home" PATH="$tmp/bin:$PATH" \
+        -u STUB_REGRESSION -u STUB_BROAD_REGRESSION -u STUB_FAIL_BUILD -u STUB_LIT_NO_REPORT -u STUB_LIT_PASS -u STUB_ARTIFACT_RC \
+        HOME="$home" PATH="$tmp/bin:$PATH" \
         KB_DOGFOOD_JOBS=2 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "${settings[@]}" bash "$D/build.sh" "$@" 2>&1)
   rc=$?
 }
@@ -185,6 +208,12 @@ ok "lit16-broad-failed.txt lists the failed and unresolved tests" [ "$(cat $O/li
 ok "lit16-broad-failed.txt is sorted" env LC_ALL=C sort -c $O/lit16-broad-failed.txt
 ok "no helper-dependent test is among the broad failures" bash -c "[ -f $O/lit16-broad-failed.txt ] && ! grep -q -e cache_for_reverse_arg -e reevaluation -e tree_insertion $O/lit16-broad-failed.txt"
 ok "no comparison without a built ancestor" [ ! -e $O/lit16-broad-new-failures.txt ]
+ok "lit16-results.txt has every gate result lit's JSON lists, sorted by name" [ "$(cat $O/lit16-results.txt 2> /dev/null)" = "$(printf 'PASS Enzyme :: Enzyme/ReverseMode/%s\n' new_rule.ll old_rule.ll)" ]
+ok "lit16-broad-results.txt has the broad run's results, failures included" bash -c "grep -Fxq 'FAIL Enzyme :: MLIR/ReverseMode/square.mlir' $O/lit16-broad-results.txt && grep -Fxq 'UNRESOLVED Enzyme :: test_find_package/main.c' $O/lit16-broad-results.txt"
+ok "lit16-broad-results.txt is sorted by name" bash -c "[ -s $O/lit16-broad-results.txt ] && cut -d' ' -f2- $O/lit16-broad-results.txt | LC_ALL=C sort -c"
+ok "lit's JSON stays beside the logs" bash -c "[ -f $D/build/$c1-lit16.lit.json ] && [ -f $D/build/$c1-lit16.lit-broad.json ] && ! ls $O | grep -q json"
+ok "the gate summary names no passing test" bash -c "[ -s $O/lit16-summary.txt ] && ! grep -q old_rule $O/lit16-summary.txt"
+ok "a root commit has no changed-tests list" [ ! -e $O/lit16-changed-tests.txt ]
 for v in 15 18 20; do
   ok "llvm$v libraries installed with matching SHA256SUMS" bash -c "cd $O/llvm$v && sha256sum -c SHA256SUMS"
 done
@@ -234,6 +263,12 @@ ok "new broad failure: exit status stays 0" [ $rc -eq 0 ]
 ok "new broad failure: listed against the built ancestor" [ "$(cat $O/lit16-broad-new-failures.txt 2> /dev/null)" = "Enzyme :: BCLoader/stub_new.ll" ]
 ok "new broad failure: the output names the ancestor" grep -q "failing here but not on ${c1:0:8}:" <<< "$out"
 ok "new broad failure: the gate summary is unchanged" [ "$(passed $O/lit16-summary.txt)/$(failed $O/lit16-summary.txt)" = 1328/0 ]
+changed_c2="A PASS Enzyme :: BCLoader/new_bc.ll
+A PASS Enzyme :: Enzyme/ReverseMode/new_rule.ll
+M PASS Enzyme :: Enzyme/ReverseMode/old_rule.ll
+A NOT RUN Enzyme :: Integration/ReverseMode/not_run.c"
+ok "changed tests: each added or modified test with its result, the broad run's for a test outside the gate" [ "$(cat $O/lit16-changed-tests.txt 2> /dev/null)" = "$changed_c2" ]
+ok "changed tests: the output names the ancestor they are taken since" grep -q "^tests added (A) or modified (M) since ${c1:0:8}:" <<< "$out"
 
 # 3. A single failure in any gated directory fails the build.
 for test in Enzyme/ReverseMode/stub_regression.ll TypeAnalysis/stub_regression.ll ActivityAnalysis/reevaluation.cpp; do
@@ -243,13 +278,22 @@ for test in Enzyme/ReverseMode/stub_regression.ll TypeAnalysis/stub_regression.l
   ok "$test: the summary counts the failure" [ "$(passed $O/lit16-summary.txt)/$(failed $O/lit16-summary.txt)" = 1327/1 ]
   ok "$test: the summary names the test" grep -Fxq "  Enzyme :: $test" $O/lit16-summary.txt
   ok "$test: the summary records lit's exit status" grep -q 'lit exit 1$' <(head -1 $O/lit16-summary.txt)
+  ok "$test: lit16-results.txt has the failure" grep -Fxq "FAIL Enzyme :: $test" $O/lit16-results.txt
 done
+run STUB_REGRESSION=Enzyme/ReverseMode/new_rule.ll -- lit16
+ok "a changed test that fails: listed with its failure" grep -Fxq "A FAIL Enzyme :: Enzyme/ReverseMode/new_rule.ll" $O/lit16-changed-tests.txt
+run STUB_BROAD_REGRESSION=Enzyme/ReverseMode/new_rule.ll -- lit16
+ok "a changed gate test: the gate's result, not the broad run's" bash -c "grep -Fxq 'FAIL Enzyme :: Enzyme/ReverseMode/new_rule.ll' $O/lit16-broad-results.txt && grep -Fxq 'A PASS Enzyme :: Enzyme/ReverseMode/new_rule.ll' $O/lit16-changed-tests.txt"
 
 # 4. lit dies before its report.
 run STUB_LIT_NO_REPORT=1 -- lit16
 ok "lit without a report: exit status 1" [ $rc -eq 1 ]
 ok "lit without a report: the summary has no pass count" [ -z "$(passed $O/lit16-summary.txt)" ]
 ok "lit without a report: the summary keeps the log's last lines" grep -q 'killed before its report' $O/lit16-summary.txt
+ok "lit without a report: lit16-results.txt is empty" bash -c "[ -f $O/lit16-results.txt ] && [ ! -s $O/lit16-results.txt ]"
+ok "lit without a report: the output says there are no per-test results" grep -q '^no per-test results' <<< "$out"
+ok "lit without a report: the changed tests read NOT RUN" [ "$(grep -c ' NOT RUN ' $O/lit16-changed-tests.txt 2> /dev/null)" = 4 ]
+ok "lit without a report: no stale JSON is left from the run before" [ ! -e $D/build/$c2-lit16.lit.json ]
 
 # 5. A source that defines no test helper (older than the tests that use them).
 run STUB_HELPERS=0 -- lit16
@@ -279,6 +323,23 @@ ok "lit20 builds the test call handler and no other helper" built_with $c2 lit20
 ok "lit20: a failing test does not change the exit status" [ $rc -eq 0 ]
 ok "lit20-failed.txt lists the failing test" grep -q stub_regression $O/lit20-failed.txt
 ok "lit20 still runs test/Enzyme alone" [ "$(passed $O/lit20-summary.txt)" = 1194 ]
+
+# 7b. The changed tests reach back to the nearest built ancestor past an unbuilt parent, and to the
+# parent when no ancestor is built.
+echo "; RUN: true" > "$D/src/enzyme/test/Enzyme/ReverseMode/third.ll"
+git_ -C "$D/src" add enzyme && git_ -C "$D/src" commit -q -m third
+c3=$(git_ -C "$D/src" rev-parse HEAD)
+git_ -C "$D/src" checkout -q --detach "$c1"
+run KB_DOGFOOD_ROOT="$tmp/lane3" KB_DOGFOOD_SRC="$D/src" -- lit16
+git_ -C "$D/src" checkout -q --detach "$c3"
+run KB_DOGFOOD_ROOT="$tmp/lane3" KB_DOGFOOD_SRC="$D/src" STUB_LIT_PASS="Enzyme/ReverseMode/third.ll" -- lit16
+ok "past an unbuilt parent: taken since the built ancestor" grep -q "^tests added (A) or modified (M) since ${c1:0:8}:" <<< "$out"
+ok "past an unbuilt parent: the parent's and this commit's tests" [ "$(cut -d' ' -f1 "$tmp/lane3/$c3/lit16-changed-tests.txt" 2> /dev/null | tr -d '\n')" = AAMAA ]
+ok "past an unbuilt parent: this commit's test has its result" grep -Fxq "A PASS Enzyme :: Enzyme/ReverseMode/third.ll" "$tmp/lane3/$c3/lit16-changed-tests.txt"
+run KB_DOGFOOD_ROOT="$tmp/lane4" KB_DOGFOOD_SRC="$D/src" STUB_LIT_PASS="Enzyme/ReverseMode/third.ll" -- lit16
+ok "no built ancestor: taken since the parent" grep -q "^tests added (A) or modified (M) since ${c2:0:8}:" <<< "$out"
+ok "no built ancestor: only this commit's test" [ "$(cat "$tmp/lane4/$c3/lit16-changed-tests.txt" 2> /dev/null)" = "A PASS Enzyme :: Enzyme/ReverseMode/third.ll" ]
+git_ -C "$D/src" checkout -q --detach "$c2"
 
 # 8. Refusals.
 run KB_DOGFOOD_DEBUG=typo -- lib15
@@ -484,6 +545,97 @@ ok "relink compile failure: nothing installed" [ ! -e "$tmp/out-e/$nc" ]
 ok "relink compile failure: the compiler's message is shown" says 'error: stub'
 ok "after every relink the shared tree is unchanged" bash -c "[ '$(fingerprint "$T")' = '$tree_print' ]"
 
-echo "$checks checks, $bad failed ($script, $relink)"
+# 10. lit.sh against a finished, read-only lit tree configured from a lane checkout that has since
+# moved to a commit with another version of the test. The stub lit prints its directory, its
+# arguments and the test file it would read, and writes -o.
+mkdir -p "$tmp/litsh"
+cat > "$tmp/litsh/lit.py" <<'STUB_LITSH'
+import json, os, sys
+args = sys.argv[1:]
+print("cwd=" + os.getcwd())
+print("args=" + " ".join(args))
+out = args[args.index("-o") + 1]
+inputs = [a for a in args if a.startswith("test")]
+for t in inputs:
+    src = os.path.join(os.getcwd(), "src/enzyme", t)
+    print("reads %s: %s" % (t, open(src).read().strip() if os.path.isfile(src) else "-"))
+json.dump({"tests": [{"name": "Enzyme :: " + t[5:], "code": "PASS"} for t in inputs]}, open(out, "w"))
+sys.exit(int(os.environ.get("STUB_LITSH_RC", "0")))
+STUB_LITSH
+ls=$(lane litsrc)
+TL=$D/build/$nc-lit16
+mkdir -p "$TL/test" "$TL/Enzyme"
+: > "$TL/Enzyme/LLVMEnzyme-16.so"
+printf 'CMAKE_HOME_DIRECTORY:INTERNAL=%s\nLLVM_EXTERNAL_LIT:FILEPATH=%s\n' "$ls/enzyme" "$tmp/litsh" > "$TL/CMakeCache.txt"
+cat > "$TL/test/lit.site.cfg.py" <<SITE
+config.enzyme_obj_root = "$TL"
+config.substitutions.append(('%BClibdir', '$ls/enzyme/bclib/'))
+config.substitutions.append(('%sibling', '$ls/enzyme-build/x'))
+cfgfile = "$ls/enzyme/test/lit.cfg.py"
+if len("$ls/enzyme") == 0:
+  cfgfile = "lit.cfg.py"
+lit_config.load_config(config, cfgfile)
+SITE
+chmod -R a-w "$TL/"
+echo '; moved' > "$ls/enzyme/test/x.ll"; git_ -C "$ls" commit -q -a -m moved
+lit_print=$(fingerprint "$TL")
+lt() {
+  local settings=()
+  while [ "$1" != -- ]; do settings+=("$1"); shift; done
+  shift
+  out=$(env -u BASH_ENV -u KB_DOGFOOD_JOBS -u STUB_LITSH_RC HOME="$home" PATH="$tmp/bin:$PATH" GIT_CONFIG_GLOBAL=/dev/null \
+        GIT_CONFIG_NOSYSTEM=1 "${settings[@]}" bash "$litsh" "$@" 2>&1)
+  rc=$?
+}
+lt -- "$TL" "$tmp/lit-a" x.ll enzyme/test/x.ll 'Enzyme :: x.ll'
+LO=$(realpath "$tmp/lit-a")
+ok "lit.sh: exit status 0" rc_is 0
+ok "lit.sh: lit runs from OUT" says "^cwd=$LO\$"
+ok "lit.sh: every spelling of a test name becomes the same suite path" says "^args=-v -j 1 -o $LO/results.json test/x.ll test/x.ll test/x.ll\$"
+ok "lit.sh: the test is the tree commit's, not the moved checkout's" says '^reads test/x.ll: ; RUN: true$'
+ok "lit.sh: results.json is written" [ -s "$LO/results.json" ]
+ok "lit.sh: the console is kept in lit.log" grep -q '^cwd=' "$LO/lit.log"
+site=$LO/test/lit.site.cfg.py
+ok "lit.sh: the site config loads the extracted lit.cfg.py" grep -Fxq "cfgfile = \"$LO/src/enzyme/test/lit.cfg.py\"" "$site"
+ok "lit.sh: every source path points into OUT" bash -c "! grep -Fq '$ls/enzyme/' '$site' && ! grep -Fq '\"$ls/enzyme\"' '$site'"
+ok "lit.sh: a sibling path of the source keeps its name" grep -Fq "'$ls/enzyme-build/x'" "$site"
+ok "lit.sh: the execution root moves to OUT/test" bash -c "[ \"\$(tail -1 '$site')\" = \"config.test_exec_root = '$LO/test'\" ]"
+ok "lit.sh: LIT_INFO names the commit and where its tests came from" bash -c "grep -Fxq 'commit: $nc' '$LO/LIT_INFO' && grep -Fxq 'tests: enzyme/test at $nc from $ls' '$LO/LIT_INFO'"
+lt -- "$TL" "$tmp/lit-all"
+ok "lit.sh: no test name runs the whole suite" says "^args=-v -j 1 -o $(realpath "$tmp/lit-all")/results.json test\$"
+lt STUB_LITSH_RC=1 KB_DOGFOOD_JOBS=3 -- "$TL" "$tmp/lit-f" x.ll
+ok "lit.sh: lit's failure is the exit status" rc_is 1
+ok "lit.sh: KB_DOGFOOD_JOBS sets lit's jobs" says '^args=-v -j 3 '
+ok "lit.sh: the tree is unchanged and still read-only" bash -c "[ '$(fingerprint "$TL")' = '$lit_print' ]"
+
+# lit.sh refusals, each writing nothing to OUT.
+lrefused() { rc_is 2 && says "^refusing: .*$1" && { [ ! -e "$2" ] || [ -z "$(ls -A "$2")" ]; }; }
+lt -- "$TL" "$D/lit-out" x.ll
+ok "lit.sh refusal: an output inside the shared build root" lrefused 'inside the shared build root' "$D/lit-out"
+lt -- "$TL" "$ls/out" x.ll
+ok "lit.sh refusal: an output inside the source checkout" lrefused 'inside the source checkout' "$ls/out"
+mkdir -p "$tmp/lit-full"; : > "$tmp/lit-full/keep"
+lt -- "$TL" "$tmp/lit-full" x.ll
+ok "lit.sh refusal: an output that is not empty" bash -c "[ $rc -eq 2 ] && [ \"\$(ls -A '$tmp/lit-full')\" = keep ]"
+lt -- "$TL" "$tmp/lit-r1" Enzyme/nosuch.ll
+ok "lit.sh refusal: a test the commit does not have" lrefused "$nc has no test or directory enzyme/test/Enzyme/nosuch.ll" "$tmp/lit-r1"
+lt -- "$TL" "$tmp/lit-r2" ../CMakeLists.txt
+ok "lit.sh refusal: a path out of the suite" lrefused 'not a path inside the test suite' "$tmp/lit-r2"
+lt -- "$T" "$tmp/lit-r3"
+ok "lit.sh refusal: a library tree" lrefused 'not a lit compile tree' "$tmp/lit-r3"
+lt -- "$TL"
+ok "lit.sh refusal: missing arguments" rc_is 2
+PL=$tmp/litroot/build/$nc-lit16
+mkdir -p "$tmp/litroot/build"; cp -a "$TL" "$PL"
+lt -- "$PL" "$tmp/litroot/out" x.ll
+ok "lit.sh refusal: an output inside a lane tree's build root" lrefused 'inside the tree.s build root' "$tmp/litroot/out"
+chmod -R u+w "$ls"; rm -rf "$ls"
+lt -- "$TL" "$tmp/lit-r4" x.ll
+ok "lit.sh refusal: no repository has the commit" lrefused "no repository has $nc" "$tmp/lit-r4"
+git_ clone -q --bare "$nat" "$D/Enzyme.git"
+lt -- "$TL" "$tmp/lit-b" x.ll
+ok "lit.sh: the line's serving repository supplies a vanished checkout's tests" bash -c "[ $rc -eq 0 ] && grep -Fxq 'tests: enzyme/test at $nc from $D/Enzyme.git' '$tmp/lit-b/LIT_INFO'"
+
+echo "$checks checks, $bad failed ($script, $relink, $litsh)"
 [ $bad -eq 0 ] && echo SELFTEST_OK || echo SELFTEST_FAIL
 [ $bad -eq 0 ]

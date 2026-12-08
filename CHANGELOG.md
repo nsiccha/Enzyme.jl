@@ -7,6 +7,50 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- libEnzyme build `e1fb0f5d` is `221d36ac` plus a retained allocation pool for the C/C++
+  plugin. With the hidden option `-enzyme-pool-allocations` (`EnzymePoolAllocations`,
+  off by default), the malloc, calloc, realloc and free calls Enzyme emits for memory a
+  derivative owns now go to a small per-thread pool that the pass defines in the module.
+  That memory covers caches and their tables, shadows of the program's allocations, buffers
+  that grow by realloc, tape arena chunks and allocas moved to the heap. A freed block
+  stays with its thread in a power-of-two size class, up to `-enzyme-pool-thread-bytes`
+  (64 MiB by default), and serves the next request of its class. So a gradient called
+  repeatedly makes no system allocator call for its own memory once one gradient has run
+  on the thread; the program's own allocations keep malloc and free. A thread's pool is
+  released at thread exit. The option applies on Linux x86_64 and aarch64, and not to a
+  module marked `enzyme_no_tape_arena`. Enzyme.jl does not set it, so Julia derivatives
+  are unchanged. In a static C++ epidemic model's gradient (42 fixture configurations and
+  cuts), allocator calls per gradient fall from 510–1,761 to 100–428, and every remaining
+  call is the program's own; peak heap falls from 17,800–229,622 to 1,624–23,352 bytes,
+  and thread CPU time to 0.74× (geometric mean). In a static C++ Gaussian-process model,
+  calls per gradient fall from 227–395 to 40–56. All gradients of both models are bitwise
+  unchanged. `Enzyme.has_dogfood_repair(:pool_allocations)` reports the build. The
+  libEnzyme tests `test/Enzyme/ReverseMode/pool-*.ll` cover a loop cache, a cache that
+  grows by realloc, a shadow beside the program's own allocation, an alloca a split
+  derivative moves to the heap, the tape arena, a limit that is not a power of two, an
+  unsupported target and a module marked `enzyme_no_tape_arena`.
+  Build `e1fb0f5d` is the same patch as `e5786c3c`, which was cut on `c53a0ea0`; the counts
+  and times above were measured on `e5786c3c`.
+- Reverse through a complex `BLAS.symv!`, or `mul!` of a complex `Symmetric` matrix and
+  a vector, raises `EnzymeNoDerivativeError` ("Complex inputs not yet supported in
+  reverse mode for BLAS calls") again instead of aborting the process on the libEnzyme
+  assertion `fpTy->isFloatingPointTy()`. Forward through a complex `BLAS.blascopy!` from
+  a `Const` source sets the destination's tangent to zero instead of aborting the same
+  way. Since libEnzyme build `5639cd2f`, the rules that scale an output's shadow by
+  `beta`, or clear it, do so in an inlined helper that took only real element types. A
+  complex element is the pair (re, im), and libEnzyme still emits the reverse rule of a
+  complex routine after it reports the routine unsupported, so the complex `symv` rule
+  reached the helper. The helper now takes complex data: a zero scale writes zero, a
+  scale of one leaves the output alone, and any other scale multiplies as a complex
+  number. The complex `gemv`, `gemm`, `symm`, `syrk`, `hemv` and `copy` calls of Julia's
+  BLAS are differentiated through Enzyme.jl's fallback bodies, never reached the helper
+  and are unchanged; a complex `?lacpy` through `ccall` still raises
+  `EnzymeNoDerivativeError`. Reverse through a complex `spmv` called with `ccall` still
+  fails, in older code of that rule: the process aborts on Julia 1.10, and compilation
+  stops with an internal error on 1.12 and 1.13. libEnzyme build `bdb1d436` is
+  `7d840bbb`, the native dogfood tip, plus the fix.
+  `Enzyme.has_dogfood_repair(:complex_blas_overwritten_output)` reports it, and
+  `test/complex_blas_overwritten_output.jl` runs each case in its own process.
 - Reverse through `BLAS.symv!` and through `mul!(y, Symmetric(A), x)` with a real
   matrix now gives the diagonal of `A` its adjoint (EnzymeAD/Enzyme.jl#3586,
   "`Symmetric(A) * x` loses diagonal adjoints"). `symv` reads only one triangle of `A`,
