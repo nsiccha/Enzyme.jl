@@ -1,0 +1,2 @@
+summary = "Batched Reverse through a Float32 that Julia boxes with jl_box_float32, such as one passed to a dynamic call, gives each lane its own zeroed box as shadow; before, the batched shadow was built as an array of floats, and compiling the derivative raised ArgumentError or aborted in libEnzyme's shadow-type assertion"
+tests = ["test/batched_box_float.jl"]
