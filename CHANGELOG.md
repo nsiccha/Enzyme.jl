@@ -7,6 +7,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse through the clang or `opt` plugin no longer stops with
+  `Illegal updateAnalysis` where one memory place holds pointers to objects of
+  different layouts and the module's TBAA does not say what each pointer points to.
+  Examples are a type-erased list `struct owner { void* data; owner* next; }` that
+  holds a `double` array and an `int64_t` array, built by Clang 19 or earlier, with
+  `-fno-pointer-tbaa` or `-fno-strict-aliasing`, or by Clang 20 or later where the
+  `void *` field is the module's only pointer access; a list that reads one `void *`
+  field back as `double *` and then as `int64_t *`; and a list whose nodes hold their
+  arrays in the same allocation. When a type-analysis query raises such a conflict,
+  libEnzyme now answers it again from the start: first with stores telling memory only
+  what kind each stored byte is (a float, an integer, a pointer) and not what a stored
+  pointer points to, then with loads doing the same. The conflict is reported only if
+  that last step raises it too, so in Julia a derivative that stopped with
+  `IllegalTypeAnalysisException` is analysed that way before the error is raised. A
+  query that analyses without a conflict never retries, so every derivative that
+  compiled before is unchanged (byte-identical for the 30 C and C++ programs
+  measured). `-enzyme-type-analysis-retry=0` turns the retry off. libEnzyme build
+  `8d0630fb` is `d643cbf5`, the native dogfood tip, plus the change.
+  `Enzyme.has_dogfood_repair(:mixed_layout_pointer_fields)` reports it.
 - Reverse passes through BLAS and LAPACK calls with an empty dimension no longer print
   OpenBLAS errors, crash, loop without end, or return a wrong gradient. libEnzyme's
   reverse rules had three defects there:
