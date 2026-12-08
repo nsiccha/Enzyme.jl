@@ -1,15 +1,15 @@
-[libenzyme-74795a86916c7353b042fccfbe23b9d46fe49a2b-llvm15-x86_64-linux-gnu]
-git-tree-sha1 = "0756d1c4aa721d255b1d4d434fff16c513df097a"
+[libenzyme-f50f62edeebce6af74d3786cc8d1b525d2c62e92-llvm15-x86_64-linux-gnu]
+git-tree-sha1 = "9ee2d8df5f9dd7be08d3325751d919e1d9b1c91e"
 lazy = true
 
-    [[libenzyme-74795a86916c7353b042fccfbe23b9d46fe49a2b-llvm15-x86_64-linux-gnu.download]]
-    sha256 = "7482cc8cc7ad870d44b5694ff61fc2e33d7c4e2df07ed1417bd8d4978d0ad021"
-    url = "https://github.com/nsiccha/Enzyme/releases/download/dogfood-74795a86916c7353b042fccfbe23b9d46fe49a2b/libenzyme-74795a86916c7353b042fccfbe23b9d46fe49a2b-llvm15-x86_64-linux-gnu.tar.gz"
+    [[libenzyme-f50f62edeebce6af74d3786cc8d1b525d2c62e92-llvm15-x86_64-linux-gnu.download]]
+    sha256 = "3c1b7143164e12344f962c92d68ff25fd4f125a8cee9baaf0d9f9ae5aa66e937"
+    url = "https://github.com/nsiccha/Enzyme/releases/download/dogfood-f50f62edeebce6af74d3786cc8d1b525d2c62e92/libenzyme-f50f62edeebce6af74d3786cc8d1b525d2c62e92-llvm15-x86_64-linux-gnu.tar.gz"
 
-[libenzyme-74795a86916c7353b042fccfbe23b9d46fe49a2b-llvm20-x86_64-linux-gnu]
-git-tree-sha1 = "c6cfa55fb76f5f80efcc94542776f06e63232ea3"
+[libenzyme-f50f62edeebce6af74d3786cc8d1b525d2c62e92-llvm20-x86_64-linux-gnu]
+git-tree-sha1 = "f48107bdcd1c69e61604ddf7bd710c1b28e3a1f3"
 lazy = true
 
-    [[libenzyme-74795a86916c7353b042fccfbe23b9d46fe49a2b-llvm20-x86_64-linux-gnu.download]]
-    sha256 = "79d85737a63db80fc1ae5d0975e27d1a80865d8573fdf1b889762d58bf7d2562"
-    url = "https://github.com/nsiccha/Enzyme/releases/download/dogfood-74795a86916c7353b042fccfbe23b9d46fe49a2b/libenzyme-74795a86916c7353b042fccfbe23b9d46fe49a2b-llvm20-x86_64-linux-gnu.tar.gz"
+    [[libenzyme-f50f62edeebce6af74d3786cc8d1b525d2c62e92-llvm20-x86_64-linux-gnu.download]]
+    sha256 = "5cbf9f3d9e64cb685ec0a1e949f09ddff3f525ea5bdb5e32f1268f021300b6e5"
+    url = "https://github.com/nsiccha/Enzyme/releases/download/dogfood-f50f62edeebce6af74d3786cc8d1b525d2c62e92/libenzyme-f50f62edeebce6af74d3786cc8d1b525d2c62e92-llvm20-x86_64-linux-gnu.tar.gz"

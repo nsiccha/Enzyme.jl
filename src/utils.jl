@@ -56,7 +56,11 @@ arguments stays statically dispatched and allocation-free.
                 push!(args, :(getfield(getfield(ts, $k), $i)))
             end
         end
-        return :(f($(args...)))
+        # The generated body does not inherit `@inline`. Without it, a caller whose callee is
+        # large (Reverse `autodiff`) stops inlining this call, and an argument whose type
+        # the tuple widened (`Active` in `(mode, f, Active)` is a `UnionAll`) makes the call to
+        # `f` dynamic, which boxes every argument.
+        return Expr(:block, Expr(:meta, :inline), :(f($(args...))))
     else
         return Core._apply_iterate(iterate, f, ts...)
     end

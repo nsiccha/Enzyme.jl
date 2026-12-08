@@ -19,7 +19,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   workspace block per shadow, a free list keeping size class and link in one word
   stopped with `Illegal updateAnalysis`, and an `enzyme_const` workspace kept in a
   context passed to functions with custom rules stopped with `Mismatched activity`.
-  libEnzyme build `74795a86` is `04014321` plus the change. It makes the registered
+  libEnzyme build `6c45262d` is `f50f62ed` plus the change. It makes the registered
   deallocator the program's free whatever argument takes the block, frees every shadow
   with the same deallocator and arguments (also in a callee's augmented forward pass),
   keeps allocator and deallocator bodies out of type analysis, and follows the
@@ -28,6 +28,28 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   of these changes only the shadow freed in a callee's augmented forward pass can reach
   it, through `Libc.malloc` and `Libc.free`.
   `Enzyme.has_dogfood_repair(:allocation_like_deallocators)` reports it.
+- Static Reverse through the clang or `opt` plugin of C or C++ that frees a pointer merged
+  from two heap allocations no longer frees, in the forward pass, memory the reverse pass
+  still reads. At `-O2`, jump threading can put one `malloc` on two paths, so the function
+  frees a phi of the two copies. Each copy decided on its own whether that `free` stays in
+  the forward pass: the copy the reverse pass does not need kept it there, while the other
+  copy was kept for the reverse pass, read after it was freed and freed again at the end.
+  A function that fills two heap arrays, reads one through the other and frees both gave
+  `7, 1, 1, 1` for the gradient `12, -8, 6, 2` at `-O2` and `-O3`, with nothing printed,
+  and a segmentation fault with vectorization and unrolling off. An allocation whose
+  `free` may also free another allocation of the same function is no longer
+  rematerialized: the forward `free` is removed, and every allocation that reaches it is
+  kept and freed after the reverse pass. This also applies where Enzyme used to recreate
+  the merged allocations in the reverse pass, which was correct: inside a loop, every
+  iteration's allocations now stay alive until the reverse pass ends. A `free` that merges
+  one allocation with anything else, such as an argument, is handled as before. Julia code
+  reaches the defect
+  through `Libc.malloc` and `Libc.free`: on Julia 1.12 and 1.13, Reverse of a function that
+  allocates its scratch array on one of two paths and frees it at the end aborted with
+  `free(): double free detected in tcache 2` or a segmentation fault. On Julia 1.10 such a
+  function stops earlier, with `IllegalTypeAnalysisException` (a separate defect).
+  libEnzyme build `71aa0424` is `8d0630fb`, the native dogfood tip, plus the fix.
+  `Enzyme.has_dogfood_repair(:free_of_merged_allocations)` reports it.
 - On Julia 1.10, derivatives through code that zeroes part or all of an active array
   no longer keep the derivative of the zeroed entries. Reverse and Forward through
   `tril` and `tril!` were wrong: `sum(tril(A))` gave a gradient of all ones, and
@@ -56,6 +78,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   by value (an LLVM `byval` argument) whose copy keeps only the caller's constant data,
   where C++ through the plugin could segfault. Julia passes no `byval` argument to the
   functions it compiles, so this does not change Julia derivatives.
+- Batched Reverse (`BatchDuplicated`, width 2 or more) through a `Float32` that Julia
+  boxes, such as one passed to a call Julia dispatches at run time, compiles again.
+  Julia boxes a `Float32` with `jl_box_float32`, and Enzyme's rule for that call gives
+  each lane a fresh zeroed box as its shadow; it built the batched shadow as an array
+  of floats instead of an array of boxes. Compiling the derivative raised
+  `ArgumentError` "Cannot insert a value of type {} addrspace(10)* into an element of
+  type float", or aborted the process in libEnzyme's shadow-type assertion. Julia 1.10
+  boxes a `Float64` without that call, and width 1 was not affected.
+  `Enzyme.has_dogfood_repair(:batched_box_float_shadow)` reports it.
 - Static Reverse through the clang or `opt` plugin no longer stops with
   `Illegal updateAnalysis` where one memory place holds pointers to objects of
   different layouts and the module's TBAA does not say what each pointer points to.
@@ -554,6 +585,42 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:declared_pointee_copies)` reports the repair; the tests
   are libEnzyme's `TypeAnalysis/declared_pointee_copy.ll` and
   `ReverseMode/declared-pointee-copy.ll`.
+- A Reverse gradient no longer copies a `Const` matrix on every call when a
+  later write stores differentiable data into another existing array, while
+  the gradient stays right when a `Const` argument holds a reference to a
+  buffer the function writes. This switches the repair `const_origin_writes`
+  back on (entry below), now for calls whose `Const` arguments share no memory
+  with the others: before each call of a derivative that relies on that,
+  `autodiff` collects the memory reachable from the `Const` arguments and from
+  the other arguments' values (fields, array elements, the bytes each array's
+  data spans) and checks that the two share no byte. When they do, as with
+  `Const(data)` holding a `Duplicated` scratch buffer, or with `Const(X)` and
+  `Duplicated(vec(X))`, it runs the ordinary derivative, which copies. A raw
+  pointer, a `Task` or a value nested more than 1000 levels deep also counts as
+  shared. The check runs only for a derivative whose caching relied on it, as
+  libEnzyme reports, and passes at once when no argument but the `Const` ones
+  holds memory, as in `autodiff(Reverse, f, Active, Const(x), Active(m))`.
+  It allocates nothing once warm: arrays of plain values are compared in code
+  generated for their types, and the walk over other values keeps its state
+  per task. Split mode (`autodiff_thunk`), runtime activity and
+  nested derivatives keep the copy. So does a function where the mixed-activity
+  handler gives `Const` data a shadow, such as `flag ? h.b : z` merging a vector
+  of `Const(h)` with a `Duplicated` one: a write through the merge can land in
+  `h`'s memory although the arguments are disjoint, so Enzyme.jl compiles the
+  ordinary derivative in its place. The shared derivative of a `@noinline`
+  callee (repair `shared_callee_derivatives`) compiled for a checked call is
+  called only by derivatives compiled for checked calls, and those keep the
+  check. libEnzyme build `f50f62ed` is `56290163` plus the rule, which it
+  takes only in a module that carries the flag
+  `enzyme_const_args_disjoint`, which Enzyme.jl sets for these derivatives;
+  `Enzyme.has_dogfood_repair(:const_origin_writes)` reads `true` again.
+  Build `f50f62ed` is the same patch as `ad4ffc1a`, which was cut on
+  `189a238f`. To decide whether a later call writes differentiable data alone, it analyzes the
+  callee's code only where the callee stores into memory it did not create and
+  its derivative is made from that code, so a gradient through a function with
+  a custom rule never analyzes that function's code: with the earlier cut
+  `6b2d53f1`, Julia 1.10's `x^y` stopped such a gradient with an
+  `IllegalTypeAnalysisException`.
 - Static Reverse through output-record overlap and address-overflow checks no
   longer stops at `ptrtoint` with `Illegal updateAnalysis prev:Integer new:Pointer`.
   Type analysis can already know that an address saved in a `uintptr_t` field

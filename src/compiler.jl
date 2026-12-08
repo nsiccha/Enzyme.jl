@@ -172,6 +172,12 @@ struct EnzymeCompilerParams{Params <: AbstractCompilerParams} <: AbstractEnzymeC
     # is the variant of one of them that a package image keeps for sessions with several
     # threads.
     atomicAdd::Union{AtomicAddSetting, ForSeveralThreads}
+
+    # Whether the caller checks, before each call, that the memory reachable from the `Const`
+    # arguments shares no bytes with the memory reachable from the other arguments (see
+    # `const_args_disjoint`). libEnzyme may then take a later write of differentiable data not
+    # to overwrite memory it reads through a `Const` argument (repair `const_origin_writes`).
+    constArgsDisjoint::Bool
 end
 
 # FIXME: Should this take something like PTXCompilerParams/CUDAParams?
@@ -184,7 +190,7 @@ function EnzymeCompilerParams(
         modifiedBetween, returnPrimal, shadowInit,
         expectedTapeType, ABI,
         err_if_func_written, runtimeActivity, strongZero,
-        atomicAdd = nothing
+        atomicAdd = nothing, constArgsDisjoint::Bool = false
     )
     params = PrimalCompilerParams(mode)
     return EnzymeCompilerParams(
@@ -203,7 +209,8 @@ function EnzymeCompilerParams(
         err_if_func_written,
         runtimeActivity,
         strongZero,
-        atomicAdd
+        atomicAdd,
+        constArgsDisjoint
     )
 end
 
@@ -476,6 +483,7 @@ include("compiler/utils.jl")
 
 # Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
 include("compiler/tape_pool.jl")
+include("compiler/const_args_disjoint.jl")
 include("compiler/unread_tapes.jl")
 include("compiler/tracked_tape_pool.jl")
 include("compiler/orcv2.jl")
@@ -3648,6 +3656,8 @@ function __init__()
         )
     )
     register_alloc_rules()
+    # Addresses recorded while an image was written name no derivative of this session.
+    @atomic :release NO_DISJOINT_CHECK.ptrs = Dict{Ptr{Cvoid}, Nothing}()
     register_shared_callees!()
     return register_llvm_rules()
 end
@@ -3671,6 +3681,7 @@ function GPUCompiler.nest_params(params::AbstractEnzymeCompilerParams, parent::A
         params.runtimeActivity,
         params.strongZero,
         params.atomicAdd,
+        params.constArgsDisjoint,
     )
 end
 
@@ -3799,6 +3810,13 @@ function enzyme!(
     if (enzyme_ctx.without_tape_arena || !job.config.toplevel) &&
             !haskey(LLVM.flags(mod), "enzyme_no_tape_arena")
         LLVM.flags(mod)["enzyme_no_tape_arena", LLVM.API.LLVMModuleFlagBehaviorWarning] =
+            LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
+    end
+    # `autodiff` checks before each call of this derivative that its `Const` arguments share no
+    # memory with the others, so libEnzyme may take a later write of differentiable data not to
+    # overwrite what the function reads through them (see `const_args_disjoint`).
+    if job.config.params.constArgsDisjoint && !haskey(LLVM.flags(mod), "enzyme_const_args_disjoint")
+        LLVM.flags(mod)["enzyme_const_args_disjoint", LLVM.API.LLVMModuleFlagBehaviorWarning] =
             LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
     end
     # Where the caches of Julia references may come from their pool (repair `tracked_tape_pool`).
@@ -9248,6 +9266,11 @@ function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module
         )
     end
 
+    # libEnzyme adds this flag when a caching decision relied on the check `autodiff` makes for
+    # a derivative compiled with `ConstArgsDisjoint`; without it the calls need no check.
+    no_check = job.config.params.constArgsDisjoint &&
+        !haskey(LLVM.flags(mod), "enzyme_const_origin_relied")
+
     # Now invoke the JIT
     jit_dylib = JIT.add!(mod)
     adjoint_addr = JIT.lookup(jit_dylib, adjoint_name)
@@ -9277,6 +9300,8 @@ function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module
         end
     end
 
+    no_check && no_disjoint_check!(adjoint_ptr)
+
     return CompileResult(adjoint_ptr, primal_ptr, TapeType, edges)
 end
 
@@ -9288,6 +9313,13 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     config = CompilerConfig(job.config; optimize = false)
     job = CompilerJob(job.source, config, job.world)
     mod, meta = compile(:llvm, job)
+    # A derivative compiled with `ConstArgsDisjoint` whose caching relied on it in a module where
+    # the mixed-activity handler resolved a site is not right even for disjoint arguments
+    # (`record_mixed_activity!`): the ordinary derivative takes its place, and needs no check.
+    if job.config.params.constArgsDisjoint && relied_beside_mixed_activity(mod)
+        LLVM.dispose(mod)
+        return _thunk(without_const_args_disjoint(job), postopt)
+    end
     adjointf, augmented_primalf = meta.adjointf, meta.augmented_primalf
     modern_write_barriers!(mod)
     value_table = meta.value_table
@@ -9704,7 +9736,8 @@ function thunk_job(
         ErrIfFuncWritten::Union{Bool, Tuple},
         RuntimeActivity::Bool,
         StrongZero::Bool,
-        AtomicAdd::AtomicAddSetting,
+        AtomicAdd::AtomicAddSetting;
+        const_args_disjoint::Bool = false,
     )
     target = Compiler.EnzymeTarget()
     params = Compiler.EnzymeCompilerParams(
@@ -9777,7 +9810,8 @@ function thunk_job(
         ErrIfFuncWritten,
         RuntimeActivity,
         StrongZero,
-        AtomicAdd
+        AtomicAdd,
+        const_args_disjoint
     ) #=abiwrap=#
     job = if World isa Nothing
         Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false))
@@ -9838,7 +9872,8 @@ end
         StrongZero::Bool,
         AtomicAdd::AtomicAddSetting,
         edges::Union{Nothing, Vector{Any}},
-        may_wait::Bool = true,
+        may_wait::Bool = true;
+        const_args_disjoint::Bool = false,
     )
     job, rt2, run_enzyme = thunk_job(
         mi,
@@ -9855,7 +9890,8 @@ end
         ErrIfFuncWritten,
         RuntimeActivity,
         StrongZero,
-        AtomicAdd,
+        AtomicAdd;
+        const_args_disjoint,
     )
     # The code of a derivative with the inline ABI becomes part of whatever calls it. While a
     # package image is written, that can be a derivative the image keeps for sessions with any
@@ -10241,7 +10277,8 @@ end
         ::Val{ErrIfFuncWritten},
         ::Val{RuntimeActivity},
         ::Val{StrongZero},
-        ::Val{AtomicAdd}
+        ::Val{AtomicAdd},
+        ::Val{ConstArgsDisjoint}
     ) where {
         FA <: Annotation,
         A <: Annotation,
@@ -10256,6 +10293,7 @@ end
         RuntimeActivity,
         StrongZero,
         AtomicAdd,
+        ConstArgsDisjoint,
     }
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
@@ -10279,7 +10317,8 @@ end
                 RuntimeActivity,
                 StrongZero,
                 AtomicAdd,
-                nothing
+                nothing;
+                const_args_disjoint = ConstArgsDisjoint,
             ),
         )
     finally
@@ -10301,7 +10340,9 @@ dynamic dispatch and use what they get back through dynamic dispatch too. It dif
 """
 function runtime_thunk end
 
-# Callers that predate the `AtomicAdd` argument leave the choice to `codegen`.
+# Callers that predate the `AtomicAdd` argument leave the choice to `codegen`, and callers
+# that predate `ConstArgsDisjoint` make no check before the call (see `const_args_disjoint`).
+# Only `autodiff` makes one, so `runtime_thunk` never takes it.
 for fn in (:thunk, :runtime_thunk)
     @eval @inline $fn(
         mi::Union{Val{0}, Core.MethodInstance}, fa::Type{FA}, a::Type{A}, tt::Type{TT},
@@ -10309,7 +10350,16 @@ for fn in (:thunk, :runtime_thunk)
         abi::Type{ABI}, erriffuncwritten::Val, runtimeactivity::Val, strongzero::Val,
     ) where {FA, A, TT, ABI} = $fn(
         mi, fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, abi,
-        erriffuncwritten, runtimeactivity, strongzero, Val(nothing),
+        erriffuncwritten, runtimeactivity, strongzero, Val(nothing), Val(false),
+    )
+    @eval @inline $fn(
+        mi::Union{Val{0}, Core.MethodInstance}, fa::Type{FA}, a::Type{A}, tt::Type{TT},
+        mode::Val, width::Val, modifiedbetween::Val, returnprimal::Val, shadowinit::Val,
+        abi::Type{ABI}, erriffuncwritten::Val, runtimeactivity::Val, strongzero::Val,
+        atomicadd::Val,
+    ) where {FA, A, TT, ABI} = $fn(
+        mi, fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, abi,
+        erriffuncwritten, runtimeactivity, strongzero, atomicadd, Val(false),
     )
 end
 
@@ -10359,14 +10409,14 @@ function keeps_split_thunks_lazy(Mode::API.CDerivativeMode, @nospecialize(ABI::T
     return !Interpreter.in_enzyme_inference()
 end
 
-function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(atomicadd::Type))
+function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting, ConstArgsDisjoint::Bool, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(atomicadd::Type), @nospecialize(constargsdisjoint::Type))
     @nospecialize
-    return thunk_codeinfo(thunk, false, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd)
+    return thunk_codeinfo(thunk, false, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, ConstArgsDisjoint)
 end
 
-function runtime_thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(atomicadd::Type))
+function runtime_thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting, ConstArgsDisjoint::Bool, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(atomicadd::Type), @nospecialize(constargsdisjoint::Type))
     @nospecialize
-    return thunk_codeinfo(runtime_thunk, true, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd)
+    return thunk_codeinfo(runtime_thunk, true, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, ConstArgsDisjoint)
 end
 
 # The body of the generators of `thunk` and `runtime_thunk`.
@@ -10402,13 +10452,14 @@ function add_rule_edges!(edges::Vector{Any}, Mode::API.CDerivativeMode)::Vector{
     return edges
 end
 
-function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting)
+function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting, ConstArgsDisjoint::Bool)
 
     slotnames = Core.svec(
         Symbol("#self#"),
         :fakeworld, :fa, :a, :tt, :mode, :width,
         :modifiedbetween, :returnprimal, :shadowinit,
-        :abi, :erriffuncwritten, :runtimeactivity, :strongzero, :atomicadd
+        :abi, :erriffuncwritten, :runtimeactivity, :strongzero, :atomicadd,
+        :constargsdisjoint
     )
     stub = Core.GeneratedFunctionStub(identity, slotnames, Core.svec())
 
@@ -10446,7 +10497,8 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
             ErrIfFuncWritten,
             RuntimeActivity,
             StrongZero,
-            AtomicAdd,
+            AtomicAdd;
+            const_args_disjoint = ConstArgsDisjoint,
         )
         retained = retained_derivatives!(job, edges)
         call = if Mode == API.DEM_ReverseModePrimal || Mode == API.DEM_ReverseModeGradient
@@ -10473,7 +10525,8 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
             ErrIfFuncWritten,
             RuntimeActivity,
             StrongZero,
-            AtomicAdd,
+            AtomicAdd;
+            const_args_disjoint = ConstArgsDisjoint,
         )
         # Compile here all the same: the thunks' types carry the tape type, which only
         # compiling finds, and the code returned must be typed with them.
@@ -10521,7 +10574,8 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
                 StrongZero,
                 AtomicAdd,
                 edges,
-                #=may_wait=# false,
+                #=may_wait=# false;
+                const_args_disjoint = ConstArgsDisjoint,
             )
         finally
             deactivate(ctx)
@@ -10626,7 +10680,8 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
         ErrIfFuncWritten,
         RuntimeActivity,
         StrongZero,
-        AtomicAdd
+        AtomicAdd,
+        false
     ) #=abiwrap=#
     job =
         Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false), world)

@@ -1173,7 +1173,10 @@ end
         store!(B, ConstantFP(flt, 0.0), o2)
         shadowres = obj
     else
-        shadowres = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, flt)))
+        # Each lane's shadow is a box, so the batched shadow is an array of
+        # the call's (boxed pointer) result type, not of the unboxed float.
+        shadowres =
+            UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
         for idx in 1:width
             obj = emit_allocobj!(B, Base.RefValue{TT})
             o2 = bitcast!(B, obj, LLVM.PointerType(flt, obj.value_type.addrspace))
