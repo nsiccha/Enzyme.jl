@@ -7,6 +7,39 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse passes through BLAS and LAPACK calls with an empty dimension no longer print
+  OpenBLAS errors, crash, loop without end, or return a wrong gradient. libEnzyme's
+  reverse rules had three defects there:
+  - A rule that works on a dense buffer it allocates itself passed the buffer's row
+    count as its leading dimension. That is 0 for an empty matrix, and BLAS refuses a
+    leading dimension below 1 even then. The buffers are the scratch matrices of the
+    `potrf`, `potrs`, `trtrs` and `gemm` rules, and the copy a derivative keeps of an
+    overwritten matrix argument (the factor of `potrf`, `B` of `trmm`, the operands of
+    `gemm`). A reverse pass through `logdet(cholesky(Symmetric(A)))` of a 0×0 `A`
+    printed four OpenBLAS lines such as `** On entry to DTRMM  parameter number 11 had
+    an illegal value`, eight through a Cholesky solve. The rules now pass max(1, rows),
+    as Julia's own wrappers do; non-empty buffers keep the leading dimension they had.
+  - The rules of `trmv` and `trmm` with a unit lower triangle loop over n - 1 columns.
+    At n = 0 that count is -1, and the loop did not stop: `trmv`'s crashed the process,
+    and `trmm`'s called `gemv` with an illegal size on every pass, printing an OpenBLAS
+    error each time, until the process was killed. A loop of a rule now runs no
+    iteration for a count below 1.
+  - `gemv` returns at once when m or n is 0, so `y` keeps its value and `beta` does not
+    scale it. The reverse rule still scaled `y`'s adjoint by `beta`, and read `alpha`'s
+    from a scratch vector `gemv` had not written. It now leaves the adjoint of `y` as
+    it is and adds nothing to those of `alpha` and `beta`. Julia's `mul!` does not call
+    `gemv` then; `BLAS.gemv!` does.
+- The reverse rule of `gemm` for an active `alpha` read its copy of an overwritten `B`
+  with the leading dimension `n`, where `B` has `k` rows (and `k` where a transposed
+  `B` has `n`). With n ≠ k, `alpha`'s gradient was wrong: silently when that leading
+  dimension exceeded the row count, and with an OpenBLAS error printed when it fell
+  short.
+
+  libEnzyme build `d643cbf5` is `9bd0b0ba`, the native dogfood tip, plus these two
+  changes. `Enzyme.has_dogfood_repair(:blas_empty_sizes)` reports both.
+  `test/blas_empty_sizes.jl` checks that reverse passes through `cholesky`, a Cholesky
+  solve, `gemm!`, `trmv!`, `trmm!` and `gemv!` at empty and non-empty sizes print
+  nothing and match central differences.
 - libEnzyme build `e1fb0f5d` is `221d36ac` plus a retained allocation pool for the C/C++
   plugin. With the hidden option `-enzyme-pool-allocations` (`EnzymePoolAllocations`,
   off by default), the malloc, calloc, realloc and free calls Enzyme emits for memory a
