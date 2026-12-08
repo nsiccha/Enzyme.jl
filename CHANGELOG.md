@@ -35,6 +35,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   by value (an LLVM `byval` argument) whose copy keeps only the caller's constant data,
   where C++ through the plugin could segfault. Julia passes no `byval` argument to the
   functions it compiles, so this does not change Julia derivatives.
+- Batched Reverse (`BatchDuplicated`, width 2 or more) through a `Float32` that Julia
+  boxes, such as one passed to a call Julia dispatches at run time, compiles again.
+  Julia boxes a `Float32` with `jl_box_float32`, and Enzyme's rule for that call gives
+  each lane a fresh zeroed box as its shadow; it built the batched shadow as an array
+  of floats instead of an array of boxes. Compiling the derivative raised
+  `ArgumentError` "Cannot insert a value of type {} addrspace(10)* into an element of
+  type float", or aborted the process in libEnzyme's shadow-type assertion. Julia 1.10
+  boxes a `Float64` without that call, and width 1 was not affected.
+  `Enzyme.has_dogfood_repair(:batched_box_float_shadow)` reports it.
 - Static Reverse through the clang or `opt` plugin no longer stops with
   `Illegal updateAnalysis` where one memory place holds pointers to objects of
   different layouts and the module's TBAA does not say what each pointer points to.
