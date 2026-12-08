@@ -1,0 +1,2 @@
+summary = "A type-analysis query that finds one memory place holding pointers to objects of different layouts is answered again with memory keeping only what kind each byte is, so static Reverse through the clang or opt plugin of C or C++ that owns arrays of different element types through one void * field no longer stops with Illegal updateAnalysis, whatever the module's TBAA"
+libenzyme_build = "8d0630fbf107f5861e0a8b5b67fcbe27b6af9913"

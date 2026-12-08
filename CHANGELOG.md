@@ -7,6 +7,102 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through `BLAS.symv!` and through `mul!(y, Symmetric(A), x)` with a real
+  matrix now gives the diagonal of `A` its adjoint (EnzymeAD/Enzyme.jl#3586,
+  "`Symmetric(A) * x` loses diagonal adjoints"). `symv` reads only one triangle of `A`,
+  so a stored off-diagonal entry stands for two entries of the symmetric matrix and its
+  adjoint is `α * (x[i] * ȳ[j] + ȳ[i] * x[j])`, which `syr2` adds; a diagonal entry's is
+  `α * x[i] * ȳ[i]`, half of what `syr2` adds there. libEnzyme's reverse rule saved the
+  diagonal of the shadow of `A`, ran `syr2`, and then copied the saved diagonal back, so
+  `dA[i, i]` kept what it held before and never received its adjoint. It now keeps half
+  of `syr2`'s addition on the diagonal, as its rule for `symm` already did. Off-diagonal
+  entries and the adjoints of `x`, `y` and `β` were right before and are unchanged.
+  libEnzyme build `2e3461fd` is `d318961e`, the native dogfood tip, plus the native change.
+  `Enzyme.has_dogfood_repair(:symv_diagonal_adjoint)` reports the repair.
+  `test/symv_diagonal.jl` checks every entry of the gradient of `A`, and those of `x`,
+  `y` and `β`, against central differences and the closed form: both triangles, n from
+  1 to 3, `Float64` and `Float32`, and a view whose leading dimension is larger than n
+  with a shadow that already holds values.
+- Static Reverse through the clang or `opt` plugin no longer stops with
+  `Illegal updateAnalysis` where one memory place holds pointers to objects of
+  different layouts and the module's TBAA does not say what each pointer points to.
+  Examples are a type-erased list `struct owner { void* data; owner* next; }` that
+  holds a `double` array and an `int64_t` array, built by Clang 19 or earlier, with
+  `-fno-pointer-tbaa` or `-fno-strict-aliasing`, or by Clang 20 or later where the
+  `void *` field is the module's only pointer access; a list that reads one `void *`
+  field back as `double *` and then as `int64_t *`; and a list whose nodes hold their
+  arrays in the same allocation. When a type-analysis query raises such a conflict,
+  libEnzyme now answers it again from the start: first with stores telling memory only
+  what kind each stored byte is (a float, an integer, a pointer) and not what a stored
+  pointer points to, then with loads doing the same. The conflict is reported only if
+  that last step raises it too, so in Julia a derivative that stopped with
+  `IllegalTypeAnalysisException` is analysed that way before the error is raised. A
+  query that analyses without a conflict never retries, so every derivative that
+  compiled before is unchanged (byte-identical for the 30 C and C++ programs
+  measured). `-enzyme-type-analysis-retry=0` turns the retry off. libEnzyme build
+  `8d0630fb` is `d643cbf5`, the native dogfood tip, plus the change.
+  `Enzyme.has_dogfood_repair(:mixed_layout_pointer_fields)` reports it.
+- Reverse passes through BLAS and LAPACK calls with an empty dimension no longer print
+  OpenBLAS errors, crash, loop without end, or return a wrong gradient. libEnzyme's
+  reverse rules had three defects there:
+  - A rule that works on a dense buffer it allocates itself passed the buffer's row
+    count as its leading dimension. That is 0 for an empty matrix, and BLAS refuses a
+    leading dimension below 1 even then. The buffers are the scratch matrices of the
+    `potrf`, `potrs`, `trtrs` and `gemm` rules, and the copy a derivative keeps of an
+    overwritten matrix argument (the factor of `potrf`, `B` of `trmm`, the operands of
+    `gemm`). A reverse pass through `logdet(cholesky(Symmetric(A)))` of a 0×0 `A`
+    printed four OpenBLAS lines such as `** On entry to DTRMM  parameter number 11 had
+    an illegal value`, eight through a Cholesky solve. The rules now pass max(1, rows),
+    as Julia's own wrappers do; non-empty buffers keep the leading dimension they had.
+  - The rules of `trmv` and `trmm` with a unit lower triangle loop over n - 1 columns.
+    At n = 0 that count is -1, and the loop did not stop: `trmv`'s crashed the process,
+    and `trmm`'s called `gemv` with an illegal size on every pass, printing an OpenBLAS
+    error each time, until the process was killed. A loop of a rule now runs no
+    iteration for a count below 1.
+  - `gemv` returns at once when m or n is 0, so `y` keeps its value and `beta` does not
+    scale it. The reverse rule still scaled `y`'s adjoint by `beta`, and read `alpha`'s
+    from a scratch vector `gemv` had not written. It now leaves the adjoint of `y` as
+    it is and adds nothing to those of `alpha` and `beta`. Julia's `mul!` does not call
+    `gemv` then; `BLAS.gemv!` does.
+- The reverse rule of `gemm` for an active `alpha` read its copy of an overwritten `B`
+  with the leading dimension `n`, where `B` has `k` rows (and `k` where a transposed
+  `B` has `n`). With n ≠ k, `alpha`'s gradient was wrong: silently when that leading
+  dimension exceeded the row count, and with an OpenBLAS error printed when it fell
+  short.
+
+  libEnzyme build `d643cbf5` is `9bd0b0ba`, the native dogfood tip, plus these two
+  changes. `Enzyme.has_dogfood_repair(:blas_empty_sizes)` reports both.
+  `test/blas_empty_sizes.jl` checks that reverse passes through `cholesky`, a Cholesky
+  solve, `gemm!`, `trmv!`, `trmm!` and `gemv!` at empty and non-empty sizes print
+  nothing and match central differences.
+- After differentiating, Enzyme now unswitches the derivative's loops on loop-invariant
+  conditions (LLVM's `SimpleLoopUnswitch` with `nontrivial = true`) before it inlines the
+  Julia bodies of known math functions such as `exp`. The loop passes after that already
+  unswitched, but a branch such as `z = p.ok ? n * p.scale : n * exp(-u)`, with `p.ok`
+  computed before the loop, had by then grown by the inlined `exp` beyond LLVM's size
+  threshold for duplicating a loop. The reverse loop then branched on `p.ok` in every
+  iteration and recomputed the arm it rules out, and LLVM could not vectorize it. In a
+  plate of rows with a data-dependent branch around such a choice (Julia 1.13.1,
+  n = 1000), Reverse with `Enzyme.API.fast_math!(true)` took 2,085 to 2,240 ns against
+  174 to 179 ns for the same loop unswitched by hand (3,202 ns against 103 ns on
+  registered Enzyme 0.13.221, whose default is fast math), and now takes 111 to 121 ns.
+  With dogfood's default arithmetic it takes 962 to 977 ns instead of 2,061 to 2,113 ns
+  (on Julia 1.12.7, 939 to 979 ns instead of 2,509 to 2,670 ns, against 140 to 153 ns for
+  the loop unswitched by hand): there the nested loop does not vectorize, since libEnzyme
+  does not grant its adjoint sums the `@simd` loop's permission to reassociate. On Julia
+  1.10.12 the times do not change: there the old pipeline already vectorized this loop
+  with fast math, unless bounds checks were forced. This earlier unswitching runs only in
+  a function with a loop that both calls such a math function and branches on a condition
+  computed before the loop; LLVM skips the others, which are marked `optsize` meanwhile.
+  Unswitching every function made the derivative of a five-dimensional broadcast
+  (`test/advanced.jl`, "Broadcast noalias") compile for more than 3,300 s instead of
+  1,450 s on Julia 1.10.12, and 15% longer on 1.12.7; with this restriction it compiles in
+  1,404 s against 1,414 s with the repair switched off. Only the code that runs changes; an
+  outer derivative imports the code before this.
+  `Enzyme.Compiler.UnswitchBeforeMathInlining[] = false` restores the old pipeline for
+  derivatives compiled afterwards.
+  `Enzyme.has_dogfood_repair(:invariant_branch_unswitching)` reports the repair;
+  `test/invariant_branch_unswitching.jl` covers it.
 - libEnzyme build `e1fb0f5d` is `221d36ac` plus a retained allocation pool for the C/C++
   plugin. With the hidden option `-enzyme-pool-allocations` (`EnzymePoolAllocations`,
   off by default), the malloc, calloc, realloc and free calls Enzyme emits for memory a
@@ -51,27 +147,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `7d840bbb`, the native dogfood tip, plus the fix.
   `Enzyme.has_dogfood_repair(:complex_blas_overwritten_output)` reports it, and
   `test/complex_blas_overwritten_output.jl` runs each case in its own process.
-- Reverse through `BLAS.symv!` and through `mul!(y, Symmetric(A), x)` with a real
-  matrix now gives the diagonal of `A` its adjoint (EnzymeAD/Enzyme.jl#3586,
-  "`Symmetric(A) * x` loses diagonal adjoints"). `symv` reads only one triangle of `A`,
-  so a stored off-diagonal entry stands for two entries of the symmetric matrix and its
-  adjoint is `α * (x[i] * ȳ[j] + ȳ[i] * x[j])`, which `syr2` adds; a diagonal entry's is
-  `α * x[i] * ȳ[i]`, half of what `syr2` adds there. libEnzyme's reverse rule saved the
-  diagonal of the shadow of `A`, ran `syr2`, and then copied the saved diagonal back, so
-  `dA[i, i]` kept what it held before and never received its adjoint. It now keeps half
-  of `syr2`'s addition on the diagonal, as its rule for `symm` already did. Off-diagonal
-  entries and the adjoints of `x`, `y` and `β` were right before and are unchanged.
-  libEnzyme build `2e3461fd` is `d318961e`, the native dogfood tip, plus the native change.
-  `d318961e` is `bdb1d436` plus a repair of the hoisted loop-limit guard that `bdb1d436`
-  carries from `7d840bbb`: under `--check-bounds=yes`, split Reverse through such a loop
-  behind a bounds check, for example the gradient through `LinearAlgebra.generic_syrk!`
-  on Julia 1.13, stopped with `Illegal replace ficticious phi`. The guard now applies only
-  where the forward pass allocates.
-  `Enzyme.has_dogfood_repair(:symv_diagonal_adjoint)` reports the repair.
-  `test/symv_diagonal.jl` checks every entry of the gradient of `A`, and those of `x`,
-  `y` and `β`, against central differences and the closed form: both triangles, n from
-  1 to 3, `Float64` and `Float32`, and a view whose leading dimension is larger than n
-  with a shadow that already holds values.
 - Static Reverse through the clang or `opt` plugin of C or C++ that owns arrays of
   different element types through one type-erased list, such as
   `struct owner { void* data; owner* next; }` holding a `double` array and an

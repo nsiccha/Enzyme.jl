@@ -1,0 +1,2 @@
+summary = "The derivative's loops are unswitched on loop-invariant conditions before the Julia bodies of known math functions are inlined, so the reverse of a loop that branches on such a condition inside its body runs one loop per side instead of branching per iteration and recomputing the arm the condition rules out, and can vectorize"
+tests = ["test/invariant_branch_unswitching.jl"]

@@ -1,0 +1,3 @@
+summary = "Reverse rules of BLAS and LAPACK calls with an empty dimension pass a leading dimension of at least 1 for the buffers they allocate, skip loops with a count below 1, and treat gemv with m or n == 0 as the no-op it is; the rule of gemm for an active alpha reads its copy of an overwritten B with B's own row count as leading dimension"
+libenzyme_build = "d643cbf5b4055679250c67bb9e935a44f61901c7"
+tests = ["test/blas_empty_sizes.jl"]
