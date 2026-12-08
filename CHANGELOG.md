@@ -7,6 +7,34 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, derivatives through code that zeroes part or all of an active array
+  no longer keep the derivative of the zeroed entries. Reverse and Forward through
+  `tril` and `tril!` were wrong: `sum(tril(A))` gave a gradient of all ones, and
+  `sum(W .* tril(A))` gave `W`. So was Forward through a function Julia does not
+  inline that zeroes an array it is passed, with `fill!(B, 0.0)`, `B .= 0.0` or an
+  `@inbounds` loop. On Julia 1.10, LLVM turns such zeroing into a `memset` before
+  Enzyme differentiates the code. Activity analysis skipped every `memset`, an
+  inactive instruction, when it looked for stores. Where the `memset` was a function's
+  only access to the array's data, it took the data pointer for constant, and neither
+  pass zeroed the shadow. A `memset` now counts as a store there. Julia 1.12 and 1.13
+  give Enzyme these loops as stores, and their derivatives were already right.
+  Registered Enzyme has the same native defect. libEnzyme build `04014321` is
+  `71aa0424` plus the fix. `Enzyme.has_dogfood_repair(:memset_zeroes_shadow)` reports
+  it.
+- The libEnzyme builds declared after `bdb1d436` (`d643cbf5` and the one above) also
+  bring two native repairs to Julia. With `bdb1d436`, Reverse through some loops
+  stopped compiling under `--check-bounds=yes`, the mode `Pkg.test` uses, with
+  `EnzymeInternalError` "Illegal replace ficticious phi". On Julia 1.13 that included
+  `mul!(out, x', x)` and the gradient of `tr(U' * U)`, both through
+  `LinearAlgebra.generic_syrk!`, and `test/blas_overwritten_output.jl` and
+  `test/forward_over_reverse_blas.jl`; on 1.10 a testset of `test/advanced.jl`, and on
+  1.12 one of `test/absint.jl`. Native `65514dd4`
+  guarded a hoisted inner loop's cache limit with branch conditions the reverse pass
+  does not keep; `d318961e` builds the guard only in the forward pass, which allocates
+  the cache. Default bounds were not affected. `9bd0b0ba` holds constant a struct passed
+  by value (an LLVM `byval` argument) whose copy keeps only the caller's constant data,
+  where C++ through the plugin could segfault. Julia passes no `byval` argument to the
+  functions it compiles, so this does not change Julia derivatives.
 - Reverse passes through BLAS and LAPACK calls with an empty dimension no longer print
   OpenBLAS errors, crash, loop without end, or return a wrong gradient. libEnzyme's
   reverse rules had three defects there:
