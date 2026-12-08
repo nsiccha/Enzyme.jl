@@ -87,6 +87,24 @@ end
 MarkLoadsDereferenceablePass(enzyme_ctx::Union{EnzymeContext, Nothing}) =
     FunctionPass("enzyme_mark_loads_dereferenceable", MarkLoadsDereferenceable(enzyme_ctx))
 
+"""
+    UnswitchBeforeMathInlining
+
+Whether the optimization after differentiation unswitches the derivative's loops on
+loop-invariant conditions that are not trivial to hoist (`SimpleLoopUnswitch` with
+`nontrivial = true`) before it inlines the Julia bodies of known math functions
+(see [`inline_known_math!`](@ref)). Julia's pipeline gives the primal one loop per side of
+such a branch, and the later loop passes here unswitch too, but by then an inlined `exp`
+makes the loop too large for LLVM's size threshold for duplicating a loop. The reverse loop
+then branched per iteration on the condition and recomputed the arm it ruled out, which kept
+LLVM from vectorizing it. Only a function with a loop that both calls such a math function
+and branches on a condition computed before the loop is unswitched at this point
+(see [`has_invariant_branch_math_loop`](@ref)). Only the code that runs is changed, after
+differentiation; an outer derivative imports the code before this. A diagnostic switch for
+comparing both in one process: it applies to derivatives compiled after it is set.
+"""
+const UnswitchBeforeMathInlining = Ref(true)
+
 # `enzyme_ctx` is the compilation `mod` belongs to, `nothing` outside of one.
 function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enzyme_ctx::Union{EnzymeContext, Nothing}, tti = nothing)
     @dispose pb = PassBuilder() begin
@@ -341,6 +359,19 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         # The slots that held the caches are gone. Before the type tags are inlined.
         add!(fpm, KeepUnpooledTapesPass())
         add!(fpm, RemoveUnreadTrackedTapesPass())
+        if UnswitchBeforeMathInlining[]
+            # While a known math function is still a call: one loop per side of a branch
+            # on a loop-invariant condition, before its arms grow by the inlined bodies
+            # beyond LLVM's size threshold for duplicating a loop. Only in a function with
+            # such a loop (the others are `optsize` meanwhile), and only the unswitching:
+            # LICM at this point, before the inliner, made the Reverse over Forward
+            # derivative in test/const_element_store.jl crash on Julia 1.13.
+            add!(fpm, SkipEarlyUnswitchPass())
+            add!(fpm, LoopPassManager(use_memory_ssa = true)) do lpm
+                add!(lpm, SimpleLoopUnswitchPass(; nontrivial = true, trivial = true))
+            end
+            add!(fpm, RestoreAfterEarlyUnswitchPass())
+        end
     end
     add!(mpm, RemoveAlwaysInlineRootsPass())
     add!(mpm, AlwaysInlinerPass())
@@ -732,6 +763,8 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, RemoveUnreadTrackedTapesPass())
         register!(pb, KeepUnpooledTapesPass())
         register!(pb, TrackedTapePoolPass())
+        register!(pb, SkipEarlyUnswitchPass())
+        register!(pb, RestoreAfterEarlyUnswitchPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
