@@ -41,10 +41,11 @@ const tape_free_distance = r"define[^\n]*void @augmented_julia_fresh_buffer_dist
 # on, reload from the array header. libEnzyme follows writes into such new
 # storage with repair `unexposed_memory_storage`. The losses that keep a tape
 # with it write their arrays through calls Julia does not inline: the
-# channels of `fresh_buffer_channels` (tape-free only on Julia 1.12 with
-# default bounds checks, also without the repair), `_mapreducedim!` and a
-# matrix product. Measured on Julia 1.12.7 and 1.13.1; other versions from
-# 1.11 on skip the check.
+# channels of `fresh_buffer_channels`, `_mapreducedim!` and a matrix product.
+# The channels are tape-free, also without the repair, on Julia 1.12 with
+# default bounds checks, and from Julia 1.13.2 on: the readout always, the
+# doses with default bounds checks. Measured on Julia 1.12.7 and 1.13.1 to
+# 1.13.4; other versions from 1.11 on skip the check.
 const memory_repair = isdefined(Enzyme, :has_dogfood_repair) &&
     Enzyme.has_dogfood_repair(:unexposed_memory_storage)
 const forced_bounds = Base.JLOptions().check_bounds == 1
@@ -63,10 +64,16 @@ const call_written_losses = const_origin_writes ?
     (:second_field_loss, :structured_field_loss) :
     (:rowsum_buffer_loss, :second_field_loss, :structured_field_loss)
 
+function channels_free(loss::Symbol)
+    v"1.12-" <= VERSION < v"1.13-" && return !forced_bounds
+    VERSION >= v"1.13.2" || return false
+    loss === :readout_buffer_loss && return true
+    return loss === :doses_buffer_loss && !forced_bounds
+end
+
 function tape_free_expected(loss::Symbol)
     VERSION < v"1.11-" && return true
-    channels_free = v"1.12-" <= VERSION < v"1.13-" && !forced_bounds
-    loss in channel_losses && return channels_free
+    loss in channel_losses && return channels_free(loss)
     return memory_repair && !(loss in call_written_losses)
 end
 
