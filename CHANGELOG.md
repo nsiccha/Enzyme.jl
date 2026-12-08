@@ -450,11 +450,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   ordinary derivative in its place. The shared derivative of a `@noinline`
   callee (repair `shared_callee_derivatives`) compiled for a checked call is
   called only by derivatives compiled for checked calls, and those keep the
-  check. libEnzyme build `e0611f40` is `9bd0b0ba` plus the rule, which it
+  check. libEnzyme build `a23e3330` is `d643cbf5` plus the rule, which it
   takes only in a module that carries the flag
   `enzyme_const_args_disjoint`, which Enzyme.jl sets for these derivatives;
   `Enzyme.has_dogfood_repair(:const_origin_writes)` reads `true` again.
-  Build `e0611f40` is the same patch as `ad4ffc1a`, which was cut on
+  Build `a23e3330` is the same patch as `ad4ffc1a`, which was cut on
   `189a238f`. To decide whether a later call writes differentiable data alone, it analyzes the
   callee's code only where the callee stores into memory it did not create and
   its derivative is made from that code, so a gradient through a function with
