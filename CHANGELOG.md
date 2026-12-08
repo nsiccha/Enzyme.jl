@@ -7,6 +7,27 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- C and C++ code differentiated through libEnzyme's clang or `opt` plugin can take its
+  temporary arrays from its own allocator and give each block back inside the
+  differentiated code, such as a workspace with free lists that a loop takes from and
+  gives back to on every iteration. `__enzyme_allocation_like` registered the allocator
+  and the deallocator that frees shadows, but the program's own calls of that
+  deallocator were not frees: Reverse stopped with `No augmented forward pass found`,
+  Forward with `No forward mode derivative found`. Registering the deallocator as
+  `"free"` as well helped only one that takes the block first, and Forward through a
+  function that also called `free` aborted, a callee's augmented forward pass leaked one
+  workspace block per shadow, a free list keeping size class and link in one word
+  stopped with `Illegal updateAnalysis`, and an `enzyme_const` workspace kept in a
+  context passed to functions with custom rules stopped with `Mismatched activity`.
+  libEnzyme build `74795a86` is `04014321` plus the change. It makes the registered
+  deallocator the program's free whatever argument takes the block, frees every shadow
+  with the same deallocator and arguments (also in a callee's augmented forward pass),
+  keeps allocator and deallocator bodies out of type analysis, and follows the
+  constant-data proof into a custom rule's augmented forward and reverse passes when
+  they do not read the shadow of the argument. Julia code registers no such allocator;
+  of these changes only the shadow freed in a callee's augmented forward pass can reach
+  it, through `Libc.malloc` and `Libc.free`.
+  `Enzyme.has_dogfood_repair(:allocation_like_deallocators)` reports it.
 - On Julia 1.10, derivatives through code that zeroes part or all of an active array
   no longer keep the derivative of the zeroed entries. Reverse and Forward through
   `tril` and `tril!` were wrong: `sum(tril(A))` gave a gradient of all ones, and
