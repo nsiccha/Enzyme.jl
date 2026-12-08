@@ -17,7 +17,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `dA[i, i]` kept what it held before and never received its adjoint. It now keeps half
   of `syr2`'s addition on the diagonal, as its rule for `symm` already did. Off-diagonal
   entries and the adjoints of `x`, `y` and `β` were right before and are unchanged.
-  libEnzyme build `2e3461fd` is `d318961e`, the native dogfood tip, plus the native change.
+  libEnzyme build `4671688b` is `f50f62ed`, the native dogfood tip, plus the native change.
   `Enzyme.has_dogfood_repair(:symv_diagonal_adjoint)` reports the repair.
   `test/symv_diagonal.jl` checks every entry of the gradient of `A`, and those of `x`,
   `y` and `β`, against central differences and the closed form: both triangles, n from
