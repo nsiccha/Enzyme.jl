@@ -7,6 +7,28 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse through the clang or `opt` plugin of C or C++ that frees a pointer merged
+  from two heap allocations no longer frees, in the forward pass, memory the reverse pass
+  still reads. At `-O2`, jump threading can put one `malloc` on two paths, so the function
+  frees a phi of the two copies. Each copy decided on its own whether that `free` stays in
+  the forward pass: the copy the reverse pass does not need kept it there, while the other
+  copy was kept for the reverse pass, read after it was freed and freed again at the end.
+  A function that fills two heap arrays, reads one through the other and frees both gave
+  `7, 1, 1, 1` for the gradient `12, -8, 6, 2` at `-O2` and `-O3`, with nothing printed,
+  and a segmentation fault with vectorization and unrolling off. An allocation whose
+  `free` may also free another allocation of the same function is no longer
+  rematerialized: the forward `free` is removed, and every allocation that reaches it is
+  kept and freed after the reverse pass. This also applies where Enzyme used to recreate
+  the merged allocations in the reverse pass, which was correct: inside a loop, every
+  iteration's allocations now stay alive until the reverse pass ends. A `free` that merges
+  one allocation with anything else, such as an argument, is handled as before. Julia code
+  reaches the defect
+  through `Libc.malloc` and `Libc.free`: on Julia 1.12 and 1.13, Reverse of a function that
+  allocates its scratch array on one of two paths and frees it at the end aborted with
+  `free(): double free detected in tcache 2` or a segmentation fault. On Julia 1.10 such a
+  function stops earlier, with `IllegalTypeAnalysisException` (a separate defect).
+  libEnzyme build `71aa0424` is `8d0630fb`, the native dogfood tip, plus the fix.
+  `Enzyme.has_dogfood_repair(:free_of_merged_allocations)` reports it.
 - On Julia 1.10, derivatives through code that zeroes part or all of an active array
   no longer keep the derivative of the zeroed entries. Reverse and Forward through
   `tril` and `tril!` were wrong: `sum(tril(A))` gave a gradient of all ones, and
