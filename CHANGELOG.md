@@ -7,6 +7,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through a loop nest whose inner trip count is read from a stack object
+  that lives for one iteration of the outer loop no longer overflows a heap cache and
+  aborts in `free` with `munmap_chunk(): invalid pointer`. Enzyme recreates such an
+  object in each iteration of the reverse pass instead of caching its contents, and so
+  it treated every load from it as one it could repeat anywhere. Where the inner loop's
+  values are cached, it moved the load of the trip count to the function's entry,
+  before the object is written, and sized the cache from whatever the stack held there.
+  A load from such an object now stays inside the loop that recreates it, and the cache
+  grows by each outer iteration's count, as for a triangular loop nest. The case arises
+  in C and C++ differentiated through the clang or `opt` plugin, for example a column
+  update that passes a block of pointer and length to a helper that only reads it, in
+  split mode. With the libEnzyme builds Julia 1.10 and 1.13 load, a reduced program of
+  that shape aborted with the default options; no Julia source is known to produce it.
+  libEnzyme build `b4be59f3` is `f50f62ed`, the native dogfood tip, plus the fix.
+  `Enzyme.has_dogfood_repair(:rematerialized_loop_limit)` reports it.
 - Static Reverse through the clang or `opt` plugin of C or C++ that frees a pointer merged
   from two heap allocations no longer frees, in the forward pass, memory the reverse pass
   still reads. At `-O2`, jump threading can put one `malloc` on two paths, so the function
