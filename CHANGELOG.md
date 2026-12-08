@@ -19,6 +19,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- An `EnzymeRuntimeActivityError` when a function chooses between an active array and an array of floating-point numbers that it allocates and fills with constants, as in `cond ? zeros(n) : 2 .* x`, or carries such an array into a loop. The allocated array now gets a zeroed shadow. A `Const` argument or a global in that place still raises the error.
 - Julia 1.14: an `EnzymeRuntimeActivityError` for `+` and `-` of an active `Array` and a constant `Array`. Julia 1.14 uses `map` for these operations. Enzyme now uses the broadcast implementation, as on Julia 1.13.
 - Julia 1.14: the error "Attempt to use a freed reference" or a crash if the garbage collector ran between the forward pass and the reverse pass of a custom rule. The tape that the rule returned through a stack slot was not a GC root.
 - A crash during garbage collection on Julia 1.12 and later. The return roots of a thunk call were not initialized [#4069].
