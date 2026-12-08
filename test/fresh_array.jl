@@ -53,9 +53,11 @@ function fresh_split(f, x, args...)
     return dx
 end
 
-# Julia 1.11 removes part of what initializes the array, and merges its `Memory` behind a
-# second phi. Enzyme gives neither a shadow, so the error remains there.
-const FRESH_UNCOVERED = v"1.11-" <= VERSION < v"1.12-"
+# Without `--check-bounds=yes`, Julia 1.11 removes part of what initializes the array, and
+# merges its `Memory` behind a second phi. Enzyme gives neither a shadow, so the error
+# remains there.
+const FRESH_UNCOVERED =
+    v"1.11-" <= VERSION < v"1.12-" && Base.JLOptions().check_bounds != 1
 
 @testset "Fresh constant array in a branch" begin
     x = [1.0, 2.0, 4.0]
