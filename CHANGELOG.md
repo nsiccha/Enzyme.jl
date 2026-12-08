@@ -7,6 +7,67 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse passes through BLAS and LAPACK calls with an empty dimension no longer print
+  OpenBLAS errors, crash, loop without end, or return a wrong gradient. libEnzyme's
+  reverse rules had three defects there:
+  - A rule that works on a dense buffer it allocates itself passed the buffer's row
+    count as its leading dimension. That is 0 for an empty matrix, and BLAS refuses a
+    leading dimension below 1 even then. The buffers are the scratch matrices of the
+    `potrf`, `potrs`, `trtrs` and `gemm` rules, and the copy a derivative keeps of an
+    overwritten matrix argument (the factor of `potrf`, `B` of `trmm`, the operands of
+    `gemm`). A reverse pass through `logdet(cholesky(Symmetric(A)))` of a 0×0 `A`
+    printed four OpenBLAS lines such as `** On entry to DTRMM  parameter number 11 had
+    an illegal value`, eight through a Cholesky solve. The rules now pass max(1, rows),
+    as Julia's own wrappers do; non-empty buffers keep the leading dimension they had.
+  - The rules of `trmv` and `trmm` with a unit lower triangle loop over n - 1 columns.
+    At n = 0 that count is -1, and the loop did not stop: `trmv`'s crashed the process,
+    and `trmm`'s called `gemv` with an illegal size on every pass, printing an OpenBLAS
+    error each time, until the process was killed. A loop of a rule now runs no
+    iteration for a count below 1.
+  - `gemv` returns at once when m or n is 0, so `y` keeps its value and `beta` does not
+    scale it. The reverse rule still scaled `y`'s adjoint by `beta`, and read `alpha`'s
+    from a scratch vector `gemv` had not written. It now leaves the adjoint of `y` as
+    it is and adds nothing to those of `alpha` and `beta`. Julia's `mul!` does not call
+    `gemv` then; `BLAS.gemv!` does.
+- The reverse rule of `gemm` for an active `alpha` read its copy of an overwritten `B`
+  with the leading dimension `n`, where `B` has `k` rows (and `k` where a transposed
+  `B` has `n`). With n ≠ k, `alpha`'s gradient was wrong: silently when that leading
+  dimension exceeded the row count, and with an OpenBLAS error printed when it fell
+  short.
+
+  libEnzyme build `d643cbf5` is `9bd0b0ba`, the native dogfood tip, plus these two
+  changes. `Enzyme.has_dogfood_repair(:blas_empty_sizes)` reports both.
+  `test/blas_empty_sizes.jl` checks that reverse passes through `cholesky`, a Cholesky
+  solve, `gemm!`, `trmv!`, `trmm!` and `gemv!` at empty and non-empty sizes print
+  nothing and match central differences.
+- After differentiating, Enzyme now unswitches the derivative's loops on loop-invariant
+  conditions (LLVM's `SimpleLoopUnswitch` with `nontrivial = true`) before it inlines the
+  Julia bodies of known math functions such as `exp`. The loop passes after that already
+  unswitched, but a branch such as `z = p.ok ? n * p.scale : n * exp(-u)`, with `p.ok`
+  computed before the loop, had by then grown by the inlined `exp` beyond LLVM's size
+  threshold for duplicating a loop. The reverse loop then branched on `p.ok` in every
+  iteration and recomputed the arm it rules out, and LLVM could not vectorize it. In a
+  plate of rows with a data-dependent branch around such a choice (Julia 1.13.1,
+  n = 1000), Reverse with `Enzyme.API.fast_math!(true)` took 2,085 to 2,240 ns against
+  174 to 179 ns for the same loop unswitched by hand (3,202 ns against 103 ns on
+  registered Enzyme 0.13.221, whose default is fast math), and now takes 111 to 121 ns.
+  With dogfood's default arithmetic it takes 962 to 977 ns instead of 2,061 to 2,113 ns
+  (on Julia 1.12.7, 939 to 979 ns instead of 2,509 to 2,670 ns, against 140 to 153 ns for
+  the loop unswitched by hand): there the nested loop does not vectorize, since libEnzyme
+  does not grant its adjoint sums the `@simd` loop's permission to reassociate. On Julia
+  1.10.12 the times do not change: there the old pipeline already vectorized this loop
+  with fast math, unless bounds checks were forced. This earlier unswitching runs only in
+  a function with a loop that both calls such a math function and branches on a condition
+  computed before the loop; LLVM skips the others, which are marked `optsize` meanwhile.
+  Unswitching every function made the derivative of a five-dimensional broadcast
+  (`test/advanced.jl`, "Broadcast noalias") compile for more than 3,300 s instead of
+  1,450 s on Julia 1.10.12, and 15% longer on 1.12.7; with this restriction it compiles in
+  1,404 s against 1,414 s with the repair switched off. Only the code that runs changes; an
+  outer derivative imports the code before this.
+  `Enzyme.Compiler.UnswitchBeforeMathInlining[] = false` restores the old pipeline for
+  derivatives compiled afterwards.
+  `Enzyme.has_dogfood_repair(:invariant_branch_unswitching)` reports the repair;
+  `test/invariant_branch_unswitching.jl` covers it.
 - libEnzyme build `e1fb0f5d` is `221d36ac` plus a retained allocation pool for the C/C++
   plugin. With the hidden option `-enzyme-pool-allocations` (`EnzymePoolAllocations`,
   off by default), the malloc, calloc, realloc and free calls Enzyme emits for memory a
