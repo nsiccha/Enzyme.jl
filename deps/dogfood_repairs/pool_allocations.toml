@@ -1,0 +1,2 @@
+summary = "With -enzyme-pool-allocations (C/C++ opt and clang plugin, Linux x86_64 and aarch64), take the memory a derivative owns from a per-thread pool that keeps freed blocks, so a repeated gradient makes no system allocator call for it"
+libenzyme_build = "e1fb0f5db54d9650b382a0f6856ffe48be4b7d80"
