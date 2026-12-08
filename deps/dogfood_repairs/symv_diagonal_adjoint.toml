@@ -1,3 +1,3 @@
 summary = "Reverse through BLAS symv (BLAS.symv!, mul! with a real Symmetric matrix) gives the diagonal of A its adjoint, alpha * x[i] * dy[i], instead of leaving it unchanged"
-libenzyme_build = "1d244a9da59660f1dd1e26c341788c6435dbbc82"
+libenzyme_build = "2e3461fd92b25bc56ba6996f5ff977960d4549b7"
 tests = ["test/symv_diagonal.jl"]

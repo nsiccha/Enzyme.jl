@@ -61,9 +61,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `dA[i, i]` kept what it held before and never received its adjoint. It now keeps half
   of `syr2`'s addition on the diagonal, as its rule for `symm` already did. Off-diagonal
   entries and the adjoints of `x`, `y` and `β` were right before and are unchanged.
-  libEnzyme build `1d244a9d` is `e1fb0f5d` plus the native change. `e1fb0f5d` is
-  `221d36ac` plus per-thread pools for a derivative's own memory behind the hidden
-  option `-enzyme-pool-allocations`, which is off by default.
+  libEnzyme build `2e3461fd` is `d318961e`, the native dogfood tip, plus the native change.
+  `d318961e` is `bdb1d436` plus a repair of the hoisted loop-limit guard that `bdb1d436`
+  carries from `7d840bbb`: under `--check-bounds=yes`, split Reverse through such a loop
+  behind a bounds check, for example the gradient through `LinearAlgebra.generic_syrk!`
+  on Julia 1.13, stopped with `Illegal replace ficticious phi`. The guard now applies only
+  where the forward pass allocates.
   `Enzyme.has_dogfood_repair(:symv_diagonal_adjoint)` reports the repair.
   `test/symv_diagonal.jl` checks every entry of the gradient of `A`, and those of `x`,
   `y` and `β`, against central differences and the closed form: both triangles, n from
