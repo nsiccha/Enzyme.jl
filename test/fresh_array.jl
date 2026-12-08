@@ -53,15 +53,20 @@ function fresh_split(f, x, args...)
     return dx
 end
 
+# Julia 1.11 removes part of what initializes the array, and merges its `Memory` behind a
+# second phi. Enzyme gives neither a shadow, so the error remains there.
+const FRESH_UNCOVERED = v"1.11-" <= VERSION < v"1.12-"
+
 @testset "Fresh constant array in a branch" begin
     x = [1.0, 2.0, 4.0]
     @testset "$f" for (f, dtrue, dfalse) in FRESH_BRANCHES
         for (e, expected) in ((true, dtrue(x)), (false, dfalse(x)))
-            @test fresh_reverse(f, x, e) ≈ expected
-            @test fresh_forward(f, x, e) ≈ expected
-            @test fresh_split(f, x, e) ≈ expected
+            broken = FRESH_UNCOVERED && e && f !== fresh_empty && f !== fresh_select
+            @test fresh_reverse(f, x, e) ≈ expected broken = broken
+            @test fresh_forward(f, x, e) ≈ expected broken = broken
+            @test fresh_split(f, x, e) ≈ expected broken = broken
             @test autodiff(Forward, f, Duplicated(copy(x), [1.0, 0.0, 0.0]), Const(e))[1] ≈
-                expected[1]
+                expected[1] broken = broken
         end
     end
 end

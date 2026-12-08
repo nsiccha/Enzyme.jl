@@ -1048,12 +1048,14 @@ function called_function_name(@nospecialize(inst::LLVM.Value))::String
     return isa(fn, LLVM.Function) ? fn.name : ""
 end
 
-# Whether `TT` is an `Array` whose zero `make_zero` builds from its size alone, without
-# reading its elements.
-function is_float_array_type(@nospecialize(TT))::Bool
-    (TT isa DataType && TT <: Array) || return false
-    T = eltype(TT)
+# Whether the zero of an array with elements of type `T` depends on its size alone, and
+# not on its elements.
+function is_float_eltype(@nospecialize(T))::Bool
     return isbitstype(T) && (T <: AbstractFloat || T <: Complex{<:AbstractFloat})
+end
+
+function is_float_array_type(@nospecialize(TT))::Bool
+    return TT isa DataType && TT <: Array && is_float_eltype(eltype(TT))
 end
 
 @static if VERSION < v"1.11-"
@@ -1078,17 +1080,29 @@ else
     # Functions that allocate an object for the code that follows to initialize.
     const OBJECT_ALLOCATORS = ("julia.gc_alloc_obj", "jl_gc_alloc_typed", "ijl_gc_alloc_typed")
 
-    # Functions that return a new `Memory`.
+    # Runtime functions that return a new `Memory` together with its own data.
     const MEMORY_ALLOCATORS = (
         "jl_alloc_genericmemory", "ijl_alloc_genericmemory",
         "jl_alloc_genericmemory_unchecked", "ijl_alloc_genericmemory_unchecked",
         "julia.gc_alloc_memory",
     )
 
+    # Those that leave the length of the `Memory` to a store that follows the call. Julia
+    # removes that store if nothing reads the length.
+    const UNCHECKED_MEMORY_ALLOCATORS =
+        ("jl_alloc_genericmemory_unchecked", "ijl_alloc_genericmemory_unchecked")
+
     # The offset of the `Memory` in an `Array`, and the size of the `MemoryRef` it is in.
     const ARRAY_MEMORY_OFFSET =
         Int(fieldoffset(Vector{Float64}, 1) + fieldoffset(MemoryRef{Float64}, 2))
     const ARRAY_REF_SIZE = sizeof(MemoryRef{Float64})
+
+    # The offset of the data pointer in a `Memory`.
+    const MEMORY_DATA_OFFSET = Int(fieldoffset(Memory{Float64}, 2))
+
+    function is_float_memory_type(@nospecialize(TT))::Bool
+        return TT isa DataType && TT <: Memory && is_float_eltype(eltype(TT))
+    end
 
     # Whether `mem` is a `Memory` that the function being differentiated allocates, or the
     # empty instance of a `Memory` type, which has no elements.
@@ -1126,13 +1140,35 @@ else
                 push!(inits, inst)
             elseif !(
                     isa(inst, LLVM.BitCastInst) || isa(inst, LLVM.AddrSpaceCastInst) ||
-                        isa(inst, LLVM.GetElementPtrInst)
+                        isa(inst, LLVM.GetElementPtrInst) ||
+                        called_function_name(inst) == "julia.pointer_from_objref"
                 )
                 break
             end
             ref = LLVM.API.LLVMGetNextInstruction(inst)
         end
         return inits
+    end
+
+    # Whether the stores that follow `alloc` make the object it allocates a `Memory` that
+    # holds its own data, as Julia builds a small `Memory` of known length: they store
+    # the length, and a data pointer that points into the object.
+    function is_inline_memory(alloc::LLVM.CallInst)::Bool
+        called_function_name(alloc) in OBJECT_ALLOCATORS || return false
+        haslength = false
+        hasdata = false
+        for store in object_initializers(alloc)
+            _, off = get_base_and_offset(store.operands[2])
+            if off == 0
+                haslength = true
+            elseif off == MEMORY_DATA_OFFSET
+                ptr, _ = get_base_and_offset(store.operands[1])
+                called_function_name(ptr) == "julia.pointer_from_objref" || return false
+                first(get_base_and_offset(ptr.operands[1])) == alloc || return false
+                hasdata = true
+            end
+        end
+        return haslength && hasdata
     end
 
     # The instructions that initialize the `Array` allocated by `alloc`, or `nothing` if
@@ -1172,9 +1208,10 @@ else
 
     # When the inactive value `cur` is the data pointer or the `Memory` that an
     # initializing store puts into an array `fresh_array_allocation` accepts, return that
-    # allocation and the offset of the store. The array must be the only object that
-    # holds `cur`: a value held by two arrays would get its shadow from one of them, while
-    # the code around it may use the other.
+    # allocation and the offset of the store. The same goes for the data pointer of a
+    # `Memory` that holds its own data. The array or `Memory` must be the only object
+    # that holds `cur`: a value held by two arrays would get its shadow from one of them,
+    # while the code around it may use the other.
     function fresh_array_field(
             @nospecialize(cur::LLVM.Value),
             gutils::GradientUtils,
@@ -1192,10 +1229,17 @@ else
         end
         store === nothing && return nothing
         alloc, off = get_base_and_offset(store.operands[2])
-        (isa(alloc, LLVM.CallInst) && 0 <= off < ARRAY_REF_SIZE) || return nothing
+        isa(alloc, LLVM.CallInst) || return nothing
         legal, TT, _ = abs_typeof(alloc, enzyme_ctx, true)
         legal || return nothing
-        fresh_array_allocation(alloc, TT, gutils, enzyme_ctx) === nothing && return nothing
+        holder = if is_float_array_type(TT) && 0 <= off < ARRAY_REF_SIZE
+            fresh_array_allocation(alloc, TT, gutils, enzyme_ctx)
+        elseif off == MEMORY_DATA_OFFSET && is_inline_memory(alloc)
+            fresh_memory_allocation(alloc, TT, gutils, enzyme_ctx)
+        else
+            nothing
+        end
+        holder === nothing && return nothing
         store in object_initializers(alloc) || return nothing
         return (alloc, off)
     end
@@ -1273,6 +1317,104 @@ function fresh_array_allocation(
     return alloc
 end
 
+@static if VERSION >= v"1.11-"
+    # Whether an array that `fresh_array_allocation` accepts holds the `Memory` that `mem`
+    # allocates, or the data pointer of that `Memory`.
+    function memory_in_fresh_array(
+            mem::LLVM.CallInst,
+            gutils::GradientUtils,
+            enzyme_ctx::Union{EnzymeContext, Nothing},
+        )::Bool
+        todo = LLVM.Value[mem]
+        seen = Set{LLVM.Value}()
+        while !isempty(todo)
+            val = pop!(todo)
+            val in seen && continue
+            push!(seen, val)
+            for use in val.uses
+                user = use.user
+                if isa(user, LLVM.StoreInst)
+                    user.operands[1] == val || continue
+                    obj, _ = get_base_and_offset(user.operands[2])
+                    isa(obj, LLVM.CallInst) || continue
+                    legal, TT, _ = abs_typeof(obj, enzyme_ctx, true)
+                    legal || continue
+                    fresh_array_allocation(obj, TT, gutils, enzyme_ctx) === nothing ||
+                        return true
+                elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
+                        isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.PHIInst) ||
+                        isa(user, LLVM.SelectInst) ||
+                        called_function_name(user) == "julia.pointer_from_objref"
+                    push!(todo, user)
+                elseif isa(user, LLVM.LoadInst)
+                    # The data pointer.
+                    isa(user.value_type, LLVM.PointerType) && push!(todo, user)
+                end
+            end
+        end
+        return false
+    end
+
+    # When `cur`, an inactive value of the Julia type `TT`, is a `Memory` that the function
+    # being differentiated has just allocated, return the allocation; otherwise `nothing`.
+    #
+    # Julia can remove the array around a `Memory`, and the `Memory` then meets active
+    # values on its own. It gets a shadow for the reason an array does. The `Memory` of
+    # an array that `fresh_array_allocation` accepts is left to that array: the shadow of
+    # the array holds the shadow of its `Memory`, and a second one would not match it.
+    function fresh_memory_allocation(
+            @nospecialize(cur::LLVM.Value),
+            @nospecialize(TT),
+            gutils::GradientUtils,
+            enzyme_ctx::Union{EnzymeContext, Nothing},
+        )::Union{Nothing, LLVM.CallInst}
+        is_float_memory_type(TT) || return nothing
+        alloc, off = get_base_and_offset(cur; offsetAllowed = false)
+        (off == 0 && isa(alloc, LLVM.CallInst)) || return nothing
+        if !(called_function_name(alloc) in MEMORY_ALLOCATORS || is_inline_memory(alloc))
+            return nothing
+        end
+        # Enzyme gives an active allocation a shadow of its own.
+        is_constant_value(gutils, alloc) || return nothing
+        memory_in_fresh_array(alloc, gutils, enzyme_ctx) && return nothing
+        return alloc
+    end
+
+    # When the inactive value `cur` is the data pointer that a load takes from a `Memory`
+    # of floating-point numbers, return that `Memory`; otherwise `nothing`. The shadow of
+    # the data pointer is the data pointer of the shadow of the `Memory`.
+    function memory_of_data_pointer(
+            @nospecialize(cur::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}
+        )::Union{Nothing, LLVM.Value}
+        (isa(cur, LLVM.LoadInst) && isa(cur.value_type, LLVM.PointerType)) || return nothing
+        mem, off = get_base_and_offset(cur.operands[1])
+        off == MEMORY_DATA_OFFSET || return nothing
+        legal, TT, _ = abs_typeof(mem, enzyme_ctx, true)
+        (legal && is_float_memory_type(TT)) || return nothing
+        return mem
+    end
+
+    # Whether `narray` is complete after the `stores` stores that initialize it: `narray`
+    # is what `alloc` allocates, an array or a `Memory`, in the function that Enzyme is
+    # building. That function has the allocation and those of its stores that Enzyme
+    # kept, or takes the finished result from the tape.
+    function fresh_allocation_is_complete(
+            alloc::LLVM.CallInst, narray::LLVM.Instruction, stores::Integer
+        )::Bool
+        name = called_function_name(alloc)
+        if name in OBJECT_ALLOCATORS
+            return called_function_name(narray) != name ||
+                stores >= length(object_initializers(alloc))
+        elseif name in UNCHECKED_MEMORY_ALLOCATORS
+            for store in object_initializers(alloc)
+                last(get_base_and_offset(store.operands[2])) == 0 && return true
+            end
+            return false
+        end
+        return true
+    end
+end
+
 const FRESH_ARRAY_SHADOW = "enzymejl_fresh_array_shadow"
 
 # Whether the instruction `def` is available where `B` inserts.
@@ -1286,27 +1428,38 @@ function is_available_at(def::LLVM.Instruction, B::LLVM.IRBuilder)::Bool
     return res
 end
 
-# The shadows, one per batch lane, of the array that `alloc` allocates: calls of
-# `make_zero` that follow the allocation and the stores that initialize the array. They
-# are created once and shared by every request, so that the array and what it holds get
-# the same shadow wherever they merge with active values.
+# The shadows, one per batch lane, of the array or `Memory` that `alloc` allocates. They
+# follow the allocation and the stores that initialize it, are created once, and are
+# shared by every request, so that an array and what it holds get the same shadow
+# wherever they merge with active values. They stay in place if the request they were
+# created for fails.
+#
+# A shadow is `make_zero` of the finished array or `Memory`. A `Memory` may lack its
+# length, though (see `UNCHECKED_MEMORY_ALLOCATORS`), so where its allocation is at hand
+# the shadow is the one an active allocation gets: Enzyme's allocation handler calls
+# the allocating function again and zeroes the result.
 #
 # Return `nothing`, and emit nothing, if the shadows are not available at `B`. A request
-# for what the array holds can come from a place that the array does not dominate.
+# for what an array holds can come from a place that the array does not dominate.
 function fresh_array_shadows!(
         B::LLVM.IRBuilder,
         gutils::GradientUtils,
         alloc::LLVM.CallInst,
         width::Integer,
-        created::Vector{LLVM.Instruction},
     )::Union{Nothing, Vector{LLVM.Value}}
-    # The array in the function that Enzyme is building. The reverse pass of split mode
-    # has no allocation: Enzyme has replaced it by the array from the tape, or by a
-    # placeholder phi if it does not need the array. The stores that initialize the
-    # array are gone there too, so look for them here and not in the original function.
+    # The allocation in the function that Enzyme is building. In the reverse pass of
+    # split mode Enzyme repeats it, takes its result from the tape, or, if it needs
+    # neither, leaves a placeholder phi.
     narray = new_from_original(gutils, alloc)
     (isa(narray, LLVM.Instruction) && !isa(narray, LLVM.PHIInst)) || return nothing
+    # Whether the allocation handler can repeat the allocation.
+    repeats = false
+    @static if VERSION >= v"1.11-"
+        name = called_function_name(alloc)
+        repeats = name in MEMORY_ALLOCATORS && called_function_name(narray) == name
+    end
     complete = narray
+    stores = 0
     shadows = LLVM.Value[]
     ref = LLVM.API.LLVMGetNextInstruction(narray)
     while ref != C_NULL
@@ -1314,10 +1467,17 @@ function fresh_array_shadows!(
         if isa(inst, LLVM.StoreInst)
             if first(get_base_and_offset(inst.operands[2])) == narray
                 complete = inst
+                stores += 1
             end
-        elseif isa(inst, LLVM.CallInst) && haskey(inst.metadata, FRESH_ARRAY_SHADOW)
-            if narray in inst.operands
-                push!(shadows, inst)
+        elseif isa(inst, LLVM.CallInst)
+            again = repeats && inst.called_operand == narray.called_operand
+            if haskey(inst.metadata, FRESH_ARRAY_SHADOW)
+                if again || narray in inst.operands
+                    push!(shadows, inst)
+                end
+            elseif again
+                # The next allocation of this kind. Its shadows follow it.
+                break
             end
         end
         ref = LLVM.API.LLVMGetNextInstruction(inst)
@@ -1326,19 +1486,50 @@ function fresh_array_shadows!(
         is_available_at(last(shadows), B) || return nothing
         return shadows
     end
+    @static if VERSION >= v"1.11-"
+        if !repeats && !fresh_allocation_is_complete(alloc, narray, stores)
+            return nothing
+        end
+    end
     is_available_at(complete, B) || return nothing
     empty!(shadows)
     builder = LLVM.IRBuilder()
     position!(builder, LLVM.after(complete))
     for _ in 1:width
-        shadow = emit_apply_generic!(
-            builder, LLVM.Value[unsafe_to_llvm(builder, make_zero), narray]
-        )
+        shadow = if repeats
+            args = LLVM.API.LLVMValueRef[]
+            for arg in narray.arguments
+                push!(args, arg.ref)
+            end
+            LLVM.Instruction(
+                GC.@preserve args array_shadow_handler(
+                    builder.ref, alloc.ref, Csize_t(length(args)), pointer(args), gutils.ref,
+                )
+            )
+        else
+            emit_apply_generic!(
+                builder, LLVM.Value[unsafe_to_llvm(builder, make_zero), narray]
+            )
+        end
         shadow.metadata[FRESH_ARRAY_SHADOW] = MDNode(LLVM.Metadata[])
         push!(shadows, shadow)
-        push!(created, shadow)
     end
     return shadows
+end
+
+# The value of each batch lane of `val`.
+function batch_lanes!(
+        B::LLVM.IRBuilder,
+        @nospecialize(val::LLVM.Value),
+        width::Integer,
+        created::Vector{LLVM.Instruction},
+    )::Vector{LLVM.Value}
+    width == 1 && return LLVM.Value[val]
+    lanes = LLVM.Value[]
+    for idx in 1:width
+        push!(lanes, push_emitted!(created, extract_value!(B, val, idx - 1), val))
+    end
+    return lanes
 end
 
 # Record `val` in `created` if the builder emitted it. A builder that has nothing to do
@@ -1844,10 +2035,25 @@ function julia_error(
             @static if VERSION >= v"1.11-"
                 field = fresh_array_field(cur, gutils, enzyme_ctx)
                 if field !== nothing
-                    shadows = fresh_array_shadows!(prevbb, gutils, field[1], width, created)
+                    shadows = fresh_array_shadows!(prevbb, gutils, field[1], width)
                     if shadows !== nothing
                         return emit_fresh_array_replacement!(
                             prevbb, shadows, cur.value_type, field[2], created,
+                        )
+                    end
+                end
+
+                mem = memory_of_data_pointer(cur, enzyme_ctx)
+                if mem !== nothing
+                    shadow = make_replacement(mem, prevbb)
+                    if illegal
+                        return ncur
+                    end
+                    # A `Memory` that is its own shadow needs nothing new.
+                    if width != 1 || shadow != new_from_original(gutils, mem)
+                        return emit_fresh_array_replacement!(
+                            prevbb, batch_lanes!(prevbb, shadow, width, created),
+                            cur.value_type, MEMORY_DATA_OFFSET, created,
                         )
                     end
                 end
@@ -1868,8 +2074,13 @@ function julia_error(
                 end
 
                 fresh = fresh_array_allocation(cur, TT, gutils, enzyme_ctx)
+                @static if VERSION >= v"1.11-"
+                    if fresh === nothing
+                        fresh = fresh_memory_allocation(cur, TT, gutils, enzyme_ctx)
+                    end
+                end
                 if fresh !== nothing
-                    shadows = fresh_array_shadows!(prevbb, gutils, fresh, width, created)
+                    shadows = fresh_array_shadows!(prevbb, gutils, fresh, width)
                     if shadows !== nothing
                         return emit_fresh_array_replacement!(
                             prevbb, shadows, cur.value_type, nothing, created,
