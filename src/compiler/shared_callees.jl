@@ -114,7 +114,11 @@ Base.showerror(io::IO, err::SharedCalleeDeclined) = print(io, "no shared derivat
 Everything the code of a shared derivative depends on: the callee, the form (`split`: an
 augmented forward pass with its reverse pass, otherwise one combined function), what
 libEnzyme asked for at the call, the type of the callee in the caller's module, the caller's
-`set_atomic_add` setting and the options of this process (`retention_conditions`).
+`set_atomic_add` setting, the options of this process (`retention_conditions`), and whether
+the caller's module carries `enzyme_const_args_disjoint` (`constArgsDisjoint`): there
+libEnzyme may take a later write of differentiable data in the callee not to overwrite what
+it read through a `Const` argument, which is right only for calls `autodiff` checked (see
+`const_args_disjoint`), so such a derivative is never called from a module without the flag.
 """
 struct SharedCalleeKey
     mi::Core.MethodInstance
@@ -134,6 +138,7 @@ struct SharedCalleeKey
     signature::String
     setting::Union{AtomicAddSetting, ForSeveralThreads}
     conditions::String
+    constArgsDisjoint::Bool
 end
 
 function Base.:(==)(a::SharedCalleeKey, b::SharedCalleeKey)
@@ -144,7 +149,8 @@ function Base.:(==)(a::SharedCalleeKey, b::SharedCalleeKey)
         a.atomicAdd == b.atomicAdd && a.callerProvidesStorage == b.callerProvidesStorage &&
         a.freeMemory == b.freeMemory && a.constant_args == b.constant_args &&
         a.overwritten_args == b.overwritten_args && a.nowrite_shadows == b.nowrite_shadows &&
-        a.signature == b.signature && a.setting === b.setting && a.conditions == b.conditions
+        a.signature == b.signature && a.setting === b.setting && a.conditions == b.conditions &&
+        a.constArgsDisjoint == b.constArgsDisjoint
 end
 
 # What tells most keys apart; `==` reads the rest.
@@ -163,7 +169,10 @@ end
 A shared derivative, or why there is none (`reason`). `declarations` is the bitcode of a
 module that declares `augmented` and `gradient`, bound to their addresses; a caller declares
 them in its module (`import_shared_callee!`). `validity` is a `CodeInstance` that Julia invalidates with what the
-derivative was compiled from (`track_validity`).
+derivative was compiled from (`track_validity`). `relied` says that the module it was compiled
+in carries `enzyme_const_origin_relied`: a caching decision there, perhaps in this derivative,
+relied on the check `autodiff` makes before a call, so every module that calls it needs that
+check as well (`import_shared_callee!`).
 """
 struct SharedCalleeDerivative
     key::SharedCalleeKey
@@ -179,6 +188,7 @@ struct SharedCalleeDerivative
     edges::Vector{Any}
     by_threads::Bool
     findings::Any
+    relied::Bool
 end
 
 """
@@ -670,6 +680,13 @@ function import_shared_callee!(fn::LLVM.Function, entry::SharedCalleeDerivative,
     end
     append!(enzyme_ctx.edges, entry.edges)
     enzyme_ctx.by_threads |= entry.by_threads
+    # The derivative is right only for calls whose `Const` arguments share no memory with the
+    # others (its key says this module carries `enzyme_const_args_disjoint`): `_link` then
+    # keeps the check `autodiff` makes before each call of this module's derivative.
+    if entry.relied && !haskey(LLVM.flags(mod), "enzyme_const_origin_relied")
+        LLVM.flags(mod)["enzyme_const_origin_relied", LLVM.API.LLVMModuleFlagBehaviorWarning] =
+            LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
+    end
     if !haskey(LLVM.flags(mod), SHARED_CALLEE_FLAG)
         LLVM.flags(mod)[SHARED_CALLEE_FLAG, LLVM.API.LLVMModuleFlagBehaviorWarning] =
             LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
@@ -927,6 +944,7 @@ function publish_defined_shared_callee!(mod::LLVM.Module, jd, defined::DefinedSh
     entry = SharedCalleeDerivative(
         use.key, world, validity, "", use.augmented, use.gradient, declarations, use.returns,
         use.existed, use.uses_arena, edges, defined.enzyme_ctx.by_threads, findings,
+        haskey(LLVM.flags(mod), "enzyme_const_origin_relied"),
     )
     lock(SHARED_CALLEE_LOCK)
     try
@@ -997,7 +1015,7 @@ function declined_shared_callee(key::SharedCalleeKey, world::UInt, reason::Strin
     validity = track_validity(edges)
     return SharedCalleeDerivative(
         key, world, validity, reason, "", "", UInt8[], (0, 0, 0), (false, false, false),
-        false, edges, false, nothing,
+        false, edges, false, nothing, false,
     )
 end
 
@@ -1146,6 +1164,7 @@ function shared_callee_key(
         string(LLVM.function_type(fn)),
         job.config.params.atomicAdd,
         enzyme_ctx.shared_conditions,
+        haskey(LLVM.flags(LLVM.parent(fn)), "enzyme_const_args_disjoint"),
     )
     return key
 end

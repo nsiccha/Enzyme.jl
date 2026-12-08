@@ -1,0 +1,3 @@
+summary = "Reverse of a function that frees a pointer merged from two heap allocations (a phi or select, as jump threading makes at -O2: C or C++ through the clang or opt plugin, or Julia 1.12 and 1.13 code through Libc.malloc and Libc.free) no longer frees, in the forward pass, an allocation the reverse pass still reads and frees again, which gave silently wrong gradients, a double free or a segmentation fault"
+libenzyme_build = "71aa0424a5d613ca6910ad115e634f34b69de673"
+tests = ["test/free_of_merged_allocations.jl"]

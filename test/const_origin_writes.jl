@@ -3,12 +3,14 @@ using Enzyme: EnzymeRules
 
 # `mul!` reaches BLAS through `gemv!`, which Julia does not inline. The reverse
 # pass of that call reads the matrix again, so the call's augmented pass copies
-# the matrix whenever a write after the call may overwrite it. Under static
-# activity the memory of a `Const` argument holds no differentiable values: a
-# later write that stores differentiable data through differentiable memory,
-# such as `exp.(y)` stored into a `Duplicated` buffer, cannot reach it, and the
-# matrix stays uncopied (repair `const_origin_writes`). A later write of a
-# constant can reach it, legally, so the copy stays for those.
+# the matrix whenever a write after the call may overwrite it. A later write of
+# differentiable data, such as `exp.(y)` stored into a `Duplicated` buffer, goes
+# through memory reachable from the arguments other than the `Const` ones. When
+# none of that memory is reachable from a `Const` argument, the write cannot
+# reach the matrix, and the matrix stays uncopied (repair `const_origin_writes`).
+# `autodiff` checks that before each call (`Enzyme.Compiler.const_args_disjoint`)
+# and otherwise runs the ordinary derivative, which copies. A later write of a
+# constant can reach the matrix, legally, so the copy stays for those.
 
 const COW_N, COW_D = 2000, 20
 
@@ -153,8 +155,6 @@ function cow_gradient(f, mode = Reverse)
     return du, COW_LIVE_IN_REVERSE[] - before
 end
 
-const COW_REPAIR = isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:const_origin_writes)
-
 # The gradient of sum(abs2, X * u) with respect to u.
 cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
 
@@ -187,21 +187,10 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
 
     if COW_MALLINFO2[] != C_NULL
         matrix_bytes = COW_N * COW_D * sizeof(Float64)
-        # Enzyme.jl switches the option off by default (a Const argument may hold a
-        # reference to memory the function writes, last testset), and the repair then
-        # reads absent from the registry.
-        if COW_REPAIR
-            @testset "matrix not copied: $f" for f in (cow_direct, cow_slots, cow_activestore)
-                cow_gradient(f)
-                _, live = cow_gradient(f)
-                @test live < matrix_bytes ÷ 2
-            end
-        else
-            @testset "matrix copied while the option is off: $f" for f in (cow_direct, cow_slots, cow_activestore)
-                cow_gradient(f)
-                _, live = cow_gradient(f)
-                @test live >= matrix_bytes
-            end
+        @testset "matrix not copied: $f" for f in (cow_direct, cow_slots, cow_activestore)
+            cow_gradient(f)
+            _, live = cow_gradient(f)
+            @test live < matrix_bytes ÷ 2
         end
         # Writes of constants keep the copy, and cow_overwrite needs it; these
         # are also the control that the measurement sees a copy.
@@ -252,8 +241,9 @@ end
 
 # A Const argument that holds a reference to the buffer the function writes later:
 # the coefficients read through `data` are overwritten by the write into `scratch`,
-# so the reverse pass must keep what it read. With `EnzymeConstOriginWrites` on,
-# libEnzyme 1d733454 reread them after the write.
+# so the reverse pass must keep what it read. libEnzyme 1d733454 reread them after
+# the write whenever static activity held; `autodiff` now finds that `data` reaches
+# `scratch` and runs the ordinary derivative.
 @noinline function cow_alias_coefficients(u, data, scratch)
     a = data[1]
     s = 0.0
@@ -279,4 +269,311 @@ end
         @test du ≈ 2 .* a0 .* u .+ 2 .* u rtol = 1.0e-12
         @test scratch ≈ u .^ 2
     end
+end
+
+# The same read and write in a `@noinline` callee, whose derivative is compiled once and
+# called by every later derivative that calls the callee (repair `shared_callee_derivatives`).
+# Compiled in a module with `enzyme_const_args_disjoint`, it rereads the coefficients after
+# the write, which is right only for calls `autodiff` checked. So a derivative compiled
+# without the flag (the aliasing calls) must not call it, and one compiled with the flag that
+# calls it must keep the check (`Enzyme.Compiler.SharedCalleeKey`, `import_shared_callee!`).
+# The callee takes the coefficient array itself: one that read it from a field of the `Const`
+# argument would carry its caller's activity facts and would not be shared.
+@noinline function cow_shared_coefficients!(scratch, a, u)
+    s = 0.0
+    for i in eachindex(u)
+        s += a[i] * u[i]^2
+    end
+    for i in eachindex(scratch)
+        scratch[i] = u[i]^2
+    end
+    return s
+end
+# `data` is the coefficient array, or a tuple that holds it.
+cow_shared_array(data::Tuple) = data[1]
+cow_shared_array(data::Vector{Float64}) = data
+cow_shared_first(u, data, scratch) = cow_shared_coefficients!(scratch, cow_shared_array(data), u) + 1.0
+cow_shared_second(u, data, scratch) = 2.0 * cow_shared_coefficients!(scratch, cow_shared_array(data), u)
+
+function cow_shared_gradient(f, aliased::Bool, wrap::Bool)
+    n = 4
+    u = [0.3 + 0.1k for k in 1:n]
+    a0 = [1.0 + 0.5k for k in 1:n]
+    scratch = aliased ? copy(a0) : zeros(n)
+    a = aliased ? scratch : copy(a0)
+    data = wrap ? (a,) : a
+    du, dscratch = zero(u), zero(scratch)
+    autodiff(Reverse, Const(f), Active, Duplicated(u, du), Const(data), Duplicated(scratch, dscratch))
+    return du, 2 .* a0 .* u
+end
+
+@testset "A shared derivative of a callee that reads a Const argument before a write" begin
+    stats = Enzyme.Compiler.shared_callee_stats()
+    # Disjoint calls first, so the callee's derivative is shared from a module with the flag;
+    # then the same functions with the coefficients in `scratch`. Before the repair, all four
+    # aliasing calls returned wrong gradients: `cow_shared_first`'s ordinary derivative called
+    # the shared one, and `cow_shared_second` ran without the check.
+    @testset "wrap=$wrap aliased=$aliased $f" for wrap in (true, false), aliased in (false, true),
+            (f, c) in ((cow_shared_first, 1.0), (cow_shared_second, 2.0))
+        du, reference = cow_shared_gradient(f, aliased, wrap)
+        @test du ≈ c .* reference rtol = 1.0e-12
+    end
+    if Enzyme.has_dogfood_repair(:shared_callee_derivatives) && Enzyme.Compiler.SHARED_CALLEES_SUPPORTED[]
+        after = Enzyme.Compiler.shared_callee_stats()
+        # Shared, once for the checked calls and once for the others.
+        @test after.compiled - stats.compiled >= 2
+        @test after.reused > stats.reused
+    end
+end
+
+# A merge of a vector a Const argument holds with a Duplicated one, written after the read:
+# disjoint arguments, but the active merge is the Const memory when `flag` holds, and dogfood's
+# mixed-activity handler gives it a zero shadow instead of raising. `autodiff` must then run
+# the ordinary derivative (`Enzyme.Compiler.record_mixed_activity!`).
+struct COWMergeHolder
+    B::Matrix{Float64}
+    b::Vector{Float64}   # vec(B): the same memory
+end
+COWMergeHolder(B::Matrix{Float64}) = COWMergeHolder(B, vec(B))
+
+@noinline function cow_merge_store!(p, y)
+    @inbounds for i in eachindex(y)
+        p[i] = exp(1.0e-3 * y[i])
+    end
+    return nothing
+end
+
+# The product reads B, a callee writes the merge.
+function cow_merge_call(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    p = flag ? h.b : z
+    cow_merge_store!(p, y)
+    s = 0.0
+    @inbounds for i in eachindex(y)
+        s += y[i] + p[i]
+    end
+    return s
+end
+
+# The product reads B, this function writes the merge.
+function cow_merge_store(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    p = flag ? h.b : z
+    @inbounds for i in eachindex(y)
+        p[i] = exp(1.0e-3 * y[i])
+    end
+    s = 0.0
+    @inbounds for i in eachindex(y)
+        s += y[i] + p[i]
+    end
+    return s
+end
+
+# Loads read B's first column, this function writes the merge.
+function cow_merge_loads(u, y, z, h, flag)
+    b = h.b
+    t = 0.0
+    @inbounds for i in eachindex(y)
+        t += b[i] * u[1] * u[2]
+    end
+    p = flag ? h.b : z
+    @inbounds for i in eachindex(y)
+        p[i] = exp(1.0e-3 * u[1] * i)
+    end
+    s = t
+    @inbounds for i in eachindex(y)
+        s += p[i]
+    end
+    return s
+end
+
+@testset "A Const vector merged with a Duplicated one and written after the read" begin
+    n, d = 50, 4
+    B0 = [sin(0.37i + 1.3j) / 4 for i in 1:n, j in 1:d]
+    u = [0.3 + 0.1 * sin(k) for k in 1:d]
+    y0 = B0 * u
+    product_gradient = B0' * (1 .+ 1.0e-3 .* exp.(1.0e-3 .* y0))
+    c = sum(B0[:, 1])
+    loads_gradient = zeros(d)
+    loads_gradient[1] = u[2] * c + sum(1.0e-3 * i * exp(1.0e-3 * u[1] * i) for i in 1:n)
+    loads_gradient[2] = u[1] * c
+    @testset "$f flag=$flag" for (f, reference) in (
+                (cow_merge_call, product_gradient),
+                (cow_merge_store, product_gradient),
+                (cow_merge_loads, loads_gradient),
+            ), flag in (false, true)
+        h = COWMergeHolder(copy(B0))
+        y, dy, z, dz = zeros(n), zeros(n), zeros(n), zeros(n)
+        du = zero(u)
+        @test Enzyme.Compiler.const_args_disjoint(
+            Const(f), Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(flag)
+        )
+        autodiff(Reverse, f, Active, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(flag))
+        @test du ≈ reference rtol = 1.0e-10
+    end
+end
+
+# The check `autodiff` makes before a call of a derivative that relies on it.
+@testset "Const arguments that share memory with the others" begin
+    disjoint = Enzyme.Compiler.const_args_disjoint
+    X = [sin(0.37i + 1.3j) for i in 1:6, j in 1:4]
+    u = collect(1.0:4.0)
+    du = zero(u)
+    f = Const(cow_direct)
+    @test disjoint(f, Duplicated(u, du), Const(X), Duplicated(zeros(6), zeros(6)))
+    @test disjoint(f, Duplicated(u, du), Const((X, vec(X))), Duplicated((Ref(zeros(6)),), (Ref(zeros(6)),)))
+    @test disjoint(f, Duplicated(u, du), Const(X), Duplicated(copy(X), zero(X)))
+    @test disjoint(f, Active(1.0), Const(X))
+    # The same memory reached from both sides, directly or through references.
+    @test !disjoint(f, Duplicated(u, du), Const((u,)))
+    @test !disjoint(f, Const(X), Duplicated(vec(X), zeros(24)))
+    @test !disjoint(f, Const(X), Duplicated(view(X, :, 2), view(zero(X), :, 2)))
+    @test !disjoint(f, Const(view(X, 2:3, 1)), Duplicated(X, zero(X)))
+    @test !disjoint(f, Const(X), Duplicated((Ref(X),), (Ref(zero(X)),)))
+    @test disjoint(f, Const(Ref(1.0)), Duplicated(Ref(1.0), Ref(0.0)))
+    r = Ref(1.0)
+    @test !disjoint(f, Const(r), Duplicated(r, Ref(0.0)))
+    GC.@preserve X begin
+        w = unsafe_wrap(Array, pointer(X, 7), 5)
+        @test !disjoint(f, Const(X), Duplicated(w, zeros(5)))
+    end
+    # A function object that captures an argument.
+    g = let u = u
+        t -> sum(t) + sum(u)
+    end
+    @test !disjoint(Const(g), Duplicated(u, du))
+    @test disjoint(Const(g), Duplicated(copy(u), du))
+    # What the check cannot see through counts as shared.
+    @test !disjoint(f, Const((pointer(X),)), Duplicated(u, du))
+    @test disjoint(f, Const((Ptr{Float64}(C_NULL),)), Duplicated(u, du))
+    nested = Any[1.0]
+    for _ in 1:(Enzyme.Compiler.DISJOINT_WALK_MAX_DEPTH + 1)
+        nested = Any[nested]
+    end
+    @test !disjoint(f, Const(nested), Duplicated(u, du))
+end
+
+# The check before each call compares the arrays' byte ranges in code generated for the
+# argument types, without allocating, when all memory is arrays of plain values.
+plain_check(f, u, du, X, cs) =
+    Enzyme.Compiler.const_args_disjoint(f, Duplicated(u, du), Const(X), map(Const, cs)...)
+
+@testset "The check allocates nothing for arrays of plain values" begin
+    X = [sin(0.37i + 1.3j) for i in 1:6, j in 1:4]
+    u = collect(1.0:4.0)
+    du = zero(u)
+    cs = Tuple([0.1i, 0.2i] for i in 1:3)
+    f = Const(cow_direct)
+    @test plain_check(f, u, du, X, cs)
+    @test !plain_check(f, u, du, X, (cs..., u))
+    @test (@allocated plain_check(f, u, du, X, cs)) == 0
+    @test Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const((X, view(X, :, 1)))))
+    @test !Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const(Ref(1.0))))
+    @test !Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const([u])))
+end
+
+# Other arguments are walked. The walk keeps its state per task, so a check that reaches no
+# more objects than an earlier one of its task allocates nothing, and each check starts afresh.
+mutable struct COWWalked
+    X::Matrix{Float64}
+    next::Any
+end
+
+walked_check(f, u, du, h, rows) =
+    Enzyme.Compiler.const_args_disjoint(f, Duplicated(u, du), Const(h), Const(rows))
+
+@testset "The walk allocates nothing once warm" begin
+    f = Const(cow_direct)
+    u = collect(1.0:4.0)
+    du = zero(u)
+    h = COWWalked([sin(0.37i + 1.3j) for i in 1:6, j in 1:4], nothing)
+    h.next = h
+    rows = [collect(0.1:0.1:0.3) for _ in 1:4]
+    shared = [rows; [u]]
+    @test !Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const(h), Const(rows)))
+    @test walked_check(f, u, du, h, rows)
+    @test !walked_check(f, u, du, h, shared)
+    @test walked_check(f, u, du, h, rows)
+    @test (@allocated walked_check(f, u, du, h, rows)) == 0
+    # Enough objects that the set of objects reached grows; later checks reuse it.
+    many = [COWWalked(fill(Float64(i), 2, 2), nothing) for i in 1:3000]
+    @test walked_check(f, u, du, many, rows)
+    @test (@allocated walked_check(f, u, du, many, rows)) == 0
+    @test (@allocated walked_check(f, u, du, h, rows)) == 0
+    X = many[2999].X
+    @test !walked_check(f, vec(X), zeros(4), many, rows)
+    @test walked_check(f, u, du, many, rows)
+end
+
+# The table of derivatives that need no check survives collections while it grows. Julia
+# 1.10.12 lost the table when it was a `Set` in an `@atomic` field: the first addition after
+# a collection then segfaulted in `copy`, and writing a package image aborted in the GC.
+@testset "Derivatives that need no check stay recorded across collections" begin
+    # Low addresses, where no derivative's code can be.
+    addresses = [Ptr{Cvoid}(UInt(16) * i) for i in 1:4000]
+    for (i, ptr) in enumerate(addresses)
+        Enzyme.Compiler.no_disjoint_check!(ptr)
+        if i % 50 == 0
+            [Vector{Float64}(undef, 8) for _ in 1:2000]
+            GC.gc(false)
+        end
+    end
+    GC.gc(false)
+    @test !any(Enzyme.Compiler.needs_disjoint_check, addresses)
+    @test Enzyme.Compiler.needs_disjoint_check(Ptr{Cvoid}(UInt(8)))
+end
+
+# The shapes above whose matrix stays uncopied, called with a Const argument that
+# shares the matrix's memory with the buffer the function writes later: `autodiff`
+# runs the ordinary derivative, which copies the matrix, and the gradient is the
+# one of the matrix as the product read it.
+function cow_alias_gradient()
+    X, u = cow_setup()
+    du = zero(u)
+    # The buffer the function writes after the product is the matrix's own memory.
+    y = (Ref(zeros(COW_N)),)
+    dy = (Ref(zeros(COW_N)),)
+    z = (Ref(vec(X)),)
+    dz = (Ref(zeros(COW_N * COW_D)),)
+    GC.gc()
+    before = COW_MALLINFO2[] == C_NULL ? 0 : cow_live_bytes()
+    autodiff(Reverse, Const(cow_slots), Active, Duplicated(u, du), Const(nothing), Duplicated(y, dy), Duplicated(z, dz), Const((X, vec(X))))
+    return du, COW_LIVE_IN_REVERSE[] - before
+end
+
+@testset "An aliasing call of a shape that is not copied otherwise" begin
+    X, u = cow_setup()
+    # The first column of the matrix is overwritten after the product, which saw it whole.
+    reference = 1.0e-3 .* (X' * exp.(1.0e-3 .* (X * u)))
+    cow_alias_gradient()
+    du, live = cow_alias_gradient()
+    @test du ≈ reference rtol = 1.0e-12
+    if COW_MALLINFO2[] != C_NULL
+        @test live >= COW_N * COW_D * sizeof(Float64)
+    end
+    # The same function on memory that is not shared stays uncopied (testset above).
+end
+
+# A later call of a function with a custom rule. Whether the call writes differentiable data
+# alone depends on what the callee stores; Enzyme takes the callee's types from the rule and
+# never analyzes its code. Julia 1.10's `x^y` reinterprets its operands, which libEnzyme's type
+# analysis rejects: with libEnzyme `6b2d53f1`, which analyzed every such callee, this gradient
+# stopped with an `IllegalTypeAnalysisException` in `^`.
+function cow_pow_sum(lambda, x)
+    s = zero(lambda)
+    @inbounds for i in eachindex(x)
+        s += lambda^x[i]
+    end
+    return s
+end
+
+@testset "A later call of a function with a custom rule" begin
+    x = collect(range(1.0, 31.5; length = 20))
+    lambda = 0.86
+    exact = Float64(sum(big(xi) * big(lambda)^(big(xi) - 1) for xi in x))
+    @test Enzyme.Compiler.const_args_disjoint_candidate(
+        Const{typeof(cow_pow_sum)}, Tuple{Active{Float64}, Const{Vector{Float64}}}, Val(false), Enzyme.DefaultABI,
+    )
+    g = autodiff(Reverse, cow_pow_sum, Active, Active(lambda), Const(x))[1][1]
+    @test isapprox(g, exact; rtol = 8 * eps())
 end
