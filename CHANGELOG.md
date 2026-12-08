@@ -7,6 +7,26 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through a complex `BLAS.symv!`, or `mul!` of a complex `Symmetric` matrix and
+  a vector, raises `EnzymeNoDerivativeError` ("Complex inputs not yet supported in
+  reverse mode for BLAS calls") again instead of aborting the process on the libEnzyme
+  assertion `fpTy->isFloatingPointTy()`. Forward through a complex `BLAS.blascopy!` from
+  a `Const` source sets the destination's tangent to zero instead of aborting the same
+  way. Since libEnzyme build `5639cd2f`, the rules that scale an output's shadow by
+  `beta`, or clear it, do so in an inlined helper that took only real element types. A
+  complex element is the pair (re, im), and libEnzyme still emits the reverse rule of a
+  complex routine after it reports the routine unsupported, so the complex `symv` rule
+  reached the helper. The helper now takes complex data: a zero scale writes zero, a
+  scale of one leaves the output alone, and any other scale multiplies as a complex
+  number. The complex `gemv`, `gemm`, `symm`, `syrk`, `hemv` and `copy` calls of Julia's
+  BLAS are differentiated through Enzyme.jl's fallback bodies, never reached the helper
+  and are unchanged; a complex `?lacpy` through `ccall` still raises
+  `EnzymeNoDerivativeError`. Reverse through a complex `spmv` called with `ccall` still
+  fails, in older code of that rule: the process aborts on Julia 1.10, and compilation
+  stops with an internal error on 1.12 and 1.13. libEnzyme build `bdb1d436` is
+  `7d840bbb`, the native dogfood tip, plus the fix.
+  `Enzyme.has_dogfood_repair(:complex_blas_overwritten_output)` reports it, and
+  `test/complex_blas_overwritten_output.jl` runs each case in its own process.
 - Static Reverse through the clang or `opt` plugin of C or C++ that owns arrays of
   different element types through one type-erased list, such as
   `struct owner { void* data; owner* next; }` holding a `double` array and an
