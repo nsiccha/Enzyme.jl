@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse compile no longer segfaults in `keep_unpooled_tapes!` where the release of a
+  cache the pool does not take reaches the value it was looked up from on two paths: a phi
+  that takes that value on two edges, or one edge passing the value and the other a pointer
+  into it. `erase_unused_tape_lookup!` queued the value twice and read the operands of the
+  copy it had already erased (`LLVMGetOperand` on freed memory, seen in a Julia 1.13.1
+  compile of a gradient through DifferentiationInterface). Each lookup is now erased once.
+  `Enzyme.has_dogfood_repair(:unpooled_release_lookups)` reports it.
 - libEnzyme build `58f5a678` is `4671688b` plus a portable form of the allocation pool for
   the C/C++ plugin. With `-enzyme-pool-allocations=caller`, the memory a derivative owns comes
   from a pool the program owns: it creates one with `__enzyme_pool_create()`, passes it to a

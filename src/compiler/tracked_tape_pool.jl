@@ -682,10 +682,17 @@ end
 # Erase `val`, which looked up a cache for a release that is gone, if nothing else uses it, and
 # then what it looked the cache up from: so that an outer cache it was loaded from counts as
 # unread (`remove_unread_tracked_tapes!`).
+#
+# One value can be queued twice: a phi that takes it on two edges, or a cast of it queued beside
+# it, which queues it again when it goes. A value already erased is skipped before anything reads
+# it: its memory is freed, and reading its uses or operands is what crashed a Julia 1.13.1
+# compile in `LLVMGetOperand` (snag `rkppl-suite-juli-b723d9d5`).
 function erase_unused_tape_lookup!(@nospecialize(val::LLVM.Value))
     todo = LLVM.Value[val]
+    erased = Set{LLVM.Value}()
     while !isempty(todo)
         v = pop!(todo)
+        v in erased && continue
         v isa LLVM.Instruction && isempty(v.uses) || continue
         if v isa LLVM.LoadInst
             v.volatile && continue
@@ -696,9 +703,10 @@ function erase_unused_tape_lookup!(@nospecialize(val::LLVM.Value))
             continue
         end
         operands = collect(LLVM.operands(v))
+        push!(erased, v)
         LLVM.erase!(v)
         for op in operands
-            op isa LLVM.Instruction && push!(todo, op)
+            op isa LLVM.Instruction && !(op in erased) && push!(todo, op)
         end
     end
     return nothing

@@ -447,6 +447,67 @@ function ttp_pool_calls(ir::String)
     end
 end
 
+# A release of an object of unknown origin, loaded from `%slots`, which reaches the release
+# through a phi of two edges. With `cast`, one edge passes the object itself and the other a
+# pointer into it, so erasing that pointer queues the object a second time; without, both edges
+# pass the object itself.
+function ttp_lookup_module(; cast = false)
+    slot = ttp_pointer(TTP_OBJECT)
+    into = cast ? "%into = getelementptr i8, $TTP_OBJECT %held, i64 0" : ""
+    other = cast ? "%into" : "%held"
+    if cast && TTP_TYPED_POINTERS
+        into = "%into = bitcast $TTP_OBJECT %held to $(ttp_pointer("i8", 10))\n  " *
+            "%intoobj = bitcast $(ttp_pointer("i8", 10)) %into to $TTP_OBJECT"
+        other = "%intoobj"
+    end
+    return """
+    $TTP_DECLARATIONS
+
+    define void @sweep($slot %slots, i1 %c) {
+    entry:
+      %held = load $TTP_OBJECT, $slot %slots
+      $into
+      br i1 %c, label %left, label %right
+    left:
+      br label %join
+    right:
+      br label %join
+    join:
+      %either = phi $TTP_OBJECT [ %held, %left ], [ $other, %right ]
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %either)
+      ret void
+    }
+    """
+end
+
+# The instructions of `@sweep` in `ir` left after `keep_unpooled_tapes!`.
+function ttp_kept_lookups(ir::String)
+    return TTP.LLVM.Context() do _
+        mod = parse(TTP.LLVM.Module, ir)
+        try
+            TTP.LLVM.verify(mod)
+            f = mod.functions["sweep"]
+            TTP.keep_unpooled_tapes!(f)
+            TTP.LLVM.verify(mod)
+            return [
+                TTP.LLVM.opcode(inst) for bb in TTP.LLVM.blocks(f)
+                    for inst in TTP.LLVM.instructions(bb)
+            ]
+        finally
+            TTP.LLVM.dispose(mod)
+        end
+    end
+end
+
+@testset "A release the pool does not take goes with each lookup only it used" begin
+    # snag `rkppl-suite-juli-b723d9d5`: the object reached the list of lookups to erase twice,
+    # and the second visit read the operands of an instruction already erased.
+    for cast in (false, true)
+        kept = ttp_kept_lookups(ttp_lookup_module(; cast))
+        @test kept == [TTP.LLVM.API.LLVMBr, TTP.LLVM.API.LLVMBr, TTP.LLVM.API.LLVMBr, TTP.LLVM.API.LLVMRet]
+    end
+end
+
 @testset "The cache of an inner loop, kept in a cache of the outer loop, is pooled" begin
     @test ttp_released(ttp_nest_module(); poolable = ["inner", "outer"]) == (["inner"], [true, true])
     @test ttp_pool_calls(ttp_nest_module()) == (2, 2)
