@@ -7,6 +7,38 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse through the clang or `opt` plugin on a 32-bit target such as wasm32 no
+  longer copies a constant matrix that x86-64 rereads under the `view_data_reread` rules
+  below, when the later writes go into arrays that calls return through a stack slot. clang
+  returns a C++ `{ ptr, i64 }` array by value on x86-64, but on wasm32 through an `sret` slot
+  that the caller then loads the data pointer from, and those rules counted a later call's
+  array as new memory only when it came back by value. A pointer loaded from a stack slot now
+  counts as new memory when the slot's field only ever holds null or memory allocated during
+  its function's call: every write into it is a call returning such memory through the slot
+  as its `sret` result, a store of such a pointer, a zero `memset` or a copy of another such
+  field, and the slot's address goes nowhere else. That suffices inside a later call's body;
+  in the caller after the call, every call that puts memory into the slot must also come
+  after it, and the call must be outside loops. A slot Enzyme moved to the heap, as it does
+  in a function it differentiates as a callee, still counts as a slot. In ReactiveKernels'
+  EpiNow2 sampler gradient (0.1.598, `__restrict` outputs) exported to wasm32-wasip1, the
+  augmented `rk_cpp::matrix_vector` calls `malloc` once and makes 4 cache stores of a
+  `double`, as on x86-64, instead of 18 and 17, and the module allocates 8 caches instead
+  of 25. Its gradients at the reporter's three points (t = 100, 230 and 761) are
+  bit-identical to those of `2011d7dd`, and in Node the gradient at t = 761 takes 14.7 ms
+  instead of 30.0 ms. The change leaves x86-64 output unchanged. Julia returns structs
+  through `sret` slots too, so Julia modules go through the same rule; Julia's cache,
+  struct-return and registry tests and the canaries give the same results as with
+  `2011d7dd` on Julia 1.10, 1.12 and 1.13.
+  `Enzyme.has_dogfood_repair(:view_data_reread_sret)` reports the build. libEnzyme build
+  `528cc75e` is `9423ee9f`, the native dogfood tip, plus the change. `9423ee9f` is
+  `2011d7dd` plus a native-only repair without a Julia name, which checks a packed ragged
+  cache's old capacity on its own before growing it; it reaches Julia with this build. The
+  libEnzyme tests
+  `test/Enzyme/ReverseMode/cache-fresh-array-later-helper-sret.ll`,
+  `cache-fresh-array-later-sret-slot.ll` and `cache-fresh-array-later-sret-slot-callee.ll`
+  cover it; in `cache-fresh-array-later-helper-sret-view.ll` (a helper fills the slot with a
+  pointer it received) and `cache-fresh-array-earlier-sret-slot-view.ll` and its `-callee`
+  variant (the slot was filled before the call) the copy stays.
 - A splat of a generator into a call, such as
   `hcat((cos.((w * j) .* x) for j in 1:k)...)` where inference does not know `k`, is
   differentiated in Forward and Reverse mode. Such a splat runs as
