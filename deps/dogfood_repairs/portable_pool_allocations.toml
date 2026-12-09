@@ -1,0 +1,2 @@
+summary = "With -enzyme-pool-allocations=caller (C/C++ opt and clang plugin, any 64-bit target), take the memory a derivative owns from a pool the program creates and passes with enzyme_pool; the emitted pool needs only standard C functions (malloc, calloc, realloc, free, memcpy, memset), so C exported from the module builds with gcc and clang on Linux, macOS and Windows"
+libenzyme_build = "58f5a6782702462027271d32b5882a34edceca1d"

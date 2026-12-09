@@ -19,7 +19,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   workspace block per shadow, a free list keeping size class and link in one word
   stopped with `Illegal updateAnalysis`, and an `enzyme_const` workspace kept in a
   context passed to functions with custom rules stopped with `Mismatched activity`.
-  libEnzyme build `6c45262d` is `f50f62ed` plus the change. It makes the registered
+  libEnzyme build `40f25cfa` is `58f5a678` plus the change. It makes the registered
   deallocator the program's free whatever argument takes the block, frees every shadow
   with the same deallocator and arguments (also in a callee's augmented forward pass),
   keeps allocator and deallocator bodies out of type analysis, and follows the
@@ -28,6 +28,35 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   of these changes only the shadow freed in a callee's augmented forward pass can reach
   it, through `Libc.malloc` and `Libc.free`.
   `Enzyme.has_dogfood_repair(:allocation_like_deallocators)` reports it.
+- libEnzyme build `58f5a678` is `4671688b` plus a portable form of the allocation pool for
+  the C/C++ plugin. With `-enzyme-pool-allocations=caller`, the memory a derivative owns comes
+  from a pool the program owns: it creates one with `__enzyme_pool_create()`, passes it to a
+  derivative call as `enzyme_pool, pool`, and releases it with `__enzyme_pool_destroy(pool)`.
+  The pool the pass emits into the module needs only standard C functions (`malloc`,
+  `calloc`, `realloc`, `free`, `memcpy`, `memset`), and its per-thread pointer to the running
+  call's pool is one shared symbol (`common` on ELF and Mach-O, `linkonce_odr` in a comdat on
+  COFF). So it builds on any 64-bit target, and C exported from the module through llvm-cbe
+  compiles with gcc and clang; before, `-enzyme-pool-allocations` emitted calls of glibc's
+  `malloc_usable_size` and `__cxa_thread_atexit_impl` and applied on Linux only. A call
+  without `enzyme_pool` takes its memory from `malloc` and gives it back to `free`. Freed
+  blocks stay in the pool, in power-of-two classes, up to `-enzyme-pool-thread-bytes` (64 MiB
+  by default), so a pool reused across gradients makes no system allocator call for the
+  blocks it serves after the first.
+  A block the program may free itself keeps `malloc`: in a split derivative, the shadow of an
+  allocation the program does not free on every path, and the tape the program receives. So
+  does the shadow of an array that a called function allocates and returns, which the caller's
+  reverse frees. Measured on `ee46b407`, the same patch cut on `8d0630fb`: in a static C++
+  epidemic model's gradient (42 configurations and cuts), allocation calls per gradient are
+  50–214 with a pool, against 31–189 with the per-thread pool and 219–829 with the option off;
+  time per gradient is 0.73× of off (geometric mean), as the per-thread pool's 0.75×. In a
+  Gaussian-process model the calls are 20–28, 10–14 and 94–201.
+  All gradients of both models are bitwise unchanged.
+  `-enzyme-pool-allocations`, `=true` and `=1` keep the per-thread Linux pool of `e1fb0f5d`
+  unchanged. Enzyme.jl does not set the option, so Julia derivatives are unchanged.
+  `Enzyme.has_dogfood_repair(:portable_pool_allocations)` reports the build. The libEnzyme
+  tests `test/Enzyme/ReverseMode/pool-caller*.ll` cover Mach-O, mingw and MSVC triples, a split
+  pair, `enzyme_nofree`, a cache that grows by realloc under a 1000-byte limit, the option off
+  and bare, and a BLAS cache sized by a 32-bit integer.
 - Static Reverse through the clang or `opt` plugin of C or C++ that frees a pointer merged
   from two heap allocations no longer frees, in the forward pass, memory the reverse pass
   still reads. At `-O2`, jump threading can put one `malloc` on two paths, so the function
