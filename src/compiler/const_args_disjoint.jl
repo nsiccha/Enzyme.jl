@@ -490,14 +490,246 @@ EnzymeRules.inactive(::typeof(needs_disjoint_check), args...) = true
 # the call cannot see that, since the arguments are disjoint. So the handler marks the module
 # (`record_mixed_activity!`), and `_thunk` compiles the ordinary derivative in place of one
 # whose caching relied on the premise in a marked module (`relied_beside_mixed_activity`).
-function record_mixed_activity!(B::LLVM.IRBuilder)
+#
+# A site needs the mark only where the active value can be memory that existed when the function
+# was called and something writes through it (`exposes_written_memory`). Most sites the handler
+# resolves are not, as a non-allocating model's kernel shows, whose 103 sites all were not:
+# - a store into a field whose every load is inactive (`CONSTANT_FIELD_STORE`), or of a tape
+#   member nothing reads: the handler gives these the primal before it marks anything;
+# - an inactive operand that holds no pointer, or is an array the function allocated whose
+#   elements hold no references, such as `zeros(n)` merged with an active vector: that memory did
+#   not exist at the call, and libEnzyme never takes it for memory of constant origin;
+# - a merge whose result is only read, such as `cond ? computed : h.b` summed in a loop, or a store
+#   of the inactive value into a stack slot whose every load is only read, as `copyto!(dest, src)`
+#   builds the `SubArray` it passes to `copyto_unaliased!`: nothing at all is written through it.
+function record_mixed_activity!(
+        B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), @nospecialize(data2::LLVM.Value),
+        enzyme_ctx::Union{EnzymeContext, Nothing},
+    )
     mod = LLVM.parent(LLVM.parent(LLVM.insert_block(B)))
     flags = LLVM.flags(mod)
     haskey(flags, "enzyme_const_args_disjoint") || return nothing
     haskey(flags, "enzyme_mixed_activity") && return nothing
+    exposes_written_memory(val, data2, enzyme_ctx) || return nothing
     flags["enzyme_mixed_activity", LLVM.API.LLVMModuleFlagBehaviorWarning] =
         LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
     return nothing
+end
+
+# How many uses `only_read` and `slot_loads!` follow for one site before they answer that the
+# site may expose written memory.
+const MIXED_SITE_USE_BUDGET = 4096
+
+# Whether the mixed-activity site `val` (a phi, select or store of the original function) can
+# make an active value point to memory that existed at the call and that something writes
+# through, when its inactive operand `data2` is that value at run time.
+function exposes_written_memory(
+        @nospecialize(val::LLVM.Value), @nospecialize(data2::LLVM.Value),
+        enzyme_ctx::Union{EnzymeContext, Nothing},
+    )::Bool
+    holds_pointer(data2.value_type) || return false
+    fresh_reference_free_array(data2, enzyme_ctx, Set{LLVM.Value}()) && return false
+    seen = Set{LLVM.Value}()
+    budget = Ref(MIXED_SITE_USE_BUDGET)
+    if isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)
+        return !only_read(val, seen, budget)
+    elseif isa(val, LLVM.StoreInst) && val.operands[1] == data2
+        return !slot_only_read(val.operands[2], seen, budget)
+    end
+    return true
+end
+
+holds_pointer(@nospecialize(ty::LLVM.LLVMType))::Bool = false
+holds_pointer(::LLVM.PointerType)::Bool = true
+holds_pointer(ty::Union{LLVM.ArrayType, LLVM.VectorType})::Bool = holds_pointer(eltype(ty))
+function holds_pointer(ty::LLVM.StructType)::Bool
+    for el in LLVM.elements(ty)
+        holds_pointer(el) && return true
+    end
+    return false
+end
+
+# Whether `v` is, through casts, phis and selects, an array the function allocated with its own
+# element storage (`fresh_array_allocation`), whose elements hold no references: no memory it
+# reaches existed when the function was called.
+function fresh_reference_free_array(
+        @nospecialize(v::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}, seen::Set{LLVM.Value}
+    )::Bool
+    while isa(v, LLVM.BitCastInst) || isa(v, LLVM.AddrSpaceCastInst)
+        v = v.operands[1]
+    end
+    v in seen && return true
+    push!(seen, v)
+    if isa(v, LLVM.PHIInst)
+        for (x, _) in v.incoming
+            fresh_reference_free_array(x, enzyme_ctx, seen) || return false
+        end
+        return true
+    elseif isa(v, LLVM.SelectInst)
+        return fresh_reference_free_array(v.operands[2], enzyme_ctx, seen) &&
+            fresh_reference_free_array(v.operands[3], enzyme_ctx, seen)
+    end
+    legal, TT, _ = abs_typeof(v, enzyme_ctx, true)
+    (legal && is_array_type(TT) && isbitstype(eltype(TT))) || return false
+    return fresh_array_allocation(v, TT, enzyme_ctx) !== nothing
+end
+
+# Whether nothing writes through `v`, a value that holds a pointer, through a pointer derived
+# from it, or through a pointer read from memory it reaches: every use reads, compares, or passes
+# it to code that does only that. A use that cannot be followed answers no.
+function only_read(@nospecialize(v::LLVM.Value), seen::Set{LLVM.Value}, budget::Base.RefValue{Int})::Bool
+    v in seen && return true
+    push!(seen, v)
+    for u in v.uses
+        (budget[] -= 1) < 0 && return false
+        user = u.user
+        isa(user, LLVM.Instruction) || return false
+        ok = if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
+                isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.PHIInst) ||
+                isa(user, LLVM.SelectInst) || isa(user, LLVM.ExtractValueInst) ||
+                isa(user, LLVM.InsertValueInst)
+            only_read(user, seen, budget)
+        elseif isa(user, LLVM.LoadInst)
+            !holds_pointer(user.value_type) || only_read(user, seen, budget)
+        elseif isa(user, LLVM.StoreInst)
+            # A store through `v` writes; one of `v` must go to a stack slot that is only read.
+            user.operands[2] != v && slot_only_read(user.operands[2], seen, budget)
+        elseif isa(user, LLVM.ICmpInst)
+            true
+        elseif isa(user, LLVM.PtrToIntInst)
+            never_pointer_again(user, Set{LLVM.Value}())
+        elseif isa(user, LLVM.CallInst)
+            call_only_reads(user, v, seen, budget)
+        else
+            false
+        end
+        ok || return false
+    end
+    return true
+end
+
+function call_only_reads(
+        call::LLVM.CallInst, @nospecialize(v::LLVM.Value), seen::Set{LLVM.Value}, budget::Base.RefValue{Int}
+    )::Bool
+    callee = call.called_operand
+    (isa(callee, LLVM.Function) && callee != v) || return false
+    intr = LLVM.API.LLVMGetIntrinsicID(callee)
+    if intr == LLVM.Intrinsic("llvm.lifetime.start").id ||
+            intr == LLVM.Intrinsic("llvm.lifetime.end").id
+        return true
+    end
+    nm = callee.name
+    (nm == "llvm.enzyme.lifetime_start" || nm == "llvm.enzyme.lifetime_end") && return true
+    (nm == "julia.write_barrier" || nm == "llvm.julia.gc_preserve_begin") && return true
+    nm in OBJECT_ID_FUNCTIONS && return true
+    # The same object, or the address of its data.
+    (nm == "julia.gc_loaded" || nm == "julia.pointer_from_objref") && return only_read(call, seen, budget)
+    # libEnzyme never takes a write in a call it does not differentiate to leave memory of
+    # constant origin alone, and the pointer does not outlive the call.
+    inactive_call_arguments(call, v) && return true
+    blas_read_arguments(call, v) && return true
+    (isempty(callee.blocks) || LLVM.isvararg(LLVM.function_type(callee))) && return false
+    params = callee.parameters
+    for (i, arg) in enumerate(call.arguments)
+        arg == v || continue
+        only_read(params[i], seen, budget) || return false
+    end
+    return true
+end
+
+# Whether every load that can read the slot field `ptr` points to is `only_read`: a constant
+# offset into an `alloca`, or into an object the function allocates (Enzyme.jl moves a stack
+# slot that holds references to the heap, `julia.gc_alloc_obj`), followed into the internal
+# functions the slot is passed to.
+function slot_only_read(@nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Value}, budget::Base.RefValue{Int})::Bool
+    base, field = constant_field_pointer(ptr)
+    (isa(base, LLVM.AllocaInst) || called_function_name(base) in GC_OBJECT_ALLOCATORS) || return false
+    dl = LLVM.datalayout(LLVM.parent(LLVM.parent(LLVM.parent(base))))
+    loads = LLVM.LoadInst[]
+    slot_loads!(loads, base, field, 0, Set{Tuple{LLVM.Value, Int}}(), budget, dl) || return false
+    for ld in loads
+        only_read(ld, seen, budget) || return false
+    end
+    return true
+end
+
+# Collect into `loads` every load through `ptr`, which points `offset` bytes into a stack slot,
+# that overlaps the pointer-sized field at `field`. False if the slot's memory can be read
+# otherwise: its address stored, or passed where it cannot be followed.
+function slot_loads!(
+        loads::Vector{LLVM.LoadInst}, @nospecialize(ptr::LLVM.Value), field::Int, offset::Int,
+        visited::Set{Tuple{LLVM.Value, Int}}, budget::Base.RefValue{Int}, dl::LLVM.DataLayout,
+    )::Bool
+    (ptr, offset) in visited && return true
+    push!(visited, (ptr, offset))
+    for u in ptr.uses
+        (budget[] -= 1) < 0 && return false
+        user = u.user
+        isa(user, LLVM.Instruction) || return false
+        ok = if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
+            slot_loads!(loads, user, field, offset, visited, budget, dl)
+        elseif isa(user, LLVM.GetElementPtrInst) && user.operands[1] == ptr
+            off = constant_gep_offset(user)
+            off !== nothing && slot_loads!(loads, user, field, offset + off, visited, budget, dl)
+        elseif isa(user, LLVM.LoadInst)
+            sz = Int(LLVM.storage_size(dl, user.value_type))
+            offset < field + sizeof(Ptr{Cvoid}) && field < offset + sz && push!(loads, user)
+            true
+        elseif isa(user, LLVM.StoreInst)
+            # A write into the slot is fine; its address stored anywhere is not.
+            user.operands[1] != ptr
+        elseif isa(user, LLVM.ICmpInst)
+            true
+        elseif isa(user, LLVM.CallInst)
+            slot_call_loads!(loads, user, ptr, field, offset, visited, budget, dl)
+        else
+            false
+        end
+        ok || return false
+    end
+    return true
+end
+
+function slot_call_loads!(
+        loads::Vector{LLVM.LoadInst}, call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), field::Int,
+        offset::Int, visited::Set{Tuple{LLVM.Value, Int}}, budget::Base.RefValue{Int}, dl::LLVM.DataLayout,
+    )::Bool
+    callee = call.called_operand
+    (isa(callee, LLVM.Function) && callee != ptr) || return false
+    intr = LLVM.API.LLVMGetIntrinsicID(callee)
+    if intr == LLVM.Intrinsic("llvm.lifetime.start").id ||
+            intr == LLVM.Intrinsic("llvm.lifetime.end").id
+        return true
+    end
+    # Julia 1.12 zeroes the roots array of a by-reference argument first.
+    if intr == LLVM.Intrinsic("llvm.memset").id
+        args = call.arguments
+        return args[1] == ptr && args[2] != ptr && args[3] != ptr
+    end
+    nm = callee.name
+    nm in OBJECT_ID_FUNCTIONS && return true
+    # What libEnzyme makes of a slot before differentiating (as `constant_slot_load` reads
+    # it): renamed lifetime markers, and for a slot it moves to the heap a write barrier per
+    # pointer stored into it and a call that zeroes it (`enzyme_zerostack`), none of which
+    # reads a field.
+    (nm == "llvm.enzyme.lifetime_start" || nm == "llvm.enzyme.lifetime_end") && return true
+    if nm == "julia.write_barrier"
+        # The slot as the parent of a store; as a stored child it escapes.
+        args = call.arguments
+        return args[1] == ptr && !any(Base.Fix1(==, ptr), @view args[2:end])
+    end
+    if haskey(call.metadata, "enzyme_zerostack")
+        args = call.arguments
+        return args[1] == ptr && args[2] != ptr && args[3] != ptr
+    end
+    (isempty(callee.blocks) || LLVM.isvararg(LLVM.function_type(callee))) && return false
+    # The callee reads the slot through the parameter that receives it, `offset` bytes in.
+    params = callee.parameters
+    for (i, arg) in enumerate(call.arguments)
+        arg == ptr || continue
+        slot_loads!(loads, params[i], field, offset, visited, budget, dl) || return false
+    end
+    return true
 end
 
 relied_beside_mixed_activity(mod::LLVM.Module) =

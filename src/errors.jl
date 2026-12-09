@@ -2380,9 +2380,6 @@ function julia_error(
         # Positioned at the mixed activity site: for a phi, before the terminator of
         # the incoming block (`mixed_activity_condition`).
         b = IRBuilder(B)
-        # Whatever this handler returns, the active value may be the inactive operand at run
-        # time (see `record_mixed_activity!`).
-        record_mixed_activity!(b)
 
         # A field that only holds constant data, and whose every load is inactive
         # (`mark_constant_fields!`): no derivative is read from or accumulated into
@@ -2394,6 +2391,10 @@ function julia_error(
         if isa(val, LLVM.InsertValueInst) && tape_member_never_read(val)
             return make_batched(new_from_original(gutils, data2), b).ref
         end
+
+        # Whatever this handler returns from here, the active value may be the inactive
+        # operand at run time (see `record_mixed_activity!`).
+        record_mixed_activity!(b, val, data2, enzyme_ctx)
 
         function make_replacement(@nospecialize(cur::LLVM.Value), prevbb::LLVM.IRBuilder)::LLVM.Value
             ncur = new_from_original(gutils, cur)

@@ -413,6 +413,133 @@ end
     end
 end
 
+# Mixed-activity sites through which nothing is written into memory a Const argument holds
+# (`Enzyme.Compiler.exposes_written_memory`): the derivative that relies on the premise stays,
+# so the matrix stays uncopied, and the gradient is right whichever side the merge takes.
+struct COWMixedHolder
+    B::Matrix{Float64}
+    b::Vector{Float64}   # memory of its own
+end
+
+@noinline function cow_sumsq(v)
+    t = 0.0
+    @inbounds for i in eachindex(v)
+        t += v[i] * v[i]
+    end
+    return t
+end
+
+# A merge of the Const vector with an active one, only read.
+function cow_mixed_read(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    v = flag ? h.b : y
+    t = 0.0
+    @inbounds for i in eachindex(v)
+        t += v[i] * v[i]
+    end
+    return cow_probe(cow_finish!(z, y) + t)
+end
+
+# The same merge read by a callee.
+function cow_mixed_readcall(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    v = flag ? h.b : y
+    return cow_probe(cow_finish!(z, y) + cow_sumsq(v))
+end
+
+# The Const vector stored beside an active one into a struct that a callee reads, merging
+# the two: the shape of the operand pack ReactiveKernels passes beside its caches.
+struct COWMixedPair
+    a::Vector{Float64}
+    c::Vector{Float64}
+end
+@noinline cow_pairread(p::COWMixedPair, flag) = cow_sumsq(flag ? p.a : p.c)
+function cow_mixed_pair(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    return cow_probe(cow_finish!(z, y) + cow_pairread(COWMixedPair(h.b, y), flag))
+end
+
+# `copyto!` from a view of the Const vector: the `SubArray` it builds for
+# `copyto_unaliased!` holds either a fresh copy of the parent or the parent itself.
+function cow_mixed_copyto(u, y, z, h, flag)
+    copyto!(z, view(h.b, 1:length(z)))
+    mul!(y, h.B, u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+# An array this function allocates, merged with an active one, only read.
+function cow_mixed_fresh(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    v = flag ? zeros(length(y)) : y
+    t = 0.0
+    @inbounds for i in eachindex(v)
+        t += v[i] * v[i]
+    end
+    return cow_probe(cow_finish!(z, y) + t)
+end
+
+# The control: the merge is written after the product (as `cow_merge_store`).
+function cow_mixed_written(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    p = flag ? h.b : z
+    @inbounds for i in eachindex(y)
+        p[i] = exp(1.0e-3 * y[i])
+    end
+    s = 0.0
+    @inbounds for i in eachindex(y)
+        s += y[i] + p[i]
+    end
+    return cow_probe(s)
+end
+
+function cow_mixed_setup()
+    X, u = cow_setup()
+    return COWMixedHolder(X, [cos(0.11i) for i in 1:COW_N]), u
+end
+
+# The gradient at u, and the native bytes live in its reverse pass beyond those before it.
+function cow_mixed_gradient(f, flag)
+    h, u = cow_mixed_setup()
+    du = zero(u)
+    y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
+    GC.gc()
+    before = COW_MALLINFO2[] == C_NULL ? 0 : cow_live_bytes()
+    autodiff(Reverse, f, Active, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(flag))
+    return du, COW_LIVE_IN_REVERSE[] - before
+end
+
+@testset "Mixed-activity sites that write nothing into Const memory keep it uncopied" begin
+    libc = Sys.islinux() ? Libdl.dlopen_e("libc.so.6") : C_NULL
+    COW_MALLINFO2[] = libc == C_NULL ? C_NULL : Libdl.dlsym_e(libc, :mallinfo2)
+    matrix_bytes = COW_N * COW_D * sizeof(Float64)
+    h0, u0 = cow_mixed_setup()
+    y0 = h0.B * u0
+    # Every function adds sum(exp.(1e-3 .* y)) for y = B * u; the second column says whether it
+    # adds sum(y .^ 2) when `flag` is false, the third whether it adds sum(y) whatever `flag`.
+    @testset "$f flag=$flag" for (f, squares, plain) in (
+                (cow_mixed_read, true, false),
+                (cow_mixed_readcall, true, false),
+                (cow_mixed_pair, true, false),
+                (cow_mixed_copyto, false, false),
+                (cow_mixed_fresh, true, false),
+                (cow_mixed_written, false, true),
+            ), flag in (false, true)
+        dy = 1.0e-3 .* exp.(1.0e-3 .* y0)
+        squares && !flag && (dy .+= 2 .* y0)
+        plain && (dy .+= 1)
+        du, _ = cow_mixed_gradient(f, flag)
+        @test du ≈ h0.B' * dy rtol = 1.0e-10
+        if COW_MALLINFO2[] != C_NULL
+            _, live = cow_mixed_gradient(f, flag)
+            if f === cow_mixed_written
+                @test live >= matrix_bytes
+            else
+                @test live < matrix_bytes ÷ 2
+            end
+        end
+    end
+end
+
 # The check `autodiff` makes before a call of a derivative that relies on it.
 @testset "Const arguments that share memory with the others" begin
     disjoint = Enzyme.Compiler.const_args_disjoint
