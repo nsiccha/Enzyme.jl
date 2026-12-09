@@ -906,6 +906,67 @@ function use_gcstack_arg!(f::LLVM.Function, arg::LLVM.Argument)
     return
 end
 
+# The attributes Enzyme gives the pgcstack getters for its own analyses (`src/llvm/attributes.jl`):
+# a call that reads no memory and returns. Julia declares them with none.
+const PGCSTACK_GETTER_ATTRIBUTES = (:memory, :readnone, :nounwind, :nosync, :nofree, :willreturn)
+
+"""
+    julia_pgcstack_getters!(mod::LLVM.Module)
+
+Give the pgcstack getters of `mod`, the thunk of an `InlineABI` llvmcall, the form Julia's own
+pipeline needs: Julia links the thunk into the caller of the llvmcall, optimizes it there, and
+lowers its GC intrinsics.
+
+`FinalLowerGC` (Julia 1.13) lowers `julia.gc_alloc_bytes` and `julia.safepoint` only in a
+function whose entry block calls `julia.get_pgcstack`, or which takes its pgcstack as an
+argument. In any other function they reach the JIT as they are, and the caller of the llvmcall
+fails to link: `Symbols not found: [ julia.gc_alloc_bytes, julia.safepoint ]`. `LateLowerGC`
+roots the values of no such function either.
+
+`ReinsertGCMarkerPass` puts a getter at the start of each entry block, but Enzyme declares the
+getter as a call that reads no memory and returns, so `InstCombine` moves a getter out of the
+entry block into the one block that uses it, and drops one that nothing uses. `fixup_callconv!`
+runs `InstCombine` after that pass, and Julia's pipeline runs it again. Hence give the getters
+back Julia's declaration, which no pass moves or drops, and give each function that takes no
+pgcstack argument one getter at the start of its entry block for all its uses.
+"""
+function julia_pgcstack_getters!(mod::LLVM.Module)
+    getters = LLVM.Function[]
+    for name in ("julia.get_pgcstack", "julia.get_pgcstack_or_new")
+        haskey(mod.functions, name) || continue
+        getter = mod.functions[name]
+        push!(getters, getter)
+        attributes = LLVM.function_attributes(getter)
+        for kind in PGCSTACK_GETTER_ATTRIBUTES
+            delete!(attributes, kind)
+        end
+    end
+    calls = Dict{LLVM.Function, Vector{LLVM.CallInst}}()
+    for getter in getters, use in LLVM.uses(getter)
+        call = LLVM.user(use)
+        call isa LLVM.CallInst && call.called_operand == getter || continue
+        push!(get!(Vector{LLVM.CallInst}, calls, LLVM.parent(LLVM.parent(call))), call)
+    end
+    # Each function, also one whose getter `InstCombine` dropped: without a getter, Julia's GC
+    # lowering roots none of its values either.
+    for f in mod.functions
+        LLVM.isdeclaration(f) && continue
+        gcstack_arg_index(f) == 0 || continue
+        # The getter that `reinsert_gcmarker!` keeps, or a new one, is first in the entry
+        # block, so it comes before each use of the others.
+        first_getter = reinsert_gcmarker!(f)
+        adopts = LLVM.name(first_getter.called_operand) == "julia.get_pgcstack_or_new"
+        for call in get(calls, f, LLVM.CallInst[])
+            call == first_getter && continue
+            # Only a getter that adopts the thread stands for one that does.
+            LLVM.name(call.called_operand) == "julia.get_pgcstack_or_new" && !adopts && continue
+            LLVM.replace_uses!(call, first_getter)
+            LLVM.erase!(call)
+        end
+    end
+    return
+end
+
 const swiftself_kind = :swiftself
 
 Base.@assume_effects :removable :foldable :nothrow function has_swiftself(fn::LLVM.Function)::Bool

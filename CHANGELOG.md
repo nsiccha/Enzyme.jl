@@ -7,6 +7,22 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- An `InlineABI` derivative on Julia 1.13 no longer fails to link in its caller with
+  `Symbols not found: [ julia.gc_alloc_bytes, julia.safepoint ]`, after which the process
+  waited forever. Enzyme declares `julia.get_pgcstack` as a call that reads no memory, so the
+  `InstCombine` of `fixup_callconv!` (run for `InlineABI` since the repair
+  `inline_return_roots`) moved a function's getter out of its entry block, or dropped it.
+  Julia's GC lowering looks for the getter only there: it left the function's GC intrinsics
+  unlowered, and rooted none of its values. The thunk now gets Julia's declaration of the
+  getter back, and each of its functions a getter at the start of its entry block.
+  `Enzyme.has_dogfood_repair(:inline_abi_pgcstack)` reports it.
+- A Reverse compile no longer segfaults in `keep_unpooled_tapes!` where the release of a
+  cache the pool does not take reaches the value it was looked up from on two paths: a phi
+  that takes that value on two edges, or one edge passing the value and the other a pointer
+  into it. `erase_unused_tape_lookup!` queued the value twice and read the operands of the
+  copy it had already erased (`LLVMGetOperand` on freed memory, seen in a Julia 1.13.1
+  compile of a gradient through DifferentiationInterface). Each lookup is now erased once.
+  `Enzyme.has_dogfood_repair(:unpooled_release_lookups)` reports it.
 - Reverse through `BLAS.symv!` and through `mul!(y, Symmetric(A), x)` with a real
   matrix now gives the diagonal of `A` its adjoint (EnzymeAD/Enzyme.jl#3586,
   "`Symmetric(A) * x` loses diagonal adjoints"). `symv` reads only one triangle of `A`,
