@@ -45,7 +45,9 @@ function splat_overwritten_const(x, k)
     c .= 0.0
     return r
 end
-# Elements passed with their shadows: an element array replaced after the splat.
+# The operands kept for the reverse pass also hold the elements' shadows. An element
+# array replaced after the splat (which was differentiated right before the repair
+# too) still gets its gradient through the shadow it had at the call.
 function splat_replaced_element(x, k)
     a = x[1:k]
     b = 2 .* x[1:k]
@@ -68,10 +70,11 @@ function splat_overwritten_by_callee(x, k)
     g = (a...) -> (r = *(a...); v .= 0.0; r)
     return g(v...)
 end
-# Elements with a float and an array (`MixedDuplicated`): an array of them, changed
-# after the splat, beside a tuple of them, which cannot change and whose element
-# shadows the reverse pass takes back in the order the augmented forward pass made
-# them.
+# Elements with a float and an array (`MixedDuplicated`): an array of them, whose
+# operands are kept with the shadows made for them, beside a tuple of them, which
+# is not kept and whose element shadows the reverse pass takes back in the order the
+# augmented forward pass made them (this was differentiated right before the repair
+# too).
 splat_mixed_term(a, b, c, d) =
     a[1] * sum(a[2]) + b[1] * sum(b[2]) + c[1] * sum(c[2]) + d[1] * sum(d[2])
 function splat_mixed(x, k)

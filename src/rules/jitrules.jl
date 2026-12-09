@@ -1344,11 +1344,10 @@ splat_operands_var(i::Int) = Symbol("splat_operands_", i)
 # again, and an element passed by value, such as a `Float64` an `Active` holds, has
 # no other copy: made again from the argument as the reverse pass finds it, after
 # `v .= 0` following `f(v...)`, it read the overwritten values and returned a wrong
-# gradient with no error. The same holds for the shadow an element's annotation
-# holds, after `v[1] = w`. The call's `ModifiedBetween` cannot tell which
-# arguments need this: it covers writes after the call, not those of the callee
-# during it (a closure that captures `v`), and it is `true` for every operand of a
-# call that any later write may reach. So every argument whose elements can change is
+# gradient with no error. The call's `ModifiedBetween` cannot tell which arguments
+# need this: it covers writes after the call, not those of the callee during it (a
+# closure that captures `v`), and it is `true` for every operand of a call that any
+# later write may reach. So every argument whose elements can change is
 # kept: all but tuples, named tuples and `Core.SimpleVector`s. A collected argument
 # is the rules' own array, which nothing else writes, so it is not kept either.
 function splat_kept(N::Int, Width::Int, types, collected)

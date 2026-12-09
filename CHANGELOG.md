@@ -21,7 +21,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - Reverse through a splat of an array into a call, `f(v...)` where inference does not know
   the length of `v`, now gives the right gradient when the primal changes `v` after the
   call. Before, it gave a wrong gradient without an error: `r = *(v...); v .= 0` gave zero,
-  and so did `v[1] = w` for an array of arrays, or a callee that writes `v` during the call.
+  and so did a callee that writes `v` during the call.
   Such a splat runs as `Core._apply_iterate`, which Enzyme differentiates at run time. Its
   reverse pass calls the callee's adjoint with the splatted elements again, and it read
   them from `v` as it found `v` then. The augmented forward pass now keeps the elements it
