@@ -116,4 +116,49 @@ end
     end
 end
 
+# An integer argument is constant. The partials are computed at the type
+# SpecialFunctions promotes both arguments to, so they have one concrete type
+# whichever argument is larger. Forward over Reverse differentiates the rule's
+# reverse pass, and a union of the two orderings' partial types raised
+# IllegalTypeAnalysisException there.
+logbeta_reverse_x(x, n) = autodiff(Reverse, logbeta, Active, Active(x), Const(n))[1][1]
+logbeta_reverse_y(n, y) = autodiff(Reverse, logbeta, Active, Const(n), Active(y))[1][2]
+logbeta_count(x) = logbeta(exp(x[1]), 5)
+logbeta_count_gradient(x) = gradient(Reverse, Const(logbeta_count), x)[1]
+
+@testset "log beta with an integer or mixed-precision argument" begin
+    ext = Base.get_extension(Enzyme, :EnzymeSpecialFunctionsExt)
+    for (a, b) in (
+            (2.0, 5), (7.0, 5), (5, 2.0), (2.0, 20), (20, 2.0), (2.5f0, 5), (5, 2.5f0),
+            (0.5f0, 100.0), (100.0, 0.5f0), (3, 4), (-2, 1.0), (1.0, -2),
+        )
+        T = float(promote_type(typeof(a), typeof(b)))
+        @test (@inferred ext._logabsbeta_partials(a, b)) isa NTuple{2, T}
+    end
+
+    for T in (Float32, Float64), n in (1, 5, 20), x0 in (0.3, 2.0, 7.5, 30.0)
+        x = T(x0)
+        d1 = T(digamma(BigFloat(x)) - digamma(BigFloat(x) + n))
+        d2 = T(trigamma(Float64(x)) - trigamma(Float64(x) + n))
+        rtol = T === Float32 ? 2.0f-5 : 2.0e-12
+        rtol2 = T === Float32 ? 2.0f-4 : 1.0e-10
+        @test logbeta_reverse_x(x, n) isa T
+        @test isapprox(logbeta_reverse_x(x, n), d1; rtol)
+        @test isapprox(logbeta_reverse_y(n, x), d1; rtol)
+        @test isapprox(autodiff(Forward, logbeta, Duplicated(x, one(x)), Const(n))[1], d1; rtol)
+        @test isapprox(autodiff(Forward, logbeta, Const(n), Duplicated(x, one(x)))[1], d1; rtol)
+        # Forward over Reverse, as a Hessian of a count likelihood takes it
+        @test isapprox(autodiff(Forward, logbeta_reverse_x, Duplicated(x, one(x)), Const(n))[1], d2; rtol = rtol2)
+        @test isapprox(autodiff(Forward, logbeta_reverse_y, Const(n), Duplicated(x, one(x)))[1], d2; rtol = rtol2)
+    end
+
+    r = exp(0.7)
+    expected = r * (digamma(r) - digamma(r + 5)) + r^2 * (trigamma(r) - trigamma(r + 5))
+    @test isapprox(only(Enzyme.jacobian(Forward, logbeta_count_gradient, [0.7])[1]), expected; rtol = 1.0e-10)
+
+    # The coincident-pole branch with a constant integer argument
+    @test autodiff(Reverse, logabsbeta_value, Active, Const(-2), Active(1.0))[1][2] ≈ -1.0
+    @test autodiff(Reverse, logabsbeta_value, Active, Active(1.0), Const(-2))[1][1] ≈ -1.0
+end
+
 end
