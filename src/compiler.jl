@@ -9377,6 +9377,9 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
                 API.EnzymeDumpModuleRef(mod.ref)
             end
         else
+            # `fixup_callconv!` above may have moved a getter out of its entry block, where
+            # Julia's GC lowering of the caller looks for it (repair `inline_abi_pgcstack`).
+            julia_pgcstack_getters!(mod)
             define_ntuple_type!(mod)
             propagate_returned!(mod; keep_return_roots = true)
             Compiler.JIT.prepare!(mod)
