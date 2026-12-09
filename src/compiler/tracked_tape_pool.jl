@@ -219,12 +219,48 @@ end
 is_tracked_tape_free(call::LLVM.CallInst) =
     (fn = call.called_operand; fn isa LLVM.Function && LLVM.name(fn) == TRACKED_TAPE_FREE)
 
-# Whether `call` allocates a Reverse cache of Julia references.
+# The call-site attribute by which `mark_tape_allocations!` keeps libEnzyme's tag of an
+# allocation of a Reverse cache of Julia references, its `!enzyme_cache_alloc` metadata, through
+# the optimizations. Where LLVM merges two copies of one allocation, it keeps only the metadata
+# kinds it knows (`combineMetadataForCSE`): jump threading copies a block that allocates a cache
+# for each of its predecessors, and SimplifyCFG hoists the copies back into one, which lost the
+# tag, and with it the cache's pooling (snag `nested-plate-rev-0d06e4bd`). LLVM merges calls only
+# if their attributes are equal, and keeps them.
+const TRACKED_TAPE_ATTR = "enzymejl_tracked_tape"
+
+"""
+    mark_tape_allocations!(mod::LLVM.Module)::Bool
+
+Give each allocation that libEnzyme tagged as one of a Reverse cache of Julia references the
+call-site attribute `TRACKED_TAPE_ATTR`, in a module whose caches may come from the pool. Runs
+on the derivative as libEnzyme made it, before any optimization merges two copies of a cache.
+"""
+function mark_tape_allocations!(mod::LLVM.Module)::Bool
+    haskey(LLVM.flags(mod), "enzyme_tracked_tape_pool") || return false
+    haskey(mod.functions, "julia.gc_alloc_obj") || return false
+    alloc = mod.functions["julia.gc_alloc_obj"]
+    changed = false
+    for u in LLVM.uses(alloc)
+        call = LLVM.user(u)
+        call isa LLVM.CallInst && call.called_operand == alloc || continue
+        haskey(LLVM.metadata(call), "enzyme_cache_alloc") || continue
+        LLVM.API.LLVMAddCallSiteAttribute(call, FUNCTION_ATTRIBUTE_INDEX, StringAttribute(TRACKED_TAPE_ATTR))
+        changed = true
+    end
+    return changed
+end
+
+# Whether `call` allocates a Reverse cache of Julia references: libEnzyme tagged it, and the tag
+# is still there, or `mark_tape_allocations!` kept it.
 function tape_allocation(@nospecialize(call::LLVM.Value))
     call isa LLVM.CallInst || return false
     fn = call.called_operand
     fn isa LLVM.Function && LLVM.name(fn) == "julia.gc_alloc_obj" || return false
-    return haskey(LLVM.metadata(call), "enzyme_cache_alloc")
+    haskey(LLVM.metadata(call), "enzyme_cache_alloc") && return true
+    attr = LLVM.API.LLVMGetCallSiteStringAttribute(
+        call, FUNCTION_ATTRIBUTE_INDEX, TRACKED_TAPE_ATTR, length(TRACKED_TAPE_ATTR),
+    )
+    return attr != C_NULL
 end
 
 # Whether `call` allocates a Reverse cache of Julia references whose size is not a constant.

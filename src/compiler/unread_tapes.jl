@@ -101,9 +101,7 @@ function remove_unread_tracked_tapes!(f::LLVM.Function)::Bool
         removed = false
         tapes = LLVM.CallInst[]
         for bb in f.blocks, inst in bb.instructions
-            inst isa LLVM.CallInst && haskey(inst.metadata, "enzyme_cache_alloc") || continue
-            fn = inst.called_operand
-            fn isa LLVM.Function && fn.name == "julia.gc_alloc_obj" && push!(tapes, inst)
+            tape_allocation(inst) && push!(tapes, inst)
         end
         for tape in tapes
             empty!(dead)
