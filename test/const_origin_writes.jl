@@ -726,6 +726,43 @@ end
     @test cow_site_exposes(cow_throw_box_ir(true, :resumes))
 end
 
+# The pointer read back from the slot is copied (`copy`'s `jl_array_copy`, which writes
+# nothing the array refers to). Without the array's Julia type the copy may share what its
+# elements point to, so the walk follows it: reading the copy exposes nothing, writing
+# through it does. (A copy of elements that hold no references, which `abs_typeof` tells,
+# shares nothing and is not followed.)
+function cow_array_copy_ir(writes::Bool)
+    slot = "{ {} addrspace(10)*, {} addrspace(10)* }"
+    return """
+    source_filename = "start"
+    target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+    target triple = "x86_64-linux-gnu"
+
+    declare {} addrspace(10)* @ijl_array_copy({} addrspace(10)*)
+
+    define double @f($slot %ctx, {} addrspace(10)* %active) {
+    top:
+      %slot = alloca $slot, align 8
+      %f0 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 0
+      %f1 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 1
+      %base = extractvalue $slot %ctx, 0
+      store {} addrspace(10)* %base, {} addrspace(10)** %f0, align 8
+      store {} addrspace(10)* %active, {} addrspace(10)** %f1, align 8
+      %reload = load {} addrspace(10)*, {} addrspace(10)** %f0, align 8
+      %copy = call {} addrspace(10)* @ijl_array_copy({} addrspace(10)* %reload)
+      %data = addrspacecast {} addrspace(10)* %copy to double addrspace(11)*
+      $(writes ? "store double 1.0, double addrspace(11)* %data, align 8" : "")
+      %v = load double, double addrspace(11)* %data, align 8
+      ret double %v
+    }
+    """
+end
+
+@testset "A Const array copied out of a stack slot" begin
+    @test !cow_site_exposes(cow_array_copy_ir(false))
+    @test cow_site_exposes(cow_array_copy_ir(true))
+end
+
 # The check `autodiff` makes before a call of a derivative that relies on it.
 @testset "Const arguments that share memory with the others" begin
     disjoint = Enzyme.Compiler.const_args_disjoint

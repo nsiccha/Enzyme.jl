@@ -521,14 +521,17 @@ end
 const MIXED_SITE_USE_BUDGET = 4096
 
 # The state of the walk from one mixed-activity site: how many more uses it may follow, the
-# module, and, for each function in which it meets a call that never returns, whether the
-# module may catch what that call throws (`exception_may_be_caught`).
+# module and the context that gives Julia types (`abs_typeof`), and, for each function in
+# which it meets a call that never returns, whether the module may catch what that call
+# throws (`exception_may_be_caught`).
 mutable struct MixedSiteWalk
     budget::Int
     const mod::LLVM.Module
+    const enzyme_ctx::Union{EnzymeContext, Nothing}
     const caught::Dict{LLVM.Function, Bool}
 end
-MixedSiteWalk(mod::LLVM.Module) = MixedSiteWalk(MIXED_SITE_USE_BUDGET, mod, Dict{LLVM.Function, Bool}())
+MixedSiteWalk(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing} = nothing) =
+    MixedSiteWalk(MIXED_SITE_USE_BUDGET, mod, enzyme_ctx, Dict{LLVM.Function, Bool}())
 
 # Whether `call` ends the run of the function: it never returns, and nothing in the module
 # catches what it throws and goes on. What it is passed, such as what a bounds check boxes
@@ -674,7 +677,7 @@ function exposes_written_memory(
     holds_pointer(data2.value_type) || return false
     fresh_reference_free_array(data2, enzyme_ctx, Set{LLVM.Value}()) && return false
     seen = Set{LLVM.Value}()
-    walk = MixedSiteWalk(LLVM.parent(LLVM.parent(LLVM.parent(val))))
+    walk = MixedSiteWalk(LLVM.parent(LLVM.parent(LLVM.parent(val))), enzyme_ctx)
     if isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)
         return !only_read(val, seen, walk)
     elseif isa(val, LLVM.StoreInst) && val.operands[1] == data2
@@ -773,6 +776,13 @@ function call_only_reads(
     inactive_call_arguments(call, v) && return true
     blas_read_arguments(call, v) && return true
     ends_primal(call, walk) && return true
+    # A runtime call that writes nothing its arguments refer to, such as `copy`'s
+    # `jl_array_copy`. A copy of elements that hold no references shares no memory with
+    # `v`; otherwise what it returns may point where `v` does, and is followed.
+    if is_nonwriting_runtime_call(call)
+        walk.enzyme_ctx !== nothing && is_pointerfree_runtime_copy(call, v, walk.enzyme_ctx) && return true
+        return only_read(call, seen, walk)
+    end
     (isempty(callee.blocks) || LLVM.isvararg(LLVM.function_type(callee))) && return false
     params = callee.parameters
     for (i, arg) in enumerate(call.arguments)
