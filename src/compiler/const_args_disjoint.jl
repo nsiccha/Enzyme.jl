@@ -706,6 +706,10 @@ function slot_call_loads!(
         args = call.arguments
         return args[1] == ptr && args[2] != ptr && args[3] != ptr
     end
+    # Julia's `throw_boundserror` copies the index tuple it is passed out of the slot.
+    if intr == LLVM.Intrinsic("llvm.memcpy").id || intr == LLVM.Intrinsic("llvm.memmove").id
+        return slot_transfer_skips_field(call.arguments, ptr, field, offset)
+    end
     nm = callee.name
     nm in OBJECT_ID_FUNCTIONS && return true
     # What libEnzyme makes of a slot before differentiating (as `constant_slot_load` reads
@@ -730,6 +734,22 @@ function slot_call_loads!(
         slot_loads!(loads, params[i], field, offset, visited, budget, dl) || return false
     end
     return true
+end
+
+# Whether a memcpy or memmove with arguments `args` (destination, source, length) leaves the
+# field at `field` unread, where `ptr` points `offset` bytes into the slot: a copy into the slot
+# writes it, as a store does; a copy out of it must have a constant length and copy no byte of
+# the field, so the pointer the field holds goes nowhere else.
+function slot_transfer_skips_field(
+        args::LLVM.CallArgumentSet, @nospecialize(ptr::LLVM.Value), field::Int, offset::Int
+    )::Bool
+    dst, src, len = args[1], args[2], args[3]
+    len == ptr && return false
+    src == ptr || return dst == ptr
+    dst == ptr && return false
+    isa(len, LLVM.ConstantInt) || return false
+    n = convert(Int, len)
+    return !(offset < field + sizeof(Ptr{Cvoid}) && field < offset + n)
 end
 
 relied_beside_mixed_activity(mod::LLVM.Module) =

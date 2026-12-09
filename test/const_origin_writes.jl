@@ -1,5 +1,6 @@
 using Enzyme, LinearAlgebra, Libdl, Test
 using Enzyme: EnzymeRules
+import LLVM
 
 # `mul!` reaches BLAS through `gemv!`, which Julia does not inline. The reverse
 # pass of that call reads the matrix again, so the call's augmented pass copies
@@ -554,6 +555,79 @@ end
             end
         end
     end
+end
+
+# A Const argument's fields kept in a stack slot beside an active value, as Julia keeps a wide
+# by-value argument, where the slot also holds an index tuple that a bounds check passes to
+# `throw_boundserror`, which copies it out. Storing the Const pointer into the slot is a
+# mixed-activity site; the copy reads bytes beside the pointer's field and does not expose it.
+# `copied` names what is passed: the index tuple, or the slot from its start, whose copy
+# takes the pointer along.
+function cow_slot_copy_ir(copied)
+    slot = "{ {} addrspace(10)*, {} addrspace(10)*, [2 x i64] }"
+    src = copied == :index ? "%f2" : "%whole"
+    return """
+    source_filename = "start"
+    target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+    target triple = "x86_64-linux-gnu"
+
+    declare void @llvm.memcpy.p11i8.p11i8.i64(i8 addrspace(11)* noalias nocapture writeonly, i8 addrspace(11)* noalias nocapture readonly, i64, i1 immarg)
+    declare void @ijl_throw({} addrspace(12)*)
+
+    define internal void @throw_index([2 x i64] addrspace(11)* nocapture readonly %idx) {
+    top:
+      %box = alloca [2 x i64], align 8
+      %dst = addrspacecast [2 x i64]* %box to i8 addrspace(11)*
+      %src = bitcast [2 x i64] addrspace(11)* %idx to i8 addrspace(11)*
+      call void @llvm.memcpy.p11i8.p11i8.i64(i8 addrspace(11)* %dst, i8 addrspace(11)* %src, i64 16, i1 false)
+      call void @ijl_throw({} addrspace(12)* null)
+      unreachable
+    }
+
+    define double @f($slot %ctx, {} addrspace(10)* %active, i1 %bad) {
+    top:
+      %slot = alloca $slot, align 8
+      %f0 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 0
+      %f1 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 1
+      %f2 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 2
+      %whole = bitcast $slot* %slot to [2 x i64]*
+      %base = extractvalue $slot %ctx, 0
+      store {} addrspace(10)* %base, {} addrspace(10)** %f0, align 8
+      store {} addrspace(10)* %active, {} addrspace(10)** %f1, align 8
+      %idx = extractvalue $slot %ctx, 2
+      store [2 x i64] %idx, [2 x i64]* %f2, align 8
+      br i1 %bad, label %err, label %ok
+
+    err:
+      %copied = addrspacecast [2 x i64]* $src to [2 x i64] addrspace(11)*
+      call void @throw_index([2 x i64] addrspace(11)* %copied)
+      unreachable
+
+    ok:
+      %reload = load {} addrspace(10)*, {} addrspace(10)** %f0, align 8
+      %data = addrspacecast {} addrspace(10)* %reload to double addrspace(11)*
+      %v = load double, double addrspace(11)* %data, align 8
+      ret double %v
+    }
+    """
+end
+
+function cow_slot_copy_exposes(copied)
+    return LLVM.Context() do ctx
+        mod = parse(LLVM.Module, cow_slot_copy_ir(copied))
+        for inst in (first(mod.functions["f"].blocks)).instructions
+            inst isa LLVM.StoreInst || continue
+            data2 = inst.operands[1]
+            data2.name == "base" || continue
+            return Enzyme.Compiler.exposes_written_memory(inst, data2, nothing)
+        end
+        error("no store of %base")
+    end
+end
+
+@testset "A copy out of a stack slot beside a Const pointer's field" begin
+    @test !cow_slot_copy_exposes(:index)
+    @test cow_slot_copy_exposes(:whole)
 end
 
 # The check `autodiff` makes before a call of a derivative that relies on it.
