@@ -520,6 +520,36 @@ end
 # site may expose written memory.
 const MIXED_SITE_USE_BUDGET = 4096
 
+# The state of the walk from one mixed-activity site: how many more uses it may follow, and,
+# once it meets a call that never returns, whether a function of the module `mod` catches
+# exceptions (-1 until asked, then 0 or 1), which it reads once.
+mutable struct MixedSiteWalk
+    budget::Int
+    const mod::LLVM.Module
+    catches::Int8
+end
+MixedSiteWalk(mod::LLVM.Module) = MixedSiteWalk(MIXED_SITE_USE_BUDGET, mod, Int8(-1))
+
+# Whether `call` ends the run of the function: it never returns, and no function of the
+# module catches what it throws (`catches_exceptions`). What it is passed, such as what a
+# bounds check boxes into the error it throws, then reaches no code that runs later, and a
+# derivative that completes never took that path.
+function ends_primal(call::LLVM.CallInst, walk::MixedSiteWalk)::Bool
+    never_returns(call) || return false
+    if walk.catches < 0
+        walk.catches = Int8(module_catches_exceptions(walk.mod))
+    end
+    return walk.catches == 0
+end
+
+function module_catches_exceptions(mod::LLVM.Module)::Bool
+    for fn in LLVM.functions(mod)
+        isempty(fn.blocks) && continue
+        catches_exceptions(fn) && return true
+    end
+    return false
+end
+
 # Whether the mixed-activity site `val` (a phi, select or store of the original function) can
 # make an active value point to memory that existed at the call and that something writes
 # through, when its inactive operand `data2` is that value at run time.
@@ -530,11 +560,11 @@ function exposes_written_memory(
     holds_pointer(data2.value_type) || return false
     fresh_reference_free_array(data2, enzyme_ctx, Set{LLVM.Value}()) && return false
     seen = Set{LLVM.Value}()
-    budget = Ref(MIXED_SITE_USE_BUDGET)
+    walk = MixedSiteWalk(LLVM.parent(LLVM.parent(LLVM.parent(val))))
     if isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)
-        return !only_read(val, seen, budget)
+        return !only_read(val, seen, walk)
     elseif isa(val, LLVM.StoreInst) && val.operands[1] == data2
-        return !slot_only_read(val.operands[2], seen, budget)
+        return !slot_only_read(val.operands[2], seen, walk)
     end
     return true
 end
@@ -577,29 +607,29 @@ end
 # Whether nothing writes through `v`, a value that holds a pointer, through a pointer derived
 # from it, or through a pointer read from memory it reaches: every use reads, compares, or passes
 # it to code that does only that. A use that cannot be followed answers no.
-function only_read(@nospecialize(v::LLVM.Value), seen::Set{LLVM.Value}, budget::Base.RefValue{Int})::Bool
+function only_read(@nospecialize(v::LLVM.Value), seen::Set{LLVM.Value}, walk::MixedSiteWalk)::Bool
     v in seen && return true
     push!(seen, v)
     for u in v.uses
-        (budget[] -= 1) < 0 && return false
+        (walk.budget -= 1) < 0 && return false
         user = u.user
         isa(user, LLVM.Instruction) || return false
         ok = if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
                 isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.PHIInst) ||
                 isa(user, LLVM.SelectInst) || isa(user, LLVM.ExtractValueInst) ||
                 isa(user, LLVM.InsertValueInst)
-            only_read(user, seen, budget)
+            only_read(user, seen, walk)
         elseif isa(user, LLVM.LoadInst)
-            !holds_pointer(user.value_type) || only_read(user, seen, budget)
+            !holds_pointer(user.value_type) || only_read(user, seen, walk)
         elseif isa(user, LLVM.StoreInst)
             # A store through `v` writes; one of `v` must go to a stack slot that is only read.
-            user.operands[2] != v && slot_only_read(user.operands[2], seen, budget)
+            user.operands[2] != v && slot_only_read(user.operands[2], seen, walk)
         elseif isa(user, LLVM.ICmpInst)
             true
         elseif isa(user, LLVM.PtrToIntInst)
             never_pointer_again(user, Set{LLVM.Value}())
         elseif isa(user, LLVM.CallInst)
-            call_only_reads(user, v, seen, budget)
+            call_only_reads(user, v, seen, walk)
         else
             false
         end
@@ -609,7 +639,7 @@ function only_read(@nospecialize(v::LLVM.Value), seen::Set{LLVM.Value}, budget::
 end
 
 function call_only_reads(
-        call::LLVM.CallInst, @nospecialize(v::LLVM.Value), seen::Set{LLVM.Value}, budget::Base.RefValue{Int}
+        call::LLVM.CallInst, @nospecialize(v::LLVM.Value), seen::Set{LLVM.Value}, walk::MixedSiteWalk
     )::Bool
     callee = call.called_operand
     (isa(callee, LLVM.Function) && callee != v) || return false
@@ -623,16 +653,17 @@ function call_only_reads(
     (nm == "julia.write_barrier" || nm == "llvm.julia.gc_preserve_begin") && return true
     nm in OBJECT_ID_FUNCTIONS && return true
     # The same object, or the address of its data.
-    (nm == "julia.gc_loaded" || nm == "julia.pointer_from_objref") && return only_read(call, seen, budget)
+    (nm == "julia.gc_loaded" || nm == "julia.pointer_from_objref") && return only_read(call, seen, walk)
     # libEnzyme never takes a write in a call it does not differentiate to leave memory of
     # constant origin alone, and the pointer does not outlive the call.
     inactive_call_arguments(call, v) && return true
     blas_read_arguments(call, v) && return true
+    ends_primal(call, walk) && return true
     (isempty(callee.blocks) || LLVM.isvararg(LLVM.function_type(callee))) && return false
     params = callee.parameters
     for (i, arg) in enumerate(call.arguments)
         arg == v || continue
-        only_read(params[i], seen, budget) || return false
+        only_read(params[i], seen, walk) || return false
     end
     return true
 end
@@ -641,14 +672,14 @@ end
 # offset into an `alloca`, or into an object the function allocates (Enzyme.jl moves a stack
 # slot that holds references to the heap, `julia.gc_alloc_obj`), followed into the internal
 # functions the slot is passed to.
-function slot_only_read(@nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Value}, budget::Base.RefValue{Int})::Bool
+function slot_only_read(@nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Value}, walk::MixedSiteWalk)::Bool
     base, field = constant_field_pointer(ptr)
     (isa(base, LLVM.AllocaInst) || called_function_name(base) in GC_OBJECT_ALLOCATORS) || return false
     dl = LLVM.datalayout(LLVM.parent(LLVM.parent(LLVM.parent(base))))
     loads = LLVM.LoadInst[]
-    slot_loads!(loads, base, field, 0, Set{Tuple{LLVM.Value, Int}}(), budget, dl) || return false
+    slot_loads!(loads, base, field, 0, Set{Tuple{LLVM.Value, Int}}(), walk, dl) || return false
     for ld in loads
-        only_read(ld, seen, budget) || return false
+        only_read(ld, seen, walk) || return false
     end
     return true
 end
@@ -658,19 +689,19 @@ end
 # otherwise: its address stored, or passed where it cannot be followed.
 function slot_loads!(
         loads::Vector{LLVM.LoadInst}, @nospecialize(ptr::LLVM.Value), field::Int, offset::Int,
-        visited::Set{Tuple{LLVM.Value, Int}}, budget::Base.RefValue{Int}, dl::LLVM.DataLayout,
+        visited::Set{Tuple{LLVM.Value, Int}}, walk::MixedSiteWalk, dl::LLVM.DataLayout,
     )::Bool
     (ptr, offset) in visited && return true
     push!(visited, (ptr, offset))
     for u in ptr.uses
-        (budget[] -= 1) < 0 && return false
+        (walk.budget -= 1) < 0 && return false
         user = u.user
         isa(user, LLVM.Instruction) || return false
         ok = if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
-            slot_loads!(loads, user, field, offset, visited, budget, dl)
+            slot_loads!(loads, user, field, offset, visited, walk, dl)
         elseif isa(user, LLVM.GetElementPtrInst) && user.operands[1] == ptr
             off = constant_gep_offset(user)
-            off !== nothing && slot_loads!(loads, user, field, offset + off, visited, budget, dl)
+            off !== nothing && slot_loads!(loads, user, field, offset + off, visited, walk, dl)
         elseif isa(user, LLVM.LoadInst)
             sz = Int(LLVM.storage_size(dl, user.value_type))
             offset < field + sizeof(Ptr{Cvoid}) && field < offset + sz && push!(loads, user)
@@ -681,7 +712,7 @@ function slot_loads!(
         elseif isa(user, LLVM.ICmpInst)
             true
         elseif isa(user, LLVM.CallInst)
-            slot_call_loads!(loads, user, ptr, field, offset, visited, budget, dl)
+            slot_call_loads!(loads, user, ptr, field, offset, visited, walk, dl)
         else
             false
         end
@@ -692,7 +723,7 @@ end
 
 function slot_call_loads!(
         loads::Vector{LLVM.LoadInst}, call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), field::Int,
-        offset::Int, visited::Set{Tuple{LLVM.Value, Int}}, budget::Base.RefValue{Int}, dl::LLVM.DataLayout,
+        offset::Int, visited::Set{Tuple{LLVM.Value, Int}}, walk::MixedSiteWalk, dl::LLVM.DataLayout,
     )::Bool
     callee = call.called_operand
     (isa(callee, LLVM.Function) && callee != ptr) || return false
@@ -726,12 +757,13 @@ function slot_call_loads!(
         args = call.arguments
         return args[1] == ptr && args[2] != ptr && args[3] != ptr
     end
+    ends_primal(call, walk) && return true
     (isempty(callee.blocks) || LLVM.isvararg(LLVM.function_type(callee))) && return false
     # The callee reads the slot through the parameter that receives it, `offset` bytes in.
     params = callee.parameters
     for (i, arg) in enumerate(call.arguments)
         arg == ptr || continue
-        slot_loads!(loads, params[i], field, offset, visited, budget, dl) || return false
+        slot_loads!(loads, params[i], field, offset, visited, walk, dl) || return false
     end
     return true
 end

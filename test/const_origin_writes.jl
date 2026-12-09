@@ -612,9 +612,11 @@ function cow_slot_copy_ir(copied)
     """
 end
 
-function cow_slot_copy_exposes(copied)
+# Whether the store of `%base` into the slot in `@f` of `ir` is a mixed-activity site that can
+# expose written memory.
+function cow_site_exposes(ir::String)
     return LLVM.Context() do ctx
-        mod = parse(LLVM.Module, cow_slot_copy_ir(copied))
+        mod = parse(LLVM.Module, ir)
         for inst in (first(mod.functions["f"].blocks)).instructions
             inst isa LLVM.StoreInst || continue
             data2 = inst.operands[1]
@@ -626,8 +628,81 @@ function cow_slot_copy_exposes(copied)
 end
 
 @testset "A copy out of a stack slot beside a Const pointer's field" begin
-    @test !cow_slot_copy_exposes(:index)
-    @test cow_slot_copy_exposes(:whole)
+    @test !cow_site_exposes(cow_slot_copy_ir(:index))
+    @test cow_site_exposes(cow_slot_copy_ir(:whole))
+end
+
+# The pointer read back from the slot also goes, on the path of a bounds check, into a second
+# slot that a helper boxes into the error it throws (Julia's `throw_boundserror` with the array
+# it indexed). A helper that never returns ends the run in a module that catches nothing, so
+# the boxed pointer reaches no later code. Controls: a helper not marked `noreturn`, and a
+# module with a function that enters an exception handler.
+function cow_throw_box_ir(noreturn::Bool, catches::Bool)
+    slot = "{ {} addrspace(10)*, {} addrspace(10)* }"
+    held = "[1 x {} addrspace(10)*]"
+    handler = catches ? """
+        declare void @ijl_enter_handler(i8*)
+        define void @catcher() {
+        top:
+          call void @ijl_enter_handler(i8* null)
+          ret void
+        }
+        """ : ""
+    return """
+    source_filename = "start"
+    target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+    target triple = "x86_64-linux-gnu"
+
+    declare {} addrspace(10)* @julia.gc_alloc_obj({}**, i64, {} addrspace(10)*)
+    declare {} addrspace(10)* @make_error({} addrspace(10)*)
+    declare void @ijl_throw({} addrspace(12)*) #0
+    $handler
+    define internal void @throw_holding($held addrspace(11)* nocapture readonly %held) $(noreturn ? "#0" : "") {
+    top:
+      %box = call noalias nonnull {} addrspace(10)* @julia.gc_alloc_obj({}** null, i64 8, {} addrspace(10)* null)
+      %src = getelementptr inbounds $held, $held addrspace(11)* %held, i64 0, i64 0
+      %dst = addrspacecast {} addrspace(10)* %box to {} addrspace(10)* addrspace(11)*
+      %v = load {} addrspace(10)*, {} addrspace(10)* addrspace(11)* %src, align 8
+      store {} addrspace(10)* %v, {} addrspace(10)* addrspace(11)* %dst, align 8
+      %err = call {} addrspace(10)* @make_error({} addrspace(10)* %box)
+      %e = addrspacecast {} addrspace(10)* %err to {} addrspace(12)*
+      call void @ijl_throw({} addrspace(12)* %e)
+      unreachable
+    }
+
+    define double @f($slot %ctx, {} addrspace(10)* %active, i1 %bad) {
+    top:
+      %slot = alloca $slot, align 8
+      %f0 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 0
+      %f1 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 1
+      %base = extractvalue $slot %ctx, 0
+      store {} addrspace(10)* %base, {} addrspace(10)** %f0, align 8
+      store {} addrspace(10)* %active, {} addrspace(10)** %f1, align 8
+      %reload = load {} addrspace(10)*, {} addrspace(10)** %f0, align 8
+      br i1 %bad, label %err, label %ok
+
+    err:
+      %heldslot = alloca $held, align 8
+      %h0 = getelementptr inbounds $held, $held* %heldslot, i64 0, i64 0
+      store {} addrspace(10)* %reload, {} addrspace(10)** %h0, align 8
+      %hc = addrspacecast $held* %heldslot to $held addrspace(11)*
+      call void @throw_holding($held addrspace(11)* %hc)
+      unreachable
+
+    ok:
+      %data = addrspacecast {} addrspace(10)* %reload to double addrspace(11)*
+      %v = load double, double addrspace(11)* %data, align 8
+      ret double %v
+    }
+
+    attributes #0 = { noreturn }
+    """
+end
+
+@testset "A Const pointer boxed into an error that a call throws" begin
+    @test !cow_site_exposes(cow_throw_box_ir(true, false))
+    @test cow_site_exposes(cow_throw_box_ir(false, false))
+    @test cow_site_exposes(cow_throw_box_ir(true, true))
 end
 
 # The check `autodiff` makes before a call of a derivative that relies on it.
