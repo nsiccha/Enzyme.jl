@@ -32,16 +32,25 @@ EnzymeRules.@easy_rule(
 
 # Differentiating logabsbeta's recursive argument swap in Reverse otherwise
 # allocates a tape per call. Keep its sign inactive and compute scalar partials.
-function _logabsbeta_partials(a, b)
+#
+# Compute them at the floating-point type of the promoted arguments, the type
+# SpecialFunctions evaluates logabsbeta at. With mixed arguments such as
+# logbeta(x::Float64, n::Int) the swap and the pole branches below would
+# otherwise return (Float64, Int), (Int, Float64) or (Float64, Float64), and
+# Forward over Reverse, which differentiates this function, cannot
+# differentiate that union (IllegalTypeAnalysisException).
+_logabsbeta_partials(a::Real, b::Real) = _logabsbeta_float_partials(map(float, promote(a, b))...)
+
+function _logabsbeta_float_partials(a::T, b::T) where {T <: Real}
     if a > b
-        db, da = _logabsbeta_partials(b, a)
+        db, da = _logabsbeta_float_partials(b, a)
         return da, db
     end
     # Preserve the branch used by SpecialFunctions at nonpositive integers,
     # including the finite continuation when both gamma poles cancel.
     if a <= 0 && isinteger(a)
         if a + b <= 0 && isinteger(b)
-            dc, db = _logabsbeta_partials(1 - a - b, b)
+            dc, db = _logabsbeta_float_partials(1 - a - b, b)
             return -dc, db - dc
         end
         return zero(a), zero(b)

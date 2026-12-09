@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward over Reverse through `logbeta` or `logabsbeta` with an integer argument, such
+  as `logbeta(x, n::Int)`, or with arguments of two floating-point types, no longer
+  raises `IllegalTypeAnalysisException`. This is the second derivative of a negative
+  binomial log density at an integer count, `logpdf(NegativeBinomial(r, p), k)`. The
+  scalar partials of the `logabsbeta` rule (repair `logbeta_partials`) had a type that
+  depended on which argument was larger, `(Float64, Int64)`, `(Int64, Float64)` or
+  `(Float64, Float64)`, and Forward mode differentiates the rule's reverse pass, where
+  it cannot differentiate that union. The partials are now computed at the
+  floating-point type of the promoted arguments, the type SpecialFunctions evaluates
+  `logabsbeta` at, and first derivatives are unchanged up to rounding in that type.
+  Repair `logbeta_mixed_type_partials`.
 - A splat of a generator into a call, such as
   `hcat((cos.((w * j) .* x) for j in 1:k)...)` where inference does not know `k`, is
   differentiated in Forward and Reverse mode. Such a splat runs as

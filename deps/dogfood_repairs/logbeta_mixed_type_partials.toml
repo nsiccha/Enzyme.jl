@@ -1,0 +1,2 @@
+summary = "Forward over Reverse through logbeta or logabsbeta with an integer or mixed-precision argument, such as logbeta(x, n::Int) in a negative binomial log density, no longer raises IllegalTypeAnalysisException: the rule's scalar partials have one concrete type"
+tests = ["test/ext/logbeta.jl"]
