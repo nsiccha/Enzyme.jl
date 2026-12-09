@@ -28,6 +28,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   of these changes only the shadow freed in a callee's augmented forward pass can reach
   it, through `Libc.malloc` and `Libc.free`.
   `Enzyme.has_dogfood_repair(:allocation_like_deallocators)` reports it.
+- Reverse through a loop nest whose inner trip count is read from a stack object
+  that lives for one iteration of the outer loop no longer overflows a heap cache and
+  aborts in `free` with `munmap_chunk(): invalid pointer`. Enzyme recreates such an
+  object in each iteration of the reverse pass instead of caching its contents, and so
+  it treated every load from it as one it could repeat anywhere. Where the inner loop's
+  values are cached, it moved the load of the trip count to the function's entry,
+  before the object is written, and sized the cache from whatever the stack held there.
+  A load from such an object now stays inside the loop that recreates it, and the cache
+  grows by each outer iteration's count, as for a triangular loop nest. The case arises
+  in C and C++ differentiated through the clang or `opt` plugin, for example a column
+  update that passes a block of pointer and length to a helper that only reads it, in
+  split mode. With the libEnzyme builds Julia 1.10 and 1.13 load, a reduced program of
+  that shape aborted with the default options; no Julia source is known to produce it.
+  libEnzyme build `2433105d` is `58f5a678`, the native dogfood tip, plus the fix.
+  `Enzyme.has_dogfood_repair(:rematerialized_loop_limit)` reports it.
 - libEnzyme build `58f5a678` is `4671688b` plus a portable form of the allocation pool for
   the C/C++ plugin. With `-enzyme-pool-allocations=caller`, the memory a derivative owns comes
   from a pool the program owns: it creates one with `__enzyme_pool_create()`, passes it to a
