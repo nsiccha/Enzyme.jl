@@ -9,7 +9,12 @@ using Enzyme, Test
 const IAP = Enzyme.Compiler
 const IAP_LLVM = IAP.LLVM
 const IAP_TYPED_POINTERS = IAP_LLVM.version() < v"17"
-const IAP_PTR = IAP_TYPED_POINTERS ? "i8*" : "ptr"
+# The getter's type as Julia and Enzyme declare it: with typed pointers a `jl_value_t***`.
+const IAP_PGCSTACK = IAP_TYPED_POINTERS ? "{}***" : "ptr"
+# A pointer into the thread's state, from the pgcstack.
+iap_ptls(pgcstack) = IAP_TYPED_POINTERS ?
+    "%ptls = getelementptr {}**, {}*** $pgcstack, i64 2" :
+    "%ptls = getelementptr i8, ptr $pgcstack, i64 16"
 # What Enzyme declares the getter to be (`src/llvm/attributes.jl`).
 const IAP_GETTER_ATTRIBUTES = "nofree nosync nounwind willreturn " *
     (IAP_LLVM.version() < v"16" ? "readnone" : "memory(none)")
@@ -18,17 +23,17 @@ const IAP_GETTER_ATTRIBUTES = "nofree nosync nounwind willreturn " *
 # it in its entry block, from where `InstCombine` moves it into that block, and `@plain` has
 # none, as `InstCombine` leaves a function whose getter nothing used.
 const IAP_MODULE = """
-declare $IAP_PTR @julia.get_pgcstack() #0
-declare void @julia.safepoint($IAP_PTR)
+declare $IAP_PGCSTACK @julia.get_pgcstack() #0
+declare void @julia.safepoint($IAP_PGCSTACK)
 declare void @callee()
 
 define private void @cold(i1 %c) {
 entry:
   br i1 %c, label %slow, label %done
 slow:
-  %pgcstack = call $IAP_PTR @julia.get_pgcstack()
-  %ptls = getelementptr i8, $IAP_PTR %pgcstack, i64 16
-  call void @julia.safepoint($IAP_PTR %ptls)
+  %pgcstack = call $IAP_PGCSTACK @julia.get_pgcstack()
+  $(iap_ptls("%pgcstack"))
+  call void @julia.safepoint($IAP_PGCSTACK %ptls)
   br label %done
 done:
   ret void
@@ -36,11 +41,11 @@ done:
 
 define private void @hot(i1 %c) {
 entry:
-  %pgcstack = call $IAP_PTR @julia.get_pgcstack()
+  %pgcstack = call $IAP_PGCSTACK @julia.get_pgcstack()
   br i1 %c, label %slow, label %done
 slow:
-  %ptls = getelementptr i8, $IAP_PTR %pgcstack, i64 16
-  call void @julia.safepoint($IAP_PTR %ptls)
+  $(iap_ptls("%pgcstack"))
+  call void @julia.safepoint($IAP_PGCSTACK %ptls)
   br label %done
 done:
   ret void
