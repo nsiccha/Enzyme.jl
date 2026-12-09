@@ -1277,12 +1277,193 @@ function fwddiff_with_return(
     end
 end
 
-function body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs)
+# A splatting call `f(x...)` that runs as `Core._apply_iterate` is differentiated
+# element by element: the rules above read the `i`th value of `x` as `x[i]`, for
+# `i` in `1:length(x)`, and its shadow from the shadow of `x` at the same index.
+# That holds for these types. Any other iterable (a `Base.Generator`, an iterator
+# from `Base.Iterators`, a `Set`, a `String`) has no such index: its values are
+# made by iterating it, a generator's by calling its closure, so they and their
+# shadows exist only once it has been iterated.
+splat_indexable(@nospecialize(T)) =
+    T <: Union{Tuple, NamedTuple, AbstractArray, Core.SimpleVector}
+
+# Such an argument is collected first, by a differentiated call of `splat_collect`
+# with the argument's own activity, and the splat then reads the collected array
+# and its shadow. The call is the splat's own iteration: `Core._apply_iterate`
+# iterates each argument once, in order, as `collect` does, so a generator's
+# closure is differentiated as the primal runs it.
+#
+# An argument whose element type inference cannot name concretely is collected
+# into a `Vector{Any}` instead. `collect` would widen its array when an element's
+# type differs from the first's, and on that copy of active values (a generator of
+# `Float64` and `Float32` values, collected in a dynamic call, also without any
+# splat) libEnzyme's type analysis aborts the process; `push!` into a
+# `Vector{Any}` differentiates where the values allow it and raises
+# `IllegalTypeAnalysisException` where they do not.
+function splat_collect(x)
+    isconcretetype(Base.@default_eltype(x)) && return collect(x)
+    values = Any[]
+    for value in x
+        push!(values, value)
+    end
+    return values
+end
+
+# The position of the primal of the `i`th splatted argument in `allargs` of the
+# generated `runtime_iterate_*` methods (see `setup_macro_wraps`).
+splat_primal_index(Width::Int, i::Int) = (Width - 1) + (i - 1) * (Width + 1) + 1
+
+# The splatted arguments of a call, by position, that are collected first.
+function splat_collected(N::Int, Width::Int, types)
+    collected = Int[]
+    for i in 1:N
+        splat_indexable(types[splat_primal_index(Width, i)]) || push!(collected, i)
+    end
+    return collected
+end
+
+# Whether a collected argument's elements are modified between the augmented
+# forward and the reverse pass: the rules cannot know who else holds an element a
+# generator made (the call may return it), so each one may be.
+function splat_collected_modbetween!(modbetween, primargs, collected)
+    for i in collected
+        modbetween[i + 1] = :(ntuple(Returns(true), Val(length($(primargs[i])))))
+    end
+    return modbetween
+end
+
+# The operands (primal, then `Width` shadows) of the `i`th splatted argument, as
+# `expr` holds them.
+function splat_operands(Width::Int, i::Int, expr)
+    p = splat_primal_index(Width, i)
+    operands = Vector{Expr}(undef, Width + 1)
+    for m in 0:Width
+        operands[m + 1] = :($expr[$(p + m)])
+    end
+    return operands
+end
+
+# Code that rebinds `allargs` so that each collected argument's primal and shadows
+# are the collected array and its shadows. `sources[k]` is the expression whose
+# value is the result for `collected[k]`: the primal, the `Width` shadows and, in
+# Reverse, the tape of the collecting call. Returns the code and the variable each
+# result is bound to.
+function splat_collect_exprs(N::Int, Width::Int, collected, sources)
+    exprs = Expr[]
+    results = Symbol[]
+    entries = Vector{Expr}(undef, (Width - 1) + N * (Width + 1))
+    for j in eachindex(entries)
+        entries[j] = :(allargs[$j])
+    end
+    for (k, i) in enumerate(collected)
+        p = splat_primal_index(Width, i)
+        res = Symbol("collected_", i)
+        push!(exprs, :($res = $(sources[k])))
+        for m in 0:Width
+            entries[p + m] = :($res[$(m + 1)])
+        end
+        push!(results, res)
+    end
+    isempty(collected) || push!(exprs, :(allargs = ($(entries...),)))
+    return exprs, results
+end
+
+# The collecting call of a splatted argument, in each mode: `splat_collect` with a
+# constant callee (`false`) and the argument with the activity the splat gave it.
+# Reverse uses the tape the augmented forward call returned, and accumulates into
+# the argument's shadows what the splat accumulated into the collected array's. An
+# inactive argument is collected without a derivative: the splat reads its values
+# as `Const`, and its shadows are never read.
+struct SplatCollectFwd{Act, RuntimeActivity, StrongZero, Width} end
+struct SplatCollectAugfwd{Act, RuntimeActivity, StrongZero, Width, MB, CalleeAtomicAdd} end
+struct SplatCollectRev{Act, RuntimeActivity, StrongZero, Width, MB, CalleeAtomicAdd, T}
+    tape::T
+end
+@inline SplatCollectRev{Act, RuntimeActivity, StrongZero, Width, MB, CalleeAtomicAdd}(
+    tape::T,
+) where {Act, RuntimeActivity, StrongZero, Width, MB, CalleeAtomicAdd, T} =
+    SplatCollectRev{Act, RuntimeActivity, StrongZero, Width, MB, CalleeAtomicAdd, T}(tape)
+
+@inline function (::SplatCollectFwd{Act, RuntimeActivity, StrongZero, Width})(
+        prim,
+        shadows::Vararg{Any, Width},
+    ) where {Act, RuntimeActivity, StrongZero, Width}
+    if !is_active_arg(Act)
+        collected = splat_collect(prim)
+        return (collected, ntuple(Returns(collected), Val(Width))...)
+    end
+    return values(
+        runtime_generic_fwd(
+            Val{(false, Act)},
+            Val(RuntimeActivity),
+            Val(StrongZero),
+            Val(Width),
+            Val(AnyArray(1 + Width)),
+            splat_collect,
+            nothing,
+            ntuple(Returns(nothing), Val(Width - 1))...,
+            prim,
+            shadows...,
+        )
+    )
+end
+
+@inline function (::SplatCollectAugfwd{Act, RuntimeActivity, StrongZero, Width, MB, CalleeAtomicAdd})(
+        prim,
+        shadows::Vararg{Any, Width},
+    ) where {Act, RuntimeActivity, StrongZero, Width, MB, CalleeAtomicAdd}
+    if !is_active_arg(Act)
+        collected = splat_collect(prim)
+        return (collected, ntuple(Returns(collected), Val(Width))..., nothing)
+    end
+    return values(
+        runtime_generic_augfwd(
+            Val{(false, Act)},
+            Val(RuntimeActivity),
+            Val(StrongZero),
+            Val(Width),
+            Val(MB),
+            Val(CalleeAtomicAdd),
+            Val(AnyArray(2 + Width)),
+            splat_collect,
+            nothing,
+            ntuple(Returns(nothing), Val(Width - 1))...,
+            prim,
+            shadows...,
+        )
+    )
+end
+
+@inline function (r::SplatCollectRev{Act, RuntimeActivity, StrongZero, Width, MB, CalleeAtomicAdd})(
+        prim,
+        shadows::Vararg{Any, Width},
+    ) where {Act, RuntimeActivity, StrongZero, Width, MB, CalleeAtomicAdd}
+    is_active_arg(Act) || return nothing
+    runtime_generic_rev(
+        Val{(false, Act)},
+        Val(RuntimeActivity),
+        Val(StrongZero),
+        Val(Width),
+        Val(MB),
+        Val(CalleeAtomicAdd),
+        Val(false),
+        r.tape,
+        splat_collect,
+        nothing,
+        ntuple(Returns(nothing), Val(Width - 1))...,
+        prim,
+        shadows...,
+    )
+    return nothing
+end
+
+function body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs; collect_exprs = Expr[])
     wrappedexexpand = Vector{Expr}(undef, N)
     for i in 1:N
         @inbounds wrappedexexpand[i] = :($(wrapped[i])...)
     end
     return quote
+        $(collect_exprs...)
         $(active_refs...)
         args = ($(wrappedexexpand...),)
         tt′ = Enzyme.vaTypeof(args...)
@@ -1337,7 +1518,14 @@ end
     N = div(length(allargs) + 2, Width + 1) - 1
     _, _, primtypes, _, _, wrapped, _, _, active_refs, dfns =
         setup_macro_wraps(true, N, Width, :allargs, true) #=iterate=#
-    return body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs)
+    collected = splat_collected(N, Width, allargs)
+    sources = Vector{Expr}(undef, length(collected))
+    for (k, i) in enumerate(collected)
+        callee = SplatCollectFwd{ActivityTup[i + 1], RuntimeActivity, StrongZero, Width}()
+        sources[k] = Expr(:call, callee, splat_operands(Width, i, :allargs)...)
+    end
+    collect_exprs, _ = splat_collect_exprs(N, Width, collected, sources)
+    return body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs; collect_exprs)
 end
 
 @generated function primal_tuple(args::Vararg{Annotation, Nargs}) where {Nargs}
@@ -1566,7 +1754,16 @@ function augfwd_with_return(
     end
 end
 
-function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, active_refs)
+function body_runtime_iterate_augfwd(
+        N,
+        Width,
+        modbetween,
+        wrapped,
+        primtypes,
+        active_refs;
+        collect_exprs = Expr[],
+        collect_results = Symbol[],
+    )
     wrappedexexpand = Vector{Expr}(undef, N)
     for i in 1:N
         @inbounds wrappedexexpand[i] = :($(wrapped[i])...)
@@ -1576,7 +1773,15 @@ function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, a
         results[i] = :(tmpvals[$i])
     end
     copyshadows = fill(:(module_lookup_aug_shadow(copied)), Width)
+    # The reverse pass reads each collected argument's array, shadows and tape
+    # (`splat_collect_exprs`) back from the third entry of the tape.
+    tapetail = if isempty(collect_results)
+        Symbol[:refs]
+    else
+        Any[:refs, :(($(collect_results...),))]
+    end
     return quote
+        $(collect_exprs...)
         refs = Base.RefValue[]
         $(active_refs...)
         args = ($(wrappedexexpand...),)
@@ -1585,7 +1790,7 @@ function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, a
         if f isa ConstantDeepcopy
             copied = Base.deepcopy(args[1].val)
             tape = Tape{Nothing, Nothing, typeof(copied)}(nothing, nothing)
-            return ReturnType((copied, $(copyshadows...), (tape, refs)))
+            return ReturnType((copied, $(copyshadows...), (tape, $(tapetail...))))
         end
         FT = Core.Typeof(f)
         tmpvals = augfwd_with_return(
@@ -1602,7 +1807,7 @@ function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, a
             df,
             args...,
         )::ReturnType
-        ReturnType(($(results...), (tmpvals[$(Width + 2)], refs)))
+        ReturnType(($(results...), (tmpvals[$(Width + 2)], $(tapetail...))))
     end
 end
 
@@ -1643,15 +1848,27 @@ end
         allargs...,
     ) where {ActivityTup, RuntimeActivity, StrongZero, MB, CalleeAtomicAdd, Width, ReturnType, F, DF}
     N = div(length(allargs) + 2, Width + 1) - 1
-    _, _, primtypes, _, _, wrapped, _, modbetween, active_refs, dfns =
+    primargs, _, primtypes, _, _, wrapped, _, modbetween, active_refs, dfns =
         setup_macro_wraps(false, N, Width, :allargs, true) #=iterate=#
+    collected = splat_collected(N, Width, allargs)
+    splat_collected_modbetween!(modbetween, primargs, collected)
+    sources = Vector{Expr}(undef, length(collected))
+    for (k, i) in enumerate(collected)
+        callee = SplatCollectAugfwd{
+            ActivityTup[i + 1], RuntimeActivity, StrongZero, Width, (MB[1], MB[i + 1]), CalleeAtomicAdd,
+        }()
+        sources[k] = Expr(:call, callee, splat_operands(Width, i, :allargs)...)
+    end
+    collect_exprs, collect_results = splat_collect_exprs(N, Width, collected, sources)
     return body_runtime_iterate_augfwd(
         N,
         Width,
         modbetween,
         wrapped,
         primtypes,
-        active_refs,
+        active_refs;
+        collect_exprs,
+        collect_results,
     )
 end
 
@@ -1870,7 +2087,9 @@ function body_runtime_iterate_rev(
         wrapped,
         primargs,
         shadowargs,
-        active_refs,
+        active_refs;
+        collect_exprs = Expr[],
+        uncollect_exprs = Expr[],
     )
     shadow_ret = nothing
     if Width == 1
@@ -1900,6 +2119,7 @@ function body_runtime_iterate_rev(
     end
     return quote
         (tape0, refs) = tape
+        $(collect_exprs...)
         $(active_refs...)
         args = ($(wrappedexexpand...),)
         tt′ = Enzyme.vaTypeof(args...)
@@ -1922,6 +2142,7 @@ function body_runtime_iterate_rev(
             ($(shadowsplat...),),
             args...,
         )
+        $(uncollect_exprs...)
         return nothing
     end
 end
@@ -1978,6 +2199,29 @@ end
     N = div(length(allargs) + 2, Width + 1) - 1
     primargs, _, primtypes, _, _, wrapped, batchshadowargs, modbetween, active_refs, dfns =
         setup_macro_wraps(false, N, Width, :allargs, true; reverse = true) #=iterate=#
+    collected = splat_collected(N, Width, allargs)
+    splat_collected_modbetween!(modbetween, primargs, collected)
+    # The augmented forward pass collected these arguments and kept the results on
+    # the tape: the splat is reversed into the collected arrays' shadows, then each
+    # collecting call into the argument's own, last collected first.
+    sources = Vector{Expr}(undef, length(collected))
+    for k in eachindex(collected)
+        sources[k] = :(tape[3][$k])
+    end
+    collect_exprs, collect_results = splat_collect_exprs(N, Width, collected, sources)
+    isempty(collected) || pushfirst!(collect_exprs, :(uncollected = allargs))
+    uncollect_exprs = Vector{Expr}(undef, length(collected))
+    for k in eachindex(collected)
+        i = collected[k]
+        callee = SplatCollectRev{
+            ActivityTup[i + 1], RuntimeActivity, StrongZero, Width, (MB[1], MB[i + 1]), CalleeAtomicAdd,
+        }
+        uncollect_exprs[length(collected) + 1 - k] = Expr(
+            :call,
+            Expr(:call, callee, :($(collect_results[k])[$(Width + 2)])),
+            splat_operands(Width, i, :uncollected)...,
+        )
+    end
     return body_runtime_iterate_rev(
         N,
         Width,
@@ -1985,7 +2229,9 @@ end
         wrapped,
         primargs,
         batchshadowargs,
-        active_refs,
+        active_refs;
+        collect_exprs,
+        uncollect_exprs,
     )
 end
 
