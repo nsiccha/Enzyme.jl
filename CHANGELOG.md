@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The first Reverse gradient of a function whose argument, passed by value, is a large
+  tuple or struct with fields of several types no longer grows to tens of gigabytes while
+  libEnzyme analyses its types. Enzyme copies such an argument into a stack slot with its
+  full type layout, and the optimizer splits the copy into one store per field, each
+  through its own `getelementptr`. Dogfood keeps type layouts past libEnzyme's 500-byte
+  inference limit (`explicit_type_layouts`), and each of those `getelementptr`s took a
+  copy of the rest of the layout, so memory grew with the square of the argument's size:
+  a 28.8 KB tuple stored as 3,601 fields (a layout of 85,252 entries) reached a 12 GiB
+  limit after 22 minutes on Julia 1.13.1, where registered Enzyme 0.13.221 runs the same
+  tests at 3.0 GB. libEnzyme build `3d30036c` is `36e4c343` plus the change: a
+  `getelementptr` into a layout that runs past 500 bytes takes only the bytes its loads,
+  stores and constant-length memory copies reach, and any other use keeps the rest of the
+  layout. The same tests then pass at 3.8 GB.
+  `Enzyme.has_dogfood_repair(:field_gep_extent)` reports it.
 - Static Reverse through the clang or `opt` plugin of C++ that factors a matrix with
   Eigen's `LLT` (Eigen 5.0.1, `Eigen::LLT<Eigen::MatrixXd>`) now compiles, and the
   gradient of `log det(A)/2` is `inv(A)/2` (its lower triangle, off-diagonal entries
