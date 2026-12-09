@@ -1,0 +1,2 @@
+summary = "Reverse keeps taking from the pool a cache of Julia references whose allocation LLVM copied for each path into it and merged again, which had lost libEnzyme's cache tag"
+tests = ["test/tracked_tape_pool.jl"]
