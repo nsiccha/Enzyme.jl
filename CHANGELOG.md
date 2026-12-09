@@ -7,6 +7,41 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse through the clang or `opt` plugin of C++ that factors a matrix with
+  Eigen's `LLT` (Eigen 5.0.1, `Eigen::LLT<Eigen::MatrixXd>`) now compiles, and the
+  gradient of `log det(A)/2` is `inv(A)/2` (its lower triangle, off-diagonal entries
+  doubled), at sizes that take the unblocked factorization and the blocked one. It
+  stopped with `Cannot deduce type of integer`, and with `-enzyme-loose-types=1` the
+  derivative crashed. libEnzyme had three defects there:
+  - The reverse remakes, before the reverse of each iteration, a stack object that
+    lives for one iteration of a loop (a C++ temporary: here the `Block` objects
+    `llt_inplace::unblocked` makes for each column), and replays the stores into its
+    shadow. It asked type analysis whether each store was of a float, and stopped where
+    nothing typed the memory: a field written only with the constant 0. A store of zero
+    is now replayed without a type, since zero is the shadow of a null pointer and of an
+    integer, and a float's zero adjoint.
+  - Vectorized code takes the absolute value of a double on its bits,
+    `x & 0x7FFFFFFFFFFFFFFF`, as Eigen's packet `abs` does in the L1 norm
+    `LLT::compute` takes. An `and` that clears only the sign bit of a float, and whose
+    result is used as that float, is now typed and differentiated as `fabs`; the reverse
+    stopped there with `cannot handle unknown binary operator`. A double's bits masked
+    this way and used as an integer stay an integer.
+  - A split reverse (the reverse of a call whose arguments are overwritten after it, or a
+    `ReverseSplit` thunk) first replays the primal code to recompute the values it needs.
+    It dropped from that replay the stores into an object the reverse remakes in a loop,
+    also where the replay itself reads the object: Eigen's column division read the
+    column pointer from an unwritten `Block`, and the derivative indexed the column's
+    shadow with garbage and crashed. Upstream Enzyme had already fixed this in
+    EnzymeAD/Enzyme #3969 and #3970, merged on 6 December 2026 (the dogfood line is
+    based on upstream as of 4 December): where the replay reads such an object, it keeps
+    the stores into it, and the object itself if it is made inside the loop. Both are
+    backported unchanged.
+  Julia gives Enzyme an absolute value as `llvm.fabs`, not as a mask. The other two
+  defects are in code Julia derivatives share, but no Julia program was measured to
+  reach them. libEnzyme build `a3d684b9` is `f413cd6f`, the native dogfood line, plus one
+  commit that holds the first two changes, the two upstream commits and a test.
+  `Enzyme.has_dogfood_repair(:integer_sign_mask_fabs)` and
+  `Enzyme.has_dogfood_repair(:per_iteration_block_rematerialization)` report them.
 - C and C++ code differentiated through libEnzyme's clang or `opt` plugin can take its
   temporary arrays from its own allocator and give each block back inside the
   differentiated code, such as a workspace with free lists that a loop takes from and
