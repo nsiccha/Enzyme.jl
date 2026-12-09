@@ -19,7 +19,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   workspace block per shadow, a free list keeping size class and link in one word
   stopped with `Illegal updateAnalysis`, and an `enzyme_const` workspace kept in a
   context passed to functions with custom rules stopped with `Mismatched activity`.
-  libEnzyme build `40f25cfa` is `58f5a678` plus the change. It makes the registered
+  libEnzyme build `f413cd6f` is `8a4cb8fc` plus the change. It makes the registered
   deallocator the program's free whatever argument takes the block, frees every shadow
   with the same deallocator and arguments (also in a callee's augmented forward pass),
   keeps allocator and deallocator bodies out of type analysis, and follows the
