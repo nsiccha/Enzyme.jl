@@ -447,10 +447,10 @@ function ttp_pool_calls(ir::String)
     end
 end
 
-# A release of an object of unknown origin, loaded from `%slots`, which reaches the release
-# through a phi of two edges. With `cast`, one edge passes the object itself and the other a
-# pointer into it, so erasing that pointer queues the object a second time; without, both edges
-# pass the object itself.
+# A release of an object of unknown origin, loaded from what `@slots` returns, which reaches the
+# release through a phi of two edges. With `cast`, one edge passes the object itself and the
+# other a pointer into it, so erasing that pointer queues the object a second time; without, both
+# edges pass the object itself.
 function ttp_lookup_module(; cast = false)
     slot = ttp_pointer(TTP_OBJECT)
     into = cast ? "%into = getelementptr i8, $TTP_OBJECT %held, i64 0" : ""
@@ -462,9 +462,11 @@ function ttp_lookup_module(; cast = false)
     end
     return """
     $TTP_DECLARATIONS
+    declare $slot @slots()
 
-    define void @sweep($slot %slots, i1 %c) {
+    define void @sweep(i1 %c) {
     entry:
+      %slots = call $slot @slots()
       %held = load $TTP_OBJECT, $slot %slots
       $into
       br i1 %c, label %left, label %right
@@ -504,7 +506,11 @@ end
     # and the second visit read the operands of an instruction already erased.
     for cast in (false, true)
         kept = ttp_kept_lookups(ttp_lookup_module(; cast))
-        @test kept == [TTP.LLVM.API.LLVMBr, TTP.LLVM.API.LLVMBr, TTP.LLVM.API.LLVMBr, TTP.LLVM.API.LLVMRet]
+        # What is left: the call that gave the slot, which may have effects, and the branches.
+        @test kept == [
+            TTP.LLVM.API.LLVMCall, TTP.LLVM.API.LLVMBr, TTP.LLVM.API.LLVMBr,
+            TTP.LLVM.API.LLVMBr, TTP.LLVM.API.LLVMRet,
+        ]
     end
 end
 
