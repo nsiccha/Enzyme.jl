@@ -7,6 +7,42 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse through the clang or `opt` plugin of C or C++ no longer copies into the
+  tape an array that a callee reads, in two shapes where nothing can overwrite it; the
+  reverse pass reads the array again. Both occur in the delay convolution of
+  ReactiveKernels' emitted EpiNow2 gradient (`rk_epinow2_lp_reports`), whose two operands
+  went into a ragged cache of 16 bytes per step.
+  - A view received by value. clang passes a C++ struct such as an `array<double>` view as
+    a read-only `byval` copy once the arguments no longer fit in registers, and loads its
+    data pointer without a TBAA tag. Linking the callee's new output block into the
+    context's owner list then counted as possibly overwriting what the callee read through
+    that pointer. Nothing writes such a copy during the call (`readonly`, and either
+    `noalias`, or `byval` and not captured), so its data pointer now counts as one the
+    callee received.
+  - An array passed straight to a callee as a pointer argument, followed by a store of a
+    number with a TBAA tag, such as the `int` status a wrapper stores through an output
+    pointer. The TBAA rule of `view_data_reread` covered only reads through loaded
+    pointers. libEnzyme now collects the tags with which the callee reads through the
+    argument: loads of numbers only, also through direct calls whose bodies it can read.
+    The store overwrites the array only if one of those tags may alias its own. Julia
+    code goes through the same analysis.
+
+  In ReactiveKernels 0.1.598's EpiNow2 module, the augmented `rk_epinow2_lp_reports` now
+  makes 6 pool allocations and 5 stores of a `double` instead of 7 and 7. Those are the
+  counts of a version of it that links its output block only after its loops. A minimal
+  reproducer of the convolution keeps no copy and gives the same gradient bitwise. Its
+  variant with later calls (`-DRK_CALLS`) still keeps its copies: a later call there writes
+  through the constant address `inttoptr (i64 -8 to ptr)` on a path that neither a
+  `noundef` length nor the branches the rule reads rule out, and that still counts as a
+  write to any memory.
+
+  libEnzyme build `f108f1ee` is `528cc75e`, the native dogfood tip, plus the fix.
+  `Enzyme.has_dogfood_repair(:byval_view_reread)` and
+  `Enzyme.has_dogfood_repair(:tagged_argument_reread)` report it. The libEnzyme tests
+  `test/Enzyme/ReverseMode/cache-fresh-array-byval-view.ll`,
+  `cache-fresh-array-byval-view-captured.ll`, `cache-tbaa-later-store-callee-argument.ll`,
+  `cache-tbaa-later-store-callee-untagged.ll`, `cache-tbaa-later-store-after-callee.ll` and
+  `cache-tbaa-later-store-after-callee-char.ll` cover it.
 - Static Reverse through the clang or `opt` plugin on a 32-bit target such as wasm32 no
   longer copies a constant matrix that x86-64 rereads under the `view_data_reread` rules
   below, when the later writes go into arrays that calls return through a stack slot. clang
