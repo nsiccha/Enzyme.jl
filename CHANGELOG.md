@@ -16,7 +16,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   copy of the rest of the layout, so memory grew with the square of the argument's size:
   a 28.8 KB tuple stored as 3,601 fields (a layout of 85,252 entries) reached a 12 GiB
   limit after 22 minutes on Julia 1.13.1, where registered Enzyme 0.13.221 runs the same
-  tests at 3.0 GB. libEnzyme build `3d30036c` is `36e4c343` plus the change: a
+  tests at 3.0 GB. libEnzyme build `84ead717` is `49e1ca7a` plus the change: a
   `getelementptr` into a layout that runs past 500 bytes takes only the bytes its loads,
   stores and constant-length memory copies reach, and any other use keeps the rest of the
   layout. The same tests then pass at 3.8 GB.
