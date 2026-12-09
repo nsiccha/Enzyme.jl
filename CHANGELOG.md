@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse through the clang or `opt` plugin of C or C++ that reads an array element
+  only past a loop's first iteration no longer stops with `Illegal updateAnalysis` when the
+  array sits behind a header in the same allocation. For a loop index whose trip count is not
+  a constant, type analysis typed an address computed from the index at the index's start
+  value alone. A branch inside the loop can rule that value out: in a loop from `i = 1`,
+  `if (i > 1) out[i - 2]` with `out = block + 16` folds to `block + 8 * i`, which at `i = 1`
+  is `block + 8`, the header's second pointer, and that conflicted with the `double` read
+  there. Type analysis now keeps only the index values the branches guarding the address
+  allow. If they allow none, it takes the first later value of the induction they allow, and
+  if there is none up to `-enzyme-max-int-offset` (100), it leaves the offset unknown. An
+  address in its loop's header, or whose index is not an induction of a loop that contains
+  it, is typed as before. A minimal program of this shape gives the exact gradient with the
+  fix; before, the pass exited 1. Julia code goes through the same type analysis, in which
+  only such a guarded address is typed differently.
+  libEnzyme build `2011d7dd` is `36e4c343`, the native dogfood tip, plus the fix.
+  `Enzyme.has_dogfood_repair(:guarded_induction_offsets)` reports it. The libEnzyme test
+  `test/TypeAnalysis/guarded_induction_offset.ll` covers it.
 - Static Reverse through the clang or `opt` plugin no longer copies a constant matrix
   that a callee reads through a pointer it loads from an argument after a call. An
   example is `const double* a = m.data` in a non-inlined
