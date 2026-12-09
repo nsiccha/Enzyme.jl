@@ -7,6 +7,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A splat of a generator into a call, such as
+  `hcat((cos.((w * j) .* x) for j in 1:k)...)` where inference does not know `k`, is
+  differentiated in Forward and Reverse mode. Such a splat runs as
+  `Core._apply_iterate`, which Enzyme differentiates at run time by reading each
+  splatted argument by index. A generator has no index: it raised
+  `MethodError: no method matching getindex(::Base.Generator, ::Int64)`, and a generator
+  whose closure captures only arrays silently got a zero Reverse gradient. Such an
+  argument is now collected in a differentiated call first, so its closure is
+  differentiated as the primal runs it. The same holds for the other iterables without
+  an index (`Iterators.map`, `zip`, `Iterators.filter`) and for numbers splatted where
+  inference does not know their type, which raised `MethodError` for `iterate(::Const)`.
+  Splatted tuples, named tuples and arrays are differentiated as before. A generator
+  of values of different types (`Float64` and `Float32`) still cannot be differentiated:
+  it raises `IllegalTypeAnalysisException`, as collecting it does without a splat.
+  Repair `splat_iterables`.
 - Static Reverse through the clang or `opt` plugin of C or C++ that reads an array element
   only past a loop's first iteration no longer stops with `Illegal updateAnalysis` when the
   array sits behind a header in the same allocation. For a loop index whose trip count is not
