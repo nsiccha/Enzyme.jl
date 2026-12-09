@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse derivatives through a loop nest no longer crash in the garbage collector
+  when the outer loop's trip count is known only when it exits and the cache holds
+  Julia references, such as the tapes of dynamically dispatched calls. Where an inner
+  loop's trip count changes from one outer iteration to the next, the cache has a level
+  for each loop, and the outer level holds the inner loop's caches, one written in each
+  outer iteration. libEnzyme reserves that outer level where the loop is entered and
+  asks for zeroed memory only for the innermost level. It does so for the iterations
+  the exits bound, such as a counted loop that can return early (since dogfood
+  `be54ef98`, libEnzyme `fb66e8f3`). Since dogfood `3cf0c81e` (libEnzyme `710a638b`)
+  it also does so for sixteen iterations of a loop whose exits have no computable
+  bound, such as a convergence loop. A cache of Julia references is a Julia object at
+  every level, so the outer level's slots for iterations not yet run held whatever the
+  allocator left there. The first collection in the forward pass followed them: on
+  Julia 1.10, a segmentation fault in `gc_mark_obj8` or `GC error (probable
+  corruption)`. Enzyme now initializes every reference slot of a cache it allocates as
+  a Julia object, whether or not libEnzyme asks for zeroed memory.
+  `Enzyme.has_dogfood_repair(:cache_reference_slots_init)` reports it.
 - Static Reverse through the clang or `opt` plugin of C or C++ that frees a pointer merged
   from two heap allocations no longer frees, in the forward pass, memory the reverse pass
   still reads. At `-O2`, jump threading can put one `malloc` on two paths, so the function

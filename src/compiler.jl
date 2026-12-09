@@ -3441,12 +3441,12 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
                 zero_allocation(B, TT, LLVMType, obj, AlignedSize, Size, false, true),
             ) #=ZeroAll=#
         elseif any_jltypes(LLVMType)
-            # libEnzyme did not ask for this cache to be zeroed, but it is a Julia object that
-            # holds references: until each slot is written, a collection would follow whatever
-            # the allocator left there. libEnzyme makes such a request where a loop is entered
-            # for the outer levels of a nested loop's cache, whose slots point to the caches of
-            # the inner loop: it reserves the iterations it expects, and the slots of the
-            # iterations that have not run yet stay unwritten (repair
+            # libEnzyme did not ask for zeroed memory, but this is a Julia object that holds
+            # references: a collection before every slot is written would follow whatever the
+            # allocator left there. libEnzyme allocates such a cache where a loop whose trip
+            # count is known only at its exit is entered: it reserves the iterations it
+            # expects and zeroes only the innermost level. An outer level holds the inner
+            # loop's caches, one written in each iteration as the loop runs (repair
             # `cache_reference_slots_init`).
             zero_allocation(B, TT, LLVMType, obj, AlignedSize, Size, false, true)
         end
