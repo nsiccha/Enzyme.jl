@@ -1,0 +1,2 @@
+summary = "C/C++ plugin on a 32-bit target such as wasm32: a callee that reads a constant array through a loaded pointer also rereads it, instead of copying it, when the later writes go into arrays that calls after it returned through an sret stack slot, as clang returns a { ptr, i64 } there, in a later call's body or in the caller"
+libenzyme_build = "528cc75eab79e6e921e494dc0f886ebbde19f94b"

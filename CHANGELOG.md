@@ -20,7 +20,67 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `getelementptr` into a layout that runs past 500 bytes takes only the bytes its loads,
   stores and constant-length memory copies reach, and any other use keeps the rest of the
   layout. The same tests then pass at 3.8 GB.
-  `Enzyme.has_dogfood_repair(:field_gep_extent)` reports it.
+  `Enzyme.has_dogfood_repair(:field_gep_extent)` reports it. `49e1ca7a` is `528cc75e`, the
+  build of the `view_data_reread_sret` entry below, plus a native repair for static Reverse
+  through the C++ plugin, which types copies of records at a run-time offset and a `memset`
+  past a declared record pointer; that repair reaches Julia with this build.
+- Static Reverse through the clang or `opt` plugin on a 32-bit target such as wasm32 no
+  longer copies a constant matrix that x86-64 rereads under the `view_data_reread` rules
+  below, when the later writes go into arrays that calls return through a stack slot. clang
+  returns a C++ `{ ptr, i64 }` array by value on x86-64, but on wasm32 through an `sret` slot
+  that the caller then loads the data pointer from, and those rules counted a later call's
+  array as new memory only when it came back by value. A pointer loaded from a stack slot now
+  counts as new memory when the slot's field only ever holds null or memory allocated during
+  its function's call: every write into it is a call returning such memory through the slot
+  as its `sret` result, a store of such a pointer, a zero `memset` or a copy of another such
+  field, and the slot's address goes nowhere else. That suffices inside a later call's body;
+  in the caller after the call, every call that puts memory into the slot must also come
+  after it, and the call must be outside loops. A slot Enzyme moved to the heap, as it does
+  in a function it differentiates as a callee, still counts as a slot. In ReactiveKernels'
+  EpiNow2 sampler gradient (0.1.598, `__restrict` outputs) exported to wasm32-wasip1, the
+  augmented `rk_cpp::matrix_vector` calls `malloc` once and makes 4 cache stores of a
+  `double`, as on x86-64, instead of 18 and 17, and the module allocates 8 caches instead
+  of 25. Its gradients at the reporter's three points (t = 100, 230 and 761) are
+  bit-identical to those of `2011d7dd`, and in Node the gradient at t = 761 takes 14.7 ms
+  instead of 30.0 ms. The change leaves x86-64 output unchanged. Julia returns structs
+  through `sret` slots too, so Julia modules go through the same rule; Julia's cache,
+  struct-return and registry tests and the canaries give the same results as with
+  `2011d7dd` on Julia 1.10, 1.12 and 1.13.
+  `Enzyme.has_dogfood_repair(:view_data_reread_sret)` reports the build. libEnzyme build
+  `528cc75e` is `9423ee9f`, the native dogfood tip, plus the change. `9423ee9f` is
+  `2011d7dd` plus a native-only repair without a Julia name, which checks a packed ragged
+  cache's old capacity on its own before growing it; it reaches Julia with this build. The
+  libEnzyme tests
+  `test/Enzyme/ReverseMode/cache-fresh-array-later-helper-sret.ll`,
+  `cache-fresh-array-later-sret-slot.ll` and `cache-fresh-array-later-sret-slot-callee.ll`
+  cover it; in `cache-fresh-array-later-helper-sret-view.ll` (a helper fills the slot with a
+  pointer it received) and `cache-fresh-array-earlier-sret-slot-view.ll` and its `-callee`
+  variant (the slot was filled before the call) the copy stays.
+- Forward over Reverse through `logbeta` or `logabsbeta` with an integer argument, such
+  as `logbeta(x, n::Int)`, or with arguments of two floating-point types, no longer
+  raises `IllegalTypeAnalysisException`. This is the second derivative of a negative
+  binomial log density at an integer count, `logpdf(NegativeBinomial(r, p), k)`. The
+  scalar partials of the `logabsbeta` rule (repair `logbeta_partials`) had a type that
+  depended on which argument was larger, `(Float64, Int64)`, `(Int64, Float64)` or
+  `(Float64, Float64)`, and Forward mode differentiates the rule's reverse pass, where
+  it cannot differentiate that union. The partials are now computed at the
+  floating-point type of the promoted arguments, the type SpecialFunctions evaluates
+  `logabsbeta` at, and first derivatives are unchanged up to rounding in that type.
+  Repair `logbeta_mixed_type_partials`.
+- Reverse through a splat of an array into a call, `f(v...)` where inference does not know
+  the length of `v`, now gives the right gradient when the primal changes `v` after the
+  call. Before, it gave a wrong gradient without an error: `r = *(v...); v .= 0` gave zero,
+  and so did a callee that writes `v` during the call.
+  Such a splat runs as `Core._apply_iterate`, which Enzyme differentiates at run time. Its
+  reverse pass calls the callee's adjoint with the splatted elements again, and it read
+  them from `v` as it found `v` then. The augmented forward pass now keeps the elements it
+  passed, with their shadows, for the reverse pass, for every splatted argument but a
+  tuple, a named tuple or a `Core.SimpleVector`, whose elements cannot change. It keeps
+  them whatever the call's `ModifiedBetween` says, which covers only writes after the call,
+  not the callee's own. The rules also gave the elements of each splatted argument the
+  `ModifiedBetween` entry of the operand before it, the function's for the first argument,
+  so a callee could skip caching what it reads through an element that the primal changes
+  later. Forward mode was not affected. Repair `splat_overwritten_arguments`.
 - A splat of a generator into a call, such as
   `hcat((cos.((w * j) .* x) for j in 1:k)...)` where inference does not know `k`, is
   differentiated in Forward and Reverse mode. Such a splat runs as
