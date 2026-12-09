@@ -1,3 +1,3 @@
-summary = "on Julia 1.10, Reverse and Forward through an Array whose element type has several layouts, such as the Vector{AbstractFloat} of Float64 and Float32 boxes that a dynamic collect of a mixed generator widens to, give the derivative instead of aborting the process in type analysis: the elements' loads and stores are marked opaque, and a Float64 that LLVM stores as two integer halves is stored whole again"
+summary = "on Julia 1.10, Reverse and Forward through an Array whose element type has several layouts, such as the Vector{AbstractFloat} of Float64 and Float32 boxes that a dynamic collect of a mixed generator widens to, give the derivative instead of aborting the process in type analysis: the elements' loads and stores are marked opaque, and a Float64 that LLVM stores as two integer halves is stored whole again; a splat of such a generator is collected with collect and gives the derivative instead of raising IllegalTypeAnalysisException"
 libenzyme_build = "c423e860eed0bc541955463fc6ded3b81cd82660"
-tests = ["test/mixed_float_collect.jl"]
+tests = ["test/mixed_float_collect.jl", "test/splat_iterables.jl"]

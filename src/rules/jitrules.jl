@@ -1296,21 +1296,13 @@ splat_indexable(@nospecialize(T)) =
 # iterates each argument once, in order, as `collect` does, so a generator's
 # closure is differentiated as the primal runs it.
 #
-# An argument whose element type inference cannot name concretely is collected
-# into a `Vector{Any}` instead. `collect` would widen its array when an element's
-# type differs from the first's, and on that copy of active values (a generator of
-# `Float64` and `Float32` values, collected in a dynamic call, also without any
-# splat) libEnzyme's type analysis aborts the process; `push!` into a
-# `Vector{Any}` differentiates where the values allow it and raises
-# `IllegalTypeAnalysisException` where they do not.
-function splat_collect(x)
-    isconcretetype(Base.@default_eltype(x)) && return collect(x)
-    values = Any[]
-    for value in x
-        push!(values, value)
-    end
-    return values
-end
+# `collect` also serves an argument whose element type inference cannot name
+# concretely. It widens its array when an element's type differs from the first's,
+# as for a generator of `Float64` and `Float32` values, which it collects into a
+# `Vector{AbstractFloat}`; Enzyme differentiates that copy (repair
+# `boxed_array_elements`). A `Vector{Any}` filled by `push!` raised
+# `IllegalTypeAnalysisException` for that generator.
+splat_collect(x) = collect(x)
 
 # The position of the primal of the `i`th splatted argument in `allargs` of the
 # generated `runtime_iterate_*` methods (see `setup_macro_wraps`).
