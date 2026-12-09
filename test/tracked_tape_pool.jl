@@ -879,3 +879,85 @@ end
         TTP.tracked_tape_pool_limit!(previous)
     end
 end
+
+# A cache whose allocation LLVM copied for each path into it and merged again: jump threading
+# copies a block that allocates a cache for each of its predecessors, and SimplifyCFG hoists
+# the copies back into one allocation. LLVM keeps only the metadata kinds it knows on what it
+# merges, so libEnzyme's `!enzyme_cache_alloc` tag goes, and with it the cache's pooling: a
+# warm gradient of a nested plate allocated the cache on every call (snag
+# `nested-plate-rev-0d06e4bd`).
+function ttp_copied_module()
+    task = ttp_pointer(ttp_pointer("{}"))
+    alloc = "call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($task %task, i64 %bytes, $TTP_OBJECT %tag), !enzyme_cache_alloc !0"
+    return """
+    declare $TTP_OBJECT @julia.gc_alloc_obj($task, i64, $TTP_OBJECT)
+    declare void @julia.enzyme.tracked_tape_free($TTP_OBJECT)
+
+    define void @sweep($task %task, i64 %bytes, $TTP_OBJECT %tag, i1 %c) {
+    entry:
+      br i1 %c, label %left, label %right
+    left:
+      %l = $alloc
+      br label %join
+    right:
+      %r = $alloc
+      br label %join
+    join:
+      %tape = phi $TTP_OBJECT [ %l, %left ], [ %r, %right ]
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %tape)
+      ret void
+    }
+    !llvm.module.flags = !{!2}
+    !0 = !{!1}
+    !1 = distinct !{i1 false}
+    !2 = !{i32 2, !"enzyme_tracked_tape_pool", i32 1}
+    """
+end
+
+# After `mark_tape_allocations!` (with `mark`) and Julia's last SimplifyCFG: whether each
+# allocation of `ttp_copied_module` still has its tag and is still a cache, and the functions
+# `@sweep` calls once `use_tracked_tape_pool!` has run.
+function ttp_copied(; mark::Bool)
+    L = TTP.LLVM
+    return L.Context() do _
+        mod = parse(L.Module, ttp_copied_module())
+        try
+            L.verify(mod)
+            mark && TTP.mark_tape_allocations!(mod)
+            L.run!(L.SimplifyCFGPass(; TTP.aggressiveSimplifyCFGOptions...), mod)
+            L.verify(mod)
+            f = mod.functions["sweep"]
+            allocs = [
+                inst for bb in L.blocks(f) for inst in L.instructions(bb)
+                    if inst isa L.CallInst && L.name(inst.called_operand) == "julia.gc_alloc_obj"
+            ]
+            tagged = [haskey(L.metadata(inst), "enzyme_cache_alloc") for inst in allocs]
+            caches = [TTP.tape_allocation(inst) for inst in allocs]
+            TTP.use_tracked_tape_pool!(mod)
+            L.verify(mod)
+            called = sort!(
+                [
+                    L.name(inst.called_operand) for bb in L.blocks(f) for inst in L.instructions(bb)
+                        if inst isa L.CallInst
+                ]
+            )
+            return (; tagged, caches, called)
+        finally
+            L.dispose(mod)
+        end
+    end
+end
+
+@testset "A cache whose copies LLVM merges again is still taken from the pool" begin
+    # The two allocations become one, which has lost libEnzyme's tag: without the mark it is
+    # no cache, its release goes, and it is allocated on every call.
+    unmarked = ttp_copied(; mark = false)
+    @test unmarked.tagged == [false]
+    @test unmarked.caches == [false]
+    @test unmarked.called == ["julia.gc_alloc_obj"]
+    # The mark stays on the one allocation, which the pool then gives and takes back.
+    marked = ttp_copied(; mark = true)
+    @test marked.tagged == [false]
+    @test marked.caches == [true]
+    @test marked.called == [TTP.TRACKED_TAPE_GIVE, TTP.TRACKED_TAPE_TAKE]
+end

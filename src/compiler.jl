@@ -4261,6 +4261,7 @@ function enzyme!(
         fix_decayaddr!(mod)
         store_empty_memory_lengths!(mod)
         remove_undefined_shadow_stores!(mod)
+        mark_tape_allocations!(mod)
         adjointf = adjointf == nothing ? nothing : mod.functions[adjointfname]
         augmented_primalf =
             augmented_primalf == nothing ? nothing : mod.functions[augmented_primalfname]

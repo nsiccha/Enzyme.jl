@@ -72,6 +72,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   unlowered, and rooted none of its values. The thunk now gets Julia's declaration of the
   getter back, and each of its functions a getter at the start of its entry block.
   `Enzyme.has_dogfood_repair(:inline_abi_pgcstack)` reports it.
+- A warm combined Reverse gradient no longer allocates a Reverse cache of Julia references
+  on every call where LLVM copied the cache's allocation for each path into it and merged
+  the copies again. Jump threading copies a block that allocates a cache for each of its
+  predecessors, and a later SimplifyCFG hoists the two allocations back into one.
+  LLVM keeps only the metadata kinds it knows on what it merges, so the allocation lost
+  libEnzyme's `!enzyme_cache_alloc` tag, and the tracked-tape pool no longer recognized it
+  as a cache: it dropped the cache's release and left the allocation. A gradient of a
+  ReactiveKernels nested plate on Julia 1.10.12 allocated one such 24-byte cache on every
+  call, which `Profile.Allocs` reports as `CorruptType` at the plate loop's `tables[index]`
+  (Bruno's `joint:pkqt` model: 2,480 bytes per warm gradient, now 2,448 with the gradient
+  unchanged). Right after libEnzyme makes a derivative that may use the pool, each tagged
+  allocation now also gets the call-site attribute `enzymejl_tracked_tape`, which LLVM
+  merges only between equal calls and keeps, and the pool takes either as the mark of a
+  cache. `Enzyme.has_dogfood_repair(:merged_tracked_tapes)` reports it; the test is in
+  `test/tracked_tape_pool.jl`.
 - A Reverse compile no longer segfaults in `keep_unpooled_tapes!` where the release of a
   cache the pool does not take reaches the value it was looked up from on two paths: a phi
   that takes that value on two edges, or one edge passing the value and the other a pointer
