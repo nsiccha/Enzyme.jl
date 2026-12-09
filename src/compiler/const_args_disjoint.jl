@@ -20,6 +20,13 @@
 # libEnzyme marks a derivative whose caching relied on it (module flag
 # `enzyme_const_origin_relied`). One that did not is the ordinary derivative, and its calls
 # need no check: `_link` records its address with `no_disjoint_check!`.
+#
+# The check costs a visit per object it reaches, and a `Const` argument may reach far more than
+# the derivative reads: ReactiveKernels' non-allocating kernel carries each branch's lowering
+# metadata, about 31,500 objects, about 0.9 ms a check, three times the gradient. So `autodiff`
+# gives up on a check that reaches more than `DISJOINT_CHECK_MAX_VISITS` objects on one side, runs
+# the ordinary derivative, and records that it will for every later call of that derivative too
+# (`disjoint_derivative_applies`).
 
 """
     const_args_disjoint(f::Annotation, args::Annotation...)
@@ -45,22 +52,31 @@ const_args_disjoint(f::Annotation, args::Vararg{Annotation, N}) where {N} =
     return walk_args_disjoint(f, args)
 end
 
-@noinline function walk_args_disjoint(f::Annotation, args::Tuple{Vararg{Annotation}})
+walk_args_disjoint(f::Annotation, args::Tuple{Vararg{Annotation}}) =
+    walk_args_disjointness(f, args, typemax(Int)) == WALK_DISJOINT
+
+# The answers of a walk: the arguments share memory (or the walk cannot see through what they
+# hold), they do not, or one side reached more than `budget` objects.
+const WALK_SHARED = 0x00
+const WALK_DISJOINT = 0x01
+const WALK_TOO_LARGE = 0x02
+
+@noinline function walk_args_disjointness(f::Annotation, args::Tuple{Vararg{Annotation}}, budget::Int)::UInt8
     walks = disjoint_walks()
-    others = reset!(walks.others, nothing)
+    others = reset!(walks.others, nothing, budget)
     walks.busy = true
     walk_others!(others, f)
     walk_others!(others, args)
-    disjoint = !others.unknown
-    if disjoint && !isempty(others.ranges)
+    answer = walk_answer(others)
+    if answer == WALK_DISJOINT && !isempty(others.ranges)
         sort_ranges!(others.ranges, walks.scratch)
-        consts = reset!(walks.consts, others.ranges)
+        consts = reset!(walks.consts, others.ranges, budget)
         walk_consts!(consts, f)
         walk_consts!(consts, args)
-        disjoint = !consts.unknown
+        answer = walk_answer(consts)
     end
     walks.busy = false
-    return disjoint
+    return answer
 end
 
 EnzymeRules.inactive(::typeof(const_args_disjoint), args...) = true
@@ -77,9 +93,15 @@ walk_consts!(w, args::Tuple) = (walk_consts!(w, first(args)); walk_consts!(w, Ba
 
 const DISJOINT_WALK_MAX_DEPTH = 1000
 
+# The most objects (mutable objects, arrays, values that hold references) that the check before
+# a call reaches on one side before `autodiff` gives up on it (`disjoint_derivative_applies`).
+const DISJOINT_CHECK_MAX_VISITS = 1024
+
 # The memory reachable from some values: half-open byte ranges, one per array's data and per
 # mutable object. With `against` set (the sorted ranges of the other side, see `sort_ranges!`)
-# a range is not kept but checked, and an overlap sets `unknown`, which ends the walk.
+# a range is not kept but checked, and an overlap sets `unknown`, which ends the walk. So does
+# reaching more than `budget` objects, or nesting deeper than `DISJOINT_WALK_MAX_DEPTH`, which
+# also sets `oversize`.
 # `seen` holds the addresses of the objects reached that may lead back to themselves (mutable
 # objects, arrays of references): a set by open addressing (0 marks a free slot; its length is a
 # power of two), whose slots in use are listed in `used`, so that `reset!` clears only those.
@@ -89,11 +111,14 @@ mutable struct DisjointWalk
     seen::Vector{UInt}
     used::Vector{Int}
     depth::Int
+    visits::Int
+    budget::Int
     unknown::Bool
+    oversize::Bool
 end
-DisjointWalk() = DisjointWalk(Tuple{UInt, UInt}[], nothing, zeros(UInt, 64), Int[], 0, false)
+DisjointWalk() = DisjointWalk(Tuple{UInt, UInt}[], nothing, zeros(UInt, 64), Int[], 0, 0, typemax(Int), false, false)
 
-function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt}}})
+function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt}}}, budget::Int)
     empty!(w.ranges)
     w.against = against
     seen = w.seen
@@ -102,9 +127,23 @@ function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt
     end
     empty!(w.used)
     w.depth = 0
+    w.visits = 0
+    w.budget = budget
     w.unknown = false
+    w.oversize = false
     return w
 end
+
+# Counts a visit; past the budget, ends the walk.
+@inline function visit!(w::DisjointWalk)::Bool
+    w.visits += 1
+    w.visits > w.budget || return true
+    w.unknown = true
+    w.oversize = true
+    return false
+end
+
+walk_answer(w::DisjointWalk) = w.oversize ? WALK_TOO_LARGE : w.unknown ? WALK_SHARED : WALK_DISJOINT
 
 # The two walks of a check and the scratch space of its sort, kept per task and reused: a check
 # allocates only when it reaches more memory than every earlier check of its task. `busy` is
@@ -347,9 +386,11 @@ function walk_value!(w::DisjointWalk, x::T) where {T}
         p = UInt(pointer_from_objref(x))
         add_range!(w, p, p + UInt(max(sizeof(T), 1)))
     end
+    visit!(w) || return nothing
     w.depth += 1
     if w.depth > DISJOINT_WALK_MAX_DEPTH
         w.unknown = true
+        w.oversize = true
     else
         walk_fields!(w, x)
     end
@@ -382,6 +423,7 @@ end
         if holds_refs(T)
             seen!(w, m) && return nothing
         end
+        visit!(w) || return nothing
         n = length(m)
         n == 0 && return nothing
         d = UInt(pointer(m))
@@ -402,6 +444,7 @@ else
         if holds_refs(T)
             seen!(w, a) && return nothing
         end
+        visit!(w) || return nothing
         n = length(a)
         n == 0 && return nothing
         d = UInt(pointer(a))
@@ -415,6 +458,7 @@ function walk_elements!(w::DisjointWalk, a)
     w.depth += 1
     if w.depth > DISJOINT_WALK_MAX_DEPTH
         w.unknown = true
+        w.oversize = true
     elseif isbitstype(eltype(a))
         for x in a
             walk!(w, x)
@@ -449,37 +493,66 @@ holds without looking at the `Const` values.
     return false
 end
 
-# Addresses of derivatives compiled with `ConstArgsDisjoint` whose caching did not rely on it.
+# Addresses of derivatives compiled with `ConstArgsDisjoint` whose calls need no check: `true` for
+# one whose caching did not rely on it, which every call runs, and `false` for one whose check
+# reached too much (`disjoint_derivative_applies`), which no later call runs.
 # The table is replaced on each addition and never changed in place, so a call reads it without
 # a lock. Enzyme's JIT never frees code, so an address names one derivative for the session.
 # The field holds a `Dict`, not a `Set`: Julia 1.10.12 stores an immutable that holds a
 # reference (`Set` wraps its `Dict`) inline in an `@atomic` field without the GC write barrier
 # (fixed in 1.10.13), so the collector freed the table while this field still pointed at it.
 mutable struct NoDisjointCheck
-    @atomic ptrs::Dict{Ptr{Cvoid}, Nothing}
+    @atomic ptrs::Dict{Ptr{Cvoid}, Bool}
     const lock::ReentrantLock
 end
-const NO_DISJOINT_CHECK = NoDisjointCheck(Dict{Ptr{Cvoid}, Nothing}(), ReentrantLock())
+const NO_DISJOINT_CHECK = NoDisjointCheck(Dict{Ptr{Cvoid}, Bool}(), ReentrantLock())
 
-function no_disjoint_check!(ptr::Ptr{Cvoid})
+function record_disjoint_answer!(ptr::Ptr{Cvoid}, runs::Bool)
     @lock NO_DISJOINT_CHECK.lock begin
         ptrs = copy(@atomic :acquire NO_DISJOINT_CHECK.ptrs)
-        ptrs[ptr] = nothing
+        ptrs[ptr] = runs
         @atomic :release NO_DISJOINT_CHECK.ptrs = ptrs
     end
     return nothing
 end
 
+no_disjoint_check!(ptr::Ptr{Cvoid}) = record_disjoint_answer!(ptr, true)
+
 """
     needs_disjoint_check(ptr)
 
 Whether a call of the derivative at `ptr`, compiled with `ConstArgsDisjoint`, is right only
-when [`const_args_disjoint`](@ref) holds for its arguments: unless libEnzyme reported that its
-caching did not rely on it. A derivative linked from a package image is checked.
+when [`const_args_disjoint`](@ref) holds for its arguments, and no answer is recorded for it:
+libEnzyme reported that its caching did not rely on it, or a check of one of its calls reached
+too much. A derivative linked from a package image is checked.
 """
 @inline needs_disjoint_check(ptr::Ptr{Cvoid}) = !haskey((@atomic :acquire NO_DISJOINT_CHECK.ptrs), ptr)
 
 EnzymeRules.inactive(::typeof(needs_disjoint_check), args...) = true
+
+"""
+    disjoint_derivative_applies(ptr, f, args)
+
+Whether `autodiff` may run the derivative at `ptr`, compiled with `ConstArgsDisjoint`, for this
+call: when its caching did not rely on the premise, or [`const_args_disjoint`](@ref) holds for
+`f` and `args`. A check that reaches more than `DISJOINT_CHECK_MAX_VISITS` objects on one side,
+or nests deeper than `DISJOINT_WALK_MAX_DEPTH`, is given up: this call and every later one of
+the derivative run the ordinary derivative, which is right for any arguments, without a check.
+"""
+@inline function disjoint_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}})
+    known = get((@atomic :acquire NO_DISJOINT_CHECK.ptrs), ptr, nothing)
+    known === nothing || return known
+    plain_annotations(f, args) && return plain_args_disjoint(f, args)
+    return walked_derivative_applies(ptr, f, args)
+end
+
+@noinline function walked_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}})
+    answer = walk_args_disjointness(f, args, DISJOINT_CHECK_MAX_VISITS)
+    answer == WALK_TOO_LARGE && record_disjoint_answer!(ptr, false)
+    return answer == WALK_DISJOINT
+end
+
+EnzymeRules.inactive(::typeof(disjoint_derivative_applies), args...) = true
 
 # The premise above, that a differentiable pointer cannot reach memory of constant origin, holds
 # only where activity analysis decides alone. A mixed-activity site that the handler in

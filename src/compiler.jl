@@ -3657,7 +3657,7 @@ function __init__()
     )
     register_alloc_rules()
     # Addresses recorded while an image was written name no derivative of this session.
-    @atomic :release NO_DISJOINT_CHECK.ptrs = Dict{Ptr{Cvoid}, Nothing}()
+    @atomic :release NO_DISJOINT_CHECK.ptrs = Dict{Ptr{Cvoid}, Bool}()
     register_shared_callees!()
     return register_llvm_rules()
 end

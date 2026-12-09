@@ -149,11 +149,11 @@ function cow_setup()
 end
 
 # The gradient of f at u on fresh data, and the native bytes live in its reverse
-# pass beyond those before it.
-function cow_gradient(f, mode = Reverse)
+# pass beyond those before it. `extra` goes into the Const tuple after the matrix.
+function cow_gradient(f, mode = Reverse; extra = ())
     X, u = cow_setup()
     du = zero(u)
-    consts = (X, vec(X))
+    consts = (X, vec(X), extra...)
     if f === cow_slots
         y = (Ref(zeros(COW_N)),)
         dy = (Ref(zeros(COW_N)),)
@@ -871,6 +871,62 @@ end
     GC.gc(false)
     @test !any(Enzyme.Compiler.needs_disjoint_check, addresses)
     @test Enzyme.Compiler.needs_disjoint_check(Ptr{Cvoid}(UInt(8)))
+end
+
+# A check that reaches more than `DISJOINT_CHECK_MAX_VISITS` objects on one side is given up:
+# `autodiff` runs the ordinary derivative, for that call and every later one of the derivative,
+# without walking again. `const_args_disjoint` itself has no bound.
+applies_check(ptr, f, u, du, c) =
+    Enzyme.Compiler.disjoint_derivative_applies(ptr, f, (Duplicated(u, du), Const(c)))
+
+@testset "A check that reaches too much runs the ordinary derivative from then on" begin
+    u = collect(1.0:4.0)
+    du = zero(u)
+    many = [Ref(Float64(i)) for i in 1:(Enzyme.Compiler.DISJOINT_CHECK_MAX_VISITS + 1)]
+    few = [Ref(1.0)]
+    f = Const(cow_direct)
+    # Low addresses, where no derivative's code can be, and none the testset above records.
+    p1, p2 = Ptr{Cvoid}(UInt(24)), Ptr{Cvoid}(UInt(40))
+    @test applies_check(p1, f, u, du, few)
+    @test Enzyme.Compiler.needs_disjoint_check(p1)
+    @test !applies_check(p1, f, u, du, many)
+    @test !Enzyme.Compiler.needs_disjoint_check(p1)
+    @test !applies_check(p1, f, u, du, few)
+    @test applies_check(p2, f, u, du, few)
+    @test !applies_check(p2, f, u, du, [few; [Ref(1.0), u]])
+    @test Enzyme.Compiler.needs_disjoint_check(p2)
+    @test Enzyme.Compiler.const_args_disjoint(f, Duplicated(u, du), Const(many))
+    # A recorded answer is read without a walk.
+    @test (@allocated applies_check(p1, f, u, du, many)) == 0
+end
+
+# The same through `autodiff`, which then copies the matrix, with the same gradient. A second
+# function of the same shape, called with few objects, keeps it uncopied: the copy comes from
+# the bound, not from the Const argument's type.
+function cow_direct_few(u, X, y, z, consts)
+    mul!(y, X, u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+@testset "A Const argument that reaches too much keeps the copy" begin
+    reference, _ = cow_gradient(cow_fresh)
+    many = [Ref(Float64(i)) for i in 1:(Enzyme.Compiler.DISJOINT_CHECK_MAX_VISITS + 1)]
+    du, _ = cow_gradient(cow_direct; extra = (many,))
+    @test du ≈ reference rtol = 1.0e-12
+    du, _ = cow_gradient(cow_direct_few; extra = ([Ref(1.0)],))
+    @test du ≈ reference rtol = 1.0e-12
+    if COW_MALLINFO2[] != C_NULL
+        matrix_bytes = COW_N * COW_D * sizeof(Float64)
+        _, live = cow_gradient(cow_direct_few; extra = ([Ref(1.0)],))
+        @test live < matrix_bytes ÷ 2
+        _, live = cow_gradient(cow_direct; extra = (many,))
+        @test live >= matrix_bytes
+        # Every later call of that derivative, with few objects too.
+        _, live = cow_gradient(cow_direct; extra = ([Ref(1.0)],))
+        @test live >= matrix_bytes
+    else
+        @test_skip COW_MALLINFO2[] != C_NULL
+    end
 end
 
 # The shapes above whose matrix stays uncopied, called with a Const argument that

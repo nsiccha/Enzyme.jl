@@ -752,8 +752,7 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
             Val(AtomicAdd),
             Val(true)
         ) #=ShadowInit=#
-        if Compiler.needs_disjoint_check(disjoint.adjoint) &&
-                !Compiler.const_args_disjoint(f, args)
+        if !Compiler.disjoint_derivative_applies(disjoint.adjoint, f, args)
             Enzyme.Compiler.thunk(
                 opt_mi,
                 FA,
