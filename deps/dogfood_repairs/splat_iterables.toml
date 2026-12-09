@@ -1,0 +1,2 @@
+summary = "a splat of a generator, or of another iterable without an index such as Iterators.map, zip or filter, is differentiated by first collecting it in a differentiated call, instead of raising a MethodError for getindex or, for a generator whose closure captures only arrays, returning a zero Reverse gradient"
+tests = ["test/splat_iterables.jl"]

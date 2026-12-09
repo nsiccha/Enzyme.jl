@@ -7,6 +7,145 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse through the clang or `opt` plugin on a 32-bit target such as wasm32 no
+  longer copies a constant matrix that x86-64 rereads under the `view_data_reread` rules
+  below, when the later writes go into arrays that calls return through a stack slot. clang
+  returns a C++ `{ ptr, i64 }` array by value on x86-64, but on wasm32 through an `sret` slot
+  that the caller then loads the data pointer from, and those rules counted a later call's
+  array as new memory only when it came back by value. A pointer loaded from a stack slot now
+  counts as new memory when the slot's field only ever holds null or memory allocated during
+  its function's call: every write into it is a call returning such memory through the slot
+  as its `sret` result, a store of such a pointer, a zero `memset` or a copy of another such
+  field, and the slot's address goes nowhere else. That suffices inside a later call's body;
+  in the caller after the call, every call that puts memory into the slot must also come
+  after it, and the call must be outside loops. A slot Enzyme moved to the heap, as it does
+  in a function it differentiates as a callee, still counts as a slot. In ReactiveKernels'
+  EpiNow2 sampler gradient (0.1.598, `__restrict` outputs) exported to wasm32-wasip1, the
+  augmented `rk_cpp::matrix_vector` calls `malloc` once and makes 4 cache stores of a
+  `double`, as on x86-64, instead of 18 and 17, and the module allocates 8 caches instead
+  of 25. Its gradients at the reporter's three points (t = 100, 230 and 761) are
+  bit-identical to those of `2011d7dd`, and in Node the gradient at t = 761 takes 14.7 ms
+  instead of 30.0 ms. The change leaves x86-64 output unchanged. Julia returns structs
+  through `sret` slots too, so Julia modules go through the same rule; Julia's cache,
+  struct-return and registry tests and the canaries give the same results as with
+  `2011d7dd` on Julia 1.10, 1.12 and 1.13.
+  `Enzyme.has_dogfood_repair(:view_data_reread_sret)` reports the build. libEnzyme build
+  `528cc75e` is `9423ee9f`, the native dogfood tip, plus the change. `9423ee9f` is
+  `2011d7dd` plus a native-only repair without a Julia name, which checks a packed ragged
+  cache's old capacity on its own before growing it; it reaches Julia with this build. The
+  libEnzyme tests
+  `test/Enzyme/ReverseMode/cache-fresh-array-later-helper-sret.ll`,
+  `cache-fresh-array-later-sret-slot.ll` and `cache-fresh-array-later-sret-slot-callee.ll`
+  cover it; in `cache-fresh-array-later-helper-sret-view.ll` (a helper fills the slot with a
+  pointer it received) and `cache-fresh-array-earlier-sret-slot-view.ll` and its `-callee`
+  variant (the slot was filled before the call) the copy stays.
+- Forward over Reverse through `logbeta` or `logabsbeta` with an integer argument, such
+  as `logbeta(x, n::Int)`, or with arguments of two floating-point types, no longer
+  raises `IllegalTypeAnalysisException`. This is the second derivative of a negative
+  binomial log density at an integer count, `logpdf(NegativeBinomial(r, p), k)`. The
+  scalar partials of the `logabsbeta` rule (repair `logbeta_partials`) had a type that
+  depended on which argument was larger, `(Float64, Int64)`, `(Int64, Float64)` or
+  `(Float64, Float64)`, and Forward mode differentiates the rule's reverse pass, where
+  it cannot differentiate that union. The partials are now computed at the
+  floating-point type of the promoted arguments, the type SpecialFunctions evaluates
+  `logabsbeta` at, and first derivatives are unchanged up to rounding in that type.
+  Repair `logbeta_mixed_type_partials`.
+- A splat of a generator into a call, such as
+  `hcat((cos.((w * j) .* x) for j in 1:k)...)` where inference does not know `k`, is
+  differentiated in Forward and Reverse mode. Such a splat runs as
+  `Core._apply_iterate`, which Enzyme differentiates at run time by reading each
+  splatted argument by index. A generator has no index: it raised
+  `MethodError: no method matching getindex(::Base.Generator, ::Int64)`, and a generator
+  whose closure captures only arrays silently got a zero Reverse gradient. Such an
+  argument is now collected in a differentiated call first, so its closure is
+  differentiated as the primal runs it. The same holds for the other iterables without
+  an index (`Iterators.map`, `zip`, `Iterators.filter`) and for numbers splatted where
+  inference does not know their type, which raised `MethodError` for `iterate(::Const)`.
+  Splatted tuples, named tuples and arrays are differentiated as before. A generator
+  of values of different types (`Float64` and `Float32`) still cannot be differentiated:
+  it raises `IllegalTypeAnalysisException`, as collecting it does without a splat.
+  Repair `splat_iterables`.
+- Static Reverse through the clang or `opt` plugin of C or C++ that reads an array element
+  only past a loop's first iteration no longer stops with `Illegal updateAnalysis` when the
+  array sits behind a header in the same allocation. For a loop index whose trip count is not
+  a constant, type analysis typed an address computed from the index at the index's start
+  value alone. A branch inside the loop can rule that value out: in a loop from `i = 1`,
+  `if (i > 1) out[i - 2]` with `out = block + 16` folds to `block + 8 * i`, which at `i = 1`
+  is `block + 8`, the header's second pointer, and that conflicted with the `double` read
+  there. Type analysis now keeps only the index values the branches guarding the address
+  allow. If they allow none, it takes the first later value of the induction they allow, and
+  if there is none up to `-enzyme-max-int-offset` (100), it leaves the offset unknown. An
+  address in its loop's header, or whose index is not an induction of a loop that contains
+  it, is typed as before. A minimal program of this shape gives the exact gradient with the
+  fix; before, the pass exited 1. Julia code goes through the same type analysis, in which
+  only such a guarded address is typed differently.
+  libEnzyme build `2011d7dd` is `36e4c343`, the native dogfood tip, plus the fix.
+  `Enzyme.has_dogfood_repair(:guarded_induction_offsets)` reports it. The libEnzyme test
+  `test/TypeAnalysis/guarded_induction_offset.ll` covers it.
+- Static Reverse through the clang or `opt` plugin no longer copies a constant matrix
+  that a callee reads through a pointer it loads from an argument after a call. An
+  example is `const double* a = m.data` in a non-inlined
+  `matvec(context&, const view& m, const arr& x)`, after the callee allocates its result
+  with an out-of-line `filled(ctx, rows, 0)`. Any write in the caller after the call
+  counted as one that may overwrite every memory the callee read through a loaded
+  pointer, so the augmented callee copied each matrix element into a cache. In
+  ReactiveKernels' emitted EpiNow2 sampler gradient, that was the 760 × 760 GP basis,
+  written into 8 caches per gradient (35–37% of its profile). Three kinds of later
+  write in the caller are now told apart, and one in the callee:
+  - A call that, of the memory that existed before it, writes only what its pointer
+    arguments point to is now a local write when those arguments are uncaptured local
+    memory. The call qualifies by its memory attributes, or by its body, such as a
+    runtime helper that allocates an array and links it into the context it receives.
+    Whether a local is captured is now decided by following calls without `nocapture`
+    into the callee's body, since LLVM infers no attributes for `linkonce_odr` helpers.
+    A body may also write arrays that its calls to such a helper returned, and arrays
+    it allocates only when they are not empty, through a pointer that is null (or,
+    as clang folds a null pointer less one, a constant) on the path for length 0,
+    when a branch on that length keeps the write off that path.
+  - A write into memory that a later call allocated and returned counts as a write
+    into new storage, as for a `malloc` result.
+  - A later store of a number with a TBAA tag, such as a wrapper storing an `int`
+    status through an output pointer, now overwrites only reads whose own tag may alias
+    it, as LLVM's optimizer already assumes. A read without a tag, a `char` store and
+    a store of a pointer still count as writes to any memory.
+  - Inside the callee, a store into an array it allocated itself, such as the result
+    `filled` returns (or the `calloc` an inlined `filled` makes, or a block from an
+    allocator registered with `__enzyme_allocation_like`, such as ReactiveKernels'
+    workspace), no longer counts as one that may overwrite the matrix. That holds when
+    no pointer into the new array can have reached the view by the time the callee
+    loads `m.data`: it is reachable only through other new objects, such as the owner
+    node linked into the context, or through memory that the load's TBAA tag says it
+    cannot read, such as the context's list head. Nothing that may run in between may
+    be a call other than an allocation or a `free`, or a store of a loaded pointer or
+    an integer into older memory the load may read. This needs no assumption about
+    which memory the arguments share. Before, only the `Const`
+    origin rule excused such stores, and since libEnzyme `f50f62ed` that rule applies
+    only where Enzyme.jl checks `Const` disjointness at each call.
+
+  The reverse pass rereads the matrix instead, under runtime activity too. In the
+  reporter's reproducer, the augmented `matvec` no longer allocates a rows × cols cache.
+  The EpiNow2 module also stores its result through two output parameters after the
+  call, and as far as the code shows they may point into the basis. Once both are
+  `noalias` (C `__restrict`, which ReactiveKernels emits since 0.1.595), the augmented
+  `rk_cpp::matrix_vector` of the module ReactiveKernels `main` emits makes no cache
+  store of a `double` (13 before) and calls `malloc` once instead of 12; in the module
+  of ReactiveKernels before 0.1.565 it calls `malloc` 3 times instead of 14. Without
+  them it still copies. Gradients are unchanged: at ReactiveKernels' 16 EpiNow2
+  points they equal those of the previous build and match Stan to 8.2e-8.
+  Julia modules go through the same rules with Julia's TBAA tags; Julia's cache tests
+  and canaries give the same results as before. Memory that a BLAS or other foreign
+  call reads carries no tag, so such calls still copy their inputs after a later store
+  of a number. A callee whose callers make different later stores may now be
+  differentiated once per distinct set of tags, at most 8 tags per set.
+  `Enzyme.has_dogfood_repair(:view_data_reread)` reports the build. libEnzyme build
+  `11a802b5` is `a7114796` plus the native change: the patch of `47126a75`, which was
+  cut on `e1fb0f5d`, and the rule for the callee's own new array. It is the same patch
+  as `59bb114d`, cut on `8a4cb8fc`; a measurement that names `59bb114d` ran on that
+  cut. The libEnzyme tests
+  `test/Enzyme/ReverseMode/cache-argmem-writer-*.ll`, `cache-tbaa-later-store*.ll` and
+  `cache-fresh-array-*.ll` cover the rules, and their negatives keep the copy.
+  `typedlaterwrite.ll` now expects an integer store tagged `long` to leave the doubles
+  uncached, while a `double` store and an untagged integer store still copy them.
 - Static Reverse through the clang or `opt` plugin of C++ that factors a matrix with
   Eigen's `LLT` (Eigen 5.0.1, `Eigen::LLT<Eigen::MatrixXd>`) now compiles, and the
   gradient of `log det(A)/2` is `inv(A)/2` (its lower triangle, off-diagonal entries
@@ -72,6 +211,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   unlowered, and rooted none of its values. The thunk now gets Julia's declaration of the
   getter back, and each of its functions a getter at the start of its entry block.
   `Enzyme.has_dogfood_repair(:inline_abi_pgcstack)` reports it.
+- A warm combined Reverse gradient no longer allocates a Reverse cache of Julia references
+  on every call where LLVM copied the cache's allocation for each path into it and merged
+  the copies again. Jump threading copies a block that allocates a cache for each of its
+  predecessors, and a later SimplifyCFG hoists the two allocations back into one.
+  LLVM keeps only the metadata kinds it knows on what it merges, so the allocation lost
+  libEnzyme's `!enzyme_cache_alloc` tag, and the tracked-tape pool no longer recognized it
+  as a cache: it dropped the cache's release and left the allocation. A gradient of a
+  ReactiveKernels nested plate on Julia 1.10.12 allocated one such 24-byte cache on every
+  call, which `Profile.Allocs` reports as `CorruptType` at the plate loop's `tables[index]`
+  (Bruno's `joint:pkqt` model: 2,480 bytes per warm gradient, now 2,448 with the gradient
+  unchanged). Right after libEnzyme makes a derivative that may use the pool, each tagged
+  allocation now also gets the call-site attribute `enzymejl_tracked_tape`, which LLVM
+  merges only between equal calls and keeps, and the pool takes either as the mark of a
+  cache. `Enzyme.has_dogfood_repair(:merged_tracked_tapes)` reports it; the test is in
+  `test/tracked_tape_pool.jl`.
 - A Reverse compile no longer segfaults in `keep_unpooled_tapes!` where the release of a
   cache the pool does not take reaches the value it was looked up from on two paths: a phi
   that takes that value on two edges, or one edge passing the value and the other a pointer

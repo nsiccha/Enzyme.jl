@@ -1,0 +1,2 @@
+summary = "C/C++ plugin: a callee that reads a constant array through a pointer it loads from an argument after a call rereads it in the reverse pass, instead of copying it, when the caller's later writes are calls that write only their arguments' memory, writes into a later call's new allocation, or number stores whose TBAA tag cannot alias the reads, and the callee's own stores go into an array it allocated that no pointer it reads through can reach"
+libenzyme_build = "11a802b545adae3fcda3dffe82aa1a12bbec1aff"
