@@ -1,0 +1,2 @@
+summary = "An integer and that clears only the sign bit of a float whose result is used as that float (x & 0x7FFFFFFFFFFFFFFF on a double's bits, scalar or a splat vector, as Eigen's packet abs computes it) types its other operand as that float and is differentiated as fabs in Reverse and Forward, instead of stopping with cannot handle unknown binary operator"
+libenzyme_build = "a3d684b9f194e9b32b68ad8b28ab76d9482d4bc7"

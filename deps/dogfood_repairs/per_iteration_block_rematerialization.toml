@@ -1,0 +1,2 @@
+summary = "Reverse through a stack object that lives for one iteration of a loop (a C++ temporary such as the Block objects of Eigen::LLT) replays a store of zero into its shadow without a type instead of stopping with Cannot deduce type of integer, and a split reverse keeps the stores into it, and the object if it is made inside the loop, where its replay of the primal code reads the object, instead of reading it unwritten (upstream EnzymeAD/Enzyme #3969 and #3970, backported)"
+libenzyme_build = "a3d684b9f194e9b32b68ad8b28ab76d9482d4bc7"
