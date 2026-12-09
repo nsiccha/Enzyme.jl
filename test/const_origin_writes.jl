@@ -98,7 +98,11 @@ function cow_activestore(u, X, y, z, consts)
     return cow_probe(sum(abs2, y) + z[1])
 end
 
-# Later writes of constants, which may reach the matrix: the copy stays.
+# Later writes of constants into the other buffer. Const memory may hold constants, so
+# without repair `const_origin_pointer_writes` they may reach the matrix and the copy stays;
+# with it, a write through a pointer that activity analysis holds active cannot reach the
+# matrix, whatever it stores.
+const COW_POINTER_WRITES = Enzyme.has_dogfood_repair(:const_origin_pointer_writes)
 
 # A constant stored into the other buffer.
 function cow_constantstore(u, X, y, z, consts)
@@ -117,6 +121,14 @@ end
 function cow_constantcall(u, X, y, z, consts)
     mul!(y, X, u)
     cow_ones!(z)
+    return cow_probe(sum(abs2, y) + z[1])
+end
+
+# The other buffer zeroed, as a retained buffer is reused after a product: LLVM makes
+# `fill!(z, 0.0)` a memset.
+function cow_zerofill(u, X, y, z, consts)
+    mul!(y, X, u)
+    fill!(z, 0.0)
     return cow_probe(sum(abs2, y) + z[1])
 end
 
@@ -170,7 +182,7 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
         @test du ≈ reference rtol = 1.0e-12
     end
     w = X * u
-    @testset "gradient: $f" for f in (cow_activestore, cow_constantstore, cow_constantcall)
+    @testset "gradient: $f" for f in (cow_activestore, cow_constantstore, cow_constantcall, cow_zerofill)
         du, _ = cow_gradient(f)
         expected = cow_sumsq_gradient(X, u)
         if f === cow_activestore
@@ -187,14 +199,18 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
 
     if COW_MALLINFO2[] != C_NULL
         matrix_bytes = COW_N * COW_D * sizeof(Float64)
-        @testset "matrix not copied: $f" for f in (cow_direct, cow_slots, cow_activestore)
+        constant_writes = (cow_constantstore, cow_constantcall, cow_zerofill)
+        uncopied = (cow_direct, cow_slots, cow_activestore)
+        COW_POINTER_WRITES && (uncopied = (uncopied..., constant_writes...))
+        @testset "matrix not copied: $f" for f in uncopied
             cow_gradient(f)
             _, live = cow_gradient(f)
             @test live < matrix_bytes ÷ 2
         end
-        # Writes of constants keep the copy, and cow_overwrite needs it; these
-        # are also the control that the measurement sees a copy.
-        @testset "matrix copied: $f" for f in (cow_constantstore, cow_constantcall, cow_overwrite)
+        # cow_overwrite writes the matrix's own memory and needs the copy, so it is
+        # also the control that the measurement sees a copy.
+        copied = COW_POINTER_WRITES ? (cow_overwrite,) : (constant_writes..., cow_overwrite)
+        @testset "matrix copied: $f" for f in copied
             cow_gradient(f)
             _, live = cow_gradient(f)
             @test live >= matrix_bytes
