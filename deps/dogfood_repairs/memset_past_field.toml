@@ -1,0 +1,3 @@
+summary = "A memset or memcpy that LLVM addresses past its field (one call over a run of adjacent record fields, from an earlier field's pointer) takes its types from the record, so Reverse no longer stops with Cannot deduce type of memset or copy"
+libenzyme_build = "56290163898c6654cc945101b877c3a9fef35883"
+tests = ["test/memset_past_field.jl"]
