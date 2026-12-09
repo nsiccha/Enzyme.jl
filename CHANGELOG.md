@@ -256,8 +256,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the Fortran ABI that Julia's BLAS calls use, the rule then took the type of the
   hidden length of `uplo` from the next parameter, `incy`, a pointer, and built an
   integer constant of that type, which is invalid. On Julia 1.10 (LLVM 15) the
-  constant read an uninitialized slot of LLVM's constant table: a segmentation fault
-  in `Value::getType`, called from `handle_symv`. On Julia 1.12 and 1.13 it was an
+  constant read an uninitialized slot of LLVM's constant table, and compiling the
+  derivative crashed with a segmentation fault, in `Value::getType` called from
+  `handle_symv` or later in LLVM's verifier. On Julia 1.12 and 1.13 it was an
   integer of zero bits, and compiling the derivative threw `LLVM error: Bitwidth for
   integer type out of range`. The call now passes `uplo` first, as every other `symv`
   call of the rule does. With a constant `α` nothing changes. libEnzyme build
