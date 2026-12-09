@@ -68,7 +68,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   reporter's reproducer, the augmented `matvec` no longer allocates a rows × cols cache.
   The EpiNow2 module also stores its result through two output parameters after the
   call, and as far as the code shows they may point into the basis. Once both are
-  `noalias` (C `__restrict`, which ReactiveKernels 0.1.592 emits), the augmented
+  `noalias` (C `__restrict`, which ReactiveKernels emits since 0.1.595), the augmented
   `rk_cpp::matrix_vector` of the module ReactiveKernels `main` emits makes no cache
   store of a `double` (13 before) and calls `malloc` once instead of 12; in the module
   of ReactiveKernels before 0.1.565 it calls `malloc` 3 times instead of 14. Without
