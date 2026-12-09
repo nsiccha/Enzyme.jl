@@ -1,2 +1,2 @@
 summary = "Reverse through a loop whose inner trip count is read from a stack object recreated in each outer iteration sizes the inner loop's cache from that iteration's count, instead of from the object before it is written (a heap overflow that aborted in free)"
-libenzyme_build = "b4be59f391a5b5379ab9b4cb80910001b71ea3ed"
+libenzyme_build = "2433105d658bba375158a8a138a96e68ea78fa79"

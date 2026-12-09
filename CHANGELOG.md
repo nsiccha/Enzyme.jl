@@ -20,8 +20,37 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   update that passes a block of pointer and length to a helper that only reads it, in
   split mode. With the libEnzyme builds Julia 1.10 and 1.13 load, a reduced program of
   that shape aborted with the default options; no Julia source is known to produce it.
-  libEnzyme build `b4be59f3` is `f50f62ed`, the native dogfood tip, plus the fix.
+  libEnzyme build `2433105d` is `58f5a678`, the native dogfood tip, plus the fix.
   `Enzyme.has_dogfood_repair(:rematerialized_loop_limit)` reports it.
+- libEnzyme build `58f5a678` is `4671688b` plus a portable form of the allocation pool for
+  the C/C++ plugin. With `-enzyme-pool-allocations=caller`, the memory a derivative owns comes
+  from a pool the program owns: it creates one with `__enzyme_pool_create()`, passes it to a
+  derivative call as `enzyme_pool, pool`, and releases it with `__enzyme_pool_destroy(pool)`.
+  The pool the pass emits into the module needs only standard C functions (`malloc`,
+  `calloc`, `realloc`, `free`, `memcpy`, `memset`), and its per-thread pointer to the running
+  call's pool is one shared symbol (`common` on ELF and Mach-O, `linkonce_odr` in a comdat on
+  COFF). So it builds on any 64-bit target, and C exported from the module through llvm-cbe
+  compiles with gcc and clang; before, `-enzyme-pool-allocations` emitted calls of glibc's
+  `malloc_usable_size` and `__cxa_thread_atexit_impl` and applied on Linux only. A call
+  without `enzyme_pool` takes its memory from `malloc` and gives it back to `free`. Freed
+  blocks stay in the pool, in power-of-two classes, up to `-enzyme-pool-thread-bytes` (64 MiB
+  by default), so a pool reused across gradients makes no system allocator call for the
+  blocks it serves after the first.
+  A block the program may free itself keeps `malloc`: in a split derivative, the shadow of an
+  allocation the program does not free on every path, and the tape the program receives. So
+  does the shadow of an array that a called function allocates and returns, which the caller's
+  reverse frees. Measured on `ee46b407`, the same patch cut on `8d0630fb`: in a static C++
+  epidemic model's gradient (42 configurations and cuts), allocation calls per gradient are
+  50–214 with a pool, against 31–189 with the per-thread pool and 219–829 with the option off;
+  time per gradient is 0.73× of off (geometric mean), as the per-thread pool's 0.75×. In a
+  Gaussian-process model the calls are 20–28, 10–14 and 94–201.
+  All gradients of both models are bitwise unchanged.
+  `-enzyme-pool-allocations`, `=true` and `=1` keep the per-thread Linux pool of `e1fb0f5d`
+  unchanged. Enzyme.jl does not set the option, so Julia derivatives are unchanged.
+  `Enzyme.has_dogfood_repair(:portable_pool_allocations)` reports the build. The libEnzyme
+  tests `test/Enzyme/ReverseMode/pool-caller*.ll` cover Mach-O, mingw and MSVC triples, a split
+  pair, `enzyme_nofree`, a cache that grows by realloc under a 1000-byte limit, the option off
+  and bare, and a BLAS cache sized by a 32-bit integer.
 - Static Reverse through the clang or `opt` plugin of C or C++ that frees a pointer merged
   from two heap allocations no longer frees, in the forward pass, memory the reverse pass
   still reads. At `-O2`, jump threading can put one `malloc` on two paths, so the function
