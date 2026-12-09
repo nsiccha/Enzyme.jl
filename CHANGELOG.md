@@ -7,6 +7,22 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through `BLAS.symv!` and through `mul!(y, Symmetric(A), x)` with a real
+  matrix now gives the diagonal of `A` its adjoint (EnzymeAD/Enzyme.jl#3586,
+  "`Symmetric(A) * x` loses diagonal adjoints"). `symv` reads only one triangle of `A`,
+  so a stored off-diagonal entry stands for two entries of the symmetric matrix and its
+  adjoint is `α * (x[i] * ȳ[j] + ȳ[i] * x[j])`, which `syr2` adds; a diagonal entry's is
+  `α * x[i] * ȳ[i]`, half of what `syr2` adds there. libEnzyme's reverse rule saved the
+  diagonal of the shadow of `A`, ran `syr2`, and then copied the saved diagonal back, so
+  `dA[i, i]` kept what it held before and never received its adjoint. It now keeps half
+  of `syr2`'s addition on the diagonal, as its rule for `symm` already did. Off-diagonal
+  entries and the adjoints of `x`, `y` and `β` were right before and are unchanged.
+  libEnzyme build `4671688b` is `f50f62ed`, the native dogfood tip, plus the native change.
+  `Enzyme.has_dogfood_repair(:symv_diagonal_adjoint)` reports the repair.
+  `test/symv_diagonal.jl` checks every entry of the gradient of `A`, and those of `x`,
+  `y` and `β`, against central differences and the closed form: both triangles, n from
+  1 to 3, `Float64` and `Float32`, and a view whose leading dimension is larger than n
+  with a shadow that already holds values.
 - Reverse derivatives through a loop nest no longer crash in the garbage collector
   when the outer loop's trip count is known only when it exits and the cache holds
   Julia references, such as the tapes of dynamically dispatched calls. Where an inner
