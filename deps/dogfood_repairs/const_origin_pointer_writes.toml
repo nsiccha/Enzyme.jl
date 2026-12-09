@@ -1,0 +1,3 @@
+summary = "Under static activity and checked disjoint Const arguments, any non-volatile write through a differentiable pointer (including constant stores, memsets and memcpys), Const pointers reloaded from stack slots, read-only mixed merges, and recursive or branch-joined fresh-buffer writers no longer force a Reverse call to copy Const matrices; the per-call disjointness check walks only the Const memory the compiled IR reads"
+libenzyme_build = "8f4f9351f70316201972c50793efd98c9e35ea2f"
+tests = ["test/const_origin_writes.jl", "test/fresh_buffer_cache.jl", "test/typed_later_writes.jl"]

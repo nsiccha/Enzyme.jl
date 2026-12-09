@@ -7,6 +7,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Under static activity with checked disjoint `Const` arguments (`const_origin_writes`),
+  a later zero-fill (`fill!(z, 0.0)`, lowered to `memset`), constant store, `memcpy`, or
+  `memmove` through a differentiable pointer no longer forces an earlier BLAS product or
+  read of `Const` memory to copy its matrix into the reverse tape. Under the disjointness
+  check, activity analysis holds every pointer derived from a `Const` argument constant,
+  so any non-volatile write through an active pointer cannot overwrite `Const`-origin
+  memory regardless of what value it writes. Native build `8f4f9351` (on `9423ee9f`) also
+  tracks `Const` pointers read back from stack-slot fields, classifies recursive writers
+  of fresh argument-owned storage (such as `Base.copyto!` unaliasing its source), and
+  treats an unexposed bodyless allocation where branches join as new to calls in those
+  branches while keeping storage a helper function may have exposed cached. On the Julia
+  side, Enzyme.jl now rejects mixed-activity sites only where they can expose written
+  `Const` memory (allowing read-only merges, merges with newly allocated arrays,
+  non-returning paths, and runtime copies of `Const` arrays), gives up once per
+  derivative if a disjointness walk exceeds 1,024 objects, and builds a compile-time read
+  plan from the LLVM IR so each call's disjointness check walks only the `Const` fields
+  and array elements the compiled code actually reads instead of traversing unread
+  metadata attached to a `Const` callable. Declared in `deps/dogfood_libenzyme.toml` and
+  registered as repair `const_origin_pointer_writes`.
 - Forward over Reverse through `logbeta` or `logabsbeta` with an integer argument, such
   as `logbeta(x, n::Int)`, or with arguments of two floating-point types, no longer
   raises `IllegalTypeAnalysisException`. This is the second derivative of a negative
