@@ -3973,6 +3973,9 @@ function enzyme!(
     # A callee whose code now carries facts that hold for this differentiation only keeps
     # the derivative libEnzyme makes of it here.
     keep_context_free_shared_callees!(mod)
+    if job.config.params.constArgsDisjoint
+        enzyme_ctx.const_read_plan = plan_const_args(primalf, TT, boxedArgs, enzyme_ctx)
+    end
 
     # The return of createprimal and gradient has this ABI
     #  It returns a struct containing the following values
@@ -8469,7 +8472,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     end
     callee_atomic_add = enzyme_ctx.callee_atomic_add
     by_threads = enzyme_ctx.by_threads
-    return mod, (; adjointf, augmented_primalf, entry, compiled = meta.compiled, TapeType, edges, value_table, relocations, callee_atomic_add, by_threads)
+    const_read_plan = enzyme_ctx.const_read_plan
+    return mod, (; adjointf, augmented_primalf, entry, compiled = meta.compiled, TapeType, edges, value_table, relocations, callee_atomic_add, by_threads, const_read_plan)
 end
 
 # Compiler result
@@ -9256,7 +9260,12 @@ end
 # JIT
 ##
 
-function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), prepost::String)
+function _link(
+        @nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any},
+        adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}),
+        @nospecialize(TapeType), prepost::String,
+        const_read_plan::Union{Nothing, ConstReadPlan} = nothing,
+    )
     if job.config.params.ABI <: InlineABI
         return CompileResult(
             Val((Symbol(mod), Symbol(adjoint_name))),
@@ -9300,7 +9309,11 @@ function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module
         end
     end
 
-    no_check && no_disjoint_check!(adjoint_ptr)
+    if no_check
+        no_disjoint_check!(adjoint_ptr)
+    elseif job.config.params.constArgsDisjoint && const_read_plan !== nothing
+        record_const_read_plan!(adjoint_ptr, const_read_plan)
+    end
 
     return CompileResult(adjoint_ptr, primal_ptr, TapeType, edges)
 end
@@ -9309,7 +9322,7 @@ const DumpPrePostOpt = Ref(false)
 const DumpPostOpt = Ref(false)
 
 # actual compilation
-function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Bool}
+function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Bool, Union{Nothing, ConstReadPlan}}
     config = CompilerConfig(job.config; optimize = false)
     job = CompilerJob(job.source, config, job.world)
     mod, meta = compile(:llvm, job)
@@ -9389,7 +9402,7 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     # The module string above keeps the rule declarations symbolic for nested
     # differentiation; the compiled module binds them to their addresses.
     restore_native_invokes!(mod)
-    return (mod, meta.edges, adjoint_name, primal_name, meta.TapeType, prepost, value_table, meta.by_threads)
+    return (mod, meta.edges, adjoint_name, primal_name, meta.TapeType, prepost, value_table, meta.by_threads, meta.const_read_plan)
 end
 
 const cache = Dict{UInt, CompileResult}()
@@ -9548,11 +9561,11 @@ end
 # `cached_compilation`) can finish the same job.
 function compile_and_publish(@nospecialize(job::CompilerJob), key::UInt)::CompileResult
     Threads.atomic_add!(compiled_derivatives, 1)
-    mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, by_threads = _thunk(job)
+    mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, by_threads, const_read_plan = _thunk(job)
     tape_arena = uses_tape_arena(mod)
     # The JIT takes the module: read what its code calls first (see `derivative_report`).
     record, ir = compiled_derivative_record(job, mod)
-    obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost)
+    obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, const_read_plan)
     LLVM.dispose(mod)
     publish_derivative_record!(record, ir, obj.adjoint, obj.primal)
     several_threads = Ref{Any}(nothing)
@@ -9649,6 +9662,7 @@ function clear_caches!()
     unrecorded_derivative_calls[] = 0
     compiled_derivatives[] = 0
     clear_shared_callees!()
+    clear_const_read_plans!()
     reset_retained_statistics!()
 
     # Which rules apply, memoized against the world the methods were read in.

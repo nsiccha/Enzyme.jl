@@ -900,12 +900,26 @@ applies_check(ptr, f, u, du, c) =
     @test (@allocated applies_check(p1, f, u, du, many)) == 0
 end
 
-# The same through `autodiff`, which then copies the matrix, with the same gradient. A second
-# function of the same shape, called with few objects, keeps it uncopied: the copy comes from
-# the bound, not from the Const argument's type.
-function cow_direct_few(u, X, y, z, consts)
+# The same through `autodiff`: a Const argument whose *read* memory reaches too much runs the
+# ordinary derivative (copying the matrix) from then on, with the same gradient, while a large
+# *unread* field in the same Const tuple is skipped by the compile-time read plan and keeps the
+# matrix uncopied.
+function cow_direct_reads_many(u, X, y, z, consts)
     mul!(y, X, u)
-    return cow_probe(cow_finish!(z, y))
+    s = 0.0
+    for r in consts[3]
+        s += r[]
+    end
+    return cow_probe(cow_finish!(z, y) + 0.0 * s)
+end
+
+function cow_direct_reads_many_few(u, X, y, z, consts)
+    mul!(y, X, u)
+    s = 0.0
+    for r in consts[3]
+        s += r[]
+    end
+    return cow_probe(cow_finish!(z, y) + 0.0 * s)
 end
 
 @testset "A Const argument that reaches too much keeps the copy" begin
@@ -913,19 +927,322 @@ end
     many = [Ref(Float64(i)) for i in 1:(Enzyme.Compiler.DISJOINT_CHECK_MAX_VISITS + 1)]
     du, _ = cow_gradient(cow_direct; extra = (many,))
     @test du ≈ reference rtol = 1.0e-12
-    du, _ = cow_gradient(cow_direct_few; extra = ([Ref(1.0)],))
+    du, _ = cow_gradient(cow_direct_reads_many; extra = (many,))
+    @test du ≈ reference rtol = 1.0e-12
+    du, _ = cow_gradient(cow_direct_reads_many_few; extra = ([Ref(1.0)],))
     @test du ≈ reference rtol = 1.0e-12
     if COW_MALLINFO2[] != C_NULL
         matrix_bytes = COW_N * COW_D * sizeof(Float64)
-        _, live = cow_gradient(cow_direct_few; extra = ([Ref(1.0)],))
-        @test live < matrix_bytes ÷ 2
+        # `cow_direct` does not read `consts[3]`, so the read plan skips `many` and keeps the
+        # matrix uncopied.
         _, live = cow_gradient(cow_direct; extra = (many,))
+        @test live < matrix_bytes ÷ 2
+        # `cow_direct_reads_many` reads `consts[3]`: few objects stay uncopied, too many give
+        # up the check once per derivative and copy on that call and every later one.
+        _, live = cow_gradient(cow_direct_reads_many_few; extra = ([Ref(1.0)],))
+        @test live < matrix_bytes ÷ 2
+        _, live = cow_gradient(cow_direct_reads_many; extra = (many,))
         @test live >= matrix_bytes
-        # Every later call of that derivative, with few objects too.
-        _, live = cow_gradient(cow_direct; extra = ([Ref(1.0)],))
+        _, live = cow_gradient(cow_direct_reads_many; extra = ([Ref(1.0)],))
         @test live >= matrix_bytes
     else
         @test_skip COW_MALLINFO2[] != C_NULL
+    end
+end
+
+# ---- Compile-time Const read plan ----
+
+struct COWWithType
+    T::Type{Float64}
+    X::Matrix{Float64}
+    unused::Vector{Any}
+end
+
+function cow_with_type(u, y, z, s::COWWithType)
+    mul!(y, s.X, u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+struct COWWithPtr
+    p::Ptr{Float64}
+    X::Matrix{Float64}
+    unused::Vector{Any}
+end
+
+function cow_reads_ptr(u, y, z, s::COWWithPtr)
+    mul!(y, s.X, u)
+    v = unsafe_load(s.p)
+    return cow_probe(cow_finish!(z, y) + 0.0 * v)
+end
+
+function cow_ignores_ptr(u, y, z, s::COWWithPtr)
+    mul!(y, s.X, u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+mutable struct COWPair
+    s::Vector{Float64}
+    b::Matrix{Float64}
+    unused::Vector{Any}
+end
+
+function cow_two_plans(u, y, z, pair::Tuple{COWPair, COWPair})
+    c = sum(pair[1].s)
+    mul!(y, pair[2].b, u)
+    return cow_probe(cow_finish!(z, y) + 0.0 * c)
+end
+
+mutable struct COWLink
+    X::Matrix{Float64}
+    next::Union{Nothing, COWLink}
+end
+
+function cow_linked_list(u, y, z, head::COWLink, steps::Int)
+    cur = head
+    for _ in 1:steps
+        nxt = cur.next
+        nxt === nothing && break
+        cur = nxt
+    end
+    mul!(y, cur.X, u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+struct COWRuleBox
+    X::Matrix{Float64}
+    hidden::Matrix{Float64}
+end
+
+@noinline cow_custom_use(u, box::COWRuleBox) = sum(box.X * u)
+
+function EnzymeRules.augmented_primal(config, ::Const{typeof(cow_custom_use)}, ::Type{RT}, u::Duplicated, box::Const{COWRuleBox}) where {RT}
+    primal = EnzymeRules.needs_primal(config) ? sum(box.val.X * u.val) : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+end
+
+function EnzymeRules.reverse(config, ::Const{typeof(cow_custom_use)}, dret::Active, tape, u::Duplicated, box::Const{COWRuleBox})
+    mul!(u.dval, box.val.hidden', fill(dret.val, size(box.val.hidden, 1)), 1.0, 1.0)
+    return (nothing, nothing)
+end
+
+function cow_with_custom(u, y, z, box::COWRuleBox)
+    mul!(y, box.X, u)
+    r = cow_custom_use(u, box)
+    return cow_probe(cow_finish!(z, y) + r)
+end
+
+@noinline cow_inactive_read(box::COWRuleBox) = box.hidden[1]
+EnzymeRules.inactive(::typeof(cow_inactive_read), ::Any) = true
+
+function cow_with_inactive(u, y, z, box::COWRuleBox)
+    mul!(y, box.X, u)
+    c = cow_inactive_read(box)
+    return cow_probe(cow_finish!(z, y) + 0.0 * c)
+end
+
+@noinline function cow_copy_and_sum(v::Vector{Float64})
+    c = copy(v)
+    s = 0.0
+    @inbounds for x in c
+        s += x
+    end
+    return s
+end
+
+struct COWWithCopy
+    X::Matrix{Float64}
+    v::Vector{Float64}
+    unused::Vector{Any}
+end
+
+function cow_reads_copy(u, y, z, s::COWWithCopy)
+    mul!(y, s.X, u)
+    c = cow_copy_and_sum(s.v)
+    return cow_probe(cow_finish!(z, y) + 0.0 * c)
+end
+
+function cow_run_live(f, args...)
+    GC.gc()
+    before = COW_MALLINFO2[] == C_NULL ? 0 : cow_live_bytes()
+    autodiff(Reverse, Const(f), Active, args...)
+    return COW_LIVE_IN_REVERSE[] - before
+end
+
+@testset "Compile-time Const read plan skips unread memory and catches read aliases" begin
+    X, u = cow_setup()
+    reference, _ = cow_gradient(cow_fresh)
+    alias_reference = 1.0e-3 .* (X' * exp.(1.0e-3 .* (X * u)))
+    many = Any[Ref(Float64(i)) for i in 1:(Enzyme.Compiler.DISJOINT_CHECK_MAX_VISITS + 1)]
+    matrix_bytes = COW_N * COW_D * sizeof(Float64)
+
+        # Zero-sized Type{Float64} field before the read matrix: disjoint stays uncopied even with
+    # a huge unread sibling, and aliasing the read matrix is still caught.
+    @testset "Type field before read matrix and huge unread sibling" begin
+        du = zero(u)
+        y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
+        s = COWWithType(Float64, X, many)
+        before_plans = Set(keys(@atomic :acquire Enzyme.Compiler.CONST_READ_PLANS.plans))
+        cow_run_live(cow_with_type, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+        after_plans = Set(keys(@atomic :acquire Enzyme.Compiler.CONST_READ_PLANS.plans))
+        new_plans = collect(setdiff(after_plans, before_plans))
+        @test length(new_plans) == 1
+        plan_ptr = new_plans[1]
+        fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0)
+        live = cow_run_live(cow_with_type, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+        @test du ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live < matrix_bytes ÷ 2
+
+        # Planned check allocates nothing once warm.
+        check_args = (Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+        planned_call(ptr, f, args) = Enzyme.Compiler.disjoint_derivative_applies(ptr, f, args)
+        @test planned_call(plan_ptr, Const(cow_with_type), check_args)
+        @test (@allocated planned_call(plan_ptr, Const(cow_with_type), check_args)) == 0
+
+        # Alias the read matrix `s.X` with the written buffer `z`: must copy and keep the right gradient.
+        X2, _ = cow_setup()
+        s2 = COWWithType(Float64, X2, many)
+        du2 = zero(u)
+        y2, dy2 = zeros(COW_N), zeros(COW_N)
+        z2, dz2 = vec(X2), zeros(COW_N * COW_D)
+        @test !planned_call(plan_ptr, Const(cow_with_type), (Duplicated(u, du2), Duplicated(y2, dy2), Duplicated(z2, dz2), Const(s2)))
+        live_alias = cow_run_live(cow_with_type, Duplicated(u, du2), Duplicated(y2, dy2), Duplicated(z2, dz2), Const(s2))
+        @test du2 ≈ alias_reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_alias >= matrix_bytes
+    end
+
+    # Raw Ptr{Float64} (lowered as i64 in LLVM): reading it forces fallback; ignoring it does not.
+    @testset "Read vs unread raw Ptr field" begin
+        du = zero(u)
+        y, dy, z, dz = zeros(COW_N), zeros(COW_N), fill(2.0, COW_N), zeros(COW_N)
+        GC.@preserve z begin
+            s = COWWithPtr(pointer(z), X, many)
+            cow_run_live(cow_reads_ptr, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+            fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0); fill!(z, 2.0)
+            live_read = cow_run_live(cow_reads_ptr, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+            @test du ≈ reference rtol = 1.0e-12
+            COW_MALLINFO2[] != C_NULL && @test live_read >= matrix_bytes
+
+            fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0); fill!(z, 2.0)
+            cow_run_live(cow_ignores_ptr, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+            fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0); fill!(z, 2.0)
+            live_ignore = cow_run_live(cow_ignores_ptr, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+            @test du ≈ reference rtol = 1.0e-12
+            COW_MALLINFO2[] != C_NULL && @test live_ignore < matrix_bytes ÷ 2
+        end
+    end
+
+    # Same mutable object reached under two different sub-plans: walking `(m, n1)` must not
+    # suppress walking `(m, n2)` on the second field.
+    @testset "Same mutable object under two different read sub-plans" begin
+        X2, _ = cow_setup()
+        m = COWPair([1.0, 2.0, 3.0], X2, many)
+        du = zero(u)
+        y, dy = zeros(COW_N), zeros(COW_N)
+        z, dz = zeros(COW_N), zeros(COW_N)
+        cow_run_live(cow_two_plans, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const((m, m)))
+        fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0)
+        live = cow_run_live(cow_two_plans, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const((m, m)))
+        @test du ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live < matrix_bytes ÷ 2
+
+        # Now `z` aliases `m.b` (read only through `pair[2]`, not `pair[1]`): must detect alias
+        # and copy `X2a` before `cow_finish!` overwrites it.
+        X2a, _ = cow_setup()
+        ma = COWPair([1.0, 2.0, 3.0], X2a, many)
+        du2 = zero(u)
+        ya, dya = zeros(COW_N), zeros(COW_N)
+        za, dza = vec(X2a), zeros(COW_N * COW_D)
+        live_alias = cow_run_live(cow_two_plans, Duplicated(u, du2), Duplicated(ya, dya), Duplicated(za, dza), Const((ma, ma)))
+        @test du2 ≈ alias_reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_alias >= matrix_bytes
+    end
+
+    # Linked-list loop at compile time + cyclic object at run time: terminates cleanly and
+    # catches aliasing.
+    @testset "Cyclic linked-list traversal terminates and checks aliases" begin
+        Xc, _ = cow_setup()
+        h = COWLink(Xc, nothing)
+        h.next = h
+        du = zero(u)
+        y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
+        cow_run_live(cow_linked_list, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(2))
+        fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0)
+        live = cow_run_live(cow_linked_list, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(2))
+        @test du ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live < matrix_bytes ÷ 2
+
+        Xa, _ = cow_setup()
+        ha = COWLink(Xa, nothing)
+        ha.next = ha
+        dua = zero(u)
+        ya, dya = zeros(COW_N), zeros(COW_N)
+        za, dza = vec(Xa), zeros(COW_N * COW_D)
+        live_alias = cow_run_live(cow_linked_list, Duplicated(u, dua), Duplicated(ya, dya), Duplicated(za, dza), Const(ha), Const(1))
+        @test dua ≈ alias_reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_alias >= matrix_bytes
+    end
+
+    # Custom rule callee and EnzymeRules.inactive callee: neither hides fields reachable from
+    # a Const argument.
+    @testset "Custom rule and inactive callee check hidden fields" begin
+        H = 0.25 .* X .+ 0.05
+        box_ok = COWRuleBox(X, H)
+        du = zero(u)
+        y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
+        cow_run_live(cow_with_custom, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(box_ok))
+        fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0)
+        live_ok = cow_run_live(cow_with_custom, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(box_ok))
+        expected_custom = reference .+ vec(sum(H; dims = 1))
+        @test du ≈ expected_custom rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_ok < matrix_bytes ÷ 2
+
+        # Alias `z` with `box.hidden` (read only in the custom rule's reverse pass): planner
+        # gave up on the custom rule, so the check walks `box.hidden` and copies `X`.
+        Xa, _ = cow_setup()
+        Ha = 0.25 .* Xa .+ 0.05
+        box_alias = COWRuleBox(Xa, Ha)
+        dua = zero(u)
+        ya, dya = zeros(COW_N), zeros(COW_N)
+        za, dza = vec(Ha), zeros(COW_N * COW_D)
+        live_alias = cow_run_live(cow_with_custom, Duplicated(u, dua), Duplicated(ya, dya), Duplicated(za, dza), Const(box_alias))
+        COW_MALLINFO2[] != C_NULL && @test live_alias >= matrix_bytes
+
+        # `EnzymeRules.inactive` callee reading `box.hidden`: planner follows its body (not
+        # skipping it), so aliasing `z` with `box.hidden` is detected and copies `X`.
+        Xi, _ = cow_setup()
+        Hi = 0.25 .* Xi .+ 0.05
+        box_inact = COWRuleBox(Xi, Hi)
+        dui = zero(u)
+        yi, dyi = zeros(COW_N), zeros(COW_N)
+        zi, dzi = zeros(COW_N), zeros(COW_N)
+        cow_run_live(cow_with_inactive, Duplicated(u, dui), Duplicated(yi, dyi), Duplicated(zi, dzi), Const(box_inact))
+        fill!(dui, 0.0); fill!(dyi, 0.0); fill!(dzi, 0.0)
+        live_inact_ok = cow_run_live(cow_with_inactive, Duplicated(u, dui), Duplicated(yi, dyi), Duplicated(zi, dzi), Const(box_inact))
+        @test dui ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_inact_ok < matrix_bytes ÷ 2
+
+        Xib, _ = cow_setup()
+        Hib = 0.25 .* Xib .+ 0.05
+        box_inact_alias = COWRuleBox(Xib, Hib)
+        duib = zero(u)
+        yib, dyib = zeros(COW_N), zeros(COW_N)
+        zib, dzib = vec(Hib), zeros(COW_N * COW_D)
+        live_inact_alias = cow_run_live(cow_with_inactive, Duplicated(u, duib), Duplicated(yib, dyib), Duplicated(zib, dzib), Const(box_inact_alias))
+        @test duib ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_inact_alias >= matrix_bytes
+    end
+
+    # Copying a pointer-free Const vector (`jl_array_copy` / `GenericMemory` copy) stays planned
+    # and skips a large unread sibling field.
+    @testset "Pointer-free runtime array copy stays planned" begin
+        du = zero(u)
+        y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
+        s = COWWithCopy(X, collect(1.0:8.0), many)
+        cow_run_live(cow_reads_copy, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+        fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0)
+        live = cow_run_live(cow_reads_copy, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+        @test du ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live < matrix_bytes ÷ 2
     end
 end
 

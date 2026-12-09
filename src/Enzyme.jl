@@ -213,6 +213,9 @@ mutable struct EnzymeContext
     shared_augmented::Dict{String, Any}
     shared_in_progress::Vector{Any}
     shared_conditions::String
+    # Compile-time read plan of the `Const` arguments for a derivative compiled with
+    # `ConstArgsDisjoint` (see `src/compiler/const_args_disjoint.jl`).
+    const_read_plan::Any
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -234,6 +237,7 @@ mutable struct EnzymeContext
         Dict{String, Any}(),
         Any[],
         "",
+        nothing,
     )
 end
 

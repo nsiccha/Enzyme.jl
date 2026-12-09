@@ -23,10 +23,14 @@
 #
 # The check costs a visit per object it reaches, and a `Const` argument may reach far more than
 # the derivative reads: ReactiveKernels' non-allocating kernel carries each branch's lowering
-# metadata, about 31,500 objects, about 0.9 ms a check, three times the gradient. So `autodiff`
-# gives up on a check that reaches more than `DISJOINT_CHECK_MAX_VISITS` objects on one side, runs
-# the ordinary derivative, and records that it will for every later call of that derivative too
-# (`disjoint_derivative_applies`).
+# metadata, about 31,500 objects, about 0.9 ms a check, three times the gradient. So `enzyme!`
+# derives a compile-time read plan (`plan_const_args`) from the primal LLVM IR — the byte
+# offsets at which the compiled code reads pointers (or raw pointers) through each `Const`
+# argument, falling back to a full walk (`all = true`) for any use it cannot follow — and
+# `_link` records that plan under `adjoint_ptr` (`CONST_READ_PLANS`). `disjoint_derivative_applies`
+# walks `Const` arguments along that plan, and still gives up past `DISJOINT_CHECK_MAX_VISITS`
+# objects on one side (for the rest of that derivative's calls too). A derivative with no
+# recorded plan (such as one linked from a package image) keeps the bounded full walk.
 
 """
     const_args_disjoint(f::Annotation, args::Annotation...)
@@ -110,13 +114,20 @@ mutable struct DisjointWalk
     against::Union{Nothing, Vector{Tuple{UInt, UInt}}}
     seen::Vector{UInt}
     used::Vector{Int}
+    planned_addrs::Vector{UInt}
+    planned_ids::Vector{UInt32}
+    planned_used::Vector{Int}
     depth::Int
     visits::Int
     budget::Int
     unknown::Bool
     oversize::Bool
 end
-DisjointWalk() = DisjointWalk(Tuple{UInt, UInt}[], nothing, zeros(UInt, 64), Int[], 0, 0, typemax(Int), false, false)
+DisjointWalk() = DisjointWalk(
+    Tuple{UInt, UInt}[], nothing, zeros(UInt, 64), Int[],
+    zeros(UInt, 64), zeros(UInt32, 64), Int[],
+    0, 0, typemax(Int), false, false,
+)
 
 function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt}}}, budget::Int)
     empty!(w.ranges)
@@ -126,6 +137,11 @@ function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt
         @inbounds seen[i] = UInt(0)
     end
     empty!(w.used)
+    paddrs = w.planned_addrs
+    for i in w.planned_used
+        @inbounds paddrs[i] = UInt(0)
+    end
+    empty!(w.planned_used)
     w.depth = 0
     w.visits = 0
     w.budget = budget
@@ -204,6 +220,54 @@ function grow_seen!(w::DisjointWalk)
         @inbounds used[k] = i
     end
     w.seen = seen
+    return nothing
+end
+
+@inline planned_seen_slot(address::UInt, id::UInt32, mask::Int) =
+    Int(hash(address, UInt(id)) & (mask % UInt)) + 1
+
+# Whether `(x, id)` was already walked under this plan node in this walk; records it if not.
+# Kept apart from `w.seen` so walking `x` under one partial plan never marks all of `x` walked
+# for another node or for a full `walk!`.
+function planned_seen!(w::DisjointWalk, @nospecialize(x), id::UInt32)::Bool
+    address = UInt(pointer_from_objref(x))
+    2 * (length(w.planned_used) + 1) > length(w.planned_addrs) && grow_planned_seen!(w)
+    addrs = w.planned_addrs
+    ids = w.planned_ids
+    mask = length(addrs) - 1
+    i = planned_seen_slot(address, id, mask)
+    while (a = @inbounds addrs[i]) != UInt(0)
+        a == address && @inbounds(ids[i]) == id && return true
+        i = (i & mask) + 1
+    end
+    @inbounds addrs[i] = address
+    @inbounds ids[i] = id
+    push!(w.planned_used, i)
+    return false
+end
+
+function grow_planned_seen!(w::DisjointWalk)
+    old_addrs = w.planned_addrs
+    old_ids = w.planned_ids
+    n = 2 * length(old_addrs)
+    addrs = zeros(UInt, n)
+    ids = zeros(UInt32, n)
+    mask = n - 1
+    used = w.planned_used
+    for k in eachindex(used)
+        old_i = @inbounds used[k]
+        address = @inbounds old_addrs[old_i]
+        id = @inbounds old_ids[old_i]
+        i = planned_seen_slot(address, id, mask)
+        while @inbounds(addrs[i]) != UInt(0)
+            i = (i & mask) + 1
+        end
+        @inbounds addrs[i] = address
+        @inbounds ids[i] = id
+        @inbounds used[k] = i
+    end
+    w.planned_addrs = addrs
+    w.planned_ids = ids
     return nothing
 end
 
@@ -547,12 +611,585 @@ the derivative run the ordinary derivative, which is right for any arguments, wi
 end
 
 @noinline function walked_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}})
-    answer = walk_args_disjointness(f, args, DISJOINT_CHECK_MAX_VISITS)
+    plan = get((@atomic :acquire CONST_READ_PLANS.plans), ptr, nothing)
+    answer = if plan === nothing
+        walk_args_disjointness(f, args, DISJOINT_CHECK_MAX_VISITS)
+    else
+        walk_args_disjointness(f, args, DISJOINT_CHECK_MAX_VISITS, plan)
+    end
     answer == WALK_TOO_LARGE && record_disjoint_answer!(ptr, false)
     return answer == WALK_DISJOINT
 end
 
 EnzymeRules.inactive(::typeof(disjoint_derivative_applies), args...) = true
+
+# ---- Compile-time read plan for `Const` arguments ----
+#
+# Each `ConstReadNode` describes the pointers (and pointer-width integers that may hold raw
+# `Ptr`s) the compiled primal and its callees may load from one object. `all = true` falls back
+# to the full `walk!` for that object and everything reachable from it. `merged` is the
+# precomputed union of `children` and `elements` so walking elements of an array or `Memory`
+# allocates nothing at run time.
+
+const READ_PLAN_PTR_SIZE = sizeof(Ptr{Cvoid})
+const READ_PLAN_UNKNOWN_OFFSET = typemin(Int)
+const READ_PLAN_MAX_DEPTH = 16
+const READ_PLAN_MAX_NODES = 2048
+const READ_PLAN_MAX_STEPS = 65536
+
+struct ConstReadNode
+    id::UInt32
+    all::Bool
+    has_non_zero_child::Bool
+    has_non_ptr_child::Bool
+    has_non_0_ptr_child::Bool
+    any_ptrint::Bool
+    ptrints::Vector{Int}
+    children::Vector{Pair{Int, ConstReadNode}}
+    elements::Union{Nothing, ConstReadNode}
+    merged::Union{Nothing, ConstReadNode}
+end
+
+# Per-annotation read plan for one derivative: `nodes[1]` is for `f`, `nodes[i + 1]` for
+# `args[i]`. `nothing` means the annotation is not `Const` or the compiled code reads no memory
+# through it.
+struct ConstReadPlan
+    nodes::Vector{Union{Nothing, ConstReadNode}}
+end
+
+# Table of compile-time read plans keyed by `adjoint_ptr`, using the same copy-on-write
+# `@atomic` `Dict` pattern as `NO_DISJOINT_CHECK` (and for the same Julia 1.10.12 GC barrier
+# reason).
+mutable struct ConstReadPlans
+    @atomic plans::Dict{Ptr{Cvoid}, ConstReadPlan}
+    const lock::ReentrantLock
+end
+const CONST_READ_PLANS = ConstReadPlans(Dict{Ptr{Cvoid}, ConstReadPlan}(), ReentrantLock())
+
+function record_const_read_plan!(ptr::Ptr{Cvoid}, plan::ConstReadPlan)
+    @lock CONST_READ_PLANS.lock begin
+        plans = copy(@atomic :acquire CONST_READ_PLANS.plans)
+        plans[ptr] = plan
+        @atomic :release CONST_READ_PLANS.plans = plans
+    end
+    return nothing
+end
+
+function clear_const_read_plans!()
+    @lock CONST_READ_PLANS.lock begin
+        @atomic :release CONST_READ_PLANS.plans = Dict{Ptr{Cvoid}, ConstReadPlan}()
+    end
+    return nothing
+end
+
+@inline function child_at(node::ConstReadNode, offset::Int)::Union{Nothing, ConstReadNode}
+    ch = node.children
+    lo = 1
+    hi = length(ch)
+    while lo <= hi
+        mid = (lo + hi) >>> 1
+        k = @inbounds ch[mid].first
+        if k == offset
+            return @inbounds ch[mid].second
+        elseif k < offset
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return nothing
+end
+
+@static if VERSION >= v"1.11"
+    inline_struct_field(@nospecialize(FT)) =
+        isconcretetype(FT) && !ismutabletype(FT) && !isprimitivetype(FT) &&
+        Base.allocatedinline(FT) && !(FT <: Core.GenericMemoryRef)
+else
+    inline_struct_field(@nospecialize(FT)) =
+        isconcretetype(FT) && !ismutabletype(FT) && !isprimitivetype(FT) &&
+        Base.allocatedinline(FT)
+end
+
+function isbitsunion_holds_refs(@nospecialize(U))::Bool
+    Base.isbitsunion(U) || return false
+    for M in Base.uniontypes(U)
+        holds_refs(M) && return true
+    end
+    return false
+end
+
+# Whether a value of type `T` contains any inline bits-level pointer or opaque primitive
+# (`Ptr`, `Core.LLVMPtr`, or an inline bits union holding one) that LLVM may load as an
+# integer rather than a pointer. False for ordinary structs of arrays, numbers and GC refs,
+# letting the runtime walk skip integer-load offsets at zero cost.
+@generated function has_bits_refs(::Type{T}) where {T}
+    if T <: Ptr
+        return true
+    elseif isprimitivetype(T)
+        return !(T <: Union{Number, Char, Enum})
+    elseif !isconcretetype(T)
+        return isbitsunion_holds_refs(T)
+    end
+    isstructtype(T) || return false
+    @static if VERSION >= v"1.11"
+        T <: Core.GenericMemoryRef && return false
+    end
+    for i in 1:fieldcount(T)
+        FT = fieldtype(T, i)
+        if inline_struct_field(FT)
+            has_bits_refs(FT) && return true
+        elseif isprimitivetype(FT)
+            holds_refs(FT) && return true
+        elseif !isconcretetype(FT) && isbitsunion_holds_refs(FT)
+            return true
+        end
+    end
+    return false
+end
+
+@noinline function walk_args_disjointness(
+        f::Annotation, args::Tuple{Vararg{Annotation}}, budget::Int, plan::ConstReadPlan,
+    )::UInt8
+    length(plan.nodes) == 1 + length(args) || return walk_args_disjointness(f, args, budget)
+    walks = disjoint_walks()
+    others = reset!(walks.others, nothing, budget)
+    walks.busy = true
+    walk_others!(others, f)
+    walk_others!(others, args)
+    answer = walk_answer(others)
+    if answer == WALK_DISJOINT && !isempty(others.ranges)
+        sort_ranges!(others.ranges, walks.scratch)
+        consts = reset!(walks.consts, others.ranges, budget)
+        walk_planned_consts!(consts, f, plan.nodes, 1)
+        walk_planned_consts!(consts, args, plan.nodes, 2)
+        answer = walk_answer(consts)
+    end
+    walks.busy = false
+    return answer
+end
+
+@inline function walk_planned_consts!(
+        w::DisjointWalk, a::Const, nodes::Vector{Union{Nothing, ConstReadNode}}, idx::Int,
+    )
+    node = @inbounds nodes[idx]
+    node === nothing || walk_planned!(w, a.val, node)
+    return nothing
+end
+@inline walk_planned_consts!(::DisjointWalk, ::Annotation, ::Vector{Union{Nothing, ConstReadNode}}, ::Int) = nothing
+@inline walk_planned_consts!(::DisjointWalk, ::Tuple{}, ::Vector{Union{Nothing, ConstReadNode}}, ::Int) = nothing
+@inline function walk_planned_consts!(
+        w::DisjointWalk, args::Tuple, nodes::Vector{Union{Nothing, ConstReadNode}}, idx::Int,
+    )
+    walk_planned_consts!(w, first(args), nodes, idx)
+    walk_planned_consts!(w, Base.tail(args), nodes, idx + 1)
+    return nothing
+end
+
+# Walk the field of `x` at byte offset `k` (descending through inline immutable structs without
+# boxing them) according to `child`.
+@generated function visit_planned_field_at!(w::DisjointWalk, x::T, k::Int, child::ConstReadNode) where {T}
+    isprimitivetype(T) && return :(nothing)
+    isstructtype(T) || return :(nothing)
+    nf = fieldcount(T)
+    nf == 0 && return :(nothing)
+    # Homogeneous large tuple: constant-time indexed access stays type-stable and compact.
+    if T <: Tuple && nf > 32 && all(==(fieldtype(T, 1)), T.parameters)
+        FT = fieldtype(T, 1)
+        holds_memory(FT) || return :(nothing)
+        stride = Int(fieldoffset(T, 2))
+        stride > 0 || return :(nothing)
+        if inline_struct_field(FT)
+            return quote
+                0 <= k || return nothing
+                idx = div(k, $stride) + 1
+                idx <= $nf || return nothing
+                return visit_planned_field_at!(w, getfield(x, idx), k - (idx - 1) * $stride, child)
+            end
+        elseif VERSION >= v"1.11" && isconcretetype(FT) && FT <: Core.GenericMemoryRef
+            sz = sizeof(FT)
+            return quote
+                0 <= k || return nothing
+                idx = div(k, $stride) + 1
+                idx <= $nf || return nothing
+                rem = k - (idx - 1) * $stride
+                rem < $sz && walk_planned_memref_at!(w, getfield(x, idx), rem, child)
+                return nothing
+            end
+        elseif !isconcretetype(FT) && Base.isbitsunion(FT)
+            return quote
+                0 <= k || return nothing
+                idx = div(k, $stride) + 1
+                idx <= $nf || return nothing
+                walk!(w, getfield(x, idx))
+                return nothing
+            end
+        elseif isbitstype(FT)
+            return quote
+                0 <= k || return nothing
+                idx = div(k, $stride) + 1
+                idx <= $nf || return nothing
+                (idx - 1) * $stride == k && walk_planned!(w, getfield(x, idx), child)
+                return nothing
+            end
+        else
+            return quote
+                0 <= k || return nothing
+                idx = div(k, $stride) + 1
+                idx <= $nf || return nothing
+                (idx - 1) * $stride == k && isdefined(x, idx) && walk_planned!(w, getfield(x, idx), child)
+                return nothing
+            end
+        end
+    end
+
+    entries = Tuple{Int, Int, Int, Any}[]
+    for i in 1:nf
+        FT = fieldtype(T, i)
+        (isghostty(FT) || Core.Compiler.isconstType(FT)) && continue
+        holds_memory(FT) || continue
+        fo = Int(fieldoffset(T, i))
+        stop = if inline_struct_field(FT)
+            fo + sizeof(FT)
+        elseif VERSION >= v"1.11" && isconcretetype(FT) && FT <: Core.GenericMemoryRef
+            fo + sizeof(FT)
+        elseif !isconcretetype(FT) && Base.isbitsunion(FT)
+            fo + Base.aligned_sizeof(FT)
+        else
+            fo + 1
+        end
+        push!(entries, (fo, stop, i, FT))
+    end
+    isempty(entries) && return :(nothing)
+    sort!(entries; by = first)
+
+    function emit_leaf(fo, stop, i, FT)
+        if inline_struct_field(FT)
+            return :(if $fo <= k < $stop; visit_planned_field_at!(w, getfield(x, $i), k - $fo, child); end)
+        elseif VERSION >= v"1.11" && isconcretetype(FT) && FT <: Core.GenericMemoryRef
+            return :(if $fo <= k < $stop; walk_planned_memref_at!(w, getfield(x, $i), k - $fo, child); end)
+        elseif !isconcretetype(FT) && Base.isbitsunion(FT)
+            return :(if $fo <= k < $stop; walk!(w, getfield(x, $i)); end)
+        elseif isbitstype(FT)
+            return :(if k == $fo; walk_planned!(w, getfield(x, $i), child); end)
+        else
+            return :(if k == $fo && isdefined(x, $i); walk_planned!(w, getfield(x, $i), child); end)
+        end
+    end
+
+    # Group any entries sharing a start offset so a binary split never hides a sibling.
+    grouped = Vector{Tuple{Int, Vector{Tuple{Int, Int, Int, Any}}}}()
+    for e in entries
+        if !isempty(grouped) && grouped[end][1] == e[1]
+            push!(grouped[end][2], e)
+        else
+            push!(grouped, (e[1], [e]))
+        end
+    end
+
+    function emit_group(g)
+        length(g) == 1 && return emit_leaf(g[1]...)
+        blk = Expr(:block)
+        for e in g
+            push!(blk.args, emit_leaf(e...))
+            push!(blk.args, :(w.unknown && return nothing))
+        end
+        return blk
+    end
+
+    function emit_tree(lo, hi)
+        lo == hi && return emit_group(grouped[lo][2])
+        mid = (lo + hi) >>> 1
+        mid_fo = grouped[mid + 1][1]
+        return :(if k < $mid_fo; $(emit_tree(lo, mid)); else; $(emit_tree(mid + 1, hi)); end)
+    end
+
+    return quote
+        $(emit_tree(1, length(grouped)))
+        return nothing
+    end
+end
+
+# Walk every memory-holding leaf field of `x` (descending into inline structs) according to `child`.
+@generated function walk_planned_all_fields!(w::DisjointWalk, x::T, child::ConstReadNode) where {T}
+    isprimitivetype(T) && return :(nothing)
+    isstructtype(T) || return :(nothing)
+    body = Expr(:block)
+    for i in 1:fieldcount(T)
+        FT = fieldtype(T, i)
+        (isghostty(FT) || Core.Compiler.isconstType(FT)) && continue
+        holds_memory(FT) || continue
+        if inline_struct_field(FT)
+            push!(body.args, :(walk_planned_all_fields!(w, getfield(x, $i), child)))
+        elseif VERSION >= v"1.11" && isconcretetype(FT) && FT <: Core.GenericMemoryRef
+            push!(body.args, :(walk_planned!(w, getfield(x, $i), child)))
+        elseif !isconcretetype(FT) && Base.isbitsunion(FT)
+            push!(body.args, :(walk!(w, getfield(x, $i))))
+        elseif isbitstype(FT)
+            push!(body.args, :(walk_planned!(w, getfield(x, $i), child)))
+        else
+            push!(body.args, :(isdefined(x, $i) && walk_planned!(w, getfield(x, $i), child)))
+        end
+        push!(body.args, :(w.unknown && return nothing))
+    end
+    push!(body.args, :(return nothing))
+    return body
+end
+
+# Check the inline raw-pointer / bits-ref field at byte offset `k` of `x` (called only when
+# `has_bits_refs(T)` is true).
+@generated function visit_bits_ref_at!(w::DisjointWalk, x::T, k::Int) where {T}
+    isprimitivetype(T) && return :(holds_refs(T) && walk!(w, x); nothing)
+    isstructtype(T) || return :(nothing)
+    body = Expr(:block)
+    for i in 1:fieldcount(T)
+        FT = fieldtype(T, i)
+        fo = Int(fieldoffset(T, i))
+        if inline_struct_field(FT) && has_bits_refs(FT)
+            stop = fo + sizeof(FT)
+            push!(body.args, :(if $fo <= k < $stop; visit_bits_ref_at!(w, getfield(x, $i), k - $fo); end))
+        elseif isprimitivetype(FT) && holds_refs(FT)
+            push!(body.args, :(if k == $fo; walk!(w, getfield(x, $i)); end))
+        elseif !isconcretetype(FT) && isbitsunion_holds_refs(FT)
+            stop = fo + Base.aligned_sizeof(FT)
+            push!(body.args, :(if $fo <= k < $stop; walk!(w, getfield(x, $i)); end))
+        end
+        push!(body.args, :(w.unknown && return nothing))
+    end
+    push!(body.args, :(return nothing))
+    return body
+end
+
+# Check every inline raw-pointer / bits-ref field of `x` (called only when `has_bits_refs(T)`).
+@generated function walk_bits_refs!(w::DisjointWalk, x::T) where {T}
+    isprimitivetype(T) && return :(holds_refs(T) && walk!(w, x); nothing)
+    isstructtype(T) || return :(nothing)
+    body = Expr(:block)
+    for i in 1:fieldcount(T)
+        FT = fieldtype(T, i)
+        if inline_struct_field(FT) && has_bits_refs(FT)
+            push!(body.args, :(walk_bits_refs!(w, getfield(x, $i))))
+        elseif isprimitivetype(FT) && holds_refs(FT)
+            push!(body.args, :(walk!(w, getfield(x, $i))))
+        elseif !isconcretetype(FT) && isbitsunion_holds_refs(FT)
+            push!(body.args, :(walk!(w, getfield(x, $i))))
+        end
+        push!(body.args, :(w.unknown && return nothing))
+    end
+    push!(body.args, :(return nothing))
+    return body
+end
+
+# Walk the elements of an `Array` or `Memory` whose data pointer was read according to `nd`.
+function walk_planned_array_elements!(w::DisjointWalk, a, nd::ConstReadNode)
+    E = eltype(a)
+    nd.all && return walk_elements!(w, a)
+    if isbitstype(E) || Base.isbitsunion(E)
+        if nd.merged !== nothing || nd.any_ptrint || !isempty(nd.ptrints)
+            return walk_elements!(w, a)
+        end
+        return nothing
+    end
+    if has_bits_refs(E) && (nd.any_ptrint || !isempty(nd.ptrints))
+        return walk_elements!(w, a)
+    end
+    u = nd.merged
+    u === nothing && return nothing
+    w.depth += 1
+    if w.depth > DISJOINT_WALK_MAX_DEPTH
+        w.unknown = true
+        w.oversize = true
+    else
+        is_inline = inline_struct_field(E)
+        for i in eachindex(a)
+            isassigned(a, i) || continue
+            e = @inbounds a[i]
+            if is_inline
+                walk_planned_all_fields!(w, e, u)
+            else
+                walk_planned!(w, e, u)
+            end
+            w.unknown && break
+        end
+    end
+    w.depth -= 1
+    return nothing
+end
+
+@inline walk_planned!(w::DisjointWalk, ::Union{Symbol, String, Module, Type, Method, Core.MethodInstance, Core.MethodTable, Core.TypeName, Core.CodeInfo, Core.SimpleVector}, ::ConstReadNode) = nothing
+@inline walk_planned!(w::DisjointWalk, x::Ptr, ::ConstReadNode) = (w.unknown || walk_value!(w, x); nothing)
+@inline walk_planned!(w::DisjointWalk, ::Task, ::ConstReadNode) = (w.unknown = true; nothing)
+
+@static if VERSION >= v"1.11"
+    function walk_planned!(w::DisjointWalk, m::Memory{E}, node::ConstReadNode) where {E}
+        w.unknown && return nothing
+        node.all && return walk!(w, m)
+        if node.elements !== nothing || node.has_non_ptr_child
+            return walk!(w, m)
+        end
+        if holds_refs(E)
+            planned_seen!(w, m, node.id) && return nothing
+        end
+        visit!(w) || return nothing
+        n = length(m)
+        n == 0 && return nothing
+        d = UInt(pointer(m))
+        add_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)))
+        w.unknown && return nothing
+        holds_refs(E) || return nothing
+        nd = child_at(node, READ_PLAN_PTR_SIZE)
+        nd === nothing && return nothing
+        return walk_planned_array_elements!(w, m, nd)
+    end
+
+    function walk_planned_memref!(w::DisjointWalk, m::Memory{E}, node::ConstReadNode) where {E}
+        n_ptr = child_at(node, 0)
+        n_mem = child_at(node, READ_PLAN_PTR_SIZE)
+        if n_mem !== nothing && (n_mem.all || n_mem.elements !== nothing || n_mem.has_non_ptr_child)
+            return walk!(w, m)
+        end
+        n_mem_ptr = n_mem === nothing ? nothing : child_at(n_mem, READ_PLAN_PTR_SIZE)
+        if holds_refs(E)
+            if node.any_ptrint || (0 in node.ptrints)
+                return walk!(w, m)
+            end
+            planned_seen!(w, m, node.id) && return nothing
+        end
+        visit!(w) || return nothing
+        n = length(m)
+        n == 0 && return nothing
+        d = UInt(pointer(m))
+        add_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)))
+        w.unknown && return nothing
+        holds_refs(E) || return nothing
+        if n_ptr !== nothing
+            walk_planned_array_elements!(w, m, n_ptr)
+            w.unknown && return nothing
+        end
+        if n_mem_ptr !== nothing
+            walk_planned_array_elements!(w, m, n_mem_ptr)
+        end
+        return nothing
+    end
+
+    # An inline `MemoryRef` field accessed at sub-offset `rem` (`0` = `ptr_or_offset`,
+    # `READ_PLAN_PTR_SIZE` = `mem`).
+    function walk_planned_memref_at!(w::DisjointWalk, r::MemoryRef{E}, rem::Int, child::ConstReadNode) where {E}
+        m = r.mem
+        if rem == READ_PLAN_PTR_SIZE
+            return walk_planned!(w, m, child)
+        elseif rem == 0
+            if holds_refs(E)
+                planned_seen!(w, m, child.id) && return nothing
+            end
+            visit!(w) || return nothing
+            n = length(m)
+            n == 0 && return nothing
+            d = UInt(pointer(m))
+            add_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)))
+            w.unknown && return nothing
+            holds_refs(E) || return nothing
+            return walk_planned_array_elements!(w, m, child)
+        else
+            return walk!(w, m)
+        end
+    end
+
+    function walk_planned_memref_at!(w::DisjointWalk, r::Core.GenericMemoryRef, ::Int, ::ConstReadNode)
+        w.unknown = true
+        return nothing
+    end
+
+    function walk_planned!(w::DisjointWalk, a::Array{E}, node::ConstReadNode) where {E}
+        w.unknown && return nothing
+        node.all && return walk!(w, a)
+        if node.elements !== nothing || node.has_non_0_ptr_child
+            return walk!(w, a)
+        end
+        return walk_planned_memref!(w, a.ref.mem, node)
+    end
+
+    function walk_planned!(w::DisjointWalk, r::MemoryRef{E}, node::ConstReadNode) where {E}
+        w.unknown && return nothing
+        node.all && return walk!(w, r.mem)
+        if node.elements !== nothing || node.has_non_0_ptr_child
+            return walk!(w, r.mem)
+        end
+        return walk_planned_memref!(w, r.mem, node)
+    end
+
+    function walk_planned!(w::DisjointWalk, ::Core.GenericMemory, ::ConstReadNode)
+        w.unknown = true
+        return nothing
+    end
+
+    function walk_planned!(w::DisjointWalk, ::Core.GenericMemoryRef, ::ConstReadNode)
+        w.unknown = true
+        return nothing
+    end
+else
+    function walk_planned!(w::DisjointWalk, a::Array{E}, node::ConstReadNode) where {E}
+        w.unknown && return nothing
+        node.all && return walk!(w, a)
+        if node.elements !== nothing || node.has_non_zero_child
+            return walk!(w, a)
+        end
+        if holds_refs(E)
+            planned_seen!(w, a, node.id) && return nothing
+        end
+        visit!(w) || return nothing
+        n = length(a)
+        n == 0 && return nothing
+        d = UInt(pointer(a))
+        add_range!(w, d, d + UInt(max(data_bytes(E, n, n * Base.elsize(a)), 1)))
+        w.unknown && return nothing
+        holds_refs(E) || return nothing
+        n0 = child_at(node, 0)
+        n0 === nothing && return nothing
+        return walk_planned_array_elements!(w, a, n0)
+    end
+end
+
+function walk_planned!(w::DisjointWalk, x::T, node::ConstReadNode) where {T}
+    w.unknown && return nothing
+    node.all && return walk!(w, x)
+    if isprimitivetype(T)
+        holds_refs(T) && (w.unknown = true)
+        return nothing
+    end
+    holds_refs(T) || ismutabletype(T) || return nothing
+    if ismutabletype(T)
+        planned_seen!(w, x, node.id) && return nothing
+        p = UInt(pointer_from_objref(x))
+        add_range!(w, p, p + UInt(max(sizeof(T), 1)))
+        w.unknown && return nothing
+    end
+    visit!(w) || return nothing
+    w.depth += 1
+    if w.depth > DISJOINT_WALK_MAX_DEPTH
+        w.unknown = true
+        w.oversize = true
+    else
+        for (k, c) in node.children
+            visit_planned_field_at!(w, x, k, c)
+            w.unknown && break
+        end
+        if !w.unknown && node.elements !== nothing
+            walk_planned_all_fields!(w, x, node.elements)
+        end
+        if !w.unknown && has_bits_refs(T)
+            if node.any_ptrint
+                walk_bits_refs!(w, x)
+            else
+                for k in node.ptrints
+                    visit_bits_ref_at!(w, x, k)
+                    w.unknown && break
+                end
+            end
+        end
+    end
+    w.depth -= 1
+    return nothing
+end
 
 # The premise above, that a differentiable pointer cannot reach memory of constant origin, holds
 # only where activity analysis decides alone. A mixed-activity site that the handler in
@@ -873,20 +1510,21 @@ function slot_only_read(@nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Value}, w
     base, field = constant_field_pointer(ptr)
     (isa(base, LLVM.AllocaInst) || called_function_name(base) in GC_OBJECT_ALLOCATORS) || return false
     dl = LLVM.datalayout(LLVM.parent(LLVM.parent(LLVM.parent(base))))
-    loads = LLVM.LoadInst[]
+    loads = Tuple{LLVM.LoadInst, Int}[]
     slot_loads!(loads, base, field, 0, Set{Tuple{LLVM.Value, Int}}(), walk, dl) || return false
-    for ld in loads
+    for (ld, _) in loads
         only_read(ld, seen, walk) || return false
     end
     return true
 end
 
-# Collect into `loads` every load through `ptr`, which points `offset` bytes into a stack slot,
-# that overlaps the pointer-sized field at `field`. False if the slot's memory can be read
+# Collect into `loads` every `(load, offset)` through `ptr`, which points `offset` bytes into a
+# stack slot, that overlaps `[field, field + sz)`. False if the slot's memory can be read
 # otherwise: its address stored, or passed where it cannot be followed.
 function slot_loads!(
-        loads::Vector{LLVM.LoadInst}, @nospecialize(ptr::LLVM.Value), field::Int, offset::Int,
-        visited::Set{Tuple{LLVM.Value, Int}}, walk::MixedSiteWalk, dl::LLVM.DataLayout,
+        loads::Vector{Tuple{LLVM.LoadInst, Int}}, @nospecialize(ptr::LLVM.Value), field::Int, offset::Int,
+        visited::Set{Tuple{LLVM.Value, Int}}, walk::MixedSiteWalk, dl::LLVM.DataLayout;
+        sz::Int = sizeof(Ptr{Cvoid}), stop_on_custom::Bool = false,
     )::Bool
     (ptr, offset) in visited && return true
     push!(visited, (ptr, offset))
@@ -895,13 +1533,13 @@ function slot_loads!(
         user = u.user
         isa(user, LLVM.Instruction) || return false
         ok = if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
-            slot_loads!(loads, user, field, offset, visited, walk, dl)
+            slot_loads!(loads, user, field, offset, visited, walk, dl; sz, stop_on_custom)
         elseif isa(user, LLVM.GetElementPtrInst) && user.operands[1] == ptr
             off = constant_gep_offset(user)
-            off !== nothing && slot_loads!(loads, user, field, offset + off, visited, walk, dl)
+            off !== nothing && slot_loads!(loads, user, field, offset + off, visited, walk, dl; sz, stop_on_custom)
         elseif isa(user, LLVM.LoadInst)
-            sz = Int(LLVM.storage_size(dl, user.value_type))
-            offset < field + sizeof(Ptr{Cvoid}) && field < offset + sz && push!(loads, user)
+            lsz = Int(LLVM.storage_size(dl, user.value_type))
+            offset < field + sz && field < offset + lsz && push!(loads, (user, offset))
             true
         elseif isa(user, LLVM.StoreInst)
             # A write into the slot is fine; its address stored anywhere is not.
@@ -909,7 +1547,7 @@ function slot_loads!(
         elseif isa(user, LLVM.ICmpInst)
             true
         elseif isa(user, LLVM.CallInst)
-            slot_call_loads!(loads, user, ptr, field, offset, visited, walk, dl)
+            slot_call_loads!(loads, user, ptr, field, offset, visited, walk, dl; sz, stop_on_custom)
         else
             false
         end
@@ -919,8 +1557,9 @@ function slot_loads!(
 end
 
 function slot_call_loads!(
-        loads::Vector{LLVM.LoadInst}, call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), field::Int,
-        offset::Int, visited::Set{Tuple{LLVM.Value, Int}}, walk::MixedSiteWalk, dl::LLVM.DataLayout,
+        loads::Vector{Tuple{LLVM.LoadInst, Int}}, call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value),
+        field::Int, offset::Int, visited::Set{Tuple{LLVM.Value, Int}}, walk::MixedSiteWalk,
+        dl::LLVM.DataLayout; sz::Int = sizeof(Ptr{Cvoid}), stop_on_custom::Bool = false,
     )::Bool
     callee = call.called_operand
     (isa(callee, LLVM.Function) && callee != ptr) || return false
@@ -936,7 +1575,7 @@ function slot_call_loads!(
     end
     # Julia's `throw_boundserror` copies the index tuple it is passed out of the slot.
     if intr == LLVM.Intrinsic("llvm.memcpy").id || intr == LLVM.Intrinsic("llvm.memmove").id
-        return slot_transfer_skips_field(call.arguments, ptr, field, offset)
+        return slot_transfer_skips_range(call.arguments, ptr, field, sz, offset)
     end
     nm = callee.name
     nm in OBJECT_ID_FUNCTIONS && return true
@@ -955,22 +1594,23 @@ function slot_call_loads!(
         return args[1] == ptr && args[2] != ptr && args[3] != ptr
     end
     ends_primal(call, walk) && return true
+    stop_on_custom && read_plan_has_custom_rule(call, callee) && return false
     (isempty(callee.blocks) || LLVM.isvararg(LLVM.function_type(callee))) && return false
     # The callee reads the slot through the parameter that receives it, `offset` bytes in.
     params = callee.parameters
     for (i, arg) in enumerate(call.arguments)
         arg == ptr || continue
-        slot_loads!(loads, params[i], field, offset, visited, walk, dl) || return false
+        slot_loads!(loads, params[i], field, offset, visited, walk, dl; sz, stop_on_custom) || return false
     end
     return true
 end
 
 # Whether a memcpy or memmove with arguments `args` (destination, source, length) leaves the
-# field at `field` unread, where `ptr` points `offset` bytes into the slot: a copy into the slot
-# writes it, as a store does; a copy out of it must have a constant length and copy no byte of
-# the field, so the pointer the field holds goes nowhere else.
-function slot_transfer_skips_field(
-        args::LLVM.CallArgumentSet, @nospecialize(ptr::LLVM.Value), field::Int, offset::Int
+# range `[field, field + sz)` unread, where `ptr` points `offset` bytes into the slot: a copy
+# into the slot writes it, as a store does; a copy out of it must have a constant length and
+# copy no byte of the range, so what the range holds goes nowhere else.
+function slot_transfer_skips_range(
+        args::LLVM.CallArgumentSet, @nospecialize(ptr::LLVM.Value), field::Int, sz::Int, offset::Int,
     )::Bool
     dst, src, len = args[1], args[2], args[3]
     len == ptr && return false
@@ -978,8 +1618,12 @@ function slot_transfer_skips_field(
     dst == ptr && return false
     isa(len, LLVM.ConstantInt) || return false
     n = convert(Int, len)
-    return !(offset < field + sizeof(Ptr{Cvoid}) && field < offset + n)
+    return !(offset < field + sz && field < offset + n)
 end
+
+slot_transfer_skips_field(
+    args::LLVM.CallArgumentSet, @nospecialize(ptr::LLVM.Value), field::Int, offset::Int,
+)::Bool = slot_transfer_skips_range(args, ptr, field, sizeof(Ptr{Cvoid}), offset)
 
 relied_beside_mixed_activity(mod::LLVM.Module) =
     haskey(LLVM.flags(mod), "enzyme_const_origin_relied") &&
@@ -995,3 +1639,619 @@ function without_const_args_disjoint(@nospecialize(job::CompilerJob))
     )
     return CompilerJob(job.source, CompilerConfig(job.config; params), job.world)
 end
+
+# ---- Compile-time read planner ----
+
+mutable struct BuildReadNode
+    all::Bool
+    used::Bool
+    any_ptrint::Bool
+    ptrints::Set{Int}
+    children::Dict{Int, BuildReadNode}
+    elements::Union{Nothing, BuildReadNode}
+end
+BuildReadNode() = BuildReadNode(false, false, false, Set{Int}(), Dict{Int, BuildReadNode}(), nothing)
+
+mutable struct ReadPlanner
+    const dl::LLVM.DataLayout
+    const walk::MixedSiteWalk
+    const summaries::Dict{Tuple{LLVM.Function, Int}, BuildReadNode}
+    const active::Set{Tuple{LLVM.Function, Int}}
+    const seen::Set{Tuple{LLVM.Value, BuildReadNode, Int}}
+    budget::Int
+    nodes::Int
+end
+
+@inline read_plan_shift(off::Int, k::Int) =
+    off == READ_PLAN_UNKNOWN_OFFSET ? READ_PLAN_UNKNOWN_OFFSET : off + k
+
+function read_plan_give_up!(n::BuildReadNode)
+    n.all = true
+    n.used = true
+    return nothing
+end
+
+function read_plan_record_ptrint!(n::BuildReadNode, off::Int)
+    n.used = true
+    if off == READ_PLAN_UNKNOWN_OFFSET || off < 0
+        n.any_ptrint = true
+    else
+        push!(n.ptrints, off)
+    end
+    return nothing
+end
+
+function read_plan_child!(p::ReadPlanner, n::BuildReadNode, off::Int)::Union{Nothing, BuildReadNode}
+    c = get(n.children, off, nothing)
+    c === nothing || return c
+    if p.nodes >= READ_PLAN_MAX_NODES
+        read_plan_give_up!(n)
+        return nothing
+    end
+    p.nodes += 1
+    c = BuildReadNode()
+    n.children[off] = c
+    return c
+end
+
+function read_plan_elements!(p::ReadPlanner, n::BuildReadNode)::Union{Nothing, BuildReadNode}
+    n.elements === nothing || return n.elements
+    if p.nodes >= READ_PLAN_MAX_NODES
+        read_plan_give_up!(n)
+        return nothing
+    end
+    p.nodes += 1
+    c = BuildReadNode()
+    n.elements = c
+    return c
+end
+
+function read_plan_target!(p::ReadPlanner, n::BuildReadNode, off::Int)::Union{Nothing, BuildReadNode}
+    if off == READ_PLAN_UNKNOWN_OFFSET
+        return read_plan_elements!(p, n)
+    elseif off < 0
+        read_plan_give_up!(n)
+        return nothing
+    else
+        return read_plan_child!(p, n, off)
+    end
+end
+
+read_plan_array_eltype(ty::LLVM.ArrayType) = LLVM.LLVMType(LLVM.API.LLVMGetElementType(ty))
+read_plan_is_aggregate(@nospecialize(ty)) = ty isa LLVM.StructType || ty isa LLVM.ArrayType
+
+function read_plan_is_ptrint(@nospecialize(ty::LLVM.LLVMType))::Bool
+    return ty isa LLVM.IntegerType && LLVM.width(ty) >= 8 * READ_PLAN_PTR_SIZE
+end
+
+function read_plan_holds_pointer_or_ptrint(@nospecialize(ty::LLVM.LLVMType))::Bool
+    ty isa LLVM.PointerType && return true
+    read_plan_is_ptrint(ty) && return true
+    if ty isa LLVM.VectorType
+        return read_plan_holds_pointer_or_ptrint(eltype(ty))
+    elseif ty isa LLVM.ArrayType
+        return read_plan_holds_pointer_or_ptrint(read_plan_array_eltype(ty))
+    elseif ty isa LLVM.StructType
+        for el in LLVM.elements(ty)
+            read_plan_holds_pointer_or_ptrint(el) && return true
+        end
+    end
+    return false
+end
+
+function read_plan_extract_indices(inst::LLVM.ExtractValueInst)::Vector{Int}
+    n = LLVM.API.LLVMGetNumIndices(inst)
+    ptr = LLVM.API.LLVMGetIndices(inst)
+    return Int[Int(unsafe_load(ptr, j)) for j in 1:n]
+end
+
+function read_plan_aggregate_offset(dl::LLVM.DataLayout, @nospecialize(ty::LLVM.LLVMType), idx::Vector{Int})
+    off = 0
+    for i in idx
+        if ty isa LLVM.StructType
+            off += Int(LLVM.API.LLVMOffsetOfElement(dl, ty, i))
+            ty = LLVM.elements(ty)[i + 1]
+        else
+            ty = read_plan_array_eltype(ty)
+            off += i * Int(LLVM.abi_size(dl, ty))
+        end
+    end
+    return off, ty
+end
+
+function read_plan_has_custom_rule(fn::LLVM.Function)::Bool
+    for attr in collect(LLVM.function_attributes(fn))
+        attr isa LLVM.StringAttribute && LLVM.kind(attr) == "enzyme_custom" && return true
+    end
+    return false
+end
+
+function read_plan_has_custom_rule(call::LLVM.CallInst, callee::LLVM.Function)::Bool
+    read_plan_has_custom_rule(callee) && return true
+    for attr in collect(LLVM.function_attributes(call))
+        attr isa LLVM.StringAttribute && LLVM.kind(attr) == "enzyme_custom" && return true
+    end
+    return false
+end
+
+# Stronger than `is_pointerfree_copy`: also rejects raw `Ptr` / opaque primitives (`holds_refs`),
+# because `Base.datatype_pointerfree(Ptr{Float64})` is true.
+function read_plan_pointerfree_copy(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Bool
+    for ptr in (call.operands[1], call.operands[2])
+        base, _ = get_base_and_offset(ptr)
+        legal, jTy, byref = abs_typeof(base, enzyme_ctx)
+        legal || continue
+        if byref == GPUCompiler.BITS_VALUE && jTy <: Ptr
+            jTy = eltype(jTy)
+        end
+        if isa(jTy, DataType) && Base.isconcretetype(jTy) && Base.datatype_pointerfree(jTy) && !holds_refs(jTy)
+            return true
+        end
+    end
+    @static if VERSION >= v"1.11-"
+        count = call.operands[3]
+        count isa LLVM.ConstantInt || return false
+        base, offset = get_base_and_offset(call.operands[2])
+        known, T, byref = abs_typeof(base, enzyme_ctx)
+        known && byref == GPUCompiler.MUT_REF && isconcretetype(T) && T <: Array || return false
+        first = Int(fieldoffset(T, Base.fieldindex(T, :size)))
+        size = sizeof(fieldtype(T, :size))
+        bytes = convert(Int, count)
+        return first <= offset && 0 <= bytes <= size && offset - first <= size - bytes
+    end
+    return false
+end
+
+function read_plan_pointerfree_runtime_copy(call::LLVM.CallInst, @nospecialize(val::LLVM.Value), enzyme_ctx::EnzymeContext)::Bool
+    fn = call.called_operand
+    isa(fn, LLVM.Function) || return false
+    nm = fn.name
+    startswith(nm, "ijl_") && (nm = nm[2:end])
+    if nm == "jl_array_copy"
+        legal, jTy, _ = abs_typeof(call, enzyme_ctx)
+        (legal && isa(jTy, DataType) && jTy <: Array) || return false
+    elseif nm == "jl_genericmemory_copyto"
+        ops = call.arguments
+        length(ops) == 5 || return false
+        (val == ops[1] || val == ops[2]) && return false
+        (val == ops[3] || val == ops[4]) || return false
+        legal, jTy, _ = abs_typeof(ops[3], enzyme_ctx)
+        @static if VERSION >= v"1.11-"
+            (legal && isa(jTy, DataType) && jTy <: GenericMemory) || return false
+        else
+            return false
+        end
+    else
+        return false
+    end
+    E = eltype(jTy)
+    if isbitstype(E)
+        return !holds_refs(E)
+    elseif Base.isbitsunion(E)
+        return !isbitsunion_holds_refs(E)
+    end
+    return false
+end
+
+function read_plan_merge_node!(p::ReadPlanner, a::BuildReadNode, b::BuildReadNode, depth::Int)
+    a === b && return nothing
+    a.used |= b.used
+    if b.all || depth > READ_PLAN_MAX_DEPTH
+        return read_plan_give_up!(a)
+    end
+    a.any_ptrint |= b.any_ptrint
+    for k in b.ptrints
+        push!(a.ptrints, k)
+    end
+    for (k, c) in b.children
+        dst = read_plan_child!(p, a, k)
+        dst === nothing && return nothing
+        read_plan_merge_node!(p, dst, c, depth + 1)
+        a.all && return nothing
+    end
+    if b.elements !== nothing
+        dst = read_plan_elements!(p, a)
+        dst === nothing && return nothing
+        read_plan_merge_node!(p, dst, b.elements, depth + 1)
+    end
+    return nothing
+end
+
+function read_plan_merge_summary!(p::ReadPlanner, n::BuildReadNode, off::Int, s::BuildReadNode, depth::Int)
+    n.used |= s.used
+    s.all && return read_plan_give_up!(n)
+    if s.any_ptrint
+        n.any_ptrint = true
+    end
+    for k in s.ptrints
+        read_plan_record_ptrint!(n, read_plan_shift(off, k))
+    end
+    for (k, c) in s.children
+        dst = read_plan_target!(p, n, read_plan_shift(off, k))
+        dst === nothing && return nothing
+        read_plan_merge_node!(p, dst, c, depth + 1)
+        n.all && return nothing
+    end
+    if s.elements !== nothing
+        dst = read_plan_elements!(p, n)
+        dst === nothing && return nothing
+        read_plan_merge_node!(p, dst, s.elements, depth + 1)
+    end
+    return nothing
+end
+
+function read_plan_summary!(p::ReadPlanner, f::LLVM.Function, i::Int)::BuildReadNode
+    key = (f, i)
+    s = get(p.summaries, key, nothing)
+    s === nothing || return s
+    if key in p.active
+        s = BuildReadNode()
+        read_plan_give_up!(s)
+        return s
+    end
+    push!(p.active, key)
+    s = BuildReadNode()
+    read_plan_follow!(p, LLVM.parameters(f)[i], s, 0, 0)
+    delete!(p.active, key)
+    p.summaries[key] = s
+    return s
+end
+
+# Follow every use of `v`, which either points `off` bytes into the object of `n` (pointer) or
+# holds that object's bytes starting at `off` (aggregate).
+function read_plan_follow!(p::ReadPlanner, @nospecialize(v::LLVM.Value), n::BuildReadNode, off::Int, depth::Int)
+    n.all && return nothing
+    if (p.budget -= 1) < 0 || depth > READ_PLAN_MAX_DEPTH
+        return read_plan_give_up!(n)
+    end
+    key = (v, n, off)
+    key in p.seen && return nothing
+    push!(p.seen, key)
+    for u in LLVM.uses(v)
+        n.all && return nothing
+        user = LLVM.user(u)
+        if !isa(user, LLVM.Instruction)
+            read_plan_give_up!(n)
+        elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
+                isa(user, LLVM.PHIInst) || isa(user, LLVM.FreezeInst)
+            read_plan_follow!(p, user, n, off, depth)
+        elseif isa(user, LLVM.SelectInst)
+            ops = LLVM.operands(user)
+            (ops[2] == v || ops[3] == v) && read_plan_follow!(p, user, n, off, depth)
+        elseif isa(user, LLVM.GetElementPtrInst)
+            if LLVM.operands(user)[1] == v
+                k = constant_gep_offset(user)
+                read_plan_follow!(p, user, n, k === nothing ? READ_PLAN_UNKNOWN_OFFSET : read_plan_shift(off, k), depth)
+            else
+                read_plan_give_up!(n)
+            end
+        elseif isa(user, LLVM.LoadInst)
+            n.used = true
+            ty = LLVM.value_type(user)
+            if ty isa LLVM.PointerType
+                c = read_plan_target!(p, n, off)
+                c === nothing || read_plan_follow!(p, user, c, 0, depth + 1)
+            elseif read_plan_is_aggregate(ty)
+                read_plan_holds_pointer_or_ptrint(ty) && read_plan_follow!(p, user, n, off, depth)
+            elseif ty isa LLVM.VectorType
+                read_plan_holds_pointer_or_ptrint(ty) && read_plan_give_up!(n)
+            elseif read_plan_is_ptrint(ty)
+                read_plan_record_ptrint!(n, off)
+            end
+        elseif isa(user, LLVM.ExtractValueInst)
+            n.used = true
+            k, ty = read_plan_aggregate_offset(p.dl, LLVM.value_type(v), read_plan_extract_indices(user))
+            o = read_plan_shift(off, k)
+            if ty isa LLVM.PointerType
+                c = read_plan_target!(p, n, o)
+                c === nothing || read_plan_follow!(p, user, c, 0, depth + 1)
+            elseif read_plan_is_aggregate(ty)
+                read_plan_holds_pointer_or_ptrint(ty) && read_plan_follow!(p, user, n, o, depth)
+            elseif ty isa LLVM.VectorType
+                read_plan_holds_pointer_or_ptrint(ty) && read_plan_give_up!(n)
+            elseif read_plan_is_ptrint(ty)
+                read_plan_record_ptrint!(n, o)
+            end
+        elseif isa(user, LLVM.InsertValueInst)
+            if LLVM.operands(user)[2] == v
+                read_plan_give_up!(n)
+            else
+                read_plan_follow!(p, user, n, off, depth)
+            end
+        elseif isa(user, LLVM.StoreInst)
+            if LLVM.operands(user)[1] == v
+                read_plan_stored!(p, user, n, off, depth)
+            else
+                n.used = true
+            end
+        elseif isa(user, LLVM.ICmpInst)
+            nothing
+        elseif isa(user, LLVM.PtrToIntInst)
+            never_pointer_again(user, Set{LLVM.Value}()) || read_plan_give_up!(n)
+        elseif isa(user, LLVM.CallInst)
+            read_plan_call!(p, user, v, n, off, depth)
+        else
+            read_plan_give_up!(n)
+        end
+    end
+    return nothing
+end
+
+# Follow every load of the byte range `[field, field + sz)` stored into stack/heap slot `base`.
+function read_plan_follow_slot_range!(
+        p::ReadPlanner, @nospecialize(base::LLVM.Value), field::Int, sz::Int,
+        n::BuildReadNode, off::Int, depth::Int, is_agg::Bool,
+    )
+    loads = Tuple{LLVM.LoadInst, Int}[]
+    p.walk.budget = min(p.walk.budget, p.budget)
+    ok = slot_loads!(loads, base, field, 0, Set{Tuple{LLVM.Value, Int}}(), p.walk, p.dl; sz, stop_on_custom = true)
+    p.budget = p.walk.budget
+    ok || return read_plan_give_up!(n)
+    for (ld, loff) in loads
+        n.all && return nothing
+        lty = LLVM.value_type(ld)
+        if !is_agg
+            if lty isa LLVM.PointerType && loff == field
+                read_plan_follow!(p, ld, n, off, depth)
+            else
+                read_plan_give_up!(n)
+            end
+        else
+            lsz = Int(LLVM.storage_size(p.dl, lty))
+            inside = loff >= field && loff + lsz <= field + sz
+            if lty isa LLVM.PointerType && inside
+                c = read_plan_target!(p, n, read_plan_shift(off, loff - field))
+                c === nothing || read_plan_follow!(p, ld, c, 0, depth + 1)
+            elseif read_plan_is_aggregate(lty) && inside
+                read_plan_holds_pointer_or_ptrint(lty) &&
+                    read_plan_follow!(p, ld, n, read_plan_shift(off, loff - field), depth)
+            elseif read_plan_is_ptrint(lty) && inside
+                read_plan_record_ptrint!(n, read_plan_shift(off, loff - field))
+            elseif !read_plan_holds_pointer_or_ptrint(lty)
+                n.used = true
+            else
+                read_plan_give_up!(n)
+            end
+        end
+    end
+    return nothing
+end
+
+function read_plan_stored!(p::ReadPlanner, st::LLVM.StoreInst, n::BuildReadNode, off::Int, depth::Int)
+    v = LLVM.operands(st)[1]
+    base, field = constant_field_pointer(LLVM.operands(st)[2])
+    if !(isa(base, LLVM.AllocaInst) || called_function_name(base) in GC_OBJECT_ALLOCATORS)
+        return read_plan_give_up!(n)
+    end
+    vty = LLVM.value_type(v)
+    if read_plan_is_aggregate(vty)
+        if field == 0
+            return read_plan_follow!(p, base, n, off, depth)
+        end
+        sz = Int(LLVM.storage_size(p.dl, vty))
+        return read_plan_follow_slot_range!(p, base, field, sz, n, off, depth, true)
+    end
+    return read_plan_follow_slot_range!(p, base, field, READ_PLAN_PTR_SIZE, n, off, depth, false)
+end
+
+function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::LLVM.Value), n::BuildReadNode, off::Int, depth::Int)
+    callee = LLVM.called_operand(call)
+    isa(callee, LLVM.Function) || return read_plan_give_up!(n)
+    callee == v && return read_plan_give_up!(n)
+    intr = LLVM.API.LLVMGetIntrinsicID(callee)
+    if intr == LLVM.Intrinsic("llvm.lifetime.start").id ||
+            intr == LLVM.Intrinsic("llvm.lifetime.end").id
+        return nothing
+    end
+    if intr == LLVM.Intrinsic("llvm.memset").id
+        args = LLVM.arguments(call)
+        (args[1] == v && args[2] != v && args[3] != v) || return read_plan_give_up!(n)
+        n.used = true
+        return nothing
+    end
+    if intr == LLVM.Intrinsic("llvm.memcpy").id || intr == LLVM.Intrinsic("llvm.memmove").id
+        args = LLVM.arguments(call)
+        args[3] == v && return read_plan_give_up!(n)
+        args[2] == v || (n.used = true; return nothing)
+        n.used = true
+        if p.walk.enzyme_ctx !== nothing && read_plan_pointerfree_copy(call, p.walk.enzyme_ctx)
+            return nothing
+        end
+        base, field = constant_field_pointer(args[1])
+        (isa(base, LLVM.AllocaInst) || called_function_name(base) in GC_OBJECT_ALLOCATORS) ||
+            return read_plan_give_up!(n)
+        if field == 0
+            return read_plan_follow!(p, base, n, off, depth)
+        end
+        isa(args[3], LLVM.ConstantInt) || return read_plan_give_up!(n)
+        sz = convert(Int, args[3])
+        return read_plan_follow_slot_range!(p, base, field, sz, n, off, depth, true)
+    end
+    nm = LLVM.name(callee)
+    (nm == "llvm.enzyme.lifetime_start" || nm == "llvm.enzyme.lifetime_end") && return nothing
+    (nm == "julia.write_barrier" || nm == "llvm.julia.gc_preserve_begin" || nm == "llvm.julia.gc_preserve_end") && return nothing
+    nm in OBJECT_ID_FUNCTIONS && return nothing
+    if nm == "julia.pointer_from_objref"
+        return read_plan_follow!(p, call, n, off, depth)
+    end
+    if nm == "julia.gc_loaded"
+        args = LLVM.arguments(call)
+        if length(args) >= 2 && args[2] == v
+            return read_plan_follow!(p, call, n, off, depth)
+        end
+        # `args[1]` is the GC owner (on Julia 1.11+, a `Memory` whose data pointer sits at
+        # offset `READ_PLAN_PTR_SIZE`). Follow the derived data pointer there.
+        @static if VERSION >= v"1.11"
+            if p.walk.enzyme_ctx !== nothing
+                legal, jTy, _ = abs_typeof(v, p.walk.enzyme_ctx)
+                if legal && isa(jTy, DataType) && jTy <: GenericMemory
+                    c = read_plan_target!(p, n, READ_PLAN_PTR_SIZE)
+                    c === nothing || read_plan_follow!(p, call, c, READ_PLAN_UNKNOWN_OFFSET, depth + 1)
+                    return nothing
+                end
+            end
+        end
+        return read_plan_follow!(p, call, n, READ_PLAN_UNKNOWN_OFFSET, depth)
+    end
+    if blas_read_arguments(call, v)
+        n.used = true
+        return nothing
+    end
+    ends_primal(call, p.walk) && return nothing
+    if p.walk.enzyme_ctx !== nothing && read_plan_pointerfree_runtime_copy(call, v, p.walk.enzyme_ctx)
+        n.used = true
+        return nothing
+    end
+    if nm == "jl_array_copy" || nm == "ijl_array_copy"
+        n.used = true
+        return read_plan_follow!(p, call, n, off, depth)
+    end
+    # A custom rule (or an `enzyme_inactive` call without a body) may read anything reachable
+    # from its `Const` argument, including in its reverse pass or when recomputed.
+    read_plan_has_custom_rule(call, callee) && return read_plan_give_up!(n)
+    if isempty(LLVM.blocks(callee)) || LLVM.isvararg(LLVM.function_type(callee))
+        return read_plan_give_up!(n)
+    end
+    for (i, arg) in enumerate(LLVM.arguments(call))
+        arg == v || continue
+        read_plan_merge_summary!(p, n, off, read_plan_summary!(p, callee, i), depth)
+    end
+    return nothing
+end
+
+function build_merged_node(n::BuildReadNode)::Union{Nothing, BuildReadNode}
+    isempty(n.children) && n.elements === nothing && return nothing
+    u = BuildReadNode()
+    for c in values(n.children)
+        u.used |= c.used
+        if c.all
+            u.all = true
+            break
+        end
+        read_plan_merge_build!(u, c, 0)
+    end
+    if !u.all && n.elements !== nothing
+        read_plan_merge_build!(u, n.elements, 0)
+    end
+    return u
+end
+
+function read_plan_merge_build!(a::BuildReadNode, b::BuildReadNode, depth::Int)
+    a.used |= b.used
+    if b.all || depth > READ_PLAN_MAX_DEPTH
+        a.all = true
+        return nothing
+    end
+    a.any_ptrint |= b.any_ptrint
+    for k in b.ptrints
+        push!(a.ptrints, k)
+    end
+    for (k, c) in b.children
+        dst = get!(BuildReadNode, a.children, k)
+        read_plan_merge_build!(dst, c, depth + 1)
+        a.all && return nothing
+    end
+    if b.elements !== nothing
+        a.elements === nothing && (a.elements = BuildReadNode())
+        read_plan_merge_build!(a.elements::BuildReadNode, b.elements, depth + 1)
+    end
+    return nothing
+end
+
+function next_read_node_id!(counter::Base.RefValue{UInt32})::UInt32
+    id = counter[] + UInt32(1)
+    counter[] = id
+    return id
+end
+
+function const_read_all(counter::Base.RefValue{UInt32})::ConstReadNode
+    return ConstReadNode(
+        next_read_node_id!(counter), true, false, false, false, false,
+        Int[], Pair{Int, ConstReadNode}[], nothing, nothing,
+    )
+end
+
+function compile_read_node(n::BuildReadNode, counter::Base.RefValue{UInt32})::ConstReadNode
+    n.all && return const_read_all(counter)
+    id = next_read_node_id!(counter)
+    ch = Pair{Int, ConstReadNode}[k => compile_read_node(c, counter) for (k, c) in n.children]
+    sort!(ch; by = first)
+    has_non_zero = any(p -> p.first != 0, ch)
+    has_non_ptr = any(p -> p.first != READ_PLAN_PTR_SIZE, ch)
+    has_non_0_ptr = any(p -> p.first != 0 && p.first != READ_PLAN_PTR_SIZE, ch)
+    el = n.elements === nothing ? nothing : compile_read_node(n.elements, counter)
+    mbuild = build_merged_node(n)
+    merged = mbuild === nothing ? nothing : compile_read_node(mbuild, counter)
+    pts = sort!(collect(n.ptrints))
+    return ConstReadNode(id, false, has_non_zero, has_non_ptr, has_non_0_ptr, n.any_ptrint, pts, ch, el, merged)
+end
+
+function param_layout_matches(
+        dl::LLVM.DataLayout, primalf::LLVM.Function, param_idx::Int,
+        @nospecialize(source_typ::Type), isboxed::Bool,
+    )::Bool
+    prm_ty = LLVM.value_type(LLVM.parameters(primalf)[param_idx])
+    _, byref = enzyme_extract_parm_type(primalf, param_idx, false)
+    if isboxed || byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
+        return prm_ty isa LLVM.PointerType
+    end
+    if read_plan_is_aggregate(prm_ty)
+        return isconcretetype(source_typ) && !ismutabletype(source_typ) &&
+            Int(LLVM.abi_size(dl, prm_ty)) == sizeof(source_typ)
+    end
+    if prm_ty isa LLVM.PointerType
+        return ismutabletype(source_typ) || !isconcretetype(source_typ)
+    end
+    return false
+end
+
+# Build the compile-time read plan for all `Const` annotations of `primalf` (before AD alters
+# its IR). `TT.parameters` aligns with `(f, args...)` at run time; parameter mapping mirrors
+# `enzyme!`'s `args_activity` loop.
+function plan_const_args(
+        primalf::LLVM.Function, @nospecialize(TT::Type), boxedArgs::Set{Int},
+        enzyme_ctx::Union{EnzymeContext, Nothing},
+    )::ConstReadPlan
+    mod = LLVM.parent(primalf)
+    dl = LLVM.datalayout(mod)
+    params = collect(LLVM.parameters(primalf))
+    param_idx = has_swiftself(primalf) ? 1 : 0
+    seen_roots = 0
+    nodes = Union{Nothing, ConstReadNode}[nothing for _ in 1:length(TT.parameters)]
+    counter = Ref(UInt32(0))
+    walk = MixedSiteWalk(READ_PLAN_MAX_STEPS, mod, enzyme_ctx, Dict{LLVM.Function, Bool}())
+    summaries = Dict{Tuple{LLVM.Function, Int}, BuildReadNode}()
+    for (i, A) in enumerate(TT.parameters)
+        source_typ = eltype(A)
+        if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
+            continue
+        end
+        param_idx += 1
+        isboxed = (i + seen_roots) in boxedArgs
+        if inline_roots_type(source_typ) != 0
+            seen_roots += 1
+        end
+        A <: Const || continue
+        holds_memory(source_typ) || continue
+        prm = params[param_idx]
+        isempty(LLVM.uses(prm)) && continue
+        if !param_layout_matches(dl, primalf, param_idx, source_typ, isboxed)
+            nodes[i] = const_read_all(counter)
+            continue
+        end
+        walk.budget = READ_PLAN_MAX_STEPS
+        p = ReadPlanner(
+            dl, walk, summaries, Set{Tuple{LLVM.Function, Int}}(),
+            Set{Tuple{LLVM.Value, BuildReadNode, Int}}(), READ_PLAN_MAX_STEPS, 1,
+        )
+        root = BuildReadNode()
+        read_plan_follow!(p, prm, root, 0, 0)
+        if !root.all && !root.used && isempty(root.children) && root.elements === nothing &&
+                !root.any_ptrint && isempty(root.ptrints)
+            continue
+        end
+        nodes[i] = compile_read_node(root, counter)
+    end
+    return ConstReadPlan(nodes)
+end
+
