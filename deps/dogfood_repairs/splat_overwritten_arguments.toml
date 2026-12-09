@@ -1,0 +1,2 @@
+summary = "Reverse through a run-time splat f(v...) (Core._apply_iterate) of an array that the primal changes after the call, or the callee during it, differentiates the elements the call was made with, instead of reading the changed array again in the reverse pass, which gave a wrong gradient without an error (zero after v .= 0); each splatted argument's elements also get its own ModifiedBetween entry, not the previous operand's"
+tests = ["test/splat_overwritten.jl"]

@@ -18,6 +18,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   floating-point type of the promoted arguments, the type SpecialFunctions evaluates
   `logabsbeta` at, and first derivatives are unchanged up to rounding in that type.
   Repair `logbeta_mixed_type_partials`.
+- Reverse through a splat of an array into a call, `f(v...)` where inference does not know
+  the length of `v`, now gives the right gradient when the primal changes `v` after the
+  call. Before, it gave a wrong gradient without an error: `r = *(v...); v .= 0` gave zero,
+  and so did `v[1] = w` for an array of arrays, or a callee that writes `v` during the call.
+  Such a splat runs as `Core._apply_iterate`, which Enzyme differentiates at run time. Its
+  reverse pass calls the callee's adjoint with the splatted elements again, and it read
+  them from `v` as it found `v` then. The augmented forward pass now keeps the elements it
+  passed, with their shadows, for the reverse pass, for every splatted argument but a
+  tuple, a named tuple or a `Core.SimpleVector`, whose elements cannot change. It keeps
+  them whatever the call's `ModifiedBetween` says, which covers only writes after the call,
+  not the callee's own. The rules also gave the elements of each splatted argument the
+  `ModifiedBetween` entry of the operand before it, the function's for the first argument,
+  so a callee could skip caching what it reads through an element that the primal changes
+  later. Forward mode was not affected. Repair `splat_overwritten_arguments`.
 - A splat of a generator into a call, such as
   `hcat((cos.((w * j) .* x) for j in 1:k)...)` where inference does not know `k`, is
   differentiated in Forward and Reverse mode. Such a splat runs as
