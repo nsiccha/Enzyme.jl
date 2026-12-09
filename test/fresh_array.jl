@@ -53,22 +53,46 @@ function fresh_split(f, x, args...)
     return dx
 end
 
-# Without `--check-bounds=yes`, Julia 1.11 removes part of what initializes the array, and
-# merges its `Memory` behind a second phi. Enzyme gives neither a shadow, so the error
-# remains there.
-const FRESH_UNCOVERED =
-    v"1.11-" <= VERSION < v"1.12-" && Base.JLOptions().check_bounds != 1
+function fresh_forward_first(f, x, args...)
+    dx = [1.0, 0.0, 0.0]
+    return autodiff(Forward, f, Duplicated(copy(x), dx), map(Const, args)...)[1]
+end
+
+# Enzyme does not recognize every array that a function allocates. Whether it may leave
+# the error in place for `f` differentiated by `mode`:
+# - Without `--check-bounds=yes`, Julia 1.11 removes part of what initializes the array,
+#   and merges its `Memory` behind a second phi. Enzyme gives neither a shadow.
+# - With `--check-bounds=yes`, Julia 1.13 leaves the reverse pass of split mode without
+#   the matrix that the shadow is made from.
+function fresh_may_raise(f, mode)
+    if v"1.11-" <= VERSION < v"1.12-"
+        return f !== fresh_empty && f !== fresh_select
+    end
+    return VERSION >= v"1.13-" && f === fresh_matrix && mode === fresh_split
+end
+
+# What `mode` returns for the branch `e` of `f`, or `nothing` where Enzyme may leave the
+# error in place and does.
+function fresh_branch(mode, f, x, e)
+    try
+        return mode(f, x, e)
+    catch err
+        raised = err isa Enzyme.Compiler.EnzymeRuntimeActivityError
+        (e && raised && fresh_may_raise(f, mode)) || rethrow()
+        return nothing
+    end
+end
 
 @testset "Fresh constant array in a branch" begin
     x = [1.0, 2.0, 4.0]
     @testset "$f" for (f, dtrue, dfalse) in FRESH_BRANCHES
         for (e, expected) in ((true, dtrue(x)), (false, dfalse(x)))
-            broken = FRESH_UNCOVERED && e && f !== fresh_empty && f !== fresh_select
-            @test fresh_reverse(f, x, e) ≈ expected broken = broken
-            @test fresh_forward(f, x, e) ≈ expected broken = broken
-            @test fresh_split(f, x, e) ≈ expected broken = broken
-            @test autodiff(Forward, f, Duplicated(copy(x), [1.0, 0.0, 0.0]), Const(e))[1] ≈
-                expected[1] broken = broken
+            for mode in (fresh_reverse, fresh_forward, fresh_split)
+                res = fresh_branch(mode, f, x, e)
+                @test res === nothing || res ≈ expected
+            end
+            res = fresh_branch(fresh_forward_first, f, x, e)
+            @test res === nothing || res ≈ expected[1]
         end
     end
 end

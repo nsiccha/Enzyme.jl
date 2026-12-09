@@ -1115,6 +1115,7 @@ else
         mem in seen && return true
         push!(seen, mem)
         called_function_name(mem) in MEMORY_ALLOCATORS && return true
+        isa(mem, LLVM.CallInst) && is_inline_memory(mem) && return true
         if isa(mem, LLVM.PHIInst)
             for (v, _) in mem.incoming
                 is_fresh_memory(v, enzyme_ctx, seen) || return false
@@ -1437,7 +1438,8 @@ end
 # A shadow is `make_zero` of the finished array or `Memory`. A `Memory` may lack its
 # length, though (see `UNCHECKED_MEMORY_ALLOCATORS`), so where its allocation is at hand
 # the shadow is the one an active allocation gets: Enzyme's allocation handler calls
-# the allocating function again and zeroes the result.
+# the allocating function again and zeroes the result. Every instruction emitted for a
+# shadow carries the metadata `FRESH_ARRAY_SHADOW` (see `retire_fresh_array_shadows!`).
 #
 # Return `nothing`, and emit nothing, if the shadows are not available at `B`. A request
 # for what an array holds can come from a place that the array does not dominate.
@@ -1493,28 +1495,123 @@ function fresh_array_shadows!(
     end
     is_available_at(complete, B) || return nothing
     empty!(shadows)
-    builder = LLVM.IRBuilder()
-    position!(builder, LLVM.after(complete))
-    for _ in 1:width
-        shadow = if repeats
-            args = LLVM.API.LLVMValueRef[]
-            for arg in narray.arguments
-                push!(args, arg.ref)
-            end
-            LLVM.Instruction(
-                GC.@preserve args array_shadow_handler(
-                    builder.ref, alloc.ref, Csize_t(length(args)), pointer(args), gutils.ref,
+    stop = LLVM.API.LLVMGetNextInstruction(complete)
+    @dispose builder = LLVM.IRBuilder() begin
+        position!(builder, LLVM.after(complete))
+        for _ in 1:width
+            shadow = if repeats
+                args = LLVM.API.LLVMValueRef[]
+                for arg in narray.arguments
+                    push!(args, arg.ref)
+                end
+                LLVM.Instruction(
+                    GC.@preserve args array_shadow_handler(
+                        builder.ref, alloc.ref, Csize_t(length(args)), pointer(args),
+                        gutils.ref,
+                    )
                 )
-            )
-        else
-            emit_apply_generic!(
-                builder, LLVM.Value[unsafe_to_llvm(builder, make_zero), narray]
-            )
+            else
+                emit_apply_generic!(
+                    builder, LLVM.Value[unsafe_to_llvm(builder, make_zero), narray]
+                )
+            end
+            push!(shadows, shadow)
         end
-        shadow.metadata[FRESH_ARRAY_SHADOW] = MDNode(LLVM.Metadata[])
-        push!(shadows, shadow)
+    end
+    ref = LLVM.API.LLVMGetNextInstruction(complete)
+    while ref != stop
+        inst = LLVM.Instruction(ref)
+        inst.metadata[FRESH_ARRAY_SHADOW] = MDNode(LLVM.Metadata[])
+        ref = LLVM.API.LLVMGetNextInstruction(inst)
     end
     return shadows
+end
+
+# In the reverse pass of split mode Enzyme keeps the values that it found it to need, and
+# leaves a placeholder phi in place of every other one. It reports a placeholder that
+# still has uses, as `phi` here, with the message `cause`.
+#
+# `fresh_array_shadows!` may have made a shadow before Enzyme dropped the array, or the
+# size, that the shadow is made from. If that is all that uses `phi`, remove the shadows
+# and return `true`: the array has no shadow in this function, so where the shadow was
+# used the function raises the error that the array raised before it could get one.
+# Otherwise change nothing and return `false`.
+function retire_fresh_array_shadows!(phi::LLVM.PHIInst, cause::String, bt)::Bool
+    todo = LLVM.Instruction[]
+    for use in phi.uses
+        user = use.user
+        if !(isa(user, LLVM.Instruction) && haskey(user.metadata, FRESH_ARRAY_SHADOW))
+            return false
+        end
+        push!(todo, user)
+    end
+    isempty(todo) && return false
+    # What makes the shadows, and so cannot stay.
+    dead = LLVM.Instruction[]
+    while !isempty(todo)
+        inst = pop!(todo)
+        inst in dead && continue
+        push!(dead, inst)
+        for use in inst.uses
+            user = use.user
+            if isa(user, LLVM.Instruction) && haskey(user.metadata, FRESH_ARRAY_SHADOW)
+                push!(todo, user)
+            end
+        end
+    end
+    io = IOBuffer()
+    println(io, "Enzyme: Mismatched activity for an array that the function allocates")
+    println(io, " The reverse pass of split mode has no shadow for the array: it does not keep a value that the shadow is made from")
+    println(io, " " * first(split(cause, '\n')))
+    if bt !== nothing
+        Base.show_backtrace(io, bt)
+    end
+    msg = String(take!(io))
+    mi, _ = enzyme_custom_extract_mi(phi.parent.parent::LLVM.Function, false) #=error=#
+    world = mi === nothing ? nothing : enzyme_world()
+    @dispose B = LLVM.IRBuilder() begin
+        for inst in dead
+            isa(inst.value_type, LLVM.VoidType) && continue
+            seen = LLVM.Instruction[]
+            for use in inst.uses
+                user = use.user
+                (user in dead || user in seen) && continue
+                push!(seen, user)
+                # The slot in which Enzyme keeps a value for the reverse pass. What reads
+                # the slot follows a use that raises the error.
+                if isa(user, LLVM.StoreInst) && haskey(user.metadata, LLVM.MD_invariant_group)
+                    continue
+                end
+                ats = LLVM.Instruction[]
+                if isa(user, LLVM.PHIInst)
+                    for (v, bb) in user.incoming
+                        v == inst && push!(ats, bb.terminator)
+                    end
+                else
+                    push!(ats, user)
+                end
+                for at in ats
+                    position!(B, LLVM.before(at))
+                    if mi !== nothing
+                        emit_error(
+                            B, nothing, (msg, mi, world),
+                            EnzymeRuntimeActivityError{Cstring, Core.MethodInstance, UInt},
+                        )
+                    else
+                        emit_error(
+                            B, nothing, msg,
+                            EnzymeRuntimeActivityError{Cstring, Nothing, Nothing},
+                        )
+                    end
+                end
+            end
+            replace_uses!(inst, LLVM.UndefValue(inst.value_type))
+        end
+    end
+    for inst in dead
+        erase!(inst)
+    end
+    return true
 end
 
 # The value of each batch lane of `val`.
@@ -1853,6 +1950,10 @@ function julia_error(
         end
         throw(err)
     elseif errtype == API.ET_InternalError || errtype == API.ET_ShowInternalError
+        if isa(val, LLVM.PHIInst) && occursin("Illegal replace ficticious phi for", msg) &&
+                retire_fresh_array_shadows!(val, msg, bt)
+            return C_NULL
+        end
         world = nothing
         mi = nothing
 
