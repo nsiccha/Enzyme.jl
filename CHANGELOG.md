@@ -36,6 +36,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   tests `test/Enzyme/ReverseMode/pool-caller*.ll` cover Mach-O, mingw and MSVC triples, a split
   pair, `enzyme_nofree`, a cache that grows by realloc under a 1000-byte limit, the option off
   and bare, and a BLAS cache sized by a 32-bit integer.
+- Reverse no longer stops with `EnzymeNoTypeError` ("Cannot deduce type of memset", or
+  "of copy") when LLVM zeroes or copies a run of adjacent fields of a record with one
+  call addressed from an earlier field's pointer. A ReactiveKernels program's context
+  tuple met this on Julia 1.10: its stack copy was zeroed from field 53's pointer plus
+  96 bytes, a run of eight `Float64` fields and a one-byte field. Type analysis gives a
+  pointer to a field only that field's own bytes, while the record has a type for every
+  byte the call writes. Where the address's own type is unknown, libEnzyme now reads the
+  written bytes' types from the record the address is a constant offset into, the
+  destination's and then, for a copy, the source's. A memset or copy that had a type
+  before is unchanged. The fix is native commit `56290163`, `63b46833` plus the fix (the
+  same patch as `79fcbd73`, which was cut on `7d840bbb`). It reaches Julia in libEnzyme
+  build `f50f62ed`, which is `56290163` plus the `const_origin_writes` rule, and every
+  build this line declared after it carries it too, `58f5a678` above included.
+  `Enzyme.has_dogfood_repair(:memset_past_field)` reports the fix. Build `f50f62ed` also
+  brought two native commits that change no Julia derivative on x86_64: `3935fd78`
+  copies a type tree in a way libc++ builds compile, and `63b46833` keeps a large
+  subcall tape in heap memory on WebAssembly.
 - Static Reverse through the clang or `opt` plugin of C or C++ that frees a pointer merged
   from two heap allocations no longer frees, in the forward pass, memory the reverse pass
   still reads. At `-O2`, jump threading can put one `malloc` on two paths, so the function
