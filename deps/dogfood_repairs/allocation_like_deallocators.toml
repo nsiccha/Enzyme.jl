@@ -1,0 +1,2 @@
+summary = "The clang and opt plugins treat the deallocator of an __enzyme_allocation_like registration as the program's free, whatever argument takes the block: a program's own allocator whose free runs in the differentiated code (a workspace with free lists) works in Reverse and Forward, shadows are freed with the same deallocator and arguments, defined allocator bodies are not type-analysed, and an enzyme_const workspace may sit in a context passed to functions with custom rules"
+libenzyme_build = "f413cd6f70f284f64664c1cdeeaf758770d08798"
