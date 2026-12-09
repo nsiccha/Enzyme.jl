@@ -1,0 +1,2 @@
+summary = "A Reverse cache that is a Julia object holding references gets nothing in every reference slot when it is allocated, also where libEnzyme does not ask for zeroed memory; the outer level of a loop nest's cache, which libEnzyme reserves where a loop whose trip count is known only at its exit is entered, held unwritten slots for the iterations not yet run, and the first collection in the forward pass followed them (segmentation fault in gc_mark_obj8, or GC error (probable corruption))"
+tests = ["test/cache_reference_slots.jl"]

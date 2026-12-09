@@ -3440,6 +3440,15 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
                 ZI,
                 zero_allocation(B, TT, LLVMType, obj, AlignedSize, Size, false, true),
             ) #=ZeroAll=#
+        elseif any_jltypes(LLVMType)
+            # libEnzyme did not ask for zeroed memory, but this is a Julia object that holds
+            # references: a collection before every slot is written would follow whatever the
+            # allocator left there. libEnzyme allocates such a cache where a loop whose trip
+            # count is known only at its exit is entered: it reserves the iterations it
+            # expects and zeroes only the innermost level. An outer level holds the inner
+            # loop's caches, one written in each iteration as the loop runs (repair
+            # `cache_reference_slots_init`).
+            zero_allocation(B, TT, LLVMType, obj, AlignedSize, Size, false, true)
         end
         AS = Tracked
     else
@@ -4255,6 +4264,7 @@ function enzyme!(
         fix_decayaddr!(mod)
         store_empty_memory_lengths!(mod)
         remove_undefined_shadow_stores!(mod)
+        mark_tape_allocations!(mod)
         adjointf = adjointf == nothing ? nothing : mod.functions[adjointfname]
         augmented_primalf =
             augmented_primalf == nothing ? nothing : mod.functions[augmented_primalfname]
@@ -9390,6 +9400,9 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
                 API.EnzymeDumpModuleRef(mod.ref)
             end
         else
+            # `fixup_callconv!` above may have moved a getter out of its entry block, where
+            # Julia's GC lowering of the caller looks for it (repair `inline_abi_pgcstack`).
+            julia_pgcstack_getters!(mod)
             define_ntuple_type!(mod)
             propagate_returned!(mod; keep_return_roots = true)
             Compiler.JIT.prepare!(mod)

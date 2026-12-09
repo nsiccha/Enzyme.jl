@@ -447,6 +447,73 @@ function ttp_pool_calls(ir::String)
     end
 end
 
+# A release of an object of unknown origin, loaded from what `@slots` returns, which reaches the
+# release through a phi of two edges. With `cast`, one edge passes the object itself and the
+# other a pointer into it, so erasing that pointer queues the object a second time; without, both
+# edges pass the object itself.
+function ttp_lookup_module(; cast = false)
+    slot = ttp_pointer(TTP_OBJECT)
+    into = cast ? "%into = getelementptr i8, $TTP_OBJECT %held, i64 0" : ""
+    other = cast ? "%into" : "%held"
+    if cast && TTP_TYPED_POINTERS
+        into = "%into = bitcast $TTP_OBJECT %held to $(ttp_pointer("i8", 10))\n  " *
+            "%intoobj = bitcast $(ttp_pointer("i8", 10)) %into to $TTP_OBJECT"
+        other = "%intoobj"
+    end
+    return """
+    $TTP_DECLARATIONS
+    declare $slot @slots()
+
+    define void @sweep(i1 %c) {
+    entry:
+      %slots = call $slot @slots()
+      %held = load $TTP_OBJECT, $slot %slots
+      $into
+      br i1 %c, label %left, label %right
+    left:
+      br label %join
+    right:
+      br label %join
+    join:
+      %either = phi $TTP_OBJECT [ %held, %left ], [ $other, %right ]
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %either)
+      ret void
+    }
+    """
+end
+
+# The instructions of `@sweep` in `ir` left after `keep_unpooled_tapes!`.
+function ttp_kept_lookups(ir::String)
+    return TTP.LLVM.Context() do _
+        mod = parse(TTP.LLVM.Module, ir)
+        try
+            TTP.LLVM.verify(mod)
+            f = mod.functions["sweep"]
+            TTP.keep_unpooled_tapes!(f)
+            TTP.LLVM.verify(mod)
+            return [
+                TTP.LLVM.opcode(inst) for bb in TTP.LLVM.blocks(f)
+                    for inst in TTP.LLVM.instructions(bb)
+            ]
+        finally
+            TTP.LLVM.dispose(mod)
+        end
+    end
+end
+
+@testset "A release the pool does not take goes with each lookup only it used" begin
+    # snag `rkppl-suite-juli-b723d9d5`: the object reached the list of lookups to erase twice,
+    # and the second visit read the operands of an instruction already erased.
+    for cast in (false, true)
+        kept = ttp_kept_lookups(ttp_lookup_module(; cast))
+        # What is left: the call that gave the slot, which may have effects, and the branches.
+        @test kept == [
+            TTP.LLVM.API.LLVMCall, TTP.LLVM.API.LLVMBr, TTP.LLVM.API.LLVMBr,
+            TTP.LLVM.API.LLVMBr, TTP.LLVM.API.LLVMRet,
+        ]
+    end
+end
+
 @testset "The cache of an inner loop, kept in a cache of the outer loop, is pooled" begin
     @test ttp_released(ttp_nest_module(); poolable = ["inner", "outer"]) == (["inner"], [true, true])
     @test ttp_pool_calls(ttp_nest_module()) == (2, 2)
@@ -811,4 +878,86 @@ end
     finally
         TTP.tracked_tape_pool_limit!(previous)
     end
+end
+
+# A cache whose allocation LLVM copied for each path into it and merged again: jump threading
+# copies a block that allocates a cache for each of its predecessors, and SimplifyCFG hoists
+# the copies back into one allocation. LLVM keeps only the metadata kinds it knows on what it
+# merges, so libEnzyme's `!enzyme_cache_alloc` tag goes, and with it the cache's pooling: a
+# warm gradient of a nested plate allocated the cache on every call (snag
+# `nested-plate-rev-0d06e4bd`).
+function ttp_copied_module()
+    task = ttp_pointer(ttp_pointer("{}"))
+    alloc = "call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($task %task, i64 %bytes, $TTP_OBJECT %tag), !enzyme_cache_alloc !0"
+    return """
+    declare $TTP_OBJECT @julia.gc_alloc_obj($task, i64, $TTP_OBJECT)
+    declare void @julia.enzyme.tracked_tape_free($TTP_OBJECT)
+
+    define void @sweep($task %task, i64 %bytes, $TTP_OBJECT %tag, i1 %c) {
+    entry:
+      br i1 %c, label %left, label %right
+    left:
+      %l = $alloc
+      br label %join
+    right:
+      %r = $alloc
+      br label %join
+    join:
+      %tape = phi $TTP_OBJECT [ %l, %left ], [ %r, %right ]
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %tape)
+      ret void
+    }
+    !llvm.module.flags = !{!2}
+    !0 = !{!1}
+    !1 = distinct !{i1 false}
+    !2 = !{i32 2, !"enzyme_tracked_tape_pool", i32 1}
+    """
+end
+
+# After `mark_tape_allocations!` (with `mark`) and Julia's last SimplifyCFG: whether each
+# allocation of `ttp_copied_module` still has its tag and is still a cache, and the functions
+# `@sweep` calls once `use_tracked_tape_pool!` has run.
+function ttp_copied(; mark::Bool)
+    L = TTP.LLVM
+    return L.Context() do _
+        mod = parse(L.Module, ttp_copied_module())
+        try
+            L.verify(mod)
+            mark && TTP.mark_tape_allocations!(mod)
+            L.run!(L.SimplifyCFGPass(; TTP.aggressiveSimplifyCFGOptions...), mod)
+            L.verify(mod)
+            f = mod.functions["sweep"]
+            allocs = [
+                inst for bb in L.blocks(f) for inst in L.instructions(bb)
+                    if inst isa L.CallInst && L.name(inst.called_operand) == "julia.gc_alloc_obj"
+            ]
+            tagged = [haskey(L.metadata(inst), "enzyme_cache_alloc") for inst in allocs]
+            caches = [TTP.tape_allocation(inst) for inst in allocs]
+            TTP.use_tracked_tape_pool!(mod)
+            L.verify(mod)
+            called = sort!(
+                [
+                    L.name(inst.called_operand) for bb in L.blocks(f) for inst in L.instructions(bb)
+                        if inst isa L.CallInst
+                ]
+            )
+            return (; tagged, caches, called)
+        finally
+            L.dispose(mod)
+        end
+    end
+end
+
+@testset "A cache whose copies LLVM merges again is still taken from the pool" begin
+    # The two allocations become one, which has lost libEnzyme's tag: without the mark it is
+    # no cache, its release goes, and it is allocated on every call.
+    unmarked = ttp_copied(; mark = false)
+    @test unmarked.tagged == [false]
+    @test unmarked.caches == [false]
+    @test unmarked.called == ["julia.gc_alloc_obj"]
+    # The mark stays on the one allocation, which the pool then gives and takes back.
+    marked = ttp_copied(; mark = true)
+    @test marked.tagged == [false]
+    @test marked.caches == [true]
+    @test marked.called == [TTP.TRACKED_TAPE_GIVE, TTP.TRACKED_TAPE_TAKE]
 end

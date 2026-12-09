@@ -1,0 +1,2 @@
+summary = "An InlineABI derivative keeps a pgcstack getter at the start of each entry block of its thunk, with Julia's declaration, so Julia 1.13 lowers its GC intrinsics in the caller and the caller links instead of failing with julia.gc_alloc_bytes and julia.safepoint not found"
+tests = ["test/inline_abi_pgcstack.jl"]

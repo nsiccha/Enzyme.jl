@@ -219,12 +219,48 @@ end
 is_tracked_tape_free(call::LLVM.CallInst) =
     (fn = call.called_operand; fn isa LLVM.Function && LLVM.name(fn) == TRACKED_TAPE_FREE)
 
-# Whether `call` allocates a Reverse cache of Julia references.
+# The call-site attribute by which `mark_tape_allocations!` keeps libEnzyme's tag of an
+# allocation of a Reverse cache of Julia references, its `!enzyme_cache_alloc` metadata, through
+# the optimizations. Where LLVM merges two copies of one allocation, it keeps only the metadata
+# kinds it knows (`combineMetadataForCSE`): jump threading copies a block that allocates a cache
+# for each of its predecessors, and SimplifyCFG hoists the copies back into one, which lost the
+# tag, and with it the cache's pooling (snag `nested-plate-rev-0d06e4bd`). LLVM merges calls only
+# if their attributes are equal, and keeps them.
+const TRACKED_TAPE_ATTR = "enzymejl_tracked_tape"
+
+"""
+    mark_tape_allocations!(mod::LLVM.Module)::Bool
+
+Give each allocation that libEnzyme tagged as one of a Reverse cache of Julia references the
+call-site attribute `TRACKED_TAPE_ATTR`, in a module whose caches may come from the pool. Runs
+on the derivative as libEnzyme made it, before any optimization merges two copies of a cache.
+"""
+function mark_tape_allocations!(mod::LLVM.Module)::Bool
+    haskey(LLVM.flags(mod), "enzyme_tracked_tape_pool") || return false
+    haskey(mod.functions, "julia.gc_alloc_obj") || return false
+    alloc = mod.functions["julia.gc_alloc_obj"]
+    changed = false
+    for u in LLVM.uses(alloc)
+        call = LLVM.user(u)
+        call isa LLVM.CallInst && call.called_operand == alloc || continue
+        haskey(LLVM.metadata(call), "enzyme_cache_alloc") || continue
+        LLVM.API.LLVMAddCallSiteAttribute(call, FUNCTION_ATTRIBUTE_INDEX, StringAttribute(TRACKED_TAPE_ATTR))
+        changed = true
+    end
+    return changed
+end
+
+# Whether `call` allocates a Reverse cache of Julia references: libEnzyme tagged it, and the tag
+# is still there, or `mark_tape_allocations!` kept it.
 function tape_allocation(@nospecialize(call::LLVM.Value))
     call isa LLVM.CallInst || return false
     fn = call.called_operand
     fn isa LLVM.Function && LLVM.name(fn) == "julia.gc_alloc_obj" || return false
-    return haskey(LLVM.metadata(call), "enzyme_cache_alloc")
+    haskey(LLVM.metadata(call), "enzyme_cache_alloc") && return true
+    attr = LLVM.API.LLVMGetCallSiteStringAttribute(
+        call, FUNCTION_ATTRIBUTE_INDEX, TRACKED_TAPE_ATTR, length(TRACKED_TAPE_ATTR),
+    )
+    return attr != C_NULL
 end
 
 # Whether `call` allocates a Reverse cache of Julia references whose size is not a constant.
@@ -682,10 +718,17 @@ end
 # Erase `val`, which looked up a cache for a release that is gone, if nothing else uses it, and
 # then what it looked the cache up from: so that an outer cache it was loaded from counts as
 # unread (`remove_unread_tracked_tapes!`).
+#
+# One value can be queued twice: a phi that takes it on two edges, or a cast of it queued beside
+# it, which queues it again when it goes. A value already erased is skipped before anything reads
+# it: its memory is freed, and reading its uses or operands is what crashed a Julia 1.13.1
+# compile in `LLVMGetOperand` (snag `rkppl-suite-juli-b723d9d5`).
 function erase_unused_tape_lookup!(@nospecialize(val::LLVM.Value))
     todo = LLVM.Value[val]
+    erased = Set{LLVM.Value}()
     while !isempty(todo)
         v = pop!(todo)
+        v in erased && continue
         v isa LLVM.Instruction && isempty(v.uses) || continue
         if v isa LLVM.LoadInst
             v.volatile && continue
@@ -696,9 +739,10 @@ function erase_unused_tape_lookup!(@nospecialize(val::LLVM.Value))
             continue
         end
         operands = collect(LLVM.operands(v))
+        push!(erased, v)
         LLVM.erase!(v)
         for op in operands
-            op isa LLVM.Instruction && push!(todo, op)
+            op isa LLVM.Instruction && !(op in erased) && push!(todo, op)
         end
     end
     return nothing
