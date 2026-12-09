@@ -520,32 +520,146 @@ end
 # site may expose written memory.
 const MIXED_SITE_USE_BUDGET = 4096
 
-# The state of the walk from one mixed-activity site: how many more uses it may follow, and,
-# once it meets a call that never returns, whether a function of the module `mod` catches
-# exceptions (-1 until asked, then 0 or 1), which it reads once.
+# The state of the walk from one mixed-activity site: how many more uses it may follow, the
+# module, and, for each function in which it meets a call that never returns, whether the
+# module may catch what that call throws (`exception_may_be_caught`).
 mutable struct MixedSiteWalk
     budget::Int
     const mod::LLVM.Module
-    catches::Int8
+    const caught::Dict{LLVM.Function, Bool}
 end
-MixedSiteWalk(mod::LLVM.Module) = MixedSiteWalk(MIXED_SITE_USE_BUDGET, mod, Int8(-1))
+MixedSiteWalk(mod::LLVM.Module) = MixedSiteWalk(MIXED_SITE_USE_BUDGET, mod, Dict{LLVM.Function, Bool}())
 
-# Whether `call` ends the run of the function: it never returns, and no function of the
-# module catches what it throws (`catches_exceptions`). What it is passed, such as what a
-# bounds check boxes into the error it throws, then reaches no code that runs later, and a
-# derivative that completes never took that path.
+# Whether `call` ends the run of the function: it never returns, and nothing in the module
+# catches what it throws and goes on. What it is passed, such as what a bounds check boxes
+# into the error it throws, then reaches no code that runs later, and a derivative that
+# completes never took that path.
 function ends_primal(call::LLVM.CallInst, walk::MixedSiteWalk)::Bool
     never_returns(call) || return false
-    if walk.catches < 0
-        walk.catches = Int8(module_catches_exceptions(walk.mod))
+    fn = LLVM.parent(LLVM.parent(call))
+    caught = get(walk.caught, fn, nothing)
+    if caught === nothing
+        caught = exception_may_be_caught(fn, walk.mod)
+        walk.caught[fn] = caught
     end
-    return walk.catches == 0
+    return !caught
 end
 
-function module_catches_exceptions(mod::LLVM.Module)::Bool
+# Whether an exception raised in `fn` may be caught by a handler that then goes on
+# (`resumes_after_exception`) in `fn` or in a function that calls it, directly or through
+# others: only those are on the stack when it is raised. libEnzyme's copy of a function it
+# differentiates, `preprocess_<name>`, stands for `<name>` and has its callers. A function
+# whose address is taken may be called from anywhere, so then any handler of the module counts.
+function exception_may_be_caught(fn::LLVM.Function, mod::LLVM.Module)::Bool
+    seen = Set{LLVM.Function}()
+    todo = LLVM.Function[fn]
+    while !isempty(todo)
+        f = pop!(todo)
+        f in seen && continue
+        push!(seen, f)
+        resumes_after_exception(f) && return true
+        push_callers!(todo, f) || return module_resumes_after_exception(mod)
+        name = LLVM.name(f)
+        if startswith(name, "preprocess_")
+            original = chop(name; head = length("preprocess_"), tail = 0)
+            fns = LLVM.functions(mod)
+            haskey(fns, original) && push!(todo, fns[original])
+        end
+    end
+    return false
+end
+
+# Push onto `todo` the functions that call `f`, directly or through a cast of it; false if `f`
+# is used otherwise.
+function push_callers!(todo::Vector{LLVM.Function}, @nospecialize(f::LLVM.Value))::Bool
+    for u in LLVM.uses(f)
+        user = LLVM.user(u)
+        if isa(user, LLVM.CallInst) && LLVM.called_operand(user) == f
+            any(Base.Fix1(==, f), LLVM.arguments(user)) && return false
+            push!(todo, LLVM.parent(LLVM.parent(user)))
+        elseif isa(user, LLVM.ConstantExpr) &&
+                LLVM.API.LLVMGetConstOpcode(user) in (LLVM.API.LLVMBitCast, LLVM.API.LLVMAddrSpaceCast)
+            push_callers!(todo, user) || return false
+        else
+            return false
+        end
+    end
+    return true
+end
+
+function module_resumes_after_exception(mod::LLVM.Module)::Bool
     for fn in LLVM.functions(mod)
-        isempty(fn.blocks) && continue
-        catches_exceptions(fn) && return true
+        isempty(LLVM.blocks(fn)) && continue
+        resumes_after_exception(fn) && return true
+    end
+    return false
+end
+
+const EXCEPTION_HANDLER_PUSHES = ("jl_enter_handler", "ijl_enter_handler")
+const EXCEPTION_HANDLER_ENTRIES = (
+    "julia.except_enter", "jl_setjmp", "ijl_setjmp", "__sigsetjmp", "sigsetjmp", "_setjmp", "setjmp",
+)
+
+# Whether `fn` enters an exception handler from which it may go on as if nothing had been
+# thrown: the code that runs when the entry (`julia.except_enter`, a `setjmp`, or another
+# `returns_twice` call) returns nonzero can reach a `ret`. A handler whose catch block only
+# cleans up and rethrows, as Julia's `try ... finally` does, stops no exception. An entry
+# whose catch block is not found counts as one that goes on, as does a handler pushed
+# without an entry (`catches_exceptions` names the calls).
+function resumes_after_exception(fn::LLVM.Function)::Bool
+    entries = 0
+    pushes = 0
+    for bb in LLVM.blocks(fn), inst in LLVM.instructions(bb)
+        isa(inst, LLVM.CallInst) || continue
+        callee = LLVM.called_operand(inst)
+        isa(callee, LLVM.Function) || continue
+        nm = LLVM.name(callee)
+        if nm in EXCEPTION_HANDLER_PUSHES
+            pushes += 1
+        elseif nm in EXCEPTION_HANDLER_ENTRIES || haskey(callee.function_attributes, :returns_twice)
+            entries += 1
+            catch_block_resumes(inst) && return true
+        end
+    end
+    return pushes > 0 && entries == 0
+end
+
+# Whether the code that runs when the handler entry `entry` returns nonzero, which a
+# comparison with zero sends to a block of its own, can reach a `ret`.
+function catch_block_resumes(entry::LLVM.CallInst)::Bool
+    found = false
+    for u in LLVM.uses(entry)
+        cmp = LLVM.user(u)
+        isa(cmp, LLVM.ICmpInst) || return true
+        pred = LLVM.predicate(cmp)
+        (pred == LLVM.API.LLVMIntEQ || pred == LLVM.API.LLVMIntNE) || return true
+        ops = LLVM.operands(cmp)
+        zero = ops[1] == entry ? ops[2] : ops[1]
+        (isa(zero, LLVM.ConstantInt) && convert(Int, zero) == 0) || return true
+        for cu in LLVM.uses(cmp)
+            br = LLVM.user(cu)
+            (isa(br, LLVM.BrInst) && LLVM.isconditional(br)) || return true
+            succs = LLVM.successors(br)
+            # A nonzero entry makes `eq` false and `ne` true.
+            reaches_return(pred == LLVM.API.LLVMIntEQ ? succs[2] : succs[1]) && return true
+            found = true
+        end
+    end
+    return !found
+end
+
+function reaches_return(bb::LLVM.BasicBlock)::Bool
+    seen = Set{LLVM.BasicBlock}()
+    todo = LLVM.BasicBlock[bb]
+    while !isempty(todo)
+        b = pop!(todo)
+        b in seen && continue
+        push!(seen, b)
+        term = LLVM.terminator(b)
+        isa(term, LLVM.RetInst) && return true
+        for succ in LLVM.successors(term)
+            push!(todo, succ)
+        end
     end
     return false
 end

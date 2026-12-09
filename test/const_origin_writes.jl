@@ -634,20 +634,38 @@ end
 
 # The pointer read back from the slot also goes, on the path of a bounds check, into a second
 # slot that a helper boxes into the error it throws (Julia's `throw_boundserror` with the array
-# it indexed). A helper that never returns ends the run in a module that catches nothing, so
-# the boxed pointer reaches no later code. Controls: a helper not marked `noreturn`, and a
-# module with a function that enters an exception handler.
-function cow_throw_box_ir(noreturn::Bool, catches::Bool)
+# it indexed). A helper that never returns ends the run unless a handler on the stack catches
+# the error and goes on, so the boxed pointer reaches no later code. `caller` is the function
+# that calls `@f` from within a `try`: none, one whose catch block returns (`:resumes`), one
+# whose catch block rethrows (`:rethrows`, Julia's `try ... finally`), or none but another
+# function with a catch block that returns (`:unrelated`). A helper not marked `noreturn` is
+# followed and boxes the pointer where the walk cannot follow it.
+function cow_throw_box_ir(noreturn::Bool, caller::Symbol)
     slot = "{ {} addrspace(10)*, {} addrspace(10)* }"
     held = "[1 x {} addrspace(10)*]"
-    handler = catches ? """
-        declare void @ijl_enter_handler(i8*)
-        define void @catcher() {
+    callee = caller === :unrelated ? "@other" : "@f"
+    catchblock = caller === :rethrows ? """
+        call void @ijl_rethrow()
+          unreachable""" : "ret double 0.0"
+    handler = caller === :none ? "" : """
+        declare i32 @julia.except_enter() #1
+        declare void @ijl_pop_handler(i32)
+        declare void @ijl_rethrow() #0
+        declare double @other($slot, {} addrspace(10)*, i1)
+        define double @caller($slot %ctx, {} addrspace(10)* %active, i1 %bad) {
         top:
-          call void @ijl_enter_handler(i8* null)
-          ret void
+          %h = call i32 @julia.except_enter() #1
+          %ok = icmp eq i32 %h, 0
+          br i1 %ok, label %try, label %catch
+        try:
+          %r = call double $callee($slot %ctx, {} addrspace(10)* %active, i1 %bad)
+          call void @ijl_pop_handler(i32 1)
+          ret double %r
+        catch:
+          call void @ijl_pop_handler(i32 1)
+          $catchblock
         }
-        """ : ""
+        """
     return """
     source_filename = "start"
     target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
@@ -696,13 +714,16 @@ function cow_throw_box_ir(noreturn::Bool, catches::Bool)
     }
 
     attributes #0 = { noreturn }
+    attributes #1 = { returns_twice }
     """
 end
 
 @testset "A Const pointer boxed into an error that a call throws" begin
-    @test !cow_site_exposes(cow_throw_box_ir(true, false))
-    @test cow_site_exposes(cow_throw_box_ir(false, false))
-    @test cow_site_exposes(cow_throw_box_ir(true, true))
+    @testset "caller $caller" for caller in (:none, :rethrows, :unrelated)
+        @test !cow_site_exposes(cow_throw_box_ir(true, caller))
+        @test cow_site_exposes(cow_throw_box_ir(false, caller))
+    end
+    @test cow_site_exposes(cow_throw_box_ir(true, :resumes))
 end
 
 # The check `autodiff` makes before a call of a derivative that relies on it.
