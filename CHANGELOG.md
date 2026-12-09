@@ -64,6 +64,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `ModifiedBetween` entry of the operand before it, the function's for the first argument,
   so a callee could skip caching what it reads through an element that the primal changes
   later. Forward mode was not affected. Repair `splat_overwritten_arguments`.
+- On Julia 1.10, Reverse and Forward through an array whose element type has several
+  layouts give the derivative instead of aborting the Julia process in libEnzyme's type
+  analysis (`Performed illegal ConcreteType::orIn`). Such an array arises from a dynamic
+  `collect` of a generator of `Float64` and `Float32` values, as in
+  `sum(Base.inferencebarrier(collect)(isodd(j) ? w * j : Float32(w) * j for j in 1:k))`:
+  `collect` widens to a `Vector{AbstractFloat}` that holds `Float64` and `Float32` boxes
+  side by side. Loads and stores of the elements of an `Array` with such an element type are
+  now marked as holding references with no common layout (`enzyme_opaque_element`), as they
+  already were for `Memory` on Julia 1.11 and later, so type analysis no longer merges the
+  layout of one element's box with the next's. And where LLVM splits a floating-point
+  value into the two integer halves of its bits to store it, as Julia 1.10 does to box the
+  `Float64` arm of a `Union{Float32, Float64}` value, it is stored whole again before
+  differentiation: type analysis could not type the halves, and Forward mode has no
+  derivative of a bit shift. Repair `boxed_array_elements`.
 - A splat of a generator into a call, such as
   `hcat((cos.((w * j) .* x) for j in 1:k)...)` where inference does not know `k`, is
   differentiated in Forward and Reverse mode. Such a splat runs as
