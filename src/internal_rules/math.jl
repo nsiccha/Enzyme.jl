@@ -342,3 +342,106 @@ function EnzymeRules.reverse(
     py = (y isa Const || tape === nothing) ? zero(T) : _pow_dexp(x.val, tape)
     return (_pow_partial(x, w, dret, px, sz), _pow_partial(y, w, dret, py, sz))
 end
+
+# Base._cpow preserves signed zeros by copying imaginary components when its
+# inputs lie on the real axis, and uses integer powers for integral floating
+# exponents. Those paths have the right value but not the power's differential.
+# Keep Base's primal and differentiate the analytic power on its chosen branch.
+function _cpow_dbase(x, y, z)
+    iszero(y) && return zero(z)
+    isone(y) && return one(z)
+    return y * complex(x)^(y - one(y))
+end
+
+function _cpow_dexp(x, y, z)
+    if iszero(x) && real(y) > 0
+        return zero(z)
+    end
+    return z * log(complex(x))
+end
+
+_cpow_scale(::Val{SZ}, d, p) where {SZ} = (SZ && iszero(d)) ? zero(p) : d * p
+_cpow_tangent(x::Const, i, p, sz) = nothing
+_cpow_tangent(x::Annotation, i, p, sz) = _cpow_scale(sz, _pow_dval(x, i), p)
+
+struct ComplexPowForward{X, Y, T, SZ}
+    x::X
+    y::Y
+    px::T
+    py::T
+end
+(f::ComplexPowForward{X, Y, T, SZ})(i) where {X, Y, T, SZ} = _pow_sum(
+    T, _cpow_tangent(f.x, i, f.px, Val(SZ)), _cpow_tangent(f.y, i, f.py, Val(SZ)),
+)
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
+        func::Const{typeof(Base._cpow)},
+        ::Type{RT},
+        x::Annotation{<:Union{T, Complex{T}}},
+        y::Annotation{<:Union{T, Complex{T}}},
+    ) where {RT, T <: PowFloat}
+    z = func.val(x.val, y.val)
+    if EnzymeRules.needs_shadow(config)
+        px = x isa Const ? zero(z) : _cpow_dbase(x.val, y.val, z)
+        py = y isa Const ? zero(z) : _cpow_dexp(x.val, y.val, z)
+        tangent = ComplexPowForward{typeof(x), typeof(y), typeof(z), EnzymeRules.strong_zero(config)}(x, y, px, py)
+        if EnzymeRules.width(config) == 1
+            dz = tangent(nothing)
+            return EnzymeRules.needs_primal(config) ? Duplicated(z, dz) : dz
+        else
+            dz = ntuple(tangent, Val(EnzymeRules.width(config)))
+            return EnzymeRules.needs_primal(config) ? BatchDuplicated(z, dz) : dz
+        end
+    elseif EnzymeRules.needs_primal(config)
+        return z
+    else
+        return nothing
+    end
+end
+
+struct ComplexPowReverse{X, SZ, T}
+    p::T
+end
+function (r::ComplexPowReverse{X, SZ})(d::Active) where {X, SZ}
+    return convert(X, _project(X, _cpow_scale(Val(SZ), d.val, conj(r.p))))
+end
+
+_cpow_partial(x::Const, w, dret, p, sz) = nothing
+_cpow_partial(x::Annotation{X}, w, dret, p, sz) where {X} = _cpow_seeded(X, w, dret, p, sz)
+
+function _cpow_seeded(::Type{X}, ::Val{W}, ::Type{<:Const}, p::T, ::Val{SZ}) where {X, W, T, SZ}
+    return W == 1 ? zero(X) : ntuple(Returns(zero(X)), Val(W))
+end
+function _cpow_seeded(::Type{X}, ::Val{W}, dret, p::T, ::Val{SZ}) where {X, W, T, SZ}
+    pullback = ComplexPowReverse{X, SZ, T}(p)
+    return W == 1 ? pullback(dret) : map(pullback, dret)
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(Base._cpow)},
+        ::Type{RT},
+        x::Annotation{<:Union{T, Complex{T}}},
+        y::Annotation{<:Union{T, Complex{T}}},
+    ) where {RT, T <: PowFloat}
+    z = func.val(x.val, y.val)
+    primal = EnzymeRules.needs_primal(config) ? z : nothing
+    tape = (RT <: Active && !(x isa Const && y isa Const)) ? z : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, tape)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(Base._cpow)},
+        dret,
+        tape,
+        x::Annotation{<:Union{T, Complex{T}}},
+        y::Annotation{<:Union{T, Complex{T}}},
+    ) where {T <: PowFloat}
+    w = Val(EnzymeRules.width(config))
+    sz = Val(EnzymeRules.strong_zero(config))
+    px = (x isa Const || tape === nothing) ? zero(Complex{T}) : _cpow_dbase(x.val, y.val, tape)
+    py = (y isa Const || tape === nothing) ? zero(Complex{T}) : _cpow_dexp(x.val, y.val, tape)
+    return (_cpow_partial(x, w, dret, px, sz), _cpow_partial(y, w, dret, py, sz))
+end

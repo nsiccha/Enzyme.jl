@@ -19,6 +19,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   equal the pooling-off build bit for bit at t=100, 230 and 761. Julia's allocator
   configuration is unchanged.
 
+- Forward and Reverse derivatives of complex powers now retain both input
+  derivatives on the real axis, including integral floating-point exponents.
+  Base's signed-zero primal values are preserved; real/complex input promotion,
+  batched seeds and strong zero are supported. For example, the derivative of
+  `imag(cis(h)^k)` at `h = 0` is `k`, rather than `1`, for nonzero floating-point
+  `k`. `Enzyme.has_dogfood_repair(:complex_power_derivatives)` reports the repair.
+
 - Static Reverse through the clang or `opt` plugin of C or C++ no longer copies into the
   tape an array that a callee reads, in two shapes where nothing can overwrite it; the
   reverse pass reads the array again. Both occur in the delay convolution of
