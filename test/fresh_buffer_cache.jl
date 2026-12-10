@@ -73,6 +73,9 @@ const call_written_losses = const_origin_writes ?
     (:rowsum_buffer_loss, :second_field_loss, :structured_field_loss)
 
 function channels_free(loss::Symbol)
+    if const_origin_pointer_writes
+        return loss !== :doses_buffer_loss || !forced_bounds
+    end
     v"1.12-" <= VERSION < v"1.13-" && return !forced_bounds
     VERSION >= v"1.13.2" || return false
     loss === :readout_buffer_loss && return true

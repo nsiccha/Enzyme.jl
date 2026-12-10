@@ -1180,6 +1180,84 @@ else
         end
         return found
     end
+    # Whether `val`'s block holds an active sibling PHI/select merging `base_mem`, which then
+    # owns and GC-roots the shared zero-filled `Memory` shadow for a split `MemoryRef`'s
+    # `(mem, ptr_or_offset)` pair.
+    function has_sibling_memory_merge(
+            gutils::GradientUtils, @nospecialize(val::LLVM.Value), @nospecialize(base_mem::LLVM.Value)
+        )::Bool
+        if isa(val, LLVM.PHIInst)
+            for inst in LLVM.instructions(val.parent)
+                isa(inst, LLVM.PHIInst) || break
+                (inst === val || is_constant_value(gutils, inst)) && continue
+                for (v, _) in inst.incoming
+                    vbase, voff = get_base_and_offset(v; offsetAllowed = false)
+                    voff == 0 && vbase == base_mem && return true
+                end
+            end
+        elseif isa(val, LLVM.SelectInst)
+            cond = val.operands[1]
+            for inst in LLVM.instructions(val.parent)
+                (isa(inst, LLVM.SelectInst) && inst !== val && !is_constant_value(gutils, inst)) || continue
+                inst.operands[1] == cond || continue
+                for op in (inst.operands[2], inst.operands[3])
+                    vbase, voff = get_base_and_offset(op; offsetAllowed = false)
+                    voff == 0 && vbase == base_mem && return true
+                end
+            end
+        end
+        return false
+    end
+
+    # When `cur` is a load of the raw data pointer (offset `sizeof(Int)`) of a fresh
+    # bits-element `Memory` whose owner is merged by an active sibling PHI/select beside `val`,
+    # return `(base_mem, MemT)` so the two halves of the split `MemoryRef` share one zero-filled
+    # `Memory` shadow.
+    function fresh_memory_data_load(
+            gutils::GradientUtils, @nospecialize(cur::LLVM.Value), @nospecialize(val::LLVM.Value),
+            enzyme_ctx::Union{EnzymeContext, Nothing},
+        )
+        isa(cur, LLVM.LoadInst) || return nothing
+        ptrty = cur.value_type
+        (isa(ptrty, LLVM.PointerType) && ptrty.addrspace == 0) || return nothing
+        base, off = get_base_and_offset(cur.operands[1])
+        off == sizeof(Int) || return nothing
+        legal_m, MemT, _ = abs_typeof(base, enzyme_ctx, true)
+        (legal_m && MemT isa DataType && MemT <: Memory && isbitstype(eltype(MemT))) || return nothing
+        base_mem, off_mem = get_base_and_offset(base; offsetAllowed = false)
+        (off_mem == 0 && is_fresh_memory(base_mem, enzyme_ctx, Set{LLVM.Value}())) || return nothing
+        has_sibling_memory_merge(gutils, val, base_mem) || return nothing
+        return (base_mem, MemT)
+    end
+
+    function load_memory_data_ptr!(
+            B::LLVM.IRBuilder, @nospecialize(mem::LLVM.Value), @nospecialize(ptrty::LLVM.LLVMType),
+            created::Vector{LLVM.Instruction},
+        )::LLVM.Value
+        derived = addrspacecast!(B, mem, LLVM.PointerType(LLVM.Int8Type(), Derived))
+        isa(derived, LLVM.Instruction) && push!(created, derived)
+        slot = inbounds_gep!(B, LLVM.Int8Type(), derived, [LLVM.ConstantInt(Int64(sizeof(Int)))])
+        isa(slot, LLVM.Instruction) && push!(created, slot)
+        ld = load!(B, ptrty, slot)
+        isa(ld, LLVM.Instruction) && push!(created, ld)
+        return ld
+    end
+
+    function emit_memory_data_ptr_shadows!(
+            B::LLVM.IRBuilder, @nospecialize(shadow_mem::LLVM.Value), @nospecialize(ptrty::LLVM.LLVMType),
+            width::Integer, created::Vector{LLVM.Instruction},
+        )::LLVM.Value
+        width == 1 && return load_memory_data_ptr!(B, shadow_mem, ptrty, created)
+        res = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, ptrty)))
+        for idx in 1:width
+            lane = extract_value!(B, shadow_mem, idx - 1)
+            isa(lane, LLVM.Instruction) && push!(created, lane)
+            dp = load_memory_data_ptr!(B, lane, ptrty, created)
+            res = insert_value!(B, res, dp, idx - 1)
+            isa(res, LLVM.Instruction) && push!(created, res)
+        end
+        return res
+    end
 end
 
 # Whether `call` is declared to return memory nothing else can reach, such as
@@ -1207,12 +1285,18 @@ function fresh_array_allocation(
         @nospecialize(cur::LLVM.Value),
         @nospecialize(TT),
         enzyme_ctx::Union{EnzymeContext, Nothing},
-    )::Union{Nothing, LLVM.CallInst}
+    )::Union{Nothing, LLVM.Value}
     is_array_type(TT) || return nothing
     ty = cur.value_type
     (isa(ty, LLVM.PointerType) && ty.addrspace == Tracked) || return nothing
     base, off = get_base_and_offset(cur; offsetAllowed = false)
-    (off == 0 && isa(base, LLVM.CallInst)) || return nothing
+    off == 0 || return nothing
+    @static if VERSION >= v"1.11-"
+        if TT <: Memory && is_fresh_memory(base, enzyme_ctx, Set{LLVM.Value}())
+            return base
+        end
+    end
+    isa(base, LLVM.CallInst) || return nothing
     nm = called_function_name(base)
     nm in FRESH_STORAGE_ALLOCATORS && return base
     returns_new_memory(base) && return base
@@ -2573,6 +2657,23 @@ function julia_error(
 
                 alloc = fresh_array_allocation(cur, TT, enzyme_ctx)
                 if alloc !== nothing
+                    mkey = @static if VERSION >= v"1.11-"
+                        if TT <: Memory && enzyme_ctx !== nothing &&
+                                isa(val, Union{LLVM.PHIInst, LLVM.SelectInst})
+                            (prevbb.insert_block, val.parent, alloc, mode, Int(width))
+                        else
+                            nothing
+                        end
+                    else
+                        nothing
+                    end
+                    if mkey !== nothing
+                        cached = get(enzyme_ctx.fresh_memory_shadows, mkey, nothing)
+                        if cached !== nothing
+                            seen[cur] = cached
+                            return cached
+                        end
+                    end
                     nalloc = new_from_original(gutils, alloc)
                     rterr = if isbitstype(eltype(TT))
                         nothing
@@ -2597,8 +2698,39 @@ function julia_error(
                         zero_shadow_condition(prevbb, b, gutils, val),
                     )
                     if shadowres !== nothing
+                        if mkey !== nothing
+                            enzyme_ctx.fresh_memory_shadows[mkey] = shadowres
+                        end
                         seen[cur] = shadowres
                         return shadowres
+                    end
+                end
+
+                @static if VERSION >= v"1.11-"
+                    meminfo = fresh_memory_data_load(gutils, cur, val, enzyme_ctx)
+                    if meminfo !== nothing
+                        base_mem, MemT = meminfo
+                        mkey = enzyme_ctx === nothing ? nothing :
+                            (prevbb.insert_block, val.parent, base_mem, mode, Int(width))
+                        shadow_mem = mkey === nothing ? nothing :
+                            get(enzyme_ctx.fresh_memory_shadows, mkey, nothing)
+                        if shadow_mem === nothing
+                            nmem = new_from_original(gutils, base_mem)
+                            shadow_mem = emit_zero_shadows!(
+                                prevbb, mode, MemT, nmem, nothing, base_mem.value_type, width, created,
+                                zero_shadow_condition(prevbb, b, gutils, val),
+                            )
+                            if shadow_mem !== nothing && mkey !== nothing
+                                enzyme_ctx.fresh_memory_shadows[mkey] = shadow_mem
+                            end
+                        end
+                        if shadow_mem !== nothing
+                            shadowres = emit_memory_data_ptr_shadows!(
+                                prevbb, shadow_mem, cur.value_type, width, created,
+                            )
+                            seen[cur] = shadowres
+                            return shadowres
+                        end
                     end
                 end
 

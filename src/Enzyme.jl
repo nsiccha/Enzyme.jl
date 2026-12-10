@@ -216,6 +216,9 @@ mutable struct EnzymeContext
     # Compile-time read plan of the `Const` arguments for a derivative compiled with
     # `ConstArgsDisjoint` (see `src/compiler/const_args_disjoint.jl`).
     const_read_plan::Any
+    # Zero-filled `Memory` shadows shared between a split `MemoryRef`'s `mem` and `ptr_or_offset`
+    # PHIs/selects on Julia 1.11+ (see `src/errors.jl`).
+    fresh_memory_shadows::Dict{Any, Any}
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -238,6 +241,7 @@ mutable struct EnzymeContext
         Any[],
         "",
         nothing,
+        Dict{Any, Any}(),
     )
 end
 

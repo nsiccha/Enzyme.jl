@@ -1026,8 +1026,8 @@ function EnzymeRules.reverse(config, ::Const{typeof(cow_custom_use)}, dret::Acti
 end
 
 function cow_with_custom(u, y, z, box::COWRuleBox)
-    mul!(y, box.X, u)
     r = cow_custom_use(u, box)
+    mul!(y, box.X, u)
     return cow_probe(cow_finish!(z, y) + r)
 end
 

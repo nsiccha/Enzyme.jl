@@ -1475,9 +1475,17 @@ function call_only_reads(
             intr == LLVM.Intrinsic("llvm.lifetime.end").id
         return true
     end
+    if intr == LLVM.Intrinsic("llvm.memcpy").id || intr == LLVM.Intrinsic("llvm.memmove").id
+        args = call.arguments
+        if args[2] == v && args[1] != v && args[3] != v &&
+                walk.enzyme_ctx !== nothing && read_plan_pointerfree_copy(call, walk.enzyme_ctx)
+            return true
+        end
+        return false
+    end
     nm = callee.name
     (nm == "llvm.enzyme.lifetime_start" || nm == "llvm.enzyme.lifetime_end") && return true
-    (nm == "julia.write_barrier" || nm == "llvm.julia.gc_preserve_begin") && return true
+    (nm == "julia.write_barrier" || nm == "llvm.julia.gc_preserve_begin" || nm == "llvm.julia.gc_preserve_end") && return true
     nm in OBJECT_ID_FUNCTIONS && return true
     # The same object, or the address of its data.
     (nm == "julia.gc_loaded" || nm == "julia.pointer_from_objref") && return only_read(call, seen, walk)
@@ -1502,20 +1510,87 @@ function call_only_reads(
     return true
 end
 
-# Whether every load that can read the slot field `ptr` points to is `only_read`: a constant
-# offset into an `alloca`, or into an object the function allocates (Enzyme.jl moves a stack
-# slot that holds references to the heap, `julia.gc_alloc_obj`), followed into the internal
-# functions the slot is passed to.
-function slot_only_read(@nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Value}, walk::MixedSiteWalk)::Bool
-    base, field = constant_field_pointer(ptr)
-    (isa(base, LLVM.AllocaInst) || called_function_name(base) in GC_OBJECT_ALLOCATORS) || return false
-    dl = LLVM.datalayout(LLVM.parent(LLVM.parent(LLVM.parent(base))))
-    loads = Tuple{LLVM.LoadInst, Int}[]
-    slot_loads!(loads, base, field, 0, Set{Tuple{LLVM.Value, Int}}(), walk, dl) || return false
-    for (ld, _) in loads
-        only_read(ld, seen, walk) || return false
+# Collect every direct call to `fn` (and, for libEnzyme's `preprocess_<name>` clone, to `<name>`),
+# returning `false` if any use takes the function's address or passes it as an argument.
+function direct_call_sites!(calls::Vector{LLVM.CallInst}, fn::LLVM.Function, mod::LLVM.Module)::Bool
+    function collect_uses!(@nospecialize(v::LLVM.Value))::Bool
+        for u in LLVM.uses(v)
+            user = LLVM.user(u)
+            if isa(user, LLVM.CallInst) && LLVM.called_operand(user) == v
+                any(Base.Fix1(==, v), LLVM.arguments(user)) && return false
+                push!(calls, user)
+            elseif isa(user, LLVM.ConstantExpr) &&
+                    LLVM.API.LLVMGetConstOpcode(user) in (LLVM.API.LLVMBitCast, LLVM.API.LLVMAddrSpaceCast)
+                collect_uses!(user) || return false
+            else
+                return false
+            end
+        end
+        return true
     end
-    return true
+    collect_uses!(fn) || return false
+    name = LLVM.name(fn)
+    if startswith(name, "preprocess_")
+        original = chop(name; head = length("preprocess_"), tail = 0)
+        fns = LLVM.functions(mod)
+        if haskey(fns, original)
+            orig = fns[original]
+            length(orig.parameters) == length(fn.parameters) || return false
+            collect_uses!(orig) || return false
+        end
+    end
+    return !isempty(calls)
+end
+
+# Whether every load that can read the slot field `ptr` points to is `only_read`: a constant
+# offset into an `alloca`, into an object the function allocates (Enzyme.jl moves a stack
+# slot that holds references to the heap, `julia.gc_alloc_obj`), or into an `sret`/`return_roots`
+# slot parameter passed by every direct caller, followed into internal callees.
+function slot_only_read(@nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Value}, walk::MixedSiteWalk)::Bool
+    return slot_only_read_at(ptr, 0, seen, Set{Tuple{LLVM.Value, Int}}(), walk)
+end
+
+function slot_only_read_at(
+        @nospecialize(ptr::LLVM.Value), extra_off::Int, seen::Set{LLVM.Value},
+        slot_seen::Set{Tuple{LLVM.Value, Int}}, walk::MixedSiteWalk,
+    )::Bool
+    base, off = constant_field_pointer(ptr)
+    field = off + extra_off
+    (base, field) in slot_seen && return true
+    push!(slot_seen, (base, field))
+    if isa(base, LLVM.AllocaInst) || called_function_name(base) in GC_OBJECT_ALLOCATORS
+        dl = LLVM.datalayout(LLVM.parent(LLVM.parent(LLVM.parent(base))))
+        loads = Tuple{LLVM.LoadInst, Int}[]
+        slot_loads!(loads, base, field, 0, Set{Tuple{LLVM.Value, Int}}(), walk, dl) || return false
+        for (ld, _) in loads
+            only_read(ld, seen, walk) || return false
+        end
+        return true
+    elseif isa(base, LLVM.Argument)
+        fn = LLVM.parent(base)
+        dl = LLVM.datalayout(LLVM.parent(fn))
+        loads = Tuple{LLVM.LoadInst, Int}[]
+        slot_loads!(loads, base, field, 0, Set{Tuple{LLVM.Value, Int}}(), walk, dl) || return false
+        for (ld, _) in loads
+            only_read(ld, seen, walk) || return false
+        end
+        arg_idx = 0
+        for (i, prm) in enumerate(fn.parameters)
+            if prm == base
+                arg_idx = i
+                break
+            end
+        end
+        arg_idx == 0 && return false
+        calls = LLVM.CallInst[]
+        direct_call_sites!(calls, fn, walk.mod) || return false
+        for call in calls
+            arg_idx <= length(call.arguments) || return false
+            slot_only_read_at(call.arguments[arg_idx], field, seen, slot_seen, walk) || return false
+        end
+        return true
+    end
+    return false
 end
 
 # Collect into `loads` every `(load, offset)` through `ptr`, which points `offset` bytes into a
