@@ -24,6 +24,27 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   build of the `view_data_reread_sret` entry below, plus a native repair for static Reverse
   through the C++ plugin, which types copies of records at a run-time offset and a `memset`
   past a declared record pointer; that repair reaches Julia with this build.
+- Reverse with an `Active` return through a function whose result inference can only
+  narrow to a small union with a float, made by a splat or a dynamic call, now compiles.
+  `f(x, k) = (u = [1.0]; vs = [x[1:k]]; sc(u..., vs...))` returns `Union{Float64,
+  Vector{Float64}}`, since inference cannot tell which splatted elements reach which
+  argument of `sc`, and Reverse raised `Enzyme Internal Error
+  (rewrite_union_returns_as_ref[2])`. Reverse runs such a function split and boxes a
+  float shadow return as a `Ref`, finding the allocation each shadow return came from. A
+  shadow that the run-time rule of a splat or dynamic call returns is loaded from the
+  array the rule returns, and the search did not know that load; that shadow is already
+  the rule's `Ref` box, so it now needs no rewrite. Forward mode was not affected.
+  Repair `splat_union_return_shadow`.
+- On Julia 1.12 and later, Reverse through a splat of a tuple whose elements hold a float
+  and an array, beside an array, `f(ts..., us...)` with `us = ((a, v), (b, w))`, now gives
+  the gradient instead of raising `MethodError: no method matching
+  setindex!(::Core.SimpleVector, ...)`. Since Julia 1.12 the optimizer passes each tuple
+  argument of `Core._apply_iterate` as a `Core.SimpleVector` of its elements. Each element's
+  shadow there is a `Ref` box that the callee accumulates into, and the reverse pass then
+  stored the box's value back into the `Core.SimpleVector`, which cannot be written. It
+  now leaves a shadow box in place wherever the container holds it, which also stops it
+  replacing such a box in a `Vector{Any}` with an unboxed copy. Julia 1.10 keeps the tuple
+  and was not affected, nor was Forward mode. Repair `splat_svec_element_shadows`.
 - Static Reverse through the clang or `opt` plugin on a 32-bit target such as wasm32 no
   longer copies a constant matrix that x86-64 rereads under the `view_data_reread` rules
   below, when the later writes go into arrays that calls return through a stack slot. clang
