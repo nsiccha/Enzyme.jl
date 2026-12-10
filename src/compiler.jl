@@ -3962,6 +3962,7 @@ function enzyme!(
     end
     @assert length(args_typeInfo) == length(collect(primalf.parameters))
 
+    merge_split_float_stores!(mod)
     type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
     if OPAQUE_CLOSURES_DIFFERENTIATED
         type_world_age_loads!(mod, ctx)
@@ -7087,11 +7088,11 @@ function type_numeric_field_store!(st::LLVM.StoreInst, enzyme_ctx, layout, dl, c
     return nothing
 end
 
-# A slot in boxed Memory{T} contains a Julia reference. When T admits
-# multiple concrete layouts, facts about one referent do not describe the
-# next referent read from (or written to) the buffer.
+# A slot in boxed Memory{T} (an Array{T}'s storage on Julia 1.10) contains a
+# Julia reference. When T admits multiple concrete layouts, facts about one
+# referent do not describe the next referent read from (or written to) the
+# buffer: a Vector{AbstractFloat} holds Float64 and Float32 boxes side by side.
 function mark_abstract_boxed_element!(inst::Union{LLVM.LoadInst, LLVM.StoreInst}, enzyme_ctx)
-    @static VERSION < v"1.11-" && return
     if inst isa LLVM.StoreInst
         value, ptr = inst.operands
     else
@@ -7103,13 +7104,33 @@ function mark_abstract_boxed_element!(inst::Union{LLVM.LoadInst, LLVM.StoreInst}
     while base isa Union{LLVM.GetElementPtrInst, LLVM.BitCastInst}
         base = base.operands[1]
     end
-    called_function_name(base) == "julia.gc_loaded" || return
-    known, T, _ = abs_typeof(base.operands[1], enzyme_ctx, true)
-    known && isconcretetype(T) && T <: Core.GenericMemory || return
+    T = boxed_storage_type(base, enzyme_ctx)
+    T === nothing && return
     if !isconcretetype(eltype(T)) && !allocatedinline(eltype(T))
         inst.metadata["enzyme_opaque_element"] = MDNode(LLVM.Metadata[])
     end
     return nothing
+end
+
+# The Julia type of the storage whose element slots `base` addresses, or
+# `nothing` when `base` is not the start of a Julia array's element storage.
+@static if VERSION < v"1.11-"
+    # Julia 1.10 reads an Array's data pointer from offset 0 of the array object.
+    function boxed_storage_type(@nospecialize(base::LLVM.Value), enzyme_ctx)
+        base isa LLVM.LoadInst || return nothing
+        array, offset = get_base_and_offset(base.operands[1]; offsetAllowed = false)
+        offset == 0 || return nothing
+        known, T, _ = abs_typeof(array, enzyme_ctx, true)
+        known && isconcretetype(T) && T <: Array || return nothing
+        return T
+    end
+else
+    function boxed_storage_type(@nospecialize(base::LLVM.Value), enzyme_ctx)
+        called_function_name(base) == "julia.gc_loaded" || return nothing
+        known, T, _ = abs_typeof(base.operands[1], enzyme_ctx, true)
+        known && isconcretetype(T) && T <: Core.GenericMemory || return nothing
+        return T
+    end
 end
 
 function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes::Union{Int, Nothing}, enzyme_ctx::EnzymeContext, extra_offset::Int, depth::Int)

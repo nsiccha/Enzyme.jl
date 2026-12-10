@@ -26,6 +26,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and array elements the compiled code actually reads instead of traversing unread
   metadata attached to a `Const` callable. Declared in `deps/dogfood_libenzyme.toml` and
   registered as repair `const_origin_pointer_writes`.
+- The first Reverse gradient of a function whose argument, passed by value, is a large
+  tuple or struct with fields of several types no longer grows to tens of gigabytes while
+  libEnzyme analyses its types. Enzyme copies such an argument into a stack slot with its
+  full type layout, and the optimizer splits the copy into one store per field, each
+  through its own `getelementptr`. Dogfood keeps type layouts past libEnzyme's 500-byte
+  inference limit (`explicit_type_layouts`), and each of those `getelementptr`s took a
+  copy of the rest of the layout, so memory grew with the square of the argument's size:
+  a 28.8 KB tuple stored as 3,601 fields (a layout of 85,252 entries) reached a 12 GiB
+  limit after 22 minutes on Julia 1.13.1, where registered Enzyme 0.13.221 runs the same
+  tests at 3.0 GB. libEnzyme build `84ead717` is `49e1ca7a` plus the change: a
+  `getelementptr` into a layout that runs past 500 bytes takes only the bytes its loads,
+  stores and constant-length memory copies reach, and any other use keeps the rest of the
+  layout. The same tests then pass at 3.8 GB.
+  `Enzyme.has_dogfood_repair(:field_gep_extent)` reports it. `49e1ca7a` is `528cc75e`, the
+  build of the `view_data_reread_sret` entry below, plus a native repair for static Reverse
+  through the C++ plugin, which types copies of records at a run-time offset and a `memset`
+  past a declared record pointer; that repair reaches Julia with this build.
 - Static Reverse through the clang or `opt` plugin on a 32-bit target such as wasm32 no
   longer copies a constant matrix that x86-64 rereads under the `view_data_reread` rules
   below, when the later writes go into arrays that calls return through a stack slot. clang
@@ -69,6 +86,39 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   floating-point type of the promoted arguments, the type SpecialFunctions evaluates
   `logabsbeta` at, and first derivatives are unchanged up to rounding in that type.
   Repair `logbeta_mixed_type_partials`.
+- Reverse through a splat of an array into a call, `f(v...)` where inference does not know
+  the length of `v`, now gives the right gradient when the primal changes `v` after the
+  call. Before, it gave a wrong gradient without an error: `r = *(v...); v .= 0` gave zero,
+  and so did a callee that writes `v` during the call.
+  Such a splat runs as `Core._apply_iterate`, which Enzyme differentiates at run time. Its
+  reverse pass calls the callee's adjoint with the splatted elements again, and it read
+  them from `v` as it found `v` then. The augmented forward pass now keeps the elements it
+  passed, with their shadows, for the reverse pass, for every splatted argument but a
+  tuple, a named tuple or a `Core.SimpleVector`, whose elements cannot change. It keeps
+  them whatever the call's `ModifiedBetween` says, which covers only writes after the call,
+  not the callee's own. The rules also gave the elements of each splatted argument the
+  `ModifiedBetween` entry of the operand before it, the function's for the first argument,
+  so a callee could skip caching what it reads through an element that the primal changes
+  later. Forward mode was not affected. Repair `splat_overwritten_arguments`.
+- On Julia 1.10, Reverse and Forward through an array whose element type has several
+  layouts give the derivative instead of aborting the Julia process in libEnzyme's type
+  analysis (`Performed illegal ConcreteType::orIn`). Such an array arises from a dynamic
+  `collect` of a generator of `Float64` and `Float32` values, as in
+  `sum(Base.inferencebarrier(collect)(isodd(j) ? w * j : Float32(w) * j for j in 1:k))`:
+  `collect` widens to a `Vector{AbstractFloat}` that holds `Float64` and `Float32` boxes
+  side by side. Loads and stores of the elements of an `Array` with such an element type are
+  now marked as holding references with no common layout (`enzyme_opaque_element`), as they
+  already were for `Memory` on Julia 1.11 and later, so type analysis no longer merges the
+  layout of one element's box with the next's. And where LLVM splits a floating-point
+  value into the two integer halves of its bits to store it, as Julia 1.10 does to box the
+  `Float64` arm of a `Union{Float32, Float64}` value, it is stored whole again before
+  differentiation: type analysis could not type the halves, and Forward mode has no
+  derivative of a bit shift. A splat of such a generator, `+((isodd(j) ? w * j :
+  Float32(w) * j for j in 1:k)...)`, which raised `IllegalTypeAnalysisException` on every
+  Julia version, now gives the derivative too: the splat collects it with `collect`
+  instead of pushing its values into a `Vector{Any}`. A `collect` that inference sees,
+  `sum(collect(gen))`, still raises `IllegalTypeAnalysisException` on every Julia version.
+  Repair `boxed_array_elements`.
 - A splat of a generator into a call, such as
   `hcat((cos.((w * j) .* x) for j in 1:k)...)` where inference does not know `k`, is
   differentiated in Forward and Reverse mode. Such a splat runs as
@@ -80,10 +130,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   differentiated as the primal runs it. The same holds for the other iterables without
   an index (`Iterators.map`, `zip`, `Iterators.filter`) and for numbers splatted where
   inference does not know their type, which raised `MethodError` for `iterate(::Const)`.
-  Splatted tuples, named tuples and arrays are differentiated as before. A generator
-  of values of different types (`Float64` and `Float32`) still cannot be differentiated:
-  it raises `IllegalTypeAnalysisException`, as collecting it does without a splat.
-  Repair `splat_iterables`.
+  Splatted tuples, named tuples and arrays are differentiated as before. Repair
+  `splat_iterables`.
 - Static Reverse through the clang or `opt` plugin of C or C++ that reads an array element
   only past a loop's first iteration no longer stops with `Illegal updateAnalysis` when the
   array sits behind a header in the same allocation. For a loop index whose trip count is not
