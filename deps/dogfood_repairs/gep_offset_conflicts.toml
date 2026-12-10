@@ -1,0 +1,2 @@
+summary = "Type analysis no longer aborts the process (Performed illegal ConcreteType::orIn) when a getelementptr whose index takes several constant values reaches offsets that put different types at one place, such as the slots of an array of Float64 and Float32 boxes: the conflicting layout goes through the ordinary update instead, which starts the analysis again with relaxed memory types or, at the last step, raises IllegalTypeAnalysisException"
+libenzyme_build = "cf3e7778c3b733207d0337a28c0ec5b668e858fd"
