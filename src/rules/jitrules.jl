@@ -2021,6 +2021,25 @@ end
                     :(args[$i].dval[$w][])
                 end
 
+                # The `Ref` the callee accumulated a `MixedDuplicated` element's shadow
+                # into. The container's shadow may hold that very `Ref`: the shadow of a
+                # boxed element, as in a `Vector{Any}` or in the `Core.SimpleVector`
+                # Julia 1.12 and later pass in place of a splatted tuple (the optimizer's
+                # `lift_apply_args!`), is a `Base.RefValue` box (`iterate_unwrap_augfwd_*`
+                # passes it on, `push_if_not_ref`). Then the shadow is already in place;
+                # storing its value would replace the box, and a `Core.SimpleVector` has
+                # no `setindex!`.
+                mixed_store = if args[i] <: Active || f <: typeof(Base.tuple)
+                    :(@inbounds vec[idx_in_vec] = $expr)
+                else
+                    dref = args[i] <: MixedDuplicated ? :(args[$i].dval) : :(args[$i].dval[$w])
+                    quote
+                        if (@inbounds vec[idx_in_vec]) !== $dref
+                            @inbounds vec[idx_in_vec] = $expr
+                        end
+                    end
+                end
+
                 quote
                     idx_of_vec, idx_in_vec = $(lengths[i])
                     vec = @inbounds shadowargs[idx_of_vec][$w]
@@ -2033,7 +2052,7 @@ end
                         val = @inbounds vec[idx_in_vec]
                         add_into_vec!(Base.inferencebarrier(val), $expr, vec, idx_in_vec)
                     else  # args[i] <: MixedDuplicated || args[i] <: BatchMixedDuplicated
-                        @inbounds vec[idx_in_vec] = $expr
+                        $mixed_store
                     end
                 end
             else

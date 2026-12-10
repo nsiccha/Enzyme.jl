@@ -2041,6 +2041,37 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
 end
 
 
+# Whether `ptr` addresses an entry of the array a run-time rule returns in an augmented
+# forward pass. `generic_setup` calls `runtime_generic_augfwd` (a dynamic call) or
+# `runtime_iterate_augfwd` (a splat, `Core._apply_iterate`) through `julia.call`, and the
+# derivative loads the call's primal, shadows and tape from the array it returns. The
+# shadow of an active result there is already a box the reverse pass writes into: the
+# `Ref(make_zero(origRet))` that `augfwd_with_return` and `runtime_generic_augfwd` make.
+function runtime_augfwd_result_entry(ptr::LLVM.Value, enzyme_ctx::EnzymeContext)
+    while true
+        if isa(ptr, LLVM.AddrSpaceCastInst) || isa(ptr, LLVM.BitCastInst)
+            ptr = ptr.operands[1]
+        elseif isa(ptr, LLVM.GetElementPtrInst)
+            ops = ptr.operands
+            for i in 2:length(ops)
+                isa(ops[i], LLVM.ConstantInt) || return false
+            end
+            ptr = ops[1]
+        else
+            break
+        end
+    end
+    isa(ptr, LLVM.CallInst) || return false
+    fn = ptr.called_operand
+    (isa(fn, LLVM.Function) && fn.name == "julia.call") || return false
+    args = ptr.arguments
+    length(args) >= 2 || return false
+    legal, callee = absint(args[2], enzyme_ctx)
+    legal || return false
+    callee = unbind(callee)
+    return callee === runtime_generic_augfwd || callee === runtime_iterate_augfwd
+end
+
 function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world::UInt, width::Int, enzyme_ctx::EnzymeContext)
     todo = Tuple{LLVM.Value, Tuple}[]
     for b in enzymefn.blocks
@@ -2183,6 +2214,10 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
                         continue
                     end
                 end
+            elseif length(off) == 0 && runtime_augfwd_result_entry(al, enzyme_ctx)
+                # A shadow a run-time rule returned, such as the result of a splat
+                # `f(u..., vs...)` whose callee returns a float.
+                continue
             end
         end
 

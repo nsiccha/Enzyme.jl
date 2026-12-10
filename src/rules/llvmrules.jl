@@ -2541,15 +2541,16 @@ end
         @revfunc(jl_nthfield_rev),
         @fwdfunc(jl_nthfield_fwd),
     )
-    @static if VERSION >= v"1.11-"
-        register_handler!(
-            ("jl_genericmemoryref", "ijl_genericmemoryref"),
-            @augfunc(jl_genericmemoryref_aug),
-            @revfunc(jl_genericmemoryref_rev),
-            # Both indexed reads call their primal on each forward shadow.
-            @fwdfunc(jl_nthfield_fwd),
-        )
-    end
+    # The element reads of `boxed_memory_getindex`: Julia 1.10 reads an `Array` with
+    # `jl_arrayref`, later versions read its `Memory` with `jl_genericmemoryref`.
+    # Both take the storage and a 0-based index.
+    register_handler!(
+        @static(VERSION >= v"1.11-" ? ("jl_genericmemoryref", "ijl_genericmemoryref") : ("jl_arrayref", "ijl_arrayref")),
+        @augfunc(jl_genericmemoryref_aug),
+        @revfunc(jl_genericmemoryref_rev),
+        # Both indexed reads call their primal on each forward shadow.
+        @fwdfunc(jl_nthfield_fwd),
+    )
     register_handler!(
         ("jl_array_sizehint", "ijl_array_sizehint"),
         @augfunc(jl_array_sizehint_augfwd),

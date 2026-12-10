@@ -1,0 +1,2 @@
+summary = "Reverse with an Active return through a function whose inferred result is a small union with a float, made by a run-time splat (Core._apply_iterate) or dynamic call such as f(u..., vs...) with a Vector{Float64} and a Vector{Vector{Float64}}, compiles instead of raising Enzyme Internal Error (rewrite_union_returns_as_ref[2]): the union-return rewrite accepts the shadow a run-time rule returns, which is already a Ref box"
+tests = ["test/splat_mixed_collections.jl"]

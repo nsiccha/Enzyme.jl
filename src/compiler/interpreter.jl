@@ -1299,9 +1299,18 @@ include("concatenation.jl")
 include("foreach.jl")
 include("tuple_map.jl")
 
+# A boxed element of an array whose element type is abstract can be an immutable
+# record with active fields, such as a `(Float64, Vector{Float64})` in a
+# `Vector{Any}`. Its shadow in the shadow array is a record of the same type, but a
+# dynamic callee (a run-time rule) takes such an argument's shadow as a `Ref` it
+# accumulates into. Ordinary indexing therefore reads the element through a runtime
+# call whose rules (`jl_genericmemoryref_aug`) hand out its shadow as a `Ref` and add
+# that `Ref`'s value back into the shadow array's slot in the reverse pass.
+const ARRAY_INDEX_METHOD = which(getindex, Tuple{Vector{Any}, Int})
+
 @static if VERSION >= v"1.11-"
     const MEMORY_INDEX_METHOD = which(getindex, Tuple{Memory{Any}, Int})
-    const ARRAY_INDEX_METHOD = which(getindex, Tuple{Vector{Any}, Int})
+    const BoxedIndexStorage = Union{Memory, Array}
 
     Base.@propagate_inbounds function boxed_memory_getindex(a::Memory{T}, i::Int) where {T}
         @boundscheck checkbounds(a, i)
@@ -1313,18 +1322,27 @@ include("tuple_map.jl")
         ref = Core.memoryrefnew(getfield(a, :ref), i, false)
         return ccall(:jl_genericmemoryref, Any, (Any, Csize_t), ref.mem, Core.memoryrefoffset(ref) - 1)::T
     end
+else
+    const BoxedIndexStorage = Array
 
-    function boxed_index_rewrite(interp, argtypes, sv)
-        length(argtypes) == 3 && interp.reverse_rules || return nothing
-        A = Core.Compiler.widenconst(argtypes[2])
-        A isa DataType && isconcretetype(A) && A <: Union{Memory, Array} || return nothing
-        T = eltype(A)
-        !isconcretetype(T) && !Base.allocatedinline(T) || return nothing
-        Core.Compiler.widenconst(argtypes[3]) === Int || return nothing
-        sig = Core.Compiler.argtypes_to_type(argtypes)
-        method = A <: Memory ? MEMORY_INDEX_METHOD : ARRAY_INDEX_METHOD
-        return checked_method_rewrite(interp, getindex, sig, sv, (method, boxed_memory_getindex))
+    # Julia 1.10 reads an element with the `arrayref` builtin, which codegen inlines
+    # as a load; `jl_arrayref` is its runtime function, with a 0-based linear index.
+    Base.@propagate_inbounds function boxed_memory_getindex(a::Array{T}, i::Int) where {T}
+        @boundscheck checkbounds(a, i)
+        return ccall(:jl_arrayref, Any, (Any, Csize_t), a, i - 1)::T
     end
+end
+
+function boxed_index_rewrite(interp, argtypes, sv)
+    length(argtypes) == 3 && interp.reverse_rules || return nothing
+    A = Core.Compiler.widenconst(argtypes[2])
+    A isa DataType && isconcretetype(A) && A <: BoxedIndexStorage || return nothing
+    T = eltype(A)
+    !isconcretetype(T) && !Base.allocatedinline(T) || return nothing
+    Core.Compiler.widenconst(argtypes[3]) === Int || return nothing
+    sig = Core.Compiler.argtypes_to_type(argtypes)
+    method = A <: Array ? ARRAY_INDEX_METHOD : MEMORY_INDEX_METHOD
+    return checked_method_rewrite(interp, getindex, sig, sv, (method, boxed_memory_getindex))
 end
 
 concat_rewrite(interp::EnzymeInterpreter, f, argtypes, sv::AbsIntState) = nothing
@@ -1910,10 +1928,8 @@ function enzyme_abstract_call_known(
         if f === plain_array_property
             replacement = plain_property_rewrite(interp, argtypes, sv)
         end
-        @static if VERSION >= v"1.11-"
-            if replacement === nothing && f === getindex
-                replacement = boxed_index_rewrite(interp, argtypes, sv)
-            end
+        if replacement === nothing && f === getindex
+            replacement = boxed_index_rewrite(interp, argtypes, sv)
         end
         if replacement === nothing
             replacement = foreach_rewrite(interp, f, argtypes, sv)

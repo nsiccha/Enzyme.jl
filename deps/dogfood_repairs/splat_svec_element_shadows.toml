@@ -1,0 +1,2 @@
+summary = "On Julia 1.12 and later, Reverse through a run-time splat of a tuple whose elements hold a float and an array, beside an array (f(ts..., us...)), gives the gradient instead of raising MethodError setindex!(::Core.SimpleVector, ...): the reverse pass leaves an element's shadow box in place where the container holds it, as the Core.SimpleVector Julia passes for the tuple does"
+tests = ["test/splat_mixed_collections.jl"]
