@@ -631,6 +631,107 @@ function split_boxed_argument_copies!(mod::LLVM.Module, enzyme_ctx::EnzymeContex
     return nothing
 end
 
+# SROA can split a floating-point value that passes through a union slot into
+# its integer halves, `trunc(bitcast V)` and `trunc(lshr(bitcast V, N))`, and
+# store them into the two halves of its destination. Julia 1.10 does so when it
+# boxes the Float64 arm of a `Union{Float32, Float64}` value, as `collect` of a
+# generator of both does. Type analysis cannot type those halves, and no
+# derivative rule shifts the bits of a float, so store V itself instead.
+function merge_split_float_stores!(mod::LLVM.Module)
+    LLVM.byteorder(mod.datalayout) == LLVM.API.LLVMLittleEndian || return nothing
+    for f in mod.functions, bb in f.blocks
+        # The half stores since the last instruction that may touch memory.
+        halves = LLVM.StoreInst[]
+        for inst in collect(bb.instructions)
+            if inst isa LLVM.StoreInst
+                if split_float_half(inst) === nothing
+                    empty!(halves)
+                    continue
+                end
+                other = matching_float_half(halves, inst)
+                if other === nothing
+                    push!(halves, inst)
+                    continue
+                end
+                first_half = halves[other]
+                deleteat!(halves, other)
+                merge_float_halves!(first_half, inst)
+            elseif inst isa Union{
+                    LLVM.LoadInst, LLVM.CallInst, LLVM.InvokeInst, LLVM.FenceInst,
+                    LLVM.AtomicRMWInst, LLVM.AtomicCmpXchgInst,
+                }
+                empty!(halves)
+            end
+        end
+    end
+    return nothing
+end
+
+# For a store of one half of a floating-point value's bits: the value, whether
+# it is the high half, the half's bitcast and shift, and the base and byte
+# offset of the address it stores to.
+function split_float_half(st::LLVM.StoreInst)
+    (LLVM.isatomic(st) || Bool(LLVM.API.LLVMGetVolatile(st))) && return nothing
+    val, ptr = st.operands
+    val isa LLVM.TruncInst || return nothing
+    half_bits = LLVM.width(val.value_type)
+    bits = val.operands[1]
+    shift = nothing
+    if bits isa LLVM.LShrInst
+        amount = bits.operands[2]
+        amount isa LLVM.ConstantInt && convert(Int, amount) == half_bits || return nothing
+        shift = bits
+        bits = bits.operands[1]
+    end
+    bits isa LLVM.BitCastInst || return nothing
+    whole = bits.operands[1]
+    whole.value_type isa LLVM.FloatingPointType || return nothing
+    LLVM.width(bits.value_type) == 2 * half_bits || return nothing
+    base, offset = get_base_and_offset(ptr)
+    return (; whole, high = shift !== nothing, bits, shift, base, offset, bytes = half_bits ÷ 8)
+end
+
+# The index in `halves` of the store of the other half of the value `st` stores
+# a half of, at the adjacent place, or `nothing`.
+function matching_float_half(halves::Vector{LLVM.StoreInst}, st::LLVM.StoreInst)
+    h = split_float_half(st)::NamedTuple
+    for (i, other) in enumerate(halves)
+        o = split_float_half(other)::NamedTuple
+        o.whole == h.whole && o.high != h.high && o.base == h.base || continue
+        o.offset == (h.high ? h.offset - h.bytes : h.offset + h.bytes) && return i
+    end
+    return nothing
+end
+
+# Replace the two half stores by one store of the whole value at the place of
+# the low half, where the later of the two stood, and erase the bit slices
+# nothing else reads.
+function merge_float_halves!(first_half::LLVM.StoreInst, second_half::LLVM.StoreInst)
+    h = split_float_half(second_half)::NamedTuple
+    low = h.high ? first_half : second_half
+    high = h.high ? second_half : first_half
+    # The low half's truncation, the high half's.
+    slices = LLVM.Value[low.operands[1], high.operands[1]]
+    @dispose b = LLVM.IRBuilder() begin
+        position!(b, LLVM.before(second_half))
+        ptr = low.operands[2]
+        ptr = pointercast!(b, ptr, LLVM.PointerType(h.whole.value_type, ptr.value_type.addrspace))
+        st = store!(b, h.whole, ptr)
+        LLVM.alignment!(st, LLVM.alignment(low))
+        md = LLVM.metadata(second_half)
+        haskey(md, LLVM.MD_dbg) && (LLVM.metadata(st)[LLVM.MD_dbg] = md[LLVM.MD_dbg])
+    end
+    LLVM.erase!(first_half)
+    LLVM.erase!(second_half)
+    # Each slice once, users before what they read: the two truncations, the
+    # shift, then the bitcast they share.
+    push!(slices, slices[2].operands[1], h.bits)
+    for val in slices
+        isempty(LLVM.uses(val)) && LLVM.erase!(val)
+    end
+    return nothing
+end
+
 # A Julia by-reference immutable argument and its separate roots array contain
 # the references the caller supplied. LLVM can copy one of those fields into a
 # freshly boxed object as a machine integer. Keep it GC-tracked, and read it
