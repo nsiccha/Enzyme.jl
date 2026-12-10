@@ -36,7 +36,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `noundef` length nor the branches the rule reads rule out, and that still counts as a
   write to any memory.
 
-  libEnzyme build `f108f1ee` is `528cc75e`, the native dogfood tip, plus the fix.
+  libEnzyme build `31b523ad` is `96c870b1`, the native dogfood tip, plus the fix.
   `Enzyme.has_dogfood_repair(:byval_view_reread)` and
   `Enzyme.has_dogfood_repair(:tagged_argument_reread)` report it. The libEnzyme tests
   `test/Enzyme/ReverseMode/cache-fresh-array-byval-view.ll`,
