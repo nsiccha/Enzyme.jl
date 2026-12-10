@@ -1,0 +1,2 @@
+summary = "C/C++ plugin: a callee that reads an array passed to it as a pointer argument only with TBAA-tagged loads of numbers, also through direct calls, rereads it in the reverse pass instead of copying it when a later store of a number, such as an int status a wrapper stores through an output pointer, has a tag that cannot alias those reads"
+libenzyme_build = "31b523ad1b21a941efe8423a94e1276d4c2c8d7d"

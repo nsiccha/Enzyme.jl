@@ -61,6 +61,10 @@ const forced_bounds = Base.JLOptions().check_bounds == 1
 # 1.12.7 and 1.13.1.
 const const_origin_writes = isdefined(Enzyme, :has_dogfood_repair) &&
     Enzyme.has_dogfood_repair(:const_origin_writes)
+# With repair `const_origin_pointer_writes` as well, a later write through a pointer that
+# activity analysis holds active cannot overwrite a Const input, whatever it stores.
+const const_origin_pointer_writes = const_origin_writes &&
+    Enzyme.has_dogfood_repair(:const_origin_pointer_writes)
 const channel_losses = const_origin_writes ?
     (:doses_buffer_loss, :readout_buffer_loss, :rowsum_buffer_loss) :
     (:doses_buffer_loss, :readout_buffer_loss)
@@ -69,6 +73,9 @@ const call_written_losses = const_origin_writes ?
     (:rowsum_buffer_loss, :second_field_loss, :structured_field_loss)
 
 function channels_free(loss::Symbol)
+    if const_origin_pointer_writes
+        return loss !== :doses_buffer_loss || !forced_bounds
+    end
     v"1.12-" <= VERSION < v"1.13-" && return !forced_bounds
     VERSION >= v"1.13.2" || return false
     loss === :readout_buffer_loss && return true
@@ -248,8 +255,9 @@ end
     return y
 end
 
-# The same call storing a constant instead, which Const memory may hold: it
-# may overwrite x.
+# The same call storing a constant instead. Const memory may hold a constant, so
+# without repair `const_origin_pointer_writes` the store may overwrite x; with it,
+# a store through `prior`, which activity analysis holds active, cannot reach x.
 function filled_prior_loss(x, m)
     prior = x .+ m
     distance = fresh_buffer_distance(x, m)
@@ -276,7 +284,12 @@ end
 
     argtypes = Tuple{Const{Vector{Float64}}, Active{Float64}}
     @test !occursin(tape_free_distance, fresh_buffer_ir(doubled_operand_loss, argtypes))
-    @test !occursin(tape_free_distance, fresh_buffer_ir(filled_prior_loss, argtypes))
+    filled_prior = fresh_buffer_ir(filled_prior_loss, argtypes)
+    if const_origin_pointer_writes
+        test_tape_free(:filled_prior_loss, filled_prior)
+    else
+        @test !occursin(tape_free_distance, filled_prior)
+    end
     doubled_prior = fresh_buffer_ir(doubled_prior_loss, argtypes)
     if const_origin_writes
         test_tape_free(:doubled_prior_loss, doubled_prior)
