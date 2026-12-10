@@ -118,8 +118,12 @@ function tlw_counter(u, consts, caches)
     return tlw_probe(tlw_lik(slot[], y, exp(u[2]))) + u[1]
 end
 
-# A Float64 store into another array, which may share the matrix's memory:
-# the copy must stay.
+# A Float64 constant stored into another array. Const memory may hold constants,
+# so without repair `const_origin_pointer_writes` the store may overwrite the
+# matrix and the copy stays. With it, a store through a pointer that activity
+# analysis holds active cannot reach the matrix (the check before the call makes
+# sure the Duplicated arrays share no memory with the Const ones).
+const TLW_POINTER_WRITES = Enzyme.has_dogfood_repair(:const_origin_pointer_writes)
 function tlw_floatstore(u, consts, caches)
     X, y = consts[1], consts[2]
     b = view(u, 3:(TLW_D + 2))
@@ -203,18 +207,19 @@ end
     end
 
     if TLW_MALLINFO2[] != C_NULL
-        @testset "matrix not copied: $f" for f in (
-                tlw_none, tlw_storeback, tlw_swap, tlw_matrixswap,
-            )
+        uncopied = (tlw_none, tlw_storeback, tlw_swap, tlw_matrixswap)
+        TLW_POINTER_WRITES && (uncopied = (uncopied..., tlw_floatstore))
+        @testset "matrix not copied: $f" for f in uncopied
             tlw_gradient(f)
             _, live = tlw_gradient(f)
             @test live < matrix_bytes ÷ 2
         end
-        # Stores of numbers keep the copy; tlw_overwrite needs it. These are
-        # also the control that the measurement sees a copy.
-        @testset "matrix copied: $f" for f in (
-                tlw_counter, tlw_floatstore, tlw_overwrite,
-            )
+        # An integer store keeps the copy (activity analysis holds integer memory
+        # constant); tlw_overwrite needs it. These are also the control that the
+        # measurement sees a copy.
+        copied = TLW_POINTER_WRITES ? (tlw_counter, tlw_overwrite) :
+            (tlw_counter, tlw_floatstore, tlw_overwrite)
+        @testset "matrix copied: $f" for f in copied
             tlw_gradient(f)
             _, live = tlw_gradient(f)
             @test live >= matrix_bytes

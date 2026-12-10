@@ -7,6 +7,61 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse through the clang or `opt` plugin of C or C++ no longer copies into the
+  tape an array that a callee reads, in two shapes where nothing can overwrite it; the
+  reverse pass reads the array again. Both occur in the delay convolution of
+  ReactiveKernels' emitted EpiNow2 gradient (`rk_epinow2_lp_reports`), whose two operands
+  went into a ragged cache of 16 bytes per step.
+  - A view received by value. clang passes a C++ struct such as an `array<double>` view as
+    a read-only `byval` copy once the arguments no longer fit in registers, and loads its
+    data pointer without a TBAA tag. Linking the callee's new output block into the
+    context's owner list then counted as possibly overwriting what the callee read through
+    that pointer. Nothing writes such a copy during the call (`readonly`, and either
+    `noalias`, or `byval` and not captured), so its data pointer now counts as one the
+    callee received.
+  - An array passed straight to a callee as a pointer argument, followed by a store of a
+    number with a TBAA tag, such as the `int` status a wrapper stores through an output
+    pointer. The TBAA rule of `view_data_reread` covered only reads through loaded
+    pointers. libEnzyme now collects the tags with which the callee reads through the
+    argument: loads of numbers only, also through direct calls whose bodies it can read.
+    The store overwrites the array only if one of those tags may alias its own. Julia
+    code goes through the same analysis.
+
+  In ReactiveKernels 0.1.598's EpiNow2 module, the augmented `rk_epinow2_lp_reports` now
+  makes 6 pool allocations and 5 stores of a `double` instead of 7 and 7. Those are the
+  counts of a version of it that links its output block only after its loops. A minimal
+  reproducer of the convolution keeps no copy and gives the same gradient bitwise. Its
+  variant with later calls (`-DRK_CALLS`) still keeps its copies: a later call there writes
+  through the constant address `inttoptr (i64 -8 to ptr)` on a path that neither a
+  `noundef` length nor the branches the rule reads rule out, and that still counts as a
+  write to any memory.
+
+  libEnzyme build `31b523ad` is `96c870b1`, the native dogfood tip, plus the fix.
+  `Enzyme.has_dogfood_repair(:byval_view_reread)` and
+  `Enzyme.has_dogfood_repair(:tagged_argument_reread)` report it. The libEnzyme tests
+  `test/Enzyme/ReverseMode/cache-fresh-array-byval-view.ll`,
+  `cache-fresh-array-byval-view-captured.ll`, `cache-tbaa-later-store-callee-argument.ll`,
+  `cache-tbaa-later-store-callee-untagged.ll`, `cache-tbaa-later-store-after-callee.ll` and
+  `cache-tbaa-later-store-after-callee-char.ll` cover it.
+- Under static activity with checked disjoint `Const` arguments (`const_origin_writes`),
+  a later zero-fill (`fill!(z, 0.0)`, lowered to `memset`), constant store, `memcpy`, or
+  `memmove` through a differentiable pointer no longer forces an earlier BLAS product or
+  read of `Const` memory to copy its matrix into the reverse tape. Under the disjointness
+  check, activity analysis holds every pointer derived from a `Const` argument constant,
+  so any non-volatile write through an active pointer cannot overwrite `Const`-origin
+  memory regardless of what value it writes. libEnzyme build `9c334988` is `31b523ad` plus this 5-commit patch (the same patch as `90c49e24` on `528cc75e`, GO `1ojdcra`). It also
+  tracks `Const` pointers read back from stack-slot fields, classifies recursive writers
+  of fresh argument-owned storage (such as `Base.copyto!` unaliasing its source), and
+  treats an unexposed bodyless allocation where branches join as new to calls in those
+  branches while keeping storage a helper function may have exposed cached. On the Julia
+  side, Enzyme.jl now rejects mixed-activity sites only where they can expose written
+  `Const` memory (allowing read-only merges, merges with newly allocated arrays,
+  non-returning paths, and runtime copies of `Const` arrays), gives up once per
+  derivative if a disjointness walk exceeds 1,024 objects, and builds a compile-time read
+  plan from the LLVM IR so each call's disjointness check walks only the `Const` fields
+  and array elements the compiled code actually reads instead of traversing unread
+  metadata attached to a `Const` callable. Declared in `deps/dogfood_libenzyme.toml` and
+  registered as repair `const_origin_pointer_writes`.
 - The first Reverse gradient of a function whose argument, passed by value, is a large
   tuple or struct with fields of several types no longer grows to tens of gigabytes while
   libEnzyme analyses its types. Enzyme copies such an argument into a stack slot with its
