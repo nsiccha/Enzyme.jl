@@ -23,6 +23,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
   libEnzyme build `67292cb8` is `8c0a239e`, the native dogfood tip, plus the fix.
   Repair `gep_offset_conflicts`.
+- First-order Forward and Reverse derivatives of complex elementary functions
+  use analytic partials at Base's exact-zero shortcuts. This repairs `exp`,
+  `expm1`, `sin`, `cos`, `sinh`, `cosh`, `asin`, `acos`, `asinh`, `atan` and
+  `atanh` on the axes, and `sinpi`, `cospi` and `sincospi` at integer and
+  half-integer real parts. Base still computes the primal, preserving its
+  values and signed zeros. Repair `complex_elementary_axes`.
 - Caller-owned allocation pools (`-enzyme-pool-allocations=caller`) now work on
   32-bit targets, including wasm32. libEnzyme build `9dcddc17` is `dc3b7ec8` plus
   target-width allocator signatures, size arithmetic, headers and overflow checks,

@@ -1,0 +1,2 @@
+summary = "First-order complex elementary derivatives use analytic partials at axis and integer/half-integer shortcuts while preserving Base primal values and signed zeros"
+tests = ["test/rules/internal_rules/complex.jl"]

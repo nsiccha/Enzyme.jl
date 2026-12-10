@@ -359,6 +359,7 @@ include("internal_rules/array_storage.jl")
 include("internal_rules/bigfloat.jl")
 include("internal_rules/rand.jl")
 include("internal_rules/math.jl")
+include("internal_rules/complex.jl")
 include("rules/provided_gradient.jl")
 include("dogfood_repairs.jl")
 
