@@ -1,0 +1,179 @@
+# Julia 1.10: keep a growing shadow vector's adjoints where earlier reverse code finds them.
+#
+# `jl_array_grow_end` moves a vector to new storage once its capacity runs out. The reverse
+# code of an instruction before the grow can address the shadow's old storage directly: a
+# pointer the derivative kept from before the grow, or one a callee's tape holds (the
+# `memmove` of `x[1:k]`'s `copyto!`). The reverse code after the grow and anything that
+# reads the header in the reverse pass (`jl_array_copy`'s rule, a loop that recomputes its
+# addresses) uses the new storage instead. So the adjoints of the retained elements must move
+# back to the old storage when the grow is reversed, and the old storage must still exist.
+#
+# The augmented forward of a grow that must move the shadow therefore moves it itself
+# (`relocate_grown_shadow!`): into a `malloc` buffer the shadow manages (`how` 2, not
+# aligned, so Julia's own later resizes `realloc` it), registered with nobody, while the old
+# storage stays alive. Inline storage lives in the array object; a GC buffer is kept by a
+# private array that marks it; `malloc` storage the shadow managed is simply not freed;
+# storage another object owns is kept by keeping that object. The reverse of the grow
+# (`restore_grown_shadow!`) copies the retained adjoints back, frees the buffer and restores
+# the header, so the reverse code before the grow and every header read see the old storage
+# again, as they would have without the move. This is the Julia 1.10 counterpart of
+# `src/internal_rules/array_storage.jl`, which restores a 1.11+ vector's `MemoryRef`.
+#
+# A forward pass whose reverse never runs (a split forward pass whose tape is dropped) leaves
+# the shadow on its buffer and leaks one of the two: the old storage when the shadow managed
+# `malloc` storage before (the shadow stays registered, so the collector frees the buffer
+# with it), the buffer otherwise. Storage holding pointers, isbits-union selector bytes or
+# shared data is left to Julia as before.
+@static if VERSION < v"1.11-"
+
+    # Julia 1.10's `jl_array_t` header (src/julia.h): data, length, flags, elsize,
+    # offset, nrows, maxsize; the owner pointer of a 1-d array with `how` 3 follows it.
+    const ARRAY_LENGTH_FIELD = sizeof(Ptr{Cvoid})
+    const ARRAY_FLAGS_FIELD = 2 * sizeof(Ptr{Cvoid})
+    const ARRAY_ELSIZE_FIELD = ARRAY_FLAGS_FIELD + 2
+    const ARRAY_OFFSET_FIELD = ARRAY_FLAGS_FIELD + 4
+    const ARRAY_NROWS_FIELD = ARRAY_FLAGS_FIELD + 8
+    const ARRAY_MAXSIZE_FIELD = ARRAY_NROWS_FIELD + sizeof(Csize_t)
+    const ARRAY_OWNER_FIELD = ARRAY_MAXSIZE_FIELD + sizeof(Csize_t)
+    # `jl_array_flags_t`: how:2, ndims:9, pooled:1, ptrarray:1, hasptr:1, isshared:1, isaligned:1.
+    const ARRAY_HOW = 0x0003
+    const ARRAY_POINTERS = 0x3000
+    const ARRAY_ISSHARED = 0x4000
+    const ARRAY_ISALIGNED = 0x8000
+
+    # What the reverse of a grow needs to put the shadow back on the storage it had.
+    struct GrownShadowStorage
+        data::Ptr{Cvoid}
+        offset::UInt32
+        flags::UInt16
+        maxsize::UInt
+        retained::UInt
+        # Keeps that storage alive until then (an array marking its GC buffer, or its owner).
+        keep::Any
+    end
+
+    array_field(a::Array, ::Type{T}, field) where {T} = unsafe_load(Ptr{T}(pointer_from_objref(a) + field))
+    set_array_field!(a::Array, field, value) = unsafe_store!(Ptr{typeof(value)}(pointer_from_objref(a) + field), value)
+
+    # Julia 1.10's growth policy (`overallocation` in src/array.c).
+    function grown_capacity(maxsize::UInt)
+        maxsize < 8 && return UInt(8)
+        exp2 = 8 * sizeof(UInt) - leading_zeros(maxsize)
+        return maxsize + (UInt(1) << (exp2 * 7 ÷ 8)) * 4 + maxsize ÷ 8
+    end
+
+    # A private array that marks the GC buffer `data` points into, as the shadow did.
+    function gc_buffer_keeper(shadow::Array{T, 1}, data::Ptr{Cvoid}, offset::UInt32, maxsize::UInt) where {T}
+        keeper = Vector{T}(undef, 0)
+        GC.@preserve keeper begin
+            set_array_field!(keeper, ARRAY_OFFSET_FIELD, offset)
+            set_array_field!(keeper, ARRAY_MAXSIZE_FIELD, maxsize)
+            set_array_field!(keeper, 0, data)
+            flags = array_field(keeper, UInt16, ARRAY_FLAGS_FIELD)
+            set_array_field!(keeper, ARRAY_FLAGS_FIELD, (flags & ~ARRAY_HOW) | 0x0001)
+        end
+        return keeper
+    end
+
+    """
+        relocate_grown_shadow!(shadow, primal, inc)
+
+    Before `jl_array_grow_end(shadow, inc)` in an augmented forward pass: when the shadow
+    must move to grow, move it here and return what `restore_grown_shadow!` needs, else
+    return `nothing` and leave the grow to Julia.
+    """
+    function relocate_grown_shadow!(shadow::Array{T, 1}, primal, inc::Int) where {T}
+        # A constant vector under runtime activity is its own shadow, grown by the primal.
+        shadow === primal && return nothing
+        Base.isbitsunion(T) && return nothing
+        GC.@preserve shadow begin
+            flags = array_field(shadow, UInt16, ARRAY_FLAGS_FIELD)
+            flags & (ARRAY_POINTERS | ARRAY_ISSHARED) == 0 || return nothing
+            offset = array_field(shadow, UInt32, ARRAY_OFFSET_FIELD)
+            n = array_field(shadow, UInt, ARRAY_NROWS_FIELD)
+            maxsize = array_field(shadow, UInt, ARRAY_MAXSIZE_FIELD)
+            needed = offset + n + UInt(inc)
+            needed <= maxsize && return nothing
+            how = flags & ARRAY_HOW
+            data = array_field(shadow, Ptr{Cvoid}, 0)
+            keep = if how == 0x0001
+                gc_buffer_keeper(shadow, data, offset, maxsize)
+            elseif how == 0x0003
+                owner = unsafe_pointer_to_objref(array_field(shadow, Ptr{Cvoid}, ARRAY_OWNER_FIELD))
+                # Julia reallocates a String it shares in place of the old one.
+                owner isa String && return nothing
+                owner
+            else
+                nothing
+            end
+            elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
+            capacity = max(grown_capacity(maxsize), needed)
+            # Julia keeps a NUL after byte arrays.
+            nbytes = capacity * elsz + (elsz == 1 ? UInt(1) : UInt(0))
+            buffer = Libc.malloc(nbytes)
+            buffer == C_NULL && throw(OutOfMemoryError())
+            elsz == 1 && unsafe_store!(Ptr{UInt8}(buffer + nbytes - 1), 0x00)
+            moved = buffer + offset * elsz
+            unsafe_copyto!(Ptr{UInt8}(moved), Ptr{UInt8}(data), n * elsz)
+            set_array_field!(shadow, 0, moved)
+            set_array_field!(shadow, ARRAY_MAXSIZE_FIELD, capacity)
+            set_array_field!(shadow, ARRAY_FLAGS_FIELD, (flags & ~(ARRAY_HOW | ARRAY_ISALIGNED)) | 0x0002)
+        end
+        return GrownShadowStorage(data, offset, flags, maxsize, n, keep)
+    end
+    relocate_grown_shadow!(shadow, primal, inc) = nothing
+
+    """
+        restore_grown_shadow!(shadow, saved)
+
+    After the reverse of the grow restored the shadow's length: move the retained elements'
+    adjoints back to the storage `relocate_grown_shadow!` moved the shadow from, free the
+    storage it moved it to, and restore the header.
+    """
+    function restore_grown_shadow!(shadow::Array{T, 1}, saved::GrownShadowStorage) where {T}
+        GC.@preserve shadow saved begin
+            elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
+            data = array_field(shadow, Ptr{Cvoid}, 0)
+            offset = array_field(shadow, UInt32, ARRAY_OFFSET_FIELD)
+            flags = array_field(shadow, UInt16, ARRAY_FLAGS_FIELD)
+            unsafe_copyto!(Ptr{UInt8}(saved.data), Ptr{UInt8}(data), saved.retained * elsz)
+            # Julia only reallocates the buffer in place of the one moved to (`how` stays 2).
+            flags & ARRAY_HOW == 0x0002 && Libc.free(data - offset * elsz)
+            set_array_field!(shadow, 0, saved.data)
+            set_array_field!(shadow, ARRAY_OFFSET_FIELD, saved.offset)
+            set_array_field!(shadow, ARRAY_MAXSIZE_FIELD, saved.maxsize)
+            set_array_field!(shadow, ARRAY_FLAGS_FIELD, saved.flags)
+            set_array_field!(shadow, ARRAY_LENGTH_FIELD, saved.retained)
+            set_array_field!(shadow, ARRAY_NROWS_FIELD, saved.retained)
+            how = saved.flags & ARRAY_HOW
+            if how == 0x0001 || how == 0x0003
+                # An old shadow now refers to storage the collector may only have reached through
+                # `saved.keep`: queue it to be marked again (`jl_gc_wb_back`).
+                tag = unsafe_load(Ptr{UInt}(pointer_from_objref(shadow) - sizeof(UInt)))
+                tag & 0x03 == 0x03 && ccall(:jl_gc_queue_root, Cvoid, (Any,), shadow)
+            end
+        end
+        return nothing
+    end
+    restore_grown_shadow!(shadow, saved) = nothing
+
+    # The calls the `jl_array_grow_end` rule makes, one tape value for every batch width.
+    struct RelocateGrownLane{P}
+        primal::P
+        inc::Int
+    end
+    (r::RelocateGrownLane)(shadow) = relocate_grown_shadow!(shadow, r.primal, r.inc)
+
+    relocate_grown_shadows!(primal, inc::Int, shadow) = relocate_grown_shadow!(shadow, primal, inc)
+    function relocate_grown_shadows!(primal, inc::Int, shadows::Vararg{Any, N}) where {N}
+        return map(RelocateGrownLane(primal, inc), shadows)
+    end
+
+    restore_grown_shadows!(::Nothing, shadows::Vararg{Any, N}) where {N} = nothing
+    restore_grown_shadows!(saved::GrownShadowStorage, shadow) = restore_grown_shadow!(shadow, saved)
+    function restore_grown_shadows!(saved::Tuple, shadows::Vararg{Any, N}) where {N}
+        foreach(restore_grown_shadow!, shadows, saved)
+        return nothing
+    end
+
+end

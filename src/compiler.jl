@@ -3524,6 +3524,7 @@ function emit_inacterror(B::LLVM.API.LLVMBuilderRef, V::LLVM.API.LLVMValueRef, o
 end
 
 include("rules/allocrules.jl")
+include("rules/array_grow_storage.jl")
 include("rules/llvmrules.jl")
 
 function add_one_in_place(x)

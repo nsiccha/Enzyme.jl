@@ -1,0 +1,2 @@
+summary = "Julia 1.10: Reverse through push! or append! that moves a vector to new storage keeps the adjoints of its retained elements"
+tests = ["test/array_grow_storage.jl"]
