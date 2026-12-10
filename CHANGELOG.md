@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse recognizes a constant field returned alongside active data in a
+  container. A factory called with a literal zero length can return that length
+  through branches without making its integer arithmetic active, even when an
+  allocation-size argument or indexing through a nullable pointer prevents the
+  existing integer-use proof. Activity analysis follows the requested aggregate
+  field and requires the same constant on every return path; it retains activity
+  for unknown fields and does not use replaceable function definitions.
+  `Enzyme.has_dogfood_repair(:constant_return_fields)` reports this repair.
+  libEnzyme build `8f6c41e4` is `dc3b7ec8` plus the constant returned-field analysis.
+
 - Static Reverse through the clang or `opt` plugin of C or C++ no longer copies into the
   tape an array that a callee reads, in two shapes where nothing can overwrite it; the
   reverse pass reads the array again. Both occur in the delay convolution of
