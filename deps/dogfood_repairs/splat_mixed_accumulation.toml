@@ -1,0 +1,2 @@
+summary = "Reverse through repeated run-time splats of mixed-activity elements accumulates every scalar contribution, including repeated arguments within one call, nonzero input shadows and batched derivatives, while sharing mutable fields and preserving existing shadow boxes"
+tests = ["test/splat_mixed_collections.jl", "test/splat_overwritten.jl", "test/splat_iterables.jl", "test/applyiter.jl", "test/mixedapplyiter.jl"]

@@ -135,3 +135,71 @@ end
     @test dvany[2][2] ≈ [2.0, 2.0, 2.0]
     @test dx ≈ [17.0, 26.0, 8.0]
 end
+
+# Each use of a plain mixed element gets a separate shadow box. Its scalar
+# contribution must be added back; replacing the slot loses earlier reverse
+# contributions, while copying a nonzero scalar into each box counts it twice.
+smc_single(v) = smc_t2(v...)
+smc_twice(v) = smc_t2(v...) + smc_t2(v...)
+smc_repeated_arguments(v) = smc_t4(v..., v...)
+smc_weighted_last(v) = smc_t2(v...) + 3 * smc_t2(v...)
+smc_weighted_first(v) = 3 * smc_t2(v...) + smc_t2(v...)
+smc_splat_then_reads(v) = smc_t2(v...) + smc_t2(v[1], v[2])
+smc_reads_then_splat(v) = smc_t2(v[1], v[2]) + smc_t2(v...)
+smc_tuple_twice(v) = (a = (v...,); b = (v...,); smc_t4(a..., b...))
+
+function smc_seeded_shadow(v, seed)
+    dv = make_zero(v)
+    for i in eachindex(dv)
+        dv[i] = (seed * i, fill(seed * (i + 2), length(v[i][2])))
+    end
+    return dv
+end
+
+function smc_check_accumulated(dv, buffers, seed, weight)
+    for (i, scalar, array) in ((1, 9.0, 4.0), (2, 29.0, 2.0))
+        @test dv[i][1] == seed * i + weight * scalar
+        @test dv[i][2] == fill(seed * (i + 2) + weight * array, 3)
+        @test dv[i][2] === buffers[i]
+    end
+    return nothing
+end
+
+@testset "Mixed splat elements accumulate every use" begin
+    for boxed in (false, true)
+        v = [(4.0, [2.0, 3.0, 4.0]), (2.0, [4.0, 9.0, 16.0])]
+        boxed && (v = Any[v...])
+        original = deepcopy(v)
+        for (f, weight) in (
+                (smc_single, 1), (smc_twice, 2), (smc_repeated_arguments, 2),
+                (smc_weighted_last, 4), (smc_weighted_first, 4),
+                (smc_splat_then_reads, 2), (smc_reads_then_splat, 2),
+                (smc_tuple_twice, 2),
+            )
+            @testset "$f boxed=$boxed" begin
+                for seed in (0.0, 7.0)
+                    dv = smc_seeded_shadow(v, seed)
+                    buffers = (dv[1][2], dv[2][2])
+                    autodiff(Reverse, f, Active, Duplicated(v, dv))
+                    smc_check_accumulated(dv, buffers, seed, weight)
+                    @test v == original
+                end
+
+                dv1 = smc_seeded_shadow(v, 5.0)
+                dv2 = smc_seeded_shadow(v, 11.0)
+                buffers1 = (dv1[1][2], dv1[2][2])
+                buffers2 = (dv2[1][2], dv2[2][2])
+                autodiff(Reverse, f, Active, BatchDuplicated(v, (dv1, dv2)))
+                smc_check_accumulated(dv1, buffers1, 5.0, weight)
+                smc_check_accumulated(dv2, buffers2, 11.0, weight)
+                @test v == original
+            end
+        end
+        for f in (smc_twice, smc_repeated_arguments)
+            dv = make_zero(v)
+            dv[1] = (1.0, dv[1][2])
+            dv[2] = (1.0, dv[2][2])
+            @test only(autodiff(Forward, f, Duplicated(v, dv))) == 76.0
+        end
+    end
+end
