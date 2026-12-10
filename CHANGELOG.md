@@ -13,7 +13,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   read of `Const` memory to copy its matrix into the reverse tape. Under the disjointness
   check, activity analysis holds every pointer derived from a `Const` argument constant,
   so any non-volatile write through an active pointer cannot overwrite `Const`-origin
-  memory regardless of what value it writes. Native build `90c49e24` (on `528cc75e`) also
+  memory regardless of what value it writes. libEnzyme build `9c334988` is `31b523ad` plus this 5-commit patch (the same patch as `90c49e24` on `528cc75e`, GO `1ojdcra`). It also
   tracks `Const` pointers read back from stack-slot fields, classifies recursive writers
   of fresh argument-owned storage (such as `Base.copyto!` unaliasing its source), and
   treats an unexposed bodyless allocation where branches join as new to calls in those
