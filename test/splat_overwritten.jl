@@ -75,8 +75,7 @@ end
 # which is not kept and whose element shadows the reverse pass takes back in the
 # order the augmented forward pass made them (this was differentiated right before
 # the repair too). A plain tuple there arrives as a `Core.SimpleVector` on Julia 1.12
-# and later, whose element shadows the reverse pass cannot write (Enzyme todo
-# `2026-12-09T20-41-10-693-1ofg3ko`).
+# and later; `test/splat_mixed_collections.jl` checks that form.
 splat_mixed_term(a, b, c, d) =
     a[1] * sum(a[2]) + b[1] * sum(b[2]) + c[1] * sum(c[2]) + d[1] * sum(d[2])
 function splat_mixed(x, k)
