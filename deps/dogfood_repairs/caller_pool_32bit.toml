@@ -1,0 +1,2 @@
+summary = "Caller-owned allocation pools support 32-bit targets, including wasm32: target-width allocator sizes and overflow checks, and a shared WebAssembly-compatible thread-local binding; pool create/destroy are defined with the option off too"
+libenzyme_build = "9dcddc174710568d70fc65d9d7668ac60137795b"
