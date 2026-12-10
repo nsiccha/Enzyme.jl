@@ -262,7 +262,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   integer of zero bits, and compiling the derivative threw `LLVM error: Bitwidth for
   integer type out of range`. The call now passes `uplo` first, as every other `symv`
   call of the rule does. With a constant `α` nothing changes. libEnzyme build
-  `a0e5af76` is `f413cd6f`, the native build dogfood declared, plus the native change.
+  `96c870b1` is `84ead717`, the native dogfood tip, plus the native change.
   `Enzyme.has_dogfood_repair(:symv_active_alpha)` reports the repair.
   `test/symv_alpha.jl` checks `dα` against central differences and the closed form
   `dot(ȳ, S x)`, `S` the symmetric matrix the stored triangle describes: both
