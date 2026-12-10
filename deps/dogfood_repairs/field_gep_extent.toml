@@ -1,0 +1,2 @@
+summary = "Type analysis gives a getelementptr into an object whose explicit type layout runs past 500 bytes only the bytes its loads, stores and memory copies reach, so the first Reverse gradient of a function whose argument is a large tuple or struct passed by value, which Enzyme copies into a stack slot one field at a time, no longer grows to tens of gigabytes while it compiles"
+libenzyme_build = "84ead717805bda468d3e97206e9259a044b59a28"

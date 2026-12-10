@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The first Reverse gradient of a function whose argument, passed by value, is a large
+  tuple or struct with fields of several types no longer grows to tens of gigabytes while
+  libEnzyme analyses its types. Enzyme copies such an argument into a stack slot with its
+  full type layout, and the optimizer splits the copy into one store per field, each
+  through its own `getelementptr`. Dogfood keeps type layouts past libEnzyme's 500-byte
+  inference limit (`explicit_type_layouts`), and each of those `getelementptr`s took a
+  copy of the rest of the layout, so memory grew with the square of the argument's size:
+  a 28.8 KB tuple stored as 3,601 fields (a layout of 85,252 entries) reached a 12 GiB
+  limit after 22 minutes on Julia 1.13.1, where registered Enzyme 0.13.221 runs the same
+  tests at 3.0 GB. libEnzyme build `84ead717` is `49e1ca7a` plus the change: a
+  `getelementptr` into a layout that runs past 500 bytes takes only the bytes its loads,
+  stores and constant-length memory copies reach, and any other use keeps the rest of the
+  layout. The same tests then pass at 3.8 GB.
+  `Enzyme.has_dogfood_repair(:field_gep_extent)` reports it. `49e1ca7a` is `528cc75e`, the
+  build of the `view_data_reread_sret` entry below, plus a native repair for static Reverse
+  through the C++ plugin, which types copies of records at a run-time offset and a `memset`
+  past a declared record pointer; that repair reaches Julia with this build.
 - Static Reverse through the clang or `opt` plugin on a 32-bit target such as wasm32 no
   longer copies a constant matrix that x86-64 rereads under the `view_data_reread` rules
   below, when the later writes go into arrays that calls return through a stack slot. clang
