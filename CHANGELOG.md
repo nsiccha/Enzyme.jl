@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Caller-owned allocation pools (`-enzyme-pool-allocations=caller`) now work on
+  32-bit targets, including wasm32. libEnzyme build `9dcddc17` is `dc3b7ec8` plus
+  target-width allocator signatures, size arithmetic, headers and overflow checks,
+  and WebAssembly-compatible linkage for the shared thread-local pool binding.
+  `__enzyme_pool_create` and `__enzyme_pool_destroy` are defined on 32-bit targets
+  even with pooling off. The padded 16-byte block header preserves alignment;
+  the Linux-only per-thread mode keeps its existing 64-bit target scope.
+  `Enzyme.has_dogfood_repair(:caller_pool_32bit)` reports the build. With the LLVM 21
+  plugin, the reported EpiNow2 wasm32 module now links and its values and gradients
+  equal the pooling-off build bit for bit at t=100, 230 and 761. Julia's allocator
+  configuration is unchanged.
+
 - Static Reverse through the clang or `opt` plugin of C or C++ no longer copies into the
   tape an array that a callee reads, in two shapes where nothing can overwrite it; the
   reverse pass reads the array again. Both occur in the delay convolution of
