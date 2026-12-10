@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Ordinary Reverse through `AbstractFFTs.irfft` with FFTA no longer fails with
+  `IllegalTypeAnalysisException` while constructing its scaled plan. Julia can
+  box records with different inline layouts, select one through a type switch,
+  and copy it into a wrapper. libEnzyme now recognizes literal type-object
+  addresses and keeps each dispatch arm's layout separate, including when a
+  later branch reuses the type test. The repair also applies to ordinary
+  boxed records with active array and scalar fields in Forward and Reverse.
+  `Enzyme.has_dogfood_repair(:boxed_union_layouts)` reports the repair.
+  libEnzyme build `9d03586d` is `105f4496` plus this change. Since the previously
+  declared `97e92095`, the native line gained one repair published for the C and C++
+  plugin, `105f4496`: the analysis of constant-origin writes keeps up to 1024
+  allocations in a points-to set and follows custom rules' shadow handles and tapes.
 - Reverse through a recursive quicksort shaped like `std::sort`'s no longer crashes or
   returns wrong gradients once the input is long enough to recurse. Such a sort moves a
   median of three to the front, runs an unguarded Hoare partition, and recurses on the
