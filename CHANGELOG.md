@@ -45,6 +45,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   now leaves a shadow box in place wherever the container holds it, which also stops it
   replacing such a box in a `Vector{Any}` with an unboxed copy. Julia 1.10 keeps the tuple
   and was not affected, nor was Forward mode. Repair `splat_svec_element_shadows`.
+- On Julia 1.10, Reverse through an immutable element with a float field of an array
+  whose element type is abstract, such as a `(Float64, Vector{Float64})` read from a
+  `Vector{Any}`, now gives the gradient when the element is passed to a call that
+  inference does not see through, or into a tuple built at run time, as a splat
+  `f(ts..., (v[1], v[2])...)` builds it. Before, it raised `MethodError: no method
+  matching getindex(::Tuple{Float64, Vector{Float64}})` or `MixedDuplicated(::Tuple...,
+  ::Tuple...)`. Such a callee takes the element's shadow as a `Ref` it accumulates into,
+  while the shadow array holds a plain record. Since repair `boxed_memory_read`, Julia
+  1.11 and later read such an element through a runtime call whose rules hand out its
+  shadow as a `Ref` and add the `Ref`'s value back into the shadow array's slot in the
+  reverse pass; Julia 1.10 now does the same through `jl_arrayref`. Repair
+  `boxed_array_read_julia110`.
 - Static Reverse through the clang or `opt` plugin on a 32-bit target such as wasm32 no
   longer copies a constant matrix that x86-64 rereads under the `view_data_reread` rules
   below, when the later writes go into arrays that calls return through a stack slot. clang

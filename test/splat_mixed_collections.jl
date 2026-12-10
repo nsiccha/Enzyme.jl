@@ -105,9 +105,8 @@ function smc_tuple_gradient(x)
     d3 = x[1] + 2x[2] + 3S + 3x[3] + 2x[1] * x[3]
     return [d1, d2, d3]
 end
-# Boxed elements whose shadows the caller made, splatted through a tuple. On Julia 1.10
-# the tuple stays a `Tuple{Any, Any}`, which raises a `MethodError` there (Enzyme todo
-# `2026-12-10T06-35-14-953-0fumt7t`), so this form is checked from Julia 1.11.
+# Boxed elements whose shadows the caller made, read from a `Vector{Any}` and splatted
+# through a tuple. Julia 1.10 builds the `Tuple{Any, Any}` with a run-time rule.
 function smc_any_elements(vany, x, k)
     ts = smc_ts(x, k)
     us = (vany[1], vany[2])
@@ -125,16 +124,14 @@ end
     end
     @test smc_reverse(smc_floats_after_floats) ≈ [12.0, 8.0, 6.0]
 
-    @static if VERSION >= v"1.11"
-        vany = Any[(4.0, [2.0, 3.0, 4.0]), (2.0, [4.0, 9.0, 16.0])]
-        dvany = make_zero(vany)
-        x = copy(SMC_X)
-        dx = zero(x)
-        autodiff(Reverse, smc_any_elements, Active, Duplicated(vany, dvany), Duplicated(x, dx), Const(3))
-        @test dvany[1][1] ≈ 9.0
-        @test dvany[1][2] ≈ [4.0, 4.0, 4.0]
-        @test dvany[2][1] ≈ 29.0
-        @test dvany[2][2] ≈ [2.0, 2.0, 2.0]
-        @test dx ≈ [17.0, 26.0, 8.0]
-    end
+    vany = Any[(4.0, [2.0, 3.0, 4.0]), (2.0, [4.0, 9.0, 16.0])]
+    dvany = make_zero(vany)
+    x = copy(SMC_X)
+    dx = zero(x)
+    autodiff(Reverse, smc_any_elements, Active, Duplicated(vany, dvany), Duplicated(x, dx), Const(3))
+    @test dvany[1][1] ≈ 9.0
+    @test dvany[1][2] ≈ [4.0, 4.0, 4.0]
+    @test dvany[2][1] ≈ 29.0
+    @test dvany[2][2] ≈ [2.0, 2.0, 2.0]
+    @test dx ≈ [17.0, 26.0, 8.0]
 end
