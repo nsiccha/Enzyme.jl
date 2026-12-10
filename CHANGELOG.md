@@ -316,6 +316,26 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `y` and `β`, against central differences and the closed form: both triangles, n from
   1 to 3, `Float64` and `Float32`, and a view whose leading dimension is larger than n
   with a shadow that already holds values.
+- Reverse through `BLAS.symv!`, and through `mul!(y, Symmetric(A), x, α, β)` with a
+  real matrix, now compiles when `α` is active. The adjoint of `α` is `dot(ȳ, A x)`,
+  which libEnzyme's reverse rule computes with a second `symv` call. That call left
+  out `uplo`, so each of its arguments from `n` on sat one place to the left. Through
+  the Fortran ABI that Julia's BLAS calls use, the rule then took the type of the
+  hidden length of `uplo` from the next parameter, `incy`, a pointer, and built an
+  integer constant of that type, which is invalid. On Julia 1.10 (LLVM 15) the
+  constant read an uninitialized slot of LLVM's constant table, and compiling the
+  derivative crashed with a segmentation fault, in `Value::getType` called from
+  `handle_symv` or later in LLVM's verifier. On Julia 1.12 and 1.13 it was an
+  integer of zero bits, and compiling the derivative threw `LLVM error: Bitwidth for
+  integer type out of range`. The call now passes `uplo` first, as every other `symv`
+  call of the rule does. With a constant `α` nothing changes. libEnzyme build
+  `96c870b1` is `84ead717`, the native dogfood tip, plus the native change.
+  `Enzyme.has_dogfood_repair(:symv_active_alpha)` reports the repair.
+  `test/symv_alpha.jl` checks `dα` against central differences and the closed form
+  `dot(ȳ, S x)`, `S` the symmetric matrix the stored triangle describes: both
+  triangles, n from 1 to 3, `Float64` and `Float32`, every argument active at once,
+  `mul!` with a `Symmetric` matrix, a view whose leading dimension is larger than n,
+  and `A` and `x` overwritten after the product.
 - Reverse derivatives through a loop nest no longer crash in the garbage collector
   when the outer loop's trip count is known only when it exits and the cache holds
   Julia references, such as the tapes of dynamically dispatched calls. Where an inner
