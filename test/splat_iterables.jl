@@ -75,9 +75,9 @@ function splat_data_basis(a, w0, k)
     return a * (size(B, 2) + 1.0)
 end
 
-# A generator of `Float64` and `Float32` values. Enzyme cannot differentiate iterating
-# it, splatted or not (`sum(collect(...))` raises IllegalTypeAnalysisException too). The
-# splat must not abort the process, which collecting it into a widened array did.
+# A generator of `Float64` and `Float32` values, which `splat_collect` collects into a
+# widened `Vector{AbstractFloat}`. On Julia 1.10 differentiating that copy aborted the
+# process until repair `boxed_array_elements`.
 splat_mixed_types(w, k) = +((isodd(j) ? w * j : Float32(w) * j for j in 1:k)...)
 
 @testset "Splatted generators and other iterables" begin
@@ -178,19 +178,9 @@ splat_mixed_types(w, k) = +((isodd(j) ? w * j : Float32(w) * j for j in 1:k)...)
         @test r[1][2] == 0.0
     end
 
-    @testset "Generator of Float64 and Float32 values raises instead of aborting" begin
+    @testset "Generator of Float64 and Float32 values" begin
         want = 1.0 + 2.0 + 3.0 + 4.0
-        for mode in (Reverse, Forward)
-            result = try
-                if mode === Reverse
-                    autodiff(Reverse, splat_mixed_types, Active, Active(0.7), Const(4))[1][1]
-                else
-                    autodiff(Forward, splat_mixed_types, Duplicated(0.7, 1.0), Const(4))[1]
-                end
-            catch e
-                e
-            end
-            @test result isa Enzyme.Compiler.IllegalTypeAnalysisException || result ≈ want
-        end
+        @test autodiff(Reverse, splat_mixed_types, Active, Active(0.7), Const(4))[1][1] ≈ want
+        @test autodiff(Forward, splat_mixed_types, Duplicated(0.7, 1.0), Const(4))[1] ≈ want
     end
 end
