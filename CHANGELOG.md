@@ -23,6 +23,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
   libEnzyme build `67292cb8` is `8c0a239e`, the native dogfood tip, plus the fix.
   Repair `gep_offset_conflicts`.
+- Complex{Float32} `inv`, `1/z` and `sqrt` pass their complex arguments by
+  value to the native math rules even when their return value needs no sret.
+  This carries the compiler repair from EnzymeAD/Enzyme.jl#4150, preventing
+  uninitialized primals, zero derivatives and a Forward compiler abort in
+  a conditional complex inverse. Repair `complex_math_lowering`.
 - Caller-owned allocation pools (`-enzyme-pool-allocations=caller`) now work on
   32-bit targets, including wasm32. libEnzyme build `9dcddc17` is `dc3b7ec8` plus
   target-width allocator signatures, size arithmetic, headers and overflow checks,

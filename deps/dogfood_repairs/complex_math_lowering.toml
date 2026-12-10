@@ -1,0 +1,2 @@
+summary = "ComplexF32 inv, reciprocal and sqrt have correct primals and first-order derivatives; a conditional complex inverse no longer aborts Forward compilation"
+tests = ["test/complex_math_lowering.jl"]
