@@ -7,6 +7,22 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
+  ConcreteType::orIn`) when a `getelementptr` whose index takes several constant values,
+  such as a `phi` of `0` and `1`, reaches offsets that put different types at one place of
+  its pointer operand. Two neighbouring slots of an array that hold a `Float64` box and a
+  `Float32` box do. The offsets' layouts were merged with a union that aborts on a
+  conflict. They are now merged with a checked union, and the first layout that does not
+  merge goes through the same update as any other conflicting type: type analysis starts
+  again with relaxed memory types, and only if the conflict remains at the last step does
+  it raise `IllegalTypeAnalysisException`. On Julia 1.10 without `boxed_array_elements`,
+  the dynamic `collect` of a generator of `Float64` and `Float32` values that aborted now
+  raises a Julia exception and the process lives: Reverse raises `EnzymeNoTypeError` and
+  Forward `EnzymeNoDerivativeError`, both at the `Float64` that LLVM stores as two integer
+  halves. With that repair, as on this line, it gives the derivative as before.
+
+  libEnzyme build `67292cb8` is `8c0a239e`, the native dogfood tip, plus the fix.
+  Repair `gep_offset_conflicts`.
 - Caller-owned allocation pools (`-enzyme-pool-allocations=caller`) now work on
   32-bit targets, including wasm32. libEnzyme build `9dcddc17` is `dc3b7ec8` plus
   target-width allocator signatures, size arithmetic, headers and overflow checks,
