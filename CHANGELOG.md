@@ -19,6 +19,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   equal the pooling-off build bit for bit at t=100, 230 and 761. Julia's allocator
   configuration is unchanged.
 
+- The `SpecialFunctions.gamma_inc` rules keep finite first-order shape and argument
+  derivatives at huge finite shapes. Near the transition, a differentiated uniform
+  expansion replaces a series whose work grew with the square root of the shape.
+  The argument partial uses a Stirling-scaled density, also improving its accuracy
+  at moderate shapes. The inverse incomplete-gamma rule shares these partials.
+  `Enzyme.has_dogfood_repair(:gamma_inc_large_shape)` reports the repair; it changes
+  derivative evaluation, leaving the SpecialFunctions primal unchanged.
+
 - Static Reverse through the clang or `opt` plugin of C or C++ no longer copies into the
   tape an array that a callee reads, in two shapes where nothing can overwrite it; the
   reverse pass reads the array again. Both occur in the delay convolution of

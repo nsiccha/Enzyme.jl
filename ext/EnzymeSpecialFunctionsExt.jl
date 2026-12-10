@@ -683,13 +683,80 @@ Enzyme.EnzymeRules.@easy_rule(
 # right tail: there the well-scaled quantity is Q, and the continued fraction leaves
 # Q as an explicit factor of ∂Q/∂a. Stan's `grad_reg_lower_inc_gamma` follows
 # Gautschi the same way. The lower branch is Moore's AS 187 series with the two sums
-# carried as a ratio rather than subtracted.
+# carried as a ratio rather than subtracted. At large shapes the transition is
+# evaluated with a differentiated Temme expansion instead, avoiding the growing
+# iteration count of both representations.
 #
 # `SpecialFunctions._gamma_inc` dispatches to `gamma_inc_fsum` whenever `2a` is an
 # integer and `a <= x`, and that routine uses `a` only as a loop count, so the
 # executed code carries no continuous dependence on `a` and differentiating the
 # primal returns exactly zero. Supplying the partials analytically keeps the
 # branchy primal out of the tape entirely.
+
+@inline function _gamma_inc_poly_derivative(z, coefficients)
+    value = last(coefficients)
+    derivative = zero(value)
+    for i in (length(coefficients) - 1):-1:1
+        derivative = muladd(derivative, z, value)
+        value = muladd(value, z, coefficients[i])
+    end
+    return value, derivative
+end
+
+# Differentiate Temme's uniform expansion (DLMF 8.12.4, 8.12.7), using the
+# same coefficient polynomials as SpecialFunctions. For mu=(x-a)/a,
+# eta=sign(mu)*sqrt(2*(mu-log1p(mu))), and S=sum(c_k(eta)/a^k),
+# Q=erfc(eta*sqrt(a/2))/2 + exp(-a*eta^2/2)*S/sqrt(2*pi*a).
+# At fixed x, a*deta/da=-mu/eta and d(a*eta^2/2)/da=-log1p(mu).
+# Keeping the common exponential outside the derivative avoids subtracting
+# small tails, while the ratios have explicit limits at mu=0. Five terms and
+# the existing coefficient polynomials suffice for Float64 at a>=1e6 in
+# the representable transition region. No iteration grows with sqrt(a).
+@inline function _gamma_inc_large_shape(a::Float64, x::Float64)
+    mu = (x - a) / a
+    # At a >= 1e6, |mu| > .05 puts the saddle exponent above 1209.
+    # Both first partials then round to zero even at the edge of this region.
+    abs(mu) > 0.05 && return 0.0
+    phi = -SpecialFunctions.LogExpFunctions.log1pmx(mu)
+    eta = copysign(sqrt(2 * phi), mu)
+    ratio = iszero(mu) ? 1.0 : mu / eta
+    loglambda = log1p(mu)
+    leading = iszero(mu) ? 1.0 : loglambda / eta
+    c0, d0 = _gamma_inc_poly_derivative(eta, (SpecialFunctions.d00, SpecialFunctions.d0...))
+    c1, d1 = _gamma_inc_poly_derivative(eta, (SpecialFunctions.d10, SpecialFunctions.d1...))
+    c2, d2 = _gamma_inc_poly_derivative(eta, (SpecialFunctions.d20, SpecialFunctions.d2...))
+    c3, d3 = _gamma_inc_poly_derivative(eta, (SpecialFunctions.d30, SpecialFunctions.d3...))
+    c4, d4 = _gamma_inc_poly_derivative(eta, (SpecialFunctions.d40, SpecialFunctions.d4))
+    u = inv(a)
+    series = evalpoly(u, (c0, c1, c2, c3, c4))
+    deta = evalpoly(u, (d0, d1, d2, d3, d4))
+    da = -u * u * evalpoly(u, (c1, 2 * c2, 3 * c3, 4 * c4))
+    bracket = leading + (loglambda - u / 2) * series - ratio * u * deta + da
+    return (exp(-a * phi) / sqrt(a)) * (inv(sqrt(2 * pi)) * bracket)
+end
+
+# Stirling-scaled log(x^a*exp(-x)/Gamma(a)). Form x-a before division near
+# the saddle: x/a-1 can discard a meaningful displacement at large a.
+@inline function _gamma_inc_logscale(a::Float64, x::Float64)
+    if a > 20
+        mu = (x - a) / a
+        phi = abs(mu) < 0.5 ? -SpecialFunctions.LogExpFunctions.log1pmx(mu) :
+            (x / a - 1) - (log(x) - log(a))
+        return -a * phi - SpecialFunctions.stirling_error(a) + log(a) / 2 - log(2 * pi) / 2
+    end
+    return a * log(x) - x - loggamma(a)
+end
+
+@inline function _gamma_inc_density(a::Float64, x::Float64)
+    if a > 20 && abs(x - a) < a / 2
+        mu = (x - a) / a
+        exponent = a * SpecialFunctions.LogExpFunctions.log1pmx(mu) - SpecialFunctions.stirling_error(a)
+        return (exp(exponent) / sqrt(a)) * (inv(sqrt(2 * pi)) / (1 + mu))
+    end
+    return a > 20 ? exp(_gamma_inc_logscale(a, x) - log(x)) : exp((a - 1) * log(x) - x - loggamma(a))
+end
+
+@inline _gamma_inc_density(a::T, x::T) where {T <: AbstractFloat} = exp((a - one(T)) * log(x) - x - loggamma(a))
 
 @inline function _gamma_inc_clamp_iter(n::T) where {T <: AbstractFloat}
     isfinite(n) || return 1000
@@ -796,8 +863,8 @@ end
 end
 
 @inline function _gamma_inc_grad(a::T, x::T, P::T, Q::T) where {T <: Union{Float16, Float32}}
-    # Both branches accumulate O(√x) terms, so at reduced precision the accumulated
-    # rounding dominates long before the series converges. Widen, compute, narrow:
+    # The series branches accumulate O(√x) terms, so at reduced precision rounding
+    # dominates long before the series converges. Widen, compute, narrow:
     # this is what the primal itself does (`SpecialFunctions._gamma_inc` defers
     # Float16 and Float32 to its Float64 method), and it holds the partials to 1 ulp.
     (dPa, dQa, dx) = _gamma_inc_grad(Float64(a), Float64(x), Float64(P), Float64(Q))
@@ -812,9 +879,16 @@ end
         dx = a < one(T) ? T(Inf) : (a == one(T) ? one(T) : zero(T))
         return (zero(T), zero(T), dx)
     end
-    # ∂P/∂x is the Gamma(a, 1) density, formed in log space as `_Kfun` is, and
-    # ∂Q/∂x = -∂P/∂x. Neither involves a subtraction, so both stay accurate.
-    dx = exp((a - one(T)) * log(x) - x - loggamma(a))
+    if isinf(x) && isfinite(a)
+        return (zero(T), zero(T), zero(T))
+    end
+    # The unscaled log density subtracts terms of size a*log(a). A scaled
+    # formula also keeps sqrt(a) outside exp, accurate up to floatmax.
+    dx = _gamma_inc_density(a, x)
+    if T === Float64 && a >= 1.0e6 && isfinite(a)
+        dQa = _gamma_inc_large_shape(a, x)
+        return (-dQa, dQa, dx)
+    end
     # Gautschi's boundary. Whichever of P and Q the branch computes is the one that is
     # O(1) there, so scaling its logarithmic derivative by it costs nothing, and the
     # other partial follows from P + Q = 1 exactly. Each is rebuilt in log space if
