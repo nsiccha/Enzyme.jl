@@ -1,5 +1,6 @@
 using Enzyme, LinearAlgebra, Libdl, Test
 using Enzyme: EnzymeRules
+import LLVM
 
 # `mul!` reaches BLAS through `gemv!`, which Julia does not inline. The reverse
 # pass of that call reads the matrix again, so the call's augmented pass copies
@@ -98,7 +99,11 @@ function cow_activestore(u, X, y, z, consts)
     return cow_probe(sum(abs2, y) + z[1])
 end
 
-# Later writes of constants, which may reach the matrix: the copy stays.
+# Later writes of constants into the other buffer. Const memory may hold constants, so
+# without repair `const_origin_pointer_writes` they may reach the matrix and the copy stays;
+# with it, a write through a pointer that activity analysis holds active cannot reach the
+# matrix, whatever it stores.
+const COW_POINTER_WRITES = Enzyme.has_dogfood_repair(:const_origin_pointer_writes)
 
 # A constant stored into the other buffer.
 function cow_constantstore(u, X, y, z, consts)
@@ -120,6 +125,14 @@ function cow_constantcall(u, X, y, z, consts)
     return cow_probe(sum(abs2, y) + z[1])
 end
 
+# The other buffer zeroed, as a retained buffer is reused after a product: LLVM makes
+# `fill!(z, 0.0)` a memset.
+function cow_zerofill(u, X, y, z, consts)
+    mul!(y, X, u)
+    fill!(z, 0.0)
+    return cow_probe(sum(abs2, y) + z[1])
+end
+
 # A constant stored into the matrix itself, through a vector sharing its
 # memory: legal for Const memory, and the reverse pass must read the matrix as
 # the product saw it.
@@ -136,11 +149,11 @@ function cow_setup()
 end
 
 # The gradient of f at u on fresh data, and the native bytes live in its reverse
-# pass beyond those before it.
-function cow_gradient(f, mode = Reverse)
+# pass beyond those before it. `extra` goes into the Const tuple after the matrix.
+function cow_gradient(f, mode = Reverse; extra = ())
     X, u = cow_setup()
     du = zero(u)
-    consts = (X, vec(X))
+    consts = (X, vec(X), extra...)
     if f === cow_slots
         y = (Ref(zeros(COW_N)),)
         dy = (Ref(zeros(COW_N)),)
@@ -170,7 +183,7 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
         @test du ≈ reference rtol = 1.0e-12
     end
     w = X * u
-    @testset "gradient: $f" for f in (cow_activestore, cow_constantstore, cow_constantcall)
+    @testset "gradient: $f" for f in (cow_activestore, cow_constantstore, cow_constantcall, cow_zerofill)
         du, _ = cow_gradient(f)
         expected = cow_sumsq_gradient(X, u)
         if f === cow_activestore
@@ -187,14 +200,18 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
 
     if COW_MALLINFO2[] != C_NULL
         matrix_bytes = COW_N * COW_D * sizeof(Float64)
-        @testset "matrix not copied: $f" for f in (cow_direct, cow_slots, cow_activestore)
+        constant_writes = (cow_constantstore, cow_constantcall, cow_zerofill)
+        uncopied = (cow_direct, cow_slots, cow_activestore)
+        COW_POINTER_WRITES && (uncopied = (uncopied..., constant_writes...))
+        @testset "matrix not copied: $f" for f in uncopied
             cow_gradient(f)
             _, live = cow_gradient(f)
             @test live < matrix_bytes ÷ 2
         end
-        # Writes of constants keep the copy, and cow_overwrite needs it; these
-        # are also the control that the measurement sees a copy.
-        @testset "matrix copied: $f" for f in (cow_constantstore, cow_constantcall, cow_overwrite)
+        # cow_overwrite writes the matrix's own memory and needs the copy, so it is
+        # also the control that the measurement sees a copy.
+        copied = COW_POINTER_WRITES ? (cow_overwrite,) : (constant_writes..., cow_overwrite)
+        @testset "matrix copied: $f" for f in copied
             cow_gradient(f)
             _, live = cow_gradient(f)
             @test live >= matrix_bytes
@@ -413,6 +430,339 @@ end
     end
 end
 
+# Mixed-activity sites through which nothing is written into memory a Const argument holds
+# (`Enzyme.Compiler.exposes_written_memory`): the derivative that relies on the premise stays,
+# so the matrix stays uncopied, and the gradient is right whichever side the merge takes.
+struct COWMixedHolder
+    B::Matrix{Float64}
+    b::Vector{Float64}   # memory of its own
+end
+
+@noinline function cow_sumsq(v)
+    t = 0.0
+    @inbounds for i in eachindex(v)
+        t += v[i] * v[i]
+    end
+    return t
+end
+
+# A merge of the Const vector with an active one, only read.
+function cow_mixed_read(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    v = flag ? h.b : y
+    t = 0.0
+    @inbounds for i in eachindex(v)
+        t += v[i] * v[i]
+    end
+    return cow_probe(cow_finish!(z, y) + t)
+end
+
+# The same merge read by a callee.
+function cow_mixed_readcall(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    v = flag ? h.b : y
+    return cow_probe(cow_finish!(z, y) + cow_sumsq(v))
+end
+
+# The Const vector stored beside an active one into a struct that a callee reads, merging
+# the two: the shape of the operand pack ReactiveKernels passes beside its caches.
+struct COWMixedPair
+    a::Vector{Float64}
+    c::Vector{Float64}
+end
+@noinline cow_pairread(p::COWMixedPair, flag) = cow_sumsq(flag ? p.a : p.c)
+function cow_mixed_pair(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    return cow_probe(cow_finish!(z, y) + cow_pairread(COWMixedPair(h.b, y), flag))
+end
+
+# `copyto!` from a view of the Const vector: the `SubArray` it builds for
+# `copyto_unaliased!` holds either a fresh copy of the parent or the parent itself.
+function cow_mixed_copyto(u, y, z, h, flag)
+    copyto!(z, view(h.b, 1:length(z)))
+    mul!(y, h.B, u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+# An array this function allocates, merged with an active one, only read.
+function cow_mixed_fresh(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    v = flag ? zeros(length(y)) : y
+    t = 0.0
+    @inbounds for i in eachindex(v)
+        t += v[i] * v[i]
+    end
+    return cow_probe(cow_finish!(z, y) + t)
+end
+
+# The control: the merge is written after the product (as `cow_merge_store`).
+function cow_mixed_written(u, y, z, h, flag)
+    mul!(y, h.B, u)
+    p = flag ? h.b : z
+    @inbounds for i in eachindex(y)
+        p[i] = exp(1.0e-3 * y[i])
+    end
+    s = 0.0
+    @inbounds for i in eachindex(y)
+        s += y[i] + p[i]
+    end
+    return cow_probe(s)
+end
+
+function cow_mixed_setup()
+    X, u = cow_setup()
+    return COWMixedHolder(X, [cos(0.11i) for i in 1:COW_N]), u
+end
+
+# The gradient at u, and the native bytes live in its reverse pass beyond those before it.
+function cow_mixed_gradient(f, flag)
+    h, u = cow_mixed_setup()
+    du = zero(u)
+    y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
+    GC.gc()
+    before = COW_MALLINFO2[] == C_NULL ? 0 : cow_live_bytes()
+    autodiff(Reverse, f, Active, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(flag))
+    return du, COW_LIVE_IN_REVERSE[] - before
+end
+
+@testset "Mixed-activity sites that write nothing into Const memory keep it uncopied" begin
+    libc = Sys.islinux() ? Libdl.dlopen_e("libc.so.6") : C_NULL
+    COW_MALLINFO2[] = libc == C_NULL ? C_NULL : Libdl.dlsym_e(libc, :mallinfo2)
+    matrix_bytes = COW_N * COW_D * sizeof(Float64)
+    h0, u0 = cow_mixed_setup()
+    y0 = h0.B * u0
+    # Every function adds sum(exp.(1e-3 .* y)) for y = B * u; the second column says whether it
+    # adds sum(y .^ 2) when `flag` is false, the third whether it adds sum(y) whatever `flag`.
+    @testset "$f flag=$flag" for (f, squares, plain) in (
+                (cow_mixed_read, true, false),
+                (cow_mixed_readcall, true, false),
+                (cow_mixed_pair, true, false),
+                (cow_mixed_copyto, false, false),
+                (cow_mixed_fresh, true, false),
+                (cow_mixed_written, false, true),
+            ), flag in (false, true)
+        dy = 1.0e-3 .* exp.(1.0e-3 .* y0)
+        squares && !flag && (dy .+= 2 .* y0)
+        plain && (dy .+= 1)
+        du, _ = cow_mixed_gradient(f, flag)
+        @test du ≈ h0.B' * dy rtol = 1.0e-10
+        if COW_MALLINFO2[] != C_NULL
+            _, live = cow_mixed_gradient(f, flag)
+            if f === cow_mixed_written
+                @test live >= matrix_bytes
+            else
+                @test live < matrix_bytes ÷ 2
+            end
+        end
+    end
+end
+
+# A Const argument's fields kept in a stack slot beside an active value, as Julia keeps a wide
+# by-value argument, where the slot also holds an index tuple that a bounds check passes to
+# `throw_boundserror`, which copies it out. Storing the Const pointer into the slot is a
+# mixed-activity site; the copy reads bytes beside the pointer's field and does not expose it.
+# `copied` names what is passed: the index tuple, or the slot from its start, whose copy
+# takes the pointer along.
+function cow_slot_copy_ir(copied)
+    slot = "{ {} addrspace(10)*, {} addrspace(10)*, [2 x i64] }"
+    src = copied == :index ? "%f2" : "%whole"
+    return """
+    source_filename = "start"
+    target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+    target triple = "x86_64-linux-gnu"
+
+    declare void @llvm.memcpy.p11i8.p11i8.i64(i8 addrspace(11)* noalias nocapture writeonly, i8 addrspace(11)* noalias nocapture readonly, i64, i1 immarg)
+    declare void @ijl_throw({} addrspace(12)*)
+
+    define internal void @throw_index([2 x i64] addrspace(11)* nocapture readonly %idx) {
+    top:
+      %box = alloca [2 x i64], align 8
+      %dst = addrspacecast [2 x i64]* %box to i8 addrspace(11)*
+      %src = bitcast [2 x i64] addrspace(11)* %idx to i8 addrspace(11)*
+      call void @llvm.memcpy.p11i8.p11i8.i64(i8 addrspace(11)* %dst, i8 addrspace(11)* %src, i64 16, i1 false)
+      call void @ijl_throw({} addrspace(12)* null)
+      unreachable
+    }
+
+    define double @f($slot %ctx, {} addrspace(10)* %active, i1 %bad) {
+    top:
+      %slot = alloca $slot, align 8
+      %f0 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 0
+      %f1 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 1
+      %f2 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 2
+      %whole = bitcast $slot* %slot to [2 x i64]*
+      %base = extractvalue $slot %ctx, 0
+      store {} addrspace(10)* %base, {} addrspace(10)** %f0, align 8
+      store {} addrspace(10)* %active, {} addrspace(10)** %f1, align 8
+      %idx = extractvalue $slot %ctx, 2
+      store [2 x i64] %idx, [2 x i64]* %f2, align 8
+      br i1 %bad, label %err, label %ok
+
+    err:
+      %copied = addrspacecast [2 x i64]* $src to [2 x i64] addrspace(11)*
+      call void @throw_index([2 x i64] addrspace(11)* %copied)
+      unreachable
+
+    ok:
+      %reload = load {} addrspace(10)*, {} addrspace(10)** %f0, align 8
+      %data = addrspacecast {} addrspace(10)* %reload to double addrspace(11)*
+      %v = load double, double addrspace(11)* %data, align 8
+      ret double %v
+    }
+    """
+end
+
+# Whether the store of `%base` into the slot in `@f` of `ir` is a mixed-activity site that can
+# expose written memory.
+function cow_site_exposes(ir::String)
+    return LLVM.Context() do ctx
+        mod = parse(LLVM.Module, ir)
+        for inst in (first(mod.functions["f"].blocks)).instructions
+            inst isa LLVM.StoreInst || continue
+            data2 = inst.operands[1]
+            data2.name == "base" || continue
+            return Enzyme.Compiler.exposes_written_memory(inst, data2, nothing)
+        end
+        error("no store of %base")
+    end
+end
+
+@testset "A copy out of a stack slot beside a Const pointer's field" begin
+    @test !cow_site_exposes(cow_slot_copy_ir(:index))
+    @test cow_site_exposes(cow_slot_copy_ir(:whole))
+end
+
+# The pointer read back from the slot also goes, on the path of a bounds check, into a second
+# slot that a helper boxes into the error it throws (Julia's `throw_boundserror` with the array
+# it indexed). A helper that never returns ends the run unless a handler on the stack catches
+# the error and goes on, so the boxed pointer reaches no later code. `caller` is the function
+# that calls `@f` from within a `try`: none, one whose catch block returns (`:resumes`), one
+# whose catch block rethrows (`:rethrows`, Julia's `try ... finally`), or none but another
+# function with a catch block that returns (`:unrelated`). A helper not marked `noreturn` is
+# followed and boxes the pointer where the walk cannot follow it.
+function cow_throw_box_ir(noreturn::Bool, caller::Symbol)
+    slot = "{ {} addrspace(10)*, {} addrspace(10)* }"
+    held = "[1 x {} addrspace(10)*]"
+    callee = caller === :unrelated ? "@other" : "@f"
+    catchblock = caller === :rethrows ? """
+        call void @ijl_rethrow()
+          unreachable""" : "ret double 0.0"
+    handler = caller === :none ? "" : """
+        declare i32 @julia.except_enter() #1
+        declare void @ijl_pop_handler(i32)
+        declare void @ijl_rethrow() #0
+        declare double @other($slot, {} addrspace(10)*, i1)
+        define double @caller($slot %ctx, {} addrspace(10)* %active, i1 %bad) {
+        top:
+          %h = call i32 @julia.except_enter() #1
+          %ok = icmp eq i32 %h, 0
+          br i1 %ok, label %try, label %catch
+        try:
+          %r = call double $callee($slot %ctx, {} addrspace(10)* %active, i1 %bad)
+          call void @ijl_pop_handler(i32 1)
+          ret double %r
+        catch:
+          call void @ijl_pop_handler(i32 1)
+          $catchblock
+        }
+        """
+    return """
+    source_filename = "start"
+    target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+    target triple = "x86_64-linux-gnu"
+
+    declare {} addrspace(10)* @julia.gc_alloc_obj({}**, i64, {} addrspace(10)*)
+    declare {} addrspace(10)* @make_error({} addrspace(10)*)
+    declare void @ijl_throw({} addrspace(12)*) #0
+    $handler
+    define internal void @throw_holding($held addrspace(11)* nocapture readonly %held) $(noreturn ? "#0" : "") {
+    top:
+      %box = call noalias nonnull {} addrspace(10)* @julia.gc_alloc_obj({}** null, i64 8, {} addrspace(10)* null)
+      %src = getelementptr inbounds $held, $held addrspace(11)* %held, i64 0, i64 0
+      %dst = addrspacecast {} addrspace(10)* %box to {} addrspace(10)* addrspace(11)*
+      %v = load {} addrspace(10)*, {} addrspace(10)* addrspace(11)* %src, align 8
+      store {} addrspace(10)* %v, {} addrspace(10)* addrspace(11)* %dst, align 8
+      %err = call {} addrspace(10)* @make_error({} addrspace(10)* %box)
+      %e = addrspacecast {} addrspace(10)* %err to {} addrspace(12)*
+      call void @ijl_throw({} addrspace(12)* %e)
+      unreachable
+    }
+
+    define double @f($slot %ctx, {} addrspace(10)* %active, i1 %bad) {
+    top:
+      %slot = alloca $slot, align 8
+      %f0 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 0
+      %f1 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 1
+      %base = extractvalue $slot %ctx, 0
+      store {} addrspace(10)* %base, {} addrspace(10)** %f0, align 8
+      store {} addrspace(10)* %active, {} addrspace(10)** %f1, align 8
+      %reload = load {} addrspace(10)*, {} addrspace(10)** %f0, align 8
+      br i1 %bad, label %err, label %ok
+
+    err:
+      %heldslot = alloca $held, align 8
+      %h0 = getelementptr inbounds $held, $held* %heldslot, i64 0, i64 0
+      store {} addrspace(10)* %reload, {} addrspace(10)** %h0, align 8
+      %hc = addrspacecast $held* %heldslot to $held addrspace(11)*
+      call void @throw_holding($held addrspace(11)* %hc)
+      unreachable
+
+    ok:
+      %data = addrspacecast {} addrspace(10)* %reload to double addrspace(11)*
+      %v = load double, double addrspace(11)* %data, align 8
+      ret double %v
+    }
+
+    attributes #0 = { noreturn }
+    attributes #1 = { returns_twice }
+    """
+end
+
+@testset "A Const pointer boxed into an error that a call throws" begin
+    @testset "caller $caller" for caller in (:none, :rethrows, :unrelated)
+        @test !cow_site_exposes(cow_throw_box_ir(true, caller))
+        @test cow_site_exposes(cow_throw_box_ir(false, caller))
+    end
+    @test cow_site_exposes(cow_throw_box_ir(true, :resumes))
+end
+
+# The pointer read back from the slot is copied (`copy`'s `jl_array_copy`, which writes
+# nothing the array refers to). Without the array's Julia type the copy may share what its
+# elements point to, so the walk follows it: reading the copy exposes nothing, writing
+# through it does. (A copy of elements that hold no references, which `abs_typeof` tells,
+# shares nothing and is not followed.)
+function cow_array_copy_ir(writes::Bool)
+    slot = "{ {} addrspace(10)*, {} addrspace(10)* }"
+    return """
+    source_filename = "start"
+    target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+    target triple = "x86_64-linux-gnu"
+
+    declare {} addrspace(10)* @ijl_array_copy({} addrspace(10)*)
+
+    define double @f($slot %ctx, {} addrspace(10)* %active) {
+    top:
+      %slot = alloca $slot, align 8
+      %f0 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 0
+      %f1 = getelementptr inbounds $slot, $slot* %slot, i64 0, i32 1
+      %base = extractvalue $slot %ctx, 0
+      store {} addrspace(10)* %base, {} addrspace(10)** %f0, align 8
+      store {} addrspace(10)* %active, {} addrspace(10)** %f1, align 8
+      %reload = load {} addrspace(10)*, {} addrspace(10)** %f0, align 8
+      %copy = call {} addrspace(10)* @ijl_array_copy({} addrspace(10)* %reload)
+      %data = addrspacecast {} addrspace(10)* %copy to double addrspace(11)*
+      $(writes ? "store double 1.0, double addrspace(11)* %data, align 8" : "")
+      %v = load double, double addrspace(11)* %data, align 8
+      ret double %v
+    }
+    """
+end
+
+@testset "A Const array copied out of a stack slot" begin
+    @test !cow_site_exposes(cow_array_copy_ir(false))
+    @test cow_site_exposes(cow_array_copy_ir(true))
+end
+
 # The check `autodiff` makes before a call of a derivative that relies on it.
 @testset "Const arguments that share memory with the others" begin
     disjoint = Enzyme.Compiler.const_args_disjoint
@@ -521,6 +871,379 @@ end
     GC.gc(false)
     @test !any(Enzyme.Compiler.needs_disjoint_check, addresses)
     @test Enzyme.Compiler.needs_disjoint_check(Ptr{Cvoid}(UInt(8)))
+end
+
+# A check that reaches more than `DISJOINT_CHECK_MAX_VISITS` objects on one side is given up:
+# `autodiff` runs the ordinary derivative, for that call and every later one of the derivative,
+# without walking again. `const_args_disjoint` itself has no bound.
+applies_check(ptr, f, u, du, c) =
+    Enzyme.Compiler.disjoint_derivative_applies(ptr, f, (Duplicated(u, du), Const(c)))
+
+@testset "A check that reaches too much runs the ordinary derivative from then on" begin
+    u = collect(1.0:4.0)
+    du = zero(u)
+    many = [Ref(Float64(i)) for i in 1:(Enzyme.Compiler.DISJOINT_CHECK_MAX_VISITS + 1)]
+    few = [Ref(1.0)]
+    f = Const(cow_direct)
+    # Low addresses, where no derivative's code can be, and none the testset above records.
+    p1, p2 = Ptr{Cvoid}(UInt(24)), Ptr{Cvoid}(UInt(40))
+    @test applies_check(p1, f, u, du, few)
+    @test Enzyme.Compiler.needs_disjoint_check(p1)
+    @test !applies_check(p1, f, u, du, many)
+    @test !Enzyme.Compiler.needs_disjoint_check(p1)
+    @test !applies_check(p1, f, u, du, few)
+    @test applies_check(p2, f, u, du, few)
+    @test !applies_check(p2, f, u, du, [few; [Ref(1.0), u]])
+    @test Enzyme.Compiler.needs_disjoint_check(p2)
+    @test Enzyme.Compiler.const_args_disjoint(f, Duplicated(u, du), Const(many))
+    # A recorded answer is read without a walk.
+    @test (@allocated applies_check(p1, f, u, du, many)) == 0
+end
+
+# The same through `autodiff`: a Const argument whose *read* memory reaches too much runs the
+# ordinary derivative (copying the matrix) from then on, with the same gradient, while a large
+# *unread* field in the same Const tuple is skipped by the compile-time read plan and keeps the
+# matrix uncopied.
+function cow_direct_reads_many(u, X, y, z, consts)
+    mul!(y, X, u)
+    s = 0.0
+    for r in consts[3]
+        s += r[]
+    end
+    return cow_probe(cow_finish!(z, y) + 0.0 * s)
+end
+
+function cow_direct_reads_many_few(u, X, y, z, consts)
+    mul!(y, X, u)
+    s = 0.0
+    for r in consts[3]
+        s += r[]
+    end
+    return cow_probe(cow_finish!(z, y) + 0.0 * s)
+end
+
+@testset "A Const argument that reaches too much keeps the copy" begin
+    reference, _ = cow_gradient(cow_fresh)
+    many = [Ref(Float64(i)) for i in 1:(Enzyme.Compiler.DISJOINT_CHECK_MAX_VISITS + 1)]
+    du, _ = cow_gradient(cow_direct; extra = (many,))
+    @test du ≈ reference rtol = 1.0e-12
+    du, _ = cow_gradient(cow_direct_reads_many; extra = (many,))
+    @test du ≈ reference rtol = 1.0e-12
+    du, _ = cow_gradient(cow_direct_reads_many_few; extra = ([Ref(1.0)],))
+    @test du ≈ reference rtol = 1.0e-12
+    if COW_MALLINFO2[] != C_NULL
+        matrix_bytes = COW_N * COW_D * sizeof(Float64)
+        # `cow_direct` does not read `consts[3]`, so the read plan skips `many` and keeps the
+        # matrix uncopied.
+        _, live = cow_gradient(cow_direct; extra = (many,))
+        @test live < matrix_bytes ÷ 2
+        # `cow_direct_reads_many` reads `consts[3]`: few objects stay uncopied, too many give
+        # up the check once per derivative and copy on that call and every later one.
+        _, live = cow_gradient(cow_direct_reads_many_few; extra = ([Ref(1.0)],))
+        @test live < matrix_bytes ÷ 2
+        _, live = cow_gradient(cow_direct_reads_many; extra = (many,))
+        @test live >= matrix_bytes
+        _, live = cow_gradient(cow_direct_reads_many; extra = ([Ref(1.0)],))
+        @test live >= matrix_bytes
+    else
+        @test_skip COW_MALLINFO2[] != C_NULL
+    end
+end
+
+# ---- Compile-time Const read plan ----
+
+struct COWWithType
+    T::Type{Float64}
+    X::Matrix{Float64}
+    unused::Vector{Any}
+end
+
+function cow_with_type(u, y, z, s::COWWithType)
+    mul!(y, s.X, u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+struct COWWithPtr
+    p::Ptr{Float64}
+    X::Matrix{Float64}
+    unused::Vector{Any}
+end
+
+function cow_reads_ptr(u, y, z, s::COWWithPtr)
+    mul!(y, s.X, u)
+    v = unsafe_load(s.p)
+    return cow_probe(cow_finish!(z, y) + 0.0 * v)
+end
+
+function cow_ignores_ptr(u, y, z, s::COWWithPtr)
+    mul!(y, s.X, u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+mutable struct COWPair
+    s::Vector{Float64}
+    b::Matrix{Float64}
+    unused::Vector{Any}
+end
+
+function cow_two_plans(u, y, z, pair::Tuple{COWPair, COWPair})
+    c = sum(pair[1].s)
+    mul!(y, pair[2].b, u)
+    return cow_probe(cow_finish!(z, y) + 0.0 * c)
+end
+
+mutable struct COWLink
+    X::Matrix{Float64}
+    next::Union{Nothing, COWLink}
+end
+
+function cow_linked_list(u, y, z, head::COWLink, steps::Int)
+    cur = head
+    for _ in 1:steps
+        nxt = cur.next
+        nxt === nothing && break
+        cur = nxt
+    end
+    mul!(y, cur.X, u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+struct COWRuleBox
+    X::Matrix{Float64}
+    hidden::Matrix{Float64}
+end
+
+@noinline cow_custom_use(u, box::COWRuleBox) = sum(box.X * u)
+
+function EnzymeRules.augmented_primal(config, ::Const{typeof(cow_custom_use)}, ::Type{RT}, u::Duplicated, box::Const{COWRuleBox}) where {RT}
+    primal = EnzymeRules.needs_primal(config) ? sum(box.val.X * u.val) : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+end
+
+function EnzymeRules.reverse(config, ::Const{typeof(cow_custom_use)}, dret::Active, tape, u::Duplicated, box::Const{COWRuleBox})
+    mul!(u.dval, box.val.hidden', fill(dret.val, size(box.val.hidden, 1)), 1.0, 1.0)
+    return (nothing, nothing)
+end
+
+function cow_with_custom(u, y, z, box::COWRuleBox)
+    r = cow_custom_use(u, box)
+    mul!(y, box.X, u)
+    return cow_probe(cow_finish!(z, y) + r)
+end
+
+@noinline cow_inactive_read(box::COWRuleBox) = box.hidden[1]
+EnzymeRules.inactive(::typeof(cow_inactive_read), ::Any) = true
+
+function cow_with_inactive(u, y, z, box::COWRuleBox)
+    mul!(y, box.X, u)
+    c = cow_inactive_read(box)
+    return cow_probe(cow_finish!(z, y) + 0.0 * c)
+end
+
+@noinline function cow_copy_and_sum(v::Vector{Float64})
+    c = copy(v)
+    s = 0.0
+    @inbounds for x in c
+        s += x
+    end
+    return s
+end
+
+struct COWWithCopy
+    X::Matrix{Float64}
+    v::Vector{Float64}
+    unused::Vector{Any}
+end
+
+function cow_reads_copy(u, y, z, s::COWWithCopy)
+    mul!(y, s.X, u)
+    c = cow_copy_and_sum(s.v)
+    return cow_probe(cow_finish!(z, y) + 0.0 * c)
+end
+
+function cow_run_live(f, args...)
+    GC.gc()
+    before = COW_MALLINFO2[] == C_NULL ? 0 : cow_live_bytes()
+    autodiff(Reverse, Const(f), Active, args...)
+    return COW_LIVE_IN_REVERSE[] - before
+end
+
+@testset "Compile-time Const read plan skips unread memory and catches read aliases" begin
+    X, u = cow_setup()
+    reference, _ = cow_gradient(cow_fresh)
+    alias_reference = 1.0e-3 .* (X' * exp.(1.0e-3 .* (X * u)))
+    many = Any[Ref(Float64(i)) for i in 1:(Enzyme.Compiler.DISJOINT_CHECK_MAX_VISITS + 1)]
+    matrix_bytes = COW_N * COW_D * sizeof(Float64)
+
+        # Zero-sized Type{Float64} field before the read matrix: disjoint stays uncopied even with
+    # a huge unread sibling, and aliasing the read matrix is still caught.
+    @testset "Type field before read matrix and huge unread sibling" begin
+        du = zero(u)
+        y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
+        s = COWWithType(Float64, X, many)
+        before_plans = Set(keys(@atomic :acquire Enzyme.Compiler.CONST_READ_PLANS.plans))
+        cow_run_live(cow_with_type, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+        after_plans = Set(keys(@atomic :acquire Enzyme.Compiler.CONST_READ_PLANS.plans))
+        new_plans = collect(setdiff(after_plans, before_plans))
+        @test length(new_plans) == 1
+        plan_ptr = new_plans[1]
+        fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0)
+        live = cow_run_live(cow_with_type, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+        @test du ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live < matrix_bytes ÷ 2
+
+        # Planned check allocates nothing once warm.
+        check_args = (Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+        planned_call(ptr, f, args) = Enzyme.Compiler.disjoint_derivative_applies(ptr, f, args)
+        @test planned_call(plan_ptr, Const(cow_with_type), check_args)
+        @test (@allocated planned_call(plan_ptr, Const(cow_with_type), check_args)) == 0
+
+        # Alias the read matrix `s.X` with the written buffer `z`: must copy and keep the right gradient.
+        X2, _ = cow_setup()
+        s2 = COWWithType(Float64, X2, many)
+        du2 = zero(u)
+        y2, dy2 = zeros(COW_N), zeros(COW_N)
+        z2, dz2 = vec(X2), zeros(COW_N * COW_D)
+        @test !planned_call(plan_ptr, Const(cow_with_type), (Duplicated(u, du2), Duplicated(y2, dy2), Duplicated(z2, dz2), Const(s2)))
+        live_alias = cow_run_live(cow_with_type, Duplicated(u, du2), Duplicated(y2, dy2), Duplicated(z2, dz2), Const(s2))
+        @test du2 ≈ alias_reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_alias >= matrix_bytes
+    end
+
+    # Raw Ptr{Float64} (lowered as i64 in LLVM): reading it forces fallback; ignoring it does not.
+    @testset "Read vs unread raw Ptr field" begin
+        du = zero(u)
+        y, dy, z, dz = zeros(COW_N), zeros(COW_N), fill(2.0, COW_N), zeros(COW_N)
+        GC.@preserve z begin
+            s = COWWithPtr(pointer(z), X, many)
+            cow_run_live(cow_reads_ptr, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+            fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0); fill!(z, 2.0)
+            live_read = cow_run_live(cow_reads_ptr, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+            @test du ≈ reference rtol = 1.0e-12
+            COW_MALLINFO2[] != C_NULL && @test live_read >= matrix_bytes
+
+            fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0); fill!(z, 2.0)
+            cow_run_live(cow_ignores_ptr, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+            fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0); fill!(z, 2.0)
+            live_ignore = cow_run_live(cow_ignores_ptr, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+            @test du ≈ reference rtol = 1.0e-12
+            COW_MALLINFO2[] != C_NULL && @test live_ignore < matrix_bytes ÷ 2
+        end
+    end
+
+    # Same mutable object reached under two different sub-plans: walking `(m, n1)` must not
+    # suppress walking `(m, n2)` on the second field.
+    @testset "Same mutable object under two different read sub-plans" begin
+        X2, _ = cow_setup()
+        m = COWPair([1.0, 2.0, 3.0], X2, many)
+        du = zero(u)
+        y, dy = zeros(COW_N), zeros(COW_N)
+        z, dz = zeros(COW_N), zeros(COW_N)
+        cow_run_live(cow_two_plans, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const((m, m)))
+        fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0)
+        live = cow_run_live(cow_two_plans, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const((m, m)))
+        @test du ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live < matrix_bytes ÷ 2
+
+        # Now `z` aliases `m.b` (read only through `pair[2]`, not `pair[1]`): must detect alias
+        # and copy `X2a` before `cow_finish!` overwrites it.
+        X2a, _ = cow_setup()
+        ma = COWPair([1.0, 2.0, 3.0], X2a, many)
+        du2 = zero(u)
+        ya, dya = zeros(COW_N), zeros(COW_N)
+        za, dza = vec(X2a), zeros(COW_N * COW_D)
+        live_alias = cow_run_live(cow_two_plans, Duplicated(u, du2), Duplicated(ya, dya), Duplicated(za, dza), Const((ma, ma)))
+        @test du2 ≈ alias_reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_alias >= matrix_bytes
+    end
+
+    # Linked-list loop at compile time + cyclic object at run time: terminates cleanly and
+    # catches aliasing.
+    @testset "Cyclic linked-list traversal terminates and checks aliases" begin
+        Xc, _ = cow_setup()
+        h = COWLink(Xc, nothing)
+        h.next = h
+        du = zero(u)
+        y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
+        cow_run_live(cow_linked_list, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(2))
+        fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0)
+        live = cow_run_live(cow_linked_list, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(2))
+        @test du ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live < matrix_bytes ÷ 2
+
+        Xa, _ = cow_setup()
+        ha = COWLink(Xa, nothing)
+        ha.next = ha
+        dua = zero(u)
+        ya, dya = zeros(COW_N), zeros(COW_N)
+        za, dza = vec(Xa), zeros(COW_N * COW_D)
+        live_alias = cow_run_live(cow_linked_list, Duplicated(u, dua), Duplicated(ya, dya), Duplicated(za, dza), Const(ha), Const(1))
+        @test dua ≈ alias_reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_alias >= matrix_bytes
+    end
+
+    # Custom rule callee and EnzymeRules.inactive callee: neither hides fields reachable from
+    # a Const argument.
+    @testset "Custom rule and inactive callee check hidden fields" begin
+        H = 0.25 .* X .+ 0.05
+        box_ok = COWRuleBox(X, H)
+        du = zero(u)
+        y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
+        cow_run_live(cow_with_custom, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(box_ok))
+        fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0)
+        live_ok = cow_run_live(cow_with_custom, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(box_ok))
+        expected_custom = reference .+ vec(sum(H; dims = 1))
+        @test du ≈ expected_custom rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_ok < matrix_bytes ÷ 2
+
+        # Alias `z` with `box.hidden` (read only in the custom rule's reverse pass): planner
+        # gave up on the custom rule, so the check walks `box.hidden` and copies `X`.
+        Xa, _ = cow_setup()
+        Ha = 0.25 .* Xa .+ 0.05
+        box_alias = COWRuleBox(Xa, Ha)
+        dua = zero(u)
+        ya, dya = zeros(COW_N), zeros(COW_N)
+        za, dza = vec(Ha), zeros(COW_N * COW_D)
+        live_alias = cow_run_live(cow_with_custom, Duplicated(u, dua), Duplicated(ya, dya), Duplicated(za, dza), Const(box_alias))
+        COW_MALLINFO2[] != C_NULL && @test live_alias >= matrix_bytes
+
+        # `EnzymeRules.inactive` callee reading `box.hidden`: planner follows its body (not
+        # skipping it), so aliasing `z` with `box.hidden` is detected and copies `X`.
+        Xi, _ = cow_setup()
+        Hi = 0.25 .* Xi .+ 0.05
+        box_inact = COWRuleBox(Xi, Hi)
+        dui = zero(u)
+        yi, dyi = zeros(COW_N), zeros(COW_N)
+        zi, dzi = zeros(COW_N), zeros(COW_N)
+        cow_run_live(cow_with_inactive, Duplicated(u, dui), Duplicated(yi, dyi), Duplicated(zi, dzi), Const(box_inact))
+        fill!(dui, 0.0); fill!(dyi, 0.0); fill!(dzi, 0.0)
+        live_inact_ok = cow_run_live(cow_with_inactive, Duplicated(u, dui), Duplicated(yi, dyi), Duplicated(zi, dzi), Const(box_inact))
+        @test dui ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_inact_ok < matrix_bytes ÷ 2
+
+        Xib, _ = cow_setup()
+        Hib = 0.25 .* Xib .+ 0.05
+        box_inact_alias = COWRuleBox(Xib, Hib)
+        duib = zero(u)
+        yib, dyib = zeros(COW_N), zeros(COW_N)
+        zib, dzib = vec(Hib), zeros(COW_N * COW_D)
+        live_inact_alias = cow_run_live(cow_with_inactive, Duplicated(u, duib), Duplicated(yib, dyib), Duplicated(zib, dzib), Const(box_inact_alias))
+        @test duib ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live_inact_alias >= matrix_bytes
+    end
+
+    # Copying a pointer-free Const vector (`jl_array_copy` / `GenericMemory` copy) stays planned
+    # and skips a large unread sibling field.
+    @testset "Pointer-free runtime array copy stays planned" begin
+        du = zero(u)
+        y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
+        s = COWWithCopy(X, collect(1.0:8.0), many)
+        cow_run_live(cow_reads_copy, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+        fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0)
+        live = cow_run_live(cow_reads_copy, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
+        @test du ≈ reference rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live < matrix_bytes ÷ 2
+    end
 end
 
 # The shapes above whose matrix stays uncopied, called with a Const argument that

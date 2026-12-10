@@ -213,6 +213,12 @@ mutable struct EnzymeContext
     shared_augmented::Dict{String, Any}
     shared_in_progress::Vector{Any}
     shared_conditions::String
+    # Compile-time read plan of the `Const` arguments for a derivative compiled with
+    # `ConstArgsDisjoint` (see `src/compiler/const_args_disjoint.jl`).
+    const_read_plan::Any
+    # Zero-filled `Memory` shadows shared between a split `MemoryRef`'s `mem` and `ptr_or_offset`
+    # PHIs/selects on Julia 1.11+ (see `src/errors.jl`).
+    fresh_memory_shadows::Dict{Any, Any}
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -234,6 +240,8 @@ mutable struct EnzymeContext
         Dict{String, Any}(),
         Any[],
         "",
+        nothing,
+        Dict{Any, Any}(),
     )
 end
 
@@ -752,8 +760,7 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
             Val(AtomicAdd),
             Val(true)
         ) #=ShadowInit=#
-        if Compiler.needs_disjoint_check(disjoint.adjoint) &&
-                !Compiler.const_args_disjoint(f, args)
+        if !Compiler.disjoint_derivative_applies(disjoint.adjoint, f, args)
             Enzyme.Compiler.thunk(
                 opt_mi,
                 FA,
