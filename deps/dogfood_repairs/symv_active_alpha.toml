@@ -1,0 +1,3 @@
+summary = "Reverse through BLAS symv with an active alpha (BLAS.symv!, mul! with a real Symmetric matrix and an active scalar) compiles and gives dalpha = dot(dy, S * x), instead of failing while libEnzyme builds the derivative (a segmentation fault on Julia 1.10; LLVM error: Bitwidth for integer type out of range on Julia 1.12 and 1.13)"
+libenzyme_build = "96c870b15b6260cd7f859df5920c353dc10b75b5"
+tests = ["test/symv_alpha.jl"]
