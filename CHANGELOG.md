@@ -7,6 +7,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## 0.13.224
 
+- Register well-known Julia values when the JIT is created, including during Enzyme
+  precompilation, so upstream's canonical value names resolve in the compiler workload.
 - Merge upstream through `1c23303b`, including `EnzymeCore.TypeEgal`, rule lookup for
   signatures with `where` variables, integer load/store type annotations, and Julia 1.14
   task and return-root support. Preserve the dogfood interpreter and return-buffer repairs.

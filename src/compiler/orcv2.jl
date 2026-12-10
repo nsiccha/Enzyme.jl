@@ -130,6 +130,20 @@ function setup_globals()
         jit[] = CompilerInstance(lljit, jd_globals, nothing, nothing)
     end
 
+    # Precompile workloads create the JIT before __init__ runs. Register the well-known
+    # Julia values here too, so every module can refer to their canonical names.
+    hnd = unsafe_load(cglobal(:jl_libjulia_handle, Ptr{Cvoid}))
+    pairs = Pair{LLVMSymbol, Ptr{Cvoid}}[]
+    for k in keys(Compiler.JuliaGlobalNameMap)
+        ptr = unsafe_load(Base.reinterpret(Ptr{Ptr{Cvoid}}, Libdl.dlsym(hnd, k)))
+        push!(pairs, mangle(lljit, "ejl_" * k) => ptr)
+    end
+    for (k, v) in Compiler.JuliaEnzymeNameMap
+        ptr = Compiler.unsafe_to_ptr(Compiler.unbind(v))
+        push!(pairs, mangle(lljit, "ejl_" * k) => ptr)
+    end
+    define!(jd_globals, absolute_symbols(pairs))
+
     return jd_globals, lljit
 end
 
@@ -202,17 +216,7 @@ function __init__()
         define_absolute_symbol(jd_globals, lljit, "___chkstk_ms")
     end
 
-    # The well-known Julia values, defined in one go.
-    hnd = unsafe_load(cglobal(:jl_libjulia_handle, Ptr{Cvoid}))
     pairs = Pair{LLVMSymbol, Ptr{Cvoid}}[]
-    for k in keys(Compiler.JuliaGlobalNameMap)
-        ptr = unsafe_load(Base.reinterpret(Ptr{Ptr{Cvoid}}, Libdl.dlsym(hnd, k)))
-        push!(pairs, mangle(lljit, "ejl_" * k) => ptr)
-    end
-    for (k, v) in Compiler.JuliaEnzymeNameMap
-        ptr = Compiler.unsafe_to_ptr(Compiler.unbind(v))
-        push!(pairs, mangle(lljit, "ejl_" * k) => ptr)
-    end
     # The pool of large Reverse caches (repair `tape_pool`), which derivatives call by name.
     if Compiler.tape_pool_supported()
         malloc_ptr, free_ptr = tape_pool_entry_points()
