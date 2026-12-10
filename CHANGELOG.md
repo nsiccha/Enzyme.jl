@@ -43,6 +43,30 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `cache-fresh-array-byval-view-captured.ll`, `cache-tbaa-later-store-callee-argument.ll`,
   `cache-tbaa-later-store-callee-untagged.ll`, `cache-tbaa-later-store-after-callee.ll` and
   `cache-tbaa-later-store-after-callee-char.ll` cover it.
+- Reverse through `push!`, `append!` or `sizehint!` on Julia 1.10 no longer loses the
+  gradients of a vector's original elements when the call moves the vector to new storage.
+  Julia 1.10 grows a `Vector` through the runtime's `jl_array_grow_end`, which moves it once
+  its capacity runs out, and the rule grew the shadow the same way. The reverse code of what
+  ran before the grow, such as the copy that made `v = x[1:k]` (whose `memmove` keeps the
+  shadow's data pointer on its tape) or a load of `v[1]`, then added into the shadow's old
+  storage, while the code after the grow, the grow's own reverse and every later read of the
+  shadow's header used the new one, so the retained elements' adjoints never reached `x`, and
+  no error was raised: `v = x[1:3]; push!(v, v[1]); sum(abs2, v)` gave `[2x₁, 0, 0]` for
+  `[4x₁, 2x₂, 2x₃]`, `append!(v, v...)` gave `0`, and `copy(x)` in place of `x[1:3]` gave
+  `[2x₁, 2x₂, 2x₃]`. The rule for `sizehint!` resized the shadow too, which on 1.10 can move
+  it as well: `v = x[1:3]; sizehint!(v, 100); sum(abs2, v)` gave `0`. The augmented forward
+  of a grow now moves a shadow that has to move into a buffer of its own and keeps its old
+  storage alive; the reverse of the grow copies the retained adjoints back, frees that buffer
+  and puts the shadow back on its old storage, as `array_storage_adjoints` does for
+  `_deleteend!` and `sizehint!` on Julia 1.11 and later, where these programs were already
+  right. In reverse mode `sizehint!` leaves the shadow's storage alone, since a hint changes
+  no element. In split mode (`ReverseSplitWithPrimal`, or a call the derivative splits) the
+  reverse function reloaded the shadow's data pointers from its header after the grow, and so
+  added into the buffer the grow's reverse frees; libEnzyme now keeps the address a shadow
+  load read when a later resize may reach its array, and rebuilds the pointer from it.
+  libEnzyme build `0d4e39db` is `9c334988`, the native dogfood tip, plus that change.
+  `test/array_grow_storage.jl`; `Enzyme.has_dogfood_repair(:array_grow_storage_adjoints)`
+  reports it.
 - Under static activity with checked disjoint `Const` arguments (`const_origin_writes`),
   a later zero-fill (`fill!(z, 0.0)`, lowered to `memset`), constant store, `memcpy`, or
   `memmove` through a differentiable pointer no longer forces an earlier BLAS product or
