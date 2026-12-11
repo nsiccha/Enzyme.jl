@@ -21,6 +21,42 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
   libEnzyme build `ccf38e61` is `f54bb665` plus the fix.
   Repair `exp10_single_precision`.
+- Reverse mode no longer crashes with a segmentation fault in the first derivative of a
+  function that is not inlined into a loop and calls a function returning an array and
+  an active number, such as `Tuple{Vector{Float64}, Float64}`. The caller's buffer for
+  that record is moved to the garbage-collected heap, and libEnzyme creates its shadow in
+  the reverse pass only. In the forward pass the shadow is libEnzyme's undefined value,
+  `nothing`, which the augmented call receives as the buffer of its shadow return.
+  `fix_decayaddr!` copied that buffer in before the call and back after it: it read
+  sixteen bytes of the system image after `nothing` and ran a write barrier with the
+  first word as the object. Such a call now gets a zeroed buffer of its own, and nothing
+  is copied back. Repair `undefined_shadow_sret`.
+- A custom rule that takes an immutable holding `Const` arrays, such as Enzyme's own
+  rule for `mul!(C, A::SparseMatrixCSC, B)`, now receives it as `Const` when the
+  immutable sits inline in a tuple beside active arrays, as it does when passed on its
+  own. Julia passes such an argument to the rule by reference: a pointer into the
+  tuple's stack slot, `nocapture` `readonly`, with the argument's size
+  (`enzyme_pointee_size`). The constant-field proof took that call for an escape of the
+  whole slot. So every `Const` array stored into the slot got a zero-filled copy
+  (`make_zero`) as its shadow, and the rule received `Duplicated` and computed a
+  derivative into the copy that nobody reads. The proof now takes the call as a read of
+  the argument's bytes. When every one of them holds constant data, it tags the call
+  (`enzymejl_constant_rule_args`) and the rule receives that argument as `Const`; a
+  callee carrying the tag is not shared with other derivatives. A field holding active
+  data, or a merge of constant and active data, keeps its shadow, and the rule then
+  receives the argument with one. For a `Const` 170 x 295 band `SparseMatrixCSC` put in
+  one tuple with a `Duplicated` buffer and passed to a non-inlined step that calls
+  `mul!`, a static Reverse gradient took 15.7 us and 38,656 bytes on Julia 1.10.12. It
+  now takes 1.0 us and allocates nothing, as with plain arguments, and gives the same
+  gradient. Julia 1.12 passes the matrix's array pointers to the rule in a separate
+  array of roots, which the proof reads the same way: on 1.12.7 the gradient took
+  17.0 us and 38,432 bytes and now takes 1.2 us and 32 bytes, as with plain arguments.
+  A rule on an immutable of a `Const` array and a number, built in such a tuple, still
+  raises `CallingConventionMismatchError` on 1.12, as before: its data and its roots get
+  different activities. When later writes may reach the matrix, the rule's
+  `overwritten` flag for it stays set and `augmented_primal` still copies it, as for a
+  plain `Const` argument. Repair `constant_rule_arguments`; the test is
+  `test/constant_rule_arguments.jl`.
 - libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
   ConcreteType::orIn`) when a `getelementptr` whose index takes several constant values,
   such as a `phi` of `0` and `1`, reaches offsets that put different types at one place of
@@ -85,6 +121,30 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `cache-fresh-array-byval-view-captured.ll`, `cache-tbaa-later-store-callee-argument.ll`,
   `cache-tbaa-later-store-callee-untagged.ll`, `cache-tbaa-later-store-after-callee.ll` and
   `cache-tbaa-later-store-after-callee-char.ll` cover it.
+- Reverse through `push!`, `append!` or `sizehint!` on Julia 1.10 no longer loses the
+  gradients of a vector's original elements when the call moves the vector to new storage.
+  Julia 1.10 grows a `Vector` through the runtime's `jl_array_grow_end`, which moves it once
+  its capacity runs out, and the rule grew the shadow the same way. The reverse code of what
+  ran before the grow, such as the copy that made `v = x[1:k]` (whose `memmove` keeps the
+  shadow's data pointer on its tape) or a load of `v[1]`, then added into the shadow's old
+  storage, while the code after the grow, the grow's own reverse and every later read of the
+  shadow's header used the new one, so the retained elements' adjoints never reached `x`, and
+  no error was raised: `v = x[1:3]; push!(v, v[1]); sum(abs2, v)` gave `[2x₁, 0, 0]` for
+  `[4x₁, 2x₂, 2x₃]`, `append!(v, v...)` gave `0`, and `copy(x)` in place of `x[1:3]` gave
+  `[2x₁, 2x₂, 2x₃]`. The rule for `sizehint!` resized the shadow too, which on 1.10 can move
+  it as well: `v = x[1:3]; sizehint!(v, 100); sum(abs2, v)` gave `0`. The augmented forward
+  of a grow now moves a shadow that has to move into a buffer of its own and keeps its old
+  storage alive; the reverse of the grow copies the retained adjoints back, frees that buffer
+  and puts the shadow back on its old storage, as `array_storage_adjoints` does for
+  `_deleteend!` and `sizehint!` on Julia 1.11 and later, where these programs were already
+  right. In reverse mode `sizehint!` leaves the shadow's storage alone, since a hint changes
+  no element. In split mode (`ReverseSplitWithPrimal`, or a call the derivative splits) the
+  reverse function reloaded the shadow's data pointers from its header after the grow, and so
+  added into the buffer the grow's reverse frees; libEnzyme now keeps the address a shadow
+  load read when a later resize may reach its array, and rebuilds the pointer from it.
+  libEnzyme build `6029aad9` is `aab4671e`, the native dogfood tip, plus that change.
+  `test/array_grow_storage.jl`; `Enzyme.has_dogfood_repair(:array_grow_storage_adjoints)`
+  reports it.
 - Under static activity with checked disjoint `Const` arguments (`const_origin_writes`),
   a later zero-fill (`fill!(z, 0.0)`, lowered to `memset`), constant store, `memcpy`, or
   `memmove` through a differentiable pointer no longer forces an earlier BLAS product or

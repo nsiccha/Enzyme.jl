@@ -69,9 +69,22 @@
 # avoids copying unused literal metadata, without treating the contents of a
 # mutable literal object as constant when code actually reads or writes them.
 #
+# A custom rule (an `EnzymeRules` rule, Enzyme's own included) that takes an immutable
+# holding pointers, such as a `SparseMatrixCSC`, receives it by reference: a pointer into
+# the caller's slot, as when the matrix sits inline in a tuple of `Const` and active
+# arguments. Julia passes it `nocapture` `readonly`, and the rule reads only that
+# argument's bytes (`enzyme_pointee_size`), so the call is a read of those bytes, not an
+# escape of the slot. When every byte it reads is constant data, the call is tagged
+# `enzymejl_constant_rule_args` with that argument's position, and the rule receives the
+# argument as `Const` (`enzyme_custom_setup_args`). It never reads the shadow of those
+# fields, so they keep the primal as their shadow, as with a plain `Const` argument. A
+# pointer loaded from a constant field and passed to a custom rule is constant to
+# libEnzyme through the load's tag, so the rule receives it as `Const` too.
+#
 # The tags hold only for the activities of the current compilation;
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
 const CONSTANT_FIELD_STORE = "enzymejl_constant_field"
+const CONSTANT_RULE_ARGS = "enzymejl_constant_rule_args"
 
 const ConstantField = Tuple{LLVM.Value, Int}
 
@@ -103,6 +116,10 @@ mutable struct ConstantFields
     escaped_fields::Set{ConstantField}
     # class => whether the field is still assumed constant or unobserved.
     constant::Dict{ConstantField, Bool}
+    # `base => [(call, argument position, offset, length), …]`: a custom-rule call
+    # reads `length` bytes `offset` bytes into `base` through that by-reference
+    # argument (`custom_rule_reference_reads!`).
+    rule_reads::Dict{LLVM.Value, Vector{Tuple{LLVM.CallInst, Int, Int, Int}}}
 end
 
 function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value})
@@ -114,6 +131,7 @@ function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value})
         Dict{LLVM.Function, Set{LLVM.BasicBlock}}(), Dict{LLVM.Function, Bool}(),
         Dict{LLVM.Value, Vector{ConstantField}}(), Dict{ConstantField, ConstantField}(),
         Set{ConstantField}(), Dict{ConstantField, Bool}(),
+        Dict{LLVM.Value, Vector{Tuple{LLVM.CallInst, Int, Int, Int}}}(),
     )
 end
 
@@ -444,6 +462,7 @@ function walk_constant_field_call!(cf::ConstantFields, @nospecialize(base::LLVM.
         # `objectid` only hashes the slot (`OBJECT_ID_FUNCTIONS`), and no shadow call
         # reads a field's shadow.
         callee.name in OBJECT_ID_FUNCTIONS && return
+        custom_rule_reference_reads!(cf, base, call, ptr, offset) && return
     end
     if !isa(callee, LLVM.Function) || callee == ptr || !constant_field_callee(cf, callee)
         push!(cf.escaped, base)
@@ -458,6 +477,90 @@ function walk_constant_field_call!(cf::ConstantFields, @nospecialize(base::LLVM.
         add_constant_field_edge!(cf, base, params[i], offset)
     end
     return
+end
+
+# Whether `mark_constant_fields!` proved that every byte the custom-rule `call` reads
+# through its argument at position `i` (of `call.arguments`) is constant data, so the
+# rule receives that argument as `Const` (`CONSTANT_RULE_ARGS`).
+function constant_rule_argument(call::LLVM.CallInst, i::Int)::Bool
+    md = call.metadata
+    haskey(md, CONSTANT_RULE_ARGS) || return false
+    for op in (md[CONSTANT_RULE_ARGS]::MDNode).operands
+        isa(op, MDString) && tryparse(Int, convert(String, op)) == i && return true
+    end
+    return false
+end
+
+# Whether `f` is handled by a custom rule (`handleCustom` with `"enzyme_custom"`).
+function custom_rule_callee(@nospecialize(f::LLVM.Value))::Bool
+    isa(f, LLVM.Function) || return false
+    attrs = f.function_attributes
+    haskey(attrs, "enzyme_math") || return false
+    return attrs["enzyme_math"].value == "enzyme_custom"
+end
+
+# The Julia argument at position `i` of the custom rule `f`, if it is passed in one
+# operand: not split into data and a separate array of its inline roots (Julia 1.12+).
+function custom_rule_single_operand(f::LLVM.Function, i::Int)::Bool
+    i <= length(f.parameters) || return false
+    ty, _ = enzyme_extract_parm_type(f, i, false)
+    ty === nothing && return false
+    return inline_roots_type(ty) == 0
+end
+
+function call_argument_attributes(call::LLVM.CallInst, i::Int)::Vector{LLVM.Attribute}
+    attrs = collect(call.argument_attributes[i])
+    callee = call.called_operand
+    if isa(callee, LLVM.Function) && i <= length(callee.parameters)
+        append!(attrs, collect(callee.parameter_attributes[i]))
+    end
+    return attrs
+end
+
+# Record each by-reference argument of the custom-rule `call` that receives `ptr`,
+# `offset` bytes into `base`, as a read of the argument's bytes, and return true; or
+# return false, and the slot escapes, unless every position receiving `ptr` is a
+# `nocapture` `readonly` argument of known size passed in one operand.
+function custom_rule_reference_reads!(cf::ConstantFields, @nospecialize(base::LLVM.Value), call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), offset::Int)::Bool
+    callee = call.called_operand
+    (custom_rule_callee(callee) && callee != ptr) || return false
+    reads = Tuple{Int, Int}[]
+    for (i, arg) in enumerate(call.arguments)
+        arg == ptr || continue
+        custom_rule_single_operand(callee, i) || return false
+        attrs = call_argument_attributes(call, i)
+        (any(is_nocapture_attr, attrs) && any(is_readonly, attrs)) || return false
+        len = nothing
+        for attr in attrs
+            if isa(attr, LLVM.StringAttribute) && attr.kind == "enzyme_pointee_size"
+                len = tryparse(Int, attr.value)
+            end
+        end
+        (len === nothing || len <= 0) && return false
+        push!(reads, (i, len))
+    end
+    isempty(reads) && return false
+    for (i, len) in reads
+        push!(get!(cf.rule_reads, base, Tuple{LLVM.CallInst, Int, Int, Int}[]), (call, i, offset, len))
+    end
+    return true
+end
+
+# Whether every argument position of the custom-rule `call` that receives `val` is
+# `nocapture` and passes the argument in one operand. `val` comes from a load of a
+# constant field, which libEnzyme takes as constant, so the rule receives it as `Const`
+# and reads no shadow of it, and the pointer does not outlive the call.
+function custom_rule_pointer_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
+    callee = call.called_operand
+    (custom_rule_callee(callee) && callee != val) || return false
+    found = false
+    for (i, arg) in enumerate(call.arguments)
+        arg == val || continue
+        found = true
+        custom_rule_single_operand(callee, i) || return false
+        any(is_nocapture_attr, call_argument_attributes(call, i)) || return false
+    end
+    return found
 end
 
 # Whether `val` is constant data: a `Const` argument of the differentiated
@@ -718,7 +821,8 @@ end
 # into a constant field, a comparison, an argument of an internal function whose
 # parameter is used likewise, a `nocapture` argument of a call libEnzyme never
 # differentiates (`inactive_call_arguments`), an operand of `GC.@preserve`, or a
-# `nocapture` `readonly` argument of a BLAS routine (`blas_read_arguments`), the
+# `nocapture` `readonly` argument of a BLAS routine (`blas_read_arguments`), a
+# `nocapture` argument of a custom rule (`custom_rule_pointer_arguments`), the
 # data pointer `pointer_from_objref` leads to. A phi or select that also merges active data
 # must be one `split_constant_merges!` splits. Anything else would merge the
 # pointer with active data where it has no shadow, so the mixed-activity handler
@@ -889,6 +993,7 @@ function constant_field_call_safe(cf::ConstantFields, call::LLVM.CallInst, @nosp
     nm in OBJECT_ID_FUNCTIONS && return true
     inactive_call_arguments(call, val) && return true
     blas_read_arguments(call, val) && return true
+    custom_rule_pointer_arguments(call, val) && return true
     constant_field_callee(cf, callee) || return false
     params = callee.parameters
     for (i, arg) in enumerate(call.arguments)
@@ -1477,9 +1582,10 @@ end
 # Backward liveness of pointer fields. Only candidate fields are followed, so an
 # escaping slot or an overlapping access still blocks the proof. Propagate each
 # observed field to the fields forwarded into it with a worklist, rather than
-# rescanning the whole forwarding chain at every step.
-function unobserved_fields(cf::ConstantFields)::Set{ConstantField}
-    observed = Set{ConstantField}()
+# rescanning the whole forwarding chain at every step. A custom rule observes every
+# field of the bytes it reads (`rule_observed`).
+function unobserved_fields(cf::ConstantFields, rule_observed::Set{ConstantField} = Set{ConstantField}())::Set{ConstantField}
+    observed = copy(rule_observed)
     sources = Dict{ConstantField, Set{ConstantField}}()
     for (base, ls) in cf.loads
         for (ld, off) in ls
@@ -1512,11 +1618,69 @@ function unobserved_fields(cf::ConstantFields)::Set{ConstantField}
     return unobserved
 end
 
+# A by-reference argument of a custom-rule call, `(call, position)`, and the regions
+# `(root, first byte, end)` it can read.
+const RuleArgument = Tuple{LLVM.CallInst, Int}
+const RuleRegions = Dict{RuleArgument, Vector{Tuple{LLVM.Value, Int, Int}}}
+
+# The classes of the fields recorded in the regions a rule reads.
+function rule_region_classes(cf::ConstantFields, regions::Vector{Tuple{LLVM.Value, Int, Int}})::Set{ConstantField}
+    classes = Set{ConstantField}()
+    for field in keys(cf.field_parent), (root, lo, hi) in regions
+        if field[1] == root && lo <= field[2] < hi
+            push!(classes, constant_field_find(cf, field))
+        end
+    end
+    return classes
+end
+
+# Whether a value stored into bytes a rule reads holds no derivative: a literal number,
+# or constant data (`constant_field_data`).
+function constant_rule_value(cf::ConstantFields, @nospecialize(val::LLVM.Value))::Bool
+    (isa(val, LLVM.ConstantInt) || isa(val, LLVM.ConstantFP)) && return true
+    return constant_field_data(cf, val, Set{LLVM.Value}())
+end
+
+# Whether the bytes `[lo, hi)` of `root` hold only constant data: `root` does not
+# escape, every pointer stored into them goes to a field still assumed constant, and
+# every other value stored into them is constant data. `acc` holds the accesses of
+# `root` (`mark_constant_fields!`); a zero `memset` stores null.
+function constant_rule_region(cf::ConstantFields, @nospecialize(root::LLVM.Value), lo::Int, hi::Int, acc::Vector{Tuple{LLVM.Instruction, Int}}, dl::LLVM.DataLayout)::Bool
+    root in cf.escaped && return false
+    for (inst, off) in acc
+        isa(inst, LLVM.StoreInst) || continue
+        val = inst.operands[1]
+        ty = val.value_type
+        (off < hi && lo < off + Int(LLVM.storage_size(dl, ty))) || continue
+        if is_tracked_pointer(ty)
+            get(cf.constant, constant_field_find(cf, (root, off)), false) || return false
+        else
+            constant_rule_value(cf, val) || return false
+        end
+    end
+    return true
+end
+
 # Drop a field once one of its stores writes data that is not constant, or one of
 # its loads is used unsafely, under the current assumptions. An unobserved field
 # needs no shadow even when its stored object could otherwise hold derivatives.
-function settle_constant_fields!(cf::ConstantFields)
-    unobserved = unobserved_fields(cf)
+# A custom rule that reads bytes holding data that is not constant receives its
+# argument with a shadow, so the fields in those bytes are dropped too; the
+# rule arguments refused so are returned.
+function settle_constant_fields!(
+        cf::ConstantFields, rules::RuleRegions = RuleRegions(),
+        accesses::Dict{LLVM.Value, Vector{Tuple{LLVM.Instruction, Int}}} = Dict{LLVM.Value, Vector{Tuple{LLVM.Instruction, Int}}}(),
+        dl::Union{Nothing, LLVM.DataLayout} = nothing,
+    )::Set{RuleArgument}
+    rule_classes = Dict{RuleArgument, Set{ConstantField}}()
+    rule_observed = Set{ConstantField}()
+    for (key, regions) in rules
+        classes = rule_region_classes(cf, regions)
+        rule_classes[key] = classes
+        union!(rule_observed, classes)
+    end
+    unobserved = unobserved_fields(cf, rule_observed)
+    refused = Set{RuleArgument}()
     changed = true
     while changed
         changed = false
@@ -1543,8 +1707,28 @@ function settle_constant_fields!(cf::ConstantFields)
                 end
             end
         end
+        changed && continue
+        for (key, regions) in rules
+            key in refused && continue
+            ok = true
+            for (root, lo, hi) in regions
+                acc = get(accesses, root, Tuple{LLVM.Instruction, Int}[])
+                if !constant_rule_region(cf, root, lo, hi, acc, dl::LLVM.DataLayout)
+                    ok = false
+                    break
+                end
+            end
+            ok && continue
+            push!(refused, key)
+            for class in rule_classes[key]
+                if get(cf.constant, class, false)
+                    cf.constant[class] = false
+                    changed = true
+                end
+            end
+        end
     end
-    return
+    return refused
 end
 
 function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospecialize(args_activity::Vector{API.CDIFFE_TYPE}))
@@ -1669,8 +1853,19 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
             cf.constant[class] = false
         end
     end
+    # The bytes each by-reference argument of a custom-rule call reads, in the roots.
+    rules = RuleRegions()
+    for (base, reads) in cf.rule_reads
+        places = constant_field_places(cf, base)
+        for (call, i, off, len) in reads
+            regions = get!(rules, (call, i), Tuple{LLVM.Value, Int, Int}[])
+            for (root, delta) in places
+                push!(regions, (root, off + delta, off + delta + len))
+            end
+        end
+    end
     # A greatest fixpoint.
-    settle_constant_fields!(cf)
+    refused = settle_constant_fields!(cf, rules, accesses, dl)
 
     marked = 0
     for (base, ls) in cf.loads
@@ -1687,6 +1882,17 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
             constant_field_is_constant(cf, base, off) || continue
             st.metadata[CONSTANT_FIELD_STORE] = MDNode(LLVM.Metadata[])
         end
+    end
+    # The custom-rule arguments whose bytes hold only constant data: the rule receives
+    # them as `Const` (`constant_rule_argument`).
+    rule_args = Dict{LLVM.CallInst, Vector{Int}}()
+    for (call, i) in keys(rules)
+        (call, i) in refused && continue
+        push!(get!(rule_args, call, Int[]), i)
+    end
+    for (call, idxs) in rule_args
+        sort!(idxs)
+        call.metadata[CONSTANT_RULE_ARGS] = MDNode(LLVM.Metadata[MDString(string(i)) for i in idxs])
     end
     # After the tags: this can clone and erase the accesses `cf` recorded, and a clone
     # keeps its tags.

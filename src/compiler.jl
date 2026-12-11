@@ -3524,6 +3524,7 @@ function emit_inacterror(B::LLVM.API.LLVMBuilderRef, V::LLVM.API.LLVMValueRef, o
 end
 
 include("rules/allocrules.jl")
+include("rules/array_grow_storage.jl")
 include("rules/llvmrules.jl")
 
 function add_one_in_place(x)
@@ -5797,6 +5798,7 @@ function strip_activity_inactive_md!(mod::LLVM.Module)
     for f in mod.functions, bb in f.blocks, inst in bb.instructions
         md = inst.metadata
         haskey(md, CONSTANT_FIELD_STORE) && delete!(md, CONSTANT_FIELD_STORE)
+        haskey(md, CONSTANT_RULE_ARGS) && delete!(md, CONSTANT_RULE_ARGS)
         haskey(md, "enzyme_inactive") || continue
         if inactive_reason(md["enzyme_inactive"]) in (INACTIVE_FROM_ACTIVITY, INACTIVE_CONSTANT_FIELD)
             delete!(md, "enzyme_inactive")

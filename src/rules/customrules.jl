@@ -599,6 +599,14 @@ function enzyme_custom_setup_args(
         activity_state = active_reg(arg.typ, world)
 
         activep = API.EnzymeGradientUtilsGetDiffeType(gutils, op, false) #=isforeign=#
+        # Every byte the rule reads through this by-reference argument holds constant
+        # data, such as a `Const` matrix inline in a tuple beside active arrays
+        # (`mark_constant_fields!`): the fields keep the primal as their shadow, so the
+        # rule must not read a shadow of them.
+        if constant_rule_argument(orig, arg.codegen.i)
+            @assert inline_roots_type(arg.typ) == 0 "constant rule argument $(arg.typ) has inline roots"
+            activep = API.DFT_CONSTANT
+        end
         orig_activep = activep
         any_active_data = mode != API.DEM_ForwardMode && (activity_state == ActiveState || activity_state == MixedState)
 
