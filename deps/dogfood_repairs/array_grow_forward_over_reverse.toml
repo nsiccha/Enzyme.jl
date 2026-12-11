@@ -1,0 +1,3 @@
+summary = "Julia 1.10: Forward over Reverse (a Hessian-vector product) through push! or append! of a vector, combined or split, at batch widths 1 and 2: each tangent vector moves with its derivative vector, and a split-mode derivative data pointer read before the grow is rebuilt for each tangent"
+libenzyme_build = "b12b3b376346d9593941735a2806e559363e14ef"
+tests = ["test/array_grow_storage.jl", "test/forward_over_reverse_tape.jl", "test/nested_unalias_view.jl", "test/nested_tape_activity.jl"]
