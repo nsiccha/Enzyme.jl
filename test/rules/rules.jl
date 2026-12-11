@@ -207,8 +207,9 @@ end
     # proof (`mark_constant_fields!`) finds that the arrays of inline roots of `dst` and
     # `src` lead only to constant data, and their other fields are integers: the rule
     # receives both as `Const`, without runtime activity (snag julia-1-13-const-b02682c5).
-    # Earlier versions pass them in a form the proof does not reach, and runtime
-    # activity is needed.
+    # Julia 1.12 passes them in a form the proof does not reach, and runtime activity is
+    # needed. On Julia 1.10 the call also runs on dogfood, so the expectation below fails
+    # there, on the unmodified dogfood too: todo `1jmx962`.
     if VERSION >= v"1.13-"
         autodiff(
             Forward,
