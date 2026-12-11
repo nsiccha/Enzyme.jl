@@ -1129,8 +1129,12 @@ _project(::Type{<:Real}, x::Complex) = real(x)
 _project(::Type{<:Complex}, x) = x
 
 # dA[i, j] += α (dC * B')[i, j] for every stored entry (i, j) of dA, leaving its sparsity
-# pattern untouched.
-function _sparse_accumulate_outer!(dA::SparseArrays.AbstractSparseMatrixCSC, dC, B, α)
+# pattern untouched. A column view of a sparse matrix shares its parent's `rowvals` and
+# `nonzeros`, and `nzrange` maps its columns to the parent's.
+function _sparse_accumulate_outer!(dA::SparseArrays.SparseMatrixCSCUnion, dC, B, α)
+    if size(dC, 1) != size(dA, 1) || size(B, 1) != size(dA, 2) || size(dC, 2) != size(B, 2)
+        throw(DimensionMismatch("shadow of A has size $(size(dA)), of C $(size(dC)), B has size $(size(B))"))
+    end
     rows = SparseArrays.rowvals(dA)
     vals = SparseArrays.nonzeros(dA)
     T = promote_type(eltype(dA), eltype(dC))
@@ -1210,26 +1214,12 @@ function EnzymeRules.reverse(
             if !A_is_const
                 # dA .+= α'dC*B'
                 # You need to be careful so that dA sparsity pattern does not change. Otherwise
-                # you will get incorrect gradients. So for now we do the slow and bad way of accumulating
+                # you will get incorrect gradients.
                 dA = EnzymeRules.width(config) == 1 ? A.dval : A.dval[i]
                 dC = EnzymeRules.width(config) == 1 ? C.dval : C.dval[i]
-                # Now accumulate to preserve the correct sparsity pattern
-                if dA isa SparseArrays.AbstractSparseMatrixCSC
-                    # Walk the stored entries of dA in place: same entries as `findnz(dA)`,
-                    # without allocating the index vectors or searching for each entry.
-                    _sparse_accumulate_outer!(dA, dC, Bval, conj(α.val))
-                else
-                    I, J, _ = SparseArrays.findnz(dA)
-                    for k in eachindex(I, J)
-                        Ik, Jk = I[k], J[k]
-                        # May need to widen if the eltype differ
-                        tmp = zero(promote_type(eltype(dA), eltype(dC)))
-                        for ti in axes(dC, 2)
-                            tmp += dC[Ik, ti] * conj(Bval[Jk, ti])
-                        end
-                        dA[Ik, Jk] += _project(eltype(dA), conj(α.val) * tmp)
-                    end
-                end
+                # Walk the stored entries of dA in place: same entries as `findnz(dA)`,
+                # without allocating the index vectors or searching for each entry.
+                _sparse_accumulate_outer!(dA, dC, Bval, conj(α.val))
                 # mul!(dA, dCs, Bval', α.val, true)
             end
 
