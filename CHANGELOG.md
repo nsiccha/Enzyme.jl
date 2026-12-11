@@ -36,7 +36,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   writes after its call do (`SubsequentWritesDifferentiablePointers`, kept in the shared
   callee key). These serve a `Const` matrix carried in a tuple beside active arrays,
   which reaches the rule as `Const` with repair `constant_rule_arguments`: its flag now
-  stays clear too, since what it refers to is reached from `Const` arguments alone. The
+  stays clear too, since what it refers to is reached from `Const` arguments alone, also
+  when Julia passes it split into its data and an array of its references and repair
+  `constant_rule_split_arguments` tags that array. The
   ReactiveKernels program of snag `const-data-in-an-50d406de` takes 2.92 us and 0 B per
   gradient (20.10 us and 66,960 B before both repairs, 4.81 us and 21,824 B with
   `constant_rule_arguments` alone), and the snag's tuple shape 1.08 us and 0 B.
