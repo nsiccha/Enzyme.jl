@@ -7,6 +7,22 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, a Reverse derivative that grows a vector with `push!` or `append!` no
+  longer dispatches at run time or boxes an integer for the grow, so ReactiveKernels'
+  `type_stability = :error` accepts such a derivative again, also with the grow in a loop.
+  The grow-storage repair (`array_grow_storage_adjoints`) had made the augmented forward
+  pass of every grow of an active vector call its helper through `jl_apply_generic`, with
+  the grown length boxed, and the grow's reverse call its other helper the same way. A
+  vector whose element type is known and is not a bits type, such as a vector of arrays,
+  is never moved by those helpers, so its grow now calls neither. One whose element type is
+  a known bits type calls them compiled for that type, directly. They are still called
+  through `jl_apply_generic` where the type is not known, and in a derivative that an
+  outer one may differentiate (Forward over Reverse), so that it differentiates them only
+  where they run. One tape value serves every batch lane: the record of each lane the grow
+  moved, linked to those of the lanes before it.
+
+  Repair `array_grow_dispatch_free`.
+
 - libEnzyme's type analysis no longer aborts the Julia process in `TypeTree::Lookup`
   (`Assertion pair.second == ConcreteType(BaseType::Pointer) || ... failed`) after a type
   conflict that it leaves to its next memory retry step. When a load or store gave its
