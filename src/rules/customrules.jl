@@ -510,9 +510,10 @@ end
 # that memory. libEnzyme says per operand whether it points to such memory
 # (`constant_origin`), and what pointers there lead to is reached from the constant
 # argument too. An argument the constant-field proof shows holds only constant data
-# (`constant_rule_argument`, such as a `Const` matrix inline in a tuple beside active
-# arrays) holds only `Const` arguments' data and pointers loaded from it, so what it refers
-# to is such memory too, wherever the operand points. A flag cleared that way holds only
+# (`constant_arg`: `constant_rule_argument` at its operand, or at its roots operand when
+# it is split in two, such as a `Const` matrix inline in a tuple beside active arrays)
+# holds only `Const` arguments' data and pointers loaded from it, so what it refers to is
+# such memory too, wherever the operand points. A flag cleared that way holds only
 # for such calls, so it marks the derivative as one that needs the check
 # (`record_const_origin_reliance!`).
 """
@@ -563,7 +564,7 @@ end
 
 function rule_argument_overwritten(
         arg, uncacheable::Vector{UInt8}, split_roots::Bool, writes::SubsequentWrites,
-        constant_origin::Union{Nothing, Vector{UInt8}}, orig::LLVM.CallInst, mod::LLVM.Module,
+        constant_origin::Union{Nothing, Vector{UInt8}}, constant_arg::Bool, mod::LLVM.Module,
     )::Bool
     if arg.cc == GPUCompiler.MUT_REF
         uncacheable[arg.codegen.i] != 0 && return true
@@ -571,7 +572,7 @@ function rule_argument_overwritten(
     end
     later_writes_may_reach(writes.all, arg.typ) || return false
     constant_origin === nothing && return true
-    if !constant_rule_argument(orig, arg.codegen.i)
+    if !constant_arg
         constant_origin[arg.codegen.i] != 0 || return true
         split_roots && constant_origin[arg.codegen.i + 1] == 0 && return true
     end
@@ -795,7 +796,7 @@ function enzyme_custom_setup_args(
             push!(
                 overwritten,
                 rule_argument_overwritten(
-                    arg, uncacheable, roots_op !== nothing, writes_follow, constant_origin, orig, LLVM.parent(ofn),
+                    arg, uncacheable, roots_op !== nothing, writes_follow, constant_origin, constant_arg, LLVM.parent(ofn),
                 ),
             )
         end
