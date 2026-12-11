@@ -405,6 +405,67 @@ end
     end
 end
 
+# The matrix reached from a vararg tuple of `Const` contexts, with `mul!` inline in the
+# function `autodiff` calls, as ReactiveKernels calls a generated program. Julia 1.12 builds
+# that tuple on the stack field by field and passes the matrix's bytes as a pointer into it,
+# its sizes as integers beside the pointers.
+function ra_sparse_contexts_loss(x, c, contexts::Vararg{Any, N}) where {N}
+    bound = getfield(contexts, 1)
+    mul!(c, bound.A, x, true, false)
+    @inbounds for i in eachindex(c)
+        c[i] = c[i] + 0.1
+    end
+    return ra_sq(c)
+end
+
+# The same, then a write that doubles the matrix's own values, which activity analysis holds
+# constant: the product's rule must keep its copy of the matrix.
+function ra_sparse_contexts_poke_loss(x, c, contexts::Vararg{Any, N}) where {N}
+    bound = getfield(contexts, 1)
+    mul!(c, bound.A, x, true, false)
+    nz = bound.A.nzval
+    @inbounds for i in eachindex(nz)
+        nz[i] = 2 * nz[i]
+    end
+    @inbounds for i in eachindex(c)
+        c[i] = c[i] + 0.1
+    end
+    return ra_sq(c)
+end
+
+function ra_sparse_contexts_gradient!(f, dx, x, c, dc, bound, cache)
+    fill!(dx, 0.0)
+    fill!(dc, 0.0)
+    Enzyme.autodiff(Reverse, f, Active, Duplicated(x, dx), Duplicated(c, dc), Const(bound), Const(cache))
+    return nothing
+end
+
+@testset "A Const matrix in a vararg tuple of constant contexts" begin
+    A = sparse([k <= d < k + 7 ? 1.0 + 0.01 * k : 0.0 for k in 1:40, d in 1:60])
+    A2 = sparse([k <= d < k + 14 ? 1.0 + 0.01 * k : 0.0 for k in 1:40, d in 1:60])
+    x60 = collect(range(0.1, 1.0; length = 60))
+    t, y = collect(range(0.0, 1.0; length = 40)), collect(range(1.0, 2.0; length = 40))
+    cache = (zeros(3), zeros(3))
+    c, dc, dx = zeros(40), zeros(40), zero(x60)
+    bound, bound2 = (; t, A, y), (; t, A = A2, y)
+    ra_sparse_contexts_gradient!(ra_sparse_contexts_loss, dx, x60, c, dc, bound, cache)
+    @test dx ≈ A' * (2 .* (A * x60 .+ 0.1))
+    ra_sparse_contexts_gradient!(ra_sparse_contexts_loss, dx, x60, c, dc, bound2, cache)
+    @test dx ≈ A2' * (2 .* (A2 * x60 .+ 0.1))
+    # No copy of the matrix: what a gradient allocates does not grow with it.
+    small = @allocated ra_sparse_contexts_gradient!(ra_sparse_contexts_loss, dx, x60, c, dc, bound, cache)
+    large = @allocated ra_sparse_contexts_gradient!(ra_sparse_contexts_loss, dx, x60, c, dc, bound2, cache)
+    @test small == large
+    @test small <= 32
+
+    @testset "overwritten: a later write into the matrix's values" begin
+        B = copy(A)
+        ra_sparse_contexts_gradient!(ra_sparse_contexts_poke_loss, dx, x60, c, dc, (; t, A = B, y), cache)
+        @test B.nzval == 2 .* A.nzval
+        @test dx ≈ A' * (2 .* (A * x60 .+ 0.1))
+    end
+end
+
 # Enzyme's sparse `mul!` rule run again later in the gradient, as in a loop. SparseArrays'
 # `mul!(C, A, B, α, β)` writes only the elements of `C` (`rule_primal_writes`), so a later
 # product into an active array cannot overwrite the `Const` matrix an earlier one read.
