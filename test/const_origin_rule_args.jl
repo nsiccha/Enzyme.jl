@@ -391,7 +391,17 @@ end
         ra_sparse_tuple_gradient!(dx, x60, A, c1, c2, d1, d2)
         @test dx ≈ A' * (2 .* (A * x60 .+ 0.1))
         ra_sparse_tuple_gradient!(dx, x60, A, c1, c2, d1, d2)
-        @test (@allocated ra_sparse_tuple_gradient!(dx, x60, A, c1, c2, d1, d2)) == 0
+        # Twice as many stored values, the same shape.
+        A2 = sparse([k <= d < k + 14 ? 1.0 + 0.01 * k : 0.0 for k in 1:40, d in 1:60])
+        ra_sparse_tuple_gradient!(dx, x60, A2, c1, c2, d1, d2)
+        @test dx ≈ A2' * (2 .* (A2 * x60 .+ 0.1))
+        # No copy of the matrix: what a gradient allocates does not grow with it. Julia 1.12
+        # keeps the array of the matrix's three references that it passes beside it for the
+        # rule's reverse pass (32 bytes).
+        small = @allocated ra_sparse_tuple_gradient!(dx, x60, A, c1, c2, d1, d2)
+        large = @allocated ra_sparse_tuple_gradient!(dx, x60, A2, c1, c2, d1, d2)
+        @test small == large
+        @test small <= 32
     end
 end
 
@@ -448,6 +458,23 @@ end
 ra_sparse_overwrite_merge_loss(x, A, B, c1, c2, c3, flag) =
     (ra_sparse_overwrite_merge!(c1, c2, c3, A, B, x, flag); ra_sq(c2))
 
+# Each iteration multiplies by another `Const` matrix. Julia passes both through the same
+# stack slot (on 1.12 the slot of their inline references), refilled before each product
+# with a different value, which must not count as leaving the slot unchanged: the first
+# product's derivative must read the first matrix.
+@noinline function ra_sparse_each!(c1, c2, Ms::Tuple, x)
+    fill!(c2, 0.0)
+    for k in 1:2
+        ra_apply!(c1, Ms[k], x)
+        @inbounds for i in eachindex(c1, c2)
+            c2[i] += k * c1[i]
+        end
+    end
+    return nothing
+end
+
+ra_sparse_each_loss(x, A, B, c1, c2) = (ra_sparse_each!(c1, c2, (A, B), x); ra_sq(c2))
+
 @testset "Sparse mul! with a Const matrix run again later" begin
     A = sparse([k <= d < k + 7 ? 1.0 + 0.01 * k : 0.0 for k in 1:40, d in 1:60])
     x = collect(range(0.1, 1.0; length = 60))
@@ -499,5 +526,16 @@ ra_sparse_overwrite_merge_loss(x, A, B, c1, c2, c3, flag) =
         )
         @test A2.nzval ≈ B * x
         @test dx ≈ expected
+    end
+
+    @testset "each product multiplies by another matrix" begin
+        A3 = sparse([k <= d < k + 5 ? 0.5 + 0.02 * k : 0.0 for k in 1:40, d in 1:60])
+        c1, c2, d1, d2, dx = zeros(40), zeros(40), zeros(40), zeros(40), zero(x)
+        Enzyme.autodiff(
+            Reverse, ra_sparse_each_loss, Active, Duplicated(x, dx), Const(A), Const(A3),
+            Duplicated(c1, d1), Duplicated(c2, d2),
+        )
+        # d/dx of sum((A x + 2 A3 x)^2)
+        @test dx ≈ (A + 2 * A3)' * (2 .* (A * x .+ 2 .* (A3 * x)))
     end
 end
