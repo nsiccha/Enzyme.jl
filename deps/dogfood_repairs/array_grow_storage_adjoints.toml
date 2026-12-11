@@ -1,0 +1,3 @@
+summary = "Julia 1.10: Reverse, combined or split, through push!, append! or sizehint! that moves a vector to new storage keeps the adjoints of its retained elements"
+libenzyme_build = "6029aad961b1bbdeb228c3e042240f5d719bc336"
+tests = ["test/array_grow_storage.jl"]

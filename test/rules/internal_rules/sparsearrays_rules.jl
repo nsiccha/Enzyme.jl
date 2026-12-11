@@ -137,6 +137,39 @@ end
 
 end
 
+@testset "Sparse mul! accumulates dA on its stored entries only" begin
+    # (2, 1) is an explicitly stored zero; (1, 2) and (3, 2) are structural zeros.
+    A = sparse([1, 2, 3, 2, 1, 3], [1, 1, 1, 2, 3, 3], [1.0, 0.0, 2.0, 3.0, 4.0, 5.0], 3, 3)
+    β = 0.5
+    # Whole matrix, then a column view, whose shadow is a view of the parent's shadow.
+    for cols in (1:3, 2:3), nB in (0, 2), α in (0.7, 0.7 + 0.2im)
+        B = nB == 0 ? rand(length(cols)) : rand(length(cols), nB)
+        T = promote_type(eltype(A), eltype(B), typeof(α))
+        C = nB == 0 ? zeros(T, size(A, 1)) : zeros(T, size(A, 1), nB)
+        dA = Enzyme.make_zero(A)
+        nonzeros(dA) .= 1:nnz(dA)
+        before = copy(dA)
+        Av, dAv = cols == 1:3 ? (A, dA) : (view(A, :, cols), view(dA, :, cols))
+        seed = rand(T, size(C))
+        dC = copy(seed)
+        Enzyme.autodiff(
+            Reverse, LinearAlgebra.mul!, Const,
+            Duplicated(C, dC), Duplicated(Av, dAv), Const(B), Const(α), Const(β),
+        )
+        # The derivative with respect to A's dense columns `cols`; A is real.
+        G = real(conj(α) * seed * B')
+        @test SparseArrays.getcolptr(dA) == SparseArrays.getcolptr(before)
+        @test rowvals(dA) == rowvals(before)
+        for (k, j) in enumerate(cols), p in nzrange(dA, j)
+            @test nonzeros(dA)[p] ≈ nonzeros(before)[p] + G[rowvals(dA)[p], k]
+        end
+        for j in setdiff(1:3, cols), p in nzrange(dA, j)
+            @test nonzeros(dA)[p] == nonzeros(before)[p]
+        end
+        @test dC ≈ seed * β
+    end
+end
+
 @testset "Sparse mul! with aliased shadow (primal corruption)" begin
     p = [1.0, 2.0]
     dp_sparse = Enzyme.make_zero(p)

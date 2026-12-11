@@ -1622,6 +1622,27 @@ end
 
     inc = new_from_original(gutils, orig.operands[2])
 
+    @static if VERSION < v"1.11-"
+        # A shadow that must move to grow moves here, keeping the storage the reverse code
+        # before the grow addresses; the reverse of the grow moves it back
+        # (src/rules/array_grow_storage.jl).
+        boxed_inc = if LLVM.width(inc.value_type::LLVM.IntegerType) == 32
+            emit_box_int32!(B, inc)
+        else
+            emit_box_int64!(B, inc)
+        end
+        relocate = LLVM.Value[
+            unsafe_to_llvm(B, relocate_grown_shadows!),
+            new_from_original(gutils, orig.operands[1]),
+            boxed_inc,
+        ]
+        for idx in 1:width
+            push!(relocate, width == 1 ? shadowin : extract_value!(B, shadowin, idx - 1))
+        end
+        saved = emit_apply_generic!(B, relocate)
+        unsafe_store!(tapeR, saved.ref)
+    end
+
     args = LLVM.Value[shadowin, inc]
     batch_call_same_with_inverted_arg_if_active!(
         B,
@@ -1664,6 +1685,7 @@ end
 
         endB = nothing
 
+        restore = LLVM.Value[]
         for idx in 1:width
             args = LLVM.Value[
                 shadowin
@@ -1689,6 +1711,17 @@ end
             end
 
             LLVM.call!(B, fty, delF, args)
+            push!(restore, args[1])
+        end
+
+        @static if VERSION < v"1.11-"
+            # Put a shadow the augmented forward moved back on its old storage, with the
+            # retained elements' adjoints (src/rules/array_grow_storage.jl).
+            if tape !== nothing
+                pushfirst!(restore, tape)
+                pushfirst!(restore, unsafe_to_llvm(B, restore_grown_shadows!))
+                emit_apply_generic!(B, restore)
+            end
         end
 
         if endB !== nothing
@@ -1985,8 +2018,12 @@ end
     return false
 end
 
+# In reverse mode the shadow keeps its storage. A size hint changes no element, while
+# resizing the shadow can move it to new storage (it grows or shrinks the buffer), and the
+# reverse code of what ran before the hint adds its adjoints into the storage it read then.
+# A later grow of the shadow moves it when it needs room (`jl_array_grow_end_augfwd`).
 @register_aug function jl_array_sizehint_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
-    jl_array_sizehint_fwd(B, orig, gutils, normalR, shadowR)
+    return is_constant_value(gutils, orig.operands[1])
 end
 
 @register_rev function jl_array_sizehint_rev(B, orig, gutils, tape)
