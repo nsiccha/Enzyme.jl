@@ -1,0 +1,16 @@
+repository = "https://github.com/nsiccha/Enzyme"
+commit = "785381648cf8ef103b04c9afefbeb6f5af0f3831"
+julia = "1.12"
+llvm = "18.1.7"
+platform = "x86_64-linux-gnu"
+compiler = "GCC 15.2.0"
+cmake = "4.2.3"
+build_type = "Release"
+cxx_flags = "-g1 -O3 -DNDEBUG"
+llvm_full_jll_tree = "4b10dbd3635fbac231d39dcaf88b394ccf5ebd9c"
+external_shared_lib = true
+build_time_utc = "2026-12-11T01:32:36Z"
+
+[libraries]
+"libEnzyme-18.so" = "08be3894bc1469473aec4a155609cfc19d2e7ea42e1b539c0420245516afb876"
+"libEnzymeBCLoad-18.so" = "b3defa0ad820928daef22881f4b85a7d41132768d781910c58bfbfa02343a921"

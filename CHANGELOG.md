@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse again preserves the correct immutable value at each call when a loop
+  constructs successive values in the same stack storage. The tagged-argument
+  reread optimization treated Julia's `jtbaa_const` load tag as proof that a
+  caller's later stores could not overwrite a callee's input. That tag only
+  describes memory that is constant during the callee. It is now excluded from
+  cross-call read summaries in Julia mode, so overwritten values remain cached.
+  This repairs wrong gradients through three-element `SVector` recurrences with
+  non-inlined helper calls. Ordinary C/C++ tagged-argument rereads are unchanged.
+
+  libEnzyme build `78538164` is `aab4671e` plus the fix.
+  Repair `immutable_argument_cache`.
+
 - libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
   ConcreteType::orIn`) when a `getelementptr` whose index takes several constant values,
   such as a `phi` of `0` and `1`, reaches offsets that put different types at one place of
