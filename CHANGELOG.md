@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- libEnzyme's type analysis no longer aborts the Julia process in `TypeTree::Lookup`
+  (`Assertion pair.second == ConcreteType(BaseType::Pointer) || ... failed`) after a type
+  conflict that it leaves to its next memory retry step. When a load or store gave its
+  address a type that conflicts with what the address already had, the query was due to
+  start again at the next step, but the load or store went on to read the type of what
+  the address points to. Where the address held a `Float64`'s type rather than a
+  pointer's, that read aborted. One Julia value of a union type is such an address: a
+  boxed `Float64` on one path and an `Array` on another, whose data pointer, loaded from
+  the same place, takes the `Float64`'s type. Loads, stores, `cmpxchg`, `nvvm` `ldu` and
+  the `__atomic_*` calls now stop there, as the interprocedural calls already did, so the
+  query starts again and, if the conflict remains at the last step, raises
+  `IllegalTypeAnalysisException`. Nothing changes where no conflict is left to a later
+  step.
+
+  libEnzyme build `53a4fcd8` is `ccf38e61`, the native dogfood tip, plus the fix.
+  Repair `deferred_type_conflicts`.
+
 - Reverse again preserves the correct immutable value at each call when a loop
   constructs successive values in the same stack storage. The tagged-argument
   reread optimization treated Julia's `jtbaa_const` load tag as proof that a

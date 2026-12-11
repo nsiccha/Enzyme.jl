@@ -1,0 +1,2 @@
+summary = "Type analysis no longer aborts the process in TypeTree::Lookup (Assertion pair.second == ConcreteType(BaseType::Pointer)) after a type conflict it leaves to its next memory retry step: a load, store, cmpxchg or __atomic_* call whose address took a conflicting type stops reading through that address, so the query starts again and, if the conflict remains at the last step, raises IllegalTypeAnalysisException"
+libenzyme_build = "53a4fcd81ca376541eefbefbdab3ee4e3a13fd47"
