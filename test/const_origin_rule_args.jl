@@ -1,0 +1,235 @@
+using Enzyme, LinearAlgebra, SparseArrays, Test
+using Enzyme: EnzymeRules
+
+# A custom rule that reads a `Const` argument's data in its reverse pass copies that data in
+# its augmented pass when `overwritten(config)` says it may change in between. A later write
+# of differentiable data into a `Duplicated` buffer cannot reach memory a `Const` argument
+# leads to when no other argument reaches that memory, which `autodiff` checks before each
+# call (repair `const_origin_rule_arguments`; test/const_origin_writes.jl covers libEnzyme's
+# own caches). Enzyme's sparse `mul!` rule copied its `Const` matrix on every gradient.
+
+# A struct of arrays, passed to the rule by reference as `SparseMatrixCSC` is.
+struct RAWeights
+    w::Vector{Float64}
+    s::Vector{Float64}
+end
+
+const RA_FLAGS = Ref{Any}(nothing)
+
+# y .= g.w .* g.s .* x
+@noinline function ra_scale!(y::Vector{Float64}, g::RAWeights, x::Vector{Float64})
+    @inbounds for i in eachindex(y)
+        y[i] = g.w[i] * g.s[i] * x[i]
+    end
+    return nothing
+end
+
+function EnzymeRules.augmented_primal(
+        config, ::Const{typeof(ra_scale!)}, ::Type{<:Const}, y::Duplicated, g::Const, x::Duplicated,
+    )
+    RA_FLAGS[] = EnzymeRules.overwritten(config)
+    ra_scale!(y.val, g.val, x.val)
+    saved = EnzymeRules.overwritten(config)[3] ? RAWeights(copy(g.val.w), copy(g.val.s)) : nothing
+    return EnzymeRules.AugmentedReturn(nothing, nothing, saved)
+end
+
+function EnzymeRules.reverse(
+        config, ::Const{typeof(ra_scale!)}, ::Type{<:Const}, saved, y::Duplicated, g::Const,
+        x::Duplicated,
+    )
+    w = saved === nothing ? g.val : saved
+    @inbounds for i in eachindex(y.val)
+        x.dval[i] += w.w[i] * w.s[i] * y.dval[i]
+        y.dval[i] = 0.0
+    end
+    return (nothing, nothing, nothing)
+end
+
+@noinline ra_step!(y, g, x) = (ra_scale!(y, g, x); y)
+
+# The product, then a store of differentiable numbers into another `Duplicated` buffer.
+@noinline function ra_fill!(y, z, g, x)
+    ra_step!(y, g, x)
+    @inbounds for i in eachindex(y, z)
+        z[i] = y[i] + 0.1
+    end
+    return nothing
+end
+
+function ra_sq(z)
+    s = 0.0
+    @inbounds for i in eachindex(z)
+        s += z[i]^2
+    end
+    return s
+end
+
+ra_loss(x, g, y, z) = (ra_fill!(y, z, g, x); ra_sq(z))
+
+# The same, with a store of a constant into an integer counter after the product: that
+# store goes through a constant pointer, and may write what the rule reads.
+@noinline function ra_fill_count!(y, z, g, x, n)
+    ra_step!(y, g, x)
+    n[1] += 1
+    @inbounds for i in eachindex(y, z)
+        z[i] = y[i] + 0.1
+    end
+    return nothing
+end
+
+ra_loss_count(x, g, y, z, n) = (ra_fill_count!(y, z, g, x, n); ra_sq(z))
+
+# d/dx of sum((w .* s .* x .+ 0.1) .^ 2)
+ra_reference(x, w, s) = 2 .* w .* s .* (w .* s .* x .+ 0.1)
+
+function ra_gradient(f, x, g, extra...; mode = Reverse)
+    n = length(x)
+    y, z, dy, dz, dx = zeros(n), zeros(n), zeros(n), zeros(n), zero(x)
+    Enzyme.autodiff(mode, f, Active, Duplicated(x, dx), Const(g), Duplicated(y, dy), Duplicated(z, dz), extra...)
+    return dx
+end
+
+# A by-reference immutable read from a mutable object that the loop rewrites after each
+# call: its bytes reach the rule's reverse pass from the tape, so only what it refers to
+# could have changed, and here it refers to nothing.
+mutable struct RAHolder
+    t::NTuple{4, Float64}
+end
+
+# The flags of every call: the last call of the loop has no write after it.
+const RA_TUPLE_FLAGS = Any[]
+
+@noinline ra_tdot(t::NTuple{4, Float64}, x::Vector{Float64}) =
+    t[1] * x[1] + t[2] * x[2] + t[3] * x[3] + t[4] * x[4]
+
+function EnzymeRules.augmented_primal(
+        config, ::Const{typeof(ra_tdot)}, ::Type{<:Active}, t::Const, x::Duplicated,
+    )
+    push!(RA_TUPLE_FLAGS, EnzymeRules.overwritten(config))
+    primal = EnzymeRules.needs_primal(config) ? ra_tdot(t.val, x.val) : nothing
+    saved = EnzymeRules.overwritten(config)[2] ? t.val : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, saved)
+end
+
+function EnzymeRules.reverse(
+        config, ::Const{typeof(ra_tdot)}, dret::Active, saved, t::Const, x::Duplicated,
+    )
+    tv = saved === nothing ? t.val : saved
+    for i in 1:4
+        x.dval[i] += tv[i] * dret.val
+    end
+    return (nothing, nothing)
+end
+
+function ra_tloop(x, h)
+    s = 0.0
+    for k in 1:3
+        h.t = (1.0 * k, 2.0 * k, 3.0 * k, 4.0 * k)
+        s += ra_tdot(h.t, x)
+    end
+    return s
+end
+
+@testset "A custom rule's Const argument and later writes of differentiable data" begin
+    n = 8
+    x = collect(range(0.5, 1.5; length = n))
+    w, s = collect(range(1.0, 2.0; length = n)), collect(range(0.3, 0.9; length = n))
+    reference = ra_reference(x, w, s)
+
+    @testset "not overwritten: the arrays a Const struct holds" begin
+        RA_FLAGS[] = nothing
+        @test ra_gradient(ra_loss, x, RAWeights(copy(w), copy(s))) ≈ reference
+        @test !RA_FLAGS[][3]
+    end
+
+    @testset "overwritten: the Const struct holds the buffer written later" begin
+        # g.w is z, which the function overwrites after the call: the check finds the
+        # overlap and runs the ordinary derivative, which keeps the copy.
+        y, z, dy, dz, dx = zeros(n), copy(w), zeros(n), zeros(n), zero(x)
+        g = RAWeights(z, copy(s))
+        RA_FLAGS[] = nothing
+        Enzyme.autodiff(Reverse, ra_loss, Active, Duplicated(x, dx), Const(g), Duplicated(y, dy), Duplicated(z, dz))
+        @test RA_FLAGS[][3]
+        @test dx ≈ reference
+    end
+
+    @testset "overwritten: a later write of something other than differentiable data" begin
+        RA_FLAGS[] = nothing
+        @test ra_gradient(ra_loss_count, x, RAWeights(copy(w), copy(s)), Const([0])) ≈ reference
+        @test RA_FLAGS[][3]
+    end
+
+    @testset "overwritten: runtime activity" begin
+        RA_FLAGS[] = nothing
+        @test ra_gradient(ra_loss, x, RAWeights(copy(w), copy(s)); mode = set_runtime_activity(Reverse)) ≈ reference
+        @test RA_FLAGS[][3]
+    end
+
+    @testset "overwritten: split mode" begin
+        g = RAWeights(copy(w), copy(s))
+        y, z, dy, dz, dx = zeros(n), zeros(n), zeros(n), zeros(n), zero(x)
+        fwd, rev = Enzyme.autodiff_thunk(
+            ReverseSplitWithPrimal, Const{typeof(ra_loss)}, Active,
+            Duplicated{Vector{Float64}}, Const{RAWeights}, Duplicated{Vector{Float64}}, Duplicated{Vector{Float64}},
+        )
+        RA_FLAGS[] = nothing
+        tape, _, _ = fwd(Const(ra_loss), Duplicated(x, dx), Const(g), Duplicated(y, dy), Duplicated(z, dz))
+        rev(Const(ra_loss), Duplicated(x, dx), Const(g), Duplicated(y, dy), Duplicated(z, dz), 1.0, tape)
+        @test RA_FLAGS[][3]
+        @test dx ≈ reference
+    end
+
+    @testset "a by-reference immutable rewritten after each call" begin
+        x4 = [0.5, 1.0, 1.5, 2.0]
+        dx4 = zero(x4)
+        empty!(RA_TUPLE_FLAGS)
+        Enzyme.autodiff(Reverse, ra_tloop, Active, Duplicated(x4, dx4), Const(RAHolder((0.0, 0.0, 0.0, 0.0))))
+        @test dx4 ≈ [6.0, 12.0, 18.0, 24.0]
+        @test length(RA_TUPLE_FLAGS) == 3
+        @test !any(flags[2] for flags in RA_TUPLE_FLAGS)
+    end
+end
+
+# Enzyme's sparse `mul!` rule with a `Const` matrix, reached through a `@noinline` step and
+# followed by a write of differentiable data: the shape of snag `const-data-in-an-50d406de`.
+@noinline ra_apply!(c, A, x) = (mul!(c, A, x); c)
+
+@noinline function ra_sparse_step!(c1, c2, A, x)
+    ra_apply!(c1, A, x)
+    @inbounds for i in eachindex(c1, c2)
+        c2[i] = c1[i] + 0.1
+    end
+    return nothing
+end
+
+ra_sparse_loss(x, A, c1, c2) = (ra_sparse_step!(c1, c2, A, x); ra_sq(c2))
+
+function ra_sparse_gradient!(dx, x, A, c1, c2, d1, d2)
+    fill!(dx, 0.0)
+    fill!(d1, 0.0)
+    fill!(d2, 0.0)
+    Enzyme.autodiff(Reverse, ra_sparse_loss, Active, Duplicated(x, dx), Const(A), Duplicated(c1, d1), Duplicated(c2, d2))
+    return nothing
+end
+
+@testset "Sparse mul! with a Const matrix and a later differentiable write" begin
+    A = sparse([k <= d < k + 7 ? 1.0 + 0.01 * k : 0.0 for k in 1:40, d in 1:60])
+    x = collect(range(0.1, 1.0; length = 60))
+    c1, c2, d1, d2, dx = zeros(40), zeros(40), zeros(40), zeros(40), zero(x)
+    ra_sparse_gradient!(dx, x, A, c1, c2, d1, d2)
+    @test dx ≈ A' * (2 .* (A * x .+ 0.1))
+    ra_sparse_gradient!(dx, x, A, c1, c2, d1, d2)
+    # No copy of the matrix (colptr, rowval and nzval) per gradient.
+    @test (@allocated ra_sparse_gradient!(dx, x, A, c1, c2, d1, d2)) == 0
+
+    @testset "the matrix's values are the buffer written later" begin
+        # nzval is c2, which the step overwrites after the product: the ordinary derivative.
+        B = SparseMatrixCSC(40, 40, collect(1:41), collect(1:40), zeros(40))
+        z = collect(range(1.0, 2.0; length = 40))
+        B.nzval .= z
+        y, dy, dz, dx2 = zeros(40), zeros(40), zeros(40), zeros(40)
+        x2 = collect(range(0.1, 1.0; length = 40))
+        Enzyme.autodiff(Reverse, ra_sparse_loss, Active, Duplicated(x2, dx2), Const(B), Duplicated(y, dy), Duplicated(B.nzval, dz))
+        @test dx2 ≈ 2 .* z .* (z .* x2 .+ 0.1)
+    end
+end

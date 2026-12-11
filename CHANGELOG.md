@@ -7,6 +7,35 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- In static Reverse, a custom rule no longer copies what a `Const` argument leads to on
+  every gradient when only writes of differentiable data follow its call. Enzyme's sparse
+  `mul!(c, A, x)` rule, reached through a `@noinline` step with a `Const`
+  `SparseMatrixCSC` and followed by a store into another `Duplicated` buffer, copied
+  `colptr`, `rowval` and `nzval` in its augmented pass (21,824 B per gradient for a
+  170 x 295 band matrix). The rule's `overwritten(config)` flag for the matrix was set
+  for any write after the call that could reach mutable memory. Three changes:
+
+  - libEnzyme now tells a front end which operands of a call point to memory reached
+    from a constant argument (`EnzymeGradientUtilsGetConstantOriginArgs`), and reports
+    writes of differentiable data alone as their own kind
+    (`EnzymeGradientUtilsGetSubsequentStoreKinds`). Under the per-call disjointness
+    check of `const_origin_writes`, such writes cannot reach that memory, so the flag
+    stays clear. The derivative is then marked `enzyme_const_origin_relied` and runs
+    only for calls the check accepts; an aliasing call keeps the copy.
+  - The derivative of a `@noinline` callee shared between callers keeps the kind of the
+    writes that follow the call, instead of taking every later write as any write. The
+    shared callee key now holds that kind.
+  - An argument passed by reference to an immutable value, or in registers, no longer
+    counts as overwritten because its own bytes may change after the call: Enzyme
+    already gives the rule's reverse pass the bytes it had at the call. Only memory its
+    references lead to counts.
+
+  The snag's plain shape takes 1.01 us and 0 B per gradient, against 1.83 us and
+  21,824 B, with the same gradient. Split mode, `autodiff_thunk` and runtime activity
+  keep the copy. A `Const` matrix carried in a tuple beside active arrays still has its
+  flag set. libEnzyme build `3622ff22` is `67292cb8` plus the two entry points; the
+  existing entry points and libEnzyme's own caching are unchanged. Repair
+  `const_origin_rule_arguments`.
 - libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
   ConcreteType::orIn`) when a `getelementptr` whose index takes several constant values,
   such as a `phi` of `0` and `1`, reaches offsets that put different types at one place of
