@@ -17,6 +17,96 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- libEnzyme's type analysis no longer aborts the Julia process in `TypeTree::Lookup`
+  (`Assertion pair.second == ConcreteType(BaseType::Pointer) || ... failed`) after a type
+  conflict that it leaves to its next memory retry step. When a load or store gave its
+  address a type that conflicts with what the address already had, the query was due to
+  start again at the next step, but the load or store went on to read the type of what
+  the address points to. Where the address held a `Float64`'s type rather than a
+  pointer's, that read aborted. One Julia value of a union type is such an address: a
+  boxed `Float64` on one path and an `Array` on another, whose data pointer, loaded from
+  the same place, takes the `Float64`'s type. Loads, stores, `cmpxchg`, `nvvm` `ldu` and
+  the `__atomic_*` calls now stop there, as the interprocedural calls already did, so the
+  query starts again and, if the conflict remains at the last step, raises
+  `IllegalTypeAnalysisException`. Nothing changes where no conflict is left to a later
+  step.
+
+  libEnzyme build `53a4fcd8` is `ccf38e61`, the native dogfood tip, plus the fix.
+  Repair `deferred_type_conflicts`.
+
+- On Julia 1.13, a static Reverse gradient through Enzyme's rule for
+  `mul!(C, A::SparseMatrixCSC, B)`, with a `Const` matrix put in one tuple with active
+  arrays, no longer writes the matrix's derivative into the `Const` matrix. The gradient
+  came out 26.6 times too large for a 170 x 295 band matrix, and the matrix's stored
+  entries, all 1.0 before, grew with every call. Julia 1.12+ passes such an argument to
+  the rule in two operands, its data and an array of its inline roots (its array
+  pointers), and Julia 1.13 passes a pointer into the tuple's own roots, which also hold
+  the active arrays, where 1.12 passes a copy. The constant-field proof showed the
+  matrix's arrays constant through that roots array and kept them as their own shadow,
+  but the rule's argument setup read the proof's tag only at the data operand, so libEnzyme
+  found the roots active and the rule received `Duplicated` with the primal arrays as the
+  shadow. The tag at the roots operand now gives the rule the whole argument as `Const`.
+  The proof takes the roots array as a read only when the argument's other fields can
+  hold no derivative, as the integer sizes of a `SparseMatrixCSC` cannot. A `Const` array
+  beside an active number in such an immutable, which on Julia 1.13 also received the
+  array itself as its shadow and gave a wrong derivative for the number, again gets a
+  shadow apart from the array, as before `constant_rule_arguments`. The same tag lets a
+  `Forward` custom rule on Julia 1.13 receive a `Const` immutable of integers and an
+  array, passed through varargs beside an active number, as `Const` without runtime
+  activity, where it raised `EnzymeRuntimeActivityError` (`test/rules/rules.jl`,
+  "Rooted constant with active non-rooted arg"); Julia 1.12 still needs runtime
+  activity there. Julia 1.10 and 1.11 pass no argument in two operands and are
+  unchanged.
+  Repair `constant_rule_split_arguments`; the tests are `test/constant_rule_arguments.jl`
+  and `test/rules/rules.jl`.
+- Reverse again preserves the correct immutable value at each call when a loop
+  constructs successive values in the same stack storage. The tagged-argument
+  reread optimization treated Julia's `jtbaa_const` load tag as proof that a
+  caller's later stores could not overwrite a callee's input. That tag only
+  describes memory that is constant during the callee. It is now excluded from
+  cross-call read summaries in Julia mode, so overwritten values remain cached.
+  This repairs wrong gradients through three-element `SVector` recurrences with
+  non-inlined helper calls. Ordinary C/C++ tagged-argument rereads are unchanged.
+
+  libEnzyme build `f54bb665` is `6029aad9`, the native dogfood line, plus the fix.
+  Repair `immutable_argument_cache`.
+
+- Reverse mode no longer crashes with a segmentation fault in the first derivative of a
+  function that is not inlined into a loop and calls a function returning an array and
+  an active number, such as `Tuple{Vector{Float64}, Float64}`. The caller's buffer for
+  that record is moved to the garbage-collected heap, and libEnzyme creates its shadow in
+  the reverse pass only. In the forward pass the shadow is libEnzyme's undefined value,
+  `nothing`, which the augmented call receives as the buffer of its shadow return.
+  `fix_decayaddr!` copied that buffer in before the call and back after it: it read
+  sixteen bytes of the system image after `nothing` and ran a write barrier with the
+  first word as the object. Such a call now gets a zeroed buffer of its own, and nothing
+  is copied back. Repair `undefined_shadow_sret`.
+- A custom rule that takes an immutable holding `Const` arrays, such as Enzyme's own
+  rule for `mul!(C, A::SparseMatrixCSC, B)`, now receives it as `Const` when the
+  immutable sits inline in a tuple beside active arrays, as it does when passed on its
+  own. Julia passes such an argument to the rule by reference: a pointer into the
+  tuple's stack slot, `nocapture` `readonly`, with the argument's size
+  (`enzyme_pointee_size`). The constant-field proof took that call for an escape of the
+  whole slot. So every `Const` array stored into the slot got a zero-filled copy
+  (`make_zero`) as its shadow, and the rule received `Duplicated` and computed a
+  derivative into the copy that nobody reads. The proof now takes the call as a read of
+  the argument's bytes. When every one of them holds constant data, it tags the call
+  (`enzymejl_constant_rule_args`) and the rule receives that argument as `Const`; a
+  callee carrying the tag is not shared with other derivatives. A field holding active
+  data, or a merge of constant and active data, keeps its shadow, and the rule then
+  receives the argument with one. For a `Const` 170 x 295 band `SparseMatrixCSC` put in
+  one tuple with a `Duplicated` buffer and passed to a non-inlined step that calls
+  `mul!`, a static Reverse gradient took 15.7 us and 38,656 bytes on Julia 1.10.12. It
+  now takes 1.0 us and allocates nothing, as with plain arguments, and gives the same
+  gradient. Julia 1.12 passes the matrix's array pointers to the rule in a separate
+  array of roots, which the proof reads the same way: on 1.12.7 the gradient took
+  17.0 us and 38,432 bytes and now takes 1.2 us and 32 bytes, as with plain arguments.
+  A rule on an immutable of a `Const` array and a number, built in such a tuple, still
+  raises `CallingConventionMismatchError` on 1.12, as before: its data and its roots get
+  different activities. When later writes may reach the matrix, the rule's
+  `overwritten` flag for it stays set and `augmented_primal` still copies it, as for a
+  plain `Const` argument. Repair `constant_rule_arguments`; the test is
+  `test/constant_rule_arguments.jl`.
 - libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
   ConcreteType::orIn`) when a `getelementptr` whose index takes several constant values,
   such as a `phi` of `0` and `1`, reaches offsets that put different types at one place of
@@ -81,6 +171,30 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `cache-fresh-array-byval-view-captured.ll`, `cache-tbaa-later-store-callee-argument.ll`,
   `cache-tbaa-later-store-callee-untagged.ll`, `cache-tbaa-later-store-after-callee.ll` and
   `cache-tbaa-later-store-after-callee-char.ll` cover it.
+- Reverse through `push!`, `append!` or `sizehint!` on Julia 1.10 no longer loses the
+  gradients of a vector's original elements when the call moves the vector to new storage.
+  Julia 1.10 grows a `Vector` through the runtime's `jl_array_grow_end`, which moves it once
+  its capacity runs out, and the rule grew the shadow the same way. The reverse code of what
+  ran before the grow, such as the copy that made `v = x[1:k]` (whose `memmove` keeps the
+  shadow's data pointer on its tape) or a load of `v[1]`, then added into the shadow's old
+  storage, while the code after the grow, the grow's own reverse and every later read of the
+  shadow's header used the new one, so the retained elements' adjoints never reached `x`, and
+  no error was raised: `v = x[1:3]; push!(v, v[1]); sum(abs2, v)` gave `[2x₁, 0, 0]` for
+  `[4x₁, 2x₂, 2x₃]`, `append!(v, v...)` gave `0`, and `copy(x)` in place of `x[1:3]` gave
+  `[2x₁, 2x₂, 2x₃]`. The rule for `sizehint!` resized the shadow too, which on 1.10 can move
+  it as well: `v = x[1:3]; sizehint!(v, 100); sum(abs2, v)` gave `0`. The augmented forward
+  of a grow now moves a shadow that has to move into a buffer of its own and keeps its old
+  storage alive; the reverse of the grow copies the retained adjoints back, frees that buffer
+  and puts the shadow back on its old storage, as `array_storage_adjoints` does for
+  `_deleteend!` and `sizehint!` on Julia 1.11 and later, where these programs were already
+  right. In reverse mode `sizehint!` leaves the shadow's storage alone, since a hint changes
+  no element. In split mode (`ReverseSplitWithPrimal`, or a call the derivative splits) the
+  reverse function reloaded the shadow's data pointers from its header after the grow, and so
+  added into the buffer the grow's reverse frees; libEnzyme now keeps the address a shadow
+  load read when a later resize may reach its array, and rebuilds the pointer from it.
+  libEnzyme build `6029aad9` is `aab4671e`, the native dogfood tip, plus that change.
+  `test/array_grow_storage.jl`; `Enzyme.has_dogfood_repair(:array_grow_storage_adjoints)`
+  reports it.
 - Under static activity with checked disjoint `Const` arguments (`const_origin_writes`),
   a later zero-fill (`fill!(z, 0.0)`, lowered to `memset`), constant store, `memcpy`, or
   `memmove` through a differentiable pointer no longer forces an earlier BLAS product or

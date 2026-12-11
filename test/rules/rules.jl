@@ -203,16 +203,36 @@ end
 
     # `test_trace!` has a custom rule, which may read the whole argument, so since
     # EnzymeAD/Enzyme#3352 nothing infers the data half of the split convention
-    # `readnone` from its body on any Julia version: runtime activity is needed.
-    @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(
-        Forward,
-        TestCallWithKWargs((;)),
-        Const,
-        Const(test_trace!),
-        Const(dst),
-        Const(src),
-        Duplicated(beta, dbeta)
-    )
+    # `readnone` from its body on any Julia version. On Julia 1.13 the constant-field
+    # proof (`mark_constant_fields!`) finds that the arrays of inline roots of `dst` and
+    # `src` lead only to constant data, and their other fields are integers: the rule
+    # receives both as `Const`, without runtime activity (snag julia-1-13-const-b02682c5).
+    # Julia 1.12 passes them in a form the proof does not reach, and runtime activity is
+    # needed. On Julia 1.10 the call also runs on dogfood, so the expectation below fails
+    # there, on the unmodified dogfood too: todo `1jmx962`.
+    if VERSION >= v"1.13-"
+        autodiff(
+            Forward,
+            TestCallWithKWargs((;)),
+            Const,
+            Const(test_trace!),
+            Const(dst),
+            Const(src),
+            Duplicated(beta, dbeta)
+        )
+        @test dst.data == [2.0, 4.0]
+        @test src.data == [3.0, 4.0]
+    else
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(
+            Forward,
+            TestCallWithKWargs((;)),
+            Const,
+            Const(test_trace!),
+            Const(dst),
+            Const(src),
+            Duplicated(beta, dbeta)
+        )
+    end
 
     dst = TestTensor(TestSpace(2, true), [1.0, 2.0])
 
