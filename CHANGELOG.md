@@ -56,10 +56,27 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   The snag's plain shape takes 1.01 us and 0 B per gradient, against 1.83 us and
   21,824 B, with the same gradient. Split mode, `autodiff_thunk` and runtime activity
   keep the copy, as does a later write into the matrix through a pointer loaded from a
-  tuple that also holds an active array. libEnzyme build `006dc2ac` is `67292cb8` plus
-  the two entry points, the property and the declared writes; the existing entry points
-  are unchanged, and libEnzyme's own caching changes only for a call that declares what
-  it writes. Repair `const_origin_rule_arguments`.
+  tuple that also holds an active array.
+
+  Julia 1.12 passes an immutable such as `SparseMatrixCSC` as a pointer to its bytes and,
+  beside it, an array of the references it holds, both in stack slots that the caller
+  fills before the call: the array from the `Const` matrix, the bytes sometimes from a
+  local copy of a tuple of constant fields, as ReactiveKernels' `call(active,
+  contexts...)` builds. Neither counted as memory reached from a `Const` argument, so the
+  rule copied the matrix in every shape. libEnzyme now counts a stack slot that holds only
+  zeros and values of constant origin, integers included, and whose address goes nowhere
+  a write could come from, as such for the rule; and it takes a slot refilled with the
+  value it already held before a later call, as in an unrolled loop, as unchanged. On
+  Julia 1.12.7 the plain shape takes 0 B per gradient, the tuple shape 32 B (the array of
+  references, kept for the rule's reverse pass) and the loop 96 B, against 21,720,
+  21,720 and 43,408 B; the ReactiveKernels program takes 3.33 us and 0 B against
+  21,656 B, all with the same gradients.
+
+  libEnzyme build `5bc53d7c` is `67292cb8` plus the two entry points, the property, the
+  declared writes and the Julia 1.12 slots; the existing entry points are unchanged.
+  libEnzyme's own caching changes for a call that declares what it writes, and for an
+  argument whose slot is refilled with the value it held, which it no longer counts as
+  overwritten. Repair `const_origin_rule_arguments`.
 - A custom rule that takes an immutable holding `Const` arrays, such as Enzyme's own
   rule for `mul!(C, A::SparseMatrixCSC, B)`, now receives it as `Const` when the
   immutable sits inline in a tuple beside active arrays, as it does when passed on its
