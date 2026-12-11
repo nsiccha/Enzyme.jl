@@ -1,0 +1,2 @@
+summary = "Static Reverse: a custom rule (Enzyme's sparse mul! rule included) that takes an immutable of Const arrays, such as a SparseMatrixCSC, from a tuple that also holds active arrays receives it as Const, with no zero-filled copy of its arrays per call"
+tests = ["test/constant_rule_arguments.jl"]
