@@ -24,9 +24,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   one tuple with a `Duplicated` buffer and passed to a non-inlined step that calls
   `mul!`, a static Reverse gradient took 15.7 us and 38,656 bytes on Julia 1.10.12. It
   now takes 1.0 us and allocates nothing, as with plain arguments, and gives the same
-  gradient. When later writes may reach the matrix, the rule's `overwritten` flag for it
-  stays set and `augmented_primal` still copies it, as for a plain `Const` argument.
-  Repair `constant_rule_arguments`; the test is `test/constant_rule_arguments.jl`.
+  gradient. Julia 1.12 passes the matrix's array pointers to the rule in a separate
+  array of roots, which the proof reads the same way: on 1.12.7 the gradient took
+  17.0 us and 38,432 bytes and now takes 1.2 us and 32 bytes, as with plain arguments.
+  A rule on an immutable of a `Const` array and a number, built in such a tuple, still
+  raises `CallingConventionMismatchError` on 1.12, as before: its data and its roots get
+  different activities. When later writes may reach the matrix, the rule's
+  `overwritten` flag for it stays set and `augmented_primal` still copies it, as for a
+  plain `Const` argument. Repair `constant_rule_arguments`; the test is
+  `test/constant_rule_arguments.jl`.
 - libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
   ConcreteType::orIn`) when a `getelementptr` whose index takes several constant values,
   such as a `phi` of `0` and `1`, reaches offsets that put different types at one place of

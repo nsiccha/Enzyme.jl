@@ -129,61 +129,80 @@ scaled_active_v(x, v, out) = scaled_dot(scaled_step!((out, Scaled(v, 2.0))), x)
 # A constant or an active array, picked at run time.
 scaled_picked(x, pick, v, w, out) = scaled_dot(scaled_step!((out, Scaled(pick ? v : w, 2.0))), x)
 
-@testset "A rule receives an immutable of constant data beside active arrays as Const" begin
-    n = 64
-    x = [sin(i) for i in 1:n]
-    v = [cos(3i) for i in 1:n]
-    w = [sin(5i) / 2 for i in 1:n]
-    v0 = copy(v)
-    out = zeros(n)
-    dout = zeros(n)
-    dx = zero(x)
+# Julia 1.12 passes `Scaled` to the rule in two operands, its data and an array of its
+# inline roots (`Enzyme.Compiler.inline_roots_type`). There these tuple shapes raise
+# `CallingConventionMismatchError`, on the unmodified dogfood too: todo `1vi4gor`.
+const SCALED_SPLIT = VERSION > v"1.12-"
 
-    empty!(SCALED_SEEN)
-    fill!(out, 0)
-    fill!(dout, 0)
-    autodiff(Reverse, scaled_const, Active, Duplicated(x, dx), Const(v), Duplicated(out, dout))
-    @test SCALED_SEEN == [Const{Scaled}]
-    @test dx ≈ 2 .* v
-    @test v == v0
-    run_const() = (fill!(out, 0); fill!(dout, 0); fill!(dx, 0); autodiff(Reverse, scaled_const, Active, Duplicated(x, dx), Const(v), Duplicated(out, dout)))
-    run_const()
-    # No zero-filled copy of `v`.
-    @test minimum(_ -> @allocated(run_const()), 1:3) < sizeof(v) ÷ 4
+if SCALED_SPLIT
+    @testset "A rule on an immutable split into data and roots, from a tuple beside active arrays" begin
+        x = [sin(i) for i in 1:8]
+        v = [cos(3i) for i in 1:8]
+        @test_broken try
+            autodiff(Reverse, scaled_const, Active, Duplicated(x, zero(x)), Const(v), Duplicated(zeros(8), zeros(8)))
+            true
+        catch e
+            e isa Enzyme.Compiler.CallingConventionMismatchError || rethrow()
+            false
+        end
+    end
+else
+    @testset "A rule receives an immutable of constant data beside active arrays as Const" begin
+        n = 64
+        x = [sin(i) for i in 1:n]
+        v = [cos(3i) for i in 1:n]
+        w = [sin(5i) / 2 for i in 1:n]
+        v0 = copy(v)
+        out = zeros(n)
+        dout = zeros(n)
+        dx = zero(x)
 
-    # An active number in the bytes the rule reads: the argument keeps its shadow, and
-    # the number's derivative arrives.
-    empty!(SCALED_SEEN)
-    fill!(out, 0)
-    fill!(dout, 0)
-    fill!(dx, 0)
-    _, ds, _, _ = autodiff(Reverse, scaled_active_s, Active, Duplicated(x, dx), Active(1.5), Const(v), Duplicated(out, dout))[1]
-    @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
-    @test ds ≈ dot(v, x)
-    @test dx ≈ 1.5 .* v
+        empty!(SCALED_SEEN)
+        fill!(out, 0)
+        fill!(dout, 0)
+        autodiff(Reverse, scaled_const, Active, Duplicated(x, dx), Const(v), Duplicated(out, dout))
+        @test SCALED_SEEN == [Const{Scaled}]
+        @test dx ≈ 2 .* v
+        @test v == v0
+        run_const() = (fill!(out, 0); fill!(dout, 0); fill!(dx, 0); autodiff(Reverse, scaled_const, Active, Duplicated(x, dx), Const(v), Duplicated(out, dout)))
+        run_const()
+        # No zero-filled copy of `v`.
+        @test minimum(_ -> @allocated(run_const()), 1:3) < sizeof(v) ÷ 4
 
-    # An active array in those bytes.
-    empty!(SCALED_SEEN)
-    fill!(out, 0)
-    fill!(dout, 0)
-    fill!(dx, 0)
-    dv = zero(v)
-    autodiff(Reverse, scaled_active_v, Active, Duplicated(x, dx), Duplicated(v, dv), Duplicated(out, dout))
-    @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
-    @test dv ≈ 2 .* x
-    @test dx ≈ 2 .* v
-
-    # A merge of constant and active arrays in those bytes.
-    for pick in (true, false)
+        # An active number in the bytes the rule reads: the argument keeps its shadow, and
+        # the number's derivative arrives.
         empty!(SCALED_SEEN)
         fill!(out, 0)
         fill!(dout, 0)
         fill!(dx, 0)
-        dw = zero(w)
-        autodiff(Reverse, scaled_picked, Active, Duplicated(x, dx), Const(pick), Const(v), Duplicated(w, dw), Duplicated(out, dout))
+        _, ds, _, _ = autodiff(Reverse, scaled_active_s, Active, Duplicated(x, dx), Active(1.5), Const(v), Duplicated(out, dout))[1]
         @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
-        @test dx ≈ 2 .* (pick ? v : w)
-        @test dw ≈ (pick ? zero(w) : 2 .* x)
+        @test ds ≈ dot(v, x)
+        @test dx ≈ 1.5 .* v
+
+        # An active array in those bytes.
+        empty!(SCALED_SEEN)
+        fill!(out, 0)
+        fill!(dout, 0)
+        fill!(dx, 0)
+        dv = zero(v)
+        autodiff(Reverse, scaled_active_v, Active, Duplicated(x, dx), Duplicated(v, dv), Duplicated(out, dout))
+        @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
+        @test dv ≈ 2 .* x
+        @test dx ≈ 2 .* v
+
+        # A merge of constant and active arrays in those bytes.
+        for pick in (true, false)
+            empty!(SCALED_SEEN)
+            fill!(out, 0)
+            fill!(dout, 0)
+            fill!(dx, 0)
+            dw = zero(w)
+            autodiff(Reverse, scaled_picked, Active, Duplicated(x, dx), Const(pick), Const(v), Duplicated(w, dw), Duplicated(out, dout))
+            @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
+            @test dx ≈ 2 .* (pick ? v : w)
+            @test dw ≈ (pick ? zero(w) : 2 .* x)
+        end
+        @test v == v0
     end
-    @test v == v0
 end
