@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `test/union_view_or_array.jl` covers ordinary Reverse, ReverseWithPrimal and Forward
+  through a helper that returns either its view argument or a fresh `Vector`, so that its
+  result is a boxed `Union{SubArray, Vector{Float64}}` whose caller splits it with a
+  `switch` on the box's type. The fresh `Vector`'s arm passes the box to a call as it is,
+  the view's arm reads it through the view's own layout. On Julia 1.10 this raised
+  `IllegalTypeAnalysisException` until the boxed-layout repair (`boxed_union_layouts`)
+  kept each layout in its own dispatch arm; Julia 1.12 and 1.13 already differentiated it.
+
 - libEnzyme's type analysis no longer aborts the Julia process in `TypeTree::Lookup`
   (`Assertion pair.second == ConcreteType(BaseType::Pointer) || ... failed`) after a type
   conflict that it leaves to its next memory retry step. When a load or store gave its
