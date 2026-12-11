@@ -69,11 +69,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   value it already held before a later call, as in an unrolled loop, as unchanged. On
   Julia 1.12.7 the plain shape takes 0 B per gradient, the tuple shape 32 B (the array of
   references, kept for the rule's reverse pass) and the loop 96 B, against 21,720,
-  21,720 and 43,408 B; the ReactiveKernels program takes 3.33 us and 0 B against
+  21,720 and 43,408 B; the ReactiveKernels program takes 0 B per gradient against
   21,656 B, all with the same gradients.
 
-  libEnzyme build `5bc53d7c` is `67292cb8` plus the two entry points, the property, the
-  declared writes and the Julia 1.12 slots; the existing entry points are unchanged.
+  libEnzyme build `7a0e1087` is `53a4fcd8`, the native dogfood line, plus the two entry
+  points, the property, the declared writes and the Julia 1.12 slots; the existing entry
+  points are unchanged.
   libEnzyme's own caching changes for a call that declares what it writes, and for an
   argument whose slot is refilled with the value it held, which it no longer counts as
   overwritten. Repair `const_origin_rule_arguments`.
