@@ -23,9 +23,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   hold no derivative, as the integer sizes of a `SparseMatrixCSC` cannot. A `Const` array
   beside an active number in such an immutable, which on Julia 1.13 also received the
   array itself as its shadow and gave a wrong derivative for the number, again gets a
-  shadow apart from the array, as before `constant_rule_arguments`. Julia 1.10 and 1.11
-  pass no argument in two operands and are unchanged.
-  Repair `constant_rule_split_arguments`; the test is `test/constant_rule_arguments.jl`.
+  shadow apart from the array, as before `constant_rule_arguments`. The same tag lets a
+  `Forward` custom rule on Julia 1.13 receive a `Const` immutable of integers and an
+  array, passed through varargs beside an active number, as `Const` without runtime
+  activity, where it raised `EnzymeRuntimeActivityError` (`test/rules/rules.jl`,
+  "Rooted constant with active non-rooted arg"); Julia 1.12 still needs runtime
+  activity there. Julia 1.10 and 1.11 pass no argument in two operands and are
+  unchanged.
+  Repair `constant_rule_split_arguments`; the tests are `test/constant_rule_arguments.jl`
+  and `test/rules/rules.jl`.
 - Reverse again preserves the correct immutable value at each call when a loop
   constructs successive values in the same stack storage. The tagged-argument
   reread optimization treated Julia's `jtbaa_const` load tag as proof that a
