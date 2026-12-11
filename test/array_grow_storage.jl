@@ -266,3 +266,49 @@ end
         @test isempty(found)
     end
 end
+
+# Forward over Reverse (a Hessian-vector product) through a grown vector. The outer Forward
+# derivative gives each shadow vector a tangent vector of its own, which has to move away and
+# come back with the shadow (Enzyme todo 1rw6fpu). The split cases grow inside a call whose
+# result is used afterwards, which Reverse differentiates in split mode: there the reverse pass
+# reaches the storage the shadow had before the grow through an address kept on the tape.
+@noinline grown_static(x) = (v = x[1:3]; push!(v, v[1]); v)
+push_static_split(x) = sum(abs2, grown_static(x))
+@noinline function grown_many(x)
+    v = x[1:3]
+    for i in 1:20
+        push!(v, v[mod1(i, 3)])
+    end
+    return v
+end
+push_many_split(x) = sum(abs2, grown_many(x))
+
+function reverse_gradient(f, x, extra...)
+    dx = zero(x)
+    autodiff(Reverse, Const(f), Active, Duplicated(x, dx), map(Const, extra)...)
+    return dx
+end
+
+# Each case is quadratic in x, so its Hessian is the diagonal of its factor.
+const HVP_CASES = (
+    (push_static, (), [4, 2, 2, 0, 0]),
+    (push_runtime, (3,), [4, 2, 2, 0, 0]),
+    (push_loop, (3,), [4, 4, 4, 0, 0]),
+    (push_many, (), [16, 16, 14, 0, 0]),
+    (push_squares, (), [2, 2, 2, 2, 2]),
+    (push_static_split, (), [4, 2, 2, 0, 0]),
+    (push_many_split, (), [16, 16, 14, 0, 0]),
+)
+
+@testset "Forward over Reverse through a grown vector" begin
+    x = [0.5, 1.25, 2, -1, 3]
+    v = [1.0, -0.5, 0.25, 2, 0.75]
+    w = [0.3, 0.7, -1.1, 0.4, -2]
+    for (f, extra, factor) in HVP_CASES
+        hv = autodiff(Forward, Const(reverse_gradient), Const(f), Duplicated(copy(x), v), map(Const, extra)...)[1]
+        @test hv ≈ factor .* v
+        hvs = autodiff(Forward, Const(reverse_gradient), Const(f), BatchDuplicated(copy(x), (v, w)), map(Const, extra)...)[1]
+        @test hvs[1] ≈ factor .* v
+        @test hvs[2] ≈ factor .* w
+    end
+end
