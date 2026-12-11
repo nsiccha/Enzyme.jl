@@ -1,0 +1,189 @@
+using Enzyme, EnzymeCore, LinearAlgebra, SparseArrays, Test
+using EnzymeCore.EnzymeRules
+
+# A custom rule that takes an immutable holding arrays, such as Enzyme's own rule for
+# `mul!(C, A::SparseMatrixCSC, B)`, receives it by reference. When that immutable sits
+# inline in a tuple beside active arrays, as a `Const` matrix does in `(c, A, x)`, the
+# rule gets a pointer into the tuple's stack slot. The constant-field proof took that
+# call for an escape of the whole slot, so every `Const` array stored into the slot got
+# a zero-filled copy (`make_zero`) as its shadow, and the rule received the matrix as
+# `Duplicated` and computed a derivative for it that nobody reads: 16 us and 38,656 bytes
+# per gradient instead of 1 us and none for a 170 x 295 band matrix (Julia 1.10).
+#
+# Now the call reads the argument's bytes. When every one of them holds constant data,
+# the rule receives the argument as `Const`, as it does when the matrix is passed on its
+# own. A field holding active data, or a merge of constant and active data, keeps its
+# shadow, and the rule then receives the argument with one.
+
+sparse_band(m, n, w) = sparse([k <= d < k + w ? 1.0 : 0.0 for k in 1:m, d in 1:n])
+function rule_sq(y)
+    s = 0.0
+    @inbounds for i in eachindex(y)
+        s += y[i]^2
+    end
+    return s
+end
+
+@noinline rule_step_plain!(c, A, x) = (mul!(c, A, x); c)
+rule_loss_plain(x, A, c) = rule_sq(rule_step_plain!(c, A, x))
+# One tuple holds the buffer, the matrix and the input.
+@noinline rule_step_tuple!(args::Tuple) = (mul!(args[1], args[2], args[3]); args[1])
+rule_loss_tuple(x, A, c) = rule_sq(rule_step_tuple!((c, A, x)))
+# A tuple of buffers and a tuple of operands, splatted through two non-inlined levels.
+@noinline rule_apply!(c, A, x) = (mul!(c, A, x); c)
+@noinline rule_fill!(caches::Tuple, i, ops::Tuple) = rule_apply!(caches[i], ops...)
+rule_loss_split(x, A, c) = rule_sq(rule_fill!((c,), 1, (A, x)))
+
+function sparse_rule_gradient!(dx, dc, loss, x, A, c)
+    fill!(dx, 0)
+    fill!(dc, 0)
+    autodiff(Reverse, loss, Active, Duplicated(x, dx), Const(A), Duplicated(c, dc))
+    return dx
+end
+
+@testset "Const sparse matrix in a tuple with active arrays reaches mul!'s rule as Const" begin
+    A = sparse_band(170, 295, 7)
+    A0 = copy(A)
+    x = exp.(0.3 .+ 0.2 .* collect(range(0.0, 1.0; length = 295)))
+    want = 2 .* (A' * (A * x))
+    c = zeros(170)
+    dc = zeros(170)
+    plain = copy(sparse_rule_gradient!(zero(x), dc, rule_loss_plain, x, A, c))
+    @test plain ≈ want rtol = 1.0e-12
+    for loss in (rule_loss_tuple, rule_loss_split)
+        dx = zero(x)
+        @test sparse_rule_gradient!(dx, dc, loss, x, A, c) == plain
+        @test A == A0
+        # No zero-filled copy of the matrix and no derivative for it: the gradient
+        # allocates what the plain call does.
+        grad() = sparse_rule_gradient!(dx, dc, loss, x, A, c)
+        plain_grad() = sparse_rule_gradient!(dx, dc, rule_loss_plain, x, A, c)
+        grad()
+        plain_grad()
+        @test minimum(_ -> @allocated(grad()), 1:3) <= minimum(_ -> @allocated(plain_grad()), 1:3) + 64
+    end
+
+    # Forward mode differentiates `mul!` itself rather than calling the rule; the
+    # tuple shapes still give the same derivative.
+    seed = [cos(i) for i in eachindex(x)]
+    want_fwd = dot(2 .* (A * x), A * seed)
+    for loss in (rule_loss_plain, rule_loss_tuple, rule_loss_split)
+        @test autodiff(Forward, loss, Duplicated(x, seed), Const(A), Duplicated(c, dc))[1] ≈ want_fwd rtol = 1.0e-12
+    end
+    @test A == A0
+end
+
+# A user rule on an immutable that holds an array and a number. It records the
+# annotation it receives.
+struct Scaled
+    v::Vector{Float64}
+    s::Float64
+end
+@noinline function scaled_axpy!(out::Vector{Float64}, h::Scaled)
+    @inbounds for i in eachindex(out, h.v)
+        out[i] += h.s * h.v[i]
+    end
+    return nothing
+end
+
+const SCALED_SEEN = Type[]
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, func::Const{typeof(scaled_axpy!)}, ::Type{<:Const},
+        out::Duplicated, h::Annotation{Scaled},
+    )
+    push!(SCALED_SEEN, typeof(h))
+    func.val(out.val, h.val)
+    return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, func::Const{typeof(scaled_axpy!)}, ::Type{<:Const}, tape,
+        out::Duplicated, h::Annotation{Scaled},
+    )
+    if h isa MixedDuplicated
+        d = h.dval[]
+        d.v .+= h.val.s .* out.dval
+        h.dval[] = Scaled(d.v, d.s + dot(h.val.v, out.dval))
+    elseif h isa Duplicated
+        h.dval.v .+= h.val.s .* out.dval
+    end
+    return (nothing, nothing)
+end
+
+@noinline scaled_step!(args::Tuple) = (scaled_axpy!(args[1], args[2]); args[1])
+function scaled_dot(out, x)
+    s = 0.0
+    @inbounds for i in eachindex(out, x)
+        s += out[i] * x[i]
+    end
+    return s
+end
+
+# `v` constant and a literal scale: every byte of `Scaled` is constant data.
+scaled_const(x, v, out) = scaled_dot(scaled_step!((out, Scaled(v, 2.0))), x)
+# An active scale beside the constant array.
+scaled_active_s(x, s, v, out) = scaled_dot(scaled_step!((out, Scaled(v, s))), x)
+# An active array.
+scaled_active_v(x, v, out) = scaled_dot(scaled_step!((out, Scaled(v, 2.0))), x)
+# A constant or an active array, picked at run time.
+scaled_picked(x, pick, v, w, out) = scaled_dot(scaled_step!((out, Scaled(pick ? v : w, 2.0))), x)
+
+@testset "A rule receives an immutable of constant data beside active arrays as Const" begin
+    n = 64
+    x = [sin(i) for i in 1:n]
+    v = [cos(3i) for i in 1:n]
+    w = [sin(5i) / 2 for i in 1:n]
+    v0 = copy(v)
+    out = zeros(n)
+    dout = zeros(n)
+    dx = zero(x)
+
+    empty!(SCALED_SEEN)
+    fill!(out, 0)
+    fill!(dout, 0)
+    autodiff(Reverse, scaled_const, Active, Duplicated(x, dx), Const(v), Duplicated(out, dout))
+    @test SCALED_SEEN == [Const{Scaled}]
+    @test dx ≈ 2 .* v
+    @test v == v0
+    run_const() = (fill!(out, 0); fill!(dout, 0); fill!(dx, 0); autodiff(Reverse, scaled_const, Active, Duplicated(x, dx), Const(v), Duplicated(out, dout)))
+    run_const()
+    # No zero-filled copy of `v`.
+    @test minimum(_ -> @allocated(run_const()), 1:3) < sizeof(v) ÷ 4
+
+    # An active number in the bytes the rule reads: the argument keeps its shadow, and
+    # the number's derivative arrives.
+    empty!(SCALED_SEEN)
+    fill!(out, 0)
+    fill!(dout, 0)
+    fill!(dx, 0)
+    _, ds, _, _ = autodiff(Reverse, scaled_active_s, Active, Duplicated(x, dx), Active(1.5), Const(v), Duplicated(out, dout))[1]
+    @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
+    @test ds ≈ dot(v, x)
+    @test dx ≈ 1.5 .* v
+
+    # An active array in those bytes.
+    empty!(SCALED_SEEN)
+    fill!(out, 0)
+    fill!(dout, 0)
+    fill!(dx, 0)
+    dv = zero(v)
+    autodiff(Reverse, scaled_active_v, Active, Duplicated(x, dx), Duplicated(v, dv), Duplicated(out, dout))
+    @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
+    @test dv ≈ 2 .* x
+    @test dx ≈ 2 .* v
+
+    # A merge of constant and active arrays in those bytes.
+    for pick in (true, false)
+        empty!(SCALED_SEEN)
+        fill!(out, 0)
+        fill!(dout, 0)
+        fill!(dx, 0)
+        dw = zero(w)
+        autodiff(Reverse, scaled_picked, Active, Duplicated(x, dx), Const(pick), Const(v), Duplicated(w, dw), Duplicated(out, dout))
+        @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
+        @test dx ≈ 2 .* (pick ? v : w)
+        @test dw ≈ (pick ? zero(w) : 2 .* x)
+    end
+    @test v == v0
+end

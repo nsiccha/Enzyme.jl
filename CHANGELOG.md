@@ -7,6 +7,26 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A custom rule that takes an immutable holding `Const` arrays, such as Enzyme's own
+  rule for `mul!(C, A::SparseMatrixCSC, B)`, now receives it as `Const` when the
+  immutable sits inline in a tuple beside active arrays, as it does when passed on its
+  own. Julia passes such an argument to the rule by reference: a pointer into the
+  tuple's stack slot, `nocapture` `readonly`, with the argument's size
+  (`enzyme_pointee_size`). The constant-field proof took that call for an escape of the
+  whole slot. So every `Const` array stored into the slot got a zero-filled copy
+  (`make_zero`) as its shadow, and the rule received `Duplicated` and computed a
+  derivative into the copy that nobody reads. The proof now takes the call as a read of
+  the argument's bytes. When every one of them holds constant data, it tags the call
+  (`enzymejl_constant_rule_args`) and the rule receives that argument as `Const`; a
+  callee carrying the tag is not shared with other derivatives. A field holding active
+  data, or a merge of constant and active data, keeps its shadow, and the rule then
+  receives the argument with one. For a `Const` 170 x 295 band `SparseMatrixCSC` put in
+  one tuple with a `Duplicated` buffer and passed to a non-inlined step that calls
+  `mul!`, a static Reverse gradient took 15.7 us and 38,656 bytes on Julia 1.10.12. It
+  now takes 1.0 us and allocates nothing, as with plain arguments, and gives the same
+  gradient. When later writes may reach the matrix, the rule's `overwritten` flag for it
+  stays set and `augmented_primal` still copies it, as for a plain `Const` argument.
+  Repair `constant_rule_arguments`; the test is `test/constant_rule_arguments.jl`.
 - libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
   ConcreteType::orIn`) when a `getelementptr` whose index takes several constant values,
   such as a `phi` of `0` and `1`, reaches offsets that put different types at one place of
