@@ -1,3 +1,3 @@
 summary = "Reverse preserves immutable values passed to a callee when the caller reuses their storage: Julia's function-local jtbaa_const tag cannot prove disjointness from later caller writes"
-libenzyme_build = "785381648cf8ef103b04c9afefbeb6f5af0f3831"
+libenzyme_build = "f54bb665072b327928cd7378821a1c93b547fbed"
 tests = ["test/function_local_read_tags.jl"]

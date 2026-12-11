@@ -16,7 +16,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   This repairs wrong gradients through three-element `SVector` recurrences with
   non-inlined helper calls. Ordinary C/C++ tagged-argument rereads are unchanged.
 
-  libEnzyme build `78538164` is `aab4671e` plus the fix.
+  libEnzyme build `f54bb665` is `6029aad9`, the native dogfood line, plus the fix.
   Repair `immutable_argument_cache`.
 
 - libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
