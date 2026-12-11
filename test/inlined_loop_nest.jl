@@ -345,19 +345,19 @@ end
     x = [0.3, -1.1, 0.8, 1.7, -0.4]
     w = [cos(0.9i) for i in 1:(length(x) + 1)]
     n = length(x)
-    # On Julia 1.10 under default bounds checking, Reverse loses the gradient of the
-    # elements written before a `push!` with every build, without the fold too (Enzyme
-    # todo `0mtt8gj`). The primal checks the fold.
-    pushed_broken = VERSION < v"1.11-" && Base.JLOptions().check_bounds != 1
-    for (f, value, grad, broken) in (
-            (ilnest_pushed, sum(w[1:n] .* x .^ 2) + w[n + 1] * x[1], 2 .* w[1:n] .* x .+ [w[n + 1]; zeros(n - 1)], pushed_broken),
-            (ilnest_shrunk, sum(w[1:(n - 1)] .* x[1:(n - 1)] .^ 2), [2 .* w[1:(n - 1)] .* x[1:(n - 1)]; 0.0], false),
-            (ilnest_handed_on, sum(w[1:n] .* x .^ 2) + 2 * w[n + 1], 2 .* w[1:n] .* x, false),
+    # On Julia 1.10 under default bounds checking, Reverse lost the gradient of the
+    # elements written before a `push!` (Enzyme todo `0mtt8gj`) until the grow storage
+    # repair (`array_grow_storage_adjoints`, dogfood merge `d3a12c16`). The primal checks
+    # the fold.
+    for (f, value, grad) in (
+            (ilnest_pushed, sum(w[1:n] .* x .^ 2) + w[n + 1] * x[1], 2 .* w[1:n] .* x .+ [w[n + 1]; zeros(n - 1)]),
+            (ilnest_shrunk, sum(w[1:(n - 1)] .* x[1:(n - 1)] .^ 2), [2 .* w[1:(n - 1)] .* x[1:(n - 1)]; 0.0]),
+            (ilnest_handed_on, sum(w[1:n] .* x .^ 2) + 2 * w[n + 1], 2 .* w[1:n] .* x),
         )
         dx = zero(x)
         _, primal = autodiff(ReverseWithPrimal, Const(f), Active, Duplicated(x, dx), Const(w))
         @test primal ≈ value
-        @test dx ≈ grad broken = broken
+        @test dx ≈ grad
     end
     box = Ref{Vector{Float64}}()
     dx = zero(x)
