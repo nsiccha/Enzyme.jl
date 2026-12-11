@@ -1,3 +1,3 @@
 summary = "exp10 of a Float32, and of a ComplexF32, differentiates in Forward and Reverse on Julia 1.10 (LLVM before 18), where libEnzyme had a derivative rule for exp10 but not for exp10f and differentiating Base's bit-level implementation instead raised IllegalTypeAnalysisException"
-libenzyme_build = "6ce790565c740dda3c5a0298b5cb1b6fa0e61007"
+libenzyme_build = "ccf38e61c2f00962027f41e48661a64c7199fe66"
 tests = ["test/exp10_single_precision.jl"]

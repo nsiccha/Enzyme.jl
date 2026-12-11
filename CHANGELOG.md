@@ -19,7 +19,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Julia 1.12 and 1.13, whose LLVM maps `exp10f` to `llvm.exp10`, were not affected; nor were
   `exp`, `exp2` or `exp10` of a `Float64`.
 
-  libEnzyme build `6ce79056` is `6029aad9`, the native dogfood tip, plus the fix.
+  libEnzyme build `ccf38e61` is `f54bb665` plus the fix.
   Repair `exp10_single_precision`.
 - libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
   ConcreteType::orIn`) when a `getelementptr` whose index takes several constant values,
