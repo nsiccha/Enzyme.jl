@@ -6,14 +6,6 @@ lazy = true
     sha256 = "a110045c7d4ecf8384215f0c3a84d621c14dac7644c24cd3ac5a2601c1fdce6f"
     url = "https://github.com/nsiccha/Enzyme/releases/download/dogfood-785381648cf8ef103b04c9afefbeb6f5af0f3831/libenzyme-785381648cf8ef103b04c9afefbeb6f5af0f3831-llvm15-x86_64-linux-gnu.tar.gz"
 
-[libenzyme-785381648cf8ef103b04c9afefbeb6f5af0f3831-llvm18-x86_64-linux-gnu]
-git-tree-sha1 = "1b5141e91c991b664f72eea75274daa07519b39b"
-lazy = true
-
-    [[libenzyme-785381648cf8ef103b04c9afefbeb6f5af0f3831-llvm18-x86_64-linux-gnu.download]]
-    sha256 = "79332a4f6057884a2c07129279968c62a08c3fa1e91d9e3b84095e5cffab0f7e"
-    url = "https://github.com/nsiccha/Enzyme/releases/download/dogfood-785381648cf8ef103b04c9afefbeb6f5af0f3831/libenzyme-785381648cf8ef103b04c9afefbeb6f5af0f3831-llvm18-x86_64-linux-gnu.tar.gz"
-
 [libenzyme-785381648cf8ef103b04c9afefbeb6f5af0f3831-llvm20-x86_64-linux-gnu]
 git-tree-sha1 = "4ebe0d57564539c2c9660451e6a70e67510c14fe"
 lazy = true
