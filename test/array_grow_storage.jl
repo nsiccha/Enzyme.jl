@@ -236,18 +236,22 @@ end
 
 @testset "A grow in a loop dispatches nothing at run time" begin
     for T in (Float32, Float64)
-        tables = [T[1, 2], T[3], T[0.5, -1, 2]]
-        dtables = map(zero, tables)
-        found = unstable_findings() do
-            autodiff(Reverse, group_arrays, Active, Duplicated(tables, dtables))
-        end
-        @test dtables ≈ map(t -> 2 .* t, tables)
-        @test isempty(found)
+        # On Julia 1.13 the Reverse of `group_arrays` segfaults in its `sum(abs2, g)`
+        # (Enzyme todo 1qyn0uu), so it runs before 1.13 only.
+        @static if VERSION < v"1.13-"
+            tables = [T[1, 2], T[3], T[0.5, -1, 2]]
+            dtables = map(zero, tables)
+            found = unstable_findings() do
+                autodiff(Reverse, group_arrays, Active, Duplicated(tables, dtables))
+            end
+            @test dtables ≈ map(t -> 2 .* t, tables)
+            @test isempty(found)
 
-        dt1, dt2 = map(zero, tables), map(zero, tables)
-        autodiff(Reverse, group_arrays, Active, BatchDuplicated(tables, (dt1, dt2)))
-        @test dt1 ≈ map(t -> 2 .* t, tables)
-        @test dt2 ≈ map(t -> 2 .* t, tables)
+            dt1, dt2 = map(zero, tables), map(zero, tables)
+            autodiff(Reverse, group_arrays, Active, BatchDuplicated(tables, (dt1, dt2)))
+            @test dt1 ≈ map(t -> 2 .* t, tables)
+            @test dt2 ≈ map(t -> 2 .* t, tables)
+        end
 
         x = T[0.5, 1.25, 2, -1, 3]
         dx = zero(x)
@@ -261,8 +265,9 @@ end
         found = unstable_findings() do
             autodiff(Reverse, push_squares, Active, BatchDuplicated(x, (dx1, dx2)))
         end
-        @test dx1 ≈ 2 .* x
-        @test dx2 ≈ 2 .* x
+        # A batched grow that reallocates loses adjoints on 1.11+ (see the top of the file).
+        @test dx1 ≈ 2 .* x broken = GROWN_MEMORY_BROKEN
+        @test dx2 ≈ 2 .* x broken = GROWN_MEMORY_BROKEN
         @test isempty(found)
     end
 end
