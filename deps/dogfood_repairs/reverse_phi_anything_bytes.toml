@@ -1,0 +1,3 @@
+summary = "The reverse pass of a phi whose type leaves some bytes Anything (a constant beside typed fields, such as the literal start of the inner range a flattened comprehension's collect carries from one outer step to the next, or a C/C++ record's tag read with its padding) counts those bytes as no float, so Reverse no longer stops with Cannot deduce type of phi"
+libenzyme_build = "36e4c343459c71e612bac89c759b1e91bc26bd79"
+tests = ["test/flatten_collect.jl"]

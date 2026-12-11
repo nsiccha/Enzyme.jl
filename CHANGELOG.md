@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through `collect` of a comprehension with two `for` clauses whose inner range
+  starts at a literal, such as `sum([u[i] * u[j] for i in 1:n for j in 1:i])` or its typed
+  form `Float64[...]`, no longer stops with `EnzymeNoTypeError` ("Cannot deduce type of
+  phi") on Julia 1.10. Such a `collect` carries the inner generator from one outer step to
+  the next as one record, `{ { i64, {} addrspace(10)* }, [2 x i64] }`: the closure over
+  `i` and the captured array, then the inner range. Type analysis types the range's
+  literal start `Anything`, and the reverse pass counted a byte typed `Anything` as a
+  possible float, found no float type, and stopped. The fix is native commit `36e4c343`
+  (`TypeResults::anyFloat` tested `Integer` twice where the second test was meant for
+  `Anything`; upstream EnzymeAD/Enzyme#3851, open, changes the same line), the second part
+  of the padding-lane repair for C/C++ records. It reaches Julia in libEnzyme build
+  `2011d7dd`, declared since dogfood `96b0c15d`, and every build this line declared after
+  it carries it too, `53a4fcd8` included. Dogfood `8d569e33` with build `9b12ed29` still
+  raised the error. `Enzyme.has_dogfood_repair(:reverse_phi_anything_bytes)` reports the
+  fix, and `test/flatten_collect.jl` checks the untyped, typed and run-time-length forms
+  against the same terms written as a filtered product.
+
 - libEnzyme's type analysis no longer aborts the Julia process in `TypeTree::Lookup`
   (`Assertion pair.second == ConcreteType(BaseType::Pointer) || ... failed`) after a type
   conflict that it leaves to its next memory retry step. When a load or store gave its
