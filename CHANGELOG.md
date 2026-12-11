@@ -5,16 +5,6 @@ This file has two parts. The first lists the changes of the `dogfood` line of
 Enzyme release has yet. The second part, from "Enzyme release notes" on, is the changelog
 of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream writes it.
 
-## 0.13.224
-
-- Register well-known Julia values when the JIT is created, including during Enzyme
-  precompilation, so upstream's canonical value names resolve in the compiler workload.
-- Merge upstream through `1c23303b`, including `EnzymeCore.TypeEgal`, rule lookup for
-  signatures with `where` variables, integer load/store type annotations, and Julia 1.14
-  task and return-root support. Preserve the dogfood interpreter and return-buffer repairs.
-- Require the paired EnzymeCore 0.8.30, above registered 0.8.29, so resolving Enzyme
-  alone cannot silently substitute a registered Core without the dogfood changes.
-
 ## Unreleased
 
 - libEnzyme's type analysis no longer aborts the Julia process in `TypeTree::Lookup`
@@ -3327,6 +3317,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `EnzymeRuntimeActivityError`. A member of an active call's result now takes
   the shadow the callee's derivative gave it, a tape member no reverse pass
   reads needs none, and a merge of `true` and `false` is known to be a `Bool`.
+
+## 0.13.224
+
+- Register well-known Julia values when the JIT is created, including during Enzyme
+  precompilation, so upstream's canonical value names resolve in the compiler workload.
+- Merge upstream through `1c23303b`, including `EnzymeCore.TypeEgal`, rule lookup for
+  signatures with `where` variables, integer load/store type annotations, and Julia 1.14
+  task and return-root support. Preserve the dogfood interpreter and return-buffer repairs.
+- Require the paired EnzymeCore 0.8.30, above registered 0.8.29, so resolving Enzyme
+  alone cannot silently substitute a registered Core without the dogfood changes.
 
 ## 0.13.223
 
