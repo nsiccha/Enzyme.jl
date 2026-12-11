@@ -1777,14 +1777,10 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
 
     julia_activity_rule(llvmfn, method_table)
     if has_custom_rule
-        handleCustom(
-            state,
-            custom,
-            k_name,
-            llvmfn,
-            "enzyme_custom",
-            LLVM.Attribute[StringAttribute(PRESERVEPRIMAL_ATTR_KIND, "*")],
-        )
+        attrs = LLVM.Attribute[StringAttribute(PRESERVEPRIMAL_ATTR_KIND, "*")]
+        writes = rule_writes_attribute(llvmfn, mi, rettype, world)
+        writes === nothing || push!(attrs, StringAttribute("enzymejl_rule_writes", writes))
+        handleCustom(state, custom, k_name, llvmfn, "enzyme_custom", attrs)
         return
     else
         strip_custom_rule_attrs!(llvmfn)

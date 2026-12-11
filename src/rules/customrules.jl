@@ -515,6 +515,52 @@ end
 # to is such memory too, wherever the operand points. A flag cleared that way holds only
 # for such calls, so it marks the derivative as one that needs the check
 # (`record_const_origin_reliance!`).
+"""
+    rule_primal_writes(specTypes::Type)::Union{Nothing, Tuple{Vararg{Int}}}
+
+The positions in `specTypes` (the function itself is 1) of the arguments that a call of a
+method with a custom rule writes through, when they are all it writes outside memory it
+creates; `nothing` when that is not known. Each such argument must be an `Array` of plain
+values: libEnzyme then takes a later call of the method for a write of differentiable data
+alone when activity analysis holds each of them active (`enzymejl_rule_writes`,
+`rule_writes_attribute`), so a custom rule called before it keeps its `overwritten` flag clear
+for a `Const` argument under `enzyme_const_args_disjoint`. Without the declaration libEnzyme
+does not read the code of a function whose derivative a rule replaces, and takes the call to
+write anything. Enzyme declares it beside its own rules (`internal_rules/linalg.jl`).
+"""
+rule_primal_writes(@nospecialize(specTypes::Type)) = nothing
+
+# The value of `enzymejl_rule_writes` for `llvmfn`, a method with a custom rule: the LLVM
+# parameter indices (from 0) of the arguments `rule_primal_writes` declares, or `nothing`.
+# Only an `Array` of plain values passed as a pointer to the object qualifies: its element
+# storage is the only memory written through it, and activity analysis holds that storage
+# active exactly when it holds the array active. A method returning through an `sret` or
+# return-roots argument also writes there, and declares nothing.
+function rule_writes_attribute(
+        llvmfn::LLVM.Function, mi::Core.MethodInstance, @nospecialize(rettype::Type), world::UInt,
+    )::Union{Nothing, String}
+    positions = rule_primal_writes(mi.specTypes)
+    positions === nothing && return nothing
+    _, sret, returnRoots = get_return_info(rettype)
+    (sret === nothing && returnRoots === nothing) || return nothing
+    _, parmsRemoved = removed_ret_parms(llvmfn)
+    isempty(parmsRemoved) || return nothing
+    jlargs = classify_arguments(
+        mi.specTypes, LLVM.function_type(llvmfn), false, false, has_swiftself(llvmfn),
+        parmsRemoved, mi, world,
+    )
+    params = Int[]
+    for arg in jlargs
+        arg.arg_i in positions || continue
+        arg.rooted_typ === nothing || return nothing
+        arg.cc == GPUCompiler.MUT_REF || return nothing
+        (arg.typ <: Array && isbitstype(eltype(arg.typ))) || return nothing
+        push!(params, arg.codegen.i - 1)
+    end
+    length(params) == length(positions) || return nothing
+    return join(params, ",")
+end
+
 function rule_argument_overwritten(
         arg, uncacheable::Vector{UInt8}, split_roots::Bool, writes::SubsequentWrites,
         constant_origin::Union{Nothing, Vector{UInt8}}, orig::LLVM.CallInst, mod::LLVM.Module,

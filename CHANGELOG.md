@@ -39,16 +39,27 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   stays clear too, since what it refers to is reached from `Const` arguments alone. The
   ReactiveKernels program of snag `const-data-in-an-50d406de` takes 2.92 us and 0 B per
   gradient (20.10 us and 66,960 B before both repairs, 4.81 us and 21,824 B with
-  `constant_rule_arguments` alone), and the snag's tuple shape 1.08 us and 0 B. Two
-  products in a loop still copy the matrix once: the second call of the rule may write
-  what the first one read.
+  `constant_rule_arguments` alone), and the snag's tuple shape 1.08 us and 0 B.
+
+  The same product run again later, as in a loop, copied the matrix on every call but
+  the last: libEnzyme does not read the code of a function whose derivative a rule
+  replaces, so the next call of `mul!` could have written anything. Enzyme now declares
+  that SparseArrays' `mul!(C, A, B, α, β)` with a sparse `A` writes only the elements of
+  `C` (`Enzyme.Compiler.rule_primal_writes`, set on the function as
+  `enzymejl_rule_writes` for an `Array` of plain values), and libEnzyme takes such a call,
+  also inside a `@noinline` step, for a write of differentiable data alone when activity
+  analysis holds `C` active. A loop that runs the snag's tuple step twice takes 2.16 us
+  and 0 B per gradient, against 4.97 us and 21,824 B (Julia 1.10.12, a loaded host).
+  A rule that declares nothing, a later product into memory reached from a `Const`
+  argument, and a `C` that is a view keep the copy.
 
   The snag's plain shape takes 1.01 us and 0 B per gradient, against 1.83 us and
   21,824 B, with the same gradient. Split mode, `autodiff_thunk` and runtime activity
   keep the copy, as does a later write into the matrix through a pointer loaded from a
-  tuple that also holds an active array. libEnzyme build `39b678a6` is `67292cb8` plus
-  the two entry points and the property; the existing entry points and libEnzyme's own
-  caching are unchanged. Repair `const_origin_rule_arguments`.
+  tuple that also holds an active array. libEnzyme build `006dc2ac` is `67292cb8` plus
+  the two entry points, the property and the declared writes; the existing entry points
+  are unchanged, and libEnzyme's own caching changes only for a call that declares what
+  it writes. Repair `const_origin_rule_arguments`.
 - A custom rule that takes an immutable holding `Const` arrays, such as Enzyme's own
   rule for `mul!(C, A::SparseMatrixCSC, B)`, now receives it as `Const` when the
   immutable sits inline in a tuple beside active arrays, as it does when passed on its

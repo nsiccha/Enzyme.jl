@@ -15,6 +15,8 @@ struct RAWeights
 end
 
 const RA_FLAGS = Ref{Any}(nothing)
+# The flags of every call, for code that calls the rule more than once.
+const RA_ALL_FLAGS = Any[]
 
 # y .= g.w .* g.s .* x
 @noinline function ra_scale!(y::Vector{Float64}, g::RAWeights, x::Vector{Float64})
@@ -28,6 +30,7 @@ function EnzymeRules.augmented_primal(
         config, ::Const{typeof(ra_scale!)}, ::Type{<:Const}, y::Duplicated, g::Const, x::Duplicated,
     )
     RA_FLAGS[] = EnzymeRules.overwritten(config)
+    push!(RA_ALL_FLAGS, EnzymeRules.overwritten(config))
     ra_scale!(y.val, g.val, x.val)
     saved = EnzymeRules.overwritten(config)[3] ? RAWeights(copy(g.val.w), copy(g.val.s)) : nothing
     return EnzymeRules.AugmentedReturn(nothing, nothing, saved)
@@ -374,7 +377,11 @@ end
 
     @testset "two products in a loop" begin
         # d/dx of sum((3 (w s x + 0.1))^2)
+        empty!(RA_ALL_FLAGS)
         @test ra_gradient(ra_tuple_loop_loss, x, RAWeights(copy(w), copy(s))) ≈ 9 .* reference
+        # This rule declares nothing about what its primal writes (`rule_primal_writes`), so
+        # for the first product its call in the next iteration may write the struct's arrays.
+        @test any(flags -> flags[3], RA_ALL_FLAGS)
     end
 
     @testset "sparse mul!" begin
@@ -385,5 +392,112 @@ end
         @test dx ≈ A' * (2 .* (A * x60 .+ 0.1))
         ra_sparse_tuple_gradient!(dx, x60, A, c1, c2, d1, d2)
         @test (@allocated ra_sparse_tuple_gradient!(dx, x60, A, c1, c2, d1, d2)) == 0
+    end
+end
+
+# Enzyme's sparse `mul!` rule run again later in the gradient, as in a loop. SparseArrays'
+# `mul!(C, A, B, α, β)` writes only the elements of `C` (`rule_primal_writes`), so a later
+# product into an active array cannot overwrite the `Const` matrix an earlier one read.
+@noinline function ra_sparse_loop!(c1, c2, A, x)
+    fill!(c2, 0.0)
+    for k in 1:2
+        ra_apply!(c1, A, x)
+        @inbounds for i in eachindex(c1, c2)
+            c2[i] += k * (c1[i] + 0.1)
+        end
+    end
+    return nothing
+end
+
+ra_sparse_loop_loss(x, A, c1, c2) = (ra_sparse_loop!(c1, c2, A, x); ra_sq(c2))
+
+@noinline ra_sparse_tuple_loop!(caches::Tuple, ops::Tuple) = (ra_sparse_loop!(caches..., ops...); nothing)
+ra_sparse_tuple_loop_loss(x, A, c1, c2) = (ra_sparse_tuple_loop!((c1, c2), (A, x)); ra_sq(c2))
+
+function ra_sparse_loop_gradient!(f, dx, x, A, c1, c2, d1, d2)
+    fill!(dx, 0.0)
+    fill!(d1, 0.0)
+    fill!(d2, 0.0)
+    Enzyme.autodiff(Reverse, f, Active, Duplicated(x, dx), Const(A), Duplicated(c1, d1), Duplicated(c2, d2))
+    return nothing
+end
+
+# The second product writes the matrix's own values, through `A.nzval`, which activity
+# analysis holds constant: the first product's rule must keep its copy of `A`.
+@noinline function ra_sparse_overwrite!(c1, c2, A, B, x)
+    ra_apply!(c1, A, x)
+    @inbounds for i in eachindex(c1, c2)
+        c2[i] = c1[i] + 0.1
+    end
+    ra_apply!(A.nzval, B, x)
+    return nothing
+end
+
+ra_sparse_overwrite_loss(x, A, B, c1, c2) = (ra_sparse_overwrite!(c1, c2, A, B, x); ra_sq(c2))
+
+# The same through a merge of the matrix's values with an active buffer.
+@noinline function ra_sparse_overwrite_merge!(c1, c2, c3, A, B, x, flag)
+    ra_apply!(c1, A, x)
+    @inbounds for i in eachindex(c1, c2)
+        c2[i] = c1[i] + 0.1
+    end
+    ra_apply!(flag ? A.nzval : c3, B, x)
+    return nothing
+end
+
+ra_sparse_overwrite_merge_loss(x, A, B, c1, c2, c3, flag) =
+    (ra_sparse_overwrite_merge!(c1, c2, c3, A, B, x, flag); ra_sq(c2))
+
+@testset "Sparse mul! with a Const matrix run again later" begin
+    A = sparse([k <= d < k + 7 ? 1.0 + 0.01 * k : 0.0 for k in 1:40, d in 1:60])
+    x = collect(range(0.1, 1.0; length = 60))
+    # d/dx of sum((3 (A x + 0.1))^2)
+    reference = 9 .* (A' * (2 .* (A * x .+ 0.1)))
+    @test Enzyme.Compiler.rule_primal_writes(
+        Tuple{typeof(mul!), Vector{Float64}, SparseMatrixCSC{Float64, Int}, Vector{Float64}, Bool, Bool},
+    ) == (2,)
+
+    # Twice as many stored values, the same shape.
+    A2 = sparse([k <= d < k + 14 ? 1.0 + 0.01 * k : 0.0 for k in 1:40, d in 1:60])
+    @testset "$(nameof(f))" for f in (ra_sparse_loop_loss, ra_sparse_tuple_loop_loss)
+        c1, c2, d1, d2, dx = zeros(40), zeros(40), zeros(40), zeros(40), zero(x)
+        ra_sparse_loop_gradient!(f, dx, x, A, c1, c2, d1, d2)
+        @test dx ≈ reference
+        ra_sparse_loop_gradient!(f, dx, x, A, c1, c2, d1, d2)
+        ra_sparse_loop_gradient!(f, dx, x, A2, c1, c2, d1, d2)
+        @test dx ≈ 9 .* (A2' * (2 .* (A2 * x .+ 0.1)))
+        # No copy of the matrix in either product: what a gradient allocates (the loop's own
+        # tape) does not grow with the matrix.
+        small = @allocated ra_sparse_loop_gradient!(f, dx, x, A, c1, c2, d1, d2)
+        large = @allocated ra_sparse_loop_gradient!(f, dx, x, A2, c1, c2, d1, d2)
+        @test small == large
+        @test small < sizeof(A.nzval)
+    end
+
+    nz = nnz(A)
+    B = sparse([k <= d < k + 3 ? 0.5 : 0.0 for k in 1:nz, d in 1:60])
+    # Before the second product overwrites them, the gradient reads the matrix's values.
+    expected = A' * (2 .* (A * x .+ 0.1))
+
+    @testset "the second product writes the matrix's values" begin
+        A2 = copy(A)
+        c1, c2, d1, d2, dx = zeros(40), zeros(40), zeros(40), zeros(40), zero(x)
+        Enzyme.autodiff(
+            Reverse, ra_sparse_overwrite_loss, Active, Duplicated(x, dx), Const(A2), Const(B),
+            Duplicated(c1, d1), Duplicated(c2, d2),
+        )
+        @test A2.nzval ≈ B * x
+        @test dx ≈ expected
+    end
+
+    @testset "the second product writes the matrix's values through a merge" begin
+        A2 = copy(A)
+        c1, c2, c3, d1, d2, d3, dx = zeros(40), zeros(40), zeros(nz), zeros(40), zeros(40), zeros(nz), zero(x)
+        Enzyme.autodiff(
+            Reverse, ra_sparse_overwrite_merge_loss, Active, Duplicated(x, dx), Const(A2), Const(B),
+            Duplicated(c1, d1), Duplicated(c2, d2), Duplicated(c3, d3), Const(true),
+        )
+        @test A2.nzval ≈ B * x
+        @test dx ≈ expected
     end
 end
