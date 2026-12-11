@@ -7,6 +7,31 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.13, a static Reverse gradient through Enzyme's rule for
+  `mul!(C, A::SparseMatrixCSC, B)`, with a `Const` matrix put in one tuple with active
+  arrays, no longer writes the matrix's derivative into the `Const` matrix. The gradient
+  came out 26.6 times too large for a 170 x 295 band matrix, and the matrix's stored
+  entries, all 1.0 before, grew with every call. Julia 1.12+ passes such an argument to
+  the rule in two operands, its data and an array of its inline roots (its array
+  pointers), and Julia 1.13 passes a pointer into the tuple's own roots, which also hold
+  the active arrays, where 1.12 passes a copy. The constant-field proof showed the
+  matrix's arrays constant through that roots array and kept them as their own shadow,
+  but the rule's argument setup read the proof's tag only at the data operand, so libEnzyme
+  found the roots active and the rule received `Duplicated` with the primal arrays as the
+  shadow. The tag at the roots operand now gives the rule the whole argument as `Const`.
+  The proof takes the roots array as a read only when the argument's other fields can
+  hold no derivative, as the integer sizes of a `SparseMatrixCSC` cannot. A `Const` array
+  beside an active number in such an immutable, which on Julia 1.13 also received the
+  array itself as its shadow and gave a wrong derivative for the number, again gets a
+  shadow apart from the array, as before `constant_rule_arguments`. The same tag lets a
+  `Forward` custom rule on Julia 1.13 receive a `Const` immutable of integers and an
+  array, passed through varargs beside an active number, as `Const` without runtime
+  activity, where it raised `EnzymeRuntimeActivityError` (`test/rules/rules.jl`,
+  "Rooted constant with active non-rooted arg"); Julia 1.12 still needs runtime
+  activity there. Julia 1.10 and 1.11 pass no argument in two operands and are
+  unchanged.
+  Repair `constant_rule_split_arguments`; the tests are `test/constant_rule_arguments.jl`
+  and `test/rules/rules.jl`.
 - Reverse again preserves the correct immutable value at each call when a loop
   constructs successive values in the same stack storage. The tagged-argument
   reread optimization treated Julia's `jtbaa_const` load tag as proof that a
