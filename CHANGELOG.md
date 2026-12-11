@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse mode no longer crashes with a segmentation fault in the first derivative of a
+  function that is not inlined into a loop and calls a function returning an array and
+  an active number, such as `Tuple{Vector{Float64}, Float64}`. The caller's buffer for
+  that record is moved to the garbage-collected heap, and libEnzyme creates its shadow in
+  the reverse pass only. In the forward pass the shadow is libEnzyme's undefined value,
+  `nothing`, which the augmented call receives as the buffer of its shadow return.
+  `fix_decayaddr!` copied that buffer in before the call and back after it: it read
+  sixteen bytes of the system image after `nothing` and ran a write barrier with the
+  first word as the object. Such a call now gets a zeroed buffer of its own, and nothing
+  is copied back. Repair `undefined_shadow_sret`.
 - A custom rule that takes an immutable holding `Const` arrays, such as Enzyme's own
   rule for `mul!(C, A::SparseMatrixCSC, B)`, now receives it as `Const` when the
   immutable sits inline in a tuple beside active arrays, as it does when passed on its

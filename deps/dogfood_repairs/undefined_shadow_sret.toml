@@ -1,0 +1,2 @@
+summary = "Reverse mode survives a non-inlined function in a loop that calls a function returning an array and an active number, such as Tuple{Vector{Float64}, Float64}: the buffer of that record, whose shadow libEnzyme creates only in the reverse pass, is no longer copied in and back through nothing around the augmented call, whose write barrier crashed with a segmentation fault"
+tests = ["test/undefined_shadow_sret.jl"]

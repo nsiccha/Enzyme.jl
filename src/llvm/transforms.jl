@@ -3165,6 +3165,12 @@ function decay_tracked_base(@nospecialize(v::LLVM.Value))
 end
 
 function fix_decayaddr!(mod::LLVM.Module)
+    # The shadow of an allocation that libEnzyme leaves undefined in the forward pass
+    # (`jl_nothing`, see undefined_shadow_stores.jl) is no object. When it is passed as the
+    # `sret` buffer of an augmented call, copying the buffer in and back around the call
+    # reads past `nothing` in the system image, and the write barrier of the copy back
+    # dereferences whatever word lies there as an object. The call gets a zeroed buffer
+    # instead, and nothing is copied back.
     for f in mod.functions
         invalid = LLVM.Instruction[]
         for bb in f.blocks, inst in bb.instructions
@@ -3190,8 +3196,15 @@ function fix_decayaddr!(mod::LLVM.Module)
             end
             push!(invalid, inst)
         end
+        # Read before anything below rewrites or erases an instruction.
+        undefined = isempty(invalid) ? LLVM.Value[] : undefined_shadow_addresses(mod)
+        placeholders = Set{LLVM.Value}()
+        for inst in invalid
+            inst in undefined && push!(placeholders, inst)
+        end
 
         for inst in invalid
+            placeholder = inst in placeholders
             temp = nothing
             # A single user may consume `inst` in more than one operand, and the
             # handlers below rewrite all of them at once. Snapshot the distinct
@@ -3429,6 +3442,13 @@ function fix_decayaddr!(mod::LLVM.Module)
                     nb = IRBuilder()
                     position!(nb, LLVM.at_begin(first(f.blocks)))
                     temp = alloca!(nb, sret_elty)
+                end
+                if placeholder
+                    # No object to copy from or back to (see above).
+                    nb = IRBuilder()
+                    position!(nb, LLVM.before(st))
+                    store!(nb, LLVM.null(sret_elty), temp)
+                    continue
                 end
                 if mayread
                     nb = IRBuilder()
