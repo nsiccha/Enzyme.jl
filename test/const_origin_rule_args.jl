@@ -278,3 +278,112 @@ end
         @test dx2 ≈ 2 .* z .* (z .* x2 .+ 0.1)
     end
 end
+
+# The same shapes with the `Const` struct inline in a tuple beside the active x: the rule
+# receives it as `Const` (repair `constant_rule_arguments`), and what the struct refers to is
+# reached from a `Const` argument alone, which the check before each call covers.
+@noinline function ra_tuple_fill!(caches::Tuple, ops::Tuple)
+    ra_step!(caches[1], ops...)
+    y, z = caches
+    @inbounds for i in eachindex(y, z)
+        z[i] = y[i] + 0.1
+    end
+    return nothing
+end
+
+ra_tuple_loss(x, g, y, z) = (ra_tuple_fill!((y, z), (g, x)); ra_sq(z))
+
+# A write of a number into g.w through the tuple's own field after the product.
+@noinline function ra_tuple_fill_poke!(caches::Tuple, ops::Tuple)
+    ra_step!(caches[1], ops...)
+    @inbounds ops[1].w[1] = 5.0
+    y, z = caches
+    @inbounds for i in eachindex(y, z)
+        z[i] = y[i] + 0.1
+    end
+    return nothing
+end
+
+ra_tuple_loss_poke(x, g, y, z) = (ra_tuple_fill_poke!((y, z), (g, x)); ra_sq(z))
+
+# Two products in a loop: the second call of the rule may write what the first one read.
+@noinline function ra_tuple_loop!(caches::Tuple, ops::Tuple)
+    y, z = caches
+    fill!(z, 0.0)
+    for k in 1:2
+        ra_step!(y, ops...)
+        @inbounds for i in eachindex(y, z)
+            z[i] += k * (y[i] + 0.1)
+        end
+    end
+    return nothing
+end
+
+ra_tuple_loop_loss(x, g, y, z) = (ra_tuple_loop!((y, z), (g, x)); ra_sq(z))
+
+@noinline ra_sparse_tuple_step!(caches::Tuple, ops::Tuple) = (ra_sparse_step!(caches..., ops...); nothing)
+ra_sparse_tuple_loss(x, A, c1, c2) = (ra_sparse_tuple_step!((c1, c2), (A, x)); ra_sq(c2))
+
+@noinline function ra_sparse_tuple_fill!(caches::Tuple, ops::Tuple)
+    ra_apply!(caches[1], ops...)
+    c1, c2 = caches
+    @inbounds for i in eachindex(c1, c2)
+        c2[i] = c1[i] + 0.1
+    end
+    return nothing
+end
+
+ra_sparse_tuple_fill_loss(x, A, c1, c2) = (ra_sparse_tuple_fill!((c1, c2), (A, x)); ra_sq(c2))
+
+function ra_sparse_tuple_gradient!(dx, x, A, c1, c2, d1, d2)
+    fill!(dx, 0.0)
+    fill!(d1, 0.0)
+    fill!(d2, 0.0)
+    Enzyme.autodiff(Reverse, ra_sparse_tuple_fill_loss, Active, Duplicated(x, dx), Const(A), Duplicated(c1, d1), Duplicated(c2, d2))
+    return nothing
+end
+
+@testset "A Const struct inline in a tuple beside an active array" begin
+    n = 8
+    x = collect(range(0.5, 1.5; length = n))
+    w, s = collect(range(1.0, 2.0; length = n)), collect(range(0.3, 0.9; length = n))
+    reference = ra_reference(x, w, s)
+
+    @testset "not overwritten" begin
+        RA_FLAGS[] = nothing
+        @test ra_gradient(ra_tuple_loss, x, RAWeights(copy(w), copy(s))) ≈ reference
+        @test !RA_FLAGS[][3]
+    end
+
+    @testset "overwritten: the Const struct holds the buffer written later" begin
+        y, z, dy, dz, dx = zeros(n), copy(w), zeros(n), zeros(n), zero(x)
+        g = RAWeights(z, copy(s))
+        RA_FLAGS[] = nothing
+        Enzyme.autodiff(Reverse, ra_tuple_loss, Active, Duplicated(x, dx), Const(g), Duplicated(y, dy), Duplicated(z, dz))
+        @test RA_FLAGS[][3]
+        @test dx ≈ reference
+    end
+
+    @testset "overwritten: a later write through the tuple's field" begin
+        g = RAWeights(copy(w), copy(s))
+        RA_FLAGS[] = nothing
+        @test ra_gradient(ra_tuple_loss_poke, x, g) ≈ reference
+        @test RA_FLAGS[][3]
+        @test g.w[1] == 5.0
+    end
+
+    @testset "two products in a loop" begin
+        # d/dx of sum((3 (w s x + 0.1))^2)
+        @test ra_gradient(ra_tuple_loop_loss, x, RAWeights(copy(w), copy(s))) ≈ 9 .* reference
+    end
+
+    @testset "sparse mul!" begin
+        A = sparse([k <= d < k + 7 ? 1.0 + 0.01 * k : 0.0 for k in 1:40, d in 1:60])
+        x60 = collect(range(0.1, 1.0; length = 60))
+        c1, c2, d1, d2, dx = zeros(40), zeros(40), zeros(40), zeros(40), zero(x60)
+        ra_sparse_tuple_gradient!(dx, x60, A, c1, c2, d1, d2)
+        @test dx ≈ A' * (2 .* (A * x60 .+ 0.1))
+        ra_sparse_tuple_gradient!(dx, x60, A, c1, c2, d1, d2)
+        @test (@allocated ra_sparse_tuple_gradient!(dx, x60, A, c1, c2, d1, d2)) == 0
+    end
+end
