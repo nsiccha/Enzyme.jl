@@ -1,0 +1,2 @@
+summary = "Static Reverse on Julia 1.12+: a custom rule (Enzyme's sparse mul! rule included) on an immutable that Julia splits into its data and an array of its inline roots, taken from a tuple beside active arrays, receives a Const SparseMatrixCSC as Const and never writes its derivative into the Const arrays; on Julia 1.13 the rule received the matrix's own arrays as its shadow, corrupting the matrix and the gradient"
+tests = ["test/constant_rule_arguments.jl", "test/rules/rules.jl"]

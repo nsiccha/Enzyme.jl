@@ -14,6 +14,13 @@ using EnzymeCore.EnzymeRules
 # the rule receives the argument as `Const`, as it does when the matrix is passed on its
 # own. A field holding active data, or a merge of constant and active data, keeps its
 # shadow, and the rule then receives the argument with one.
+#
+# Julia 1.12+ passes such an argument in two operands, its data and an array of its
+# inline roots. Julia 1.13 passes a pointer into the tuple's own roots, which also hold
+# the active arrays, where 1.12 passes a copy. There the rule received the matrix as
+# `Duplicated` with the matrix's own arrays as its shadow, and wrote the matrix's
+# derivative into the `Const` matrix: the gradient came out 26.6 times too large and
+# grew with every call (snag julia-1-13-const-b02682c5).
 
 sparse_band(m, n, w) = sparse([k <= d < k + w ? 1.0 : 0.0 for k in 1:m, d in 1:n])
 function rule_sq(y)
@@ -144,6 +151,20 @@ if SCALED_SPLIT
         catch e
             e isa Enzyme.Compiler.CallingConventionMismatchError || rethrow()
             false
+        end
+
+        # A constant array beside an active number: the number's derivative arrives, and
+        # the array's never lands in the array itself. On Julia 1.13 the rule got the
+        # constant array as its own shadow here, so `ds` came out wrong and `v` changed.
+        v0 = copy(v)
+        for _ in 1:2
+            empty!(SCALED_SEEN)
+            dx = zero(x)
+            _, ds, _, _ = autodiff(Reverse, scaled_active_s, Active, Duplicated(x, dx), Active(1.5), Const(v), Duplicated(zeros(8), zeros(8)))[1]
+            @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
+            @test ds ≈ dot(v0, x)
+            @test dx ≈ 1.5 .* v0
+            @test v == v0
         end
     end
 else

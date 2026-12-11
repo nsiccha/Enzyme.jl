@@ -19,8 +19,51 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Julia 1.12 and 1.13, whose LLVM maps `exp10f` to `llvm.exp10`, were not affected; nor were
   `exp`, `exp2` or `exp10` of a `Float64`.
 
-  libEnzyme build `ccf38e61` is `f54bb665` plus the fix.
+  libEnzyme build `ccf38e61` is `f54bb665` plus the fix; the declared build `53a4fcd8`
+  contains it.
   Repair `exp10_single_precision`.
+- libEnzyme's type analysis no longer aborts the Julia process in `TypeTree::Lookup`
+  (`Assertion pair.second == ConcreteType(BaseType::Pointer) || ... failed`) after a type
+  conflict that it leaves to its next memory retry step. When a load or store gave its
+  address a type that conflicts with what the address already had, the query was due to
+  start again at the next step, but the load or store went on to read the type of what
+  the address points to. Where the address held a `Float64`'s type rather than a
+  pointer's, that read aborted. One Julia value of a union type is such an address: a
+  boxed `Float64` on one path and an `Array` on another, whose data pointer, loaded from
+  the same place, takes the `Float64`'s type. Loads, stores, `cmpxchg`, `nvvm` `ldu` and
+  the `__atomic_*` calls now stop there, as the interprocedural calls already did, so the
+  query starts again and, if the conflict remains at the last step, raises
+  `IllegalTypeAnalysisException`. Nothing changes where no conflict is left to a later
+  step.
+
+  libEnzyme build `53a4fcd8` is `ccf38e61`, the native dogfood tip, plus the fix.
+  Repair `deferred_type_conflicts`.
+
+- On Julia 1.13, a static Reverse gradient through Enzyme's rule for
+  `mul!(C, A::SparseMatrixCSC, B)`, with a `Const` matrix put in one tuple with active
+  arrays, no longer writes the matrix's derivative into the `Const` matrix. The gradient
+  came out 26.6 times too large for a 170 x 295 band matrix, and the matrix's stored
+  entries, all 1.0 before, grew with every call. Julia 1.12+ passes such an argument to
+  the rule in two operands, its data and an array of its inline roots (its array
+  pointers), and Julia 1.13 passes a pointer into the tuple's own roots, which also hold
+  the active arrays, where 1.12 passes a copy. The constant-field proof showed the
+  matrix's arrays constant through that roots array and kept them as their own shadow,
+  but the rule's argument setup read the proof's tag only at the data operand, so libEnzyme
+  found the roots active and the rule received `Duplicated` with the primal arrays as the
+  shadow. The tag at the roots operand now gives the rule the whole argument as `Const`.
+  The proof takes the roots array as a read only when the argument's other fields can
+  hold no derivative, as the integer sizes of a `SparseMatrixCSC` cannot. A `Const` array
+  beside an active number in such an immutable, which on Julia 1.13 also received the
+  array itself as its shadow and gave a wrong derivative for the number, again gets a
+  shadow apart from the array, as before `constant_rule_arguments`. The same tag lets a
+  `Forward` custom rule on Julia 1.13 receive a `Const` immutable of integers and an
+  array, passed through varargs beside an active number, as `Const` without runtime
+  activity, where it raised `EnzymeRuntimeActivityError` (`test/rules/rules.jl`,
+  "Rooted constant with active non-rooted arg"); Julia 1.12 still needs runtime
+  activity there. Julia 1.10 and 1.11 pass no argument in two operands and are
+  unchanged.
+  Repair `constant_rule_split_arguments`; the tests are `test/constant_rule_arguments.jl`
+  and `test/rules/rules.jl`.
 - Reverse again preserves the correct immutable value at each call when a loop
   constructs successive values in the same stack storage. The tagged-argument
   reread optimization treated Julia's `jtbaa_const` load tag as proof that a

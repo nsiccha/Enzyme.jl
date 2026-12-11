@@ -81,6 +81,16 @@
 # pointer loaded from a constant field and passed to a custom rule is constant to
 # libEnzyme through the load's tag, so the rule receives it as `Const` too.
 #
+# Julia 1.12+ splits such an argument into two operands: its data, and an array of its
+# inline roots (its pointers). The data operand is never taken as a read. The roots array
+# is taken as one only when the argument's other fields can hold no derivative, as the
+# integer sizes of a `SparseMatrixCSC` cannot: a tag at the roots operand then stands for
+# the whole argument, and the rule receives it as `Const`. Julia 1.13 passes a pointer
+# into the caller's own roots array there, which also holds the active arrays of the
+# tuple, so libEnzyme finds that operand active; without the tag, the rule received the
+# argument as `Duplicated` with the primal arrays as its shadow and wrote its derivative
+# into the `Const` matrix.
+#
 # The tags hold only for the activities of the current compilation;
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
 const CONSTANT_FIELD_STORE = "enzymejl_constant_field"
@@ -508,6 +518,23 @@ function custom_rule_single_operand(f::LLVM.Function, i::Int)::Bool
     return inline_roots_type(ty) == 0
 end
 
+# Whether the parameter `i` of `f` is not the array of inline roots of an argument split
+# in two (Julia 1.12+), or is one of an argument whose other fields, in its data operand,
+# can hold no derivative: then the rule reads every derivative-carrying byte of the
+# argument through the roots array.
+function custom_rule_roots_cover_argument(f::LLVM.Function, i::Int)::Bool
+    for attr in collect(f.parameter_attributes[i])
+        isa(attr, LLVM.StringAttribute) && attr.kind == "enzymejl_rooted_typ" || continue
+        T = Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, attr.value)))
+        (T isa DataType && inline_roots_type(T) != 0) || return false
+        world = enzyme_world()
+        for ty in non_rooted_types(T)
+            active_reg(ty, world) == AnyState || return false
+        end
+    end
+    return true
+end
+
 function call_argument_attributes(call::LLVM.CallInst, i::Int)::Vector{LLVM.Attribute}
     attrs = collect(call.argument_attributes[i])
     callee = call.called_operand
@@ -520,7 +547,8 @@ end
 # Record each by-reference argument of the custom-rule `call` that receives `ptr`,
 # `offset` bytes into `base`, as a read of the argument's bytes, and return true; or
 # return false, and the slot escapes, unless every position receiving `ptr` is a
-# `nocapture` `readonly` argument of known size passed in one operand.
+# `nocapture` `readonly` argument of known size passed in one operand, or the roots array
+# of an argument whose data holds no derivative (`custom_rule_roots_cover_argument`).
 function custom_rule_reference_reads!(cf::ConstantFields, @nospecialize(base::LLVM.Value), call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), offset::Int)::Bool
     callee = call.called_operand
     (custom_rule_callee(callee) && callee != ptr) || return false
@@ -528,6 +556,7 @@ function custom_rule_reference_reads!(cf::ConstantFields, @nospecialize(base::LL
     for (i, arg) in enumerate(call.arguments)
         arg == ptr || continue
         custom_rule_single_operand(callee, i) || return false
+        custom_rule_roots_cover_argument(callee, i) || return false
         attrs = call_argument_attributes(call, i)
         (any(is_nocapture_attr, attrs) && any(is_readonly, attrs)) || return false
         len = nothing

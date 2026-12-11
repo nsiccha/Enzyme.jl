@@ -602,9 +602,18 @@ function enzyme_custom_setup_args(
         # Every byte the rule reads through this by-reference argument holds constant
         # data, such as a `Const` matrix inline in a tuple beside active arrays
         # (`mark_constant_fields!`): the fields keep the primal as their shadow, so the
-        # rule must not read a shadow of them.
-        if constant_rule_argument(orig, arg.codegen.i)
+        # rule must not read a shadow of them. An argument split into its data and an
+        # array of its inline roots is tagged at the roots operand, and only when its
+        # data can hold no derivative (`custom_rule_roots_cover_argument`); libEnzyme
+        # may still find that operand active, as when it points into a tuple's roots
+        # that also hold active arrays (Julia 1.13).
+        constant_arg = if constant_rule_argument(orig, arg.codegen.i)
             @assert inline_roots_type(arg.typ) == 0 "constant rule argument $(arg.typ) has inline roots"
+            true
+        else
+            roots != 0 && constant_rule_argument(orig, arg.codegen.i + 1)
+        end
+        if constant_arg
             activep = API.DFT_CONSTANT
         end
         orig_activep = activep
@@ -614,7 +623,7 @@ function enzyme_custom_setup_args(
 
         if roots != 0
             roots_op = ops[arg.codegen.i + 1]
-            roots_activep = API.EnzymeGradientUtilsGetDiffeType(gutils, roots_op, false)
+            roots_activep = constant_arg ? API.DFT_CONSTANT : API.EnzymeGradientUtilsGetDiffeType(gutils, roots_op, false)
 
             kwarg_inactive = isKWCall && arg.arg_jl_i == 2 && EnzymeRules.is_inactive_kwarg_from_sig(Interpreter.simplify_kw(mi.specTypes); world)
 
