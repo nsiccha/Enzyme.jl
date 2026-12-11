@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `exp10` of a `Float32` differentiates in Forward and Reverse on Julia 1.10, and with it
+  `exp10` of a `ComplexF32`, which calls the real method. Enzyme.jl hands Julia's
+  `exp10(::Float32)` to libEnzyme as the libm call `exp10f`. libEnzyme's derivative rule
+  for `exp10` named only the `double` function, and before LLVM 18 there is no
+  `llvm.exp10` intrinsic to fall back on. So libEnzyme differentiated Base's
+  implementation, which builds `2^N` by shifting an integer into a float's exponent bits
+  (`reinterpret(Float32, power << 23)`); type analysis typed that value as an integer and
+  the multiplication as a float, and compilation raised `IllegalTypeAnalysisException`.
+  The rule now also names `exp10f` and `exp10l`, as upstream EnzymeAD/Enzyme#3675 does.
+  Julia 1.12 and 1.13, whose LLVM maps `exp10f` to `llvm.exp10`, were not affected; nor were
+  `exp`, `exp2` or `exp10` of a `Float64`.
+
+  libEnzyme build `6ce79056` is `6029aad9`, the native dogfood tip, plus the fix.
+  Repair `exp10_single_precision`.
 - libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
   ConcreteType::orIn`) when a `getelementptr` whose index takes several constant values,
   such as a `phi` of `0` and `1`, reaches offsets that put different types at one place of
