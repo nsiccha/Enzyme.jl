@@ -79,6 +79,40 @@ end
 
 ra_loss_count(x, g, y, z, n) = (ra_fill_count!(y, z, g, x, n); ra_sq(z))
 
+# The same, with a later write of a number into g.w through a pointer loaded from a tuple
+# (or a vector of tuples) that also holds the active x: a pointer into a `Const` argument's
+# memory that is not itself an argument.
+@noinline function ra_poke_tuple!(t::Tuple)
+    @inbounds t[1].w[1] = 5.0
+    return nothing
+end
+
+@noinline function ra_poke_vector!(ts::Vector)
+    @inbounds ts[1][1].w[1] = 5.0
+    return nothing
+end
+
+@noinline function ra_fill_poke_tuple!(y, z, g, x)
+    ra_step!(y, g, x)
+    ra_poke_tuple!((g, x))
+    @inbounds for i in eachindex(y, z)
+        z[i] = y[i] + 0.1
+    end
+    return nothing
+end
+
+@noinline function ra_fill_poke_vector!(y, z, g, x)
+    ra_step!(y, g, x)
+    ra_poke_vector!([(g, x)])
+    @inbounds for i in eachindex(y, z)
+        z[i] = y[i] + 0.1
+    end
+    return nothing
+end
+
+ra_loss_poke_tuple(x, g, y, z) = (ra_fill_poke_tuple!(y, z, g, x); ra_sq(z))
+ra_loss_poke_vector(x, g, y, z) = (ra_fill_poke_vector!(y, z, g, x); ra_sq(z))
+
 # d/dx of sum((w .* s .* x .+ 0.1) .^ 2)
 ra_reference(x, w, s) = 2 .* w .* s .* (w .* s .* x .+ 0.1)
 
@@ -157,6 +191,17 @@ end
         RA_FLAGS[] = nothing
         @test ra_gradient(ra_loss_count, x, RAWeights(copy(w), copy(s)), Const([0])) ≈ reference
         @test RA_FLAGS[][3]
+    end
+
+    @testset "overwritten: a later write into the Const struct's array through a $(nameof(f))" for f in
+        (ra_loss_poke_tuple, ra_loss_poke_vector)
+        # The write goes through a pointer the tuple holds beside the active x; the gradient
+        # needs the w the product read.
+        g = RAWeights(copy(w), copy(s))
+        RA_FLAGS[] = nothing
+        @test ra_gradient(f, x, g) ≈ reference
+        @test RA_FLAGS[][3]
+        @test g.w[1] == 5.0
     end
 
     @testset "overwritten: runtime activity" begin

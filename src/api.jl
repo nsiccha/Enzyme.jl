@@ -836,6 +836,11 @@ const SubsequentWriteDifferentiable = 0x04
 # Stores of numbers with a TBAA access tag. No entry point reports this kind; a derivative
 # handed it without the tags counts such a store as any write.
 const SubsequentWriteTBAA = 0x08
+# Not a kind but a property of all the writes the kinds beside it describe: each writes
+# only through pointers activity analysis holds active. libEnzyme sets it for a callee that
+# may call a custom rule, and reports the writes it covers to the rule as
+# `SubsequentWriteDifferentiable`.
+const SubsequentWritesDifferentiablePointers = 0x10
 
 # `EnzymeGradientUtilsGetSubsequentStores` with each store's own kind, and with writes
 # of differentiable data alone kept as `SubsequentWriteDifferentiable` in both the

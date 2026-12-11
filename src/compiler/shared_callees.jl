@@ -123,7 +123,10 @@ it read through a `Const` argument, which is right only for calls `autodiff` che
 `subsequent_calls_may_write` is the kind of the writes that follow the call
 (`shared_later_write_kind`). It keeps the kind of writes of differentiable data alone
 (`API.SubsequentWriteDifferentiable`): from such writes the derivative need not keep what it
-read through a `Const` argument, a custom rule's argument included.
+read through a `Const` argument, a custom rule's argument included. It also keeps
+`API.SubsequentWritesDifferentiablePointers`, which says that every one of those writes goes
+only through differentiable pointers, for a custom rule in the callee whose argument holds only
+`Const` data.
 """
 struct SharedCalleeKey
     mi::Core.MethodInstance
@@ -1127,9 +1130,13 @@ end
 # shared derivative of its callee uses it. libEnzyme hands an external derivative no access
 # tags, and without them it counts a store with a TBAA tag (`SubsequentWriteTBAA`, 8) as any
 # write (`normalizedWrites` in its `EnzymeLogic.cpp`); any write absorbs the other kinds.
+# `SubsequentWritesDifferentiablePointers` is a property of all those writes, whatever their
+# kinds, and stays.
 function shared_later_write_kind(kind::UInt8)::UInt8
-    kind & (API.SubsequentWriteAny | API.SubsequentWriteTBAA) != 0x00 && return API.SubsequentWriteAny
-    return kind
+    property = kind & API.SubsequentWritesDifferentiablePointers
+    kinds = kind & ~API.SubsequentWritesDifferentiablePointers
+    kinds & (API.SubsequentWriteAny | API.SubsequentWriteTBAA) != 0x00 && return API.SubsequentWriteAny | property
+    return kinds | property
 end
 
 # The key of the derivative libEnzyme asks for, or `nothing` where none is shared.

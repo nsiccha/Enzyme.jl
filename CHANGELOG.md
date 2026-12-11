@@ -30,12 +30,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     already gives the rule's reverse pass the bytes it had at the call. Only memory its
     references lead to counts.
 
+  libEnzyme also reports to a custom rule every later write that goes only through
+  differentiable pointers, also where the call reads no operand activity analysis holds
+  constant, and passes a callee that may call a custom rule the property that all the
+  writes after its call do (`SubsequentWritesDifferentiablePointers`, kept in the shared
+  callee key). These serve a `Const` matrix carried in a tuple beside active arrays,
+  which reaches the rule as `Const` only with repair `constant_rule_arguments`; without
+  it, such a matrix still has its flag set.
+
   The snag's plain shape takes 1.01 us and 0 B per gradient, against 1.83 us and
   21,824 B, with the same gradient. Split mode, `autodiff_thunk` and runtime activity
-  keep the copy. A `Const` matrix carried in a tuple beside active arrays still has its
-  flag set. libEnzyme build `3622ff22` is `67292cb8` plus the two entry points; the
-  existing entry points and libEnzyme's own caching are unchanged. Repair
-  `const_origin_rule_arguments`.
+  keep the copy, as does a later write into the matrix through a pointer loaded from a
+  tuple that also holds an active array. libEnzyme build `39b678a6` is `67292cb8` plus
+  the two entry points and the property; the existing entry points and libEnzyme's own
+  caching are unchanged. Repair `const_origin_rule_arguments`.
 - libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
   ConcreteType::orIn`) when a `getelementptr` whose index takes several constant values,
   such as a `phi` of `0` and `1`, reaches offsets that put different types at one place of
