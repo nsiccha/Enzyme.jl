@@ -24,6 +24,13 @@
 # `malloc` storage before (the shadow stays registered, so the collector frees the buffer
 # with it), the buffer otherwise. Storage holding pointers, isbits-union selector bytes or
 # shared data is left to Julia as before.
+#
+# The derivative calls these helpers without run-time dispatch where it can
+# (`grown_shadow_relocation` in `src/rules/llvmrules.jl`): a vector whose element type is known
+# and not a bits type never moves here, so a grow of it calls nothing, and one of a known bits
+# element type calls the helpers compiled for it. One tape value serves every batch lane: the
+# record of each lane the grow moved, linked to those of the lanes before it, whichever way the
+# augmented forward pass and the reverse pass each call the helpers.
 @static if VERSION < v"1.11-"
 
     # Julia 1.10's `jl_array_t` header (src/julia.h): data, length, flags, elsize,
@@ -50,6 +57,10 @@
         retained::UInt
         # Keeps that storage alive until then (an array marking its GC buffer, or its owner).
         keep::Any
+        # The batch lane of the shadow, and the record of the lanes before it this grow moved
+        # (`nothing` when it moved none of them).
+        lane::Int
+        next::Any
     end
 
     array_field(a::Array, ::Type{T}, field) where {T} = unsafe_load(Ptr{T}(pointer_from_objref(a) + field))
@@ -76,24 +87,25 @@
     end
 
     """
-        relocate_grown_shadow!(shadow, primal, inc)
+        relocate_grown_shadow!(shadow, primal, inc, lane, earlier)
 
-    Before `jl_array_grow_end(shadow, inc)` in an augmented forward pass: when the shadow
-    must move to grow, move it here and return what `restore_grown_shadow!` needs, else
-    return `nothing` and leave the grow to Julia.
+    Before `jl_array_grow_end(shadow, inc)` in an augmented forward pass, for the shadow of
+    batch lane `lane`: when the shadow must move to grow, move it here and return the record
+    `restore_grown_shadow!` needs, linked to `earlier` (the record of the lanes before it).
+    Else return `earlier` and leave the grow to Julia.
     """
-    function relocate_grown_shadow!(shadow::Array{T, 1}, primal, inc::Int) where {T}
+    function relocate_grown_shadow!(shadow::Array{T, 1}, primal, inc::Int, lane::Int, earlier) where {T}
         # A constant vector under runtime activity is its own shadow, grown by the primal.
-        shadow === primal && return nothing
-        Base.isbitsunion(T) && return nothing
+        shadow === primal && return earlier
+        Base.isbitsunion(T) && return earlier
         GC.@preserve shadow begin
             flags = array_field(shadow, UInt16, ARRAY_FLAGS_FIELD)
-            flags & (ARRAY_POINTERS | ARRAY_ISSHARED) == 0 || return nothing
+            flags & (ARRAY_POINTERS | ARRAY_ISSHARED) == 0 || return earlier
             offset = array_field(shadow, UInt32, ARRAY_OFFSET_FIELD)
             n = array_field(shadow, UInt, ARRAY_NROWS_FIELD)
             maxsize = array_field(shadow, UInt, ARRAY_MAXSIZE_FIELD)
             needed = offset + n + UInt(inc)
-            needed <= maxsize && return nothing
+            needed <= maxsize && return earlier
             how = flags & ARRAY_HOW
             data = array_field(shadow, Ptr{Cvoid}, 0)
             keep = if how == 0x0001
@@ -101,7 +113,7 @@
             elseif how == 0x0003
                 owner = unsafe_pointer_to_objref(array_field(shadow, Ptr{Cvoid}, ARRAY_OWNER_FIELD))
                 # Julia reallocates a String it shares in place of the old one.
-                owner isa String && return nothing
+                owner isa String && return earlier
                 owner
             else
                 nothing
@@ -119,18 +131,28 @@
             set_array_field!(shadow, ARRAY_MAXSIZE_FIELD, capacity)
             set_array_field!(shadow, ARRAY_FLAGS_FIELD, (flags & ~(ARRAY_HOW | ARRAY_ISALIGNED)) | 0x0002)
         end
-        return GrownShadowStorage(data, offset, flags, maxsize, n, keep)
+        return GrownShadowStorage(data, offset, flags, maxsize, n, keep, lane, earlier)
     end
-    relocate_grown_shadow!(shadow, primal, inc) = nothing
+    relocate_grown_shadow!(shadow, primal, inc, lane, earlier) = earlier
 
     """
-        restore_grown_shadow!(shadow, saved)
+        restore_grown_shadow!(shadow, lane, moved)
 
-    After the reverse of the grow restored the shadow's length: move the retained elements'
-    adjoints back to the storage `relocate_grown_shadow!` moved the shadow from, free the
-    storage it moved it to, and restore the header.
+    After the reverse of the grow restored the shadow's length: if the record `moved` holds one
+    for batch lane `lane`, move the retained elements' adjoints back to the storage
+    `relocate_grown_shadow!` moved the shadow from, free the storage it moved it to, and
+    restore the header.
     """
-    function restore_grown_shadow!(shadow::Array{T, 1}, saved::GrownShadowStorage) where {T}
+    function restore_grown_shadow!(shadow::Array{T, 1}, lane::Int, moved) where {T}
+        while moved isa GrownShadowStorage
+            moved.lane == lane && return restore_grown_storage!(shadow, moved)
+            moved = moved.next
+        end
+        return nothing
+    end
+    restore_grown_shadow!(shadow, lane, moved) = nothing
+
+    function restore_grown_storage!(shadow::Array{T, 1}, saved::GrownShadowStorage) where {T}
         GC.@preserve shadow saved begin
             elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
             data = array_field(shadow, Ptr{Cvoid}, 0)
@@ -153,26 +175,6 @@
                 tag & 0x03 == 0x03 && ccall(:jl_gc_queue_root, Cvoid, (Any,), shadow)
             end
         end
-        return nothing
-    end
-    restore_grown_shadow!(shadow, saved) = nothing
-
-    # The calls the `jl_array_grow_end` rule makes, one tape value for every batch width.
-    struct RelocateGrownLane{P}
-        primal::P
-        inc::Int
-    end
-    (r::RelocateGrownLane)(shadow) = relocate_grown_shadow!(shadow, r.primal, r.inc)
-
-    relocate_grown_shadows!(primal, inc::Int, shadow) = relocate_grown_shadow!(shadow, primal, inc)
-    function relocate_grown_shadows!(primal, inc::Int, shadows::Vararg{Any, N}) where {N}
-        return map(RelocateGrownLane(primal, inc), shadows)
-    end
-
-    restore_grown_shadows!(::Nothing, shadows::Vararg{Any, N}) where {N} = nothing
-    restore_grown_shadows!(saved::GrownShadowStorage, shadow) = restore_grown_shadow!(shadow, saved)
-    function restore_grown_shadows!(saved::Tuple, shadows::Vararg{Any, N}) where {N}
-        foreach(restore_grown_shadow!, shadows, saved)
         return nothing
     end
 

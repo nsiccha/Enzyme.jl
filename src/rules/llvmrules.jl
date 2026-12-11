@@ -1609,6 +1609,67 @@ function post_shadow_array_grow!(B, _, args, pre)
 
 end
 
+@static if VERSION < v"1.11-"
+    # How the grow `orig` calls the helpers of src/rules/array_grow_storage.jl, decided the same
+    # way in its augmented forward pass and its reverse pass. `nothing`: not at all, for a vector
+    # whose element type is known and is not a bits type (its elements are stored as pointers,
+    # inline with pointers, or as a bits union), which the helpers never move. Its type `T`: call
+    # them compiled for `T`, with no run-time dispatch. `Any`: through `jl_apply_generic`, where
+    # the type is not known, and where an outer derivative may differentiate this one
+    # (`enzyme_no_tape_arena`): that differentiates them where they run, rather than compiling
+    # their derivatives whether a vector moves or not.
+    function grown_shadow_relocation(B::LLVM.IRBuilder, orig::LLVM.CallInst)
+        found, T, _ = abs_typeof(orig.operands[1], enzyme_context())
+        found && T isa DataType && T <: Vector || return Any
+        isbitstype(eltype(T)) || return nothing
+        mod = LLVM.parent(LLVM.parent(B.insert_block))
+        haskey(LLVM.flags(mod), "enzyme_no_tape_arena") && return Any
+        return T
+    end
+
+    # Call the helper `f` with `args` of the Julia types `types`: compiled for those types where
+    # `T` (from `grown_shadow_relocation`) is a type and the compiled code takes each argument
+    # as given, else through `jl_apply_generic`, with the integers boxed.
+    function grown_shadow_helper_call!(
+            B::LLVM.IRBuilder, gutils::GradientUtils, @nospecialize(T), @nospecialize(f),
+            types::Vector{Any}, args::Vector{LLVM.Value},
+        )::LLVM.Value
+        if T !== Any
+            mod = LLVM.parent(LLVM.parent(B.insert_block))
+            callee = nested_codegen!(get_mode(gutils), mod, f, Tuple{types...})
+            params = callee.parameters
+            fits = length(params) == length(args)
+            if fits
+                for (arg, param) in zip(args, params)
+                    pt = param.value_type
+                    at = arg.value_type
+                    fits &= pt == at || is_tracked_pointer(pt) && is_tracked_pointer(at)
+                end
+            end
+            if fits
+                vals = LLVM.Value[]
+                for (arg, param) in zip(args, params)
+                    pt = param.value_type
+                    push!(vals, arg.value_type == pt ? arg : bitcast!(B, arg, pt))
+                end
+                return call!(B, LLVM.function_type(callee), callee, vals)
+            end
+        end
+        vals = LLVM.Value[unsafe_to_llvm(B, f)]
+        for (arg, type) in zip(args, types)
+            push!(
+                vals, if type === Int
+                    LLVM.width(arg.value_type::LLVM.IntegerType) == 32 ? emit_box_int32!(B, arg) :
+                        emit_box_int64!(B, arg)
+                else
+                    arg
+                end
+            )
+        end
+        return emit_apply_generic!(B, vals)
+    end
+end
+
 @register_aug function jl_array_grow_end_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
     if is_constant_value(gutils, orig.operands[1])
         return true
@@ -1626,21 +1687,19 @@ end
         # A shadow that must move to grow moves here, keeping the storage the reverse code
         # before the grow addresses; the reverse of the grow moves it back
         # (src/rules/array_grow_storage.jl).
-        boxed_inc = if LLVM.width(inc.value_type::LLVM.IntegerType) == 32
-            emit_box_int32!(B, inc)
-        else
-            emit_box_int64!(B, inc)
+        T = grown_shadow_relocation(B, orig)
+        if T !== nothing
+            primal = new_from_original(gutils, orig.operands[1])
+            moved = unsafe_to_llvm(B, nothing)
+            for idx in 1:width
+                shadow = width == 1 ? shadowin : extract_value!(B, shadowin, idx - 1)
+                moved = grown_shadow_helper_call!(
+                    B, gutils, T, relocate_grown_shadow!, Any[T, T, Int, Int, Any],
+                    LLVM.Value[shadow, primal, inc, LLVM.ConstantInt(Int64(idx)), moved],
+                )
+            end
+            unsafe_store!(tapeR, moved.ref)
         end
-        relocate = LLVM.Value[
-            unsafe_to_llvm(B, relocate_grown_shadows!),
-            new_from_original(gutils, orig.operands[1]),
-            boxed_inc,
-        ]
-        for idx in 1:width
-            push!(relocate, width == 1 ? shadowin : extract_value!(B, shadowin, idx - 1))
-        end
-        saved = emit_apply_generic!(B, relocate)
-        unsafe_store!(tapeR, saved.ref)
     end
 
     args = LLVM.Value[shadowin, inc]
@@ -1718,9 +1777,14 @@ end
             # Put a shadow the augmented forward moved back on its old storage, with the
             # retained elements' adjoints (src/rules/array_grow_storage.jl).
             if tape !== nothing
-                pushfirst!(restore, tape)
-                pushfirst!(restore, unsafe_to_llvm(B, restore_grown_shadows!))
-                emit_apply_generic!(B, restore)
+                T = grown_shadow_relocation(B, orig)
+                for (idx, shadow) in enumerate(restore)
+                    grown_shadow_helper_call!(
+                        B, gutils, T === nothing ? Any : T, restore_grown_shadow!,
+                        Any[T === nothing ? Any : T, Int, Any],
+                        LLVM.Value[shadow, LLVM.ConstantInt(Int64(idx)), tape],
+                    )
+                end
             end
         end
 
