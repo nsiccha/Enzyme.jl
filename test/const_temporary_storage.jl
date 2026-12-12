@@ -88,6 +88,13 @@ function multiplied(w::Workspace, u, x)
     return sum(abs2, z)
 end
 
+# A BLAS product into the buffer that nothing reads.
+function product_only(w::Workspace, u, x)
+    z = scratch(w, x)
+    mul!(z, w.A, u .* x)
+    return u * sum(x)
+end
+
 @noinline total(z) = sum(abs2, z)
 read_by_call(b, u, x) = (z = scratch(b, x); z .= u .* x; total(z))
 read_by_blas(b, u, x) = (z = scratch(b, x); z .= u .* x; dot(z, x))
@@ -97,6 +104,11 @@ read_by_blas(b, u, x) = (z = scratch(b, x); z .= u .* x; dot(z, x))
 @noinline fill_from!(b, u, x) = (z = scratch(b, x); z .= exp.(u .* x); nothing)
 @noinline read_from(b, x) = (z = scratch(b, x); sum(z) + sum(z .* x))
 split_calls(b, u, x) = (fill_from!(b, u, x); read_from(b, x))
+
+# The same with a BLAS reader. Julia 1.12 declares the BLAS routine under a name of
+# the call site, so only its `enzyme_math` attribute says that it is `ddot`.
+@noinline read_dot(b, x) = dot(scratch(b, x), x)
+split_dot(b, u, x) = (fill_from!(b, u, x); read_dot(b, x))
 
 # Only the reader receives the holder. Julia can spill a copy of the holder
 # for the call to read_from while taking the writer's argument directly from it.
@@ -163,7 +175,7 @@ workspace(A, x) = (w = Workspace(A, Ref{Union{Nothing, Vector{Float64}}}(nothing
     end
 
     @testset "Other ways to fill and read the buffer raise" begin
-        for f in (broadcasted, copied, read_by_call, read_by_blas)
+        for f in (broadcasted, copied, read_by_call, read_by_blas, split_dot)
             @test_throws StorageError autodiff(Reverse, f, Active, Const(filled(f, x)), Active(u), Const(x))
             @test_throws StorageError autodiff(Forward, f, Const(filled(f, x)), Duplicated(u, 1.0), Const(x))
         end
@@ -226,7 +238,10 @@ workspace(A, x) = (w = Workspace(A, Ref{Union{Nothing, Vector{Float64}}}(nothing
             b = filled(x)
             @test autodiff(Forward, f, Duplicated(b, make_zero(b)), Duplicated(u, 1.0), Const(x))[1] ≈ expected
         end
-        for (f, value) in ((broadcasted, 2u * sum(abs2, x)), (copied, 2u * sum(abs2, x)), (read_by_call, 2u * sum(abs2, x)), (read_by_blas, sum(abs2, x)))
+        for (f, value) in (
+                (broadcasted, 2u * sum(abs2, x)), (copied, 2u * sum(abs2, x)), (read_by_call, 2u * sum(abs2, x)),
+                (read_by_blas, sum(abs2, x)), (split_dot, sum(x .^ 2 .* exp.(u .* x))),
+            )
             b = filled(f, x)
             @test autodiff(Reverse, f, Active, Duplicated(b, make_zero(b)), Active(u), Const(x))[1][2] ≈ value
             b = filled(f, x)
@@ -245,6 +260,9 @@ workspace(A, x) = (w = Workspace(A, Ref{Union{Nothing, Vector{Float64}}}(nothing
         gradient = sum(x .* exp.(u .* x))
         @test autodiff(Reverse, remembered, Active, Const(Remember(Ref(0.0))), Active(u), Const(x))[1][2] ≈ gradient
         @test autodiff(Forward, remembered, Const(Remember(Ref(0.0))), Duplicated(u, 1.0), Const(x))[1] ≈ gradient
+        A = [2.0 0.5 0.0; 0.1 1.0 0.3; 0.0 0.2 3.0]
+        @test autodiff(Reverse, product_only, Active, Const(workspace(A, x)), Active(u), Const(x))[1][2] ≈ sum(x)
+        @test autodiff(Forward, product_only, Const(workspace(A, x)), Duplicated(u, 1.0), Const(x))[1] ≈ sum(x)
     end
 
     @testset "A buffer only a helper writes keeps differentiating" begin

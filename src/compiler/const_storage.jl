@@ -171,17 +171,33 @@ function is_readonly_parameter(call::LLVM.CallInst, fn::LLVM.Function, i::Int)::
 end
 
 """
-    is_declared_output(call, fn, positions)::Bool
+    BlasOperands
 
-Whether `fn`, a function without a body, is declared to write through one of its
-operands at `positions`. libEnzyme marks the pointer parameters that the BLAS and
-LAPACK routines it knows only read as `readonly`, which leaves their outputs
-unmarked. A declaration that marks no parameter says nothing about any of them.
+How a BLAS or LAPACK routine that libEnzyme knows uses the operands of one call
+that point to the object: `reads` if one of them is an input, `writes` if one is an
+output.
 """
-function is_declared_output(call::LLVM.CallInst, fn::LLVM.Function, positions::Vector{Int})::Bool
-    API.supports_blas_library_call(fn.name) === true || return false
+struct BlasOperands
+    reads::Bool
+    writes::Bool
+end
+
+"""
+    blas_operands(call, fn, positions)::Union{Nothing, BlasOperands}
+
+How `fn`, a function without a body, uses its operands at `positions`, if it is a
+BLAS or LAPACK routine libEnzyme knows (`nothing` otherwise). libEnzyme marks the
+pointer parameters that such a routine only reads as `readonly`, which leaves its
+outputs unmarked; a declaration that marks no parameter says nothing about any of
+them. Julia 1.12 and later declare a library routine that Julia resolves at run time
+under a name of the call site (`ejlstr\$dgemv_64_\$libblastrampoline.so.5`), and its
+`enzyme_math` attribute names the routine.
+"""
+function blas_operands(call::LLVM.CallInst, fn::LLVM.Function, positions::Vector{Int})::Union{Nothing, BlasOperands}
+    routine = enzyme_math_name(fn)
+    API.supports_blas_library_call(routine === nothing ? LLVM.name(fn) : routine) === true || return nothing
     nparms = length(fn.parameters)
-    last(positions) <= nparms || return false
+    last(positions) <= nparms || return nothing
     marked = false
     for i in 1:nparms
         if is_readonly_parameter(call, fn, i)
@@ -189,11 +205,17 @@ function is_declared_output(call::LLVM.CallInst, fn::LLVM.Function, positions::V
             break
         end
     end
-    marked || return false
+    marked || return nothing
+    reads = false
+    writes = false
     for i in positions
-        is_readonly_parameter(call, fn, i) || return true
+        if is_readonly_parameter(call, fn, i)
+            reads = true
+        else
+            writes = true
+        end
     end
-    return false
+    return BlasOperands(reads, writes)
 end
 
 # Whether an operand of `call` other than those at `positions` is active, so that
@@ -227,9 +249,9 @@ data, an object it refers to); a `StoragePath` says which.
   activity: its stores count when the call has another operand that is active.
   What it stores then need not depend on that operand, so this may count a store
   of constant data.
-- A call without a body counts as a read, and as a store too when its declaration
-  marks the operand as an output (`is_declared_output`) and another operand is
-  active.
+- A call without a body counts as a read, unless it is a BLAS or LAPACK routine
+  libEnzyme knows (`blas_operands`): that reads its inputs, and stores into an
+  output when another operand is active.
 
 Code on a path that ends in `unreachable` (a bounds error) is ignored. What any
 other call without a body writes is not seen, and neither is a store through a
@@ -384,15 +406,20 @@ function call_storage_use!(
     end
     active = gutils === nothing || has_other_active_operand(gutils, user, positions)
     if !(isa(called, LLVM.Function) && !isempty(called.blocks) && last(positions) <= length(called.parameters))
-        # Code without a body may read what the pointer reaches. It stores there if
-        # its declaration says so (a BLAS routine's output).
-        if active && isa(called, LLVM.Function) && is_declared_output(user, called, positions)
-            record_access!(use.stores, whole_block(path), user)
+        blas = isa(called, LLVM.Function) ? blas_operands(user, called, positions) : nothing
+        if blas === nothing
+            # Code without a body may read what the pointer reaches.
+            record_access!(use.reads, below(path), user)
+            return nothing
         end
-        record_access!(use.reads, below(path), user)
-        if blas_read_arguments(user, cur)
+        # A BLAS routine reads its inputs. It computes an output from its other
+        # operands and reads the output only before writing it (`beta * y`), so that
+        # read never sees what the call stores.
+        if blas.reads
+            record_access!(use.reads, whole_block(path), user)
             record_access!(use.loads, whole_block(path), user)
         end
+        blas.writes && active && record_access!(use.stores, whole_block(path), user)
         return nothing
     end
     for i in positions
