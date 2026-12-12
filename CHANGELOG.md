@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse mode can now differentiate `sum` and other left folds over concrete
+  tuples and named tuples with more than 32 fields of different types. For
+  example, summing `Float64` terms interspersed with `false` could raise
+  `IllegalTypeAnalysisException`. The interpreter now reads each field at
+  its own constant index, preserving the order of the fold (`long_tuple_foldl`).
+
 - On Julia 1.10, Forward over Reverse through `push!` or `append!` again computes
   correct Hessian-vector products in combined and split mode at batch widths 1 and 2.
   Since the grow-storage repair (`array_grow_storage_adjoints`), the outer Forward
