@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- With Enzyme loaded from source instead of its package image (`--compiled-modules=no`,
+  or `--compiled-modules=existing` with no cache for Enzyme), a Reverse derivative whose
+  disjointness check follows a planned read into a `Const` argument no longer fails.
+  On Julia 1.10 it raised `MethodError: no method matching isghostty(::Type{Vector{Float64}})`
+  (method too new), and on Julia 1.12 and later ``UndefVarError: `isghostty` not defined
+  in `Enzyme.Compiler` ``. The field walkers `visit_planned_field_at!` and
+  `walk_planned_all_fields!` are generated functions that call `isghostty` while
+  generating code, and a generator runs in the world where its method was defined.
+  `compiler/const_args_disjoint.jl` is now included after `typeutils/jltypes.jl`, which
+  defines `isghostty`. `test/source_loaded.jl` now runs on Julia 1.10 too, and checks
+  planned reads of one field and of all fields with shared and independent vectors.
+  Repair `source_loaded_const_reads`.
+
 - On Julia 1.10, Forward over Reverse through `push!` or `append!` again computes
   correct Hessian-vector products in combined and split mode at batch widths 1 and 2.
   Since the grow-storage repair (`array_grow_storage_adjoints`), the outer Forward
