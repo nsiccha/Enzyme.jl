@@ -7,6 +7,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Forward over Reverse through `push!` or `append!` again computes
+  correct Hessian-vector products in combined and split mode at batch widths 1 and 2.
+  Since the grow-storage repair (`array_grow_storage_adjoints`), the outer Forward
+  derivative could fail to compile with `AssertionError: length(parmsRemoved) == 0`,
+  `IllegalTypeAnalysisException` or `cannot handle unknown binary operator: sub`.
+  In split mode, a successful call could silently lose the second derivatives of
+  elements read before the vector grew.
+
+  The new forward rules move each tangent vector with its shadow and restore each
+  vector to its own storage. In split mode, libEnzyme saves the shadow's data pointer
+  before the resize and casts it back in the reverse pass. Forward repeats the cast
+  for each tangent. Reusing the shadow's byte offset could point outside the tangent's
+  storage because the two buffers can move independently.
+
+  Repair `array_grow_forward_over_reverse`. libEnzyme build `80686675` is `33918224` plus
+  the split-mode pointer fix. The base includes the extended `enzyme_const` analysis
+  from `f9225657` and reports which operands come from constant arguments and which
+  later writes affect only differentiable data.
+
 - On Julia 1.10, a Reverse derivative that grows a vector with `push!` or `append!` no
   longer dispatches at run time or boxes an integer for the grow, so ReactiveKernels'
   `type_stability = :error` accepts such a derivative again, also with the grow in a loop.

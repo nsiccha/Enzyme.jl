@@ -1627,6 +1627,27 @@ end
         return T
     end
 
+    # An outer derivative differentiates a direct call of a helper with its forward rule
+    # (src/rules/array_grow_storage.jl), which needs every parameter: keep dead-argument
+    # elimination from dropping one the derivative passes as a constant (the first lane's
+    # `NO_GROWN_SHADOW_STORAGE`). `nested_codegen!` returns a declaration; the definition it is
+    # linked to later is in a module of `modules_to_link` and must carry the mark too.
+    function preserve_grown_shadow_helper!(decl::LLVM.Function)
+        mark_preserve_primal!(decl)
+        name = LLVM.name(decl)
+        for m in enzyme_context().modules_to_link
+            haskey(LLVM.functions(m), name) && mark_preserve_primal!(LLVM.functions(m)[name])
+        end
+        return nothing
+    end
+
+    function mark_preserve_primal!(fn::LLVM.Function)
+        if !haskey(fn.function_attributes, PRESERVEPRIMAL_ATTR_KIND)
+            push!(fn.function_attributes, StringAttribute(PRESERVEPRIMAL_ATTR_KIND, "*"))
+        end
+        return nothing
+    end
+
     # Call the helper `f` with `args` of the Julia types `types`: compiled for those types where
     # `T` (from `grown_shadow_relocation`) is a type and the compiled code takes each argument
     # as given, else through `jl_apply_generic`, with the integers boxed.
@@ -1637,6 +1658,7 @@ end
         if T !== Any
             mod = LLVM.parent(LLVM.parent(B.insert_block))
             callee = nested_codegen!(get_mode(gutils), mod, f, Tuple{types...})
+            preserve_grown_shadow_helper!(callee)
             params = callee.parameters
             fits = length(params) == length(args)
             if fits
@@ -1690,11 +1712,11 @@ end
         T = grown_shadow_relocation(B, orig)
         if T !== nothing
             primal = new_from_original(gutils, orig.operands[1])
-            moved = unsafe_to_llvm(B, nothing)
+            moved = unsafe_to_llvm(B, NO_GROWN_SHADOW_STORAGE)
             for idx in 1:width
                 shadow = width == 1 ? shadowin : extract_value!(B, shadowin, idx - 1)
                 moved = grown_shadow_helper_call!(
-                    B, gutils, T, relocate_grown_shadow!, Any[T, T, Int, Int, Any],
+                    B, gutils, T, relocate_grown_shadow!, Any[T, T, Int, Int, GrownShadowStorage],
                     LLVM.Value[shadow, primal, inc, LLVM.ConstantInt(Int64(idx)), moved],
                 )
             end
@@ -1781,7 +1803,7 @@ end
                 for (idx, shadow) in enumerate(restore)
                     grown_shadow_helper_call!(
                         B, gutils, T === nothing ? Any : T, restore_grown_shadow!,
-                        Any[T === nothing ? Any : T, Int, Any],
+                        Any[T === nothing ? Any : T, Int, GrownShadowStorage],
                         LLVM.Value[shadow, LLVM.ConstantInt(Int64(idx)), tape],
                     )
                 end
