@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- When a method called by the differentiated function changes, an older caller can
+  use `Base.invokelatest` to differentiate the new method. Previously, inference
+  before the method was defined could leave a wrapper that trapped on the first
+  gradient. If both methods existed, a later call could use the older derivative.
+  Repair `thunk_inference_worlds`.
+
 - On Julia 1.10, a Reverse derivative that grows a vector with `push!` or `append!` no
   longer dispatches at run time or boxes an integer for the grow, so ReactiveKernels'
   `type_stability = :error` accepts such a derivative again, also with the grow in a loop.
