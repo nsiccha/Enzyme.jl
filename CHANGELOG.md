@@ -38,10 +38,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   which reaches the rule as `Const` with repair `constant_rule_arguments`: its flag now
   stays clear too, since what it refers to is reached from `Const` arguments alone, also
   when Julia passes it split into its data and an array of its references and repair
-  `constant_rule_split_arguments` tags that array. The
-  ReactiveKernels program of snag `const-data-in-an-50d406de` takes 2.92 us and 0 B per
+  `constant_rule_split_arguments` tags that array. A ReactiveKernels sparse
+  matrix-vector product benchmark takes 2.92 us and 0 B per
   gradient (20.10 us and 66,960 B before both repairs, 4.81 us and 21,824 B with
-  `constant_rule_arguments` alone), and the snag's tuple shape 1.08 us and 0 B.
+  `constant_rule_arguments` alone). The tuple case takes 1.08 us and 0 B.
 
   The same product run again later, as in a loop, copied the matrix on every call but
   the last: libEnzyme does not read the code of a function whose derivative a rule
@@ -50,12 +50,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `C` (`Enzyme.Compiler.rule_primal_writes`, set on the function as
   `enzymejl_rule_writes` for an `Array` of plain values), and libEnzyme takes such a call,
   also inside a `@noinline` step, for a write of differentiable data alone when activity
-  analysis holds `C` active. A loop that runs the snag's tuple step twice takes 2.16 us
+  analysis holds `C` active. A loop that runs the tuple step twice takes 2.16 us
   and 0 B per gradient, against 4.97 us and 21,824 B (Julia 1.10.12, a loaded host).
   A rule that declares nothing, a later product into memory reached from a `Const`
   argument, and a `C` that is a view keep the copy.
 
-  The snag's plain shape takes 1.01 us and 0 B per gradient, against 1.83 us and
+  With plain arguments the step takes 1.01 us and 0 B per gradient, against 1.83 us and
   21,824 B, with the same gradient. Split mode, `autodiff_thunk` and runtime activity
   keep the copy, as does a later write into the matrix through a pointer loaded from a
   tuple that also holds an active array.
@@ -74,9 +74,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   21,720 and 43,408 B; the ReactiveKernels program takes 0 B per gradient against
   21,656 B, all with the same gradients.
 
-  libEnzyme build `7a0e1087` is `53a4fcd8`, the native dogfood line, plus the two entry
-  points, the property, the declared writes and the Julia 1.12 slots; the existing entry
-  points are unchanged.
+  libEnzyme build `33918224` is `f9225657`, the native dogfood line, plus the two entry
+  points, the property, the declared writes and the Julia 1.12 slots. The existing entry
+  points are unchanged. Builds `7a0e1087` on `53a4fcd8` and `5bc53d7c` on `67292cb8`
+  carried the same patch during validation.
   libEnzyme's own caching changes for a call that declares what it writes, and for an
   argument whose slot is refilled with the value it held, which it no longer counts as
   overwritten. Repair `const_origin_rule_arguments`.

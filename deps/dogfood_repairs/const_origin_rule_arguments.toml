@@ -1,3 +1,3 @@
 summary = "Under static activity and checked disjoint Const arguments, a later write of differentiable data no longer makes a custom rule's overwritten flag copy what a Const argument leads to (Enzyme's sparse mul! copied its Const SparseMatrixCSC each gradient); shared callee derivatives keep the later-write kind, a by-reference immutable argument counts as overwritten only through what it refers to, and a later call of SparseArrays' mul!(C, A, B, α, β) with a sparse A, declared to write only C, no longer makes an earlier product copy the matrix, as in a loop; on Julia 1.12 the stack slots holding a Const matrix's references and its bytes count as constant-origin"
-libenzyme_build = "7a0e10877c4f5100c1cdf53e35bf1c8c414c61bb"
+libenzyme_build = "339182246a49e13558240cc5e004f2a451979bec"
 tests = ["test/const_origin_rule_args.jl", "test/rules/overwritten_references.jl", "test/const_origin_writes.jl"]

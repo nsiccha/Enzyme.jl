@@ -239,7 +239,7 @@ end
 end
 
 # Enzyme's sparse `mul!` rule with a `Const` matrix, reached through a `@noinline` step and
-# followed by a write of differentiable data: the shape of snag `const-data-in-an-50d406de`.
+# followed by a write to a separate differentiable buffer.
 @noinline ra_apply!(c, A, x) = (mul!(c, A, x); c)
 
 @noinline function ra_sparse_step!(c1, c2, A, x)
