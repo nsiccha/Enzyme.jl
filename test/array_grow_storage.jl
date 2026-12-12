@@ -200,3 +200,120 @@ end
     @test x == [0.5, 1.25, 2.0, 0.5]
     @test dx[1:3] ≈ [17 + 4 * 0.5, 17 + 2 * 1.25, 17 + 2 * 2.0] broken = GROWN_MEMORY_BROKEN
 end
+
+# A grow of a vector in a loop compiles to a derivative that neither dispatches nor boxes at
+# run time for the grow (`grown_shadow_relocation` in src/rules/llvmrules.jl). A vector whose
+# elements are not bits never moves to new storage there, so its grow calls nothing more; one of
+# bits elements calls the grow-storage helpers compiled for its type. ReactiveKernels refuses a
+# derivative that dispatches or boxes (`type_stability = :error`).
+function group_arrays(tables)
+    groups = eltype(tables)[]
+    for t in tables
+        push!(groups, t)
+    end
+    s = zero(eltype(eltype(tables)))
+    for g in groups
+        s += sum(abs2, g)
+    end
+    return s
+end
+function push_squares(x)
+    v = eltype(x)[]
+    for xi in x
+        push!(v, xi * xi)
+    end
+    return sum(v)
+end
+
+# What the derivatives `f()` used dispatch or box at run time, off the error paths.
+function unstable_findings(f)
+    report = Enzyme.derivative_report(f)
+    return [
+        finding for d in report.derivatives for finding in something(d.findings, [])
+            if !finding.throw_only && finding.kind in (:dynamic_dispatch, :enzyme_runtime_fallback, :box)
+    ]
+end
+
+@testset "A grow in a loop dispatches nothing at run time" begin
+    for T in (Float32, Float64)
+        # On Julia 1.13 the Reverse of `group_arrays` segfaults in its `sum(abs2, g)`
+        # (Enzyme todo 1qyn0uu), so it runs before 1.13 only.
+        @static if VERSION < v"1.13-"
+            tables = [T[1, 2], T[3], T[0.5, -1, 2]]
+            dtables = map(zero, tables)
+            found = unstable_findings() do
+                autodiff(Reverse, group_arrays, Active, Duplicated(tables, dtables))
+            end
+            @test dtables ≈ map(t -> 2 .* t, tables)
+            @test isempty(found)
+
+            dt1, dt2 = map(zero, tables), map(zero, tables)
+            autodiff(Reverse, group_arrays, Active, BatchDuplicated(tables, (dt1, dt2)))
+            @test dt1 ≈ map(t -> 2 .* t, tables)
+            @test dt2 ≈ map(t -> 2 .* t, tables)
+        end
+
+        x = T[0.5, 1.25, 2, -1, 3]
+        dx = zero(x)
+        found = unstable_findings() do
+            autodiff(Reverse, push_squares, Active, Duplicated(x, dx))
+        end
+        @test dx ≈ 2 .* x
+        @test isempty(found)
+
+        dx1, dx2 = zero(x), zero(x)
+        found = unstable_findings() do
+            autodiff(Reverse, push_squares, Active, BatchDuplicated(x, (dx1, dx2)))
+        end
+        # A batched grow that reallocates loses adjoints on 1.11+ (see the top of the file).
+        @test dx1 ≈ 2 .* x broken = GROWN_MEMORY_BROKEN
+        @test dx2 ≈ 2 .* x broken = GROWN_MEMORY_BROKEN
+        @test isempty(found)
+    end
+end
+
+# Forward over Reverse (a Hessian-vector product) through a grown vector. The outer Forward
+# derivative gives each shadow vector a tangent vector of its own, which has to move away and
+# come back with the shadow (Enzyme todo 1rw6fpu). The split cases grow inside a call whose
+# result is used afterwards, which Reverse differentiates in split mode: there the reverse pass
+# reaches the storage the shadow had before the grow through an address kept on the tape.
+@noinline grown_static(x) = (v = x[1:3]; push!(v, v[1]); v)
+push_static_split(x) = sum(abs2, grown_static(x))
+@noinline function grown_many(x)
+    v = x[1:3]
+    for i in 1:20
+        push!(v, v[mod1(i, 3)])
+    end
+    return v
+end
+push_many_split(x) = sum(abs2, grown_many(x))
+
+function reverse_gradient(f, x, extra...)
+    dx = zero(x)
+    autodiff(Reverse, Const(f), Active, Duplicated(x, dx), map(Const, extra)...)
+    return dx
+end
+
+# Each case is quadratic in x, so its Hessian is the diagonal of its factor.
+const HVP_CASES = (
+    (push_static, (), [4, 2, 2, 0, 0]),
+    (push_runtime, (3,), [4, 2, 2, 0, 0]),
+    (push_loop, (3,), [4, 4, 4, 0, 0]),
+    (push_many, (), [16, 16, 14, 0, 0]),
+    (push_squares, (), [2, 2, 2, 2, 2]),
+    (push_static_split, (), [4, 2, 2, 0, 0]),
+    (push_many_split, (), [16, 16, 14, 0, 0]),
+)
+
+@testset "Forward over Reverse through a grown vector" begin
+    x = [0.5, 1.25, 2, -1, 3]
+    v = [1.0, -0.5, 0.25, 2, 0.75]
+    w = [0.3, 0.7, -1.1, 0.4, -2]
+    for (f, extra, factor) in HVP_CASES
+        hv = autodiff(Forward, Const(reverse_gradient), Const(f), Duplicated(copy(x), v), map(Const, extra)...)[1]
+        @test hv ≈ factor .* v
+        hvs = autodiff(Forward, Const(reverse_gradient), Const(f), BatchDuplicated(copy(x), (v, w)), map(Const, extra)...)[1]
+        @test hvs[1] ≈ factor .* v
+        @test hvs[2] ≈ factor .* w
+    end
+end

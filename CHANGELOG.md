@@ -7,6 +7,58 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Forward over Reverse through `push!` or `append!` again computes
+  correct Hessian-vector products in combined and split mode at batch widths 1 and 2.
+  Since the grow-storage repair (`array_grow_storage_adjoints`), the outer Forward
+  derivative could fail to compile with `AssertionError: length(parmsRemoved) == 0`,
+  `IllegalTypeAnalysisException` or `cannot handle unknown binary operator: sub`.
+  In split mode, a successful call could silently lose the second derivatives of
+  elements read before the vector grew.
+
+  The new forward rules move each tangent vector with its shadow and restore each
+  vector to its own storage. In split mode, libEnzyme saves the shadow's data pointer
+  before the resize and casts it back in the reverse pass. Forward repeats the cast
+  for each tangent. Reusing the shadow's byte offset could point outside the tangent's
+  storage because the two buffers can move independently.
+
+  Repair `array_grow_forward_over_reverse`. libEnzyme build `80686675` is `33918224` plus
+  the split-mode pointer fix. The base includes the extended `enzyme_const` analysis
+  from `f9225657` and reports which operands come from constant arguments and which
+  later writes affect only differentiable data.
+
+- On Julia 1.10, a Reverse derivative that grows a vector with `push!` or `append!` no
+  longer dispatches at run time or boxes an integer for the grow, so ReactiveKernels'
+  `type_stability = :error` accepts such a derivative again, also with the grow in a loop.
+  The grow-storage repair (`array_grow_storage_adjoints`) had made the augmented forward
+  pass of every grow of an active vector call its helper through `jl_apply_generic`, with
+  the grown length boxed, and the grow's reverse call its other helper the same way. A
+  vector whose element type is known and is not a bits type, such as a vector of arrays,
+  is never moved by those helpers, so its grow now calls neither. One whose element type is
+  a known bits type calls them compiled for that type, directly. They are still called
+  through `jl_apply_generic` where the type is not known, and in a derivative that an
+  outer one may differentiate (Forward over Reverse), so that it differentiates them only
+  where they run. One tape value serves every batch lane: the record of each lane the grow
+  moved, linked to those of the lanes before it.
+
+  Repair `array_grow_dispatch_free`.
+
+- Reverse through `collect` of a comprehension with two `for` clauses whose inner range
+  starts at a literal, such as `sum([u[i] * u[j] for i in 1:n for j in 1:i])` or its typed
+  form `Float64[...]`, no longer stops with `EnzymeNoTypeError` ("Cannot deduce type of
+  phi") on Julia 1.10. Such a `collect` carries the inner generator from one outer step to
+  the next as one record, `{ { i64, {} addrspace(10)* }, [2 x i64] }`: the closure over
+  `i` and the captured array, then the inner range. Type analysis types the range's
+  literal start `Anything`, and the reverse pass counted a byte typed `Anything` as a
+  possible float, found no float type, and stopped. The fix is native commit `36e4c343`
+  (`TypeResults::anyFloat` tested `Integer` twice where the second test was meant for
+  `Anything`; upstream EnzymeAD/Enzyme#3851, open, changes the same line), the second part
+  of the padding-lane repair for C/C++ records. It reaches Julia in libEnzyme build
+  `2011d7dd`, declared since dogfood `96b0c15d`, and every build this line declared after
+  it carries it too, `53a4fcd8` included. Dogfood `8d569e33` with build `9b12ed29` still
+  raised the error. `Enzyme.has_dogfood_repair(:reverse_phi_anything_bytes)` reports the
+  fix, and `test/flatten_collect.jl` checks the untyped, typed and run-time-length forms
+  against the same terms written as a filtered product.
+
 - libEnzyme's type analysis no longer aborts the Julia process in `TypeTree::Lookup`
   (`Assertion pair.second == ConcreteType(BaseType::Pointer) || ... failed`) after a type
   conflict that it leaves to its next memory retry step. When a load or store gave its
