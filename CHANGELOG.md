@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Combined Reverse now reuses a cache of Julia references when LLVM moves
+  the write barrier's null check into each branch before a store. Previously
+  the compiler missed the match between the stored value and the guarded
+  reference, allocating a fresh cache on each gradient (`guarded_tape_children`).
+
 - On Julia 1.10, Forward over Reverse through `push!` or `append!` again computes
   correct Hessian-vector products in combined and split mode at batch widths 1 and 2.
   Since the grow-storage repair (`array_grow_storage_adjoints`), the outer Forward

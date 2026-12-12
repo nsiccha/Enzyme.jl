@@ -838,17 +838,29 @@ function tape_base(@nospecialize(val::LLVM.Value))
 end
 
 """
-    same_object(a, b, assumed = Set())::Bool
+    same_object(a, b, assumed = Set(); child = false)::Bool
 
 Whether `a` and `b` are pointers to the same object wherever both are defined: the same value
 through casts, or phis of one block that take the same object from each predecessor, or selects
 on one condition between the same objects. A loop's phis may take each other back: a pair met
 again is assumed (`assumed`), as on the first iteration it holds.
+
+With `child`, `a` is a barrier child and `b` the stored reference. Only the child may
+substitute a constant for NULL. LLVM can move that guard to the incoming edges of a phi,
+so check it at each step, matching the two phis by predecessor.
 """
-function same_object(@nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value), assumed::Set{Tuple{LLVM.Value, LLVM.Value}} = Set{Tuple{LLVM.Value, LLVM.Value}}())::Bool
+function same_object(
+        @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value),
+        assumed::Set{Tuple{LLVM.Value, LLVM.Value}} = Set{Tuple{LLVM.Value, LLVM.Value}}();
+        child::Bool = false,
+    )::Bool
     a = pointer_cast_source(a)
     b = pointer_cast_source(b)
     a == b && return true
+    if child
+        a = pointer_cast_source(barrier_child(a))
+        a == b && return true
+    end
     (a, b) in assumed && return true
     if a isa LLVM.PHIInst && b isa LLVM.PHIInst && LLVM.parent(a) == LLVM.parent(b)
         push!(assumed, (a, b))
@@ -859,13 +871,13 @@ function same_object(@nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value),
         for (incoming, block) in LLVM.incoming(a)
             other = get(from, block, nothing)
             other === nothing && return false
-            same_object(incoming, other, assumed) || return false
+            same_object(incoming, other, assumed; child) || return false
         end
         return true
     elseif a isa LLVM.SelectInst && b isa LLVM.SelectInst && LLVM.operands(a)[1] == LLVM.operands(b)[1]
         push!(assumed, (a, b))
-        return same_object(LLVM.operands(a)[2], LLVM.operands(b)[2], assumed) &&
-            same_object(LLVM.operands(a)[3], LLVM.operands(b)[3], assumed)
+        return same_object(LLVM.operands(a)[2], LLVM.operands(b)[2], assumed; child) &&
+            same_object(LLVM.operands(a)[3], LLVM.operands(b)[3], assumed; child)
     end
     return false
 end
@@ -903,7 +915,14 @@ function stored_with_barrier(store::LLVM.StoreInst)
         args = collect(I.arguments)
         (isempty(args) || !same_object(tape_base(args[1]), tape)) && continue
         for i in 2:length(args)
-            filter!(!=(reference_member(barrier_child(args[i]), Cuint[])), members)
+            child, path = reference_member(barrier_child(args[i]), Cuint[])
+            for j in reverse(eachindex(members))
+                stored, indices = members[j]
+                path == indices || continue
+                if child == stored || (isempty(path) && same_object(child, stored; child = true))
+                    deleteat!(members, j)
+                end
+            end
         end
     end
     return isempty(members)
