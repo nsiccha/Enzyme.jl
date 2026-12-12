@@ -10,11 +10,9 @@ using Enzyme, Test, TOML
 # source is loaded: under `--compiled-modules=existing` for a package with no cache (how a
 # benchmark harness met it), `--compiled-modules=no`, or after a precompile that failed.
 #
-# The child below gets a copy of this Enzyme under a path no cache was written for, and runs
-# with `--compiled-modules=existing`: every other dependency still loads from its image, built
-# under this process's flags, and Enzyme and EnzymeCore from source. It then
-# differentiates through each family of generated functions that generate code from Enzyme's
-# own helpers. Julia 1.10 has neither the flag nor world-dependent bindings.
+# Even on Julia 1.10, a method defined after a generator is too new for it to call.
+# The child gets a fresh copy of Enzyme. On Julia 1.12+ it can still load dependencies
+# from their images. On earlier versions, disable package images for the whole child.
 
 const SOURCE_LOADED_CHILD = raw"""
 using Enzyme
@@ -29,6 +27,33 @@ function case(f, name)
         false
     end
     println("CASE ", name, " ", ok === true ? "ok" : "FAIL")
+end
+
+# Both field walkers call isghostty while generating code. Build the plans directly
+# so the test doesn't depend on which reads the optimizer leaves in a derivative.
+function planned_read(data, v, all_fields)
+    C = Enzyme.Compiler
+    root = C.BuildReadNode()
+    child = C.BuildReadNode()
+    C.read_plan_give_up!(child)
+    if all_fields
+        root.elements = child
+    else
+        root.children[fieldoffset(typeof(data), 1)] = child
+    end
+    node = C.compile_read_node(root, Ref(UInt32(0)))
+    plan = C.ConstReadPlan([nothing, node, nothing])
+    args = (Const(data), Duplicated(v, zero(v)))
+    return C.walk_args_disjointness(Const(identity), args, C.DISJOINT_CHECK_MAX_VISITS, plan)
+end
+data = (; a = [1.0], b = [2.0], scale = 2.0)
+case("planned read at field offset") do
+    planned_read(data, data.a, false) == Enzyme.Compiler.WALK_SHARED &&
+        planned_read(data, data.b, false) == Enzyme.Compiler.WALK_DISJOINT
+end
+case("planned read of all fields") do
+    planned_read(data, data.b, true) == Enzyme.Compiler.WALK_SHARED &&
+        planned_read(data, copy(data.b), true) == Enzyme.Compiler.WALK_DISJOINT
 end
 
 # The splat of a `Vector{Colon}` into `setindex!` is a `Core._apply_iterate` that Enzyme
@@ -129,6 +154,8 @@ end
 """
 
 const SOURCE_LOADED_CASES = [
+    "planned read at field offset",
+    "planned read of all fields",
     "splat reverse",
     "splat reverse with primal",
     "splat reverse, runtime activity",
@@ -146,9 +173,7 @@ const SOURCE_LOADED_CASES = [
 ]
 
 @testset "Enzyme loaded from source" begin
-    if VERSION < v"1.12"
-        @test_skip "needs --compiled-modules=existing and world-dependent bindings (Julia 1.12)"
-    else
+    let compiled_modules = VERSION < v"1.12" ? "no" : "existing"
         load_path = mktempdir()
         try
             # Everything Enzyme reads when it loads: its project, source, extensions, the
@@ -184,7 +209,7 @@ const SOURCE_LOADED_CASES = [
             prefs = joinpath(dirname(project), "LocalPreferences.toml")
             isfile(prefs) && cp(prefs, joinpath(env, "LocalPreferences.toml"))
             cmd = addenv(
-                `$(Base.julia_cmd()) --compiled-modules=existing --project=$env --startup-file=no -e $SOURCE_LOADED_CHILD`,
+                `$(Base.julia_cmd()) --compiled-modules=$compiled_modules --project=$env --startup-file=no -e $SOURCE_LOADED_CHILD`,
                 "ENZYME_SOURCE_COPY" => enzyme_copy,
             )
             out = IOBuffer()
