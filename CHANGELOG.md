@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- In static Reverse, a custom rule now receives a read-only record as `Const`
+  when it is rebuilt from constant data and passed through a vararg call beside
+  an active array. On Julia 1.10, copying integer fields or including a literal
+  dictionary could make the rule receive `Duplicated` instead.
+
+  Repair `constant_rule_metadata`.
+
 - On Julia 1.10, a Reverse derivative that grows a vector with `push!` or `append!` no
   longer dispatches at run time or boxes an integer for the grow, so ReactiveKernels'
   `type_stability = :error` accepts such a derivative again, also with the grow in a loop.

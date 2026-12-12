@@ -3979,7 +3979,7 @@ function enzyme!(
         end
         type_slot_field_loads!(mod, enzyme_ctx)
         restore_boxed_reference_copies!(mod, enzyme_ctx)
-        mark_constant_fields!(mod, primalf, args_activity)
+        mark_constant_fields!(mod, primalf, args_activity, enzyme_ctx)
     end
     # A callee whose code now carries facts that hold for this differentiation only keeps
     # the derivative libEnzyme makes of it here.
