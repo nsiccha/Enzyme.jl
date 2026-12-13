@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- When a method called by the differentiated function changes, an older caller can
+  use `Base.invokelatest` to differentiate the new method. Previously, inference
+  before the method was defined could leave a wrapper that trapped on the first
+  gradient. If both methods existed, a later call could use the older derivative.
+  Repair `thunk_inference_worlds`.
+
 - A test now checks that byte-identical functions compiled one after the other in one
   Julia session get the same Reverse derivative (`test/deterministic_derivative_ir.jl`,
   registered as the test of repair `deterministic_derivative_ir`). Each derivative is
