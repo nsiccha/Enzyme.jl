@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `test/union_view_or_array.jl` covers ordinary Reverse, ReverseWithPrimal and Forward
+  through a helper that returns either its view argument or a fresh `Vector`, so that its
+  result is a boxed `Union{SubArray, Vector{Float64}}` whose caller splits it with a
+  `switch` on the box's type. The fresh `Vector`'s arm passes the box to a call as it is,
+  the view's arm reads it through the view's own layout. On Julia 1.10 this raised
+  `IllegalTypeAnalysisException` until the boxed-layout repair (`boxed_union_layouts`)
+  kept each layout in its own dispatch arm; Julia 1.12 and 1.13 already differentiated it.
+
 - Ordinary Reverse through `AbstractFFTs.irfft` with FFTA no longer fails with
   `IllegalTypeAnalysisException` while constructing its scaled plan. Julia can
   box records with different inline layouts, select one through a type switch,
