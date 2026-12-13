@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "ad7978198f72b31e60d018bc84a4fee3300d5184"
+    "sha": "3a692a0d5c9bfeb7793b93a910f431d284c166de"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T19:14:55Z",
+  "prepared_at": "2026-12-13T19:56:55Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -14528,6 +14528,164 @@
           "result": "not-run",
           "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
           "base": "ad7978198f72b31e60d018bc84a4fee3300d5184"
+        }
+      ]
+    },
+    {
+      "id": "boxed-union-layouts",
+      "role": "fix",
+      "title": "Reverse through AbstractFFTs.irfft with FFTA raises IllegalTypeAnalysisException while its scaled plan is built",
+      "summary": "According to the fork's change log: Julia can box records with different inline layouts, select one through a type switch and copy it into a wrapper, and the native library's type analysis then gives the copy the layouts of every arm, so ordinary Reverse through `irfft` with the FFTA package stops with IllegalTypeAnalysisException while the scaled plan is constructed. The fork's native build recognizes literal type-object addresses and keeps each dispatch arm's layout apart, also when a later branch repeats the type test; the same applies to ordinary boxed records with active array and scalar fields in Forward and Reverse. Not yet compared with unmodified upstream.",
+      "repairs": [
+        {
+          "id": "boxed_union_layouts",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "726961d0916bdde87b3b4acc3522be0cc2139906",
+          "8735e513e5343eb49eb5babbdce95195dd8ad17a"
+        ],
+        "commits": [],
+        "why_together": "The first commit adds the Julia test and an FFTA integration test; the second declares the native build that contains the change. The change itself is in the native library."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 9d03586d",
+          "repo": "nsiccha/Enzyme",
+          "sha": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "why": "Keeps boxed-record layouts local to each type-dispatch arm."
+        }
+      ],
+      "validation": [
+        {
+          "tests": [
+            "test/boxed_union_layouts.jl",
+            "test/integration/FFTA/runtests.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; the queued measurement includes test/boxed_union_layouts.jl, and the FFTA integration test needs its own project.",
+          "base": "3a692a0d5c9bfeb7793b93a910f431d284c166de"
+        }
+      ]
+    },
+    {
+      "id": "long-tuple-foldl",
+      "role": "fix",
+      "title": "Reverse through sum or another left fold over a tuple of more than 32 fields of different types raises IllegalTypeAnalysisException",
+      "summary": "According to the fork's change log: Reverse mode could not differentiate `sum` and other left folds over a concrete tuple or named tuple with more than 32 fields of different types; summing Float64 terms interspersed with `false`, for example, could raise IllegalTypeAnalysisException. The fork's interpreter reads each field at its own constant index and keeps the order of the fold. Not yet compared with unmodified upstream.",
+      "repairs": [
+        {
+          "id": "long_tuple_foldl",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "4e79fbd220ee3d755b75aecc003ac81ee748e921"
+        ],
+        "commits": [],
+        "why_together": "One commit with the change to the interpreter's handling of tuple folds and its test."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/tuple_foldl.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
+          "base": "3a692a0d5c9bfeb7793b93a910f431d284c166de"
+        }
+      ]
+    },
+    {
+      "id": "guarded-tape-children",
+      "role": "regression",
+      "title": "Refines the fork's own pool for caches of Julia references: a cache was allocated on every gradient when LLVM moved the write barrier's null check into each branch; nothing to report upstream",
+      "summary": "Refines the fork's pool for reverse caches of Julia references (`tracked_tape_pool`), which upstream does not have. According to the fork's change log, when LLVM moved the null check of a write barrier into each branch before a store, the pool's pass missed the match between the stored value and the guarded reference and combined Reverse allocated a fresh cache on each gradient. Upstream has no pool and allocates every such cache on every gradient.",
+      "repairs": [
+        {
+          "id": "guarded_tape_children",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "0feadcde905cd45746a345e291c47570b3c2c3df"
+        ],
+        "commits": [],
+        "why_together": "One commit with the change to the pool's pass and its test. It needs the pool first."
+      },
+      "depends_on": [
+        "tracked-cache-pool"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
+          "base": "3a692a0d5c9bfeb7793b93a910f431d284c166de"
+        }
+      ]
+    },
+    {
+      "id": "constant-rule-metadata",
+      "role": "regression",
+      "title": "Refines the fork's own constant-field proof: on Julia 1.10 a custom rule received Duplicated for a read-only record rebuilt from constant data; nothing to report upstream from this change alone",
+      "summary": "Refines the fork's proof that a record passed to a custom rule holds only constant data (`constant_rule_arguments`), which upstream does not have. According to the fork's change log, in static Reverse a read-only record that is rebuilt from constant data and passed through a vararg call beside an active array reached the rule as Duplicated on Julia 1.10 when integer fields were copied or a literal dictionary was included; it now arrives as Const. What unmodified upstream does with the same call has not been established.",
+      "repairs": [
+        {
+          "id": "constant_rule_metadata",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "426e3a9600800a61d89dd1acd5cd5fa7d828d5c2"
+        ],
+        "commits": [],
+        "why_together": "One commit with the change to the constant-field proof and added tests in the test file of `constant_rule_arguments`."
+      },
+      "depends_on": [
+        "constant-rule-arguments"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
+          "base": "3a692a0d5c9bfeb7793b93a910f431d284c166de"
         }
       ]
     }
