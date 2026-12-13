@@ -894,6 +894,23 @@ function Base.showerror(io::IO, ece::EnzymeRuntimeActivityError)
     if isdefined(Base.Experimental, :show_error_hints)
         Base.Experimental.show_error_hints(io, ece)
     end
+    msg = if ece.msg isa Cstring
+        Base.unsafe_string(ece.msg)
+    else
+        ece.msg
+    end
+    # Constant data used as temporary storage: runtime activity is no remedy, and the
+    # message says what is (`constant_storage_message`).
+    if startswith(msg, CONSTANT_STORAGE_HEADLINE)
+        print(io, "EnzymeRuntimeActivityError: ", msg, '\n')
+        if ece.mi !== nothing
+            print(io, "Failure within method:\n")
+            println(io)
+            pretty_print_mi(ece.mi, io)
+            println(io)
+        end
+        return
+    end
     println(io, "EnzymeRuntimeActivityError: Detected potential need for runtime activity.\n")
     println(io, "Constant memory is stored (or returned) to a differentiable variable and correctness cannot be guaranteed with static activity analysis.")
     println(
@@ -930,11 +947,6 @@ function Base.showerror(io::IO, ece::EnzymeRuntimeActivityError)
         )
     end
     println(io)
-    msg = if ece.msg isa Cstring
-        Base.unsafe_string(ece.msg)
-    else
-        ece.msg
-    end
     return print(io, msg, '\n')
 end
 
@@ -2008,15 +2020,20 @@ function mixed_activity_message(
     return String(take!(io))
 end
 
+# The function containing the mixed activity site `val`, or `nothing`.
+function mixed_activity_function(@nospecialize(val))::Union{Nothing, LLVM.Function}
+    if isa(val, LLVM.Instruction)
+        return val.parent.parent::LLVM.Function
+    elseif isa(val, LLVM.Argument)
+        return parent_scope(val)::LLVM.Function
+    end
+    return nothing
+end
+
 # The method instance (or `nothing`) and world of the function containing `val`.
 function mixed_activity_method(@nospecialize(val))
-    f = if isa(val, LLVM.Instruction)
-        val.parent.parent::LLVM.Function
-    elseif isa(val, LLVM.Argument)
-        parent_scope(val)::LLVM.Function
-    else
-        return nothing, nothing
-    end
+    f = mixed_activity_function(val)
+    f === nothing && return nothing, nothing
     mi, _ = enzyme_custom_extract_mi(f, false) #=error=#
     return mi, enzyme_world()
 end
@@ -2460,6 +2477,9 @@ function julia_error(
         end
 
         illegalVal = nothing
+        # The store and the read that make constant data temporary storage for
+        # differentiated values (`constant_storage_misuse`), once one is found.
+        storage_misuse = nothing
         mode = get_mode(gutils)
         # Positioned at the mixed activity site: for a phi, before the terminator of
         # the incoming block (`mixed_activity_condition`).
@@ -2744,6 +2764,18 @@ function julia_error(
             end
 
             if constant_element
+                # A zero copy is no shadow for constant data that the function
+                # stores differentiated values into and reads back.
+                site = mixed_activity_function(val)
+                if site !== nothing
+                    storage_misuse = constant_storage_misuse(gutils, cur, site)
+                end
+                if storage_misuse !== nothing
+                    @assert !illegal
+                    illegalVal = cur
+                    illegal = true
+                    return ncur
+                end
                 # A store into a write-only output can reuse the zero copy an
                 # earlier call stored there (`reuse_retained_shadow`).
                 shadowres = emit_reused_retained_shadow!(
@@ -3012,9 +3044,22 @@ function julia_error(
                 return C_NULL
             end
         end
-        msg2 = mixed_activity_message(msg, badval, illegalVal, val, gutils, bt)
+        msg2 = if storage_misuse === nothing
+            mixed_activity_message(msg, badval, illegalVal, val, gutils, bt)
+        else
+            constant_storage_message(illegalVal, storage_misuse[1], storage_misuse[2], bt)
+        end
         mi, world = mixed_activity_method(val)
         cond = mixed_activity_condition(b, gutils, val)
+        if storage_misuse !== nothing && val isa LLVM.SelectInst
+            # A select, like a phi, can choose the active buffer. In that case
+            # the call has derivative storage and must still run.
+            test, yes, no = val.operands
+            if (yes == data2) != (no == data2) && test.value_type == LLVM.Int1Type()
+                selected = new_from_original(gutils, test)
+                cond = yes == data2 ? selected : not!(b, selected)
+            end
+        end
 
         if mi !== nothing
             emit_error(b, nothing, (msg2, mi, world), EnzymeRuntimeActivityError{Cstring, Core.MethodInstance, UInt}, cond)
