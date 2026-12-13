@@ -10,7 +10,7 @@
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T20:43:39Z",
+  "prepared_at": "2026-12-13T20:44:25Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -10118,7 +10118,7 @@
           "b297b3b53574d5521518f422695213ad3f3089ff"
         ],
         "commits": [],
-        "why_together": "One commit. It extends the fork's rule that keeps a boxed copy of a `Const` argument constant at a dynamically dispatched call (`boxed-constant-argument`, which accepted only a copy of a whole argument) to a copy of the full record from any offset inside memory that only holds `Const` data, and adds a package-free test. A reviewer needs `boxed-constant-argument` first: this commit changes the function that record introduced. `b297b3b5`: Adds the explicit `return` that the Runic formatter requires at the end of the record's function `constant_argument_memory`; according to the fork's commit the line is unreachable and changes no behaviour."
+        "why_together": "One commit. It extends the fork's rule that keeps a boxed copy of a `Const` argument constant at a dynamically dispatched call (`boxed-constant-argument`, which accepted only a copy of a whole argument) to a copy of the full record from any offset inside memory that only holds `Const` data, and adds a package-free test. A reviewer needs `boxed-constant-argument` first: this commit changes the function that record introduced."
       },
       "depends_on": [
         "boxed-constant-argument",
@@ -14788,10 +14788,11 @@
           "4131b38e2fed2a593e96c48d65d70884b5d88743",
           "68ecf5fafc71b9a4e205c0fab58aaa49d31e119c",
           "98766d8ba8004bc2b6bef95e3d98e64220b4cfc8",
-          "782b6ae13ce292460417fec153d5db641e78198f"
+          "782b6ae13ce292460417fec153d5db641e78198f",
+          "1f491acfb2b46a900f32e9bc880e9261ea54702d"
         ],
         "commits": [],
-        "why_together": "Commit 68ecf5fa is the change; 4131b38e precedes it in history and introduces the tag that 68ecf5fa puts on its conditional throw, so the two do not separate; 98766d8b repairs 68ecf5fa in split mode. A reviewer needs to know first that the three commits edit the handler and the test file test/constant_array_branch.jl as the first commits of `fresh-array-shadow` left them, and that the later commits of that record are in turn written on top of these three: the two records interleave in history. The stale cache entry that 4131b38e works around was later removed at its source in the fork's native library (native record native-branch-cache-invariant-group, repair `overwritten_branch_cache`); by the fork's own later commit the Julia pass stays only for a native library without that repair. `782b6ae1`: Ports one line of the record's `edge_condition` to the property accessors of LLVM.jl 10; the same commit ports lines of four other fork changes."
+        "why_together": "Commit 68ecf5fa is the change; 4131b38e precedes it in history and introduces the tag that 68ecf5fa puts on its conditional throw, so the two do not separate; 98766d8b repairs 68ecf5fa in split mode. A reviewer needs to know first that the three commits edit the handler and the test file test/constant_array_branch.jl as the first commits of `fresh-array-shadow` left them, and that the later commits of that record are in turn written on top of these three: the two records interleave in history. The stale cache entry that 4131b38e works around was later removed at its source in the fork's native library (native record native-branch-cache-invariant-group, repair `overwritten_branch_cache`); by the fork's own later commit the Julia pass stays only for a native library without that repair. `782b6ae1`: Ports one line of the record's `edge_condition` to the property accessors of LLVM.jl 10; the same commit ports lines of four other fork changes. `1f491acf`: Reads the field types of the conditional mixed-activity error through the `value_type` property of LLVM.jl 10; according to the fork's commit the first use of that error raised an UndefVarError on LLVM.jl 10 without it."
       },
       "depends_on": [
         "fresh-array-shadow"
@@ -15054,10 +15055,11 @@
           "191013c60d09f42a17f3624f0250a77982542ea5",
           "7ac58eb38d02a2a4b63cf58f12e19d6e1707c587",
           "8212d4773f7f0d6f34ed70e35ce83132ffe48e57",
-          "4c3d7c2c793c5f6d4edc8109318cad6976e8ea31"
+          "4c3d7c2c793c5f6d4edc8109318cad6976e8ea31",
+          "be1c8de8848feace769f77a3b1a80ff053602db0"
         ],
         "commits": [],
-        "why_together": "Commits 191013c6 and 7ac58eb3 are the fix, for selects and for closed two-armed branches. Commits 8212d477 and 4c3d7c2c repair what the pass cost at compile time and matter only with it; they are fork-internal in character and must travel with the pass. A reviewer needs to know first that the two lines which include and call the pass sit between lines of other fork changes in src/compiler.jl (`exact-type-tests`, `array-tuple-layout`) and have to be placed by hand on upstream; the pass itself is a new file. The listed commits of `branch-union-payloads` rewrite this file and do not apply without it. Commit 683fc7ae, proposed as `field-address-phi-loads`, makes this record's two loop tests (`union_loss3`, `union_loss4`) compile on Julia 1.13 as well."
+        "why_together": "Commits 191013c6 and 7ac58eb3 are the fix, for selects and for closed two-armed branches. Commits 8212d477 and 4c3d7c2c repair what the pass cost at compile time and matter only with it; they are fork-internal in character and must travel with the pass. A reviewer needs to know first that the two lines which include and call the pass sit between lines of other fork changes in src/compiler.jl (`exact-type-tests`, `array-tuple-layout`) and have to be placed by hand on upstream; the pass itself is a new file. The listed commits of `branch-union-payloads` rewrite this file and do not apply without it. Commit 683fc7ae, proposed as `field-address-phi-loads`, makes this record's two loop tests (`union_loss3`, `union_loss4`) compile on Julia 1.13 as well. `be1c8de8`: Registers the well-known Julia values with the JIT when the JIT is created and no longer only when Enzyme is initialized, so that, according to the fork's change log, the names upstream now gives these values resolve in Enzyme's precompile workload, to which this record's commit 4c3d7c2c adds a function with branches."
       },
       "depends_on": [],
       "requires": [],
