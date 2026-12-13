@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "a7ab0d0816fe912a5a317dc8058070dd5a7dcac4"
+    "sha": "f046f59a15cd1ed859da0462cfca59a658232421"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T20:49:52Z",
+  "prepared_at": "2026-12-13T21:09:35Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -15718,6 +15718,100 @@
           "result": "not-run",
           "detail": "Not yet compared with unmodified upstream.",
           "base": "a7ab0d0816fe912a5a317dc8058070dd5a7dcac4"
+        }
+      ]
+    },
+    {
+      "id": "complex-elementary-axes",
+      "role": "fix",
+      "title": "Wrong derivatives, without an error, of complex `exp`, `sin`, `cos` and related functions for arguments on the real or imaginary axis",
+      "summary": "Julia's Base returns exact zeros in several complex elementary functions by copying an input component or returning a constant when the argument lies on an axis (for example `Complex(er, zi)` in `exp` when the imaginary part is zero), and differentiating the branch that was taken misses the derivative normal to the axis. Upstream issue #4182 reports it (`imag(exp(complex(1.0, x)))` at `x == 0` gives 1.0 instead of `exp(1.0)`), and the open upstream pull request #4207 repairs it in the compiler's handling of complex functions, which needs a change of the native library. According to the fork's change log, Forward and Reverse were wrong for `exp`, `expm1`, `sin`, `cos`, `sinh`, `cosh`, `asin`, `acos`, `asinh`, `atan` and `atanh` on the axes and for `sinpi`, `cospi` and `sincospi` at integer and half-integer real parts. The fork adds rules that keep Base's primal, signed zeros included, and supply the analytic partial; they cover first-order derivatives.",
+      "repairs": [
+        {
+          "id": "complex_elementary_axes",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4182",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4207",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4087",
+          "relation": "related"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "f20666f8e47b01d5dd920b7d73488cd4ec062b1d"
+        ],
+        "commits": [],
+        "why_together": "One commit: a new file of rules (src/internal_rules/complex.jl), the line that includes it and a test. The rules use `EnzymeRules.@easy_rule`, which upstream has, and no other fork change, so the file applies to upstream unchanged and only the include line has to be placed by hand. Upstream's own pull request #4207 takes another route, through the compiler's list of known complex operations; the two have to be reconciled when it is merged."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/rules/internal_rules/complex.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
+          "base": "f046f59a15cd1ed859da0462cfca59a658232421"
+        }
+      ]
+    },
+    {
+      "id": "fftw-complex-transforms",
+      "role": "fix",
+      "title": "No derivative through FFTW's complex Fourier transforms: the call into the FFTW library has no rule (the fork adds an FFTW extension)",
+      "summary": "FFTW executes a transform through a call into its C library, for which Enzyme has no derivative. Upstream issue #1717, open since 2024, reports Reverse through an in-place plan stopping at compile time with `No augmented forward pass found for ijl_lazy_load_and_lookup` in `FFTW.unsafe_execute!`. The fork adds a package extension for FFTW that treats plans as inactive and gives `FFTW.unsafe_execute!` Forward and Reverse rules for complex discrete Fourier transforms; according to the fork's change log this covers planning inside the differentiated function, precomputed plans, real input that is converted to complex, the scaled inverse transform, in-place transforms, `mul!` and batched derivatives. Plans for real-to-complex transforms, whose Reverse rules upstream issue #3887 asks for, are not part of it. What current upstream does with these programs has not been run.",
+      "repairs": [
+        {
+          "id": "fftw_complex_transforms",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/1717",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3887",
+          "relation": "related"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "943d36ffea115c204b97e40e09d31824b03fca85"
+        ],
+        "commits": [],
+        "why_together": "One commit: the extension (ext/EnzymeFFTWExt.jl), its entries in Project.toml and the test project, and a test file. The extension uses only the public rule interface, so it applies to upstream apart from the neighbouring lines of Project.toml. The example of upstream issue #1717 has not been run on the fork."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/ext/fftw.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
+          "base": "f046f59a15cd1ed859da0462cfca59a658232421"
         }
       ]
     }
