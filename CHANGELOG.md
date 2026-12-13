@@ -7,6 +7,56 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Ordinary Reverse through `AbstractFFTs.irfft` with FFTA no longer fails with
+  `IllegalTypeAnalysisException` while constructing its scaled plan. Julia can
+  box records with different inline layouts, select one through a type switch,
+  and copy it into a wrapper. libEnzyme now recognizes literal type-object
+  addresses and keeps each dispatch arm's layout separate, including when a
+  later branch reuses the type test. The repair also applies to ordinary
+  boxed records with active array and scalar fields in Forward and Reverse.
+  `Enzyme.has_dogfood_repair(:boxed_union_layouts)` reports the repair.
+  libEnzyme build `9d03586d` is `105f4496` plus this change. Since the previously
+  declared `97e92095`, the native line gained one repair published for the C and C++
+  plugin, `105f4496`: the analysis of constant-origin writes keeps up to 1024
+  allocations in a points-to set and follows custom rules' shadow handles and tapes.
+- Reverse mode can now differentiate `sum` and other left folds over concrete
+  tuples and named tuples with more than 32 fields of different types. For
+  example, summing `Float64` terms interspersed with `false` could raise
+  `IllegalTypeAnalysisException`. The interpreter now reads each field at
+  its own constant index, preserving the order of the fold (`long_tuple_foldl`).
+
+- Combined Reverse now reuses a cache of Julia references when LLVM moves
+  the write barrier's null check into each branch before a store. Previously
+  the compiler missed the match between the stored value and the guarded
+  reference, allocating a fresh cache on each gradient (`guarded_tape_children`).
+
+- In static Reverse, a custom rule now receives a read-only record as `Const`
+  when it is rebuilt from constant data and passed through a vararg call beside
+  an active array. On Julia 1.10, copying integer fields or including a literal
+  dictionary could make the rule receive `Duplicated` instead.
+
+  Repair `constant_rule_metadata`.
+
+- When a method called by the differentiated function changes, an older caller can
+  use `Base.invokelatest` to differentiate the new method. Previously, inference
+  before the method was defined could leave a wrapper that trapped on the first
+  gradient. If both methods existed, a later call could use the older derivative.
+  Repair `thunk_inference_worlds`.
+
+- A test now checks that byte-identical functions compiled one after the other in one
+  Julia session get the same Reverse derivative (`test/deterministic_derivative_ir.jl`,
+  registered as the test of repair `deterministic_derivative_ir`). Each derivative is
+  built from objects at new heap addresses, and with `Enzyme_jll`'s library libEnzyme
+  numbered a branch cache's targets by those addresses: on Julia 1.10.12, 8 copies of a
+  loop whose four arms meet in one block gave 6 and 7 different derivatives in two runs,
+  which differed in
+  their `store i8` cache tags and reverse `switch` layouts right after Enzyme, and in
+  their optimized code. Their gradients were the same, but ReactiveKernels measured
+  identical copies of a generated kernel up to 6% apart in speed. The dogfood build gives
+  one derivative for all copies, also with `-enzyme-recompute-branch-predicates=0`, which
+  makes the reverse pass read the branch cache instead of recomputing the conditions.
+  Nothing changes in Enzyme itself.
+
 - `exp10` of a `Float32` differentiates in Forward and Reverse on Julia 1.10, and with it
   `exp10` of a `ComplexF32`, which calls the real method. Enzyme.jl hands Julia's
   `exp10(::Float32)` to libEnzyme as the libm call `exp10f`. libEnzyme's derivative rule

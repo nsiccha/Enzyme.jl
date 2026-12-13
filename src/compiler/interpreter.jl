@@ -1313,6 +1313,7 @@ end
 include("concatenation.jl")
 include("foreach.jl")
 include("tuple_map.jl")
+include("tuple_foldl.jl")
 
 # A boxed element of an array whose element type is abstract can be an immutable
 # record with active fields, such as a `(Float64, Vector{Float64})` in a
@@ -1959,6 +1960,9 @@ function enzyme_abstract_call_known(
         end
         if replacement === nothing
             replacement = map_rewrite(interp, f, argtypes, sv)
+        end
+        if replacement === nothing && f === Base._foldl_impl
+            replacement = tuple_foldl_rewrite(interp, argtypes, sv)
         end
         if replacement !== nothing
             arginfo2 = ArgInfo(

@@ -295,18 +295,12 @@ function clear_shared_callees!()::Nothing
     return nothing
 end
 
-@static if Base.isfieldatomic(Core.CodeInstance, :max_world)
-    shared_callee_max_world(ci::Core.CodeInstance) = getfield(ci, :max_world, :acquire)
-else
-    shared_callee_max_world(ci::Core.CodeInstance) = ci.max_world
-end
-
 # Whether `entry` holds for a compilation in `world`. Without a `CodeInstance` to follow
 # invalidations, it holds for the world it was made in.
 function shared_callee_valid(entry::SharedCalleeDerivative, world::UInt)::Bool
     validity = entry.validity
     validity === nothing && return entry.world == world
-    return entry.world <= world && shared_callee_max_world(validity) == typemax(UInt)
+    return entry.world <= world && code_instance_max_world(validity) == typemax(UInt)
 end
 
 function cached_shared_callee(key::SharedCalleeKey, world::UInt)::Union{Nothing, SharedCalleeDerivative}

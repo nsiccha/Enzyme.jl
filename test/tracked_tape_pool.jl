@@ -540,6 +540,51 @@ end
     @test ttp_pool_calls(ttp_phis_module(right = "%tag")) == (0, 0)
 end
 
+# LLVM can move a barrier's NULL guard to each predecessor of the store. Its child and
+# the stored reference then meet in separate phis, possibly with different operand orders.
+function ttp_guarded_module(; right = "y", swapped = false, guarded_parent = false)
+    slot = ttp_pointer(TTP_OBJECT, 10)
+    stored, child = swapped ? ("%guarded", "%raw") : ("%raw", "%guarded")
+    parent = guarded_parent ? "%gparent" : "%tape"
+    return """
+    $TTP_DECLARATIONS
+    @nothing = external addrspace(10) global {}
+
+    define void @sweep($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag, i1 %c) {
+    entry:
+      %tape = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag), !enzyme_cache_alloc !0
+      $(ttp_cast("tape", slot))
+      $(ttp_guard("parent", "tape"))
+      br i1 %c, label %left, label %right
+    left:
+      %x = call $TTP_OBJECT @object()
+      $(ttp_guard("left", "x"))
+      br label %join
+    right:
+      %y = call $TTP_OBJECT @object()
+      $(ttp_guard("right", right; pred = "ne"))
+      br label %join
+    join:
+      %raw = phi $TTP_OBJECT [ %x, %left ], [ %y, %right ]
+      %guarded = phi $TTP_OBJECT [ %gright, %right ], [ %gleft, %left ]
+      store $TTP_OBJECT $stored, $slot $(ttp_ref("tape"))
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT $parent, $TTP_OBJECT $child)
+      %read = load $TTP_OBJECT, $slot $(ttp_ref("tape"))
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %tape)
+      ret void
+    }
+    !0 = distinct !{}
+    """
+end
+
+@testset "A barrier guards each incoming reference of a phi" begin
+    @test ttp_pool_calls(ttp_guarded_module()) == (1, 1)
+    @test ttp_pool_calls(ttp_guarded_module(right = "tag")) == (0, 0)
+    # Only the barrier child may substitute a constant for NULL.
+    @test ttp_pool_calls(ttp_guarded_module(swapped = true)) == (0, 0)
+    @test ttp_pool_calls(ttp_guarded_module(guarded_parent = true)) == (0, 0)
+end
+
 @testset "The caches a callee's tape holds are pooled when the derivative alone calls it" begin
     for (linkage, shared) in (("private", false), ("internal", false), ("", true))
         ir = ttp_callee_module(; linkage, shared)
