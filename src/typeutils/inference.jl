@@ -17,23 +17,45 @@ end
     return nothing
 end
 
-function return_type(interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodInstance)::Type
-    return @static if VERSION < v"1.11.0"
-        lock_enzyme_inference()
-        try
+@static if Base.isfieldatomic(Core.CodeInstance, :max_world)
+    code_instance_max_world(ci::Core.CodeInstance) = getfield(ci, :max_world, :acquire)
+else
+    code_instance_max_world(ci::Core.CodeInstance) = ci.max_world
+end
+
+function return_type(
+        interp::Core.Compiler.AbstractInterpreter,
+        mi::Core.MethodInstance,
+        max_world::Union{Nothing, Base.RefValue{UInt}} = nothing,
+    )::Type
+    lock_enzyme_inference()
+    try
+        rt = @static if VERSION < v"1.11.0"
             code = Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
-            if code isa Core.Compiler.CodeInstance
-                return code.rettype
+            if code isa Core.CodeInstance
+                code.rettype
+            else
+                result = Core.Compiler.InferenceResult(mi, Core.Compiler.typeinf_lattice(interp))
+                Core.Compiler.typeinf(interp, result, :global)
+                Core.Compiler.is_inferred(result) ? Core.Compiler.widenconst(Core.Compiler.ignorelimited(result.result)) : Any
             end
-            result = Core.Compiler.InferenceResult(mi, Core.Compiler.typeinf_lattice(interp))
-            Core.Compiler.typeinf(interp, result, :global)
-            Core.Compiler.is_inferred(result) || return Any
-            Core.Compiler.widenconst(Core.Compiler.ignorelimited(result.result))
-        finally
-            unlock_enzyme_inference()
+        else
+            something(Core.Compiler.typeinf_type(interp, mi), Any)
         end
-    else
-        something(Core.Compiler.typeinf_type(interp, mi), Any)
+
+        # A callee may already have changed even though the lookup of mi still holds.
+        # Backedges cover future changes, but cannot invalidate an older world's wrapper
+        # retroactively. Intersect its lookup bound with the validity of the inferred code.
+        if max_world !== nothing
+            world = Interpreter.get_inference_world(interp)
+            if world < Base.get_world_counter()
+                ci = Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
+                max_world[] = min(max_world[], ci === nothing ? world : code_instance_max_world(ci))
+            end
+        end
+        return rt
+    finally
+        unlock_enzyme_inference()
     end
 end
 
@@ -101,9 +123,10 @@ function primal_return_type_world(
         @nospecialize(mode::Mode),
         world::UInt,
         mi::Core.MethodInstance,
+        max_world::Union{Nothing, Base.RefValue{UInt}} = nothing,
     )
     interp = primal_interp_world(mode, world)
-    return return_type(interp, mi)
+    return return_type(interp, mi, max_world)
 end
 
 primal_return_type_world(
@@ -149,7 +172,7 @@ function primal_return_type_generator(world::UInt, source, self, @nospecialize(m
     )
     mi === nothing && return stub(world, source, :(throw(MethodError(ft, tt, $world))))
 
-    result = primal_return_type_world(mode, world, mi)
+    result = primal_return_type_world(mode, world, mi, max_world)
     code = Any[Core.Compiler.ReturnNode(result)]
     # create an empty CodeInfo to return the result
     ci = create_fresh_codeinfo(primal_return_type, source, world, slotnames, code)

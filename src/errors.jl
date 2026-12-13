@@ -1362,8 +1362,7 @@ end
 # Julia versions load these objects from symbolic global slots instead of using
 # literal addresses. Only accept globals that abstract interpretation resolves;
 # a runtime read of a mutable global binding is not a literal object.
-function literal_constant_data(
-        gutils::GradientUtils,
+function literal_julia_object(
         @nospecialize(cur::LLVM.Value),
         enzyme_ctx::Union{EnzymeContext, Nothing},
     )::Bool
@@ -1376,9 +1375,17 @@ function literal_constant_data(
     if isa(cur, LLVM.ConstantExpr) || isa(cur, LLVM.GlobalVariable) ||
             (isa(cur, LLVM.LoadInst) && isa(cur.operands[1], LLVM.GlobalVariable))
         legal, _ = absint(object, enzyme_ctx)
-        return legal && is_constant_value(gutils, object)
+        return legal
     end
     return false
+end
+
+function literal_constant_data(
+        gutils::GradientUtils,
+        @nospecialize(cur::LLVM.Value),
+        enzyme_ctx::Union{EnzymeContext, Nothing},
+    )::Bool
+    return literal_julia_object(cur, enzyme_ctx) && is_constant_value(gutils, cur)
 end
 
 # Whether `cur`, an inactive tracked pointer, is constant input data of the

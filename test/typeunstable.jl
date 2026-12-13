@@ -651,3 +651,89 @@ batch_record() = BatchScore([0.5, 0.25, 2.0], (BatchColumn([1.0, -2.0, 0.5]), Ba
     @test d.batches[3].columns[1].values == a
     @test d.batches[3].columns[2].values == b
 end
+
+struct SlotScale
+    k::Int
+    weights::Vector{Float64}
+end
+
+# Receives its argument by reference, so the stack slot that holds the `Const`
+# argument below is kept in memory rather than split into registers.
+@noinline slot_scale(s::SlotScale, x) = s.weights[s.k] * x[s.k]
+
+struct SlotCurves
+    midpoint::Vector{Float64}
+    kappa::Vector{Float64}
+end
+
+struct SlotChain
+    scale::SlotScale
+    curves::SlotCurves
+end
+
+@noinline function slot_walk(curves::SlotCurves, x, s)
+    total = 0.0
+    for i in eachindex(x)
+        total += (s * curves.midpoint[i] - x[i])^2 + curves.kappa[i] * x[i]
+    end
+    return total
+end
+
+# `inferencebarrier` makes the call to `slot_walk` dynamic, and Julia boxes
+# `c.curves` for it with one copy from the stack slot that holds the `Const`
+# argument `c` (`.innerparm`).
+slot_objective(c::SlotChain, x) =
+    slot_walk(c.curves, x, Base.inferencebarrier(slot_scale(c.scale, x)))::Float64
+
+slot_chain() = SlotChain(SlotScale(1, [2.0]), SlotCurves([-3.0, -2.0, -1.0], [0.1, 0.2, 0.3]))
+
+@testset "Boxing a field of a Const argument from its stack slot at a dynamic call" begin
+    x = [0.3, -0.2, 0.7]
+    m, k = slot_chain().curves.midpoint, slot_chain().curves.kappa
+    s = 2.0 * x[1]
+    r = s .* m .- x
+    value = sum(abs2, r) + sum(k .* x)
+    grad = 2 .* (-r) .+ k
+    grad[1] += 2 * 2.0 * sum(r .* m)
+    unchanged(c) = c.curves.midpoint == m && c.curves.kappa == k && c.scale.weights == [2.0]
+
+    # The callee saw the box as active, with the constant curves as their own
+    # shadow: Reverse added its derivatives into them and Forward took their
+    # values as tangents.
+    c = slot_chain()
+    dx = zero(x)
+    _, v = autodiff(ReverseWithPrimal, slot_objective, Active, Const(c), Duplicated(x, dx))
+    @test v ≈ value
+    @test dx ≈ grad
+    @test unchanged(c)
+
+    c = slot_chain()
+    dx1, dx2 = zero(x), zero(x)
+    autodiff(Reverse, slot_objective, Active, Const(c), BatchDuplicated(x, (dx1, dx2)))
+    @test dx1 ≈ grad
+    @test dx2 ≈ grad
+    @test unchanged(c)
+
+    # Split mode moves the stack slot to the heap for the reverse pass.
+    c = slot_chain()
+    dx = zero(x)
+    fwd, rev = autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(slot_objective)}, Active,
+        Const{SlotChain}, Duplicated{Vector{Float64}},
+    )
+    tape, v, _ = fwd(Const(slot_objective), Const(c), Duplicated(x, dx))
+    rev(Const(slot_objective), Const(c), Duplicated(x, dx), 1.0, tape)
+    @test v ≈ value
+    @test dx ≈ grad
+    @test unchanged(c)
+
+    c = slot_chain()
+    @test autodiff(Forward, slot_objective, Const(c), Duplicated(x, [1.0, 0.0, 0.0]))[1] ≈ grad[1]
+    @test unchanged(c)
+
+    c = slot_chain()
+    d = autodiff(Forward, slot_objective, Const(c), BatchDuplicated(x, ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])))[1]
+    @test d[1] ≈ grad[1]
+    @test d[2] ≈ grad[2]
+    @test unchanged(c)
+end

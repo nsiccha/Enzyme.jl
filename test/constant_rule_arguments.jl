@@ -80,6 +80,73 @@ end
     @test A == A0
 end
 
+# Rebuild an immutable from inputs instead of passing the whole record through.
+# In a vararg call the table shares a slot with the active vector. Both passes
+# of the rule must agree on which arguments carry derivatives.
+struct RuleTable{M}
+    coefficients::Vector{Float64}
+    index::M
+end
+const RULE_INDEX = Dict((0.5, 1.0) => 1)
+const TABLE_SEEN = Type[]
+
+@noinline table_product(t, x) = t.coefficients[1] * x
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, func::Const{typeof(table_product)}, ::Type{<:Active},
+        t::Annotation{<:RuleTable}, x::Active,
+    )
+    push!(TABLE_SEEN, typeof(t))
+    y = EnzymeRules.needs_primal(config) ? func.val(t.val, x.val) : nothing
+    return EnzymeRules.AugmentedReturn(y, nothing, t.val.coefficients[1])
+end
+
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfig, ::Const{typeof(table_product)}, dy::Active, coefficient,
+        t::Annotation{<:RuleTable}, x::Active,
+    )
+    push!(TABLE_SEEN, typeof(t))
+    if t isa Duplicated
+        t.dval.coefficients[1] += x.val * dy.val
+    end
+    return (nothing, coefficient * dy.val)
+end
+
+@noinline table_plain(t, x) = table_product(t, x[1])
+@noinline table_packed(args::Vararg{Any, N}) where {N} = table_product(args[1], args[2][1])
+function table_loss(x, data, step)
+    index = data.index === nothing ? RULE_INDEX : data.index
+    return step(RuleTable(data.coefficients, index), x)
+end
+table_pick(x, pick, v, w) = table_packed(RuleTable(pick ? v : w, RULE_INDEX), x)
+
+@testset "Constant metadata in a custom rule argument" begin
+    for index in ([2], 2, (2, 3, 5, 7, 11, 13), copy(RULE_INDEX), nothing)
+        for step in (table_plain, table_packed)
+            x = [4.0]
+            dx = zero(x)
+            data = (; coefficients = [3.0], index)
+            saved = deepcopy((x, data, RULE_INDEX))
+            empty!(TABLE_SEEN)
+            autodiff(Reverse, table_loss, Active, Duplicated(x, dx), Const(data), Const(step))
+            @test length(TABLE_SEEN) == 2 && all(T <: Const for T in TABLE_SEEN)
+            @test dx == [3.0]
+            @test (x, data, RULE_INDEX) == saved
+        end
+    end
+
+    # A literal index must not hide an active alternative for the coefficients.
+    for pick in (true, false)
+        x, v, w = [4.0], [3.0], [5.0]
+        dx, dw = zero(x), zero(w)
+        empty!(TABLE_SEEN)
+        autodiff(Reverse, table_pick, Active, Duplicated(x, dx), Const(pick), Const(v), Duplicated(w, dw))
+        @test length(TABLE_SEEN) == 2 && all(T <: Duplicated for T in TABLE_SEEN)
+        @test dx == (pick ? v : w)
+        @test dw == (pick ? zero(w) : x)
+        @test v == [3.0]
+    end
+end
+
 # A user rule on an immutable that holds an array and a number. It records the
 # annotation it receives.
 struct Scaled

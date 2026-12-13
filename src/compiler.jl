@@ -2082,9 +2082,11 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
         return
     end
 
-    # If sret, force lower of primitive math fn
+    # If sret, force lower of primitive math fn. Complex arguments are passed
+    # by reference, but the complex math rules take them by value, so also
+    # lower those (Complex{Float32} is returned by value, without an sret).
     sret = get_return_info(rettype)[2] !== nothing
-    if sret
+    if sret || T <: Complex
         cur = llvmfn == state.primalf
         llvmfn, _, state.boxedArgs, state.loweredArgs, state.removedRoots = lower_convention(
             mi.specTypes,
@@ -4043,7 +4045,7 @@ function enzyme!(
         end
         type_slot_field_loads!(mod, enzyme_ctx)
         restore_boxed_reference_copies!(mod, enzyme_ctx)
-        mark_constant_fields!(mod, primalf, args_activity)
+        mark_constant_fields!(mod, primalf, args_activity, enzyme_ctx)
     end
     # A callee whose code now carries facts that hold for this differentiation only keeps
     # the derivative libEnzyme makes of it here.
@@ -9894,6 +9896,7 @@ function thunk_job(
         StrongZero::Bool,
         AtomicAdd::AtomicAddSetting;
         const_args_disjoint::Bool = false,
+        max_world::Union{Nothing, Base.RefValue{UInt}} = nothing,
     )
     target = Compiler.EnzymeTarget()
     params = Compiler.EnzymeCompilerParams(
@@ -9924,7 +9927,7 @@ function thunk_job(
     interp = GPUCompiler.get_interpreter(tmp_job)
 
     # TODO check compile return here, early
-    rrt = return_type(interp, mi)
+    rrt = return_type(interp, mi, max_world)
 
     run_enzyme = true
 
@@ -10030,6 +10033,7 @@ end
         edges::Union{Nothing, Vector{Any}},
         may_wait::Bool = true;
         const_args_disjoint::Bool = false,
+        max_world::Union{Nothing, Base.RefValue{UInt}} = nothing,
     )
     job, rt2, run_enzyme = thunk_job(
         mi,
@@ -10048,6 +10052,7 @@ end
         StrongZero,
         AtomicAdd;
         const_args_disjoint,
+        max_world,
     )
     # The code of a derivative with the inline ABI becomes part of whatever calls it. While a
     # package image is written, that can be a derivative the image keeps for sessions with any
@@ -10125,11 +10130,7 @@ struct LazyCompiled{V}
     validity::Core.CodeInstance
 end
 
-@static if Base.isfieldatomic(Core.CodeInstance, :max_world)
-    @inline lazy_valid(compiled::LazyCompiled) = getfield(compiled.validity, :max_world, :acquire) == typemax(UInt)
-else
-    @inline lazy_valid(compiled::LazyCompiled) = compiled.validity.max_world == typemax(UInt)
-end
+@inline lazy_valid(compiled::LazyCompiled) = code_instance_max_world(compiled.validity) == typemax(UInt)
 
 """
     LazyThunk{T}
@@ -10655,6 +10656,7 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
             StrongZero,
             AtomicAdd;
             const_args_disjoint = ConstArgsDisjoint,
+            max_world,
         )
         retained = retained_derivatives!(job, edges)
         call = if Mode == API.DEM_ReverseModePrimal || Mode == API.DEM_ReverseModeGradient
@@ -10683,6 +10685,7 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
             StrongZero,
             AtomicAdd;
             const_args_disjoint = ConstArgsDisjoint,
+            max_world,
         )
         # Compile here all the same: the thunks' types carry the tape type, which only
         # compiling finds, and the code returned must be typed with them.
@@ -10732,6 +10735,7 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
                 edges,
                 #=may_wait=# false;
                 const_args_disjoint = ConstArgsDisjoint,
+                max_world,
             )
         finally
             deactivate(ctx)
@@ -10750,9 +10754,7 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
         end
     end
     ci = create_fresh_codeinfo(fn, source, world, slotnames, code)
-    # A lookup in an older world may already have a newer, more specific method.
-    # Its edge cannot invalidate this wrapper retroactively, so retain the lookup's
-    # upper bound. Current-world lookups remain unbounded and can enter package images.
+    # Both the primal method lookup and the inference in thunk_job constrain this wrapper.
     ci.max_world = max_world[]
     if holds_address && generating_output()
         # The address means nothing outside this process, so the code must not be written

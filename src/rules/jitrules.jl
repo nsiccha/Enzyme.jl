@@ -1042,7 +1042,9 @@ function push_if_not_ref(::Val{reverse}, vals, darg, ::Type{T2}) where {reverse,
     if reverse
         return popfirst!(vals)
     else
-        tmp = Base.RefValue{T2}(darg)
+        # A fresh box holds only this argument's register contributions. Mutable
+        # fields keep sharing the container's shadow and accumulate in place.
+        tmp = Base.RefValue{T2}(boxed_register_zero(darg))
         push!(vals, tmp)
         return tmp
     end
@@ -2026,16 +2028,20 @@ end
                 # boxed element, as in a `Vector{Any}` or in the `Core.SimpleVector`
                 # Julia 1.12 and later pass in place of a splatted tuple (the optimizer's
                 # `lift_apply_args!`), is a `Base.RefValue` box (`iterate_unwrap_augfwd_*`
-                # passes it on, `push_if_not_ref`). Then the shadow is already in place;
-                # storing its value would replace the box, and a `Core.SimpleVector` has
-                # no `setindex!`.
-                mixed_store = if args[i] <: Active || f <: typeof(Base.tuple)
-                    :(@inbounds vec[idx_in_vec] = $expr)
+                # passes it on, `push_if_not_ref`). Then the shadow is already in place.
+                # Otherwise add the fresh box's register contributions: separate
+                # splats, or two arguments from the same slot, have separate boxes.
+                mixed_add = if args[i] <: Active || f <: typeof(Base.tuple)
+                    quote
+                        val = @inbounds vec[idx_in_vec]
+                        add_into_vec!(Base.inferencebarrier(val), $expr, vec, idx_in_vec)
+                    end
                 else
                     dref = args[i] <: MixedDuplicated ? :(args[$i].dval) : :(args[$i].dval[$w])
                     quote
-                        if (@inbounds vec[idx_in_vec]) !== $dref
-                            @inbounds vec[idx_in_vec] = $expr
+                        val = @inbounds vec[idx_in_vec]
+                        if val !== $dref
+                            add_into_vec!(Base.inferencebarrier(val), $expr, vec, idx_in_vec)
                         end
                     end
                 end
@@ -2052,7 +2058,7 @@ end
                         val = @inbounds vec[idx_in_vec]
                         add_into_vec!(Base.inferencebarrier(val), $expr, vec, idx_in_vec)
                     else  # args[i] <: MixedDuplicated || args[i] <: BatchMixedDuplicated
-                        $mixed_store
+                        $mixed_add
                     end
                 end
             else
@@ -2366,16 +2372,35 @@ function constant_argument_memory(gutils, @nospecialize(ptr::LLVM.Value), enzyme
         if ptr isa LLVM.GetElementPtrInst
             ptr = ptr.operands[1]
         elseif ty isa LLVM.PointerType && ty.addrspace == Tracked
-            return constant_argument_data(gutils, ptr, enzyme_ctx)
+            constant_argument_data(gutils, ptr, enzyme_ctx) && return true
+            # A slot that libEnzyme moved to the heap for the reverse pass
+            # (`enzyme_fromstack`), as split mode does with `.innerparm`.
+            while is_object_cast(ptr)
+                ptr = ptr.operands[1]
+            end
+            return constant_argument_root(gutils, ptr)
         elseif ptr isa Union{LLVM.BitCastInst, LLVM.AddrSpaceCastInst, LLVM.LoadInst}
             ptr = ptr.operands[1]
         elseif called_function_name(ptr) == "julia.gc_loaded"
             ptr = ptr.operands[2]
         else
-            return ptr isa LLVM.Argument && is_constant_value(gutils, ptr)
+            return constant_argument_root(gutils, ptr)
         end
     end
     return
+end
+
+# A constant argument passed by reference, as the function receives it or as the
+# wrapper passes it on. `lower_convention` takes an argument the function receives
+# by reference by value instead, copies it into a stack slot (`.innerparm`) and
+# passes the slot to the function it inlines; it tags the slot `enzyme_inactive`
+# when the argument is `Const`, and libEnzyme keeps the tag on the heap allocation
+# that replaces the slot where the reverse pass needs it. Julia 1.10 then boxes a
+# field of that argument, or the whole argument, for a dynamic call with one
+# `memcpy` from the slot.
+function constant_argument_root(gutils, @nospecialize(ptr::LLVM.Value))::Bool
+    ptr isa LLVM.Argument && return is_constant_value(gutils, ptr)
+    return is_stack_slot(ptr) && haskey(ptr.metadata, "enzyme_inactive")
 end
 
 # Julia boxes an inline immutable before a dynamic call. When the box is
