@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A combined Reverse gradient of a loop over calls that are not inlined no longer allocates
+  the cache of their tapes on every gradient when one tape holds more than 64 Julia
+  references. Such a cache stayed out of the pool, as the check that each stored reference
+  has a write barrier compared all of them with each other and stopped at 64. It now looks
+  them up and stops at 1024. A nested plate whose cell is one call with 139 references
+  allocated about 6 kB per cell on every gradient for these caches.
+  `Enzyme.has_dogfood_repair(:wide_call_tapes)` reports it; the tests are in
+  `test/tracked_tape_pool.jl`.
+
 - A combined Reverse gradient spends less time on the pool that its caches of Julia
   references come from, and gradients on several threads no longer wait for each other
   there. A loop body that runs once keeps each reference its reverse pass needs in a cache

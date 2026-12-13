@@ -387,6 +387,66 @@ end
     @test ttp_row_poolable(ttp_row_module(value = built, barrier = String[]))
 end
 
+# A cache slot that holds the tape of a call with `n` references, stored whole: the callee's, or
+# one built member by member. The barrier after the store names each of them but number `skip`.
+function ttp_wide_module(n; built = false, skip = 0)
+    row = "{ " * join(fill(TTP_OBJECT, n), ", ") * " }"
+    lines = String[]
+    if built
+        for i in 1:n
+            push!(lines, "%x$i = call $TTP_OBJECT @object()")
+            push!(lines, "%v$i = insertvalue $row $(i == 1 ? "undef" : "%v$(i - 1)"), $TTP_OBJECT %x$i, $(i - 1)")
+        end
+    else
+        push!(lines, "%v$n = call $row @callee()")
+        for i in 1:n
+            push!(lines, "%x$i = extractvalue $row %v$n, $(i - 1)")
+        end
+    end
+    names = join(", $TTP_OBJECT %x$i" for i in 1:n if i != skip)
+    slot = TTP_TYPED_POINTERS ? "bitcast $TTP_OBJECT %tape to $(ttp_pointer(row, 10))" :
+        "getelementptr i8, $TTP_OBJECT %tape, i64 0"
+    return """
+    declare void @julia.write_barrier($TTP_OBJECT, ...)
+    declare $row @callee()
+    declare $TTP_OBJECT @object()
+
+    define void @sweep($TTP_OBJECT %tape) {
+      $(join(lines, "\n  "))
+      %slot = $slot
+      store $row %v$n, $(ttp_pointer(row, 10)) %slot
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %tape$names)
+      ret void
+    }
+    """
+end
+
+# What `stored_with_barrier` says of the store in `ir`.
+function ttp_wide_stored(ir::String)
+    return TTP.LLVM.Context() do _
+        mod = parse(TTP.LLVM.Module, ir)
+        try
+            TTP.LLVM.verify(mod)
+            insts = TTP.LLVM.instructions(first(TTP.LLVM.blocks(mod.functions["sweep"])))
+            return TTP.stored_with_barrier(only(i for i in insts if i isa TTP.LLVM.StoreInst))
+        finally
+            TTP.LLVM.dispose(mod)
+        end
+    end
+end
+
+@testset "The tape of a call may hold hundreds of references" begin
+    for built in (false, true), n in (64, 65, 139, 500)
+        @test ttp_wide_stored(ttp_wide_module(n; built))
+        # One reference without a barrier is found wherever it is.
+        for skip in (1, n ÷ 2, n)
+            @test !ttp_wide_stored(ttp_wide_module(n; built, skip))
+        end
+    end
+    # Too many to check at compile time: the cache stays out of the pool.
+    @test !ttp_wide_stored(ttp_wide_module(TTP.TRACKED_TAPE_STORE_REFERENCES + 1))
+end
+
 # The guard `null_safe_barrier_child!` puts before a barrier: `%g<name>` is `nothing` where
 # `%<ref>` is NULL, else `%<ref>`, tested for NULL with `pred`.
 function ttp_guard(name, ref; pred = "eq")
@@ -1131,6 +1191,64 @@ end
         end
     finally
         TTP.tracked_tape_pool_limit!(previous)
+    end
+end
+
+# A loop over calls that are not inlined, each of which needs the shadows of `N` arrays of its
+# group again in the reverse pass: the cache of the loop holds a tape of `N` references per
+# call. The tape also holds `up`, whose padding keeps LLVM from splitting the store of the tape
+# into one store per member.
+mutable struct TTPWide
+    rows::Vector{Vector{Float64}}
+    total::Float64
+end
+
+@generated function ttp_wide_body!(wide, u, ::Val{N}) where {N}
+    return quote
+        total = 0.0
+        up = wide.total >= 0
+        Base.Cartesian.@nexprs $N k -> (row_k = wide.rows[k]; row_k[1] = up ? sin(u[1] * k) : 0.0)
+        Base.Cartesian.@nexprs $N k -> (total += row_k[1]^2)
+        wide.total = total
+        return total
+    end
+end
+
+@noinline ttp_wide_call!(wide, u, n) = ttp_wide_body!(wide, u, n)
+
+function ttp_wide_groups!(wides, u, n)
+    total = 0.0
+    for j in eachindex(wides)
+        total += ttp_wide_call!(wides[j], u, n)
+    end
+    return total
+end
+
+function ttp_wide_gradient!(wides, dwides, u, du, n)
+    fill!(du, 0)
+    Enzyme.autodiff(ReverseWithPrimal, ttp_wide_groups!, Active, Duplicated(wides, dwides), Duplicated(u, du), Const(n))
+    return nothing
+end
+
+# The bytes a gradient over `groups` calls of `N` arrays each allocates once it has run.
+function ttp_wide_bytes(groups, n::Val{N}) where {N}
+    wides = [TTPWide([zeros(1) for _ in 1:N], 0.0) for _ in 1:groups]
+    dwides = Enzyme.make_zero(wides)
+    u = [0.7]
+    du = zero(u)
+    for _ in 1:3
+        ttp_wide_gradient!(wides, dwides, u, du, n)
+        GC.gc(false)
+    end
+    bytes = @allocated ttp_wide_gradient!(wides, dwides, u, du, n)
+    return bytes, du[1] ≈ groups * sum(k * sin(2 * u[1] * k) for k in 1:N)
+end
+
+@testset "A loop over calls whose tapes hold many references takes its cache from the pool" begin
+    for groups in (1, 4), n in (Val(4), Val(72))
+        bytes, right = ttp_wide_bytes(groups, n)
+        @test right
+        @test bytes == 0
     end
 end
 

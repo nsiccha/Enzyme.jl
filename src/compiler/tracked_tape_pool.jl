@@ -998,8 +998,10 @@ end
 
 KeepUnpooledTapesPass() = FunctionPass("keep_unpooled_tapes", keep_unpooled_tapes!)
 
-# The most references one stored aggregate may hold for `stored_with_barrier` to check them.
-const TRACKED_TAPE_STORE_REFERENCES = 64
+# The most references one stored aggregate may hold for `stored_with_barrier` to check them. The
+# tape of a call holds each reference its reverse pass needs, which may be hundreds; an array in
+# an aggregate may have any length.
+const TRACKED_TAPE_STORE_REFERENCES = 1024
 
 # Push onto `paths` the index path of each Julia reference in a value of type `T`, below
 # `path`: an empty path for a reference itself. `false` if there are too many to check.
@@ -1145,11 +1147,14 @@ function stored_with_barrier(store::LLVM.StoreInst)
     tape = tape_base(ptr)
     paths = Vector{Cuint}[]
     tracked_paths!(paths, LLVM.value_type(val), Cuint[]) || return false
-    members = Tuple{LLVM.Value, Vector{Cuint}}[]
+    # The references no barrier has named yet. A barrier names each of them as it was stored,
+    # which is looked up, or through other phis, which takes a comparison with each child.
+    members = Set{Tuple{LLVM.Value, Vector{Cuint}}}()
     for path in paths
         member = reference_member(val, path)
         constant_member(member...) || push!(members, member)
     end
+    children = LLVM.Value[]
     after = false
     for I in LLVM.instructions(LLVM.parent(store))
         isempty(members) && return true
@@ -1164,16 +1169,22 @@ function stored_with_barrier(store::LLVM.StoreInst)
         (isempty(args) || !same_object(tape_base(args[1]), tape)) && continue
         for i in 2:length(args)
             child, path = reference_member(barrier_child(args[i]), Cuint[])
-            for j in reverse(eachindex(members))
-                stored, indices = members[j]
-                path == indices || continue
-                if child == stored || (isempty(path) && same_object(child, stored; child = true))
-                    deleteat!(members, j)
-                end
-            end
+            delete!(members, (child, path))
+            isempty(path) && push!(children, child)
         end
     end
-    return isempty(members)
+    for (stored, path) in members
+        isempty(path) && is_any_object(children, stored) || return false
+    end
+    return true
+end
+
+# Whether one of `children`, what write barriers name, is the stored reference `stored`.
+function is_any_object(children::Vector{LLVM.Value}, stored::LLVM.Value)::Bool
+    for child in children
+        same_object(child, stored; child = true) && return true
+    end
+    return false
 end
 
 # What the pool needs of each use of a cache (`tape_uses`): that the derivative only reads,
