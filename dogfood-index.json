@@ -10,7 +10,7 @@
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T20:46:25Z",
+  "prepared_at": "2026-12-13T20:49:52Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -7342,18 +7342,18 @@
       ],
       "fix": {
         "originals": [
-          "07cf61eca66272f9d4dedef1774d3d7ee80ddbd0",
           "0aa37896a014eec20e91108f0c9a2a006066779b",
           "24b90a526a902ea88ac6c881782a04bb2dbfa98e",
           "be1bdadad7f6be1c162d98522210285c4422ff6a",
           "9440d8be0df3f01dcb6bee7611ff8f7f49571d28"
         ],
         "commits": [],
-        "why_together": "The second listed commit is the change itself: a reverse method that takes the return as dret::Active receives the derivatives of the result's numbers in dret.val, a rule that takes the return only as a type raises MixedReturnException at run time where one of them is not zero, and Julia 1.10 accepts such rules; it brings the regression file and a documentation entry. The three later commits move deepcopy's own rule onto this: its reverse methods take dret::Active and add the copy's derivative to the argument's shadow box, and the error type that deepcopy-reverse-activities raised for a mixed argument is removed. They sit here and not with the deepcopy topic because they need the second commit. The first listed commit is a prerequisite on Julia 1.10 only (see foreign_originals). A reviewer needs undefined-shadow-stores and deepcopy-reverse-activities first, since the change edits the custom-rule return code and the deepcopy rule as those two left them, and has to settle the interface before the code."
+        "why_together": "The first listed commit is the change itself: a reverse method that takes the return as dret::Active receives the derivatives of the result's numbers in dret.val, a rule that takes the return only as a type raises MixedReturnException at run time where one of them is not zero, and Julia 1.10 accepts such rules; it brings the regression file and a documentation entry. The three later commits move deepcopy's own rule onto this: its reverse methods take dret::Active and add the copy's derivative to the argument's shadow box, and the error type that deepcopy-reverse-activities raised for a mixed argument is removed. They sit here and not with the deepcopy topic because they need the second commit. On Julia 1.10 the change also needs the one-line correction of record `decayed-slot-gep-typed-pointers`. A reviewer needs undefined-shadow-stores and deepcopy-reverse-activities first, since the change edits the custom-rule return code and the deepcopy rule as those two left them, and has to settle the interface before the code."
       },
       "depends_on": [
         "undefined-shadow-stores",
-        "deepcopy-reverse-activities"
+        "deepcopy-reverse-activities",
+        "decayed-slot-gep-typed-pointers"
       ],
       "requires": [],
       "validation": []
@@ -15680,6 +15680,41 @@
           "tests": [
             "test/foreign_symbol_names.jl"
           ],
+          "result": "not-run",
+          "detail": "Not yet compared with unmodified upstream.",
+          "base": "a7ab0d0816fe912a5a317dc8058070dd5a7dcac4"
+        }
+      ]
+    },
+    {
+      "id": "decayed-slot-gep-typed-pointers",
+      "role": "fix",
+      "title": "Julia 1.10: `Illegal address space cast from tracked ptr` when a stack slot that the native library moved to the GC heap is addressed through a getelementptr",
+      "summary": "When the native library moves a stack slot to the GC heap, the uses of the slot get an address-space cast from the heap object (address space 10) back to 0, which Julia's GC verifier refuses; Enzyme.jl's `fix_decayaddr!` rewrites a `getelementptr` on such a cast into one on a derived pointer. With typed pointers (Julia 1.10) it builds the new cast's type as `LLVM.PointerType(element_type)`, which is address space 0 again, so the illegal cast stays and, according to the fork's commit, compilation stops with `Illegal address space cast from tracked ptr`; with opaque pointers (Julia 1.12 and later) the same line already asks for a derived pointer. Upstream main has the same line (read at a0d26c19). The commit names no program: the fork's change for custom-rule results that hold numbers beside references (`mixed-return-active`) needs it on Julia 1.10. Not yet run on unmodified upstream.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3671",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3526",
+          "relation": "related"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "07cf61eca66272f9d4dedef1774d3d7ee80ddbd0"
+        ],
+        "commits": [],
+        "why_together": "One commit that changes one line of upstream code and adds no test. According to the commit, a cast with such a `getelementptr` user stopped compilation before, so no derivative that compiled before changes. The line is the same on upstream main, so the commit applies there as it is."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [],
           "result": "not-run",
           "detail": "Not yet compared with unmodified upstream.",
           "base": "a7ab0d0816fe912a5a317dc8058070dd5a7dcac4"
