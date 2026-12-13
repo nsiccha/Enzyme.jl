@@ -137,7 +137,7 @@ end
 Whether a value of type `ty` is floating-point data or an aggregate holding some.
 """
 holds_float(@nospecialize(ty::LLVM.LLVMType))::Bool = is_float_data(ty)
-holds_float(ty::LLVM.ArrayType)::Bool = holds_float(eltype(ty))
+holds_float(ty::LLVM.ArrayType)::Bool = holds_float(read_plan_array_eltype(ty))
 function holds_float(ty::LLVM.StructType)::Bool
     for elty in ty.elements
         holds_float(elty) && return true
@@ -242,9 +242,9 @@ data, an object it refers to); a `StoragePath` says which.
   only a stored value or a copied source that may be active counts.
 - A load of floating-point data is recorded in `reads`. So is every use this
   walk cannot follow, since the code behind it may read what the pointer reaches:
-  a copy out of the object, a call into code without a body, and a pointer that
-  is stored or converted to an integer. The reads that are certain are recorded
-  in `loads` too.
+  a copy out of the object, a call into code without a body, a pointer that is
+  stored, and an address that may become a pointer again (`never_pointer_again`).
+  The reads that are certain are recorded in `loads` too.
 - A callee with a body is summarized once per parameter (`summaries`), without
   activity: its stores count when the call has another operand that is active.
   What it stores then need not depend on that operand, so this may count a store
@@ -339,6 +339,10 @@ function storage_use(
                 returned = returned === nothing ? path : merge_paths(returned, path)
             elseif isa(user, LLVM.ICmpInst)
                 # Comparing the pointer reads nothing.
+            elseif isa(user, LLVM.PtrToIntInst)
+                # An address that only gives a byte offset or a comparison (Julia
+                # 1.12's bounds check of a `MemoryRef`) reads nothing.
+                never_pointer_again(user, Set{LLVM.Value}()) || record_access!(use.reads, below(path), user)
             elseif isa(user, LLVM.CallInst)
                 call_storage_use!(use, paths, todo, user, cur, path, gutils, summaries)
             else
