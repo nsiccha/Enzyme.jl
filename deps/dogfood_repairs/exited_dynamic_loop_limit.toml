@@ -1,0 +1,3 @@
+summary = "Reverse through a recursive quicksort shaped like std::sort's (C++ std::sort through the opt plugin, a hand-written Hoare partition in Julia): the trip count of a dynamic loop, read after the dynamic loop around it ended too, is read at that loop's last iteration instead of at a reverse counter not yet set (a segfault or wrong gradients from the first size that recurses), also when the partition is wholly inactive, as in an index sort by keys it only compares"
+libenzyme_build = "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d"
+tests = ["test/quicksort_reverse.jl"]
