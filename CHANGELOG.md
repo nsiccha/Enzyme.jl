@@ -7,6 +7,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse derivative that reads several fields of a `NamedTuple` or struct by a name
+  known only at run time (`getfield(nt, name::Symbol)`) no longer corrupts the heap when a
+  collection runs while it executes, for example one that another thread starts. The
+  process died with `GC error (probable corruption)` or a segmentation fault in
+  `ijl_apply_generic` / `jl_inst_arg_tuple_type`, typically on the next dynamic call that
+  received the corrupted values. Enzyme marks the runtime functions `jl_f_getfield`,
+  `jl_get_nth_field_checked` and `jl_types_equal` as only reading memory, but each can
+  allocate: a field stored inline, such as a `Float64`, is boxed. GC lowering therefore
+  kept nothing alive across their calls, including the `Ref` shadow that the derivative of
+  the previous field read had just returned, and the allocation's collection freed it.
+  `restore_safepoint_effects!` now gives these functions and their calls, direct or
+  through `julia.call`, the effects of a GC safepoint before GC lowering, as it already
+  did for functions defined in the module. Repair `allocating_runtime_safepoints`, with a
+  testset in `test/gc_safepoints.jl`.
+
 - A branch that reuses a `Const` buffer or allocates fresh storage can now
   raise `EnzymeRuntimeActivityError` when it reuses the buffer. If the call
   writes differentiated values and reads them back, separate zero shadows
