@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "d294615ea9148717a724e1113ee70e1e4f8c6c0c"
+    "sha": "31084e0399ba03139af8041fc5cd2d085172814e"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T17:30:29Z",
+  "prepared_at": "2026-12-13T17:35:14Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -13496,6 +13496,81 @@
           ],
           "result": "failed",
           "detail": "Earlier first-order file run with 244 passes, four failures and four broken tests. Four forward branch_zeros assertions gave 16 instead of 0. No rerun on the new tip."
+        }
+      ]
+    },
+    {
+      "id": "gamma-inc-large-shape",
+      "role": "fix",
+      "title": "Incomplete gamma derivatives at large finite shapes",
+      "summary": "Near the transition at large shapes, differentiating the uniform expansion keeps the shape derivative finite. A scaled density improves the argument derivative. The inverse rule uses both partials.",
+      "repairs": [
+        {
+          "id": "gamma_inc_large_shape",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "b12093c1744ba2d8461ddcb965fc158736668ece"
+        ],
+        "commits": [],
+        "why_together": "This extends the existing incomplete gamma rules. The regression compares the partials with an independent high-precision reference."
+      },
+      "depends_on": [
+        "incomplete-gamma"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "31084e0399ba03139af8041fc5cd2d085172814e",
+          "tests": [
+            "test/ext/gamma_inc_large.jl",
+            "test/ext/specialfunctions.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the upstream sync comparison. That run supplies no result for this change."
+        }
+      ]
+    },
+    {
+      "id": "complex-power-derivatives",
+      "role": "fix",
+      "title": "Complex power derivatives on the real axis",
+      "summary": "The forward and reverse rules preserve the base and exponent partials on the real axis, including integral floating-point exponents. The primal retains the original sign of zero.",
+      "repairs": [
+        {
+          "id": "complex_power_derivatives",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "f3a0f58b9332ff3229a1b82077fc00df74ddcc26"
+        ],
+        "commits": [],
+        "why_together": "The complex rule and regression are in one commit. This is separate from the optimization for real floating-point powers."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "31084e0399ba03139af8041fc5cd2d085172814e",
+          "tests": [
+            "test/complex_power.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the upstream sync comparison. That run supplies no result for this change."
         }
       ]
     }
