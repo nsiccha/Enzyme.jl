@@ -10,7 +10,7 @@
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T19:05:50Z",
+  "prepared_at": "2026-12-13T19:11:00Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -9920,9 +9920,9 @@
     },
     {
       "id": "constant-field-array-elements",
-      "role": "fix",
-      "title": "Constant fields read through arrays of arrays",
-      "summary": "Static Reverse of a tuple holding a Const array of arrays beside active data, passed by reference to a non-inlined call or forwarded by a vararg method, gives the Const field no zero-filled copy per call when the callee reads the inner arrays at indices known only at run time.",
+      "role": "regression",
+      "title": "Fork only: static Reverse copied a Const array of arrays held in a tuple beside an active array on every call",
+      "summary": "Refines the fork's own proof that a field of a by-reference struct or tuple only ever holds constant data (`byref-const-field-shadow`): the proof now follows elements of a `Const` array of arrays that are read at indices known only at run time, which removes a copy of the outer array that the fork made on every call (512 bytes for 2 rows, 16.7 kB for 2011 elements according to the commit). Nothing to report upstream from these commits. According to the same commit, registered Enzyme 0.13.221 raises `EnzymeRuntimeActivityError` for this program instead; earlier fork commits remove that error.",
       "repairs": [
         {
           "id": "constant_field_array_elements",
@@ -9932,7 +9932,24 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3127",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3197",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3980",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2326",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
@@ -9940,17 +9957,19 @@
           "37777374d5dfda3d0dec64b8e389b4bbf2e1134b"
         ],
         "commits": [],
-        "why_together": "The first commit contains the proof and its regression. The second registers the repair. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "Commit 571e88d0 is the change: in the fork's constant-field proof, data read through an address at any offset inside constant data, or through the data pointer of a constant array on Julia 1.11 and later, counts as constant data, so a loop over the rows of a `Const` array of arrays no longer makes the proof give up; it adds the test. Commit 37777374 declares the repair `constant_field_array_elements` and the changelog entry. A reviewer needs `byref-const-field-shadow` first, which created the proof this commit extends."
       },
-      "depends_on": [],
+      "depends_on": [
+        "byref-const-field-shadow"
+      ],
       "requires": [],
       "validation": []
     },
     {
       "id": "boxed-constant-record",
       "role": "fix",
-      "title": "Constant records copied into boxes for dynamic calls",
-      "summary": "Reverse without runtime activity no longer writes derivatives into Const data when a dynamic call receives an immutable record that Julia boxed with one copy from inside a Const argument, such as an element of a tuple passed by reference.",
+      "title": "Reverse writes derivatives into Const arrays when a dynamic call receives a record taken from inside a Const argument",
+      "summary": "A call dispatched at run time receives an inline immutable record of arrays that Julia boxes with one copy from inside a `Const` argument, for example an element of a tuple passed by reference. According to the fork commit, Reverse without runtime activity then treats the box as active and fills its shadow from the constant memory itself, so the callee's reverse pass adds derivatives into the `Const` arrays: the gradient is correct and the constant data is changed without an error. The commit names an RxInfer batched density that evaluated to 9811.673 instead of -278.921 after one gradient call.",
       "repairs": [
         {
           "id": "boxed_constant_record",
@@ -9960,16 +9979,35 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3136",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2868",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4067",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3947",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "8c7dfdbdc3ad2a5a56875355661e638aa7ca2947"
         ],
         "commits": [],
-        "why_together": "The Julia change includes the regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One commit. It extends the fork's rule that keeps a boxed copy of a `Const` argument constant at a dynamically dispatched call (`boxed-constant-argument`, which accepted only a copy of a whole argument) to a copy of the full record from any offset inside memory that only holds `Const` data, and adds a package-free test. A reviewer needs `boxed-constant-argument` first: this commit changes the function that record introduced."
       },
-      "depends_on": [],
+      "depends_on": [
+        "boxed-constant-argument"
+      ],
       "requires": [],
       "validation": []
     },
@@ -10071,9 +10109,9 @@
     },
     {
       "id": "simd-subtractive-reduction",
-      "role": "fix",
-      "title": "Reassociation in reverse sums for subtractive reductions",
-      "summary": "Independent Reverse adjoint sums also inherit reassociation permission from an eligible primal reduction that subtracts its terms (s = s - t).",
+      "role": "regression",
+      "title": "Refines the fork's own strict derivative arithmetic: reverse loops of @simd sums that subtract their terms stayed scalar; nothing to report upstream",
+      "summary": "Refines a feature that only the fork has: the fork does not let derivative arithmetic be reassociated by default and lets the adjoint sums of an eligible `@simd` reduction inherit that permission (`simd_adjoint_reduction`), which missed sums written as `s = s - t`. According to the fork's changelog, value and gradient of such a loop over 2,000 rows took 3.42 microseconds before the change and 0.66 after it (Julia 1.10.12). Unmodified upstream marks all derivative arithmetic as fast and treats both forms alike; nothing to report upstream.",
       "repairs": [
         {
           "id": "simd_subtractive_reduction",
@@ -10083,16 +10121,23 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3464",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "ba90090b0d85507512215a1b545bac0aa06adb41"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The code change is one native commit in the fork's libEnzyme (3c2697e2: the search for adjoint sums that may be reassociated walks a reduction's chain of `fadd` and `fsub` links itself). The Julia commit ba90090b declares the native build, registers the repair and adds a testset to test/simd_adjoint_reduction.jl; it changes no Julia source. The native change edits a function that only the fork has (libEnzyme record native-simd-adjoint-reduction, which itself matters only with the fork's strict derivative arithmetic), so a reviewer needs that first. The test file it extends was created by the fork's commits 19e9212b and 90d22649, the Julia side of that base feature; they are listed in no record of the Julia index. The declared build also brings an unrelated native repair to Julia as a by-product."
       },
-      "depends_on": [],
+      "depends_on": [
+        "nsiccha/Enzyme#native-simd-adjoint-reduction"
+      ],
       "requires": [
         {
           "name": "libEnzyme 3c2697e2",
@@ -10278,9 +10323,9 @@
     },
     {
       "id": "complex-blas-overwritten-output",
-      "role": "fix",
-      "title": "Shadow scaling for complex BLAS outputs",
-      "summary": "BLAS rules that scale or clear an output's shadow handle complex (c and z) data instead of aborting the process: Reverse through a complex symv or mul! with a complex Symmetric raises EnzymeNoDerivativeError again, and Forward through a complex copy from a constant source clears the destination's tangent.",
+      "role": "regression",
+      "title": "Corrects the fork's own overwritten-output BLAS change, which aborted the process on complex symv and copy; nothing to report upstream",
+      "summary": "Corrects the fork's own repair `blas_overwritten_output`: its native helper that scales or clears the shadow of a BLAS output asserted a real element type, so, according to the fork commit, Reverse through a complex `BLAS.symv!` or `mul!(y, Symmetric(A), x)` and Forward through a complex `BLAS.blascopy!` with a constant source aborted the process. Unmodified upstream has no such helper and is expected to raise `EnzymeNoDerivativeError` for the two Reverse calls, as the repaired fork does. Nothing to report upstream.",
       "repairs": [
         {
           "id": "complex_blas_overwritten_output",
@@ -10290,16 +10335,23 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2869",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "0a75a65dd6a01e3c42abbc028f55c62e734ded83"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (0a75a65d) declares the native build, registers the repair and adds test/complex_blas_overwritten_output.jl; it changes no Julia source. The code change is native commit bdb1d436 in the fork's libEnzyme, which lets the helper accept a complex element (a pair of floats) and read the scale as a real and an imaginary part. It applies only on top of the fork's native commit 5639cd2f, which introduced the helper (libEnzyme record native-blas-overwritten-output); a reviewer needs that change first, and this one should be folded into it. The Julia commit of that earlier repair, 2f6848e3 (build declaration and test/blas_overwritten_output.jl), is listed in no record of the Julia index."
       },
-      "depends_on": [],
+      "depends_on": [
+        "nsiccha/Enzyme#native-blas-overwritten-output"
+      ],
       "requires": [
         {
           "name": "libEnzyme bdb1d436",
@@ -10382,8 +10434,8 @@
     {
       "id": "invariant-branch-unswitching",
       "role": "fix",
-      "title": "Loop-invariant branches before math inlining",
-      "summary": "The derivative's loops are unswitched on loop-invariant conditions before the Julia bodies of known math functions are inlined, so the reverse of a loop that branches on such a condition inside its body runs one loop per side instead of branching per iteration and recomputing the arm the condition rules out, and can vectorize.",
+      "title": "Reverse over a loop with a loop-invariant branch around a math call runs about thirty times slower than the same loop unswitched by hand (Julia 1.13)",
+      "summary": "A speed difference, not a wrong result: according to the fork's changelog, on registered Enzyme 0.13.221 with Julia 1.13.1 one Reverse call over 1,000 rows took 3,202 ns for a loop whose body branches on a condition computed before the loop and calls `exp` in one arm, against 103 ns for the same loop unswitched by hand. The fork's fix unswitches such loops before it inlines the bodies of math functions, so it works only together with the fork's `known_math_inlined`, and why unmodified upstream is slow was not established. No upstream report was found.",
       "repairs": [
         {
           "id": "invariant_branch_unswitching",
@@ -10393,24 +10445,36 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3672",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3883",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "10d667f92269843b686497cf79d037e7c56075cc"
         ],
         "commits": [],
-        "why_together": "The Julia change includes the regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One commit (10d667f9): a new source file with the test for such a loop and two marker passes, an early `SimpleLoopUnswitchPass` between them in the pipeline that runs after differentiation, and test/invariant_branch_unswitching.jl. It acts only on a loop that calls a math body which the fork's `known_math_inlined` (commit 4f34b9bb) has marked for inlining, so that record is needed first; applied to upstream alone it would skip every function. It also calls two small graph helpers (`strongly_connected_components`, `reference_key`) from the fork's derivative report (commit bccbfbcb); an extraction can copy those two functions instead of taking that record. The record lists no dependency so far."
       },
-      "depends_on": [],
+      "depends_on": [
+        "known-math-inlined",
+        "derivative-report"
+      ],
       "requires": [],
       "validation": []
     },
     {
       "id": "blas-empty-sizes",
       "role": "fix",
-      "title": "Leading dimensions for empty BLAS and LAPACK calls",
-      "summary": "Reverse rules of BLAS and LAPACK calls with an empty dimension pass a leading dimension of at least 1 for the buffers they allocate, skip loops with a count below 1, and treat gemv with m or n == 0 as the no-op it is. The rule of gemm for an active alpha reads its copy of an overwritten B with B's own row count as leading dimension.",
+      "title": "Reverse through trmv!, trmm! and gemv! with an empty dimension crashes, never returns or changes adjoints it should leave alone; gemm! gives a wrong dalpha when B is overwritten",
+      "summary": "According to the fork commits, with a dimension of 0 a Reverse derivative crashes or loops without end through `BLAS.trmv!` and `BLAS.trmm!` on a unit lower triangle, changes `dy`, `dbeta` and `dalpha` through `BLAS.gemv!` although the call leaves `y` untouched, and makes the BLAS library print \"illegal value\" lines through the Cholesky factorization of a 0x0 matrix. Independent of empty sizes, `BLAS.gemm!` with an active `alpha` and a non-square `B` that is overwritten afterwards returns a wrong `dalpha`. The Cholesky lines and the `gemm` part have open, unmerged upstream pull requests (EnzymeAD/Enzyme 3321 and 3930); no report was found for the `trmv`/`trmm` and `gemv` parts.",
       "repairs": [
         {
           "id": "blas_empty_sizes",
@@ -10420,16 +10484,35 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3321",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3930",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/issues/3908",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/2157",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "cf1ea8aa26848deef9ae1263384fc8e6ade78611"
         ],
         "commits": [],
-        "why_together": "Combine the empty-size handling with the correction to the B stride. The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (cf1ea8aa) declares the native build, registers the repair and adds test/blas_empty_sizes.jl; it changes no Julia source. The code is two native commits in the fork's libEnzyme: e903905c (a leading dimension of at least one for the rules' own buffers and for cached copies, rule loops that run no iteration for a count below one, gemv rules that work on length 0 when m or n is 0) and d643cbf5 (one line: gemm's alpha rule reads its copy of B with B's own row count). They are one record only because one regression file covers them. d643cbf5 has nothing to do with empty sizes and is the only part that gives a wrong derivative at ordinary sizes, so it would be better as a record of its own. The gemv hunk of e903905c edits a line that the fork's overwritten-output change rewrote (libEnzyme record native-blas-overwritten-output), which a reviewer therefore needs first; on upstream source the same guard goes on the plain `scal` call. The declared build also carries two unrelated native repairs (d318961e and 9bd0b0ba) that belong to other records."
       },
-      "depends_on": [],
+      "depends_on": [
+        "nsiccha/Enzyme#native-blas-overwritten-output"
+      ],
       "requires": [
         {
           "name": "libEnzyme e903905c",
@@ -10587,8 +10670,8 @@
     {
       "id": "const-origin-writes",
       "role": "fix",
-      "title": "Disjointness checks for reads from Const arguments",
-      "summary": "Static differentiation can skip a copy of Const data after checking the arguments for shared memory. The call must use the checked derivative. Aliasing still requires the conservative path.",
+      "title": "Reverse copies a Const matrix on every gradient when a later write goes into another array",
+      "summary": "After `mul!(y, X, u)` with `Const(X)`, a later store of a differentiable number into another array the function received makes the reverse pass of the BLAS product copy all of `X` on every gradient, because Enzyme's cache analysis counts every later write that alias analysis cannot separate from `X` as a possible overwrite. The gradient is correct; the cost is one native allocation and fill of the whole matrix per call. According to the fork commit that first addressed it, the copy of a 173 MB basis matrix made a gradient cost 7 to 10 times its two products.",
       "repairs": [
         {
           "id": "const_origin_writes",
@@ -10599,10 +10682,17 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3325",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
+          "31b8ae1f75c0044f90ad1bb83a41e9f415b5b554",
+          "94af3d11015602dfcd711bef3e15c3f6796be5c9",
           "57864aaeac419e9584701b7e4715ae0c44e8f708",
           "4878043ca7ef30875cfbff62bbbda404ada60ee1",
           "77bfac1245504e9cdbf172389c65be5ce951ab22",
@@ -10618,9 +10708,13 @@
           "5442847b8cad05b63a5dfa472ef1cae25c659791"
         ],
         "commits": [],
-        "why_together": "Use the Julia guard with the native change. The earlier native entry predates the check for overlapping arguments. Only checked disjoint calls can use the optimization. The listed native build supplies the compiler side of the change. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "Together the commits let a rule of the fork's native library (a later write of differentiable data cannot overwrite memory read through a `Const` argument) apply from Enzyme.jl without wrong results. The two missing commits bind the rule and then switch it off, because it is wrong when a `Const` argument holds a buffer the function writes. Commit 57864aae is the change: it applies the rule only to combined Reverse calls with static activity and checks before each call that the `Const` arguments share no memory with the others, running the ordinary derivative otherwise. Commits 4878043c, 0aabbe03, e671212c, 976d3ba0, 22ab63ef, 196ad284 and fc500d3f repair or speed up that check; 77bfac12, 00756455 and 759d75e0 make it agree with other fork features (zero shadows for constant data, reflection, shared callee derivatives); 32646b16 and 5442847b bind later builds of the native rule. A reviewer needs the native rule first: native commit 1d733454 holds it, and f50f62ed makes it depend on the caller's check."
       },
-      "depends_on": [],
+      "depends_on": [
+        "nsiccha/Enzyme#native-const-origin-later-writes",
+        "retained-derivatives",
+        "nsiccha/Enzyme#native-shared-callee-derivatives"
+      ],
       "requires": [
         {
           "name": "libEnzyme f50f62ed",
@@ -10909,8 +11003,8 @@
     {
       "id": "symv-diagonal-adjoint",
       "role": "fix",
-      "title": "Diagonal entries in the symmetric matrix-vector adjoint",
-      "summary": "Reverse through BLAS symv (BLAS.symv!, mul! with a real Symmetric matrix) gives the diagonal of A its adjoint, alpha * x[i] * dy[i], instead of leaving it unchanged.",
+      "title": "Reverse mode gives the diagonal of a Symmetric matrix no adjoint in a matrix-vector product (BLAS symv)",
+      "summary": "As upstream issue EnzymeAD/Enzyme.jl#3586 reports, Reverse mode through `Symmetric(A) * x`, `mul!(y, Symmetric(A), x)` or `BLAS.symv!` with a real matrix leaves the diagonal of `dA` unchanged: the gradient is silently wrong on the diagonal and right elsewhere, and a parameter that enters only the diagonal gets the derivative 0. The native reverse rule of `symv` saves the diagonal of the shadow and copies it back after adding the rank-two update. According to the issue Forward mode is right.",
       "repairs": [
         {
           "id": "symv_diagonal_adjoint",
@@ -10920,15 +11014,29 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3586",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3701",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/2088",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "0d1206c9c415f8a6ff45b3a5ee6a34c63c57c5a0",
+          "3e92d31e271d25d0fb1cea27c8db43178c9fd931",
           "34286d46b0854a6001aba766cc5219584ceb62f5"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The code change is one native commit in the fork's libEnzyme (4671688b): the reverse rule of symv takes back half of what the rank-two update adds to the diagonal, with two axpy calls, as the symm rule does. The Julia commits change no Julia source: 0d1206c9 adds test/symv_diagonal.jl and the registry entry and declares a native build, 3e92d31e and 34286d46 declare the same patch again on newer native bases. A reviewer needs only the native change and the test; upstream pull request EnzymeAD/Enzyme 3701 is the same change."
       },
       "depends_on": [],
       "requires": [
@@ -10944,9 +11052,9 @@
     },
     {
       "id": "inline-abi-pgcstack",
-      "role": "fix",
-      "title": "GC stack lookup in InlineABI entry blocks",
-      "summary": "An InlineABI derivative keeps a pgcstack getter at the start of each entry block of its thunk, with Julia's declaration, so Julia 1.13 lowers its GC intrinsics in the caller and the caller links instead of failing with julia.gc_alloc_bytes and julia.safepoint not found.",
+      "role": "regression",
+      "title": "Corrects the fork's own InlineABI change, after which InlineABI derivatives failed to link and hung on Julia 1.13; nothing to report upstream",
+      "summary": "Corrects a regression of the fork's own repair `inline_return_roots`, which made Enzyme run instruction combining on InlineABI thunks: according to the fork commit, on Julia 1.13 the caller of an InlineABI derivative then failed to link with `Symbols not found: [ julia.gc_alloc_bytes, julia.safepoint ]` and the process waited forever, because the lookup of the GC stack had been moved out of a function's entry block. Unmodified upstream does not run that pass on InlineABI thunks and is not expected to show this. Nothing to report upstream.",
       "repairs": [
         {
           "id": "inline_abi_pgcstack",
@@ -10956,7 +11064,20 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4012",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3541",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3613",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
@@ -10964,9 +11085,11 @@
           "9c0fa980d780f25de118650fb024915cc49bee9b"
         ],
         "commits": [],
-        "why_together": "Keep the LLVM 15 typed-pointer test declaration with the change to entry block generation. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "Two commits: c89d3cde adds `julia_pgcstack_getters!` (one lookup at the start of each function's entry block, with the analysis attributes removed from the lookup's declaration), calls it for InlineABI thunks and adds test/inline_abi_pgcstack.jl; 9c0fa980 adapts the test's declaration to typed pointers on Julia 1.10. The change has a purpose only on top of the fork's commit fb67b277 (record inline-return-roots), which made the calling-convention fixup with its instruction combining run on InlineABI thunks. A reviewer needs that record first; the record lists no dependency so far."
       },
-      "depends_on": [],
+      "depends_on": [
+        "inline-return-roots"
+      ],
       "requires": [],
       "validation": [
         {
@@ -11547,8 +11670,8 @@
     {
       "id": "symv-active-alpha",
       "role": "fix",
-      "title": "Active scale factors in symmetric matrix-vector products",
-      "summary": "For y = alpha * S * x with a real symmetric matrix S, the reverse BLAS rule gives dot(dy, S * x) for the scale derivative. The old rule could fail during compilation on Julia 1.10, 1.12 and 1.13.",
+      "title": "Reverse mode cannot compile BLAS symv with an active alpha: process abort on Julia 1.10, \"LLVM error: Bitwidth for integer type out of range\" on Julia 1.12 and 1.13",
+      "summary": "According to the fork commit, compiling a Reverse derivative of `BLAS.symv!(uplo, alpha, A, x, beta, y)` or of `mul!(y, Symmetric(A), x, alpha, beta)` with an active `alpha` crashes the process on Julia 1.10 and throws `LLVM error: Bitwidth for integer type out of range` on Julia 1.12 and 1.13. The native reverse rule computes `A * x` for the adjoint of `alpha` with a second `symv` call that leaves out the `uplo` argument. No upstream report of it was found.",
       "repairs": [
         {
           "id": "symv_active_alpha",
@@ -11558,7 +11681,20 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3701",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3245",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/2088",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
@@ -11566,11 +11702,9 @@
           "68a237dc18c12e086b575e4426cb6c620b925c74"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The code change is one line in one native commit of the fork's libEnzyme (96c870b1: the symv call that computes `A * x` passes `uplo`), with two native tests. The Julia commits change no Julia source: 26ecb926 adds test/symv_alpha.jl and the registry entry and declares a native build, 68a237dc declares the same patch again on a newer native base. The change does not need the diagonal repair of the same rule: the patch has only upstream's own lines as context (compared with EnzymeAD/Enzyme commit 00bc436d), both native tests keep A constant, and the Julia test asserts nothing about the adjoint of A. The dependency on symv-diagonal-adjoint and the required native commit 4671688b that the record lists can therefore be dropped; the two share only the order in which the fork's native builds were declared."
       },
-      "depends_on": [
-        "symv-diagonal-adjoint"
-      ],
+      "depends_on": [],
       "requires": [
         {
           "name": "libEnzyme 4671688b",
@@ -11592,8 +11726,8 @@
     {
       "id": "const-origin-pointer-writes",
       "role": "fix",
-      "title": "Writes through pointers beside disjoint Const arguments",
-      "summary": "When Const arguments are disjoint, the compiler can reread their data across writes through other pointers. The check follows the actual reads and retains copies where a returned array could expose shared storage.",
+      "title": "Reverse copies a Const matrix on every gradient when a constant store, zero fill or copy into another array follows",
+      "summary": "The same cost as in `const-origin-writes`, for the other kinds of later write: after `mul!(y, X, u)` with `Const(X)`, a constant stored into another array, a zero fill such as `fill!(z, 0.0)`, a copy, or a call that does one of these makes Reverse copy all of `X` on every gradient. Results are correct. According to the fork's native commits, a non-allocating EpiNow2 gradient copied its 760 by 760 Gaussian-process basis after every BLAS product this way.",
       "repairs": [
         {
           "id": "const_origin_pointer_writes",
@@ -11604,7 +11738,12 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3325",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
@@ -11618,13 +11757,17 @@
           "16d11cb21cbb0700e894537af5f3b95777bb623f",
           "c9025957f484e2856669454085a5e41face12d9c",
           "7d44abd7f1f21a37d50165f3dfbcdc31f36e085d",
-          "3204cde5e861b1199849b659c345b11f21a8de44"
+          "3204cde5e861b1199849b659c345b11f21a8de44",
+          "4fffc63c00068dbdd498a748a734f209c7aeca79"
         ],
         "commits": [],
-        "why_together": "Pair the Julia read plan and mixed-activity walk with the native checks for pointer writes and array storage exposed by returned values. Commit 7d44abd7 also handles fresh Memory values. The listed native build supplies the compiler side of the change. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The Julia commits extend the per-call disjointness check of `const-origin-writes` so that the native rule may also cover a later write of any value through a pointer into differentiable memory. Commit 58d7c7c4 narrows where a mixed-activity site forces the ordinary derivative; fb2165c1, 142d3334, 68e46cac and 480ced79 teach that walk further shapes; 16d11cb2 bounds the cost of the check; c9025957 makes the check walk only the `Const` memory the compiled code reads; db73b4c4 and 5b240e3b change test expectations; 3204cde5 binds the native build. A reviewer needs `const-origin-writes` first, then native commit 5eeff5f1, which is the one that removes the copy for constant stores and fills (f28c5382 adds pointers read back from a stack slot). The other three native commits the record requires (72bcb3a5, 446b7372, 9c334988) are a second problem, described in the notes."
       },
       "depends_on": [
-        "const-origin-writes"
+        "const-origin-writes",
+        "nsiccha/Enzyme#native-fresh-buffer-later-calls",
+        "nsiccha/Enzyme#native-owned-output-cache",
+        "nsiccha/Enzyme#native-unexposed-memory-storage"
       ],
       "requires": [
         {
@@ -12517,9 +12660,9 @@
     },
     {
       "id": "immutable-argument-cache",
-      "role": "fix",
-      "title": "Reused caller storage for immutable arguments",
-      "summary": "Reverse preserves immutable values passed to a callee when the caller reuses their storage: Julia's function-local jtbaa_const tag cannot prove disjointness from later caller writes.",
+      "role": "regression",
+      "title": "Fork only: Reverse reread an immutable argument after the caller had reused its stack slot",
+      "summary": "Corrects a regression of the fork's own native rule that lets the reverse pass reread an argument instead of caching it when alias tags separate later stores from the callee's reads (`tagged-argument-reread`). For Julia the rule trusted the tag of immutable data, which only says that the memory is constant during the callee, so a loop that passes successive immutable values through one stack slot got a wrong Reverse gradient without an error on fork builds between the two native commits. Upstream's native library has no such rule; nothing to report upstream.",
       "repairs": [
         {
           "id": "immutable_argument_cache",
@@ -12534,12 +12677,15 @@
       "fix": {
         "originals": [
           "4d6ab1a1f82fb1a2a506eeeecdaf446b6735b82d",
+          "73abed1d316c1c710f12db791c10a27cb3193ec4",
           "0eccac78939051b6cf0aad22a396da5e91539f71"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "Commit 4d6ab1a1 adds the regression test, a recurrence over StaticArrays values passed to a non-inlined callee; the missing commit and 0eccac78 declare the native correction (native commit f54bb665, which keeps the tag of Julia immutable data out of the read summaries that span calls). A reviewer needs `tagged-argument-reread` first: the corrected code exists only because of its native commit 31b523ad."
       },
-      "depends_on": [],
+      "depends_on": [
+        "tagged-argument-reread"
+      ],
       "requires": [
         {
           "name": "libEnzyme f54bb665",
@@ -13037,9 +13183,9 @@
     },
     {
       "id": "source-loaded-const-reads",
-      "role": "fix",
-      "title": "Const field reads when loading Enzyme from source",
-      "summary": "With Enzyme loaded from source, the disjointness check can follow planned reads of fields in Const arguments.",
+      "role": "regression",
+      "title": "Fork only: the Const disjointness check could not follow field reads when Enzyme is loaded from source",
+      "summary": "Corrects the include order of the fork's own check, made before each call, that `Const` arguments share no memory with the others (`const-origin-pointer-writes`): two generated field walkers call a helper that was defined later, which fails when Enzyme is loaded from source instead of from its package image. Upstream has no such file, so there is nothing to report upstream.",
       "repairs": [
         {
           "id": "source_loaded_const_reads",
@@ -13049,17 +13195,31 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4131",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4151",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3504",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "1f133fd5e3351accd8d89f31addebf12e431e9d9"
         ],
         "commits": [],
-        "why_together": "Define isghostty before generating the read-plan field walkers. Source loading exposes the ordering requirement. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One commit: it moves the include of the disjointness check to after the type utilities that define `isghostty`, and adds two test cases that load Enzyme from source in a child process. A reviewer needs commit c9025957 of `const-origin-pointer-writes` first, which added the generated walkers; this commit has no meaning without it."
       },
       "depends_on": [
-        "const-origin-pointer-writes"
+        "const-origin-pointer-writes",
+        "source-loaded-generators"
       ],
       "requires": [],
       "validation": [
@@ -13335,9 +13495,9 @@
     },
     {
       "id": "const-storage-error",
-      "role": "fix",
-      "title": "Diagnostics for differentiated values stored in Const buffers",
-      "summary": "Diagnose a Const buffer used to store and read differentiated values at a mixed-activity site.",
+      "role": "regression",
+      "title": "Fork only: a scratch buffer kept in a Const object returned a zero derivative without an error",
+      "summary": "Corrects the fork's own zero shadows for constant data: where a function takes either a buffer kept in a `Const` object or a new allocation, writes differentiated values into it and reads them back, the fork's zero shadow lost the derivative without an error (0.0 in Forward and Reverse on Julia 1.10 according to the commit), and the fork now raises `EnzymeRuntimeActivityError` with a message that names the argument and recommends `Duplicated(x, make_zero(x))`. Unmodified upstream has no such zero shadow and is expected to raise its general runtime-activity error at the same place, so there is nothing to report unless the measurement shows that the remedy that error recommends, runtime activity, loses the derivative.",
       "repairs": [
         {
           "id": "const_storage_error",
@@ -13347,7 +13507,20 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2526",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4029",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3911",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
@@ -13356,7 +13529,7 @@
           "4fffc63c00068dbdd498a748a734f209c7aeca79"
         ],
         "commits": [],
-        "why_together": "The follow-ups handle BLAS write-only outputs, bounds checks and LLVM array element types. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "Commit 4bdc3283 adds the check, the message, a paragraph in the FAQ and the test. Commits 4d58d3f9 and 4fffc63c repair the check on Julia 1.12: BLAS routines are recognised by an attribute, so that `mul!` into the buffer counts as a write and `dot` as a read, and under forced bounds checks the address a bounds check computes no longer counts as a read. A reviewer needs first the fork's zero shadows for data reached from a `Const` argument, which this check guards: without them Enzyme already raises at these places."
       },
       "depends_on": [
         "const-origin-pointer-writes"
@@ -13434,8 +13607,8 @@
     {
       "id": "allocating-runtime-safepoints",
       "role": "fix",
-      "title": "GC safepoints in allocating Julia runtime calls",
-      "summary": "Reverse gradients that read a field by a name known only at run time stay memory-safe: calls of runtime functions that box the field keep the effects of a GC safepoint.",
+      "title": "Reverse mode can corrupt the heap when the function reads fields by a name known only at run time and a garbage collection runs meanwhile",
+      "summary": "According to the fork commit, a Reverse derivative that reads several fields of a NamedTuple or struct with `getfield(x, name::Symbol)` dies with `GC error (probable corruption)` or a segmentation fault when a collection runs while it executes, for example one that another thread starts. Enzyme marks the runtime functions `jl_f_getfield`, `jl_get_nth_field_checked` and `jl_types_equal` as only reading memory although they can allocate, so Julia's GC lowering keeps no root across those calls; upstream has the same marking and nothing that undoes it (read in source, not run). Issue EnzymeAD/Enzyme.jl#4054 reports the same mechanism for the bodies of math functions, not for these runtime functions.",
       "repairs": [
         {
           "id": "allocating_runtime_safepoints",
@@ -13445,16 +13618,35 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4054",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3910",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4165",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4181",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "3457f87dd80cbf8c7257460486fc9536d7b93bcb"
         ],
         "commits": [],
-        "why_together": "Keep the allocating calls visible to the GC lowering pass even when earlier optimization inferred attributes that can suppress safepoints. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One commit (3457f87d): it extends the fork's pass that restores safepoint effects before GC lowering to the three runtime functions and to every call of them, direct or through `julia.call`, and adds a testset to test/gc_safepoints.jl. The pass, the helpers it uses and that test file come from the fork's commit a3ce94d7 (record concurrent-gc-safepoints, upstream issue 4054; the commit is also listed under llvm-ir-helpers), which upstream does not have. A reviewer needs that record first, and this commit reads as its second half; the record lists no dependency so far."
       },
-      "depends_on": [],
+      "depends_on": [
+        "concurrent-gc-safepoints"
+      ],
       "requires": [],
       "validation": [
         {
@@ -13637,22 +13829,33 @@
     {
       "id": "fresh-array-shadow",
       "role": "fix",
-      "title": "Zero shadows for fresh constant arrays at mixed-activity branches",
-      "summary": "When a branch chooses between a fresh inactive array and active data, the inactive path needs a zero shadow of the correct shape. The fork starts with 5a9635e9. The separate fresh-array-shadow branch through d52d1ba8 is an upstream proposal. Its four changes are absent from this line.",
+      "title": "EnzymeRuntimeActivityError when a branch chooses between an array the function allocated and an active array",
+      "summary": "A function takes either an array it allocates itself with constant contents (`zeros(n)`, `fill(c, n)`, an array literal) or an array computed from the differentiated input, as in `sum(cond ? zeros(length(x)) : x .* 2.0)`. Under static activity Enzyme is expected to raise `EnzymeRuntimeActivityError` whenever the allocated array is taken, in Forward and Reverse, while the other branch differentiates correctly; this follows from the fork commits and from upstream's handler, which has no shadow for an array the function allocated. The derivative on the failing branch is well defined: it is zero, and a zero-filled array is a valid shadow because nothing else can hold the allocated array.",
       "repairs": [],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4106",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3845",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "5a9635e900576468ec1493581ac190e5999e4b50",
           "4f7f2747a6b9d239ed901fd30922526d4a51f4e0",
           "25bbefeba1cf8c8ba7e32a9d601c89c9568f63c3",
+          "4a387514c8a9a0cc4cb44f4f9f9a07c2516427b6",
+          "f6573ba7f776108d276b3fdc14eb33ade9f4dd82",
           "8f6ba7efd6aa321ef06199a99634e14fd8b34f9c",
           "1aef4fb1c34d1f6d5709bfe461e48d8b723d3365",
           "7d44abd7f1f21a37d50165f3dfbcdc31f36e085d"
         ],
         "commits": [],
-        "why_together": "Start with 5a9635e9 for arrays and 4f7f2747 for loop coverage. The following three changes cover empty arrays of references, merged pointers under forced bounds and arrays returned by calls. Extract the fresh Memory and split-pointer handling from 7d44abd7 for Julia 1.11 and later. It also contains other changes. The separate proposal includes a split reverse case that needs its own comparison."
+        "why_together": "Commit 5a9635e9 is the change: where an array that the function itself allocated meets an active array, the mixed-activity handler gives it a zero-filled shadow made at run time instead of raising; arguments and globals keep the error. Commit 4f7f2747 adds tests for a loop variable that starts as such an array; 25bbefeb extends the rule to empty arrays of references and to the array layout of Julia 1.11 and later; 8f6ba7ef to the separate merge of the arrays' data pointers under forced bounds checks on Julia 1.11 and later; 7d44abd7 to merges of a fresh `Memory`. A reviewer needs to know first that the later commits do not apply alone: they are written on top of changes to the same handler by fork commits 68ecf5fa, 4131b38e, 32723c29, 4a387514 and f6573ba7, which no record lists."
       },
       "depends_on": [],
       "requires": [],
@@ -13683,9 +13886,9 @@
     },
     {
       "id": "gamma-inc-large-shape",
-      "role": "fix",
-      "title": "Incomplete gamma derivatives at large finite shapes",
-      "summary": "Near the transition at large shapes, differentiating the uniform expansion keeps the shape derivative finite. A scaled density improves the argument derivative. The inverse rule uses both partials.",
+      "role": "regression",
+      "title": "Corrects the fork's own incomplete gamma rule at large shapes (NaN shape derivative, inaccurate argument derivative); nothing to report upstream",
+      "summary": "Corrects the fork's own `gamma_inc` rule (record incomplete-gamma; the same code is the open upstream pull request EnzymeAD/Enzyme.jl#3599): by a reading of the earlier code, its shape derivative is NaN for shapes above about 1.4e10 with the argument near the shape, and its argument derivative loses digits as the shape grows. According to the commit's changelog entry, shape and argument derivatives are now finite at huge finite shapes. Unmodified upstream has no `gamma_inc` rule at all, so there is nothing to report upstream apart from that pull request.",
       "repairs": [
         {
           "id": "gamma_inc_large_shape",
@@ -13695,14 +13898,27 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3599",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3580",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2890",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "b12093c1744ba2d8461ddcb965fc158736668ece"
         ],
         "commits": [],
-        "why_together": "This extends the existing incomplete gamma rules. The regression compares the partials with an independent high-precision reference."
+        "why_together": "One commit (b12093c1): it adds a differentiated uniform expansion for Float64 shapes from 1e6 and a Stirling-scaled density to the partials that the gamma_inc rules and the inverse rule share, with test/ext/gamma_inc_large.jl. It edits helper code that only the incomplete-gamma record provides, so a reviewer needs that record (upstream pull request 3599) first; if that pull request is revised, this commit belongs in it."
       },
       "depends_on": [
         "incomplete-gamma"
@@ -13723,8 +13939,8 @@
     {
       "id": "complex-power-derivatives",
       "role": "fix",
-      "title": "Complex power derivatives on the real axis",
-      "summary": "The forward and reverse rules preserve the base and exponent partials on the real axis, including integral floating-point exponents. The primal retains the original sign of zero.",
+      "title": "Complex powers z^p return wrong derivatives without an error: for a base with imag(z) == 0, for an exponent with an integer value, and for a complex exponent with imag(p) == 0",
+      "summary": "As upstream issue EnzymeAD/Enzyme.jl#4186 reports with output from upstream 1c23303b, Forward and Reverse derivatives of a complex power are silently wrong where `Base._cpow` takes a shortcut that depends on the values: the derivative of `imag(cis(h)^k)` at `h = 0` is 1 instead of `k`, the derivative with respect to an exponent with an integer value is 0, and so is the derivative with respect to the imaginary part of a complex exponent at 0. The value of the power is right. Upstream pull request 4150 (ComplexF32 `inv`, `1/z` and `sqrt` by value, which the fork now carries as `complex_math_lowering`) does not touch `^` and leaves all three cases as they are.",
       "repairs": [
         {
           "id": "complex_power_derivatives",
@@ -13734,16 +13950,43 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4186",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4207",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4087",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4182",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4150",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4108",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "f3a0f58b9332ff3229a1b82077fc00df74ddcc26"
         ],
         "commits": [],
-        "why_together": "The complex rule and regression are in one commit. This is separate from the optimization for real floating-point powers."
+        "why_together": "One commit (f3a0f58b): Forward and Reverse rules for `Base._cpow` that keep Base's value and use the analytic partials `p * z^(p - 1)` and `z^p * log(z)`, with test/complex_power.jl. The rules reuse three small helpers (`PowFloat`, `_pow_dval`, `_pow_sum`) that the fork's commit 580faf9c (record pow-reuses-power) added to the same file, so a reviewer needs that record first or a copy of the helpers; the record lists no dependency so far. By a reading of the rule it does not need the fork's `complex_math_lowering`: with the rule in place the power is no longer differentiated through `Base._cpow`, so no inv of a ComplexF32 is reached that way, and that repair's own test avoids `^` for this reason."
       },
-      "depends_on": [],
+      "depends_on": [
+        "pow-reuses-power"
+      ],
       "requires": [],
       "validation": [
         {
@@ -13759,8 +14002,8 @@
     {
       "id": "exp10-single-precision",
       "role": "fix",
-      "title": "Single-precision exp10 on Julia 1.10",
-      "summary": "Before LLVM 18, a call to exp10f could miss the native derivative rule. Recognizing the single-precision name covers Float32 and ComplexF32 in forward and reverse mode.",
+      "title": "Julia 1.10: differentiating exp10 of a Float32 or ComplexF32 raises IllegalTypeAnalysisException",
+      "summary": "According to the fork commits, on Julia 1.10 Forward and Reverse derivatives of `exp10(x::Float32)`, and of `exp10` of a ComplexF32, fail to compile with `IllegalTypeAnalysisException`; Float64, `exp`, `exp2` and Julia 1.12 and 1.13 are not affected. The native derivative rule of `exp10` names only the double-precision libm function, and LLVM before 18 has no intrinsic to map `exp10f` to. The open upstream pull request EnzymeAD/Enzyme#3675 includes the same one-line change according to its description; no upstream issue reports the symptom.",
       "repairs": [
         {
           "id": "exp10_single_precision",
@@ -13770,7 +14013,28 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3675",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/401",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/774",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3001",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4207",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
@@ -13778,7 +14042,7 @@
           "4de83fc20d8296c3635855da950261fbb01ef337"
         ],
         "commits": [],
-        "why_together": "The first commit contains the Julia regression. The second identifies the native implementation carried by the current compiler. The native commit includes forward and reverse IR regressions."
+        "why_together": "The code change is one line in one native commit of the fork's libEnzyme (ccf38e61: the exp10 call pattern also lists exp10f and exp10l, as the tan pattern does for its three names), with two native tests. The two Julia commits change no Julia source: 3fddc984 adds test/exp10_single_precision.jl and the registry entry and declares a native build, 4de83fc2 declares the same patch again on a newer native base. A reviewer needs only the native line and the test."
       },
       "depends_on": [],
       "requires": [
