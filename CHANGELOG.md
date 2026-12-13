@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse mode can now differentiate `sum` and other left folds over concrete
+  tuples and named tuples with more than 32 fields of different types. For
+  example, summing `Float64` terms interspersed with `false` could raise
+  `IllegalTypeAnalysisException`. The interpreter now reads each field at
+  its own constant index, preserving the order of the fold (`long_tuple_foldl`).
+
 - Combined Reverse now reuses a cache of Julia references when LLVM moves
   the write barrier's null check into each branch before a store. Previously
   the compiler missed the match between the stored value and the guarded
