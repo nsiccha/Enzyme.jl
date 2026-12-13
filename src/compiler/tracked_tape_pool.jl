@@ -36,64 +36,287 @@ const TRACKED_TAPE_FREE = "julia.enzyme.tracked_tape_free"
 const TRACKED_TAPE_TAKE = "enzyme_tracked_tape_take"
 const TRACKED_TAPE_GIVE = "enzyme_tracked_tape_give"
 
+# How many caches each thread's part of the pool keeps at most.
 const TRACKED_TAPE_POOL_CACHES = 4096
 
-mutable struct TrackedTapePool
-    lock::Threads.SpinLock
-    # The pooled caches by their type.
-    caches::IdDict{Any, Vector{Any}}
-    # The size of each type of cache `tracked_tape_take` made, which `tracked_tape_give` empties
-    # without asking a cache of unknown type for its size.
-    sizes::IdDict{Any, Int}
-    # The address of every pooled cache, so that a cache given back twice is pooled once. A cache
-    # is an immutable `NTuple`: `===` compares what it holds, and emptied caches are equal.
-    pooled::Set{UInt}
-    count::Int
-    bytes::Int
-    limit::Int
+# A gradient takes and gives back a cache for each reference its loops keep, many of them small,
+# so a call must cost little beside the derivative's arithmetic. It finds the type of the cache
+# by its address, without a lock (`tracked_tape_kind`), and learns from the cache itself whether
+# it is pooled (`TRACKED_TAPE_POOLED`). Each thread keeps the caches it gave back in a part of
+# its own (`TrackedTapeShard`), so that gradients on several threads do not wait for each other,
+# and takes one of another thread's only when it has none: a task may have moved since.
+
+# A type of cache the pool knows.
+mutable struct TrackedTapeKind
+    # The type, which this keeps alive and so at its address, and its size.
+    const tag::Any
+    const address::UInt
+    const size::Int
+    # Its place among the types, at which each thread's part keeps the caches of this type.
+    const index::Int
 end
 
+# The types by their address: an open addressing table whose length is a power of two, at most
+# half full, so that a search ends. It is never changed once it is in the pool: a new type makes
+# a new table, so that a search needs no lock.
+const TrackedTapeTable = Vector{Union{Nothing, TrackedTapeKind}}
+
+# Pooled caches of one type: the first `count` of `caches`.
+mutable struct TrackedTapeList
+    caches::Vector{Any}
+    count::Int
+end
+
+# Stands for the caches of a type that a thread has kept none of. It has room for none, so it
+# stays empty.
+const NO_TRACKED_TAPES = TrackedTapeList(Any[], 0)
+
+# One thread's part of the pool. Nothing throws, allocates or reaches a safepoint while its lock
+# is held.
+mutable struct TrackedTapeShard
+    # Only the first is used. The others keep it, and the fields below, out of the cache lines
+    # of the next part.
+    const locks::NTuple{8, Threads.SpinLock}
+    # By `TrackedTapeKind.index`.
+    lists::Vector{TrackedTapeList}
+    # What the lists hold, and how many bytes they may hold.
+    count::Int
+    bytes::Int
+    quota::Int
+end
+tracked_tape_lock(::Int) = Threads.SpinLock()
+TrackedTapeShard() = TrackedTapeShard(ntuple(tracked_tape_lock, Val(8)), TrackedTapeList[], 0, 0, 0)
+
+mutable struct TrackedTapePool
+    @atomic table::TrackedTapeTable
+    # Their number is a power of two.
+    shards::Vector{TrackedTapeShard}
+    # The sum of the quotas, which stays within the limit.
+    @atomic reserved::Int
+    @atomic limit::Int
+end
+
+empty_tracked_tape_table() = fill!(TrackedTapeTable(undef, 64), nothing)
+
 const tracked_tape_pool = TrackedTapePool(
-    Threads.SpinLock(), IdDict{Any, Vector{Any}}(), IdDict{Any, Int}(), Set{UInt}(), 0, 0, 256 << 20,
+    empty_tracked_tape_table(), TrackedTapeShard[TrackedTapeShard()], 0, 256 << 20,
 )
 
+# An object whose address is the first word of a pooled cache, so that a cache given back twice
+# is pooled once. A cache holds a reference or plain data there; this is a reference the GC may
+# follow, to an object that is never freed.
+mutable struct TrackedTapePooled end
+const TRACKED_TAPE_POOLED = TrackedTapePooled()
+
 # Where `cache` lives: the GC does not move it.
-tracked_tape_address(@nospecialize(cache))::UInt = UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), cache))
+@inline tracked_tape_address(@nospecialize(cache))::UInt = UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), cache))
+
+# The place in `table` where a search for the type at `address` starts. Types are 16-byte aligned.
+@inline tracked_tape_slot(table::TrackedTapeTable, address::UInt)::Int =
+    (((address >> 4) * 0x9e3779b97f4a7c15 % UInt) >> (4 * sizeof(UInt))) % Int & (length(table) - 1) + 1
+
+# The type at `address`, or `nothing` if the pool made no cache of it.
+@inline function tracked_tape_kind(table::TrackedTapeTable, address::UInt)::Union{Nothing, TrackedTapeKind}
+    i = tracked_tape_slot(table, address)
+    while true
+        kind = @inbounds table[i]
+        (kind === nothing || kind.address == address) && return kind
+        i = i & (length(table) - 1) + 1
+    end
+    return
+end
+
+function insert_tracked_tape_kind!(table::TrackedTapeTable, kind::TrackedTapeKind)
+    i = tracked_tape_slot(table, kind.address)
+    while table[i] !== nothing
+        i = i & (length(table) - 1) + 1
+    end
+    table[i] = kind
+    return nothing
+end
+
+# Add the type `tag`, unless another thread just did.
+function add_tracked_tape_kind!(pool::TrackedTapePool, @nospecialize(tag))
+    while true
+        old = @atomic :acquire pool.table
+        tracked_tape_kind(old, tracked_tape_address(tag)) === nothing || return nothing
+        index = 1
+        for other in old
+            other === nothing || (index += 1)
+        end
+        table = fill!(TrackedTapeTable(undef, 2 * index > length(old) ? 2 * length(old) : length(old)), nothing)
+        for other in old
+            other === nothing || insert_tracked_tape_kind!(table, other)
+        end
+        insert_tracked_tape_kind!(table, TrackedTapeKind(tag, tracked_tape_address(tag), sizeof(tag), index))
+        (@atomicreplace :acquire_release :acquire pool.table old => table).success && return nothing
+    end
+    return
+end
+
+# A new cache of type `tag`, which the pool does not know yet.
+@noinline function first_tracked_tape(pool::TrackedTapePool, @nospecialize(tag))::Any
+    if !(tag isa DataType && tag <: Tuple && isconcretetype(tag))
+        error("Enzyme: a Reverse cache cannot have the type $tag (repair `tracked_tape_pool`)")
+    end
+    # A cache of no size is its type's only instance, and needs no pool.
+    sizeof(tag) == 0 || add_tracked_tape_kind!(pool, tag)
+    return ccall(:jl_new_struct_uninit, Any, (Any,), tag)
+end
+
+# The running thread's part of the pool. Threads added since Enzyme loaded share those of others.
+@inline function tracked_tape_shard(pool::TrackedTapePool)::TrackedTapeShard
+    shards = pool.shards
+    return @inbounds shards[((Threads.threadid() - 1) & (length(shards) - 1)) + 1]
+end
+
+# Take a cache out of `shard`, or return `nothing` if it has none of this type.
+@inline function pop_tracked_tape!(shard::TrackedTapeShard, kind::TrackedTapeKind)::Any
+    lock(shard.locks[1])
+    lists = shard.lists
+    list = kind.index <= length(lists) ? (@inbounds lists[kind.index]) : NO_TRACKED_TAPES
+    n = list.count
+    if n == 0
+        unlock(shard.locks[1])
+        return nothing
+    end
+    caches = list.caches
+    cache = @inbounds caches[n]
+    # If a gradient throws, the pool does not keep what its caches hold.
+    @inbounds caches[n] = nothing
+    list.count = n - 1
+    shard.count -= 1
+    shard.bytes -= kind.size
+    unlock(shard.locks[1])
+    return cache
+end
+
+# Take a cache that another thread gave back, or return `nothing` if there is none.
+@noinline function take_tracked_tape_elsewhere!(pool::TrackedTapePool, shard::TrackedTapeShard, kind::TrackedTapeKind)::Any
+    (@atomic :monotonic pool.reserved) == 0 && return nothing
+    for other in pool.shards
+        other === shard && continue
+        cache = pop_tracked_tape!(other, kind)
+        cache === nothing || return cache
+    end
+    return nothing
+end
 
 """
     tracked_tape_take(tag)
 
 A Reverse cache of type `tag`, an `NTuple` of Julia references: a pooled one, or a new one.
-Every slot of either holds no reference. It takes no size: `tag` determines it, and on Julia
-1.10 an entry point that a package image holds boxes each argument that is not a Julia object.
+Every slot of either holds no reference. It takes no size: `tag` determines it.
 """
 function tracked_tape_take(@nospecialize(tag))::Any
     pool = tracked_tape_pool
-    found = nothing
-    lock(pool.lock)
-    try
-        caches = get(pool.caches, tag, nothing)
-        if caches !== nothing && !isempty(caches)
-            found = pop!(caches)
-            delete!(pool.pooled, tracked_tape_address(found))
-            pool.count -= 1
-            pool.bytes -= get(pool.sizes, tag, 0)
+    kind = tracked_tape_kind((@atomic :acquire pool.table), tracked_tape_address(tag))
+    kind === nothing && return first_tracked_tape(pool, tag)
+    shard = tracked_tape_shard(pool)
+    cache = pop_tracked_tape!(shard, kind)
+    if cache === nothing
+        cache = take_tracked_tape_elsewhere!(pool, shard, kind)
+        cache === nothing && return ccall(:jl_new_struct_uninit, Any, (Any,), tag)
+    end
+    GC.@preserve cache unsafe_store!(Ptr{UInt}(tracked_tape_address(cache)), UInt(0))
+    return cache
+end
+
+# Put `cache` into `shard`, or return `false` if it has no room.
+@inline function push_tracked_tape!(shard::TrackedTapeShard, kind::TrackedTapeKind, @nospecialize(cache))::Bool
+    lock(shard.locks[1])
+    lists = shard.lists
+    list = kind.index <= length(lists) ? (@inbounds lists[kind.index]) : NO_TRACKED_TAPES
+    n = list.count + 1
+    caches = list.caches
+    room = n <= length(caches) && shard.count < TRACKED_TAPE_POOL_CACHES && shard.bytes + kind.size <= shard.quota
+    if room
+        @inbounds caches[n] = cache
+        list.count = n
+        shard.count += 1
+        shard.bytes += kind.size
+    end
+    unlock(shard.locks[1])
+    return room
+end
+
+# Give back what the quotas of the threads leave unused.
+function trim_tracked_tape_quotas!(pool::TrackedTapePool)
+    for shard in pool.shards
+        lock(shard.locks[1])
+        unused = shard.quota - shard.bytes
+        shard.quota = shard.bytes
+        unlock(shard.locks[1])
+        @atomic pool.reserved -= unused
+    end
+    return nothing
+end
+
+# Set aside at least `bytes` of the pool's limit for one thread, and return how many, or 0 if
+# that many are not left.
+function reserve_tracked_tape_bytes!(pool::TrackedTapePool, bytes::Int)::Int
+    trimmed = false
+    while true
+        limit = @atomic pool.limit
+        bytes <= limit || return 0
+        reserved = @atomic pool.reserved
+        # More than it needs now, so that a thread seldom asks.
+        room = max(bytes, limit ÷ (4 * length(pool.shards)))
+        reserved + room <= limit || (room = bytes)
+        if reserved + room <= limit
+            (@atomicreplace pool.reserved reserved => reserved + room).success && return room
+        elseif trimmed
+            return 0
+        else
+            trim_tracked_tape_quotas!(pool)
+            trimmed = true
         end
-    finally
-        unlock(pool.lock)
     end
-    found === nothing || return found
-    if !(tag isa DataType && tag <: Tuple && isconcretetype(tag))
-        error("Enzyme: a Reverse cache cannot have the type $tag (repair `tracked_tape_pool`)")
+    return 0
+end
+
+# Make room in `shard` for one more cache, or return `false` if the pool is full.
+@noinline function make_tracked_tape_room!(pool::TrackedTapePool, shard::TrackedTapeShard, kind::TrackedTapeKind)::Bool
+    lock(shard.locks[1])
+    full = shard.count >= TRACKED_TAPE_POOL_CACHES
+    lacking = shard.bytes + kind.size - shard.quota
+    lists = shard.lists
+    unlock(shard.locks[1])
+    full && return false
+    if lacking > 0
+        room = reserve_tracked_tape_bytes!(pool, lacking)
+        room == 0 && return false
+        lock(shard.locks[1])
+        shard.quota += room
+        unlock(shard.locks[1])
     end
-    lock(pool.lock)
-    try
-        # Once per type, as boxing the size of a large cache allocates (as does `haskey`).
-        get(pool.sizes, tag, 0) == 0 && (pool.sizes[tag] = sizeof(tag))
-    finally
-        unlock(pool.lock)
+    # Another thread may have made room meanwhile. Then what this one made goes.
+    if kind.index > length(lists)
+        longer = fill(NO_TRACKED_TAPES, max(8, 2 * kind.index))
+        lock(shard.locks[1])
+        if shard.lists === lists
+            for i in eachindex(lists)
+                @inbounds longer[i] = lists[i]
+            end
+            shard.lists = longer
+        end
+        unlock(shard.locks[1])
+        lists = longer
     end
-    return ccall(:jl_new_struct_uninit, Any, (Any,), tag)
+    list = lists[kind.index]
+    if list.count >= length(list.caches)
+        larger = TrackedTapeList(Vector{Any}(nothing, max(4, 2 * length(list.caches))), 0)
+        lock(shard.locks[1])
+        if shard.lists === lists && (@inbounds lists[kind.index]) === list
+            for i in 1:list.count
+                @inbounds larger.caches[i] = list.caches[i]
+            end
+            larger.count = list.count
+            @inbounds lists[kind.index] = larger
+        end
+        unlock(shard.locks[1])
+    end
+    return true
 end
 
 """
@@ -105,28 +328,47 @@ pool has room. `nothing` stands for a path on which the derivative made no such 
 function tracked_tape_give(@nospecialize(cache))::Cvoid
     cache isa Tuple || return nothing
     pool = tracked_tape_pool
-    T = typeof(cache)
-    lock(pool.lock)
-    size = try
-        get(pool.sizes, T, 0)
-    finally
-        unlock(pool.lock)
-    end
+    kind = tracked_tape_kind((@atomic :acquire pool.table), tracked_tape_address(typeof(cache)))
     # A cache of no size, or not from `tracked_tape_take`.
-    size == 0 && return nothing
-    address = tracked_tape_address(cache)
-    ccall(:memset, Ptr{Cvoid}, (UInt, Cint, Csize_t), address, 0, size)
-    lock(pool.lock)
-    try
-        if !(address in pool.pooled) && pool.count < TRACKED_TAPE_POOL_CACHES && pool.bytes + size <= pool.limit
-            push!(get!(Vector{Any}, pool.caches, T), cache)
-            push!(pool.pooled, address)
-            pool.count += 1
-            pool.bytes += size
+    kind === nothing && return nothing
+    size = kind.size
+    GC.@preserve cache begin
+        address = tracked_tape_address(cache)
+        mark = tracked_tape_address(TRACKED_TAPE_POOLED)
+        unsafe_load(Ptr{UInt}(address)) == mark && return nothing
+        if size <= 64
+            # A call of `memset` costs more.
+            for offset in 0:sizeof(UInt):(size - 1)
+                unsafe_store!(Ptr{UInt}(address + offset % UInt), UInt(0))
+            end
+        else
+            ccall(:memset, Ptr{Cvoid}, (UInt, Cint, Csize_t), address, 0, size)
         end
-    finally
-        unlock(pool.lock)
+        unsafe_store!(Ptr{UInt}(address), mark)
     end
+    shard = tracked_tape_shard(pool)
+    while !push_tracked_tape!(shard, kind, cache)
+        make_tracked_tape_room!(pool, shard, kind) || return nothing
+    end
+    return nothing
+end
+
+"""
+    reset_tracked_tape_pool!()
+
+Forget every cache and type the pool knows, and give each thread a part of it. Enzyme runs this
+as it loads: the pool finds a type by its address, and a pool that a gradient filled while
+Enzyme's package image was written holds the addresses of that process.
+"""
+function reset_tracked_tape_pool!()
+    pool = tracked_tape_pool
+    shards = Vector{TrackedTapeShard}(undef, nextpow(2, Threads.maxthreadid()))
+    for i in eachindex(shards)
+        shards[i] = TrackedTapeShard()
+    end
+    pool.shards = shards
+    @atomic pool.reserved = 0
+    @atomic :release pool.table = empty_tracked_tape_table()
     return nothing
 end
 
@@ -134,25 +376,28 @@ end
     tracked_tape_pool_limit!(bytes)
 
 Set how many bytes of Reverse caches of Julia references the pool keeps after derivatives
-return (0 turns it off), drop every pooled cache when it shrinks, and return the previous limit.
+return (0 turns it off), drop every pooled cache if it holds more, and return the previous limit.
 """
 function tracked_tape_pool_limit!(bytes::Integer)
     bytes >= 0 || throw(ArgumentError("the pool limit must not be negative, got $bytes"))
     limit = Int(bytes)
     pool = tracked_tape_pool
-    lock(pool.lock)
-    previous = pool.limit
-    try
-        pool.limit = limit
-        if pool.bytes > limit
-            empty!(pool.caches)
-            empty!(pool.pooled)
-            pool.count = 0
-            pool.bytes = 0
+    previous = @atomicswap pool.limit = limit
+    if tracked_tape_pool_stats().bytes > limit
+        for shard in pool.shards
+            lock(shard.locks[1])
+            for list in shard.lists
+                for i in 1:list.count
+                    @inbounds list.caches[i] = nothing
+                end
+                list.count = 0
+            end
+            shard.count = 0
+            shard.bytes = 0
+            unlock(shard.locks[1])
         end
-    finally
-        unlock(pool.lock)
     end
+    trim_tracked_tape_quotas!(pool)
     return previous
 end
 
@@ -164,12 +409,15 @@ its limit.
 """
 function tracked_tape_pool_stats()
     pool = tracked_tape_pool
-    lock(pool.lock)
-    try
-        return (; caches = pool.count, bytes = pool.bytes, limit = pool.limit)
-    finally
-        unlock(pool.lock)
+    caches = 0
+    bytes = 0
+    for shard in pool.shards
+        lock(shard.locks[1])
+        caches += shard.count
+        bytes += shard.bytes
+        unlock(shard.locks[1])
     end
+    return (; caches, bytes, limit = @atomic pool.limit)
 end
 
 # Whether the caches of the derivative `enzyme!` compiles into `mod` may come from the pool: a

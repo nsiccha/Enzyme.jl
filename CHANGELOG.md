@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A combined Reverse gradient spends less time on the pool that its caches of Julia
+  references come from, and gradients on several threads no longer wait for each other
+  there. A loop body that runs once keeps each reference its reverse pass needs in a cache
+  of its own, so a likelihood with two nested plates took 96 caches from the pool on every
+  gradient and gave them back. Each call looked the cache up in hash tables under the
+  pool's one lock, and on Julia 1.10 and 1.11 also went through a generic call. The pool
+  now finds a cache's type by its address without a lock, and each thread keeps the caches
+  it gave back in a part of its own. A thread that has none of a type takes one of another
+  thread's before it allocates. On Julia 1.10.12 that gradient went from 73.7 to 61.3 µs on
+  one thread and from 112 to 57 µs on each of four; the pool's share of it went from 17% to
+  4.5%. Gradients are unchanged, and a warm one still allocates nothing. The limit of 256
+  MiB holds for all threads together, as before; the limit of 4096 caches is now one for
+  each thread. Enzyme's package image now holds the functions of both pools of Reverse
+  caches. On Julia 1.10 loading Enzyme compiled those of the pool of large caches; it now
+  takes about 0.1 s less processor time. `Enzyme.has_dogfood_repair(:cheap_tracked_tape_pool)`
+  reports it; the tests are in `test/tracked_tape_pool.jl`.
+
 - Reverse mode no longer writes derivatives into `Const` data, and Forward mode no longer
   takes that data's values as tangents, when a call dispatched at run time receives a
   field of a `Const` argument that the function receives by reference, such as a record

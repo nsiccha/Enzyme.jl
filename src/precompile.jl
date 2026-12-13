@@ -60,6 +60,16 @@ end
     precompile(Compiler.lazy_compilation, (Compiler.CompilerJob, Compiler.RetainedDerivatives))
 end
 
+# Enzyme makes C entry points for these as it loads (`JIT.__init__`), which would compile them
+# then. The workload takes no derivative that uses a pool.
+@setup_workload begin
+    precompile(Compiler.tape_pool_malloc, (Csize_t,))
+    precompile(Compiler.tape_pool_free, (Ptr{Cvoid},))
+    precompile(Compiler.tracked_tape_take, (Any,))
+    precompile(Compiler.tracked_tape_give, (Any,))
+    precompile(Compiler.reset_tracked_tape_pool!, ())
+end
+
 # The first derivative that shares the derivative of a callee (repair
 # `shared_callee_derivatives`) spends its compilation on these as well. No derivative is
 # shared while an image is written, so the workload above does not reach them.
