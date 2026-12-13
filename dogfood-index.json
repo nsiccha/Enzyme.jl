@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5"
+    "sha": "49c7a888b6739e63fcc73e2e13a1a5d87b7b1f83"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T22:19:21Z",
+  "prepared_at": "2026-12-13T23:22:19Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -12460,7 +12460,7 @@
       "id": "splat-svec-element-shadows",
       "role": "fix",
       "title": "Julia 1.12 and later: MethodError setindex!(::Core.SimpleVector, ...) in Reverse through a splat of a tuple of (float, array) elements",
-      "summary": "Since Julia 1.12 a tuple splatted into a call that stays a run-time splat arrives as a Core.SimpleVector of its elements. For an element that holds an active float and an array, the reverse pass of the run-time splat rule stores the element's accumulated shadow back into that container with `setindex!`, which a Core.SimpleVector does not have. According to the fork commit, Reverse through `f(ts..., us...)`, with `ts` an array and `us` a tuple of (Float64, Vector{Float64}) tuples, raised a MethodError; Julia 1.10 keeps the tuple and is not affected.",
+      "summary": "Since Julia 1.12 a tuple splatted into a call that stays a run-time splat arrives as a Core.SimpleVector of its elements. For an element that holds an active float and an array, the reverse pass of the run-time splat rule stores the element's accumulated shadow back into that container with `setindex!`, which a Core.SimpleVector does not have. Measured on unmodified upstream at `52d41241`: Reverse through `g(ts..., us...)`, with `ts` an array and `us` a tuple that holds a (Float64, Vector{Float64}) tuple, raises the MethodError on Julia 1.12.7 and 1.13.1 and returns the right gradient on 1.10.12, where the tuple stays a tuple; `1c23303b` with Julia 1.12.7 raises it too. The slot already holds the box the callee accumulated into, so the gradient is right when the store is left out. Upstream with this record's change and that of `splat-union-return-shadow` returns the right gradient on all three versions; the two were not tried separately.",
       "repairs": [
         {
           "id": "splat_svec_element_shadows",
@@ -12474,9 +12474,17 @@
         {
           "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2182",
           "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3749",
+          "relation": "related"
         }
       ],
-      "draft": null,
+      "draft": {
+        "title": "Reverse mode on Julia 1.12 and 1.13: `MethodError: no method matching setindex!(::Core.SimpleVector, ...)` when a run-time splat has a tuple argument that holds a mixed-activity element",
+        "body": "On Julia 1.12 and 1.13, Reverse mode throws at run time when a splat that is resolved at run time (`Core._apply_iterate`) has a tuple among its arguments and the tuple holds an element of mixed activity, here a `(Float64, Vector{Float64})`. Julia 1.10 gives the right gradient, and so does Forward mode on all three versions.\n\n```julia\nusing Enzyme\n\ng(a, b) = a * b[1] * sum(b[2])\n\nfunction arr_then_tup(x)\n    ts = [x[1]]             # an array, so the splat below happens at run time\n    us = ((x[2], x .^ 2),)  # a tuple holding one (Float64, Vector{Float64}) tuple\n    return g(ts..., us...)\nend\n\nx = [2.0, 3.0, 4.0]\ndx = zero(x)\nautodiff(Reverse, arr_then_tup, Active, Duplicated(x, dx))\n@show dx  # expected: dx = [111.0, 94.0, 48.0]\n```\n\nOn `main` at 52d41241ae60741465f764e73346bacc94d8b003 (Enzyme 0.13.222 with Enzyme_jll 0.0.312+0), Julia 1.12.7, Linux x86-64:\n\n```\nERROR: LoadError: MethodError: no method matching setindex!(::Core.SimpleVector, ::Tuple{Float64, Vector{Float64}}, ::Int64)\nThe function `setindex!` exists, but no method is defined for this combination of argument types.\nStacktrace:\n  [1] macro expansion\n    @ src/rules/jitrules.jl:1637 [inlined]\n  [2] rev_with_return(::Val{false}, ::Val{false}, ::Val{1}, ::Val{false}, ::Val{(false, false, false)}, ::Val{((1, 1), (2, 1))}, ::Type{typeof(g)}, ::Type{Tuple{Active{Float64}, MixedDuplicated{Tuple{Float64, Vector{Float64}}}}}, [...])\n    @ Enzyme.Compiler src/rules/jitrules.jl:1563\n  [3] macro expansion\n    @ src/rules/jitrules.jl:1777 [inlined]\n  [4] runtime_iterate_rev([...])\n    @ Enzyme.Compiler src/rules/jitrules.jl:1851\n  [5] arr_then_tup\n```\n\nJulia 1.13.1 throws the same error, and so does `main` at 1c23303bb720447fd3172b3f71ad28de1c89fe96 with Julia 1.12.7. Julia 1.10.12 prints `dx = [111.0, 94.0, 48.0]`. `src/rules/jitrules.jl` has not changed from there to 63aebf616cff671239de5ebec2a49a5400f1c4f7, which has not been run.\n\n### What it takes\n\nOn Julia 1.12.7 and 1.13.1, with the same `x` (Julia 1.10.12 gives the expected gradient in every row):\n\n| variant | Reverse |\n|---|---|\n| the tuple first: `h(us..., ts...)` with `h(b, a) = g(a, b)` | the same `MethodError` |\n| `us` as an array: `us = [(x[2], x .^ 2)]` | `[111.0, 94.0, 48.0]` |\n| `us` as a named tuple: `us = (b = (x[2], x .^ 2),)` | `[111.0, 94.0, 48.0]` |\n| a tuple of floats: `us = (x[2], x[3])` into `g3(a, b, c) = a * b * c` | `[12.0, 8.0, 6.0]`, as expected |\n| no array, so Julia resolves the splat itself: `us = (x[1], (x[2], x .^ 2)); g(us...)` | `[111.0, 94.0, 48.0]` |\n\n### Cause\n\nSince Julia 1.12 the optimizer passes each tuple argument of `Core._apply_iterate` as a `Core.SimpleVector` of its elements (`lift_apply_args!`):\n\nhttps://github.com/JuliaLang/julia/blob/6d172b025e4befc4d274d9fbc9339917a8a86b65/Compiler/src/ssair/passes.jl#L875-L916\n\n`code_typed(arr_then_tup, (Vector{Float64},))` on 1.12.7 ends in\n\n```\n%253 =   builtin Core.svec(%252)::Core.SimpleVector\n%254 = dynamic builtin Core._apply_iterate(Base.iterate, Main.g, %21, %253)::Float64\n```\n\nwhere 1.10.12 passes the tuple itself.\n\nThe shadow of that `SimpleVector` holds a `Base.RefValue{Tuple{Float64, Vector{Float64}}}` for the mixed element. `runtime_iterate_augfwd` hands an existing `Ref` on to the callee as the `MixedDuplicated` shadow, so the callee accumulates into the box that sits in the slot:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/52d41241ae60741465f764e73346bacc94d8b003/src/rules/jitrules.jl#L932-L949\n\nIn the reverse pass, `rev_with_return` then stores each such shadow back into its container:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/52d41241ae60741465f764e73346bacc94d8b003/src/rules/jitrules.jl#L1626-L1638\n\nFor a `Vector{Any}` whose slot held a plain value, that store puts the accumulated value back. Here the container is the `SimpleVector`, which has no `setindex!`, and the slot already holds the `Ref` whose content would be stored.\n\nAs a check, a `Base.setindex!(::Core.SimpleVector, x, ::Int)` that only prints its arguments and stores nothing was defined before the `autodiff` call. On 1.12.7 and 1.13.1 it printed\n\n```\nstore into svec slot 1: slot holds Base.RefValue{Tuple{Float64, Vector{Float64}}}, value to store Tuple{Float64, Vector{Float64}}, slot[] === value: true, slot[] == value: true\ndx = [111.0, 94.0, 48.0]\n```\n\nso the gradient is right when the store does not happen.\n\n### A change that fixes it\n\nSkip the store when the slot already holds the `Ref` the callee was given (`vec[idx_in_vec] !== args[i].dval`). This is the change on a fork (the `dogfood` branch of nsiccha/Enzyme.jl), 20 lines in `src/rules/jitrules.jl`:\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/1d6d6123bc2bd4ca718b94dbd3ee31d50c475030\n\nIt was tested on `main` at 52d41241 together with one other commit from that branch, nsiccha/Enzyme.jl@cf1c9e66ffeb25f63aed17c45c81b038b9ee8cb7, which changes only `src/compiler/validation.jl`. The reproducer then prints `dx = [111.0, 94.0, 48.0]` on Julia 1.12.7 and 1.13.1, and Julia 1.10.12 still does. The two commits were not tested separately.\n\n#3749 lists the same store under \"Not addressed\" for another reason (updates from other threads between the two passes).\n\nRegression coverage in the fork: [splat_mixed_collections.jl](https://github.com/nsiccha/Enzyme.jl/blob/7599c836206b160818b67764e298d13c1463085d/test/splat_mixed_collections.jl), test set \"Reverse through a splat of a tuple of float and array pairs\".\n\nRuns of that file on the fork at 7599c836 with compiler build 9d03586d, in a process of its own from a fresh clone, under default and under forced bounds checks:\n\n- `test/splat_mixed_collections.jl`: Julia 1.10.12: 476 of 476 passed; Julia 1.12.7: 476 of 476 passed; Julia 1.13.1: 476 of 476 passed.\n",
+        "prepared_at": "2026-12-13T23:22:19Z"
+      },
       "fix": {
         "originals": [
           "1d6d6123bc2bd4ca718b94dbd3ee31d50c475030",
@@ -12487,13 +12495,80 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "forced",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "forced",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.13.1",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.13.1",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "forced",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        }
+      ]
     },
     {
       "id": "splat-union-return-shadow",
       "role": "fix",
       "title": "Internal error (rewrite_union_returns_as_ref[2]) in Reverse when a function returning a small union takes its value from a splat or a dynamic call",
-      "summary": "Reverse mode with an active return runs in split mode when the function's inferred return type is a small union that contains a float, such as Union{Float64, Vector{Float64}}, and rewrites each returned shadow into a reference box by walking back to where it was made. According to the fork commit, when the returned value comes from a run-time rule (a splat that stays a run-time call, or a dynamic call), the walk does not recognise the shadow loaded from the rule's result and raises `Enzyme Internal Error (rewrite_union_returns_as_ref[2])`.",
+      "summary": "Reverse mode with an active return runs in split mode when the function's inferred return type is a small union that contains a float, such as Union{Float64, Vector{Float64}}, and rewrites each returned shadow into a reference box by walking back to where it was made. When the returned value comes from a run-time rule, the walk does not recognise the shadow loaded from the rule's result and raises `Enzyme Internal Error (rewrite_union_returns_as_ref[2])`. Measured on unmodified upstream at `52d41241` with Julia 1.10.12, 1.12.7 and 1.13.1, and at `1c23303b` with Julia 1.12.7, for a result that comes from a run-time splat; Forward is right, and so is Reverse when the return type is asserted as Float64. Upstream with this record's change and that of `splat-svec-element-shadows` returns the right gradient on all three versions; the two were not tried separately. According to the fork commit, a result that comes from a dynamic call fails the same way.",
       "repairs": [
         {
           "id": "splat_union_return_shadow",
@@ -12504,7 +12579,11 @@
         }
       ],
       "upstream_refs": [],
-      "draft": null,
+      "draft": {
+        "title": "Reverse mode: `Enzyme Internal Error (rewrite_union_returns_as_ref[2])` when a `Union{Float64, Vector{Float64}}` return value comes from a run-time splat",
+        "body": "Reverse mode fails to compile a function whose inferred return type is `Union{Float64, Vector{Float64}}` when the returned value is the result of a splat that is resolved at run time (`Core._apply_iterate`). Compilation stops with `AssertionError: Enzyme Internal Error (rewrite_union_returns_as_ref[2])`. Forward mode differentiates the same function correctly.\n\n```julia\nusing Enzyme\n\nsc(s, a) = s * prod(a)\n\n# `u` and `vs` are arrays, so the splat is a run-time `Core._apply_iterate`, and\n# inference knows the result only as Union{Float64, Vector{Float64}}.\nfunction two_splats(x)\n    u = [1.0]\n    vs = [copy(x)]\n    return sc(u..., vs...)\nend\n\nx = [2.0, 3.0, 4.0]\ndx = zero(x)\nautodiff(Reverse, two_splats, Active, Duplicated(x, dx))\n@show dx  # expected: dx = [12.0, 8.0, 6.0]\n```\n\nOn `main` at 52d41241ae60741465f764e73346bacc94d8b003 (Enzyme 0.13.222 with Enzyme_jll 0.0.312+0), Julia 1.12.7, Linux x86-64. The message prints the whole derivative function; these are the instructions that matter, and its end:\n\n```\nERROR: LoadError: AssertionError: Enzyme Internal Error (rewrite_union_returns_as_ref[2])\n[...]\n  %75 = call ptr addrspace(10) (ptr, ptr addrspace(10), ...) @julia.call(ptr @ijl_apply_generic, ptr addrspace(10) @ejl_enz_runtime_iterate_augfwd, [...])\n  %76 = addrspacecast ptr addrspace(10) %75 to ptr addrspace(11)\n  %77 = getelementptr inbounds [3 x ptr addrspace(10)], ptr addrspace(11) %76, i64 0, i64 1\n  %78 = load ptr addrspace(10), ptr addrspace(11) %77, align 8\n[...]\ncur=  %78 = load ptr addrspace(10), ptr addrspace(11) %77, align 8, !dbg !208\noff=()\n\nStacktrace:\n  [1] rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world::UInt64, width::Int64, enzyme_ctx::Enzyme.EnzymeContext)\n    @ Enzyme.Compiler src/compiler/validation.jl:1797\n  [2] create_abi_wrapper([...])\n    @ Enzyme.Compiler src/compiler.jl:4473\n```\n\nJulia 1.10.12 and 1.13.1 stop at the same assertion, and so does `main` at 1c23303bb720447fd3172b3f71ad28de1c89fe96 with Julia 1.12.7. Forward mode with the three unit tangents gives 12.0, 8.0 and 6.0 on all three versions. `src/compiler/validation.jl` and `src/rules/jitrules.jl` have not changed from there to 63aebf616cff671239de5ebec2a49a5400f1c4f7, which has not been run.\n\n### What it takes\n\n`Base.return_types(two_splats, (Vector{Float64},))` is `Union{Float64, Vector{Float64}}`, because Julia cannot tell how many arguments each array contributes. These variants give `dx = [12.0, 8.0, 6.0]` in Reverse on all three versions:\n\n- `return sc(u..., vs...)::Float64`, where the return type is `Float64`.\n- One splat of a `Vector{Any}`, `vs = Any[1.0, copy(x)]; sc(vs...)`, where the return type is `Any`.\n- The same union without a splat: `pick(x, c) = c ? prod(x) : x`, called as `pick(x, x[1] > 0)`.\n\nSo it takes both the small union as the return type and a result that comes out of a run-time rule.\n\n### Cause\n\nWith an `Active` return whose type is a union, `autodiff` runs in split mode. For the augmented forward pass, `create_abi_wrapper` then calls `rewrite_union_returns_as_ref`, which turns shadow returns that look like floating point into `Ref`s:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/52d41241ae60741465f764e73346bacc94d8b003/src/compiler.jl#L4466-L4474\n\nThat function follows each returned shadow back to where it was made. It accepts the result of a `julia.call`, an object allocation (which it retypes to `Base.RefValue{T}`), a load from an alloca, and a few cases it knows to be inactive. Anything else reaches the assertion:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/52d41241ae60741465f764e73346bacc94d8b003/src/compiler/validation.jl#L1706-L1797\n\nHere the shadow is loaded from the array the run-time splat rule returns. `runtime_iterate_augfwd` is called through `julia.call`, and the primal, the shadow and the tape are read from its result (`%75` to `%78` above). The pointer of that load is neither an alloca nor a global, so the walk falls through.\n\nThat shadow needs no rewriting. For an active result, `augfwd_with_return` already returns `Ref(make_zero(origRet))`, the box the reverse pass accumulates into:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/52d41241ae60741465f764e73346bacc94d8b003/src/rules/jitrules.jl#L1410-L1415\n\n### A change that fixes it\n\nAccept, in the `LoadInst` branch, a load at a constant offset into the result of a `julia.call` of `runtime_iterate_augfwd` or `runtime_generic_augfwd`. This is the change on a fork (the `dogfood` branch of nsiccha/Enzyme.jl), 35 lines in `src/compiler/validation.jl`:\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/cf1c9e66ffeb25f63aed17c45c81b038b9ee8cb7\n\nIt was tested on `main` at 52d41241 together with one other commit from that branch, nsiccha/Enzyme.jl@1d6d6123bc2bd4ca718b94dbd3ee31d50c475030, which changes only `src/rules/jitrules.jl`. The reproducer then prints `dx = [12.0, 8.0, 6.0]` on Julia 1.10.12, 1.12.7 and 1.13.1. The two commits were not tested separately.\n\nRegression coverage in the fork: [splat_mixed_collections.jl](https://github.com/nsiccha/Enzyme.jl/blob/7599c836206b160818b67764e298d13c1463085d/test/splat_mixed_collections.jl), test set \"Reverse through a splat whose result is a union with a float\".\n\nRuns of that file on the fork at 7599c836 with compiler build 9d03586d, in a process of its own from a fresh clone, under default and under forced bounds checks:\n\n- `test/splat_mixed_collections.jl`: Julia 1.10.12: 476 of 476 passed; Julia 1.12.7: 476 of 476 passed; Julia 1.13.1: 476 of 476 passed.\n",
+        "prepared_at": "2026-12-13T23:22:19Z"
+      },
       "fix": {
         "originals": [
           "cf1c9e66ffeb25f63aed17c45c81b038b9ee8cb7",
@@ -12515,7 +12594,74 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "forced",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "forced",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.13.1",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.13.1",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "forced",
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 7599c836 in a process of its own, from a fresh clone and a fresh environment. 476 of 476 passed."
+        }
+      ]
     },
     {
       "id": "caller-pool-32bit",
@@ -15200,7 +15346,7 @@
       "id": "splat-mixed-accumulation",
       "role": "fix",
       "title": "Reverse keeps only the last contribution to the numbers of (float, array) elements when a vector of them is splatted more than once (wrong gradient, no error)",
-      "summary": "When a vector whose elements hold a number and an array, such as `v = [(4.0, [2.0, 3.0, 4.0]), (2.0, [4.0, 9.0, 16.0])]`, is splatted at run time, each splatted element gets a box of its own for the derivative of its number, and after the reverse pass the rule writes the box back into the shadow vector. Upstream's source stores the box's value there (`vec[idx_in_vec] = ...`) where it adds for fully active elements, and starts each box at the input shadow. According to the fork's change log and test, `f(v...) + f(v...)`, `g(v..., v...)` and a splat beside indexed reads of the same vector then keep only the last write-back and lose the other contributions to the number, without an error, in ordinary and batched Reverse; the arrays inside the elements accumulate in place and are right. The fork starts each box at zero and adds its value to the slot, so a nonzero input shadow is counted once. Not yet run on unmodified upstream.",
+      "summary": "When a vector whose elements hold a number and an array, such as `v = [(4.0, [2.0, 3.0, 4.0]), (2.0, [4.0, 9.0, 16.0])]`, is splatted at run time, each splatted element gets a box of its own for the derivative of its number, and after the reverse pass the rule writes the box back into the shadow vector. Upstream stores the box's value there (`vec[idx_in_vec] = ...`) where it adds for fully active elements, and starts each box at the input shadow, so when an element is splatted more than once the last write-back wins. Measured on unmodified upstream at `52d41241` with Julia 1.10.12, 1.12.7 and 1.13.1, and at `1c23303b` with Julia 1.12.7: `f(v...) + f(v...)` and `g(v..., v...)` return one contribution to each number where two are right, without an error; the arrays inside the elements accumulate in place and are right, and Forward is right. According to the fork's test, a splat beside indexed reads of the same vector and batched Reverse lose contributions the same way. The fork starts each box at zero and adds its value to the slot, so a nonzero input shadow is counted once.",
       "repairs": [
         {
           "id": "splat_mixed_accumulation",
@@ -15210,8 +15356,17 @@
           ]
         }
       ],
-      "upstream_refs": [],
-      "draft": null,
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3749",
+          "relation": "related"
+        }
+      ],
+      "draft": {
+        "title": "Reverse mode: wrong gradient, without an error, when an array of mixed-activity elements is splatted at run time twice",
+        "body": "Reverse mode returns a wrong gradient, without an error, when an array element of mixed activity (here a `(Float64, Vector{Float64})` tuple) reaches a callee through a run-time splat (`Core._apply_iterate`) more than once. The array part of the element's gradient is right. The scalar part holds one contribution instead of the sum. Forward mode is right.\n\n```julia\nusing Enzyme\n\np(a) = a[1] * sum(a[2])\nt2(a, b) = p(a) + p(b)\nonce(w) = t2(w...)\ntwice(w) = t2(w...) + t2(w...)\n\nw = [(4.0, [2.0, 3.0, 4.0]), (2.0, [4.0, 9.0, 16.0])]\n\ndw = make_zero(w)\nautodiff(Reverse, once, Active, Duplicated(w, dw))\n@show dw  # [(9.0, [4.0, 4.0, 4.0]), (29.0, [2.0, 2.0, 2.0])], as expected\n\ndw = make_zero(w)\nautodiff(Reverse, twice, Active, Duplicated(w, dw))\n@show dw  # expected: [(18.0, [8.0, 8.0, 8.0]), (58.0, [4.0, 4.0, 4.0])]\n```\n\nOn `main` at 52d41241ae60741465f764e73346bacc94d8b003 (Enzyme 0.13.222 with Enzyme_jll 0.0.312+0), Julia 1.12.7, Linux x86-64:\n\n```\ndw = [(9.0, [4.0, 4.0, 4.0]), (29.0, [2.0, 2.0, 2.0])]\ndw = [(9.0, [8.0, 8.0, 8.0]), (29.0, [4.0, 4.0, 4.0])]\n```\n\nThe second line should be `[(18.0, [8.0, 8.0, 8.0]), (58.0, [4.0, 4.0, 4.0])]`. Julia 1.10.12 and 1.13.1 print the same two lines, and so does `main` at 1c23303bb720447fd3172b3f71ad28de1c89fe96 with Julia 1.12.7. `src/rules/jitrules.jl` has not changed from there to 63aebf616cff671239de5ebec2a49a5400f1c4f7, which has not been run.\n\n### What it takes\n\nThese are the results with the same `w`, on all three Julia versions. The array parts are right in every row.\n\n| variant | scalar parts of `dw` in Reverse | expected |\n|---|---|---|\n| `twice` above | 9.0 and 29.0 | 18.0 and 58.0 |\n| one call with two splats: `t4(w..., w...)`, `t4(a, b, c, d) = p(a) + p(b) + p(c) + p(d)` | 9.0 and 29.0 | 18.0 and 58.0 |\n| `t2(w...) + 3 * t2(w...)` | 9.0 and 29.0 | 36.0 and 116.0 |\n| `3 * t2(w...) + t2(w...)` | 27.0 and 87.0 | 36.0 and 116.0 |\n| `twice` with `w` as a `Vector{Any}` | 9.0 and 29.0 | 18.0 and 58.0 |\n| no splat: `t2(w[1], w[2]) + t2(w[1], w[2])` | 18.0 and 58.0 | 18.0 and 58.0 |\n\nForward mode gives 18.0 and 58.0 for `twice`. A vector of floats splatted twice, `s2(x...) + s2(x...)` with `s2(a, b) = a * b`, gives the right gradient in Reverse. Batch mode was not run on `main`.\n\nThe two weighted rows show which contribution survives: that of the call that comes first in the program, whose reverse step runs last.\n\n### Cause\n\nIn the augmented forward pass, `runtime_iterate_augfwd` gives each `MixedDuplicated` argument a fresh `Ref` that starts as a copy of the slot's shadow, and keeps it on the tape (`push_if_not_ref`):\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/52d41241ae60741465f764e73346bacc94d8b003/src/rules/jitrules.jl#L932-L949\n\nIn the reverse pass, `rev_with_return` writes each `Ref` back into its slot with a plain store:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/52d41241ae60741465f764e73346bacc94d8b003/src/rules/jitrules.jl#L1626-L1638\n\nTwo arguments that come from the same slot get two `Ref`s that start from the same value. Each write-back replaces the slot, so the last one wins. The vector inside the element is the same object in both copies, which is why the array part accumulates correctly. `Active` elements go through `add_into_vec!`, which adds:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/52d41241ae60741465f764e73346bacc94d8b003/src/rules/jitrules.jl#L1546-L1560\n\n#3749 lists this store under \"Not addressed\", for updates from other threads between the two passes. The case above needs no threads.\n\n### A change that fixes it\n\nStart each fresh `Ref` from a copy of the shadow whose scalar fields are zero, so that it holds only what the callee adds, and in the reverse pass add its content to the slot through `add_into_vec!` instead of storing it. A nonzero shadow that the caller passes in is then counted once. This is the change on a fork (the `dogfood` branch of nsiccha/Enzyme.jl), in `src/rules/jitrules.jl`:\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/dc16860a55852eaaa2d97045f8a88bc601588953\n\nIt is written against that branch and does not apply to `main` as it is. It takes the zeroed copy from a helper of the branch (`boxed_register_zero`), and it edits the branch's earlier change nsiccha/Enzyme.jl@1d6d6123bc2bd4ca718b94dbd3ee31d50c475030, which skips the write-back when the slot already holds the `Ref`. It has not been run on `main`.\n\nRegression coverage in the fork: [splat_mixed_collections.jl](https://github.com/nsiccha/Enzyme.jl/blob/7599c836206b160818b67764e298d13c1463085d/test/splat_mixed_collections.jl), test set \"Mixed splat elements accumulate every use\". It has the five failing rows of the table, a splat beside indexed reads of the same vector and a tuple built from the vector twice, each with a typed vector and a `Vector{Any}`, with a zero and a nonzero input shadow, in ordinary and in batched Reverse.\n\nRuns of that file on the fork at 7599c836 with compiler build 9d03586d, in a process of its own from a fresh clone, under default and under forced bounds checks:\n\n- `test/splat_mixed_collections.jl`: Julia 1.10.12: 476 of 476 passed; Julia 1.12.7: 476 of 476 passed; Julia 1.13.1: 476 of 476 passed.\n",
+        "prepared_at": "2026-12-13T23:22:19Z"
+      },
       "fix": {
         "originals": [
           "dc16860a55852eaaa2d97045f8a88bc601588953"
@@ -15225,12 +15380,94 @@
       "requires": [],
       "validation": [
         {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
           "tests": [
-            "test/splat_mixed_collections.jl"
+            "test/splat_mixed_collections.jl",
+            "test/splat_overwritten.jl",
+            "test/splat_iterables.jl",
+            "test/applyiter.jl",
+            "test/mixedapplyiter.jl"
           ],
-          "result": "not-run",
-          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
-          "base": "7599c836206b160818b67764e298d13c1463085d"
+          "result": "passed",
+          "detail": "First-order file runs on 7599c836, each file in a process of its own, from a fresh clone and a fresh environment. All passed: splat_mixed_collections.jl 476 of 476, splat_overwritten.jl 21 of 21, splat_iterables.jl 36 of 36, applyiter.jl 276 of 276, mixedapplyiter.jl 48 of 48."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "forced",
+          "tests": [
+            "test/splat_mixed_collections.jl",
+            "test/splat_overwritten.jl",
+            "test/splat_iterables.jl",
+            "test/applyiter.jl",
+            "test/mixedapplyiter.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file runs on 7599c836, each file in a process of its own, from a fresh clone and a fresh environment. All passed: splat_mixed_collections.jl 476 of 476, splat_overwritten.jl 21 of 21, splat_iterables.jl 36 of 36, applyiter.jl 276 of 276, mixedapplyiter.jl 48 of 48."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/splat_mixed_collections.jl",
+            "test/splat_overwritten.jl",
+            "test/splat_iterables.jl",
+            "test/applyiter.jl",
+            "test/mixedapplyiter.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file runs on 7599c836, each file in a process of its own, from a fresh clone and a fresh environment. All passed: splat_mixed_collections.jl 476 of 476, splat_overwritten.jl 21 of 21, splat_iterables.jl 36 of 36, applyiter.jl 276 of 276, mixedapplyiter.jl 48 of 48."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "forced",
+          "tests": [
+            "test/splat_mixed_collections.jl",
+            "test/splat_overwritten.jl",
+            "test/splat_iterables.jl",
+            "test/applyiter.jl",
+            "test/mixedapplyiter.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file runs on 7599c836, each file in a process of its own, from a fresh clone and a fresh environment. All passed: splat_mixed_collections.jl 476 of 476, splat_overwritten.jl 21 of 21, splat_iterables.jl 36 of 36, applyiter.jl 276 of 276, mixedapplyiter.jl 48 of 48."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.13.1",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/splat_mixed_collections.jl",
+            "test/splat_overwritten.jl",
+            "test/splat_iterables.jl",
+            "test/applyiter.jl",
+            "test/mixedapplyiter.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file runs on 7599c836, each file in a process of its own, from a fresh clone and a fresh environment. All passed: splat_mixed_collections.jl 476 of 476, splat_overwritten.jl 21 of 21, splat_iterables.jl 36 of 36, applyiter.jl 276 of 276, mixedapplyiter.jl 48 of 48."
+        },
+        {
+          "base": "7599c836206b160818b67764e298d13c1463085d",
+          "julia": "1.13.1",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "forced",
+          "tests": [
+            "test/splat_mixed_collections.jl",
+            "test/splat_overwritten.jl",
+            "test/splat_iterables.jl",
+            "test/applyiter.jl",
+            "test/mixedapplyiter.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file runs on 7599c836, each file in a process of its own, from a fresh clone and a fresh environment. All passed: splat_mixed_collections.jl 476 of 476, splat_overwritten.jl 21 of 21, splat_iterables.jl 36 of 36, applyiter.jl 276 of 276, mixedapplyiter.jl 48 of 48."
         }
       ]
     },
@@ -15850,6 +16087,50 @@
           "result": "not-run",
           "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
           "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5"
+        }
+      ]
+    },
+    {
+      "id": "frozen-constant-arguments",
+      "role": "regression",
+      "title": "Julia 1.13: the fork's static Const tracking stops at an LLVM freeze, so an array field of a Const argument passed by value raises EnzymeRuntimeActivityError in a broadcast",
+      "summary": "The fork follows the pointer fields of a `Const` argument that is passed by value through casts and `extractvalue`, so that data stored from such a field beside active data still counts as constant (`mark_constant_fields!` and the checks in src/errors.jl). On Julia 1.13 LLVM can freeze the by-value record, or the pointer taken from it, first. The fork's tracking stopped at the `freeze` instruction, and according to the fork's change log an array field taken from the frozen record and stored beside active data, as a broadcast or `Base.unalias` does, then raised `EnzymeRuntimeActivityError`. The fork now looks through `freeze` in five places; a frozen active value and a record assembled from active data stay active. All five are in code that only the fork has, so this record corrects the fork's own records and is not a report for upstream. What unmodified upstream does with such a program has not been run.",
+      "repairs": [
+        {
+          "id": "frozen_constant_arguments",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "fa69633b16cd925b54f39b6cdb4514eb144ab226"
+        ],
+        "commits": [],
+        "why_together": "One commit: five loops in src/compiler/constant_fields.jl and src/errors.jl that walk from a value to the argument it comes from now pass a `freeze` instruction, and a test that builds the four LLVM shapes (plain, frozen record, frozen pointer, record assembled from an active value) with typed and opaque pointers. The lines it edits belong to the records it depends on and do not exist upstream."
+      },
+      "depends_on": [
+        "byref-const-field-shadow",
+        "constant-field-array-elements",
+        "fresh-data-merge",
+        "const-argument-zero-shadow",
+        "constant-aggregate-argument"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/frozen_constant_arguments.jl",
+            "test/constant_aggregate_argument.jl",
+            "test/broadcast_unalias_allocations.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the files.",
+          "base": "49c7a888b6739e63fcc73e2e13a1a5d87b7b1f83"
         }
       ]
     }
