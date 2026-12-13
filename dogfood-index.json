@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "f046f59a15cd1ed859da0462cfca59a658232421"
+    "sha": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T21:09:35Z",
+  "prepared_at": "2026-12-13T22:19:21Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -15812,6 +15812,44 @@
           "result": "not-run",
           "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
           "base": "f046f59a15cd1ed859da0462cfca59a658232421"
+        }
+      ]
+    },
+    {
+      "id": "boxed-constant-argument-slot",
+      "role": "fix",
+      "title": "Julia 1.10: Reverse writes derivatives into Const arrays, and Forward takes their values as tangents, when a dynamic call receives a field of a Const argument that is passed by reference",
+      "summary": "A function receives a `Const` argument by reference, such as an immutable struct that holds a record of arrays, and passes a field of it to a call dispatched at run time. Enzyme's calling-convention wrapper takes such an argument by value and copies it into a stack slot for the function it differentiates, and Julia 1.10 boxes the field for the dynamic call with one `memcpy` from that slot. According to the fork's commit, the box then counts as active and its shadow is filled from the shadow of constant memory, which is the primal, so the callee's reverse pass adds its derivatives into the arrays of the `Const` argument and Forward takes their values as tangents; the gradient is right and the constant data changes without an error, in combined and in split Reverse. This is one more shape of the problem that `boxed-constant-record` describes: the fork's rule that keeps such a box `Const` did not look through the wrapper's stack slot, which Enzyme tags `enzyme_inactive`. Unmodified upstream has no such rule, and what it does with this program has not been run.",
+      "repairs": [
+        {
+          "id": "boxed_constant_argument_slot",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "ff8429daf0b6e0858f011b4bd43cbdd9107d2923"
+        ],
+        "commits": [],
+        "why_together": "One commit: the change to the fork's function `constant_argument_memory` in src/rules/jitrules.jl and a test without packages in test/typeunstable.jl (Reverse, batched Reverse, split Reverse, Forward and batched Forward). It edits code of `boxed-constant-record` and `boxed-constant-argument` and does not apply without them; a report to upstream would cover the three records together."
+      },
+      "depends_on": [
+        "boxed-constant-record"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/typeunstable.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5"
         }
       ]
     }
