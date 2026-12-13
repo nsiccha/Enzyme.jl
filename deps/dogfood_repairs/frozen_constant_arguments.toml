@@ -1,0 +1,2 @@
+summary = "Static activity tracking preserves Const argument data through LLVM freeze instructions, including fields broadcast from by-value records"
+tests = ["test/frozen_constant_arguments.jl", "test/constant_aggregate_argument.jl", "test/broadcast_unalias_allocations.jl"]

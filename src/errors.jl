@@ -1415,7 +1415,7 @@ function constant_argument_data(
     )::Bool
     ty = cur.value_type
     (isa(ty, LLVM.PointerType) && ty.addrspace == Tracked) || return false
-    while is_object_cast(cur) || isa(cur, LLVM.ExtractValueInst)
+    while is_object_cast(cur) || isa(cur, LLVM.ExtractValueInst) || isa(cur, LLVM.FreezeInst)
         cur = cur.operands[1]
     end
     is_constant_field_load(cur) && return true
@@ -1456,7 +1456,7 @@ function constant_argument_data(
             ptr = ptr.operands[1]
         elseif isa(ptr, LLVM.GetElementPtrInst) ||
                 isa(ptr, LLVM.BitCastInst) || isa(ptr, LLVM.AddrSpaceCastInst) ||
-                isa(ptr, LLVM.ExtractValueInst)
+                isa(ptr, LLVM.ExtractValueInst) || isa(ptr, LLVM.FreezeInst)
             ptr = ptr.operands[1]
         elseif called_function_name(ptr) == "julia.gc_loaded"
             ptr = ptr.operands[2]
@@ -1777,7 +1777,7 @@ end
 # argument) qualifies. An aggregate assembled from active and constant values
 # must still be checked member by member.
 function constant_aggregate_argument(gutils::GradientUtils, @nospecialize(cur::LLVM.Value))::Bool
-    while isa(cur, LLVM.ExtractValueInst)
+    while isa(cur, LLVM.ExtractValueInst) || isa(cur, LLVM.FreezeInst)
         cur = cur.operands[1]
     end
     return isa(cur, LLVM.Argument) && is_constant_value(gutils, cur)
