@@ -508,7 +508,11 @@ end
 
 ra_sparse_overwrite_loss(x, A, B, c1, c2) = (ra_sparse_overwrite!(c1, c2, A, B, x); ra_sq(c2))
 
-# The same through a merge of the matrix's values with an active buffer.
+# The same through a merge of the matrix's values with another buffer. With a `Const`
+# buffer the merge holds only constant data, and the first product's rule must keep its
+# copy of `A`. With a `Duplicated` buffer the merge is a mixed-activity site that stores
+# values carrying derivatives into the `Const` matrix and passes it to a call that may read
+# them, which dogfood rejects (repair `const_storage_error`).
 @noinline function ra_sparse_overwrite_merge!(c1, c2, c3, A, B, x, flag)
     ra_apply!(c1, A, x)
     @inbounds for i in eachindex(c1, c2)
@@ -585,7 +589,24 @@ ra_sparse_each_loss(x, A, B, c1, c2) = (ra_sparse_each!(c1, c2, (A, B), x); ra_s
         c1, c2, c3, d1, d2, d3, dx = zeros(40), zeros(40), zeros(nz), zeros(40), zeros(40), zeros(nz), zero(x)
         Enzyme.autodiff(
             Reverse, ra_sparse_overwrite_merge_loss, Active, Duplicated(x, dx), Const(A2), Const(B),
+            Duplicated(c1, d1), Duplicated(c2, d2), Const(c3), Const(true),
+        )
+        @test A2.nzval ≈ B * x
+        @test dx ≈ expected
+
+        # A merge with an active buffer: the Const matrix is rejected as temporary storage.
+        A2 = copy(A)
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError Enzyme.autodiff(
+            Reverse, ra_sparse_overwrite_merge_loss, Active, Duplicated(x, zero(x)), Const(A2), Const(B),
             Duplicated(c1, d1), Duplicated(c2, d2), Duplicated(c3, d3), Const(true),
+        )
+        # Passing the matrix with storage for its derivative recovers the gradient.
+        A2 = copy(A)
+        fill!(dx, 0.0)
+        Enzyme.autodiff(
+            Reverse, ra_sparse_overwrite_merge_loss, Active, Duplicated(x, dx),
+            Duplicated(A2, Enzyme.make_zero(A2)), Const(B),
+            Duplicated(c1, zeros(40)), Duplicated(c2, zeros(40)), Duplicated(c3, zeros(nz)), Const(true),
         )
         @test A2.nzval ≈ B * x
         @test dx ≈ expected
