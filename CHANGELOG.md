@@ -7,6 +7,33 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through a recursive quicksort shaped like `std::sort`'s no longer crashes or
+  returns wrong gradients once the input is long enough to recurse. Such a sort moves a
+  median of three to the front, runs an unguarded Hoare partition, and recurses on the
+  right part inside a loop over the left part. The reverse pass rebuilds each recursive
+  call's first argument from the trip count of the partition's left scan at the
+  partition's last round. Both loops' trip counts are known only when they exit, and
+  libEnzyme read the scan's at the round named by the partition's reverse counter, which
+  is not set until that loop's reverse runs. On the first reverse the counter held
+  nothing, a segfault (`diffe_ZSt16__introsort_loop` for C++ `std::sort` through the
+  `opt` plugin). Later reverses read the zero the previous one left there, which passed
+  wrong pointers to the recursive reverse calls and gave silently wrong derivatives.
+  Every enclosing loop that has also ended is now read at its own last iteration,
+  outermost first, as libEnzyme already did for the loops a branch exits. An index sort
+  whose keys are only compared leaves the partition wholly inactive, and there libEnzyme
+  read the scan's trip count at the partition's first round instead. Julia's reverse then
+  crashed once a call ran four rounds of its outer loop. That loop is read at its last
+  iteration too.
+
+  Repair `exited_dynamic_loop_limit`. libEnzyme build `97e92095` is `cdada2f7` plus this
+  fix. Since the previously declared `80686675`, the native line gained three repairs
+  published for the C and C++ plugin. Julia now gets two of them: type analysis leaves an
+  integer operation on the bits of two floats untyped instead of refusing it (`14d6f49a`),
+  and a call's borrowed input views are kept apart from the fresh outputs it writes, so
+  Reverse no longer caches such an input as if those writes overwrote it (`14e3ea99`).
+  The third, `cdada2f7`, follows constant pointer fields through indexed record copies in
+  the `opt` plugin's handling of `__enzyme_autodiff` calls, which Julia does not use.
+
 - A branch that reuses a `Const` buffer or allocates fresh storage can now
   raise `EnzymeRuntimeActivityError` when it reuses the buffer. If the call
   writes differentiated values and reads them back, separate zero shadows
