@@ -597,12 +597,11 @@ end
 # field still assumed constant, or a merge of such values. `seen` breaks cycles
 # optimistically, as befits the greatest fixpoint `mark_constant_fields!` computes.
 function constant_field_data(cf::ConstantFields, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
-    while isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst)
+    # Freezing a defined value preserves it, including a by-value Const record.
+    # Follow the record before extracting its constant pointer fields.
+    while isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) ||
+            isa(val, LLVM.FreezeInst) || isa(val, LLVM.ExtractValueInst)
         val = val.operands[1]
-    end
-    # A pointer field of a `Const` argument passed by value.
-    if isa(val, LLVM.ExtractValueInst)
-        return val.operands[1] in cf.const_args
     end
     if isa(val, LLVM.PointerNull) || isa(val, LLVM.UndefValue) || isa(val, LLVM.PoisonValue)
         return true
@@ -660,7 +659,7 @@ end
 function constant_data_source(@nospecialize(val::LLVM.Value))::LLVM.Value
     while true
         if isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) ||
-                isa(val, LLVM.GetElementPtrInst)
+                isa(val, LLVM.GetElementPtrInst) || isa(val, LLVM.FreezeInst)
             val = val.operands[1]
         elseif isa(val, LLVM.CallInst) && called_function_name(val) == "julia.gc_loaded"
             val = val.operands[2]
@@ -1081,7 +1080,7 @@ function merge_local_data(cf::ConstantFields, @nospecialize(val::LLVM.Value), se
     while true
         if isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) ||
                 isa(val, LLVM.GetElementPtrInst) || isa(val, LLVM.LoadInst) ||
-                isa(val, LLVM.ExtractValueInst)
+                isa(val, LLVM.ExtractValueInst) || isa(val, LLVM.FreezeInst)
             val = val.operands[1]
         elseif isa(val, LLVM.CallInst) && called_function_name(val) == "julia.gc_loaded"
             val = val.operands[2]

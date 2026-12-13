@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static activity tracking now preserves `Const` argument data through LLVM
+  `freeze` instructions. On Julia 1.13, extracting an array field from a frozen
+  by-value record could raise `EnzymeRuntimeActivityError` when a broadcast or
+  unalias operation stored it beside active data. Frozen active values and
+  aggregates assembled from active data remain active. The repair is available
+  as `Enzyme.has_dogfood_repair(:frozen_constant_arguments)`.
+
 - Reverse mode no longer writes derivatives into `Const` data, and Forward mode no longer
   takes that data's values as tangents, when a call dispatched at run time receives a
   field of a `Const` argument that the function receives by reference, such as a record
