@@ -15,9 +15,13 @@ const DETERMINISTIC_IR = isdefined(Enzyme, :has_dogfood_repair) &&
 
 const NCOPIES = 6
 
+# Names of one length: a name's length is part of names derived from it, such as
+# `_Z13fourway_copy...` for a global the derivative loads.
+fourway_name(k) = Symbol(:fourway_copy, lpad(k, 2, '0'))
+
 # Four arms meet in one block inside a loop.
 for k in 1:(2 * NCOPIES)
-    @eval @noinline function $(Symbol(:fourway_copy, k))(x::Vector{Float64}, d::Vector{Float64})
+    @eval @noinline function $(fourway_name(k))(x::Vector{Float64}, d::Vector{Float64})
         s = 0.0
         @inbounds for i in eachindex(d)
             v = x[1] * d[i]
@@ -57,8 +61,10 @@ end
 const FOURWAY_TYPES = Tuple{Duplicated{Vector{Float64}}, Const{Vector{Float64}}}
 
 # The derivative module of one copy, with the copy's number and the counters Julia
-# appends to its names taken out, any literal address replaced, and comments
-# dropped (their padding follows the length of a block's name).
+# appends to names taken out, any literal address replaced, and comments dropped
+# (their padding follows the length of a block's name). The counters are session-wide:
+# with bounds checks on, Julia 1.12 compiles `julia_throw_boundserror_973` for one copy
+# and `julia_throw_boundserror_1770` for the next, and loads `"-Core.BoundsError#975"`.
 function fourway_ir(f; second_stage)
     ir = sprint() do io
         Enzyme.Compiler.enzyme_code_llvm(
@@ -67,11 +73,13 @@ function fourway_ir(f; second_stage)
         )
     end
     ir = replace(ir, r"fourway_copy\d+(?:_\d+)*" => "fourway_copy")
+    ir = replace(ir, r"\b(j|julia)_(\w+?)_\d+\b" => s"\1_\2_N")
+    ir = replace(ir, r"#\d+\"" => "#N\"")
     ir = replace(ir, r"[ \t]*;[^\n]*" => "")
     return replace(ir, r"\b\d{10,}\b" => "ADDRESS")
 end
 
-fourway_copies(range) = [getfield(@__MODULE__, Symbol(:fourway_copy, k)) for k in range]
+fourway_copies(range) = [getfield(@__MODULE__, fourway_name(k)) for k in range]
 
 function fourway_gradient(f)
     x = [0.7, 1.3]
