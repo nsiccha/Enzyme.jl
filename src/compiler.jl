@@ -2567,8 +2567,17 @@ function nested_codegen!(
     # Julia gave it, which other modules reuse (e.g. the slot `ccall_jl_n_threads_per_pool_0`
     # of a `ccall`), so make it local to the module. The Julia values it refers to by name are
     # declarations (see `make_slots_symbolic!`), and stay external.
+    #
+    # So does the entry of a cached thunk that `check_ir` imported into this module: every
+    # other module of this compilation that calls the thunk only declares it, and the final
+    # link binds those declarations to this definition by name. Its name is unique to the
+    # thunk, and `internalize_imported_thunks!` makes it local once every module is linked
+    # (see `import_cached_autodiff!`). Made local here, a second rule body that calls the
+    # same thunk, such as the logbeta rule emitted for two activities, linked against nothing.
+    imported = values(enzyme_ctx.imported_thunks)
     for gv in Iterators.flatten((otherMod.functions, otherMod.globals))
         (gv == lfn || isdeclaration(gv)) && continue
+        gv isa LLVM.Function && LLVM.name(gv) in imported && continue
         if !(gv.linkage in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage))
             gv.linkage = LLVM.API.LLVMInternalLinkage
         end
@@ -3838,6 +3847,7 @@ include("compiler/shared_callees.jl")
 include("compiler/empty_array_types.jl")
 include("compiler/record_merges.jl")
 include("compiler/retained_shadows.jl")
+include("compiler/const_storage.jl")
 include("compiler/slot_field_types.jl")
 include("compiler/memory_lengths.jl")
 include("compiler/undefined_shadow_stores.jl")
