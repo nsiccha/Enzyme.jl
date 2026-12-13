@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "3a692a0d5c9bfeb7793b93a910f431d284c166de"
+    "sha": "7599c836206b160818b67764e298d13c1463085d"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T19:56:55Z",
+  "prepared_at": "2026-12-13T20:38:29Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -1310,7 +1310,9 @@
           "a6051d4c6466ece3eb373b997f0d1677cda24ad6"
         ]
       },
-      "depends_on": [],
+      "depends_on": [
+        "atomic-add-option"
+      ],
       "requires": [],
       "validation": [],
       "draft": {
@@ -1401,12 +1403,16 @@
       "upstream_refs": [],
       "fix": {
         "commits": [],
-        "why_together": "The original source and test hunks require a rebase onto upstream 1ee9a6f8. The original commits identify the changes to extract.",
+        "why_together": "The original source and test hunks require a rebase onto upstream 1ee9a6f8. The original commits identify the changes to extract. `f15aad80`: Adds the Julia 1.13 Reverse rule that gives the reshape of a `Const` array a zero shadow of its own, the code that the record's listed commit extends to Julia 1.11 and 1.12. `29779451`: Lets the Julia 1.13 reshape rule accept every argument annotation and adds the Forward rule; according to the fork's commit, the first version accepted only `Const` arrays and raised a MethodError for every reshape of an active array.",
         "originals": [
+          "f15aad80ef6f4c4957821fa534443753b3f49a35",
+          "297794518b2a964453e7c0c68e0cddd37c48e17f",
           "d7d957b9ef7e002a718bd647cdd54d105d5bc14a"
         ]
       },
-      "depends_on": [],
+      "depends_on": [
+        "const-argument-zero-shadow"
+      ],
       "requires": [],
       "validation": [],
       "draft": {
@@ -2513,9 +2519,10 @@
       "upstream_refs": [],
       "fix": {
         "commits": [],
-        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone.",
+        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone. `3b4642c0`: Restricts the constant-field proof to code reachable from the function being differentiated, which the record's nested-mode cases need.",
         "originals": [
           "e515811e1d1947278565cbdb0d414bd3f469e958",
+          "3b4642c0d2a4142bde04cfc9302b723a60127d2a",
           "b44500bb6a4eba1f8a415cbc062ba81895d2b9dc",
           "6b95a93d25e71ff9077418566c84058d07639478"
         ]
@@ -2551,7 +2558,9 @@
           "0dbdf8ddb38832e04229bf850589d22ec8ad1296"
         ]
       },
-      "depends_on": [],
+      "depends_on": [
+        "const-argument-zero-shadow"
+      ],
       "requires": [],
       "validation": [],
       "draft": {
@@ -2576,10 +2585,12 @@
       "upstream_refs": [],
       "fix": {
         "commits": [],
-        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone.",
+        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone. `d0b94c55`: Applies the record's split of a struct-return memcpy before differentiation to structs that hold only arrays; according to the fork's commit, before Julia 1.12 a non-inlined function that returns such a record of `Const` arrays made static Reverse add derivatives into the `Const` arrays without an error, and Forward take their values as tangents. `a792a46c`: Runs the same split before differentiation on Julia 1.12 and later as well.",
         "originals": [
           "c81892cf522e18ff72b3873cbf22081d3659826b",
-          "fb305e041c0b160acae1d22dff66542ed0dc62a2"
+          "fb305e041c0b160acae1d22dff66542ed0dc62a2",
+          "d0b94c55f95c6c05695c263ee798bb941acfbb93",
+          "a792a46cc61a087389a5682f6721725d2534172e"
         ]
       },
       "depends_on": [],
@@ -2615,7 +2626,9 @@
           "acc6883a2aa7d9fa599eecfea7b9707718bfb0ea"
         ]
       },
-      "depends_on": [],
+      "depends_on": [
+        "field-address-phi-loads"
+      ],
       "requires": [],
       "validation": [],
       "draft": {
@@ -2815,15 +2828,21 @@
       "upstream_refs": [],
       "fix": {
         "commits": [],
-        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone.",
+        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone. `2a8534f8`: Lets an integer offset computed in the merge's block move to the predecessors together with the load it feeds, and keeps the type annotation of a select that becomes a branch; the commit adds five test shapes to the record's test file. `be398255`: Excludes objects allocated in place from the rule that a call returning new memory yields a fresh array, so that an `Array` header over existing memory is still decided by the header check. `9b274a51`: Clones the last block of a merge when its loads cannot leave it past a write or when a block that never returns uses a value of it, so that such merges are split too. `fecbb7c7`: Leaves a select with a single load to the direct split wherever the load sits, so that no blocks are cloned for it.",
         "originals": [
           "0a1262ac499ea01486b1cabc4a4b857920a99ca6",
           "1aef4fb1c34d1f6d5709bfe461e48d8b723d3365",
           "c99a9e2acb3869a5cb8c56403a6d2f6e628363fd",
-          "8fec4bf13f464556357bf5f8d4acafaf9ca0aad6"
+          "8fec4bf13f464556357bf5f8d4acafaf9ca0aad6",
+          "2a8534f8197a3e0d8812239211a172edba2845ef",
+          "be398255a9397d75f941975a033f7da04de15fe3",
+          "9b274a511bf510783cb7fc5aff0190a7321a1792",
+          "fecbb7c70f6723899256bf82fc8adeab532e1cf1"
         ]
       },
-      "depends_on": [],
+      "depends_on": [
+        "reverse-loop-entry"
+      ],
       "requires": [],
       "validation": [],
       "draft": {
@@ -3138,7 +3157,9 @@
           "1232a97d96205d399cd7636aab8d60c1cdf55db8"
         ]
       },
-      "depends_on": [],
+      "depends_on": [
+        "const-argument-zero-shadow"
+      ],
       "requires": [],
       "validation": [],
       "draft": {
@@ -3391,7 +3412,9 @@
           "bb67e327c86fb82100e525c63215f4d4dc751d93"
         ]
       },
-      "depends_on": [],
+      "depends_on": [
+        "readonly-dynamic-calls"
+      ],
       "requires": [],
       "validation": [],
       "draft": {
@@ -3450,10 +3473,11 @@
       "upstream_refs": [],
       "fix": {
         "commits": [],
-        "why_together": "The original commits were selected from the compiler-modes review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used constant-storage. Its prerequisites have yet to be verified for this issue alone.",
+        "why_together": "The original commits were selected from the compiler-modes review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used constant-storage. Its prerequisites have yet to be verified for this issue alone. `f243eaeb`: Lets the readonly check treat a copy into memory the function owns, a copy of reference-free bytes out of the argument's data, and `jl_array_copy` as reads of the argument; according to the fork's commit, following what a dynamic call returns otherwise reported each of them as a write.",
         "originals": [
           "f39f2ded75768e1077345585ce2ea60c044a341b",
-          "86565ac3c34f4e5eb7a626a4c10d94939001bcb9"
+          "86565ac3c34f4e5eb7a626a4c10d94939001bcb9",
+          "f243eaeb76701b088f4e1cf300013a95c07c07c0"
         ]
       },
       "depends_on": [],
@@ -3518,7 +3542,9 @@
           "c5d7107e86347be703e85e872931ada521fd419e"
         ]
       },
-      "depends_on": [],
+      "depends_on": [
+        "readonly-dynamic-calls"
+      ],
       "requires": [],
       "validation": [],
       "draft": {
@@ -3647,11 +3673,13 @@
       ],
       "fix": {
         "commits": [],
-        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone. Measured on 2026-12-05 and 2026-12-06 on dogfood 54d62782 with upstream #4113's form of `abs_typeof` in place of the fork's typing of a call's returned value: the integer-array example and its 15 variants give the same results as with the fork's typing on Julia 1.10.12, 1.12.7 and 1.13.1, and so does unmodified upstream 1ec10f8b. `test/fresh_data_merge.jl` does not: on Julia 1.10.12, 822 of its checks pass and 3 testsets error under default and forced bounds checks (852 of 852 pass with the fork's typing). There the array that a gather `b[r]` returns from a call Julia does not inline is selected against active data, and static Reverse raises `EnzymeRuntimeActivityError`. The fork keeps its typing for that case. On Julia 1.12.7 and 1.13.1 the twelve files that exercise this code give the same counts with either form under default bounds checks (`fresh_data_merge.jl` 846 of 846 on 1.12.7).",
+        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone. Measured on 2026-12-05 and 2026-12-06 on dogfood 54d62782 with upstream #4113's form of `abs_typeof` in place of the fork's typing of a call's returned value: the integer-array example and its 15 variants give the same results as with the fork's typing on Julia 1.10.12, 1.12.7 and 1.13.1, and so does unmodified upstream 1ec10f8b. `test/fresh_data_merge.jl` does not: on Julia 1.10.12, 822 of its checks pass and 3 testsets error under default and forced bounds checks (852 of 852 pass with the fork's typing). There the array that a gather `b[r]` returns from a call Julia does not inline is selected against active data, and static Reverse raises `EnzymeRuntimeActivityError`. The fork keeps its typing for that case. On Julia 1.12.7 and 1.13.1 the twelve files that exercise this code give the same counts with either form under default bounds checks (`fresh_data_merge.jl` 846 of 846 on 1.12.7). `306bf46d`: Keeps the return-roots argument of a struct return as long as the struct return stays, which the Forward over Reverse case of the record's commits needs. `af8d6297`: Removes trailing whitespace next to the block the record's commits moved in the mixed-activity handler.",
         "originals": [
+          "306bf46d91c94574f4bb7969331858e840cec81e",
           "de5bc5a6a299c5f4c256a945158349e65cc206b1",
           "afa716866723a75b8ae13c5fb66c1b346fcbcb07",
-          "68ca91375a531c5cfc5355210c013370d0a007cf"
+          "68ca91375a531c5cfc5355210c013370d0a007cf",
+          "af8d62972f7d0ee25de186ded3fff1293fd5a887"
         ]
       },
       "depends_on": [],
@@ -3680,11 +3708,12 @@
       "upstream_refs": [],
       "fix": {
         "commits": [],
-        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone.",
+        "why_together": "The original commits were selected from the constant-storage review group. The smallest independently passing subset on 1ee9a6f8 still needs testing. The full group used nodecayed-phis, call-result-types, exact-type-tests. Its prerequisites have yet to be verified for this issue alone. `121e70f5`: Rewrites the header comment of the retained-shadow file to describe the exemption for global memory.",
         "originals": [
           "fe5325a60791950ad4463ab2b07db213257d3396",
           "de0f766e8ff369a14d604ca5823233aa1b599f25",
           "7dd28c878d8fb154950f94365dcda55101781355",
+          "121e70f5a194248bcaf2e5f5ee271e5e4a5bff6c",
           "67b443f4285fea61dfeb8642cc214b202a359b17"
         ]
       },
@@ -3915,11 +3944,12 @@
       "upstream_refs": [],
       "fix": {
         "commits": [],
-        "why_together": "Original introducing commits: retarget_phis! in e515811e, split_edge! in 361e5020, callsite_function_attributes in a3ce94d7. Each also contains other changes. Extract the helpers required by the dependent patch. Original source: [a3ce94d7](https://github.com/nsiccha/Enzyme.jl/commit/a3ce94d7de93e62d79f7e78529cba6b43e958d7f), [e515811e](https://github.com/nsiccha/Enzyme.jl/commit/e515811e1d1947278565cbdb0d414bd3f469e958), [361e5020](https://github.com/nsiccha/Enzyme.jl/commit/361e502048d3ff7a7545533c592c62390c7b8541).",
+        "why_together": "Original introducing commits: retarget_phis! in e515811e, split_edge! in 361e5020, callsite_function_attributes in a3ce94d7. Each also contains other changes. Extract the helpers required by the dependent patch. Original source: [a3ce94d7](https://github.com/nsiccha/Enzyme.jl/commit/a3ce94d7de93e62d79f7e78529cba6b43e958d7f), [e515811e](https://github.com/nsiccha/Enzyme.jl/commit/e515811e1d1947278565cbdb0d414bd3f469e958), [361e5020](https://github.com/nsiccha/Enzyme.jl/commit/361e502048d3ff7a7545533c592c62390c7b8541). `317b1c01`: Uses a new IR builder for each split edge; according to the fork's commit, one shared builder could stamp a debug location of another function on the new branch, which fails the verifier once such edges occur in several functions of a module.",
         "originals": [
           "a3ce94d7de93e62d79f7e78529cba6b43e958d7f",
           "e515811e1d1947278565cbdb0d414bd3f469e958",
-          "361e502048d3ff7a7545533c592c62390c7b8541"
+          "361e502048d3ff7a7545533c592c62390c7b8541",
+          "317b1c019c1b36f695739cdf95c8e9b6a23b49bb"
         ]
       },
       "depends_on": [],
@@ -5096,7 +5126,9 @@
           "dc7758fd6dc5ff9814cf89b9f0860c5248b78e4c"
         ]
       },
-      "depends_on": [],
+      "depends_on": [
+        "const-argument-zero-shadow"
+      ],
       "requires": [],
       "validation": []
     },
@@ -5259,7 +5291,9 @@
         "commits": [],
         "why_together": "The indexing and adjoint rules and their regression are in 0e64c92c. That commit also includes the persistent-storage repair. The boxed-read part has yet to be verified separately on upstream."
       },
-      "depends_on": [],
+      "depends_on": [
+        "const-argument-zero-shadow"
+      ],
       "requires": [],
       "validation": []
     },
@@ -5291,7 +5325,8 @@
         "why_together": "The Gen fixture and Julia layout handling share 0e64c92c with the boxed-read fix. Apply the boxed constant-argument change first to reproduce the fork's two-commit series. The native prerequisite retains distinct boxed layouts during type analysis. A smaller set for the static Map alone has yet to be verified."
       },
       "depends_on": [
-        "boxed-constant-argument"
+        "boxed-constant-argument",
+        "const-argument-zero-shadow"
       ],
       "requires": [
         {
@@ -7430,7 +7465,9 @@
         "commits": [],
         "why_together": "The first commit generalises the fork's conditioned-select pass to merges behind one branch; the second limits that to number payloads after it was seen rewriting code that already differentiated; the third makes the control fixture test only the PHI rule. On upstream 1ec10f8b its commits conflict in src/compiler/conditioned_selects.jl, a pass upstream does not have, code earlier fork repairs changed."
       },
-      "depends_on": [],
+      "depends_on": [
+        "conditioned-union-selects"
+      ],
       "requires": [],
       "validation": [
         {
@@ -10042,7 +10079,8 @@
         "why_together": "One commit. It extends the fork's rule that keeps a boxed copy of a `Const` argument constant at a dynamically dispatched call (`boxed-constant-argument`, which accepted only a copy of a whole argument) to a copy of the full record from any offset inside memory that only holds `Const` data, and adds a package-free test. A reviewer needs `boxed-constant-argument` first: this commit changes the function that record introduced."
       },
       "depends_on": [
-        "boxed-constant-argument"
+        "boxed-constant-argument",
+        "const-argument-zero-shadow"
       ],
       "requires": [],
       "validation": []
@@ -10849,7 +10887,8 @@
       "depends_on": [
         "nsiccha/Enzyme#native-const-origin-later-writes",
         "retained-derivatives",
-        "nsiccha/Enzyme#native-shared-callee-derivatives"
+        "nsiccha/Enzyme#native-shared-callee-derivatives",
+        "const-argument-zero-shadow"
       ],
       "requires": [
         {
@@ -13471,11 +13510,12 @@
       "draft": null,
       "fix": {
         "originals": [
+          "3fb50094c386bb3edf51dc0b574424c5eb29e961",
           "541a39ccb1cc5bad1757eb6602312c3e606baf36",
           "912aee88d456ed587b5dde2bfdde58ffc5bcc743"
         ],
         "commits": [],
-        "why_together": "This extends the first-order storage repair to tangents of the resized shadow. Its runtime behavior needs a separate nested-derivative comparison. The listed native build supplies the compiler side of the change. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "This extends the first-order storage repair to tangents of the resized shadow. Its runtime behavior needs a separate nested-derivative comparison. The listed native build supplies the compiler side of the change. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction. `3fb50094`: Loads through a phi of an argument and an object in the predecessors, which the record's Forward over Reverse case of `append!` with a view on Julia 1.10 needs."
       },
       "depends_on": [
         "array-grow-storage-adjoints"
@@ -13854,7 +13894,8 @@
         "why_together": "Commit 4bdc3283 adds the check, the message, a paragraph in the FAQ and the test. Commits 4d58d3f9 and 4fffc63c repair the check on Julia 1.12: BLAS routines are recognised by an attribute, so that `mul!` into the buffer counts as a write and `dot` as a read, and under forced bounds checks the address a bounds check computes no longer counts as a read. A reviewer needs first the fork's zero shadows for data reached from a `Const` argument, which this check guards: without them Enzyme already raises at these places."
       },
       "depends_on": [
-        "const-origin-pointer-writes"
+        "const-origin-pointer-writes",
+        "const-argument-zero-shadow"
       ],
       "requires": [],
       "validation": [
@@ -14686,6 +14727,462 @@
           "result": "not-run",
           "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
           "base": "3a692a0d5c9bfeb7793b93a910f431d284c166de"
+        }
+      ]
+    },
+    {
+      "id": "mixed-activity-error-edge",
+      "role": "fix",
+      "title": "A branch that takes a global or Const array of arrays or an active one fails on the active side as well: EnzymeRuntimeActivityError on Julia 1.10, a zero gradient without an error on Julia 1.12",
+      "summary": "Where control flow merges a constant array of arrays (a global, or data of a `Const` argument) with an active one, the handler inserts the runtime-activity error at the end of the block the constant value comes from; upstream's source inserts it without a condition. According to the fork's commits, when that block also branches elsewhere the error is raised on paths that never take the constant value (Julia 1.10), and on Julia 1.12 the edge the error makes unreachable lets LLVM forward a stale entry of the cache that records which branch a loop iteration took, so the active side returns a zero gradient and no error. The error on the constant side is deliberate and stays.",
+      "repairs": [],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "4131b38e2fed2a593e96c48d65d70884b5d88743",
+          "68ecf5fafc71b9a4e205c0fab58aaa49d31e119c",
+          "98766d8ba8004bc2b6bef95e3d98e64220b4cfc8"
+        ],
+        "commits": [],
+        "why_together": "Commit 68ecf5fa is the change; 4131b38e precedes it in history and introduces the tag that 68ecf5fa puts on its conditional throw, so the two do not separate; 98766d8b repairs 68ecf5fa in split mode. A reviewer needs to know first that the three commits edit the handler and the test file test/constant_array_branch.jl as the first commits of `fresh-array-shadow` left them, and that the later commits of that record are in turn written on top of these three: the two records interleave in history. The stale cache entry that 4131b38e works around was later removed at its source in the fork's native library (native record native-branch-cache-invariant-group, repair `overwritten_branch_cache`); by the fork's own later commit the Julia pass stays only for a native library without that repair."
+      },
+      "depends_on": [
+        "fresh-array-shadow"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/constant_array_branch.jl"
+          ],
+          "result": "not-run",
+          "detail": "Not yet compared with unmodified upstream.",
+          "base": "7599c836206b160818b67764e298d13c1463085d"
+        }
+      ]
+    },
+    {
+      "id": "const-argument-zero-shadow",
+      "role": "fix",
+      "title": "EnzymeRuntimeActivityError when arrays of a Const argument are stored into a new container, passed through a dynamic call or returned beside active data",
+      "summary": "A function collects arrays that belong to a `Const` argument into a container it allocates and hands the container to code that is not inlined (`reduce(vcat, parts)`, `map(identity, groups)`), or passes the `Const` data through a dynamically dispatched call. According to the fork's commits, static activity then raises EnzymeRuntimeActivityError in Forward and Reverse, because the container counts as active and the stored constant pointer has no shadow; on Julia 1.13 copying a view of a `Const` array into a new vector failed the same way. Derivatives that flow into memory of a `Const` argument are discarded by definition, so a zero-filled copy made at run time is a valid shadow, which is what the fork supplies.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4130",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4113",
+          "relation": "related"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "32723c2928c4bded7035ff31786bc2fea54bafb1",
+          "c81892cf522e18ff72b3873cbf22081d3659826b",
+          "078538b96c5a7d150732aee665c141e617aa5b45",
+          "a789912d4d6aaf7361f4b8141d7eb49faafe51c6"
+        ],
+        "commits": [],
+        "why_together": "Commit 32723c29 introduces the rule and its test file, 078538b9 widens it from stores of loaded data to every place that moves `Const` argument data into active data, and a789912d adds the merged form of Julia 1.13; each edits the predicate the previous one left. A reviewer needs first the emitter of zero-filled shadows from `fresh-array-shadow` (its commit 5a9635e9), which 32723c29 calls, and should know that three commits listed in other records (4a387514, f6573ba7, c81892cf) lie between these in history and continue the same rule. Listed commits of later records add or change lines that use `constant_argument_data` and do not apply without it: `byref-const-field-shadow`, `literal-constant-capture`, `const-slot-reloads`, `const-array-reshape`, `boxed-memory-read`, `boxed-storage-layouts`, `const-origin-writes`, `boxed-constant-record` and `const-storage-error`."
+      },
+      "depends_on": [
+        "fresh-array-shadow"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/const_element_store.jl"
+          ],
+          "result": "not-run",
+          "detail": "Not yet compared with unmodified upstream.",
+          "base": "7599c836206b160818b67764e298d13c1463085d"
+        }
+      ]
+    },
+    {
+      "id": "atomic-add-option",
+      "role": "fix",
+      "title": "Reverse derivatives accumulate with atomic updates whenever Julia runs more than one thread, and a caller cannot opt out",
+      "summary": "With more than one Julia thread, Enzyme compiles every CPU Reverse derivative with atomic updates of the shadow, since `autodiff` calls on several threads may share one shadow; a derivative that never runs concurrently pays a compare-and-swap per update and loses vectorization. Upstream issue #2652 reports the slowdown; the fork's commit cites 3.6 microseconds against 0.13 for a 1000-element sum of squares at eight threads. The fork adds `set_atomic_add(mode, true | false | nothing)` on the Reverse modes, the same change that the open upstream draft pull request #3823 offers.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2652",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3823",
+          "relation": "fixes"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "097737842f54f56bc31fe4c9eb8f6d89ef7c8a7e",
+          "5f7bf074d02775a88fee190b57d56cf523cb9772",
+          "151b329b6f6ee22fa7c358d61a29e7c4845cb261"
+        ],
+        "commits": [],
+        "why_together": "Commit 09773784 adds the option across EnzymeCore and Enzyme; 5f7bf074 is the version requirement without which a Julia 1.10 environment resolves an EnzymeCore that lacks it; 151b329b changes what `false` means for a function that runs parallel work, as review of the upstream draft suggested. On the fork, 09773784 also edits about forty lines of the fork's `lazy-derivative-compile` change in src/compiler.jl and src/late_generated.jl, so the fork commits do not apply to upstream as they are; the upstream draft #3823 carries the same content on upstream's history and is what a reviewer should read. The record `atomic-add-dynamic-callees` presupposes this option."
+      },
+      "depends_on": [
+        "lazy-derivative-compile"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/threads.jl"
+          ],
+          "result": "not-run",
+          "detail": "Not yet compared with unmodified upstream.",
+          "base": "7599c836206b160818b67764e298d13c1463085d"
+        }
+      ]
+    },
+    {
+      "id": "readonly-error-nounwind",
+      "role": "fix",
+      "title": "A closure that writes an array it captures gets no EnzymeMutabilityException when nothing else in it can throw: the write is dropped and primal and derivative are wrong (fixed upstream by #3809)",
+      "summary": "A closure passed without `Const` that writes captured memory should raise EnzymeMutabilityException. As upstream issue #3786 reports, when the write sits in code that cannot throw (a loop over `eachindex`, `xs .*= g`, `fill!`) the inserted throw was deleted by LLVM, the write did not run, and Forward and Reverse returned a wrong primal and a zero derivative without an error. Upstream fixed it with pull request #3809, merged on 2026-10-12 and adapted from the fork's change; the fork now carries upstream's helper unchanged, and what remains fork-only is a larger regression test set.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3786",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3809",
+          "relation": "fixes"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "d3b8f92a59b1043960fedb158f38b02a29bbaa4d"
+        ],
+        "commits": [],
+        "why_together": "One commit. Its source change reached upstream as pull request #3809 in adapted form, and after the fork's later merges of upstream the helper `clear_nounwind!` in src/compiler/utils.jl is identical on both sides and both call it right after the readonly error is emitted; the readonly check around that call differs on the fork through its `readonly-*` records. Between upstream main and the fork, test/core/abi.jl differs only by the fork's test set, which covers more spellings of the write than upstream's tests. A reviewer needs nothing first."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/core/abi.jl"
+          ],
+          "result": "not-run",
+          "detail": "Not yet compared with unmodified upstream.",
+          "base": "7599c836206b160818b67764e298d13c1463085d"
+        }
+      ]
+    },
+    {
+      "id": "strict-derivative-arithmetic",
+      "role": "fix",
+      "title": "A representable gradient underflows because derivative arithmetic carries fast-math flags by default: exp(log(t * 1e-190))",
+      "summary": "Enzyme marks the arithmetic of generated derivatives with fast-math flags by default, which lets LLVM reassociate it. According to the fork's changelog and test, the gradient of `t -> exp(log(t * scale) + offset)` for a scale of 1e-160 or 1e-190 then underflows or loses precision although the result is representable, because the adjoint is multiplied by the scale before it is divided by `t * scale`. Upstream offers `Enzyme.API.fast_math!(false)` as an opt-out; the fork's native library makes strict arithmetic the default, and this record is the Julia side of that change.",
+      "repairs": [
+        {
+          "id": "strict_derivative_arithmetic",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3464",
+          "relation": "related"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "db70b1d48c1ec4821ff8a2aa16ddb06d10a9919b"
+        ],
+        "commits": [],
+        "why_together": "One Julia commit. The change of behaviour is in the fork's native library (native record native-strict-derivative-arithmetic, repair `strict_derivative_arithmetic`): the option behind `fast_math!` defaults to off. The Julia commit changes no code, only the docstring in src/api.jl, the declared native build and the test, so a reviewer needs the native change first. Later fork work restores selected flags (`nsz` and `contract` by default, reassociation for the adjoint sums of `@simd` reductions); those commits belong to other records."
+      },
+      "depends_on": [
+        "nsiccha/Enzyme#native-strict-derivative-arithmetic"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme df199913",
+          "repo": "nsiccha/Enzyme",
+          "sha": "df1999139c1d98aa59307ba13acaaee4f2b392b4",
+          "build": "df1999139c1d98aa59307ba13acaaee4f2b392b4",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "tests": [
+            "test/floating_point.jl"
+          ],
+          "result": "not-run",
+          "detail": "Not yet compared with unmodified upstream.",
+          "base": "7599c836206b160818b67764e298d13c1463085d"
+        }
+      ]
+    },
+    {
+      "id": "fresh-buffer-later-calls",
+      "role": "regression",
+      "title": "Extends the fork's own saving of Reverse storage around newly allocated arrays to results consumed by later non-inlined calls; nothing separate to report upstream",
+      "summary": "The fork's native library does not store the inputs of a call for the reverse pass when later writes go only to arrays allocated afterwards (`fresh_buffer_cache`). According to the fork's commit, that saving was lost on Julia 1.10 when calls Julia does not inline consumed the result (a broadcast, a readout into `similar`, `sum(A; dims)`), since each such call counted as a possible overwrite and as an unknown write: 138.4 bytes per row and feature before, 10.3 after, for a three-channel model. Unmodified upstream has no such saving and stores the inputs in every case, a cost the open native pull request EnzymeAD/Enzyme#3667 describes.",
+      "repairs": [
+        {
+          "id": "fresh_buffer_later_calls",
+          "covers": [
+            "implementation",
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3667",
+          "relation": "related"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "15fd9c15b37f279ea4a3774cab4ba24236daaa31"
+        ],
+        "commits": [],
+        "why_together": "One Julia commit with two parts. The analysis is in the fork's native library (native record native-fresh-buffer-later-calls, repair `fresh_buffer_later_calls`), which extends the fork's earlier proof (native record native-fresh-buffer-cache); neither exists upstream, so a reviewer needs those first. The Julia part is the mark on tuple splats: Julia's builtin reads such arguments without calling `iterate` and then calls `tuple`, and without the mark every function that reaches such a splat (Base's `reduced_indices`, `ntuple` with a run-time length) counted as an unknown writer. The mark uses an attribute upstream already has and could travel alone, but its effect was measured only together with the native change."
+      },
+      "depends_on": [
+        "nsiccha/Enzyme#native-fresh-buffer-later-calls",
+        "nsiccha/Enzyme#native-fresh-buffer-cache"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme a557503c",
+          "repo": "nsiccha/Enzyme",
+          "sha": "a557503c0eda565ec312ccf62cff738cabc0be33",
+          "build": "a557503c0eda565ec312ccf62cff738cabc0be33",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "result": "not-run",
+          "detail": "Not yet compared with unmodified upstream.",
+          "base": "7599c836206b160818b67764e298d13c1463085d"
+        }
+      ]
+    },
+    {
+      "id": "conditioned-union-selects",
+      "role": "fix",
+      "title": "Reverse stops in type analysis when a condition decides whether a value is an integer or a float, or a boxed scalar or a vector",
+      "summary": "A value of a small union is read through selects on the condition that decided its type: a denominator that is the float 1.0 or an integer (`x / (scale == 0 && x == 0 ? 1.0 : scale)`), or a mean that is a scalar or a vector (`ifelse(active, z[1], z[2] .* x)`). According to the fork's changelog, type analysis then sees integer, floating-point and pointer readings of the same bytes and ordinary Reverse fails; the fork adds a pass that gives each read the value of its own outcome before casts and loads. The record `branch-union-payloads` covers the later case in which one arm of the branch holds a call.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4175",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4188",
+          "relation": "related"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "191013c60d09f42a17f3624f0250a77982542ea5",
+          "7ac58eb38d02a2a4b63cf58f12e19d6e1707c587",
+          "8212d4773f7f0d6f34ed70e35ce83132ffe48e57",
+          "4c3d7c2c793c5f6d4edc8109318cad6976e8ea31"
+        ],
+        "commits": [],
+        "why_together": "Commits 191013c6 and 7ac58eb3 are the fix, for selects and for closed two-armed branches. Commits 8212d477 and 4c3d7c2c repair what the pass cost at compile time and matter only with it; they are fork-internal in character and must travel with the pass. A reviewer needs to know first that the two lines which include and call the pass sit between lines of other fork changes in src/compiler.jl (`exact-type-tests`, `array-tuple-layout`) and have to be placed by hand on upstream; the pass itself is a new file. The listed commits of `branch-union-payloads` rewrite this file and do not apply without it. Commit 683fc7ae, proposed as `field-address-phi-loads`, makes this record's two loop tests (`union_loss3`, `union_loss4`) compile on Julia 1.13 as well."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/conditioned_selects.jl",
+            "test/precompile.jl"
+          ],
+          "result": "not-run",
+          "detail": "Not yet compared with unmodified upstream.",
+          "base": "7599c836206b160818b67764e298d13c1463085d"
+        }
+      ]
+    },
+    {
+      "id": "field-address-phi-loads",
+      "role": "fix",
+      "title": "Julia 1.13: IllegalTypeAnalysisException when broadcast's `unalias` copy leaves one load through a phi of a `Memory` field and an `Array` field",
+      "summary": "On Julia 1.13 LLVM folds the two loads of the data pointer in broadcast's `unalias` (one from a copied `Memory`, one from the original `Array`, at different offsets) into one load through a phi of the two field addresses. Enzyme.jl's `nodecayed_phis!` rewrites that phi into a phi of the two objects and a phi of offsets, and type analysis then joins a `Memory` layout with an `Array` layout and fails. Upstream issue #4093 reports this for `getindex.(us, (1,))` on Julia 1.13.4; according to the fork's commit the same happened on Julia 1.13.1 for a scalar-or-vector broadcast inside a loop.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4093",
+          "relation": "reports"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "683fc7ae13381b05d05e3f42c419c5269c12f5b6"
+        ],
+        "commits": [],
+        "why_together": "One commit: the pass in src/llvm/transforms.jl, its call in src/compiler/optimize.jl and tests. A reviewer needs first the edge-splitting helper of `llvm-ir-helpers`, which the pass calls. The Julia programs the commit repairs are two loop tests that already exist in test/conditioned_selects.jl (`union_loss3`, `union_loss4`), a file that the proposed record `conditioned-union-selects` creates; the commit adds an IR test set to that file and marks one other case broken on Julia 1.13. The pass itself does not depend on that record. The call is inserted next to a line of `fresh-array-shadow` in the pipeline. Listed commit 9202c81b of `data-phi-loads` extends this function to phis of array-data addresses and does not apply without this commit."
+      },
+      "depends_on": [
+        "llvm-ir-helpers",
+        "conditioned-union-selects"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/conditioned_selects.jl"
+          ],
+          "result": "not-run",
+          "detail": "Not yet compared with unmodified upstream.",
+          "base": "7599c836206b160818b67764e298d13c1463085d"
+        }
+      ]
+    },
+    {
+      "id": "reverse-loop-entry",
+      "role": "fix",
+      "title": "The reverse pass recomputes a value of the outer loop iteration at each use inside an inner loop, on every inner iteration",
+      "summary": "In the reverse of an inner loop, a value that belongs to the outer iteration (for Julia arrays a chain of dependent loads such as `idx[j]` and its data pointer) is recomputed wherever it is used, so a value used in several arms of the inner loop is computed again in each arm on every inner iteration. According to the fork's commit this was the remaining 6 to 7 percent by which Reverse of a ragged nest written inline was slower than the same nest with the inner loop in a function of its own, on Julia 1.12 and 1.13. The change is in the fork's native library; this record is its Julia side.",
+      "repairs": [
+        {
+          "id": "reverse_loop_entry",
+          "covers": [
+            "implementation",
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "5d172e79ca945cee9978e6e82e2c924362d8ba17"
+        ],
+        "commits": [],
+        "why_together": "One Julia commit. The change of behaviour is the native one (native record native-reverse-loop-entry, repair `reverse_loop_entry`), which a reviewer needs first. The single Julia source hunk adjusts code of the fork's `constant-field-select` and `const-active-select-nested` records: according to the commit, without it a nested derivative of a read that takes `Const` or active data copied the whole `Const` array again once the native change was in. That hunk has no meaning on upstream, and the later commit fecbb7c7 of `fresh-data-merge` relies on it."
+      },
+      "depends_on": [
+        "nsiccha/Enzyme#native-reverse-loop-entry",
+        "constant-field-select"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme 7f23cb72",
+          "repo": "nsiccha/Enzyme",
+          "sha": "7f23cb72d49087daf9ecbd38720b7c4bcab8c369",
+          "build": "7f23cb72d49087daf9ecbd38720b7c4bcab8c369",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "tests": [
+            "test/reverse_loop_entry.jl"
+          ],
+          "result": "not-run",
+          "detail": "Not yet compared with unmodified upstream.",
+          "base": "7599c836206b160818b67764e298d13c1463085d"
+        }
+      ]
+    },
+    {
+      "id": "native-library-compatibility",
+      "role": "shared",
+      "title": "Keep upstream's custom-rule code working with a native library that lacks a newer C entry point",
+      "summary": "Groundwork of the fork, not a problem of its own; nothing to report upstream. Upstream pull request #3774 makes the reverse pass of a custom rule ask the native library what the augmented pass chose, through an entry point that first shipped in Enzyme_jll 0.0.303. The fork then stayed on Enzyme_jll 0.0.301, because 0.0.303 crashed on Julia 1.12 (upstream issue #3824), so the fork asks only when the loaded library exports the entry point and otherwise keeps the behaviour from before #3774. With the native build the fork declares today the entry point is always there.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3774",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3824",
+          "relation": "related"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "40bd0458cef154d3e899beacba50cfc98f12990a"
+        ],
+        "commits": [],
+        "why_together": "One commit that touches only upstream code. It changes nothing for a native library that has the entry point, which includes the build the fork declares at its tip, and upstream needs none of it. It is listed so that the fork's history can be replayed in order: without it, a fork state between the merge of #3774 and the next change of the native library cannot compile the reverse pass of a custom rule in split mode."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/rules/rrules.jl"
+          ],
+          "result": "not-run",
+          "detail": "Not yet compared with unmodified upstream.",
+          "base": "7599c836206b160818b67764e298d13c1463085d"
+        }
+      ]
+    },
+    {
+      "id": "splat-mixed-accumulation",
+      "role": "fix",
+      "title": "Reverse keeps only the last contribution to the numbers of (float, array) elements when a vector of them is splatted more than once (wrong gradient, no error)",
+      "summary": "When a vector whose elements hold a number and an array, such as `v = [(4.0, [2.0, 3.0, 4.0]), (2.0, [4.0, 9.0, 16.0])]`, is splatted at run time, each splatted element gets a box of its own for the derivative of its number, and after the reverse pass the rule writes the box back into the shadow vector. Upstream's source stores the box's value there (`vec[idx_in_vec] = ...`) where it adds for fully active elements, and starts each box at the input shadow. According to the fork's change log and test, `f(v...) + f(v...)`, `g(v..., v...)` and a splat beside indexed reads of the same vector then keep only the last write-back and lose the other contributions to the number, without an error, in ordinary and batched Reverse; the arrays inside the elements accumulate in place and are right. The fork starts each box at zero and adds its value to the slot, so a nonzero input shadow is counted once. Not yet run on unmodified upstream.",
+      "repairs": [
+        {
+          "id": "splat_mixed_accumulation",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "dc16860a55852eaaa2d97045f8a88bc601588953"
+        ],
+        "commits": [],
+        "why_together": "One commit: the change to the run-time splat rule in src/rules/jitrules.jl and a test set. It edits lines of the fork's `splat-svec-element-shadows` change, which made this write-back conditional for boxed elements, so it does not apply to upstream as it is; on upstream the same two edits are the box's start value and the store for mixed elements."
+      },
+      "depends_on": [
+        "splat-svec-element-shadows"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/splat_mixed_collections.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
+          "base": "7599c836206b160818b67764e298d13c1463085d"
         }
       ]
     }
