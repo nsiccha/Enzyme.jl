@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through a mixed-activity site whose inactive operand holds an LLVM array or
+  vector, such as a closure that captures a tuple, no longer fails inside the
+  mixed-activity handler with `MethodError: no method matching holds_pointer(::Type{Any})`.
+  From dogfood `1406ce73` through `3d9a588f`, the check of whether such a site can expose
+  written `Const` memory, and the compile-time read plan of the disjointness check (both
+  part of the `const_origin_pointer_writes` entry below), read the element type of an LLVM
+  array or vector through `Base.eltype`, which LLVM.jl 10 does not define for LLVM types.
+  `4fffc63c`, which dogfood carries from `6b3ce28d`, reads it through `element_type` and
+  `read_plan_array_eltype`. ReactiveKernels' native ODE gradient through a right-hand side
+  that captures an active named tuple beside an integer table failed this way with both
+  FBDF and DP5. `test/const_origin_writes.jl` covers these sites, and
+  `Enzyme.has_dogfood_repair(:mixed_site_array_elements)` reports the repair.
+
 - Reverse through a recursive quicksort shaped like `std::sort`'s no longer crashes or
   returns wrong gradients once the input is long enough to recurse. Such a sort moves a
   median of three to the front, runs an unguarded Hoare partition, and recurses on the

@@ -1,0 +1,2 @@
+summary = "Reverse through a mixed-activity site whose inactive operand holds an LLVM array or vector, such as a closure that captures a tuple, resolves the site instead of raising MethodError holds_pointer(::Type{Any}) in the handler; the compile-time read plan of the disjointness check reads vectors of pointers and pointer-sized integers the same way"
+tests = ["test/const_origin_writes.jl"]
