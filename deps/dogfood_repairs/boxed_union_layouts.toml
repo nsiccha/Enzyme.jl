@@ -1,0 +1,3 @@
+summary = "Keep concrete boxed-record layouts local to Julia type-dispatch arms, including literal type tags and repeated switches, so ordinary reverse through scaled FFT plans compiles"
+libenzyme_build = "9d03586dff1979f4da3a1f28f617763e4838e460"
+tests = ["test/boxed_union_layouts.jl", "test/integration/FFTA/runtests.jl"]
