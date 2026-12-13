@@ -415,6 +415,21 @@ end
     end
 end
 
+@static if isdefined(Core.Compiler, :handle_task_call!)
+    # On Julia 1.14, the inliner can add a third argument to a `Core._task` call: the
+    # `CodeInstance` that the task invokes. The owner of that `CodeInstance` is the Enzyme
+    # cache. Enzyme does not add its code to the JIT of Julia, thus the runtime cannot invoke
+    # it, and the task fails with `Failed to invoke or compile external codeinst`.
+    # Do not add the argument. The task then calls its function by dynamic dispatch.
+    Core.Compiler.handle_task_call!(
+        ::Core.Compiler.IRCode,
+        ::Int,
+        ::Expr,
+        ::Core.Compiler.TaskCallInfo,
+        ::Core.Compiler.InliningState{<:EnzymeInterpreter},
+    ) = nothing
+end
+
 function is_alwaysinline_func(@nospecialize(TT))::Bool
     isa(TT, DataType) || return false
     @static if VERSION ≥ v"1.11-"
@@ -1487,6 +1502,14 @@ end
 
 Base.@propagate_inbounds @inline overload_broadcast_getindex(A, I) = @inbounds A[I]
 
+# Return true if each of `argtypes[first:end]` is a subtype of `Array`.
+function all_array_types(argtypes::Vector{Any}, first::Int)::Bool
+    for i in first:length(argtypes)
+        widenconst(argtypes[i]) <: Array || return false
+    end
+    return true
+end
+
 macro simdloop()
     return Expr(:loopinfo, Symbol("julia.simdloop"), nothing)
 end
@@ -1951,6 +1974,23 @@ function enzyme_abstract_call_known(
                 sv::AbsIntState,
                 max_methods::Int,
             )
+        end
+        @static if isdefined(Base, :_broadcast_preserving_zero_d)
+            # Since Julia 1.14, `+` and `-` of `Array`s call `map`. The iterator of `map` holds
+            # all the arrays. If one array is active and one is constant, Enzyme then
+            # reports an EnzymeRuntimeActivityError. Use the broadcast implementation, as
+            # Julia 1.13 does. Enzyme replaces that broadcast with its own loop.
+            if f === Base._broadcast_preserving_zero_d && length(argtypes) >= 4 &&
+                    all_array_types(argtypes, 3)
+
+                arginfo2 = ArgInfo(
+                    fargs isa Nothing ? nothing :
+                        [:(Base.broadcast_preserving_zero_d), fargs[2:end]...],
+                    [Core.Const(Base.broadcast_preserving_zero_d), argtypes[2:end]...],
+                )
+
+                return invoke_abstract_call_known(interp, Base.broadcast_preserving_zero_d, arginfo2, si, vtypes, sv, max_methods)
+            end
         end
         if f === Base.copyto! && length(argtypes) == 3
             # Ideally we just override uses of the AbstractArray base class, but
