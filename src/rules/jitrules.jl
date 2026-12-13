@@ -1042,7 +1042,9 @@ function push_if_not_ref(::Val{reverse}, vals, darg, ::Type{T2}) where {reverse,
     if reverse
         return popfirst!(vals)
     else
-        tmp = Base.RefValue{T2}(darg)
+        # A fresh box holds only this argument's register contributions. Mutable
+        # fields keep sharing the container's shadow and accumulate in place.
+        tmp = Base.RefValue{T2}(boxed_register_zero(darg))
         push!(vals, tmp)
         return tmp
     end
@@ -2026,16 +2028,20 @@ end
                 # boxed element, as in a `Vector{Any}` or in the `Core.SimpleVector`
                 # Julia 1.12 and later pass in place of a splatted tuple (the optimizer's
                 # `lift_apply_args!`), is a `Base.RefValue` box (`iterate_unwrap_augfwd_*`
-                # passes it on, `push_if_not_ref`). Then the shadow is already in place;
-                # storing its value would replace the box, and a `Core.SimpleVector` has
-                # no `setindex!`.
-                mixed_store = if args[i] <: Active || f <: typeof(Base.tuple)
-                    :(@inbounds vec[idx_in_vec] = $expr)
+                # passes it on, `push_if_not_ref`). Then the shadow is already in place.
+                # Otherwise add the fresh box's register contributions: separate
+                # splats, or two arguments from the same slot, have separate boxes.
+                mixed_add = if args[i] <: Active || f <: typeof(Base.tuple)
+                    quote
+                        val = @inbounds vec[idx_in_vec]
+                        add_into_vec!(Base.inferencebarrier(val), $expr, vec, idx_in_vec)
+                    end
                 else
                     dref = args[i] <: MixedDuplicated ? :(args[$i].dval) : :(args[$i].dval[$w])
                     quote
-                        if (@inbounds vec[idx_in_vec]) !== $dref
-                            @inbounds vec[idx_in_vec] = $expr
+                        val = @inbounds vec[idx_in_vec]
+                        if val !== $dref
+                            add_into_vec!(Base.inferencebarrier(val), $expr, vec, idx_in_vec)
                         end
                     end
                 end
@@ -2052,7 +2058,7 @@ end
                         val = @inbounds vec[idx_in_vec]
                         add_into_vec!(Base.inferencebarrier(val), $expr, vec, idx_in_vec)
                     else  # args[i] <: MixedDuplicated || args[i] <: BatchMixedDuplicated
-                        $mixed_store
+                        $mixed_add
                     end
                 end
             else

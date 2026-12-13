@@ -315,6 +315,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   libEnzyme build `6029aad9` is `aab4671e`, the native dogfood tip, plus that change.
   `test/array_grow_storage.jl`; `Enzyme.has_dogfood_repair(:array_grow_storage_adjoints)`
   reports it.
+
+- Reverse through repeated run-time splats of mixed-activity elements now adds every
+  scalar contribution instead of keeping only the last reverse write-back. This covers
+  separate calls and repeated arguments in one call, preserves nonzero input shadows,
+  and applies to batched derivatives. Mutable fields continue accumulating in place.
+  The repair is reported as `splat_mixed_accumulation`.
+
 - Under static activity with checked disjoint `Const` arguments (`const_origin_writes`),
   a later zero-fill (`fill!(z, 0.0)`, lowered to `memset`), constant store, `memcpy`, or
   `memmove` through a differentiable pointer no longer forces an earlier BLAS product or
