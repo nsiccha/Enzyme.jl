@@ -10,7 +10,7 @@
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T19:12:45Z",
+  "prepared_at": "2026-12-13T19:14:55Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -9761,7 +9761,7 @@
     {
       "id": "callee-pointee-size",
       "role": "fix",
-      "title": "A non-inlined function called on each record of a tuple is differentiated once per call instead of once (larger module and longer first compilation; gradients are right)",
+      "title": "A non-inlined function called on each record of a tuple is differentiated once per call instead of once (compile cost; gradients are right)",
       "summary": "Julia passes an immutable record held inside a tuple by reference, as a pointer into the tuple, and when the native library builds a callee's type information for a call it copies everything the caller knows behind that pointer, which is the rest of the tuple and differs at every call, so each call gets its own type analysis and its own derivative of the same function. On unmodified upstream this is expected, from reading the native source and not from a measurement, as one derivative per call on Julia 1.13 (where the address is a byte offset into the tuple), with correct gradients and bounded by upstream's 500-byte limit on type layouts. The compilation that ran out of memory and led to the change was seen on the fork only, whose `explicit_type_layouts` change keeps layouts past 500 bytes: according to the fork's commit, the released Enzyme 0.13.221 compiled the same model in 54.7 s and 88.7 s.",
       "repairs": [
         {
@@ -10098,7 +10098,7 @@
     {
       "id": "shadow-through-pointer-freeze",
       "role": "fix",
-      "title": "Reverse mode finds no shadow for a call result that is frozen before its pointer is used (`cannot find deal with ptr that isnt arg`, or `Shadow of instruction is not phi`)",
+      "title": "Reverse mode finds no shadow for a returned {pointer, length} pair that is frozen before use (`cannot find deal with ptr that isnt arg`)",
       "summary": "In Reverse mode the native library builds the shadow of an LLVM `freeze` of a pointer, or of an aggregate holding one, from its operand's shadow, but its use analysis asks the generated rule for `freeze`, which covers only the floating-point derivative and answers that the operand's shadow is never needed; a call whose returned {data pointer, length} pair the caller freezes before it extracts the pointer then returns no shadow. According to the fork's native commits the result is the assertion `cannot find deal with ptr that isnt arg`, or the error `Shadow of instruction is not phi` when the freeze and the stores to the data are in one block; Forward mode and a freeze of a floating-point value are not affected. The fork met it in C and C++ compiled at -O2 through the plugin, where LLVM's loop vectorizer leaves such a freeze, and knows no Julia program that produces one, so a report belongs to EnzymeAD/Enzyme.",
       "repairs": [
         {
@@ -10372,7 +10372,7 @@
     {
       "id": "type-erased-pointer-fields",
       "role": "fix",
-      "title": "Type analysis stops with `Illegal updateAnalysis` when C or C++ stores arrays of different element types through one `void *` field (modules whose TBAA names pointees, Clang 20 and later)",
+      "title": "C and C++: type analysis stops with `Illegal updateAnalysis` when arrays of different element types are stored through one `void *` field (Clang 20 pointer TBAA)",
       "summary": "The native library's type analysis keeps one type tree per memory place, so a C or C++ list `struct owner { void *data; owner *next; }` that owns a `double` array and then an `int64_t` array through the same `void *` field puts two layouts behind one place, and according to the fork's native commit the analysis stops with `Illegal updateAnalysis`, a compile error through the clang or opt plugin. This record is the first and narrower of two steps on that problem: in a module whose TBAA names pointer types after their pointee (Clang 20 and later) a store tagged `any pointer` tells the place only that it holds a pointer; `mixed-layout-pointer-fields` is the general step. According to the fork's Julia commit, Julia's own modules carry no such tags and no Julia derivative changes, so a report belongs to EnzymeAD/Enzyme.",
       "repairs": [
         {
@@ -10623,7 +10623,7 @@
     {
       "id": "mixed-layout-pointer-fields",
       "role": "fix",
-      "title": "Type analysis stops with `Illegal updateAnalysis` when one memory place holds pointers to objects of different layouts (a C or C++ owner list through `void *`, whatever the module's TBAA)",
+      "title": "C and C++: type analysis stops with `Illegal updateAnalysis` when one memory place holds pointers to objects of different layouts",
       "summary": "The native library's type analysis keeps one type tree per memory place and cannot continue when a place receives pointers to objects of different layouts: a C or C++ list that owns a `double` array and then an `int64_t` array through one `void *` field stops with `Illegal updateAnalysis`, a compile error through the clang or opt plugin, according to the fork's native commit (measured there with clang and opt 21.1.8). The fork answers such a query again with memory recording only what kind each byte is (float, integer, pointer), first for stores and then for loads, and reports the conflict only if it remains; that changes how type analysis treats a conflict in general and is a design proposal for EnzymeAD/Enzyme rather than a local fix. The fork's commits name no Julia program; three open Enzyme.jl issues that end in IllegalTypeAnalysisException for a value of two layouts are candidates whose examples have not been run on the fork.",
       "repairs": [
         {
@@ -10672,8 +10672,8 @@
     {
       "id": "memset-zeroes-shadow",
       "role": "fix",
-      "title": "Julia 1.10: Reverse and Forward keep the derivative of entries that a non-inlined callee zeroes with a memset (`sum(tril(A))` gives a gradient of all ones, without an error)",
-      "summary": "The native library's activity analysis skips `memset` as an inactive call when it searches for stores, so a pointer that a function loads from a `noalias` active argument and uses only in a `memset` is judged constant and neither pass zeroes the shadow: the zeroed entries keep the adjoint or tangent of the values they replaced, without error or warning. On Julia 1.10, where LLVM turns zeroing loops, `fill!(B, 0.0)` and `B .= 0.0` into a `memset`, the fork's commit states that `sum(tril(A))` gave a gradient of all ones and that `tril!`, `triu`, `triu!` and non-inlined zeroing helpers were wrong in the same way, while Julia 1.12 and 1.13 pass such loops as stores and were right. Upstream issue EnzymeAD/Enzyme.jl#3845 reports the same root cause (a maintainer's comment there gives `@noinline z!(b) = fill!(b, 0.0)` as wrong in Forward and Reverse on Julia 1.10 and 1.11), and two open upstream pull requests make the same one-line change.",
+      "title": "Julia 1.10: Reverse and Forward keep the derivative of entries that a non-inlined callee zeroes with a memset (`sum(tril(A))` gives all ones)",
+      "summary": "The native library's activity analysis skips `memset` as an inactive call when it searches for stores, so a pointer that a function loads from a `noalias` active argument and uses only in a `memset` is judged constant and neither pass zeroes the shadow: the zeroed entries keep the adjoint or tangent of the values they replaced, without error or warning. On Julia 1.10, where LLVM turns zeroing loops, `fill!(B, 0.0)` and `B .= 0.0` into a `memset`, the fork's commit states that `sum(tril(A))` gave a gradient of all ones and that `tril!`, `triu`, `triu!` and non-inlined zeroing helpers were wrong in the same way, while Julia 1.12 and 1.13 pass such loops as stores and were right. Upstream issue EnzymeAD/Enzyme.jl#3845 reports the same root cause (a maintainer's comment there gives `@noinline z!(b) = fill!(b, 0.0)` as wrong in Forward and Reverse on Julia 1.10 and 1.11), and two open upstream pull requests contain the same change.",
       "repairs": [
         {
           "id": "memset_zeroes_shadow",
@@ -11072,7 +11072,7 @@
     {
       "id": "memset-past-field",
       "role": "fix",
-      "title": "Julia 1.10: Reverse raises EnzymeNoTypeError (`Cannot deduce type of memset`, or `of copy`) for a memset or memcpy over adjacent record fields that is addressed from an earlier field",
+      "title": "Julia 1.10: Reverse raises EnzymeNoTypeError (`Cannot deduce type of memset` or `of copy`) for a memset or memcpy addressed past an earlier record field",
       "summary": "LLVM zeroes or copies a run of adjacent fields of a record with one `memset` or `memcpy` and may address the run from the pointer to an earlier field plus an offset; type analysis gives a field pointer only that field's own bytes, so the Reverse handlers find no type for the bytes written, and the existing fallback for zeroing unwritten local memory does not apply once another field of the record has been stored. According to the fork's commit, Reverse then stops with EnzymeNoTypeError (`Cannot deduce type of memset`, or `of copy`), with and without runtime activity, while Forward and the primal are unaffected: a probabilistic program on Julia 1.10 met it when the stack copy of its large context tuple was zeroed from one field's pointer plus 96 bytes, and the fork's hand-written IR test failed in its 8 Reverse checks on Julia 1.10.12 before the fix. On Julia 1.12 and 1.13 the address is expected to reach Enzyme in a form that upstream already types.",
       "repairs": [
         {
@@ -11399,7 +11399,7 @@
     {
       "id": "integer-sign-mask-fabs",
       "role": "fix",
-      "title": "`cannot handle unknown binary operator` for an absolute value computed by clearing the sign bit with an integer `and` (vectorized C++ such as Eigen's packet abs; Julia 1.10 for hand-written bit code)",
+      "title": "`cannot handle unknown binary operator` for an absolute value computed by clearing a float's sign bit with an integer `and` (C++ packet abs; Julia 1.10)",
       "summary": "The native library differentiates `llvm.fabs` but has no rule for the same operation written on the bits, an integer `and` with `0x7FFF...` on a float reinterpreted as an integer, and no type rule that makes the other operand that float; Reverse and Forward stop with `cannot handle unknown binary operator`, a compile error through the clang or opt plugin according to the fork's commit, which met it in C++ that factors a matrix with Eigen's LLT. Through Enzyme.jl the same is expected as EnzymeNoDerivativeError on Julia 1.10 only, for example for `reinterpret(Float64, reinterpret(UInt64, x) & 0x7fffffffffffffff)`, because LLVM 18 and 20 (Julia 1.12 and 1.13) rewrite the pattern to `fabs` first; that is an inference, and the fork measured no Julia program. The open upstream pull request EnzymeAD/Enzyme#3569 proposes the same remedy.",
       "repairs": [
         {
@@ -11501,7 +11501,7 @@
     {
       "id": "view-data-reread",
       "role": "fix",
-      "title": "Static Reverse of C or C++ copies a constant array into the tape when a callee reads it through a pointer loaded from an argument, although no later write can reach it",
+      "title": "C and C++: static Reverse copies a constant array into the tape when a callee reads it through a pointer loaded from an argument",
       "summary": "The native library's cache analysis keeps a tape copy of everything a function reads that later code may overwrite, and for a read through a pointer the function loaded from memory, such as the data pointer of an array view argument, it counts almost every later write as one that may overwrite it: a later call that writes only its arguments' memory, a write into a later call's freshly allocated result, a store of a number whose TBAA tag cannot alias the read, and the callee's own stores into a result it has just allocated. The derivative is right and the cost is memory and time: according to the fork's commit, a gradient compiled through the clang plugin copied a constant 760 by 760 matrix on every call. No Julia program is known whose result or tape changes, so a report belongs to EnzymeAD/Enzyme, where the open pull requests #3667 and #3734 and issue #3720 cover part of the same ground.",
       "repairs": [
         {
@@ -11556,7 +11556,7 @@
     {
       "id": "guarded-induction-offsets",
       "role": "fix",
-      "title": "Type analysis stops with `Illegal updateAnalysis` when an address computed from a loop index is typed at the index's start value although a guard excludes that value (C and C++)",
+      "title": "C and C++: type analysis stops with `Illegal updateAnalysis` when an address is typed at a loop index's start value that a guard excludes",
       "summary": "For a `getelementptr` whose index is a loop induction variable without a constant trip count, the native library's type analysis knows only the variable's start value and types the address at that one offset, even when a branch that guards the instruction rules the value out. In a loop from `i = 1`, the statement `if (i > 1) out[i - 2]` with `out` sixteen bytes into an allocation is folded by LLVM to the address `block + 8 * i`, so the read is typed at `block + 8`; where the allocation keeps a header there, the `double` that is read conflicts with a pointer field and, according to the fork's native commit, static Reverse through the clang or opt plugin stops with `Illegal updateAnalysis`. No Julia program is known to produce this shape, so a report belongs to EnzymeAD/Enzyme.",
       "repairs": [
         {
@@ -11761,7 +11761,7 @@
     {
       "id": "view-data-reread-sret",
       "role": "regression",
-      "title": "Extends the fork's own cache rule of `view-data-reread` to arrays that a later call returns through a stack slot (32-bit targets such as wasm32); nothing separate to report upstream",
+      "title": "Extends the fork's own cache rule of `view-data-reread` to arrays returned through a stack slot (32-bit targets); nothing separate to report upstream",
       "summary": "Extends the fork's own rule from `view-data-reread`, which treats a write into the result of a later call as a write into new memory only when that result comes back by value: on a 32-bit target such as wasm32, clang returns a {pointer, length} array through a stack slot and the caller loads the data pointer back from it, so the rule did not apply and the tape copy of a constant array stayed. According to the fork's commit, a gradient exported to wasm32 then made 18 allocations and 17 cache stores in one augmented callee, against 1 and 4 on x86-64, with bit-identical gradients. Unmodified upstream has neither rule and copies in both forms, which `view-data-reread` describes, so there is nothing separate to report upstream.",
       "repairs": [
         {
@@ -11874,7 +11874,7 @@
     {
       "id": "field-gep-extent",
       "role": "regression",
-      "title": "Corrects a cost of the fork's own type layouts past 500 bytes: a byte-offset getelementptr into a large object copied the rest of its layout (nothing to report upstream)",
+      "title": "Corrects a cost of the fork's own type layouts past 500 bytes: each byte-offset getelementptr copied the rest of a large layout (nothing to report upstream)",
       "summary": "Bounds a cost that only the fork's `explicit_type_layouts` change creates: with layouts kept past upstream's 500-byte limit, every single-index byte-offset getelementptr into a large object carried the rest of that object's layout, and according to the fork's native commit the type analysis of one function grew past 15 GB for a 28.8 KB tuple that Julia 1.13 passes by value and Enzyme.jl stores field by field into a stack slot through 3,601 such instructions. Unmodified upstream drops the layout past 500 bytes and never builds these copies (the same commit: 'Registered Enzyme drops the layout past 500 bytes and never sees it'), so there is nothing to report upstream.",
       "repairs": [
         {
@@ -12294,7 +12294,7 @@
     {
       "id": "tagged-argument-reread",
       "role": "fix",
-      "title": "Static Reverse of C or C++ copies an array that a callee reads through a pointer argument when a later store of an unrelated number follows (for example an `int` status code)",
+      "title": "C and C++: static Reverse copies an array a callee reads through a pointer argument when a later store of an unrelated number follows",
       "summary": "The native library's cache analysis marks an array passed to a callee as overwritten by any later store of a number, in the caller after the call or after the caller returns, such as the `int` status code a C++ wrapper stores through an output pointer, even when the store's TBAA tag cannot alias the type-tagged loads through which the callee reads the array; the callee then keeps a tape copy of the array. The derivative is right: according to the fork's commit, a reduced C program copied its input array (one cache, none after the change), and in a larger C++ module the number of call arguments reported as uncacheable fell from 638 to 564. No Julia program is known whose tape changes, so a report belongs to EnzymeAD/Enzyme; the fork's remedy extends its own classification of later writes from `view-data-reread`.",
       "repairs": [
         {
@@ -12487,7 +12487,7 @@
     {
       "id": "gep-offset-conflicts",
       "role": "fix",
-      "title": "Julia 1.10: the process aborts in type analysis (`Performed illegal ConcreteType::orIn`) when a getelementptr index takes several constant values that reach places of different types",
+      "title": "Julia 1.10: the process aborts in type analysis (`Performed illegal ConcreteType::orIn`) when a getelementptr index takes several constant values",
       "summary": "Where the index of a `getelementptr` takes several known constant values, the native library's type analysis gives the pointer operand the union of the layouts each offset implies, and that union ends the process (`Illegal orIn`, `Performed illegal ConcreteType::orIn`) when two offsets put different types at one place, instead of reporting a type-analysis error like any other conflict. According to the fork's commits, on Julia 1.10 a dynamically dispatched `collect` of a generator that yields Float64 and Float32 values, whose Vector{AbstractFloat} holds two kinds of box in neighbouring slots, reaches it in Reverse and in Forward mode: the Julia process dies inside `autodiff` and nothing can be caught. This record only turns the abort into a catchable error; the derivative of that program comes with `boxed-array-elements`, which shares the program.",
       "repairs": [
         {
@@ -13204,7 +13204,7 @@
     {
       "id": "deferred-type-conflicts",
       "role": "regression",
-      "title": "Corrects the fork's own retry of type-analysis queries: no abort in `TypeTree::Lookup` after a conflict was left to the next retry step (nothing to report upstream)",
+      "title": "Corrects the fork's own retry of type-analysis queries: no abort in `TypeTree::Lookup` after a deferred conflict (nothing to report upstream)",
       "summary": "Corrects the fork's own retry of type-analysis queries (`mixed_layout_pointer_fields`): after a type conflict on the address operand of a load, store, `cmpxchg` or `__atomic_*` call had been left to the next retry step, the visitor went on to look up what the address points to and, according to the fork's commit, ended the process with an assertion in `TypeTree::Lookup`; it now returns and the query starts again. Unmodified upstream has no such deferral and reports the same conflict at once as a type-analysis error (IllegalTypeAnalysisException through Enzyme.jl), so there is nothing to report upstream.",
       "repairs": [
         {
