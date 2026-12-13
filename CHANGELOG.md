@@ -7,6 +7,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `exp10` of a `Float32` differentiates in Forward and Reverse on Julia 1.10, and with it
+  `exp10` of a `ComplexF32`, which calls the real method. Enzyme.jl hands Julia's
+  `exp10(::Float32)` to libEnzyme as the libm call `exp10f`. libEnzyme's derivative rule
+  for `exp10` named only the `double` function, and before LLVM 18 there is no
+  `llvm.exp10` intrinsic to fall back on. So libEnzyme differentiated Base's
+  implementation, which builds `2^N` by shifting an integer into a float's exponent bits
+  (`reinterpret(Float32, power << 23)`); type analysis typed that value as an integer and
+  the multiplication as a float, and compilation raised `IllegalTypeAnalysisException`.
+  The rule now also names `exp10f` and `exp10l`, as upstream EnzymeAD/Enzyme#3675 does.
+  Julia 1.12 and 1.13, whose LLVM maps `exp10f` to `llvm.exp10`, were not affected; nor were
+  `exp`, `exp2` or `exp10` of a `Float64`.
+
+  libEnzyme build `ccf38e61` is `f54bb665` plus the fix; the declared build `53a4fcd8`
+  contains it.
+  Repair `exp10_single_precision`.
 - Reverse through a recursive quicksort shaped like `std::sort`'s no longer crashes or
   returns wrong gradients once the input is long enough to recurse. Such a sort moves a
   median of three to the front, runs an unguarded Hoare partition, and recurses on the
