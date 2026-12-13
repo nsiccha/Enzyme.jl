@@ -7,6 +7,22 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse mode no longer writes derivatives into `Const` data, and Forward mode no longer
+  takes that data's values as tangents, when a call dispatched at run time receives a
+  field of a `Const` argument that the function receives by reference, such as a record
+  of arrays inside an immutable struct. Enzyme passes such an argument by value and
+  copies it into a stack slot for the function it differentiates. Julia 1.10 boxes the
+  field for the dynamic call with one `memcpy` from that slot. The repair that keeps a box
+  `Const` when its payload is copied from `Const` memory did not recognize the slot, so
+  the callee received the box as `Duplicated`, with the field's own arrays as their
+  shadow. The gradient was right, but each Reverse call added its derivatives into the
+  arrays. Split mode, where the slot moves to the heap for the reverse pass, did the
+  same. Through WarmupHMC's `MarkovChain` with scale-dependent controls (`midpoint`,
+  `kappa`), one gradient moved every midpoint from -3 to about -2. The slot of a `Const`
+  argument, which Enzyme tags `enzyme_inactive`, now counts as `Const` memory, also after
+  libEnzyme moves it to the heap.
+  `Enzyme.has_dogfood_repair(:boxed_constant_argument_slot)` reports the repair. A test in
+  `test/typeunstable.jl` covers the shape without packages.
 - `exp10` of a `Float32` differentiates in Forward and Reverse on Julia 1.10, and with it
   `exp10` of a `ComplexF32`, which calls the real method. Enzyme.jl hands Julia's
   `exp10(::Float32)` to libEnzyme as the libm call `exp10f`. libEnzyme's derivative rule

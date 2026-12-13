@@ -2366,16 +2366,35 @@ function constant_argument_memory(gutils, @nospecialize(ptr::LLVM.Value), enzyme
         if ptr isa LLVM.GetElementPtrInst
             ptr = ptr.operands[1]
         elseif ty isa LLVM.PointerType && ty.addrspace == Tracked
-            return constant_argument_data(gutils, ptr, enzyme_ctx)
+            constant_argument_data(gutils, ptr, enzyme_ctx) && return true
+            # A slot that libEnzyme moved to the heap for the reverse pass
+            # (`enzyme_fromstack`), as split mode does with `.innerparm`.
+            while is_object_cast(ptr)
+                ptr = ptr.operands[1]
+            end
+            return constant_argument_root(gutils, ptr)
         elseif ptr isa Union{LLVM.BitCastInst, LLVM.AddrSpaceCastInst, LLVM.LoadInst}
             ptr = ptr.operands[1]
         elseif called_function_name(ptr) == "julia.gc_loaded"
             ptr = ptr.operands[2]
         else
-            return ptr isa LLVM.Argument && is_constant_value(gutils, ptr)
+            return constant_argument_root(gutils, ptr)
         end
     end
     return
+end
+
+# A constant argument passed by reference, as the function receives it or as the
+# wrapper passes it on. `lower_convention` takes an argument the function receives
+# by reference by value instead, copies it into a stack slot (`.innerparm`) and
+# passes the slot to the function it inlines; it tags the slot `enzyme_inactive`
+# when the argument is `Const`, and libEnzyme keeps the tag on the heap allocation
+# that replaces the slot where the reverse pass needs it. Julia 1.10 then boxes a
+# field of that argument, or the whole argument, for a dynamic call with one
+# `memcpy` from the slot.
+function constant_argument_root(gutils, @nospecialize(ptr::LLVM.Value))::Bool
+    ptr isa LLVM.Argument && return is_constant_value(gutils, ptr)
+    return is_stack_slot(ptr) && haskey(ptr.metadata, "enzyme_inactive")
 end
 
 # Julia boxes an inline immutable before a dynamic call. When the box is
