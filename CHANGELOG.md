@@ -7,6 +7,32 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A combined Reverse gradient of a loop over calls that are not inlined no longer allocates
+  the cache of their tapes on every gradient when one tape holds more than 64 Julia
+  references. Such a cache stayed out of the pool, as the check that each stored reference
+  has a write barrier compared all of them with each other and stopped at 64. It now looks
+  them up and stops at 1024. A nested plate whose cell is one call with 139 references
+  allocated about 6 kB per cell on every gradient for these caches.
+  `Enzyme.has_dogfood_repair(:wide_call_tapes)` reports it; the tests are in
+  `test/tracked_tape_pool.jl`.
+
+- A combined Reverse gradient spends less time on the pool that its caches of Julia
+  references come from, and gradients on several threads no longer wait for each other
+  there. A loop body that runs once keeps each reference its reverse pass needs in a cache
+  of its own, so a likelihood with two nested plates took 96 caches from the pool on every
+  gradient and gave them back. Each call looked the cache up in hash tables under the
+  pool's one lock, and on Julia 1.10 and 1.11 also went through a generic call. The pool
+  now finds a cache's type by its address without a lock, and each thread keeps the caches
+  it gave back in a part of its own. A thread that has none of a type takes one of another
+  thread's before it allocates. On Julia 1.10.12 that gradient went from 73.7 to 61.3 µs on
+  one thread and from 112 to 57 µs on each of four; the pool's share of it went from 17% to
+  4.5%. Gradients are unchanged, and a warm one still allocates nothing. The limit of 256
+  MiB holds for all threads together, as before; the limit of 4096 caches is now one for
+  each thread. Enzyme's package image now holds the functions of both pools of Reverse
+  caches. On Julia 1.10 loading Enzyme compiled those of the pool of large caches; it now
+  takes about 0.1 s less processor time. `Enzyme.has_dogfood_repair(:cheap_tracked_tape_pool)`
+  reports it; the tests are in `test/tracked_tape_pool.jl`.
+
 - Static activity tracking now preserves `Const` argument data through LLVM
   `freeze` instructions. On Julia 1.13, extracting an array field from a frozen
   by-value record could raise `EnzymeRuntimeActivityError` when a broadcast or

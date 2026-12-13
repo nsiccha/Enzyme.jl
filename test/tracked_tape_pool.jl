@@ -18,6 +18,17 @@ function ttp_empty(@nospecialize(cache))
     return GC.@preserve cache all(i -> unsafe_load(Ptr{UInt}(TTP.tracked_tape_address(cache)), i) == 0, 1:words)
 end
 
+# Whether `cache`, which is in the pool, holds nothing but the mark of a pooled cache, its first
+# word.
+function ttp_pooled_empty(@nospecialize(cache))
+    words = Core.sizeof(cache) ÷ sizeof(UInt)
+    mark = TTP.tracked_tape_address(TTP.TRACKED_TAPE_POOLED)
+    return GC.@preserve cache begin
+        address = Ptr{UInt}(TTP.tracked_tape_address(cache))
+        unsafe_load(address) == mark && all(i -> unsafe_load(address, i) == 0, 2:words)
+    end
+end
+
 # A reference to a new vector that only a cache given back to the pool held, and whether the
 # cache was emptied. The cache is new, so the store needs no write barrier.
 @noinline function ttp_give_filled()
@@ -29,7 +40,7 @@ end
     end
     filled = !ttp_empty(cache)
     TTP.tracked_tape_give(cache)
-    return held, filled && ttp_empty(cache)
+    return held, filled && ttp_pooled_empty(cache)
 end
 
 # The bytes a cache that the pool does not have costs, beyond the new cache itself.
@@ -96,6 +107,204 @@ end
         @test_throws ErrorException TTP.tracked_tape_take(Vector{Float64})
     finally
         TTP.tracked_tape_pool_limit!(previous)
+    end
+end
+
+# A plate whose body runs once keeps each reference of its body in a cache of its own, so one
+# gradient can take and give back a hundred caches of a few types (repair `cheap_tracked_tape_pool`).
+struct TTPSlot{I}
+    x::Any
+end
+
+# Where each of `caches` lives. A comprehension over the caches would call code compiled for
+# their types, which may load the empty slots.
+function ttp_addresses(caches::Vector{Any})
+    addresses = zeros(UInt, length(caches))
+    for i in eachindex(caches)
+        addresses[i] = TTP.tracked_tape_address(caches[i])
+    end
+    return addresses
+end
+
+function ttp_all_empty(caches::Vector{Any})
+    for i in eachindex(caches)
+        ttp_empty(caches[i]) || return false
+    end
+    return true
+end
+
+@testset "The pool tells many types and many caches apart" begin
+    previous = TTP.tracked_tape_pool_limit!(0)
+    try
+        TTP.tracked_tape_pool_limit!(1 << 20)
+        # More types than the pool's table has room for at first.
+        tags = Any[NTuple{n, TTPSlot{i}} for i in 1:100 for n in 1:2]
+        caches = Any[TTP.tracked_tape_take(tag) for tag in tags]
+        @test all(typeof(caches[i]) === tags[i] for i in eachindex(tags))
+        foreach(TTP.tracked_tape_give, caches)
+        @test TTP.tracked_tape_pool_stats().caches == length(tags)
+        @test TTP.tracked_tape_pool_stats().bytes == sum(sizeof, tags)
+        addresses = ttp_addresses(caches)
+        again = Any[TTP.tracked_tape_take(tag) for tag in tags]
+        @test ttp_addresses(again) == addresses
+        @test TTP.tracked_tape_pool_stats().caches == 0
+
+        # Many caches of one type at once: each is handed out to one taker.
+        TTP.tracked_tape_pool_limit!(0)
+        TTP.tracked_tape_pool_limit!(1 << 20)
+        tag = NTuple{1, TTPSlot{0}}
+        caches = Any[TTP.tracked_tape_take(tag) for _ in 1:79]
+        addresses = sort!(ttp_addresses(caches))
+        @test allunique(addresses)
+        foreach(TTP.tracked_tape_give, caches)
+        foreach(TTP.tracked_tape_give, caches)
+        @test TTP.tracked_tape_pool_stats().caches == 79
+        again = Any[TTP.tracked_tape_take(tag) for _ in 1:79]
+        @test sort!(ttp_addresses(again)) == addresses
+        @test ttp_all_empty(again)
+    finally
+        TTP.tracked_tape_pool_limit!(previous)
+    end
+end
+
+# Take `n` caches, write `id` into each, and count those that hold something else afterwards.
+# The caches hold addresses no GC may follow, so they are emptied before anything can run it.
+function ttp_exclusive(tag, id::UInt, rounds::Int)
+    shared = 0
+    caches = Vector{Any}(nothing, 8)
+    for _ in 1:rounds
+        for i in eachindex(caches)
+            caches[i] = TTP.tracked_tape_take(tag)
+        end
+        for cache in caches
+            GC.@preserve cache begin
+                slot = Ptr{UInt}(TTP.tracked_tape_address(cache)) + sizeof(UInt)
+                shared += unsafe_load(slot) != 0
+                unsafe_store!(slot, id)
+            end
+        end
+        for cache in caches
+            GC.@preserve cache begin
+                slot = Ptr{UInt}(TTP.tracked_tape_address(cache)) + sizeof(UInt)
+                shared += unsafe_load(slot) != id
+                unsafe_store!(slot, UInt(0))
+            end
+        end
+        foreach(TTP.tracked_tape_give, caches)
+    end
+    return shared
+end
+
+@testset "Derivatives on several threads share no cache" begin
+    previous = TTP.tracked_tape_pool_limit!(0)
+    try
+        TTP.tracked_tape_pool_limit!(1 << 20)
+        tags = Any[NTuple{n, TTPSlot{-1}} for n in 2:4]
+        shared = zeros(Int, 4)
+        GC.gc()
+        enabled = GC.enable(false)
+        try
+            @sync for id in eachindex(shared)
+                Threads.@spawn shared[id] = sum(ttp_exclusive(tag, UInt(id), 2000) for tag in tags)
+            end
+        finally
+            GC.enable(enabled)
+        end
+        @test shared == zeros(Int, 4)
+        @test 8 * length(tags) <= TTP.tracked_tape_pool_stats().caches
+        @test TTP.tracked_tape_pool_stats().bytes <= 1 << 20
+    finally
+        TTP.tracked_tape_pool_limit!(previous)
+    end
+end
+
+# `f()` on the thread numbered `id` of those that run tasks by default.
+function ttp_on_thread(f, id)
+    result = Ref{Any}(nothing)
+    Threads.@threads :static for i in 1:Threads.nthreads()
+        i == id && (result[] = f())
+    end
+    return result[]
+end
+
+ttp_take(tag, n) = Any[TTP.tracked_tape_take(tag) for _ in 1:n]
+ttp_give(caches) = foreach(TTP.tracked_tape_give, caches)
+
+# Each thread keeps the caches it gave back, so that gradients on several threads do not wait
+# for each other. A task may give back on one thread what its next gradient needs on another.
+@testset "The threads' parts of the pool act as one" begin
+    if Threads.nthreads() == 1
+        @test_skip "needs two threads"
+    else
+        previous = TTP.tracked_tape_pool_limit!(0)
+        try
+            limit = 8 * sizeof(TTP_TAG)
+            TTP.tracked_tape_pool_limit!(limit)
+            caches = ttp_on_thread(() -> ttp_take(TTP_TAG, 8), 1)
+            addresses = sort!(ttp_addresses(caches))
+            ttp_on_thread(() -> ttp_give(caches), 1)
+            @test TTP.tracked_tape_pool_stats() == (; caches = 8, bytes = limit, limit)
+            # The limit is one for all threads: the pool is full for the second one too.
+            ttp_on_thread(() -> ttp_give(Any[ccall(:jl_new_struct_uninit, Any, (Any,), TTP_TAG)]), 2)
+            @test TTP.tracked_tape_pool_stats().caches == 8
+            # The second thread takes what the first gave back, and may then keep as much.
+            for _ in 1:3, id in (2, 1)
+                again = ttp_on_thread(() -> ttp_take(TTP_TAG, 8), id)
+                @test sort!(ttp_addresses(again)) == addresses
+                @test TTP.tracked_tape_pool_stats().caches == 0
+                ttp_on_thread(() -> ttp_give(again), id)
+                @test TTP.tracked_tape_pool_stats().caches == 8
+            end
+            # Lowering the limit empties the part of every thread.
+            ttp_on_thread(() -> ttp_give(ttp_take(TTP_TAG, 4)), 2)
+            TTP.tracked_tape_pool_limit!(sizeof(TTP_TAG))
+            @test TTP.tracked_tape_pool_stats().caches == 0
+        finally
+            TTP.tracked_tape_pool_limit!(previous)
+        end
+    end
+end
+
+const TTP_TAKE = Ref{Ptr{Cvoid}}(C_NULL)
+const TTP_GIVE = Ref{Ptr{Cvoid}}(C_NULL)
+@noinline function ttp_pair(@nospecialize(tag))
+    cache = ccall(TTP_TAKE[], Any, (Any,), tag)
+    ccall(TTP_GIVE[], Cvoid, (Any,), cache)
+    return nothing
+end
+ttp_pair_bytes(@nospecialize(tag)) = (ttp_pair(tag); ttp_pair(tag); @allocated ttp_pair(tag))
+
+# The shared library that holds the code at `address`, or "" for code compiled in this session.
+struct TTPDlInfo
+    fname::Ptr{UInt8}
+    fbase::Ptr{Cvoid}
+    sname::Ptr{UInt8}
+    saddr::Ptr{Cvoid}
+end
+function ttp_library(address::Ptr{Cvoid})
+    info = Ref(TTPDlInfo(C_NULL, C_NULL, C_NULL, C_NULL))
+    found = ccall(:dladdr, Cint, (Ptr{Cvoid}, Ref{TTPDlInfo}), address, info)
+    return found == 0 || info[].fname == C_NULL ? "" : unsafe_string(info[].fname)
+end
+
+@testset "The pool's entry points in the JIT" begin
+    TTP_TAKE[] = pointer(TTP.JIT.lookup(TTP.TRACKED_TAPE_TAKE))
+    TTP_GIVE[] = pointer(TTP.JIT.lookup(TTP.TRACKED_TAPE_GIVE))
+    previous = TTP.tracked_tape_pool_limit!(0)
+    TTP.tracked_tape_pool_limit!(1 << 20)
+    try
+        @test ttp_pair_bytes(TTP_TAG) == 0
+        @test TTP.tracked_tape_pool_stats().caches == 1
+    finally
+        TTP.tracked_tape_pool_limit!(previous)
+    end
+    # Before Julia 1.12 an entry point that a package image holds calls the pool through
+    # `jl_apply_generic`, so these are compiled as Enzyme loads.
+    if VERSION < v"1.12-" && Sys.isunix()
+        @test ttp_library(TTP_TAKE[]) == ""
+        @test ttp_library(TTP_GIVE[]) == ""
+        # The same question of a function that a library does hold.
+        @test occursin("julia", ttp_library(cglobal(:jl_apply_generic)))
     end
 end
 
@@ -176,6 +385,66 @@ end
     @test ttp_row_poolable(ttp_row_module(value = built, barrier = ["%x"]))
     built = "%value = insertvalue $TTP_ROW zeroinitializer, i64 %i, 1"
     @test ttp_row_poolable(ttp_row_module(value = built, barrier = String[]))
+end
+
+# A cache slot that holds the tape of a call with `n` references, stored whole: the callee's, or
+# one built member by member. The barrier after the store names each of them but number `skip`.
+function ttp_wide_module(n; built = false, skip = 0)
+    row = "{ " * join(fill(TTP_OBJECT, n), ", ") * " }"
+    lines = String[]
+    if built
+        for i in 1:n
+            push!(lines, "%x$i = call $TTP_OBJECT @object()")
+            push!(lines, "%v$i = insertvalue $row $(i == 1 ? "undef" : "%v$(i - 1)"), $TTP_OBJECT %x$i, $(i - 1)")
+        end
+    else
+        push!(lines, "%v$n = call $row @callee()")
+        for i in 1:n
+            push!(lines, "%x$i = extractvalue $row %v$n, $(i - 1)")
+        end
+    end
+    names = join(", $TTP_OBJECT %x$i" for i in 1:n if i != skip)
+    slot = TTP_TYPED_POINTERS ? "bitcast $TTP_OBJECT %tape to $(ttp_pointer(row, 10))" :
+        "getelementptr i8, $TTP_OBJECT %tape, i64 0"
+    return """
+    declare void @julia.write_barrier($TTP_OBJECT, ...)
+    declare $row @callee()
+    declare $TTP_OBJECT @object()
+
+    define void @sweep($TTP_OBJECT %tape) {
+      $(join(lines, "\n  "))
+      %slot = $slot
+      store $row %v$n, $(ttp_pointer(row, 10)) %slot
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %tape$names)
+      ret void
+    }
+    """
+end
+
+# What `stored_with_barrier` says of the store in `ir`.
+function ttp_wide_stored(ir::String)
+    return TTP.LLVM.Context() do _
+        mod = parse(TTP.LLVM.Module, ir)
+        try
+            TTP.LLVM.verify(mod)
+            insts = TTP.LLVM.instructions(first(TTP.LLVM.blocks(mod.functions["sweep"])))
+            return TTP.stored_with_barrier(only(i for i in insts if i isa TTP.LLVM.StoreInst))
+        finally
+            TTP.LLVM.dispose(mod)
+        end
+    end
+end
+
+@testset "The tape of a call may hold hundreds of references" begin
+    for built in (false, true), n in (64, 65, 139, 500)
+        @test ttp_wide_stored(ttp_wide_module(n; built))
+        # One reference without a barrier is found wherever it is.
+        for skip in (1, n ÷ 2, n)
+            @test !ttp_wide_stored(ttp_wide_module(n; built, skip))
+        end
+    end
+    # Too many to check at compile time: the cache stays out of the pool.
+    @test !ttp_wide_stored(ttp_wide_module(TTP.TRACKED_TAPE_STORE_REFERENCES + 1))
 end
 
 # The guard `null_safe_barrier_child!` puts before a barrier: `%g<name>` is `nothing` where
@@ -922,6 +1191,64 @@ end
         end
     finally
         TTP.tracked_tape_pool_limit!(previous)
+    end
+end
+
+# A loop over calls that are not inlined, each of which needs the shadows of `N` arrays of its
+# group again in the reverse pass: the cache of the loop holds a tape of `N` references per
+# call. The tape also holds `up`, whose padding keeps LLVM from splitting the store of the tape
+# into one store per member.
+mutable struct TTPWide
+    rows::Vector{Vector{Float64}}
+    total::Float64
+end
+
+@generated function ttp_wide_body!(wide, u, ::Val{N}) where {N}
+    return quote
+        total = 0.0
+        up = wide.total >= 0
+        Base.Cartesian.@nexprs $N k -> (row_k = wide.rows[k]; row_k[1] = up ? sin(u[1] * k) : 0.0)
+        Base.Cartesian.@nexprs $N k -> (total += row_k[1]^2)
+        wide.total = total
+        return total
+    end
+end
+
+@noinline ttp_wide_call!(wide, u, n) = ttp_wide_body!(wide, u, n)
+
+function ttp_wide_groups!(wides, u, n)
+    total = 0.0
+    for j in eachindex(wides)
+        total += ttp_wide_call!(wides[j], u, n)
+    end
+    return total
+end
+
+function ttp_wide_gradient!(wides, dwides, u, du, n)
+    fill!(du, 0)
+    Enzyme.autodiff(ReverseWithPrimal, ttp_wide_groups!, Active, Duplicated(wides, dwides), Duplicated(u, du), Const(n))
+    return nothing
+end
+
+# The bytes a gradient over `groups` calls of `N` arrays each allocates once it has run.
+function ttp_wide_bytes(groups, n::Val{N}) where {N}
+    wides = [TTPWide([zeros(1) for _ in 1:N], 0.0) for _ in 1:groups]
+    dwides = Enzyme.make_zero(wides)
+    u = [0.7]
+    du = zero(u)
+    for _ in 1:3
+        ttp_wide_gradient!(wides, dwides, u, du, n)
+        GC.gc(false)
+    end
+    bytes = @allocated ttp_wide_gradient!(wides, dwides, u, du, n)
+    return bytes, du[1] ≈ groups * sum(k * sin(2 * u[1] * k) for k in 1:N)
+end
+
+@testset "A loop over calls whose tapes hold many references takes its cache from the pool" begin
+    for groups in (1, 4), n in (Val(4), Val(72))
+        bytes, right = ttp_wide_bytes(groups, n)
+        @test right
+        @test bytes == 0
     end
 end
 

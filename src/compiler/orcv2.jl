@@ -168,13 +168,17 @@ function dylib()
     end
 end
 
-# The C entry points of the pool of large Reverse caches (repair `tape_pool`): `@cfunction`s of
-# `tape_pool_malloc` and `tape_pool_free`, which derivatives call by name.
+# The C entry points of the pool of large Reverse caches (repair `tape_pool`) and of the pool of
+# Reverse caches of Julia references (repair `tracked_tape_pool`): `@cfunction`s of
+# `tape_pool_malloc`, `tape_pool_free`, `tracked_tape_take` and `tracked_tape_give`, which
+# derivatives call by name.
 #
 # Before Julia 1.12, a `@cfunction` compiled into a package image or a system image calls its
 # target through `jl_apply_generic`, boxing each argument and result that is not a Julia
 # object: the size and both pointers, 48 bytes per malloc/free pair, on every gradient that
-# pools a cache. Julia generates such a `jlcapi` wrapper without looking up the target's code
+# pools a cache. It is slow even where nothing is boxed, as for a cache of references, which a
+# gradient may take and give back for each reference its loops keep.
+# Julia generates such a `jlcapi` wrapper without looking up the target's code
 # (`gen_cfun_wrapper` needs `params.cache`, which only its JIT sets). A `@cfunction` compiled
 # in the running session calls the target directly. So on these versions `__init__` evaluates
 # a thunk, lowered when the image is written; no image keeps a thunk's code. It is evaluated in
@@ -192,6 +196,8 @@ end
             :tuple,
             cfunction_expr(Compiler.tape_pool_malloc, Ptr{Cvoid}, Csize_t),
             cfunction_expr(Compiler.tape_pool_free, Cvoid, Ptr{Cvoid}),
+            cfunction_expr(Compiler.tracked_tape_take, Any, Any),
+            cfunction_expr(Compiler.tracked_tape_give, Cvoid, Any),
         ),
     )::Expr
 
@@ -199,12 +205,14 @@ end
         # `eval` rewrites a thunk's code in place (it evaluates the argument types), so it gets
         # a copy.
         thunk = Expr(:thunk, copy(TAPE_POOL_ENTRY_POINTS.args[1]::Core.CodeInfo))
-        return Core.eval(Main, thunk)::Tuple{Ptr{Cvoid}, Ptr{Cvoid}}
+        return Core.eval(Main, thunk)::NTuple{4, Ptr{Cvoid}}
     end
 else
     tape_pool_entry_points() = (
         @cfunction(Compiler.tape_pool_malloc, Ptr{Cvoid}, (Csize_t,)),
         @cfunction(Compiler.tape_pool_free, Cvoid, (Ptr{Cvoid},)),
+        @cfunction(Compiler.tracked_tape_take, Any, (Any,)),
+        @cfunction(Compiler.tracked_tape_give, Cvoid, (Any,)),
     )
 end
 
@@ -217,15 +225,15 @@ function __init__()
     end
 
     pairs = Pair{LLVMSymbol, Ptr{Cvoid}}[]
-    # The pool of large Reverse caches (repair `tape_pool`), which derivatives call by name.
+    # The pools of Reverse caches, which derivatives call by name.
+    malloc_ptr, free_ptr, take_ptr, give_ptr = tape_pool_entry_points()
     if Compiler.tape_pool_supported()
-        malloc_ptr, free_ptr = tape_pool_entry_points()
         push!(pairs, mangle(lljit, "enzyme_tape_pool_malloc") => malloc_ptr)
         push!(pairs, mangle(lljit, "enzyme_tape_pool_free") => free_ptr)
     end
-    # The pool of Reverse caches of Julia references (repair `tracked_tape_pool`).
-    push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_TAKE) => @cfunction(Compiler.tracked_tape_take, Any, (Any,)))
-    push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_GIVE) => @cfunction(Compiler.tracked_tape_give, Cvoid, (Any,)))
+    Compiler.reset_tracked_tape_pool!()
+    push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_TAKE) => take_ptr)
+    push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_GIVE) => give_ptr)
     define!(jd_globals, absolute_symbols(pairs))
 
     return atexit() do

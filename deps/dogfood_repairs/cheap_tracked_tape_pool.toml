@@ -1,0 +1,2 @@
+summary = "Taking a Reverse cache of Julia references from the pool and giving it back costs a third or less of what it did, and threads do not wait for each other: each has its own part of the pool"
+tests = ["test/tracked_tape_pool.jl"]

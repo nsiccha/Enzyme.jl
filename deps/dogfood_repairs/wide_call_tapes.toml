@@ -1,0 +1,2 @@
+summary = "Reverse also takes the cache of a loop over calls from the pool where the tape of one call holds more than 64 references, up to 1024, so the loop no longer allocates that cache on every gradient"
+tests = ["test/tracked_tape_pool.jl"]
