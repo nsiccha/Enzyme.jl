@@ -1611,10 +1611,11 @@ end
 # Backward liveness of pointer fields. Only candidate fields are followed, so an
 # escaping slot or an overlapping access still blocks the proof. Propagate each
 # observed field to the fields forwarded into it with a worklist, rather than
-# rescanning the whole forwarding chain at every step. A custom rule observes every
-# field of the bytes it reads (`rule_observed`).
-function unobserved_fields(cf::ConstantFields, rule_observed::Set{ConstantField} = Set{ConstantField}())::Set{ConstantField}
-    observed = copy(rule_observed)
+# rescanning the whole forwarding chain at every step. Follow ordinary observations
+# first, then the fields only forwarded to a rule. A literal object reference can
+# be constant for a rule without making ordinary accesses to its contents inactive.
+function unobserved_fields(cf::ConstantFields, rule_observed::Set{ConstantField})
+    observed = Set{ConstantField}()
     sources = Dict{ConstantField, Set{ConstantField}}()
     for (base, ls) in cf.loads
         for (ld, off) in ls
@@ -1629,6 +1630,20 @@ function unobserved_fields(cf::ConstantFields, rule_observed::Set{ConstantField}
             end
         end
     end
+    propagate_field_observations!(observed, sources)
+    rule_only = copy(rule_observed)
+    if !isempty(rule_only)
+        propagate_field_observations!(rule_only, sources)
+        setdiff!(rule_only, observed)
+    end
+    unobserved = Set{ConstantField}()
+    for (key, candidate) in cf.constant
+        candidate && !(key in observed) && !(key in rule_only) && push!(unobserved, key)
+    end
+    return unobserved, rule_only
+end
+
+function propagate_field_observations!(observed::Set{ConstantField}, sources::Dict{ConstantField, Set{ConstantField}})
     todo = collect(observed)
     while !isempty(todo)
         target = pop!(todo)
@@ -1640,17 +1655,14 @@ function unobserved_fields(cf::ConstantFields, rule_observed::Set{ConstantField}
             push!(todo, source)
         end
     end
-    unobserved = Set{ConstantField}()
-    for (key, candidate) in cf.constant
-        candidate && !(key in observed) && push!(unobserved, key)
-    end
-    return unobserved
+    return
 end
 
 # A by-reference argument of a custom-rule call, `(call, position)`, and the regions
 # `(root, first byte, end)` it can read.
 const RuleArgument = Tuple{LLVM.CallInst, Int}
 const RuleRegions = Dict{RuleArgument, Vector{Tuple{LLVM.Value, Int, Int}}}
+const FieldAccesses = Dict{LLVM.Value, Vector{Tuple{LLVM.Instruction, Int}}}
 
 # The classes of the fields recorded in the regions a rule reads.
 function rule_region_classes(cf::ConstantFields, regions::Vector{Tuple{LLVM.Value, Int, Int}})::Set{ConstantField}
@@ -1663,19 +1675,37 @@ function rule_region_classes(cf::ConstantFields, regions::Vector{Tuple{LLVM.Valu
     return classes
 end
 
-# Whether a value stored into bytes a rule reads holds no derivative: a literal number,
-# or constant data (`constant_field_data`).
-function constant_rule_value(cf::ConstantFields, @nospecialize(val::LLVM.Value))::Bool
+# Julia can copy a record into a second slot when packing varargs. Only tracked
+# pointers have field classes that can be marked constant. For a scalar reload,
+# check every write to the source bytes instead, including overlapping stores.
+# Do not infer inactivity from the LLVM integer type: it can carry float bits.
+function constant_rule_value(cf::ConstantFields, @nospecialize(val::LLVM.Value), accesses::FieldAccesses, dl::LLVM.DataLayout, seen::Set{LLVM.LoadInst})::Bool
     (isa(val, LLVM.ConstantInt) || isa(val, LLVM.ConstantFP)) && return true
-    return constant_field_data(cf, val, Set{LLVM.Value}())
+    constant_field_data(cf, val, Set{LLVM.Value}()) && return true
+    isa(val, LLVM.LoadInst) || return false
+    isa(val.value_type, LLVM.PointerType) && return false
+    base, off = constant_field_pointer(val.operands[1])
+    is_constant_field_base(cf, base) || return false
+    places = constant_field_places(cf, base)
+    isempty(places) && return false
+    # All incoming writes must pass, so a cycle adds no further requirement.
+    val in seen && return true
+    push!(seen, val)
+    len = Int(LLVM.storage_size(dl, val.value_type))
+    for (root, delta) in places
+        lo = off + delta
+        constant_rule_region(cf, root, lo, lo + len, accesses, dl, seen) || return false
+    end
+    return true
 end
 
 # Whether the bytes `[lo, hi)` of `root` hold only constant data: `root` does not
 # escape, every pointer stored into them goes to a field still assumed constant, and
-# every other value stored into them is constant data. `acc` holds the accesses of
-# `root` (`mark_constant_fields!`); a zero `memset` stores null.
-function constant_rule_region(cf::ConstantFields, @nospecialize(root::LLVM.Value), lo::Int, hi::Int, acc::Vector{Tuple{LLVM.Instruction, Int}}, dl::LLVM.DataLayout)::Bool
+# every other value stored into them is constant data. A zero `memset` stores null.
+function constant_rule_region(cf::ConstantFields, @nospecialize(root::LLVM.Value), lo::Int, hi::Int, accesses::FieldAccesses, dl::LLVM.DataLayout, seen::Set{LLVM.LoadInst})::Bool
     root in cf.escaped && return false
+    acc = get(accesses, root, nothing)
+    acc === nothing && return true
     for (inst, off) in acc
         isa(inst, LLVM.StoreInst) || continue
         val = inst.operands[1]
@@ -1684,7 +1714,7 @@ function constant_rule_region(cf::ConstantFields, @nospecialize(root::LLVM.Value
         if is_tracked_pointer(ty)
             get(cf.constant, constant_field_find(cf, (root, off)), false) || return false
         else
-            constant_rule_value(cf, val) || return false
+            constant_rule_value(cf, val, accesses, dl, seen) || return false
         end
     end
     return true
@@ -1697,9 +1727,8 @@ end
 # argument with a shadow, so the fields in those bytes are dropped too; the
 # rule arguments refused so are returned.
 function settle_constant_fields!(
-        cf::ConstantFields, rules::RuleRegions = RuleRegions(),
-        accesses::Dict{LLVM.Value, Vector{Tuple{LLVM.Instruction, Int}}} = Dict{LLVM.Value, Vector{Tuple{LLVM.Instruction, Int}}}(),
-        dl::Union{Nothing, LLVM.DataLayout} = nothing,
+        cf::ConstantFields, rules::RuleRegions, accesses::FieldAccesses,
+        dl::LLVM.DataLayout, enzyme_ctx::Union{EnzymeContext, Nothing},
     )::Set{RuleArgument}
     rule_classes = Dict{RuleArgument, Set{ConstantField}}()
     rule_observed = Set{ConstantField}()
@@ -1708,7 +1737,7 @@ function settle_constant_fields!(
         rule_classes[key] = classes
         union!(rule_observed, classes)
     end
-    unobserved = unobserved_fields(cf, rule_observed)
+    unobserved, rule_only = unobserved_fields(cf, rule_observed)
     refused = Set{RuleArgument}()
     changed = true
     while changed
@@ -1718,10 +1747,11 @@ function settle_constant_fields!(
                 key = constant_field_key(cf, base, off)
                 (key !== nothing && get(cf.constant, key, false)) || continue
                 key in unobserved && continue
-                if !constant_field_data(cf, st.operands[1], Set{LLVM.Value}())
-                    cf.constant[key] = false
-                    changed = true
-                end
+                val = st.operands[1]
+                constant_field_data(cf, val, Set{LLVM.Value}()) && continue
+                key in rule_only && literal_julia_object(val, enzyme_ctx) && continue
+                cf.constant[key] = false
+                changed = true
             end
         end
         changed && continue
@@ -1740,9 +1770,9 @@ function settle_constant_fields!(
         for (key, regions) in rules
             key in refused && continue
             ok = true
+            seen = Set{LLVM.LoadInst}()
             for (root, lo, hi) in regions
-                acc = get(accesses, root, Tuple{LLVM.Instruction, Int}[])
-                if !constant_rule_region(cf, root, lo, hi, acc, dl::LLVM.DataLayout)
+                if !constant_rule_region(cf, root, lo, hi, accesses, dl, seen)
                     ok = false
                     break
                 end
@@ -1760,7 +1790,7 @@ function settle_constant_fields!(
     return refused
 end
 
-function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospecialize(args_activity::Vector{API.CDIFFE_TYPE}))
+function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospecialize(args_activity::Vector{API.CDIFFE_TYPE}), enzyme_ctx::Union{EnzymeContext, Nothing} = nothing)
     const_args = Set{LLVM.Value}()
     # A recursive call could pass active data where the outer call passes `Const`.
     if isempty(primalf.uses)
@@ -1810,7 +1840,7 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
 
     # Map every access into the roots: one place per place of its base, all of them
     # in one class. Offsets are bytes into the root.
-    accesses = Dict{LLVM.Value, Vector{Tuple{LLVM.Instruction, Int}}}()
+    accesses = FieldAccesses()
     zeroed = Dict{LLVM.Value, Vector{Tuple{Int, Int}}}()
     for (base, ls) in cf.loads
         places = constant_field_places(cf, base)
@@ -1894,7 +1924,7 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
         end
     end
     # A greatest fixpoint.
-    refused = settle_constant_fields!(cf, rules, accesses, dl)
+    refused = settle_constant_fields!(cf, rules, accesses, dl, enzyme_ctx)
 
     marked = 0
     for (base, ls) in cf.loads
