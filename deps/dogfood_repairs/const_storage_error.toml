@@ -1,0 +1,2 @@
+summary = "Diagnose a Const buffer used to store and read differentiated values at a mixed-activity site"
+tests = ["test/const_temporary_storage.jl"]

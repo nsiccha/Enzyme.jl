@@ -1,0 +1,2 @@
+summary = "Static Reverse keeps a rebuilt constant record Const at a custom rule through a vararg call beside active arrays, including copied integers and literal Julia object references"
+tests = ["test/constant_rule_arguments.jl"]

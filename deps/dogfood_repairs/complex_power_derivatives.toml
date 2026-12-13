@@ -1,0 +1,2 @@
+summary = "Forward and Reverse derivatives of complex powers retain the base and exponent partials on the real axis"
+tests = ["test/complex_power.jl"]

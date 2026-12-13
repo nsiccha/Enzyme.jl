@@ -515,6 +515,85 @@ function addMachinePasses!(mpm::LLVM.PassManager)
     end
 end
 
+# Since julia#55045 (1.14.0-DEV.165), LateLowerGCFrame roots the memory of a return only if
+# the call argument has the attribute `julia.return_roots`. Before, it used the `sret`
+# attribute of the call.
+const RETURN_ROOTS_ATTRIBUTE = VERSION >= v"1.14.0-DEV.165"
+
+"""
+    return_roots_count(call, callee, i) -> Int
+
+The number of GC roots that argument `i` of `call` holds for the return value of the call,
+or 0 if the argument holds none:
+
+- the count of the attribute `enzymejl_returnRoots`, for a return roots argument.
+- the number of pointers of the `sret` type, if all its elements are GC pointers. Julia
+  uses such an `sret` memory as the return roots.
+"""
+function return_roots_count(call::LLVM.CallBase, @nospecialize(callee::LLVM.Value), i::Int)::Int
+    sretkind = LLVM.kind(TypeAttribute("sret", LLVM.Int8Type()))
+    count = 0
+    for attr in collect(call.argument_attributes[i])
+        if attr isa StringAttribute && attr.kind == "enzymejl_returnRoots"
+            return parse(Int, attr.value)
+        elseif attr isa TypeAttribute && attr.kind == sretkind
+            tracked = CountTrackedPointers(attr.value)
+            if tracked.all && !tracked.derived
+                count = Int(tracked.count)
+            end
+        end
+    end
+    if callee isa LLVM.Function && i <= length(callee.parameters)
+        for attr in collect(callee.parameter_attributes[i])
+            if attr isa StringAttribute && attr.kind == "enzymejl_returnRoots"
+                return parse(Int, attr.value)
+            elseif attr isa TypeAttribute && attr.kind == sretkind
+                tracked = CountTrackedPointers(attr.value)
+                if tracked.all && !tracked.derived
+                    count = Int(tracked.count)
+                end
+            end
+        end
+    end
+    return count
+end
+
+"""
+    mark_return_roots!(f::LLVM.Function) -> Bool
+
+Add the attribute `julia.return_roots` to the call arguments of `f` that hold the GC roots
+of a return value. Enzyme makes calls to augmented functions, derivative functions and
+custom rules. These calls do not have the attribute that Julia codegen gives its calls.
+Without the attribute, LateLowerGCFrame does not root the returned pointers before the
+caller loads them, and a garbage collection in that interval frees the objects.
+
+LateLowerGCFrame stops the process if it does not find the stack slot of such an argument.
+Thus only an argument that is a stack slot gets the attribute.
+"""
+function mark_return_roots!(f::LLVM.Function)
+    changed = false
+    for bb in f.blocks, inst in bb.instructions
+        isa(inst, LLVM.CallBase) || continue
+        callee = LLVM.called_operand(inst)
+        isa(callee, LLVM.Function) && LLVM.isintrinsic(callee) && continue
+        for (i, arg) in enumerate(collect(LLVM.arguments(inst)))
+            isa(LLVM.value_type(arg), LLVM.PointerType) || continue
+            haskey(inst.argument_attributes[i], "julia.return_roots") && continue
+            n = return_roots_count(inst, callee, i)
+            n == 0 && continue
+            # LateLowerGCFrame roots the first `n` pointers of the stack slot. Thus the
+            # argument must point to the start of the stack slot.
+            base, offset = get_base_and_offset(arg; offsetAllowed = true, inttoptr = false)
+            (isa(base, LLVM.AllocaInst) && offset == 0) || continue
+            push!(inst.argument_attributes[i], StringAttribute("julia.return_roots", string(n)))
+            changed = true
+        end
+    end
+    return changed
+end
+
+MarkReturnRootsPass() = FunctionPass("mark_return_roots", mark_return_roots!)
+
 function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bool = true)
     return if lower_intrinsics
         add!(mpm, FunctionPassManager()) do fpm
@@ -528,6 +607,9 @@ function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bo
         add!(mpm, VerifierPass())
         add!(mpm, RemoveNIPass())
         add!(mpm, FunctionPassManager()) do fpm
+            if RETURN_ROOTS_ATTRIBUTE
+                add!(fpm, MarkReturnRootsPass())
+            end
             add!(fpm, LateLowerGCPass())
             if VERSION >= v"1.11.0-DEV.208"
                 add!(fpm, FinalLowerGCPass())
@@ -757,6 +839,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
         register!(pb, StripNonPointerLoadInvariantGroups())
+        register!(pb, MarkReturnRootsPass())
         register!(pb, RemoveAlwaysInlineRootsPass())
         register!(pb, RestoreSafepointEffectsPass())
         register!(pb, TapePoolPass())
@@ -903,6 +986,51 @@ function calls_of(f::LLVM.Function)::Vector{LLVM.CallBase}
 end
 
 """
+    jlcall_sites_of(f::LLVM.Function)::Vector{LLVM.CallBase}
+
+Every `julia.call` or `julia.call2` that calls `f` through Julia's generic calling
+convention, as codegen calls builtins such as `jl_f_getfield`.
+"""
+function jlcall_sites_of(f::LLVM.Function)::Vector{LLVM.CallBase}
+    calls = LLVM.CallBase[]
+    for u in f.uses
+        call = u.user
+        isa(call, LLVM.CallBase) || continue
+        callee = call.called_operand
+        isa(callee, LLVM.Function) || continue
+        callee.name in ("julia.call", "julia.call2") || continue
+        call.operands[1] == f || continue
+        push!(calls, call)
+    end
+    return calls
+end
+
+"""
+    ALLOCATING_READONLY_RUNTIME
+
+Julia runtime functions that `annotate!` marks as only reading memory, which lets
+Enzyme cache and recompute their calls, although they can allocate and so start a
+collection. `jl_f_getfield` and `jl_get_nth_field_checked` box a field that is
+stored inline, such as a `Float64` field of a `NamedTuple` read with a field name
+known only at run time (`jl_get_nth_field` calls `jl_gc_alloc`). `jl_types_equal`
+subtypes, which can allocate a renamed `UnionAll` (`jl_rename_unionall`).
+
+[`restore_safepoint_effects!`](@ref) gives them and their calls the effects of a
+safepoint before GC lowering. Otherwise a value that is live across such a call is
+left unrooted, for example the `Ref` shadow that `rt_jl_getfield_aug` has just
+returned for the previous field, and the collection that the call's own
+allocation starts frees it.
+"""
+const ALLOCATING_READONLY_RUNTIME = (
+    "jl_f_getfield",
+    "ijl_f_getfield",
+    "jl_get_nth_field_checked",
+    "ijl_get_nth_field_checked",
+    "jl_types_equal",
+    "ijl_types_equal",
+)
+
+"""
     safepoint_effects(attr::LLVM.EnumAttribute)::LLVM.EnumAttribute
 
 The LLVM 16+ `memory` attribute `attr` with read-write access to inaccessible
@@ -960,14 +1088,28 @@ function restore_safepoint_effects!(f::LLVM.Function)::Bool
     end
 
     for call in calls_of(f)
-        for attr in callsite_function_attributes(call)
-            excludes_safepoint(attr) || continue
-            delete!(call.function_attributes, attr.kind)
-            if LLVM.version().major > 15
-                push!(call.function_attributes, safepoint_effects(attr))
-            end
-            changed = true
+        changed |= restore_callsite_safepoint_effects!(call)
+    end
+    return changed
+end
+
+"""
+    restore_callsite_safepoint_effects!(call::LLVM.CallBase)::Bool
+
+Remove from `call` the function attributes that tell GC lowering it cannot reach
+a safepoint (see [`excludes_safepoint`](@ref)), widening an LLVM 16+ `memory`
+effect by inaccessible read-write access instead. Returns whether it changed
+anything.
+"""
+function restore_callsite_safepoint_effects!(call::LLVM.CallBase)::Bool
+    changed = false
+    for attr in callsite_function_attributes(call)
+        excludes_safepoint(attr) || continue
+        delete!(call.function_attributes, attr.kind)
+        if LLVM.version().major > 15
+            push!(call.function_attributes, safepoint_effects(attr))
         end
+        changed = true
     end
     return changed
 end
@@ -994,6 +1136,11 @@ A function may reach a safepoint when its body has a call that GC lowering takes
 as one (see [`calls_safepoint`](@ref)), or calls a function defined here that
 may.
 
+The runtime functions in [`ALLOCATING_READONLY_RUNTIME`](@ref) have no body here,
+but `annotate!` marks them read-only although they allocate. Their declarations
+and every call of them, direct or through `julia.call`, are restored first, so
+that the functions calling them count as reaching a safepoint too.
+
 It runs as [`RestoreSafepointEffectsPass`](@ref) at the end of the optimization
 passes of `post_optimize!`, right before GC lowering: after `removeDeadArgs!`,
 whose `EnzymeDetectReadonlyOrThrow` (and the attributor, where it runs) takes
@@ -1002,6 +1149,16 @@ after the optimizations that the original effects allow, such as merging the
 forward and reverse calls of `tanh(x)`. Returns whether it changed anything.
 """
 function restore_safepoint_effects!(mod::LLVM.Module)::Bool
+    changed = false
+    funcs = LLVM.functions(mod)
+    for name in ALLOCATING_READONLY_RUNTIME
+        haskey(funcs, name) || continue
+        f = funcs[name]
+        changed |= restore_safepoint_effects!(f)
+        for call in jlcall_sites_of(f)
+            changed |= restore_callsite_safepoint_effects!(call)
+        end
+    end
     reaching = Set{LLVM.Function}()
     todo = LLVM.Function[]
     for f in mod.functions
@@ -1020,7 +1177,6 @@ function restore_safepoint_effects!(mod::LLVM.Module)::Bool
             push!(todo, caller)
         end
     end
-    changed = false
     for f in reaching
         changed |= restore_safepoint_effects!(f)
     end

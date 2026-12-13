@@ -161,4 +161,26 @@ logbeta_count_gradient(x) = gradient(Reverse, Const(logbeta_count), x)[1]
     @test autodiff(Reverse, logabsbeta_value, Active, Active(1.0), Const(-2))[1][1] ≈ -1.0
 end
 
+# For b > 8 the rule's partials come from a nested Forward derivative of loggammadiv. Two calls
+# of logbeta with different activities emit two rule bodies that call that one derivative, as
+# a beta-binomial log density does with logbeta(k + a, n - k + b) - logbeta(a, b). The
+# derivative failed to link with `Symbols not found: [ fwddiffe2julia_loggammadiv_...wrap_... ]`
+# (repair `imported_thunk_linkage`).
+logbeta_two_activities(x) = logbeta(x[1], 20.0) + logbeta(x[2], x[3] + 10)
+
+@testset "log beta in two activities in one derivative" begin
+    x = [1.5, 2.0, 3.0]
+    expected = [
+        digamma(x[1]) - digamma(x[1] + 20),
+        digamma(x[2]) - digamma(x[2] + x[3] + 10),
+        digamma(x[3] + 10) - digamma(x[2] + x[3] + 10),
+    ]
+    @test Enzyme.gradient(Reverse, logbeta_two_activities, x)[1] ≈ expected rtol = 1.0e-12
+    for i in 1:3
+        dx = zeros(3)
+        dx[i] = 1.0
+        @test autodiff(Forward, logbeta_two_activities, Duplicated(x, dx))[1] ≈ expected[i] rtol = 1.0e-12
+    end
+end
+
 end

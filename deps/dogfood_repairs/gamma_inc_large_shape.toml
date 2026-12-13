@@ -1,0 +1,2 @@
+summary = "Finite first-order incomplete gamma shape partials at huge finite shapes and a cancellation-free argument density"
+tests = ["test/ext/gamma_inc_large.jl", "test/ext/specialfunctions.jl"]

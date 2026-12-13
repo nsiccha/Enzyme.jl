@@ -1,0 +1,2 @@
+summary = "Generated return types and derivative wrappers respect world bounds of methods called by the primal"
+tests = ["test/thunk_inference_worlds.jl"]

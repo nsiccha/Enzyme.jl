@@ -1,0 +1,2 @@
+summary = "Differentiate left folds over long heterogeneous tuples and named tuples, including sums of floating-point terms and Boolean constants"
+tests = ["test/tuple_foldl.jl"]

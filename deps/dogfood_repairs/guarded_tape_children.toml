@@ -1,0 +1,2 @@
+summary = "Combined Reverse reuses caches of Julia references when each incoming branch guards the write barrier child against NULL"
+tests = ["test/tracked_tape_pool.jl"]

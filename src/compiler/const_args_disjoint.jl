@@ -1398,7 +1398,8 @@ end
 
 holds_pointer(@nospecialize(ty::LLVM.LLVMType))::Bool = false
 holds_pointer(::LLVM.PointerType)::Bool = true
-holds_pointer(ty::Union{LLVM.ArrayType, LLVM.VectorType})::Bool = holds_pointer(eltype(ty))
+holds_pointer(ty::LLVM.ArrayType)::Bool = holds_pointer(read_plan_array_eltype(ty))
+holds_pointer(ty::LLVM.VectorType)::Bool = holds_pointer(ty.element_type)
 function holds_pointer(ty::LLVM.StructType)::Bool
     for el in LLVM.elements(ty)
         holds_pointer(el) && return true
@@ -1814,7 +1815,7 @@ function read_plan_holds_pointer_or_ptrint(@nospecialize(ty::LLVM.LLVMType))::Bo
     ty isa LLVM.PointerType && return true
     read_plan_is_ptrint(ty) && return true
     if ty isa LLVM.VectorType
-        return read_plan_holds_pointer_or_ptrint(eltype(ty))
+        return read_plan_holds_pointer_or_ptrint(ty.element_type)
     elseif ty isa LLVM.ArrayType
         return read_plan_holds_pointer_or_ptrint(read_plan_array_eltype(ty))
     elseif ty isa LLVM.StructType
