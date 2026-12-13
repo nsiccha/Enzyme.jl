@@ -483,7 +483,6 @@ include("compiler/utils.jl")
 
 # Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
 include("compiler/tape_pool.jl")
-include("compiler/const_args_disjoint.jl")
 include("compiler/unread_tapes.jl")
 include("compiler/tracked_tape_pool.jl")
 include("compiler/orcv2.jl")
@@ -686,6 +685,8 @@ include("typeutils/conversion.jl")
 include("typeutils/jltypes.jl")
 include("typeutils/lltypes.jl")
 
+# The generated field walkers call `isghostty` from jltypes.jl at generation time.
+include("compiler/const_args_disjoint.jl")
 include("analyses/activity.jl")
 
 # User facing interface
