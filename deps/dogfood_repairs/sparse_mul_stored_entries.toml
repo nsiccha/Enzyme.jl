@@ -1,0 +1,2 @@
+summary = "Reverse of mul! with a Duplicated sparse matrix (a SparseMatrixCSC or a column view of one) accumulates the matrix derivative in one walk over its stored entries, allocating nothing, instead of findnz and a sparse getindex/setindex! per entry; a Duplicated column view no longer raises a MethodError"
+tests = ["test/rules/internal_rules/sparsearrays_rules.jl"]

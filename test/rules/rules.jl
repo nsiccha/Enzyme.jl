@@ -203,16 +203,36 @@ end
 
     # `test_trace!` has a custom rule, which may read the whole argument, so since
     # EnzymeAD/Enzyme#3352 nothing infers the data half of the split convention
-    # `readnone` from its body on any Julia version: runtime activity is needed.
-    @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(
-        Forward,
-        TestCallWithKWargs((;)),
-        Const,
-        Const(test_trace!),
-        Const(dst),
-        Const(src),
-        Duplicated(beta, dbeta)
-    )
+    # `readnone` from its body on any Julia version. On Julia 1.13 the constant-field
+    # proof (`mark_constant_fields!`) finds that the arrays of inline roots of `dst` and
+    # `src` lead only to constant data, and their other fields are integers: the rule
+    # receives both as `Const`, without runtime activity (snag julia-1-13-const-b02682c5).
+    # Julia 1.12 passes them in a form the proof does not reach, and runtime activity is
+    # needed. On Julia 1.10 the call also runs on dogfood, so the expectation below fails
+    # there, on the unmodified dogfood too: todo `1jmx962`.
+    if VERSION >= v"1.13-"
+        autodiff(
+            Forward,
+            TestCallWithKWargs((;)),
+            Const,
+            Const(test_trace!),
+            Const(dst),
+            Const(src),
+            Duplicated(beta, dbeta)
+        )
+        @test dst.data == [2.0, 4.0]
+        @test src.data == [3.0, 4.0]
+    else
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(
+            Forward,
+            TestCallWithKWargs((;)),
+            Const,
+            Const(test_trace!),
+            Const(dst),
+            Const(src),
+            Duplicated(beta, dbeta)
+        )
+    end
 
     dst = TestTensor(TestSpace(2, true), [1.0, 2.0])
 
@@ -226,6 +246,49 @@ end
         Duplicated(beta, dbeta)
     )
     @test dst.data == [2.0, 4.0]
+end
+
+# Rules that have a type as an argument. `conv_fixed` uses the fixed-type form
+# and `conv_generic` uses the type-variable form.
+@noinline conv_fixed(T, x) = convert(T, x)^2
+@noinline conv_generic(T, x) = convert(T, x)^2
+
+function forward(config, ::Const{typeof(conv_fixed)}, ::Type{<:Duplicated}, ::Const{Enzyme.EnzymeCore.TypeEgal{Float64}}, x::Duplicated)
+    return Duplicated(conv_fixed(Float64, x.val), 100.0 * x.dval)
+end
+
+function forward(config, ::Const{typeof(conv_generic)}, ::Type{<:Duplicated}, ::Const{<:Type{T}}, x::Duplicated) where {T <: AbstractFloat}
+    return Duplicated(conv_generic(T, x.val), 100.0 * x.dval)
+end
+
+conv_fixed_caller(x) = conv_fixed(Float64, x)
+conv_generic_caller(x) = conv_generic(Float64, x)
+
+@testset "Type argument" begin
+    @test Enzyme.autodiff(ForwardWithPrimal, conv_fixed, Const(Float64), Duplicated(3.0, 1.0)) == (100.0, 9.0)
+    @test Enzyme.autodiff(ForwardWithPrimal, conv_generic, Const(Float64), Duplicated(3.0, 1.0)) == (100.0, 9.0)
+    @test Enzyme.autodiff(ForwardWithPrimal, conv_fixed_caller, Duplicated(3.0, 1.0)) == (100.0, 9.0)
+    @test Enzyme.autodiff(ForwardWithPrimal, conv_generic_caller, Duplicated(3.0, 1.0)) == (100.0, 9.0)
+end
+
+# A rule compares a type from the differentiated code with a type that the rule names.
+# The two types are the same object, so `===` must be true.
+struct IdentityTag end
+# The result is not `x`. If it was, LLVM could replace the result with the argument, and
+# Enzyme would call the rule with a `Const` return type.
+@noinline tagged(@nospecialize(T), x) = 2 * x
+
+function forward(config, ::Const{typeof(tagged)}, ::Type{<:Duplicated}, T::Const, x::Duplicated)
+    d = (T.val === IdentityTag || T.val === Float64) ? 17.0 : 99.0
+    return Duplicated(2 * x.val, d * x.dval)
+end
+
+tagged_user(x) = tagged(Base.inferencebarrier(IdentityTag), x)
+tagged_wellknown(x) = tagged(Base.inferencebarrier(Float64), x)
+
+@testset "Object identity in a rule" begin
+    @test Enzyme.autodiff(ForwardWithPrimal, tagged_user, Duplicated(3.0, 1.0)) == (17.0, 6.0)
+    @test Enzyme.autodiff(ForwardWithPrimal, tagged_wellknown, Duplicated(3.0, 1.0)) == (17.0, 6.0)
 end
 
 end # module ForwardRules
