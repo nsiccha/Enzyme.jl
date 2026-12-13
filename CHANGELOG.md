@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A test now checks that byte-identical functions compiled one after the other in one
+  Julia session get the same Reverse derivative (`test/deterministic_derivative_ir.jl`,
+  registered as the test of repair `deterministic_derivative_ir`). Each derivative is
+  built from objects at new heap addresses, and with `Enzyme_jll`'s library libEnzyme
+  numbered a branch cache's targets by those addresses: on Julia 1.10.12, 8 copies of a
+  loop whose four arms meet in one block gave 6 and 7 different derivatives in two runs,
+  which differed in
+  their `store i8` cache tags and reverse `switch` layouts right after Enzyme, and in
+  their optimized code. Their gradients were the same, but ReactiveKernels measured
+  identical copies of a generated kernel up to 6% apart in speed. The dogfood build gives
+  one derivative for all copies, also with `-enzyme-recompute-branch-predicates=0`, which
+  makes the reverse pass read the branch cache instead of recomputing the conditions.
+  Nothing changes in Enzyme itself.
+
 - Reverse through a recursive quicksort shaped like `std::sort`'s no longer crashes or
   returns wrong gradients once the input is long enough to recurse. Such a sort moves a
   median of three to the front, runs an unguarded Hoare partition, and recurses on the
