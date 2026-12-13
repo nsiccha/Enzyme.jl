@@ -9,16 +9,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 - Forward through a branch that picks a fresh array of constant contents against active
   data, such as `sum(e ? zeros(length(x)) : x .* 2.0)` with `e` true, gives `0` again on
-  Julia 1.13 with default bounds checks, for every length. It returned an arbitrary value
-  (`10.0` for a 2-element `x` in a fresh process, a denormal or a few hundred for longer
-  ones, `NaN` for a matrix) and could crash, for `zeros`, `ones`, `fill`, `undef` and
-  complex arms alike. The zero-filled shadow of the fresh array is made from it at run
-  time, and reads its `Memory`'s length. `jl_alloc_genericmemory_unchecked` leaves that
-  length to the code after the call, and where the function reads only the array's data,
-  optimization before differentiation removes that store as dead. The shadow then had
-  the length its memory cell held before. The length is now stored again after each such
-  allocation that a zero-filled shadow is made from, recovered from the allocation's
-  byte count. Reverse already gave the right derivatives on these shapes.
+  Julia 1.13, for every length. It returned an arbitrary value (with default bounds checks
+  `10.0` for a 2-element `x` in a fresh process, a denormal or a few hundred for longer
+  ones, `NaN` for a matrix; under `--check-bounds=yes` a wrong sum for 3 elements or more)
+  and could crash, for `zeros`, `ones`, `fill`, `undef` and complex arms alike. The
+  zero-filled shadow of the fresh array is made from it at run time, and reads its
+  `Memory`'s length. `jl_alloc_genericmemory_unchecked` leaves that length to the code
+  after the call, and optimization before differentiation can remove that store as dead,
+  for instance where the function reads only the array's data. The shadow then had the
+  length its memory cell held before. The length is now stored again after each such
+  allocation that a zero-filled shadow is made from, recovered from the allocation's byte
+  count. Reverse already gave the right derivatives on these shapes.
   Repair `fresh_memory_shadow_length`.
 
 - A combined Reverse gradient of a loop over calls that are not inlined no longer allocates
