@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- In static Reverse, a custom rule now receives a read-only record as `Const`
+  when it is rebuilt from constant data and passed through a vararg call beside
+  an active array. On Julia 1.10, copying integer fields or including a literal
+  dictionary could make the rule receive `Duplicated` instead.
+
+  Repair `constant_rule_metadata`.
+
 - When a method called by the differentiated function changes, an older caller can
   use `Base.invokelatest` to differentiate the new method. Previously, inference
   before the method was defined could leave a wrapper that trapped on the first
