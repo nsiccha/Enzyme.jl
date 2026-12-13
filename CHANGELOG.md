@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A derivative that calls a custom rule in two activities, where the rule's partials come
+  from a nested `autodiff` call, links again. An example is `logbeta(x[1], 20.0) +
+  logbeta(x[2], x[3] + 10)`: for `b > 8` the `logabsbeta` rule takes its partials from a
+  nested Forward derivative of `loggammadiv`, and a beta-binomial log density calls
+  `logbeta` in two activities. Reverse and Forward failed with `JIT session error: Symbols
+  not found: [ fwddiffe2julia_loggammadiv_..._wrap_... ]`, then `Failed to materialize
+  symbols`. Each rule body is emitted in a module of its own, and the first one that calls
+  the nested derivative imports its code while later ones declare its entry. Since the
+  JITDylib change (`46452949`), `nested_codegen!` made everything but a module's own entry
+  local to it, including that imported entry, so the declarations linked against nothing.
+  It now keeps the imported entry visible, and `internalize_imported_thunks!` makes it
+  local once every module is linked, as before. Repair `imported_thunk_linkage`, with
+  `test/rule_nested_thunk.jl` and a testset in `test/ext/logbeta.jl`.
+
 - With Enzyme loaded from source instead of its package image (`--compiled-modules=no`,
   or `--compiled-modules=existing` with no cache for Enzyme), a Reverse derivative whose
   disjointness check follows a planned read into a `Const` argument no longer fails.
