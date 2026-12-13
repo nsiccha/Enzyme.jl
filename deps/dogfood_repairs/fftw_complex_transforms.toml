@@ -1,0 +1,2 @@
+summary = "Forward and reverse derivatives through FFTW complex DFT planning and execution, including real-input conversion, scaled inverse transforms, in-place plans, mul! and batched shadows"
+tests = ["test/ext/fftw.jl"]

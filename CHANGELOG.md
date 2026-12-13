@@ -354,6 +354,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:gamma_inc_large_shape)` reports the repair; it changes
   derivative evaluation, leaving the SpecialFunctions primal unchanged.
 
+- FFTW complex discrete Fourier transforms now support ordinary Forward and Reverse
+  differentiation, including planning inside the differentiated function, precomputed
+  plans, real-input conversion, inverse scaling, in-place transforms and `mul!`.
+  The optional FFTW extension handles plan metadata and the opaque execution call;
+  derivative buffers may use different layouts from the primal buffers.
+  `Enzyme.has_dogfood_repair(:fftw_complex_transforms)` reports this Julia-source repair.
+
 - Static Reverse through the clang or `opt` plugin of C or C++ no longer copies into the
   tape an array that a callee reads, in two shapes where nothing can overwrite it; the
   reverse pass reads the array again. Both occur in the delay convolution of
