@@ -10,7 +10,7 @@
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T23:22:19Z",
+  "prepared_at": "2026-12-13T23:23:53Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -16123,14 +16123,14 @@
       "requires": [],
       "validation": [
         {
+          "base": "49c7a888b6739e63fcc73e2e13a1a5d87b7b1f83",
           "tests": [
             "test/frozen_constant_arguments.jl",
             "test/constant_aggregate_argument.jl",
             "test/broadcast_unalias_allocations.jl"
           ],
           "result": "not-run",
-          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the files.",
-          "base": "49c7a888b6739e63fcc73e2e13a1a5d87b7b1f83"
+          "detail": "Landed after the measurement of this line had started; the catalogue has not run these files on this commit."
         }
       ]
     }
