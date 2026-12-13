@@ -85,7 +85,7 @@ function array_shadow_handler(
         # next safepoint rather than where the primal's store is mirrored.
         # The store is volatile since LLVM would otherwise remove it as dead,
         # not knowing that a GC at an intervening call reads it.
-        stride = elsz + (isunboxed && isunion)
+        stride = unchecked_memory_stride(typ)
         nbytes_arg = vals[2]
         nel = if stride == 0
             LLVM.ConstantInt(nbytes_arg.value_type, 0, false)
