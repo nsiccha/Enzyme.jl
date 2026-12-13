@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "31084e0399ba03139af8041fc5cd2d085172814e"
+    "sha": "ee63a86b2c9d6bc8af69b82296f10f654f84a651"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T17:35:14Z",
+  "prepared_at": "2026-12-13T17:39:34Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -13571,6 +13571,51 @@
           ],
           "result": "not-run",
           "detail": "Landed after the upstream sync comparison. That run supplies no result for this change."
+        }
+      ]
+    },
+    {
+      "id": "exp10-single-precision",
+      "role": "fix",
+      "title": "Single-precision exp10 on Julia 1.10",
+      "summary": "Before LLVM 18, a call to exp10f could miss the native derivative rule. Recognizing the single-precision name covers Float32 and ComplexF32 in forward and reverse mode.",
+      "repairs": [
+        {
+          "id": "exp10_single_precision",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "3fddc98416f8ecdc6c37da9165a9c6bb3d1a6c69",
+          "4de83fc20d8296c3635855da950261fbb01ef337"
+        ],
+        "commits": [],
+        "why_together": "The first commit contains the Julia regression. The second identifies the native implementation carried by the current compiler. The native commit includes forward and reverse IR regressions."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme ccf38e61",
+          "repo": "nsiccha/Enzyme",
+          "sha": "ccf38e61c2f00962027f41e48661a64c7199fe66",
+          "build": "ccf38e61c2f00962027f41e48661a64c7199fe66",
+          "why": "Recognize exp10f and exp10l in the native exp10 call pattern."
+        }
+      ],
+      "validation": [
+        {
+          "base": "ee63a86b2c9d6bc8af69b82296f10f654f84a651",
+          "tests": [
+            "test/exp10_single_precision.jl"
+          ],
+          "result": "not-run",
+          "detail": "The regression landed after the sync tests. No result from those runs applies to this file."
         }
       ]
     }
