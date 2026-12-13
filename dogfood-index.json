@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "d03d05206bb7753cf74256286dc9c26ff7b353d6"
+    "sha": "d294615ea9148717a724e1113ee70e1e4f8c6c0c"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
-    "sha": "1ec10f8b3f9f8c8bf560f169e472f79659ca4b91"
+    "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-11T09:52:38Z",
+  "prepared_at": "2026-12-13T17:30:29Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -9800,6 +9800,3704 @@
       "depends_on": [],
       "requires": [],
       "validation": []
+    },
+    {
+      "id": "unbounded-cache-start",
+      "role": "fix",
+      "title": "Initial allocation for loop caches without a trip bound",
+      "summary": "Standalone caches of a loop with no computable exit bound start with sixteen iterations, limited by the 256-byte reservation target and preserving the existing minimum capacity, then grow geometrically.",
+      "repairs": [
+        {
+          "id": "unbounded_cache_start",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "18c8cdd0e85bcdcd64004e74d5382d07fec379b5"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 710a638b",
+          "repo": "nsiccha/Enzyme",
+          "sha": "710a638b3081b5b3398f87dfd4dcdb91eb049138",
+          "build": "710a638b3081b5b3398f87dfd4dcdb91eb049138",
+          "why": "Start standalone unbounded-loop caches at sixteen iterations."
+        }
+      ],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/unbounded_cache_start.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 176 passed. Excluded lines 73–100 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/unbounded_cache_start.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 176 passed. Excluded lines 73–100 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/unbounded_cache_start.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 176 passed. Excluded lines 73–100 for first-order scope. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "constant-field-array-elements",
+      "role": "fix",
+      "title": "Constant fields read through arrays of arrays",
+      "summary": "Static Reverse of a tuple holding a Const array of arrays beside active data, passed by reference to a non-inlined call or forwarded by a vararg method, gives the Const field no zero-filled copy per call when the callee reads the inner arrays at indices known only at run time.",
+      "repairs": [
+        {
+          "id": "constant_field_array_elements",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "571e88d06c9cdc2b307e72c8d7d13e4f9abe0e9e",
+          "37777374d5dfda3d0dec64b8e389b4bbf2e1134b"
+        ],
+        "commits": [],
+        "why_together": "The first commit contains the proof and its regression. The second registers the repair. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "boxed-constant-record",
+      "role": "fix",
+      "title": "Constant records copied into boxes for dynamic calls",
+      "summary": "Reverse without runtime activity no longer writes derivatives into Const data when a dynamic call receives an immutable record that Julia boxed with one copy from inside a Const argument, such as an element of a tuple passed by reference.",
+      "repairs": [
+        {
+          "id": "boxed_constant_record",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "8c7dfdbdc3ad2a5a56875355661e638aa7ca2947"
+        ],
+        "commits": [],
+        "why_together": "The Julia change includes the regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "scalar-concatenation",
+      "role": "fix",
+      "title": "Scalar arguments of vcat and hcat",
+      "summary": "Vcat and hcat of numbers store each argument into the fresh output instead of copying the arguments through a tuple, so a concatenation of more numbers than the 512 splat limit is differentiated statically instead of by a wrapper compiled at run time.",
+      "repairs": [
+        {
+          "id": "scalar_concatenation",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "2ed8ecb0dcf5501e45450c089142de8b344628d6"
+        ],
+        "commits": [],
+        "why_together": "The Julia change includes the regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "shadow-through-pointer-freeze",
+      "role": "fix",
+      "title": "Pointer shadows through LLVM freeze",
+      "summary": "Reverse mode through a freeze of a value that may hold a pointer, such as a returned {data, length} pair frozen at -O2, keeps the operand's shadow.",
+      "repairs": [
+        {
+          "id": "shadow_through_pointer_freeze",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "872edd2cba2f53ddec2e67c2d651a8d94629f761"
+        ],
+        "commits": [],
+        "why_together": "Combine the native operand, generated rule and same-block changes. The three commits apply textually as a group to native upstream 00bc436d. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 26ea2a4d",
+          "repo": "nsiccha/Enzyme",
+          "sha": "26ea2a4dc8daab9fd18d68849a5cda4ddb53df3a",
+          "build": "cb5597b1a6fd92966768267cb17a181dd5190075",
+          "why": "Need the operand's shadow through a freeze that may hold a pointer."
+        },
+        {
+          "name": "libEnzyme 780e075d",
+          "repo": "nsiccha/Enzyme",
+          "sha": "780e075d68e47b18a610b03ded153ca58c22012b",
+          "build": "cb5597b1a6fd92966768267cb17a181dd5190075",
+          "why": "Keep a real shadow of a pointer-holding value in the generated reverse rules."
+        },
+        {
+          "name": "libEnzyme cb5597b1",
+          "repo": "nsiccha/Enzyme",
+          "sha": "cb5597b1a6fd92966768267cb17a181dd5190075",
+          "build": "cb5597b1a6fd92966768267cb17a181dd5190075",
+          "why": "Test a pointer-holding freeze whose shadow its block builds first."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "simd-subtractive-reduction",
+      "role": "fix",
+      "title": "Reassociation in reverse sums for subtractive reductions",
+      "summary": "Independent Reverse adjoint sums also inherit reassociation permission from an eligible primal reduction that subtracts its terms (s = s - t).",
+      "repairs": [
+        {
+          "id": "simd_subtractive_reduction",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "ba90090b0d85507512215a1b545bac0aa06adb41"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 3c2697e2",
+          "repo": "nsiccha/Enzyme",
+          "sha": "3c2697e2e1defe8e320f5be60dbea05b30bd6969",
+          "build": "3c2697e2e1defe8e320f5be60dbea05b30bd6969",
+          "why": "Grant SIMD adjoint permission to sums that subtract their terms."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "split-cache-groups",
+      "role": "fix",
+      "title": "Shared storage for ragged caches in split reverse mode",
+      "summary": "Store the packed ragged caches of one element type and loop nest of a split Reverse derivative's augmented pass as records of one growing buffer with one offset table, read as fields by the reverse pass.",
+      "repairs": [
+        {
+          "id": "split_cache_groups",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "ab90784595f3fa94e2604681e881a89636093b7b"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme c53a0ea0",
+          "repo": "nsiccha/Enzyme",
+          "sha": "c53a0ea02390102e7987c23773974c64c4637278",
+          "build": "c53a0ea02390102e7987c23773974c64c4637278",
+          "why": "Group the packed caches of a split derivative's augmented pass."
+        }
+      ],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/split_cache_groups.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 35 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/split_cache_groups.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 35 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/split_cache_groups.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 35 passed. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "fresh-buffer-large-function",
+      "role": "fix",
+      "title": "Fresh buffers used far from a call in a large function",
+      "summary": "The fresh-buffer saving also holds in a large function: a later use of a fresh array far after a call no longer counts as one that can run before it.",
+      "repairs": [
+        {
+          "id": "fresh_buffer_large_function",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "daddf7e151e329cf56682d19ee1aa3522a5d7740"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 189a238f",
+          "repo": "nsiccha/Enzyme",
+          "sha": "189a238f60de01b68cc98176b8271b3594932e23",
+          "build": "189a238f60de01b68cc98176b8271b3594932e23",
+          "why": "Answer the cache proofs' reachability exactly in a large function."
+        }
+      ],
+      "validation": [
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.10.12",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 76 passed."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.12.7",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 74 passed, 2 broken."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.13.4",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 74 passed, 2 broken."
+        }
+      ]
+    },
+    {
+      "id": "type-erased-pointer-fields",
+      "role": "fix",
+      "title": "Pointer type information in C void pointer fields",
+      "summary": "A pointer stored through a void * field, an access that a module with pointee-named pointer TBAA (Clang 20 and later) tags any pointer, tells type analysis only that the field holds a pointer, so static Reverse through the clang or opt plugin of C or C++ that owns arrays of different element types through one void * list no longer stops with Illegal updateAnalysis.",
+      "repairs": [
+        {
+          "id": "type_erased_pointer_fields",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "3476c5eab4870d8a05f5729ae8c0092dfd7b6af8"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 221d36ac",
+          "repo": "nsiccha/Enzyme",
+          "sha": "221d36aca1d4382fdfc0ad65834a77024ee5d67a",
+          "build": "221d36aca1d4382fdfc0ad65834a77024ee5d67a",
+          "why": "Let a store through a type-erased void* field tell type analysis only that it holds a pointer."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "complex-blas-overwritten-output",
+      "role": "fix",
+      "title": "Shadow scaling for complex BLAS outputs",
+      "summary": "BLAS rules that scale or clear an output's shadow handle complex (c and z) data instead of aborting the process: Reverse through a complex symv or mul! with a complex Symmetric raises EnzymeNoDerivativeError again, and Forward through a complex copy from a constant source clears the destination's tangent.",
+      "repairs": [
+        {
+          "id": "complex_blas_overwritten_output",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "0a75a65dd6a01e3c42abbc028f55c62e734ded83"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme bdb1d436",
+          "repo": "nsiccha/Enzyme",
+          "sha": "bdb1d436b9fde6a3c778ec20ba40f1bbc1626838",
+          "build": "bdb1d436b9fde6a3c778ec20ba40f1bbc1626838",
+          "why": "Scale or clear a complex BLAS output's shadow instead of asserting a real type."
+        }
+      ],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/complex_blas_overwritten_output.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 16 passed, 1 broken. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/complex_blas_overwritten_output.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 16 passed, 1 broken. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/complex_blas_overwritten_output.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 16 passed, 1 broken. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "pool-allocations",
+      "role": "fix",
+      "title": "Allocation pools in the C and C++ plugins",
+      "summary": "With -enzyme-pool-allocations (C/C++ opt and clang plugin, Linux x86_64 and aarch64), take the memory a derivative owns from a per-thread pool that keeps freed blocks, so a repeated gradient makes no system allocator call for it.",
+      "repairs": [
+        {
+          "id": "pool_allocations",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "3abfad91f479ac7986fbef1345e423f566c0b1d0"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme e1fb0f5d",
+          "repo": "nsiccha/Enzyme",
+          "sha": "e1fb0f5db54d9650b382a0f6856ffe48be4b7d80",
+          "build": "e1fb0f5db54d9650b382a0f6856ffe48be4b7d80",
+          "why": "Take a derivative's own memory from a retained per-thread pool."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "invariant-branch-unswitching",
+      "role": "fix",
+      "title": "Loop-invariant branches before math inlining",
+      "summary": "The derivative's loops are unswitched on loop-invariant conditions before the Julia bodies of known math functions are inlined, so the reverse of a loop that branches on such a condition inside its body runs one loop per side instead of branching per iteration and recomputing the arm the condition rules out, and can vectorize.",
+      "repairs": [
+        {
+          "id": "invariant_branch_unswitching",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "10d667f92269843b686497cf79d037e7c56075cc"
+        ],
+        "commits": [],
+        "why_together": "The Julia change includes the regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "blas-empty-sizes",
+      "role": "fix",
+      "title": "Leading dimensions for empty BLAS and LAPACK calls",
+      "summary": "Reverse rules of BLAS and LAPACK calls with an empty dimension pass a leading dimension of at least 1 for the buffers they allocate, skip loops with a count below 1, and treat gemv with m or n == 0 as the no-op it is. The rule of gemm for an active alpha reads its copy of an overwritten B with B's own row count as leading dimension.",
+      "repairs": [
+        {
+          "id": "blas_empty_sizes",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "cf1ea8aa26848deef9ae1263384fc8e6ade78611"
+        ],
+        "commits": [],
+        "why_together": "Combine the empty-size handling with the correction to the B stride. The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme e903905c",
+          "repo": "nsiccha/Enzyme",
+          "sha": "e903905cee9788246f89e6735c7eb6c1b612180d",
+          "build": "d643cbf5b4055679250c67bb9e935a44f61901c7",
+          "why": "Make the reverse BLAS and LAPACK rules correct at empty sizes."
+        },
+        {
+          "name": "libEnzyme d643cbf5",
+          "repo": "nsiccha/Enzyme",
+          "sha": "d643cbf5b4055679250c67bb9e935a44f61901c7",
+          "build": "d643cbf5b4055679250c67bb9e935a44f61901c7",
+          "why": "Read the copy of B in gemm's alpha rule with B's own row count."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "mixed-layout-pointer-fields",
+      "role": "fix",
+      "title": "Pointers to objects with different layouts",
+      "summary": "A type-analysis query that finds one memory place holding pointers to objects of different layouts is answered again with memory keeping only what kind each byte is, so static Reverse through the clang or opt plugin of C or C++ that owns arrays of different element types through one void * field no longer stops with Illegal updateAnalysis, whatever the module's TBAA.",
+      "repairs": [
+        {
+          "id": "mixed_layout_pointer_fields",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "f82320152209443fce77de741aba9bd06ad70cbe"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 8d0630fb",
+          "repo": "nsiccha/Enzyme",
+          "sha": "8d0630fbf107f5861e0a8b5b67fcbe27b6af9913",
+          "build": "8d0630fbf107f5861e0a8b5b67fcbe27b6af9913",
+          "why": "Answer a type conflict again with memory keeping only byte kinds."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "memset-zeroes-shadow",
+      "role": "fix",
+      "title": "Shadow updates for a callee that only clears memory",
+      "summary": "A memset that is a function's only access to memory of an active origin, such as the zeroing LLVM makes of tril! on Julia 1.10 or of fill!(B, 0.0) in a callee Julia does not inline, zeroes the derivative of the zeroed entries in Reverse and Forward, instead of keeping the derivative of the values they replaced.",
+      "repairs": [
+        {
+          "id": "memset_zeroes_shadow",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "432f2f482a1ee3ca5147d1fef1d54f57e99ea9fd"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 04014321",
+          "repo": "nsiccha/Enzyme",
+          "sha": "0401432123838e7f4e96e5d55e5d986e35f7a08e",
+          "build": "0401432123838e7f4e96e5d55e5d986e35f7a08e",
+          "why": "Keep a memset among the stores that make memory of an active origin active."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "free-of-merged-allocations",
+      "role": "fix",
+      "title": "Freeing a pointer selected from two heap allocations",
+      "summary": "A pointer chosen from two allocations may be freed while the reverse pass still needs it. Keeping the allocation available until its final use prevents incorrect gradients and duplicate frees.",
+      "repairs": [
+        {
+          "id": "free_of_merged_allocations",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "159f755b1d93a6d0214e474d3121dd7924eca2d5"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 71aa0424",
+          "repo": "nsiccha/Enzyme",
+          "sha": "71aa0424a5d613ca6910ad115e634f34b69de673",
+          "build": "71aa0424a5d613ca6910ad115e634f34b69de673",
+          "why": "Do not rematerialize an allocation whose free may free another allocation."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "batched-box-float-shadow",
+      "role": "fix",
+      "title": "Batched reverse shadows of boxed Float32 values",
+      "summary": "Batched Reverse through a Float32 that Julia boxes with jl_box_float32, such as one passed to a dynamic call, gives each lane its own zeroed box as shadow. Before, the batched shadow was built as an array of floats, and compiling the derivative raised ArgumentError or aborted in libEnzyme's shadow-type assertion.",
+      "repairs": [
+        {
+          "id": "batched_box_float_shadow",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "a7339323bee27cf2540e6792b4b9023f31bec33e"
+        ],
+        "commits": [],
+        "why_together": "The Julia change includes the regression. The full Julia group applies on 1c23303b after excluding changelog conflicts. It has no isolated runtime result."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "const-origin-writes",
+      "role": "fix",
+      "title": "Disjointness checks for reads from Const arguments",
+      "summary": "Static differentiation can skip a copy of Const data after checking the arguments for shared memory. The call must use the checked derivative. Aliasing still requires the conservative path.",
+      "repairs": [
+        {
+          "id": "const_origin_writes",
+          "covers": [
+            "implementation",
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "57864aaeac419e9584701b7e4715ae0c44e8f708",
+          "4878043ca7ef30875cfbff62bbbda404ada60ee1",
+          "77bfac1245504e9cdbf172389c65be5ce951ab22",
+          "0aabbe03991d87b64f0bda1cf7d15f63c81e2158",
+          "e671212c9f56e9a184c0283bef56254f95dd4595",
+          "007564557eb84ce1a0d40ab36809a9228de309bf",
+          "976d3ba0c38e21dc53ae7c633357757c6fa798d9",
+          "22ab63efd7cbd7cc87e038baa5c6810fe3b380e6",
+          "759d75e0253412fcfccd6712c2f65b4d281f2077",
+          "196ad284dfb08cb7cdd049119891ec07e1ada844",
+          "fc500d3f8d08c532c7bd172d8a7f294766cd7977",
+          "32646b16d5650225d9b26a990b9cc7bcdf1f8eac",
+          "5442847b8cad05b63a5dfa472ef1cae25c659791"
+        ],
+        "commits": [],
+        "why_together": "Use the Julia guard with the native change. The earlier native entry predates the check for overlapping arguments. Only checked disjoint calls can use the optimization. The listed native build supplies the compiler side of the change. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme f50f62ed",
+          "repo": "nsiccha/Enzyme",
+          "sha": "f50f62edeebce6af74d3786cc8d1b525d2c62e92",
+          "build": "f50f62edeebce6af74d3786cc8d1b525d2c62e92",
+          "why": "Apply the Const-origin write rule only where the caller checks aliasing."
+        }
+      ],
+      "validation": [
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/broadcast_ragged_cache.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 192 passed. Excluded lines 166–175, 218–247 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/broadcast_ragged_cache.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 192 passed. Excluded lines 166–175, 218–247 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/broadcast_ragged_cache.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 193 passed. Excluded lines 166–175, 218–247 for first-order scope. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "portable-pool-allocations",
+      "role": "fix",
+      "title": "Caller-owned pools on 64-bit targets",
+      "summary": "With -enzyme-pool-allocations=caller (C/C++ opt and clang plugin, any 64-bit target), take the memory a derivative owns from a pool the program creates and passes with enzyme_pool. The emitted pool needs only standard C functions (malloc, calloc, realloc, free, memcpy, memset), so C exported from the module builds with gcc and clang on Linux, macOS and Windows.",
+      "repairs": [
+        {
+          "id": "portable_pool_allocations",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "1e2767ff41bf0a326424777a99491e3e3373d6a1"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "pool-allocations"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme e1fb0f5d",
+          "repo": "nsiccha/Enzyme",
+          "sha": "e1fb0f5db54d9650b382a0f6856ffe48be4b7d80",
+          "build": "58f5a6782702462027271d32b5882a34edceca1d",
+          "why": "Take a derivative's own memory from a retained per-thread pool."
+        },
+        {
+          "name": "libEnzyme 58f5a678",
+          "repo": "nsiccha/Enzyme",
+          "sha": "58f5a6782702462027271d32b5882a34edceca1d",
+          "build": "58f5a6782702462027271d32b5882a34edceca1d",
+          "why": "Pool a derivative's own memory in a pool the caller owns, on any target."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "rematerialized-loop-limit",
+      "role": "fix",
+      "title": "Cache sizes for loops with a recreated trip count",
+      "summary": "Reverse through a loop whose inner trip count is read from a stack object recreated in each outer iteration sizes the inner loop's cache from that iteration's count, instead of from the object before it is written (a heap overflow that aborted in free).",
+      "repairs": [
+        {
+          "id": "rematerialized_loop_limit",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "6cb7bc72f6f2d51d22280bfed687aa7c9b9afd1b"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 2433105d",
+          "repo": "nsiccha/Enzyme",
+          "sha": "2433105d658bba375158a8a138a96e68ea78fa79",
+          "build": "2433105d658bba375158a8a138a96e68ea78fa79",
+          "why": "Do not move a load of a loop-rematerialized allocation out of its loop."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "memset-past-field",
+      "role": "fix",
+      "title": "Memory operations spanning adjacent record fields",
+      "summary": "A memset or memcpy that LLVM addresses past its field (one call over a run of adjacent record fields, from an earlier field's pointer) takes its types from the record, so Reverse no longer stops with Cannot deduce type of memset or copy.",
+      "repairs": [
+        {
+          "id": "memset_past_field",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "afcb37afda99e3df1579666b7ffcf15472fd8972"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group applies on 1c23303b after excluding changelog conflicts. It has no isolated runtime result."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 56290163",
+          "repo": "nsiccha/Enzyme",
+          "sha": "56290163898c6654cc945101b877c3a9fef35883",
+          "build": "56290163898c6654cc945101b877c3a9fef35883",
+          "why": "Type a memset or memcpy addressed past its field from the object it points into."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "cache-reference-slots-init",
+      "role": "fix",
+      "title": "Initialization of reference slots in reverse caches",
+      "summary": "Reference slots in reverse caches must contain valid Julia values before a collection can scan them. The allocator fills each slot with nothing, including the outer level of a nested cache.",
+      "repairs": [
+        {
+          "id": "cache_reference_slots_init",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "a2529333b8fb0eb3fe7e215b6089c728fa71f179",
+          "985ccb9831430b986d90023f5a0ec16c742ff0d6"
+        ],
+        "commits": [],
+        "why_together": "Use the original Julia changes and regression together. The full Julia group applies on 1c23303b after excluding changelog conflicts. It has no isolated runtime result."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/cache_reference_slots.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 3 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/cache_reference_slots.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 3 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/cache_reference_slots.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 3 passed. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "symv-diagonal-adjoint",
+      "role": "fix",
+      "title": "Diagonal entries in the symmetric matrix-vector adjoint",
+      "summary": "Reverse through BLAS symv (BLAS.symv!, mul! with a real Symmetric matrix) gives the diagonal of A its adjoint, alpha * x[i] * dy[i], instead of leaving it unchanged.",
+      "repairs": [
+        {
+          "id": "symv_diagonal_adjoint",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "0d1206c9c415f8a6ff45b3a5ee6a34c63c57c5a0",
+          "34286d46b0854a6001aba766cc5219584ceb62f5"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 4671688b",
+          "repo": "nsiccha/Enzyme",
+          "sha": "4671688b115962b8c9ffdad5576344f0663eab0e",
+          "build": "4671688b115962b8c9ffdad5576344f0663eab0e",
+          "why": "Give the diagonal of A its adjoint in the reverse rule of symv."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "inline-abi-pgcstack",
+      "role": "fix",
+      "title": "GC stack lookup in InlineABI entry blocks",
+      "summary": "An InlineABI derivative keeps a pgcstack getter at the start of each entry block of its thunk, with Julia's declaration, so Julia 1.13 lowers its GC intrinsics in the caller and the caller links instead of failing with julia.gc_alloc_bytes and julia.safepoint not found.",
+      "repairs": [
+        {
+          "id": "inline_abi_pgcstack",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "c89d3cde5a1ae00192d9d9c37938ce3a6f3fbcee",
+          "9c0fa980d780f25de118650fb024915cc49bee9b"
+        ],
+        "commits": [],
+        "why_together": "Keep the LLVM 15 typed-pointer test declaration with the change to entry block generation. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "698fa9bad27b61c31547dc390fab0016b3d470fc",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/inline_abi_pgcstack.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 698fa9ba. 11 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "698fa9bad27b61c31547dc390fab0016b3d470fc",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/inline_abi_pgcstack.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 698fa9ba. 11 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "698fa9bad27b61c31547dc390fab0016b3d470fc",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/inline_abi_pgcstack.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 698fa9ba. 11 passed. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "unpooled-release-lookups",
+      "role": "fix",
+      "title": "Duplicate lookups during cache release",
+      "summary": "A Reverse compile no longer segfaults where the release of a cache the pool does not take reaches what it was looked up from on two paths: each lookup only that release used is erased once.",
+      "repairs": [
+        {
+          "id": "unpooled_release_lookups",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "992cedef3f7e03b5d3e644624a2f0b7fc4f1c452",
+          "8ffe2a0a71c177a52d8b24669cda6de40e6a5483"
+        ],
+        "commits": [],
+        "why_together": "Use the original Julia changes and regression together. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "allocation-like-deallocators",
+      "role": "fix",
+      "title": "Custom deallocators in the clang and opt plugins",
+      "summary": "The clang and opt plugins use a registered allocator’s matching deallocator for shadow storage. The registration also identifies which argument holds the block to release.",
+      "repairs": [
+        {
+          "id": "allocation_like_deallocators",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "d88ac04d24c6139fff281bfc59281c88850873e5"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme f413cd6f",
+          "repo": "nsiccha/Enzyme",
+          "sha": "f413cd6f70f284f64664c1cdeeaf758770d08798",
+          "build": "f413cd6f70f284f64664c1cdeeaf758770d08798",
+          "why": "Free a program's own allocations with its registered deallocator."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "integer-sign-mask-fabs",
+      "role": "fix",
+      "title": "Floating-point absolute value implemented with an integer sign mask",
+      "summary": "An integer and that clears only the sign bit of a float whose result is used as that float (x & 0x7FFFFFFFFFFFFFFF on a double's bits, scalar or a splat vector, as Eigen's packet abs computes it) types its other operand as that float and is differentiated as fabs in Reverse and Forward, instead of stopping with cannot handle unknown binary operator.",
+      "repairs": [
+        {
+          "id": "integer_sign_mask_fabs",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "66a0ae1594fe5c1a48c38d5031723d6a40bae69b"
+        ],
+        "commits": [],
+        "why_together": "The same native commit also changes rematerialization of per-iteration stack objects for Eigen. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme a3d684b9",
+          "repo": "nsiccha/Enzyme",
+          "sha": "a3d684b9f194e9b32b68ad8b28ab76d9482d4bc7",
+          "build": "a3d684b9f194e9b32b68ad8b28ab76d9482d4bc7",
+          "why": "Static Reverse through Eigen's LLT: sign-mask fabs, untyped zero stores, upstream #3969/#3970."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "per-iteration-block-rematerialization",
+      "role": "fix",
+      "title": "Replaying zero stores to per-iteration stack objects",
+      "summary": "For per-iteration stack objects such as Eigen blocks, the reverse pass must replay zero stores into the shadow. Split reverse must also retain the stores and the object wherever replay reads them.",
+      "repairs": [
+        {
+          "id": "per_iteration_block_rematerialization",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "66a0ae1594fe5c1a48c38d5031723d6a40bae69b"
+        ],
+        "commits": [],
+        "why_together": "The same native commit also handles the floating-point sign mask used in Eigen. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme a3d684b9",
+          "repo": "nsiccha/Enzyme",
+          "sha": "a3d684b9f194e9b32b68ad8b28ab76d9482d4bc7",
+          "build": "a3d684b9f194e9b32b68ad8b28ab76d9482d4bc7",
+          "why": "Static Reverse through Eigen's LLT: sign-mask fabs, untyped zero stores, upstream #3969/#3970."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "view-data-reread",
+      "role": "fix",
+      "title": "Reverse reads through a constant view",
+      "summary": "The C and C++ plugins can reread array data through a pointer loaded from an argument when the compiler proves later stores cannot reach that data. This avoids saving a copy for the reverse pass.",
+      "repairs": [
+        {
+          "id": "view_data_reread",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "33c7f64edcadc0cf3ace6309ef12093382d258d3"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 11a802b5",
+          "repo": "nsiccha/Enzyme",
+          "sha": "11a802b545adae3fcda3dffe82aa1a12bbec1aff",
+          "build": "11a802b545adae3fcda3dffe82aa1a12bbec1aff",
+          "why": "Reload what a function read through a pointer when no later write can reach it."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "guarded-induction-offsets",
+      "role": "fix",
+      "title": "Pointer offsets guarded by loop conditions",
+      "summary": "Type analysis types an address computed from a loop index at an index value the branches guarding the address allow, so static Reverse through the clang or opt plugin of C or C++ that reads an element only past a loop's first iteration, in an array stored behind a header in the same allocation, no longer stops with Illegal updateAnalysis.",
+      "repairs": [
+        {
+          "id": "guarded_induction_offsets",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "2c542c5e1450a10415169c48c7991d97adf51cbd"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 2011d7dd",
+          "repo": "nsiccha/Enzyme",
+          "sha": "2011d7dd001c96689333df2377299e7df32a4382",
+          "build": "2011d7dd001c96689333df2377299e7df32a4382",
+          "why": "Type a guarded getelementptr from an index value its guard allows."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "splat-iterables",
+      "role": "fix",
+      "title": "Collecting generators before a differentiated splat",
+      "summary": "A splat of a generator, or of another iterable without an index such as Iterators.map, zip or filter, is differentiated by first collecting it in a differentiated call, instead of raising a MethodError for getindex or, for a generator whose closure captures only arrays, returning a zero Reverse gradient.",
+      "repairs": [
+        {
+          "id": "splat_iterables",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "0842bb84a7289571d714d13ca2b39561cd4a30cb"
+        ],
+        "commits": [],
+        "why_together": "The Julia change includes the regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "merged-tracked-tapes",
+      "role": "fix",
+      "title": "Pool tags for merged tape allocations",
+      "summary": "Reverse keeps taking from the pool a cache of Julia references whose allocation LLVM copied for each path into it and merged again, which had lost libEnzyme's cache tag.",
+      "repairs": [
+        {
+          "id": "merged_tracked_tapes",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "47aa5dfbc21bb32995e2667d2d028c5cef1068c7"
+        ],
+        "commits": [],
+        "why_together": "The Julia change includes the regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "logbeta-mixed-type-partials",
+      "role": "fix",
+      "title": "Scalar log-beta partials for mixed argument types",
+      "summary": "Forward over Reverse through logbeta or logabsbeta with an integer or mixed-precision argument, such as logbeta(x, n::Int) in a negative binomial log density, no longer raises IllegalTypeAnalysisException: the rule's scalar partials have one concrete type.",
+      "repairs": [
+        {
+          "id": "logbeta_mixed_type_partials",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "94625cb27a065669e20af76fd220ab2611a9cb9c"
+        ],
+        "commits": [],
+        "why_together": "The original scalar partials are in logbeta-partials. This follow-up promotes the two partials to a common type. The older standalone branch for the original rule excludes this follow-up. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "logbeta-partials"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "view-data-reread-sret",
+      "role": "fix",
+      "title": "View reads across calls returning arrays through storage",
+      "summary": "On 32-bit targets, a later call may return a new array through a stack slot. Writes to that array need not force a saved copy of unrelated array data read earlier.",
+      "repairs": [
+        {
+          "id": "view_data_reread_sret",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "6bf0a389efabd21eb9e37ce9f2fe12b61083cc0f"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "view-data-reread"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme 11a802b5",
+          "repo": "nsiccha/Enzyme",
+          "sha": "11a802b545adae3fcda3dffe82aa1a12bbec1aff",
+          "build": "528cc75eab79e6e921e494dc0f886ebbde19f94b",
+          "why": "Reload what a function read through a pointer when no later write can reach it."
+        },
+        {
+          "name": "libEnzyme 528cc75e",
+          "repo": "nsiccha/Enzyme",
+          "sha": "528cc75eab79e6e921e494dc0f886ebbde19f94b",
+          "build": "528cc75eab79e6e921e494dc0f886ebbde19f94b",
+          "why": "Count an array a later call returns through a stack slot as new memory."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "splat-overwritten-arguments",
+      "role": "fix",
+      "title": "Reverse splats after mutation of the input array",
+      "summary": "If a call or its caller overwrites a splatted array, rereading the array during the reverse pass can silently give a zero gradient. The rule saves the original operands and tracks mutation separately for each argument.",
+      "repairs": [
+        {
+          "id": "splat_overwritten_arguments",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "b865352620418337aa031c781ef7c6e7a0ad5aa0",
+          "7a2debdab7fddf659effe4336f246157d3eba1c6",
+          "e475513e02073d37807f3cb4b45711eb2b2f4e31"
+        ],
+        "commits": [],
+        "why_together": "Use the original Julia changes and regression together. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/splat_overwritten.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 21 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/splat_overwritten.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 21 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/splat_overwritten.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 21 passed. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "field-gep-extent",
+      "role": "fix",
+      "title": "Type analysis of fields in large records",
+      "summary": "Type analysis gives a getelementptr into an object whose explicit type layout runs past 500 bytes only the bytes its loads, stores and memory copies reach, so the first Reverse gradient of a function whose argument is a large tuple or struct passed by value, which Enzyme copies into a stack slot one field at a time, no longer grows to tens of gigabytes while it compiles.",
+      "repairs": [
+        {
+          "id": "field_gep_extent",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "f5bebd403923d7ad6af91f5073bc7ff0919c44c0"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 84ead717",
+          "repo": "nsiccha/Enzyme",
+          "sha": "84ead717805bda468d3e97206e9259a044b59a28",
+          "build": "84ead717805bda468d3e97206e9259a044b59a28",
+          "why": "Bound a field GEP's type tree by what its uses reach in a large explicit layout."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "boxed-array-elements",
+      "role": "fix",
+      "title": "Mixed boxed array elements on Julia 1.10",
+      "summary": "On Julia 1.10, mixed floating-point arrays can contain boxes with different layouts. Type analysis now keeps their layouts distinct, so a dynamically collected generator can be differentiated without aborting.",
+      "repairs": [
+        {
+          "id": "boxed_array_elements",
+          "covers": [
+            "implementation",
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "dd00aba5d543d7901401bcda274ebfcfb7fb7a58",
+          "03fec8aec1fd66d223aba43d13bfb38b73ae1637"
+        ],
+        "commits": [],
+        "why_together": "The first change handles boxed elements with multiple layouts. The second restores ordinary collect for splatted generators. The listed native build supplies the compiler side of the change. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "splat-iterables"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme c423e860",
+          "repo": "nsiccha/Enzyme",
+          "sha": "c423e860eed0bc541955463fc6ded3b81cd82660",
+          "build": "c423e860eed0bc541955463fc6ded3b81cd82660",
+          "why": "Respect distinct Julia box layouts in type analysis."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "symv-active-alpha",
+      "role": "fix",
+      "title": "Active scale factors in symmetric matrix-vector products",
+      "summary": "For y = alpha * S * x with a real symmetric matrix S, the reverse BLAS rule gives dot(dy, S * x) for the scale derivative. The old rule could fail during compilation on Julia 1.10, 1.12 and 1.13.",
+      "repairs": [
+        {
+          "id": "symv_active_alpha",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "26ecb926126ca5fac260a2dda939c9691b35f689",
+          "68a237dc18c12e086b575e4426cb6c620b925c74"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "symv-diagonal-adjoint"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme 4671688b",
+          "repo": "nsiccha/Enzyme",
+          "sha": "4671688b115962b8c9ffdad5576344f0663eab0e",
+          "build": "96c870b15b6260cd7f859df5920c353dc10b75b5",
+          "why": "Give the diagonal of A its adjoint in the reverse rule of symv."
+        },
+        {
+          "name": "libEnzyme 96c870b1",
+          "repo": "nsiccha/Enzyme",
+          "sha": "96c870b15b6260cd7f859df5920c353dc10b75b5",
+          "build": "96c870b15b6260cd7f859df5920c353dc10b75b5",
+          "why": "Pass uplo to the symv call in the reverse rule of symv's alpha."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "const-origin-pointer-writes",
+      "role": "fix",
+      "title": "Writes through pointers beside disjoint Const arguments",
+      "summary": "When Const arguments are disjoint, the compiler can reread their data across writes through other pointers. The check follows the actual reads and retains copies where a returned array could expose shared storage.",
+      "repairs": [
+        {
+          "id": "const_origin_pointer_writes",
+          "covers": [
+            "implementation",
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "58d7c7c4ebab35e031cb134fa2e51f8d83e58062",
+          "db73b4c4879f8811061d9bcf942609f37c3489d4",
+          "5b240e3b5ba4860ca5b99ffd277c152a24ec1d78",
+          "fb2165c11dff7174add1aac4dcb5f934f0f2ddf6",
+          "142d33344714b2bada660f942ba9774e053dfce2",
+          "68e46cacdc9ecfb22089ba6f93a43587406c602f",
+          "480ced79f588295a32896bc529022c290b67e193",
+          "16d11cb21cbb0700e894537af5f3b95777bb623f",
+          "c9025957f484e2856669454085a5e41face12d9c",
+          "7d44abd7f1f21a37d50165f3dfbcdc31f36e085d",
+          "3204cde5e861b1199849b659c345b11f21a8de44"
+        ],
+        "commits": [],
+        "why_together": "Pair the Julia read plan and mixed-activity walk with the native checks for pointer writes and array storage exposed by returned values. Commit 7d44abd7 also handles fresh Memory values. The listed native build supplies the compiler side of the change. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "const-origin-writes"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme f50f62ed",
+          "repo": "nsiccha/Enzyme",
+          "sha": "f50f62edeebce6af74d3786cc8d1b525d2c62e92",
+          "build": "9c334988af4c242298c9182553ee98eea1463f09",
+          "why": "Apply the Const-origin write rule only where the caller checks aliasing."
+        },
+        {
+          "name": "libEnzyme 5eeff5f1",
+          "repo": "nsiccha/Enzyme",
+          "sha": "5eeff5f19cf5787491016dafa79cd1f7cf7837ee",
+          "build": "9c334988af4c242298c9182553ee98eea1463f09",
+          "why": "Count any write through a differentiable pointer as missing Const-origin memory."
+        },
+        {
+          "name": "libEnzyme f28c5382",
+          "repo": "nsiccha/Enzyme",
+          "sha": "f28c5382dc1cf6a06eaac8536dbcf6991b294813",
+          "build": "9c334988af4c242298c9182553ee98eea1463f09",
+          "why": "Count a pointer read back from a stack slot field as of constant origin."
+        },
+        {
+          "name": "libEnzyme 72bcb3a5",
+          "repo": "nsiccha/Enzyme",
+          "sha": "72bcb3a5b8a3fdcd5766158110774eb37ac03b8e",
+          "build": "9c334988af4c242298c9182553ee98eea1463f09",
+          "why": "Take a recursive call as writing what its caller writes in an owned-writes query."
+        },
+        {
+          "name": "libEnzyme 446b7372",
+          "repo": "nsiccha/Enzyme",
+          "sha": "446b7372845a84cd576d0be5cd3bdcfd19d7b7e1",
+          "build": "9c334988af4c242298c9182553ee98eea1463f09",
+          "why": "Take an allocation where branches join as new to the calls in them."
+        },
+        {
+          "name": "libEnzyme 9c334988",
+          "repo": "nsiccha/Enzyme",
+          "sha": "9c334988af4c242298c9182553ee98eea1463f09",
+          "build": "9c334988af4c242298c9182553ee98eea1463f09",
+          "why": "Keep caching what a call read through storage a returned array may expose."
+        }
+      ],
+      "validation": [
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/const_origin_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 168 passed. Excluded lines 229–257 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.10.12",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 76 passed."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.12.7",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 74 passed, 2 broken."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.13.4",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 74 passed, 2 broken."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.10.12",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/typed_later_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 16 passed."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.12.7",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/typed_later_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 16 passed."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.13.4",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/typed_later_writes.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 16 passed."
+        }
+      ]
+    },
+    {
+      "id": "byval-view-reread",
+      "role": "fix",
+      "title": "Reverse reads through a view passed by value",
+      "summary": "A C or C++ function may read a constant array through a view passed by value. When the copy is read-only and its address cannot escape, the reverse pass can reuse the data without saving another copy.",
+      "repairs": [
+        {
+          "id": "byval_view_reread",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "4b98edfb5c71306d874a4d3309dcfc5ebf478a46"
+        ],
+        "commits": [],
+        "why_together": "The final native commit also handles loads with alias tags. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "view-data-reread"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme 11a802b5",
+          "repo": "nsiccha/Enzyme",
+          "sha": "11a802b545adae3fcda3dffe82aa1a12bbec1aff",
+          "build": "31b523ad1b21a941efe8423a94e1276d4c2c8d7d",
+          "why": "Reload what a function read through a pointer when no later write can reach it."
+        },
+        {
+          "name": "libEnzyme 31b523ad",
+          "repo": "nsiccha/Enzyme",
+          "sha": "31b523ad1b21a941efe8423a94e1276d4c2c8d7d",
+          "build": "31b523ad1b21a941efe8423a94e1276d4c2c8d7d",
+          "why": "Reread arrays read through a read-only byval view or with tags a later store cannot alias."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "tagged-argument-reread",
+      "role": "fix",
+      "title": "Alias tags on later stores and reverse reads",
+      "summary": "In C and C++, type-based alias tags can prove that a later store cannot reach the numbers read through a pointer argument. The reverse pass can then reread those numbers.",
+      "repairs": [
+        {
+          "id": "tagged_argument_reread",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "4b98edfb5c71306d874a4d3309dcfc5ebf478a46"
+        ],
+        "commits": [],
+        "why_together": "The final native commit also handles views passed by value. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "view-data-reread"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme 11a802b5",
+          "repo": "nsiccha/Enzyme",
+          "sha": "11a802b545adae3fcda3dffe82aa1a12bbec1aff",
+          "build": "31b523ad1b21a941efe8423a94e1276d4c2c8d7d",
+          "why": "Reload what a function read through a pointer when no later write can reach it."
+        },
+        {
+          "name": "libEnzyme 31b523ad",
+          "repo": "nsiccha/Enzyme",
+          "sha": "31b523ad1b21a941efe8423a94e1276d4c2c8d7d",
+          "build": "31b523ad1b21a941efe8423a94e1276d4c2c8d7d",
+          "why": "Reread arrays read through a read-only byval view or with tags a later store cannot alias."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "boxed-array-read-julia110",
+      "role": "fix",
+      "title": "Reading boxed immutable elements on Julia 1.10",
+      "summary": "Julia 1.10 needs a boxed array read when an immutable element lives behind a pointer. Using jl_arrayref lets reverse mode accumulate the element adjoint.",
+      "repairs": [
+        {
+          "id": "boxed_array_read_julia110",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "deb074812b7a4772afab434db9f536aa106aa699"
+        ],
+        "commits": [],
+        "why_together": "The Julia change includes the regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "splat-svec-element-shadows",
+      "role": "fix",
+      "title": "Element shadows for splatted tuples on Julia 1.12 and later",
+      "summary": "On Julia 1.12 and later, Reverse through a run-time splat of a tuple whose elements hold a float and an array, beside an array (f(ts..., us...)), gives the gradient instead of raising MethodError setindex!(::Core.SimpleVector, ...): the reverse pass leaves an element's shadow box in place where the container holds it, as the Core.SimpleVector Julia passes for the tuple does.",
+      "repairs": [
+        {
+          "id": "splat_svec_element_shadows",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "1d6d6123bc2bd4ca718b94dbd3ee31d50c475030",
+          "0abd7d850a6e4e3d7303c4f084319df113e75672"
+        ],
+        "commits": [],
+        "why_together": "The regression for mixed collections also exercises union returns. Boxed array reads on Julia 1.10 have a separate repair. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "splat-union-return-shadow",
+      "role": "fix",
+      "title": "Splat rules with a small union return type",
+      "summary": "A dynamic call or splat can return a small union containing a floating-point value. The union rewrite accepts the reference box already returned by the runtime rule.",
+      "repairs": [
+        {
+          "id": "splat_union_return_shadow",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "cf1c9e66ffeb25f63aed17c45c81b038b9ee8cb7",
+          "0abd7d850a6e4e3d7303c4f084319df113e75672"
+        ],
+        "commits": [],
+        "why_together": "The regression for mixed collections is shared with the separate tuple element shadow repair. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": []
+    },
+    {
+      "id": "caller-pool-32bit",
+      "role": "fix",
+      "title": "Caller-owned pools on 32-bit targets",
+      "summary": "The allocation pool passed in by a caller uses the target’s pointer width for sizes and offsets, including on wasm32.",
+      "repairs": [
+        {
+          "id": "caller_pool_32bit",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "c9e40eb96fb913e810fd3cfc821bdea06ebe1ec5"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "portable-pool-allocations"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme e1fb0f5d",
+          "repo": "nsiccha/Enzyme",
+          "sha": "e1fb0f5db54d9650b382a0f6856ffe48be4b7d80",
+          "build": "9dcddc174710568d70fc65d9d7668ac60137795b",
+          "why": "Take a derivative's own memory from a retained per-thread pool."
+        },
+        {
+          "name": "libEnzyme 58f5a678",
+          "repo": "nsiccha/Enzyme",
+          "sha": "58f5a6782702462027271d32b5882a34edceca1d",
+          "build": "9dcddc174710568d70fc65d9d7668ac60137795b",
+          "why": "Pool a derivative's own memory in a pool the caller owns, on any target."
+        },
+        {
+          "name": "libEnzyme 9dcddc17",
+          "repo": "nsiccha/Enzyme",
+          "sha": "9dcddc174710568d70fc65d9d7668ac60137795b",
+          "build": "9dcddc174710568d70fc65d9d7668ac60137795b",
+          "why": "Support caller-owned allocation pools on 32-bit targets."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "gep-offset-conflicts",
+      "role": "fix",
+      "title": "Conflicts between pointer offsets during type analysis",
+      "summary": "Conflicting layouts for a pointer offset used to abort the process during type analysis. The compiler passes the conflict to the analysis update so it can retry.",
+      "repairs": [
+        {
+          "id": "gep_offset_conflicts",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "2813bd9cf69378b2a7b2746d1a1f3657fa2a3ea0"
+        ],
+        "commits": [],
+        "why_together": "The regression also uses the memory-query retry in 8d0630fb. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "mixed-layout-pointer-fields"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme 8d0630fb",
+          "repo": "nsiccha/Enzyme",
+          "sha": "8d0630fbf107f5861e0a8b5b67fcbe27b6af9913",
+          "build": "67292cb8ffc9d720016e3a71ea35890855a74f12",
+          "why": "Answer a type conflict again with memory keeping only byte kinds."
+        },
+        {
+          "name": "libEnzyme 67292cb8",
+          "repo": "nsiccha/Enzyme",
+          "sha": "67292cb8ffc9d720016e3a71ea35890855a74f12",
+          "build": "67292cb8ffc9d720016e3a71ea35890855a74f12",
+          "why": "Hand conflicting GEP offset layouts to updateAnalysis instead of aborting."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "constant-rule-arguments",
+      "role": "fix",
+      "title": "Constant immutable arguments of custom rules",
+      "summary": "A custom rule must receive an immutable containing constant arrays as Const even when its enclosing tuple also holds active arrays. This includes the sparse matrix in a multiplication rule.",
+      "repairs": [
+        {
+          "id": "constant_rule_arguments",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "af97818719bbc2ac8efbc776d1e18ed151b1bb5f",
+          "e0bf518c48ae19e86a9a576f5cbb0d89e80d4c78"
+        ],
+        "commits": [],
+        "why_together": "Use the original Julia changes and regression together. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 28 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 28 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 19 passed, 1 broken. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 19 passed, 1 broken. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 19 passed, 1 broken. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 19 passed, 1 broken. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "sparse-mul-stored-entries",
+      "role": "fix",
+      "title": "Stored entries in sparse matrix multiplication adjoints",
+      "summary": "Reverse of mul! with a Duplicated sparse matrix (a SparseMatrixCSC or a column view of one) accumulates the matrix derivative in one walk over its stored entries, allocating nothing, instead of findnz and a sparse getindex/setindex! per entry. A Duplicated column view no longer raises a MethodError.",
+      "repairs": [
+        {
+          "id": "sparse_mul_stored_entries",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "12efb0076ac489501592fdcc8f19aa63f9e72182",
+          "e7dd3a2c4c7fdeab6511531096901305f50258cb"
+        ],
+        "commits": [],
+        "why_together": "The first change accumulates the sparse matrix adjoint in place. The second covers views of stored entries. The full Julia group applies on 1c23303b without conflicts. It has no isolated runtime result."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/rules/internal_rules/sparsearrays_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 5786 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/rules/internal_rules/sparsearrays_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 5786 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/rules/internal_rules/sparsearrays_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 5786 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/rules/internal_rules/sparsearrays_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 5786 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/rules/internal_rules/sparsearrays_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 5786 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/rules/internal_rules/sparsearrays_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 5786 passed. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "undefined-shadow-sret",
+      "role": "fix",
+      "title": "Deferred shadows of record return buffers",
+      "summary": "Reverse mode survives a non-inlined function in a loop that calls a function returning an array and an active number, such as Tuple{Vector{Float64}, Float64}: the buffer of that record, whose shadow libEnzyme creates only in the reverse pass, is no longer copied in and back through nothing around the augmented call, whose write barrier crashed with a segmentation fault.",
+      "repairs": [
+        {
+          "id": "undefined_shadow_sret",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "cbba32321f016fd5a4454a718bae09b00d2055ac"
+        ],
+        "commits": [],
+        "why_together": "The Julia change includes the regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/undefined_shadow_sret.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 16 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/undefined_shadow_sret.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 16 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/undefined_shadow_sret.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 16 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/undefined_shadow_sret.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 16 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/undefined_shadow_sret.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 16 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/undefined_shadow_sret.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 16 passed. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "array-grow-storage-adjoints",
+      "role": "fix",
+      "title": "Retaining vector adjoints after a resize on Julia 1.10",
+      "summary": "Julia 1.10: Reverse, combined or split, through push!, append! or sizehint! that moves a vector to new storage keeps the adjoints of its retained elements.",
+      "repairs": [
+        {
+          "id": "array_grow_storage_adjoints",
+          "covers": [
+            "implementation",
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "b00b15ddaa95a5781b290c8fa3dc8d63ad0dd0a3",
+          "25f0be6d5ded2263acfb86f0722542e3f9c41bca",
+          "463df8743cbd6dbb21d06849e752437a22005254"
+        ],
+        "commits": [],
+        "why_together": "Keep the resize rule and the native repair for split reverse storage together. The regression marks separate defects on Julia 1.11 and later. The listed native build supplies the compiler side of the change. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 6029aad9",
+          "repo": "nsiccha/Enzyme",
+          "sha": "6029aad961b1bbdeb228c3e042240f5d719bc336",
+          "build": "6029aad961b1bbdeb228c3e042240f5d719bc336",
+          "why": "Keep a Julia array's shadow address across a later resize in split mode."
+        }
+      ],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 182 passed. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 182 passed. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 161 passed, 19 broken. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 161 passed, 19 broken. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 153 passed, 19 broken. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 153 passed, 19 broken. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "immutable-argument-cache",
+      "role": "fix",
+      "title": "Reused caller storage for immutable arguments",
+      "summary": "Reverse preserves immutable values passed to a callee when the caller reuses their storage: Julia's function-local jtbaa_const tag cannot prove disjointness from later caller writes.",
+      "repairs": [
+        {
+          "id": "immutable_argument_cache",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "4d6ab1a1f82fb1a2a506eeeecdaf446b6735b82d",
+          "0eccac78939051b6cf0aad22a396da5e91539f71"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme f54bb665",
+          "repo": "nsiccha/Enzyme",
+          "sha": "f54bb665072b327928cd7378821a1c93b547fbed",
+          "build": "f54bb665072b327928cd7378821a1c93b547fbed",
+          "why": "Keep Julia immutable argument reads cached across caller writes."
+        }
+      ],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/function_local_read_tags.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 18 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/function_local_read_tags.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 18 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/function_local_read_tags.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 18 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/function_local_read_tags.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 18 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/function_local_read_tags.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 18 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/function_local_read_tags.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 18 passed. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "constant-rule-split-arguments",
+      "role": "fix",
+      "title": "Custom rules for constants split into data and GC roots",
+      "summary": "If Julia separates an immutable argument from its GC roots, the custom rule still needs its Const annotation. On Julia 1.13 a sparse matrix could supply its own shadow arrays, corrupting both the matrix and the gradient.",
+      "repairs": [
+        {
+          "id": "constant_rule_split_arguments",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "1d84f3dadde8382dd11aad04bede884fc6dc8220",
+          "4c697139789dbfdb332ade40288e7f0ef52db7ec"
+        ],
+        "commits": [],
+        "why_together": "The earlier rule covers an inline immutable. This extension also handles arguments lowered to separate data and GC roots. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "constant-rule-arguments"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 28 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 28 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 19 passed, 1 broken. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 19 passed, 1 broken. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 19 passed, 1 broken. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 19 passed, 1 broken. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "deferred-type-conflicts",
+      "role": "fix",
+      "title": "Deferred conflicts during type lookup",
+      "summary": "After the analysis defers a conflict, memory operations must stop following the disputed pointer until the retry. This avoids an assertion during lookup and allows a persistent conflict to be reported.",
+      "repairs": [
+        {
+          "id": "deferred_type_conflicts",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "b931373f506ad02fc94dd61631f6bc6042bd0988"
+        ],
+        "commits": [],
+        "why_together": "Check the memory-query retry path in 8d0630fb when isolating the type conflict. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "mixed-layout-pointer-fields"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme 8d0630fb",
+          "repo": "nsiccha/Enzyme",
+          "sha": "8d0630fbf107f5861e0a8b5b67fcbe27b6af9913",
+          "build": "53a4fcd81ca376541eefbefbdab3ee4e3a13fd47",
+          "why": "Answer a type conflict again with memory keeping only byte kinds."
+        },
+        {
+          "name": "libEnzyme 53a4fcd8",
+          "repo": "nsiccha/Enzyme",
+          "sha": "53a4fcd81ca376541eefbefbdab3ee4e3a13fd47",
+          "build": "53a4fcd81ca376541eefbefbdab3ee4e3a13fd47",
+          "why": "Stop reading through an address after a type conflict is deferred."
+        }
+      ],
+      "validation": []
+    },
+    {
+      "id": "reverse-phi-anything-bytes",
+      "role": "fix",
+      "title": "Unclassified bytes in the reverse pass of a phi node",
+      "summary": "The reverse pass of a phi whose type leaves some bytes Anything (a constant beside typed fields, such as the literal start of the inner range a flattened comprehension's collect carries from one outer step to the next, or a C/C++ record's tag read with its padding) counts those bytes as no float, so Reverse no longer stops with Cannot deduce type of phi.",
+      "repairs": [
+        {
+          "id": "reverse_phi_anything_bytes",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "502c7c3c62ab9a535c24cead6f0278fc3963d229"
+        ],
+        "commits": [],
+        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group applies on 1c23303b after excluding changelog conflicts. It has no isolated runtime result."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 36e4c343",
+          "repo": "nsiccha/Enzyme",
+          "sha": "36e4c343459c71e612bac89c759b1e91bc26bd79",
+          "build": "36e4c343459c71e612bac89c759b1e91bc26bd79",
+          "why": "Reverse phi: a byte typed Anything holds no float."
+        }
+      ],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/flatten_collect.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 15 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/flatten_collect.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 15 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/flatten_collect.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 15 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/flatten_collect.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 15 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/flatten_collect.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 15 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/flatten_collect.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 15 passed. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "array-grow-dispatch-free",
+      "role": "fix",
+      "title": "Runtime dispatch during vector growth on Julia 1.10",
+      "summary": "Julia 1.10: a Reverse derivative through push! or append! of a vector, also in a loop, neither dispatches at run time nor boxes for the grow: a vector of non-bits elements calls no grow-storage helper, one of a known bits element type calls them compiled for it.",
+      "repairs": [
+        {
+          "id": "array_grow_dispatch_free",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "ddf74d0306457fbaaaa27835781f69b90e57f917",
+          "fdca8843cda23021b149e4e534411b4ad8cac197"
+        ],
+        "commits": [],
+        "why_together": "Apply the storage repair first. The numerical subset of its tests can run independently of the fork’s dispatch checker. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "array-grow-storage-adjoints"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 182 passed. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 182 passed. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 161 passed, 19 broken. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 161 passed, 19 broken. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 153 passed, 19 broken. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on cba2113d. 153 passed, 19 broken. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "array-grow-forward-over-reverse",
+      "role": "fix",
+      "title": "Forward over reverse mode through vector growth on Julia 1.10",
+      "summary": "Julia 1.10: Forward over Reverse (a Hessian-vector product) through push! or append! of a vector, combined or split, at batch widths 1 and 2: each tangent vector moves with its derivative vector, and a split-mode derivative data pointer read before the grow is rebuilt for each tangent.",
+      "repairs": [
+        {
+          "id": "array_grow_forward_over_reverse",
+          "covers": [
+            "implementation",
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "541a39ccb1cc5bad1757eb6602312c3e606baf36",
+          "912aee88d456ed587b5dde2bfdde58ffc5bcc743"
+        ],
+        "commits": [],
+        "why_together": "This extends the first-order storage repair to tangents of the resized shadow. Its runtime behavior needs a separate nested-derivative comparison. The listed native build supplies the compiler side of the change. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "array-grow-storage-adjoints"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme 80686675",
+          "repo": "nsiccha/Enzyme",
+          "sha": "80686675b459439312697e140c94f3286cb2def0",
+          "build": "80686675b459439312697e140c94f3286cb2def0",
+          "why": "Rebuild a resized Julia array's split-mode shadow address by a cast."
+        }
+      ],
+      "validation": [
+        {
+          "base": "d294615ea9148717a724e1113ee70e1e4f8c6c0c",
+          "result": "not-run",
+          "tests": [
+            "test/array_grow_storage.jl",
+            "test/forward_over_reverse_tape.jl",
+            "test/nested_unalias_view.jl",
+            "test/nested_tape_activity.jl"
+          ],
+          "detail": "Nested derivatives are outside the first-order comparison."
+        }
+      ]
+    },
+    {
+      "id": "source-loaded-const-reads",
+      "role": "fix",
+      "title": "Const field reads when loading Enzyme from source",
+      "summary": "With Enzyme loaded from source, the disjointness check can follow planned reads of fields in Const arguments.",
+      "repairs": [
+        {
+          "id": "source_loaded_const_reads",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "1f133fd5e3351accd8d89f31addebf12e431e9d9"
+        ],
+        "commits": [],
+        "why_together": "Define isghostty before generating the read-plan field walkers. Source loading exposes the ordering requirement. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "const-origin-pointer-writes"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "c3689b14d83ca00b15dafc752a5fec737f47fe1b",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/source_loaded.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on c3689b14. 17 passed. Excluded lines 147–153, 172–172 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "c3689b14d83ca00b15dafc752a5fec737f47fe1b",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/source_loaded.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on c3689b14. 17 passed. Excluded lines 147–153, 172–172 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "c3689b14d83ca00b15dafc752a5fec737f47fe1b",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/source_loaded.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on c3689b14. 17 passed. Excluded lines 147–153, 172–172 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "c3689b14d83ca00b15dafc752a5fec737f47fe1b",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/source_loaded.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on c3689b14. 17 passed. Excluded lines 147–153, 172–172 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "c3689b14d83ca00b15dafc752a5fec737f47fe1b",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/source_loaded.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on c3689b14. 17 passed. Excluded lines 147–153, 172–172 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "c3689b14d83ca00b15dafc752a5fec737f47fe1b",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/source_loaded.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on c3689b14. 17 passed. Excluded lines 147–153, 172–172 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/source_loaded.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 17 passed. Excluded lines 147–153, 172–172 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/source_loaded.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 17 passed. Excluded lines 147–153, 172–172 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/source_loaded.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 17 passed. Excluded lines 147–153, 172–172 for first-order scope. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "imported-thunk-linkage",
+      "role": "fix",
+      "title": "Imported derivative entries shared by multiple rule bodies",
+      "summary": "A derivative that emits two bodies of a custom rule whose partials come from a nested autodiff call, such as logbeta called with two activities (b > 8), links: the nested derivative's imported entry stays visible until every module is linked, instead of failing with JIT session error: Symbols not found: [ fwddiffe2julia_..._wrap_... ].",
+      "repairs": [
+        {
+          "id": "imported_thunk_linkage",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "f5d436153f5090463774ec386de9b8e5afb0129f"
+        ],
+        "commits": [],
+        "why_together": "The imported entry must stay externally visible until linking ends. The nested thunk regression travels with the change. The separate log-beta integration test requires the scalar rules. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/rule_nested_thunk.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 8 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/rule_nested_thunk.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 8 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/rule_nested_thunk.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 8 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/rule_nested_thunk.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 8 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/rule_nested_thunk.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 8 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/rule_nested_thunk.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 8 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/ext/logbeta.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "const-storage-error",
+      "role": "fix",
+      "title": "Diagnostics for differentiated values stored in Const buffers",
+      "summary": "Diagnose a Const buffer used to store and read differentiated values at a mixed-activity site.",
+      "repairs": [
+        {
+          "id": "const_storage_error",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "4bdc328325682ffc4beea4d13719eb29573f5bfc",
+          "4d58d3f9293d26c2dbb074a019fbe59c59435fc7",
+          "4fffc63c00068dbdd498a748a734f209c7aeca79"
+        ],
+        "commits": [],
+        "why_together": "The follow-ups handle BLAS write-only outputs, bounds checks and LLVM array element types. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [
+        "const-origin-pointer-writes"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/const_temporary_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 75 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/const_temporary_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 75 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/const_temporary_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 75 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/const_temporary_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 75 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/const_temporary_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 75 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "6b3ce28d9d34913fb419bf891e6d5d64dbc28be6",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/const_temporary_storage.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 6b3ce28d. 75 passed. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "allocating-runtime-safepoints",
+      "role": "fix",
+      "title": "GC safepoints in allocating Julia runtime calls",
+      "summary": "Reverse gradients that read a field by a name known only at run time stay memory-safe: calls of runtime functions that box the field keep the effects of a GC safepoint.",
+      "repairs": [
+        {
+          "id": "allocating_runtime_safepoints",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "3457f87dd80cbf8c7257460486fc9536d7b93bcb"
+        ],
+        "commits": [],
+        "why_together": "Keep the allocating calls visible to the GC lowering pass even when earlier optimization inferred attributes that can suppress safepoints. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "698fa9bad27b61c31547dc390fab0016b3d470fc",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/gc_safepoints.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 698fa9ba. 33 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "698fa9bad27b61c31547dc390fab0016b3d470fc",
+          "julia": "1.10.12",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/gc_safepoints.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 698fa9ba. 33 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "698fa9bad27b61c31547dc390fab0016b3d470fc",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/gc_safepoints.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 698fa9ba. 35 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "698fa9bad27b61c31547dc390fab0016b3d470fc",
+          "julia": "1.12.7",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/gc_safepoints.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 698fa9ba. 39 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "698fa9bad27b61c31547dc390fab0016b3d470fc",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "default",
+          "tests": [
+            "test/gc_safepoints.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 698fa9ba. 30 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "698fa9bad27b61c31547dc390fab0016b3d470fc",
+          "julia": "1.13.4",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "bounds": "forced",
+          "tests": [
+            "test/gc_safepoints.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on 698fa9ba. 30 passed. Historical result on the earlier branch with this test input."
+        }
+      ]
+    },
+    {
+      "id": "exited-dynamic-loop-limit",
+      "role": "fix",
+      "title": "Trip counts after exiting nested loops in recursive quicksort",
+      "summary": "Recursive quicksort can crash or produce an incorrect gradient when the reverse pass reads an uninitialized loop counter. The compiler now reads an exited loop’s trip count at its enclosing loop’s last iteration, including when the partition is inactive.",
+      "repairs": [
+        {
+          "id": "exited_dynamic_loop_limit",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "482cea7ef342a17c286d5ce47a74c745a9df23bd"
+        ],
+        "commits": [],
+        "why_together": "The first native change retrieves an exited loop’s count at the final parent iteration. The second covers inactive partitions. The Julia commit registers the combination and exercises recursive quicksort. The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 649ab28b",
+          "repo": "nsiccha/Enzyme",
+          "sha": "649ab28b7988d9d6fe83b422c5c36cf90ce07cf2",
+          "build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "why": "Read a dynamic loop's limit after its parent loop ends at the parent's last iteration."
+        },
+        {
+          "name": "libEnzyme 97e92095",
+          "repo": "nsiccha/Enzyme",
+          "sha": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "why": "Read a wholly inactive loop's limit after it ends at its last iteration too."
+        }
+      ],
+      "validation": [
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.10.12",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/quicksort_reverse.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 20 passed."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.10.12",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "forced",
+          "tests": [
+            "test/quicksort_reverse.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 20 passed."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.12.7",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/quicksort_reverse.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 20 passed."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.12.7",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "forced",
+          "tests": [
+            "test/quicksort_reverse.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 20 passed."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.13.4",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "default",
+          "tests": [
+            "test/quicksort_reverse.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 20 passed."
+        },
+        {
+          "base": "e57b4c33434cea4932e4c09c8c5237f3daecb6a8",
+          "julia": "1.13.4",
+          "native_build": "97e92095e02eb5ac0a1eeb58f9a9aed3dd14e51d",
+          "bounds": "forced",
+          "tests": [
+            "test/quicksort_reverse.jl"
+          ],
+          "result": "passed",
+          "detail": "First-order file run on e57b4c33. 20 passed."
+        }
+      ]
+    },
+    {
+      "id": "fresh-array-shadow",
+      "role": "fix",
+      "title": "Zero shadows for fresh constant arrays at mixed-activity branches",
+      "summary": "When a branch chooses between a fresh inactive array and active data, the inactive path needs a zero shadow of the correct shape. The fork starts with 5a9635e9. The separate fresh-array-shadow branch through d52d1ba8 is an upstream proposal. Its four changes are absent from this line.",
+      "repairs": [],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "5a9635e900576468ec1493581ac190e5999e4b50",
+          "4f7f2747a6b9d239ed901fd30922526d4a51f4e0",
+          "25bbefeba1cf8c8ba7e32a9d601c89c9568f63c3",
+          "8f6ba7efd6aa321ef06199a99634e14fd8b34f9c",
+          "1aef4fb1c34d1f6d5709bfe461e48d8b723d3365",
+          "7d44abd7f1f21a37d50165f3dfbcdc31f36e085d"
+        ],
+        "commits": [],
+        "why_together": "Start with 5a9635e9 for arrays and 4f7f2747 for loop coverage. The following three changes cover empty arrays of references, merged pointers under forced bounds and arrays returned by calls. Extract the fresh Memory and split-pointer handling from 7d44abd7 for Julia 1.11 and later. It also contains other changes. The separate proposal includes a split reverse case that needs its own comparison."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cba2113d0b5784140f75fc672e22e484c8f70580",
+          "julia": "1.13.4",
+          "bounds": "default",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "tests": [
+            "test/constant_array_branch.jl"
+          ],
+          "result": "failed",
+          "detail": "Earlier first-order file run with 244 passes, four failures and four broken tests. Four forward branch_zeros assertions gave 16 instead of 0. No rerun on the new tip."
+        },
+        {
+          "base": "1424d005debcbc8ad47fa1200011988706aaa417",
+          "julia": "1.13.4",
+          "bounds": "default",
+          "native_build": "80686675b459439312697e140c94f3286cb2def0",
+          "tests": [
+            "test/constant_array_branch.jl"
+          ],
+          "result": "failed",
+          "detail": "Earlier first-order file run with 244 passes, four failures and four broken tests. Four forward branch_zeros assertions gave 16 instead of 0. No rerun on the new tip."
+        }
+      ]
     }
   ]
 }
