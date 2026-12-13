@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Combined Reverse now reuses a cache of Julia references when LLVM moves
+  the write barrier's null check into each branch before a store. Previously
+  the compiler missed the match between the stored value and the guarded
+  reference, allocating a fresh cache on each gradient (`guarded_tape_children`).
+
 - In static Reverse, a custom rule now receives a read-only record as `Const`
   when it is rebuilt from constant data and passed through a vararg call beside
   an active array. On Julia 1.10, copying integer fields or including a literal
