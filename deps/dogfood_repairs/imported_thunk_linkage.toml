@@ -1,0 +1,2 @@
+summary = "A derivative that emits two bodies of a custom rule whose partials come from a nested autodiff call, such as logbeta called with two activities (b > 8), links: the nested derivative's imported entry stays visible until every module is linked, instead of failing with JIT session error: Symbols not found: [ fwddiffe2julia_..._wrap_... ]"
+tests = ["test/rule_nested_thunk.jl", "test/ext/logbeta.jl"]

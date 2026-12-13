@@ -1,0 +1,2 @@
+summary = "Julia 1.10: a Reverse derivative through push! or append! of a vector, also in a loop, neither dispatches at run time nor boxes for the grow: a vector of non-bits elements calls no grow-storage helper, one of a known bits element type calls them compiled for it"
+tests = ["test/array_grow_storage.jl"]

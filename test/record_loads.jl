@@ -31,22 +31,13 @@ copy_vector(t, D) = copy_elements!(
         D = T[0 0; 1 0]
         t = T(0.35)
         for (f, d) in ((copy_through, 1), (copy_into_tuple, 1), (copy_vector, 2))
-            # Julia 1.12 and 1.13 copy an array element of this record as one `i64`
-            # holding the number and its padding, a copy this repair does not reach
-            # (Enzyme todo 19st6bu). Julia 1.11 was not measured.
-            if f === copy_vector && T !== Float64 && VERSION >= v"1.12"
-                @test_broken autodiff(Reverse, f, Active, Active(t), Const(D))[1][1] == d
-                @test_broken autodiff(set_runtime_activity(Reverse), f, Active, Active(t), Const(D))[1][1] == d
-                dD = zero(D)
-                res = autodiff(ReverseWithPrimal, f, Active, Active(t), Duplicated(D, dD))
-                @test_broken res[1][1] == d
-            else
-                @test autodiff(Reverse, f, Active, Active(t), Const(D))[1][1] == d
-                @test autodiff(set_runtime_activity(Reverse), f, Active, Active(t), Const(D))[1][1] == d
-                dD = zero(D)
-                res = autodiff(ReverseWithPrimal, f, Active, Active(t), Duplicated(D, dD))
-                @test res[1][1] == d
-            end
+            # Integer-load annotations preserve the number's type even when
+            # Julia copies it together with its padding in one integer load.
+            @test autodiff(Reverse, f, Active, Active(t), Const(D))[1][1] == d
+            @test autodiff(set_runtime_activity(Reverse), f, Active, Active(t), Const(D))[1][1] == d
+            dD = zero(D)
+            res = autodiff(ReverseWithPrimal, f, Active, Active(t), Duplicated(D, dD))
+            @test res[1][1] == d
             @test res[2] == f(t, D)
             @test all(iszero, dD)
             @test autodiff(Forward, f, Duplicated(t, one(t)), Const(D))[1] == d
@@ -104,18 +95,14 @@ end
 @noinline nest_unsplit(r, D) = NumberAndArray(r, D)
 copy_unsplit(t, D) = inner_number(nest_unsplit(NumberAndArray(t, D), D))
 
-@testset "The derivative depends on splitting the load" begin
-    # On Julia 1.10 libEnzyme differentiates the whole-record load without carrying
-    # its adjoint back to the record it read (zero). Later versions do not reach it.
+@testset "Whole-record derivatives without splitting the load" begin
+    # Integer-load annotations also carry the adjoint through Julia 1.10's
+    # whole-record load when the explicit splitting pass is disabled.
     previous = Enzyme.Compiler.SplitRecordLoads[]
     try
         Enzyme.Compiler.SplitRecordLoads[] = false
         d = autodiff(Reverse, copy_unsplit, Active, Active(0.35f0), Const(Float32[0 0; 1 0]))[1][1]
-        if VERSION < v"1.11"
-            @test d == 0
-        else
-            @test d == 1
-        end
+        @test d == 1
     finally
         Enzyme.Compiler.SplitRecordLoads[] = previous
     end

@@ -24,6 +24,12 @@
 # The undefined value of a batch of shadows is a constant array of `jl_nothing`, from
 # which a handler extracts the shadow of each derivative, so addresses are followed
 # through such constants too.
+#
+# Such a shadow is also passed on: when the allocation is the `sret` buffer of a call to
+# a differentiated function, the augmented call receives it as the buffer of its shadow
+# return. Nothing reads that buffer in that pass, and what the call writes there is
+# dropped like the stores above. `fix_decayaddr!` must then not copy the buffer through
+# `nothing` around the call (see there).
 
 # Whether `user` computes an address from its first operand by a cast or an offset.
 function is_address_computation(@nospecialize(user::LLVM.Value))::Bool
@@ -50,13 +56,18 @@ function extracted_element(@nospecialize(record::LLVM.Value), inst::LLVM.Extract
     return element
 end
 
-function remove_undefined_shadow_stores!(mod::LLVM.Module)::Bool
-    haskey(mod.globals, "ejl_jl_nothing") || return false
-    # `nothing` and every address computed from it, and the constant arrays and structs
-    # that hold one. Both lists grow while they are read.
+"""
+    undefined_shadow_addresses(mod)::Vector{LLVM.Value}
+
+`jl_nothing` and every address computed from it by a cast or an offset, also through
+the constant arrays and structs that hold one (the undefined value of a batch of
+shadows). Empty when the module does not use `jl_nothing`.
+"""
+function undefined_shadow_addresses(mod::LLVM.Module)::Vector{LLVM.Value}
+    haskey(mod.globals, "ejl_jl_nothing") || return LLVM.Value[]
+    # Both lists grow while they are read.
     addresses = LLVM.Value[mod.globals["ejl_jl_nothing"]]
     records = LLVM.Value[]
-    stores = LLVM.StoreInst[]
     seen_addresses = 0
     seen_records = 0
     while true
@@ -64,11 +75,8 @@ function remove_undefined_shadow_stores!(mod::LLVM.Module)::Bool
             address = addresses[seen_addresses += 1]
             for use in address.uses
                 user = use.user
-                if user isa LLVM.StoreInst
-                    # Storing `nothing` itself somewhere is an ordinary store.
-                    user.operands[2] == address && !(user in stores) && push!(stores, user)
-                elseif is_address_computation(user)
-                    user.operands[1] == address && push!(addresses, user)
+                if is_address_computation(user)
+                    user.operands[1] == address && !(user in addresses) && push!(addresses, user)
                 elseif is_constant_record(user)
                     user in records || push!(records, user)
                 end
@@ -81,7 +89,8 @@ function remove_undefined_shadow_stores!(mod::LLVM.Module)::Bool
                 user = use.user
                 if user isa LLVM.ExtractValueInst
                     element = extracted_element(record, user)
-                    element !== nothing && element in addresses && push!(addresses, user)
+                    element !== nothing && element in addresses && !(user in addresses) &&
+                        push!(addresses, user)
                 elseif is_constant_record(user)
                     user in records || push!(records, user)
                 end
@@ -89,6 +98,17 @@ function remove_undefined_shadow_stores!(mod::LLVM.Module)::Bool
         else
             break
         end
+    end
+    return addresses
+end
+
+function remove_undefined_shadow_stores!(mod::LLVM.Module)::Bool
+    stores = LLVM.StoreInst[]
+    for address in undefined_shadow_addresses(mod), use in address.uses
+        user = use.user
+        # Storing `nothing` itself somewhere is an ordinary store.
+        user isa LLVM.StoreInst && user.operands[2] == address && !(user in stores) &&
+            push!(stores, user)
     end
     for store in stores
         LLVM.erase!(store)

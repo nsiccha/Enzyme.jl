@@ -17,6 +17,254 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:constant_return_fields)` reports this repair.
   libEnzyme build `8f6c41e4` is `dc3b7ec8` plus the constant returned-field analysis.
 
+- Reverse through a recursive quicksort shaped like `std::sort`'s no longer crashes or
+  returns wrong gradients once the input is long enough to recurse. Such a sort moves a
+  median of three to the front, runs an unguarded Hoare partition, and recurses on the
+  right part inside a loop over the left part. The reverse pass rebuilds each recursive
+  call's first argument from the trip count of the partition's left scan at the
+  partition's last round. Both loops' trip counts are known only when they exit, and
+  libEnzyme read the scan's at the round named by the partition's reverse counter, which
+  is not set until that loop's reverse runs. On the first reverse the counter held
+  nothing, a segfault (`diffe_ZSt16__introsort_loop` for C++ `std::sort` through the
+  `opt` plugin). Later reverses read the zero the previous one left there, which passed
+  wrong pointers to the recursive reverse calls and gave silently wrong derivatives.
+  Every enclosing loop that has also ended is now read at its own last iteration,
+  outermost first, as libEnzyme already did for the loops a branch exits. An index sort
+  whose keys are only compared leaves the partition wholly inactive, and there libEnzyme
+  read the scan's trip count at the partition's first round instead. Julia's reverse then
+  crashed once a call ran four rounds of its outer loop. That loop is read at its last
+  iteration too.
+
+  Repair `exited_dynamic_loop_limit`. libEnzyme build `97e92095` is `cdada2f7` plus this
+  fix. Since the previously declared `80686675`, the native line gained three repairs
+  published for the C and C++ plugin. Julia now gets two of them: type analysis leaves an
+  integer operation on the bits of two floats untyped instead of refusing it (`14d6f49a`),
+  and a call's borrowed input views are kept apart from the fresh outputs it writes, so
+  Reverse no longer caches such an input as if those writes overwrote it (`14e3ea99`).
+  The third, `cdada2f7`, follows constant pointer fields through indexed record copies in
+  the `opt` plugin's handling of `__enzyme_autodiff` calls, which Julia does not use.
+- A Reverse derivative that reads several fields of a `NamedTuple` or struct by a name
+  known only at run time (`getfield(nt, name::Symbol)`) no longer corrupts the heap when a
+  collection runs while it executes, for example one that another thread starts. The
+  process died with `GC error (probable corruption)` or a segmentation fault in
+  `ijl_apply_generic` / `jl_inst_arg_tuple_type`, typically on the next dynamic call that
+  received the corrupted values. Enzyme marks the runtime functions `jl_f_getfield`,
+  `jl_get_nth_field_checked` and `jl_types_equal` as only reading memory, but each can
+  allocate: a field stored inline, such as a `Float64`, is boxed. GC lowering therefore
+  kept nothing alive across their calls, including the `Ref` shadow that the derivative of
+  the previous field read had just returned, and the allocation's collection freed it.
+  `restore_safepoint_effects!` now gives these functions and their calls, direct or
+  through `julia.call`, the effects of a GC safepoint before GC lowering, as it already
+  did for functions defined in the module. Repair `allocating_runtime_safepoints`, with a
+  testset in `test/gc_safepoints.jl`.
+
+- A branch that reuses a `Const` buffer or allocates fresh storage can now
+  raise `EnzymeRuntimeActivityError` when it reuses the buffer. If the call
+  writes differentiated values and reads them back, separate zero shadows
+  could silently lose part or all of the derivative in Forward and Reverse.
+  The check also covers visible helper calls and can reject code that happened
+  to share one shadow and give the right answer. Pass the buffer owner as
+  `Duplicated(x, make_zero(x))`. The check runs at mixed-activity sites only.
+  A function that always uses the same `Const` buffer can still give a wrong
+  derivative. See the FAQ on temporary storage and repair `const_storage_error`.
+
+- A derivative that calls a custom rule in two activities, where the rule's partials come
+  from a nested `autodiff` call, links again. An example is `logbeta(x[1], 20.0) +
+  logbeta(x[2], x[3] + 10)`: for `b > 8` the `logabsbeta` rule takes its partials from a
+  nested Forward derivative of `loggammadiv`, and a beta-binomial log density calls
+  `logbeta` in two activities. Reverse and Forward failed with `JIT session error: Symbols
+  not found: [ fwddiffe2julia_loggammadiv_..._wrap_... ]`, then `Failed to materialize
+  symbols`. Each rule body is emitted in a module of its own, and the first one that calls
+  the nested derivative imports its code while later ones declare its entry. Since the
+  JITDylib change (`46452949`), `nested_codegen!` made everything but a module's own entry
+  local to it, including that imported entry, so the declarations linked against nothing.
+  It now keeps the imported entry visible, and `internalize_imported_thunks!` makes it
+  local once every module is linked, as before. Repair `imported_thunk_linkage`, with
+  `test/rule_nested_thunk.jl` and a testset in `test/ext/logbeta.jl`.
+
+- With Enzyme loaded from source instead of its package image (`--compiled-modules=no`,
+  or `--compiled-modules=existing` with no cache for Enzyme), a Reverse derivative whose
+  disjointness check follows a planned read into a `Const` argument no longer fails.
+  On Julia 1.10 it raised `MethodError: no method matching isghostty(::Type{Vector{Float64}})`
+  (method too new), and on Julia 1.12 and later ``UndefVarError: `isghostty` not defined
+  in `Enzyme.Compiler` ``. The field walkers `visit_planned_field_at!` and
+  `walk_planned_all_fields!` are generated functions that call `isghostty` while
+  generating code, and a generator runs in the world where its method was defined.
+  `compiler/const_args_disjoint.jl` is now included after `typeutils/jltypes.jl`, which
+  defines `isghostty`. `test/source_loaded.jl` now runs on Julia 1.10 too, and checks
+  planned reads of one field and of all fields with shared and independent vectors.
+  Repair `source_loaded_const_reads`.
+
+- On Julia 1.10, Forward over Reverse through `push!` or `append!` again computes
+  correct Hessian-vector products in combined and split mode at batch widths 1 and 2.
+  Since the grow-storage repair (`array_grow_storage_adjoints`), the outer Forward
+  derivative could fail to compile with `AssertionError: length(parmsRemoved) == 0`,
+  `IllegalTypeAnalysisException` or `cannot handle unknown binary operator: sub`.
+  In split mode, a successful call could silently lose the second derivatives of
+  elements read before the vector grew.
+
+  The new forward rules move each tangent vector with its shadow and restore each
+  vector to its own storage. In split mode, libEnzyme saves the shadow's data pointer
+  before the resize and casts it back in the reverse pass. Forward repeats the cast
+  for each tangent. Reusing the shadow's byte offset could point outside the tangent's
+  storage because the two buffers can move independently.
+
+  Repair `array_grow_forward_over_reverse`. libEnzyme build `80686675` is `33918224` plus
+  the split-mode pointer fix. The base includes the extended `enzyme_const` analysis
+  from `f9225657` and reports which operands come from constant arguments and which
+  later writes affect only differentiable data.
+
+- On Julia 1.10, a Reverse derivative that grows a vector with `push!` or `append!` no
+  longer dispatches at run time or boxes an integer for the grow, so ReactiveKernels'
+  `type_stability = :error` accepts such a derivative again, also with the grow in a loop.
+  The grow-storage repair (`array_grow_storage_adjoints`) had made the augmented forward
+  pass of every grow of an active vector call its helper through `jl_apply_generic`, with
+  the grown length boxed, and the grow's reverse call its other helper the same way. A
+  vector whose element type is known and is not a bits type, such as a vector of arrays,
+  is never moved by those helpers, so its grow now calls neither. One whose element type is
+  a known bits type calls them compiled for that type, directly. They are still called
+  through `jl_apply_generic` where the type is not known, and in a derivative that an
+  outer one may differentiate (Forward over Reverse), so that it differentiates them only
+  where they run. One tape value serves every batch lane: the record of each lane the grow
+  moved, linked to those of the lanes before it.
+
+  Repair `array_grow_dispatch_free`.
+
+- Reverse through `collect` of a comprehension with two `for` clauses whose inner range
+  starts at a literal, such as `sum([u[i] * u[j] for i in 1:n for j in 1:i])` or its typed
+  form `Float64[...]`, no longer stops with `EnzymeNoTypeError` ("Cannot deduce type of
+  phi") on Julia 1.10. Such a `collect` carries the inner generator from one outer step to
+  the next as one record, `{ { i64, {} addrspace(10)* }, [2 x i64] }`: the closure over
+  `i` and the captured array, then the inner range. Type analysis types the range's
+  literal start `Anything`, and the reverse pass counted a byte typed `Anything` as a
+  possible float, found no float type, and stopped. The fix is native commit `36e4c343`
+  (`TypeResults::anyFloat` tested `Integer` twice where the second test was meant for
+  `Anything`; upstream EnzymeAD/Enzyme#3851, open, changes the same line), the second part
+  of the padding-lane repair for C/C++ records. It reaches Julia in libEnzyme build
+  `2011d7dd`, declared since dogfood `96b0c15d`, and every build this line declared after
+  it carries it too, `53a4fcd8` included. Dogfood `8d569e33` with build `9b12ed29` still
+  raised the error. `Enzyme.has_dogfood_repair(:reverse_phi_anything_bytes)` reports the
+  fix, and `test/flatten_collect.jl` checks the untyped, typed and run-time-length forms
+  against the same terms written as a filtered product.
+
+- libEnzyme's type analysis no longer aborts the Julia process in `TypeTree::Lookup`
+  (`Assertion pair.second == ConcreteType(BaseType::Pointer) || ... failed`) after a type
+  conflict that it leaves to its next memory retry step. When a load or store gave its
+  address a type that conflicts with what the address already had, the query was due to
+  start again at the next step, but the load or store went on to read the type of what
+  the address points to. Where the address held a `Float64`'s type rather than a
+  pointer's, that read aborted. One Julia value of a union type is such an address: a
+  boxed `Float64` on one path and an `Array` on another, whose data pointer, loaded from
+  the same place, takes the `Float64`'s type. Loads, stores, `cmpxchg`, `nvvm` `ldu` and
+  the `__atomic_*` calls now stop there, as the interprocedural calls already did, so the
+  query starts again and, if the conflict remains at the last step, raises
+  `IllegalTypeAnalysisException`. Nothing changes where no conflict is left to a later
+  step.
+
+  libEnzyme build `53a4fcd8` is `ccf38e61`, the native dogfood tip, plus the fix.
+  Repair `deferred_type_conflicts`.
+
+- On Julia 1.13, a static Reverse gradient through Enzyme's rule for
+  `mul!(C, A::SparseMatrixCSC, B)`, with a `Const` matrix put in one tuple with active
+  arrays, no longer writes the matrix's derivative into the `Const` matrix. The gradient
+  came out 26.6 times too large for a 170 x 295 band matrix, and the matrix's stored
+  entries, all 1.0 before, grew with every call. Julia 1.12+ passes such an argument to
+  the rule in two operands, its data and an array of its inline roots (its array
+  pointers), and Julia 1.13 passes a pointer into the tuple's own roots, which also hold
+  the active arrays, where 1.12 passes a copy. The constant-field proof showed the
+  matrix's arrays constant through that roots array and kept them as their own shadow,
+  but the rule's argument setup read the proof's tag only at the data operand, so libEnzyme
+  found the roots active and the rule received `Duplicated` with the primal arrays as the
+  shadow. The tag at the roots operand now gives the rule the whole argument as `Const`.
+  The proof takes the roots array as a read only when the argument's other fields can
+  hold no derivative, as the integer sizes of a `SparseMatrixCSC` cannot. A `Const` array
+  beside an active number in such an immutable, which on Julia 1.13 also received the
+  array itself as its shadow and gave a wrong derivative for the number, again gets a
+  shadow apart from the array, as before `constant_rule_arguments`. The same tag lets a
+  `Forward` custom rule on Julia 1.13 receive a `Const` immutable of integers and an
+  array, passed through varargs beside an active number, as `Const` without runtime
+  activity, where it raised `EnzymeRuntimeActivityError` (`test/rules/rules.jl`,
+  "Rooted constant with active non-rooted arg"); Julia 1.12 still needs runtime
+  activity there. Julia 1.10 and 1.11 pass no argument in two operands and are
+  unchanged.
+  Repair `constant_rule_split_arguments`; the tests are `test/constant_rule_arguments.jl`
+  and `test/rules/rules.jl`.
+- Reverse again preserves the correct immutable value at each call when a loop
+  constructs successive values in the same stack storage. The tagged-argument
+  reread optimization treated Julia's `jtbaa_const` load tag as proof that a
+  caller's later stores could not overwrite a callee's input. That tag only
+  describes memory that is constant during the callee. It is now excluded from
+  cross-call read summaries in Julia mode, so overwritten values remain cached.
+  This repairs wrong gradients through three-element `SVector` recurrences with
+  non-inlined helper calls. Ordinary C/C++ tagged-argument rereads are unchanged.
+
+  libEnzyme build `f54bb665` is `6029aad9`, the native dogfood line, plus the fix.
+  Repair `immutable_argument_cache`.
+
+- Reverse mode no longer crashes with a segmentation fault in the first derivative of a
+  function that is not inlined into a loop and calls a function returning an array and
+  an active number, such as `Tuple{Vector{Float64}, Float64}`. The caller's buffer for
+  that record is moved to the garbage-collected heap, and libEnzyme creates its shadow in
+  the reverse pass only. In the forward pass the shadow is libEnzyme's undefined value,
+  `nothing`, which the augmented call receives as the buffer of its shadow return.
+  `fix_decayaddr!` copied that buffer in before the call and back after it: it read
+  sixteen bytes of the system image after `nothing` and ran a write barrier with the
+  first word as the object. Such a call now gets a zeroed buffer of its own, and nothing
+  is copied back. Repair `undefined_shadow_sret`.
+- A custom rule that takes an immutable holding `Const` arrays, such as Enzyme's own
+  rule for `mul!(C, A::SparseMatrixCSC, B)`, now receives it as `Const` when the
+  immutable sits inline in a tuple beside active arrays, as it does when passed on its
+  own. Julia passes such an argument to the rule by reference: a pointer into the
+  tuple's stack slot, `nocapture` `readonly`, with the argument's size
+  (`enzyme_pointee_size`). The constant-field proof took that call for an escape of the
+  whole slot. So every `Const` array stored into the slot got a zero-filled copy
+  (`make_zero`) as its shadow, and the rule received `Duplicated` and computed a
+  derivative into the copy that nobody reads. The proof now takes the call as a read of
+  the argument's bytes. When every one of them holds constant data, it tags the call
+  (`enzymejl_constant_rule_args`) and the rule receives that argument as `Const`; a
+  callee carrying the tag is not shared with other derivatives. A field holding active
+  data, or a merge of constant and active data, keeps its shadow, and the rule then
+  receives the argument with one. For a `Const` 170 x 295 band `SparseMatrixCSC` put in
+  one tuple with a `Duplicated` buffer and passed to a non-inlined step that calls
+  `mul!`, a static Reverse gradient took 15.7 us and 38,656 bytes on Julia 1.10.12. It
+  now takes 1.0 us and allocates nothing, as with plain arguments, and gives the same
+  gradient. Julia 1.12 passes the matrix's array pointers to the rule in a separate
+  array of roots, which the proof reads the same way: on 1.12.7 the gradient took
+  17.0 us and 38,432 bytes and now takes 1.2 us and 32 bytes, as with plain arguments.
+  A rule on an immutable of a `Const` array and a number, built in such a tuple, still
+  raises `CallingConventionMismatchError` on 1.12, as before: its data and its roots get
+  different activities. When later writes may reach the matrix, the rule's
+  `overwritten` flag for it stays set and `augmented_primal` still copies it, as for a
+  plain `Const` argument. Repair `constant_rule_arguments`; the test is
+  `test/constant_rule_arguments.jl`.
+- libEnzyme's type analysis no longer aborts the Julia process (`Performed illegal
+  ConcreteType::orIn`) when a `getelementptr` whose index takes several constant values,
+  such as a `phi` of `0` and `1`, reaches offsets that put different types at one place of
+  its pointer operand. Two neighbouring slots of an array that hold a `Float64` box and a
+  `Float32` box do. The offsets' layouts were merged with a union that aborts on a
+  conflict. They are now merged with a checked union, and the first layout that does not
+  merge goes through the same update as any other conflicting type: type analysis starts
+  again with relaxed memory types, and only if the conflict remains at the last step does
+  it raise `IllegalTypeAnalysisException`. On Julia 1.10 without `boxed_array_elements`,
+  the dynamic `collect` of a generator of `Float64` and `Float32` values that aborted now
+  raises a Julia exception and the process lives: Reverse raises `EnzymeNoTypeError` and
+  Forward `EnzymeNoDerivativeError`, both at the `Float64` that LLVM stores as two integer
+  halves. With that repair, as on this line, it gives the derivative as before.
+
+  libEnzyme build `67292cb8` is `8c0a239e`, the native dogfood tip, plus the fix.
+  Repair `gep_offset_conflicts`.
+- Caller-owned allocation pools (`-enzyme-pool-allocations=caller`) now work on
+  32-bit targets, including wasm32. libEnzyme build `9dcddc17` is `dc3b7ec8` plus
+  target-width allocator signatures, size arithmetic, headers and overflow checks,
+  and WebAssembly-compatible linkage for the shared thread-local pool binding.
+  `__enzyme_pool_create` and `__enzyme_pool_destroy` are defined on 32-bit targets
+  even with pooling off. The padded 16-byte block header preserves alignment;
+  the Linux-only per-thread mode keeps its existing 64-bit target scope.
+  `Enzyme.has_dogfood_repair(:caller_pool_32bit)` reports the build. With the LLVM 21
+  plugin, the reported EpiNow2 wasm32 module now links and its values and gradients
+  equal the pooling-off build bit for bit at t=100, 230 and 761. Julia's allocator
+  configuration is unchanged.
+
 - Static Reverse through the clang or `opt` plugin of C or C++ no longer copies into the
   tape an array that a callee reads, in two shapes where nothing can overwrite it; the
   reverse pass reads the array again. Both occur in the delay convolution of
@@ -53,6 +301,30 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `cache-fresh-array-byval-view-captured.ll`, `cache-tbaa-later-store-callee-argument.ll`,
   `cache-tbaa-later-store-callee-untagged.ll`, `cache-tbaa-later-store-after-callee.ll` and
   `cache-tbaa-later-store-after-callee-char.ll` cover it.
+- Reverse through `push!`, `append!` or `sizehint!` on Julia 1.10 no longer loses the
+  gradients of a vector's original elements when the call moves the vector to new storage.
+  Julia 1.10 grows a `Vector` through the runtime's `jl_array_grow_end`, which moves it once
+  its capacity runs out, and the rule grew the shadow the same way. The reverse code of what
+  ran before the grow, such as the copy that made `v = x[1:k]` (whose `memmove` keeps the
+  shadow's data pointer on its tape) or a load of `v[1]`, then added into the shadow's old
+  storage, while the code after the grow, the grow's own reverse and every later read of the
+  shadow's header used the new one, so the retained elements' adjoints never reached `x`, and
+  no error was raised: `v = x[1:3]; push!(v, v[1]); sum(abs2, v)` gave `[2x₁, 0, 0]` for
+  `[4x₁, 2x₂, 2x₃]`, `append!(v, v...)` gave `0`, and `copy(x)` in place of `x[1:3]` gave
+  `[2x₁, 2x₂, 2x₃]`. The rule for `sizehint!` resized the shadow too, which on 1.10 can move
+  it as well: `v = x[1:3]; sizehint!(v, 100); sum(abs2, v)` gave `0`. The augmented forward
+  of a grow now moves a shadow that has to move into a buffer of its own and keeps its old
+  storage alive; the reverse of the grow copies the retained adjoints back, frees that buffer
+  and puts the shadow back on its old storage, as `array_storage_adjoints` does for
+  `_deleteend!` and `sizehint!` on Julia 1.11 and later, where these programs were already
+  right. In reverse mode `sizehint!` leaves the shadow's storage alone, since a hint changes
+  no element. In split mode (`ReverseSplitWithPrimal`, or a call the derivative splits) the
+  reverse function reloaded the shadow's data pointers from its header after the grow, and so
+  added into the buffer the grow's reverse frees; libEnzyme now keeps the address a shadow
+  load read when a later resize may reach its array, and rebuilds the pointer from it.
+  libEnzyme build `6029aad9` is `aab4671e`, the native dogfood tip, plus that change.
+  `test/array_grow_storage.jl`; `Enzyme.has_dogfood_repair(:array_grow_storage_adjoints)`
+  reports it.
 - Under static activity with checked disjoint `Const` arguments (`const_origin_writes`),
   a later zero-fill (`fill!(z, 0.0)`, lowered to `memset`), constant store, `memcpy`, or
   `memmove` through a differentiable pointer no longer forces an earlier BLAS product or
@@ -3186,6 +3458,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the shadow the callee's derivative gave it, a tape member no reverse pass
   reads needs none, and a merge of `true` and `false` is known to be a `Bool`.
 
+## 0.13.224
+
+- Register well-known Julia values when the JIT is created, including during Enzyme
+  precompilation, so upstream's canonical value names resolve in the compiler workload.
+- Merge upstream through `1c23303b`, including `EnzymeCore.TypeEgal`, rule lookup for
+  signatures with `where` variables, integer load/store type annotations, and Julia 1.14
+  task and return-root support. Preserve the dogfood interpreter and return-buffer repairs.
+- Require the paired EnzymeCore 0.8.30, above registered 0.8.29, so resolving Enzyme
+  alone cannot silently substitute a registered Core without the dogfood changes.
+
 ## 0.13.223
 
 - Extend the public native artifact installer to official Julia 1.13 with
@@ -3238,12 +3520,18 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Changed
 
+- Julia 1.14: Enzyme throws a `TypeArgumentRuleError` when the custom rule for a call has a `::Const{Type{T}}` argument for a type argument `T`. The annotation of a type argument is `Const{Core.TypeEgal{T}}`, and such a rule did not apply, without a message. In the rule, write `::Const{EnzymeCore.TypeEgal{T}}` for a fixed type `T`, and `::Const{<:Type{T}}` if `T` is a type variable [#4126].
+- The minimum version of EnzymeCore is 0.8.29 [#4126].
 - The minimum version of Enzyme_jll is 0.0.311 [#3765].
 - The minimum version of GPUCompiler on the 2.x line is 2.23. GPUCompiler 1.x from 1.23.1 is still supported [#4105].
 - The minimum version of LLVM.jl is 10.5.2 [#4077], [#4078].
 
 ### Fixed
 
+- An error `LLVM.DoubleType has no property addrspace` for a reverse-mode custom rule on the constructor of a struct that Julia returns through memory. Examples are a struct with five `Float64` fields, and each struct with a `Float64` field on a 32-bit platform. Enzyme used an argument of the call as the address of the return value.
+- Julia 1.14: a failure to differentiate code that starts a task (`@spawn`, `@async`, `Threads.@threads`). The inliner of Julia adds a `CodeInstance` to the `Core._task` call, which the runtime cannot invoke for a function that Enzyme made [#4118].
+- Julia 1.14: an `EnzymeRuntimeActivityError` for `+` and `-` of an active `Array` and a constant `Array`. Julia 1.14 uses `map` for these operations. Enzyme now uses the broadcast implementation, as on Julia 1.13.
+- Julia 1.14: the error "Attempt to use a freed reference" or a crash if the garbage collector ran between the forward pass and the reverse pass of a custom rule. The tape that the rule returned through a stack slot was not a GC root.
 - A crash during garbage collection on Julia 1.12 and later. The return roots of a thunk call were not initialized [#4069].
 - Very long compile times for functions with many basic blocks, for example large KernelAbstractions kernels. SimplifyCFG now runs before each run of the always-inliner [#4050].
 - Julia 1.14: custom rules were not used, because inference inlined the function into its caller. The rewrites of broadcast, FunctionWrappers, `unsafe_copyto!`, `within_autodiff` and `invoke` did not run either [#3344].
@@ -3253,6 +3541,9 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Julia 1.14: support for the field-aware write barriers [#3765].
 - Julia 1.14: a segmentation fault in `Enzyme.Compiler.enzyme_code_llvm` [#4097].
 - Julia 1.14: the lookup of the CHOLMOD struct types of SparseArrays [#4075].
+- Julia 1.14: differentiation of code that makes a `Task` with the builtin `Core._task` (`jl_f__task`) [#4121].
+- Julia 1.14: the rules for the `BigFloat` constructor did not apply, because the annotation of a type argument is `Const{Core.TypeEgal{T}}`. The rules now have `::Const{EnzymeCore.TypeEgal{BigFloat}}` arguments [#4126].
+- Julia 1.14: `===` on a type gave `false` in a custom rule, when one type came from the differentiated code and the rule named the other [#4125].
 - LLVM 21 and later: the error `Unknown attribute kind: nocapture` [#4076].
 - LLVM 21 and later: an assertion failure when Enzyme imports a cached autodiff thunk [#4079].
 - Julia 1.12 and later: `UndefVarError: vaEltypes not defined` when Enzyme is loaded without a package image, for example under `--compiled-modules=no` [#4151].
@@ -3274,4 +3565,8 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4081]: https://github.com/EnzymeAD/Enzyme.jl/issues/4081
 [#4097]: https://github.com/EnzymeAD/Enzyme.jl/issues/4097
 [#4105]: https://github.com/EnzymeAD/Enzyme.jl/issues/4105
+[#4118]: https://github.com/EnzymeAD/Enzyme.jl/issues/4118
+[#4121]: https://github.com/EnzymeAD/Enzyme.jl/issues/4121
+[#4125]: https://github.com/EnzymeAD/Enzyme.jl/issues/4125
+[#4126]: https://github.com/EnzymeAD/Enzyme.jl/issues/4126
 [#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151
