@@ -1,0 +1,2 @@
+summary = "Reverse gradients that read a field by a name known only at run time stay memory-safe: calls of runtime functions that box the field keep the effects of a GC safepoint"
+tests = ["test/gc_safepoints.jl"]

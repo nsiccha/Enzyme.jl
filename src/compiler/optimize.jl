@@ -903,6 +903,51 @@ function calls_of(f::LLVM.Function)::Vector{LLVM.CallBase}
 end
 
 """
+    jlcall_sites_of(f::LLVM.Function)::Vector{LLVM.CallBase}
+
+Every `julia.call` or `julia.call2` that calls `f` through Julia's generic calling
+convention, as codegen calls builtins such as `jl_f_getfield`.
+"""
+function jlcall_sites_of(f::LLVM.Function)::Vector{LLVM.CallBase}
+    calls = LLVM.CallBase[]
+    for u in f.uses
+        call = u.user
+        isa(call, LLVM.CallBase) || continue
+        callee = call.called_operand
+        isa(callee, LLVM.Function) || continue
+        callee.name in ("julia.call", "julia.call2") || continue
+        call.operands[1] == f || continue
+        push!(calls, call)
+    end
+    return calls
+end
+
+"""
+    ALLOCATING_READONLY_RUNTIME
+
+Julia runtime functions that `annotate!` marks as only reading memory, which lets
+Enzyme cache and recompute their calls, although they can allocate and so start a
+collection. `jl_f_getfield` and `jl_get_nth_field_checked` box a field that is
+stored inline, such as a `Float64` field of a `NamedTuple` read with a field name
+known only at run time (`jl_get_nth_field` calls `jl_gc_alloc`). `jl_types_equal`
+subtypes, which can allocate a renamed `UnionAll` (`jl_rename_unionall`).
+
+[`restore_safepoint_effects!`](@ref) gives them and their calls the effects of a
+safepoint before GC lowering. Otherwise a value that is live across such a call is
+left unrooted, for example the `Ref` shadow that `rt_jl_getfield_aug` has just
+returned for the previous field, and the collection that the call's own
+allocation starts frees it.
+"""
+const ALLOCATING_READONLY_RUNTIME = (
+    "jl_f_getfield",
+    "ijl_f_getfield",
+    "jl_get_nth_field_checked",
+    "ijl_get_nth_field_checked",
+    "jl_types_equal",
+    "ijl_types_equal",
+)
+
+"""
     safepoint_effects(attr::LLVM.EnumAttribute)::LLVM.EnumAttribute
 
 The LLVM 16+ `memory` attribute `attr` with read-write access to inaccessible
@@ -960,14 +1005,28 @@ function restore_safepoint_effects!(f::LLVM.Function)::Bool
     end
 
     for call in calls_of(f)
-        for attr in callsite_function_attributes(call)
-            excludes_safepoint(attr) || continue
-            delete!(call.function_attributes, attr.kind)
-            if LLVM.version().major > 15
-                push!(call.function_attributes, safepoint_effects(attr))
-            end
-            changed = true
+        changed |= restore_callsite_safepoint_effects!(call)
+    end
+    return changed
+end
+
+"""
+    restore_callsite_safepoint_effects!(call::LLVM.CallBase)::Bool
+
+Remove from `call` the function attributes that tell GC lowering it cannot reach
+a safepoint (see [`excludes_safepoint`](@ref)), widening an LLVM 16+ `memory`
+effect by inaccessible read-write access instead. Returns whether it changed
+anything.
+"""
+function restore_callsite_safepoint_effects!(call::LLVM.CallBase)::Bool
+    changed = false
+    for attr in callsite_function_attributes(call)
+        excludes_safepoint(attr) || continue
+        delete!(call.function_attributes, attr.kind)
+        if LLVM.version().major > 15
+            push!(call.function_attributes, safepoint_effects(attr))
         end
+        changed = true
     end
     return changed
 end
@@ -994,6 +1053,11 @@ A function may reach a safepoint when its body has a call that GC lowering takes
 as one (see [`calls_safepoint`](@ref)), or calls a function defined here that
 may.
 
+The runtime functions in [`ALLOCATING_READONLY_RUNTIME`](@ref) have no body here,
+but `annotate!` marks them read-only although they allocate. Their declarations
+and every call of them, direct or through `julia.call`, are restored first, so
+that the functions calling them count as reaching a safepoint too.
+
 It runs as [`RestoreSafepointEffectsPass`](@ref) at the end of the optimization
 passes of `post_optimize!`, right before GC lowering: after `removeDeadArgs!`,
 whose `EnzymeDetectReadonlyOrThrow` (and the attributor, where it runs) takes
@@ -1002,6 +1066,16 @@ after the optimizations that the original effects allow, such as merging the
 forward and reverse calls of `tanh(x)`. Returns whether it changed anything.
 """
 function restore_safepoint_effects!(mod::LLVM.Module)::Bool
+    changed = false
+    funcs = LLVM.functions(mod)
+    for name in ALLOCATING_READONLY_RUNTIME
+        haskey(funcs, name) || continue
+        f = funcs[name]
+        changed |= restore_safepoint_effects!(f)
+        for call in jlcall_sites_of(f)
+            changed |= restore_callsite_safepoint_effects!(call)
+        end
+    end
     reaching = Set{LLVM.Function}()
     todo = LLVM.Function[]
     for f in mod.functions
@@ -1020,7 +1094,6 @@ function restore_safepoint_effects!(mod::LLVM.Module)::Bool
             push!(todo, caller)
         end
     end
-    changed = false
     for f in reaching
         changed |= restore_safepoint_effects!(f)
     end
