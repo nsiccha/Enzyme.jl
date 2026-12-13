@@ -10,7 +10,7 @@
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T19:11:00Z",
+  "prepared_at": "2026-12-13T19:12:45Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -9761,8 +9761,8 @@
     {
       "id": "callee-pointee-size",
       "role": "fix",
-      "title": "The first Reverse gradient through a non-inlined function called on each record of a long tuple runs out of memory while compiling",
-      "summary": "Julia passes an immutable record held in a tuple by reference, as a pointer into the tuple, and libEnzyme gave a callee that is not inlined everything the caller knew past that pointer: the rest of the tuple, different at every call. So each call into a long tuple of records got its own type analysis and its own derivative of the same function, and the first gradient of a model holding such a tuple ran out of memory while compiling. The fork marks each argument passed by reference with its size (enzyme_pointee_size), and its libEnzyme build keeps only what the caller knows below that size; in the regression file 40 calls into a tuple of (Float64, Int64) records make 2 derivatives instead of 40. Not yet measured on unmodified upstream; a search of upstream issues and pull requests on 2026-12-06 found no report of it.",
+      "title": "A non-inlined function called on each record of a tuple is differentiated once per call instead of once (larger module and longer first compilation; gradients are right)",
+      "summary": "Julia passes an immutable record held inside a tuple by reference, as a pointer into the tuple, and when the native library builds a callee's type information for a call it copies everything the caller knows behind that pointer, which is the rest of the tuple and differs at every call, so each call gets its own type analysis and its own derivative of the same function. On unmodified upstream this is expected, from reading the native source and not from a measurement, as one derivative per call on Julia 1.13 (where the address is a byte offset into the tuple), with correct gradients and bounded by upstream's 500-byte limit on type layouts. The compilation that ran out of memory and led to the change was seen on the fork only, whose `explicit_type_layouts` change keeps layouts past 500 bytes: according to the fork's commit, the released Enzyme 0.13.221 compiled the same model in 54.7 s and 88.7 s.",
       "repairs": [
         {
           "id": "callee_pointee_size",
@@ -9773,7 +9773,24 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3711",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4137",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4146",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4211",
+          "relation": "related"
+        }
+      ],
       "fix": {
         "originals": [
           "1c48ae574bec96054b73198fac5764079de4089d",
@@ -9781,7 +9798,7 @@
           "eaca303a987a3632a8c1bae047dfd83ac631ea7e"
         ],
         "commits": [],
-        "why_together": "The first commit adds the parameter attribute and the regression file and declares the libEnzyme build that reads it; the second names the build re-cut unchanged on a later native base; the third binds its LLVM 15 and LLVM 20 archives."
+        "why_together": "The first commit (1c48ae57) is the substance: it gives each argument passed by reference the parameter attribute `enzyme_pointee_size` with the record's size, adds the regression file `test/pointee_size.jl` and declares the native build that reads the attribute. The second (da87f3e1) names the same native patch re-cut on a later native base and the third (eaca303a) binds its binary archives; both are fork packaging and no part of an upstream change. The Julia attribute and the native reader (nsiccha/Enzyme dec6550f: when a callee's parameter declares a size, only the caller's type entries below it are copied into the callee's type information; lit test `ReverseMode/pointee_size.ll`) are useless without each other, so a reviewer needs the native commit first. It is a sibling of `field-gep-extent`, which bounds the same kind of copy inside one function."
       },
       "depends_on": [],
       "requires": [
@@ -9852,8 +9869,8 @@
     {
       "id": "unbounded-cache-start",
       "role": "fix",
-      "title": "Initial allocation for loop caches without a trip bound",
-      "summary": "Standalone caches of a loop with no computable exit bound start with sixteen iterations, limited by the 256-byte reservation target and preserving the existing minimum capacity, then grow geometrically.",
+      "title": "Reverse reallocates every cache of a loop without a trip count at iterations 3, 5, 9, 17, ... of each gradient",
+      "summary": "For a loop whose trip count is known only when it exits (a convergence loop, a `while` over data), reverse mode grows each per-iteration cache from two elements by doubling; read from upstream's source, a loop of sixteen iterations pays one allocation and three `realloc` calls per cached value on every gradient. There is no error and no wrong value, only allocator calls, and their cost has not been measured on upstream. The fork starts such a cache at sixteen iterations (at most 256 bytes); its changelog gives 5 to 16 allocator calls instead of 11 to 31 for the fork before and after, at the price of unused storage in short loops.",
       "repairs": [
         {
           "id": "unbounded_cache_start",
@@ -9863,16 +9880,35 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4015",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/issues/4021",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/issues/4038",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4035",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "18c8cdd0e85bcdcd64004e74d5382d07fec379b5"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (18c8cdd0): it declares the native build 710a638b, registers the repair, adds `test/unbounded_cache_start.jl` and adjusts `test/tape_arena.jl` so that the first allocation of a growable cache does not change its count; no Julia source changes. The implementation is the native commit 710a638b (option `-enzyme-unbounded-cache-initial-iterations`, default 16). It is written on the fork's reservation of dynamic caches at loop entry (native fb66e8f3) and takes its 256-byte limit from there, so a reviewer needs that reservation first. Wherever the reservation goes, the allocator change of `cache-reference-slots-init` must go with it: without it a reserved cache of Julia references can hold uninitialized slots. Lines 73 to 100 of the test are forward-over-reverse and do not belong to a first-order extraction."
       },
-      "depends_on": [],
+      "depends_on": [
+        "nsiccha/Enzyme#native-dynamic-entry-reserve"
+      ],
       "requires": [
         {
           "name": "libEnzyme 710a638b",
@@ -10062,8 +10098,8 @@
     {
       "id": "shadow-through-pointer-freeze",
       "role": "fix",
-      "title": "Pointer shadows through LLVM freeze",
-      "summary": "Reverse mode through a freeze of a value that may hold a pointer, such as a returned {data, length} pair frozen at -O2, keeps the operand's shadow.",
+      "title": "Reverse mode finds no shadow for a call result that is frozen before its pointer is used (`cannot find deal with ptr that isnt arg`, or `Shadow of instruction is not phi`)",
+      "summary": "In Reverse mode the native library builds the shadow of an LLVM `freeze` of a pointer, or of an aggregate holding one, from its operand's shadow, but its use analysis asks the generated rule for `freeze`, which covers only the floating-point derivative and answers that the operand's shadow is never needed; a call whose returned {data pointer, length} pair the caller freezes before it extracts the pointer then returns no shadow. According to the fork's native commits the result is the assertion `cannot find deal with ptr that isnt arg`, or the error `Shadow of instruction is not phi` when the freeze and the stores to the data are in one block; Forward mode and a freeze of a floating-point value are not affected. The fork met it in C and C++ compiled at -O2 through the plugin, where LLVM's loop vectorizer leaves such a freeze, and knows no Julia program that produces one, so a report belongs to EnzymeAD/Enzyme.",
       "repairs": [
         {
           "id": "shadow_through_pointer_freeze",
@@ -10072,14 +10108,31 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3762",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3761",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/issues/3757",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4062",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "872edd2cba2f53ddec2e67c2d651a8d94629f761"
         ],
         "commits": [],
-        "why_together": "Combine the native operand, generated rule and same-block changes. The three commits apply textually as a group to native upstream 00bc436d. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The Julia commit changes no source and adds no test: it registers the repair and rewords the changelog. The fix is three native commits that belong together: 26ea2a4d makes the use analysis ask for the operand's shadow through a freeze that may hold a pointer (lit test `ReverseMode/freeze_aggregate_shadow.ll`), 780e075d lets the generated reverse rules accept a shadow of a pointer-holding value that an earlier use in the same block already built, and cb5597b1 adds the test for that same-block case. The current record states that the three apply as a group to upstream's native source at 00bc436d. They reached Julia with the native build that the fork declared for `simd-subtractive-reduction`; the Julia commit here edits that record's changelog entry and so applies only after its declaration commit, although the freeze fix does not need that record's change."
       },
       "depends_on": [],
       "requires": [
@@ -10151,9 +10204,9 @@
     },
     {
       "id": "split-cache-groups",
-      "role": "fix",
-      "title": "Shared storage for ragged caches in split reverse mode",
-      "summary": "Store the packed ragged caches of one element type and loop nest of a split Reverse derivative's augmented pass as records of one growing buffer with one offset table, read as fields by the reverse pass.",
+      "role": "regression",
+      "title": "Refines the fork's own packed ragged caches by grouping them in split reverse mode too; nothing to report upstream",
+      "summary": "Extends the fork's grouping of packed ragged caches (`packed_cache_groups`, built on `packed_ragged_cache`) from combined reverse mode to the augmented pass of a split derivative, so that the caches of one element type and loop nest share one growing buffer and one offset table there as well. Upstream has neither the packing nor the grouping, so nothing of this step can be reported; the fork's changelog gives 143 to 103 `malloc` calls per gradient of one C++ model for the fork before and after. The cost upstream users do meet, one cache allocation per outer iteration when the inner trip count varies, belongs to the packing itself and is reported for triangular nests in EnzymeAD/Enzyme.jl#3826.",
       "repairs": [
         {
           "id": "split_cache_groups",
@@ -10163,16 +10216,36 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3826",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3489",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4015",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4012",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "ab90784595f3fa94e2604681e881a89636093b7b"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (ab907845): it declares the native build c53a0ea0, registers the repair, adds `test/split_cache_groups.jl` and corrects a comment in `test/packed_cache_groups.jl`; no Julia source changes. The implementation is the native commit c53a0ea0 (option `-enzyme-group-split-caches`), in which the augmented pass records which tape slots hold which field of which group for the reverse pass and the split forward pass. A reviewer needs the fork's packed ragged caches and their grouping in combined mode first (native e316a076 and 15345e27); extracted alone, this change has nothing to group."
       },
-      "depends_on": [],
+      "depends_on": [
+        "nsiccha/Enzyme#native-packed-ragged-cache",
+        "nsiccha/Enzyme#native-packed-cache-groups"
+      ],
       "requires": [
         {
           "name": "libEnzyme c53a0ea0",
@@ -10220,9 +10293,9 @@
     },
     {
       "id": "fresh-buffer-large-function",
-      "role": "fix",
-      "title": "Fresh buffers used far from a call in a large function",
-      "summary": "The fresh-buffer saving also holds in a large function: a later use of a fresh array far after a call no longer counts as one that can run before it.",
+      "role": "regression",
+      "title": "Corrects the fork's own fresh-array proof, which failed in functions with more than about 30 basic blocks; nothing new to report upstream",
+      "summary": "The fork proves that an array allocated after a call cannot be what the call read, so the callee's inputs need no copy for the reverse pass (`unexposed_memory_storage` and the fork's proof for owned output storage); the proof asked LLVM's `isPotentiallyReachable`, which gives up after 32 blocks, and according to the commit the copy came back in large functions (a constant matrix copied on every gradient). This topic replaces that query with an exact one. Unmodified upstream has no such proof and copies at any function size, a cost that the open pull request EnzymeAD/Enzyme#3667 describes and fixes for upstream, including this same replacement.",
       "repairs": [
         {
           "id": "fresh_buffer_large_function",
@@ -10232,16 +10305,25 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3667",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "daddf7e151e329cf56682d19ee1aa3522a5d7740"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (daddf7e1): it declares the native build 189a238f, registers the repair and adds a near-use and a far-use loss to `test/fresh_buffer_cache.jl`, a test file of the fork's earlier fresh-array work; no Julia source changes. The implementation is the native commit 189a238f, which replaces `llvm::isPotentiallyReachable` by an exact walk (`mayRunBefore`) in three proofs of the cache analysis (`allocationUnexposedToCall`, `rewritesUnchangedSlotValue`, `capturedBefore`). None of the three exists upstream, so a reviewer needs the fork changes that introduced them first; extracted alone there is no proof to repair."
       },
-      "depends_on": [],
+      "depends_on": [
+        "unexposed-memory-storage",
+        "nsiccha/Enzyme#native-unexposed-memory-storage",
+        "nsiccha/Enzyme#native-owned-output-cache"
+      ],
       "requires": [
         {
           "name": "libEnzyme 189a238f",
@@ -10290,8 +10372,8 @@
     {
       "id": "type-erased-pointer-fields",
       "role": "fix",
-      "title": "Pointer type information in C void pointer fields",
-      "summary": "A pointer stored through a void * field, an access that a module with pointee-named pointer TBAA (Clang 20 and later) tags any pointer, tells type analysis only that the field holds a pointer, so static Reverse through the clang or opt plugin of C or C++ that owns arrays of different element types through one void * list no longer stops with Illegal updateAnalysis.",
+      "title": "Type analysis stops with `Illegal updateAnalysis` when C or C++ stores arrays of different element types through one `void *` field (modules whose TBAA names pointees, Clang 20 and later)",
+      "summary": "The native library's type analysis keeps one type tree per memory place, so a C or C++ list `struct owner { void *data; owner *next; }` that owns a `double` array and then an `int64_t` array through the same `void *` field puts two layouts behind one place, and according to the fork's native commit the analysis stops with `Illegal updateAnalysis`, a compile error through the clang or opt plugin. This record is the first and narrower of two steps on that problem: in a module whose TBAA names pointer types after their pointee (Clang 20 and later) a store tagged `any pointer` tells the place only that it holds a pointer; `mixed-layout-pointer-fields` is the general step. According to the fork's Julia commit, Julia's own modules carry no such tags and no Julia derivative changes, so a report belongs to EnzymeAD/Enzyme.",
       "repairs": [
         {
           "id": "type_erased_pointer_fields",
@@ -10307,9 +10389,11 @@
           "3476c5eab4870d8a05f5729ae8c0092dfd7b6af8"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The Julia commit only declares native build 221d36ac, registers the repair and adds the changelog entry; it changes no Julia source and adds no Julia test. The change is native commit 221d36ac (type analysis: whether a module's TBAA names pointees, and the type a store through a type-erased field gives its place; lit tests `TypeAnalysis/type_erased_pointer_field.ll`, `TypeAnalysis/type_erased_pointer_field_untyped.ll`, `ReverseMode/type-erased-owner-list.ll`, `ReverseMode/type-erased-generic-vector.ll`). It reuses and renames a helper that the fork's earlier change for distinct Julia box layouts introduced (native record native-boxed-storage-layouts, commit c423e860), so it does not apply to upstream without that commit or a rewrite. `mixed-layout-pointer-fields` (native 8d0630fb, committed directly on it) accepts the same programs for every module; the two are one problem solved in two steps and could be one record."
       },
-      "depends_on": [],
+      "depends_on": [
+        "nsiccha/Enzyme#native-boxed-storage-layouts"
+      ],
       "requires": [
         {
           "name": "libEnzyme 221d36ac",
@@ -10400,8 +10484,8 @@
     {
       "id": "pool-allocations",
       "role": "fix",
-      "title": "Allocation pools in the C and C++ plugins",
-      "summary": "With -enzyme-pool-allocations (C/C++ opt and clang plugin, Linux x86_64 and aarch64), take the memory a derivative owns from a per-thread pool that keeps freed blocks, so a repeated gradient makes no system allocator call for it.",
+      "title": "New option of the C and C++ plugins: a per-thread pool for the memory a derivative owns (`-enzyme-pool-allocations`); a feature, not a repair",
+      "summary": "With `-enzyme-pool-allocations`, the clang and `opt` plugins take the memory a derivative owns (loop caches, shadows of the program's allocations, buffers that grow, allocas moved to the heap) from a per-thread pool that keeps freed blocks, on Linux x86_64 and aarch64. It is off by default and leaves Julia derivatives unchanged: Enzyme.jl neither sets the option nor runs the plugin's module pass. According to the fork's changelog, allocator calls per gradient of a C++ model fall from 510-1,761 to 100-428 with bitwise identical gradients; that compares the fork with the option off and on, not upstream with the fork.",
       "repairs": [
         {
           "id": "pool_allocations",
@@ -10410,14 +10494,19 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/issues/4021",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "3abfad91f479ac7986fbef1345e423f566c0b1d0"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (3abfad91): it declares the native build e1fb0f5d and registers the feature; no Julia source changes and no Julia test. The implementation is the native commit e1fb0f5d: a new lowering pass that the plugin runs once every derivative of the module exists, marks on the allocator calls a derivative owns where they are created, and five lit tests. It is written on the fork's native history (its tests also cover the chunks of the fork's tape arena, and it skips modules marked for nested differentiation), but the pool itself needs none of that. For Enzyme.jl the whole topic is the declaration of a native build."
       },
       "depends_on": [],
       "requires": [
@@ -10534,8 +10623,8 @@
     {
       "id": "mixed-layout-pointer-fields",
       "role": "fix",
-      "title": "Pointers to objects with different layouts",
-      "summary": "A type-analysis query that finds one memory place holding pointers to objects of different layouts is answered again with memory keeping only what kind each byte is, so static Reverse through the clang or opt plugin of C or C++ that owns arrays of different element types through one void * field no longer stops with Illegal updateAnalysis, whatever the module's TBAA.",
+      "title": "Type analysis stops with `Illegal updateAnalysis` when one memory place holds pointers to objects of different layouts (a C or C++ owner list through `void *`, whatever the module's TBAA)",
+      "summary": "The native library's type analysis keeps one type tree per memory place and cannot continue when a place receives pointers to objects of different layouts: a C or C++ list that owns a `double` array and then an `int64_t` array through one `void *` field stops with `Illegal updateAnalysis`, a compile error through the clang or opt plugin, according to the fork's native commit (measured there with clang and opt 21.1.8). The fork answers such a query again with memory recording only what kind each byte is (float, integer, pointer), first for stores and then for loads, and reports the conflict only if it remains; that changes how type analysis treats a conflict in general and is a design proposal for EnzymeAD/Enzyme rather than a local fix. The fork's commits name no Julia program; three open Enzyme.jl issues that end in IllegalTypeAnalysisException for a value of two layouts are candidates whose examples have not been run on the fork.",
       "repairs": [
         {
           "id": "mixed_layout_pointer_fields",
@@ -10544,16 +10633,31 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4175",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4031",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4106",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "f82320152209443fce77de741aba9bd06ad70cbe"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The Julia commit only declares native build 8d0630fb, registers the repair and adds the changelog entry; it changes no Julia source and adds no Julia test. The change is native commit 8d0630fb (type analysis, its printer and the type tree: a query that raises a conflict is answered again, first with stores and then also loads telling memory only the kind of each byte; an option turns the retry off; lit tests `TypeAnalysis/memory_retry.ll`, `ReverseMode/type-erased-owner-list-untyped.ll`, `ReverseMode/type-erased-reread.ll`). It is committed directly on the native commit of `type-erased-pointer-fields` and its hunks sit beside that commit's code, so it applies only after it, although the retry does not use that commit's TBAA rule; the two are one problem solved in two steps and could be one record. Two later records correct or build on the retry: `deferred-type-conflicts` (an abort after a deferred conflict) and `gep-offset-conflicts` (whose lit test finishes through the retry)."
       },
-      "depends_on": [],
+      "depends_on": [
+        "type-erased-pointer-fields"
+      ],
       "requires": [
         {
           "name": "libEnzyme 8d0630fb",
@@ -10568,8 +10672,8 @@
     {
       "id": "memset-zeroes-shadow",
       "role": "fix",
-      "title": "Shadow updates for a callee that only clears memory",
-      "summary": "A memset that is a function's only access to memory of an active origin, such as the zeroing LLVM makes of tril! on Julia 1.10 or of fill!(B, 0.0) in a callee Julia does not inline, zeroes the derivative of the zeroed entries in Reverse and Forward, instead of keeping the derivative of the values they replaced.",
+      "title": "Julia 1.10: Reverse and Forward keep the derivative of entries that a non-inlined callee zeroes with a memset (`sum(tril(A))` gives a gradient of all ones, without an error)",
+      "summary": "The native library's activity analysis skips `memset` as an inactive call when it searches for stores, so a pointer that a function loads from a `noalias` active argument and uses only in a `memset` is judged constant and neither pass zeroes the shadow: the zeroed entries keep the adjoint or tangent of the values they replaced, without error or warning. On Julia 1.10, where LLVM turns zeroing loops, `fill!(B, 0.0)` and `B .= 0.0` into a `memset`, the fork's commit states that `sum(tril(A))` gave a gradient of all ones and that `tril!`, `triu`, `triu!` and non-inlined zeroing helpers were wrong in the same way, while Julia 1.12 and 1.13 pass such loops as stores and were right. Upstream issue EnzymeAD/Enzyme.jl#3845 reports the same root cause (a maintainer's comment there gives `@noinline z!(b) = fill!(b, 0.0)` as wrong in Forward and Reverse on Julia 1.10 and 1.11), and two open upstream pull requests make the same one-line change.",
       "repairs": [
         {
           "id": "memset_zeroes_shadow",
@@ -10579,16 +10683,39 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3845",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3705",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3859",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3863",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3849",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "432f2f482a1ee3ca5147d1fef1d54f57e99ea9fd"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit: it declares native build 04014321, registers the repair and adds the regression file `test/memset_shadow.jl` and the changelog entry; no Julia source changes. The fix is native commit 04014321 (six lines: a memset stays among the instructions that the memory search of activity analysis counts as stores; three lit tests named `memset_loaded_pointer.ll` and `memset-loaded-pointer.ll`). It is written against a function that the fork's earlier restructuring of activity analysis introduced (native record native-activity-snapshots, commit c9796794), so the patch does not apply to upstream as it stands; on upstream the same change is one condition in `checkActivity`, which is what upstream pull request EnzymeAD/Enzyme#3705 does. Once an upstream fix is released, only the Julia test is left of this record. The commit's changelog also describes two unrelated native repairs that came with the same build (an error for some loops under forced bounds checks, and a constant by-value struct argument in C and C++); they are other problems."
       },
-      "depends_on": [],
+      "depends_on": [
+        "nsiccha/Enzyme#native-activity-snapshots"
+      ],
       "requires": [
         {
           "name": "libEnzyme 04014321",
@@ -10603,8 +10730,8 @@
     {
       "id": "free-of-merged-allocations",
       "role": "fix",
-      "title": "Freeing a pointer selected from two heap allocations",
-      "summary": "A pointer chosen from two allocations may be freed while the reverse pass still needs it. Keeping the allocation available until its final use prevents incorrect gradients and duplicate frees.",
+      "title": "Reverse frees memory twice or reads freed memory when one `free` releases a pointer merged from two allocations",
+      "summary": "When a single `free` releases a phi or select of two allocations of the same function and the reverse pass needs only one of them, the rematerialization analysis keeps the free in the forward pass for one allocation while keeping the other alive, so the reverse pass reads freed memory and frees it again. According to the fork's commits this shows on Julia 1.12 and 1.13 as glibc's `free(): double free detected in tcache 2` or a segmentation fault for scratch arrays from `Libc.malloc` and `Libc.free`, and in C as a silently wrong gradient at `-O2`. Upstream fixed the same failure in EnzymeAD/Enzyme#4050, merged 2026-12-09, after Enzyme_jll 0.0.312.",
       "repairs": [
         {
           "id": "free_of_merged_allocations",
@@ -10614,14 +10741,23 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4050",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3982",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "159f755b1d93a6d0214e474d3121dd7924eca2d5"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (159f755b): it declares the native build 71aa0424, registers the repair and adds `test/free_of_merged_allocations.jl`, which runs the gradients in a child process; no Julia source changes. The implementation is the native commit 71aa0424: the rematerialization analysis no longer promotes an allocation whose free may free another allocation, and the forward free is dropped when everything it may free is an allocation of the same function. Nothing is needed first. A reviewer should know that upstream's #4050 solves the same failure with a check of its own; the two were not compared line by line, so on a native base that contains #4050 someone has to decide which check stays, and the Julia test is what remains to carry."
       },
       "depends_on": [],
       "requires": [
@@ -10829,8 +10965,8 @@
     {
       "id": "portable-pool-allocations",
       "role": "fix",
-      "title": "Caller-owned pools on 64-bit targets",
-      "summary": "With -enzyme-pool-allocations=caller (C/C++ opt and clang plugin, any 64-bit target), take the memory a derivative owns from a pool the program creates and passes with enzyme_pool. The emitted pool needs only standard C functions (malloc, calloc, realloc, free, memcpy, memset), so C exported from the module builds with gcc and clang on Linux, macOS and Windows.",
+      "title": "New option of the C and C++ plugins: a pool the program owns for a derivative's memory, on any 64-bit target (`-enzyme-pool-allocations=caller`); a feature, not a repair",
+      "summary": "With `-enzyme-pool-allocations=caller`, the memory a derivative owns comes from a pool that the program creates with `__enzyme_pool_create()`, passes to a derivative call as `enzyme_pool`, and releases with `__enzyme_pool_destroy()`; the emitted pool needs only `malloc`, `calloc`, `realloc`, `free`, `memcpy` and `memset`, so C exported from the module builds outside Linux. It is the portable form of the fork's per-thread pool and leaves Julia derivatives unchanged. According to the fork's changelog, a C++ model makes 50-214 allocation calls per gradient with a caller's pool against 219-829 with the option off; that is the fork compared with itself.",
       "repairs": [
         {
           "id": "portable_pool_allocations",
@@ -10846,7 +10982,7 @@
           "1e2767ff41bf0a326424777a99491e3e3373d6a1"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (1e2767ff): it declares the native build 58f5a678 and registers the feature; no Julia source changes and no Julia test. The implementation is the native commit 58f5a678 (the `enzyme_pool` argument of `__enzyme_autodiff`, the emitted pool, six lit tests). It extends the marks and the lowering pass of the per-thread pool (native e1fb0f5d, record `pool-allocations`), which a reviewer needs first."
       },
       "depends_on": [
         "pool-allocations"
@@ -10872,8 +11008,8 @@
     {
       "id": "rematerialized-loop-limit",
       "role": "fix",
-      "title": "Cache sizes for loops with a recreated trip count",
-      "summary": "Reverse through a loop whose inner trip count is read from a stack object recreated in each outer iteration sizes the inner loop's cache from that iteration's count, instead of from the object before it is written (a heap overflow that aborted in free).",
+      "title": "Reverse sizes a loop cache from uninitialized stack memory when the inner trip count is loaded from a stack object rewritten in each outer iteration (`munmap_chunk(): invalid pointer`)",
+      "summary": "In split reverse mode, when an inner loop's trip count is loaded from a stack object whose lifetime is one iteration of the outer loop, the query that lays out the loop caches hoists that load to the outer preheader, before any store to the object; the inner loop's cache is then sized from whatever the stack held and the loop writes past it. According to the fork's native commit this aborts in glibc's `free` with `munmap_chunk(): invalid pointer` at `-enzyme-preopt=false`, and its test fails on EnzymeAD/Enzyme main at ac1159e5. The shape comes from C++ (a block of pointer and length passed to a helper that only reads it); no Julia source is known to produce it.",
       "repairs": [
         {
           "id": "rematerialized_loop_limit",
@@ -10882,14 +11018,44 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4057",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3982",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3969",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3970",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3810",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3709",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4138",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
-          "6cb7bc72f6f2d51d22280bfed687aa7c9b9afd1b"
+          "6cb7bc72f6f2d51d22280bfed687aa7c9b9afd1b",
+          "a7dc75e10eca35fbdd4a5111d915e9fc5630aebb"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "Two Julia commits carry one native patch: 6cb7bc72 declares its first cut (native b4be59f3) and creates the registry entry and the changelog text; the merge commit a7dc75e1 re-declares it on a newer native base as 2433105d, the build the registry entry now names. Neither changes Julia source or adds a test. The implementation is the native commit 2433105d: the layout query no longer recomputes a load of a loop-scoped rematerialized allocation in a block outside that loop, so the inner loop gets a chunk of its own in each outer iteration, as a triangular nest does; lit test `ReverseMode/remat_loop_limit.ll`. Nothing is needed first."
       },
       "depends_on": [],
       "requires": [
@@ -10906,8 +11072,8 @@
     {
       "id": "memset-past-field",
       "role": "fix",
-      "title": "Memory operations spanning adjacent record fields",
-      "summary": "A memset or memcpy that LLVM addresses past its field (one call over a run of adjacent record fields, from an earlier field's pointer) takes its types from the record, so Reverse no longer stops with Cannot deduce type of memset or copy.",
+      "title": "Julia 1.10: Reverse raises EnzymeNoTypeError (`Cannot deduce type of memset`, or `of copy`) for a memset or memcpy over adjacent record fields that is addressed from an earlier field",
+      "summary": "LLVM zeroes or copies a run of adjacent fields of a record with one `memset` or `memcpy` and may address the run from the pointer to an earlier field plus an offset; type analysis gives a field pointer only that field's own bytes, so the Reverse handlers find no type for the bytes written, and the existing fallback for zeroing unwritten local memory does not apply once another field of the record has been stored. According to the fork's commit, Reverse then stops with EnzymeNoTypeError (`Cannot deduce type of memset`, or `of copy`), with and without runtime activity, while Forward and the primal are unaffected: a probabilistic program on Julia 1.10 met it when the stack copy of its large context tuple was zeroed from one field's pointer plus 96 bytes, and the fork's hand-written IR test failed in its 8 Reverse checks on Julia 1.10.12 before the fix. On Julia 1.12 and 1.13 the address is expected to reach Enzyme in a form that upstream already types.",
       "repairs": [
         {
           "id": "memset_past_field",
@@ -10917,14 +11083,31 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3566",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4049",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3433",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3589",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "afcb37afda99e3df1579666b7ffcf15472fd8972"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group applies on 1c23303b after excluding changelog conflicts. It has no isolated runtime result."
+        "why_together": "One Julia commit: it registers the repair and adds the regression file `test/memset_past_field.jl` (hand-written IR: a memset and a memcpy addressed one double past a field of an escaping record, under Reverse, runtime activity and Forward) and the changelog entry; no Julia source changes. It declares no build: according to its message the native fix had already reached the fork with the build declared for `const-origin-writes` (native f50f62ed, which is 56290163 plus that record's rule), so a reviewer needs first a native build that contains native commit 56290163. That commit is self-contained (about 30 lines in the Reverse handlers for memset and memory copies: where the address has no type of its own past its pointer, it is stripped to its base object with a constant offset and the types of the written bytes are read there; lit tests `ReverseMode/memset-otherfield.ll` and `ReverseMode/memcpy-otherfield.ll`). The commit's changelog also names two unrelated native commits that came with the same build (a type-tree copy that libc++ builds compile, and a large tape kept in heap memory on WebAssembly)."
       },
       "depends_on": [],
       "requires": [
@@ -10940,9 +11123,9 @@
     },
     {
       "id": "cache-reference-slots-init",
-      "role": "fix",
-      "title": "Initialization of reference slots in reverse caches",
-      "summary": "Reference slots in reverse caches must contain valid Julia values before a collection can scan them. The allocator fills each slot with nothing, including the outer level of a nested cache.",
+      "role": "regression",
+      "title": "Corrects the fork's own loop-entry cache reservation, which left reference slots of an outer cache level uninitialized; nothing to report upstream",
+      "summary": "The fork's native library reserves the caches of a loop without a known trip count where the loop is entered (`dynamic_entry_reserve`, `unbounded_cache_start`) and asked for zeroed memory only for the innermost level, so the outer level of a nested cache of Julia references held uninitialized slots; according to the commits the first collection during the forward pass then died in `gc_mark_obj8` or with `GC error (probable corruption)` on Julia 1.10. The fix makes Enzyme.jl's cache allocator fill the reference slots of every cache it allocates as a Julia object, whether the native library asks or not. Unmodified upstream asks for zeroed caches in every case, as read from its source, and is not affected.",
       "repairs": [
         {
           "id": "cache_reference_slots_init",
@@ -10952,7 +11135,12 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4147",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
@@ -10960,9 +11148,12 @@
           "985ccb9831430b986d90023f5a0ec16c742ff0d6"
         ],
         "commits": [],
-        "why_together": "Use the original Julia changes and regression together. The full Julia group applies on 1c23303b after excluding changelog conflicts. It has no isolated runtime result."
+        "why_together": "Two Julia commits. a2529333 changes the cache allocator in `src/compiler.jl`: when the native library does not ask for zeroed memory and the cache's type holds Julia references, the slots are filled anyway; it also registers the repair. 985ccb98 adds `test/cache_reference_slots.jl`, the changelog entry and the registry's test line. There is no native part. A reviewer needs to know first that the defect exists only with a native library that reserves dynamic caches at loop entry (the fork's native builds from fb66e8f3 on): the fix has no purpose without that reservation and must accompany it wherever it goes."
       },
-      "depends_on": [],
+      "depends_on": [
+        "unbounded-cache-start",
+        "nsiccha/Enzyme#native-dynamic-entry-reserve"
+      ],
       "requires": [],
       "validation": [
         {
@@ -11129,9 +11320,9 @@
     },
     {
       "id": "unpooled-release-lookups",
-      "role": "fix",
-      "title": "Duplicate lookups during cache release",
-      "summary": "A Reverse compile no longer segfaults where the release of a cache the pool does not take reaches what it was looked up from on two paths: each lookup only that release used is erased once.",
+      "role": "regression",
+      "title": "Corrects the fork's own pool for caches of Julia references: a compile-time segfault when a cache release's lookup was erased twice; nothing to report upstream",
+      "summary": "The fork takes reverse caches of Julia references from a pool (`tracked_tape_pool`); for a cache the pool does not take, its pass removes the release and erases the lookups only that release used. According to the commit, a lookup reached on two paths was visited again after it had been erased, and compiling a reverse derivative died with a segmentation fault (seen on Julia 1.13.1). Upstream has neither the pool nor the pass.",
       "repairs": [
         {
           "id": "unpooled_release_lookups",
@@ -11149,17 +11340,19 @@
           "8ffe2a0a71c177a52d8b24669cda6de40e6a5483"
         ],
         "commits": [],
-        "why_together": "Use the original Julia changes and regression together. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "Two Julia commits. 992cedef makes the pass in `src/compiler/tracked_tape_pool.jl` skip values it has already erased, registers the repair and adds a test at the level of LLVM IR; 8ffe2a0a changes only that test, whose first version did not reach the erase path. There is no native part. A reviewer needs the pool itself first (record `tracked-cache-pool`): this is a correction to that pass and should not be extracted on its own."
       },
-      "depends_on": [],
+      "depends_on": [
+        "tracked-cache-pool"
+      ],
       "requires": [],
       "validation": []
     },
     {
       "id": "allocation-like-deallocators",
       "role": "fix",
-      "title": "Custom deallocators in the clang and opt plugins",
-      "summary": "The clang and opt plugins use a registered allocator’s matching deallocator for shadow storage. The registration also identifies which argument holds the block to release.",
+      "title": "Clang and `opt` plugins: Reverse stops with `No augmented forward pass found` when a program calls the deallocator it registered with `__enzyme_allocation_like`",
+      "summary": "A C or C++ program that registers its own allocator with `__enzyme_allocation_like` and gives blocks back inside the differentiated code cannot be differentiated: according to the fork's native commit the program's own calls of the registered deallocator are not treated as frees (`No augmented forward pass found`, `No forward mode derivative found`), Forward mode aborts on a wrong argument count when `free` and a deallocator registered as a free meet in one function, and a call-site `enzyme_deallocator` attribute is read under a misspelled name. One further part, a callee's augmented forward pass that never frees its copy of a shadow, was fixed upstream in EnzymeAD/Enzyme#4059 (merged 2026-12-10). No Julia program is known to reach any of it: Enzyme.jl registers no such allocator.",
       "repairs": [
         {
           "id": "allocation_like_deallocators",
@@ -11168,16 +11361,30 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4059",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3979",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
+          "b3347b57d9faccc9cb90341ef60c5ca0d9201a86",
+          "b48ff33174c1d4ddaf41c28ca9bcdf791db3b567",
+          "64d1de2954d97ddc9b2a12b076b22098d20a166c",
           "d88ac04d24c6139fff281bfc59281c88850873e5"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "Four Julia commits carry one native patch through its re-cuts: b3347b57 declares it first and creates the registry entry, the merge commits b48ff331 and 64d1de29 re-declare it on newer native bases, and d88ac04d declares the registered build f413cd6f. None changes Julia source or adds a test, and the two merges also bring in other topics' content, so for an extraction only the declaration, the registry entry and the changelog text matter. The native commit f413cd6f bundles several changes: the registered deallocator becomes the program's free (through a forwarder when the block is not its first argument), frees keep the deallocator's other arguments, the augmented forward pass frees a shadow that only the reverse pass needs for every allocation, the attribute name is corrected, and a proof about constant places is extended. That last part changes a file only the fork has (added by native 952fea4f), so a reviewer needs that proof first or must leave the part out; on a native base with the caller-owned pool the commit also keeps the pool mark on the shadow's free."
       },
-      "depends_on": [],
+      "depends_on": [
+        "nsiccha/Enzyme#native-constant-argument-places"
+      ],
       "requires": [
         {
           "name": "libEnzyme f413cd6f",
@@ -11192,8 +11399,8 @@
     {
       "id": "integer-sign-mask-fabs",
       "role": "fix",
-      "title": "Floating-point absolute value implemented with an integer sign mask",
-      "summary": "An integer and that clears only the sign bit of a float whose result is used as that float (x & 0x7FFFFFFFFFFFFFFF on a double's bits, scalar or a splat vector, as Eigen's packet abs computes it) types its other operand as that float and is differentiated as fabs in Reverse and Forward, instead of stopping with cannot handle unknown binary operator.",
+      "title": "`cannot handle unknown binary operator` for an absolute value computed by clearing the sign bit with an integer `and` (vectorized C++ such as Eigen's packet abs; Julia 1.10 for hand-written bit code)",
+      "summary": "The native library differentiates `llvm.fabs` but has no rule for the same operation written on the bits, an integer `and` with `0x7FFF...` on a float reinterpreted as an integer, and no type rule that makes the other operand that float; Reverse and Forward stop with `cannot handle unknown binary operator`, a compile error through the clang or opt plugin according to the fork's commit, which met it in C++ that factors a matrix with Eigen's LLT. Through Enzyme.jl the same is expected as EnzymeNoDerivativeError on Julia 1.10 only, for example for `reinterpret(Float64, reinterpret(UInt64, x) & 0x7fffffffffffffff)`, because LLVM 18 and 20 (Julia 1.12 and 1.13) rewrite the pattern to `fabs` first; that is an inference, and the fork measured no Julia program. The open upstream pull request EnzymeAD/Enzyme#3569 proposes the same remedy.",
       "repairs": [
         {
           "id": "integer_sign_mask_fabs",
@@ -11202,14 +11409,31 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3569",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4081",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4041",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4016",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "66a0ae1594fe5c1a48c38d5031723d6a40bae69b"
         ],
         "commits": [],
-        "why_together": "The same native commit also changes rematerialization of per-iteration stack objects for Eigen. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit, shared with `per-iteration-block-rematerialization` and not divisible: it declares native build a3d684b9 and adds the changelog entry and two registry entries, of which `integer_sign_mask_fabs` belongs here; no Julia source changes and no Julia test. Native commit a3d684b9 is a squash of five changes for static Reverse through Eigen's LLT, and only its first part belongs here: the test for a mask that clears only the top bit (`clearsOnlyTopBit`), the `and` case beside `xor` in the upward direction of type analysis, the `and` case of the binary-operator handler for Reverse and Forward, and the three lit tests named `andfabs.ll`. The rest (replaying a store of zero into an untyped shadow, the copies of upstream pull requests EnzymeAD/Enzyme#3969 and #3970, which are merged upstream, and an Eigen integration test) belongs to the other record or is already upstream. The sign-mask part is small and self-contained; if EnzymeAD/Enzyme#3569 merges, it becomes redundant."
       },
       "depends_on": [],
       "requires": [
@@ -11226,8 +11450,8 @@
     {
       "id": "per-iteration-block-rematerialization",
       "role": "fix",
-      "title": "Replaying zero stores to per-iteration stack objects",
-      "summary": "For per-iteration stack objects such as Eigen blocks, the reverse pass must replay zero stores into the shadow. Split reverse must also retain the stores and the object wherever replay reads them.",
+      "title": "Static Reverse through `Eigen::LLT` stops with `Cannot deduce type of integer` on a zero store into a per-iteration stack object, and the split reverse's replay reads such objects uninitialized",
+      "summary": "Two defects in how reverse mode treats an allocation it recreates in each loop iteration, both found in C++ that factors a matrix with `Eigen::LLT`. Replaying a store of constant zero into memory whose type is unknown stops compilation with `Cannot deduce type of integer` (according to the fork's native commit; no upstream report). In split mode the reverse function's forward replay dropped the stores into such an allocation although it loads from it, which upstream issue EnzymeAD/Enzyme#3953 reports as a silently wrong gradient in C and upstream fixed in #3969 and #3970 (merged 2026-12-06); the fork carries those two as unchanged backports, and no Julia program is known to reach either defect.",
       "repairs": [
         {
           "id": "per_iteration_block_rematerialization",
@@ -11236,14 +11460,31 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/issues/3953",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3969",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3970",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4138",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "66a0ae1594fe5c1a48c38d5031723d6a40bae69b"
         ],
         "commits": [],
-        "why_together": "The same native commit also handles the floating-point sign mask used in Eigen. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (66a0ae15), shared with the record `integer-sign-mask-fabs`: it declares the native build a3d684b9 and registers both repairs; no Julia source changes and no test. The native commit a3d684b9 is five commits squashed into one. Three belong here: the zero-store change (8e5d7845, lit test `ReverseMode/rematblockstore.ll`) and the unchanged backports of upstream #3969 (b78ec044) and #3970 (312862ba) with their six lit tests and two C integration tests. One belongs to the sign-mask record (347c0d23), and the `Eigen::LLT` integration test (65bd5244) needs both records. A reviewer should start from the native base: once it contains #3969 and #3970 the two backports drop out, and what remains of this record is the zero-store change."
       },
       "depends_on": [],
       "requires": [
@@ -11260,8 +11501,8 @@
     {
       "id": "view-data-reread",
       "role": "fix",
-      "title": "Reverse reads through a constant view",
-      "summary": "The C and C++ plugins can reread array data through a pointer loaded from an argument when the compiler proves later stores cannot reach that data. This avoids saving a copy for the reverse pass.",
+      "title": "Static Reverse of C or C++ copies a constant array into the tape when a callee reads it through a pointer loaded from an argument, although no later write can reach it",
+      "summary": "The native library's cache analysis keeps a tape copy of everything a function reads that later code may overwrite, and for a read through a pointer the function loaded from memory, such as the data pointer of an array view argument, it counts almost every later write as one that may overwrite it: a later call that writes only its arguments' memory, a write into a later call's freshly allocated result, a store of a number whose TBAA tag cannot alias the read, and the callee's own stores into a result it has just allocated. The derivative is right and the cost is memory and time: according to the fork's commit, a gradient compiled through the clang plugin copied a constant 760 by 760 matrix on every call. No Julia program is known whose result or tape changes, so a report belongs to EnzymeAD/Enzyme, where the open pull requests #3667 and #3734 and issue #3720 cover part of the same ground.",
       "repairs": [
         {
           "id": "view_data_reread",
@@ -11270,16 +11511,37 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3325",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3667",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3734",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/issues/3720",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "33c7f64edcadc0cf3ace6309ef12093382d258d3"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The Julia commit only declares native build 11a802b5, registers the repair and adds the changelog entry. The change is native commit 11a802b5 (27 files, about 4,400 added lines in the cache analysis, its helpers and lit tests named `ReverseMode/cache-*.ll`). It extends a classification of later writes into kinds that only the fork has: the kinds come from the native records native-typed-later-writes (commit ece5ac54) and native-const-origin-later-writes (1d733454), and the per-call record of later writes from native-later-store-targets (a0d5b610), where upstream's source has a plain yes or no. A reviewer needs those first, and an upstream proposal would have to be cut into separate rules and positioned against the open upstream pull requests EnzymeAD/Enzyme#3667 and #3734. Three later records build on this one: `view-data-reread-sret`, `byval-view-reread` and `tagged-argument-reread`."
       },
-      "depends_on": [],
+      "depends_on": [
+        "nsiccha/Enzyme#native-typed-later-writes",
+        "nsiccha/Enzyme#native-const-origin-later-writes",
+        "nsiccha/Enzyme#native-later-store-targets"
+      ],
       "requires": [
         {
           "name": "libEnzyme 11a802b5",
@@ -11294,8 +11556,8 @@
     {
       "id": "guarded-induction-offsets",
       "role": "fix",
-      "title": "Pointer offsets guarded by loop conditions",
-      "summary": "Type analysis types an address computed from a loop index at an index value the branches guarding the address allow, so static Reverse through the clang or opt plugin of C or C++ that reads an element only past a loop's first iteration, in an array stored behind a header in the same allocation, no longer stops with Illegal updateAnalysis.",
+      "title": "Type analysis stops with `Illegal updateAnalysis` when an address computed from a loop index is typed at the index's start value although a guard excludes that value (C and C++)",
+      "summary": "For a `getelementptr` whose index is a loop induction variable without a constant trip count, the native library's type analysis knows only the variable's start value and types the address at that one offset, even when a branch that guards the instruction rules the value out. In a loop from `i = 1`, the statement `if (i > 1) out[i - 2]` with `out` sixteen bytes into an allocation is folded by LLVM to the address `block + 8 * i`, so the read is typed at `block + 8`; where the allocation keeps a header there, the `double` that is read conflicts with a pointer field and, according to the fork's native commit, static Reverse through the clang or opt plugin stops with `Illegal updateAnalysis`. No Julia program is known to produce this shape, so a report belongs to EnzymeAD/Enzyme.",
       "repairs": [
         {
           "id": "guarded_induction_offsets",
@@ -11304,14 +11566,23 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4095",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3688",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "2c542c5e1450a10415169c48c7991d97adf51cbd"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The Julia commit only declares native build 2011d7dd, registers the repair and adds the changelog entry; it changes no Julia source and adds no Julia test. The change is native commit 2011d7dd (about 50 lines in type analysis: the index values at which a guarded getelementptr is typed are restricted to those its guarding branches allow, decided with LLVM's scalar evolution; lit test `TypeAnalysis/guarded_induction_offset.ll`). It is self-contained and applies in substance to upstream's `visitGEPOperator`."
       },
       "depends_on": [],
       "requires": [
@@ -11363,9 +11634,9 @@
     },
     {
       "id": "merged-tracked-tapes",
-      "role": "fix",
-      "title": "Pool tags for merged tape allocations",
-      "summary": "Reverse keeps taking from the pool a cache of Julia references whose allocation LLVM copied for each path into it and merged again, which had lost libEnzyme's cache tag.",
+      "role": "regression",
+      "title": "Corrects the fork's own pool for caches of Julia references: a cache whose allocation LLVM merges lost its pool mark; nothing to report upstream",
+      "summary": "The fork's pool (`tracked_tape_pool`) recognises a cache by the native library's `!enzyme_cache_alloc` metadata on its allocation; when LLVM copies the allocating block for each predecessor and merges the copies again, the merged allocation loses that metadata, and according to the commit the pool then allocated that cache on every gradient again (2,480 instead of 2,448 bytes per warm gradient in the one model where it was seen, Julia 1.10.12). The fix adds a call-site attribute that survives the merge. Upstream has no pool and allocates every such cache on every gradient.",
       "repairs": [
         {
           "id": "merged_tracked_tapes",
@@ -11382,9 +11653,12 @@
           "47aa5dfbc21bb32995e2667d2d028c5cef1068c7"
         ],
         "commits": [],
-        "why_together": "The Julia change includes the regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (47aa5dfb): it marks each tagged cache allocation with a call-site attribute right after the native library returns a derivative that may use the pool, makes the pool and the removal of unread caches accept either mark, registers the repair and adds a test at the level of LLVM IR. There is no native part. It changes files of two earlier fork changes, the pool (`tracked-cache-pool`) and the removal of unread caches (`unread-tracked-tapes`); a reviewer needs both first, and it should not be extracted on its own."
       },
-      "depends_on": [],
+      "depends_on": [
+        "tracked-cache-pool",
+        "unread-tracked-tapes"
+      ],
       "requires": [],
       "validation": []
     },
@@ -11486,9 +11760,9 @@
     },
     {
       "id": "view-data-reread-sret",
-      "role": "fix",
-      "title": "View reads across calls returning arrays through storage",
-      "summary": "On 32-bit targets, a later call may return a new array through a stack slot. Writes to that array need not force a saved copy of unrelated array data read earlier.",
+      "role": "regression",
+      "title": "Extends the fork's own cache rule of `view-data-reread` to arrays that a later call returns through a stack slot (32-bit targets such as wasm32); nothing separate to report upstream",
+      "summary": "Extends the fork's own rule from `view-data-reread`, which treats a write into the result of a later call as a write into new memory only when that result comes back by value: on a 32-bit target such as wasm32, clang returns a {pointer, length} array through a stack slot and the caller loads the data pointer back from it, so the rule did not apply and the tape copy of a constant array stayed. According to the fork's commit, a gradient exported to wasm32 then made 18 allocations and 17 cache stores in one augmented callee, against 1 and 4 on x86-64, with bit-identical gradients. Unmodified upstream has neither rule and copies in both forms, which `view-data-reread` describes, so there is nothing separate to report upstream.",
       "repairs": [
         {
           "id": "view_data_reread_sret",
@@ -11497,14 +11771,19 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3667",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "6bf0a389efabd21eb9e37ce9f2fe12b61083cc0f"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The Julia commit only declares native build 528cc75e, registers the repair and adds the changelog entry. The change is native commit 528cc75e (a pointer loaded from a stack slot whose field only ever holds null or memory allocated during the call counts as new memory; six lit tests written for wasm32), which refines the rules of native commit 11a802b5 of `view-data-reread` and has no meaning without them. The declared build also carries one unrelated native commit (9423ee9f, a capacity check when a packed cache grows), which the Julia commit's changelog mentions; it is another problem."
       },
       "depends_on": [
         "view-data-reread"
@@ -11594,9 +11873,9 @@
     },
     {
       "id": "field-gep-extent",
-      "role": "fix",
-      "title": "Type analysis of fields in large records",
-      "summary": "Type analysis gives a getelementptr into an object whose explicit type layout runs past 500 bytes only the bytes its loads, stores and memory copies reach, so the first Reverse gradient of a function whose argument is a large tuple or struct passed by value, which Enzyme copies into a stack slot one field at a time, no longer grows to tens of gigabytes while it compiles.",
+      "role": "regression",
+      "title": "Corrects a cost of the fork's own type layouts past 500 bytes: a byte-offset getelementptr into a large object copied the rest of its layout (nothing to report upstream)",
+      "summary": "Bounds a cost that only the fork's `explicit_type_layouts` change creates: with layouts kept past upstream's 500-byte limit, every single-index byte-offset getelementptr into a large object carried the rest of that object's layout, and according to the fork's native commit the type analysis of one function grew past 15 GB for a 28.8 KB tuple that Julia 1.13 passes by value and Enzyme.jl stores field by field into a stack slot through 3,601 such instructions. Unmodified upstream drops the layout past 500 bytes and never builds these copies (the same commit: 'Registered Enzyme drops the layout past 500 bytes and never sees it'), so there is nothing to report upstream.",
       "repairs": [
         {
           "id": "field_gep_extent",
@@ -11605,16 +11884,36 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3711",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4212",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3682",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3688",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
+          "de5129e3bcc95e37537ad17caee7bbebc1690beb",
           "f5bebd403923d7ad6af91f5073bc7ff0919c44c0"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "Two Julia commits, neither of which changes Julia source or adds a Julia test: de5129e3 (see `missing_originals`) first declares the native build, creates the registry entry and writes the changelog entry; the listed f5bebd40 only replaces the build's hash by 84ead717, the same native patch re-cut on a later native base. The change is native commit 84ead717: a getelementptr into an object whose layout is kept past the limit takes only the bytes its loads, stores and constant-length memory operations reach (lit test `TypeAnalysis/explicit_layout_field_gep.ll`). It acts only where the fork's explicit layouts exist (native record native-explicit-type-layouts, commit 86dd7a4b), which a reviewer needs first. It is a sibling of `callee-pointee-size`, which bounds the same kind of copy at call boundaries."
       },
-      "depends_on": [],
+      "depends_on": [
+        "nsiccha/Enzyme#native-explicit-type-layouts"
+      ],
       "requires": [
         {
           "name": "libEnzyme 84ead717",
@@ -11950,9 +12249,9 @@
     },
     {
       "id": "byval-view-reread",
-      "role": "fix",
-      "title": "Reverse reads through a view passed by value",
-      "summary": "A C or C++ function may read a constant array through a view passed by value. When the copy is read-only and its address cannot escape, the reverse pass can reuse the data without saving another copy.",
+      "role": "regression",
+      "title": "Extends the fork's own cache rule of `view-data-reread` to an array view passed by value (`byval`) in C or C++; nothing separate to report upstream",
+      "summary": "Extends the fork's own rule from `view-data-reread` for a callee's stores into a result it has just allocated: when the callee receives the array view as a read-only `byval` copy, which is how clang passes a C++ struct once the arguments no longer fit in registers, and loads the data pointer from that copy without a TBAA tag, the rule still treated the loaded pointer as one into which the new block could have been published, and both operands stayed copied. According to the fork's commit, the inner loop of a convolution copied both operands, 16 bytes per step, and the augmented callee of the reduced program made 9 allocator calls where it now makes none, with bitwise equal gradients. Unmodified upstream has no such rule and copies in either case, which `view-data-reread` describes; according to another commit of the fork, Julia passes no `byval` argument to the functions it compiles, so there is nothing separate to report upstream.",
       "repairs": [
         {
           "id": "byval_view_reread",
@@ -11965,10 +12264,11 @@
       "draft": null,
       "fix": {
         "originals": [
+          "9a0143d30993712909d6273d46941b3d7e9c543c",
           "4b98edfb5c71306d874a4d3309dcfc5ebf478a46"
         ],
         "commits": [],
-        "why_together": "The final native commit also handles loads with alias tags. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "Two Julia commits, both shared with `tagged-argument-reread` and not divisible: 9a0143d3 (see `missing_originals`) first declares the native build, creates the two registry entries and writes the changelog entry; the listed 4b98edfb only replaces the build's hash by 31b523ad, the same native patch re-cut on a later native base. Of the registry entries, `byval_view_reread` belongs here. Native commit 31b523ad is shared too and divides by function and test. This record's part: the check in the cache analysis that an argument's memory is unchanged during the call (a read-only argument that is `noalias`, or `byval` and not captured; the static function `isUnchangedArgumentMemory`) with its use in the rule for the callee's own new array, and the lit tests `cache-fresh-array-byval-view.ll` and `cache-fresh-array-byval-view-captured.ll`. The rest belongs to `tagged-argument-reread`: the collection of the TBAA tags with which a callee reads an argument, their comparison with a later store's tag, and the four lit tests named `cache-tbaa-later-store-*callee*.ll`. Both parts change the same source file, and it was not checked that either compiles without the other. A reviewer needs native commit 11a802b5 of `view-data-reread` first; in the fork's history the commit also follows the native commit of `view-data-reread-sret`, whose rule it does not use."
       },
       "depends_on": [
         "view-data-reread"
@@ -11994,8 +12294,8 @@
     {
       "id": "tagged-argument-reread",
       "role": "fix",
-      "title": "Alias tags on later stores and reverse reads",
-      "summary": "In C and C++, type-based alias tags can prove that a later store cannot reach the numbers read through a pointer argument. The reverse pass can then reread those numbers.",
+      "title": "Static Reverse of C or C++ copies an array that a callee reads through a pointer argument when a later store of an unrelated number follows (for example an `int` status code)",
+      "summary": "The native library's cache analysis marks an array passed to a callee as overwritten by any later store of a number, in the caller after the call or after the caller returns, such as the `int` status code a C++ wrapper stores through an output pointer, even when the store's TBAA tag cannot alias the type-tagged loads through which the callee reads the array; the callee then keeps a tape copy of the array. The derivative is right: according to the fork's commit, a reduced C program copied its input array (one cache, none after the change), and in a larger C++ module the number of call arguments reported as uncacheable fell from 638 to 564. No Julia program is known whose tape changes, so a report belongs to EnzymeAD/Enzyme; the fork's remedy extends its own classification of later writes from `view-data-reread`.",
       "repairs": [
         {
           "id": "tagged_argument_reread",
@@ -12004,14 +12304,24 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3667",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/issues/3720",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
+          "9a0143d30993712909d6273d46941b3d7e9c543c",
           "4b98edfb5c71306d874a4d3309dcfc5ebf478a46"
         ],
         "commits": [],
-        "why_together": "The final native commit also handles views passed by value. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "Two Julia commits, both shared with `byval-view-reread` and not divisible: 9a0143d3 (see `missing_originals`) first declares the native build, creates the two registry entries and writes the changelog entry; the listed 4b98edfb only replaces the build's hash by 31b523ad, the same native patch re-cut on a later native base. Of the registry entries, `tagged_argument_reread` belongs here. Native commit 31b523ad is shared too and divides by function and test. This record's part: the collection of the TBAA tags with which a callee and its readable direct callees load through a pointer argument (`getArgumentReadTags`), the comparison of a later store's tag with them, for a store in the caller after the call and for one after the caller returns, and the lit tests `cache-tbaa-later-store-callee-argument.ll`, `cache-tbaa-later-store-callee-untagged.ll`, `cache-tbaa-later-store-after-callee.ll` and `cache-tbaa-later-store-after-callee-char.ll`. The rest belongs to `byval-view-reread`: the check that an argument's memory is unchanged during the call and the two lit tests named `cache-fresh-array-byval-view*.ll`. Both parts change the same source file, and it was not checked that either compiles without the other. A reviewer needs native commit 11a802b5 of `view-data-reread` first, which introduces the kind of later write this rule extends (a store of a tagged number)."
       },
       "depends_on": [
         "view-data-reread"
@@ -12126,9 +12436,9 @@
     },
     {
       "id": "caller-pool-32bit",
-      "role": "fix",
-      "title": "Caller-owned pools on 32-bit targets",
-      "summary": "The allocation pool passed in by a caller uses the target’s pointer width for sizes and offsets, including on wasm32.",
+      "role": "regression",
+      "title": "Corrects the fork's own caller-owned allocation pool for 32-bit targets such as wasm32; nothing to report upstream",
+      "summary": "The fork's caller-owned pool for the C and C++ plugins (`portable_pool_allocations`) assumed 64-bit sizes; according to the fork's changelog a wasm32 module built with it links only since this change. The fix makes allocator signatures, size arithmetic, block headers and overflow checks follow the target's pointer width, gives the shared thread-local pointer a linkage WebAssembly accepts, and defines the pool's create and destroy functions on 32-bit targets even with pooling off. Upstream has no such pool, and Julia derivatives are unchanged.",
       "repairs": [
         {
           "id": "caller_pool_32bit",
@@ -12144,7 +12454,7 @@
           "c9e40eb96fb913e810fd3cfc821bdea06ebe1ec5"
         ],
         "commits": [],
-        "why_together": "The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (c9e40eb9, without a message body): it declares the native build 9dcddc17 and registers the repair; no Julia source changes and no Julia test. The implementation is the native commit 9dcddc17 (the pool's lowering and two lit tests, for `wasm32-unknown-wasi` and `i386-unknown-linux-gnu`). A reviewer needs the caller-owned pool first (native 58f5a678, record `portable-pool-allocations`, and through it `pool-allocations`)."
       },
       "depends_on": [
         "portable-pool-allocations"
@@ -12177,8 +12487,8 @@
     {
       "id": "gep-offset-conflicts",
       "role": "fix",
-      "title": "Conflicts between pointer offsets during type analysis",
-      "summary": "Conflicting layouts for a pointer offset used to abort the process during type analysis. The compiler passes the conflict to the analysis update so it can retry.",
+      "title": "Julia 1.10: the process aborts in type analysis (`Performed illegal ConcreteType::orIn`) when a getelementptr index takes several constant values that reach places of different types",
+      "summary": "Where the index of a `getelementptr` takes several known constant values, the native library's type analysis gives the pointer operand the union of the layouts each offset implies, and that union ends the process (`Illegal orIn`, `Performed illegal ConcreteType::orIn`) when two offsets put different types at one place, instead of reporting a type-analysis error like any other conflict. According to the fork's commits, on Julia 1.10 a dynamically dispatched `collect` of a generator that yields Float64 and Float32 values, whose Vector{AbstractFloat} holds two kinds of box in neighbouring slots, reaches it in Reverse and in Forward mode: the Julia process dies inside `autodiff` and nothing can be caught. This record only turns the abort into a catchable error; the derivative of that program comes with `boxed-array-elements`, which shares the program.",
       "repairs": [
         {
           "id": "gep_offset_conflicts",
@@ -12187,18 +12497,30 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/1290",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/892",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/514",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
-          "2813bd9cf69378b2a7b2746d1a1f3657fa2a3ea0"
+          "2813bd9cf69378b2a7b2746d1a1f3657fa2a3ea0",
+          "a088e99b9aad137e3c6f1cb2e20c2f64fa0761b0"
         ],
         "commits": [],
-        "why_together": "The regression also uses the memory-query retry in 8d0630fb. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The listed commit (2813bd9c) declares native build cf3e7778, registers the repair and adds the changelog entry; it changes no Julia source and adds no Julia test. The merge commit named in `missing_originals` then declares 67292cb8; being a merge, it cannot be picked like an ordinary commit and its build declaration has to be remade. The change is native commit 67292cb8: the layouts of the offsets are merged with a checked union, and the first that does not merge is handed to the ordinary update, which treats it like any other conflict. That code needs nothing else and could be proposed to EnzymeAD/Enzyme alone; only the expectation of its lit test (`TypeAnalysis/gep_offsets_conflict.ll` finishes at 'memory retry step 1') assumes the retry of `mixed-layout-pointer-fields` and would have to expect a type-analysis error without it, which is why that record is no longer listed as a prerequisite. The Julia program that reaches the abort is the one of `boxed-array-elements`, whose Julia-side change gives that program its derivative."
       },
-      "depends_on": [
-        "mixed-layout-pointer-fields"
-      ],
+      "depends_on": [],
       "requires": [
         {
           "name": "libEnzyme 8d0630fb",
@@ -12881,9 +13203,9 @@
     },
     {
       "id": "deferred-type-conflicts",
-      "role": "fix",
-      "title": "Deferred conflicts during type lookup",
-      "summary": "After the analysis defers a conflict, memory operations must stop following the disputed pointer until the retry. This avoids an assertion during lookup and allows a persistent conflict to be reported.",
+      "role": "regression",
+      "title": "Corrects the fork's own retry of type-analysis queries: no abort in `TypeTree::Lookup` after a conflict was left to the next retry step (nothing to report upstream)",
+      "summary": "Corrects the fork's own retry of type-analysis queries (`mixed_layout_pointer_fields`): after a type conflict on the address operand of a load, store, `cmpxchg` or `__atomic_*` call had been left to the next retry step, the visitor went on to look up what the address points to and, according to the fork's commit, ended the process with an assertion in `TypeTree::Lookup`; it now returns and the query starts again. Unmodified upstream has no such deferral and reports the same conflict at once as a type-analysis error (IllegalTypeAnalysisException through Enzyme.jl), so there is nothing to report upstream.",
       "repairs": [
         {
           "id": "deferred_type_conflicts",
@@ -12899,7 +13221,7 @@
           "b931373f506ad02fc94dd61631f6bc6042bd0988"
         ],
         "commits": [],
-        "why_together": "Check the memory-query retry path in 8d0630fb when isolating the type conflict. The implementation is in libEnzyme. The Julia history records the build. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "The Julia commit only declares native build 53a4fcd8, registers the repair and adds the changelog entry. The change is native commit 53a4fcd8 (the visitors return after a deferred conflict on their own address operand; lit test `TypeAnalysis/memory_retry_address.ll`), a correction of the retry that native commit 8d0630fb of `mixed-layout-pointer-fields` introduced. It has no meaning without that commit and should be folded into it if the retry is ever proposed upstream."
       },
       "depends_on": [
         "mixed-layout-pointer-fields"
@@ -13720,8 +14042,8 @@
     {
       "id": "exited-dynamic-loop-limit",
       "role": "fix",
-      "title": "Trip counts after exiting nested loops in recursive quicksort",
-      "summary": "Recursive quicksort can crash or produce an incorrect gradient when the reverse pass reads an uninitialized loop counter. The compiler now reads an exited loop’s trip count at its enclosing loop’s last iteration, including when the partition is inactive.",
+      "title": "Reverse through a recursive quicksort segfaults or returns wrong gradients once the sort recurses",
+      "summary": "For a loop whose trip count is known only when it exits, nested in another such loop, the reverse pass reads the cached trip count after both loops have ended at the wrong iteration of the outer loop: it indexes the cache with the outer loop's reverse counter, which is not set at that point. According to the fork's commits, reverse mode through a hand-written recursive quicksort (median of three and a Hoare partition, as in `std::sort`) then dies with a segmentation fault or returns wrong gradients from 17 elements on. That was observed on the fork's previous native build; upstream's source still has the same lookups as of 2026-12-04, but nothing has been run on upstream.",
       "repairs": [
         {
           "id": "exited_dynamic_loop_limit",
@@ -13731,14 +14053,31 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/issues/1392",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3753",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4002",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3787",
+          "relation": "related"
+        }
+      ],
       "draft": null,
       "fix": {
         "originals": [
           "482cea7ef342a17c286d5ce47a74c745a9df23bd"
         ],
         "commits": [],
-        "why_together": "The first native change retrieves an exited loop’s count at the final parent iteration. The second covers inactive partitions. The Julia commit registers the combination and exercises recursive quicksort. The implementation is in libEnzyme. The Julia history records the build and regression. The full Julia group conflicts on 1c23303b. The listed originals identify the fork changes for extraction."
+        "why_together": "One Julia commit (482cea7e): it declares the native build 97e92095, registers the repair and adds `test/quicksort_reverse.jl`; no Julia source changes. The implementation is two native commits that are one fix in two steps: 649ab28b reads a dynamic loop's limit, after its parent loop has ended, at the parent's last iteration (each enclosing loop the block lies outside of is pinned to its own limit, outermost first), and 97e92095 does the same for a parent loop whose blocks are all inactive, which was read at iteration zero. Nothing is needed first: both diffs are confined to the limit lookups and one lit test. The declared build also contains three unrelated native repairs (14d6f49a, 14e3ea99, cdada2f7) that are not part of this fix."
       },
       "depends_on": [],
       "requires": [
