@@ -1,0 +1,3 @@
+summary = "Keep ordinary reverse arithmetic when only a non-returning path can skip a use"
+libenzyme_build = "d5d9fb39857a1eb93ce69bafaa220353b3f0a0d6"
+tests = ["test/returning_use_adjoints.jl", "test/select_strong_zero.jl"]

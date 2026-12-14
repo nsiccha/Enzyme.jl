@@ -130,6 +130,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   aggregates assembled from active data remain active. The repair is available
   as `Enzyme.has_dogfood_repair(:frozen_constant_arguments)`.
 
+- In ordinary Reverse, spelling out a bounds check can no longer turn a
+  derivative of `NaN` into `-1.0` for a store of `x * Inf` followed by a read
+  of another slot minus `x`. Every path that returns executes the store, so
+  the product's zero adjoint still multiplies infinity. A path that throws
+  never runs the reverse pass. A returning branch that skips the use still
+  gets zero protection, as does explicit `set_strong_zero`. Repair
+  `returning_use_adjoints`, tested in `test/returning_use_adjoints.jl` and
+  `test/select_strong_zero.jl`. libEnzyme build `d5d9fb39` is `9d03586d` plus
+  the fix.
+
 - Reverse mode no longer writes derivatives into `Const` data, and Forward mode no longer
   takes that data's values as tangents, when a call dispatched at run time receives a
   field of a `Const` argument that the function receives by reference, such as a record
