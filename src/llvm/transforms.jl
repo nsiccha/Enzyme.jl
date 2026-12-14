@@ -1111,6 +1111,15 @@ function addNA(@nospecialize(inst::LLVM.Instruction), @nospecialize(node::LLVM.M
     return setindex!(md, next, MD)
 end
 
+# Put the loads of `addrspace(13)` pointers, the data pointers of arrays, in an alias scope of
+# their own, and declare every other load and store disjoint from them.
+#
+# Only a store could change such a pointer, but the other loads need the declaration too. A
+# derivative updates a shadow in place, with a load and a store of one address, and LLVM's alias
+# set tracker (before LLVM 18) keeps the `noalias` scopes of an address only while all its
+# accesses carry the same list. A scope that only the store has would discard those both share,
+# such as the one that separates the program's memory from the tape of a split derivative, and
+# the loop would not be vectorized.
 function addr13NoAlias(mod::LLVM.Module)
     ctx = mod.context
     dom = API.EnzymeAnonymousAliasScopeDomain("addr13", ctx)
@@ -1129,10 +1138,10 @@ function addr13NoAlias(mod::LLVM.Module)
             end
         elseif isa(inst, LLVM.LoadInst)
             ty = inst.value_type
-            if isa(ty, LLVM.PointerType)
-                if ty.addrspace == 13
-                    addNA(inst, aliasscope, LLVM.MD_alias_scope)
-                end
+            if isa(ty, LLVM.PointerType) && ty.addrspace == 13
+                addNA(inst, aliasscope, LLVM.MD_alias_scope)
+            else
+                addNA(inst, noalias, LLVM.MD_noalias)
             end
         end
     end
