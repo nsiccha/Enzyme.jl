@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "c6e0ccc32a48de232349726076d819624062a9d8"
+    "sha": "25655fe15ccd45146a004ec98741ad09fa4f3d0c"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-14T06:04:36Z",
+  "prepared_at": "2026-12-14T08:50:49Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -10326,8 +10326,8 @@
       ],
       "draft": {
         "title": "Reverse mode silently writes derivatives into the arrays of a `Const` argument when a call dispatched at run time receives a record stored inline in it",
-        "body": "Reverse mode without runtime activity changes the data of a `Const` argument here and raises no error: the gradient it returns is right, but afterwards the arrays inside the `Const` argument hold other numbers, and the same function then returns 117.878 where 3.012875 is right. It takes a call that is dispatched at run time and receives an immutable record of arrays that is stored inline inside the `Const` argument. With `set_runtime_activity(Reverse)` the arrays are left alone.\n\n```julia\nusing Enzyme\n\nstruct BatchColumn\n    values::Vector{Float64}\nend\nstruct BatchScore{N}\n    weights::Vector{Float64}\n    columns::NTuple{N, BatchColumn}\nend\nstruct BatchNode{F}\n    f::F\nend\nstruct BatchDensity{B}\n    batches::B\nend\n\n@noinline function batch_score(arrays, s::BatchScore)\n    r = arrays[1][1]\n    total = 0.0\n    for i in eachindex(s.weights)\n        total += s.weights[i] * abs2(s.columns[1].values[i] - r * s.columns[end].values[i])\n    end\n    return total\nend\n\n# `batches[1].f` is a `UnionAll`, so the type of `arrays` is not inferred and the call of\n# `batch_score` is dispatched at run time. For that call Julia boxes the record `batches[3]`,\n# which is stored inline in the tuple.\n@noinline function evaluate_batches(batches::Tuple, x)\n    arrays = (batches[1].f(x),)\n    return batch_score(arrays, batches[3])::Float64\nend\nbatch_density(d::BatchDensity, x) = evaluate_batches(d.batches, x)\n\nbatch_record() = BatchScore([0.5, 0.25, 2.0], (BatchColumn([1.0, -2.0, 0.5]), BatchColumn([0.3, 0.7, -1.1])))\nnew_density() = BatchDensity((BatchNode{UnionAll}(Vector), batch_record(), batch_record()))\n\nx = [0.3, 0.2]\nd = new_density()\nbatch_density(d, x)              # 3.012875\ndx = zero(x)\nautodiff(ReverseWithPrimal, batch_density, Active, Const(d), Duplicated(x, dx))[2]   # 3.012875\ndx                               # [4.152500000000001, 0.0], which is right\nd.batches[3].weights             # [1.3281, 5.1341, 2.6889000000000003], expected [0.5, 0.25, 2.0]\nd.batches[3].columns[1].values   # [1.9100000000000001, -3.105, 3.8200000000000003], expected [1.0, -2.0, 0.5]\nd.batches[3].columns[2].values   # [0.02699999999999999, 1.0314999999999999, -2.096], expected [0.3, 0.7, -1.1]\nbatch_density(d, x)              # 117.87800802537227, expected 3.012875\n\n# With runtime activity, on fresh data, the arrays are left alone.\nd2 = new_density()\ndx2 = zero(x)\nautodiff(set_runtime_activity(Reverse), batch_density, Active, Const(d2), Duplicated(x, dx2))\ndx2                              # [4.152500000000001, 0.0]\nd2.batches[3].weights            # [0.5, 0.25, 2.0]\nbatch_density(d2, x)             # 3.012875\n```\n\nThe comments give the results on `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0) on Julia 1.10.12, 1.12.7 and 1.13.4, Linux x86-64; all three versions agree, and nothing is printed. Each array has become its value plus the derivative of the result with respect to it: for `weights[1]` that is 0.5 + (1.0 - 0.3 * 0.3)^2 = 1.3281.\n\n`main` at f5a7cbeac89baa9ab1a6c0a21df6ad598f246e42, two commits later, gives the same results on Julia 1.10.12 and 1.12.7; Julia 1.13.4 was not run there.\n\n### What it takes\n\n- Reverse mode with static activity. Forward mode was not run.\n- A call that is dispatched at run time. Here the type of `arrays` is not inferred, because `batches[1].f` is a `UnionAll`.\n- An argument of that call that is an immutable record of arrays, which Julia has to box for the call.\n- The record lies inside a `Const` argument, here as the third element of a tuple that the function receives by reference.\n\n### An existing report\n\nEnzymeAD/Enzyme.jl#4130 (open, read on December 14, 2026) reports this symptom for a closure that captures a named tuple of arrays and passes it through `Base.inferencebarrier` to a call dispatched at run time. Its example was run on the same commits and Julia versions. On `main` the captured arrays change from `(x = [0.8], y = [1.8])` to `(x = [-0.5999999999999999], y = [3.2])`, as the issue says, and likewise with the data in a struct; on the fork they stay as they were, with the same gradient `[-1.4]`. With `set_runtime_activity(Reverse)` `main` left them unchanged in this run. What this report adds to that issue is a second shape (a record inside a tuple), the cause and a change. Which of the fork's two commits below the issue's example needs was not separated.\n\n### Cause\n\n`generic_setup` builds the arguments of the rule that differentiates a call dispatched at run time. An argument that activity analysis does not hold constant is passed together with its shadow, and without runtime activity it is marked active without a further test:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/rules/jitrules.jl#L1949-L1977\n\nFor this call Julia boxes the record: `code_llvm` of `evaluate_batches` on Julia 1.12.7 shows an allocation `%\"box::BatchScore\"` and one `llvm.memcpy` of 24 bytes, the three array references, into it from `%\"batches::Tuple[3]_ptr\"`. When the source of a copy is constant, Enzyme's native library copies the source itself into the shadow of the destination (v0.0.314, the source of Enzyme_jll 0.0.314):\n\nhttps://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/AdjointGenerator.h#L4450-L4462\n\nSo if the box is passed as active, its shadow box holds the constant arrays themselves, the callee is differentiated with each array as its own shadow, and its reverse pass adds the derivatives into them. The numbers above are exactly that. The generated derivative was not inspected, so that the box takes the active branch is concluded from the outcome and not read from the code.\n\n### A change that fixes it\n\nThe fork (the `dogfood` branch of nsiccha/Enzyme.jl) keeps such a box constant: in `generic_setup` an argument is active only if it is also not a box of an immutable type that is filled, in the block of the call, by one copy of its whole payload out of memory that holds only `Const` data, at any offset.\n\n1. https://github.com/nsiccha/Enzyme.jl/commit/3f73daf610caef6b8f97688be251b8d9bf7030d9 must be applied first. It adds the test to `generic_setup`, for a box that is filled from a whole `Const` argument. That is the neighbouring case, a record that is itself the `Const` argument; it was not run for this report.\n2. https://github.com/nsiccha/Enzyme.jl/commit/8c7dfdbdc3ad2a5a56875355661e638aa7ca2947 is the change for a record inside a `Const` argument: 39 added and 4 removed lines in `src/rules/jitrules.jl` and `src/llvm/transforms.jl`. https://github.com/nsiccha/Enzyme.jl/commit/b297b3b53574d5521518f422695213ad3f3089ff adds one `return` for the formatter.\n\nThe second commit calls `constant_argument_data`, a helper of the fork's change that gives `Const` data a zero shadow where it is stored into differentiable memory (nsiccha/Enzyme.jl@078538b9), and does not apply to `main` without it.\n\nThe fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d leaves the three arrays unchanged, returns the gradient `[4.152500000000001, 0.0]` and then 3.012875 again, on Julia 1.10.12, 1.12.7 and 1.13.4. The commits were not tested on `main` by themselves.\n\nThe change recognizes one shape only: a box of a concrete immutable type whose only uses before the call are that copy, or stores of constants and of `Const` arguments. A box that is filled in another way is passed as active, as before.\n\nRegression coverage in the fork: [typeunstable.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/typeunstable.jl), test set \"Boxing a constant record copied from inside a tuple at a dynamic call\". Run by itself at this commit, the file passes on Julia 1.10.12 and 1.12.7 (1.13.4 was not run).\n\n### Not covered here\n\nForward mode, batched Reverse and split mode (`autodiff_thunk`) were not run. How Julia 1.10.12 and 1.13.4 box the record was not looked at; the results there are the same.\n",
-        "prepared_at": "2026-12-14T06:04:36Z"
+        "body": "Reverse mode without runtime activity changes the data of a `Const` argument here and raises no error: the gradient it returns is right, but afterwards the arrays inside the `Const` argument hold other numbers, and the same function then returns 117.878 where 3.012875 is right. It takes a call that is dispatched at run time and receives an immutable record of arrays that is stored inline inside the `Const` argument. With `set_runtime_activity(Reverse)` the arrays are left alone.\n\n```julia\nusing Enzyme\n\nstruct BatchColumn\n    values::Vector{Float64}\nend\nstruct BatchScore{N}\n    weights::Vector{Float64}\n    columns::NTuple{N, BatchColumn}\nend\nstruct BatchNode{F}\n    f::F\nend\nstruct BatchDensity{B}\n    batches::B\nend\n\n@noinline function batch_score(arrays, s::BatchScore)\n    r = arrays[1][1]\n    total = 0.0\n    for i in eachindex(s.weights)\n        total += s.weights[i] * abs2(s.columns[1].values[i] - r * s.columns[end].values[i])\n    end\n    return total\nend\n\n# `batches[1].f` is a `UnionAll`, so the type of `arrays` is not inferred and the call of\n# `batch_score` is dispatched at run time. For that call Julia boxes the record `batches[3]`,\n# which is stored inline in the tuple.\n@noinline function evaluate_batches(batches::Tuple, x)\n    arrays = (batches[1].f(x),)\n    return batch_score(arrays, batches[3])::Float64\nend\nbatch_density(d::BatchDensity, x) = evaluate_batches(d.batches, x)\n\nbatch_record() = BatchScore([0.5, 0.25, 2.0], (BatchColumn([1.0, -2.0, 0.5]), BatchColumn([0.3, 0.7, -1.1])))\nnew_density() = BatchDensity((BatchNode{UnionAll}(Vector), batch_record(), batch_record()))\n\nx = [0.3, 0.2]\nd = new_density()\nbatch_density(d, x)              # 3.012875\ndx = zero(x)\nautodiff(ReverseWithPrimal, batch_density, Active, Const(d), Duplicated(x, dx))[2]   # 3.012875\ndx                               # [4.152500000000001, 0.0], which is right\nd.batches[3].weights             # [1.3281, 5.1341, 2.6889000000000003], expected [0.5, 0.25, 2.0]\nd.batches[3].columns[1].values   # [1.9100000000000001, -3.105, 3.8200000000000003], expected [1.0, -2.0, 0.5]\nd.batches[3].columns[2].values   # [0.02699999999999999, 1.0314999999999999, -2.096], expected [0.3, 0.7, -1.1]\nbatch_density(d, x)              # 117.87800802537227, expected 3.012875\n\n# With runtime activity, on fresh data, the arrays are left alone.\nd2 = new_density()\ndx2 = zero(x)\nautodiff(set_runtime_activity(Reverse), batch_density, Active, Const(d2), Duplicated(x, dx2))\ndx2                              # [4.152500000000001, 0.0]\nd2.batches[3].weights            # [0.5, 0.25, 2.0]\nbatch_density(d2, x)             # 3.012875\n```\n\nThe comments give the results on `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0) on Julia 1.10.12, 1.12.7 and 1.13.4, Linux x86-64; all three versions agree, and nothing is printed. Each array has become its value plus the derivative of the result with respect to it: for `weights[1]` that is 0.5 + (1.0 - 0.3 * 0.3)^2 = 1.3281.\n\n`main` at f5a7cbeac89baa9ab1a6c0a21df6ad598f246e42, two commits later, gives the same results on Julia 1.10.12 and 1.12.7; Julia 1.13.4 was not run there.\n\n### What it takes\n\n- Reverse mode with static activity. Forward mode was not run.\n- A call that is dispatched at run time. Here the type of `arrays` is not inferred, because `batches[1].f` is a `UnionAll`.\n- An argument of that call that is an immutable record of arrays, which Julia has to box for the call.\n- The record lies inside a `Const` argument, here as the third element of a tuple that the function receives by reference.\n\n### An existing report\n\nEnzymeAD/Enzyme.jl#4130 (open, read on December 14, 2026) reports this symptom for a closure that captures a named tuple of arrays and passes it through `Base.inferencebarrier` to a call dispatched at run time. Its example was run on the same commits and Julia versions. On `main` the captured arrays change from `(x = [0.8], y = [1.8])` to `(x = [-0.5999999999999999], y = [3.2])`, as the issue says, and likewise with the data in a struct; on the fork they stay as they were, with the same gradient `[-1.4]`. With `set_runtime_activity(Reverse)` `main` left them unchanged in this run. What this report adds to that issue is a second shape (a record inside a tuple), the cause and a change. Which of the fork's two commits below the issue's example needs was not separated.\n\n### Cause\n\n`generic_setup` builds the arguments of the rule that differentiates a call dispatched at run time. An argument that activity analysis does not hold constant is passed together with its shadow, and without runtime activity it is marked active without a further test:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/rules/jitrules.jl#L1949-L1977\n\nFor this call Julia boxes the record: `code_llvm` of `evaluate_batches` on Julia 1.12.7 shows an allocation `%\"box::BatchScore\"` and one `llvm.memcpy` of 24 bytes, the three array references, into it from `%\"batches::Tuple[3]_ptr\"`. When the source of a copy is constant, Enzyme's native library copies the source itself into the shadow of the destination (v0.0.314, the source of Enzyme_jll 0.0.314):\n\nhttps://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/AdjointGenerator.h#L4450-L4462\n\nSo if the box is passed as active, its shadow box holds the constant arrays themselves, the callee is differentiated with each array as its own shadow, and its reverse pass adds the derivatives into them. The numbers above are exactly that. The generated derivative was not inspected, so that the box takes the active branch is concluded from the outcome and not read from the code.\n\n### A change that fixes it\n\nThe fork (the `dogfood` branch of nsiccha/Enzyme.jl) keeps such a box constant: in `generic_setup` an argument is active only if it is also not a box of an immutable type that is filled, in the block of the call, by one copy of its whole payload out of memory that holds only `Const` data, at any offset.\n\n1. https://github.com/nsiccha/Enzyme.jl/commit/3f73daf610caef6b8f97688be251b8d9bf7030d9 must be applied first. It adds the test to `generic_setup`, for a box that is filled by stores of constants and of fields of a `Const` argument that the function receives by value.\n2. https://github.com/nsiccha/Enzyme.jl/commit/cf4760f07560639a8476573a44082f6991980b2c adds a box that is filled by one copy of a whole `Const` argument that the function receives by reference; the next commit changes the lines it adds. These two are the neighbouring cases, a record that is itself the `Const` argument; they were not run for this report.\n3. https://github.com/nsiccha/Enzyme.jl/commit/8c7dfdbdc3ad2a5a56875355661e638aa7ca2947 is the change for a record inside a `Const` argument: 39 added and 4 removed lines in `src/rules/jitrules.jl` and `src/llvm/transforms.jl`. https://github.com/nsiccha/Enzyme.jl/commit/b297b3b53574d5521518f422695213ad3f3089ff adds one `return` for the formatter.\n\nThe third commit calls `constant_argument_data`, a helper of the fork's change that gives `Const` data a zero shadow where it is stored into differentiable memory (nsiccha/Enzyme.jl@078538b9), and does not apply to `main` without it.\n\nThe fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d leaves the three arrays unchanged, returns the gradient `[4.152500000000001, 0.0]` and then 3.012875 again, on Julia 1.10.12, 1.12.7 and 1.13.4. The commits were not tested on `main` by themselves.\n\nThe change recognizes one shape only: a box of a concrete immutable type whose only uses before the call are that copy, or stores of constants and of `Const` arguments. A box that is filled in another way is passed as active, as before.\n\nRegression coverage in the fork: [typeunstable.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/typeunstable.jl), test set \"Boxing a constant record copied from inside a tuple at a dynamic call\". Run by itself at this commit, the file passes on Julia 1.10.12 and 1.12.7 (1.13.4 was not run).\n\n### Not covered here\n\nForward mode, batched Reverse and split mode (`autodiff_thunk`) were not run. How Julia 1.10.12 and 1.13.4 box the record was not looked at; the results there are the same.\n",
+        "prepared_at": "2026-12-14T08:50:49Z"
       },
       "fix": {
         "originals": [
@@ -10335,10 +10335,11 @@
           "b297b3b53574d5521518f422695213ad3f3089ff"
         ],
         "commits": [],
-        "why_together": "One commit. It extends the fork's rule that keeps a boxed copy of a `Const` argument constant at a dynamically dispatched call (`boxed-constant-argument`, which accepted only a copy of a whole argument) to a copy of the full record from any offset inside memory that only holds `Const` data, and adds a package-free test. A reviewer needs `boxed-constant-argument` first: this commit changes the function that record introduced. `b297b3b5`: Adds the explicit `return` that the Runic formatter requires at the end of the record's function `constant_argument_memory`; according to the fork's commit the line is unreachable and changes no behaviour."
+        "why_together": "One commit. It extends the fork's rule that keeps a boxed copy of a `Const` argument constant at a dynamically dispatched call (`boxed-constant-argument` and `boxed-argument-memcpy`, which accepted stores of an argument's fields and a copy of a whole argument) to a copy of the full record from any offset inside memory that only holds `Const` data, and adds a package-free test. A reviewer needs `boxed-constant-argument` (3f73daf6) and `boxed-argument-memcpy` (cf4760f0) first: this commit changes the function the first introduced and the lines the second added to it. `b297b3b5`: Adds the explicit `return` that the Runic formatter requires at the end of the record's function `constant_argument_memory`; according to the fork's commit the line is unreachable and changes no behaviour."
       },
       "depends_on": [
         "boxed-constant-argument",
+        "boxed-argument-memcpy",
         "const-argument-zero-shadow"
       ],
       "requires": [],
@@ -15859,8 +15860,8 @@
     {
       "id": "thunk-inference-worlds",
       "role": "fix",
-      "title": "A gradient reached through invokelatest can trap or use a stale derivative after a callee is defined or redefined",
-      "summary": "According to the fork's commit and change log: when a method called by the differentiated function is defined or redefined after its caller was compiled, differentiating the new method through Base.invokelatest could trap on the first gradient, because inference in the older world had left a wrapper for a primal that does not return; and when both definitions existed, a later call could use the older derivative. The fork carries the upper world bound of primal inference into the generated return type and derivative wrapper. Not yet compared with unmodified upstream.",
+      "title": "Silently wrong gradient, MethodError or illegal instruction when autodiff reuses a derivative from an older world after a function called by the differentiated one was defined or changed",
+      "summary": "On upstream main (63aebf61, Enzyme_jll 0.0.314) a derivative that is first compiled for a caller in an older world is reused in later worlds, although a function called by the differentiated function had another method, or no method yet, in that older world. After a more specific method is added, a gradient through `Base.invokelatest` returns the older method's value and gradient without an error, `(9.0, [6.0])` where `(27.0, [27.0])` is right, and Forward returns 6.0 where 27.0 is right, on Julia 1.10.12, 1.12.7 and 1.13.4. For a function defined while its caller runs, the gradient through `invokelatest` throws `MethodError: no method matching square(::Float64)` on Julia 1.12.7 and 1.13.4 and ends the process with `Unreachable reached` and an illegal instruction on 1.10.12. The fork limits the world range of the generated return type and of the derivative wrapper by the validity of the inference of the differentiated call when that inference ran for a world older than the newest, and returns the right results on all three versions.",
       "repairs": [
         {
           "id": "thunk_inference_worlds",
@@ -15871,24 +15872,44 @@
         }
       ],
       "upstream_refs": [],
-      "draft": null,
+      "draft": {
+        "title": "Silently wrong gradient, `MethodError` or illegal instruction when `autodiff` reuses a derivative from an older world after a function called by the differentiated one was defined or changed",
+        "body": "A derivative that is first compiled for a caller in an older world is reused in every later world, even when a function that the differentiated function calls had another method, or none yet, in that older world. A later call through `Base.invokelatest` then silently returns the value and gradient of the older method or, if the callee did not exist yet, throws a `MethodError` for a method that exists (Julia 1.12 and 1.13) or ends the process with an illegal instruction (Julia 1.10). Each world should get the derivative of the methods it sees, and it does as long as no older world has asked for that derivative before.\n\n```julia\nusing Enzyme\n\nstruct Loss{F}\n    f::F\nend\n(l::Loss)(x) = l.f(x[1])\n\nfunction gradient_at(l, x)\n    dx = zero(x)\n    _, value = autodiff(ReverseWithPrimal, l, Active, Duplicated(x, dx))\n    return value, dx\nend\n\n# 1. The function that `Loss` calls gets a more specific method. Both methods return a Float64.\nold_first(x) = x * x\nnew_first(x) = x * x\nbefore = Base.get_world_counter()\nold_first(x::Float64) = x * x * x\nnew_first(x::Float64) = x * x * x\nx = [3.0]\n\nBase.invokelatest(gradient_at, Loss(new_first), x)              # (27.0, [27.0])\nBase.invoke_in_world(before, gradient_at, Loss(old_first), x)   # (9.0, [6.0]): in that world it is the square\nBase.invokelatest(gradient_at, Loss(old_first), x)              # (9.0, [6.0]), expected (27.0, [27.0])\n\n# 2. The function that `Loss` calls is defined while the caller runs.\nfresh_loss() = Loss(Core.eval(Module(), :(square(x) = x * x)))\n\n# Differentiates directly when it runs in the newest world, and through invokelatest otherwise.\n# A caller that started before `square` was defined takes the second branch.\nfunction entry(l, x)\n    ccall(:jl_get_tls_world_age, UInt, ()) == Base.get_world_counter() && return gradient_at(l, x)\n    return Base.invokelatest(gradient_at, l, x)\nend\n\nlatest_only() = Base.invokelatest(gradient_at, fresh_loss(), [3.0])\nthrough_entry() = entry(fresh_loss(), [3.0])\n\nlatest_only()     # (9.0, [6.0])\nthrough_entry()   # MethodError: no method matching square(::Float64) on Julia 1.12 and 1.13, illegal instruction on 1.10; expected (9.0, [6.0])\n```\n\nThe comments give the results on `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0) on Linux x86-64. `Loss(old_first)` is differentiated in the older world first, `Loss(new_first)` in the newest. The three calls of the first part and `latest_only()` return the same on Julia 1.10.12, 1.12.7 and 1.13.4. `through_entry()` throws on Julia 1.12.7 and 1.13.4:\n\n```\nMethodError: no method matching square(::Float64)\nThis error has been manually thrown, explicitly, so the method may exist but be intentionally marked as unimplemented.\n\nClosest candidates are:\n  square(::Any)\n[...]\n```\n\nOn Julia 1.10.12 it ends the process (paths shortened to the repository):\n\n```\nUnreachable reached at 0x7d5f21711795\n\n[2150081] signal (4.2): Illegal instruction\nin expression starting at none:1\nLoss at ./none:1\nmacro expansion at src/compiler.jl:8354 [inlined]\nenzyme_call at src/compiler.jl:7762 [inlined]\nPrimalErrorThunk at src/compiler.jl:7628 [inlined]\nautodiff at src/Enzyme.jl:635 [inlined]\nautodiff at src/Enzyme.jl:656 [inlined]\ngradient_at at ./none:3\n[...]\n```\n\n`main` at f5a7cbeac89baa9ab1a6c0a21df6ad598f246e42, two commits later, gives the same results on Julia 1.10.12 and 1.12.7; Julia 1.13.4 was not run there.\n\n### What it takes\n\n- The method of the differentiated function, here `(l::Loss)(x)`, is the same in both worlds. What differs is a function that it calls.\n- The derivative for these argument types is requested for a world older than the callee's method: by a call from that world (first part), or by compilation alone. In the second part the branch of `entry` that calls `gradient_at` directly never runs, but `entry` is compiled for the world of its caller, in which `square` has no method yet.\n- Without such a request the results are right: `Loss(new_first)` and `latest_only()` above.\n\nA longer program with the same definitions also ran Forward mode: once the older world has differentiated, `only(autodiff(Forward, l, Duplicated(x, ones(length(x)))))` returns 6.0 in the newest world where 27.0 is right, on all three Julia versions. Differentiating in the newest world first does not protect on every version: when the older world differentiates `Loss(new_first)` after it (`(9.0, [6.0])`, right), the next `Base.invokelatest` returns `(9.0, [6.0])` on Julia 1.10.12 and 1.12.7, and `(27.0, [27.0])` on 1.13.4.\n\n### Cause\n\n`autodiff` takes the return type of the differentiated call and the compiled derivative from two generated functions. Each generator computes its result for the world it is asked for and returns it as a constant.\n\n`primal_return_type_generator` infers the return type with an interpreter for that world. Its `CodeInfo` gets the upper bound of the lookup of the differentiated method, and an edge to that method:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/typeutils/inference.jl#L101-L126\n\n`thunk_generator` compiles the derivative for that world. It computes the bounds of the same lookup and does not use them: its `CodeInfo` keeps the `min_world = world` and `max_world = typemax(UInt)` that [`create_fresh_codeinfo`](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/utils.jl#L343-L344) sets.\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler.jl#L8860-L8899\n\nIn the example the method of `Loss` never changes, so its lookup has no upper bound, and both constants count as valid from the older world on, without end. What inference found in the body of that method (which method `l.f(x[1])` calls, or that there is none) holds only until the callee's next method, and that bound reaches neither `CodeInfo`. The edges do not end the validity either: an edge invalidates code when a method is added afterwards, and the callee's method was already there when the generator ran for the older world. So the newest world gets the same return type and the same thunk.\n\nFor a callee without a method the inferred return type is `Union{}`. `thunkbase` then does not differentiate: it compiles the primal for that world and returns it as a `PrimalErrorThunk`, which the newest world then runs.\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler.jl#L8675-L8742\n\nIf the differentiated function itself gains a more specific method, the unused lookup bound in `thunk_generator` is what is missing. That bound does not help here, because the lookup of the differentiated method gives the same result in both worlds.\n\n### A change that fixes it\n\nLimit both generated results by the validity of the inference of the differentiated call. A fork (the `dogfood` branch of nsiccha/Enzyme.jl) does it in two commits, to be read in this order:\n\n1. https://github.com/nsiccha/Enzyme.jl/commit/d8eb7ad2be715c37d3689588c25d4ac6a3585480 makes the generator of the thunk set the `max_world` of its `CodeInfo` from the method lookup. It has to be applied first.\n2. https://github.com/nsiccha/Enzyme.jl/commit/f2fbaf25a64f5cbcf80705d57a3427ab23fbc97a tightens that bound: when `return_type` infers for a world older than the newest one, it limits the generator's `max_world` by the `max_world` of the inferred `CodeInstance` in the interpreter's cache, or by the requested world if the cache has none. Both generators set the result on their `CodeInfo`.\n\nBoth are written against the fork's generator of the thunk, which is restructured for a lazily compiled wrapper that `main` does not have, and the second also touches a file that only the fork has (`src/compiler/shared_callees.jl`). They do not apply to `main` as they are, and were not tested on `main` by themselves.\n\nThe fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d returns `(27.0, [27.0])` for the third call and `(9.0, [6.0])` for `through_entry()` on Julia 1.10.12, 1.12.7 and 1.13.4, and the other results as in the comments. In the longer program it returns 27.0 in Forward, and `(27.0, [27.0])` for the last call of the other order, on all three versions.\n\nThe cost falls on callers in a world older than the newest one: what is compiled for them is valid only as long as the inferred code is, or for that one world if the cache has no entry to read the bound from, so later worlds compile again. Calls in the newest world are unchanged.\n\nRegression coverage in the fork: [thunk_inference_worlds.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/thunk_inference_worlds.jl), test sets \"A newly defined callee is visible through invokelatest\" and \"Changing a callee without changing its return type\". Run by itself at this commit, the file passes on Julia 1.10.12 and 1.12.7 (1.13.4 was not run).\n\n### Not covered here\n\nThe failure with a newly defined function was run in Reverse only. Split mode (`autodiff_thunk`) and `autodiff_deferred`, which take the return type from `primal_return_type` too, were not run, and neither were callers in other tasks or threads.\n",
+        "prepared_at": "2026-12-14T08:50:49Z"
+      },
       "fix": {
         "originals": [
           "f2fbaf25a64f5cbcf80705d57a3427ab23fbc97a"
         ],
         "commits": [],
-        "why_together": "One commit with the change and its test. It touches the fork's shared-callee cache as well as upstream files, so an upstream version needs the upstream part cut out."
+        "why_together": "One commit, f2fbaf25: when the return type is inferred for a world older than the newest one, it limits the upper world bound of both generated results (the return type and the derivative wrapper) by the validity of the inferred code, and adds the test file. It builds on `thunk-world-bounds` (d8eb7ad2), which makes the wrapper's generator set that bound from the method lookup at all, so a reviewer needs that record first. Both are written against the fork's lazily compiled wrapper and do not apply to upstream main as they are."
       },
-      "depends_on": [],
+      "depends_on": [
+        "thunk-world-bounds"
+      ],
       "requires": [],
       "validation": [
         {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
           "tests": [
             "test/thunk_inference_worlds.jl"
           ],
-          "result": "not-run",
-          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
-          "base": "ad7978198f72b31e60d018bc84a4fee3300d5184"
+          "result": "passed",
+          "detail": "Run by itself in a process of its own on 5296a321: all 25 checks pass."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/thunk_inference_worlds.jl"
+          ],
+          "result": "passed",
+          "detail": "Run by itself in a process of its own on 5296a321: all 25 checks pass."
         }
       ]
     },
@@ -15941,8 +15962,8 @@
     {
       "id": "boxed-union-layouts",
       "role": "fix",
-      "title": "Reverse through AbstractFFTs.irfft with FFTA raises IllegalTypeAnalysisException while its scaled plan is built",
-      "summary": "According to the fork's change log: Julia can box records with different inline layouts, select one through a type switch and copy it into a wrapper, and the native library's type analysis then gives the copy the layouts of every arm, so ordinary Reverse through `irfft` with the FFTA package stops with IllegalTypeAnalysisException while the scaled plan is constructed. The fork's native build recognizes literal type-object addresses and keeps each dispatch arm's layout apart, also when a later branch repeats the type test; the same applies to ordinary boxed records with active array and scalar fields in Forward and Reverse. Not yet compared with unmodified upstream.",
+      "title": "IllegalTypeAnalysisException in Reverse and Forward when a function that is not inlined returns one of two structs with different field layouts",
+      "summary": "On upstream main (63aebf61, Enzyme_jll 0.0.314), Reverse and Forward raise `IllegalTypeAnalysisException` on Julia 1.10.12, 1.12.7 and 1.13.4 when a function that is not inlined returns one of two immutable structs with different field layouts and the caller reads the result or copies it into a wrapper struct. The primal call and a control with one return type are right. With `Enzyme.API.strictAliasing!(false)` set before the first derivative call, upstream main returns the right gradient on Julia 1.12.7 and 1.13.4 and raises `EnzymeNoTypeError` on 1.10.12. The cause is in the native library's type analysis, which keeps one layout per value and so merges what the two arms of the type test establish about the one heap object. The fork's native library keeps the layouts apart at a phi of allocations with different type tags and at a cast under a type test, and returns the right derivatives on all three versions. The program is a reduction, without packages, of a Reverse call through `irfft` with the package FFTA; that call itself was not run on upstream main. Upstream issues #4175 and #4188 concern the same exception for other unions; their own examples fail on upstream main and on the fork alike.",
       "repairs": [
         {
           "id": "boxed_union_layouts",
@@ -15952,8 +15973,29 @@
           ]
         }
       ],
-      "upstream_refs": [],
-      "draft": null,
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4175",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4188",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2932",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3252",
+          "relation": "related"
+        }
+      ],
+      "draft": {
+        "title": "`IllegalTypeAnalysisException` in Reverse and Forward when a function that is not inlined returns one of two structs with different field layouts",
+        "body": "A function that is not inlined returns one of two immutable structs whose fields lie at different offsets (below a `Plan{1}` or a `Plan{2}`, with one or two arrays), and its caller reads the result or copies it into a wrapper struct. Reverse and Forward mode then stop with `IllegalTypeAnalysisException`, whichever of the two structs the call returns; the right gradient below is `[0.5, 0.5, 0.5]`. The primal call is right, and so is the derivative when the function returns a `Plan{1}` only.\n\n```julia\nusing Enzyme\n\nstruct Plan{N, T}\n    buffers::NTuple{N, Vector{T}}\n    sizes::NTuple{N, Int}\nend\nstruct ScaledPlan{P, T}\n    plan::P\n    scale::T\nend\n\n# Returns a Plan{1} or a Plan{2}: two structs whose fields lie at different offsets.\n@noinline function plan(n, ::Type{T}) where {T}\n    if iseven(n)\n        return Plan((zeros(T, n),), (n,))\n    else\n        return Plan((zeros(T, n), zeros(T, n)), (n, n))\n    end\nend\n# Copies the struct it gets into a wrapper.\n@noinline scaled_plan(n, ::Type{T}) where {T} = ScaledPlan(plan(n, T), one(T) / n)\n\nfunction loss(x, n)\n    p = scaled_plan(n, eltype(x))\n    return p.scale * (sum(x) + sum(p.plan.buffers[1]))\nend\n\n# The same value without the wrapper.\nfunction loss_direct(x, n)\n    p = plan(n, eltype(x))\n    return (sum(x) + sum(p.buffers[1])) / n\nend\n\n# Control: `loss` with a function that returns a Plan{1} only.\n@noinline plan_one(n, ::Type{T}) where {T} = Plan((zeros(T, n),), (n,))\n@noinline scaled_plan_one(n, ::Type{T}) where {T} = ScaledPlan(plan_one(n, T), one(T) / n)\nfunction loss_one(x, n)\n    p = scaled_plan_one(n, eltype(x))\n    return p.scale * (sum(x) + sum(p.plan.buffers[1]))\nend\n\nfunction reverse_gradient(f, x, n)\n    dx = zero(x)\n    autodiff(Reverse, Const(f), Active, Duplicated(x, dx), Const(n))\n    return dx\nend\n\nloss([1.0, 2.0, 3.0], 2)                             # 3.0\nreverse_gradient(loss_one, [1.0, 2.0, 3.0], 2)       # [0.5, 0.5, 0.5]\nreverse_gradient(loss, [1.0, 2.0, 3.0], 2)           # IllegalTypeAnalysisException, expected [0.5, 0.5, 0.5]\nreverse_gradient(loss, [1.0, 2.0, 3.0], 7)           # IllegalTypeAnalysisException, expected [1/7, 1/7, 1/7]\nautodiff(Forward, Const(loss), Duplicated([1.0, 2.0, 3.0], [1.0, 1.0, 1.0]), Const(2))   # IllegalTypeAnalysisException, expected (1.5,)\nreverse_gradient(loss_direct, [1.0, 2.0, 3.0], 2)    # IllegalTypeAnalysisException, expected [0.5, 0.5, 0.5]\n\n# The conflict that type analysis reports and the function it was working on.\n# With `printtype!`, every step of type analysis is printed before them.\nEnzyme.API.printtype!(true)\ntry\n    reverse_gradient(loss, [1.0, 2.0, 3.0], 2)\ncatch err\n    println(err.msg)\n    println(err.ir)\nend\nEnzyme.API.printtype!(false)\n```\n\nThe comments give the results on `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0) on Julia 1.10.12, 1.12.7 and 1.13.4, Linux x86-64; the three versions agree on every line. On Julia 1.12.7 and 1.13.4 the first failing call prints:\n\n```\nIllegalTypeAnalysisException: Enzyme compilation failed due to illegal type analysis.\n This usually indicates the use of a Union type, which is not fully supported with Enzyme.API.strictAliasing set to true [the default].\n Ideally, remove the union (which will also make your code faster), or try setting Enzyme.API.strictAliasing!(false) before any autodiff call.\n To toggle more information for debugging (needed for bug reports), set Enzyme.Compiler.VERBOSE_ERRORS[] = true (default false)\nFailure within method:\n\nscaled_plan(::Int64, ::Type{Float64})\n     @ Main none:1\n\nHint: catch this exception as `err` and call `code_typed(err)` to inspect the erroneous code.\nIf you have Cthulhu.jl loaded you can also use `code_typed(err; interactive = true)` to interactively introspect the code.\n\nCaused by:\nStacktrace:\n [1] scaled_plan\n   @ ./none:1\n```\n\nJulia 1.10.12 prints the same with `loss(::Vector{Float64}, ::Int64)` as the method and `[1] loss` as the frame. For `loss_direct`, all three versions name `plan(::Int64, ::Type{Float64})`.\n\n`main` at f5a7cbeac89baa9ab1a6c0a21df6ad598f246e42, two commits later, gives the same results on Julia 1.10.12 and 1.12.7; Julia 1.13.4 was not run there.\n\nThe setting that the message names helps on two of the three versions. On 63aebf61, in a process of its own, with `Enzyme.API.strictAliasing!(false)` before the first derivative call as the message asks, `reverse_gradient(loss, [1.0, 2.0, 3.0], 2)` returns the right `[0.5, 0.5, 0.5]` on `main` with Julia 1.12.7 and 1.13.4 (1.12.7 warns twice, `Enzyme: Cannot deduce type of load [...] assumed {[-1]:Float@double}`), and raises `EnzymeNoTypeError` with Julia 1.10.12.\n\nIn a longer program on 63aebf61, all three versions raise the exception also for `Float32` input and for a second form, in which the differentiated array itself is stored in the struct and the scale is `Active` (`plan(n, x)` returns `Plan((x,), (n,))` or `Plan((x, x), (n, n))`): in `ReverseWithPrimal` for `n = 2` and `n = 7`, and in Forward.\n\n### What it takes\n\n`plan` returns a `Plan{1, Float64}` for an even `n` and a `Plan{2, Float64}` for an odd one, and the derivative fails for both. The wrapper is not needed: `loss_direct` reads the array straight from the result of `plan` and fails as well. `loss_one`, in which every function has one return type, is right.\n\n### Cause\n\nThe conflict is raised by type analysis in the native library (EnzymeAD/Enzyme), so this report concerns it as much as Enzyme.jl. Enzyme.jl passes the library's message on as the exception ([src/errors.jl](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/errors.jl#L1204-L1228)).\n\nJulia returns such a union as a pointer to a heap object. The caller compares the object's type (`julia.typeof`) with one of the two types and branches, and each arm reads the object with the layout of its own type. The layouts disagree: bytes 8 to 15 of a `Plan{1}` hold an integer (its size), those of a `Plan{2}` a pointer (its second array).\n\nType analysis keeps one type tree per LLVM value for the whole function and does not look at the type test, so what the two arms establish about the one pointer is merged. Four of its rules, all in `enzyme/Enzyme/TypeAnalysis/TypeAnalysis.cpp`, carry a layout from one arm to the other here:\n\n- a `memcpy` gives the copied bytes of its source and of its destination one tree ([L4056-L4116](https://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/TypeAnalysis/TypeAnalysis.cpp#L4056-L4116));\n- an address space cast shares its tree with its operand in both directions ([L2881-L2886](https://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/TypeAnalysis/TypeAnalysis.cpp#L2881-L2886));\n- the tree that the caller has for the result of a call is the return type with which the callee is analysed ([L7210](https://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/TypeAnalysis/TypeAnalysis.cpp#L7210), [L1482-L1492](https://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/TypeAnalysis/TypeAnalysis.cpp#L1482-L1492));\n- with strict aliasing on, a phi passes its tree up to each of its incoming values ([L2584-L2597](https://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/TypeAnalysis/TypeAnalysis.cpp#L2584-L2597)).\n\n`updateAnalysis` raises the error when an update contradicts what a value already has ([L1372-L1393](https://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/TypeAnalysis/TypeAnalysis.cpp#L1372-L1393)). On `main`, the `try` block of the example prints the steps (`printtype!`), the conflict (`err.msg`) and the function in which it arose (`err.ir`); what follows is read from that output.\n\n**Julia 1.12.7 and 1.13.4.** `loss` copies the two arrays of a `Plan{2}`, 16 bytes, out of the result of `scaled_plan` into a new tuple with a `memcpy`. That puts a pointer at byte 8 of the call's result (on 1.12.7 through a cast of it), and `scaled_plan` is analysed with this return type. What `scaled_plan` returns is\n\n```\n%value_phi = phi ptr addrspace(10) [ %\"box::ScaledPlan\", %guard_exit ], [ %\"box::ScaledPlan15\", %guard_exit6 ]\n```\n\nthe join of the two wrappers that the arms of its own type test allocate: 24 bytes for a `ScaledPlan{Plan{1}}`, 40 bytes for a `ScaledPlan{Plan{2}}`. The phi passes the return type up to both allocations. (With strict aliasing off, a phi of distinct incoming values passes nothing up, which fits the right result with the setting off on these two versions.) The first one carries its layout as an `enzyme_type` annotation, with an integer at byte 8, and that is the conflict printed: `val` is `%\"box::ScaledPlan\"`, `origin` is `%value_phi`, `prev` has `[-1,8]:Integer` and `new` has `[-1,8]:Pointer`. For `loss_direct` the exception names `plan`; the example does not print the conflict of that case.\n\n**Julia 1.10.12.** The two layouts meet inside `loss`, which tests the type of the result of `scaled_plan` (`%5`) once to read `scale` and, after those arms have rejoined, again with the same condition to read `buffers`. Each arm of the second test copies the first 16 bytes of the object into a new object of its own layout:\n\n```\nL49:  br i1 %exactly_isa.not, label %L78, label %L54\nL78:  %20 = addrspacecast {} addrspace(10)* %5 to i8 addrspace(11)*\n      call void @llvm.memcpy.p11i8.p11i8.i64(... %19, ... %20, i64 noundef 16, ...)   ; %19: a new object with the layout of a Plan{1}\nL82:  %23 = addrspacecast {} addrspace(10)* %5 to i8 addrspace(11)*\n      call void @llvm.memcpy.p11i8.p11i8.i64(... %24, ... %23, i64 noundef 16, ...)   ; %24: a new tuple of two arrays\n```\n\n(shortened from `err.ir`.) The first copy types `%20` and, through the cast, `%5` with an integer at byte 8; the second types `%23` with a pointer there. The printed conflict has `%23` as `val` and as `origin`, `prev` with `[-1,8]:Pointer` and `new` with `[-1,8]:Integer`.\n\n### A change that fixes it\n\nOn a fork (the `dogfood` branch of nsiccha/Enzyme.jl, with its own build of the native library), type analysis keeps the layouts apart at these two places. The change is in the native library only; the Enzyme.jl commits add tests and select the build. In the order to read them:\n\n1. https://github.com/nsiccha/Enzyme/commit/c423e860eed0bc541955463fc6ded3b81cd82660 (native library) has both rules in a first form. (a) A phi in address space 10 whose incoming values are `julia.gc_alloc_obj` allocations with different type tags, or one such allocation and a call, does not pass its tree up, as no phi of distinct values does when strict aliasing is off. (b) An address space cast from 10 to 11 of a pointer, in an arm of a branch on `julia.typeof` of that pointer, is typed as a pointer and nothing more, and passes nothing between the pointer and the cast. In this form the type tag has to be an LLVM global and the branch has to end the block that calls `julia.typeof`. The commit also holds the handling of a tag for array slots (`enzyme_opaque_element`), which is a separate matter.\n2. https://github.com/nsiccha/Enzyme/commit/9d03586dff1979f4da3a1f28f617763e4838e460 (native library) extends both rules: the type tag may be a literal address (`inttoptr`), the type test may go through `ptrtoint` or be a `switch`, the cast may be a `bitcast` within address space 10, and the type test may end any block that dominates the cast, which covers a test repeated after its arms have rejoined. It adds two LLVM tests, `enzyme/test/TypeAnalysis/julia_distinct_address_boxes.ll` and `julia_switch_layout.ll`.\n3. https://github.com/nsiccha/Enzyme.jl/commit/726961d0916bdde87b3b4acc3522be0cc2139906 adds the tests named below.\n4. https://github.com/nsiccha/Enzyme.jl/commit/8735e513e5343eb49eb5babbdce95195dd8ad17a makes the fork build its native library from commit 2.\n5. https://github.com/nsiccha/Enzyme.jl/commit/6497f0b34a6b384da8a0eee98a75456476b95dfc adds one more test, for a boxed `Union{SubArray, Vector}` that a broadcast helper returns.\n\nThe fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d returns, on Julia 1.10.12, 1.12.7 and 1.13.4, `[0.5, 0.5, 0.5]` for `loss` and for `loss_direct` with `n = 2`, three times `0.14285714285714285` for `loss` with `n = 7` and `(1.5,)` in Forward. In the longer program it returns, on the same three versions, `Float32[0.5, 0.5, 0.5]`, `(4.5, 6.0, [0.75, 0.75, 0.75])` (primal, derivative for the scale, gradient) for both `n` of the second form and `(14.25,)` for its Forward call.\n\nBy reading, not by a run: the phi printed above for Julia 1.12 and 1.13 joins two allocations whose tags are globals (`@\"ejl_inserted$7\"`, `@\"ejl_inserted$8\"`), the case of rule (a) as commit 1 has it; on Julia 1.10 the tags are literal addresses and the casts stand under the repeated test, which only commit 2 covers. The commits were not tested on `main` by themselves, and the fork's native library differs from the one `main` uses in many other commits, several of them in type analysis.\n\nThe limit: the rules recognise particular shapes of the code that Julia emits (`julia.typeof`, `julia.gc_alloc_obj`, address spaces 10 and 11); type analysis still keeps one tree per value. A cast that they match passes no type information between the object and its uses, and a phi none to its incoming values. Other unions that raise the same exception are not covered (see below).\n\nRegression coverage in the fork: [boxed_union_layouts.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/boxed_union_layouts.jl), test set \"Boxes with different inline layouts at type-dispatch joins\". Run by itself at this commit, the file passes on Julia 1.10.12 and 1.12.7 (1.13.4 was not run).\n\n### Not covered here\n\n- The example is a reduction, without packages, of a Reverse call through `AbstractFFTs.irfft` with FFTA that stopped with this exception while the scaled plan was built. The FFTA call itself was not run on `main`. The fork has a test for it with a project of its own, [test/integration/FFTA/runtests.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/integration/FFTA/runtests.jl).\n- EnzymeAD/Enzyme.jl#2932 (open, labelled \"more information needed\") and #3252 (closed) report an `EnzymeNoTypeError` with FFTA. That is another error with the same package; their examples were not run.\n- EnzymeAD/Enzyme.jl#4175 and #4188 (both open) concern the same exception for other unions. Their own examples were run on `main` and on the fork: both raise `IllegalTypeAnalysisException` on Julia 1.10.12, 1.12.7 and 1.13.4, so the fork's change does not fix them.\n- What happens when the call of `plan` is inlined into its caller was not examined, and no batched mode was run.\n",
+        "prepared_at": "2026-12-14T08:50:49Z"
+      },
       "fix": {
         "originals": [
           "726961d0916bdde87b3b4acc3522be0cc2139906",
@@ -15961,9 +16003,12 @@
           "6497f0b34a6b384da8a0eee98a75456476b95dfc"
         ],
         "commits": [],
-        "why_together": "The first commit adds the Julia test and an FFTA integration test; the second declares the native build that contains the change. The change itself is in the native library. `6497f0b3`: Adds a test (test/union_view_or_array.jl) for a helper that returns either its view argument or a new `Vector`, a boxed `Union{SubArray, Vector{Float64}}`; according to the fork's change log, Reverse and Forward through it raised IllegalTypeAnalysisException on Julia 1.10 before this record's native change, while Julia 1.12 and 1.13 already differentiated it."
+        "why_together": "The change itself is in the native library: commit 9d03586d extends two rules of type analysis that native commit c423e860 (record `boxed-storage-layouts`) introduced, so a reviewer reads c423e860 first. The three Julia commits add the test file and an FFTA integration test (726961d0), select the native build (8735e513) and add one more test for a boxed `Union{SubArray, Vector}` returned by a broadcast helper (6497f0b3). By reading, Julia 1.12 and 1.13 meet the phi rule as c423e860 has it and Julia 1.10 needs the extension in 9d03586d; which commit each version needs was not separated by runs. `6497f0b3`: Adds a test (test/union_view_or_array.jl) for a helper that returns either its view argument or a new `Vector`, a boxed `Union{SubArray, Vector{Float64}}`; according to the fork's change log, Reverse and Forward through it raised IllegalTypeAnalysisException on Julia 1.10 before this record's native change, while Julia 1.12 and 1.13 already differentiated it."
       },
-      "depends_on": [],
+      "depends_on": [
+        "boxed-storage-layouts",
+        "nsiccha/Enzyme#native-boxed-storage-layouts"
+      ],
       "requires": [
         {
           "name": "libEnzyme 9d03586d",
@@ -15975,21 +16020,42 @@
       ],
       "validation": [
         {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
           "tests": [
-            "test/boxed_union_layouts.jl",
+            "test/boxed_union_layouts.jl"
+          ],
+          "result": "passed",
+          "detail": "Run by itself in a process of its own on 5296a321: all 56 checks pass."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/boxed_union_layouts.jl"
+          ],
+          "result": "passed",
+          "detail": "Run by itself in a process of its own on 5296a321: all 56 checks pass."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "tests": [
             "test/integration/FFTA/runtests.jl"
           ],
           "result": "not-run",
-          "detail": "Landed after the last catalogue run; the queued measurement includes test/boxed_union_layouts.jl, and the FFTA integration test needs its own project.",
-          "base": "3a692a0d5c9bfeb7793b93a910f431d284c166de"
+          "detail": "Not run for this catalogue: the file has a project of its own that adds the package FFTA."
         }
       ]
     },
     {
       "id": "long-tuple-foldl",
       "role": "fix",
-      "title": "Reverse through sum or another left fold over a tuple of more than 32 fields of different types raises IllegalTypeAnalysisException",
-      "summary": "According to the fork's change log: Reverse mode could not differentiate `sum` and other left folds over a concrete tuple or named tuple with more than 32 fields of different types; summing Float64 terms interspersed with `false`, for example, could raise IllegalTypeAnalysisException. The fork's interpreter reads each field at its own constant index and keeps the order of the fold. Not yet compared with unmodified upstream.",
+      "title": "Reverse and Forward raise IllegalTypeAnalysisException for sum or foldl over a tuple or NamedTuple with more than 32 fields of different types, such as Float64 and Bool",
+      "summary": "On upstream main (63aebf61, Enzyme_jll 0.0.314), Reverse and Forward through `sum` of a tuple with more than 32 fields of different types, for example `Float64` terms with `false` at two positions, raise `IllegalTypeAnalysisException` on Julia 1.10.12, 1.12.7 and 1.13.4, and so does `foldl` with `init` over a NamedTuple of 34 such fields. 32 terms, and 33 terms of one type, are differentiated correctly, and so is the mixed sum after `Enzyme.API.strictAliasing!(false)`. Past 32 fields Base folds with a loop that reads each field at a run-time index, and both type arms then read one box, as a `Bool` and as a `Float64`, which type analysis rejects. The fork's interpreter replaces that loop, for long tuples and NamedTuples of mixed field types, by one call of the reducing function per field at a constant index, in order, and returns the right derivatives on all three versions. `sum(map(f, t, s))` fails on upstream main already at 32 terms, inside Base's `map`; that case also needs the fork's replacement of `map` over long tuples.",
       "repairs": [
         {
           "id": "long_tuple_foldl",
@@ -15999,25 +16065,52 @@
           ]
         }
       ],
-      "upstream_refs": [],
-      "draft": null,
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3717",
+          "relation": "related"
+        }
+      ],
+      "draft": {
+        "title": "Reverse and Forward mode: `IllegalTypeAnalysisException` for `sum` or `foldl` over a tuple or NamedTuple with more than 32 fields of different types (for example `Float64` and `Bool`)",
+        "body": "Differentiating `sum(t)` stops with `IllegalTypeAnalysisException`, in Reverse and in Forward mode, when `t` is a tuple with more than 32 fields that are not all of one type: below, 33 terms `i * x[1]` with `false` at positions 2 and 6. The function is type stable (Julia infers `Float64` for it) and its derivative is 553. With 32 terms the same calls return the right 520.0, and 33 terms that are all `Float64` return the right 561.0.\n\n```julia\nusing Enzyme\n\n# i * x[1] at every position except 2 and 6, which hold `false`.\nmixed_terms(x, ::Val{N}) where {N} = ntuple(i -> i == 2 || i == 6 ? false : i * x[1], Val(N))\nmixed_sum(x, n) = sum(mixed_terms(x, n))\n\n# The same sum without the `false` entries.\nplain_terms(x, ::Val{N}) where {N} = ntuple(i -> i * x[1], Val(N))\nplain_sum(x, n) = sum(plain_terms(x, n))\n\nfunction reverse_gradient(f, n)\n    x = [0.2]\n    dx = zero(x)\n    autodiff(Reverse, f, Active, Duplicated(x, dx), Const(Val(n)))\n    return dx[1]\nend\nforward_derivative(f, n) = autodiff(Forward, f, Duplicated([0.2], [1.0]), Const(Val(n)))[1]\n\nmixed_sum([0.2], Val(33))                                  # 110.60000000000001\nBase.return_types(mixed_sum, (Vector{Float64}, Val{33}))   # Any[Float64]\nreverse_gradient(mixed_sum, 32)                            # 520.0\nforward_derivative(mixed_sum, 32)                          # 520.0\nreverse_gradient(plain_sum, 33)                            # 561.0\nreverse_gradient(mixed_sum, 33)                            # IllegalTypeAnalysisException, expected 553.0\nforward_derivative(mixed_sum, 33)                          # IllegalTypeAnalysisException, expected 553.0\n\n# Print what type analysis reports and the function it reports it on.\ntry reverse_gradient(mixed_sum, 33) catch err; print(err.msg, \"\\n\\n\", err.ir) end\n\n# The setting that the error message suggests.\nEnzyme.API.strictAliasing!(false)\nreverse_gradient(mixed_sum, 34)                            # 587.0\n```\n\nThe comments give the results on `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0) on Julia 1.10.12, 1.12.7 and 1.13.4, Linux x86-64; all three versions agree. The message of the two failing calls, here from Julia 1.12.7 (the other two versions name the same functions at other lines):\n\n```\nIllegalTypeAnalysisException: Enzyme compilation failed due to illegal type analysis.\n This usually indicates the use of a Union type, which is not fully supported with Enzyme.API.strictAliasing set to true [the default].\n Ideally, remove the union (which will also make your code faster), or try setting Enzyme.API.strictAliasing!(false) before any autodiff call.\n[...]\nFailure within method:\n\nmixed_sum(::Vector{Float64}, ::Val{33})\n[...]\nCaused by:\nStacktrace:\n  [1] +\n    @ ./float.jl:495\n  [2] add_sum\n    @ ./reduce.jl:19\n  [3] BottomRF\n    @ ./reduce.jl:78\n  [4] _foldl_impl\n    @ ./reduce.jl:54\n  [5] _foldl_impl\n    @ ./reduce.jl:61\n[...]\n```\n\nWith `Enzyme.API.strictAliasing!(false)`, which the message suggests, the last line returns the right 587.0 for 34 terms on all three versions. On Julia 1.12.7 and 1.13.4 Enzyme then warns `Enzyme: Cannot deduce type of load [...] assumed {[-1]:Float@double}`; on Julia 1.10.12 it prints no warning.\n\n`main` at f5a7cbeac89baa9ab1a6c0a21df6ad598f246e42, two commits later, gives the same results on Julia 1.10.12 and 1.12.7; Julia 1.13.4 was not run there.\n\nIn a longer program on 63aebf61 and the same three Julia versions, Reverse fails in the same way for 42 terms, and so do Reverse and Forward for a fold with an initial value over a NamedTuple of 34 fields (`true`, then 32 `Float64` terms, then `false`): `foldl(op, record; init = 2x[1])` with `op(acc, x) = x - acc`.\n\n### What it takes\n\nIt takes more than 32 fields, and fields of more than one type. Up to 32 fields Base folds in another way (see below). The tuple's type is concrete and inferred, and the user's code holds no union.\n\n`sum(map(f, t, s))` over two tuples stops on `main` already at 32 terms, with the same exception but at another place: on Julia 1.12.7 the innermost frames are `setindex!` and `map` (`tuple.jl:395`). Base's `map` for tuples of 32 or more fields collects its results in a `Vector{Any}`. That is a problem of its own, and it is met before the fold.\n\n### Cause\n\nBase folds a tuple or NamedTuple of up to 32 fields with `afoldl`, in which the calls of `op` for the first 31 elements are written out one by one, and hands a longer one to its generic loop over `iterate`:\n\nhttps://github.com/JuliaLang/julia/blob/v1.12.7/base/reduce.jl#L45-L62\n\nFor a tuple, `iterate(t, i)` reads `t[i]` at an index that is known only at run time. The element then has the type `Union{Bool, Float64}`, and the call of `op` is split into one arm per type. The `try` line of the example prints the function that type analysis works on. These lines of it are from Julia 1.12.7, and Julia 1.13.4 prints the same shape:\n\n```llvm\nL8:                                               ; preds = %L33, %top\n  %ptr_phi = phi ptr addrspace(10) [ null, %top ], [ %getfield, %L33 ]\n  %2 = addrspacecast ptr addrspace(10) %ptr_phi to ptr addrspace(11), !dbg !169\n[...]\nL13.cont:                                         ; preds = %L13\n  %.unbox.then.val = load i8, ptr addrspace(11) %2, align 1, !dbg !171, !tbaa !70, !range !73, !alias.scope !74, !noalias !77\n[...]\nL17.then:                                         ; preds = %L17\n  %.unbox10.then.val = load double, ptr addrspace(11) %2, align 8, !dbg !177, !tbaa !70, !alias.scope !74, !noalias !77\n[...]\nL33:                                              ; preds = %L20\n  %getfield = call \"enzyme_type\"=\"{[-1]:Pointer}\" ptr addrspace(10) @ijl_get_nth_field_checked(ptr addrspace(10) nonnull %\"box::Tuple\", i64 %6) #16, !dbg !181\n```\n\nThe runtime function `ijl_get_nth_field_checked` reads the field from a heap copy of the tuple and returns it in a box. In the next iteration both arms read that box through the one pointer `%2`: the `Bool` arm as an `i8`, the `Float64` arm as a `double`. Each read is right on its own path. Type analysis keeps one type for a value on all paths, so the first byte behind `%2` is already an integer when the `double` that feeds the addition is loaded from it:\n\n```\nIllegal updateAnalysis prev:{[0]:Integer} new: {[-1]:Float@double}\nval:   %.unbox10.then.val = load double, ptr addrspace(11) %2, align 8, !dbg !82, !tbaa !70, !alias.scope !74, !noalias !77 origin=  %.unbox10 = phi double [ %.unbox10.then.val, %L17.then ], [ 0.000000e+00, %L17 ]\n```\n\nOn Julia 1.10.12 there is no `phi`: each arm casts the result of `ijl_get_nth_field_checked` itself, one to `i8*` and one to `double*`, and the conflict is reported at the second cast (`prev:{[-1]:Pointer, [-1,0]:Float@double} new: {[-1]:Pointer, [-1,0]:Integer}`).\n\nOne type on all paths is strict aliasing, the default of the native library (EnzymeAD/Enzyme, here v0.0.314), which reports the conflict (second link). With strict aliasing off, `updateAnalysis` skips what an instruction says about a value if the instruction's block does not post-dominate the value's block, which is the case for a load in one arm (first link):\n\nhttps://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/TypeAnalysis/TypeAnalysis.cpp#L1277-L1306\n\nhttps://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/TypeAnalysis/TypeAnalysis.cpp#L1372-L1393\n\nA tuple of 33 `Float64` goes through the same loop of Base, but its elements have one type and there are no two arms; it is differentiated correctly (561.0 above).\n\nDuring differentiation Enzyme.jl's interpreter already replaces `Base._foldl_impl` by a loop of its own, but only for a `Broadcasted` over arrays. For a tuple it compiles Base's method as it is:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler/interpreter.jl#L1663-L1680\n\n### A change that fixes it\n\nRead each field at a constant index, so that every element keeps its own type and no box is shared. A fork (the `dogfood` branch of nsiccha/Enzyme.jl) does this in the same interpreter: a call of `Base._foldl_impl(op, init, t)`, where `t` has a concrete `Tuple` or `NamedTuple` type with more than 32 fields that are not all of one type, is replaced by a generated function that evaluates `acc = op(acc, getfield(t, i))` for `i = 1, 2, ...` in order, starting from `acc = init`. `op` and `init` are the ones Base passes, so an explicit `init`, the handling of the first element and the left-to-right order stay as they are. A tuple whose fields have one type keeps Base's loop.\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/4e79fbd220ee3d755b75aecc003ac81ee748e921\n\nThe commit is 30 lines in a new file, `src/compiler/tuple_foldl.jl`, and 4 in `src/compiler/interpreter.jl`. It does not apply to `main` by itself, because it uses two things from earlier commits of the fork (its replacements of dense concatenation, of `foreach` over a NamedTuple and of `map` over a long tuple): the list of replaced calls in `abstract_call_known`, and the helper [`checked_method_rewrite`](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/src/compiler/interpreter.jl#L1383-L1406). The helper keeps Base's method when an Enzyme rule applies to the call or when another method than Base's matches it, and it registers the edges that recompile the caller when a more specific method is defined later. For `sum(map(f, t, s))`, the fork's replacement of `map` over tuples of 32 or more fields by an unrolled `ntuple` has to be applied first: https://github.com/nsiccha/Enzyme.jl/commit/0ed72ccc189e04eebeb9aabddd2192616de00f31\n\nThe fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d returns 553.0 for the two failing calls and for the `try` line, and 587.0 for the last line, on Julia 1.10.12, 1.12.7 and 1.13.4. In the longer program it returns 895.0 for 42 terms, 520.0, 553.0 and 895.0 for the mapped sum of 32, 33 and 42 terms, and `([-14.0],)` in Reverse and in Forward for the fold over the NamedTuple, on the same three versions. The commits were not tested on `main` by themselves.\n\nCost and limits: the generated fold holds one call of `op` per field, so the compiled code grows with the length of the tuple, and there is no upper limit. Only calls of `Base._foldl_impl` are replaced, and only where the tuple's concrete type is inferred.\n\nRegression coverage in the fork: [tuple_foldl.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/tuple_foldl.jl), test sets \"Reverse through long mixed tuple sums\" and \"Ordered fold over a NamedTuple\"; the sets \"Tuple fold before a new method\" and \"Tuple fold respects a more specific method added after compilation\" check that a `_foldl_impl` method defined afterwards takes over. Run by itself at this commit, the file passes on Julia 1.10.12 and 1.12.7 (1.13.4 was not run).\n\n### Not covered here\n\nNo issue or pull request of EnzymeAD/Enzyme.jl reports this failure (searched on December 14, 2026). EnzymeAD/Enzyme.jl#3717, an open draft pull request from the same fork, addresses the same kind of conflict for a `vcat` of a view and a vector: a pass that gives each type arm its own read of the tuple field. The fork has carried that pass (`src/compiler/narrow_tuple_fields.jl`) since before the commit above and still needed the commit for this program; the pull request by itself was not run on it. A loop written by hand over such a tuple, which the fork's change does not touch, was not run, nor were element types other than `Float64` with `Bool`, or batched modes.\n",
+        "prepared_at": "2026-12-14T08:50:49Z"
+      },
       "fix": {
         "originals": [
           "4e79fbd220ee3d755b75aecc003ac81ee748e921"
         ],
         "commits": [],
-        "why_together": "One commit with the change to the interpreter's handling of tuple folds and its test."
+        "why_together": "One commit, 4e79fbd2: 30 lines in a new file, src/compiler/tuple_foldl.jl, 4 lines in src/compiler/interpreter.jl, and the test file. It uses the interpreter's list of replaced calls and the helper `checked_method_rewrite`, which earlier fork commits add (the replacements of dense concatenation, of `foreach` over a NamedTuple and of `map` over a long tuple), so it does not apply to upstream main by itself. For `sum(map(f, t, s))` the replacement of `map` over tuples of 32 or more fields (`long-tuple-map`, 0ed72ccc) has to be applied first."
       },
-      "depends_on": [],
+      "depends_on": [
+        "long-tuple-map",
+        "array-tuple-layout",
+        "concatenation-operand-activity"
+      ],
       "requires": [],
       "validation": [
         {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
           "tests": [
             "test/tuple_foldl.jl"
           ],
-          "result": "not-run",
-          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
-          "base": "3a692a0d5c9bfeb7793b93a910f431d284c166de"
+          "result": "passed",
+          "detail": "Run by itself in a process of its own on 5296a321: all 9 checks pass."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/tuple_foldl.jl"
+          ],
+          "result": "passed",
+          "detail": "Run by itself in a process of its own on 5296a321: all 9 checks pass."
         }
       ]
     },
@@ -16950,8 +17043,8 @@
     {
       "id": "explicit-type-layouts",
       "role": "fix",
-      "title": "Reverse silently returns zero derivatives for the last fields of a wide tuple of broadcast operands dispatched at run time (type layouts are dropped past 500 bytes)",
-      "summary": "Enzyme's type analysis keeps the layout of an object only for its first 500 bytes (`MaxTypeOffset`), also where the Julia frontend states the whole layout. According to the fork's change log and test, a tuple of 33 broadcast operands that is dispatched at run time then lost the derivatives of its last fields: Reverse returned zero for the last two of 33 inputs, without an error. The change is in the fork's native library, which keeps a layout that the frontend states explicitly past the limit; the Julia commit declares that build, adds the test and corrects the docstring of `Enzyme.API.maxtypeoffset!`, which gave the default as 512.",
+      "title": "Reverse on Julia 1.10 silently returns zero derivatives for numbers stored past byte 500 of a large immutable value passed by run-time dispatch (its stated layout is cut at `MaxTypeOffset`)",
+      "summary": "Enzyme's native type analysis keeps the layout of an object only up to byte 500 (`MaxTypeOffset`), also where the Julia frontend states the whole layout. On upstream main 63aebf61 with Julia 1.10.12, Reverse returns 0.0 without an error for exactly the numbers stored past byte 500 of a large lazy broadcast that reaches `instantiate` and `copy` through run-time dispatch (its type hidden by an inference barrier, or a splat of 33 elements). Julia 1.12.7 and 1.13.4 are right for the first form and raise the `Unexpected calling conv` error of a run-time splat of more than 32 arguments for the second. The examples of the open reports #3576, #3757 and #4133 and the second example of #4142 still fail on main (`EnzymeNoTypeError`, for #3757 and #4133 on Julia 1.12 and 1.13 only; a segmentation fault for #4142). The fork returns the right result for all of these on Julia 1.10.12, 1.12.7 and 1.13.4, which was not attributed commit by commit: its native library keeps a layout that the frontend states explicitly past the limit while inference stays at 500, and its Julia commit declares that build, adds the test and corrects the docstring of `Enzyme.API.maxtypeoffset!`, which gives the default as 512.",
       "repairs": [
         {
           "id": "explicit_type_layouts",
@@ -16963,6 +17056,22 @@
       ],
       "upstream_refs": [
         {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3576",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3757",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4133",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4142",
+          "relation": "reports"
+        },
+        {
           "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4137",
           "relation": "related"
         },
@@ -16971,19 +17080,15 @@
           "relation": "related"
         },
         {
-          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3576",
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3544",
           "relation": "related"
         },
         {
-          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3757",
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3104",
           "relation": "related"
         },
         {
-          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4133",
-          "relation": "related"
-        },
-        {
-          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4142",
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3994",
           "relation": "related"
         },
         {
@@ -16995,17 +17100,33 @@
           "relation": "related"
         },
         {
-          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4041",
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4206",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4208",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4211",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4146",
           "relation": "related"
         }
       ],
-      "draft": null,
+      "draft": {
+        "title": "Reverse on Julia 1.10 silently returns zero derivatives for numbers stored past byte 500 of a large immutable value passed by run-time dispatch (its stated layout is cut at `MaxTypeOffset`)",
+        "body": "The operands of the lazy sum of one number and 25 products `q[i] .* x` form an immutable tuple of 608 bytes. When the compiler does not know the type of that lazy sum, so that `instantiate` and `copy` receive it through run-time dispatch, Reverse mode on Julia 1.10 returns 0.0, without an error, for every `q[i]` that is stored past byte 500 of the tuple; the other derivatives are right, and the whole gradient is right when every `q[i]` lies within the first 500 bytes or when the calls are compiled statically. Enzyme.jl states the whole layout of such a type and the native library cuts it at `MaxTypeOffset` (500 bytes); the examples of four open reports about that limit (#3576, #3757, #4133, #4142) still fail on `main`.\n\n```julia\nusing Enzyme\n\n# A tuple of one Float64 and N lazy broadcasts muladd.(q[i], x, 0.0). Each broadcast takes 24 bytes\n# (the number q[i], a reference to x and the number 0.0), so q[i] lies at byte 8 + 24(i - 1) of the\n# tuple: past byte 500 from i = 22 on.\n@generated function operands(q, x, ::Val{N}) where {N}\n    return Expr(:tuple, 0.3, [:(Base.Broadcast.broadcasted(muladd, q[$i], x, 0.0)) for i in 1:N]...)\nend\n\n# The compiler does not know the type of the lazy sum, so `instantiate` and `copy` are dispatched\n# at run time.\n@noinline function add_hidden(t)\n    lazy = Base.inferencebarrier(Base.Broadcast.broadcasted(+, t...))\n    return copy(Base.Broadcast.instantiate(lazy))\nend\n\n# No barrier. Julia compiles a splat of at most 32 elements into a direct call. A longer one is\n# carried out at run time, and then the type of the lazy sum is unknown as well.\n@noinline add_splat(t) = copy(Base.Broadcast.instantiate(Base.Broadcast.broadcasted(+, t...)))\n\n# sum(0.3 .+ q[1] .* x .+ ... .+ q[N] .* x): the gradient is fill(sum(x), N) for q and fill(sum(q), 2) for x.\nfunction loss(add, q, x, n)\n    values = add(operands(q, x, n))\n    total = 0.0\n    for i in eachindex(x)\n        total += values[i]\n    end\n    return total\nend\n\nfunction gradients(add, n)\n    q = collect(1.0:n)\n    dq = zero(q)\n    x = [2.0, 3.0]\n    dx = zero(x)\n    autodiff(Reverse, loss, Active, Const(add), Duplicated(q, dq), Duplicated(x, dx), Const(Val(n)))\n    return dq, dx\nend\n\n# The largest offset at which the layout that `Enzyme.typetree` returns for the tuple of N operands has a Float64.\nfunction last_float_offset(n)\n    ctx = Enzyme.LLVM.Context()\n    dl = string(Enzyme.LLVM.DataLayout(Enzyme.LLVM.JITTargetMachine()))\n    layout = string(Enzyme.typetree(typeof(operands(zeros(n), zeros(2), Val(n))), ctx, dl))\n    return maximum(parse(Int, m[1]) for m in eachmatch(r\"\\[(\\d+)\\]:Float@double\", layout))\nend\n\ngradients(add_hidden, 21)   # right: (fill(5.0, 21), [231.0, 231.0]); every q[i] lies within the first 500 bytes\ngradients(add_hidden, 25)   # Julia 1.10: 5.0 for q[1:21], 0.0 for q[22:25], expected fill(5.0, 25); x right: [325.0, 325.0]. Julia 1.12, 1.13: right\ngradients(add_splat, 31)    # 32 elements. Right: (fill(5.0, 31), [496.0, 496.0]), although q[22:31] lie past byte 500\ngradients(add_splat, 32)    # 33 elements. Julia 1.10: 0.0 for q[22:32], expected fill(5.0, 32); x right: [528.0, 528.0]. Julia 1.12, 1.13: EnzymeRuntimeException\nlast_float_offset(25)       # 488, expected 600 (the tuple has 608 bytes)\nEnzyme.API.maxtypeoffset!(600)   # the limit for what is compiled from here on\ngradients(add_hidden, 23)   # right: (fill(5.0, 23), [276.0, 276.0]), with q[22:23] past byte 500\n```\n\nThe comments give the results on `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0), Linux x86-64, each Julia version in a process of its own.\n\nOn Julia 1.10.12 the two wrong results are `([5.0, ..., 5.0, 0.0, 0.0, 0.0, 0.0], [325.0, 325.0])` for 25 operands and the same with eleven zeros and `[528.0, 528.0]` for 32: the zeros are exactly the `q[i]` stored past byte 500, and no error is raised. After `Enzyme.API.maxtypeoffset!(600)` the gradient for 23 operands, two of them past byte 500 and none compiled before, is right. 23 operands were not run with the default limit.\n\nOn Julia 1.12.7 and 1.13.4 every call of `add_hidden` is right, and `gradients(add_splat, 32)` raises (as printed on 1.12.7; on 1.13.4 with other value numbers)\n\n```\nEnzymeRuntimeException: Enzyme execution failed.\nUnexpected calling conv, got 0, for   %402 = call \"enzyme_type\"=\"{[-1]:Pointer}\" ptr addrspace(10) @ijl_apply_generic(ptr addrspace(10) @\"ejl_inserted$7\", ptr nonnull %401, i32 %399) #22 [ \"jl_roots\"(ptr addrspace(10) %329) ], !dbg !57\n```\n\nThat is another problem, the limit of 32 arguments for a splat that is carried out at run time. #3544 reports this error on Julia 1.12 (and a segmentation fault on 1.10), #3104 an assertion in a tuple fold from 33 elements on, and pull request #3994 raises `max_tuple_splat` to 512; all three are open. `last_float_offset(25)` is 488 on all three versions.\n\n`main` at f5a7cbeac89baa9ab1a6c0a21df6ad598f246e42, two commits later, gives the same results on Julia 1.10.12 and 1.12.7; Julia 1.13.4 was not run there.\n\n### What it takes\n\n- Julia 1.10, among the versions run, for the silent zeros.\n- A value with numbers past byte 500 that reaches a function through run-time dispatch. `add_splat` with 31 operands passes a tuple with `q[22:31]` past byte 500 through statically compiled calls and is right.\n- The lost derivatives are those of the numbers past byte 500 and no others. In a longer program with operands of 16 bytes (`q[i] .* x`, so that `q[32]` lies at byte 504), 31 operands are right on Julia 1.10, 32 operands lose only `dq[32]`, and 33 operands raise `EnzymeNoTypeError` within `instantiate`.\n- Other code raises an error where this one returns zeros: in another longer program, splatting the 33-element tuple into `Base.argtail` and reading the numbers back raises `EnzymeNoTypeError` on Julia 1.10.\n\n### The same limit in open reports\n\nThe example of each report was run as written there, with the default limit, on `main` and on the fork described below. The reports are open as read on December 14, 2026.\n\n| Report | `main`, Julia 1.10.12 | `main`, 1.12.7 | `main`, 1.13.4 | fork, all three |\n|---|---|---|---|---|\n| #3576, by-value aggregate fields past the limit | `EnzymeNoTypeError` | `EnzymeNoTypeError` | `EnzymeNoTypeError` | `([12.0],)`, as the report expects |\n| #3757, closure capturing a 520-byte immutable struct in a loop | no error | `EnzymeNoTypeError` | `EnzymeNoTypeError` | no error |\n| #4133, plain data of an inline struct copied from past the limit (first of seven cases) | right | `EnzymeNoTypeError` | `EnzymeNoTypeError` | right |\n| #4142, Forward mode (second example) | segmentation fault | segmentation fault | segmentation fault | `([33.75],)`, the exact value |\n\nThe example of #3757 draws random numbers, so only error or no error was compared; its second example (48 bytes) runs on both trees. The other six cases of #4133 are right on both trees, and so is the first example of #4142 (4.0 in all four slots). The examples of #4137 and #4040, silent zero Reverse gradients past the limit, are right on `main` and on the fork on all three versions: `main` no longer shows those two.\n\n### Cause\n\nThe cause is in the native library, so this concerns `EnzymeAD/Enzyme` as much as Enzyme.jl. The native lines are those of Enzyme_jll 0.0.314 (tag `v0.0.314`, 19bf76a22c11c55ffeee8fccbe04028a7054c602).\n\nEnzyme.jl states the whole layout of a Julia type. `typetree_inner` walks every field, moves the field's tree to the field's offset and merges it into the tree of the type:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/typetree.jl#L556-L613\n\nEach argument of a compiled function gets that tree, behind a pointer when it is passed by reference:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler.jl#L2084-L2107\n\nThe calls used for this, `shift!` (`EnzymeTypeTreeShiftIndiciesEq`) and `merge!` (`EnzymeMergeTypeTree`), end in `ShiftIndices` and `insert` of the native type tree. Both drop an entry whose offset is greater than `MaxTypeOffset`, unless it is the smallest offset at its depth:\n\nhttps://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/TypeAnalysis/TypeTree.h#L1072-L1085\n\nhttps://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/TypeAnalysis/TypeTree.h#L444-L458\n\n`MaxTypeOffset` is 500 by default, while the docstring of `Enzyme.API.maxtypeoffset!` says 512:\n\nhttps://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/TypeAnalysis/TypeTree.cpp#L41-L44\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/api.jl#L1178-L1193\n\nSo the limit, which bounds what type analysis infers, also removes what the frontend states: `last_float_offset(25)` returns 488, the offset of `q[21]`, where the type has a `Float64` up to byte 600. Which instruction then loses the derivatives on Julia 1.10, and why Julia 1.12 and 1.13 keep them in this example, was not established.\n\nUpstream's own work on data past the limit: #4144 annotates integer loads and stores with their Julia type (`enzyme_truetype`; merged on December 9, 2026, part of the `main` measured here), and the pull requests #4205, #4206, #4208, #4211 and #4146 are open as read on December 14, 2026. The open ones were not run.\n\n### A change that fixes it\n\nIn the fork's native library (nsiccha/Enzyme) each type tree carries its own offset bound, which starts at `MaxTypeOffset`. The entry points through which a frontend states a layout raise the bound to the offsets they are given: `EnzymeTypeTreeOnlyEq`, `EnzymeTypeTreeShiftIndiciesEq` and `EnzymeTypeTreeInsertEq` of the C API, the parser of `enzyme_type` strings, and type metadata. Merging keeps the larger bound. The shifts that type analysis makes itself do not raise it, so inference stays within 500 bytes and `MaxTypeOffset` keeps its value. It is one commit to `TypeTree.h` and `CApi.cpp`, with the lit test `TypeAnalysis/explicit_large_layout.ll`:\n\nhttps://github.com/nsiccha/Enzyme/commit/86dd7a4bbae5280901761709e7224d7081252f1f\n\nThe commit is written against the type tree as it was before upstream made it a template (`GenericTypeTree`, with the limit read through `Traits::maxOffset()`), and `git apply` refuses it on the tag `v0.0.314`. The fork's present form of the same lines, on the template, is at\n\nhttps://github.com/nsiccha/Enzyme/blob/9d03586dff1979f4da3a1f28f617763e4838e460/enzyme/Enzyme/TypeAnalysis/TypeTree.h#L120-L123\n\nhttps://github.com/nsiccha/Enzyme/blob/9d03586dff1979f4da3a1f28f617763e4838e460/enzyme/Enzyme/TypeAnalysis/TypeTree.h#L181-L197\n\nThe commit on the Julia side changes no behaviour of Enzyme.jl. It points the fork at that native build, adds the test file and corrects the docstring to 500; the docstring correction can be applied to `main` by itself:\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/22caa23569d9ff88d17add6d3c4c279c736f06a7\n\nThe cost: whole layouts make the type trees of large objects large, and the fork has two later native changes that bound what type analysis copies from them. A callee's pointer argument takes only the caller's entries below a size that the frontend declares (the attribute `enzyme_pointee_size`, set by https://github.com/nsiccha/Enzyme.jl/commit/1c48ae574bec96054b73198fac5764079de4089d), and a byte-offset `getelementptr` into such an object takes only the bytes its uses reach. Their commit messages name the cases, tuples of 35 KB and of 28.8 KB for which type analysis took more than 28 GB and more than 15 GB; time and memory were not measured here. A reviewer should read them with the first:\n\nhttps://github.com/nsiccha/Enzyme/commit/dec6550f806d6f6525086316b5db3f3e6df0ce83\n\nhttps://github.com/nsiccha/Enzyme/commit/84ead717805bda468d3e97206e9259a044b59a28\n\nThe fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586dff1979f4da3a1f28f617763e4838e460 returns the right gradient for every call of the example on Julia 1.10.12, 1.12.7 and 1.13.4, and 600 for `last_float_offset(25)`. For the four reports it gives the results in the table. These are results of the fork as a whole: which of its commits each result needs was not tested commit by commit, and the commits were not tested on `main` by themselves. For the splat of 33 elements a second change of the fork bears on the result: https://github.com/nsiccha/Enzyme.jl/commit/7c18ff8596927d25e7e236d554590b4fe893ea2f raises the compiler's `max_tuple_splat` from 32 to 512, as #3994 does, so that this splat is compiled and not carried out at run time. The calls of `add_hidden` splat at most 26 elements and do not depend on that.\n\nRegression coverage in the fork: [type_offset_layouts.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/type_offset_layouts.jl), test sets \"Explicit layouts beyond the type-inference offset limit\" and \"Reverse through a wide dynamically dispatched tuple tail\". Run by itself at this commit, the file passes on Julia 1.10.12 and 1.12.7 (1.13.4 was not run). The second set passes the array as `Const`. In that form `main` raises `EnzymeRuntimeActivityError` (\"Constant memory is stored (or returned) to a differentiable variable\") for every size that was run (30, 31, 32, 33 and 40 operands): each operand holds the constant array beside a differentiated number. That is a different matter, and the example above therefore differentiates the array too.\n\n### Not covered here\n\nJulia 1.11, Forward mode and batched Reverse were not run for the example, and no intermediate commit of the fork was run.\n",
+        "prepared_at": "2026-12-14T08:50:49Z"
+      },
       "fix": {
         "originals": [
           "22caa23569d9ff88d17add6d3c4c279c736f06a7"
         ],
         "commits": [],
-        "why_together": "One Julia commit, and it changes no Julia behaviour: the change is one commit of the fork's native library (record native-explicit-type-layouts there, published commit 86dd7a4b), which carries a bound with each layout that the frontend supplies and leaves the limit of inference at 500. The Julia commit declares the build, registers the repair and adds the test, which checks that the type tree of a 128-element tuple of floats and every floating-point field of an 80-element tuple of float and pointer pairs is kept, and Reverse through a wide tuple tail and a wide broadcast. Its docstring correction is independent and applies to upstream as it is: upstream's native default is 500 and its docstring says 512. The records field-gep-extent and callee-pointee-size correct costs that appear once layouts are kept past the limit, so a reviewer of those needs this one first."
+        "why_together": "One Julia commit, and it changes no Julia behaviour: the change is one commit of the fork's native library (record native-explicit-type-layouts there, published commit 86dd7a4b), which carries a bound with each layout that the frontend supplies and leaves the limit of inference at 500. The Julia commit declares the build, registers the repair and adds the test, which checks that the type tree of a 128-element tuple of floats and every floating-point field of an 80-element tuple of float and pointer pairs is kept, and Reverse through a wide tuple tail and a wide broadcast. Its docstring correction is independent and applies to upstream as it is: upstream's native default is 500 and its docstring says 512. The native commit is written against the type tree before upstream made it a template and does not apply to the tag v0.0.314 as it is. The records field-gep-extent and callee-pointee-size correct costs that appear once layouts are kept past the limit, so a reviewer of those needs this one first; the 33-element splat result also rests on `wide-active-calls` (7c18ff85, `max_tuple_splat = 512`)."
       },
       "depends_on": [
         "nsiccha/Enzyme#native-explicit-type-layouts"
@@ -17021,12 +17142,26 @@
       ],
       "validation": [
         {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
           "tests": [
             "test/type_offset_layouts.jl"
           ],
-          "result": "not-run",
-          "detail": "Not yet compared with unmodified upstream.",
-          "base": "a7ab0d0816fe912a5a317dc8058070dd5a7dcac4"
+          "result": "passed",
+          "detail": "Run by itself in a process of its own on 5296a321: all 87 checks pass."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/type_offset_layouts.jl"
+          ],
+          "result": "passed",
+          "detail": "Run by itself in a process of its own on 5296a321: all 87 checks pass."
         }
       ]
     },
@@ -17531,8 +17666,8 @@
     {
       "id": "boxed-constant-argument-slot",
       "role": "fix",
-      "title": "Julia 1.10: Reverse writes derivatives into Const arrays, and Forward takes their values as tangents, when a dynamic call receives a field of a Const argument that is passed by reference",
-      "summary": "A function receives a `Const` argument by reference, such as an immutable struct that holds a record of arrays, and passes a field of it to a call dispatched at run time. Enzyme's calling-convention wrapper takes such an argument by value and copies it into a stack slot for the function it differentiates, and Julia 1.10 boxes the field for the dynamic call with one `memcpy` from that slot. According to the fork's commit, the box then counts as active and its shadow is filled from the shadow of constant memory, which is the primal, so the callee's reverse pass adds its derivatives into the arrays of the `Const` argument and Forward takes their values as tangents; the gradient is right and the constant data changes without an error, in combined and in split Reverse. This is one more shape of the problem that `boxed-constant-record` describes: the fork's rule that keeps such a box `Const` did not look through the wrapper's stack slot, which Enzyme tags `enzyme_inactive`. Unmodified upstream has no such rule, and what it does with this program has not been run.",
+      "title": "Reverse silently writes derivatives into Const arrays, and Forward returns a wrong derivative, when a field of the Const argument is passed to a call dispatched at run time",
+      "summary": "On upstream main (63aebf61, Enzyme_jll 0.0.314), a function that passes a field of its by-reference `Const` argument, an immutable struct of arrays, to a call dispatched at run time, while a function that is not inlined takes another part of the argument by reference, is differentiated wrongly without runtime activity: Reverse returns the right gradient but adds the derivatives into the `Const` arrays, and Forward returns 54.42 where 42.7 is right, with no error. This happens on Julia 1.10.12, 1.12.7 and 1.13.4 when the `Const` struct holds only references; when it also holds an integer it happens on 1.10.12 only, and 1.12.7 and 1.13.4 raise `EnzymeRuntimeActivityError` instead. Static dispatch and runtime activity are right. The fork keeps a box constant whose payload is copied out of the wrapper's stack slot for a `Const` argument, and returns the right results with the `Const` data unchanged on all three versions. Upstream issue EnzymeAD/Enzyme.jl#4130 reports the symptom for another shape; its own example fails on upstream main and is right on the fork on all three versions.",
       "repairs": [
         {
           "id": "boxed_constant_argument_slot",
@@ -17542,27 +17677,54 @@
           ]
         }
       ],
-      "upstream_refs": [],
-      "draft": null,
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4130",
+          "relation": "reports"
+        }
+      ],
+      "draft": {
+        "title": "Reverse silently writes derivatives into `Const` arrays, and Forward returns a wrong derivative, when a field of the `Const` argument is passed to a call dispatched at run time",
+        "body": "Without runtime activity, Reverse mode returns the right gradient here but adds derivatives into the arrays of a `Const` argument, and Forward mode returns 54.42 where 42.7 is right; neither raises an error. It takes a function that receives a struct of arrays as a `Const` argument, passes one part of it by reference to a function that is not inlined, and passes another part, an immutable struct of arrays, to a call that is dispatched at run time. On Julia 1.12 and 1.13 this happens when the `Const` struct holds only references, and with an integer in it they raise `EnzymeRuntimeActivityError` instead; the same call dispatched statically is right, and so are both modes with runtime activity.\n\n```julia\nusing Enzyme\n\nstruct Scale\n    weights::Vector{Float64}\nend\nstruct IndexedScale            # as `Scale`, with an integer beside the array\n    k::Int\n    weights::Vector{Float64}\nend\nstruct Curves\n    midpoint::Vector{Float64}\n    kappa::Vector{Float64}\nend\nstruct Chain{S}\n    scale::S\n    curves::Curves\nend\n\n# Not inlined, so it receives `c.scale` by reference.\n@noinline scale_of(s, x) = s.weights[1] * x[1]\n\n@noinline function walk(curves, x, s)\n    total = 0.0\n    for i in eachindex(x)\n        total += (s * curves.midpoint[i] - x[i])^2 + curves.kappa[i] * x[i]\n    end\n    return total\nend\n\n# `inferencebarrier` hides the type of the third argument, so the call of `walk` is\n# dispatched at run time, and Julia boxes `c.curves` for it.\nobjective(c, x) = walk(c.curves, x, Base.inferencebarrier(scale_of(c.scale, x)))::Float64\n# Control: the same call, dispatched statically.\ninferred(c, x) = walk(c.curves, x, scale_of(c.scale, x))\n\nchain(scale) = Chain(scale, Curves([-3.0, -2.0, -1.0], [0.1, 0.2, 0.3]))\nx = [0.3, -0.2, 0.7]\n\nc = chain(Scale([2.0]))\ndx = zero(x)\nautodiff(Reverse, objective, Active, Const(c), Duplicated(x, dx))\ndx                  # [42.69999999999999, 2.2, 2.8999999999999995], which is right\nc.curves.midpoint   # [-5.52, -3.2, -2.5599999999999996], expected [-3.0, -2.0, -1.0]\nc.curves.kappa      # [0.4, 0.0, 1.0], expected [0.1, 0.2, 0.3]\nc = chain(Scale([2.0]))\nautodiff(Forward, objective, Const(c), Duplicated(x, [1.0, 0.0, 0.0]))[1]   # 54.419999999999995, expected 42.7\n\n# With an integer in the `Const` struct: the same on Julia 1.10, an error on Julia 1.12 and 1.13.\nc = chain(IndexedScale(1, [2.0]))\ndx = zero(x)\nautodiff(Reverse, objective, Active, Const(c), Duplicated(x, dx))   # Julia 1.12, 1.13: EnzymeRuntimeActivityError\nc.curves.midpoint   # Julia 1.10: [-5.52, -3.2, -2.5599999999999996]; Julia 1.12, 1.13: [-3.0, -2.0, -1.0]\nc = chain(IndexedScale(1, [2.0]))\nautodiff(Forward, objective, Const(c), Duplicated(x, [1.0, 0.0, 0.0]))[1]   # Julia 1.10: 54.419999999999995; Julia 1.12, 1.13: EnzymeRuntimeActivityError\n\n# Controls on fresh data: static dispatch, and runtime activity.\nc = chain(Scale([2.0]))\ndx = zero(x)\nautodiff(Reverse, inferred, Active, Const(c), Duplicated(x, dx))\ndx                  # [42.69999999999999, 2.2, 2.8999999999999995]\nc.curves.midpoint   # [-3.0, -2.0, -1.0]\nautodiff(Forward, inferred, Const(c), Duplicated(x, [1.0, 0.0, 0.0]))[1]   # 42.7\ndx = zero(x)\nautodiff(set_runtime_activity(Reverse), objective, Active, Const(c), Duplicated(x, dx))\ndx                  # [42.69999999999999, 2.2, 2.8999999999999995]\nc.curves.midpoint   # [-3.0, -2.0, -1.0]\nautodiff(set_runtime_activity(Forward), objective, Const(c), Duplicated(x, [1.0, 0.0, 0.0]))[1]   # 42.7\n\n# Nothing takes a part of `c` by reference here.\ninlined(c, x) = walk(c.curves, x, Base.inferencebarrier(c.scale.weights[1] * x[1]))::Float64\ndx = zero(x)\nautodiff(Reverse, inlined, Active, Const(c), Duplicated(x, dx))   # EnzymeRuntimeActivityError\ndx                  # [0.0, 0.0, 0.0], expected [42.69999999999999, 2.2, 2.8999999999999995]\n```\n\nThe comments give the results on `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0) on Julia 1.10.12, 1.12.7 and 1.13.4, Linux x86-64; where a comment names no version, all three agree. The silent calls print nothing. Each array has become its value plus the derivative of the result with respect to it (`midpoint[1]`: -3 + 2 * 0.6 * (0.6 * (-3) - 0.3) = -5.52), and Forward returns 42.7 plus 11.72, the derivative along the values of `midpoint` and `kappa` themselves.\n\nOn Julia 1.12.7 the error for `Chain{IndexedScale}` reads, in Reverse and in Forward:\n\n```\nEnzymeRuntimeActivityError: Detected potential need for runtime activity.\n[...]\nFailure within method:\n\nobjective(::Chain{IndexedScale}, ::Vector{Float64})\n     @ Main none:1\n[...]\nMismatched activity for:   store atomic ptr addrspace(10) %.fca.1.0.extract, ptr addrspace(11) %5 unordered, align 8, [...] const val:   %.fca.1.0.extract = extractvalue { { i64, ptr addrspace(10) }, [2 x ptr addrspace(10)] } %0, 1, 0, [...]\n Julia value causing error:  Unknown object of type Vector{Float64}\n```\n\nJulia 1.13.4 prints the same with another value number. `inlined`, in which nothing takes a part of `c` by reference, raises it on all three versions, for a plain `store` of the same field.\n\n`main` at f5a7cbeac89baa9ab1a6c0a21df6ad598f246e42, two commits later, gives the same results on Julia 1.10.12 and 1.12.7; Julia 1.13.4 was not run there.\n\n### An existing report\n\nEnzymeAD/Enzyme.jl#4130 (open, read on December 14, 2026) reports that Reverse writes adjoints into `Const` data. Its own example was run on the same commits and Julia versions: `main` shows the failure on all three, and the fork returns the right result with the `Const` data unchanged. The program above is another shape of that failure; this report adds the shape, the wrong Forward derivative, the dependence on the Julia version, the cause and a change. Two neighbouring shapes are not shown here: a box that is filled by storing the fields of a `Const` callable one by one, and a record that is copied out of a `Const` tuple which the function receives by reference.\n\n### Cause\n\n`lower_convention` gives a function that takes an argument by reference a wrapper that takes it by value, stores it into a stack slot named `.innerparm` and passes the slot on. For a `Const` argument it tags the slot `enzyme_inactive`, and Enzyme's native library (v0.0.314, the source of Enzyme_jll 0.0.314) [holds an instruction with that tag constant](https://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/ActivityAnalysis.cpp#L1687-L1693):\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler.jl#L5813-L5855\n\nIn the IR that Enzyme differentiates for `Chain{Scale}` (`Enzyme.Compiler.DumpPreEnzyme[] = true`), on all three Julia versions, `scale_of` is called with a pointer to the slot, which keeps it in memory, and the box for `c.curves` is filled by one `llvm.memcpy` of 16 bytes, the two array references, out of the slot. When the source of a copy is constant, the native library fills the shadow of the destination from the source itself, without a test:\n\nhttps://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/AdjointGenerator.h#L4450-L4462\n\n`generic_setup` builds the arguments of the rule for a call dispatched at run time. It passes each argument that activity analysis does not hold constant together with its shadow, and without runtime activity marks it active without a further test:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/rules/jitrules.jl#L1949-L1977\n\nThe derivative generated on `main` (`DumpPostEnzyme`) shows both: two `llvm.memcpy` from the same address in the slot, one into the box and one into its shadow, and `runtime_generic_augfwd` receiving the box followed by that shadow. So `walk` is differentiated with each `Const` array as its own shadow: its reverse pass adds the derivatives into the arrays, and Forward reads their values as tangents.\n\nThe error is the same situation with stores in place of the copy. From Julia 1.12 on, a struct that holds references beside other data is passed as two pointers, the data and an array of its references ([`inline_roots_type`](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/typeutils/jltypes.jl#L64-L81), [the wrapper's slot for them](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler.jl#L5784-L5806)), and for `Chain{IndexedScale}` the box is filled with one `store atomic` per reference, loaded from that array (`code_llvm` on Julia 1.12.7); the error message names the first. With `inlined` nothing holds the slot, and the box is filled by stores on all three versions. A store of a constant reference into differentiable memory [is tested by the native library](https://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/AdjointGenerator.h#L1840-L1861), and Enzyme.jl's handler [has a shadow only for some objects known at compile time](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/errors.jl#L1501-L1570), not for an array that comes from an argument.\n\nThe silent case is thus the copy, which lacks the test that the store has. That rule is in the native library, so this report concerns EnzymeAD/Enzyme as much as Enzyme.jl.\n\n### A change that fixes it\n\nThe fork (the `dogfood` branch of nsiccha/Enzyme.jl) keeps such a box constant: in `generic_setup` an argument is active only if it is also not a box of a concrete immutable type that is filled, in the block of the call, by one copy of its whole payload out of memory that holds only `Const` data, or by stores of constants and of fields of `Const` arguments. In reading order:\n\n1. https://github.com/nsiccha/Enzyme.jl/commit/3f73daf610caef6b8f97688be251b8d9bf7030d9 adds the test, for a box that is filled by such stores.\n2. https://github.com/nsiccha/Enzyme.jl/commit/cf4760f07560639a8476573a44082f6991980b2c adds a box that is filled by one copy of a whole `Const` argument which the function receives by reference.\n3. https://github.com/nsiccha/Enzyme.jl/commit/8c7dfdbdc3ad2a5a56875355661e638aa7ca2947 accepts a copy from any offset inside memory that holds only `Const` data (https://github.com/nsiccha/Enzyme.jl/commit/b297b3b53574d5521518f422695213ad3f3089ff adds one `return` for the formatter).\n4. https://github.com/nsiccha/Enzyme.jl/commit/ff8429daf0b6e0858f011b4bd43cbdd9107d2923 lets a stack slot that carries the `enzyme_inactive` tag count as such memory, also where the native library has moved it to the heap: 21 added and 2 removed lines in `src/rules/jitrules.jl`. This is the change for the silent case above.\n\nCommits 3 and 4 call small helpers of two other changes of the fork (`constant_argument_data` and `is_object_cast` from https://github.com/nsiccha/Enzyme.jl/commit/078538b96c5a7d150732aee665c141e617aa5b45, `is_stack_slot` from https://github.com/nsiccha/Enzyme.jl/commit/0dbdf8ddb38832e04229bf850589d22ec8ad1296) and do not apply to `main` without them. The first of these, together with [5a9635e9](https://github.com/nsiccha/Enzyme.jl/commit/5a9635e900576468ec1493581ac190e5999e4b50), [32723c29](https://github.com/nsiccha/Enzyme.jl/commit/32723c2928c4bded7035ff31786bc2fea54bafb1) and [c81892cf](https://github.com/nsiccha/Enzyme.jl/commit/c81892cf522e18ff72b3873cbf22081d3659826b), gives `Const` data a zero-filled copy as shadow where it is stored into differentiable memory. It, and not commit 4, removes the error of `Chain{IndexedScale}` on Julia 1.12 and 1.13 and of `inlined`: the box is filled by stores there, the handler returns a zero-filled copy of each array, and commit 1 passes the box as `Const`. For `Chain{Scale}` the box is filled by the copy on all three versions, so there commit 4 is the one that applies on all three. The derivative that the fork generates on Julia 1.12.7 for the struct with an integer contains both, a `make_zero` call for each array and `nothing` in the place of the box's shadow; for `Chain{Scale}` it has `nothing` in that place on all three versions. Which commit does which part is read from the code (commit 4 changes a function that is reached only for a copy into the box); the fork was run as a whole, not with single commits left out.\n\nThe fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d raises no error and gives the right result on every line of the example, on Julia 1.10.12, 1.12.7 and 1.13.4: the gradient `[42.69999999999999, 2.2, 2.8999999999999995]`, also for `inlined`, the Forward derivative 42.7 with both structs, and `midpoint` and `kappa` as they were. The commits were not tested on `main` by themselves.\n\nThe test recognizes these shapes only; a box that is filled in another way is passed as active, as before. Commit 4 relies on the tag: every stack slot that carries `enzyme_inactive` is taken to hold only `Const` data. The test runs when the derivative is compiled and adds no work at run time.\n\nRegression coverage in the fork: [typeunstable.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/typeunstable.jl), test set \"Boxing a field of a Const argument from its stack slot at a dynamic call\". Its struct has an integer beside the array, like `IndexedScale`, so by the reading above it reaches commit 4 on Julia 1.10 only; a struct of references only is not in it. Run by itself at this commit, the file passes on Julia 1.10.12 and 1.12.7 (1.13.4 was not run).\n\n### Not covered here\n\nBatched Reverse, batched Forward and split Reverse (`autodiff_thunk`) are in the fork's test set and not in this example. The IR and the generated derivatives were read from diagnostic runs: for `Chain{Scale}` on all three Julia versions, and for a struct with an integer (the same program with a `Chain` that has no type parameter) on Julia 1.10.12 and 1.12.7.\n",
+        "prepared_at": "2026-12-14T08:50:49Z"
+      },
       "fix": {
         "originals": [
           "ff8429daf0b6e0858f011b4bd43cbdd9107d2923"
         ],
         "commits": [],
-        "why_together": "One commit: the change to the fork's function `constant_argument_memory` in src/rules/jitrules.jl and a test without packages in test/typeunstable.jl (Reverse, batched Reverse, split Reverse, Forward and batched Forward). It edits code of `boxed-constant-record` and `boxed-constant-argument` and does not apply without them; a report to upstream would cover the three records together."
+        "why_together": "One commit, ff8429da: 21 added and 2 removed lines in src/rules/jitrules.jl and a package-free test in test/typeunstable.jl. It lets a stack slot tagged `enzyme_inactive`, or its heap replacement, count as memory that holds only `Const` data in the fork's test for boxes at dynamically dispatched calls. That test comes from `boxed-constant-argument` (3f73daf6), `boxed-argument-memcpy` (cf4760f0) and `boxed-constant-record` (8c7dfdbd), which a reviewer needs first, in that order; the commit also calls helpers of `const-argument-zero-shadow` and `const-slot-reloads`. By reading, the error that upstream raises on Julia 1.12 and 1.13 for a struct with an integer is removed by the zero-shadow change and the first box commit, not by this one; the fork was run as a whole."
       },
       "depends_on": [
-        "boxed-constant-record"
+        "boxed-constant-record",
+        "boxed-argument-memcpy",
+        "boxed-constant-argument",
+        "const-slot-reloads",
+        "const-argument-zero-shadow"
       ],
       "requires": [],
       "validation": [
         {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
           "tests": [
             "test/typeunstable.jl"
           ],
-          "result": "not-run",
-          "detail": "Landed after the last catalogue run; the measurement that is queued for this line includes the file.",
-          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5"
+          "result": "passed",
+          "detail": "Run by itself in a process of its own on 5296a321: all 100 checks pass."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [
+            "test/typeunstable.jl"
+          ],
+          "result": "passed",
+          "detail": "Run by itself in a process of its own on 5296a321: all 100 checks pass."
         }
       ]
     },
@@ -17684,6 +17846,232 @@
           "result": "not-run",
           "detail": "Landed after the last catalogue run; no result applies yet.",
           "base": "c6e0ccc32a48de232349726076d819624062a9d8"
+        }
+      ]
+    },
+    {
+      "id": "const-origin-rule-arguments",
+      "role": "fix",
+      "title": "Reverse copies a Const sparse matrix on every gradient in the `mul!` rule when a write into another array follows or the product runs again",
+      "summary": "A custom rule asks through `overwritten(config)` whether an argument may be written after its call, and keeps a copy of what its reverse pass needs when the answer is yes. Enzyme's rule for SparseArrays' `mul!(C, A, B, α, β)` with a `Const` sparse `A` therefore copied the matrix on every gradient whenever a later write could reach mutable memory: a store into another `Duplicated` buffer after the product, the same product again in a loop, or the matrix inline in a tuple beside active arrays. According to the fork's commits, under static activity and the fork's check before each call that `Const` arguments are disjoint from the others, the flag is now clear for an argument of constant origin when only writes of differentiable data follow, and a method with a rule can declare which arguments it writes through (`rule_primal_writes`); the sparse `mul!` declares its output only. The commits report, for Julia 1.12.7 and per gradient, 0 bytes for the plain shape, 32 for the tuple shape and 96 for the loop, where the fork allocated 21,720, 21,720 and 43,408 bytes before, with the same gradients. A later write that does reach the matrix keeps the copy. What unmodified upstream allocates for these programs has not been run.",
+      "repairs": [
+        {
+          "id": "const_origin_rule_arguments",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "1dd89857bc9f1595904b46397214242dfc51fddd",
+          "0a6da6aa2e97c44fa30d8cfa69baa5d217448496",
+          "61405ea63793e23833054ab44fa990adb4f462ea",
+          "b82fa4cd3dd84c9f2f8c07ea1750ab7324f61227",
+          "7b2ff519a799057777e7bc6ed294a8bd7fae946b",
+          "e95e6437401e21568d5387aa76ab523a191b675f",
+          "75176d2bc54f4f6cd4b930986ab74b8bf04b22bf",
+          "029533dbb2708e61100cff76073d397435a86e73",
+          "d4540a65de2c6c43b860e5dfea4a1450dbc780ff",
+          "7ebd7944b3033e845dff5457396fd641b80b5d5d",
+          "f023a388b0aa454309da3367fda26fe60a2f4b0d",
+          "53f75000b2418b61574dd43dc2d26c292cec59b6",
+          "a1d87e107a024ca098d721ba47fefecbf3495128"
+        ],
+        "commits": [],
+        "why_together": "Thirteen commits. 1dd89857 clears a rule argument's overwritten flag where the native library reports the argument as of constant origin and only writes of differentiable data follow, and makes shared callee derivatives keep the kind of the later writes instead of one flag. 0a6da6aa keeps a property the native library adds to that kind (every later write goes through a differentiable pointer). 61405ea6 covers a `Const` struct inline in a tuple beside active arrays; 7ebd7944 covers the same argument where Julia 1.12 and later pass it as data and an array of its roots. b82fa4cd adds the declaration of what a method with a rule writes (`rule_primal_writes`) and declares the five-argument sparse `mul!` to write only its output, which removes the copy when the product runs again. 7b2ff519, e95e6437, 75176d2b and a1d87e10 add tests and negative controls; 029533db, d4540a65 and 53f75000 name native builds, the last one the published build 33918224; f023a388 is the change log. All of it extends `const-origin-writes` and `const-origin-pointer-writes` (the disjointness check before each call and the native rule for later writes), the shared callee derivatives and the fork's constant-field proof for rule arguments, and does not apply without them. The first five native commits carry the native half; the sixth changes two native tests."
+      },
+      "depends_on": [
+        "const-origin-writes",
+        "const-origin-pointer-writes",
+        "shared-callee-derivatives",
+        "constant-rule-arguments",
+        "constant-rule-split-arguments"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme 7ea08716",
+          "repo": "nsiccha/Enzyme",
+          "sha": "7ea08716c28ec0a411192b11e34d16b82f5ff9b5",
+          "build": "339182246a49e13558240cc5e004f2a451979bec",
+          "why": "Report later writes of differentiable data and operands of constant origin to callers."
+        },
+        {
+          "name": "libEnzyme 885636cf",
+          "repo": "nsiccha/Enzyme",
+          "sha": "885636cf9863fbf32a813918413612f069931e56",
+          "build": "339182246a49e13558240cc5e004f2a451979bec",
+          "why": "Report writes through differentiable pointers to custom rules whatever the callee reads."
+        },
+        {
+          "name": "libEnzyme 58e53a35",
+          "repo": "nsiccha/Enzyme",
+          "sha": "58e53a35491afa29723da9395802d1e2795c5b37",
+          "build": "339182246a49e13558240cc5e004f2a451979bec",
+          "why": "Take a call that declares what it writes through for writes of differentiable data alone."
+        },
+        {
+          "name": "libEnzyme fb618242",
+          "repo": "nsiccha/Enzyme",
+          "sha": "fb618242e131446d352451731061b30c6f3276a9",
+          "build": "339182246a49e13558240cc5e004f2a451979bec",
+          "why": "Report a Julia 1.12 roots slot of constant pointers as of constant origin, and keep refills of it unchanged."
+        },
+        {
+          "name": "libEnzyme 2ac7acdc",
+          "repo": "nsiccha/Enzyme",
+          "sha": "2ac7acdc8f4557e0fadcf1b136c8bb60ab66da35",
+          "build": "339182246a49e13558240cc5e004f2a451979bec",
+          "why": "Report a local copy of constant fields as of constant origin too, integer fields included."
+        },
+        {
+          "name": "libEnzyme 33918224",
+          "repo": "nsiccha/Enzyme",
+          "sha": "339182246a49e13558240cc5e004f2a451979bec",
+          "build": "339182246a49e13558240cc5e004f2a451979bec",
+          "why": "Check what the derivatives of the two new native tests reuse, not a second definition."
+        }
+      ],
+      "validation": [
+        {
+          "tests": [
+            "test/const_origin_rule_args.jl",
+            "test/rules/overwritten_references.jl",
+            "test/const_origin_writes.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet.",
+          "base": "25655fe15ccd45146a004ec98741ad09fa4f3d0c"
+        }
+      ]
+    },
+    {
+      "id": "fresh-memory-shadow-length",
+      "role": "regression",
+      "title": "Corrects the fork's own `fresh-array-shadow` on Julia 1.13: Forward returned an arbitrary sum, or crashed, when a branch took a fresh constant array instead of active data",
+      "summary": "Corrects `fresh-array-shadow`, a change only the fork has; nothing to report upstream by itself. The fork gives a fresh array of constant contents that a branch merges with active data, as in `sum(e ? zeros(length(x)) : x .* 2.0)`, a zero-filled shadow that it makes from the array at run time. Making it reads the length of the array's `Memory`, which Julia stores after `jl_alloc_genericmemory_unchecked` returns. Where the function reads only the array's data, optimization removes that store before differentiation, and the shadow then had the length its memory cell held before. Measured on the fork at 5296a321 with Julia 1.13.4: Forward returned 4.0 where 0.0 is right, without an error; Reverse was right, and Julia 1.10.12 and 1.12.7 were right in both modes. According to the fork's commits the value is arbitrary (10.0 for a 2-element `x` in a fresh process, `NaN` for a matrix), the call can crash, and under `--check-bounds=yes` the sum is wrong for 3 elements or more. The fork now stores the length again after each such allocation, recovered from the allocation's byte count. Batched Forward through a branch that picks a fresh constant matrix crashed the native library on Julia 1.13 with default bounds checks, with and without this change; record `batched-constant-shadows` repairs that. Upstream main raises `EnzymeRuntimeActivityError` for these programs (record `fresh-array-shadow`).",
+      "repairs": [
+        {
+          "id": "fresh_memory_shadow_length",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "43aae2191e1eb5ee30e8d8247c92c367399e310a",
+          "19a252b3b99167a348fb36604367d5c9bb88618f",
+          "78f34f06ee4b8a8d4dda01c0cd07a1d0a03491a8"
+        ],
+        "commits": [],
+        "why_together": "The first commit stores the length (src/compiler/memory_lengths.jl, src/errors.jl, src/rules/allocrules.jl) and adds a test set for lengths 3, 7 and 40 to test/constant_array_branch.jl. The second leaves batched Forward through a fresh matrix out of that test set on Julia 1.13 with default bounds checks, where the native library crashed while it compiled the derivative, a separate defect that `batched-constant-shadows` repairs. The third corrects the change log and the registration, which named default bounds checks only. The lines extend `fresh-array-shadow` and the fork's earlier length store for `Memory` allocations, and mean nothing without them."
+      },
+      "depends_on": [
+        "fresh-array-shadow"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/constant_array_branch.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet.",
+          "base": "25655fe15ccd45146a004ec98741ad09fa4f3d0c"
+        }
+      ]
+    },
+    {
+      "id": "batched-constant-shadows",
+      "role": "regression",
+      "title": "Corrects the fork's own `fresh-array-shadow` for batched derivatives on Julia 1.13: Forward and Reverse crashed while compiling when a branch took a fresh constant matrix instead of active data",
+      "summary": "Corrects `fresh-array-shadow`, a change only the fork has; nothing to report upstream by itself. According to the fork's commit, batched Forward and Reverse (`BatchDuplicated`) through a branch that picks a fresh constant matrix, as in `sum(e ? zeros(n, n) : x .* x')`, crashed the native library while the derivative was compiled on Julia 1.13 with default bounds checks: a segmentation fault, or the LLVM assertion `Invalid GetElementPtrInst indices for type!`. An empty matrix holds Julia's empty `Memory`, a global, so the merge meets that constant and then the fresh memory. For a batched merge the native library asks for the shadow of every incoming value first, and the shadow of the constant is an LLVM constant array that nothing uses yet. Making the zero-filled shadow of the fresh memory compiles and links a helper, and LLVM ends a link by destroying the constant arrays that have no use; the native library then read the destroyed constant. The fork's handler now wraps such a shadow in a constant struct, which is a use. A `select` between a constant and such a merge failed in the same way, also under `--check-bounds=yes`. Derivatives of width 1 were not affected. Not run for this catalogue. Upstream main raises `EnzymeRuntimeActivityError` for the width-1 form of such a branch (record `fresh-array-shadow`); the batched form was not run there.",
+      "repairs": [
+        {
+          "id": "batched_constant_shadows",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "2d469886a3cf0649fc9cbd74db30811301836688"
+        ],
+        "commits": [],
+        "why_together": "One commit. It adds `keep_constant_shadow` to src/errors.jl (14 lines) and calls it at two places of the handler that makes these shadows; according to the commit they cover what the handler returns and what it holds while it walks the operands of a select or an insertvalue. test/constant_array_branch.jl runs the batched matrix again, which `fresh-memory-shadow-length` had left out, and adds batched Reverse and the select. The lines belong to the handler of `fresh-array-shadow` and mean nothing without it."
+      },
+      "depends_on": [
+        "fresh-array-shadow",
+        "fresh-memory-shadow-length"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/constant_array_branch.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet.",
+          "base": "25655fe15ccd45146a004ec98741ad09fa4f3d0c"
+        }
+      ]
+    },
+    {
+      "id": "returning-use-adjoints",
+      "role": "regression",
+      "title": "Corrects the fork's own `conditional-use-adjoints`: a bounds check before a store could turn an ordinary Reverse derivative of NaN into -1.0",
+      "summary": "Corrects `conditional-use-adjoints` and `compared-operand-adjoints`, changes only the fork has; nothing to report upstream by itself. Those changes keep a zero adjoint zero where control flow can skip the uses of hoisted arithmetic, so that an untaken branch does not turn a finite gradient into NaN. The native analysis behind them counted a path that throws as a path that skips the use. According to the fork's change log, spelling out a bounds check could therefore turn the ordinary Reverse derivative of NaN into -1.0 for a function that stores `x * Inf` into one slot of an array and returns another slot minus `x`. A path that throws never runs the reverse pass, and every path that returns executes the store, so the zero adjoint of the product still multiplies infinity. The native library now builds the postdominator tree for this analysis from the normal returns alone when the function has blocks that do not return. The fork's test expects NaN from ordinary Reverse with `checkbounds` and with an explicit `throw(BoundsError(...))`, -1.0 with `set_strong_zero`, and finite derivatives for finite factors; a returning branch that skips the use keeps its protection. Not run for this catalogue.",
+      "repairs": [
+        {
+          "id": "returning_use_adjoints",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "3ebba799a5aa90acd0aec1967b9a7220e099e8d6"
+        ],
+        "commits": [],
+        "why_together": "One Julia commit and one native commit. The native commit d5d9fb39 (48 added lines and one removed in GradientUtils.cpp, and a lit test) changes the tree that `computeSelectMasked` hands to `hasConditionalUses`; that call comes from the native halves of `conditional-use-adjoints` (593c7937) and `compared-operand-adjoints` (078431a8). The Julia commit declares the native build in the library declaration and both public bundles, registers the repair and adds test/returning_use_adjoints.jl. Neither commit means anything without those two records."
+      },
+      "depends_on": [
+        "conditional-use-adjoints",
+        "compared-operand-adjoints"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme d5d9fb39",
+          "repo": "nsiccha/Enzyme",
+          "sha": "d5d9fb39857a1eb93ce69bafaa220353b3f0a0d6",
+          "build": "d5d9fb39857a1eb93ce69bafaa220353b3f0a0d6",
+          "why": "Keep ordinary reverse arithmetic on paths that always use a product before returning."
+        }
+      ],
+      "validation": [
+        {
+          "tests": [
+            "test/returning_use_adjoints.jl",
+            "test/select_strong_zero.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet.",
+          "base": "25655fe15ccd45146a004ec98741ad09fa4f3d0c"
         }
       ]
     }
