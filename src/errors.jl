@@ -1809,6 +1809,18 @@ function constant_aggregate_argument(gutils::GradientUtils, @nospecialize(cur::L
     return isa(cur, LLVM.Argument) && is_constant_value(gutils, cur)
 end
 
+# Keep a batched shadow made only of constants alive until something uses it. Such a
+# shadow is a constant array, and LLVM ends every link of a module by destroying the
+# constant arrays in the context that have no use (`dropTriviallyDeadConstantArrays`).
+# libEnzyme may hold the shadow of one operand without attaching it, as for a phi of
+# a batched derivative, while this handler makes the shadow of the next one, which can
+# compile and link a helper (`emit_zero_shadows!`). A constant struct around the array
+# is a use of it, and is not destroyed itself.
+function keep_constant_shadow(@nospecialize(shadow::LLVM.Value))::Nothing
+    isa(shadow, LLVM.ConstantArray) && LLVM.ConstantStruct(LLVM.Constant[shadow])
+    return nothing
+end
+
 # Forget the shadows that the walk emitted for one incoming edge of a phi, from
 # `created[first]` on. They sit at the end of that edge's block, which another
 # block need not see, so an edge that meets the same value again emits its own. A
@@ -2535,6 +2547,7 @@ function julia_error(
                         push!(created, shadowres)
                     end
                 end
+                keep_constant_shadow(shadowres)
                 return shadowres
             end
         end
@@ -3094,6 +3107,7 @@ function julia_error(
         replacement = make_replacement(data2, b)
 
         if !illegal
+            keep_constant_shadow(replacement)
             return replacement.ref
         end
         for u in created
