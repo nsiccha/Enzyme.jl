@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient no longer fails with "Enzyme Internal Error: did not have sret when
+  expected" on Julia 1.12 and later where it calls a function declared `@noinline` whose
+  derivative an earlier gradient of the session already compiled. A loop that passes the
+  elements of a vector of structs holding arrays to such a function did, and on Julia 1.12
+  and 1.13.0 so did `sum(W; dims = 1)[2]` for a `W` that is a reshaped view with more than
+  16 rows: the first gradient that took such a column sum worked, and the next different
+  one failed. Julia passes the arrays of such an argument in a separate array of GC roots.
+  Where Enzyme keeps the shadow of that array in an object of the heap, it passes a copy
+  on the stack, whose size it reads from the called function, and the declaration of a
+  shared derivative (repair `shared_callee_derivatives`) did not say which parameters are
+  such arrays. It does now. Gradients that compiled before are unchanged.
+  Repair `shared_callee_roots_arguments`; the tests are in
+  `test/shared_callee_derivatives.jl`.
+
 - A Reverse gradient of column loops behind a call in a loop now costs about what it does
   when the call is not in a loop. Enzyme differentiates such a call in two functions, one
   that runs it and writes a tape and one that reads the tape back. Two things made loops in
