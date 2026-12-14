@@ -1272,6 +1272,32 @@ else
         return (base_mem, MemT)
     end
 
+    # The zero-filled shadow of a fresh `Memory` is made from it at run time
+    # (`emit_zero_shadows!`), which reads its length. Store the length again after each
+    # allocation that `mem`, a value of the original function, may come from
+    # (`restore_memory_length!`): a phi or select of fresh `Memory` merges several. The
+    # split reverse pass does not run the primal allocations, so it is left alone.
+    function restore_fresh_memory_lengths!(
+            gutils::GradientUtils, @nospecialize(mem::LLVM.Value), @nospecialize(MemT),
+            seen::Set{LLVM.Value} = Set{LLVM.Value}(),
+        )::Nothing
+        get_mode(gutils) == API.DEM_ReverseModeGradient && return nothing
+        mem, off = get_base_and_offset(mem; offsetAllowed = false)
+        (off == 0 && !(mem in seen)) || return nothing
+        push!(seen, mem)
+        if isa(mem, LLVM.PHIInst)
+            for (v, _) in mem.incoming
+                restore_fresh_memory_lengths!(gutils, v, MemT, seen)
+            end
+        elseif isa(mem, LLVM.SelectInst)
+            restore_fresh_memory_lengths!(gutils, mem.operands[2], MemT, seen)
+            restore_fresh_memory_lengths!(gutils, mem.operands[3], MemT, seen)
+        elseif called_function_name(mem) in UNCHECKED_MEMORY_ALLOCATORS
+            restore_memory_length!(new_from_original(gutils, mem), eltype(MemT))
+        end
+        return nothing
+    end
+
     function load_memory_data_ptr!(
             B::LLVM.IRBuilder, @nospecialize(mem::LLVM.Value), @nospecialize(ptrty::LLVM.LLVMType),
             created::Vector{LLVM.Instruction},
@@ -2731,6 +2757,9 @@ function julia_error(
                             return cached
                         end
                     end
+                    @static if VERSION >= v"1.11-"
+                        TT <: Memory && restore_fresh_memory_lengths!(gutils, alloc, TT)
+                    end
                     nalloc = new_from_original(gutils, alloc)
                     rterr = if isbitstype(eltype(TT))
                         nothing
@@ -2772,6 +2801,7 @@ function julia_error(
                         shadow_mem = mkey === nothing ? nothing :
                             get(enzyme_ctx.fresh_memory_shadows, mkey, nothing)
                         if shadow_mem === nothing
+                            restore_fresh_memory_lengths!(gutils, base_mem, MemT)
                             nmem = new_from_original(gutils, base_mem)
                             shadow_mem = emit_zero_shadows!(
                                 prevbb, mode, MemT, nmem, nothing, base_mem.value_type, width, created,

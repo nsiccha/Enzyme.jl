@@ -40,6 +40,18 @@ function memory_length_stored_first(alloc::LLVM.Instruction)::Bool
     return false
 end
 
+# Store `len` into the length field of the `Memory` `mem`, with `B`.
+function store_memory_length!(
+        B::LLVM.IRBuilder, @nospecialize(mem::LLVM.Value), @nospecialize(len::LLVM.Value)
+    )::LLVM.StoreInst
+    ST = get_memory_struct()
+    lenptr = inbounds_gep!(
+        B, ST, struct_ptr!(B, mem, ST),
+        LLVM.Value[LLVM.ConstantInt(Int32(0)), LLVM.ConstantInt(Int32(0))],
+    )
+    return store!(B, len, lenptr)
+end
+
 function store_empty_memory_lengths!(mod::LLVM.Module)::Bool
     changed = false
     for fname in UNCHECKED_MEMORY_ALLOCATORS
@@ -51,16 +63,45 @@ function store_empty_memory_lengths!(mod::LLVM.Module)::Bool
             memory_length_stored_first(alloc) && continue
             B = LLVM.IRBuilder()
             position!(B, LLVM.after(alloc))
-            ST = get_memory_struct()
-            lenptr = inbounds_gep!(
-                B, ST, struct_ptr!(B, alloc, ST),
-                LLVM.Value[LLVM.ConstantInt(Int32(0)), LLVM.ConstantInt(Int32(0))],
-            )
-            st = store!(B, LLVM.ConstantInt(LLVM.IntType(8 * sizeof(Csize_t)), 0), lenptr)
+            st = store_memory_length!(B, alloc, LLVM.ConstantInt(LLVM.IntType(8 * sizeof(Csize_t)), 0))
             st.volatile = true
             dispose(B)
             changed = true
         end
     end
     return changed
+end
+
+# The bytes per element that the `nbytes` argument of `jl_alloc_genericmemory_unchecked`
+# counts for a `Memory` with elements of type `T`: the aligned element size, or a pointer
+# for boxed elements, and one selector byte more for an isbits union.
+function unchecked_memory_stride(@nospecialize(T))::Int
+    isunboxed, elsz, al = Base.uniontype_layout(T)
+    elsz = isunboxed ? LLT_ALIGN(elsz, al) : sizeof(Ptr{Cvoid})
+    return elsz + (isunboxed && T isa Union)
+end
+
+# Optimization before differentiation can remove the store of the length that follows
+# `alloc`, a call of `jl_alloc_genericmemory_unchecked(ptls, nbytes, type)` making a
+# `Memory` with elements of type `T`, where the function reads that length nowhere: the
+# allocation does not escape. Code that differentiation adds and that reads the length,
+# such as a zero-filled shadow made from the `Memory` at run time (`make_zero`), would
+# then read whatever its cell held before. Store the length again right after `alloc`,
+# recovered from `nbytes` (`unchecked_memory_stride`). The store is volatile, as the
+# shadow allocation's is (`array_shadow_handler`): it also stands for the zero length
+# `store_empty_memory_lengths!` would otherwise store, which a collection reads. A
+# `Memory` of zero-size elements has no such `nbytes`, and is left as it is.
+function restore_memory_length!(@nospecialize(alloc::LLVM.Value), @nospecialize(T))::Bool
+    called_function_name(alloc) in UNCHECKED_MEMORY_ALLOCATORS || return false
+    memory_length_stored_first(alloc) && return false
+    stride = unchecked_memory_stride(T)
+    stride > 0 || return false
+    nbytes = (LLVM.arguments(alloc::LLVM.CallInst))[2]
+    B = LLVM.IRBuilder()
+    position!(B, LLVM.after(alloc))
+    len = udiv!(B, nbytes, LLVM.ConstantInt(nbytes.value_type, stride))
+    st = store_memory_length!(B, alloc, len)
+    st.volatile = true
+    dispose(B)
+    return true
 end
