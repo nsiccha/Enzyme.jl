@@ -10,7 +10,7 @@
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-14T00:12:17Z",
+  "prepared_at": "2026-12-14T03:35:30Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -9887,7 +9887,26 @@
           "why": "libEnzyme reads the enzyme_pointee_size attribute when it builds a callee's type information."
         }
       ],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: 2 derivatives of the callee in both cases. Upstream main 63aebf61 with Enzyme_jll 0.0.314: 24 and 33 derivatives of one callee for 24 and 40 calls."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: 2 derivatives of the callee in both cases. Upstream main 63aebf61 with Enzyme_jll 0.0.314: 24 and 33 derivatives of one callee for 24 and 40 calls."
+        }
+      ]
     },
     {
       "id": "pow-reuses-power",
@@ -9915,7 +9934,35 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the gradient reuses the power and takes 0.8 to 1.3 times the value. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the gradient evaluates a second power and takes 2.0 to 3.8 times the value."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the gradient reuses the power and takes 0.8 to 1.3 times the value. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the gradient evaluates a second power and takes 2.0 to 3.8 times the value."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the gradient reuses the power and takes 0.8 to 1.3 times the value. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the gradient evaluates a second power and takes 2.0 to 3.8 times the value."
+        }
+      ]
     },
     {
       "id": "known-math-inlined",
@@ -9941,7 +9988,35 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the gradient takes 1.3 to 1.4 times the value and its loop is vectorized. Upstream main 63aebf61 with Enzyme_jll 0.0.314: a gradient with exp in the loop takes 3.4 to 6.3 times the value."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the gradient takes 1.3 to 1.4 times the value and its loop is vectorized. Upstream main 63aebf61 with Enzyme_jll 0.0.314: a gradient with exp in the loop takes 3.4 to 6.3 times the value."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the gradient takes 1.3 to 1.4 times the value and its loop is vectorized. Upstream main 63aebf61 with Enzyme_jll 0.0.314: a gradient with exp in the loop takes 3.4 to 6.3 times the value."
+        }
+      ]
     },
     {
       "id": "unbounded-cache-start",
@@ -10028,6 +10103,33 @@
           ],
           "result": "passed",
           "detail": "First-order file run on cba2113d. 176 passed. Excluded lines 73–100 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the cache of the same loop is not reallocated. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the cache of a loop with 16 iterations is reallocated at iterations 3, 5 and 9."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the cache of the same loop is not reallocated. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the cache of a loop with 16 iterations is reallocated at iterations 3, 5 and 9."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the cache of the same loop is not reallocated. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the cache of a loop with 16 iterations is reallocated at iterations 3, 5 and 9."
         }
       ]
     },
@@ -10125,7 +10227,35 @@
         "const-argument-zero-shadow"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the Const data is unchanged and the later value is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the gradient is right but the arrays inside the Const argument have changed, and the function then returns 117.9 instead of 3.01."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the Const data is unchanged and the later value is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the gradient is right but the arrays inside the Const argument have changed, and the function then returns 117.9 instead of 3.01."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the Const data is unchanged and the later value is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the gradient is right but the arrays inside the Const argument have changed, and the function then returns 117.9 instead of 3.01."
+        }
+      ]
     },
     {
       "id": "scalar-concatenation",
@@ -10173,7 +10303,35 @@
         "array-tuple-layout"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: first gradient after 0.3 s, 896 bytes per later call. Upstream main 63aebf61 with Enzyme_jll 0.0.314: vcat of 48 numbers: first gradient after 9.8 s, 42,064 bytes per later call."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: 48 numbers: 0.4 s and 960 bytes; 96 numbers: 1.0 s and 1,696 bytes. Upstream main 63aebf61 with Enzyme_jll 0.0.314: vcat of 48 numbers: first gradient after 14.5 s, 42,384 bytes per later call; vcat of 96 numbers aborts the process."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: 48 numbers: 0.4 s and 960 bytes; 96 numbers: 0.5 s and 1,696 bytes. Upstream main 63aebf61 with Enzyme_jll 0.0.314: vcat of 48 numbers: first gradient after 10.8 s, 42,128 bytes per later call; vcat of 96 numbers aborts the process."
+        }
+      ]
     },
     {
       "id": "shadow-through-pointer-freeze",
@@ -10638,7 +10796,35 @@
         "derivative-report"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the two loops take about the same time. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the reverse loop is 31 to 34 times slower than the same loop unswitched by hand (1,000 rows)."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the two loops take about the same time. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the reverse loop is 31 to 34 times slower than the same loop unswitched by hand (1,000 rows)."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the two loops take about the same time. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the reverse loop is 31 to 34 times slower than the same loop unswitched by hand (1,000 rows)."
+        }
+      ]
     },
     {
       "id": "blas-empty-sizes",
@@ -10699,7 +10885,35 @@
           "why": "Read the copy of B in gemm's alpha rule with B's own row count."
         }
       ],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: gemv! with an empty inner dimension gives dy = [0.63, -0.28] where [0.9, -0.4] is right and reads an undefined dalpha; trmv! on a 0x0 unit lower matrix ends in a segmentation fault; gemm! gives dalpha = 0.068 where 0.649 is right; an empty Cholesky prints four illegal-value lines."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: gemv! with an empty inner dimension gives dy = [0.63, -0.28] where [0.9, -0.4] is right and reads an undefined dalpha; trmv! on a 0x0 unit lower matrix ends in a segmentation fault; gemm! gives dalpha = 0.068 where 0.649 is right; an empty Cholesky prints four illegal-value lines."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: gemv! with an empty inner dimension gives dy = [0.63, -0.28] where [0.9, -0.4] is right and reads an undefined dalpha; trmv! on a 0x0 unit lower matrix ends in a segmentation fault; gemm! gives dalpha = 0.068 where 0.649 is right; an empty Cholesky prints four illegal-value lines."
+        }
+      ]
     },
     {
       "id": "mixed-layout-pointer-fields",
@@ -10882,7 +11096,35 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: ArgumentError (Cannot insert a value of type PointerType into an element of type FloatType) for batched Reverse on Float32."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: ArgumentError (Cannot insert a value of type PointerType into an element of type FloatType) for batched Reverse on Float32."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: ArgumentError (Cannot insert a value of type PointerType into an element of type FloatType) for batched Reverse on Float32."
+        }
+      ]
     },
     {
       "id": "const-origin-writes",
@@ -11042,6 +11284,33 @@
           ],
           "result": "passed",
           "detail": "First-order file run on cba2113d. 193 passed. Excluded lines 166–175, 218–247 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: no native copy of the matrix. Upstream main 63aebf61 with Enzyme_jll 0.0.314: 320,016 to 336,048 bytes of native memory per gradient, a copy of the Const matrix of 320,000 bytes."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: no native copy of the matrix. Upstream main 63aebf61 with Enzyme_jll 0.0.314: 320,016 to 336,048 bytes of native memory per gradient, a copy of the Const matrix of 320,000 bytes."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: no native copy of the matrix. Upstream main 63aebf61 with Enzyme_jll 0.0.314: 320,016 to 336,048 bytes of native memory per gradient, a copy of the Const matrix of 320,000 bytes."
         }
       ]
     },
@@ -11202,7 +11471,17 @@
           "why": "Type a memset or memcpy addressed past its field from the object it points into."
         }
       ],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: EnzymeNoTypeError in Reverse, also with runtime activity."
+        }
+      ]
     },
     {
       "id": "cache-reference-slots-init",
@@ -11713,7 +11992,35 @@
       },
       "depends_on": [],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: Reverse through a splatted generator of arrays gives zeros without an error; generators of numbers and Iterators.filter raise MethodError."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: Reverse through a splatted generator of arrays gives zeros without an error; generators of numbers and Iterators.filter raise MethodError."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: Reverse through a splatted generator of arrays gives zeros without an error; generators of numbers and Iterators.filter raise MethodError."
+        }
+      ]
     },
     {
       "id": "merged-tracked-tapes",
@@ -11951,6 +12258,33 @@
           ],
           "result": "passed",
           "detail": "First-order file run on cba2113d. 21 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: Reverse gives [0, 0, 0] when the splatted array is overwritten after the call, without an error."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: Reverse gives [0, 0, 0] when the splatted array is overwritten after the call, without an error."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: Reverse gives [0, 0, 0] when the splatted array is overwritten after the call, without an error."
         }
       ]
     },
@@ -12047,7 +12381,17 @@
           "why": "Respect distinct Julia box layouts in type analysis."
         }
       ],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: IllegalTypeAnalysisException in Reverse and Forward of a collect dispatched at run time."
+        }
+      ]
     },
     {
       "id": "symv-active-alpha",
@@ -12103,7 +12447,35 @@
           "why": "Pass uplo to the symv call in the reverse rule of symv's alpha."
         }
       ],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: segmentation fault while the derivative of symv! with an active alpha is compiled."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: LLVM error: Bitwidth for integer type out of range, for symv! and for mul! with a Symmetric matrix and an active alpha."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: LLVM error: Bitwidth for integer type out of range, for symv! and for mul! with a Symmetric matrix and an active alpha."
+        }
+      ]
     },
     {
       "id": "const-origin-pointer-writes",
@@ -12327,6 +12699,33 @@
           ],
           "result": "passed",
           "detail": "First-order file run on e57b4c33. 16 passed."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: no native copy of the matrix. Upstream main 63aebf61 with Enzyme_jll 0.0.314: 320,016 bytes of native memory per gradient, a copy of the Const matrix of 320,000 bytes."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: no native copy of the matrix. Upstream main 63aebf61 with Enzyme_jll 0.0.314: 320,016 bytes of native memory per gradient, a copy of the Const matrix of 320,000 bytes."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: no native copy of the matrix. Upstream main 63aebf61 with Enzyme_jll 0.0.314: 320,016 bytes of native memory per gradient, a copy of the Const matrix of 320,000 bytes."
         }
       ]
     },
@@ -12454,7 +12853,17 @@
         "boxed-memory-read"
       ],
       "requires": [],
-      "validation": []
+      "validation": [
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: MethodError (MixedDuplicated, getindex) for a tuple read from a Vector{Any}."
+        }
+      ]
     },
     {
       "id": "splat-svec-element-shadows",
@@ -12978,6 +13387,33 @@
           ],
           "result": "passed",
           "detail": "First-order file run on cba2113d. 5786 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the column view works and nothing is allocated per stored entry. Upstream main 63aebf61 with Enzyme_jll 0.0.314: MethodError (findnz on a SubArray) for a column view of a sparse matrix; 24 bytes allocated per stored entry for the full matrix."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the column view works and nothing is allocated per stored entry. Upstream main 63aebf61 with Enzyme_jll 0.0.314: MethodError (findnz on a SubArray) for a column view of a sparse matrix; 24 bytes allocated per stored entry for the full matrix."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the column view works and nothing is allocated per stored entry. Upstream main 63aebf61 with Enzyme_jll 0.0.314: MethodError (findnz on a SubArray) for a column view of a sparse matrix; 24 bytes allocated per stored entry for the full matrix."
         }
       ]
     },
@@ -13087,6 +13523,15 @@
           ],
           "result": "passed",
           "detail": "First-order file run on cba2113d. 16 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: segmentation fault in the first of four cases."
         }
       ]
     },
@@ -13206,6 +13651,15 @@
           ],
           "result": "passed",
           "detail": "First-order file run on cba2113d. 153 passed, 19 broken. Excluded lines 274–319 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: push! after a copy gives [1,0,0,0,0] where [2,2.5,4,0,0] is right, sizehint! gives zeros, append! and a grown argument give half or a third, all without an error."
         }
       ]
     },
@@ -14042,6 +14496,33 @@
           ],
           "result": "passed",
           "detail": "First-order file run on 6b3ce28d. 590 passed. Excluded lines 64–72, 142–142, 144–144, 150–152, 155–157 for first-order scope. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: LLVM error: Failed to materialize symbols, in Reverse and Forward."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: LLVM error: Failed to materialize symbols, in Reverse and Forward."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: LLVM error: Failed to materialize symbols, in Reverse and Forward."
         }
       ]
     },
@@ -14154,6 +14635,15 @@
           ],
           "result": "passed",
           "detail": "First-order file run on 6b3ce28d. 75 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the error names the Const buffer and advises Duplicated; runtime activity gives 0.0 here too. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the error advises runtime activity, with which the derivative is 0.0 where 0.697 is right."
         }
       ]
     },
@@ -14267,6 +14757,33 @@
           ],
           "result": "passed",
           "detail": "First-order file run on 698fa9ba. 30 passed. Historical result on the earlier branch with this test input."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: no runtime call marked that way; two threads under garbage collection finish with right gradients. Upstream main 63aebf61 with Enzyme_jll 0.0.314: 3 of 3 runtime calls marked as unable to reach a safepoint; two threads under garbage collection end in a segmentation fault."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: no runtime call marked that way; two threads under garbage collection finish with right gradients. Upstream main 63aebf61 with Enzyme_jll 0.0.314: 3 of 3 runtime calls marked as unable to reach a safepoint; two threads under garbage collection end in a segmentation fault."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: no runtime call marked that way; two threads under garbage collection finish with right gradients. Upstream main 63aebf61 with Enzyme_jll 0.0.314: 3 of 3 runtime calls marked as unable to reach a safepoint; two threads under garbage collection end in a segmentation fault."
         }
       ]
     },
@@ -14393,6 +14910,33 @@
           ],
           "result": "passed",
           "detail": "First-order file run on e57b4c33. 20 passed."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right for the value sort and the index sort. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the sort of 200 values gives 20 wrong gradient entries, the sort of 1,003 values ends in a segmentation fault."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right for the value sort and the index sort. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the sort of 200 values gives 20 wrong gradient entries, the sort of 1,003 values ends in a segmentation fault."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right for the value sort and the index sort. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the sort of 200 values gives 20 wrong gradient entries, the sort of 1,003 values ends in a segmentation fault."
         }
       ]
     },
@@ -14451,6 +14995,33 @@
           ],
           "result": "failed",
           "detail": "Earlier first-order file run with 244 passes, four failures and four broken tests. Four forward branch_zeros assertions gave 16 instead of 0. No rerun on the new tip."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: EnzymeRuntimeActivityError where a fresh zeros or fill array is chosen."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: EnzymeRuntimeActivityError where a fresh zeros or fill array is chosen."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "failed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: Reverse is right, but Forward gives 4.0 where 0.0 is right, without an error. Upstream main 63aebf61 with Enzyme_jll 0.0.314: EnzymeRuntimeActivityError where a fresh zeros or fill array is chosen."
         }
       ]
     },
@@ -14952,6 +15523,33 @@
           "result": "not-run",
           "detail": "Not yet compared with unmodified upstream.",
           "base": "7599c836206b160818b67764e298d13c1463085d"
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: EnzymeRuntimeActivityError on the active side of the branch, in Forward and Reverse."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: Reverse gives [0, 0] where [2, 2] is right, without an error."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: Reverse gives [0, 0] where [2, 2] is right, without an error."
         }
       ]
     },
@@ -14994,6 +15592,33 @@
           "result": "not-run",
           "detail": "Not yet compared with unmodified upstream.",
           "base": "7599c836206b160818b67764e298d13c1463085d"
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right and the Const data is unchanged. Upstream main 63aebf61 with Enzyme_jll 0.0.314: EnzymeRuntimeActivityError in Forward and Reverse for Const arrays stored into an array the function fills."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right and the Const data is unchanged. Upstream main 63aebf61 with Enzyme_jll 0.0.314: EnzymeRuntimeActivityError in Forward and Reverse for Const arrays stored into an array the function fills."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right and the Const data is unchanged. Upstream main 63aebf61 with Enzyme_jll 0.0.314: EnzymeRuntimeActivityError in Forward and Reverse for Const arrays stored into an array the function fills."
         }
       ]
     },
@@ -15123,6 +15748,33 @@
           "result": "not-run",
           "detail": "Not yet compared with unmodified upstream.",
           "base": "7599c836206b160818b67764e298d13c1463085d"
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the relative error stays below 1e-14. Upstream main 63aebf61 with Enzyme_jll 0.0.314: with default settings the gradient at scale 1e-190 is 0 and at 1e-160 has a relative error of 2.8e-4."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the relative error stays below 1e-14. Upstream main 63aebf61 with Enzyme_jll 0.0.314: with default settings the gradient at scale 1e-190 is 0 and at 1e-160 has a relative error of 2.8e-4."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the relative error stays below 1e-14. Upstream main 63aebf61 with Enzyme_jll 0.0.314: with default settings the gradient at scale 1e-190 is 0 and at 1e-160 has a relative error of 2.8e-4."
         }
       ]
     },
@@ -15218,6 +15870,33 @@
           "result": "not-run",
           "detail": "Not yet compared with unmodified upstream.",
           "base": "7599c836206b160818b67764e298d13c1463085d"
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.10.12",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: IllegalTypeAnalysisException for a denominator that is a Float64 or an Int64 and for a select between a Float64 and an array."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the derivative with that denominator is right; the plain select between a Float64 and an array still raises an error on the fork. Upstream main 63aebf61 with Enzyme_jll 0.0.314: IllegalTypeAnalysisException for a denominator that is a Float64 or an Int64."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the derivative with that denominator is right; the plain select between a Float64 and an array still raises an error on the fork. Upstream main 63aebf61 with Enzyme_jll 0.0.314: IllegalTypeAnalysisException for a denominator that is a Float64 or an Int64."
         }
       ]
     },
@@ -15668,6 +16347,24 @@
           "result": "not-run",
           "detail": "Not yet compared with unmodified upstream.",
           "base": "a7ab0d0816fe912a5a317dc8058070dd5a7dcac4"
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the rule's cache is reserved at 1,024 bytes, what the one-number tape needs. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the rule's cache for 128 iterations takes 2,048 bytes when the primal is returned."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: the rule's cache is reserved at 1,024 bytes, what the one-number tape needs. Upstream main 63aebf61 with Enzyme_jll 0.0.314: the rule's cache for 128 iterations takes 2,048 bytes when the primal is returned."
         }
       ]
     },
@@ -15920,6 +16617,24 @@
           "result": "not-run",
           "detail": "Not yet compared with unmodified upstream.",
           "base": "a7ab0d0816fe912a5a317dc8058070dd5a7dcac4"
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.12.7",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: could not load library: the path is cut at the dollar sign, in Forward and Reverse."
+        },
+        {
+          "base": "5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5",
+          "julia": "1.13.4",
+          "native_build": "9d03586dff1979f4da3a1f28f617763e4838e460",
+          "bounds": "default",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example program, not a repository test, run on 5296a321 in a process of its own. Fork: every derivative is right. Upstream main 63aebf61 with Enzyme_jll 0.0.314: could not load library: the path is cut at the dollar sign, in Forward and Reverse."
         }
       ]
     },
