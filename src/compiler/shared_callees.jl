@@ -585,6 +585,15 @@ function annotate_shared_callee_calls!(mod::LLVM.Module)::Nothing
     return nothing
 end
 
+# Whether the declaration of a shared derivative has the attribute `attr` of a parameter of
+# its code: one that decides how the argument is passed, or the one that marks the array of
+# the GC roots of an argument (Julia 1.12+). `fix_decayaddr!` reads the size of that array
+# from the callee, to pass a shadow of it that Enzyme keeps in an object of the heap. The
+# other parameters it reads a size from are those of a return value, and a callee that has
+# them is not shared (`mark_shared_callee!`).
+is_declared_parameter_attribute(@nospecialize(attr::LLVM.Attribute))::Bool =
+    is_abi_attribute(attr) || (attr isa LLVM.StringAttribute && attr.kind == "enzymejl_rooted_typ")
+
 # The module `declarations` of a `SharedCalleeDerivative`: `names` of `mod`, as declarations
 # bound to the addresses the JIT gave their code.
 function shared_callee_declarations(mod::LLVM.Module, names::Vector{Pair{String, Ptr{Cvoid}}})::Vector{UInt8}
@@ -600,7 +609,7 @@ function shared_callee_declarations(mod::LLVM.Module, names::Vector{Pair{String,
                 is_abi_attribute(attr) && push!(decl.return_attributes, attr)
             end
             for idx in 1:length(LLVM.parameters(f)), attr in collect(f.parameter_attributes[idx])
-                is_abi_attribute(attr) && push!(decl.parameter_attributes[idx], attr)
+                is_declared_parameter_attribute(attr) && push!(decl.parameter_attributes[idx], attr)
             end
             push!(decl.function_attributes, StringAttribute(SHARED_CALLEE_DECL_ATTR, ""))
             push!(decl.function_attributes, StringAttribute("enzymejl_needs_restoration", string(reinterpret(UInt, addr))))
