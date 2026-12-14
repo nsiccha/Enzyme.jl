@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse differentiate integer masks that retain or clear whole packed
+  floating-point lanes. In particular, `Matrix(Hermitian(...))` of `ComplexF32` on
+  Julia 1.13 no longer rejects the `and i64 ..., 4294967295` that clears a diagonal
+  element's imaginary part. The same mask selects the tangent and adjoint lanes;
+  partial-bit masks and integer data retain their existing handling. libEnzyme has the
+  repair since `db3ff08c`, so the declared build `c9b69caf` already contains it.
+  `Enzyme.has_dogfood_repair(:packed_float_masks)` now reports it; the tests are in
+  `test/packed_float_masks.jl`.
+
 - A Reverse gradient of column loops behind a call in a loop now costs about what it does
   when the call is not in a loop. Enzyme differentiates such a call in two functions, one
   that runs it and writes a tape and one that reads the tape back. Two things made loops in

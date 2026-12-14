@@ -2,6 +2,9 @@ using Enzyme, Test
 
 const SampleRecord = Tuple{@NamedTuple{data::Matrix{Float64}}, @NamedTuple{score::Float64}}
 
+# The shared derivative of fill_samples! reaches a mixed-activity site with an
+# LLVM array in its inactive operand. Reading that type with Base.eltype used
+# to throw holds_pointer(Any), followed by an abort during failed-callee cleanup.
 Base.@noinline function fill_samples!(samples, x, weights, refresh)
     data = x .* weights
     local sample
