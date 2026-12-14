@@ -7,6 +7,81 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- In static Reverse, a custom rule no longer copies what a `Const` argument leads to on
+  every gradient when only writes of differentiable data follow its call. Enzyme's sparse
+  `mul!(c, A, x)` rule, reached through a `@noinline` step with a `Const`
+  `SparseMatrixCSC` and followed by a store into another `Duplicated` buffer, copied
+  `colptr`, `rowval` and `nzval` in its augmented pass (21,824 B per gradient for a
+  170 x 295 band matrix). The rule's `overwritten(config)` flag for the matrix was set
+  for any write after the call that could reach mutable memory. Three changes:
+
+  - libEnzyme now tells a front end which operands of a call point to memory reached
+    from a constant argument (`EnzymeGradientUtilsGetConstantOriginArgs`), and reports
+    writes of differentiable data alone as their own kind
+    (`EnzymeGradientUtilsGetSubsequentStoreKinds`). Under the per-call disjointness
+    check of `const_origin_writes`, such writes cannot reach that memory, so the flag
+    stays clear. The derivative is then marked `enzyme_const_origin_relied` and runs
+    only for calls the check accepts; an aliasing call keeps the copy.
+  - The derivative of a `@noinline` callee shared between callers keeps the kind of the
+    writes that follow the call, instead of taking every later write as any write. The
+    shared callee key now holds that kind.
+  - An argument passed by reference to an immutable value, or in registers, no longer
+    counts as overwritten because its own bytes may change after the call: Enzyme
+    already gives the rule's reverse pass the bytes it had at the call. Only memory its
+    references lead to counts.
+
+  libEnzyme also reports to a custom rule every later write that goes only through
+  differentiable pointers, also where the call reads no operand activity analysis holds
+  constant, and passes a callee that may call a custom rule the property that all the
+  writes after its call do (`SubsequentWritesDifferentiablePointers`, kept in the shared
+  callee key). These serve a `Const` matrix carried in a tuple beside active arrays,
+  which reaches the rule as `Const` with repair `constant_rule_arguments`: its flag now
+  stays clear too, since what it refers to is reached from `Const` arguments alone, also
+  when Julia passes it split into its data and an array of its references and repair
+  `constant_rule_split_arguments` tags that array. A ReactiveKernels sparse
+  matrix-vector product benchmark takes 2.92 us and 0 B per
+  gradient (20.10 us and 66,960 B before both repairs, 4.81 us and 21,824 B with
+  `constant_rule_arguments` alone). The tuple case takes 1.08 us and 0 B.
+
+  The same product run again later, as in a loop, copied the matrix on every call but
+  the last: libEnzyme does not read the code of a function whose derivative a rule
+  replaces, so the next call of `mul!` could have written anything. Enzyme now declares
+  that SparseArrays' `mul!(C, A, B, α, β)` with a sparse `A` writes only the elements of
+  `C` (`Enzyme.Compiler.rule_primal_writes`, set on the function as
+  `enzymejl_rule_writes` for an `Array` of plain values), and libEnzyme takes such a call,
+  also inside a `@noinline` step, for a write of differentiable data alone when activity
+  analysis holds `C` active. A loop that runs the tuple step twice takes 2.16 us
+  and 0 B per gradient, against 4.97 us and 21,824 B (Julia 1.10.12, a loaded host).
+  A rule that declares nothing, a later product into memory reached from a `Const`
+  argument, and a `C` that is a view keep the copy.
+
+  With plain arguments the step takes 1.01 us and 0 B per gradient, against 1.83 us and
+  21,824 B, with the same gradient. Split mode, `autodiff_thunk` and runtime activity
+  keep the copy, as does a later write into the matrix through a pointer loaded from a
+  tuple that also holds an active array.
+
+  Julia 1.12 passes an immutable such as `SparseMatrixCSC` as a pointer to its bytes and,
+  beside it, an array of the references it holds, both in stack slots that the caller
+  fills before the call: the array from the `Const` matrix, the bytes sometimes from a
+  local copy of a tuple of constant fields, as ReactiveKernels' `call(active,
+  contexts...)` builds. Neither counted as memory reached from a `Const` argument, so the
+  rule copied the matrix in every shape. libEnzyme now counts a stack slot that holds only
+  zeros and values of constant origin, integers included, and whose address goes nowhere
+  a write could come from, as such for the rule; and it takes a slot refilled with the
+  value it already held before a later call, as in an unrolled loop, as unchanged. On
+  Julia 1.12.7 the plain shape takes 0 B per gradient, the tuple shape 32 B (the array of
+  references, kept for the rule's reverse pass) and the loop 96 B, against 21,720,
+  21,720 and 43,408 B; the ReactiveKernels program takes 0 B per gradient against
+  21,656 B, all with the same gradients.
+
+  libEnzyme build `33918224` is `f9225657`, the native dogfood line, plus the two entry
+  points, the property, the declared writes and the Julia 1.12 slots. The existing entry
+  points are unchanged. Builds `7a0e1087` on `53a4fcd8` and `5bc53d7c` on `67292cb8`
+  carried the same patch during validation.
+  libEnzyme's own caching changes for a call that declares what it writes, and for an
+  argument whose slot is refilled with the value it held, which it no longer counts as
+  overwritten. Repair `const_origin_rule_arguments`.
+
 - Forward through a branch that picks a fresh array of constant contents against active
   data, such as `sum(e ? zeros(length(x)) : x .* 2.0)` with `e` true, gives `0` again on
   Julia 1.13, for every length. It returned an arbitrary value (with default bounds checks

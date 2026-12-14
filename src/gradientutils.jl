@@ -108,19 +108,66 @@ function later_store_object(store::LLVM.StoreInst)
     return T
 end
 
+# The writes that follow a call and that its callee cannot see, in the form
+# `later_writes_may_reach` takes: the kinds of inherited and opaque writes, and
+# the local stores combined by each known object type they write.
+const LaterWrites = Tuple{UInt8, Vector{Tuple{DataType, UInt8}}}
+
+# The writes that follow a call (`subsequent_writes`) twice over. `all` counts
+# every write, a write of differentiable data alone as any write. `nondifferentiable`
+# sets aside the writes of differentiable data alone
+# (`API.SubsequentWriteDifferentiable`), which cannot change memory reached from a
+# constant argument of the calling function under `enzyme_const_args_disjoint`
+# (`API.EnzymeGradientUtilsGetConstantOriginArgs`). The two are equal when the loaded
+# libEnzyme does not tell such writes apart.
+struct SubsequentWrites
+    all::LaterWrites
+    nondifferentiable::LaterWrites
+end
+
 # Keep the kind of inherited and opaque writes, and combine local stores to
 # each known object type. A missing record retains the older kind-only proof.
 function subsequent_writes(gutils::GradientUtils, orig::LLVM.CallInst)
-    targets = Tuple{DataType, UInt8}[]
-    get_mode(gutils) == API.DEM_ForwardMode && return 0x00, targets
+    if get_mode(gutils) == API.DEM_ForwardMode
+        none = (0x00, Tuple{DataType, UInt8}[])
+        return SubsequentWrites(none, none)
+    end
+    writes = API.EnzymeGradientUtilsGetSubsequentStoreKinds(gutils, orig)
+    if writes !== nothing
+        remaining, stores, kinds = writes
+        all = classify_later_stores(remaining, stores, nothing)
+        differentiable = remaining & API.SubsequentWriteDifferentiable != 0x00 ||
+            API.SubsequentWriteDifferentiable in kinds
+        nondifferentiable = differentiable ?
+            classify_later_stores(remaining & ~API.SubsequentWriteDifferentiable, stores, kinds) : all
+        return SubsequentWrites(all, nondifferentiable)
+    end
     writes = API.EnzymeGradientUtilsGetSubsequentStores(gutils, orig)
     if writes === nothing
         kind = API.EnzymeGradientUtilsGetSubsequentWrites(gutils, orig)
-        return something(kind, API.SubsequentWriteAny), targets
+        only = (something(kind, API.SubsequentWriteAny), Tuple{DataType, UInt8}[])
+        return SubsequentWrites(only, only)
     end
     remaining, stores = writes
-    for ref in stores
+    only = classify_later_stores(remaining, stores, nothing)
+    return SubsequentWrites(only, only)
+end
+
+# The unclassified kinds `remaining` and the local `stores` as `LaterWrites`. With
+# `kinds` (libEnzyme's kind of each store), a store of differentiable data alone is
+# left out; without, every store counts by what it stores. A write of differentiable
+# data alone in `remaining` counts as any write.
+function classify_later_stores(
+        remaining::UInt8, stores::AbstractVector,
+        kinds::Union{Nothing, Vector{UInt8}},
+    )::LaterWrites
+    targets = Tuple{DataType, UInt8}[]
+    if remaining & API.SubsequentWriteDifferentiable != 0x00
+        remaining = API.SubsequentWriteAny
+    end
+    for (i, ref) in enumerate(stores)
         remaining & API.SubsequentWriteAny != 0 && break
+        kinds !== nothing && kinds[i] == API.SubsequentWriteDifferentiable && continue
         ref == C_NULL && return API.SubsequentWriteAny, targets
         store = LLVM.Value(ref)
         store isa LLVM.StoreInst || return API.SubsequentWriteAny, targets

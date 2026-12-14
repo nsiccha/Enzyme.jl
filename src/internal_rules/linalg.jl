@@ -1071,6 +1071,17 @@ for (name, flag_args) in _HOUSEHOLDER_MULTIPLIES
     end
 end
 
+# SparseArrays' `mul!(C, A, B, α, β)` for a sparse `A` writes only the elements of `C`, so a
+# later call of it does not make this rule copy a `Const` `A` (`rule_primal_writes`).
+Compiler.rule_primal_writes(
+    ::Type{
+        <:Tuple{
+            typeof(LinearAlgebra.mul!), Array, SparseArrays.SparseMatrixCSCUnion, StridedVecOrMat,
+            Number, Number,
+        },
+    },
+) = (2,)
+
 function EnzymeRules.augmented_primal(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(LinearAlgebra.mul!)},

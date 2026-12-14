@@ -1705,6 +1705,17 @@ relied_beside_mixed_activity(mod::LLVM.Module) =
     haskey(LLVM.flags(mod), "enzyme_const_origin_relied") &&
     haskey(LLVM.flags(mod), "enzyme_mixed_activity")
 
+# Marks `mod`'s derivative as right only for calls whose `Const` arguments share no memory
+# with the other arguments (module flag `enzyme_const_origin_relied`), as libEnzyme does when
+# a caching decision of its own relies on that: `_link` then keeps the check `autodiff` makes
+# before each call.
+function record_const_origin_reliance!(mod::LLVM.Module)
+    haskey(LLVM.flags(mod), "enzyme_const_origin_relied") && return nothing
+    LLVM.flags(mod)["enzyme_const_origin_relied", LLVM.API.LLVMModuleFlagBehaviorWarning] =
+        LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
+    return nothing
+end
+
 # `job` without `ConstArgsDisjoint`: the ordinary derivative.
 function without_const_args_disjoint(@nospecialize(job::CompilerJob))
     p = job.config.params

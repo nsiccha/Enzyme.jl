@@ -826,6 +826,75 @@ end
 # its garbage collector looks for them.
 const SubsequentWriteAny = 0x01
 const SubsequentWritePointers = 0x02
+# Writes of differentiable data alone: every one writes through a pointer that
+# activity analysis holds active. Only `EnzymeGradientUtilsGetSubsequentStoreKinds`
+# reports this kind; the other entry points report it as any write. Such a write
+# cannot change memory reached from a constant argument of the function that makes
+# the call (`EnzymeGradientUtilsGetConstantOriginArgs`) when its module carries
+# `enzyme_const_args_disjoint`, and may change any other memory.
+const SubsequentWriteDifferentiable = 0x04
+# Stores of numbers with a TBAA access tag. No entry point reports this kind; a derivative
+# handed it without the tags counts such a store as any write.
+const SubsequentWriteTBAA = 0x08
+# Not a kind but a property of all the writes the kinds beside it describe: each writes
+# only through pointers activity analysis holds active. libEnzyme sets it for a callee that
+# may call a custom rule, and reports the writes it covers to the rule as
+# `SubsequentWriteDifferentiable`.
+const SubsequentWritesDifferentiablePointers = 0x10
+
+# `EnzymeGradientUtilsGetSubsequentStores` with each store's own kind, and with writes
+# of differentiable data alone kept as `SubsequentWriteDifferentiable` in both the
+# unclassified kinds and the store kinds: `(unclassified, stores, kinds)`, or `nothing`
+# when the loaded libEnzyme predates the entry point or holds no record for the call.
+function EnzymeGradientUtilsGetSubsequentStoreKinds(gutils, orig)
+    handle = Libdl.dlopen(libEnzyme)
+    try
+        fn = Libdl.dlsym_e(handle, :EnzymeGradientUtilsGetSubsequentStoreKinds)
+        fn == C_NULL && return nothing
+        remaining = Ref{UInt8}(0)
+        n = ccall(
+            fn, Int64,
+            (EnzymeGradientUtilsRef, LLVMValueRef, Ptr{UInt8}, Ptr{LLVMValueRef}, Ptr{UInt8}, UInt64),
+            gutils, orig, remaining, C_NULL, C_NULL, 0,
+        )
+        n < 0 && return nothing
+        stores = Vector{LLVMValueRef}(undef, n)
+        kinds = Vector{UInt8}(undef, n)
+        if n != 0
+            count = ccall(
+                fn, Int64,
+                (EnzymeGradientUtilsRef, LLVMValueRef, Ptr{UInt8}, Ptr{LLVMValueRef}, Ptr{UInt8}, UInt64),
+                gutils, orig, remaining, stores, kinds, n,
+            )
+            count == n || return nothing
+        end
+        return remaining[], stores, kinds
+    finally
+        Libdl.dlclose(handle)
+    end
+end
+
+# Whether each operand of the call `orig` points to memory reached from a constant
+# argument of the function that makes the call (libEnzyme's `isConstantOrigin`), as a
+# vector of one byte per operand, or `nothing` when the loaded libEnzyme predates the
+# entry point or holds no record for the call. libEnzyme answers no for every operand
+# without the module flag `enzyme_const_args_disjoint` or with runtime activity.
+function EnzymeGradientUtilsGetConstantOriginArgs(gutils, orig::LLVM.CallInst)
+    handle = Libdl.dlopen(libEnzyme)
+    try
+        fn = Libdl.dlsym_e(handle, :EnzymeGradientUtilsGetConstantOriginArgs)
+        fn == C_NULL && return nothing
+        data = Vector{UInt8}(undef, length(LLVM.arguments(orig)))
+        found = ccall(
+            fn, UInt8,
+            (EnzymeGradientUtilsRef, LLVMValueRef, Ptr{UInt8}, UInt64),
+            gutils, orig, data, length(data),
+        )
+        return found == 1 ? data : nothing
+    finally
+        Libdl.dlclose(handle)
+    end
+end
 
 # The kinds of write that follow the call `orig` and that its callee cannot see
 # (0 for none), or `nothing` when the loaded libEnzyme has no answer: it predates
