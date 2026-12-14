@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "49c7a888b6739e63fcc73e2e13a1a5d87b7b1f83"
+    "sha": "c6e0ccc32a48de232349726076d819624062a9d8"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-13T23:23:53Z",
+  "prepared_at": "2026-12-14T00:12:17Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -16131,6 +16131,83 @@
           ],
           "result": "not-run",
           "detail": "Landed after the measurement of this line had started; the catalogue has not run these files on this commit."
+        }
+      ]
+    },
+    {
+      "id": "cheap-tracked-tape-pool",
+      "role": "regression",
+      "title": "Refines the fork's own pool for caches of Julia references: taking a cache and giving it back costs less, and threads no longer wait for one lock; nothing to report upstream",
+      "summary": "The fork keeps Reverse's caches of Julia references in a pool that upstream does not have (record `tracked-cache-pool`). Each call looked a cache up in hash tables under the pool's one lock and, on Julia 1.10 and 1.11, went through a generic call. The pool now finds a cache's type by its address without a lock, and each thread keeps the caches it gave back in a part of its own. According to the fork's change log, the gradient of a likelihood with two nested plates went from 73.7 to 61.3 µs on one thread and from 112 to 57 µs on each of four (Julia 1.10.12). Gradients are unchanged. The limit of 4096 caches now holds per thread; the limit of 256 MiB still holds for all threads together.",
+      "repairs": [
+        {
+          "id": "cheap_tracked_tape_pool",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "5bd000820593a245b6857faf6ac63795c0fc6b67"
+        ],
+        "commits": [],
+        "why_together": "One commit: the pool's tables and locks in `src/compiler/tracked_tape_pool.jl`, its entry points in `src/compiler/orcv2.jl`, precompilation of both pools' functions, and tests in `test/tracked_tape_pool.jl`. All of it is code that only the fork has."
+      },
+      "depends_on": [
+        "tracked-cache-pool",
+        "large-cache-pool"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet.",
+          "base": "c6e0ccc32a48de232349726076d819624062a9d8"
+        }
+      ]
+    },
+    {
+      "id": "wide-call-tapes",
+      "role": "regression",
+      "title": "Refines the fork's own pool for caches of Julia references: a loop over calls whose tape holds more than 64 references allocated its cache on every gradient; nothing to report upstream",
+      "summary": "The fork's pool takes a cache of call tapes only if each reference stored into it has a write barrier. The check compared every stored reference with every other one and gave up at 64, so a loop over calls with wider tapes allocated its caches on every gradient. The check now looks the references up and stops at 1024. According to the fork's change log, a nested plate whose cell is one call with 139 references allocated about 6 kB per cell on every gradient before. Upstream has no such pool.",
+      "repairs": [
+        {
+          "id": "wide_call_tapes",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "b501540488b2d8a2e38bb2492bc9fcef030b25d5"
+        ],
+        "commits": [],
+        "why_together": "One commit: the barrier check in `src/compiler/tracked_tape_pool.jl` and its tests in `test/tracked_tape_pool.jl`."
+      },
+      "depends_on": [
+        "tracked-cache-pool"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "tests": [
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet.",
+          "base": "c6e0ccc32a48de232349726076d819624062a9d8"
         }
       ]
     }
