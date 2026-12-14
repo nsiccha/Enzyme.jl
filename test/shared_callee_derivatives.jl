@@ -334,7 +334,8 @@ sc_matrix(x) = reshape(view(x, 1:48), 24, 2)
     @test first ≈ central(sc_variant(name, :plain), x) rtol = 1.0e-5
     @test first ≈ plain rtol = 1.0e-12
     @test again == first
-    if SHARED
+    # Where Julia has no such array, `Base.mapreduce_impl` is not always shared.
+    if SHARED && VERSION >= v"1.12"
         @test after.reused > compiled.reused
     end
 end
