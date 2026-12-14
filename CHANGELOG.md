@@ -7,6 +7,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient of column loops behind a call in a loop now costs about what it does
+  when the call is not in a loop. Enzyme differentiates such a call in two functions, one
+  that runs it and writes a tape and one that reads the tape back. Two things made loops in
+  them slow. A value that a loop carries from one iteration to the next, and that is only
+  used after the loop, such as a flag, a running minimum or the position of a search, was
+  taped in every iteration, in a buffer that grew with `realloc`. It is now taped once for
+  each entry of the loop. And LLVM could not tell the tape from the arrays a loop reads and
+  writes, so it vectorized none of the loops that use the tape ("cannot identify array
+  bounds"). Accesses to the tape now say that they touch nothing else. On Julia 1.10 the
+  loops of the reverse pass also needed a change in Enzyme.jl, which had put different
+  no-alias lists on the load and the store of a shadow that is updated in place. On Julia
+  1.10.12, a check of an index table, a running product over 28 columns of 295 rows and a
+  weighted sum took 14.0 to 16.3 µs per gradient in a loop of one iteration and 7.6 to
+  9.0 µs outside it; in the loop they now take 7.6 to 8.4 µs. The index check alone went
+  from about 4.3 to 1.3 µs. The gradients are bit for bit the same.
+  `Enzyme.has_dogfood_repair(:split_loop_tapes)` reports it; the tests are in
+  `test/split_loop_tape.jl`. The declared libEnzyme build also contains upstream Enzyme
+  through `99ffcd64` (11 December).
+
 - Batched Forward and Reverse no longer crash Julia while they compile a branch that picks
   a fresh constant matrix, such as `sum(e ? zeros(n, n) : x .* x')` with `BatchDuplicated`
   on Julia 1.13 with default bounds checks (a segmentation fault, or the LLVM assertion
