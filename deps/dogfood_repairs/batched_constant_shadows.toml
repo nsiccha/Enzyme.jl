@@ -1,0 +1,2 @@
+summary = "Batched Forward and Reverse no longer crash while compiling a merge of constant and fresh memory, such as sum(e ? zeros(n, n) : x .* x') on Julia 1.13 with default bounds checks: the batched shadow of the constant operand stays alive while the shadow of the next operand is made"
+tests = ["test/constant_array_branch.jl"]

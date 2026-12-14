@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Batched Forward and Reverse no longer crash Julia while they compile a branch that picks
+  a fresh constant matrix, such as `sum(e ? zeros(n, n) : x .* x')` with `BatchDuplicated`
+  on Julia 1.13 with default bounds checks (a segmentation fault, or the LLVM assertion
+  `Invalid GetElementPtrInst indices for type!`). An empty matrix holds Julia's empty
+  `Memory`, so the merge meets that constant and then the fresh memory. The batched shadow
+  of the constant is an LLVM constant array that nothing uses yet, making the zero-filled
+  shadow of the fresh memory links a helper, and LLVM ends a link by destroying constant
+  arrays without a use. libEnzyme still held the first shadow and read freed memory. The
+  handler that makes these shadows now keeps them alive. A `select` between a constant and
+  such a merge crashed in the same way, also under `--check-bounds=yes`. Derivatives of
+  width 1 were not affected.
+  Repair `batched_constant_shadows`; the tests are in `test/constant_array_branch.jl`.
+
 - In static Reverse, a custom rule no longer copies what a `Const` argument leads to on
   every gradient when only writes of differentiable data follow its call. Enzyme's sparse
   `mul!(c, A, x)` rule, reached through a `@noinline` step with a `Const`
