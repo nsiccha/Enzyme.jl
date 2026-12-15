@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward over Reverse now preserves curvature at a smooth stationary point
+  inside a guard. For `r = exp(x)` and `r > 0 ? log(r) - r : -Inf`, the gradient
+  at zero is zero and its derivative is `-1`. The automatic protection for
+  discarded branches used to replace both with zero. It still prevents NaN
+  from a discarded `log(0)` when `exp(x)` underflows. Explicit `set_strong_zero`
+  keeps its previous behavior. Check `Enzyme.has_dogfood_repair(:guarded_curvature)`.
+
 - `test/runtime_activity_writeonly_arguments.jl` passes again. Its static-activity case
   passed a struct as `Const` that the differentiated function writes a value depending on
   `x` into and reads back, and expected the whole derivative; repair
