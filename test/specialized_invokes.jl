@@ -52,6 +52,24 @@ returning_findings(report) = [
     end
 end
 
+@static if VERSION < v"1.11-"
+    # Base.deepcopy uses @nospecialize. Widening the invoke to Any made
+    # Reverse differentiate the copy at run time, even for a single float.
+    invoke_copy_square(x) = deepcopy(x) * x
+    invoke_copy_pair(x) = sum(deepcopy((x, x * x)))
+
+    @testset "Reverse rules retain inferred isbits arguments" begin
+        for (f, expected) in ((invoke_copy_square, ((6.0,), 9.0)), (invoke_copy_pair, ((7.0,), 12.0)))
+            report = Enzyme.derivative_report() do
+                autodiff(ReverseWithPrimal, f, Active, Active(3.0))
+            end
+            @test report.value == expected
+            @test only(report.derivatives).func === typeof(f)
+            @test isempty(returning_findings(report))
+        end
+    end
+end
+
 triangular_product_sum(L, x) = sum(L * x)
 triangular_product_sum!(L, x, dest) = sum(mul!(dest, L, x))
 

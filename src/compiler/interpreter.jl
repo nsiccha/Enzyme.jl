@@ -525,7 +525,14 @@ elseif VERSION < v"1.11-"
         )
         CC = Core.Compiler
         if case isa CC.InvokeCase && case.invoke !== mi && Base.isdispatchtuple(mi.specTypes) &&
-                mi.def isa Method && mi.def.nospecialize == 0 && CC.validate_sparams(mi.sparam_vals)
+                mi.def isa Method && CC.validate_sparams(mi.sparam_vals)
+            # A reverse rule needs the concrete argument types even if the
+            # primal requests @nospecialize, as deepcopy does. Keep the
+            # inferred call for bits-only arguments, which carry no GC roots.
+            if mi.def.nospecialize != 0
+                info = case.info
+                info isa NoInlineCallInfo && info.kind === :rrule && isbitstype(mi.specTypes) || return case
+            end
             # On Julia 1.10, `Core.Compiler.get` is not `Base.get`.
             cached = CC.get(CC.code_cache(state), mi, nothing)
             if cached isa Core.CodeInstance && cached.inferred !== nothing
