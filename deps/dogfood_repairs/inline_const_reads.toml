@@ -1,0 +1,2 @@
+summary = "Combined Reverse compares the byte ranges selected by a small Const read plan directly, even when an unread field would otherwise require a walk"
+tests = ["test/inline_const_reads.jl"]
