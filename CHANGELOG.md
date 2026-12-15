@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `test/runtime_activity_writeonly_arguments.jl` passes again. Its static-activity case
+  passed a struct as `Const` that the differentiated function writes a value depending on
+  `x` into and reads back, and expected the whole derivative; repair
+  `const_storage_error` raises `EnzymeRuntimeActivityError` for that by design. The test
+  now expects that error, and gets the whole derivative with the struct passed as
+  `Duplicated`. No source change.
+
 - A derivative that Enzyme compiles in two functions, one that runs the code and writes a
   tape and one that reads it back (split mode, and a call that a Reverse gradient
   differentiates that way), is the same again on every compilation of the same code.
@@ -2161,9 +2168,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   stored value times the later derivative (54 at `x[1] = 3`) and the field was
   left at zero, without an error. Runtime activity treats what is stored into
   `Const` memory as inactive, so that path now contributes no derivative and the
-  field keeps the value the function stored. Static activity gives the written
-  struct a shadow of its own and returned the whole derivative (18) before and
-  after.
+  field keeps the value the function stored. Static activity gave the written
+  struct a zero shadow of its own and returned the whole derivative (18) before
+  and after. Since repair `const_storage_error` it raises
+  `EnzymeRuntimeActivityError` there instead, because the function stores a value
+  that depends on `x` into the `Const` struct and reads it back; passed as
+  `Duplicated(cell, make_zero(cell))`, the struct gives 18.
 
   Under runtime activity the reverse of a function compares a pointer argument
   with its shadow to see whether the memory is active. The caller passed no primal
