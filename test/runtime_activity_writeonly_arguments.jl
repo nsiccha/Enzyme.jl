@@ -28,6 +28,12 @@ using Enzyme, Test
 const WRITTEN_ARGUMENTS_REPAIRED =
     Enzyme.has_dogfood_repair(:runtime_activity_writeonly_arguments)
 
+# Decision 1bz5l37 (repair `const_storage_error`, `test/const_temporary_storage.jl`)
+# requires `EnzymeRuntimeActivityError` where a function stores values that depend
+# on a differentiated input into `Const` data behind a mixed-activity site and reads
+# them back, also where one zero shadow happens to carry the whole derivative.
+const CONST_STORAGE_CHECKED = Enzyme.has_dogfood_repair(:const_storage_error)
+
 mutable struct WrittenCell
     value::Float64
 end
@@ -122,11 +128,24 @@ end
             [through_new_cell_derivative(x)] rtol = 1.0e-12
         @test cell.value == -1.0
 
-        # The Const struct under static activity: the written struct gets a shadow
-        # of its own, and the whole derivative comes back.
+        # The Const struct under static activity: the function stores a value that
+        # depends on `x` into it and reads it back, so `Const(cell)` does not hold.
+        if CONST_STORAGE_CHECKED
+            err = try
+                reverse_gradient(Reverse, through_either_cell, x, Const(WrittenCell(-1.0)), Const(false))
+                nothing
+            catch e
+                e
+            end
+            @test err isa Enzyme.Compiler.EnzymeRuntimeActivityError
+            @test occursin("temporary storage", sprint(showerror, err))
+        end
+
+        # The same struct with a shadow of its own: the whole derivative comes back.
         cell = WrittenCell(-1.0)
-        @test reverse_gradient(Reverse, through_either_cell, x, Const(cell), Const(false)) ≈
-            [through_new_cell_derivative(x)] rtol = 1.0e-12
+        @test reverse_gradient(
+            Reverse, through_either_cell, x, Duplicated(cell, make_zero(cell)), Const(false),
+        ) ≈ [through_new_cell_derivative(x)] rtol = 1.0e-12
         @test cell.value == x[1]^2
 
         # The Const struct under runtime activity: its memory is inactive when the
