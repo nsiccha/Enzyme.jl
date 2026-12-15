@@ -10,7 +10,7 @@
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-15T03:57:26Z",
+  "prepared_at": "2026-12-15T04:48:26Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -1443,7 +1443,16 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3957",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3796",
+          "relation": "related"
+        }
+      ],
       "fix": {
         "commits": [],
         "why_together": "The original source and test hunks require a rebase onto upstream 1ee9a6f8. The original commits identify the changes to extract. `4d84e98e`: Lets the record's pass keep following a `getelementptr` that indexes another type when all its indices are zero, the form in which Julia 1.11 and later address element 0 of a constant tuple; according to the fork's commit the record's previous commit had stopped replacing such loads. `3f490c2b`: Uses `extractelement` in place of `extractvalue` where the path that the record's `constant_gep_path` follows into a constant global passes through a vector type.",
@@ -1457,11 +1466,7 @@
       "depends_on": [],
       "requires": [],
       "validation": [],
-      "draft": {
-        "title": "Constant folding can select the wrong element of a global",
-        "body": "When a constant address does not identify an element of the global’s declared type, Enzyme’s constant folder can stop compilation or select an unrelated element. It should leave that address for ordinary evaluation and continue folding valid typed paths.\n\nOriginal fork commits in historical order: [f35a4991](https://github.com/nsiccha/Enzyme.jl/commit/f35a4991cb7532522bc3bf1455dfa6d626e28589), [05337e5d](https://github.com/nsiccha/Enzyme.jl/commit/05337e5dc9b2f6ecddf6c71824024a87ed7666fa).\n\nRegression coverage on the fork: [test/constant_global_gep.jl](https://github.com/nsiccha/Enzyme.jl/blob/38e0256cd28bc52013dab9174c080d71c0429631/test/constant_global_gep.jl).\n\nThe LLVM.jl 10 port uses vector element extraction when folding a constant global load. Its regression file passed 26 assertions on Julia 1.10.12 and 33 each on Julia 1.12.7 and 1.13.1. These runs used the integrated fork at `962fc64c` with default bounds. [LLVM.jl 10 change](https://github.com/nsiccha/Enzyme.jl/commit/3f490c2b3de6841dce37c54b9fe34924044b9cd9)",
-        "prepared_at": "2026-11-19T05:39:02Z"
-      }
+      "draft": null
     },
     {
       "id": "constant-scalar-tangent",
@@ -7601,6 +7606,10 @@
         {
           "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4070",
           "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4183",
+          "relation": "fixes"
         }
       ],
       "fix": {
@@ -7681,11 +7690,7 @@
           "detail": "Dogfood 54d62782 with its declared libEnzyme ae06f9b1, each file in a process of its own on x86-64 Linux. test/rules/callable_return_buffer.jl: 62 of 62 passed."
         }
       ],
-      "draft": {
-        "title": "Reverse through a custom rule on a callable that holds data fails or returns a zero gradient when the Active result comes back in a return buffer",
-        "body": "A custom reverse rule on a callable struct, whose `Active` result is too large for registers (here five `Float64`s) and so comes back in a return buffer:\n\n```julia\nusing Enzyme\nusing Enzyme: EnzymeRules\n\nstruct WithNumber\n    a::Float64\nend\n@noinline (f::WithNumber)(x::Float64) = (f.a * x, x, x * x, 2 * x, 3 * x)\n\nmutable struct Mutable\n    a::Float64\nend\n@noinline (f::Mutable)(x::Float64) = (f.a * x, x, x * x, 2 * x, 3 * x)\n\nstruct WithArray\n    a::Vector{Float64}\nend\n@noinline (f::WithArray)(x::Float64) = (f.a[1] * x, x, x * x, 2 * x, 3 * x)\n\nconst Callee = Union{WithNumber, Mutable, WithArray}\nscale(f::Union{WithNumber, Mutable}) = f.a\nscale(f::WithArray) = f.a[1]\n\nfunction EnzymeRules.augmented_primal(\n        config::EnzymeRules.RevConfigWidth{1}, f::Annotation{<:Callee}, ::Type{<:Active}, x::Active,\n    )\n    primal = EnzymeRules.needs_primal(config) ? f.val(x.val) : nothing\n    return EnzymeRules.AugmentedReturn(primal, nothing, nothing)\nend\n\nfunction EnzymeRules.reverse(\n        config::EnzymeRules.RevConfigWidth{1}, f::Annotation{<:Callee}, dret::Active, tape, x::Active,\n    )\n    d = dret.val\n    if f isa Duplicated && f.dval isa Mutable\n        f.dval.a += x.val * d[1]\n    end\n    return (scale(f.val) * d[1] + d[2] + 2 * x.val * d[3] + 2 * d[4] + 3 * d[5],)\nend\n\n# Each element of the result has its own weight, so a derivative read from the wrong place cannot give the right sum.\nweigh(t) = t[1] + 10 * t[2] + 100 * t[3] + 1000 * t[4] + 10000 * t[5]\nonce(f::F, x) where {F} = weigh(f(x))\n\n# With a = 2 and x = 1.5 the derivative in x is 2 + 10 + 200 * 1.5 + 2000 + 30000 = 32312.\n\n# 1. A constant callable\nautodiff(Reverse, once, Active, Const(WithNumber(2.0)), Active(1.5))[1][2]\n\n# 2. A mutable callable with a shadow\nf = Mutable(2.0); df = Mutable(0.0)\nautodiff(Reverse, once, Active, Duplicated(f, df), Active(1.5))[1][2]   # expected 32312.0, and df.a == 1.5\n\n# 3. A callable that holds an array, with a shadow\ng = WithArray([2.0]); dg = WithArray([0.0])\nautodiff(Reverse, once, Active, Duplicated(g, dg), Active(1.5))[1][2]   # expected 32312.0\n```\n\n1. The constant callable fails `@assert !is_constant_value(...)`, \"Handle constant RT, but active roots\", while the derivative is compiled.\n2. The mutable callable raises `MethodError: no method matching addrspacecast!(::LLVM.IRBuilder, ::LLVM.PointerType, ::LLVM.Argument)`.\n3. The callable that holds an array returns 0.0 without an error.\n\nBefore it calls the rule's `reverse` method, `enzyme_custom_common_rev` reads the derivative of the result from the shadow of the return buffer. It takes the buffer from `orig.operands[1 + !isghostty(funcTy) + orig_swiftself]` (`src/rules/customrules.jl`, lines 2123 and 2124 at 1ec10f8b). `!isghostty(funcTy)` is the offset of the callable in the argument list of the rule call, not in the operands of the call being replaced, where the return buffer is the same operand whatever the callee is. For a callable that holds data the handler therefore takes the next operand, which is the callable: a constant one fails the assertion, a mutable one reaches `extract_nonjlvalues_into!`, and an immutable one with a shadow has the derivative read from its own shadow and a zero result stored over that shadow.\n\nThe fork reads the buffer from `orig.operands[1 + orig_swiftself]`, as the other places in that file do, and the return roots from the operand after it. A second commit passes the value before the type in the two `addrspacecast!` calls of `extract_nonjlvalues_into!` and `extract_struct_into!`, which the mutable case reaches; open pull request #4070 swaps the same arguments. Both commits apply to 1ec10f8b without a source conflict, but have not been built or tested there.\n\nMeasured on 2026-12-05 and 2026-12-06 on x86-64 Linux with Julia 1.10.12, 1.12.7 and 1.13.1. Upstream is EnzymeAD/Enzyme.jl 1ec10f8b with Enzyme_jll 0.0.312; the fork is nsiccha/Enzyme.jl 54d62782 with its libEnzyme build ae06f9b1. The results are the same on all three versions. Upstream: the constant callable raises `AssertionError: Handle constant RT, but active roots`, the mutable callable raises the `MethodError` from `addrspacecast!`, and the callable that holds an array returns 0.0 and leaves its array `[2.0]` unchanged. Fork: all three return 32312.0, and the mutable callable's shadow holds 1.5.\n\nRegression coverage in the fork: [callable_return_buffer.jl](https://github.com/nsiccha/Enzyme.jl/blob/d03d05206bb7753cf74256286dc9c26ff7b353d6/test/rules/callable_return_buffer.jl).\n\nOriginal Julia changes, in order: [c986711c](https://github.com/nsiccha/Enzyme.jl/commit/c986711cc111b1f7c2082aecb5d0c50638853cce), [5cb553dd](https://github.com/nsiccha/Enzyme.jl/commit/5cb553ddb963cd03ef5f940a3f5f05d61048c7a2).\n\nRuns of the regression files on the fork at 54d62782 with compiler build ae06f9b1, each file in a process of its own:\n\n- `test/rules/callable_return_buffer.jl`: Julia 1.10.12: 62 of 62 passed under default and forced bounds checks; Julia 1.12.7: 62 of 62 passed under default and forced bounds checks; Julia 1.13.1: 62 of 62 passed under default and forced bounds checks.",
-        "prepared_at": "2026-12-11T09:52:38Z"
-      }
+      "draft": null
     },
     {
       "id": "cholesky-inverse",
