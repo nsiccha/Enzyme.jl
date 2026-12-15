@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "25655fe15ccd45146a004ec98741ad09fa4f3d0c"
+    "sha": "c6520112570f7ddf0e11f75e75bf4fa42e2e5cd2"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-14T08:50:49Z",
+  "prepared_at": "2026-12-15T03:57:26Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -13238,7 +13238,12 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3638",
+          "relation": "related"
+        }
+      ],
       "draft": {
         "title": "Reverse mode `MethodError` when a `(Float64, Vector{Float64})` element of a `Vector{Any}` is passed to a dynamic call or put into a tuple built at run time",
         "body": "Reverse mode raises a `MethodError` when an element of a `Vector{Any}` that is an immutable value with a float and an array, such as a `(Float64, Vector{Float64})`, is read and passed straight to a callee that inference does not know: `MixedDuplicated(::Tuple, ::Tuple)` for a dynamic call, `getindex(::Tuple)` for a tuple built at run time. The same dynamic calls with elements that are arrays are right, and so are the tuple elements when their type is asserted or in Forward mode.\n\n```julia\nusing Enzyme\n\nboxed_pair_score(a) = a[1] * sum(a[2])\n@noinline boxed_pairs_score(t) = boxed_pair_score(t[1]) + boxed_pair_score(t[2])\n\n# `v` is a Vector{Any}: inference knows its elements only as `Any`.\n# Each element goes into a dynamic call.\nboxed_dynamic_score(v) = boxed_pair_score(v[1]) + boxed_pair_score(v[2])\n# The elements go into a tuple that is built at run time.\nboxed_tuple_score(v) = boxed_pairs_score((v[1], v[2]))\n# Control: the element type is asserted, so the calls are static.\nboxed_typed_score(v) = boxed_pair_score(v[1]::Tuple{Float64, Vector{Float64}}) + boxed_pair_score(v[2]::Tuple{Float64, Vector{Float64}})\n# Control: dynamic calls with elements that are arrays.\nboxed_array_score(a) = sum(abs2, a)\nboxed_arrays_score(v) = boxed_array_score(v[1]) + boxed_array_score(v[2])\n\nfunction reverse_shadow(f, v)\n    dv = make_zero(v)\n    autodiff(Reverse, Const(f), Active, Duplicated(v, dv))\n    return (dv[1], dv[2])\nend\n\nv_arrays = Any[[2.0, 3.0, 4.0], [4.0, 9.0, 16.0]]\nv_pairs = Any[(4.0, [2.0, 3.0, 4.0]), (2.0, [4.0, 9.0, 16.0])]\n\n# For a pair, d/d(a[1]) = sum(a[2]) and d/d(a[2]) = a[1] in every entry.\nreverse_shadow(boxed_arrays_score, v_arrays)   # ([4.0, 6.0, 8.0], [8.0, 18.0, 32.0])\nreverse_shadow(boxed_typed_score, v_pairs)     # ((9.0, [4.0, 4.0, 4.0]), (29.0, [2.0, 2.0, 2.0]))\nautodiff(Forward, Const(boxed_dynamic_score), Duplicated(v_pairs, Any[(1.0, zeros(3)), (0.0, zeros(3))]))[1]   # 9.0\nreverse_shadow(boxed_dynamic_score, v_pairs)   # MethodError (MixedDuplicated), expected ((9.0, [4.0, 4.0, 4.0]), (29.0, [2.0, 2.0, 2.0]))\nreverse_shadow(boxed_tuple_score, v_pairs)     # MethodError (getindex), expected the same\n```\n\nThe comments give the results on `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0) on Julia 1.10.12, 1.12.7 and 1.13.4, Linux x86-64; all three versions agree. The two errors:\n\n```\nMethodError: no method matching MixedDuplicated(::Tuple{Float64, Vector{Float64}}, ::Tuple{Float64, Vector{Float64}})\n\nClosest candidates are:\n  MixedDuplicated(::T, !Matched::Base.RefValue{T}) where T\n```\n\n```\nMethodError: no method matching getindex(::Tuple{Float64, Vector{Float64}})\n```\n\nOn Julia 1.12 and 1.13 the element is read from the array's `Memory`, on Julia 1.10 from the `Array` itself; the change below has one commit for each of the two cases.\n\n`main` at f5a7cbeac89baa9ab1a6c0a21df6ad598f246e42, two commits later, gives the same results on Julia 1.10.12 and 1.12.7; Julia 1.13.4 was not run there.\n\n### Cause\n\nA `(Float64, Vector{Float64})` is of mixed activity: an immutable value with an active float beside a pointer. The run-time rules take the shadow of such an argument as a `Base.RefValue` that they accumulate into. The rule for a dynamic call wraps the argument in `MixedDuplicated(primarg, shadowarg)`, which has no constructor for another shadow:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/rules/jitrules.jl#L17-L30\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/lib/EnzymeCore/src/EnzymeCore.jl#L241-L251\n\nand the rule for a tuple built at run time reads the shadow with `batchshadowarg[]`:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/rules/typeunstablerules.jl#L77-L82\n\nAn element read from a `Vector{Any}` does not arrive that way. The read is an ordinary load, and its shadow is what the shadow array holds in that slot: a plain tuple, not a `Ref` of one. A field read at run time, by contrast, goes through a rule that hands a value of mixed activity out in a `Ref`:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/rules/typeunstablerules.jl#L1262-L1264\n\nThere is no such rule for an element of an array.\n\n### A change that fixes it\n\nRead such an element through a call that has a rule. On a fork (the `dogfood` branch of nsiccha/Enzyme.jl), in Reverse mode, `getindex(a, i::Int)` on an array whose element type is abstract and boxed is compiled as a call of the runtime's element read. For an element of mixed activity the rule of that call hands out, as the shadow, a `Ref` of the slot's shadow with its float fields set to zero and its arrays shared, and in the reverse pass adds the `Ref`'s value back into the slot of the shadow array. Two commits, in the order to read them:\n\n1. https://github.com/nsiccha/Enzyme.jl/commit/0e64c92ce595d219f3e3eb7e279d88c1d4509f36 introduces the rewrite and the rule for Julia 1.11 and later, where the read is `jl_genericmemoryref` on the array's `Memory`. The commit also holds changes for other cases.\n2. https://github.com/nsiccha/Enzyme.jl/commit/deb074812b7a4772afab434db9f536aa106aa699 applies both to a Julia 1.10 `Array`, where the read is `jl_arrayref`. It changes only code that the first commit added, so it does not apply to `main` without it.\n\nThe fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d returns `((9.0, [4.0, 4.0, 4.0]), (29.0, [2.0, 2.0, 2.0]))` for both failing calls on Julia 1.10.12, 1.12.7 and 1.13.4, and the results above for the other three. The commits were not tested on `main` by themselves.\n\nThe cost: in Reverse mode every such indexed read of an array with an abstract boxed element type becomes a call into the runtime, with a dynamically dispatched helper for its shadow in each pass, also for elements that need no `Ref`.\n\nRegression coverage in the fork: [boxed_storage.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/boxed_storage.jl), test set \"Reverse through elements of a Vector{Any} passed on dynamically\". Run by itself at this commit, the file passes on Julia 1.10.12 and 1.12.7 (1.13.4 was not run).\n\n### Not covered here\n\nBatched Reverse and other mixed-activity elements (a struct, a named tuple) were not run for this report.\n",
@@ -15782,7 +15787,11 @@
           "relation": "related"
         }
       ],
-      "draft": null,
+      "draft": {
+        "title": "`exp10(::Float32)` fails with `IllegalTypeAnalysisException` on Julia 1.10 and 1.11",
+        "body": "Forward and Reverse mode fail to compile `exp10` of a `Float32` on Julia 1.10 and 1.11. `exp10` of a `Float64` works, and Julia 1.12 is not affected.\n\n## Reproducer\n\n```julia\nusing Enzyme\n\nautodiff(Forward, exp10, Duplicated(0.7f0, 1.0f0))\nautodiff(Reverse, exp10, Active, Active(0.7f0))\nautodiff(Forward, exp10, Duplicated(0.7, 1.0))  # Float64, for comparison\n```\n\nResults on `main` at 1c23303bb720447fd3172b3f71ad28de1c89fe96 (Enzyme 0.13.222, EnzymeCore 0.8.29, Enzyme_jll 0.0.312+0, LLVM.jl 10.8.3, GPUCompiler 2.27.0) on x86_64 Linux:\n\n| Call | Julia 1.10.12 (LLVM 15) | Julia 1.11.9 (LLVM 16) | Julia 1.12.7 (LLVM 18) |\n| --- | --- | --- | --- |\n| Forward, `Float32` | `IllegalTypeAnalysisException` | `IllegalTypeAnalysisException` | `(11.540262f0,)` |\n| Reverse, `Float32` | `IllegalTypeAnalysisException` | `IllegalTypeAnalysisException` | `((11.540262f0,),)` |\n| Forward, `Float64` | `(11.540262529490812,)` | `(11.540262529490812,)` | `(11.540262529490812,)` |\n\nThe expected `Float32` derivative is `log(10f0) * exp10(0.7f0) == 11.540262f0`.\n\nOn Julia 1.10 and 1.11 the same error comes from `exp10` of a `ComplexF32`, which calls the real method, and from a function that calls `exp10(::Float32)`. Forward mode of `exp(::Float32)` and `exp2(::Float32)` works on all three versions.\n\nThe error on Julia 1.10.12, without the general hints:\n\n```\nIllegalTypeAnalysisException: Enzyme compilation failed due to illegal type analysis.\nFailure within method:\n\nexp10(::Float32)\n     @ Base.Math special/exp.jl:329\n\nCaused by:\nStacktrace:\n [1] <<\n   @ ./operators.jl:653\n [2] exp_impl\n   @ ./special/exp.jl:294\n [3] exp10\n   @ ./special/exp.jl:329\n```\n\nWith `Enzyme.Compiler.VERBOSE_ERRORS[] = true` the message ends in:\n\n```\nIllegal updateAnalysis prev:{[-1]:Integer} new: {[-1]:Float@float}\nval:   %phi.cast = bitcast i32 %32 to float, !dbg !62origin:   %33 = fmul float %value_phi5, %phi.cast, !dbg !65\n```\n\n## Cause\n\nBefore LLVM 18, Enzyme has no derivative rule for `exp10f`. It differentiates Base's implementation instead, and type analysis fails on it.\n\n- Enzyme.jl hands `exp10` to Enzyme as a libm call ([`known_ops`](https://github.com/EnzymeAD/Enzyme.jl/blob/1c23303bb720447fd3172b3f71ad28de1c89fe96/src/compiler.jl#L469)) and names the `Float32` method `exp10f` ([`src/compiler.jl#L1933`](https://github.com/EnzymeAD/Enzyme.jl/blob/1c23303bb720447fd3172b3f71ad28de1c89fe96/src/compiler.jl#L1933)).\n- Enzyme's call pattern for `exp10` lists only the `double` name ([`InstructionDerivatives.td#L529-L531`](https://github.com/EnzymeAD/Enzyme/blob/1856e55312c487650a6b52b21d2962a57714e957/enzyme/Enzyme/InstructionDerivatives.td#L529-L531)). Its neighbours list all three names, for example `[\"tan\", \"tanf\", \"tanl\"]`.\n- From LLVM 18, `exp10f` is covered by the rule for the `llvm.exp10` intrinsic ([`InstructionDerivatives.td#L1173-L1175`](https://github.com/EnzymeAD/Enzyme/blob/1856e55312c487650a6b52b21d2962a57714e957/enzyme/Enzyme/InstructionDerivatives.td#L1173-L1175)). Before LLVM 18 there is no such intrinsic ([`TypeAnalysis.cpp#L150-L154`](https://github.com/EnzymeAD/Enzyme/blob/1856e55312c487650a6b52b21d2962a57714e957/enzyme/Enzyme/TypeAnalysis/TypeAnalysis.cpp#L150-L154)), so no rule matches.\n- Enzyme then differentiates the body of `exp10(::Float32)`. Its last line builds a power of two from integer bits, `small_part * reinterpret(T, power << Int32(23))` ([`special/exp.jl:294`](https://github.com/JuliaLang/julia/blob/v1.10.12/base/special/exp.jl#L294)). Type analysis types that value as an integer, and the multiplication needs a float.\n\n`exp` and `exp2` are not affected because `expf` and `exp2f` map to intrinsics on every LLVM version. Among the real functions in `known_ops`, `exp10` is the only one with this gap: each of the others has an intrinsic on every LLVM version or has its `f` name in a call pattern.\n\n## Fix\n\nAdding the two missing names to the call pattern is enough:\n\n```diff\n def : CallPattern<(Op $x),\n-                  [\"exp10\"],\n+                  [\"exp10\", \"exp10f\", \"exp10l\"],\n```\n\nEnzymeAD/Enzyme#3675 already contains this line as part of a larger change. The line fixes the reproducer on its own. With Enzyme `v0.0.312` rebuilt with only this change and loaded into Enzyme.jl `main` (the commit above) on Julia 1.10.12, the three calls return `(11.540262f0,)`, `((11.540262f0,),)` and `(11.540262529490812,)`, and Forward mode of `exp10` of a `ComplexF32` works too.\n",
+        "prepared_at": "2026-12-15T03:57:26Z"
+      },
       "fix": {
         "originals": [
           "3fddc98416f8ecdc6c37da9165a9c6bb3d1a6c69",
@@ -18072,6 +18081,132 @@
           "result": "not-run",
           "detail": "Landed after the last catalogue run; no result applies yet.",
           "base": "25655fe15ccd45146a004ec98741ad09fa4f3d0c"
+        }
+      ]
+    },
+    {
+      "id": "packed-float-masks",
+      "role": "fix",
+      "title": "Forward and Reverse differentiate integer masks that select whole packed float lanes, including the ComplexF32 diagonal copy in Matrix(Hermitian(...)) on Julia 1.13",
+      "summary": "Forward and Reverse differentiate integer masks that select whole packed float lanes, including the ComplexF32 diagonal copy in Matrix(Hermitian(...)) on Julia 1.13",
+      "repairs": [
+        {
+          "id": "packed_float_masks",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "7e93eabcb6bc2058e3e2e315defdfb9b386a49d1"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme db3ff08c",
+          "repo": "nsiccha/Enzyme",
+          "sha": "db3ff08c9cb6efe24219e5eb302873840e1b59f1",
+          "build": "db3ff08c9cb6efe24219e5eb302873840e1b59f1",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "c6520112570f7ddf0e11f75e75bf4fa42e2e5cd2",
+          "tests": [
+            "test/packed_float_masks.jl",
+            "test/record_loads.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "shared-callee-roots-arguments",
+      "role": "fix",
+      "title": "A Reverse derivative compiles when it calls the shared derivative of a @noinline callee with an argument whose arrays Julia passes as a separate array of GC roots, such as a reshaped view or an element of a vector of structs, instead of failing with \"did not have sret when expected\"",
+      "summary": "A Reverse derivative compiles when it calls the shared derivative of a @noinline callee with an argument whose arrays Julia passes as a separate array of GC roots, such as a reshaped view or an element of a vector of structs, instead of failing with \"did not have sret when expected\"",
+      "repairs": [
+        {
+          "id": "shared_callee_roots_arguments",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "003989fe8d69bdb07a8d661fbdb31a5e5aa65d23",
+          "e41d528a4ba5e8d97b09873668f39c0ae7fbdab3"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "c6520112570f7ddf0e11f75e75bf4fa42e2e5cd2",
+          "tests": [
+            "test/shared_callee_derivatives.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "split-loop-tapes",
+      "role": "fix",
+      "title": "Where a call in a loop is differentiated in split mode, the augmented pass tapes a loop's running flag, minimum or search position once for each entry of the loop instead of in every iteration, and LLVM can tell the tape from the program's arrays, so loops in both passes are vectorized",
+      "summary": "Where a call in a loop is differentiated in split mode, the augmented pass tapes a loop's running flag, minimum or search position once for each entry of the loop instead of in every iteration, and LLVM can tell the tape from the program's arrays, so loops in both passes are vectorized",
+      "repairs": [
+        {
+          "id": "split_loop_tapes",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "2c2656c1cec1ea3e387ee7ad2687d27f33c2172e"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme c9b69caf",
+          "repo": "nsiccha/Enzyme",
+          "sha": "c9b69caf61dd185fcea4c453192e9f25904397d9",
+          "build": "c9b69caf61dd185fcea4c453192e9f25904397d9",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "c6520112570f7ddf0e11f75e75bf4fa42e2e5cd2",
+          "tests": [
+            "test/split_loop_tape.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
         }
       ]
     }
