@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse could raise `EnzymeRuntimeActivityError` when a variadic function
+  packed a constant named tuple containing an array and a scalar beside active
+  arguments. On Julia 1.12 and later, Enzyme now skips the unused array slot
+  when copying the inline data. Julia passes the array reference separately.
+
 - A Reverse gradient no longer fails with "Enzyme Internal Error: did not have sret when
   expected" on Julia 1.12 and later where it calls a function declared `@noinline` whose
   derivative an earlier gradient of the session already compiled. A loop that passes the
