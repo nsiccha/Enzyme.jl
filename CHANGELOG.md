@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, nested calls to a generated method through a variadic
+  wrapper can now keep their argument types when the wrapper forwards a
+  different callable. Previously, inference could widen the trailing
+  arguments to `Vararg{Any}`, forcing Reverse to differentiate calls at
+  run time. Repair `forwarded_argument_inference` is covered by
+  `test/inference_recursion.jl`.
+
 - A derivative that Enzyme compiles in two functions, one that runs the code and writes a
   tape and one that reads it back (split mode, and a call that a Reverse gradient
   differentiates that way), is the same again on every compilation of the same code.

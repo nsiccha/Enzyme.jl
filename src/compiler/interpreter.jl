@@ -364,12 +364,13 @@ function Core.Compiler.edge_matches_sv(
             # Mutual recursion is normally limited against the unspecialized
             # method signature. This loses unchanged keyword argument types in
             # sum(sum, arrays), even as the array element type becomes simpler.
-            # Keep an edge whose signature is already bounded by its earlier
-            # occurrence. The same limiter still rejects new parameter values
-            # and increasing type depth; exact cycles use the compiler's usual
-            # fixed-point inference.
+            # Compare with the earlier specialization, but use the current
+            # caller as the source of types, as in Julia 1.12. A wrapper can
+            # forward a different callable to the same generated method. Its
+            # type is already in the caller, even if it wasn't in the earlier
+            # call. The limiter still checks for growth along the edge.
             bounded = Core.Compiler.limit_type_size(
-                sig, previous, previous,
+                sig, previous, Core.Compiler.frame_instance(sv).specTypes,
                 InferenceParams(interp).tuple_complexity_limit_depth, length(prev),
             )
             bounded === sig && return false
