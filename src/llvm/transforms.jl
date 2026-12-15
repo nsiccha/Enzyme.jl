@@ -1761,34 +1761,36 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         if isa(v, LLVM.CallInst)
             cf = v.called_operand
             if isa(cf, LLVM.Function) && cf.name == "julia.gc_loaded"
-                ld = v.operands[2]
-                ld0, o0, ol0 = nodecayed_getparent(st, b, ld, LLVM.ConstantInt(st.offty, 0), hasload)
-                v2 = ld0
-                # v2, o2, hl2 = nodecayed_getparent(st, b, operands(ld)[1], LLVM.ConstantInt(st.offty, 0), true)
-
-                rhs = LLVM.ConstantInt(st.offty, sizeof(Int))
-                o2 = o0
-
-                base_2, off_2 = get_base_and_offset(v2)
-                base_1, off_1 = get_base_and_offset(v.operands[1])
-
-                if o2 == rhs && base_1 == base_2 && off_1 == off_2
-                    return v.operands[1], offset, true
+                root, data = v.operands[1], v.operands[2]
+                # gc_loaded already gives us the root. Only a load from its data field
+                # proves the offset is zero. LLVM can forward the store of a fresh
+                # Memory's inline address (pointer_from_objref plus the header size),
+                # so the data operand need not itself have a traceable GC parent.
+                loaded, _ = get_base_and_offset(data; offsetAllowed = false)
+                if isa(loaded, LLVM.LoadInst) && isa(loaded.value_type, LLVM.PointerType)
+                    field_base, field_offset = get_base_and_offset(loaded.operands[1])
+                    root_base, root_offset = get_base_and_offset(root)
+                    if field_base == root_base && field_offset == root_offset + sizeof(Int)
+                        return root, offset, true
+                    end
                 end
 
-                pty = TypeTree(API.DT_Pointer, ld.context)
+                # Otherwise compute the byte offset relative to the root's data pointer.
+                pty = TypeTree(API.DT_Pointer, data.context)
                 only!(pty, -1)
-                rhs = ptrtoint!(b, get_memory_data(b, v.operands[1]), st.offty)
+                rhs = ptrtoint!(b, get_memory_data(b, root), st.offty)
                 rhs.metadata["enzyme_type"] = to_md(pty, st.ctx)
-                lhs = ptrtoint!(b, v.operands[2], st.offty)
-                rhs.metadata["enzyme_type"] = to_md(pty, st.ctx)
+                lhs = ptrtoint!(b, data, st.offty)
+                if isa(lhs, LLVM.Instruction)
+                    lhs.metadata["enzyme_type"] = to_md(pty, st.ctx)
+                end
                 off2 = nuwsub!(b, lhs, rhs)
-                ity = TypeTree(API.DT_Integer, ld.context)
+                ity = TypeTree(API.DT_Integer, data.context)
                 only!(ity, -1)
                 off2.metadata["enzyme_type"] = to_md(ity, st.ctx)
                 add = nuwadd!(b, offset, off2)
                 add.metadata["enzyme_type"] = to_md(ity, st.ctx)
-                return v.operands[1], add, true
+                return root, add, true
             end
         end
     end
