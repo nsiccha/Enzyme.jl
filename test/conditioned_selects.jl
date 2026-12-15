@@ -13,25 +13,34 @@ function union_retained_density(x, scale, box)
     return sum(terms)
 end
 
-function conditioned_phi_fixture(; load_input = false, extra_predecessor = false, loop_backedge = false, unrelated_condition = false)
+function conditioned_phi_fixture(; load_input = false, extra_predecessor = false, loop_backedge = false, unrelated_condition = false, guard_box = false)
     entry_branch = extra_predecessor ? "br i1 %extra, label %left, label %dispatch" : "br label %dispatch"
     input = load_input ? "load i8*, i8** %slot" : "bitcast double* %scalar to i8*"
     incoming = loop_backedge ? ", [ null, %float ]" : ""
     float_exit = loop_backedge ? "br label %merge" : "ret double %result"
     use_condition = unrelated_condition ? "%extra" : "%condition"
+    box_entry = guard_box ? "%check" : "%right"
+    guard = guard_box ? """
+        check:
+            br i1 %valid, label %right, label %fail
+        fail:
+            call void @touch()
+            unreachable
+        """ : ""
     return parse(
         LLVM.Module, """
         declare void @touch()
         declare i8* @allocate()
         declare i8* @retain(i8*)
         declare double @opaque(i8*)
-        define double @test(i1 %condition, i1 %extra, double %x, i8** %slot) {
+        define double @test(i1 %condition, i1 %extra, i1 %valid, double %x, i8** %slot) {
         entry:
             %scalar = alloca double
             store double %x, double* %scalar
             $entry_branch
         dispatch:
-            br i1 %condition, label %left, label %right
+            br i1 %condition, label %left, label $box_entry
+        $guard
         left:
             %pointer = $input
             call void @touch()
@@ -57,20 +66,22 @@ end
 
 @testset "Conditioned PHIs preserve effects and unproven uses" begin
     LLVM.Context() do ctx
-        mod = conditioned_phi_fixture()
-        @test Enzyme.Compiler.simplify_conditioned_selects!(mod) == 1
-        LLVM.verify(mod)
-        insts = Dict(inst.name => inst for bb in (mod.functions["test"]).blocks for inst in bb.instructions)
-        @test ((insts["readptr"]).operands[1]).operands[1] == insts["scalar"]
-        @test (insts["unproven"]).operands[1] == insts["payload"]
-        @test (insts["other"]).operands[1] == insts["payload"]
-        @test count(inst isa LLVM.CallInst for bb in (mod.functions["test"]).blocks for inst in bb.instructions) == 4
-        for options in ((; load_input = true), (; extra_predecessor = true), (; loop_backedge = true), (; unrelated_condition = true))
-            mod = conditioned_phi_fixture(; options...)
-            @test Enzyme.Compiler.simplify_conditioned_selects!(mod) == 0
+        for guard_box in (false, true)
+            mod = conditioned_phi_fixture(; guard_box)
+            @test Enzyme.Compiler.simplify_conditioned_selects!(mod) == 1
             LLVM.verify(mod)
             insts = Dict(inst.name => inst for bb in (mod.functions["test"]).blocks for inst in bb.instructions)
-            @test (insts["readptr"]).operands[1] == insts["payload"]
+            @test ((insts["readptr"]).operands[1]).operands[1] == insts["scalar"]
+            @test (insts["unproven"]).operands[1] == insts["payload"]
+            @test (insts["other"]).operands[1] == insts["payload"]
+            @test count(inst isa LLVM.CallInst for bb in (mod.functions["test"]).blocks for inst in bb.instructions) == 4 + guard_box
+            for options in ((; load_input = true), (; extra_predecessor = true), (; loop_backedge = true), (; unrelated_condition = true))
+                mod = conditioned_phi_fixture(; guard_box, options...)
+                @test Enzyme.Compiler.simplify_conditioned_selects!(mod) == 0
+                LLVM.verify(mod)
+                insts = Dict(inst.name => inst for bb in (mod.functions["test"]).blocks for inst in bb.instructions)
+                @test (insts["readptr"]).operands[1] == insts["payload"]
+            end
         end
     end
 end
@@ -131,6 +142,36 @@ end
         @test dz ≈ expected
         @test z == [0.2, -0.4, 0.3, 0.8]
     end
+end
+
+# Indexing a vector of unions leaves a type check on the way to the boxed
+# Broadcast.Extruded. The scalar path carries the address of a stack slot.
+function union_indexed_loss(means, y)
+    result = 0.0
+    for i in eachindex(means)
+        mu = means[i]
+        ry = Base.broadcastable(y[i])
+        rm = Base.broadcastable(mu)
+        py = Base.Broadcast.preprocess(nothing, ry)
+        pm = Base.Broadcast.preprocess(nothing, rm)
+        ax = Base.Broadcast.broadcast_shape(axes(ry), axes(rm))
+        for I in CartesianIndices(ax)
+            yy = Base.Broadcast._broadcast_getindex(py, I)
+            mm = Base.Broadcast._broadcast_getindex(pm, I)
+            result += (yy - mm)^2
+        end
+    end
+    return result
+end
+
+@testset "Preprocessed scalar/vector broadcast from a vector of unions" begin
+    means = Union{Float64, Vector{Float64}}[0.5, [1.0, 2.0]]
+    y = [[0.25, 1.25], [0.0, -0.5]]
+    dmeans = Enzyme.make_zero(means)
+    primal = autodiff(ReverseWithPrimal, union_indexed_loss, Active, Duplicated(means, dmeans), Const(y))[2]
+    @test primal == 7.875
+    @test dmeans[1] == -1.0
+    @test dmeans[2] == [2.0, 5.0]
 end
 
 @testset "Conditional integer/float denominator" begin
@@ -444,7 +485,7 @@ end
         C.conditioned_edge_side, C.conditioned_edge_value, C.conditioned_edge_phi!,
         C.recast_conditioned_value!, C.record_conditioned_tests!, C.conditioned_select_load,
         C.split_conditioned_select_loads!, C.number_payload, C.number_bitcast, C.payload_read,
-        C.payload_write,
+        C.payload_write, C.stack_union_payload,
     )
     x = [0.3, -0.2, 0.1]
     @test autodiff(Reverse, selects_branchy, Active(2.0))[1][1] ≈ 0.5
