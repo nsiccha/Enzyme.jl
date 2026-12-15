@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A derivative that Enzyme compiles in two functions, one that runs the code and writes a
+  tape and one that reads it back (split mode, and a call that a Reverse gradient
+  differentiates that way), is the same again on every compilation of the same code.
+  Since libEnzyme `c9b69caf` (repair `split_loop_tapes`) the accesses of such a derivative
+  to the program's memory are declared not to touch the tape, which lets LLVM vectorize
+  its loops. One or two of them could miss that declaration, a different one in each run:
+  libEnzyme kept the addresses of deleted loads from the tape, and a load the allocator
+  later put at such an address was taken for one. Through the C++ plugin, 5 runs of one
+  gradient gave 5 different modules; values do not change, but whether a loop is
+  vectorized could. libEnzyme now forgets a load from the tape when it is deleted. The
+  same stale address could also have let libEnzyme recompute a load of the program in the
+  reverse pass as if it read the tape, which is never overwritten; that was found by
+  reading the code and was not seen to change a value.
+  `Enzyme.has_dogfood_repair(:deleted_cache_loads)` reports it. The declared libEnzyme
+  build also contains `5d642acc`, which takes the zero fill of a structure returned
+  through `sret` as its initialization also behind control flow, where no path into the
+  fill may write the cleared bytes.
 - Combined Reverse checks small calls for overlapping storage faster. For
   example, a callable can hold two arrays it reads and a `Ref` it never
   reads. Enzyme now compares their byte ranges directly with the other
