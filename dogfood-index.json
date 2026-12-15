@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "c6520112570f7ddf0e11f75e75bf4fa42e2e5cd2"
+    "sha": "eb8b2d40e6fb38884227ab36ee51ee5567e7c9b1"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-15T05:15:58Z",
+  "prepared_at": "2026-12-15T10:06:22Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -1342,7 +1342,24 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/2953",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3101",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3263",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3514",
+          "relation": "related"
+        }
+      ],
       "fix": {
         "commits": [],
         "why_together": "The original source and test hunks require a rebase onto upstream 1ee9a6f8. The original commits identify the changes to extract. `13eed25d`: Resolves, when the derivative is compiled, the library of a `ccall` that names it through a module global (`ccall((:f, Mod.lib), ...)`), which Julia 1.12 leaves as a run-time read; according to the fork's commit such a call aborted the process in libEnzyme or raised \"No augmented forward pass found for ijl_lazy_load_and_lookup\".",
@@ -1544,7 +1561,12 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3511",
+          "relation": "related"
+        }
+      ],
       "fix": {
         "commits": [],
         "why_together": "The original source and test hunks require a rebase onto upstream 1ee9a6f8. The original commits identify the changes to extract.",
@@ -1887,7 +1909,20 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3786",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3809",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2360",
+          "relation": "related"
+        }
+      ],
       "fix": {
         "commits": [],
         "why_together": "The original source and test hunks require a rebase onto upstream 1ee9a6f8. The original commits identify the changes to extract. `b6b8063b`: Makes the record's proof that a call only reads a raw data pointer follow pointer offsets, casts, phis and selects and require the proof for every possible base, so that it also covers a pointer formed with a run-time byte offset, as Julia's BLAS wrappers form one.",
@@ -5603,7 +5638,20 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4052",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3084",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3543",
+          "relation": "related"
+        }
+      ],
       "draft": {
         "title": "Reverse loses the displacement of an interior array read after LLVM reorders the byte offset",
         "body": "An array can start partway through its backing Memory. When the index is dynamic, LLVM can reassociate the index with the difference between the two data pointers. Reverse must differentiate the element actually read. In the linked Julia 1.12+ case its value is 11; cubing it gives a gradient of 3*11² in just that slot. A directional derivative checks the second derivative at the same slot.\n\nRegression coverage in the fork: [memoryref_offset.jl](https://github.com/nsiccha/Enzyme.jl/blob/29bf71f512e8ef96e42388a4c20bef60e259735e/test/memoryref_offset.jl).\n\nOriginal Julia change: [ea2e4f1a](https://github.com/nsiccha/Enzyme.jl/commit/ea2e4f1aee56765cd8093fce60db3eb1e032f8ee).\n\nThe integrated tests on public Enzyme.jl 29bf71f5 used native compiler 400c1bdc under default and forced bounds checks. `test/memoryref_offset.jl` completed successfully on Julia 1.10.12, 1.12.7 and 1.13.1 with each version’s applicable assertions. The dynamic interior-MemoryRef derivative cases run on Julia 1.12 and later.",
@@ -5818,7 +5866,16 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3210",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3562",
+          "relation": "related"
+        }
+      ],
       "draft": {
         "title": "Reverse fails on a broadcast writer whose overlap check has two GC-preserve exits",
         "body": "A writer computes x + 0.25g into a destination and sums the result. It can write directly when the inputs are disjoint and must preserve the inputs while choosing a temporary when storage overlaps. Reverse could not handle two preserve ends branching to the same destinations. With x = [2,3] and g = [5,7] the disjoint case should give [1,1] for dx and [0.25,0.25] for dg. The fixture also covers both overlap cases.\n\nRegression coverage in the fork: [gc_preserve_branch.jl](https://github.com/nsiccha/Enzyme.jl/blob/29bf71f512e8ef96e42388a4c20bef60e259735e/test/gc_preserve_branch.jl).\n\nThe implementation is in [the Enzyme compiler](https://github.com/nsiccha/Enzyme/commit/09013d217ca615c127c5e2f64ee2c158eecf544e). The Julia change adds the regression and selects the native build.\n\nOriginal Julia change: [2f158161](https://github.com/nsiccha/Enzyme.jl/commit/2f158161515544d3b41fc52cfeb75691a6ad54ae).\n\nThe integrated tests on public Enzyme.jl 29bf71f5 used native compiler 400c1bdc under default and forced bounds checks. `test/gc_preserve_branch.jl` completed successfully on Julia 1.10.12, 1.12.7 and 1.13.1 with each version’s applicable assertions.",
@@ -5974,7 +6031,12 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3955",
+          "relation": "related"
+        }
+      ],
       "draft": {
         "title": "A custom reverse rule can silently reread a changed array through an immutable wrapper",
         "body": "Differentiate det of a view of [2.0 1.0; 1.0 3.0], then write to the parent in the primal. The reverse rule needs the original matrix. If overwritten(config) only describes the wrapper itself, the rule can see false and reread the modified elements, giving a wrong derivative. The expected cofactor matrix is [3 -1; -1 2]. Other cases cover structs, tuples, callables holding data, and writes between split passes.\n\nRegression coverage in the fork: [overwritten_references.jl](https://github.com/nsiccha/Enzyme.jl/blob/29bf71f512e8ef96e42388a4c20bef60e259735e/test/rules/overwritten_references.jl).\n\nThe Julia change uses [this native compiler change](https://github.com/nsiccha/Enzyme/commit/05ce259ccbc1f40097351cdb7e7528dea722a303).\n\nOriginal Julia change: [07ec0c9b](https://github.com/nsiccha/Enzyme.jl/commit/07ec0c9bb5806bbd25bf6e24ae70bc0b8e215a62).\n\nThe integrated tests on public Enzyme.jl 29bf71f5 used native compiler 400c1bdc under default and forced bounds checks. `test/rules/overwritten_references.jl` completed successfully on Julia 1.10.12, 1.12.7 and 1.13.1 with each version’s applicable assertions.",
@@ -6448,6 +6510,10 @@
         {
           "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3604",
           "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3114",
+          "relation": "related"
         }
       ],
       "draft": {
@@ -6581,7 +6647,16 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3106",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4013",
+          "relation": "related"
+        }
+      ],
       "draft": {
         "title": "Reverse of A \\ b: a vector view on the right fails, a tall A gives a wrong gradient without an error, a wide A throws",
         "body": "Three shapes of the dense real solve `A \\ b`, with `A` a `Matrix{Float64}` (or `Float32`) and `b` of the same element type:\n\n```julia\nusing Enzyme, LinearAlgebra\nsum_view_solve(x, A, r) = sum(A \\ view(x, r))\nsum_solve(A, b) = sum(A \\ b)\n\n# 1. A strided vector view on the right\nA = [2.0 -0.4; 0.3 1.5]; x = [17.0, 0.35, -0.2, 23.0]; dx = zero(x)\nautodiff(Reverse, sum_view_solve, Active, Duplicated(x, dx), Const(A), Const(2:3))\ndx[2:3]   # expected: transpose(A) \\ ones(2)\n\n# 2. A tall matrix (least squares), 3. a wide matrix (minimum norm)\nfor M in ([2.0 -0.4; 0.3 1.5; 0.7 -0.1], [2.0 -0.4 0.7; 0.3 1.5 -0.1])\n    b = [0.75 + 0.5i for i in 1:size(M, 1)]; db = zero(b); dM = zero(M)\n    autodiff(Reverse, sum_solve, Active, Duplicated(M, dM), Duplicated(b, db))\n    # expected: db and dM equal to central differences of sum_solve\nend\n```\n\n1. The view raises `IllegalTypeAnalysisException` in pivoted QR where the owning vector `x[2:3]` differentiates: the rule's signature takes `Array` arguments only, so the view is differentiated through LinearAlgebra's generic solve.\n2. A tall `A` returns a gradient for `A` that differs from central differences, with no error (by up to 0.73 in the 3×2 example above). The gradient for `b` is right.\n3. A wide `A` throws `DimensionMismatch: overdetermined systems are not supported`.\n\nThe change applies the pullback to strided vector views, so the transposed solve accumulates directly into the parent's shadow, and for a rectangular real system keeps the coefficient matrix and accounts for the least-squares residual and the row-space projection in its derivative.\n\nMeasured on 2026-11-28 on x86-64 Linux with Julia 1.10.12, 1.12.7 and 1.13.1. Upstream is EnzymeAD/Enzyme.jl 9560a9e6 with Enzyme_jll 0.0.311; the fork is nsiccha/Enzyme.jl 3d427caa with its libEnzyme build 355bde76. The results are the same on all three versions. Upstream: the view raises `IllegalTypeAnalysisException`; the tall system returns the right gradient for `b` and a gradient for `A` that differs from central differences in every entry, by 0.011 to 0.73 (entry `[3, 2]`: -0.133 against 0.592); the wide system throws `DimensionMismatch: overdetermined systems are not supported`. Fork: every gradient agrees with its expected value or central difference within 1e-9.\n\nRegression coverage in the fork: [dense_solve_views.jl](https://github.com/nsiccha/Enzyme.jl/blob/3d427caae65bbd307bd3ceb4883aa32b2bab234c/test/rules/internal_rules/dense_solve_views.jl).\n\nOriginal Julia change: [f94b9a92](https://github.com/nsiccha/Enzyme.jl/commit/f94b9a92aaca181c0c2013fdbb70bc286ea4b7bc).\n\nThe change is prepared as one commit on upstream 1ec10f8b: [2fac3e49](https://github.com/nsiccha/Enzyme.jl/commit/2fac3e49513a66d25cc4b3921b1f525df61b179f) on the fork's branch [rebase/dense-solve-views](https://github.com/nsiccha/Enzyme.jl/tree/rebase/dense-solve-views). Measured on 2026-12-05 and 2026-12-06 with the registered Enzyme_jll 0.0.312 on Julia 1.10.12, 1.12.7 and 1.13.1: on that commit `dense_solve_views.jl` passes 19 of 19 and upstream's `linear_algebra_rules.jl` passes 6010 of 6010 on every version; on unmodified 1ec10f8b `dense_solve_views.jl` ends with an error in its first testset on every version.\n\nRuns of the regression files on the fork at 3d427caa with compiler build 355bde76, each file in a process of its own, under Julia's default bounds checks:\n\n- `test/rules/internal_rules/dense_solve_views.jl`: Julia 1.10.12: 19 of 19 passed; Julia 1.12.7: 19 of 19 passed; Julia 1.13.1: 19 of 19 passed.",
@@ -6658,7 +6733,16 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3106",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4013",
+          "relation": "related"
+        }
+      ],
       "draft": {
         "title": "The reverse rule for A \\ b calls its solve and its pullback through run-time dispatch",
         "body": "Enzyme's rule for `A \\ b` solves with the structure `\\` picks for the matrix: a diagonal, lower or upper triangular solve, an LU factorization, or a pivoted QR factorization. Upstream keeps that factorization in a field typed as a union of five factorization types (`src/internal_rules/linalg.jl`, the tape of the rule for `typeof(\\)`), which is more than Julia splits.\n\nOn the fork before this change, the report of what a compiled derivative calls showed two `jl_apply_generic` calls in the rule's augmented pass for `sum(A \\ b)`, and the pullback dispatched as well. A caller that requires a derivative free of run-time dispatch refuses it.\n\nThe change keeps the factorization in fields of concrete types, one per structure, so the solve, the tape and the pullback each compile for the structure actually picked. On Julia 1.10 a warm gradient of a 2×2 solve then takes about half as long and allocates 208 bytes less. The derivative now compiles the solves the matrix may need, so the first such gradient of a session takes a few seconds longer.\n\nWhether upstream's rule dispatches the same way was not measured: the report API is the fork's.\n\nApplied as a set of its own on unmodified upstream 1ec10f8b (measured on 2026-12-05 and 2026-12-06 with Enzyme_jll 0.0.312 on Julia 1.10.12, 1.12.7 and 1.13.1), on top of the dense-solve view change it edits, the commit gives the right solves, and `dense_solve_views.jl` passes 19 of 19. Its own regression file `dense_solve_dispatch.jl` gives 12 passes and 7 errors on every version, all `UndefVarError: derivative_report`: it checks the compiled derivative with the fork's derivative report (`Enzyme.derivative_report`), which upstream does not have. No branch on an upstream base is published for it.\n\nRegression coverage in the fork: [dense_solve_dispatch.jl](https://github.com/nsiccha/Enzyme.jl/blob/3d427caae65bbd307bd3ceb4883aa32b2bab234c/test/rules/internal_rules/dense_solve_dispatch.jl), [dense_solve_views.jl](https://github.com/nsiccha/Enzyme.jl/blob/3d427caae65bbd307bd3ceb4883aa32b2bab234c/test/rules/internal_rules/dense_solve_views.jl), [linear_algebra_rules.jl](https://github.com/nsiccha/Enzyme.jl/blob/3d427caae65bbd307bd3ceb4883aa32b2bab234c/test/rules/internal_rules/linear_algebra_rules.jl).\n\nOriginal Julia change: [5c36e934](https://github.com/nsiccha/Enzyme.jl/commit/5c36e934e554839655e351a526daee9f52e9df6d).\n\nRuns of the regression files on the fork at 3d427caa with compiler build 355bde76, each file in a process of its own, under Julia's default bounds checks:\n\n- `test/rules/internal_rules/dense_solve_dispatch.jl`: Julia 1.10.12: 46 of 46 passed; Julia 1.12.7: 46 of 46 passed; Julia 1.13.1: 46 of 46 passed.\n- `test/rules/internal_rules/dense_solve_views.jl`: Julia 1.10.12: 19 of 19 passed; Julia 1.12.7: 19 of 19 passed; Julia 1.13.1: 19 of 19 passed.\n- `test/rules/internal_rules/linear_algebra_rules.jl`: Julia 1.10.12: 6010 of 6010 passed; Julia 1.12.7: 6010 of 6010 passed; Julia 1.13.1: 6010 of 6010 passed.",
@@ -7500,7 +7584,12 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/236",
+          "relation": "related"
+        }
+      ],
       "fix": {
         "originals": [
           "289d197e81cfedbf22ce55a2a0771da8871ccf9a",
@@ -9954,7 +10043,16 @@
           ]
         }
       ],
-      "upstream_refs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/2807",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/2855",
+          "relation": "related"
+        }
+      ],
       "fix": {
         "originals": [
           "580faf9c3117f4a30b1e5d570783d01c1a78dc1a",
@@ -10326,6 +10424,14 @@
         },
         {
           "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3947",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/700",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2344",
           "relation": "related"
         }
       ],
@@ -11050,6 +11156,22 @@
         },
         {
           "url": "https://github.com/EnzymeAD/Enzyme/pull/2157",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3544",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3602",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3873",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2033",
           "relation": "related"
         }
       ],
@@ -16305,6 +16427,14 @@
         {
           "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/4113",
           "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2386",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/2504",
+          "relation": "related"
         }
       ],
       "draft": {
@@ -16854,6 +16984,10 @@
       "upstream_refs": [
         {
           "url": "https://github.com/EnzymeAD/Enzyme.jl/pull/3749",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/545",
           "relation": "related"
         }
       ],
@@ -18209,6 +18343,85 @@
           "base": "c6520112570f7ddf0e11f75e75bf4fa42e2e5cd2",
           "tests": [
             "test/split_loop_tape.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "deleted-cache-loads",
+      "role": "fix",
+      "title": "libEnzyme forgets a load from a cache once the load is deleted, so a load created later at the same address keeps the tape's alias scope and is never taken for a read of the tape: a split derivative is the same on every run for the same input",
+      "summary": "libEnzyme forgets a load from a cache once the load is deleted, so a load created later at the same address keeps the tape's alias scope and is never taken for a read of the tape: a split derivative is the same on every run for the same input",
+      "repairs": [
+        {
+          "id": "deleted_cache_loads",
+          "covers": [
+            "implementation"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "cd19f78363639e701a280bf7c7afe5113eab2086"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 7e7179f6",
+          "repo": "nsiccha/Enzyme",
+          "sha": "7e7179f6ffabc3d6c4253344489aa940b9a6324c",
+          "build": "7e7179f6ffabc3d6c4253344489aa940b9a6324c",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "eb8b2d40e6fb38884227ab36ee51ee5567e7c9b1",
+          "tests": [],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "inline-const-reads",
+      "role": "fix",
+      "title": "Combined Reverse compares the byte ranges selected by a small Const read plan directly, even when an unread field would otherwise require a walk",
+      "summary": "Combined Reverse compares the byte ranges selected by a small Const read plan directly, even when an unread field would otherwise require a walk",
+      "repairs": [
+        {
+          "id": "inline_const_reads",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "5c2ee1f48e34e3e8c1bfb537c527fee3773fb4a9",
+          "260205deef2eb4172fc006522091d9e30a8c281c",
+          "53cd949a4b20d6529f3fa45272246a01d2e73e5d"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "eb8b2d40e6fb38884227ab36ee51ee5567e7c9b1",
+          "tests": [
+            "test/inline_const_reads.jl"
           ],
           "result": "not-run",
           "detail": "Landed after the last catalogue run; no result applies yet."
