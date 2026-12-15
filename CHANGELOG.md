@@ -7,8 +7,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
-- On Julia 1.10, Reverse now uses the inferred argument types for calls
-  such as `deepcopy(x)` on a float when the primal uses `@nospecialize`
+- On Julia 1.10 and 1.12 or later, Reverse now uses the inferred argument
+  types for calls such as `deepcopy(x)` on a float when the primal uses `@nospecialize`
   and the call has a reverse rule and only isbits arguments. This avoids
   differentiating the copy at run time. Repair `isbits_rule_invokes` is
   covered by `test/specialized_invokes.jl`.

@@ -50,9 +50,7 @@ returning_findings(report) = [
         @test any(d -> d.func === typeof(rule_square), report.derivatives)
         @test isempty(returning_findings(report))
     end
-end
 
-@static if VERSION < v"1.11-"
     # Base.deepcopy uses @nospecialize. Widening the invoke to Any made
     # Reverse differentiate the copy at run time, even for a single float.
     invoke_copy_square(x) = deepcopy(x) * x

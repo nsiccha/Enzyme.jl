@@ -485,6 +485,17 @@ include("tfunc.jl")
 
 import Core.Compiler: CallInfo
 
+# A reverse rule can need concrete arguments even when the primal requests
+# @nospecialize, as deepcopy does. In that case only reuse an inferred
+# signature for isbits arguments, which carry no GC roots.
+function can_reuse_inferred_invoke(mi::MethodInstance, @nospecialize(info::CallInfo))
+    mi.def isa Method && Base.isdispatchtuple(mi.specTypes) || return false
+    if mi.def.nospecialize != 0
+        info isa NoInlineCallInfo && info.kind === :rrule && isbitstype(mi.specTypes) || return false
+    end
+    return Core.Compiler.validate_sparams(mi.sparam_vals)
+end
+
 @static if VERSION >= v"1.12-"
     # Julia can widen an argument (e.g. typeof(transpose) to Function) when
     # a call does not inline. If that target has no code in this interpreter's
@@ -501,8 +512,7 @@ import Core.Compiler: CallInfo
         )
         if result isa CC.InvokeCase && result.invoke isa MethodInstance
             mi = code.def
-            if mi isa MethodInstance && mi !== result.invoke && Base.isdispatchtuple(mi.specTypes) &&
-                    mi.def.nospecialize == 0 && CC.validate_sparams(mi.sparam_vals)
+            if mi isa MethodInstance && mi !== result.invoke && can_reuse_inferred_invoke(mi, info)
                 cached = get(CC.code_cache(state), mi, nothing)
                 if cached isa Core.CodeInstance
                     CC.add_inlining_edge!(et, cached)
@@ -524,15 +534,7 @@ elseif VERSION < v"1.11-"
             case, mi::MethodInstance, state::Core.Compiler.InliningState{<:EnzymeInterpreter},
         )
         CC = Core.Compiler
-        if case isa CC.InvokeCase && case.invoke !== mi && Base.isdispatchtuple(mi.specTypes) &&
-                mi.def isa Method && CC.validate_sparams(mi.sparam_vals)
-            # A reverse rule needs the concrete argument types even if the
-            # primal requests @nospecialize, as deepcopy does. Keep the
-            # inferred call for bits-only arguments, which carry no GC roots.
-            if mi.def.nospecialize != 0
-                info = case.info
-                info isa NoInlineCallInfo && info.kind === :rrule && isbitstype(mi.specTypes) || return case
-            end
+        if case isa CC.InvokeCase && case.invoke !== mi && can_reuse_inferred_invoke(mi, case.info)
             # On Julia 1.10, `Core.Compiler.get` is not `Base.get`.
             cached = CC.get(CC.code_cache(state), mi, nothing)
             if cached isa Core.CodeInstance && cached.inferred !== nothing
