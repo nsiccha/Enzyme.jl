@@ -20,7 +20,7 @@ end
 
 @testset "Only the ranges selected by this derivative's read plan" begin
     a, b = [1.0, 2.0], [3.0, 4.0]
-    data = (; tag = 1, pair = (a, b), meta = Ref(b))
+    data = (; tag = 1, pair = (a, b), meta = Ref{Any}(b))
     f = Const(data)
     root = IC.BuildReadNode()
     offset = fieldoffset(typeof(data), 2) + fieldoffset(typeof(data.pair), 2)
@@ -50,9 +50,33 @@ end
     root = IC.BuildReadNode()
     push!(root.ptrints, 0)
     @test inline_plan(Const((pointer(b), a)), args, root).inline_signature === nothing
-    @test inline_plan(f, (Duplicated(Ref(b), Ref(zero(b))),), root).inline_signature === nothing
+    @test inline_plan(f, (Duplicated(Ref{Any}(b), Ref{Any}(zero(b))),), root).inline_signature === nothing
     many = ntuple(Returns(a), IC.INLINE_READ_MAX_FIELDS + 1)
     @test inline_plan(Const((many, Ref(0))), args, root).inline_signature === nothing
+end
+
+@testset "A scratch slot can acquire or drop an alias between calls" begin
+    a, b = [1.0], [2.0]
+    slot = Ref{Vector{Float64}}()
+    buf = (nothing, slot, nothing)
+    args = (Duplicated(buf, deepcopy(buf)),)
+    f = Const((a, Ref{Any}(b)))
+    root = IC.BuildReadNode()
+    root.children[0] = IC.BuildReadNode()
+    plan = inline_plan(f, args, root)
+    @test plan.inline_signature === Tuple{typeof(f), typeof(args)}
+    ptr = Ptr{Cvoid}(UInt(72))
+    IC.record_const_read_plan!(ptr, plan)
+    @test IC.disjoint_derivative_applies(ptr, f, args)
+    for array in (b, a, copy(a))
+        slot[] = array
+        expected = array !== a
+        @test IC.disjoint_derivative_applies(ptr, f, args) == expected
+        @test (IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_DISJOINT) == expected
+        @test IC.inline_planned_disjoint(Const(a), args, nothing) == expected
+    end
+    @test !IC.inline_planned_disjoint(Const(slot), args, nothing)
+    @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
 end
 
 @testset "An overlap in an unread field still consults the plan" begin

@@ -767,8 +767,7 @@ end
 # address from a previous call.
 const INLINE_READ_MAX_FIELDS = 64
 
-# A scalar Ref in a scratch buffer tuple owns just the bytes of the box.
-# Use the same range as walk_value!, without reading a possibly unset field.
+# The box itself occupies the same range as in walk_value!, even if unset.
 @inline function plain_range(r::Base.RefValue)
     start = UInt(pointer_from_objref(r))
     return start, start + UInt(max(sizeof(typeof(r)), 1))
@@ -788,6 +787,14 @@ function inline_read_leaves!(leaves, ex, @nospecialize(T), offset, budget, allow
     (budget[] -= 1) < 0 && return false
     if inline_read_leaf(T)
         push!(leaves, (offset, :(plain_range($ex))))
+    elseif !allow_omissions && isconcretetype(T) && T <: Base.RefValue &&
+            plain_array_type(fieldtype(T, 1)) && plain_memory(fieldtype(T, 1))
+        # A scratch slot can be rebound between calls. Include the box and its
+        # current array when checking the entire argument. A planned Const
+        # read through a box still needs the walk to follow the indirection.
+        (budget[] -= 1) < 0 && return false
+        push!(leaves, (offset, :(plain_range($ex))))
+        push!(leaves, (offset, :(isdefined($ex, 1) ? plain_range(getfield($ex, 1)) : (UInt(0), UInt(0)))))
     elseif isbitstype(T) && !holds_refs(T)
         return true
     elseif inline_struct_field(T)
