@@ -7,11 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
-- Combined Reverse checks for overlapping storage in small calls with fewer
-  steps. For example, a callable can hold two arrays it reads and a `Ref` it
-  never reads. Enzyme now compares the two arrays' byte ranges directly with
-  the other arguments' storage on each call. If they overlap, it still uses
-  the derivative that saves values before they are overwritten. Repair
+- Combined Reverse checks small calls for overlapping storage faster. For
+  example, a callable can hold two arrays it reads and a `Ref` it never
+  reads. Enzyme now compares their byte ranges directly with the other
+  arguments' storage on each call. If a read array overlaps, Enzyme still
+  uses the derivative that saves values before a write. Repair
   `inline_const_reads` is tested in `test/inline_const_reads.jl`.
 
 - A Reverse gradient no longer fails with "Enzyme Internal Error: did not have sret when

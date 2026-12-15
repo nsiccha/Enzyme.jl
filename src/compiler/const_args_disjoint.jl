@@ -611,6 +611,9 @@ the derivative run the ordinary derivative, which is right for any arguments, wi
     known = get((@atomic :acquire NO_DISJOINT_CHECK.ptrs), ptr, nothing)
     known === nothing || return known
     plain_annotations(f, args) && return plain_args_disjoint(f, args)
+    # A few arrays and scalar boxes can prove disjointness without a second
+    # table lookup. An overlap might be in an unread field, so ask the plan.
+    inline_planned_disjoint(f, args, nothing) && return true
     plan = get((@atomic :acquire CONST_READ_PLANS.plans), ptr, nothing)
     if plan !== nothing && plan.inline_signature === Tuple{typeof(f), typeof(args)}
         return inline_planned_disjoint(f, args, plan.read_mask)
@@ -781,7 +784,7 @@ end
 # For an inline immutable, the planner's offsets are relative to the enclosing object.
 # Record plain arrays and scalar boxes at those offsets. Anything else is safe to omit only if the
 # plan has no read there. A non-Const argument must be covered in full.
-function inline_read_leaves!(leaves, ex, @nospecialize(T), offset, budget, isconstarg)
+function inline_read_leaves!(leaves, ex, @nospecialize(T), offset, budget, allow_omissions)
     (budget[] -= 1) < 0 && return false
     if inline_read_leaf(T)
         push!(leaves, (offset, :(plain_range($ex))))
@@ -793,7 +796,7 @@ function inline_read_leaves!(leaves, ex, @nospecialize(T), offset, budget, iscon
             (isghostty(FT) || Core.Compiler.isconstType(FT)) && continue
             start = length(leaves) + 1
             inline_read_leaves!(
-                leaves, :(getfield($ex, $i)), FT, offset + Int(fieldoffset(T, i)), budget, isconstarg,
+                leaves, :(getfield($ex, $i)), FT, offset + Int(fieldoffset(T, i)), budget, allow_omissions,
             ) || return false
             for j in start:length(leaves)
                 k, range = leaves[j]
@@ -801,7 +804,7 @@ function inline_read_leaves!(leaves, ex, @nospecialize(T), offset, budget, iscon
             end
         end
     else
-        return isconstarg
+        return allow_omissions
     end
     return true
 end
@@ -810,7 +813,7 @@ end
 # direct leaf or an immutable whose every read pointer is a listed leaf can
 # use this check. A read through a raw pointer, an abstract field or a
 # mutable object with references still takes the walk.
-function inline_read_layout(@nospecialize(types), nodes)
+function inline_read_layout(@nospecialize(types), nodes, all_fields = false)
     consts = Any[]
     others = Any[]
     budget = Ref(INLINE_READ_MAX_FIELDS)
@@ -819,7 +822,7 @@ function inline_read_layout(@nospecialize(types), nodes)
         T = eltype(A)
         ex = i == 1 ? :(f.val) : :(getfield(args, $(i - 1)).val)
         leaves = Tuple{Int, Expr}[]
-        inline_read_leaves!(leaves, ex, T, 0, budget, A <: Const) || return nothing
+        inline_read_leaves!(leaves, ex, T, 0, budget, !all_fields && A <: Const) || return nothing
         if !(A <: Const)
             for (_, range) in leaves
                 push!(others, range)
@@ -829,7 +832,7 @@ function inline_read_layout(@nospecialize(types), nodes)
         firstbit = length(consts)
         for (_, range) in leaves
             bit = UInt64(1) << length(consts)
-            push!(consts, :((mask & $bit) != 0 ? $range : (UInt(0), UInt(0))))
+            push!(consts, all_fields ? range : :((mask & $bit) != 0 ? $range : (UInt(0), UInt(0))))
         end
         nodes === nothing && continue
         node = nodes[i]
@@ -846,12 +849,14 @@ function inline_read_layout(@nospecialize(types), nodes)
             mask |= UInt64(1) << (firstbit + j - 1)
         end
     end
-    length(consts) * length(others) <= PLAIN_DISJOINT_INLINE_PAIRS || return nothing
+    # The preliminary check duplicates comparisons in the overlap case.
+    limit = all_fields ? 8 : PLAIN_DISJOINT_INLINE_PAIRS
+    length(consts) * length(others) <= limit || return nothing
     return (; consts, others, mask)
 end
 
-@generated function inline_planned_disjoint(f::Annotation, args::Tuple, mask::UInt64)
-    layout = inline_read_layout((f, args.parameters...), nothing)
+@generated function inline_planned_disjoint(f::Annotation, args::Tuple, mask::Union{Nothing, UInt64})
+    layout = inline_read_layout((f, args.parameters...), nothing, mask === Nothing)
     layout === nothing && return false
     return compare_plain_ranges(layout.consts, layout.others)
 end

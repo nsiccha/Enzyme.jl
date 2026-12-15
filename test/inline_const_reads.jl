@@ -28,6 +28,7 @@ end
     check_inline_read(f, a, root, true)
     check_inline_read(f, b, root, false)
     check_inline_read(f, view(b, 2:2), root, false)
+    @test !IC.inline_planned_disjoint(f, (Duplicated(copy(a), zero(a)),), nothing)
     cell = Ref(1.0)
     scratch = (b, cell)
     whole = IC.BuildReadNode()
@@ -52,6 +53,20 @@ end
     @test inline_plan(f, (Duplicated(Ref(b), Ref(zero(b))),), root).inline_signature === nothing
     many = ntuple(Returns(a), IC.INLINE_READ_MAX_FIELDS + 1)
     @test inline_plan(Const((many, Ref(0))), args, root).inline_signature === nothing
+end
+
+@testset "An overlap in an unread field still consults the plan" begin
+    a, b = [1.0], [2.0]
+    f = Const((a, b, Ref(0)))
+    root = IC.BuildReadNode()
+    root.children[0] = IC.BuildReadNode()
+    args = (Duplicated(b, zero(b)),)
+    @test IC.inline_planned_disjoint(f, (Duplicated(copy(b), zero(b)),), nothing)
+    @test !IC.inline_planned_disjoint(f, args, nothing)
+    ptr = Ptr{Cvoid}(UInt(56))
+    IC.record_const_read_plan!(ptr, inline_plan(f, args, root))
+    @test IC.disjoint_derivative_applies(ptr, f, args)
+    @test !IC.disjoint_derivative_applies(ptr, f, (Duplicated(a, zero(a)),))
 end
 
 # End-to-end: a later write can overwrite a coefficient the reverse loop needs.
