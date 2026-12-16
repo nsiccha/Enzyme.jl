@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can differentiate a select (`ifelse`, or a branch LLVM turns into one) or a
+  floating-point conversion of the result of a call whose reverse pass needs a tape, such
+  as a call that overwrites an array it read, when code that can throw lies between the
+  call and the select or conversion. libEnzyme took the type of the adjoint's zero, or of
+  the converted adjoint, from the call's augmented forward pass, which returns the tape.
+  LLVM then aborted Julia with `Invalid operands for select instruction!` or an invalid
+  `fptrunc`, followed by `function failed verification`. libEnzyme build `d303e526` is
+  `c599e260` plus upstream EnzymeAD/Enzyme#4133, which takes these types from the
+  original operand, also for `insertelement`. Check
+  `Enzyme.has_dogfood_repair(:augmented_call_operand_types)`.
 - Batched Reverse of `mul!` on a sparse column view now updates both factors and
   scales every output seed even when the batch has more directions than the view
   has entries. The rule used the direction to index the shared matrix and could
