@@ -1,0 +1,2 @@
+summary = "A method declared @noinline whose every path throws raises its own error under differentiation, instead of failing LLVM verification with noinline and alwaysinline on one function"
+tests = ["test/noinline_never_returns.jl"]
