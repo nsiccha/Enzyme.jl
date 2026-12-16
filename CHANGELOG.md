@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse no longer abort Julia while they compile a check whether two arrays
+  overlap that subtracts one address before it adds the other, such as
+  `(offset - UInt(pointer(x))) + UInt(pointer(y)) < 32` (`TypeTree::orIn`, ``Assertion
+  `LegalOr' failed``). LLVM also writes `UInt(pointer(y)) - (UInt(pointer(x)) - offset)` this
+  way. In C and C++, clang puts such a check in front of a copy loop that it vectorizes, so
+  there a plain loop could stop the Enzyme plugin. Type analysis took both terms of an integer
+  sum for integers. It now counts the addresses that each term adds up, so an address with its
+  sign reversed is neither a pointer nor an integer. An address compared with an integer that
+  is loaded from memory still stops with an error. libEnzyme build `32c7df5a` is `3f8006c8`
+  plus this repair.
+  `Enzyme.has_dogfood_repair(:overlap_check_addresses)` reports it; the tests are in
+  `test/overlap_check_addresses.jl`.
 - Static Reverse recognizes a constant field returned alongside active data in a
   container. A factory called with a literal zero length can return that length
   through branches without making its integer arithmetic active, even when an

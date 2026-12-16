@@ -1,0 +1,3 @@
+summary = "Forward and Reverse compile a check whether two arrays overlap that subtracts one address before it adds the other, (offset - src) + dst < size, which clang's loop vectorizer also writes, instead of aborting in type analysis (TypeTree::orIn, Assertion `LegalOr' failed)"
+libenzyme_build = "32c7df5a1a67c2a6d4943e8b5e0568ed44b7af66"
+tests = ["test/overlap_check_addresses.jl"]
