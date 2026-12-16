@@ -170,6 +170,37 @@ end
     end
 end
 
+@testset "Sparse mul! shares the primal column view across reverse directions" begin
+    P = sparse([7.0 2.0])
+    A = view(P, :, 2:2)
+    B = [3.0 5.0]
+    C = fill(8.0, 1, 2)
+    seeds = ([1.0 0.0], [0.0 1.0])
+    dP = (Enzyme.make_zero(P), Enzyme.make_zero(P))
+    dA = (view(dP[1], :, 2:2), view(dP[2], :, 2:2))
+    dB = (zero(B), zero(B))
+    dC = map(copy, seeds)
+    Y = copy(C)
+    Enzyme.autodiff(
+        Reverse, mul!, Const, BatchDuplicated(Y, dC), BatchDuplicated(A, dA),
+        BatchDuplicated(B, dB), Const(1.0), Const(0.5),
+    )
+    @test Y == Matrix(A) * B + 0.5 * C
+    for (i, seed) in enumerate(seeds)
+        dp, db, dc = Enzyme.make_zero(P), zero(B), copy(seed)
+        Enzyme.autodiff(
+            Reverse, mul!, Const, Duplicated(copy(C), dc), Duplicated(A, view(dp, :, 2:2)),
+            Duplicated(B, db), Const(1.0), Const(0.5),
+        )
+        @test dP[i] == dp
+        @test dP[i][1, 1] == 0
+        @test Matrix(dA[i]) == seed * B'
+        @test dB[i] == db == Matrix(A)' * seed
+        @test dC[i] == dc == 0.5 * seed
+    end
+    @test P == [7.0 2.0]
+end
+
 @testset "Sparse mul! with aliased shadow (primal corruption)" begin
     p = [1.0, 2.0]
     dp_sparse = Enzyme.make_zero(p)
