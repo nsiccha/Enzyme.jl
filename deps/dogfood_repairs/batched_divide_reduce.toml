@@ -1,0 +1,3 @@
+summary = "Batched Reverse through a loop that only divides a running value, such as s /= y[i], divides each direction's derivative by the product of the divisors on its own; before, it divided the whole batch by that one number and aborted Julia while compiling the derivative (fdiv of [2 x double] by double)"
+libenzyme_build = "e3ff0a6d5e062a95bfda0c6687fdcb505754e2e6"
+tests = ["test/batched_divide_reduce.jl"]

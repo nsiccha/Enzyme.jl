@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Batched Reverse now differentiates loops that only divide a running value,
+  such as `s /= 1.5 + v[i]`. With `BatchDuplicated`, libEnzyme tried to divide
+  the whole batch by the scalar product of the divisors. LLVM rejected the
+  resulting `fdiv` of `[2 x double]` by `double` and Julia aborted during
+  compilation. Each direction now divides by the product separately and
+  gives the same gradient as `Duplicated` with that seed. Single-direction
+  derivatives are unchanged. The repair is registered as
+  `batched_divide_reduce` and tested in `test/batched_divide_reduce.jl`.
+
 - Reverse can differentiate a broadcast whose mean is either a scalar or a
   vector when Julia checks the vector type on a separate branch. Enzyme used
   to read the scalar through a pointer that could also point to the boxed
