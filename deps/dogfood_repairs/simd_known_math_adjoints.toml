@@ -1,0 +1,3 @@
+summary = "Independent Reverse adjoint sums of a @simd reduction also inherit reassociation permission through calls of known math functions (exp, log1p, ...), and a reassociable sum under a strong-zero select stays a vectorizable fadd"
+libenzyme_build = "126d4f114ffa585c6317d69caecf9bca0512562f"
+tests = ["test/simd_known_math_adjoints.jl", "test/simd_adjoint_reduction.jl"]

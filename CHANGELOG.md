@@ -16,6 +16,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   for unknown fields and does not use replaceable function definitions.
   `Enzyme.has_dogfood_repair(:constant_return_fields)` reports this repair.
   libEnzyme build `3f8006c8` is `126d4f11` plus the constant returned-field analysis.
+- The Reverse derivative of a `@simd` sum whose terms call a math function Enzyme
+  differentiates itself (`exp`, `log1p`, ...), taken with respect to scalars that every
+  term uses, vectorizes. A logistic regression's intercept and slope, summed over rows as
+  `s -= softplus(ifelse(y[i], -z, z))` with `z = a + b * x[i]` and an inlined
+  `exp(-abs(z))`, cost about 50 ns per row for the value and both derivatives on Julia
+  1.13 and now cost about 8. The adjoint sums of such scalars inherit the sum's
+  permission to reassociate when every term is plain arithmetic (repair
+  `simd_adjoint_reduction`). libEnzyme refused it as soon as a term called a function,
+  even one it differentiates by its own rule, and also because Julia's math functions may
+  throw (the log of a negative number), which ends the primal before any reverse pass
+  and so cannot change the order of the sums. Where a strong zero masked a term, the sum
+  also took a form LLVM does not vectorize. libEnzyme build `126d4f11` is `d303e526` plus
+  the repair of both.
+  Repair `simd_known_math_adjoints`; the tests are in `test/simd_known_math_adjoints.jl`.
+
 - Reverse can differentiate a select (`ifelse`, or a branch LLVM turns into one) or a
   floating-point conversion of the result of a call whose reverse pass needs a tape, such
   as a call that overwrites an array it read, when code that can throw lies between the
