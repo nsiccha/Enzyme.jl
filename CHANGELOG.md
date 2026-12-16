@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through Base's pairwise `cumsum!` now avoids allocating a tape at
+  every recursive call. In split mode, libEnzyme checks whether the reverse
+  pass of the called function needs the original value of a floating-point
+  argument. It can omit a running sum that the function only adds to its
+  output. It keeps values needed for operations such as squaring the sum.
+  Shared derivatives must agree on which arguments they can omit. libEnzyme
+  build `5e01a16f` is `32c7df5a` plus this repair. Check
+  `Enzyme.has_dogfood_repair(:ignored_call_primals)` and see
+  `test/ignored_call_primals.jl`.
+
 - Forward and Reverse no longer abort Julia while they compile a check whether two arrays
   overlap that subtracts one address before it adds the other, such as
   `(offset - UInt(pointer(x))) + UInt(pointer(y)) < 32` (`TypeTree::orIn`, ``Assertion

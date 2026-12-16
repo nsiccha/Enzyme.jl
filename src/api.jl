@@ -1260,6 +1260,38 @@ function EnzymeSetExternalDerivativeProviders(augmented, gradient)
     return nothing
 end
 
+# Shared derivatives require both the query and the provider's opt-in flag.
+function ignored_primals_supported()::Bool
+    handle = Libdl.dlopen(libEnzyme)
+    try
+        return Libdl.dlsym_e(handle, :EnzymeReverseIgnoresPrimalArguments) != C_NULL &&
+            Libdl.dlsym_e(handle, :EnzymeExternalKeysIgnoredPrimals) != C_NULL
+    finally
+        Libdl.dlclose(handle)
+    end
+end
+
+# Allow libEnzyme to omit primals once the provider includes the mask in its cache key.
+function EnzymeSetExternalKeysIgnoredPrimals(value::Bool)
+    unsafe_store!(cglobal((:EnzymeExternalKeysIgnoredPrimals, libEnzyme), UInt8), value)
+    return nothing
+end
+
+"""
+    EnzymeReverseIgnoresPrimalArguments(fn, nargs)
+
+One entry per argument of `fn`: 1 if the reverse pass of a split derivative of `fn`, as its code
+is in its module, never reads the primal of that argument, otherwise 0.
+"""
+function EnzymeReverseIgnoresPrimalArguments(fn, nargs::Integer)::Vector{UInt8}
+    ignored = Vector{UInt8}(undef, nargs)
+    ccall(
+        (:EnzymeReverseIgnoresPrimalArguments, libEnzyme), Cvoid,
+        (LLVMValueRef, Ptr{UInt8}, Csize_t), fn, ignored, nargs,
+    )
+    return ignored
+end
+
 # `EnzymeCreateAugmentedPrimal` with every key of a callee's augmented forward pass.
 function EnzymeCreateAugmentedPrimalForCaller(
         logic, todiff, retType, constant_args, TA, returnUsed, shadowReturnUsed, typeInfo,

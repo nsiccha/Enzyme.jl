@@ -27,8 +27,8 @@
 # - a callee that returns through memory (`sret`) or with GC roots: `fixup_callconv!`
 #   rewrites the signature of every derivative in a module, which callers by address cannot
 #   follow;
-# - a callee that calls itself, in the form with a tape: libEnzyme gives such a function
-#   a tape it allocates, and only its own module knows the type;
+# - a callee that calls itself, in the form with a tape, if it tapes anything: libEnzyme gives
+#   such a function a tape it allocates, and only its own module knows the type;
 # - forward mode, batches, other targets than the host, the inline ABI, derivatives compiled
 #   while Julia writes a package image, derivatives compiled inside a generator, and
 #   derivatives that another derivative may differentiate again (nested differentiation).
@@ -59,6 +59,8 @@ const SHARED_CALLEE_FLAG = "enzymejl_shared_callees"
 
 # Whether the libEnzyme that loaded has the callbacks (set by `__init__`).
 const SHARED_CALLEES_SUPPORTED = Ref(false)
+# Whether it tells which primals the reverse pass of a callee ignores (set by `__init__`).
+const SHARED_CALLEES_KEY_IGNORED_PRIMALS = Ref(false)
 
 # `false` in the task's storage around a compilation in `thunk`'s generator
 # (`compile_without_waiting`) and one for reflection (`compile_unshared`). Not a scoped value:
@@ -127,6 +129,11 @@ read through a `Const` argument, a custom rule's argument included. It also keep
 `API.SubsequentWritesDifferentiablePointers`, which says that every one of those writes goes
 only through differentiable pointers, for a custom rule in the callee whose argument holds only
 `Const` data.
+
+`ignored_primals` marks the arguments whose primal the reverse pass of a `split` derivative never
+reads (`API.EnzymeReverseIgnoresPrimalArguments`). libEnzyme finds them in the code the callee has
+in the caller's module and passes an undefined value for them, so the derivative has to be one
+made from code for which it found the same.
 """
 struct SharedCalleeKey
     mi::Core.MethodInstance
@@ -135,6 +142,7 @@ struct SharedCalleeKey
     constant_args::Vector{API.CDIFFE_TYPE}
     overwritten_args::Vector{UInt8}
     nowrite_shadows::Vector{UInt8}
+    ignored_primals::Vector{UInt8}
     subsequent_calls_may_write::UInt8
     returnUsed::Bool
     shadowReturnUsed::Bool
@@ -157,6 +165,7 @@ function Base.:(==)(a::SharedCalleeKey, b::SharedCalleeKey)
         a.atomicAdd == b.atomicAdd && a.callerProvidesStorage == b.callerProvidesStorage &&
         a.freeMemory == b.freeMemory && a.constant_args == b.constant_args &&
         a.overwritten_args == b.overwritten_args && a.nowrite_shadows == b.nowrite_shadows &&
+        a.ignored_primals == b.ignored_primals &&
         a.signature == b.signature && a.setting === b.setting && a.conditions == b.conditions &&
         a.constArgsDisjoint == b.constArgsDisjoint
 end
@@ -1170,6 +1179,8 @@ function shared_callee_key(
     for i in 1:min(length(nowrite), nnowrite)
         nowrite[i] = unsafe_load(nowrite_shadows, i)
     end
+    ignored = split && SHARED_CALLEES_KEY_IGNORED_PRIMALS[] ?
+        API.EnzymeReverseIgnoresPrimalArguments(fn, nargs) : UInt8[]
     key = SharedCalleeKey(
         mi,
         split,
@@ -1177,6 +1188,7 @@ function shared_callee_key(
         copy(unsafe_wrap(Array, constant_args, nargs)),
         copy(unsafe_wrap(Array, overwritten_args, nargs)),
         nowrite,
+        ignored,
         shared_later_write_kind(subsequent_calls_may_write),
         returnUsed != 0,
         shadowReturnUsed != 0,
@@ -1281,6 +1293,8 @@ end
 function register_shared_callees!()::Nothing
     SHARED_CALLEES_SUPPORTED[] = API.external_derivatives_supported()
     SHARED_CALLEES_SUPPORTED[] || return nothing
+    SHARED_CALLEES_KEY_IGNORED_PRIMALS[] = API.ignored_primals_supported()
+    SHARED_CALLEES_KEY_IGNORED_PRIMALS[] && API.EnzymeSetExternalKeysIgnoredPrimals(true)
     API.EnzymeSetExternalDerivativeProviders(
         @cfunction(
             external_augmented,
