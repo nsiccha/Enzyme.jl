@@ -1242,7 +1242,7 @@ function EnzymeRules.reverse(
                     Targs = promote_type(eltype(Aval), eltype(dCs), typeof(α.val))
                     _muladdproject!(Targs, dBs, Aval', dCs, conj(α.val))
                 else
-                    Targs = promote_type(eltype(Aval[i]), eltype(dCs[i]), typeof(α.val))
+                    Targs = promote_type(eltype(Aval), eltype(dCs[i]), typeof(α.val))
                     _muladdproject!(Targs, dBs[i], Aval', dCs[i], conj(α.val))
                 end
             end

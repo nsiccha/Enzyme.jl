@@ -57,58 +57,49 @@ function extracted_element(@nospecialize(record::LLVM.Value), inst::LLVM.Extract
 end
 
 """
-    undefined_shadow_addresses(mod)::Vector{LLVM.Value}
+    undefined_shadow_addresses(mod)::Set{LLVM.Value}
 
 `jl_nothing` and every address computed from it by a cast or an offset, also through
 the constant arrays and structs that hold one (the undefined value of a batch of
 shadows). Empty when the module does not use `jl_nothing`.
 """
-function undefined_shadow_addresses(mod::LLVM.Module)::Vector{LLVM.Value}
-    haskey(mod.globals, "ejl_jl_nothing") || return LLVM.Value[]
-    # Both lists grow while they are read.
-    addresses = LLVM.Value[mod.globals["ejl_jl_nothing"]]
+function undefined_shadow_addresses(mod::LLVM.Module)::Set{LLVM.Value}
+    addresses = Set{LLVM.Value}()
+    haskey(mod.globals, "ejl_jl_nothing") || return addresses
+    root = mod.globals["ejl_jl_nothing"]
+    push!(addresses, root)
+    pending = LLVM.Value[root]
     records = LLVM.Value[]
-    seen_addresses = 0
-    seen_records = 0
-    while true
-        if seen_addresses < length(addresses)
-            address = addresses[seen_addresses += 1]
-            for use in address.uses
-                user = use.user
-                if is_address_computation(user)
-                    user.operands[1] == address && !(user in addresses) && push!(addresses, user)
-                elseif is_constant_record(user)
-                    user in records || push!(records, user)
-                end
+    seen_records = Set{LLVM.Value}()
+    while !isempty(pending) || !isempty(records)
+        # Follow addresses first so every constant address is known when we
+        # check which element an extractvalue takes from a constant record.
+        from_record = isempty(pending)
+        value = from_record ? pop!(records) : pop!(pending)
+        for use in value.uses
+            user = use.user
+            if is_constant_record(user)
+                Base.in!(user, seen_records) || push!(records, user)
+                continue
+            elseif from_record
+                user isa LLVM.ExtractValueInst || continue
+                element = extracted_element(value, user)
+                element !== nothing && element in addresses || continue
+            else
+                is_address_computation(user) && user.operands[1] == value || continue
             end
-        elseif seen_records < length(records)
-            # Every constant address is known by now: constants are computed from
-            # constants, and all addresses found so far have been followed.
-            record = records[seen_records += 1]
-            for use in record.uses
-                user = use.user
-                if user isa LLVM.ExtractValueInst
-                    element = extracted_element(record, user)
-                    element !== nothing && element in addresses && !(user in addresses) &&
-                        push!(addresses, user)
-                elseif is_constant_record(user)
-                    user in records || push!(records, user)
-                end
-            end
-        else
-            break
+            Base.in!(user, addresses) || push!(pending, user)
         end
     end
     return addresses
 end
 
 function remove_undefined_shadow_stores!(mod::LLVM.Module)::Bool
-    stores = LLVM.StoreInst[]
+    stores = Set{LLVM.StoreInst}()
     for address in undefined_shadow_addresses(mod), use in address.uses
         user = use.user
         # Storing `nothing` itself somewhere is an ordinary store.
-        user isa LLVM.StoreInst && user.operands[2] == address && !(user in stores) &&
-            push!(stores, user)
+        user isa LLVM.StoreInst && user.operands[2] == address && push!(stores, user)
     end
     for store in stores
         LLVM.erase!(store)

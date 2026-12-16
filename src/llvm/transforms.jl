@@ -3175,6 +3175,32 @@ function decay_tracked_base(@nospecialize(v::LLVM.Value))
     return
 end
 
+# Classify the original casts before rewriting any of them. The address walk
+# covers the whole module and can include instructions the rewrite erases.
+function collect_decay_casts(mod::LLVM.Module)
+    work = Tuple{LLVM.Function, Vector{Tuple{LLVM.AddrSpaceCastInst, Bool}}}[]
+    undefined = nothing
+    for f in mod.functions
+        invalid = Tuple{LLVM.AddrSpaceCastInst, Bool}[]
+        for bb in f.blocks, inst in bb.instructions
+            inst isa LLVM.AddrSpaceCastInst || continue
+            inst.value_type.addrspace == 0 || continue
+            prety = inst.operands[1].value_type
+            # A derived pointer into a heap-promoted returnRoots buffer can
+            # also decay to addrspace 0 when passed to another call.
+            if prety.addrspace == Derived
+                decay_tracked_base(inst.operands[1]) === nothing && continue
+            elseif prety.addrspace != Tracked
+                continue
+            end
+            undefined === nothing && (undefined = undefined_shadow_addresses(mod))
+            push!(invalid, (inst, inst in undefined))
+        end
+        isempty(invalid) || push!(work, (f, invalid))
+    end
+    return work
+end
+
 function fix_decayaddr!(mod::LLVM.Module)
     # The shadow of an allocation that libEnzyme leaves undefined in the forward pass
     # (`jl_nothing`, see undefined_shadow_stores.jl) is no object. When it is passed as the
@@ -3182,40 +3208,8 @@ function fix_decayaddr!(mod::LLVM.Module)
     # reads past `nothing` in the system image, and the write barrier of the copy back
     # dereferences whatever word lies there as an object. The call gets a zeroed buffer
     # instead, and nothing is copied back.
-    for f in mod.functions
-        invalid = LLVM.Instruction[]
-        for bb in f.blocks, inst in bb.instructions
-            if !isa(inst, LLVM.AddrSpaceCastInst)
-                continue
-            end
-            prety = inst.operands[1].value_type
-            postty = inst.value_type
-            if postty.addrspace != 0
-                continue
-            end
-            # When Enzyme moves a stack allocation to the GC heap, it casts a
-            # derived pointer into the new object back to addrspace 0 for call
-            # operands. Since Julia 1.13.1 codegen passes a pointer into a
-            # `returnRoots` buffer on as another call's roots argument, which
-            # yields such a cast.
-            if prety.addrspace == Derived
-                if decay_tracked_base(inst.operands[1]) === nothing
-                    continue
-                end
-            elseif prety.addrspace != Tracked
-                continue
-            end
-            push!(invalid, inst)
-        end
-        # Read before anything below rewrites or erases an instruction.
-        undefined = isempty(invalid) ? LLVM.Value[] : undefined_shadow_addresses(mod)
-        placeholders = Set{LLVM.Value}()
-        for inst in invalid
-            inst in undefined && push!(placeholders, inst)
-        end
-
-        for inst in invalid
-            placeholder = inst in placeholders
+    for (f, invalid) in collect_decay_casts(mod)
+        for (inst, placeholder) in invalid
             temp = nothing
             # A single user may consume `inst` in more than one operand, and the
             # handlers below rewrite all of them at once. Snapshot the distinct

@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Batched Reverse of `mul!` on a sparse column view now updates both factors and
+  scales every output seed even when the batch has more directions than the view
+  has entries. The rule used the direction to index the shared matrix and could
+  throw `BoundsError` partway through the updates. Repair `sparse_mul_batched_view`.
+
 - On Julia 1.10, Reverse through `fill!(m, 0.0)` of a matrix read from a slot whose type
   is a union, such as `Union{Nothing, Matrix{Float64}}` or `Union{Vector{Float64},
   Matrix{Float64}}`, no longer stops with `EnzymeNoTypeError` ("Cannot deduce type of
