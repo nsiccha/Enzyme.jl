@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse recognizes a constant field returned alongside active data in a
+  container. A factory called with a literal zero length can return that length
+  through branches without making its integer arithmetic active, even when an
+  allocation-size argument or indexing through a nullable pointer prevents the
+  existing integer-use proof. Activity analysis follows the requested aggregate
+  field and requires the same constant on every return path; it retains activity
+  for unknown fields and does not use replaceable function definitions.
+  `Enzyme.has_dogfood_repair(:constant_return_fields)` reports this repair.
+  libEnzyme build `3f8006c8` is `126d4f11` plus the constant returned-field analysis.
 - The Reverse derivative of a `@simd` sum whose terms call a math function Enzyme
   differentiates itself (`exp`, `log1p`, ...), taken with respect to scalars that every
   term uses, vectorizes. A logistic regression's intercept and slope, summed over rows as

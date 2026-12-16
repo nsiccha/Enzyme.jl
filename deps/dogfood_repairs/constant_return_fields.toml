@@ -1,0 +1,2 @@
+summary = "Activity analysis recognizes a constant field of an aggregate returned by a non-interposable function when all return paths yield the same constant under the call's actual arguments, independently of active neighboring fields or whether the field's uses establish an integer type"
+libenzyme_build = "3f8006c80d8f07f3787b1690de0deebd77e9a23d"
