@@ -8531,6 +8531,12 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     adjointf = mod.functions[adjointf_name]
 
+    # When Enzyme does not run (a primal that never returns), `adjointf` is the primal
+    # itself, which keeps the `noinline` of a method declared `@noinline` (see
+    # `lower_convention`). LLVM rejects a function that is both `noinline` and
+    # `alwaysinline`, so the module would fail verification in `fixup_callconv!`
+    # instead of running the primal to raise its own error.
+    delete!(adjointf.function_attributes, :noinline)
     push!(adjointf.function_attributes, EnumAttribute(:alwaysinline))
     if augmented_primalf !== nothing
         augmented_primalf = mod.functions[augmented_primalf_name]

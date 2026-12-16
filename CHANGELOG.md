@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A method declared `@noinline` whose every path throws (its return type is `Union{}`),
+  such as an entry point that throws until a package extension is loaded, raises its own
+  error under Reverse and Forward differentiation, whether it is called dynamically or
+  differentiated directly. Enzyme does not differentiate such a method: its thunk runs the
+  primal. Compiling that thunk used to fail LLVM verification instead, with "broken gc
+  calling conv fix: Attributes 'noinline and alwaysinline' are incompatible!" followed by
+  a dump of the whole module, because the thunk's entry kept the method's `noinline` next
+  to the `alwaysinline` every thunk entry gets. Registered Enzyme 0.13.223 fails the same
+  way, and EnzymeAD/Enzyme.jl `main` has the same code.
+  `Enzyme.has_dogfood_repair(:noinline_never_returns)` reports this repair.
 - Reverse through Base's pairwise `cumsum!` now avoids allocating a tape at
   every recursive call. In split mode, libEnzyme checks whether the reverse
   pass of the called function needs the original value of a floating-point
