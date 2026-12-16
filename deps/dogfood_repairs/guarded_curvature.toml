@@ -1,0 +1,3 @@
+summary = "Forward over Reverse preserves curvature when the adjoint of a guarded value vanishes on a smooth path"
+libenzyme_build = "c4a28f2c4b6ad698b6cbb3a0a637634c23919058"
+tests = ["test/guarded_curvature.jl", "test/select_strong_zero.jl"]
