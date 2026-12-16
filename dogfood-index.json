@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "eb8b2d40e6fb38884227ab36ee51ee5567e7c9b1"
+    "sha": "21ff6dbd45457d606ed8e154b448e50c9ffdc45e"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-15T10:06:22Z",
+  "prepared_at": "2026-12-16T13:35:13Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -18422,6 +18422,213 @@
           "base": "eb8b2d40e6fb38884227ab36ee51ee5567e7c9b1",
           "tests": [
             "test/inline_const_reads.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "batched-divide-reduce",
+      "role": "fix",
+      "title": "Batched Reverse through a loop that only divides a running value, such as s /= y[i], divides each direction's derivative by the product of the divisors on its own; before, it divided the whole batch by that one number and aborted Julia while compiling the derivative (fdiv of [2 x double] by double)",
+      "summary": "Batched Reverse through a loop that only divides a running value, such as s /= y[i], divides each direction's derivative by the product of the divisors on its own; before, it divided the whole batch by that one number and aborted Julia while compiling the derivative (fdiv of [2 x double] by double)",
+      "repairs": [
+        {
+          "id": "batched_divide_reduce",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "910ec84b8b236f753266cf028ab4b0ee9e023cad"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme e3ff0a6d",
+          "repo": "nsiccha/Enzyme",
+          "sha": "e3ff0a6d5e062a95bfda0c6687fdcb505754e2e6",
+          "build": "e3ff0a6d5e062a95bfda0c6687fdcb505754e2e6",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "21ff6dbd45457d606ed8e154b448e50c9ffdc45e",
+          "tests": [
+            "test/batched_divide_reduce.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "dispatch-object-layout",
+      "role": "fix",
+      "title": "Casts in a Julia type-dispatch arm receive the layout declared for the object, and all its known layout when no other arm uses its memory, so Reverse through fill!(x, 0.0) of a Union{Nothing, Matrix{Float64}} or Union{Vector{Float64}, Matrix{Float64}} slot types its memset on Julia 1.10",
+      "summary": "Casts in a Julia type-dispatch arm receive the layout declared for the object, and all its known layout when no other arm uses its memory, so Reverse through fill!(x, 0.0) of a Union{Nothing, Matrix{Float64}} or Union{Vector{Float64}, Matrix{Float64}} slot types its memset on Julia 1.10",
+      "repairs": [
+        {
+          "id": "dispatch_object_layout",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "afad525f601c256f79ad41e4eda7da4bccb9f5f0"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme c599e260",
+          "repo": "nsiccha/Enzyme",
+          "sha": "c599e26036fb01223036efa7ca6ff279a39ca2be",
+          "build": "c599e26036fb01223036efa7ca6ff279a39ca2be",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "21ff6dbd45457d606ed8e154b448e50c9ffdc45e",
+          "tests": [
+            "test/dispatch_object_layout.jl",
+            "test/boxed_union_layouts.jl",
+            "test/union_view_or_array.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "guarded-curvature",
+      "role": "fix",
+      "title": "Forward over Reverse preserves curvature when the adjoint of a guarded value vanishes on a smooth path",
+      "summary": "Forward over Reverse preserves curvature when the adjoint of a guarded value vanishes on a smooth path",
+      "repairs": [
+        {
+          "id": "guarded_curvature",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "26181b29da375c7302f3cdee2688d3cb1a1a7524"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme c4a28f2c",
+          "repo": "nsiccha/Enzyme",
+          "sha": "c4a28f2c4b6ad698b6cbb3a0a637634c23919058",
+          "build": "c4a28f2c4b6ad698b6cbb3a0a637634c23919058",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "21ff6dbd45457d606ed8e154b448e50c9ffdc45e",
+          "tests": [
+            "test/guarded_curvature.jl",
+            "test/select_strong_zero.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "guarded-stack-union",
+      "role": "fix",
+      "title": "Reverse reads a scalar from its stack slot when a type test selects it over a boxed value, even if the other branch checks the box type before the paths merge",
+      "summary": "Reverse reads a scalar from its stack slot when a type test selects it over a boxed value, even if the other branch checks the box type before the paths merge",
+      "repairs": [
+        {
+          "id": "guarded_stack_union",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "5098a83cb780b14b3efde87c515839089eb0025d"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "21ff6dbd45457d606ed8e154b448e50c9ffdc45e",
+          "tests": [
+            "test/conditioned_selects.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "inline-memory-phi",
+      "role": "fix",
+      "title": "Reverse keeps a fresh Memory rooted when a phi joins its inline data address and a load of its data pointer",
+      "summary": "Reverse keeps a fresh Memory rooted when a phi joins its inline data address and a load of its data pointer",
+      "repairs": [
+        {
+          "id": "inline_memory_phi",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "cf0eb0de6ab0587db77d45f07d44bd2ddeca4b51"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "21ff6dbd45457d606ed8e154b448e50c9ffdc45e",
+          "tests": [
+            "test/inline_memory_phi.jl"
           ],
           "result": "not-run",
           "detail": "Landed after the last catalogue run; no result applies yet."
