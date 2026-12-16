@@ -1,0 +1,3 @@
+summary = "Casts in a Julia type-dispatch arm receive the layout declared for the object, and all its known layout when no other arm uses its memory, so Reverse through fill!(x, 0.0) of a Union{Nothing, Matrix{Float64}} or Union{Vector{Float64}, Matrix{Float64}} slot types its memset on Julia 1.10"
+libenzyme_build = "c599e26036fb01223036efa7ca6ff279a39ca2be"
+tests = ["test/dispatch_object_layout.jl", "test/boxed_union_layouts.jl", "test/union_view_or_array.jl"]
