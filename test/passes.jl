@@ -868,6 +868,68 @@ function drop_readonly!(call::LLVM.CallInst)
     return nothing
 end
 
+function shadow_decay_module(typed, n)
+    tracked = typed ? "i64 addrspace(10)*" : "ptr addrspace(10)"
+    raw = typed ? "i64*" : "ptr"
+    batch = "[3 x $tracked] [$tracked @ejl_jl_nothing, $tracked @other, $tracked @ejl_jl_nothing]"
+    ir = IOBuffer()
+    println(
+        ir, """
+        @ejl_jl_nothing = external addrspace(10) global i64
+        @other = external addrspace(10) global i64
+        declare void @write_result($raw sret(i64))
+        """
+    )
+    for i in 1:n
+        println(
+            ir, """
+            define i64 @shadow$i() {
+              %missing = extractvalue $batch, 2
+              %slot = getelementptr i64, $tracked %missing, i64 1
+              %shadow = addrspacecast $tracked %slot to $raw
+              call void @write_result($raw sret(i64) %shadow)
+              call void @write_result($raw sret(i64) %shadow)
+              store i64 7, $tracked %slot
+              %present = extractvalue $batch, 1
+              %ordinary = addrspacecast $tracked %present to $raw
+              %result = load i64, $raw %ordinary
+              ret i64 %result
+            }
+            """
+        )
+    end
+    return parse(LLVM.Module, String(take!(ir)))
+end
+
+@testset "fix_decayaddr! classifies batched shadows before rewriting casts" begin
+    LLVM.Context() do ctx
+        n = 4
+        mod = shadow_decay_module(LLVM.supports_typed_pointers(ctx), n)
+        LLVM.verify(mod)
+        # The global and three instructions per function, even though the
+        # record and the casts have repeated uses.
+        @test length(Enzyme.Compiler.undefined_shadow_addresses(mod)) == 1 + 3n
+        Enzyme.Compiler.fix_decayaddr!(mod)
+        @test Enzyme.Compiler.remove_undefined_shadow_stores!(mod)
+        @test !Enzyme.Compiler.remove_undefined_shadow_stores!(mod)
+        LLVM.verify(mod)
+        for i in 1:n
+            insts = collect(only(mod.functions["shadow$i"].blocks).instructions)
+            @test !any(isa.(insts, LLVM.AddrSpaceCastInst))
+            slot = only(filter(Base.Fix2(isa, LLVM.AllocaInst), insts))
+            stores = filter(Base.Fix2(isa, LLVM.StoreInst), insts)
+            calls = filter(Base.Fix2(isa, LLVM.CallInst), insts)
+            @test length(stores) == length(calls) == 2
+            for (st, call) in zip(stores, calls)
+                @test st.operands[1] == LLVM.null(LLVM.Int64Type())
+                @test st.operands[2] == call.arguments[1] == slot
+            end
+            ld = only(filter(Base.Fix2(isa, LLVM.LoadInst), insts))
+            @test ld.operands[1].name == "present"
+        end
+    end
+end
+
 @testset "fix_decayaddr! read-only libcall" begin
     GPUCompiler.JuliaContext() do ctx
         mod = decay_egal_module()
