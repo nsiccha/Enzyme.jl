@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can differentiate a sum over a freshly allocated array when
+  Julia computes its inline data address on one branch and loads it on
+  another. Enzyme used to raise a pointer rooting error where the branches
+  meet. Check `Enzyme.has_dogfood_repair(:inline_memory_phi)`.
+
 - Batched Reverse now differentiates loops that only divide a running value,
   such as `s /= 1.5 + v[i]`. With `BatchDuplicated`, libEnzyme tried to divide
   the whole batch by the scalar product of the divisors. LLVM rejected the
