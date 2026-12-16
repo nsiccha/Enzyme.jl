@@ -1,0 +1,2 @@
+summary = "Reverse reads a scalar from its stack slot when a type test selects it over a boxed value, even if the other branch checks the box type before the paths merge"
+tests = ["test/conditioned_selects.jl"]

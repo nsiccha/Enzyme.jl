@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can differentiate a broadcast whose mean is either a scalar or a
+  vector when Julia checks the vector type on a separate branch. Enzyme used
+  to read the scalar through a pointer that could also point to the boxed
+  vector wrapper, raising `IllegalTypeAnalysisException`. A read guarded by
+  the scalar test now uses the scalar's stack slot (`guarded_stack_union`).
+
 - Forward over Reverse now preserves curvature at a smooth stationary point
   inside a guard. For `r = exp(x)` and `r > 0 ? log(r) - r : -Inf`, the gradient
   at zero is zero and its derivative is `-1`. The automatic protection for
