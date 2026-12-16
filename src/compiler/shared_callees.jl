@@ -119,6 +119,14 @@ the caller's module carries `enzyme_const_args_disjoint` (`constArgsDisjoint`): 
 libEnzyme may take a later write of differentiable data in the callee not to overwrite what
 it read through a `Const` argument, which is right only for calls `autodiff` checked (see
 `const_args_disjoint`), so such a derivative is never called from a module without the flag.
+
+`subsequent_calls_may_write` is the kind of the writes that follow the call
+(`shared_later_write_kind`). It keeps the kind of writes of differentiable data alone
+(`API.SubsequentWriteDifferentiable`): from such writes the derivative need not keep what it
+read through a `Const` argument, a custom rule's argument included. It also keeps
+`API.SubsequentWritesDifferentiablePointers`, which says that every one of those writes goes
+only through differentiable pointers, for a custom rule in the callee whose argument holds only
+`Const` data.
 """
 struct SharedCalleeKey
     mi::Core.MethodInstance
@@ -127,7 +135,7 @@ struct SharedCalleeKey
     constant_args::Vector{API.CDIFFE_TYPE}
     overwritten_args::Vector{UInt8}
     nowrite_shadows::Vector{UInt8}
-    subsequent_calls_may_write::Bool
+    subsequent_calls_may_write::UInt8
     returnUsed::Bool
     shadowReturnUsed::Bool
     runtimeActivity::Bool
@@ -577,6 +585,15 @@ function annotate_shared_callee_calls!(mod::LLVM.Module)::Nothing
     return nothing
 end
 
+# Whether the declaration of a shared derivative has the attribute `attr` of a parameter of
+# its code: one that decides how the argument is passed, or the one that marks the array of
+# the GC roots of an argument (Julia 1.12+). `fix_decayaddr!` reads the size of that array
+# from the callee, to pass a shadow of it that Enzyme keeps in an object of the heap. The
+# other parameters it reads a size from are those of a return value, and a callee that has
+# them is not shared (`mark_shared_callee!`).
+is_declared_parameter_attribute(@nospecialize(attr::LLVM.Attribute))::Bool =
+    is_abi_attribute(attr) || (attr isa LLVM.StringAttribute && attr.kind == "enzymejl_rooted_typ")
+
 # The module `declarations` of a `SharedCalleeDerivative`: `names` of `mod`, as declarations
 # bound to the addresses the JIT gave their code.
 function shared_callee_declarations(mod::LLVM.Module, names::Vector{Pair{String, Ptr{Cvoid}}})::Vector{UInt8}
@@ -592,7 +609,7 @@ function shared_callee_declarations(mod::LLVM.Module, names::Vector{Pair{String,
                 is_abi_attribute(attr) && push!(decl.return_attributes, attr)
             end
             for idx in 1:length(LLVM.parameters(f)), attr in collect(f.parameter_attributes[idx])
-                is_abi_attribute(attr) && push!(decl.parameter_attributes[idx], attr)
+                is_declared_parameter_attribute(attr) && push!(decl.parameter_attributes[idx], attr)
             end
             push!(decl.function_attributes, StringAttribute(SHARED_CALLEE_DECL_ATTR, ""))
             push!(decl.function_attributes, StringAttribute("enzymejl_needs_restoration", string(reinterpret(UInt, addr))))
@@ -680,10 +697,7 @@ function import_shared_callee!(fn::LLVM.Function, entry::SharedCalleeDerivative,
     # The derivative is right only for calls whose `Const` arguments share no memory with the
     # others (its key says this module carries `enzyme_const_args_disjoint`): `_link` then
     # keeps the check `autodiff` makes before each call of this module's derivative.
-    if entry.relied && !haskey(LLVM.flags(mod), "enzyme_const_origin_relied")
-        LLVM.flags(mod)["enzyme_const_origin_relied", LLVM.API.LLVMModuleFlagBehaviorWarning] =
-            LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
-    end
+    entry.relied && record_const_origin_reliance!(mod)
     if !haskey(LLVM.flags(mod), SHARED_CALLEE_FLAG)
         LLVM.flags(mod)[SHARED_CALLEE_FLAG, LLVM.API.LLVMModuleFlagBehaviorWarning] =
             LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
@@ -1118,6 +1132,19 @@ function shared_callee_use(fn::LLVM.Function, key::SharedCalleeKey, enzyme_ctx::
     return use
 end
 
+# The kind of the writes that follow a call (libEnzyme's `subsequent_calls_may_write`) as a
+# shared derivative of its callee uses it. libEnzyme hands an external derivative no access
+# tags, and without them it counts a store with a TBAA tag (`SubsequentWriteTBAA`, 8) as any
+# write (`normalizedWrites` in its `EnzymeLogic.cpp`); any write absorbs the other kinds.
+# `SubsequentWritesDifferentiablePointers` is a property of all those writes, whatever their
+# kinds, and stays.
+function shared_later_write_kind(kind::UInt8)::UInt8
+    property = kind & API.SubsequentWritesDifferentiablePointers
+    kinds = kind & ~API.SubsequentWritesDifferentiablePointers
+    kinds & (API.SubsequentWriteAny | API.SubsequentWriteTBAA) != 0x00 && return API.SubsequentWriteAny | property
+    return kinds | property
+end
+
 # The key of the derivative libEnzyme asks for, or `nothing` where none is shared.
 function shared_callee_key(
         fn::LLVM.Function, split::Bool, retType::API.CDIFFE_TYPE,
@@ -1150,7 +1177,7 @@ function shared_callee_key(
         copy(unsafe_wrap(Array, constant_args, nargs)),
         copy(unsafe_wrap(Array, overwritten_args, nargs)),
         nowrite,
-        subsequent_calls_may_write != 0,
+        shared_later_write_kind(subsequent_calls_may_write),
         returnUsed != 0,
         shadowReturnUsed != 0,
         runtimeActivity != 0,
@@ -1229,7 +1256,7 @@ function external_gradient(
         # reverse pass of every call. Anything else has no shared code.
         if mode != API.DEM_ReverseModeGradient || returnUsed != 0 || shadowReturnUsed != 0 ||
                 (freeMemory != 0) != key.freeMemory || retType != key.retType ||
-                (subsequent_calls_may_write != 0) != key.subsequent_calls_may_write ||
+                shared_later_write_kind(subsequent_calls_may_write) != key.subsequent_calls_may_write ||
                 (runtimeActivity != 0) != key.runtimeActivity || (strongZero != 0) != key.strongZero ||
                 (AtomicAdd != 0) != key.atomicAdd ||
                 unsafe_wrap(Array, constant_args, nargs) != key.constant_args ||

@@ -1111,6 +1111,15 @@ function addNA(@nospecialize(inst::LLVM.Instruction), @nospecialize(node::LLVM.M
     return setindex!(md, next, MD)
 end
 
+# Put the loads of `addrspace(13)` pointers, the data pointers of arrays, in an alias scope of
+# their own, and declare every other load and store disjoint from them.
+#
+# Only a store could change such a pointer, but the other loads need the declaration too. A
+# derivative updates a shadow in place, with a load and a store of one address, and LLVM's alias
+# set tracker (before LLVM 18) keeps the `noalias` scopes of an address only while all its
+# accesses carry the same list. A scope that only the store has would discard those both share,
+# such as the one that separates the program's memory from the tape of a split derivative, and
+# the loop would not be vectorized.
 function addr13NoAlias(mod::LLVM.Module)
     ctx = mod.context
     dom = API.EnzymeAnonymousAliasScopeDomain("addr13", ctx)
@@ -1129,10 +1138,10 @@ function addr13NoAlias(mod::LLVM.Module)
             end
         elseif isa(inst, LLVM.LoadInst)
             ty = inst.value_type
-            if isa(ty, LLVM.PointerType)
-                if ty.addrspace == 13
-                    addNA(inst, aliasscope, LLVM.MD_alias_scope)
-                end
+            if isa(ty, LLVM.PointerType) && ty.addrspace == 13
+                addNA(inst, aliasscope, LLVM.MD_alias_scope)
+            else
+                addNA(inst, noalias, LLVM.MD_noalias)
             end
         end
     end
@@ -1752,34 +1761,36 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         if isa(v, LLVM.CallInst)
             cf = v.called_operand
             if isa(cf, LLVM.Function) && cf.name == "julia.gc_loaded"
-                ld = v.operands[2]
-                ld0, o0, ol0 = nodecayed_getparent(st, b, ld, LLVM.ConstantInt(st.offty, 0), hasload)
-                v2 = ld0
-                # v2, o2, hl2 = nodecayed_getparent(st, b, operands(ld)[1], LLVM.ConstantInt(st.offty, 0), true)
-
-                rhs = LLVM.ConstantInt(st.offty, sizeof(Int))
-                o2 = o0
-
-                base_2, off_2 = get_base_and_offset(v2)
-                base_1, off_1 = get_base_and_offset(v.operands[1])
-
-                if o2 == rhs && base_1 == base_2 && off_1 == off_2
-                    return v.operands[1], offset, true
+                root, data = v.operands[1], v.operands[2]
+                # gc_loaded already gives us the root. Only a load from its data field
+                # proves the offset is zero. LLVM can forward the store of a fresh
+                # Memory's inline address (pointer_from_objref plus the header size),
+                # so the data operand need not itself have a traceable GC parent.
+                loaded, _ = get_base_and_offset(data; offsetAllowed = false)
+                if isa(loaded, LLVM.LoadInst) && isa(loaded.value_type, LLVM.PointerType)
+                    field_base, field_offset = get_base_and_offset(loaded.operands[1])
+                    root_base, root_offset = get_base_and_offset(root)
+                    if field_base == root_base && field_offset == root_offset + sizeof(Int)
+                        return root, offset, true
+                    end
                 end
 
-                pty = TypeTree(API.DT_Pointer, ld.context)
+                # Otherwise compute the byte offset relative to the root's data pointer.
+                pty = TypeTree(API.DT_Pointer, data.context)
                 only!(pty, -1)
-                rhs = ptrtoint!(b, get_memory_data(b, v.operands[1]), st.offty)
+                rhs = ptrtoint!(b, get_memory_data(b, root), st.offty)
                 rhs.metadata["enzyme_type"] = to_md(pty, st.ctx)
-                lhs = ptrtoint!(b, v.operands[2], st.offty)
-                rhs.metadata["enzyme_type"] = to_md(pty, st.ctx)
+                lhs = ptrtoint!(b, data, st.offty)
+                if isa(lhs, LLVM.Instruction)
+                    lhs.metadata["enzyme_type"] = to_md(pty, st.ctx)
+                end
                 off2 = nuwsub!(b, lhs, rhs)
-                ity = TypeTree(API.DT_Integer, ld.context)
+                ity = TypeTree(API.DT_Integer, data.context)
                 only!(ity, -1)
                 off2.metadata["enzyme_type"] = to_md(ity, st.ctx)
                 add = nuwadd!(b, offset, off2)
                 add.metadata["enzyme_type"] = to_md(ity, st.ctx)
-                return v.operands[1], add, true
+                return root, add, true
             end
         end
     end
@@ -3164,6 +3175,32 @@ function decay_tracked_base(@nospecialize(v::LLVM.Value))
     return
 end
 
+# Classify the original casts before rewriting any of them. The address walk
+# covers the whole module and can include instructions the rewrite erases.
+function collect_decay_casts(mod::LLVM.Module)
+    work = Tuple{LLVM.Function, Vector{Tuple{LLVM.AddrSpaceCastInst, Bool}}}[]
+    undefined = nothing
+    for f in mod.functions
+        invalid = Tuple{LLVM.AddrSpaceCastInst, Bool}[]
+        for bb in f.blocks, inst in bb.instructions
+            inst isa LLVM.AddrSpaceCastInst || continue
+            inst.value_type.addrspace == 0 || continue
+            prety = inst.operands[1].value_type
+            # A derived pointer into a heap-promoted returnRoots buffer can
+            # also decay to addrspace 0 when passed to another call.
+            if prety.addrspace == Derived
+                decay_tracked_base(inst.operands[1]) === nothing && continue
+            elseif prety.addrspace != Tracked
+                continue
+            end
+            undefined === nothing && (undefined = undefined_shadow_addresses(mod))
+            push!(invalid, (inst, inst in undefined))
+        end
+        isempty(invalid) || push!(work, (f, invalid))
+    end
+    return work
+end
+
 function fix_decayaddr!(mod::LLVM.Module)
     # The shadow of an allocation that libEnzyme leaves undefined in the forward pass
     # (`jl_nothing`, see undefined_shadow_stores.jl) is no object. When it is passed as the
@@ -3171,40 +3208,8 @@ function fix_decayaddr!(mod::LLVM.Module)
     # reads past `nothing` in the system image, and the write barrier of the copy back
     # dereferences whatever word lies there as an object. The call gets a zeroed buffer
     # instead, and nothing is copied back.
-    for f in mod.functions
-        invalid = LLVM.Instruction[]
-        for bb in f.blocks, inst in bb.instructions
-            if !isa(inst, LLVM.AddrSpaceCastInst)
-                continue
-            end
-            prety = inst.operands[1].value_type
-            postty = inst.value_type
-            if postty.addrspace != 0
-                continue
-            end
-            # When Enzyme moves a stack allocation to the GC heap, it casts a
-            # derived pointer into the new object back to addrspace 0 for call
-            # operands. Since Julia 1.13.1 codegen passes a pointer into a
-            # `returnRoots` buffer on as another call's roots argument, which
-            # yields such a cast.
-            if prety.addrspace == Derived
-                if decay_tracked_base(inst.operands[1]) === nothing
-                    continue
-                end
-            elseif prety.addrspace != Tracked
-                continue
-            end
-            push!(invalid, inst)
-        end
-        # Read before anything below rewrites or erases an instruction.
-        undefined = isempty(invalid) ? LLVM.Value[] : undefined_shadow_addresses(mod)
-        placeholders = Set{LLVM.Value}()
-        for inst in invalid
-            inst in undefined && push!(placeholders, inst)
-        end
-
-        for inst in invalid
-            placeholder = inst in placeholders
+    for (f, invalid) in collect_decay_casts(mod)
+        for (inst, placeholder) in invalid
             temp = nothing
             # A single user may consume `inst` in more than one operand, and the
             # handlers below rewrite all of them at once. Snapshot the distinct

@@ -493,6 +493,94 @@ function later_writes_may_reach((remaining, targets)::Tuple, @nospecialize(T))::
     return false
 end
 
+# Whether the custom rule's argument `arg` may have changed between the augmented call
+# and the reverse pass (`overwritten(config)`).
+#
+# libEnzyme's flags `uncacheable` (of the argument's operand and, with `split_roots`, of
+# its roots' operand) cover the operand's own memory. A value passed in registers or by
+# reference to an immutable (`BITS_VALUE`, `BITS_REF`) reaches the reverse pass as it was
+# at the call even when they are set: `enzyme_custom_setup_args` then keeps its bytes on
+# the tape. Only the memory its references lead to can have changed. A boxed argument's
+# own memory, such as an array's elements, is not kept, so its flags count.
+#
+# Memory behind a reference the argument holds may change when a write follows the call
+# (`later_writes_may_reach`). A write of differentiable data alone does not reach memory
+# that a constant argument of the calling function leads to, when its module carries
+# `enzyme_const_args_disjoint`: the caller has checked that no other argument reaches
+# that memory. libEnzyme says per operand whether it points to such memory
+# (`constant_origin`), and what pointers there lead to is reached from the constant
+# argument too. An argument the constant-field proof shows holds only constant data
+# (`constant_arg`: `constant_rule_argument` at its operand, or at its roots operand when
+# it is split in two, such as a `Const` matrix inline in a tuple beside active arrays)
+# holds only `Const` arguments' data and pointers loaded from it, so what it refers to is
+# such memory too, wherever the operand points. A flag cleared that way holds only
+# for such calls, so it marks the derivative as one that needs the check
+# (`record_const_origin_reliance!`).
+"""
+    rule_primal_writes(specTypes::Type)::Union{Nothing, Tuple{Vararg{Int}}}
+
+The positions in `specTypes` (the function itself is 1) of the arguments that a call of a
+method with a custom rule writes through, when they are all it writes outside memory it
+creates; `nothing` when that is not known. Each such argument must be an `Array` of plain
+values: libEnzyme then takes a later call of the method for a write of differentiable data
+alone when activity analysis holds each of them active (`enzymejl_rule_writes`,
+`rule_writes_attribute`), so a custom rule called before it keeps its `overwritten` flag clear
+for a `Const` argument under `enzyme_const_args_disjoint`. Without the declaration libEnzyme
+does not read the code of a function whose derivative a rule replaces, and takes the call to
+write anything. Enzyme declares it beside its own rules (`internal_rules/linalg.jl`).
+"""
+rule_primal_writes(@nospecialize(specTypes::Type)) = nothing
+
+# The value of `enzymejl_rule_writes` for `llvmfn`, a method with a custom rule: the LLVM
+# parameter indices (from 0) of the arguments `rule_primal_writes` declares, or `nothing`.
+# Only an `Array` of plain values passed as a pointer to the object qualifies: its element
+# storage is the only memory written through it, and activity analysis holds that storage
+# active exactly when it holds the array active. A method returning through an `sret` or
+# return-roots argument also writes there, and declares nothing.
+function rule_writes_attribute(
+        llvmfn::LLVM.Function, mi::Core.MethodInstance, @nospecialize(rettype::Type), world::UInt,
+    )::Union{Nothing, String}
+    positions = rule_primal_writes(mi.specTypes)
+    positions === nothing && return nothing
+    _, sret, returnRoots = get_return_info(rettype)
+    (sret === nothing && returnRoots === nothing) || return nothing
+    _, parmsRemoved = removed_ret_parms(llvmfn)
+    isempty(parmsRemoved) || return nothing
+    jlargs = classify_arguments(
+        mi.specTypes, LLVM.function_type(llvmfn), false, false, has_swiftself(llvmfn),
+        parmsRemoved, mi, world,
+    )
+    params = Int[]
+    for arg in jlargs
+        arg.arg_i in positions || continue
+        arg.rooted_typ === nothing || return nothing
+        arg.cc == GPUCompiler.MUT_REF || return nothing
+        (arg.typ <: Array && isbitstype(eltype(arg.typ))) || return nothing
+        push!(params, arg.codegen.i - 1)
+    end
+    length(params) == length(positions) || return nothing
+    return join(params, ",")
+end
+
+function rule_argument_overwritten(
+        arg, uncacheable::Vector{UInt8}, split_roots::Bool, writes::SubsequentWrites,
+        constant_origin::Union{Nothing, Vector{UInt8}}, constant_arg::Bool, mod::LLVM.Module,
+    )::Bool
+    if arg.cc == GPUCompiler.MUT_REF
+        uncacheable[arg.codegen.i] != 0 && return true
+        split_roots && uncacheable[arg.codegen.i + 1] != 0 && return true
+    end
+    later_writes_may_reach(writes.all, arg.typ) || return false
+    constant_origin === nothing && return true
+    if !constant_arg
+        constant_origin[arg.codegen.i] != 0 || return true
+        split_roots && constant_origin[arg.codegen.i + 1] == 0 && return true
+    end
+    later_writes_may_reach(writes.nondifferentiable, arg.typ) && return true
+    record_const_origin_reliance!(mod)
+    return false
+end
+
 function enzyme_custom_setup_args(
         @nospecialize(B::Union{Nothing, LLVM.IRBuilder}),
         orig::LLVM.CallInst,
@@ -517,6 +605,8 @@ function enzyme_custom_setup_args(
     mixeds = Tuple{LLVM.Value, Type, LLVM.Value}[]
     uncacheable = get_uncacheable(gutils, orig)
     writes_follow = subsequent_writes(gutils, orig)
+    constant_origin = get_mode(gutils) == API.DEM_ForwardMode ? nothing :
+        API.EnzymeGradientUtilsGetConstantOriginArgs(gutils, orig)
     mode = get_mode(gutils)
 
     retRemoved, parmsRemoved = removed_ret_parms(orig)
@@ -703,18 +793,12 @@ function enzyme_custom_setup_args(
 
         # Don't push the keyword args to uncacheable
         if !(isKWCall && arg.arg_jl_i == 2)
-            uncache_arg = uncacheable[arg.codegen.i] != 0
-            if roots_op !== nothing
-                uncache_arg |= uncacheable[arg.codegen.i + 1] != 0
-            end
-            # Those flags cover the operand's own memory. Data behind a reference
-            # the argument holds may change when a write the rule cannot see
-            # follows the call, and stores of pointers alone change only memory
-            # that holds pointers.
-            if !uncache_arg && later_writes_may_reach(writes_follow, arg.typ)
-                uncache_arg = true
-            end
-            push!(overwritten, uncache_arg)
+            push!(
+                overwritten,
+                rule_argument_overwritten(
+                    arg, uncacheable, roots_op !== nothing, writes_follow, constant_origin, constant_arg, LLVM.parent(ofn),
+                ),
+            )
         end
 
         val = new_from_original(gutils, op)

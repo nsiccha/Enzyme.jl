@@ -28,7 +28,8 @@
 # offsets at which the compiled code reads pointers (or raw pointers) through each `Const`
 # argument, falling back to a full walk (`all = true`) for any use it cannot follow — and
 # `_link` records that plan under `adjoint_ptr` (`CONST_READ_PLANS`). `disjoint_derivative_applies`
-# walks `Const` arguments along that plan, and still gives up past `DISJOINT_CHECK_MAX_VISITS`
+# compares small sets of planned array ranges directly, otherwise walks `Const` arguments
+# along that plan, and still gives up past `DISJOINT_CHECK_MAX_VISITS`
 # objects on one side (for the rest of that derivative's calls too). A derivative with no
 # recorded plan (such as one linked from a package image) keeps the bounded full walk.
 
@@ -408,10 +409,7 @@ end
 @inline ranges_overlap(a::Tuple{UInt, UInt}, b::Tuple{UInt, UInt}) =
     a[1] < a[2] && b[1] < b[2] && a[1] < b[2] && b[1] < a[2]
 
-# `const_args_disjoint` for arguments that `plain_annotations` accepts.
-@generated function plain_args_disjoint(f::Annotation, args::Tuple)
-    values = (:f, (:(getfield(args, $i)) for i in eachindex(args.parameters))...)
-    consts, others = plain_annotation_leaves(values, (f, args.parameters...))
+function compare_plain_ranges(consts, others)
     body = Expr(:block)
     # Inlined into `autodiff` unless the comparisons are many (see `const_args_disjoint`).
     length(consts) * length(others) <= PLAIN_DISJOINT_INLINE_PAIRS && push!(body.args, Expr(:meta, :inline))
@@ -430,6 +428,12 @@ end
     end
     push!(body.args, :(return true))
     return body
+end
+
+# `const_args_disjoint` for arguments that `plain_annotations` accepts.
+@generated function plain_args_disjoint(f::Annotation, args::Tuple)
+    values = (:f, (:(getfield(args, $i)) for i in eachindex(args.parameters))...)
+    return compare_plain_ranges(plain_annotation_leaves(values, (f, args.parameters...))...)
 end
 
 @inline walk!(w::DisjointWalk, x) = (w.unknown || walk_value!(w, x); nothing)
@@ -607,11 +611,17 @@ the derivative run the ordinary derivative, which is right for any arguments, wi
     known = get((@atomic :acquire NO_DISJOINT_CHECK.ptrs), ptr, nothing)
     known === nothing || return known
     plain_annotations(f, args) && return plain_args_disjoint(f, args)
-    return walked_derivative_applies(ptr, f, args)
+    # A few arrays and scalar boxes can prove disjointness without a second
+    # table lookup. An overlap might be in an unread field, so ask the plan.
+    inline_planned_disjoint(f, args, nothing) && return true
+    plan = get((@atomic :acquire CONST_READ_PLANS.plans), ptr, nothing)
+    if plan !== nothing && plan.inline_signature === Tuple{typeof(f), typeof(args)}
+        return inline_planned_disjoint(f, args, plan.read_mask)
+    end
+    return walked_derivative_applies(ptr, f, args, plan)
 end
 
-@noinline function walked_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}})
-    plan = get((@atomic :acquire CONST_READ_PLANS.plans), ptr, nothing)
+@noinline function walked_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}}, plan)
     answer = if plan === nothing
         walk_args_disjointness(f, args, DISJOINT_CHECK_MAX_VISITS)
     else
@@ -652,10 +662,14 @@ end
 
 # Per-annotation read plan for one derivative: `nodes[1]` is for `f`, `nodes[i + 1]` for
 # `args[i]`. `nothing` means the annotation is not `Const` or the compiled code reads no memory
-# through it.
-struct ConstReadPlan
-    nodes::Vector{Union{Nothing, ConstReadNode}}
+# through it. Keep the plan boxed in the table: on Julia 1.10 reading an inline
+# plan as Union{Nothing, ConstReadPlan} otherwise boxes it afresh on each call.
+mutable struct ConstReadPlan
+    const nodes::Vector{Union{Nothing, ConstReadNode}}
+    const inline_signature::Union{Nothing, DataType}
+    const read_mask::UInt64
 end
+ConstReadPlan(nodes) = ConstReadPlan(nodes, nothing, 0)
 
 # Table of compile-time read plans keyed by `adjoint_ptr`, using the same copy-on-write
 # `@atomic` `Dict` pattern as `NO_DISJOINT_CHECK` (and for the same Julia 1.10.12 GC barrier
@@ -745,6 +759,120 @@ end
         end
     end
     return false
+end
+
+# A read plan is known when compiling the derivative, but the code that calls it is
+# specialized only on the annotation types. Give both the same bounded list of ranges.
+# Each bit selects a Const range to compare on this call. The plan never stores an
+# address from a previous call.
+const INLINE_READ_MAX_FIELDS = 64
+
+# The box itself occupies the same range as in walk_value!, even if unset.
+@inline function plain_range(r::Base.RefValue)
+    start = UInt(pointer_from_objref(r))
+    return start, start + UInt(max(sizeof(typeof(r)), 1))
+end
+
+function inline_read_leaf(@nospecialize(T))
+    isconcretetype(T) || return false
+    plain_array_type(T) && return plain_memory(T)
+    T <: Base.RefValue || return false
+    return !holds_memory(fieldtype(T, 1))
+end
+
+# For an inline immutable, the planner's offsets are relative to the enclosing object.
+# Record plain arrays and scalar boxes at those offsets. Anything else is safe to omit only if the
+# plan has no read there. A non-Const argument must be covered in full.
+function inline_read_leaves!(leaves, ex, @nospecialize(T), offset, budget, allow_omissions)
+    (budget[] -= 1) < 0 && return false
+    if inline_read_leaf(T)
+        push!(leaves, (offset, :(plain_range($ex))))
+    elseif !allow_omissions && isconcretetype(T) && T <: Base.RefValue &&
+            plain_array_type(fieldtype(T, 1)) && plain_memory(fieldtype(T, 1))
+        # A scratch slot can be rebound between calls. Include the box and its
+        # current array when checking the entire argument. A planned Const
+        # read through a box still needs the walk to follow the indirection.
+        (budget[] -= 1) < 0 && return false
+        push!(leaves, (offset, :(plain_range($ex))))
+        push!(leaves, (offset, :(isdefined($ex, 1) ? plain_range(getfield($ex, 1)) : (UInt(0), UInt(0)))))
+    elseif isbitstype(T) && !holds_refs(T)
+        return true
+    elseif inline_struct_field(T)
+        for i in 1:fieldcount(T)
+            FT = fieldtype(T, i)
+            (isghostty(FT) || Core.Compiler.isconstType(FT)) && continue
+            start = length(leaves) + 1
+            inline_read_leaves!(
+                leaves, :(getfield($ex, $i)), FT, offset + Int(fieldoffset(T, i)), budget, allow_omissions,
+            ) || return false
+            for j in start:length(leaves)
+                k, range = leaves[j]
+                leaves[j] = (k, :(isdefined($ex, $i) ? $range : (UInt(0), UInt(0))))
+            end
+        end
+    else
+        return allow_omissions
+    end
+    return true
+end
+
+# Use the same layout for generating comparisons and selecting them. Only a
+# direct leaf or an immutable whose every read pointer is a listed leaf can
+# use this check. A read through a raw pointer, an abstract field or a
+# mutable object with references still takes the walk.
+function inline_read_layout(@nospecialize(types), nodes, all_fields = false)
+    consts = Any[]
+    others = Any[]
+    budget = Ref(INLINE_READ_MAX_FIELDS)
+    mask = UInt64(0)
+    for (i, A) in enumerate(types)
+        T = eltype(A)
+        ex = i == 1 ? :(f.val) : :(getfield(args, $(i - 1)).val)
+        leaves = Tuple{Int, Expr}[]
+        inline_read_leaves!(leaves, ex, T, 0, budget, !all_fields && A <: Const) || return nothing
+        if !(A <: Const)
+            for (_, range) in leaves
+                push!(others, range)
+            end
+            continue
+        end
+        firstbit = length(consts)
+        for (_, range) in leaves
+            bit = UInt64(1) << length(consts)
+            push!(consts, all_fields ? range : :((mask & $bit) != 0 ? $range : (UInt(0), UInt(0))))
+        end
+        nodes === nothing && continue
+        node = nodes[i]
+        node === nothing && continue
+        if inline_read_leaf(T)
+            mask |= UInt64(1) << firstbit
+            continue
+        end
+        inline_struct_field(T) || return nothing
+        (node.all || node.elements !== nothing || has_bits_refs(T)) && return nothing
+        for (k, _) in node.children
+            j = searchsortedfirst(leaves, (k, nothing); by = first)
+            j <= length(leaves) && leaves[j][1] == k || return nothing
+            mask |= UInt64(1) << (firstbit + j - 1)
+        end
+    end
+    # The preliminary check duplicates comparisons in the overlap case.
+    limit = all_fields ? 8 : PLAIN_DISJOINT_INLINE_PAIRS
+    length(consts) * length(others) <= limit || return nothing
+    return (; consts, others, mask)
+end
+
+@generated function inline_planned_disjoint(f::Annotation, args::Tuple, mask::Union{Nothing, UInt64})
+    layout = inline_read_layout((f, args.parameters...), nothing, mask === Nothing)
+    layout === nothing && return false
+    return compare_plain_ranges(layout.consts, layout.others)
+end
+
+function ConstReadPlan(nodes, @nospecialize(TT::Type))
+    layout = inline_read_layout(TT.parameters, nodes)
+    layout === nothing && return ConstReadPlan(nodes)
+    signature = Tuple{TT.parameters[1], Tuple{TT.parameters[2:end]...}}
+    return ConstReadPlan(nodes, signature, layout.mask)
 end
 
 @noinline function walk_args_disjointness(
@@ -1705,6 +1833,17 @@ relied_beside_mixed_activity(mod::LLVM.Module) =
     haskey(LLVM.flags(mod), "enzyme_const_origin_relied") &&
     haskey(LLVM.flags(mod), "enzyme_mixed_activity")
 
+# Marks `mod`'s derivative as right only for calls whose `Const` arguments share no memory
+# with the other arguments (module flag `enzyme_const_origin_relied`), as libEnzyme does when
+# a caching decision of its own relies on that: `_link` then keeps the check `autodiff` makes
+# before each call.
+function record_const_origin_reliance!(mod::LLVM.Module)
+    haskey(LLVM.flags(mod), "enzyme_const_origin_relied") && return nothing
+    LLVM.flags(mod)["enzyme_const_origin_relied", LLVM.API.LLVMModuleFlagBehaviorWarning] =
+        LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
+    return nothing
+end
+
 # `job` without `ConstArgsDisjoint`: the ordinary derivative.
 function without_const_args_disjoint(@nospecialize(job::CompilerJob))
     p = job.config.params
@@ -2328,6 +2467,6 @@ function plan_const_args(
         end
         nodes[i] = compile_read_node(root, counter)
     end
-    return ConstReadPlan(nodes)
+    return ConstReadPlan(nodes, TT)
 end
 

@@ -1,0 +1,2 @@
+summary = "A Reverse derivative compiles when it calls the shared derivative of a @noinline callee with an argument whose arrays Julia passes as a separate array of GC roots, such as a reshaped view or an element of a vector of structs, instead of failing with \"did not have sret when expected\""
+tests = ["test/shared_callee_derivatives.jl"]

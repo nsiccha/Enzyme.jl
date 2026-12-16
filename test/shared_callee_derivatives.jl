@@ -282,6 +282,64 @@ sc_rows_caller(x, p) = sc_rows_total(x, p)
     @test dx == [0.0, 2.0, 3.0, 0.0, 5.0]
 end
 
+# An argument whose arrays Julia passes as a separate array of GC roots (1.12 and later): the
+# element of a vector, an immutable that holds an array. Where the caller is differentiated
+# with a tape, the shadow of that roots array is an object of the heap, and a call takes it
+# through a copy on the stack. The type of the copy is on the parameter of the callee, and the
+# declaration of a shared derivative did not have it: "did not have sret when expected". The
+# last argument gives each function below its own code of `sc_fill_totals!`, which calls the
+# one shared derivative of `sc_column_total`.
+struct ScColumns{A}
+    data::A
+    rows::Int
+end
+@noinline function sc_column_total(c::ScColumns, j)
+    s = 0.0
+    for i in ((j - 1) * c.rows + 1):(j * c.rows)
+        s += c.data[i] * c.data[i]
+    end
+    return s
+end
+@noinline function sc_fill_totals!(out, columns, ::Val)
+    for j in eachindex(out, columns)
+        out[j] += sc_column_total(columns[j], j)
+    end
+    return nothing
+end
+function sc_totals(x, tag::Val)
+    out = zeros(2)
+    sc_fill_totals!(out, [ScColumns(x, 24), ScColumns(x, 24)], tag)
+    return out[1] * out[2]
+end
+sc_roots_shadow_first(x) = sc_totals(x, Val(:first))
+sc_roots_shadow_again(x) = sc_totals(x, Val(:again))
+sc_roots_shadow_plain(x) = sc_totals(x, Val(:plain))
+
+# `sum(W; dims = 1)` over columns of more than 16 rows calls `Base.mapreduce_impl`, which is
+# declared `@noinline`, for each column. With `W` a reshaped view, every derivative of such a
+# sum after the first failed in the same way on Julia 1.12 and 1.13.0.
+sc_matrix(x) = reshape(view(x, 1:48), 24, 2)
+@thrice sc_column_sum(x) = sum(sc_matrix(x); dims = 1)[2]
+@thrice sc_column_sum_vec(x) = vec(sum(sc_matrix(x); dims = 1))[2] * x[1]
+
+@testset "an argument with a separate array of roots: $name" for name in (:sc_roots_shadow, :sc_column_sum, :sc_column_sum_vec)
+    x = [0.3 + 0.1 * sin(i) for i in 1:48]
+    first = reverse_gradient(sc_variant(name, :first), x)
+    compiled = shared_stats()
+    again = reverse_gradient(sc_variant(name, :again), x)
+    after = shared_stats()
+    plain = without_sharing() do
+        reverse_gradient(sc_variant(name, :plain), x)
+    end
+    @test first ≈ central(sc_variant(name, :plain), x) rtol = 1.0e-5
+    @test first ≈ plain rtol = 1.0e-12
+    @test again == first
+    # Where Julia has no such array, `Base.mapreduce_impl` is not always shared.
+    if SHARED && VERSION >= v"1.12"
+        @test after.reused > compiled.reused
+    end
+end
+
 # ---------------------------------------------------------------------------------------------
 # What is not shared computes what it did.
 

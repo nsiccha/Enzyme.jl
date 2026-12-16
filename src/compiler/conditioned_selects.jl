@@ -10,9 +10,9 @@
 # or not the selected input is available at the use (`y::Float64 = c ? sqrt(x) :
 # 0` merges the bits of a call's result with an integer); and a load through a
 # select of two addresses (`c ? ks[i] : xs[i]`). The last two only apply to a
-# number that is demonstrably read as both an integer and a float. Any other PHI
-# is treated as before: only a closed diamond of two blocks, and only where the
-# selected input is available at the use.
+# number that is demonstrably read as both an integer and a float. A pointer
+# PHI can also join two layouts when it chooses between a stack slot and a box.
+# For pointers the selected input must always be available at the use.
 
 function select_condition_expression(@nospecialize(value::LLVM.Value))
     return value isa LLVM.ICmpInst || value isa LLVM.TruncInst ||
@@ -220,9 +220,7 @@ function payload_write(@nospecialize(value::LLVM.Value), depth::Int)
 end
 
 # Whether `value`, a PHI or a load, is the payload of a union of numbers: an
-# integer or a float that also holds, or is also read as, the other class. Only
-# such a value has two layouts for type analysis to confuse, so only it is given
-# more than the closed diamond below.
+# integer or a float that also holds, or is also read as, the other class.
 function number_payload(@nospecialize(value::LLVM.Instruction))
     ty = value.value_type
     ty isa LLVM.IntegerType || ty isa LLVM.FloatingPointType || return false
@@ -233,6 +231,24 @@ function number_payload(@nospecialize(value::LLVM.Instruction))
         end
     end
     return false
+end
+
+# Julia can keep an unboxed union member on the stack and the other in a box.
+# Type and bounds checks can give the box several paths to the merge. Look
+# for a single edge carrying a stack slot before doing the branch proof.
+function stack_union_payload(phi::LLVM.PHIInst)
+    phi.value_type isa LLVM.PointerType || return false
+    stack = false
+    for input in phi.operands
+        source = pointer_cast_source(input)
+        if source isa LLVM.AllocaInst
+            stack && return false
+            stack = true
+        elseif !(source isa LLVM.CallInst)
+            return false
+        end
+    end
+    return stack
 end
 
 # The conditional branch of a closed diamond: its two successors are the only
@@ -326,10 +342,10 @@ end
 # even when calls or stores prevent LLVM from folding the branch itself. No
 # loop-carried or unrelated edge is admitted.
 #
-# Every PHI of a closed diamond is recorded. The payload of a union of numbers
-# (`number_payload`) is also recorded where every predecessor of its merge lies
-# behind one edge of the same conditional branch, with at least one predecessor
-# on each edge: a branch that jumps to the merge on one side (`y = c ? f(x) : 0`
+# Every PHI of a closed diamond is recorded. For the two union layouts above,
+# also accept a merge where every predecessor lies behind one edge of the
+# same conditional branch, with at least one predecessor on each edge:
+# a branch that jumps to the merge on one side (`y = c ? f(x) : 0`
 # with a constant arm), or an arm that reaches the merge from several of its own
 # blocks. A path that took the other edge has to pass the branch again before it
 # can arrive through an arm's predecessor, because it has to enter the arm first,
@@ -354,12 +370,16 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
         end
         return
     end
+    2 <= length(preds) <= length(edges) || return
     payloads = false
     for phi in merge.instructions
         phi isa LLVM.PHIInst || break
-        payloads |= number_payload(phi)
+        if number_payload(phi) || stack_union_payload(phi)
+            payloads = true
+            break
+        end
     end
-    payloads && 2 <= length(preds) <= length(edges) && allunique(preds) || return
+    payloads && allunique(preds) || return
     for index in 1:length(preds)
         isempty(conditioned_arm_edges!(edges[index], preds[index], merge, predecessors, tree)) && return
     end
@@ -378,7 +398,10 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
         condition = LLVM.Value(LLVM.API.LLVMGetCondition(branch))
         for phi in merge.instructions
             phi isa LLVM.PHIInst || break
-            number_payload(phi) && (phis[phi] = (condition, preds, sides, true))
+            number = number_payload(phi)
+            if number || stack_union_payload(phi)
+                phis[phi] = (condition, preds, sides, number)
+            end
         end
         return
     end

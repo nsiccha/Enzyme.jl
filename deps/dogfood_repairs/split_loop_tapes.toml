@@ -1,0 +1,3 @@
+summary = "Where a call in a loop is differentiated in split mode, the augmented pass tapes a loop's running flag, minimum or search position once for each entry of the loop instead of in every iteration, and LLVM can tell the tape from the program's arrays, so loops in both passes are vectorized"
+libenzyme_build = "c9b69caf61dd185fcea4c453192e9f25904397d9"
+tests = ["test/split_loop_tape.jl"]

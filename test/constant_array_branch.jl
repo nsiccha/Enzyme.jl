@@ -82,6 +82,79 @@ branch_return(x, e) = e ? zeros(length(x)) : x .* 2.0
     end
 end
 
+# The zero-filled shadow of the fresh array is made from it at run time. Where only its
+# data pointer is read (Julia 1.13 with default bounds checks), optimization removes the
+# store of its Memory's length, which that shadow reads: it had a length left over from
+# earlier memory, so Forward summed what followed it, silently.
+@testset "Branch selecting a fresh constant array of any length" begin
+    for n in (3, 7, 40)
+        x0 = collect(1.0:n)
+        for f in (branch_zeros, branch_ones, branch_fill, branch_undef, branch_matrix, branch_complex)
+            @test autodiff(Forward, f, Duplicated(copy(x0), ones(n)), Const(true))[1] == 0.0
+            bres = autodiff(Forward, f, BatchDuplicated(copy(x0), (ones(n), x0)), Const(true))[1]
+            @test bres[1] == 0.0
+            @test bres[2] == 0.0
+            dx = zero(x0)
+            autodiff(Reverse, f, Active, Duplicated(copy(x0), dx), Const(true))
+            @test dx == zero(x0)
+        end
+        @test autodiff(Forward, branch_then_add, Duplicated(copy(x0), ones(n)), Const(true))[1] ≈
+            2 * sum(x0)
+    end
+end
+
+# A batched derivative holds one shadow per lane. Where every lane is a constant, such as
+# the empty Memory that an empty matrix has, that shadow is an LLVM constant which nothing
+# uses until the merge is complete. Making the zero-filled shadow of the next operand links
+# a helper, and a link destroys unused constants: libEnzyme then read freed memory and
+# crashed while compiling. Here the constant is one edge of a phi.
+@testset "Batched branch selecting an empty or a fresh constant matrix" begin
+    for n in (3, 7), e in (true, false)
+        x0 = collect(1.0:n)
+        lane = e ? 0.0 : 2 * sum(x0)
+        bres = autodiff(Forward, branch_matrix, BatchDuplicated(copy(x0), (ones(n), x0)), Const(e))[1]
+        @test bres[1] ≈ lane * n
+        @test bres[2] ≈ lane * sum(x0)
+        dxs = (zeros(n), zeros(n))
+        autodiff(Reverse, branch_matrix, Active, BatchDuplicated(copy(x0), dxs), Const(e))
+        @test dxs[1] ≈ fill(lane, n)
+        @test dxs[2] ≈ fill(lane, n)
+    end
+end
+
+# The same with the constant as one arm of a select whose other arm is such a phi.
+@static if VERSION >= v"1.11-"
+    const EMPTY_MEMORY = Memory{Float64}(undef, 0)
+    function select_memory(x, e, empty)
+        merged = e ? zeros(length(x)) : x .* 2.0
+        mem = ifelse(empty, EMPTY_MEMORY, merged.ref.mem)
+        s = 0.0
+        for i in eachindex(mem)
+            s += mem[i]
+        end
+        return s
+    end
+
+    @testset "Batched select of an empty Memory against a merged one" begin
+        n = 7
+        x0 = collect(1.0:n)
+        for e in (true, false), empty in (true, false)
+            lane = e || empty ? 0.0 : 2.0
+            bres = autodiff(
+                Forward, select_memory, BatchDuplicated(copy(x0), (ones(n), x0)), Const(e), Const(empty)
+            )[1]
+            @test bres[1] ≈ lane * n
+            @test bres[2] ≈ lane * sum(x0)
+            dxs = (zeros(n), zeros(n))
+            autodiff(
+                Reverse, select_memory, Active, BatchDuplicated(copy(x0), dxs), Const(e), Const(empty)
+            )
+            @test dxs[1] ≈ fill(lane, n)
+            @test dxs[2] ≈ fill(lane, n)
+        end
+    end
+end
+
 # A loop carry starts as a fresh constant array and is replaced by an active value
 # on each step, so the loop-exit phi meets both.
 function carry_loop(x, k)

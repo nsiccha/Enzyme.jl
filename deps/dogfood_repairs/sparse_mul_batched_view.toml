@@ -1,0 +1,2 @@
+summary = "Reverse of mul! on a sparse column view with both factors differentiated shares the primal matrix across all BatchDuplicated directions, even when there are more directions than matrix entries"
+tests = ["test/rules/internal_rules/sparsearrays_rules.jl"]

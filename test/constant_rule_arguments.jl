@@ -1,5 +1,72 @@
 using Enzyme, EnzymeCore, LinearAlgebra, SparseArrays, Test
 using EnzymeCore.EnzymeRules
+import LLVM
+
+@testset "Custom rule reads select field classes by location" begin
+    LLVM.Context() do ctx
+        ptr = LLVM.supports_typed_pointers(ctx) ? "i8*" : "ptr"
+        mod = parse(LLVM.Module, "declare void @rule($ptr, $ptr, $ptr)")
+        f = mod.functions["rule"]
+        a, b, c = f.parameters
+        cf = Enzyme.Compiler.ConstantFields(f, Set{LLVM.Value}())
+        for field in ((a, 16), (b, 0), (a, 0), (a, 8), (b, 8))
+            cf.field_parent[field] = field
+        end
+        Enzyme.Compiler.constant_field_union!(cf, (a, 16), (b, 0))
+        offsets = Enzyme.Compiler.rule_field_offsets(cf)
+        regions = Tuple{LLVM.Value, Int, Int}[]
+        for reads in (
+                (), ((a, 8, 8),), ((c, 0, 8),), ((a, 1, 8),), ((a, 17, 24),),
+                ((a, 0, 8), (a, 8, 16)), ((a, 0, 15), (a, 7, 17)),
+                ((b, 0, 8),), ((a, 16, 24), (b, 0, 16)),
+            )
+            append!(empty!(regions), reads)
+            # Compare with the original scan, including aliases across roots.
+            expected = Set{Enzyme.Compiler.ConstantField}()
+            for field in keys(cf.field_parent), (root, lo, hi) in regions
+                if field[1] == root && lo <= field[2] < hi
+                    push!(expected, Enzyme.Compiler.constant_field_find(cf, field))
+                end
+            end
+            @test Enzyme.Compiler.rule_region_classes(cf, offsets, regions) == expected
+        end
+    end
+end
+
+@testset "Adjacent and overlapping custom rule arguments" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        obj = typed ? "{} addrspace(10)*" : "ptr addrspace(10)"
+        slot = typed ? "$obj*" : "ptr"
+        ty = UInt(pointer_from_objref(Tuple{Vector{Float64}}))
+        attrs = "nocapture readonly \"enzymejl_parmtype\"=\"$ty\""
+        for width in (8, 16)
+            # The first argument reads the constant field. When the second
+            # read also spans the active field, both must keep their shadows.
+            mod = parse(
+                LLVM.Module, """
+                declare void @rule($slot $attrs "enzyme_pointee_size"="8",
+                                   $slot $attrs "enzyme_pointee_size"="$width") "enzyme_math"="enzyme_custom"
+                define void @caller($obj %data, $obj %active) {
+                  %a = alloca $obj, i64 2
+                  %b = getelementptr $obj, $slot %a, i64 1
+                  store $obj %data, $slot %a
+                  store $obj %active, $slot %b
+                  call void @rule($slot %a, $slot $(width == 8 ? "%b" : "%a"))
+                  ret void
+                }
+                """
+            )
+            f = mod.functions["caller"]
+            acts = Enzyme.API.CDIFFE_TYPE[Enzyme.API.DFT_CONSTANT, Enzyme.API.DFT_DUP_ARG]
+            Enzyme.Compiler.mark_constant_fields!(mod, f, acts)
+            LLVM.verify(mod)
+            call = only(i for i in only(f.blocks).instructions if i isa LLVM.CallInst)
+            @test Enzyme.Compiler.constant_rule_argument(call, 1) == (width == 8)
+            @test !Enzyme.Compiler.constant_rule_argument(call, 2)
+        end
+    end
+end
 
 # A custom rule that takes an immutable holding arrays, such as Enzyme's own rule for
 # `mul!(C, A::SparseMatrixCSC, B)`, receives it by reference. When that immutable sits

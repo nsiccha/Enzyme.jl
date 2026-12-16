@@ -1,0 +1,2 @@
+summary = "Reverse keeps a fresh Memory rooted when a phi joins its inline data address and a load of its data pointer"
+tests = ["test/inline_memory_phi.jl"]
