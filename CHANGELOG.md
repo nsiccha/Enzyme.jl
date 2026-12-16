@@ -15,7 +15,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   field and requires the same constant on every return path; it retains activity
   for unknown fields and does not use replaceable function definitions.
   `Enzyme.has_dogfood_repair(:constant_return_fields)` reports this repair.
-  libEnzyme build `8f6c41e4` is `dc3b7ec8` plus the constant returned-field analysis.
+  libEnzyme build `3f8006c8` is `126d4f11` plus the constant returned-field analysis.
 - Reverse can differentiate a select (`ifelse`, or a branch LLVM turns into one) or a
   floating-point conversion of the result of a call whose reverse pass needs a tape, such
   as a call that overwrites an array it read, when code that can throw lies between the
