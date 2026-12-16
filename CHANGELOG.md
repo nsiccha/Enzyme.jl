@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through Base's pairwise `cumsum!` now avoids allocating a tape at
+  every recursive call. In split mode, libEnzyme checks whether the reverse
+  pass of the called function needs the original value of a floating-point
+  argument. It can omit a running sum that the function only adds to its
+  output. It keeps values needed for operations such as squaring the sum.
+  Shared derivatives must agree on which arguments they can omit. libEnzyme
+  build `5e01a16f` is `32c7df5a` plus this repair. Check
+  `Enzyme.has_dogfood_repair(:ignored_call_primals)` and see
+  `test/ignored_call_primals.jl`.
+
 - Static Reverse recognizes a constant field returned alongside active data in a
   container. A factory called with a literal zero length can return that length
   through branches without making its integer arithmetic active, even when an

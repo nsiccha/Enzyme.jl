@@ -1,0 +1,3 @@
+summary = "Split reverse mode omits floating-point arguments that the reverse pass never reads, eliminating the per-call tape in Base's pairwise cumsum!"
+libenzyme_build = "5e01a16fa7d4ccce95b0e9f0242ec82b06a720cc"
+tests = ["test/ignored_call_primals.jl"]
