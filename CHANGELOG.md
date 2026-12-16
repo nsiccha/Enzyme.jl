@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse through `fill!(m, 0.0)` of a matrix read from a slot whose type
+  is a union, such as `Union{Nothing, Matrix{Float64}}` or `Union{Vector{Float64},
+  Matrix{Float64}}`, no longer stops with `EnzymeNoTypeError` ("Cannot deduce type of
+  memset"). Julia splits the code on the value's type and reads the matrix's data pointer
+  in the matrix arm. Since libEnzyme `9d03586d` (`boxed_union_layouts`), type analysis
+  gave such an arm no layout of the value at all. An arm now receives the layout declared
+  where the value is defined, and all that is known of the value when no other arm uses
+  its memory, as for a `nothing` arm. What an arm finds still stays in that arm, so a
+  `Union{SubArray, Vector}` keeps its repair. Builds before `9d03586d` and Julia 1.12 and
+  1.13 were not affected. libEnzyme build `c599e260` is `e3ff0a6d` plus this repair.
+  `Enzyme.has_dogfood_repair(:dispatch_object_layout)` reports it; the tests are in
+  `test/dispatch_object_layout.jl`.
+
 - Reverse can differentiate a sum over a freshly allocated array when
   Julia computes its inline data address on one branch and loads it on
   another. Enzyme used to raise a pointer rooting error where the branches
