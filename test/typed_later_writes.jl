@@ -178,6 +178,9 @@ function tlw_setup()
     return X, consts, caches, dcaches, u
 end
 
+# Measured with the pool of Reverse caches off (repairs `tape_pool` and `thread_tape_pool`):
+# it would give the gradient blocks an earlier gradient freed, which glibc still counts as
+# live, so what the derivative allocates would not show.
 # The gradient of f at u, on fresh copies of the data each time (some of the
 # functions above change it), and the native bytes live in its reverse pass.
 function tlw_gradient(f)
@@ -185,9 +188,14 @@ function tlw_gradient(f)
     du = zero(u)
     # Free earlier calls' data now, so no collection during this call does.
     GC.gc()
+    pool = Enzyme.Compiler.tape_pool_limit!(0)
     before = TLW_MALLINFO2[] == C_NULL ? 0 : tlw_live_bytes()
-    autodiff(Reverse, f, Active, Duplicated(u, du), Const(consts), Duplicated(caches, dcaches))
-    return du, TLW_LIVE_IN_REVERSE[] - before
+    try
+        autodiff(Reverse, f, Active, Duplicated(u, du), Const(consts), Duplicated(caches, dcaches))
+        return du, TLW_LIVE_IN_REVERSE[] - before
+    finally
+        Enzyme.Compiler.tape_pool_limit!(pool)
+    end
 end
 
 @testset "Later pointer stores keep BLAS inputs uncopied" begin

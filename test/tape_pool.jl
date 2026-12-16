@@ -1,56 +1,108 @@
 using Enzyme, LinearAlgebra, Libdl, Test
 using Enzyme: EnzymeRules
 
-# A Reverse cache of at least 8 MiB that a derivative frees goes to a pool, and
-# the next derivative that needs a cache of a fitting size takes it back instead
-# of new pages from the kernel (repair `tape_pool`). Here the cache is the copy a
-# BLAS rule makes of a matrix that an integer store after the product may
-# overwrite.
+# Every block a Reverse derivative frees goes to a pool, and the next derivative that needs a
+# cache of a fitting size takes it back instead of calling `malloc`. A block of at least 8 MiB
+# goes to a part all threads share (repair `tape_pool`): here the copy a BLAS rule makes of a
+# matrix that an integer store after the product may overwrite. A smaller block goes to the
+# running thread's part, in a list for its size class (repair `thread_tape_pool`): here the
+# buffers of a triangular loop nest, which double while the forward sweep fills them.
 
 const TP = Enzyme.Compiler
 
-@testset "The pool of large Reverse caches" begin
+@testset "The pool of Reverse caches in native memory" begin
     if !TP.tape_pool_supported()
         @test_skip TP.tape_pool_supported()
     else
         previous = TP.tape_pool_limit!(0)
         @test previous > 0
         @test TP.tape_pool_stats().blocks == 0
+        # Turned off, the pool keeps nothing.
+        TP.tape_pool_free(TP.tape_pool_malloc(UInt(4096)))
+        @test TP.tape_pool_stats() == (; blocks = 0, bytes = 0, limit = 0)
         TP.tape_pool_limit!(64 << 20)
         big = UInt(20 << 20)
         p = TP.tape_pool_malloc(big)
         @test p != C_NULL
         TP.tape_pool_free(p)
         @test TP.tape_pool_stats().blocks == 1
-        # A fitting request takes the pooled block back.
+        # A fitting request takes the shared block back.
         q = TP.tape_pool_malloc(big - 4096)
         @test q == p
         @test TP.tape_pool_stats().blocks == 0
-        # A request much smaller than any pooled block does not take it.
+        # A request much smaller than any shared block does not take it.
         TP.tape_pool_free(q)
         r = TP.tape_pool_malloc(UInt(9 << 20))
         @test r != q
         @test TP.tape_pool_stats().blocks == 1
         TP.tape_pool_free(r)
         @test TP.tape_pool_stats().blocks == 2
-        # Small blocks are freed, not pooled.
-        s = TP.tape_pool_malloc(UInt(4096))
+        # A smaller block goes to this thread's part, at the size of its class, and a request of
+        # that class takes it back.
+        s = TP.tape_pool_malloc(UInt(4000))
+        @test TP.tape_block_size(s) >= 4096
         TP.tape_pool_free(s)
-        @test TP.tape_pool_stats().blocks == 2
-        # The limit holds: the oldest blocks go to make room.
+        @test TP.tape_pool_stats().blocks == 3
+        @test TP.tape_pool_malloc(UInt(3900)) == s
+        TP.tape_pool_free(s)
+        # A request takes a block of up to four classes above its own (twice its size), not more.
+        @test TP.tape_pool_malloc(UInt(2048)) == s
+        TP.tape_pool_free(s)
+        t = TP.tape_pool_malloc(UInt(1024))
+        @test t != s
+        TP.tape_pool_free(t)
+        @test TP.tape_pool_stats().blocks == 4
+        # The limit holds the shared blocks, the oldest going to make room.
         blocks = [TP.tape_pool_malloc(UInt(20 << 20)) for _ in 1:4]
         foreach(TP.tape_pool_free, blocks)
         stats = TP.tape_pool_stats()
         @test stats.bytes <= 64 << 20
-        @test stats.blocks <= 3
+        @test stats.blocks <= 5
         # A block larger than the limit is freed.
         TP.tape_pool_free(TP.tape_pool_malloc(UInt(80 << 20)))
         @test TP.tape_pool_stats().bytes <= 64 << 20
+        # The limit holds the threads' parts as well: the blocks of other classes go first.
+        TP.tape_pool_limit!(1 << 20)
+        @test TP.tape_pool_stats().bytes <= 1 << 20
+        blocks = [TP.tape_pool_malloc(UInt(64 << 10)) for _ in 1:32]
+        foreach(TP.tape_pool_free, blocks)
+        stats = TP.tape_pool_stats()
+        @test stats.bytes <= 1 << 20
+        @test stats.blocks >= 8
         TP.tape_pool_free(C_NULL)
         TP.tape_pool_limit!(0)
         @test TP.tape_pool_stats() == (; blocks = 0, bytes = 0, limit = 0)
         TP.tape_pool_limit!(previous)
         @test_throws ArgumentError TP.tape_pool_limit!(-1)
+    end
+end
+
+# Its size classes: a request takes a class at least its size, a freed block goes to a class at
+# most its size, and a block of a class's size from this C library returns to that class.
+@testset "The size classes of the threads' parts" begin
+    sizes = [TP.tape_class_size(c) for c in 1:TP.TAPE_POOL_CLASSES]
+    @test sizes[1] == 16
+    @test sizes[end] < TP.TAPE_POOL_SHARED_BYTES <= 2 * sizes[end]
+    @test all(>=(16), diff(Int.(sizes)))
+    requests = UInt[0:5000; sizes; sizes .- 1; sizes .+ 1; [UInt(k) << 16 + 7 for k in 1:100]]
+    @test all(requests) do n
+        n > sizes[end] && return true
+        c = TP.tape_class_above(n)
+        return TP.tape_class_size(c) >= n && (c == 1 || TP.tape_class_size(c - 1) < n)
+    end
+    @test all([UInt(16):UInt(5000); sizes; sizes .+ 1; [UInt(k) << 16 + 7 for k in 1:100]]) do n
+        n >= TP.TAPE_POOL_SHARED_BYTES && return true
+        c = TP.tape_class_below(n)
+        return TP.tape_class_size(c) <= n && (c == TP.TAPE_POOL_CLASSES || TP.tape_class_size(c + 1) > n)
+    end
+    if TP.tape_pool_supported()
+        returns = map(1:TP.TAPE_POOL_CLASSES) do c
+            p = Libc.malloc(TP.tape_class_size(c))
+            back = TP.tape_class_below(TP.tape_block_size(p))
+            Libc.free(p)
+            return c <= back <= c + TP.TAPE_POOL_CLASS_REACH
+        end
+        @test all(returns)
     end
 end
 
@@ -81,6 +133,8 @@ end
             # A size above the values that `jl_box_uint64` caches, so boxing would show.
             @test tpe_pair_bytes(Csize_t(20 << 20)) == 0
             @test TP.tape_pool_stats().blocks == 1
+            @test tpe_pair_bytes(Csize_t(4096)) == 0
+            @test TP.tape_pool_stats().blocks == 2
         finally
             TP.tape_pool_limit!(previous)
         end
@@ -193,4 +247,92 @@ end
     @test !isempty(findings)
     @test any(f -> f.kind === :native_allocation && f.callee == "malloc", findings)
     @test !any(f -> occursin("enzyme_tape", f.callee), findings)
+end
+
+# A triangular loop nest, as in a Cholesky factorization: its inner loops run for a number of
+# iterations that changes with the outer one, so their caches are packed ragged caches, which
+# double while the forward sweep fills them, each below 8 MiB. `P` and `L` belong to the
+# caller, so the gradient allocates nothing else.
+function tpr_chol!(L, P, H, K)
+    for h in 1:H
+        o = (h - 1) * K * K
+        for j in 1:K
+            s = P[o + (j - 1) * K + j]
+            for k in 1:(j - 1)
+                s -= L[o + (k - 1) * K + j] * L[o + (k - 1) * K + j]
+            end
+            d = sqrt(s)
+            L[o + (j - 1) * K + j] = d
+            for i in (j + 1):K
+                t = P[o + (j - 1) * K + i]
+                for k in 1:(j - 1)
+                    t -= L[o + (k - 1) * K + i] * L[o + (k - 1) * K + j]
+                end
+                L[o + (j - 1) * K + i] = t / d
+            end
+        end
+    end
+    return L
+end
+
+function tpr_logdet(P, L, H, K)
+    tpr_chol!(L, P, H, K)
+    s = 0.0
+    for h in 1:H, j in 1:K
+        s += log(L[(h - 1) * K * K + (j - 1) * K + j])
+    end
+    return s
+end
+
+const TPR_H, TPR_K = 6, 23
+
+function tpr_matrices()
+    P = zeros(TPR_H * TPR_K * TPR_K)
+    for h in 1:TPR_H, j in 1:TPR_K, i in 1:TPR_K
+        P[(h - 1) * TPR_K * TPR_K + (j - 1) * TPR_K + i] = i == j ? TPR_K + 1.0 + h / 7 : 0.3 / (1 + abs(i - j) + h)
+    end
+    return P
+end
+
+function tpr_gradient!(dP, dL, P, L)
+    fill!(dP, 0.0)
+    fill!(dL, 0.0)
+    autodiff(Reverse, tpr_logdet, Active, Duplicated(P, dP), Duplicated(L, dL), Const(TPR_H), Const(TPR_K))
+    return dP
+end
+
+@testset "A repeated gradient takes its growing caches from the pool" begin
+    P = tpr_matrices()
+    L, dP, dL = zero(P), zero(P), zero(P)
+    previous = TP.tape_pool_limit!(0)
+    try
+        expected = copy(tpr_gradient!(dP, dL, P, L))
+        TP.tape_pool_limit!(previous)
+        if TP.tape_pool_supported()
+            tpr_gradient!(dP, dL, P, L)
+            tpr_gradient!(dP, dL, P, L)
+            before = TP.tape_pool_stats()
+            @test before.blocks > 0
+            # Every block the gradient frees comes back, and a block it took from `malloc`
+            # would be one more: the pool holds the same after the gradient, so it took every
+            # cache from the pool.
+            @test reinterpret(UInt64, tpr_gradient!(dP, dL, P, L)) == reinterpret(UInt64, expected)
+            @test TP.tape_pool_stats() == before
+        end
+        # On every thread the same gradient, each taking its caches from its own part.
+        n = Threads.nthreads()
+        results = [zero(P) for _ in 1:n]
+        Threads.@threads :static for i in 1:n
+            for _ in 1:3
+                tpr_gradient!(results[i], zero(P), P, zero(P))
+            end
+        end
+        @test all(r -> reinterpret(UInt64, r) == reinterpret(UInt64, expected), results)
+        if TP.tape_pool_supported() && n > 1
+            held = [shard.count for shard in TP.tape_pool.shards]
+            @test count(>(0), held) >= min(n, length(held))
+        end
+    finally
+        TP.tape_pool_limit!(previous)
+    end
 end

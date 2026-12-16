@@ -65,6 +65,7 @@ end
 @setup_workload begin
     precompile(Compiler.tape_pool_malloc, (Csize_t,))
     precompile(Compiler.tape_pool_free, (Ptr{Cvoid},))
+    precompile(Compiler.reset_tape_pool!, ())
     precompile(Compiler.tracked_tape_take, (Any,))
     precompile(Compiler.tracked_tape_give, (Any,))
     precompile(Compiler.reset_tracked_tape_pool!, ())

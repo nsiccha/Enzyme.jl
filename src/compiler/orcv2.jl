@@ -168,10 +168,10 @@ function dylib()
     end
 end
 
-# The C entry points of the pool of large Reverse caches (repair `tape_pool`) and of the pool of
-# Reverse caches of Julia references (repair `tracked_tape_pool`): `@cfunction`s of
-# `tape_pool_malloc`, `tape_pool_free`, `tracked_tape_take` and `tracked_tape_give`, which
-# derivatives call by name.
+# The C entry points of the pool of Reverse caches in native memory (repairs `tape_pool` and
+# `thread_tape_pool`) and of the pool of Reverse caches of Julia references (repair
+# `tracked_tape_pool`): `@cfunction`s of `tape_pool_malloc`, `tape_pool_free`,
+# `tracked_tape_take` and `tracked_tape_give`, which derivatives call by name.
 #
 # Before Julia 1.12, a `@cfunction` compiled into a package image or a system image calls its
 # target through `jl_apply_generic`, boxing each argument and result that is not a Julia
@@ -227,6 +227,7 @@ function __init__()
     pairs = Pair{LLVMSymbol, Ptr{Cvoid}}[]
     # The pools of Reverse caches, which derivatives call by name.
     malloc_ptr, free_ptr, take_ptr, give_ptr = tape_pool_entry_points()
+    Compiler.reset_tape_pool!()
     if Compiler.tape_pool_supported()
         push!(pairs, mangle(lljit, "enzyme_tape_pool_malloc") => malloc_ptr)
         push!(pairs, mangle(lljit, "enzyme_tape_pool_free") => free_ptr)

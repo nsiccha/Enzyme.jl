@@ -240,41 +240,6 @@ end
     return room
 end
 
-# Give back what the quotas of the threads leave unused.
-function trim_tracked_tape_quotas!(pool::TrackedTapePool)
-    for shard in pool.shards
-        lock(shard.locks[1])
-        unused = shard.quota - shard.bytes
-        shard.quota = shard.bytes
-        unlock(shard.locks[1])
-        @atomic pool.reserved -= unused
-    end
-    return nothing
-end
-
-# Set aside at least `bytes` of the pool's limit for one thread, and return how many, or 0 if
-# that many are not left.
-function reserve_tracked_tape_bytes!(pool::TrackedTapePool, bytes::Int)::Int
-    trimmed = false
-    while true
-        limit = @atomic pool.limit
-        bytes <= limit || return 0
-        reserved = @atomic pool.reserved
-        # More than it needs now, so that a thread seldom asks.
-        room = max(bytes, limit ÷ (4 * length(pool.shards)))
-        reserved + room <= limit || (room = bytes)
-        if reserved + room <= limit
-            (@atomicreplace pool.reserved reserved => reserved + room).success && return room
-        elseif trimmed
-            return 0
-        else
-            trim_tracked_tape_quotas!(pool)
-            trimmed = true
-        end
-    end
-    return 0
-end
-
 # Make room in `shard` for one more cache, or return `false` if the pool is full.
 @noinline function make_tracked_tape_room!(pool::TrackedTapePool, shard::TrackedTapeShard, kind::TrackedTapeKind)::Bool
     lock(shard.locks[1])
@@ -284,7 +249,7 @@ end
     unlock(shard.locks[1])
     full && return false
     if lacking > 0
-        room = reserve_tracked_tape_bytes!(pool, lacking)
+        room = reserve_pool_bytes!(pool, lacking)
         room == 0 && return false
         lock(shard.locks[1])
         shard.quota += room
@@ -397,7 +362,7 @@ function tracked_tape_pool_limit!(bytes::Integer)
             unlock(shard.locks[1])
         end
     end
-    trim_tracked_tape_quotas!(pool)
+    trim_pool_quotas!(pool)
     return previous
 end
 

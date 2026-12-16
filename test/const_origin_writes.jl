@@ -148,6 +148,9 @@ function cow_setup()
     return X, u
 end
 
+# Measured with the pool of Reverse caches off (repairs `tape_pool` and `thread_tape_pool`):
+# it would give the gradient blocks an earlier gradient freed, which glibc still counts as
+# live, so what the derivative allocates would not show.
 # The gradient of f at u on fresh data, and the native bytes live in its reverse
 # pass beyond those before it. `extra` goes into the Const tuple after the matrix.
 function cow_gradient(f, mode = Reverse; extra = ())
@@ -163,9 +166,14 @@ function cow_gradient(f, mode = Reverse; extra = ())
         y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
     end
     GC.gc()
+    pool = Enzyme.Compiler.tape_pool_limit!(0)
     before = COW_MALLINFO2[] == C_NULL ? 0 : cow_live_bytes()
-    autodiff(mode, f, Active, Duplicated(u, du), Const(X), Duplicated(y, dy), Duplicated(z, dz), Const(consts))
-    return du, COW_LIVE_IN_REVERSE[] - before
+    try
+        autodiff(mode, f, Active, Duplicated(u, du), Const(X), Duplicated(y, dy), Duplicated(z, dz), Const(consts))
+        return du, COW_LIVE_IN_REVERSE[] - before
+    finally
+        Enzyme.Compiler.tape_pool_limit!(pool)
+    end
 end
 
 # The gradient of sum(abs2, X * u) with respect to u.
@@ -527,9 +535,14 @@ function cow_mixed_gradient(f, flag)
     du = zero(u)
     y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
     GC.gc()
+    pool = Enzyme.Compiler.tape_pool_limit!(0)
     before = COW_MALLINFO2[] == C_NULL ? 0 : cow_live_bytes()
-    autodiff(Reverse, f, Active, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(flag))
-    return du, COW_LIVE_IN_REVERSE[] - before
+    try
+        autodiff(Reverse, f, Active, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(h), Const(flag))
+        return du, COW_LIVE_IN_REVERSE[] - before
+    finally
+        Enzyme.Compiler.tape_pool_limit!(pool)
+    end
 end
 
 @testset "Mixed-activity sites that write nothing into Const memory keep it uncopied" begin
@@ -1070,9 +1083,14 @@ end
 
 function cow_run_live(f, args...)
     GC.gc()
+    pool = Enzyme.Compiler.tape_pool_limit!(0)
     before = COW_MALLINFO2[] == C_NULL ? 0 : cow_live_bytes()
-    autodiff(Reverse, Const(f), Active, args...)
-    return COW_LIVE_IN_REVERSE[] - before
+    try
+        autodiff(Reverse, Const(f), Active, args...)
+        return COW_LIVE_IN_REVERSE[] - before
+    finally
+        Enzyme.Compiler.tape_pool_limit!(pool)
+    end
 end
 
 @testset "Compile-time Const read plan skips unread memory and catches read aliases" begin
@@ -1266,9 +1284,14 @@ function cow_alias_gradient()
     z = (Ref(vec(X)),)
     dz = (Ref(zeros(COW_N * COW_D)),)
     GC.gc()
+    pool = Enzyme.Compiler.tape_pool_limit!(0)
     before = COW_MALLINFO2[] == C_NULL ? 0 : cow_live_bytes()
-    autodiff(Reverse, Const(cow_slots), Active, Duplicated(u, du), Const(nothing), Duplicated(y, dy), Duplicated(z, dz), Const((X, vec(X))))
-    return du, COW_LIVE_IN_REVERSE[] - before
+    try
+        autodiff(Reverse, Const(cow_slots), Active, Duplicated(u, du), Const(nothing), Duplicated(y, dy), Duplicated(z, dz), Const((X, vec(X))))
+        return du, COW_LIVE_IN_REVERSE[] - before
+    finally
+        Enzyme.Compiler.tape_pool_limit!(pool)
+    end
 end
 
 @testset "An aliasing call of a shape that is not copied otherwise" begin
