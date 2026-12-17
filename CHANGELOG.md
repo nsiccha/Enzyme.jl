@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse no longer caches what earlier calls read when a later call fills a
+  new array and factors blocks of it in place, as
+  `LAPACK.potrf!('L', reshape(view(L, r), K, K))` does. libEnzyme proves that a call writes
+  only memory it allocated by following the pointers it writes through. It followed one load
+  from an argument, but a view passed by reference needs two: the view's parent array, then
+  the array's data pointer. It also gave up when an earlier call had filled the array and
+  returned it. Either one made the whole later call count as a write to unknown memory.
+  libEnzyme now follows up to four loads, also through a stack slot that holds the view, and
+  accepts an earlier call that writes only the new array's elements. For 57 blocks of size
+  40×40 after a stage that sums over a data-dependent range, a gradient caches 1.38 MB
+  instead of 1.78 MB; the gradients are bitwise identical. Values read from an array before
+  a later call factors that same array are still cached, and so are the inputs of the
+  function that fills the blocks when one function calls both.
+  Repair `owned_view_writes`; the tests are in `test/lapack_view_owned_writes.jl`.
+
+  libEnzyme build `d4ea6e59` adds this repair to `cc7c8a45`.
+
 - On Julia 1.13, a gradient compiled while a package precompiles no longer uses
   instructions the machine does not offer. A virtual machine can report a CPU that has
   AVX-512, such as `znver4` or `sapphirerapids`, and hide AVX-512. LLVM switches on every

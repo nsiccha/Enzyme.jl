@@ -1,0 +1,3 @@
+summary = "Julia 1.10 Reverse no longer caches what earlier calls read when a later call only writes a new array through a view passed by reference, such as LAPACK.potrf! on a reshaped view"
+libenzyme_build = "d4ea6e59b40417011250234a27fd68644068cac3"
+tests = ["test/lapack_view_owned_writes.jl"]
