@@ -1712,6 +1712,12 @@ function parallel_work_in(mod::LLVM.Module)
     return nothing
 end
 
+# Whether Julia runs tasks on more than one thread, in whichever thread pool. `Threads.nthreads()`
+# does not say: it counts the default pool only. Julia 1.12 and later, started without thread
+# flags, have one thread there and one in the interactive pool, and it is the second that runs
+# the main task, so a task it spawns runs beside it.
+@inline runs_several_threads()::Bool = Threads.nthreads(:default) + Threads.nthreads(:interactive) > 1
+
 # Whether a CPU derivative accumulates into shadow memory atomically, given its `AtomicAdd`
 # setting, and the setting the callees it reaches through dynamic dispatch are compiled with.
 # By default it does whenever Julia runs more than one thread (`threads`), because a shadow may
@@ -1739,7 +1745,7 @@ function atomic_add_for(setting::AtomicAddSetting, threads::Bool, mod::LLVM.Modu
     return (threads, BelowPlainAdd)
 end
 atomic_add_for(setting::AtomicAddSetting, mod::LLVM.Module, mi::Core.MethodInstance) =
-    atomic_add_for(setting, Base.Threads.nthreads() > 1, mod, mi)
+    atomic_add_for(setting, runs_several_threads(), mod, mi)
 atomic_add_for(variant::ForSeveralThreads, mod::LLVM.Module, mi::Core.MethodInstance) =
     atomic_add_for(variant.setting, true, mod, mi)
 

@@ -630,9 +630,10 @@ end
 # of the body's derivative goes wherever the rule's value goes, so when a package image keeps
 # it, it runs in another process than the one that compiled it, with another number of
 # threads. The rules hold both derivatives of the body and take the atomic one with several
-# threads. With one thread the body accumulates plainly, unless it runs work on other
-# threads itself (`InheritedPlainAdd`).
-@inline pmap_runs_in_parallel() = Threads.nthreads() > 1
+# threads, also where only one of them is in the default pool and the loop is a single task:
+# a task that the loop's caller started may run beside it. With one thread the body
+# accumulates plainly, unless it runs work on other threads itself (`InheritedPlainAdd`).
+@inline pmap_runs_in_parallel() = Enzyme.Compiler.runs_several_threads()
 
 function pmap_augmented(
         config2::ReverseModeSplit,

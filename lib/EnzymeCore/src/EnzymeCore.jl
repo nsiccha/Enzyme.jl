@@ -782,10 +782,12 @@ Return a new reverse mode that chooses how derivatives are accumulated into shad
 (for example the `dx[i] += ...` updates that `Duplicated(x, dx)` receives).
 
 - `nothing` (the default of every predefined mode): Enzyme decides. A derivative compiled for
-  the CPU accumulates atomically whenever Julia runs with more than one thread
-  (`Threads.nthreads() > 1`), since the same shadow may then be updated from several threads
-  at once, for example by `autodiff` calls on different threads sharing one `dx`. GPU code
-  always accumulates atomically.
+  the CPU accumulates atomically whenever Julia runs tasks on more than one thread, since
+  the same shadow may then be updated from several threads at once, for example by `autodiff`
+  calls on different threads sharing one `dx`. The threads of both thread pools count
+  (`Threads.nthreads(:default) + Threads.nthreads(:interactive) > 1`), so this is also the
+  case for Julia 1.12 and later started without thread flags, where `Threads.nthreads()` is
+  1. GPU code always accumulates atomically.
 - `true`: always accumulate atomically.
 - `false`: accumulate with plain loads and stores, which is faster (an atomic floating-point
   add is a compare-and-swap loop on most CPUs and keeps loops from vectorizing). By choosing

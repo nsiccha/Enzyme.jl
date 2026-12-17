@@ -564,7 +564,7 @@ Enzyme.gradient(set_strong_zero(Reverse), f, 0.0)
 
 In reverse mode, Enzyme adds derivatives into shadow memory: `autodiff(Reverse, f, Active, Duplicated(x, dx))` performs updates like `dx[i] += ...`. If several threads may update the same shadow at the same time, for example because `autodiff` is called on several threads with one shared `dx`, these updates must be atomic, or some of them are lost.
 
-By default Enzyme therefore compiles every CPU derivative with atomic updates whenever Julia runs with more than one thread (`Threads.nthreads() > 1`), whether or not that derivative is ever run concurrently. An atomic floating-point add is a compare-and-swap loop on most CPUs and keeps loops from vectorizing, so a derivative can run several times slower in a multithreaded Julia process than with `--threads=1`.
+By default Enzyme therefore compiles every CPU derivative with atomic updates whenever Julia runs tasks on more than one thread, whether or not that derivative is ever run concurrently. The threads of both thread pools count: `Threads.nthreads(:default) + Threads.nthreads(:interactive) > 1`. That is also the case for Julia 1.12 and later started without thread flags, although `Threads.nthreads()` is 1 there: the main task runs on a thread of the interactive pool, and a spawned task runs beside it on one of the default pool. An atomic floating-point add is a compare-and-swap loop on most CPUs and keeps loops from vectorizing, so a derivative can run several times slower in such a process than with `--threads=1`, which starts a single thread.
 
 If no shadow is updated concurrently while the derivative runs, use [`set_atomic_add`](@ref) to accumulate with plain updates instead:
 

@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer loses gradient updates in Julia 1.12 and later started without thread
+  flags, when a function runs a task beside its caller, as in
+  `t = Threads.@spawn g(x); f(x) + fetch(t)`. Such a session has one thread in the default
+  pool and one in the interactive pool. The second runs the main task, so a spawned task
+  runs beside it, but Enzyme counted only the default pool (`Threads.nthreads()`, 1) and
+  added into shadow memory with plain updates. No error was raised, and
+  `set_atomic_add(Reverse, true)` did not help, since the body of a task is compiled with the
+  default. Now the threads of both pools count, for a derivative compiled in the session, for
+  the one it takes from a package image, and in `Enzyme.pmap`. Every CPU derivative in such a
+  session therefore accumulates atomically by default, as it does with `--threads=2`, and can
+  be slower than before. `--threads=1`, which starts a single thread, and
+  `set_atomic_add(Reverse, false)` keep plain updates.
+  `Enzyme.has_dogfood_repair(:thread_pools_atomic_add)` reports this repair; the tests are in
+  `test/thread_pools.jl` and `test/precompile.jl`.
 - `set_atomic_add(Reverse, false)` no longer returns a wrong gradient when one function
   reached through dynamic dispatch starts a task and another waits for it, as in
   `t = Base.invokelatest(start, x); s = work(x); s + Base.invokelatest(finish, t)`. The
@@ -16,7 +30,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   dynamic call under `false` returns only once the reverse passes of tasks it started have
   ended, also those started by such a pass in turn, by a threaded loop or by
   `Enzyme.pmap`. Passes that one callee starts still run in parallel with each other. The
-  default and `true` were right and are unchanged.
+  default and `true` do not wait, before and after.
   `Enzyme.has_dogfood_repair(:plain_add_split_tasks)` reports this repair; the tests are in
   `test/plain_add_tasks.jl`.
 - A Reverse gradient no longer hangs when it gives a cache back to a pool that is near its

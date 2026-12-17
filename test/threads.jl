@@ -251,7 +251,7 @@ atomic_via_dynamic(x, N) = atomic_threaded_ref[](x, N)::Float64
     @test atomic_add(set_atomic_add(Reverse, false)) === false
     @test atomic_add(set_atomic_add(ReverseSplitWithPrimal, true)) === true
 
-    multithreaded = Threads.nthreads() > 1
+    multithreaded = Enzyme.Compiler.runs_several_threads()
     VecDup = Tuple{Duplicated{Vector{Float64}}}
     # By default a CPU derivative accumulates atomically exactly when Julia runs several threads
     @test (atomics(sumsq, Active, VecDup, nothing) > 0) == multithreaded
@@ -397,7 +397,7 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
     Inherited = Enzyme.InheritedPlainAdd
     Below = Enzyme.BelowPlainAdd
     ForSeveralThreads = Enzyme.Compiler.ForSeveralThreads
-    multithreaded = Threads.nthreads() > 1
+    multithreaded = Enzyme.Compiler.runs_several_threads()
     # What a callee inherits from a caller with each setting
     inherited = ((nothing, nothing), (false, Inherited), (true, true))
     VecDup = Tuple{Duplicated{Vector{Float64}}}
@@ -569,7 +569,7 @@ end
         return count("atomicrmw", ir)
     end
     several = Enzyme.Compiler.ForSeveralThreads
-    multithreaded = Threads.nthreads() > 1
+    multithreaded = Enzyme.Compiler.runs_several_threads()
     VecDup = Tuple{Duplicated{Vector{Float64}}}
 
     # A serial function for several threads is the function compiled with atomics
