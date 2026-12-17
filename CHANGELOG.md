@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10 with GPUCompiler 2.30, a derivative follows a later redefinition of a
+  function its primal calls again. GPUCompiler 2.30 keeps the code it infers valid up to
+  `typemax(UInt) - 1` instead of `typemax(UInt)`. Enzyme infers the primal in generated
+  functions, where Julia reports the world counter as `typemax(UInt)`, so every callee
+  inferred before looked replaced already and Julia stored no backedges for it. Redefining
+  one kept the derivative of its old code. The old gradient came back without an error, or,
+  when the return type had changed, a `TypeError` or meaningless numbers. Enzyme now reads
+  that bound as unlimited.
+  Other Julia versions and older GPUCompiler versions are unaffected.
+  `Enzyme.has_dogfood_repair(:capped_inference_bounds)` reports this repair; the test is in
+  `test/thunk_inference_worlds.jl`.
 - On Julia 1.10, Reverse no longer caches what earlier calls read when a later call fills a
   new array and factors blocks of it in place, as
   `LAPACK.potrf!('L', reshape(view(L, r), K, K))` does. libEnzyme proves that a call writes
