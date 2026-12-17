@@ -1,0 +1,2 @@
+summary = "Combined Reverse compares storage directly, without a walk, for a Const argument with many fields, as long as the derivative reads only arrays listed among the first 64"
+tests = ["test/inline_const_reads.jl"]

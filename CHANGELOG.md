@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Combined Reverse no longer walks a `Const` callable before every call because the callable
+  carries many fields that the derivative never reads. The direct comparison of byte ranges
+  gave up after 64 fields of all arguments together, read or not. A prepared kernel keeps
+  the few arrays it reads beside the record of how it was built (505 fields in the reported
+  regression), so each of its gradients paid for the walk, more than for the derivative.
+  Fields of a `Const` argument no longer count against that limit. The check lists the
+  arrays they hold, up to 64 or 256 comparisons, and compares those the derivative reads;
+  a read of anything past them still takes the walk. The other arguments, which are compared
+  in full, keep the limit of 64 fields. Values and gradients do not change.
+  `Enzyme.has_dogfood_repair(:inline_unread_fields)` reports this repair; the test is in
+  `test/inline_const_reads.jl`.
 - Combined Reverse checks two more kinds of small calls for overlapping storage without
   walking their objects. One passes its scratch arrays in a mutable struct; until now only
   a `Ref` holding one array was compared directly. Each call compares the struct's own

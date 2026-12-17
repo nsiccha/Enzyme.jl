@@ -54,8 +54,89 @@ end
     push!(root.ptrints, 0)
     @test inline_plan(Const((pointer(b), a)), args, root).inline_signature === nothing
     @test inline_plan(f, (Duplicated(Ref{Any}(b), Ref{Any}(zero(b))),), root).inline_signature === nothing
-    many = ntuple(Returns(a), IC.INLINE_READ_MAX_FIELDS + 1)
-    @test inline_plan(Const((many, Ref(0))), args, root).inline_signature === nothing
+end
+
+# What a prepared kernel records about how it was built: many fields, none of them read.
+struct BuildStep
+    name::Symbol
+    op::Any
+    inputs::Tuple{Vararg{Symbol}}
+    cost::Float64
+end
+
+# The plan of a derivative that reads the pointers at these byte offsets of `f.val`.
+function offsets_plan(f, args, offsets)
+    root = IC.BuildReadNode()
+    for offset in offsets
+        root.children[offset] = IC.BuildReadNode()
+    end
+    return root, inline_plan(f, args, root)
+end
+
+@testset "Fields the derivative never reads do not use up the limits" begin
+    a, b = [1.0, 2.0], [3.0, 4.0]
+    steps = ntuple(i -> BuildStep(:step, b, (:x,), 1.0), 100)
+    @test 4 * length(steps) > IC.INLINE_READ_MAX_FIELDS
+    for data in ((; a, steps), (; steps, a))
+        f = Const(data)
+        at = Int(fieldoffset(typeof(data), findfirst(==(:a), keys(data))))
+        root, _ = offsets_plan(f, (Duplicated(a, zero(a)),), (at,))
+        check_inline_read(f, copy(a), root, true)
+        check_inline_read(f, a, root, false)
+        # Only the steps lead to `b`.
+        check_inline_read(f, b, root, true)
+        args = (Duplicated(a, zero(a)),)
+        op = Int(fieldoffset(typeof(data), findfirst(==(:steps), keys(data))) + fieldoffset(BuildStep, 2))
+        @test offsets_plan(f, args, (at, op))[2].inline_signature === nothing
+        _, plan = offsets_plan(f, args, (at,))
+        ptr = Ptr{Cvoid}(UInt(104))
+        IC.record_const_read_plan!(ptr, plan)
+        @test !IC.disjoint_derivative_applies(ptr, f, args)
+        @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
+    end
+end
+
+@testset "A read past the listed ranges takes the walk" begin
+    a = [1.0]
+    arrays = ntuple(i -> [Float64(i)], IC.INLINE_READ_MAX_RANGES + 2)
+    f = Const(arrays)
+    for (buf, room) in (
+            (a, IC.INLINE_READ_MAX_RANGES),
+            (ntuple(i -> [Float64(i)], 7), IC.PLAIN_DISJOINT_INLINE_PAIRS ÷ 7),
+        )
+        args = (Duplicated(buf, deepcopy(buf)),)
+        @test length(IC.inline_read_layout((typeof(f), typeof(args[1])), false).consts) == room
+        last_listed, _ = offsets_plan(f, args, ((room - 1) * sizeof(Int),))
+        check_inline_read(f, buf, last_listed, true)
+        alias = buf isa Tuple ? (arrays[room], Base.tail(buf)...) : arrays[room]
+        check_inline_read(f, alias, last_listed, false)
+        # The next array is not listed, so only the walk sees that the buffer is it.
+        args = (Duplicated(alias, deepcopy(alias)),)
+        _, plan = offsets_plan(f, args, (room * sizeof(Int),))
+        @test plan.inline_signature === nothing
+        @test IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_DISJOINT
+        alias = buf isa Tuple ? (arrays[room + 1], Base.tail(buf)...) : arrays[room + 1]
+        args = (Duplicated(alias, deepcopy(alias)),)
+        @test IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_SHARED
+    end
+    # An argument that must be covered in full is refused past its limit, and each `Const`
+    # argument is listed on its own.
+    x = [1.0]
+    root = IC.BuildReadNode()
+    root.children[0] = IC.BuildReadNode()
+    many = ntuple(i -> [Float64(i)], IC.INLINE_READ_MAX_FIELDS)
+    @test inline_plan(Const((x, :name)), (Duplicated(many, deepcopy(many)),), root).inline_signature === nothing
+    steps = ntuple(i -> BuildStep(:step, x, (:x,), 1.0), 100)
+    f, second = Const((x, steps)), Const((a, steps))
+    nodes = Union{Nothing, IC.ConstReadNode}[IC.compile_read_node(root, Ref(UInt32(0))) for _ in 1:3]
+    nodes[2] = nothing
+    for (buf, expected) in (([1.0], true), (x, false), (a, false))
+        args = (Duplicated(buf, zero(buf)), second)
+        plan = IC.ConstReadPlan(nodes, Tuple{typeof(f), typeof(args[1]), typeof(second)})
+        @test plan.inline_signature === Tuple{typeof(f), typeof(args)}
+        @test IC.inline_planned_disjoint(f, args, plan.read_mask) == expected
+        @test (IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_DISJOINT) == expected
+    end
 end
 
 @testset "A scratch slot can acquire or drop an alias between calls" begin
@@ -298,4 +379,29 @@ end
     @test c.y[1] == -6.5
     slot.val.tape = scratch
     @test IC.disjoint_derivative_applies(ptr, f, (point, slot))
+end
+
+# As `InlineCoefficients`, beside a record of how the callable was built.
+struct BuiltCoefficients{S}
+    c::InlineCoefficients
+    steps::S
+end
+(b::BuiltCoefficients)(u, buf) = b.c(u, buf)
+
+@testset "A callable that carries its build record" begin
+    c = InlineCoefficients([1.0, 2.0], [5.0, 7.0], Ref(0))
+    f = Const(BuiltCoefficients(c, ntuple(i -> BuildStep(:step, c.x, (:x,), 1.0), 100)))
+    point = Duplicated([2.0], [0.0])
+    args = (point, Duplicated(zeros(2), zeros(2)))
+    before = Set(keys(@atomic :acquire IC.CONST_READ_PLANS.plans))
+    @test inline_gradient!(f, args) == 3.0
+    plans = @atomic :acquire IC.CONST_READ_PLANS.plans
+    ptr = only(setdiff(keys(plans), before))
+    @test plans[ptr].inline_signature === Tuple{typeof(f), typeof(args)}
+    @test IC.disjoint_derivative_applies(ptr, f, args)
+    @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
+    alias = (point, Duplicated(c.y, zeros(2)))
+    @test !IC.disjoint_derivative_applies(ptr, f, alias)
+    @test inline_gradient!(f, alias) == 3.0
+    @test c.y[1] == -6.5
 end
