@@ -3494,6 +3494,12 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
         end
 
         obj = emit_allocobj!(B, tag, allocSize, needs_dynamic_size_workaround)
+        if any_jltypes(LLVMType) && haskey(LLVM.flags(mod), "enzyme_tracked_tape_pool")
+            # A cache the pool may take, the first of a loop that outgrows it and the larger
+            # ones too, which libEnzyme does not tag (repair `growing_tracked_tapes`).
+            one_slot = Count isa LLVM.ConstantInt && convert(Int, Count) == 1
+            mark_tape!(obj, one_slot ? TRACKED_TAPE_SLOT : TRACKED_TAPE_TUPLE)
+        end
         if CountTrackedPointers(LLVMType).all
             push!(
                 obj.return_attributes, StringAttribute(

@@ -234,6 +234,81 @@ end
     end
 end
 
+# The fresh array can come from a call that is not inlined (`ones` of three dimensions), or
+# have a small constant size, for which Julia allocates the `Memory` in place. Both raised an
+# `EnzymeRuntimeActivityError`, the second on Julia 1.13.
+cube_or_input(x, e) = sum(abs2, e ? ones(size(x, 1), size(x, 2), 2) : x)
+cube_or_scaled(x, e) = sum(abs2, e ? ones(size(x)) : 2 .* x)
+@noinline ones_or_zeros(n, e) = e ? ones(n) : zeros(n + 1)
+call_or_input(x, e) = sum(abs2, e ? ones_or_zeros(length(x), e) : x)
+three_or_input(x, e) = sum(abs2, e ? ones(3) : x)
+three_or_scaled(x, e) = sum(abs2, e ? zeros(3) : 2 .* x)
+three_by_one_or_input(x, e) = sum(abs2, e ? ones(3, 1) : x)
+literal_or_input(x, e) = sum(abs2, e ? [1.0, 2.0, 3.0] : x)
+complex_or_input(x, e) = sum(abs2, e ? ones(ComplexF64, 3) : complex.(x, x))
+three_tuples_or_input(x, e) = sum(prod, e ? fill((1.0, 2.0), 3) : tuple.(x, x))
+function write_into_three(x, e)
+    y = e ? ones(3) : copy(x)
+    y[1] = x[2]
+    return sum(abs2, y)
+end
+
+@testset "Branch selecting a fresh constant array from a call or of constant size" begin
+    cube = reshape(collect(1.0:12.0), 2, 3, 2)
+    three = [1.0, 2.0, 3.0]
+    cases = (
+        (cube_or_input, cube, 2 .* cube), (cube_or_scaled, cube, 8 .* cube),
+        (call_or_input, collect(1.0:5.0), 2 .* (1.0:5.0)), (three_or_input, three, 2 .* three),
+        (three_or_scaled, three, 8 .* three), (three_by_one_or_input, reshape(three, 3, 1), 2 .* three),
+        (literal_or_input, three, 2 .* three), (complex_or_input, three, 4 .* three),
+        (three_tuples_or_input, three, 2 .* three),
+    )
+    for (f, x, dfalse) in cases, e in (true, false), left in (-7, 1)
+        want = e ? zero(x) : reshape(collect(dfalse), size(x))
+        dx = zero(x)
+        kept = leave_in_freed_cells(left)
+        GC.@preserve kept autodiff(Reverse, f, Active, Duplicated(x, dx), Const(e))
+        @test dx ≈ want
+        kept = leave_in_freed_cells(left)
+        dret = GC.@preserve kept autodiff(Forward, f, Duplicated(x, one.(x)), Const(e))
+        @test dret[1] ≈ sum(want)
+        kept = leave_in_freed_cells(left)
+        dret = GC.@preserve kept autodiff(Forward, f, BatchDuplicated(x, (one.(x), x)), Const(e))
+        @test dret[1][1] ≈ sum(want)
+        @test dret[1][2] ≈ sum(want .* x)
+        fill!(dx, 0.0)
+        @test split_reverse!(f, x, dx, e) ≈ f(x, e)
+        @test dx ≈ want
+    end
+    for e in (true, false)
+        dx = zeros(3)
+        autodiff(Reverse, write_into_three, Active, Duplicated(copy(three), dx), Const(e))
+        @test dx == (e ? [0.0, 4.0, 0.0] : [0.0, 8.0, 6.0])
+    end
+end
+
+@static if VERSION >= v"1.11-"
+    # The length of a `Memory` allocated in place is stored again, recovered from the size of
+    # the allocation: 20 bytes of data here, which is not a multiple of 8.
+    function memory_squares_by_length(x, e)
+        m = e ? ones(Float32, 5).ref.mem : x.ref.mem
+        return sum(abs2, m) * length(m)
+    end
+
+    @testset "Length of a fresh Memory allocated in place" begin
+        x = Float32[1, 2, 3, 4]
+        for e in (true, false)
+            dx = zero(x)
+            kept = leave_in_freed_cells(-7)
+            ret = GC.@preserve kept autodiff(
+                ReverseWithPrimal, memory_squares_by_length, Active, Duplicated(x, dx), Const(e)
+            )
+            @test ret[2] == (e ? 25.0f0 : 120.0f0)
+            @test dx == (e ? zero(x) : 8 .* x)
+        end
+    end
+end
+
 # How the parts of a header that were not stored are filled in, given the parts that were.
 @static if VERSION >= v"1.11-"
     @testset "Completing a partly stored array header" begin

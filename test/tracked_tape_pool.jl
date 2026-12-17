@@ -1352,3 +1352,363 @@ end
     @test marked.caches == [true]
     @test marked.called == [TTP.TRACKED_TAPE_GIVE, TTP.TRACKED_TAPE_TAKE]
 end
+
+# A loop whose trip count is known only once it ends keeps its references in a cache that grows:
+# when it is full, the derivative copies it into one of twice the size and releases it (repair
+# `growing_tracked_tapes`, snag `dogfood-5296a321-a69366f2`).
+
+# The word in slot `i` of `cache`.
+ttp_word(@nospecialize(cache), i) =
+    GC.@preserve cache unsafe_load(Ptr{UInt}(TTP.tracked_tape_address(cache)), i)
+
+# Copy a new cache of type `tag` into `old`. Returns a weak reference to a new vector that only
+# the two caches hold, and whether `old` holds it.
+@noinline function ttp_copy_into_old(tag, @nospecialize(old))
+    x = [1.0, 2.0]
+    from = TTP.tracked_tape_take(tag)
+    GC.@preserve from x unsafe_store!(Ptr{UInt}(TTP.tracked_tape_address(from)), UInt(pointer_from_objref(x)))
+    TTP.tracked_tape_copy(old, from, Csize_t(sizeof(tag)))
+    return WeakRef(x), ttp_word(old, 1) == UInt(pointer_from_objref(x))
+end
+
+@testset "A cache copied into an old one keeps what it holds alive" begin
+    tag = NTuple{4, TTPSlot{-2}}
+    larger = NTuple{8, TTPSlot{-2}}
+    old = TTP.tracked_tape_take(larger)
+    GC.gc()
+    GC.gc()
+    held, copied = ttp_copy_into_old(tag, old)
+    @test copied
+    # These collections look into an old object only if it was queued for them.
+    GC.gc(false)
+    GC.gc(false)
+    @test held.value == [1.0, 2.0]
+    word = ttp_word(old, 1)
+    @test word == UInt(pointer_from_objref(held.value))
+    # The other slots are as they were.
+    for i in 2:8
+        word = ttp_word(old, i)
+        @test word == 0
+    end
+    # There may be no cache to copy yet.
+    empty = TTP.tracked_tape_take(larger)
+    TTP.tracked_tape_copy(empty, nothing, Csize_t(0))
+    untouched = ttp_empty(empty)
+    @test untouched
+end
+
+const TTP_COPY = Ref{Ptr{Cvoid}}(C_NULL)
+@noinline function ttp_copy_entry(@nospecialize(cache), @nospecialize(from), bytes)
+    ccall(TTP_COPY[], Cvoid, (Any, Any, Csize_t), cache, from, bytes)
+    return nothing
+end
+function ttp_copy_bytes(tag)
+    cache, from = Ref{Any}(TTP.tracked_tape_take(tag)), Ref{Any}(TTP.tracked_tape_take(tag))
+    bytes = Csize_t(sizeof(tag))
+    ttp_copy_entry(cache[], from[], bytes)
+    return @allocated ttp_copy_entry(cache[], from[], bytes)
+end
+
+@testset "The entry point that copies a cache" begin
+    TTP_COPY[] = pointer(TTP.JIT.lookup(TTP.TRACKED_TAPE_COPY))
+    @test ttp_copy_bytes(TTP_TAG) == 0
+    VERSION < v"1.12-" && Sys.isunix() && @test ttp_library(TTP_COPY[]) == ""
+end
+
+const TTP_BYTES = ttp_pointer("i8", 10)
+const TTP_MEMCPY = TTP_TYPED_POINTERS ? "llvm.memcpy.p10i8.p10i8.i64" : "llvm.memcpy.p10.p10.i64"
+
+# A cache that grows as libEnzyme's does: the loop starts with `%first`, of two slots and with the
+# value `kind` of the attribute `julia_allocator` gives each cache. Each iteration keeps a cache of
+# its own, `%inner`, in a slot, which the reverse sweep releases where it loads it. `%larger` takes
+# a copy of `%<from>`, `skip` bytes into it.
+function ttp_grow_module(; kind = TTP.TRACKED_TAPE_TUPLE, from = "held", skip = 0)
+    slots = ttp_pointer(TTP_OBJECT, 10)
+    start = TTP_TYPED_POINTERS ? "bitcast $TTP_OBJECT %larger to $TTP_BYTES" : "getelementptr i8, $TTP_OBJECT %larger, i64 0"
+    target = skip != 0 ? "%into" : TTP_TYPED_POINTERS ? "%start" : "%larger"
+    source = TTP_TYPED_POINTERS ? "%source" : "%$from"
+    return """
+    $TTP_DECLARATIONS
+    declare void @$TTP_MEMCPY($TTP_BYTES, $TTP_BYTES, i64, i1)
+
+    define void @sweep($TTP_TASK %task, i64 %n, i64 %m, $TTP_OBJECT %tag, $TTP_OBJECT %largertag, $TTP_OBJECT %innertag) {
+    entry:
+      %other = call $TTP_OBJECT @object()
+      %first = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 16, $TTP_OBJECT %tag) #0
+      br label %loop
+    loop:
+      %i = phi i64 [ 0, %entry ], [ %next, %kept ]
+      %size = phi i64 [ 16, %entry ], [ %newsize, %kept ]
+      %held = phi $TTP_OBJECT [ %first, %entry ], [ %tape, %kept ]
+      %inner = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %m, $TTP_OBJECT %innertag) #1
+      %used = mul i64 %i, 8
+      %full = icmp eq i64 %used, %size
+      br i1 %full, label %grow, label %kept
+    grow:
+      %twice = mul i64 %size, 2
+      %larger = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %twice, $TTP_OBJECT %largertag) #1
+      %start = $start
+      %into = getelementptr i8, $TTP_BYTES %start, i64 $skip
+      $(TTP_TYPED_POINTERS ? "%source = bitcast $TTP_OBJECT %$from to $TTP_BYTES" : "")
+      call void @$TTP_MEMCPY($TTP_BYTES $target, $TTP_BYTES $source, i64 %size, i1 false)
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %held)
+      br label %kept
+    kept:
+      %tape = phi $TTP_OBJECT [ %held, %loop ], [ %larger, %grow ]
+      %newsize = phi i64 [ %size, %loop ], [ %twice, %grow ]
+      $(ttp_cast("tape", slots))
+      %slot = getelementptr inbounds $TTP_OBJECT, $slots $(ttp_ref("tape")), i64 %i
+      store $TTP_OBJECT %inner, $slots %slot
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %tape, $TTP_OBJECT %inner)
+      %next = add i64 %i, 1
+      %done = icmp eq i64 %next, %n
+      br i1 %done, label %reverse, label %loop
+    reverse:
+      %j = phi i64 [ %n, %kept ], [ %prev, %reverse ]
+      %prev = sub i64 %j, 1
+      %rslot = getelementptr inbounds $TTP_OBJECT, $slots $(ttp_ref("tape")), i64 %prev
+      %read = load $TTP_OBJECT, $slots %rslot
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %read)
+      %last = icmp eq i64 %prev, 0
+      br i1 %last, label %exit, label %reverse
+    exit:
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %tape)
+      ret void
+    }
+    attributes #0 = { "$(TTP.TRACKED_TAPE_ATTR)"="$kind" }
+    attributes #1 = { "$(TTP.TRACKED_TAPE_ATTR)"="$(TTP.TRACKED_TAPE_TUPLE)" }
+    """
+end
+
+# A function whose tape is returned through memory (`fixup_callconv!`): it stores a cache into the
+# slot its caller gives it, as member `into`, and the caller loads member `at` and gives it to the
+# reverse pass. The slot holds a struct of two references, or with `array` an array of them. With
+# `whole` both sides store and load the slot as one value. `escape` also gives the slot to a
+# function of another module.
+function ttp_frame_module(; into = 1, at = 1, array = false, whole = false, escape = false)
+    slot = ttp_pointer(TTP_OBJECT, 10)
+    T = array ? "[2 x $TTP_OBJECT]" : TTP_PAIR
+    frame = ttp_pointer(T)
+    member = ttp_pointer(TTP_OBJECT)
+    store = whole ? """
+        %t0 = insertvalue $T undef, $TTP_OBJECT %tape, $into
+        %t1 = insertvalue $T %t0, $TTP_OBJECT %x, $(1 - into)
+        store $T %t1, $frame %ret""" : """
+        %into = getelementptr inbounds $T, $frame %ret, i32 0, i32 $into
+        store $TTP_OBJECT %tape, $member %into
+        %rest = getelementptr inbounds $T, $frame %ret, i32 0, i32 $(1 - into)
+        store $TTP_OBJECT %x, $member %rest"""
+    load = whole ? """
+        %value = load $T, $frame %frame
+        %member = extractvalue $T %value, $at""" : """
+        %at = getelementptr inbounds $T, $frame %frame, i32 0, i32 $at
+        %member = load $TTP_OBJECT, $member %at"""
+    return """
+    $TTP_DECLARATIONS
+    declare void @keep($frame)
+
+    define private void @augmented($frame %ret, $TTP_TASK %task, i64 %n, $TTP_OBJECT %tag) {
+    entry:
+      %tape = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag), !enzyme_cache_alloc !0
+      %x = call $TTP_OBJECT @object()
+      $(ttp_cast("tape", slot))
+      store $TTP_OBJECT %x, $slot $(ttp_ref("tape"))
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %tape, $TTP_OBJECT %x)
+    $store
+      ret void
+    }
+
+    define private void @reverse($TTP_OBJECT %member) {
+    entry:
+      $(ttp_cast("member", slot))
+      %x = load $TTP_OBJECT, $slot $(ttp_ref("member"))
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %member)
+      ret void
+    }
+
+    define void @sweep($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag) {
+    entry:
+      %frame = alloca $T, align 8
+      call void @augmented($frame %frame, $TTP_TASK %task, i64 %n, $TTP_OBJECT %tag)
+      $(escape ? "call void @keep($frame %frame)" : "")
+    $load
+      call void @reverse($TTP_OBJECT %member)
+      ret void
+    }
+    !0 = distinct !{}
+    """
+end
+
+# What the pool does with the caches of `ir`, in the state the derivative's optimizations get it:
+# the names of the caches each release may give back (`nothing` if unknown), and how often the
+# lowered module takes a cache, gives one back, copies one, and copies with `memcpy`.
+function ttp_lowered(ir::String; enabled = true)
+    return TTP.LLVM.Context() do _
+        mod = parse(TTP.LLVM.Module, ir)
+        try
+            TTP.mark_tracked_tape_pool!(mod, "enzyme_tracked_tape_pool")
+            TTP.mark_tape_allocations!(mod)
+            TTP.LLVM.verify(mod)
+            released = Any[]
+            for f in TTP.LLVM.functions(mod), bb in TTP.LLVM.blocks(f), inst in TTP.LLVM.instructions(bb)
+                inst isa TTP.LLVM.CallInst && TTP.is_tracked_tape_free(inst) || continue
+                tapes = TTP.released_tapes(inst.arguments[1])
+                push!(released, tapes === nothing ? nothing : sort!([TTP.LLVM.name(t) for t in tapes]))
+            end
+            # The pool is used only where the host runs the code.
+            enabled || (TTP.LLVM.triple!(mod, "nvptx64-nvidia-cuda"))
+            TTP.use_tracked_tape_pool!(mod)
+            TTP.LLVM.verify(mod)
+            names = (TTP.TRACKED_TAPE_TAKE, TTP.TRACKED_TAPE_GIVE, TTP.TRACKED_TAPE_COPY, TTP_MEMCPY)
+            calls = map(Base.Fix1(ttp_calls, mod), names)
+            return released, calls, haskey(mod.functions, TTP.TRACKED_TAPE_COPY_MARK)
+        finally
+            TTP.LLVM.dispose(mod)
+        end
+    end
+end
+
+@testset "A cache that grows comes from the pool, with each smaller one" begin
+    released, calls, marked = ttp_lowered(ttp_grow_module())
+    # The release where it grows, the one of what it holds, and the last one.
+    @test released == [["first", "larger"], ["inner"], ["first", "larger"]]
+    @test calls == (3, 3, 1, 0)
+    @test !marked
+    # The pool does not know the type of a cache of one slot. It is allocated, and ignored when
+    # it is given back.
+    released, calls, _ = ttp_lowered(ttp_grow_module(kind = TTP.TRACKED_TAPE_SLOT))
+    @test released == [["first", "larger"], ["inner"], ["first", "larger"]]
+    @test calls == (2, 3, 1, 0)
+    # What is copied from elsewhere may be anything, and so is what the cache then holds.
+    released, calls, _ = ttp_lowered(ttp_grow_module(from = "other"))
+    @test released == [["first", "larger"], nothing, ["first", "larger"]]
+    @test calls == (2, 2, 1, 0)
+    # A copy to another place of the cache has no write barrier: it stays a new object.
+    released, calls, _ = ttp_lowered(ttp_grow_module(skip = 8))
+    @test released[2] === nothing
+    @test calls == (0, 0, 0, 1)
+    # Without the pool, each cache is a new object, and the copy is what it was.
+    _, calls, marked = ttp_lowered(ttp_grow_module(); enabled = false)
+    @test calls == (0, 0, 0, 1)
+    @test !marked
+end
+
+@testset "A cache returned through memory is followed to its release" begin
+    for array in (false, true), whole in (false, true)
+        for member in (0, 1)
+            released, calls, _ = ttp_lowered(ttp_frame_module(; into = member, at = member, array, whole))
+            @test released == [["tape"]]
+            @test calls == (1, 1, 0, 0)
+        end
+        # The caller releases the other reference in the slot, which is no cache.
+        released, calls, _ = ttp_lowered(ttp_frame_module(; into = 0, at = 1, array, whole))
+        @test released == [nothing]
+        @test calls == (0, 0, 0, 0)
+        # Another function may read or write the slot.
+        released, calls, _ = ttp_lowered(ttp_frame_module(; escape = true, array, whole))
+        @test released == [nothing]
+        @test calls == (0, 0, 0, 0)
+    end
+end
+
+mutable struct TTPCell
+    rows::Vector{Vector{Float64}}
+    total::Float64
+end
+
+# The tape of each call holds references to the rows of its cell.
+@noinline function ttp_cell!(cell, u)
+    total = 0.0
+    for k in eachindex(cell.rows)
+        cell.rows[k][1] = sin(u[1] * k)
+    end
+    for k in eachindex(cell.rows)
+        total += cell.rows[k][1]^2
+    end
+    cell.total = total
+    return total
+end
+
+# The loops end where the running total says, so the tapes of the calls go to caches that grow.
+# With `collect` there is a collection in the forward sweep of every third cell.
+function ttp_walk!(cells, u, stop, collect)
+    total = 0.0
+    i = 1
+    while i <= length(cells) && total < stop
+        collect && i % 3 == 0 && ttp_collect()
+        total += ttp_cell!(cells[i], u)
+        i += 1
+    end
+    return total
+end
+
+# The same in a callee with a tape of its own, between two reads of what it changes.
+@noinline ttp_walk_callee!(cells, u, stop, collect) = ttp_walk!(cells, u, stop, collect)
+function ttp_walk_twice!(cells, u, stop, collect)
+    first = ttp_walk_callee!(cells, u, stop, collect)
+    return first + ttp_walk_callee!(cells, u, stop, collect)
+end
+
+ttp_cells(n, rows) = [TTPCell([zeros(1) for _ in 1:rows], 0.0) for _ in 1:n]
+
+function ttp_walk_gradient!(walk!::F, cells, dcells, u, du, collect = false) where {F}
+    fill!(du, 0)
+    Enzyme.autodiff(ReverseWithPrimal, walk!, Active, Duplicated(cells, dcells), Duplicated(u, du), Const(Inf), Const(collect))
+    return nothing
+end
+
+# The bytes a gradient allocates once it has run twice, and whether each gradient was right.
+function ttp_walk_bytes(walk!::F, times, n, rows) where {F}
+    cells = ttp_cells(n, rows)
+    dcells = Enzyme.make_zero(cells)
+    u = [0.7]
+    du = zero(u)
+    expected = times * n * sum(k * sin(2 * u[1] * k) for k in 1:rows)
+    right = true
+    for _ in 1:2
+        ttp_walk_gradient!(walk!, cells, dcells, u, du)
+        right &= du[1] ≈ expected
+    end
+    bytes = @allocated ttp_walk_gradient!(walk!, cells, dcells, u, du)
+    right &= du[1] ≈ expected
+    # Pooled caches that are old when the forward sweep writes and copies into them.
+    for _ in 1:3
+        ttp_collect()
+        ttp_walk_gradient!(walk!, cells, dcells, u, du, true)
+        right &= du[1] ≈ expected
+    end
+    return bytes, right
+end
+
+@testset "A loop of unknown trip count takes its caches from the pool" begin
+    for (walk!, times) in ((ttp_walk!, 1), (ttp_walk_twice!, 2)), rows in (1, 4), n in (1, 2, 3, 100)
+        bytes, right = ttp_walk_bytes(walk!, times, n, rows)
+        @test right
+        @test bytes == 0
+    end
+    # Without the pool the caches are allocated, and the gradient is the same.
+    previous = TTP.tracked_tape_pool_limit!(0)
+    try
+        bytes, right = ttp_walk_bytes(ttp_walk!, 1, 100, 4)
+        @test right
+        @test bytes > 100 * sizeof(Ptr{Cvoid})
+    finally
+        TTP.tracked_tape_pool_limit!(previous)
+    end
+end
+
+# The derivative of the gradient of `ttp_walk!`. The inner derivative uses no pool, and its
+# caches grow with the `memcpy` that the outer one differentiates.
+function ttp_walk_derivative(cells, u)
+    du = zero(u)
+    ttp_walk_gradient!(ttp_walk!, cells, Enzyme.make_zero(cells), u, du)
+    return du[1]
+end
+
+@testset "Forward over Reverse differentiates a cache that grows without the pool" begin
+    for rows in (1, 4), n in (1, 3, 20)
+        cells = ttp_cells(n, rows)
+        second = Enzyme.autodiff(Forward, ttp_walk_derivative, Duplicated(cells, Enzyme.make_zero(cells)), Duplicated([0.7], [1.0]))[1]
+        @test second ≈ n * sum(2 * k^2 * cos(2 * 0.7 * k) for k in 1:rows)
+    end
+end

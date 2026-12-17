@@ -26,6 +26,26 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the limit over time, since a task's caches are taken on one thread and given back on
   another. `Enzyme.has_dogfood_repair(:full_tape_pool_return)` reports this repair; the tests
   are in `test/tape_pool.jl` and `test/tracked_tape_pool.jl`.
+- Reverse no longer allocates Julia memory on every gradient for a loop whose trip count is
+  known only once it ends, such as a `while` loop, where its body keeps Julia references for the
+  reverse sweep (the tape of a call, for example). Such a loop keeps them in a cache that doubles
+  its size when it is full. The pool of Reverse caches (`tracked_tape_pool`) took only caches of a
+  size known when the loop starts; it now takes these too, with each smaller one they replace. It
+  also follows a cache that a callee returns to its caller through memory, as it does when the
+  callee's tape is too large for registers. Since `1406ce73`, `autodiff` runs the derivative that
+  relies on disjoint `Const` arguments for more functions. Its tapes refer to those arguments, so
+  its caches are Julia objects where the other derivative's were `malloc`ed, and such a loop could
+  allocate more than before.
+  `Enzyme.has_dogfood_repair(:growing_tracked_tapes)` reports this repair; the tests are
+  in `test/tracked_tape_pool.jl`.
+- A branch that merges active data with a fresh constant array differentiates without
+  runtime activity in two more cases, where Forward and Reverse used to stop with an
+  `EnzymeRuntimeActivityError`. The fresh array can come from a call that is not inlined,
+  such as `size(x, 3) == 0 ? ones(n, m, 2) : x`. It can also have a small constant size,
+  such as `e ? ones(3, 1) : x`, which failed on Julia 1.13. Enzyme now follows what the
+  call returns, and recognizes a `Memory` that Julia allocates together with its data.
+  Arrays whose elements are references or isbits unions still need runtime activity there.
+  Repair `fresh_array_sources`; the tests are in `test/constant_array_branch.jl`.
 - On Julia 1.13.4, Reverse through a callable stored in a fresh `Ref{Any}` and called
   through it (`f[](x)` with `f = Ref{Any}(c)`) no longer crashes with a segmentation
   fault in `typekeyvalue_hash`. Julia 1.13.4 sets the reference's field with a release
