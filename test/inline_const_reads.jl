@@ -40,7 +40,10 @@ end
         check_inline_read(f, tail, root, false)
     end
     args = (Duplicated(b, zero(b)),)
-    root.children[fieldoffset(typeof(data), 3)] = IC.BuildReadNode()
+    meta = root.children[fieldoffset(typeof(data), 3)] = IC.BuildReadNode()
+    check_inline_read(f, a, root, true)
+    check_inline_read(f, b, root, false)
+    meta.children[0] = IC.BuildReadNode()
     @test inline_plan(f, args, root).inline_signature === nothing
     root.all = true
     @test inline_plan(f, args, root).inline_signature === nothing
@@ -77,6 +80,117 @@ end
     end
     @test !IC.inline_planned_disjoint(Const(slot), args, nothing)
     @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
+end
+
+mutable struct ScratchRecord
+    tape::Vector{Float64}
+    mask::Vector{UInt64}
+    keep::Bool
+end
+
+mutable struct NestedScratch
+    const pair::Tuple{Vector{Float64}, Int}
+    inner::ScratchRecord
+    NestedScratch(pair) = new(pair)
+end
+
+@testset "A scratch record counts with the arrays it holds now" begin
+    a, b, m = [1.0], [2.0], UInt64[3]
+    record = ScratchRecord([0.0], UInt64[0], true)
+    nested = NestedScratch(([0.0], 1))
+    f = Const((a, m, b, Ref{Any}(b)))
+    root = IC.BuildReadNode()
+    root.children[0] = IC.BuildReadNode()
+    root.children[sizeof(Int)] = IC.BuildReadNode()
+    for buf in ((nothing, nested), (nothing, record))
+        args = (Duplicated(buf, deepcopy(buf)),)
+        plan = inline_plan(f, args, root)
+        @test plan.inline_signature === Tuple{typeof(f), typeof(args)}
+        agrees(expected) =
+            IC.inline_planned_disjoint(f, args, plan.read_mask) == expected &&
+            (IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_DISJOINT) == expected
+        # In the first round `nested.inner` is still undefined here.
+        @test agrees(true)
+        nested.inner = record
+        for (tape, mask, expected) in (
+                (a, UInt64[0], false), ([0.0], m, false), (b, UInt64[0], true), ([0.0], UInt64[0], true),
+            )
+            record.tape, record.mask = tape, mask
+            @test agrees(expected)
+        end
+        ptr = Ptr{Cvoid}(UInt(88))
+        IC.record_const_read_plan!(ptr, plan)
+        @test IC.disjoint_derivative_applies(ptr, f, args)
+        @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
+    end
+    # A field whose type does not name the memory it reaches leaves the answer to the walk.
+    for buf in (Ref{Any}(b), Ref{Union{Nothing, Vector{Float64}}}(b), Ref(Any[b]), Ref(pointer(b)))
+        @test inline_plan(f, (Duplicated(buf, deepcopy(buf)),), root).inline_signature === nothing
+    end
+end
+
+mutable struct ConstBox{T}
+    const value::T
+end
+
+# A plan that loads the pointer at offset 0 of `f.val`, a box here, and reads through it what
+# `change!` adds to the node of the box.
+function boxed_plan(f, args, change!)
+    root = IC.BuildReadNode()
+    box = root.children[0] = IC.BuildReadNode()
+    change!(box)
+    return inline_plan(f, args, root)
+end
+
+@testset "A Const box counts with its own bytes unless the plan reads a pointer in it" begin
+    a = [1.0]
+    box = ConstBox((; scale = 2.0, n = 1, data = a))
+    f = Const((box, :unread))
+    # The array in the box is never read, so it may be the buffer the derivative writes.
+    for (buf, expected) in ((copy(a), true), (a, true), (box, false), ((ConstBox(box.value), 1), true))
+        args = (Duplicated(buf, deepcopy(buf)),)
+        # Loading the integer field is no read of a pointer: the box has no raw pointer field.
+        for change! in (identity, node -> push!(node.ptrints, 8), node -> (node.any_ptrint = true))
+            plan = boxed_plan(f, args, change!)
+            @test plan.inline_signature === Tuple{typeof(f), typeof(args)}
+            @test IC.inline_planned_disjoint(f, args, plan.read_mask) == expected
+            @test (IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_DISJOINT) == expected
+        end
+    end
+    args = (Duplicated(a, zero(a)),)
+    for change! in (
+            node -> (node.children[16] = IC.BuildReadNode()),
+            node -> (node.elements = IC.BuildReadNode()),
+            node -> (node.all = true),
+        )
+        plan = boxed_plan(f, args, change!)
+        @test plan.inline_signature === nothing
+        @test IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_SHARED
+    end
+    # Julia before 1.12 loads a `Ptr` field as an integer. The walk cannot tell what it points at.
+    raw = Const((ConstBox(pointer(a)), :unread))
+    for change! in (node -> push!(node.ptrints, 0), node -> (node.any_ptrint = true))
+        plan = boxed_plan(raw, args, change!)
+        @test plan.inline_signature === nothing
+        @test IC.walk_args_disjointness(raw, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_SHARED
+    end
+    # The walk reads these by rules of their own.
+    for value in (Any[a], [a], current_task())
+        @test boxed_plan(Const((value, :unread)), args, identity).inline_signature === nothing
+    end
+end
+
+@testset "Boxes the derivative never reads do not force the walk" begin
+    a = [1.0]
+    f = Const((a, ntuple(i -> Ref{Any}(i), 40)...))
+    buf = ntuple(i -> [Float64(i)], 7)
+    args = (Duplicated(buf, deepcopy(buf)),)
+    root = IC.BuildReadNode()
+    root.children[0] = IC.BuildReadNode()
+    check_inline_read(f, buf, root, true)
+    check_inline_read(f, (a, Base.tail(buf)...), root, false)
+    root.children[sizeof(Int)] = IC.BuildReadNode()
+    @test inline_plan(f, args, root).inline_signature === nothing
 end
 
 @testset "An overlap in an unread field still consults the plan" begin
@@ -136,4 +250,52 @@ end
     @test inline_gradient!(f, alias) == 3.0
     @test c.y[1] == -6.5
     @test IC.disjoint_derivative_applies(ptr, f, args)
+end
+
+# As above, with the buffer in a scratch record and a coefficient in a box held by `c`.
+struct BoxedCoefficients{T}
+    x::Vector{Float64}
+    y::Vector{Float64}
+    box::ConstBox{T}
+end
+
+function (c::BoxedCoefficients)(u, slot)
+    d = u[1]
+    tape = slot.tape
+    s = 0.0
+    @inbounds for i in eachindex(c.y)
+        z = c.y[i] - d - c.x[i]
+        s += -c.box.value.scale * z * z
+    end
+    tape[1] = s
+    return tape[1] - 0.5 * d * d
+end
+
+function record_gradient!(f, point, slot)
+    point.dval[1] = 0.0
+    fill!(slot.dval.tape, 0.0)
+    autodiff(Reverse, f, Active, point, slot)
+    return point.dval[1]
+end
+
+@testset "A scratch record and a boxed Const beside arrays the derivative rereads" begin
+    c = BoxedCoefficients([1.0, 2.0], [5.0, 7.0], ConstBox((; scale = 0.5, name = :half)))
+    f = Const(c)
+    point = Duplicated([2.0], [0.0])
+    slot = Duplicated(ScratchRecord(zeros(2), UInt64[], true), ScratchRecord(zeros(2), UInt64[], true))
+    before = Set(keys(@atomic :acquire IC.CONST_READ_PLANS.plans))
+    @test record_gradient!(f, point, slot) == 3.0
+    plans = @atomic :acquire IC.CONST_READ_PLANS.plans
+    ptr = only(setdiff(keys(plans), before))
+    @test plans[ptr].inline_signature === Tuple{typeof(f), Tuple{typeof(point), typeof(slot)}}
+    @test IC.disjoint_derivative_applies(ptr, f, (point, slot))
+    @test (@allocated IC.disjoint_derivative_applies(ptr, f, (point, slot))) == 0
+    # The same record, now holding the array the derivative rereads.
+    scratch = slot.val.tape
+    slot.val.tape = c.y
+    @test !IC.disjoint_derivative_applies(ptr, f, (point, slot))
+    @test record_gradient!(f, point, slot) == 3.0
+    @test c.y[1] == -6.5
+    slot.val.tape = scratch
+    @test IC.disjoint_derivative_applies(ptr, f, (point, slot))
 end

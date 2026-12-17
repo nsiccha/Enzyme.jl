@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Combined Reverse checks two more kinds of small calls for overlapping storage without
+  walking their objects. One passes its scratch arrays in a mutable struct; until now only
+  a `Ref` holding one array was compared directly. Each call compares the struct's own
+  bytes and the arrays it holds at that moment, nested structs included. The other passes a
+  `Const` callable that keeps its data in a mutable box. The box counts with its own bytes
+  when the derivative reads no pointer from it. If it does, or if the box holds a raw
+  pointer the derivative loads, the walk still decides. Values and gradients do not change.
+  `Enzyme.has_dogfood_repair(:inline_record_reads)` reports this repair; the test is in
+  `test/inline_const_reads.jl`.
 - Static Reverse passes a custom rule its `Const` argument as `Const` when the argument
   shares a vararg tuple with a `Const` record that a callee reads at a nonzero offset,
   such as `D.n` of `D = (; m, n)`. Julia checks the field pointer against null before

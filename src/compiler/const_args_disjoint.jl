@@ -767,112 +767,174 @@ end
 # address from a previous call.
 const INLINE_READ_MAX_FIELDS = 64
 
-# The box itself occupies the same range as in walk_value!, even if unset.
-@inline function plain_range(r::Base.RefValue)
-    start = UInt(pointer_from_objref(r))
-    return start, start + UInt(max(sizeof(typeof(r)), 1))
+# The bytes of a mutable object itself, as `walk_value!` adds them, even where its fields are unset.
+@inline function object_range(x)
+    start = UInt(pointer_from_objref(x))
+    return start, start + UInt(max(sizeof(typeof(x)), 1))
 end
 
-function inline_read_leaf(@nospecialize(T))
-    isconcretetype(T) || return false
-    plain_array_type(T) && return plain_memory(T)
-    T <: Base.RefValue || return false
-    return !holds_memory(fieldtype(T, 1))
+# A mutable struct that the walk takes as its own bytes and its fields, such as a `Ref` or a
+# scratch record. The walk has rules of its own for arrays, `Memory` and `Task`s, which are also
+# mutable types with fields on some Julia versions.
+@static if VERSION >= v"1.11"
+    inline_read_record(@nospecialize(T)) =
+        isconcretetype(T) && ismutabletype(T) && fieldcount(T) > 0 &&
+        !(T <: Union{Array, Core.GenericMemory, Task})
+else
+    inline_read_record(@nospecialize(T)) =
+        isconcretetype(T) && ismutabletype(T) && fieldcount(T) > 0 && !(T <: Union{Array, Task})
 end
 
-# For an inline immutable, the planner's offsets are relative to the enclosing object.
-# Record plain arrays and scalar boxes at those offsets. Anything else is safe to omit only if the
-# plan has no read there. A non-Const argument must be covered in full.
-function inline_read_leaves!(leaves, ex, @nospecialize(T), offset, budget, allow_omissions)
+function fields_hold_memory(@nospecialize(T))
+    for i in 1:fieldcount(T)
+        holds_memory(fieldtype(T, i)) && return true
+    end
+    return false
+end
+
+# A byte range the inline check compares, and the byte offset in its argument at which the plan
+# finds the pointer to it. `record` is the type of a mutable object of a `Const` argument whose
+# range covers only its own bytes, not the memory its fields lead to, and `nothing` for a range
+# that covers all memory behind the pointer.
+struct InlineReadLeaf
+    offset::Int
+    range::Expr
+    record::Union{Nothing, DataType}
+end
+
+# For an inline immutable, the planner's offsets are relative to the enclosing object. Record
+# plain arrays and mutable objects at those offsets. With `planned` (a `Const` argument compared
+# under a read plan), anything else is safe to omit, because the plan is refused if it reads
+# there (`inline_read_mask`), and `records` says whether to list mutable objects whose fields
+# hold memory. Without `planned` the argument must be covered in full: a mutable object counts
+# with its own bytes and what its fields hold now, since a scratch slot can be rebound between
+# calls, and the offsets are not used.
+function inline_read_leaves!(leaves, ex, @nospecialize(T), offset, budget, planned, records)
     (budget[] -= 1) < 0 && return false
-    if inline_read_leaf(T)
-        push!(leaves, (offset, :(plain_range($ex))))
-    elseif !allow_omissions && isconcretetype(T) && T <: Base.RefValue &&
-            plain_array_type(fieldtype(T, 1)) && plain_memory(fieldtype(T, 1))
-        # A scratch slot can be rebound between calls. Include the box and its
-        # current array when checking the entire argument. A planned Const
-        # read through a box still needs the walk to follow the indirection.
-        (budget[] -= 1) < 0 && return false
-        push!(leaves, (offset, :(plain_range($ex))))
-        push!(leaves, (offset, :(isdefined($ex, 1) ? plain_range(getfield($ex, 1)) : (UInt(0), UInt(0)))))
+    if plain_array_type(T) && plain_memory(T)
+        push!(leaves, InlineReadLeaf(offset, :(plain_range($ex)), nothing))
+    elseif planned && inline_read_record(T)
+        record = fields_hold_memory(T) ? T : nothing
+        if record === nothing || records
+            push!(leaves, InlineReadLeaf(offset, :(object_range($ex)), record))
+        end
     elseif isbitstype(T) && !holds_refs(T)
         return true
-    elseif inline_struct_field(T)
+    elseif inline_struct_field(T) || inline_read_record(T)
+        ismutabletype(T) && push!(leaves, InlineReadLeaf(offset, :(object_range($ex)), nothing))
         for i in 1:fieldcount(T)
             FT = fieldtype(T, i)
             (isghostty(FT) || Core.Compiler.isconstType(FT)) && continue
             start = length(leaves) + 1
             inline_read_leaves!(
-                leaves, :(getfield($ex, $i)), FT, offset + Int(fieldoffset(T, i)), budget, allow_omissions,
+                leaves, :(getfield($ex, $i)), FT, offset + Int(fieldoffset(T, i)), budget, planned, records,
             ) || return false
             for j in start:length(leaves)
-                k, range = leaves[j]
-                leaves[j] = (k, :(isdefined($ex, $i) ? $range : (UInt(0), UInt(0))))
+                leaf = leaves[j]
+                range = :(isdefined($ex, $i) ? $(leaf.range) : (UInt(0), UInt(0)))
+                leaves[j] = InlineReadLeaf(leaf.offset, range, leaf.record)
             end
         end
     else
-        return allow_omissions
+        return planned
     end
     return true
 end
 
-# Use the same layout for generating comparisons and selecting them. Only a
-# direct leaf or an immutable whose every read pointer is a listed leaf can
-# use this check. A read through a raw pointer, an abstract field or a
-# mutable object with references still takes the walk.
-function inline_read_layout(@nospecialize(types), nodes, all_fields = false)
-    consts = Any[]
-    others = Any[]
+# The ranges to compare for arguments of these annotation types, or `nothing` if the walk has to
+# decide. They depend on the types alone, so the code generated for a call and the mask computed
+# for a plan agree on which bit selects which `Const` range.
+function inline_read_layout(@nospecialize(types), all_fields, records)
+    consts = InlineReadLeaf[]
+    others = InlineReadLeaf[]
+    spans = UnitRange{Int}[]
     budget = Ref(INLINE_READ_MAX_FIELDS)
-    mask = UInt64(0)
     for (i, A) in enumerate(types)
-        T = eltype(A)
         ex = i == 1 ? :(f.val) : :(getfield(args, $(i - 1)).val)
-        leaves = Tuple{Int, Expr}[]
-        inline_read_leaves!(leaves, ex, T, 0, budget, !all_fields && A <: Const) || return nothing
-        if !(A <: Const)
-            for (_, range) in leaves
-                push!(others, range)
-            end
-            continue
-        end
-        firstbit = length(consts)
-        for (_, range) in leaves
-            bit = UInt64(1) << length(consts)
-            push!(consts, all_fields ? range : :((mask & $bit) != 0 ? $range : (UInt(0), UInt(0))))
-        end
-        nodes === nothing && continue
-        node = nodes[i]
-        node === nothing && continue
-        if inline_read_leaf(T)
-            mask |= UInt64(1) << firstbit
-            continue
-        end
-        inline_struct_field(T) || return nothing
-        (node.all || node.elements !== nothing || has_bits_refs(T)) && return nothing
-        for (k, _) in node.children
-            j = searchsortedfirst(leaves, (k, nothing); by = first)
-            j <= length(leaves) && leaves[j][1] == k || return nothing
-            mask |= UInt64(1) << (firstbit + j - 1)
-        end
+        leaves = A <: Const ? consts : others
+        start = length(leaves) + 1
+        planned = !all_fields && A <: Const
+        inline_read_leaves!(leaves, ex, eltype(A), 0, budget, planned, records) || return nothing
+        push!(spans, start:length(leaves))
     end
     # The preliminary check duplicates comparisons in the overlap case.
     limit = all_fields ? 8 : PLAIN_DISJOINT_INLINE_PAIRS
     length(consts) * length(others) <= limit || return nothing
-    return (; consts, others, mask)
+    return (; consts, others, spans)
+end
+
+# Mutable objects of a `Const` argument that the plan may not read at all must not push the
+# comparisons past the limit: leave them out then, and walk if the plan does read one.
+function inline_read_layout(@nospecialize(types), all_fields)
+    layout = inline_read_layout(types, all_fields, true)
+    (layout === nothing && !all_fields) || return layout
+    return inline_read_layout(types, all_fields, false)
+end
+
+# Whether the range of `leaf` covers all that a plan reads through the pointer to it. For a
+# record with fields that hold memory it does when the plan loads no pointer from the record,
+# where `walk_planned!` adds the record's own bytes and follows nothing.
+function inline_read_covers(leaf::InlineReadLeaf, node::ConstReadNode)
+    record = leaf.record
+    record === nothing && return true
+    (node.all || node.elements !== nothing || !isempty(node.children)) && return false
+    return !(has_bits_refs(record) && (node.any_ptrint || !isempty(node.ptrints)))
+end
+
+function inline_read_leaf_at(leaves, span, offset::Int)
+    for j in span
+        leaves[j].offset == offset && return j
+    end
+    return nothing
+end
+
+# The `Const` ranges of `layout` that a plan reads, one bit each, or `nothing` if the plan reads
+# something they do not cover: through a raw pointer or an abstract field, or through the fields
+# of a mutable object.
+function inline_read_mask(@nospecialize(types), nodes, layout)
+    mask = UInt64(0)
+    for (i, A) in enumerate(types)
+        A <: Const || continue
+        node = nodes[i]
+        node === nothing && continue
+        T = eltype(A)
+        span = layout.spans[i]
+        if inline_struct_field(T)
+            (node.all || node.elements !== nothing || has_bits_refs(T)) && return nothing
+            for (k, child) in node.children
+                j = inline_read_leaf_at(layout.consts, span, k)
+                j === nothing && return nothing
+                inline_read_covers(layout.consts[j], child) || return nothing
+                mask |= UInt64(1) << (j - 1)
+            end
+        else
+            length(span) == 1 || return nothing
+            inline_read_covers(layout.consts[only(span)], node) || return nothing
+            mask |= UInt64(1) << (only(span) - 1)
+        end
+    end
+    return mask
 end
 
 @generated function inline_planned_disjoint(f::Annotation, args::Tuple, mask::Union{Nothing, UInt64})
-    layout = inline_read_layout((f, args.parameters...), nothing, mask === Nothing)
+    all_fields = mask === Nothing
+    layout = inline_read_layout((f, args.parameters...), all_fields)
     layout === nothing && return false
-    return compare_plain_ranges(layout.consts, layout.others)
+    consts = Any[]
+    for (j, leaf) in enumerate(layout.consts)
+        bit = UInt64(1) << (j - 1)
+        push!(consts, all_fields ? leaf.range : :((mask & $bit) != 0 ? $(leaf.range) : (UInt(0), UInt(0))))
+    end
+    return compare_plain_ranges(consts, Any[leaf.range for leaf in layout.others])
 end
 
 function ConstReadPlan(nodes, @nospecialize(TT::Type))
-    layout = inline_read_layout(TT.parameters, nodes)
+    layout = inline_read_layout(TT.parameters, false)
     layout === nothing && return ConstReadPlan(nodes)
+    mask = inline_read_mask(TT.parameters, nodes, layout)
+    mask === nothing && return ConstReadPlan(nodes)
     signature = Tuple{TT.parameters[1], Tuple{TT.parameters[2:end]...}}
-    return ConstReadPlan(nodes, signature, layout.mask)
+    return ConstReadPlan(nodes, signature, mask)
 end
 
 @noinline function walk_args_disjointness(

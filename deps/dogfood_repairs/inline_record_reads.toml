@@ -1,0 +1,2 @@
+summary = "Combined Reverse compares storage directly, without a walk, when scratch arrays sit in a mutable struct or a Const value sits in a mutable box through which the derivative reads no pointer"
+tests = ["test/inline_const_reads.jl"]
