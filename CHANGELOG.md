@@ -19,6 +19,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   default and `true` were right and are unchanged.
   `Enzyme.has_dogfood_repair(:plain_add_split_tasks)` reports this repair; the tests are in
   `test/plain_add_tasks.jl`.
+- A Reverse gradient no longer hangs when it gives a cache back to a pool that is near its
+  limit (1 GiB for caches in native memory, 256 MiB for caches of Julia references). The
+  thread asking for room for one more cache also lost what its own quota left unused, so the
+  cache never fitted and the thread tried again without end. Gradients that run tasks reach
+  the limit over time, since a task's caches are taken on one thread and given back on
+  another. `Enzyme.has_dogfood_repair(:full_tape_pool_return)` reports this repair; the tests
+  are in `test/tape_pool.jl` and `test/tracked_tape_pool.jl`.
 - Differentiating a branch that returns either its input or a fresh array, such as
   `sum(abs2, size(x, 2) == 0 ? ones(size(x, 1), 1) : x)`, no longer corrupts memory on
   Julia 1.13 with default bounds checks. Where the branch takes the fresh array, Reverse

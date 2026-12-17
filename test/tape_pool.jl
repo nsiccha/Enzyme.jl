@@ -106,6 +106,42 @@ end
     end
 end
 
+# The rounds of the loop in `tape_pool_free` for a block of class `c`: whether the block was
+# kept, or `nothing` if the loop is still at it after many.
+function tpq_give(pool, shard, c)
+    ptr = Libc.malloc(TP.tape_class_size(c))
+    for _ in 1:1000
+        TP.push_tape_block!(shard, c, ptr) && return true
+        TP.make_tape_room!(pool, shard, c) || (Libc.free(ptr); return false)
+    end
+    Libc.free(ptr)
+    return nothing
+end
+
+# A part that asks for room while the pool is near its limit has the quotas of the others
+# trimmed. Trimmed itself, it got only what it had lacked before that, the block did not fit, and
+# the next round did the same: the gradient never returned.
+@testset "A block given back to a nearly full pool is kept or freed" begin
+    c = TP.tape_class_above(UInt(4096))
+    size = Int(TP.tape_class_size(c))
+    outcomes = map(Iterators.product(0:2, 0:(size >> 3):(size - 1), 0:(size >> 3):(2size), 0:(size >> 1):size)) do (held, unused, left, others)
+        shard, other = TP.TapeShard(), TP.TapeShard()
+        shard.quota = held * size
+        kept = all(_ -> tpq_give(nothing, shard, c) === true, 1:held)
+        shard.quota += unused
+        other.quota = others
+        reserved = shard.quota + other.quota
+        pool = TP.TapePool(Threads.SpinLock(), Ptr{Cvoid}[], UInt[], 0, 0, TP.TapeShard[shard, other], reserved, reserved + left)
+        outcome = tpq_give(pool, shard, c)
+        books = pool.reserved == shard.quota + other.quota <= pool.limit && shard.bytes <= shard.quota
+        # It fits where the limit has room for it beside what the parts hold.
+        fits = (held + 1) * size <= pool.limit
+        TP.empty_tape_shards!(pool)
+        return kept && books && outcome === fits
+    end
+    @test all(outcomes)
+end
+
 # Derivatives call the pool through C entry points that Enzyme's JIT defines at load. Before
 # Julia 1.12, a `@cfunction` compiled into Enzyme's package image boxed the size and both
 # pointers on every call (48 bytes per malloc/free pair).
