@@ -10,7 +10,7 @@ end
 
 @testset "Task creation $(Threads.nthreads())" begin
     # Make the task in forward mode and run it outside of `autodiff`.
-    # The forward rule gives the same task as primal and shadow.
+    # The shadow runs the derivative of the task, too.
     x = [3.0]
     dx = [1.0]
     task = Enzyme.autodiff(Forward, task_square!, Duplicated, Duplicated(x, dx))[1]
@@ -35,10 +35,7 @@ end
     R = Float64[0.0, 0.0]
     dR = Float64[2.0, 3.0]
 
-    # We define the local variable `autodiff` as a `Ref` wrapper only to be able to capture
-    # and test the warning emitted by the `@generated` function `Enzyme.autodiff`.
-    autodiff = Ref{Any}(Enzyme.autodiff)
-    @test 5.0 ≈ @test_warn r"active variables passed by value to jl_new_task are not yet supported" autodiff[](Reverse, tasktest, Duplicated(R, dR), Active(2.0))[1][2]
+    @test 5.0 ≈ Enzyme.autodiff(Reverse, tasktest, Duplicated(R, dR), Active(2.0))[1][2]
     @test Float64[2.0, 2.0] ≈ R
     @test Float64[0.0, 0.0] ≈ dR
 
@@ -53,7 +50,7 @@ end
         nothing
     end
     # The empty return previously resulted in an illegal instruction error
-    @test 0.0 ≈ @test_warn r"active variables passed by value to jl_new_task are not yet supported" autodiff[](Reverse, tasktest2, Duplicated(R, dR), Active(2.0))[1][2]
+    @test 0.0 ≈ Enzyme.autodiff(Reverse, tasktest2, Duplicated(R, dR), Active(2.0))[1][2]
     @test () === Enzyme.autodiff(Forward, tasktest, Duplicated(R, dR), Duplicated(2.0, 1.0))
 end
 

@@ -3602,6 +3602,9 @@ end
 for (k, v) in (
         ("enz_runtime_newtask_fwd", Enzyme.Compiler.runtime_newtask_fwd),
         ("enz_runtime_newtask_augfwd", Enzyme.Compiler.runtime_newtask_augfwd),
+        ("enz_runtime_enq_work_rev", Enzyme.Compiler.runtime_enq_work_rev),
+        ("enz_runtime_wait_aug", Enzyme.Compiler.runtime_wait_aug),
+        ("enz_runtime_wait_rev", Enzyme.Compiler.runtime_wait_rev),
         ("enz_runtime_generic_fwd", Enzyme.Compiler.runtime_generic_fwd),
         ("enz_runtime_generic_augfwd", Enzyme.Compiler.runtime_generic_augfwd),
         ("enz_runtime_generic_rev", Enzyme.Compiler.runtime_generic_rev),

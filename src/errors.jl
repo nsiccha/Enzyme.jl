@@ -2003,7 +2003,8 @@ end
 # call) is emitted inside that window. Move the instructions `emitted` before the
 # earliest allocation that precedes them in their block, with no call that may
 # collect in between, and that is still written to after them. Return `false`
-# (moving nothing) if an operand of `emitted` is computed after that allocation.
+# (moving nothing) if an operand of `emitted` is computed after that allocation and
+# cannot move with them (`hoistable_operand!`).
 function hoist_before_initialization!(B::LLVM.IRBuilder, emitted::Vector{LLVM.Instruction})::Bool
     isempty(emitted) && return true
     written = Set{LLVM.Value}()
@@ -2031,12 +2032,32 @@ function hoist_before_initialization!(B::LLVM.IRBuilder, emitted::Vector{LLVM.In
     end
     earliest == 0 && return true
     later = Set{LLVM.Value}(view(window, 1:earliest))
+    operands = LLVM.Instruction[]
     for inst in emitted, op in inst.operands
-        op in later && return false
+        hoistable_operand!(operands, op, later) || return false
+    end
+    for inst in operands
+        API.moveBefore(inst, window[earliest], B)
     end
     for inst in emitted
         API.moveBefore(inst, window[earliest], B)
     end
+    return true
+end
+
+# Whether `op` is available before the instructions `later`, or can be: Julia takes a
+# field out of a struct passed by value right where it stores the field, so after it
+# allocated the object. Such a member of a value, or a cast of it, touches no memory.
+# Add to `operands` what has to move for it, in order.
+function hoistable_operand!(
+        operands::Vector{LLVM.Instruction},
+        @nospecialize(op::LLVM.Value),
+        later::Set{LLVM.Value},
+    )::Bool
+    (op in later && !(op in operands)) || return true
+    op isa Union{LLVM.ExtractValueInst, LLVM.BitCastInst, LLVM.AddrSpaceCastInst} || return false
+    hoistable_operand!(operands, op.operands[1], later) || return false
+    push!(operands, op)
     return true
 end
 
