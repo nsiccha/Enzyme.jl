@@ -11,6 +11,7 @@ testsuite["nested_threads/2"] = :(include($(joinpath(@__DIR__, "nested_threads.j
 testsuite["task_results/2"] = :(include($(joinpath(@__DIR__, "task_results.jl"))))
 testsuite["tracked_tape_pool/2"] = :(include($(joinpath(@__DIR__, "tracked_tape_pool.jl"))))
 testsuite["packed_cache_size_hints/2"] = :(include($(joinpath(@__DIR__, "packed_cache_size_hints.jl"))))
+testsuite["tape_pool/2"] = :(include($(joinpath(@__DIR__, "tape_pool.jl"))))
 # Exclude integration tests, they're handled differently (they each run in their
 # own environment)
 for (k, _) in testsuite
@@ -43,7 +44,7 @@ end
 function test_worker(name)
     if name in (
             "threads/2", "nested_threads/2", "task_results/2", "tracked_tape_pool/2",
-            "packed_cache_size_hints/2",
+            "packed_cache_size_hints/2", "tape_pool/2",
         )
         # Run these testsets with multiple threads.
         return addworker(; exeflags = ["--threads=2"])

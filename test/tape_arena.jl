@@ -192,15 +192,23 @@ function EnzymeRules.reverse(config, ::Const{typeof(arena_probe)}, dret::Active,
 end
 arena_probed(p, buf, times, subjects, taus, offsets, amounts, ys, tag::Val) =
     arena_probe(arena_model(p, buf, times, subjects, taus, offsets, amounts, ys, tag))
+# Measured with the pool of Reverse caches off (repairs `tape_pool` and `thread_tape_pool`):
+# it would give the gradient blocks an earlier gradient freed, which glibc still counts as
+# live, so what the derivative allocates would not show.
 # Buffers are allocated once, outside the measured gradient.
 function arena_tape_bytes(data, tag)
     p = [0.7, 0.3, log(0.5), log(2.0), 1.2]; dp = zero(p)
     buf = zeros(length(data[1])); dbuf = zero(buf)
     run() = (fill!(dp, 0); fill!(dbuf, 0); autodiff(Reverse, arena_probed, Active, Duplicated(p, dp), Duplicated(buf, dbuf), map(Const, data)..., Const(tag)))
     run(); run(); GC.gc()
+    pool = Enzyme.Compiler.tape_pool_limit!(0)
     before = arena_live_bytes()
-    run()
-    return ARENA_LIVE_IN_REVERSE[] - before
+    try
+        run()
+        return ARENA_LIVE_IN_REVERSE[] - before
+    finally
+        Enzyme.Compiler.tape_pool_limit!(pool)
+    end
 end
 
 if ARENA

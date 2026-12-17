@@ -1,0 +1,2 @@
+summary = "A Reverse cache below 8 MiB that a derivative frees goes to its thread's part of a bounded pool, so a repeated gradient takes its caches, growing ones included, from the pool instead of calling malloc and free"
+tests = ["test/tape_pool.jl"]
