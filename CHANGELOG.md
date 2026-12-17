@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, a gradient through `map`, `collect` or a generator over a
+  `Base.Experimental.@opaque` closure no longer goes back to the compiler for every element.
+  Such a collection calls the closure by dynamic dispatch. For each call, in the forward and
+  in the reverse pass, Enzyme made a new LLVM context, inferred the return type of the
+  closure's method and looked its derivative up by the hash of the compile job. With 1000
+  elements that took about 330 ms on every evaluation and now takes about 5. Enzyme
+  now keeps the derivative and the return type by the closure's method, because two closures
+  of one type can run different methods. It drops them when that method, a function it calls
+  or a rule changes. RuntimeGeneratedFunctions turns every generator and comprehension of a
+  generated body into such a closure by default.
+  `Enzyme.has_dogfood_repair(:opaque_closure_thunk_reuse)` reports this repair; the tests are
+  in `test/opaque_closures.jl`.
 - Forward and Reverse differentiate the result of a task. With
   `t = Threads.@spawn x[1]^2`, the derivative of `x[2]^2 + fetch(t)` was wrong, without an
   error: Reverse left out what went through the task, and Forward took the result itself

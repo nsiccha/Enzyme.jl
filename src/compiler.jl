@@ -9811,6 +9811,7 @@ function clear_caches!()
     unrecorded_derivative_calls[] = 0
     compiled_derivatives[] = 0
     clear_shared_callees!()
+    clear_opaque_closure_results!()
     clear_const_read_plans!()
     reset_retained_statistics!()
 

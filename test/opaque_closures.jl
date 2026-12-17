@@ -77,6 +77,23 @@ end
 
 oc_make(x) = Base.Experimental.@opaque((i::Float64) -> x * i)
 
+# Two closures of one type with different methods, each called by dynamic dispatch twice: the
+# derivative Enzyme keeps for the method of one must not serve the other.
+@noinline oc_dispatch(g, y) = Base.inferencebarrier(g)(y)::Float64
+oc_pair(x) = (Base.Experimental.@opaque((i::Float64) -> x * i), Base.Experimental.@opaque((i::Float64) -> x * x * i))
+function oc_two_methods(x)
+    f, g = oc_pair(x)
+    return oc_dispatch(f, 1.0) + oc_dispatch(g, 1.0) + oc_dispatch(f, 2.0) + oc_dispatch(g, 2.0)
+end
+
+# A closure called once per element through a run-time rule (snag reverse-opaque-c-5be81750).
+oc_mapped(x) = sum(map(Base.Experimental.@opaque((i::Int) -> exp(x[i])), eachindex(x)))
+oc_rule_target(x) = x
+
+# What the closure calls is redefined below, with another derivative and return type.
+@noinline oc_callee(y) = 2.0 * y
+oc_mapped_callee(x) = sum(map(Base.Experimental.@opaque((i::Int) -> oc_callee(x[i])), eachindex(x)))
+
 if Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED
     @testset "Opaque closures built by the runtime" begin
         test_opaque_closures(oc_scalar_rt, oc_generator_rt, oc_collected_rt, oc_vector_rt, oc_mixed_rt, oc_typed_rt, oc_nocapture_rt, oc_dynamic_rt, oc_nested_rt)
@@ -112,6 +129,57 @@ if Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED
         shadow, primal = autodiff(ForwardWithPrimal, oc_make, Duplicated, Duplicated(2.0, 1.0))
         @test shadow.captures == (1.0,)
         @test primal(3.0) == 6.0
+    end
+
+    @testset "Two closures of one type with different methods" begin
+        f, g = oc_pair(3.0)
+        @test typeof(f) === typeof(g) && f.source !== g.source
+        # d/dx (x + x^2 + 2x + 2x^2) = 3 + 6x
+        for _ in 1:2
+            @test autodiff(Reverse, oc_two_methods, Active, Active(3.0)) == ((21.0,),)
+            @test autodiff(Forward, oc_two_methods, Duplicated(3.0, 1.0))[1] == 21.0
+        end
+    end
+
+    @testset "Derivative of a closure's method kept across calls" begin
+        x = collect(range(-1.0, 1.0; length = 50))
+        dx = zero(x)
+        autodiff(Reverse, oc_mapped, Active, Duplicated(x, dx))
+        @test dx ≈ exp.(x)
+        kept = length(Enzyme.Compiler.OPAQUE_CLOSURE_THUNKS)
+        types = length(Enzyme.Compiler.OPAQUE_CLOSURE_RETURN_TYPES)
+        @test kept > 0 && types > 0
+        fill!(dx, 0.0)
+        autodiff(Reverse, oc_mapped, Active, Duplicated(x, dx))
+        @test dx ≈ exp.(x)
+        @test length(Enzyme.Compiler.OPAQUE_CLOSURE_THUNKS) == kept
+        @test length(Enzyme.Compiler.OPAQUE_CLOSURE_RETURN_TYPES) == types
+        # Defining a rule drops what was kept: the derivative is compiled again.
+        @eval Enzyme.EnzymeRules.inactive(::typeof(oc_rule_target), ::Any) = nothing
+        @test !any(values(Enzyme.Compiler.OPAQUE_CLOSURE_THUNKS)) do cached
+            Enzyme.Compiler.opaque_closure_result_valid(cached, cached.world)
+        end
+        fill!(dx, 0.0)
+        autodiff(Reverse, oc_mapped, Active, Duplicated(x, dx))
+        @test dx ≈ exp.(x)
+    end
+
+    @testset "Redefining what a closure's method calls" begin
+        x = [1.0, 2.0]
+        dx = zero(x)
+        for _ in 1:2
+            fill!(dx, 0.0)
+            autodiff(Reverse, oc_mapped_callee, Active, Duplicated(x, dx))
+            @test dx == [2.0, 2.0]
+            @test autodiff(Forward, oc_mapped_callee, Duplicated(x, [1.0, 0.0]))[1] === 2.0
+        end
+        @eval @noinline oc_callee(y) = 3.0f0 * Float32(y)
+        for _ in 1:2
+            fill!(dx, 0.0)
+            Base.invokelatest(autodiff, Reverse, oc_mapped_callee, Active, Duplicated(x, dx))
+            @test dx == [3.0, 3.0]
+            @test Base.invokelatest(autodiff, Forward, oc_mapped_callee, Duplicated(x, [1.0, 0.0]))[1] === 3.0f0
+        end
     end
 else
     # Julia 1.11+: Enzyme does not differentiate opaque closures there (see

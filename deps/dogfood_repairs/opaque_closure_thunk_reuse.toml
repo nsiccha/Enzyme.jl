@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, a reverse or forward call into an opaque closure through Enzyme's run-time rules (map, collect or a generator over the closure) reuses the derivative compiled for the closure's method, instead of building it again on every call"
+tests = ["test/opaque_closures.jl"]

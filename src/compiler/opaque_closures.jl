@@ -373,20 +373,188 @@ function opaque_closure_mi(oc::Core.OpaqueClosure, @nospecialize(tt::Type))::Cor
 end
 
 """
+    OpaqueClosureResult
+
+What Enzyme's run-time rules need of the method of an opaque closure, `value` (its thunks,
+see [`callee_thunk`](@ref), or its return type, see [`callee_primal_return_type`](@ref)),
+the world it was found in, and a `CodeInstance` that Julia invalidates when anything it was
+found from changes (see [`track_validity`](@ref)).
+
+`validity` only follows changes made after it was created. `newer` says that nothing was
+defined between `world` and then, so that the result also holds for a caller in a later
+world while `validity` holds; otherwise it holds for a caller in `world` only.
+"""
+struct OpaqueClosureResult
+    value::Any
+    world::UInt
+    newer::Bool
+    validity::Core.CodeInstance
+end
+
+"""
+    OpaqueClosureResults
+
+Results by method instance of the closure's method, and a type that says what else the result
+depends on.
+"""
+const OpaqueClosureResults = Dict{Tuple{Core.MethodInstance, Type}, OpaqueClosureResult}
+
+"""
+    OPAQUE_CLOSURE_THUNKS
+
+The thunks of the methods of opaque closures that Enzyme's run-time rules reached, by method
+instance and the rest of what `thunk` takes (see [`callee_thunk`](@ref)). An ordinary callee's
+derivative is kept by the code the generated `runtime_thunk` returns for the callee's type
+(see [`LazyThunk`](@ref)), but the type of a closure does not say which method it runs.
+"""
+const OPAQUE_CLOSURE_THUNKS = OpaqueClosureResults()
+
+"""
+    OPAQUE_CLOSURE_RETURN_TYPES
+
+The return types of the methods of opaque closures that Enzyme's run-time rules reached, by
+method instance and the type of the mode (see [`callee_primal_return_type`](@ref)). For an
+ordinary callee, the code the generated `primal_return_type` returns for its type keeps it.
+"""
+const OPAQUE_CLOSURE_RETURN_TYPES = OpaqueClosureResults()
+
+# Guards both. Held for a dictionary operation only.
+const OPAQUE_CLOSURE_RESULTS_LOCK = Threads.SpinLock()
+
+"""
+    opaque_closure_result_valid(cached::OpaqueClosureResult, world::UInt) -> Bool
+
+Whether `cached` holds for a caller running in `world` (see [`OpaqueClosureResult`](@ref)).
+"""
+function opaque_closure_result_valid(cached::OpaqueClosureResult, world::UInt)::Bool
+    world == cached.world || (cached.newer && cached.world < world) || return false
+    return code_instance_max_world(cached.validity) == typemax(UInt)
+end
+
+"""
+    opaque_closure_result(results::OpaqueClosureResults, key) -> Any
+
+What `results` keeps under `key`, if it holds for the world the caller runs in (see
+[`opaque_closure_result_valid`](@ref)), else `nothing`.
+"""
+function opaque_closure_result(results::OpaqueClosureResults, key::Tuple{Core.MethodInstance, Type})
+    lock(OPAQUE_CLOSURE_RESULTS_LOCK)
+    cached = try
+        get(results, key, nothing)
+    finally
+        unlock(OPAQUE_CLOSURE_RESULTS_LOCK)
+    end
+    cached === nothing && return nothing
+    opaque_closure_result_valid(cached, GPUCompiler.tls_world_age()) || return nothing
+    return cached.value
+end
+
+"""
+    keep_opaque_closure_result!(results::OpaqueClosureResults, key, value, world, edges)
+
+Keep `value`, found in `world`, in `results` under `key` until one of `edges` is invalidated.
+Nothing is kept while a package image is written: thunks hold addresses that mean nothing to
+the process that loads it.
+"""
+function keep_opaque_closure_result!(
+        results::OpaqueClosureResults, key::Tuple{Core.MethodInstance, Type}, @nospecialize(value),
+        world::UInt, edges::Vector{Any},
+    )::Nothing
+    generating_output() && return nothing
+    validity = track_validity(edges)
+    # Already invalidated: find it again at the next call.
+    validity === nothing && return nothing
+    # Read after `validity` follows the edges: a definition from here on invalidates it.
+    newer = Base.get_world_counter() == world
+    lock(OPAQUE_CLOSURE_RESULTS_LOCK)
+    try
+        results[key] = OpaqueClosureResult(value, world, newer, validity)
+    finally
+        unlock(OPAQUE_CLOSURE_RESULTS_LOCK)
+    end
+    return nothing
+end
+
+function clear_opaque_closure_results!()::Nothing
+    lock(OPAQUE_CLOSURE_RESULTS_LOCK)
+    try
+        empty!(OPAQUE_CLOSURE_THUNKS)
+        empty!(OPAQUE_CLOSURE_RETURN_TYPES)
+    finally
+        unlock(OPAQUE_CLOSURE_RESULTS_LOCK)
+    end
+    return nothing
+end
+
+"""
     callee_primal_return_type(mode, f, tt)
 
 The return type of `f(args...)` for arguments of the types `tt`, as Enzyme's run-time
 rules infer it for a callee they reach by dynamic dispatch: `Compiler.primal_return_type`
 for the type of `f`, and for an opaque closure, the return type of its own method (see
-[`opaque_closure_mi`](@ref)).
+[`opaque_closure_mi`](@ref)), inferred at the first call and kept for the next ones (see
+[`OPAQUE_CLOSURE_RETURN_TYPES`](@ref)).
 """
 # `Core.Typeof`: a callee that is a type is dispatched on as `Type{T}`, not by its own type.
 @inline callee_primal_return_type(mode::Mode, f, ::Type{TT}) where {TT} = primal_return_type(mode, Core.Typeof(f), TT)
 
 @static if OPAQUE_CLOSURES_DIFFERENTIATED
-    function callee_primal_return_type(mode::Mode, f::Core.OpaqueClosure, ::Type{TT}) where {TT}
-        return primal_return_type_world(mode, GPUCompiler.tls_world_age(), opaque_closure_mi(f, TT))
+    function callee_primal_return_type(mode::Mode, f::Core.OpaqueClosure, ::Type{TT})::Type where {TT}
+        mi = opaque_closure_mi(f, TT)
+        key = (mi, typeof(mode))
+        kept = opaque_closure_result(OPAQUE_CLOSURE_RETURN_TYPES, key)
+        kept === nothing || return kept
+        world = GPUCompiler.tls_world_age()
+        rt = primal_return_type_world(mode, world, mi)
+        # The edge of the generated `primal_return_type` of an ordinary callee.
+        keep_opaque_closure_result!(OPAQUE_CLOSURE_RETURN_TYPES, key, rt, world, add_edge!(Any[], mi))
+        return rt
     end
+end
+
+"""
+    opaque_closure_thunks!(key, mi, FA, A, TT, Mode, width, ModifiedBetween, ReturnPrimal,
+                           ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero,
+                           AtomicAdd) -> Any
+
+`thunk` for the method instance `mi` of an opaque closure, kept in
+[`OPAQUE_CLOSURE_THUNKS`](@ref) under `key` until what it was compiled from changes: `mi`
+itself, the rules and declarations of inactivity (see [`add_rule_edges!`](@ref)), and the
+edges of the compilation.
+"""
+@noinline function opaque_closure_thunks!(
+        key::Tuple{Core.MethodInstance, Type},
+        mi::Core.MethodInstance,
+        @nospecialize(FA::Type),
+        @nospecialize(A::Type),
+        @nospecialize(TT::Type),
+        Mode::API.CDerivativeMode,
+        width::Int,
+        @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})),
+        ReturnPrimal::Bool,
+        ShadowInit::Bool,
+        @nospecialize(ABI::Type),
+        ErrIfFuncWritten::Union{Bool, Tuple},
+        RuntimeActivity::Bool,
+        StrongZero::Bool,
+        AtomicAdd::AtomicAddSetting,
+    )
+    world = GPUCompiler.tls_world_age()
+    edges = add_edge!(Any[], mi)
+    ts_ctx = JuliaContext()
+    ctx = context(ts_ctx)
+    activate(ctx)
+    thunks = try
+        thunkbase(
+            mi, nothing, FA, A, TT, Mode, width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI,
+            ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, edges,
+        )
+    finally
+        deactivate(ctx)
+        dispose(ts_ctx)
+    end
+    keep_opaque_closure_result!(OPAQUE_CLOSURE_THUNKS, key, thunks, world, add_rule_edges!(edges, Mode))
+    return thunks
 end
 
 """
@@ -395,7 +563,9 @@ end
 
 `thunk` for the callee `f` that one of Enzyme's run-time rules reached by dynamic
 dispatch: compiled for the type of `f`, and for an opaque closure, for its own method (see
-[`opaque_closure_mi`](@ref)), whatever other closures of its type run.
+[`opaque_closure_mi`](@ref)), whatever other closures of its type run. The thunks of a
+closure's method are compiled at its first call and kept for the next ones (see
+[`OPAQUE_CLOSURE_THUNKS`](@ref)).
 """
 @inline function callee_thunk(
         f, fakeworld::Val{0}, fa::Type{FA}, a::Type{A}, tt::Type{TT}, mode::Val, width::Val,
@@ -415,13 +585,35 @@ end
             abi::Type{ABI}, erriffuncwritten::Val, runtimeactivity::Val, strongzero::Val,
             atomicadd::Val = Val(nothing),
         ) where {FA, A, TT, ABI}
-        mi = opaque_closure_mi(f, Tuple{map(eltype, TT.parameters)...})
-        return thunk(
-            mi, fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, abi,
-            erriffuncwritten, runtimeactivity, strongzero, atomicadd,
+        mi = opaque_closure_mi(f, primal_argument_types(tt))
+        key = (
+            mi,
+            Tuple{
+                FA, A, TT, typeof(mode), typeof(width), typeof(modifiedbetween),
+                typeof(returnprimal), typeof(shadowinit), ABI, typeof(erriffuncwritten),
+                typeof(runtimeactivity), typeof(strongzero), typeof(atomicadd),
+            },
         )
+        thunks = opaque_closure_result(OPAQUE_CLOSURE_THUNKS, key)
+        if thunks === nothing
+            thunks = opaque_closure_thunks!(
+                key, mi, FA, A, TT, val_parameter(mode), val_parameter(width),
+                val_parameter(modifiedbetween), val_parameter(returnprimal),
+                val_parameter(shadowinit), ABI, val_parameter(erriffuncwritten),
+                val_parameter(runtimeactivity), val_parameter(strongzero),
+                val_parameter(atomicadd),
+            )
+        end
+        # The caller is about to call the derivative (see `derivative_report`).
+        return noted_thunks(thunks)
     end
 end
+
+val_parameter(::Val{X}) where {X} = X
+
+# The types of the values of the annotated arguments `TT`, folded where `TT` is known:
+# `callee_thunk` needs them at every call of a closure.
+Base.@assume_effects :foldable primal_argument_types(::Type{TT}) where {TT <: Tuple} = Tuple{map(eltype, TT.parameters)...}
 
 """
     callee_runtime_thunk(f, fakeworld, fa, a, tt, mode, width, modifiedbetween, returnprimal,
