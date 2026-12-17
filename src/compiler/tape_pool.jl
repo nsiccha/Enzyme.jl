@@ -8,10 +8,10 @@
 # `free`, so a cache that large, such as the copy a BLAS rule makes of a matrix the function may
 # overwrite later, costs a page fault per 4 KiB on every gradient: many times the copy itself
 # (with one BLAS thread on strato2, a 173 MB matrix took 136 ms to copy into new memory and 9 ms
-# into memory that already held it). Where smaller blocks go back to the kernel as well, as on
-# macOS or under a low glibc mmap threshold, the same holds for every growing cache: a blocked
-# Cholesky factorization whose 47 caches per gradient were all below 8 MiB took 3,235 page
-# faults and 9.6 ms per gradient there, and 3.5 ms where glibc kept the blocks.
+# into memory that already held it). Where smaller blocks go back to the kernel as well, as they
+# do with `MALLOC_MMAP_THRESHOLD_=131072`, the same holds for every growing cache: a blocked
+# Cholesky factorization that allocated 47 caches below 8 MiB per gradient took 3,223 page
+# faults per gradient there, and none with those caches in this pool.
 #
 # Every block a derivative frees goes to a pool instead, and the next derivative that allocates
 # a cache of a fitting size takes it back:
@@ -48,8 +48,6 @@ const TAPE_POOL_SLOTS = 32
 const TAPE_POOL_CLASSES = 71
 # A request takes a block of its class or of the next four: at most twice its class's size.
 const TAPE_POOL_CLASS_REACH = 4
-# How many blocks each thread's part keeps at most.
-const TAPE_SHARD_BLOCKS = 16384
 
 @inline tape_class_size(c::Int)::UInt =
     c <= 4 ? UInt(16 * c) : UInt(4 + ((c - 4) & 3)) << (4 + ((c - 4) >> 2))
@@ -69,24 +67,24 @@ end
 end
 
 # One thread's part of the pool. Nothing throws, allocates or reaches a safepoint while its lock
-# is held.
+# is held, and taking or keeping a block allocates no Julia memory: `tape_pool_free` runs where
+# the derivative called `free`.
 mutable struct TapeShard
     # Only the first is used. The others keep it, and the fields below, out of the cache lines
     # of the next part.
     const locks::NTuple{8, Threads.SpinLock}
-    # The blocks of each class: the first `counts[c]` of `blocks[c]`.
-    const blocks::Vector{Vector{Ptr{Cvoid}}}
-    const counts::Vector{Int}
-    # What the lists hold, each block counted at its class's size, at most a quarter below the
-    # size `malloc` gave it; and how many bytes they may hold.
+    # The first block of each class, or `C_NULL`. A block the pool keeps holds the next block of
+    # its class in its first word (every class is at least 16 bytes).
+    const heads::Vector{Ptr{Cvoid}}
+    # How many blocks the lists hold and their bytes, each block counted at its class's size, at
+    # most a quarter below the size `malloc` gave it; and how many bytes the lists may hold.
     count::Int
     bytes::Int
     quota::Int
 end
 tape_shard_lock(::Int) = Threads.SpinLock()
-tape_shard_list(::Int) = Ptr{Cvoid}[]
 TapeShard() = TapeShard(
-    ntuple(tape_shard_lock, Val(8)), map(tape_shard_list, 1:TAPE_POOL_CLASSES), zeros(Int, TAPE_POOL_CLASSES), 0, 0, 0,
+    ntuple(tape_shard_lock, Val(8)), fill(C_NULL, TAPE_POOL_CLASSES), 0, 0, 0,
 )
 
 mutable struct TapePool
@@ -168,20 +166,23 @@ end
     return @inbounds shards[((Threads.threadid() - 1) & (length(shards) - 1)) + 1]
 end
 
+# Take the first block of class `k` out of `shard`, whose lock is held, or return `C_NULL`.
+@inline function unlink_tape_block!(shard::TapeShard, k::Int)::Ptr{Cvoid}
+    ptr = @inbounds shard.heads[k]
+    ptr == C_NULL && return ptr
+    @inbounds shard.heads[k] = unsafe_load(Ptr{Ptr{Cvoid}}(ptr))
+    shard.count -= 1
+    shard.bytes -= Int(tape_class_size(k))
+    return ptr
+end
+
 # Take a block of class `c` or of one of the next classes out of `shard`, or return `C_NULL`.
 @inline function pop_tape_block!(shard::TapeShard, c::Int)::Ptr{Cvoid}
     ptr = C_NULL
     lock(shard.locks[1])
     for k in c:min(c + TAPE_POOL_CLASS_REACH, TAPE_POOL_CLASSES)
-        n = @inbounds shard.counts[k]
-        n == 0 && continue
-        list = @inbounds shard.blocks[k]
-        ptr = @inbounds list[n]
-        @inbounds list[n] = C_NULL
-        @inbounds shard.counts[k] = n - 1
-        shard.count -= 1
-        shard.bytes -= Int(tape_class_size(k))
-        break
+        ptr = unlink_tape_block!(shard, k)
+        ptr == C_NULL || break
     end
     unlock(shard.locks[1])
     return ptr
@@ -191,12 +192,10 @@ end
 @inline function push_tape_block!(shard::TapeShard, c::Int, ptr::Ptr{Cvoid})::Bool
     size = Int(tape_class_size(c))
     lock(shard.locks[1])
-    list = @inbounds shard.blocks[c]
-    n = (@inbounds shard.counts[c]) + 1
-    room = n <= length(list) && shard.count < TAPE_SHARD_BLOCKS && shard.bytes + size <= shard.quota
+    room = shard.bytes + size <= shard.quota
     if room
-        @inbounds list[n] = ptr
-        @inbounds shard.counts[c] = n
+        unsafe_store!(Ptr{Ptr{Cvoid}}(ptr), @inbounds shard.heads[c])
+        @inbounds shard.heads[c] = ptr
         shard.count += 1
         shard.bytes += size
     end
@@ -210,15 +209,9 @@ function evict_tape_block!(shard::TapeShard, c::Int)::Bool
     ptr = C_NULL
     lock(shard.locks[1])
     for k in TAPE_POOL_CLASSES:-1:1
-        n = @inbounds shard.counts[k]
-        (k == c || n == 0) && continue
-        list = @inbounds shard.blocks[k]
-        ptr = @inbounds list[n]
-        @inbounds list[n] = C_NULL
-        @inbounds shard.counts[k] = n - 1
-        shard.count -= 1
-        shard.bytes -= Int(tape_class_size(k))
-        break
+        k == c && continue
+        ptr = unlink_tape_block!(shard, k)
+        ptr == C_NULL || break
     end
     unlock(shard.locks[1])
     ptr == C_NULL && return false
@@ -231,35 +224,15 @@ end
     size = Int(tape_class_size(c))
     size <= (@atomic pool.limit) || return false
     lock(shard.locks[1])
-    full = shard.count >= TAPE_SHARD_BLOCKS
     lacking = shard.bytes + size - shard.quota
-    list = @inbounds shard.blocks[c]
     unlock(shard.locks[1])
-    if full
-        evict_tape_block!(shard, c) || return false
-    elseif lacking > 0
-        room = reserve_pool_bytes!(pool, lacking)
-        if room == 0
-            # The limit holds the other classes: the blocks the gradients ask for now go first.
-            evict_tape_block!(shard, c) || return false
-        else
-            lock(shard.locks[1])
-            shard.quota += room
-            unlock(shard.locks[1])
-        end
-    end
-    if (@inbounds shard.counts[c]) >= length(list)
-        larger = fill(C_NULL, max(4, 2 * length(list)))
-        lock(shard.locks[1])
-        # Another task on this part may have made room meanwhile. Then what this one made goes.
-        if (@inbounds shard.blocks[c]) === list
-            for i in 1:(@inbounds shard.counts[c])
-                @inbounds larger[i] = list[i]
-            end
-            @inbounds shard.blocks[c] = larger
-        end
-        unlock(shard.locks[1])
-    end
+    lacking > 0 || return true
+    room = reserve_pool_bytes!(pool, lacking)
+    # The limit holds the other classes: the blocks the gradients ask for now go first.
+    room == 0 && return evict_tape_block!(shard, c)
+    lock(shard.locks[1])
+    shard.quota += room
+    unlock(shard.locks[1])
     return true
 end
 
@@ -411,15 +384,12 @@ function empty_tape_shards!(pool::TapePool)
     for shard in pool.shards
         lock(shard.locks[1])
         for k in 1:TAPE_POOL_CLASSES
-            list = shard.blocks[k]
-            for i in 1:shard.counts[k]
-                ccall(:free, Cvoid, (Ptr{Cvoid},), list[i])
-                list[i] = C_NULL
+            while true
+                ptr = unlink_tape_block!(shard, k)
+                ptr == C_NULL && break
+                ccall(:free, Cvoid, (Ptr{Cvoid},), ptr)
             end
-            shard.counts[k] = 0
         end
-        shard.count = 0
-        shard.bytes = 0
         unlock(shard.locks[1])
     end
     return nothing
