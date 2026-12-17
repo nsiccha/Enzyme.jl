@@ -27,8 +27,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   call returns, and recognizes a `Memory` that Julia allocates together with its data.
   Arrays whose elements are references or isbits unions still need runtime activity there.
   Repair `fresh_array_sources`; the tests are in `test/constant_array_branch.jl`.
-- On Julia 1.13.4, Reverse through a callable stored in a fresh `Ref{Any}` and called
-  through it (`f[](x)` with `f = Ref{Any}(c)`) no longer crashes with a segmentation
+- On Julia 1.13.4, Forward and Reverse through a callable stored in a fresh `Ref{Any}` and
+  called through it (`f[](x)` with `f = Ref{Any}(c)`) no longer crash with a segmentation
   fault in `typekeyvalue_hash`. Julia 1.13.4 sets the reference's field with a release
   store, which LLVM's alias analysis also counts as a read. libEnzyme's activity analysis
   then found the reference active, but the pointer the store writes through inactive,
@@ -36,10 +36,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   it. libEnzyme now keeps a pointer into an allocation active once the allocation is
   known to be active. The same examples gave the right gradient on Julia 1.12.7 and
   1.13.1, where Julia emits the same store; what makes only 1.13.4 reach this order was
-  not determined. Upstream Enzyme has the same code. Repair `allocation_pointer_activity` is
-  tested in `test/fresh_ref_callable.jl` and in libEnzyme's
-  `test/ActivityAnalysis/ordered_store_alloc.ll`. libEnzyme build `cc7c8a45` is
-  `4656d068` plus this repair.
+  not determined. Upstream `main` crashed in the same way at `63aebf61` (Enzyme_jll 0.0.314)
+  and gives the right derivatives at `355da8a9` (Enzyme_jll 0.0.318). Repair
+  `allocation_pointer_activity` is tested in `test/fresh_ref_callable.jl` and in
+  libEnzyme's `test/ActivityAnalysis/ordered_store_alloc.ll`. libEnzyme build `cc7c8a45`
+  is `4656d068` plus this repair.
 - Differentiating a branch that returns either its input or a fresh array, such as
   `sum(abs2, size(x, 2) == 0 ? ones(size(x, 1), 1) : x)`, no longer corrupts memory on
   Julia 1.13 with default bounds checks. Where the branch takes the fresh array, Reverse

@@ -5,7 +5,8 @@ using Enzyme, Test
 # store let libEnzyme find the stored callable inactive while it was still deciding whether the
 # reference itself is active. It then found the reference active but the pointer the store
 # writes through inactive, so the derivative allocated the reference's shadow without storing
-# the callable into it, and Reverse crashed on the empty shadow.
+# the callable into it, and Reverse crashed on the empty shadow. Forward crashed at the same
+# call.
 function fresh_ref_sumsq(x)
     s = 0.0
     @inbounds for i in eachindex(x)
@@ -34,15 +35,18 @@ struct FreshRefMiddle{C} end
 
 @testset "Callable in a fresh Ref{Any}" begin
     x = collect(1.0:10.0)
+    v = [i == 3 ? 1.0 : 0.0 for i in eachindex(x)]   # Forward along the third element
     for (f, k) in ((fresh_ref_singleton, 1.0), (fresh_ref_field, 3.0), (fresh_ref_function, 1.0))
         dx = zero(x)
         autodiff(Reverse, Const(f), Active, Duplicated(x, dx))
         @test dx ≈ 2k .* x
+        @test autodiff(Forward, Const(f), Duplicated(x, v))[1] ≈ 2k * x[3]
     end
 
     dx = zero(x)
     autodiff(Reverse, Const(FreshRefMiddle{:direct}()), Active, Duplicated(x, dx))
     @test dx ≈ 2 .* x
+    @test autodiff(Forward, Const(FreshRefMiddle{:direct}()), Duplicated(x, v))[1] ≈ 2 * x[3]
 
     dx = zero(x)
     autodiff(
