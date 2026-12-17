@@ -310,6 +310,46 @@ else
         WorldView(interp.code_cache, interp.world)
 end
 
+# GPUCompiler 2.30 and later cap the code in a `CodeCache` (Julia 1.10) at a world just below
+# `typemax(UInt)`, so that package images do not save it as code of the host. Such code holds
+# until something it depends on changes, like code valid up to `typemax(UInt)`, and Julia 1.10
+# only treats a bound of exactly `typemax(UInt)` that way. It matters where Enzyme infers in
+# the generator of `thunk` or `primal_return_type`: the world counter reads `typemax(UInt)`
+# there, so inference took whatever calls capped code for code that had already been replaced.
+# It stored no backedges for it, and redefining a callee left the derivative of the old code
+# in use.
+@static if isdefined(GPUCompiler, :MAX_WORLD)
+    uncapped_world(world::UInt)::UInt = world >= GPUCompiler.MAX_WORLD ? typemax(UInt) : world
+
+    # The last step before inference stores the backedges of `me` and caches its result, with
+    # the worlds of its callees taken into account.
+    function Core.Compiler.finish(me::Core.Compiler.InferenceState, interp::EnzymeInterpreter)
+        worlds = me.valid_worlds
+        me.valid_worlds = Core.Compiler.WorldRange(worlds.min_world, uncapped_world(worlds.max_world))
+        return @invoke Core.Compiler.finish(
+            me::Core.Compiler.InferenceState, interp::Core.Compiler.AbstractInterpreter,
+        )
+    end
+
+    # What a call with constant arguments resolved to depends on more than the callee's own
+    # code does. The edges are stored where the interpretation ends, so store them here when
+    # only the cap kept Julia from doing so.
+    function Core.Compiler.ir_abstract_constant_propagation(
+            interp::EnzymeInterpreter, irsv::Core.Compiler.IRInterpretationState,
+        )
+        result = @invoke Core.Compiler.ir_abstract_constant_propagation(
+            interp::Core.Compiler.AbstractInterpreter, irsv::Core.Compiler.IRInterpretationState,
+        )
+        bound = irsv.valid_worlds.max_world
+        if bound < Base.get_world_counter() <= uncapped_world(bound)
+            Core.Compiler.store_backedges(Core.Compiler.frame_instance(irsv), irsv.edges)
+        end
+        return result
+    end
+else
+    uncapped_world(world::UInt)::UInt = world
+end
+
 # No need to do any locking since we're not putting our results into the runtime cache
 Core.Compiler.lock_mi_inference(@nospecialize(::EnzymeInterpreter), ::MethodInstance) = nothing
 Core.Compiler.unlock_mi_inference(@nospecialize(::EnzymeInterpreter), ::MethodInstance) = nothing

@@ -1,0 +1,2 @@
+summary = "The reverse rule of LAPACK.potrf! for complex matrices reverses the Cholesky factorization in blocks of 16 columns instead of solving with the whole factor: a gradient costs a half to two thirds of what it did for small matrices and about a third for large ones, and the rule allocates no n×n matrix"
+tests = ["test/potrf_blocked_reverse.jl", "test/rules/internal_rules/complex_potrf.jl"]

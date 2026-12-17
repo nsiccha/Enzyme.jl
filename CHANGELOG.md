@@ -51,6 +51,88 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the limit over time, since a task's caches are taken on one thread and given back on
   another. `Enzyme.has_dogfood_repair(:full_tape_pool_return)` reports this repair; the tests
   are in `test/tape_pool.jl` and `test/tracked_tape_pool.jl`.
+- Combined Reverse checks two more kinds of small calls for overlapping storage without
+  walking their objects. One passes its scratch arrays in a mutable struct; until now only
+  a `Ref` holding one array was compared directly. Each call compares the struct's own
+  bytes and the arrays it holds at that moment, nested structs included. The other passes a
+  `Const` callable that keeps its data in a mutable box. The box counts with its own bytes
+  when the derivative reads no pointer from it. If it does, or if the box holds a raw
+  pointer the derivative loads, the walk still decides. Values and gradients do not change.
+  `Enzyme.has_dogfood_repair(:inline_record_reads)` reports this repair; the test is in
+  `test/inline_const_reads.jl`.
+- On Julia 1.10 with GPUCompiler 2.30, a derivative follows a later redefinition of a
+  function its primal calls again. GPUCompiler 2.30 keeps the code it infers valid up to
+  `typemax(UInt) - 1` instead of `typemax(UInt)`. Enzyme infers the primal in generated
+  functions, where Julia reports the world counter as `typemax(UInt)`, so every callee
+  inferred before looked replaced already and Julia stored no backedges for it. Redefining
+  one kept the derivative of its old code. The old gradient came back without an error, or,
+  when the return type had changed, a `TypeError` or meaningless numbers. Enzyme now reads
+  that bound as unlimited.
+  Other Julia versions and older GPUCompiler versions are unaffected.
+  `Enzyme.has_dogfood_repair(:capped_inference_bounds)` reports this repair; the test is in
+  `test/thunk_inference_worlds.jl`.
+- Reverse through the Cholesky factorization of a dense complex matrix (`cholesky`,
+  `cholesky!` or `LAPACK.potrf!`) costs less. For `ComplexF64` matrices with 4 to 320 rows,
+  a gradient took 6.2 to 9.2 times as long as the function itself on one machine and 8.7 to
+  11.8 on another. It now takes 2.6 to 3.9 and 4.1 to 6.7 times as long (Julia 1.10, one
+  BLAS thread): 1.5 to 3.6 times faster, most for the largest matrices. The old rule multiplied by the whole factor
+  and solved with it twice, on new n×n matrices. The new rule reverses the factorization in
+  blocks of 16 columns (I. Murray, "Differentiation of the Cholesky decomposition",
+  arXiv:1602.07527) and allocates two 16×16 buffers. Gradients are the same up to rounding.
+  Real matrices are unaffected: libEnzyme has their rule.
+  Repair `blocked_complex_potrf_reverse`; the tests are in `test/potrf_blocked_reverse.jl`.
+- On Julia 1.10, Reverse no longer caches what earlier calls read when a later call fills a
+  new array and factors blocks of it in place, as
+  `LAPACK.potrf!('L', reshape(view(L, r), K, K))` does. libEnzyme proves that a call writes
+  only memory it allocated by following the pointers it writes through. It followed one load
+  from an argument, but a view passed by reference needs two: the view's parent array, then
+  the array's data pointer. It also gave up when an earlier call had filled the array and
+  returned it. Either one made the whole later call count as a write to unknown memory.
+  libEnzyme now follows up to four loads, also through a stack slot that holds the view, and
+  accepts an earlier call that writes only the new array's elements. For 57 blocks of size
+  40×40 after a stage that sums over a data-dependent range, a gradient caches 1.38 MB
+  instead of 1.78 MB; the gradients are bitwise identical. Values read from an array before
+  a later call factors that same array are still cached, and so are the inputs of the
+  function that fills the blocks when one function calls both.
+  Repair `owned_view_writes`; the tests are in `test/lapack_view_owned_writes.jl`.
+
+  libEnzyme build `d4ea6e59` adds this repair to `cc7c8a45`.
+
+- On Julia 1.13, a gradient compiled while a package precompiles no longer uses
+  instructions the machine does not offer. A virtual machine can report a CPU that has
+  AVX-512, such as `znver4` or `sapphirerapids`, and hide AVX-512. LLVM switches on every
+  feature a CPU's name implies unless it is told otherwise, and since Julia 1.13
+  `jl_get_cpu_features` no longer names the absent ones (JuliaLang/julia#59080). Enzyme
+  compiles the derivatives it keeps in a package image for that name and those features, so
+  precompilation could stop with `signal 4: Illegal instruction`. Enzyme now takes the
+  absent features from LLVM and names them. Code for a machine that offers AVX-512 still
+  uses it, and on Julia 1.10 to 1.12 the features are the same as before.
+  Repair `absent_cpu_features`; the tests are in `test/cpu_features.jl`.
+- Reverse through a call that returns a Union whose members are all stored unboxed, such
+  as Base's sum over a generator (`_foldl_impl` returns `Union{Base._InitialValue,
+  Float64}`) or a `@noinline` function returning `Union{Nothing, Float64}`, raised
+  `EnzymeRuntimeActivityError` ("Mismatched activity for: ... select ...") since libEnzyme
+  build `3f8006c8`. Such a call returns a null box pointer beside its type index on every
+  path, and `constant_return_fields` proved that null box constant; the caller's select
+  between box and buffer then met an active buffer with a constant pointer, which has no
+  shadow. libEnzyme now proves constant only returned fields that hold no pointer; the
+  integer and floating-point fields that repair targets are still proven constant.
+  libEnzyme build `4656d068` is `d1ba3a87` plus this repair. Registered Enzyme 0.13.224
+  gives the correct gradient. `Enzyme.has_dogfood_repair(:union_return_null_box)` reports
+  it; the tests are in `test/union_return_null_box.jl`.
+- On Julia 1.10, Reverse no longer crashes with a segmentation fault in
+  `llvm::Instruction::insertBefore` while it compiles a function that creates a vector
+  with zeros in it, such as `[1.0, 0.0, 0.0]`, and passes it to a function that may grow
+  it. Since `array_grow_callee_shadow_address` the reverse pass finds the vector's shadow
+  through a saved plain pointer, and zeroes it with a `memset` through a pointer in one of
+  Julia's address spaces that is cast from the saved one. Julia's
+  `PropagateJuliaAddrspaces` pass, which Enzyme runs before and after differentiation,
+  makes such a `memset` use the plain pointer, but inserted the bitcast that needs without
+  saying where. On Julia 1.10 through 1.13 the same pass also made the `memset` call the
+  declaration for a length of type `i8` whatever the type of its length, which is invalid
+  LLVM IR. Enzyme now runs the pass between two small ones that avoid the crash and
+  restore the declaration. `Enzyme.has_dogfood_repair(:addrspace_memset_lifting)` reports
+  this repair; the test is in `test/addrspace_memset.jl`.
 - Reverse no longer allocates Julia memory on every gradient for a loop whose trip count is
   known only once it ends, such as a `while` loop, where its body keeps Julia references for the
   reverse sweep (the tape of a call, for example). Such a loop keeps them in a cache that doubles
