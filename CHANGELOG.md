@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10 with GPUCompiler 2.30, a derivative follows a later redefinition of a
+  function its primal calls again. GPUCompiler 2.30 keeps the code it infers valid up to
+  `typemax(UInt) - 1` instead of `typemax(UInt)`. Enzyme infers the primal in generated
+  functions, where Julia reports the world counter as `typemax(UInt)`, so every callee
+  inferred before looked replaced already and Julia stored no backedges for it. Redefining
+  one kept the derivative of its old code. The old gradient came back without an error, or,
+  when the return type had changed, a `TypeError` or meaningless numbers. Enzyme now reads
+  that bound as unlimited.
+  Other Julia versions and older GPUCompiler versions are unaffected.
+  `Enzyme.has_dogfood_repair(:capped_inference_bounds)` reports this repair; the test is in
+  `test/thunk_inference_worlds.jl`.
 - Reverse through the Cholesky factorization of a dense complex matrix (`cholesky`,
   `cholesky!` or `LAPACK.potrf!`) costs less. For `ComplexF64` matrices with 4 to 320 rows,
   a gradient took 6.2 to 9.2 times as long as the function itself on one machine and 8.7 to

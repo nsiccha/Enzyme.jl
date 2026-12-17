@@ -50,7 +50,7 @@ function return_type(
             world = Interpreter.get_inference_world(interp)
             if world < Base.get_world_counter()
                 ci = Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
-                max_world[] = min(max_world[], ci === nothing ? world : code_instance_max_world(ci))
+                max_world[] = min(max_world[], ci === nothing ? world : Interpreter.uncapped_world(code_instance_max_world(ci)))
             end
         end
         return rt

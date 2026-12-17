@@ -1,0 +1,2 @@
+summary = "Derivatives follow redefined callees on Julia 1.10 with GPUCompiler 2.30, which caps the world bounds of inferred code"
+tests = ["test/thunk_inference_worlds.jl", "test/shared_callee_derivatives.jl", "test/opaque_closures.jl", "test/tuple_foldl.jl"]
