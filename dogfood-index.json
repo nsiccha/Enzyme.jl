@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "6dc0c7a9c1cbfd99c397c9b4af5e32228821ff4e"
+    "sha": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-17T05:03:32Z",
+  "prepared_at": "2026-12-17T18:16:59Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -18921,6 +18921,478 @@
           "base": "6dc0c7a9c1cbfd99c397c9b4af5e32228821ff4e",
           "tests": [
             "test/rules/internal_rules/sparsearrays_rules.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "allocation-pointer-activity",
+      "role": "fix",
+      "title": "Julia 1.13.4 crashes in Forward and Reverse when the differentiated function calls a function through a `Ref{Any}` it has just created; repaired on upstream main since",
+      "summary": "On Julia 1.13.4, differentiating a function that stores a callable in a new `Ref{Any}` and calls through it ended the process with a segmentation fault in `typekeyvalue_hash`, in Forward as well as in Reverse. This was measured on upstream main 63aebf61 with Enzyme_jll 0.0.314. In Reverse, where the cause was traced, libEnzyme found the reference active but the pointer through which its field is set inactive, so the derivative called through an empty shadow reference. The fork keeps a pointer into an allocation active once the allocation is known to be active. Upstream main 355da8a9 with Enzyme_jll 0.0.318 returns the right derivatives for the same programs, so nothing remains to report. Upstream changed the same analysis in four pull requests in between (EnzymeAD/Enzyme 4184, 4224, 4229 and 4230); which of its changes ended the crash was not determined.",
+      "repairs": [
+        {
+          "id": "allocation_pointer_activity",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4184",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4224",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4229",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/4230",
+          "relation": "related"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "d6d594d3e7515143ed1385bb2db17900573048df"
+        ],
+        "commits": [],
+        "why_together": "One commit: it declares the libEnzyme build that holds the change and adds the test. The change itself is commit cc7c8a45 of nsiccha/Enzyme, with its own test `enzyme/test/ActivityAnalysis/ordered_store_alloc.ll`. Upstream's later analysis does not contain this condition; whether the fork still needs it is to be checked when the fork takes over Enzyme_jll 0.0.318."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme cc7c8a45",
+          "repo": "nsiccha/Enzyme",
+          "sha": "cc7c8a45d0bd1f88bd8398952ff737cda6c3c9aa",
+          "build": "cc7c8a45d0bd1f88bd8398952ff737cda6c3c9aa",
+          "why": "The change is in libEnzyme's activity analysis, and this build contains it."
+        }
+      ],
+      "validation": [
+        {
+          "base": "52f3e3d8b45abcdfe8cdcc051df945acaaa4033e",
+          "julia": "1.13.4",
+          "bounds": "default",
+          "native_build": "libEnzyme cc7c8a45d0bd1f88bd8398952ff737cda6c3c9aa (LLVM 20)",
+          "tests": [
+            "test/fresh_ref_callable.jl"
+          ],
+          "result": "passed",
+          "detail": "All 5 tests of the file passed; they cover Reverse."
+        },
+        {
+          "base": "52f3e3d8b45abcdfe8cdcc051df945acaaa4033e",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "native_build": "libEnzyme cc7c8a45d0bd1f88bd8398952ff737cda6c3c9aa (LLVM 15)",
+          "tests": [
+            "test/fresh_ref_callable.jl"
+          ],
+          "result": "passed",
+          "detail": "All 5 tests of the file passed; they cover Reverse."
+        },
+        {
+          "base": "52f3e3d8b45abcdfe8cdcc051df945acaaa4033e",
+          "julia": "1.13.4",
+          "bounds": "default",
+          "native_build": "libEnzyme cc7c8a45d0bd1f88bd8398952ff737cda6c3c9aa (LLVM 20)",
+          "tests": [],
+          "result": "passed",
+          "detail": "Example programs, not a repository test. The example is `g(x) = call(x, Ref{Any}(sumsq))` with `call(x, f) = f[](x)::Float64` and `sumsq(x) = sum(abs2, x)`. At x = [1.0, 2.0, 3.0] the fork returned 2.0 in Forward along [1.0, 0.0, 0.0] and [2.0, 4.0, 6.0] in Reverse. Upstream main 63aebf61 with Enzyme_jll 0.0.314: Forward ended the process with signal 11 in `typekeyvalue_hash`, and so did Reverse in a process of its own. Upstream main 355da8a9 with Enzyme_jll 0.0.318: the same values as the fork, also for two further Reverse programs that crash on 63aebf61."
+        }
+      ]
+    },
+    {
+      "id": "array-grow-callee-shadow-address",
+      "role": "fix",
+      "title": "Julia 1.10 split Reverse preserves the original shadow address when a callee grows a vector, preventing incorrect gradients and writes to freed memory",
+      "summary": "Julia 1.10 split Reverse preserves the original shadow address when a callee grows a vector, preventing incorrect gradients and writes to freed memory",
+      "repairs": [
+        {
+          "id": "array_grow_callee_shadow_address",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "c520f78013425691a9497db97c656b5db52edaf8"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme d106f97c",
+          "repo": "nsiccha/Enzyme",
+          "sha": "d106f97c68953002c629acf0981ccf1d7a6a2e68",
+          "build": "d106f97c68953002c629acf0981ccf1d7a6a2e68",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3",
+          "tests": [
+            "test/array_grow_callee.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "constant-field-address-compares",
+      "role": "fix",
+      "title": "Static Reverse: a custom rule's Const argument stays Const when a Const record in the same vararg slot is read at a nonzero offset behind Julia's null check of the field pointer",
+      "summary": "Static Reverse: a custom rule's Const argument stays Const when a Const record in the same vararg slot is read at a nonzero offset behind Julia's null check of the field pointer",
+      "repairs": [
+        {
+          "id": "constant_field_address_compares",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "c5fa89500cfdc79234860d6db0f764515ab016cc"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3",
+          "tests": [
+            "test/constant_rule_arguments.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "fetched-task-results",
+      "role": "fix",
+      "title": "Forward and Reverse differentiate what a function gets from a task with fetch, also when several waits or tasks use it, instead of returning wrong derivatives or crashing",
+      "summary": "Forward and Reverse differentiate what a function gets from a task with fetch, also when several waits or tasks use it, instead of returning wrong derivatives or crashing",
+      "repairs": [
+        {
+          "id": "fetched_task_results",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "402c6dfcf39f2353a666b5321b0e94024a69084e"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3",
+          "tests": [
+            "test/task_results.jl",
+            "test/nested_threads.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "fresh-array-shadow-size",
+      "role": "fix",
+      "title": "Julia 1.11 and later: the zero-filled shadow of a fresh array that a branch merges with active data, such as size(x, 2) == 0 ? ones(n, 1) : x, has room for every element also where optimization removed the store of the array's size because the function reads it nowhere (Julia 1.13 with default bound",
+      "summary": "Julia 1.11 and later: the zero-filled shadow of a fresh array that a branch merges with active data, such as size(x, 2) == 0 ? ones(n, 1) : x, has room for every element also where optimization removed the store of the array's size because the function reads it nowhere (Julia 1.13 with default bounds checks); Reverse corrupted memory or crashed, and Forward and batched Forward also returned wrong values silently",
+      "repairs": [
+        {
+          "id": "fresh_array_shadow_size",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "e02c86211eb337311a8be1d4cb77bde1202fddfa",
+          "5aaf0803dcd788e1571802e55c0f1347a860a837"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3",
+          "tests": [
+            "test/constant_array_branch.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "fresh-array-sources",
+      "role": "fix",
+      "title": "A branch that merges active data with a fresh constant array differentiates without runtime activity also where the array comes from a call that is not inlined, such as size(x, 3) == 0 ? ones(n, m, 2) : x, or has a small constant size, such as e ? ones(3, 1) : x on Julia 1.13",
+      "summary": "A branch that merges active data with a fresh constant array differentiates without runtime activity also where the array comes from a call that is not inlined, such as size(x, 3) == 0 ? ones(n, m, 2) : x, or has a small constant size, such as e ? ones(3, 1) : x on Julia 1.13",
+      "repairs": [
+        {
+          "id": "fresh_array_sources",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "e02c86211eb337311a8be1d4cb77bde1202fddfa",
+          "5aaf0803dcd788e1571802e55c0f1347a860a837"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3",
+          "tests": [
+            "test/constant_array_branch.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "growing-tracked-tapes",
+      "role": "fix",
+      "title": "Reverse takes the caches of Julia references of a loop with an unknown trip count from its pool, also where a callee returns them through memory",
+      "summary": "Reverse takes the caches of Julia references of a loop with an unknown trip count from its pool, also where a callee returns them through memory",
+      "repairs": [
+        {
+          "id": "growing_tracked_tapes",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "395dd5383a337c53b67cb85179a96cee633ee3b8"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3",
+          "tests": [
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "loaded-pointer-forwarding",
+      "role": "fix",
+      "title": "Julia 1.10 Reverse keeps the load of an array data pointer when forwarding would require an illegal address space cast",
+      "summary": "Julia 1.10 Reverse keeps the load of an array data pointer when forwarding would require an illegal address space cast",
+      "repairs": [
+        {
+          "id": "loaded_pointer_forwarding",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "c520f78013425691a9497db97c656b5db52edaf8"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme d106f97c",
+          "repo": "nsiccha/Enzyme",
+          "sha": "d106f97c68953002c629acf0981ccf1d7a6a2e68",
+          "build": "d106f97c68953002c629acf0981ccf1d7a6a2e68",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3",
+          "tests": [
+            "test/array_grow_callee.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "opaque-closure-thunk-reuse",
+      "role": "fix",
+      "title": "On Julia 1.10, a reverse or forward call into an opaque closure through Enzyme's run-time rules (map, collect or a generator over the closure) reuses the derivative compiled for the closure's method, instead of building it again on every call",
+      "summary": "On Julia 1.10, a reverse or forward call into an opaque closure through Enzyme's run-time rules (map, collect or a generator over the closure) reuses the derivative compiled for the closure's method, instead of building it again on every call",
+      "repairs": [
+        {
+          "id": "opaque_closure_thunk_reuse",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "c0b5fb2b376bd3ffe124f117ec265d05a2130b5e",
+          "02751593c402556a3146f5610cc7f558565d26d0"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3",
+          "tests": [
+            "test/opaque_closures.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "packed-cache-size-hints",
+      "role": "fix",
+      "title": "Each buffer of a packed Reverse cache starts at the most elements earlier calls of the same derivative stored in it, so a gradient called again and again allocates each buffer once instead of growing and copying it as it doubles",
+      "summary": "Each buffer of a packed Reverse cache starts at the most elements earlier calls of the same derivative stored in it, so a gradient called again and again allocates each buffer once instead of growing and copying it as it doubles",
+      "repairs": [
+        {
+          "id": "packed_cache_size_hints",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "da1fe5e111e66d382d94460f1b99cdf84f30f057"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme d1ba3a87",
+          "repo": "nsiccha/Enzyme",
+          "sha": "d1ba3a8778d1dfd449355add26975906b3515248",
+          "build": "d1ba3a8778d1dfd449355add26975906b3515248",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3",
+          "tests": [
+            "test/packed_cache_size_hints.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "thread-tape-pool",
+      "role": "fix",
+      "title": "A Reverse cache below 8 MiB that a derivative frees goes to its thread's part of a bounded pool, so a repeated gradient takes its caches, growing ones included, from the pool instead of calling malloc and free",
+      "summary": "A Reverse cache below 8 MiB that a derivative frees goes to its thread's part of a bounded pool, so a repeated gradient takes its caches, growing ones included, from the pool instead of calling malloc and free",
+      "repairs": [
+        {
+          "id": "thread_tape_pool",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "6d3d8382bd6184a61ca77503384e5f59ab3057a0"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3",
+          "tests": [
+            "test/tape_pool.jl"
           ],
           "result": "not-run",
           "detail": "Landed after the last catalogue run; no result applies yet."
