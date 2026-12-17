@@ -106,6 +106,51 @@ function restore_memory_length!(@nospecialize(alloc::LLVM.Value), @nospecialize(
     return true
 end
 
+# The bytes of data of the `Memory` that `alloc` allocates in place, behind its own two
+# fields, which Julia does where the length is a small constant. Julia does not round them
+# up: they count the elements exactly (`unchecked_memory_stride`). `nothing` for any other
+# value. Only for a value known to be a `Memory`.
+function inline_memory_bytes(@nospecialize(alloc::LLVM.Value))::Union{Nothing, Int}
+    called_function_name(alloc) == "julia.gc_alloc_obj" || return nothing
+    size = (LLVM.arguments(alloc::LLVM.CallInst))[2]
+    isa(size, LLVM.ConstantInt) || return nothing
+    nbytes = convert(Int, size) - 2 * sizeof(Int)
+    return nbytes >= 0 ? nbytes : nothing
+end
+
+# The `Memory` allocated in place whose data starts at the address `ptr`, or `nothing`.
+function inline_memory_of_data(@nospecialize(ptr::LLVM.Value))::Union{Nothing, LLVM.Value}
+    base, offset = get_base_and_offset(ptr)
+    (offset == 2 * sizeof(Int) && called_function_name(base) == "julia.pointer_from_objref") ||
+        return nothing
+    mem, offset = get_base_and_offset((LLVM.arguments(base::LLVM.CallInst))[1])
+    return offset == 0 && inline_memory_bytes(mem) !== nothing ? mem : nothing
+end
+
+# As `restore_memory_length!`, for a `Memory` with elements of type `T` that `alloc`
+# allocates in place. Its address leads to its data, so the store of its data pointer can
+# be removed too.
+function restore_inline_memory!(@nospecialize(alloc::LLVM.Value), @nospecialize(T))::Bool
+    nbytes = inline_memory_bytes(alloc)
+    nbytes === nothing && return false
+    stride = unchecked_memory_stride(T)
+    stride > 0 || return false
+    B = LLVM.IRBuilder()
+    position!(B, LLVM.after(alloc))
+    T_int8 = LLVM.Int8Type()
+    len = LLVM.ConstantInt(LLVM.IntType(8 * sizeof(Csize_t)), nbytes ÷ stride)
+    st = store_memory_length!(B, alloc, len)
+    st.volatile = true
+    object = addrspacecast!(B, alloc, LLVM.PointerType(T_int8, Derived))
+    address = bitcast!(B, emit_pointerfromobjref!(B, object), LLVM.PointerType(T_int8))
+    data = inbounds_gep!(B, T_int8, address, LLVM.Value[LLVM.ConstantInt(Int64(2 * sizeof(Int)))])
+    field = inbounds_gep!(B, T_int8, object, LLVM.Value[LLVM.ConstantInt(Int64(sizeof(Int)))])
+    st = store!(B, data, bitcast!(B, field, LLVM.PointerType(data.value_type, Derived)))
+    st.volatile = true
+    dispose(B)
+    return true
+end
+
 @static if VERSION >= v"1.11-"
     # The fresh `Array` `x`, whose header was stored only in part, with a complete header.
     # `stored` names the data pointer and then each dimension (`array_wrapper_stores`). The

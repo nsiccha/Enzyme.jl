@@ -1119,7 +1119,8 @@ end
 @static if VERSION < v"1.11-"
 else
     # Whether `mem` is memory allocated by the function being differentiated: a
-    # fresh genericmemory allocation, the shared zero-length instance (which has no
+    # fresh genericmemory allocation, one of a small constant length that Julia allocates
+    # in place (`inline_memory_bytes`), the shared zero-length instance (which has no
     # elements), or a phi/select of such values. Memory reached through an
     # argument, a global or a loaded field is excluded.
     function is_fresh_memory(
@@ -1129,6 +1130,7 @@ else
         off == 0 || return false
         mem in seen && return true
         called_function_name(mem) in FRESH_STORAGE_ALLOCATORS && return true
+        inline_memory_bytes(mem) === nothing || return true
         if isa(mem, LLVM.PHIInst)
             push!(seen, mem)
             for (v, _) in mem.incoming
@@ -1186,9 +1188,11 @@ else
 
     # Whether the Array object allocated by `alloc` wraps memory allocated by the
     # function being differentiated: every store to its `ref.mem` field writes such
-    # memory, and the object reaches no call that could store other memory there.
+    # memory, and the object reaches no call that could store other memory there. With
+    # `returned`, the function may also return the object (`returns_fresh_array`).
     function array_wrapper_owns_fresh_memory(
-            alloc::LLVM.CallInst, enzyme_ctx::Union{EnzymeContext, Nothing}
+            alloc::LLVM.CallInst, enzyme_ctx::Union{EnzymeContext, Nothing},
+            returned::Bool = false,
         )::Bool
         memoff = Int(fieldoffset(Vector{Float64}, 1) + fieldoffset(MemoryRef{Float64}, 2))
         found = false
@@ -1214,6 +1218,8 @@ else
                 elseif isa(user, LLVM.CallInst) && writes_beside_memory_field(user, cur, alloc, memoff)
                     continue
                 elseif isa(user, LLVM.CallInst) && readonly_noreturn_use(user, cur)
+                    continue
+                elseif returned && isa(user, LLVM.RetInst)
                     continue
                 elseif !(isa(user, LLVM.LoadInst) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst))
                     return false
@@ -1298,19 +1304,22 @@ else
         return false
     end
 
-    # When `cur` is a load of the raw data pointer (offset `sizeof(Int)`) of a fresh
-    # bits-element `Memory` whose owner is merged by an active sibling PHI/select beside `val`,
-    # return `(base_mem, MemT)` so the two halves of the split `MemoryRef` share one zero-filled
-    # `Memory` shadow.
+    # When `cur` is the raw data pointer of a fresh bits-element `Memory`, loaded from it
+    # (offset `sizeof(Int)`) or the address of data allocated in place, and an active sibling
+    # PHI/select merges its owner beside `val`, return `(base_mem, MemT)` so the two halves of
+    # the split `MemoryRef` share one zero-filled `Memory` shadow.
     function fresh_memory_data_load(
             gutils::GradientUtils, @nospecialize(cur::LLVM.Value), @nospecialize(val::LLVM.Value),
             enzyme_ctx::Union{EnzymeContext, Nothing},
         )
-        isa(cur, LLVM.LoadInst) || return nothing
         ptrty = cur.value_type
         (isa(ptrty, LLVM.PointerType) && ptrty.addrspace == 0) || return nothing
-        base, off = get_base_and_offset(cur.operands[1])
-        off == sizeof(Int) || return nothing
+        base = inline_memory_of_data(cur)
+        if base === nothing
+            isa(cur, LLVM.LoadInst) || return nothing
+            base, off = get_base_and_offset(cur.operands[1])
+            off == sizeof(Int) || return nothing
+        end
         legal_m, MemT, _ = abs_typeof(base, enzyme_ctx, true)
         (legal_m && MemT isa DataType && MemT <: Memory && isbitstype(eltype(MemT))) || return nothing
         base_mem, off_mem = get_base_and_offset(base; offsetAllowed = false)
@@ -1323,12 +1332,13 @@ else
     # (`emit_zero_shadows!`), which reads its length. Store the length again after each
     # allocation that `mem`, a value of the original function, may come from
     # (`restore_memory_length!`): a phi or select of fresh `Memory` merges several. The
-    # split reverse pass does not run the primal allocations, so it is left alone.
+    # split reverse pass does not run those allocations, so it leaves them alone. It may
+    # run one in place again. That `Memory` has a constant length, so what is stored is
+    # right whether the pass allocates it or takes it from the tape.
     function restore_fresh_memory_lengths!(
             gutils::GradientUtils, @nospecialize(mem::LLVM.Value), @nospecialize(MemT),
             seen::Set{LLVM.Value} = Set{LLVM.Value}(),
         )::Nothing
-        get_mode(gutils) == API.DEM_ReverseModeGradient && return nothing
         mem, off = get_base_and_offset(mem; offsetAllowed = false)
         (off == 0 && !(mem in seen)) || return nothing
         push!(seen, mem)
@@ -1339,7 +1349,10 @@ else
         elseif isa(mem, LLVM.SelectInst)
             restore_fresh_memory_lengths!(gutils, mem.operands[2], MemT, seen)
             restore_fresh_memory_lengths!(gutils, mem.operands[3], MemT, seen)
+        elseif inline_memory_bytes(mem) !== nothing
+            restore_inline_memory!(new_from_original(gutils, mem), eltype(MemT))
         elseif called_function_name(mem) in UNCHECKED_MEMORY_ALLOCATORS
+            get_mode(gutils) == API.DEM_ReverseModeGradient && return nothing
             restore_memory_length!(new_from_original(gutils, mem), eltype(MemT))
         end
         return nothing
@@ -1390,16 +1403,65 @@ function returns_new_memory(call::LLVM.CallInst)::Bool
     return false
 end
 
+# Whether every value the function `fn` returns, an array of type `TT`, is newly allocated
+# by it (`fresh_array_allocation`), as by a constructor such as `ones` that is not inlined.
+# LLVM declares some of those to return new memory, but not all (`returns_new_memory`).
+# The caller gets the whole array, so all of its header and its memory's length are stored.
+function returns_fresh_array(
+        fn::LLVM.Function,
+        @nospecialize(TT),
+        enzyme_ctx::Union{EnzymeContext, Nothing},
+        seen::Set{LLVM.Value},
+    )::Bool
+    fn in seen && return false
+    push!(seen, fn)
+    fresh = false
+    for block in fn.blocks
+        term = block.terminator
+        isa(term, LLVM.RetInst) || continue
+        fresh = !isempty(term.operands) &&
+            returns_fresh_value(term.operands[1], TT, enzyme_ctx, seen)
+        fresh || break
+    end
+    delete!(seen, fn)
+    return fresh
+end
+
+function returns_fresh_value(
+        @nospecialize(v::LLVM.Value),
+        @nospecialize(TT),
+        enzyme_ctx::Union{EnzymeContext, Nothing},
+        seen::Set{LLVM.Value},
+    )::Bool
+    while is_object_cast(v)
+        v = v.operands[1]
+    end
+    if isa(v, LLVM.PHIInst)
+        v in seen && return true
+        push!(seen, v)
+        for (x, _) in v.incoming
+            returns_fresh_value(x, TT, enzyme_ctx, seen) || return false
+        end
+        return true
+    elseif isa(v, LLVM.SelectInst)
+        return returns_fresh_value(v.operands[2], TT, enzyme_ctx, seen) &&
+            returns_fresh_value(v.operands[3], TT, enzyme_ctx, seen)
+    end
+    return fresh_array_allocation(v, TT, enzyme_ctx, seen) !== nothing
+end
+
 # When `cur`, an inactive tracked pointer to a Julia value of type `TT`, is (a cast
 # of) a newly allocated array, return that allocation call; otherwise `nothing`.
 # If its elements hold no references, a zero-filled array of the same shape is then
 # a valid shadow for `cur`: nothing else can reach that shadow, and activity
 # analysis found no active data stored into the primal. Elements that are
 # references may alias other objects, so only an empty such array has that shadow.
+# With `callers`, `cur` is returned by a function that `callers` holds, with its callers.
 function fresh_array_allocation(
         @nospecialize(cur::LLVM.Value),
         @nospecialize(TT),
         enzyme_ctx::Union{EnzymeContext, Nothing},
+        callers::Union{Nothing, Set{LLVM.Value}} = nothing,
     )::Union{Nothing, LLVM.Value}
     is_array_type(TT) || return nothing
     ty = cur.value_type
@@ -1417,9 +1479,15 @@ function fresh_array_allocation(
     returns_new_memory(base) && return base
     @static if VERSION >= v"1.11-"
         if nm in GC_OBJECT_ALLOCATORS && TT <: Array && isconcretetype(TT) &&
-                array_wrapper_owns_fresh_memory(base, enzyme_ctx)
+                array_wrapper_owns_fresh_memory(base, enzyme_ctx, callers !== nothing)
             return base
         end
+    end
+    fn = base.called_operand
+    if isa(fn, LLVM.Function) && isconcretetype(TT) && returns_fresh_array(
+            fn, TT, enzyme_ctx, callers === nothing ? Set{LLVM.Value}() : callers,
+        )
+        return base
     end
     return nothing
 end
@@ -1801,6 +1869,44 @@ function emit_zero_shadow_calls!(
     end
     resize!(created, start - 1)
     return nothing
+end
+
+@static if VERSION >= v"1.11-"
+    # The shadow of `cur`, the raw data pointer of a fresh `Memory` (`fresh_memory_data_load`)
+    # that the phi or select `val` merges: the data pointer of the zero-filled shadow that
+    # the merge of its owner has or gets, made at `prevbb` where needed.
+    function fresh_memory_data_shadow!(
+            gutils::GradientUtils,
+            @nospecialize(cur::LLVM.Value),
+            @nospecialize(val::LLVM.Value),
+            prevbb::LLVM.IRBuilder,
+            b::LLVM.IRBuilder,
+            width::Integer,
+            created::Vector{LLVM.Instruction},
+            enzyme_ctx::Union{EnzymeContext, Nothing},
+        )::Union{Nothing, LLVM.Value}
+        meminfo = fresh_memory_data_load(gutils, cur, val, enzyme_ctx)
+        meminfo === nothing && return nothing
+        base_mem, MemT = meminfo
+        mode = get_mode(gutils)
+        mkey = enzyme_ctx === nothing ? nothing :
+            (prevbb.insert_block, val.parent, base_mem, mode, Int(width))
+        shadow_mem = mkey === nothing ? nothing :
+            get(enzyme_ctx.fresh_memory_shadows, mkey, nothing)
+        if shadow_mem === nothing
+            restore_fresh_memory_lengths!(gutils, base_mem, MemT)
+            nmem = new_from_original(gutils, base_mem)
+            shadow_mem = emit_zero_shadows!(
+                prevbb, mode, MemT, nmem, nothing, base_mem.value_type, width, created,
+                zero_shadow_condition(prevbb, b, gutils, val),
+            )
+            if shadow_mem !== nothing && mkey !== nothing
+                enzyme_ctx.fresh_memory_shadows[mkey] = shadow_mem
+            end
+        end
+        shadow_mem === nothing && return nothing
+        return emit_memory_data_ptr_shadows!(prevbb, shadow_mem, cur.value_type, width, created)
+    end
 end
 
 # A constant argument can arrive as an inline aggregate of references, rather
@@ -2720,6 +2826,17 @@ function julia_error(
                     end
                 end
 
+                # The address of data allocated in place has no Julia type.
+                if inline_memory_of_data(cur) !== nothing
+                    shadowres = fresh_memory_data_shadow!(
+                        gutils, cur, val, prevbb, b, width, created, enzyme_ctx,
+                    )
+                    if shadowres !== nothing
+                        seen[cur] = shadowres
+                        return shadowres
+                    end
+                end
+
                 if isa(cur, LLVM.LoadInst)
                     larg, off = get_base_and_offset(cur.operands[1]; inst = cur)
                     legal2, obj = absint(larg, enzyme_ctx)
@@ -2897,31 +3014,12 @@ function julia_error(
                 end
 
                 @static if VERSION >= v"1.11-"
-                    meminfo = fresh_memory_data_load(gutils, cur, val, enzyme_ctx)
-                    if meminfo !== nothing
-                        base_mem, MemT = meminfo
-                        mkey = enzyme_ctx === nothing ? nothing :
-                            (prevbb.insert_block, val.parent, base_mem, mode, Int(width))
-                        shadow_mem = mkey === nothing ? nothing :
-                            get(enzyme_ctx.fresh_memory_shadows, mkey, nothing)
-                        if shadow_mem === nothing
-                            restore_fresh_memory_lengths!(gutils, base_mem, MemT)
-                            nmem = new_from_original(gutils, base_mem)
-                            shadow_mem = emit_zero_shadows!(
-                                prevbb, mode, MemT, nmem, nothing, base_mem.value_type, width, created,
-                                zero_shadow_condition(prevbb, b, gutils, val),
-                            )
-                            if shadow_mem !== nothing && mkey !== nothing
-                                enzyme_ctx.fresh_memory_shadows[mkey] = shadow_mem
-                            end
-                        end
-                        if shadow_mem !== nothing
-                            shadowres = emit_memory_data_ptr_shadows!(
-                                prevbb, shadow_mem, cur.value_type, width, created,
-                            )
-                            seen[cur] = shadowres
-                            return shadowres
-                        end
+                    shadowres = fresh_memory_data_shadow!(
+                        gutils, cur, val, prevbb, b, width, created, enzyme_ctx,
+                    )
+                    if shadowres !== nothing
+                        seen[cur] = shadowres
+                        return shadowres
                     end
                 end
 
