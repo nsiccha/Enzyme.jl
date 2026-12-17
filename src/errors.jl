@@ -1222,6 +1222,53 @@ else
         end
         return found
     end
+
+    # Whether the function stores the data pointer, and each of the `N` dimensions, of the
+    # Array object allocated by `alloc`, and the values it stores to the object's `ref.mem`
+    # field. Julia stores the whole header right after it allocates it. Where the function
+    # reads a dimension nowhere, for instance because the optimizer forwarded its value,
+    # optimization before differentiation removes that store. The same goes for the data
+    # pointer where the function reaches the elements through the `Memory` only.
+    function array_wrapper_stores(
+            alloc::LLVM.CallInst, N::Int
+        )::Tuple{Tuple{Bool, Vararg{Bool}}, Vector{LLVM.Value}}
+        memoff = Int(fieldoffset(Vector{Float64}, 1) + fieldoffset(MemoryRef{Float64}, 2))
+        sizeoff = Int(fieldoffset(Vector{Float64}, 2))
+        offsets = Int[0]
+        for d in 1:N
+            push!(offsets, sizeoff + (d - 1) * sizeof(Int))
+        end
+        stored = fill(false, N + 1)
+        memories = LLVM.Value[]
+        dl = LLVM.datalayout(LLVM.parent(LLVM.parent(LLVM.parent(alloc))))
+        todo = LLVM.Value[alloc]
+        while !isempty(todo)
+            cur = pop!(todo)
+            for u in cur.uses
+                user = u.user
+                if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
+                        isa(user, LLVM.GetElementPtrInst)
+                    push!(todo, user)
+                    continue
+                end
+                written_pointer(user) == cur || continue
+                base, off = get_base_and_offset(cur)
+                base == alloc || continue
+                nbytes = if isa(user, LLVM.StoreInst)
+                    off == memoff && push!(memories, user.operands[1])
+                    Int(LLVM.storage_size(dl, (user.operands[1]).value_type))
+                else
+                    len = user.operands[3]
+                    isa(len, LLVM.ConstantInt) ? convert(Int, len) : 0
+                end
+                for (i, start) in enumerate(offsets)
+                    off <= start && start + sizeof(Int) <= off + nbytes && (stored[i] = true)
+                end
+            end
+        end
+        return (stored...,), memories
+    end
+
     # Whether `val`'s block holds an active sibling PHI/select merging `base_mem`, which then
     # owns and GC-roots the shared zero-filled `Memory` shadow for a split `MemoryRef`'s
     # `(mem, ptr_or_offset)` pair.
@@ -1369,7 +1416,8 @@ function fresh_array_allocation(
     nm in FRESH_STORAGE_ALLOCATORS && return base
     returns_new_memory(base) && return base
     @static if VERSION >= v"1.11-"
-        if nm in GC_OBJECT_ALLOCATORS && TT <: Array && array_wrapper_owns_fresh_memory(base, enzyme_ctx)
+        if nm in GC_OBJECT_ALLOCATORS && TT <: Array && isconcretetype(TT) &&
+                array_wrapper_owns_fresh_memory(base, enzyme_ctx)
             return base
         end
     end
@@ -1599,13 +1647,21 @@ function empty_array_shadow(prim, err::EnzymeRuntimeActivityError)
     return make_zero(prim)
 end
 
+# Makes the shadow of a fresh Array whose header was not stored completely, as `make_zero`
+# or `empty_array_shadow` would. `Stored` tells which parts were (`array_wrapper_stores`).
+struct FreshArrayShadow{Stored} end
+(::FreshArrayShadow{Stored})(prim::Array) where {Stored} =
+    make_zero(complete_array(prim, Stored))
+(::FreshArrayShadow{Stored})(prim::Array, err::EnzymeRuntimeActivityError) where {Stored} =
+    empty_array_shadow(complete_array(prim, Stored), err)
+
 # The shadow `f(prim, rest...)` of a constant value that a phi merges, called at run
 # time only when control takes that value's edge (`taken`). On the other edges the
 # phi never uses the value, so `prim` stands in for it and nothing is allocated.
 shadow_if_taken(taken::Bool, f, prim, rest...) = taken ? f(prim, rest...) : prim
 
-# Emit the run-time call `args` (`make_zero` or `empty_array_shadow` applied to a
-# fresh array or to constant argument data) returning a zero-filled object of the
+# Emit the run-time call `args` (`make_zero`, `empty_array_shadow` or a
+# `FreshArrayShadow` applied to a fresh array or to constant argument data) returning a zero-filled object of the
 # same shape, cast to `ty`.
 function emit_zero_shadow!(
         B::LLVM.IRBuilder,
@@ -1641,7 +1697,8 @@ end
 # The shadow emitted by `emit_zero_shadow!` for each of the `width` batch lanes, or
 # `nothing` if it cannot be computed outside the initialization of a fresh object
 # (`hoist_before_initialization!`). With an `i1` condition `taken`, the call runs
-# only under that condition (`shadow_if_taken`).
+# only under that condition (`shadow_if_taken`). `f` makes the shadow, from `prim` and,
+# if there is one, `err`.
 function emit_zero_shadows!(
         B::LLVM.IRBuilder,
         mode::API.CDerivativeMode,
@@ -1652,12 +1709,12 @@ function emit_zero_shadows!(
         width::Integer,
         created::Vector{LLVM.Instruction},
         @nospecialize(taken::Union{Nothing, LLVM.Value}) = nothing,
+        @nospecialize(f) = err === nothing ? make_zero : empty_array_shadow,
     )::Union{Nothing, LLVM.Value}
     start = length(created) + 1
     # A phi's edge may end outside the inlined function that allocated its
     # array. Keep that allocation's inline chain, including across an ABI cast.
     location = prim isa LLVM.Instruction ? prim.debug_location : nothing
-    f = err === nothing ? make_zero : empty_array_shadow
     callee = nothing
     if isconcretetype(TT) && (is_array_type(TT) || ismutabletype(TT))
         # Arrays and other mutable objects are passed and returned as tracked
@@ -2791,8 +2848,20 @@ function julia_error(
                             return cached
                         end
                     end
+                    completed = nothing
                     @static if VERSION >= v"1.11-"
-                        TT <: Memory && restore_fresh_memory_lengths!(gutils, alloc, TT)
+                        if TT <: Memory
+                            restore_fresh_memory_lengths!(gutils, alloc, TT)
+                        elseif called_function_name(alloc) in GC_OBJECT_ALLOCATORS
+                            stored, memories = array_wrapper_stores(alloc, ndims(TT))
+                            if !all(stored)
+                                # The rest follows from the memory and its length.
+                                for mem in memories
+                                    restore_fresh_memory_lengths!(gutils, mem, Memory{eltype(TT)})
+                                end
+                                completed = FreshArrayShadow{stored}()
+                            end
+                        end
                     end
                     nalloc = new_from_original(gutils, alloc)
                     rterr = if isbitstype(eltype(TT))
@@ -2816,6 +2885,7 @@ function julia_error(
                     shadowres = emit_zero_shadows!(
                         prevbb, mode, TT, nalloc, rterr, cur.value_type, width, created,
                         zero_shadow_condition(prevbb, b, gutils, val),
+                        something(completed, rterr === nothing ? make_zero : empty_array_shadow),
                     )
                     if shadowres !== nothing
                         if mkey !== nothing

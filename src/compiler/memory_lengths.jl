@@ -105,3 +105,42 @@ function restore_memory_length!(@nospecialize(alloc::LLVM.Value), @nospecialize(
     dispose(B)
     return true
 end
+
+@static if VERSION >= v"1.11-"
+    # The fresh `Array` `x`, whose header was stored only in part, with a complete header.
+    # `stored` names the data pointer and then each dimension (`array_wrapper_stores`). The
+    # header's `Memory` is always stored, and has its length. The differentiated function
+    # reads no part that was not stored. So without the data pointer, the array starts where
+    # its memory does. The missing dimensions only have to agree with the stored ones and to
+    # leave room for every element the function can reach: the first takes all that the
+    # memory holds beside the stored dimensions, the rest are 1. A single missing dimension
+    # is thus the true one, unless the memory has room for more elements than the array.
+    function complete_array(
+            x::Array{T, N}, stored::Tuple{Bool, Vararg{Bool, N}}
+        )::Array{T, N} where {T, N}
+        ref = getfield(x, :ref)
+        mem = getfield(ref, :mem)
+        first(stored) || (ref = memoryref(mem))
+        room = length(mem) - Core.memoryrefoffset(ref) + 1
+        dims = size(x)
+        kept = Base.tail(stored)
+        return Base.wrap(Array, ref, fill_dims(missing_dim(room, dims, kept), dims, kept))
+    end
+
+    # How many times the stored dimensions fit into `room` elements.
+    missing_dim(room::Int, ::Tuple{}, ::Tuple{})::Int = room
+    function missing_dim(room::Int, dims::Tuple, stored::Tuple)::Int
+        if first(stored)
+            first(dims) == 0 && return 0
+            room = room ÷ first(dims)
+        end
+        return missing_dim(room, Base.tail(dims), Base.tail(stored))
+    end
+
+    # `dims` with `dim` for the first dimension that is not stored, and 1 for the rest.
+    fill_dims(::Int, ::Tuple{}, ::Tuple{}) = ()
+    function fill_dims(dim::Int, dims::Tuple, stored::Tuple)
+        first(stored) && return (first(dims), fill_dims(dim, Base.tail(dims), Base.tail(stored))...)
+        return (dim, fill_dims(1, Base.tail(dims), Base.tail(stored))...)
+    end
+end

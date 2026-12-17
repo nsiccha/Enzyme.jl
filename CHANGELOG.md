@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Differentiating a branch that returns either its input or a fresh array, such as
+  `sum(abs2, size(x, 2) == 0 ? ones(size(x, 1), 1) : x)`, no longer corrupts memory on
+  Julia 1.13 with default bounds checks. Where the branch takes the fresh array, Reverse
+  crashed Julia, raised `OutOfMemoryError` or `ArgumentError: invalid Array dimensions`, or
+  corrupted its heap. Forward and batched Forward raised the same errors, or silently
+  returned a wrong derivative, for example `NaN` or `7.4e37` instead of `0`. Vectors, such
+  as `sum(e ? ones(length(x)) : x)`, were affected as well as matrices. The derivative
+  makes a zero-filled shadow of the fresh array at run time, which took its size from the
+  array's header. Where the function does not read that size after the branch, optimization
+  before differentiation removes the store of it, so the shadow had whatever size that
+  memory held before. The shadow now takes the dimensions that are still stored, and the
+  rest from the length of the array's `Memory`.
+  Repair `fresh_array_shadow_size`; the tests are in `test/constant_array_branch.jl`.
 - Static Reverse passes a custom rule its `Const` argument as `Const` when the argument
   shares a vararg tuple with a `Const` record that a callee reads at a nonzero offset,
   such as `D.n` of `D = (; m, n)`. Julia checks the field pointer against null before

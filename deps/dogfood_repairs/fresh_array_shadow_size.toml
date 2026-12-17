@@ -1,0 +1,2 @@
+summary = "Julia 1.11 and later: the zero-filled shadow of a fresh array that a branch merges with active data, such as size(x, 2) == 0 ? ones(n, 1) : x, has room for every element also where optimization removed the store of the array's size because the function reads it nowhere (Julia 1.13 with default bounds checks); Reverse corrupted memory or crashed, and Forward and batched Forward also returned wrong values silently"
+tests = ["test/constant_array_branch.jl"]
