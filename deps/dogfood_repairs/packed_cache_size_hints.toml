@@ -1,0 +1,3 @@
+summary = "Each buffer of a packed Reverse cache starts at the most elements earlier calls of the same derivative stored in it, so a gradient called again and again allocates each buffer once instead of growing and copying it as it doubles"
+libenzyme_build = "d1ba3a8778d1dfd449355add26975906b3515248"
+tests = ["test/packed_cache_size_hints.jl"]

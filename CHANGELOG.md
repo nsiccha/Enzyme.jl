@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A gradient that is called again and again no longer regrows its packed ragged cache on
+  every call. Each buffer of such a cache used to start empty and double as it filled,
+  copying what it held each time; the blocked Cholesky log-determinant of the report
+  (57 blocks of 41×41) made 40 such allocations and copied 16 MB in every gradient. Each
+  buffer now starts at the most elements an earlier call of the same derivative stored in
+  it, so a call that needs no more than earlier ones allocates each buffer once and copies
+  nothing. Values and gradients are unchanged; only allocation sizes depend on earlier
+  calls. After one unusually large call, later calls of the same derivative allocate that
+  much as well. GPU targets keep the old growth, and
+  `Enzyme.API.EnzymeSetCLBool(:EnzymePackedCacheSizeHints, false)`, set before the
+  derivative is compiled, restores it everywhere. libEnzyme build `d1ba3a87` is `d106f97c`
+  plus this repair. `Enzyme.has_dogfood_repair(:packed_cache_size_hints)` reports it; see
+  `test/packed_cache_size_hints.jl`.
 - On Julia 1.10, Reverse now preserves gradients when a function fills a vector
   and a call to another function grows it. A non-inlined `push!` loop could
   move the vector to a new buffer. Reversing the loop freed that buffer before
