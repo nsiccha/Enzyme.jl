@@ -153,6 +153,18 @@ apart, so an instance would share a derivative with `nothing`.
 struct InheritedPlainAdd end
 
 """
+    BelowPlainAdd
+
+The `AtomicAdd` setting of what runs below a callee that got [`InheritedPlainAdd`](@ref) and
+runs work on other threads: the functions that callee reaches through dynamic dispatch, and the
+bodies of its threaded loops and tasks. It accumulates with the default. It also says that a
+caller further up accumulates plainly, so the reverse pass of a task started here may not run
+on once that caller continues (see `Compiler.ReverseTeam`). Like `InheritedPlainAdd`, it is the
+type itself and never appears in a mode.
+"""
+struct BelowPlainAdd end
+
+"""
     EnzymeContext
 
 The state one differentiation of one module accumulates: the modules
@@ -197,7 +209,7 @@ mutable struct EnzymeContext
     inserted_names::IdDict{Any, String}
     relocations::Vector{Any}
     bakes::Bool
-    callee_atomic_add::Union{Bool, Nothing, Type{InheritedPlainAdd}}
+    callee_atomic_add::Union{Bool, Nothing, Type{InheritedPlainAdd}, Type{BelowPlainAdd}}
     several_threads::Bool
     by_threads::Bool
     # Compile without libEnzyme's tape arena: another compilation is in progress, which may

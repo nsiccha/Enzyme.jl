@@ -671,6 +671,9 @@ function EnzymeRules.augmented_primal(
     return EnzymeRules.AugmentedReturn(nothing, nothing, tapes)
 end
 
+# An iteration may start the reverse pass of a task that the loop's caller started, in a
+# function below one that accumulates plainly. That pass ends before the loop does (see
+# `Compiler.ReverseTeam`).
 @inline function pmap_rev(
         idx,
         tapes::Vector,
@@ -678,7 +681,9 @@ end
         f::F,
         fargs::Vararg{Annotation, N},
     ) where {ThunkTy, F, N}
-    return thunk(f, Const(idx), fargs..., @inbounds tapes[idx])
+    thunk(f, Const(idx), fargs..., @inbounds tapes[idx])
+    Enzyme.Compiler.settle_reverses()
+    return nothing
 end
 
 @inline function pmap_rev(
@@ -688,7 +693,9 @@ end
         f::F,
         fargs::Vararg{Annotation, N},
     ) where {ThunkTy, F, N}
-    return thunk(f, Const(idx), fargs..., unsafe_load(tapes, idx))
+    thunk(f, Const(idx), fargs..., unsafe_load(tapes, idx))
+    Enzyme.Compiler.settle_reverses()
+    return nothing
 end
 
 function pmap_reverse(

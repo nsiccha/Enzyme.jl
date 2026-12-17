@@ -800,8 +800,10 @@ time: `Base.invokelatest`, a call it could not infer, a splat) follows the setti
 It accumulates atomically under `true` and with plain updates under `false`. The caller
 cannot know which method such a call reaches, so a callee that itself starts or waits for a
 task or runs a `Threads.@threads` loop is not refused under `false`: it is compiled with the
-default setting, and so are the functions it calls dynamically. The bodies of threaded loops
-and tasks are compiled separately with the default setting under every setting, and so is
+default setting, and so are the functions it calls dynamically. One such callee may start a
+task that another one waits for. Under `false` the reverse of a dynamic call returns only
+once the reverse passes of tasks it started have ended, so that none of them runs beside the
+plain updates of the caller. The bodies of threaded loops and tasks are compiled separately with the default setting under every setting, and so is
 what they call dynamically.
 
 See the [FAQ](@ref faq-atomic-add) for more information.

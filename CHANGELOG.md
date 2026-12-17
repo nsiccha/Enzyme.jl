@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `set_atomic_add(Reverse, false)` no longer returns a wrong gradient when one function
+  reached through dynamic dispatch starts a task and another waits for it, as in
+  `t = Base.invokelatest(start, x); s = work(x); s + Base.invokelatest(finish, t)`. The
+  reverse of `finish` started the reverse pass of the task and returned. The caller then
+  added into `dx` with plain updates while the task added into it too, and updates were
+  lost without an error, in up to 22 of 50 gradients of the report. Now the reverse of a
+  dynamic call under `false` returns only once the reverse passes of tasks it started have
+  ended, also those started by such a pass in turn, by a threaded loop or by
+  `Enzyme.pmap`. Passes that one callee starts still run in parallel with each other. The
+  default and `true` were right and are unchanged.
+  `Enzyme.has_dogfood_repair(:plain_add_split_tasks)` reports this repair; the tests are in
+  `test/plain_add_tasks.jl`.
 - Differentiating a branch that returns either its input or a fresh array, such as
   `sum(abs2, size(x, 2) == 0 ? ones(size(x, 1), 1) : x)`, no longer corrupts memory on
   Julia 1.13 with default bounds checks. Where the branch takes the fresh array, Reverse

@@ -584,7 +584,25 @@ g(x) = Base.invokelatest(f, x)::Float64
 autodiff(set_atomic_add(Reverse, false), g, Active, Duplicated(x, dx))  # `f` accumulates with plain updates too
 ```
 
-The caller cannot know which method a dynamic call reaches, so a callee that itself starts or waits for a task or runs a threaded loop does not raise the error under `false`. It is compiled with the default instead, and so are the functions it calls dynamically, since those may run while its tasks do. The bodies of `Threads.@threads` loops and spawned tasks are compiled separately and keep the default under every setting, together with what they call dynamically, so `true` does not reach them in a process with one thread.
+The caller cannot know which method a dynamic call reaches, so a callee that itself starts or waits for a task or runs a threaded loop does not raise the error under `false`. It is compiled with the default instead, and so are the functions it calls dynamically, since those may run while its tasks do.
+
+Such a callee may also start a task that another one waits for:
+
+```julia
+work(x) = sum(abs2, x)
+start(x) = Threads.@spawn work(x)
+finish(t) = fetch(t)::Float64
+function h(x)
+    t = Base.invokelatest(start, x)
+    s = work(x)                                       # plain updates of `dx`
+    return s + Base.invokelatest(finish, t)::Float64
+end
+autodiff(set_atomic_add(Reverse, false), h, Active, Duplicated(x, dx))
+```
+
+The reverse pass of the task starts with the reverse of `finish`, and the reverse of `start` waits for it. In between, `h` adds into `dx` itself. Under `false` the reverse of a dynamic call therefore only returns once the reverse passes of tasks that it started have ended, so the plain updates of `h` never run beside them. Tasks whose reverse passes one callee starts, as in `sum(fetch, tasks)`, still run in parallel with each other. With the default or `true`, `h` continues at once, which can be faster when both the tasks and `h` have much to do.
+
+The bodies of `Threads.@threads` loops and spawned tasks are compiled separately and keep the default under every setting, together with what they call dynamically, so `true` does not reach them in a process with one thread.
 
 ## [What a compiled derivative calls at run time](@id faq-derivative-report)
 

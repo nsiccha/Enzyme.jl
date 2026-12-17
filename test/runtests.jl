@@ -9,6 +9,7 @@ testsuite = find_tests(@__DIR__)
 testsuite["threads/2"] = :(include($(joinpath(@__DIR__, "threads.jl"))))
 testsuite["nested_threads/2"] = :(include($(joinpath(@__DIR__, "nested_threads.jl"))))
 testsuite["task_results/2"] = :(include($(joinpath(@__DIR__, "task_results.jl"))))
+testsuite["plain_add_tasks/2"] = :(include($(joinpath(@__DIR__, "plain_add_tasks.jl"))))
 testsuite["tracked_tape_pool/2"] = :(include($(joinpath(@__DIR__, "tracked_tape_pool.jl"))))
 testsuite["packed_cache_size_hints/2"] = :(include($(joinpath(@__DIR__, "packed_cache_size_hints.jl"))))
 testsuite["tape_pool/2"] = :(include($(joinpath(@__DIR__, "tape_pool.jl"))))
@@ -44,7 +45,7 @@ end
 function test_worker(name)
     if name in (
             "threads/2", "nested_threads/2", "task_results/2", "tracked_tape_pool/2",
-            "packed_cache_size_hints/2", "tape_pool/2",
+            "packed_cache_size_hints/2", "tape_pool/2", "plain_add_tasks/2",
         )
         # Run these testsets with multiple threads.
         return addworker(; exeflags = ["--threads=2"])

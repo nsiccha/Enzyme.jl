@@ -17,6 +17,7 @@ import Enzyme:
     API,
     EnzymeContext,
     InheritedPlainAdd,
+    BelowPlainAdd,
     ENZYME_CONTEXT,
     enzyme_context,
     enzyme_world,
@@ -116,9 +117,10 @@ module Runtime end
 abstract type AbstractEnzymeCompilerParams <: AbstractCompilerParams end
 
 # The `AtomicAdd` settings a derivative is compiled with: those of a mode (see
-# `EnzymeCore.set_atomic_add`), and the one a callee reached through dynamic dispatch inherits
-# from a caller that accumulates plainly.
-const AtomicAddSetting = Union{Bool, Nothing, Type{InheritedPlainAdd}}
+# `EnzymeCore.set_atomic_add`), the one a callee reached through dynamic dispatch inherits
+# from a caller that accumulates plainly, and the one of what runs below such a callee that runs
+# work in parallel.
+const AtomicAddSetting = Union{Bool, Nothing, Type{InheritedPlainAdd}, Type{BelowPlainAdd}}
 
 # `setting`, with every choice the number of threads decides made as a process with several
 # makes it. A package image is written by a process with one thread for sessions with any
@@ -167,10 +169,10 @@ struct EnzymeCompilerParams{Params <: AbstractCompilerParams} <: AbstractEnzymeC
     strongZero::Bool
 
     # Whether to accumulate into shadow memory atomically: `true`, `false`, `nothing` to
-    # decide in `codegen`, or `InheritedPlainAdd` for a callee that a caller compiled with
-    # `false` reaches through dynamic dispatch (see `atomic_add_for`). A `ForSeveralThreads`
-    # is the variant of one of them that a package image keeps for sessions with several
-    # threads.
+    # decide in `codegen`, `InheritedPlainAdd` for a callee that a caller compiled with
+    # `false` reaches through dynamic dispatch, or `BelowPlainAdd` for what runs below such a
+    # callee that runs work in parallel (see `atomic_add_for`). A `ForSeveralThreads` is the
+    # variant of one of them that a package image keeps for sessions with several threads.
     atomicAdd::Union{AtomicAddSetting, ForSeveralThreads}
 
     # Whether the caller checks, before each call, that the memory reachable from the `Const`
@@ -1724,17 +1726,17 @@ end
 # compiled with the caller's setting. One reached from plain accumulation gets
 # `InheritedPlainAdd` rather than `false`: the caller cannot know which method the call
 # reaches, so a callee that runs work in parallel is compiled with the default instead of
-# refused. Its own callees get the default too, since they may run while its tasks do.
-#
-# The callees get `nothing` exactly when the number of threads made the choice (see
-# `atomic_add_by_threads`).
+# refused. What runs below it, its own callees and the bodies of its loops and tasks, gets the
+# default too, since it may run while its tasks do. That is `BelowPlainAdd` rather than
+# `nothing`: the reverse passes of the tasks started there have to end before the caller that
+# accumulates plainly continues (see `ReverseTeam`).
 function atomic_add_for(setting::AtomicAddSetting, threads::Bool, mod::LLVM.Module, mi::Core.MethodInstance)
     setting === true && return (true, true)
-    setting === nothing && return (threads, nothing)
+    (setting === nothing || setting === BelowPlainAdd) && return (threads, setting)
     call = parallel_work_in(mod)
     call === nothing && return (false, InheritedPlainAdd)
     setting === false && throw(EnzymeAtomicAddError(call, mi))
-    return (threads, nothing)
+    return (threads, BelowPlainAdd)
 end
 atomic_add_for(setting::AtomicAddSetting, mod::LLVM.Module, mi::Core.MethodInstance) =
     atomic_add_for(setting, Base.Threads.nthreads() > 1, mod, mi)
@@ -1743,7 +1745,11 @@ atomic_add_for(variant::ForSeveralThreads, mod::LLVM.Module, mi::Core.MethodInst
 
 # Whether the number of threads made the choice of `atomic_add_for` for a derivative, given
 # the setting its callees got: its code is then another in a process with another number.
-atomic_add_by_threads(callees::AtomicAddSetting)::Bool = callees === nothing
+atomic_add_by_threads(callees::AtomicAddSetting)::Bool = callees === nothing || callees === BelowPlainAdd
+
+# Whether the code that the compilation of `enzyme_ctx` makes runs below a caller that
+# accumulates plainly, and runs work in parallel or may run beside such work.
+below_plain_add(enzyme_ctx::EnzymeContext)::Bool = enzyme_ctx.callee_atomic_add === BelowPlainAdd
 
 # The `AtomicAdd` setting of a derivative that the compilation of `enzyme_ctx` compiles with
 # the default and links into its module, as it does the body of a threaded loop under every
@@ -1751,7 +1757,8 @@ atomic_add_by_threads(callees::AtomicAddSetting)::Bool = callees === nothing
 # something in the module, and a compilation for several threads has it decided for several.
 function linked_default_atomic_add(enzyme_ctx::EnzymeContext)
     enzyme_ctx.by_threads = true
-    return enzyme_ctx.several_threads ? ForSeveralThreads(nothing) : nothing
+    setting = below_plain_add(enzyme_ctx) ? BelowPlainAdd : nothing
+    return enzyme_ctx.several_threads ? ForSeveralThreads(setting) : setting
 end
 
 function handleCustom(state::HandlerState, custom, k_name::String, llvmfn::LLVM.Function, name::String, attrs::Vector{LLVM.Attribute} = LLVM.Attribute[], setlink::Bool = true, noinl::Bool = true; memory_effects::Union{Nothing, LLVM.MemoryEffects} = nothing)

@@ -813,7 +813,7 @@ function retained_derivatives!(@nospecialize(job::CompilerJob), edges::Vector{An
     # since it may do so in a derivative linked into it only. A variant that did not compile
     # does not say.
     by_threads = serial isa RetainedDerivative ? serial.by_threads :
-        setting === nothing || setting === InheritedPlainAdd
+        setting === nothing || setting === InheritedPlainAdd || setting === BelowPlainAdd
     threaded = by_threads ? retained_variant(for_several_threads(job)) : nothing
     if threaded isa RetainedDerivative && serial isa RetainedDerivative && threaded.TapeType !== serial.TapeType
         threaded = "the threaded variant has another tape type"

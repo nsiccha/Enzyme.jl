@@ -395,6 +395,7 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
 
 @testset "Atomic accumulation in dynamically dispatched callees $(Threads.nthreads())" begin
     Inherited = Enzyme.InheritedPlainAdd
+    Below = Enzyme.BelowPlainAdd
     ForSeveralThreads = Enzyme.Compiler.ForSeveralThreads
     multithreaded = Threads.nthreads() > 1
     # What a callee inherits from a caller with each setting
@@ -425,10 +426,15 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
     @test atomics(atomic_sumsq, ForSeveralThreads(Inherited)) == 0
     @test atomics(threaded_sumsq, ForSeveralThreads(Inherited)) == atomics(threaded_sumsq, ForSeveralThreads(nothing))
     @test atomics(threaded_sumsq, ForSeveralThreads(Inherited)) > atomics(threaded_sumsq, Inherited) || multithreaded
+    # What runs below such a callee accumulates with the default
+    for f in (atomic_sumsq, threaded_sumsq)
+        @test atomics(f, Below) == atomics(f, nothing)
+        @test atomics(f, ForSeveralThreads(Below)) == atomics(f, ForSeveralThreads(nothing))
+    end
     # The compile cache is keyed by the hash of a job, which must tell the settings apart
     jobs = [
         Enzyme.Compiler.get_job(atomic_sumsq, Active, VecDup; AtomicAdd = setting)
-            for setting in (nothing, false, true, Inherited)
+            for setting in (nothing, false, true, Inherited, Below)
     ]
     @test allunique(map(hash, jobs))
 
@@ -496,9 +502,9 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
     end
 
     # A callee that runs a threaded loop is not refused under an inherited `false`: it keeps the
-    # default, and so do the callees it reaches, outside of the loop and inside. The iterations
-    # share one shadow, which stays exact
-    for (setting, own, callees) in ((nothing, nothing, nothing), (false, Inherited, nothing), (true, true, true))
+    # default, and so do the callees it reaches, outside of the loop and inside, which know that
+    # a caller further up accumulates plainly. The iterations share one shadow, which stays exact
+    for (setting, own, callees, inside) in ((nothing, nothing, nothing, nothing), (false, Inherited, Below, Below), (true, true, true, nothing))
         case = (:threaded, setting)
         dx = zero(x)
         autodiff(set_atomic_add(Reverse, setting), Const(atomic_generic), Active, Duplicated(x, dx), Const(Ref{Any}(AtomicThreaded{case}())))
@@ -506,10 +512,10 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
         @test callee_settings(AtomicThreaded{case}) == Set{Any}((own,))
         @test callee_settings((case, :outside)) == Set{Any}((callees,))
         # The loop body is compiled with the default under every setting
-        @test callee_settings((case, :inside)) == Set{Any}((nothing,))
+        @test callee_settings((case, :inside)) == Set{Any}((inside,))
     end
     # A callee that spawns a task keeps the default too, with what it reaches while the task runs
-    for (setting, own, callees) in ((nothing, nothing, nothing), (false, Inherited, nothing), (true, true, true))
+    for (setting, own, callees) in ((nothing, nothing, nothing), (false, Inherited, Below), (true, true, true))
         case = (:spawning, setting)
         dx = zero(x)
         autodiff(set_atomic_add(Reverse, setting), Const(atomic_generic), Active, Duplicated(x, dx), Const(Ref{Any}(AtomicSpawning{case}())))
@@ -527,7 +533,7 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
         @test dx == 2N .* x
     end
     # The callee inside that loop was only ever compiled with the default
-    @test callee_settings(typeof(atomic_sumsq)) == Set{Any}((nothing,))
+    @test callee_settings(typeof(atomic_sumsq)) == Set{Any}((nothing, Below))
 end
 
 # The inner derivatives of nested ones: taken with `autodiff`, whose thunk is compiled while

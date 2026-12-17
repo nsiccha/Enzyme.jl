@@ -1,0 +1,2 @@
+summary = "set_atomic_add(Reverse, false) waits for the reverse passes of tasks that a dynamically dispatched callee starts, so a task that one callee spawns and another waits for no longer loses updates"
+tests = ["test/plain_add_tasks.jl"]
