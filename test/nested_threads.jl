@@ -223,6 +223,72 @@ end
     end
 end
 
+# The caller uses what a task returns: a number, or an array it allocated. Both compute
+# `s^2` with `s = sum(abs2, x)`: gradient `4 s x`, Hessian `4 s I + 8 x x'`.
+function nt_fetched(x)
+    task = Threads.@spawn nt_sumsq(x)
+    return nt_sumsq(x) * fetch(task)::Float64
+end
+
+function nt_squares(x)
+    y = similar(x)
+    @inbounds for i in eachindex(x)
+        y[i] = x[i]^2
+    end
+    return y
+end
+
+function nt_fetched_array(x)
+    task = Threads.@spawn nt_squares(x)
+    y = fetch(task)::Vector{Float64}
+    s = 0.0
+    @inbounds for i in eachindex(y)
+        s += y[i]
+    end
+    return nt_sumsq(x) * s
+end
+
+@testset "Nested derivatives through the result of a task: $f $(Threads.nthreads())" for f in (nt_fetched, nt_fetched_array)
+    x = [0.5, -1.0, 2.0]
+    v = [1.0, 0.25, -0.5]
+    w = [0.0, 2.0, 1.0]
+    s = sum(abs2, x)
+    hvp(u) = 4 * s .* u .+ 8 * sum(x .* u) .* x
+
+    @testset "First order" begin
+        dx = zero(x)
+        nt_gradient!(f, dx, x)
+        @test dx ≈ 4 * s .* x
+        @test nt_directional(f, x, v) ≈ 4 * s * sum(x .* v)
+    end
+
+    @testset "Forward over Reverse" begin
+        dx = zero(x)
+        ddx = zero(x)
+        autodiff(Forward, Const(nt_gradient!), Const, Const(f), Duplicated(dx, ddx), Duplicated(x, v))
+        @test dx ≈ 4 * s .* x
+        @test ddx ≈ hvp(v)
+    end
+
+    @testset "Reverse over Forward" begin
+        hv = zero(x)
+        autodiff(Reverse, Const(nt_directional), Active, Const(f), Duplicated(x, hv), Const(v))
+        @test hv ≈ hvp(v)
+    end
+
+    @testset "Forward over Forward" begin
+        @test autodiff(Forward, Const(nt_directional), Const(f), Duplicated(x, w), Const(v))[1] ≈
+            sum(w .* hvp(v))
+    end
+
+    @testset "Reverse over Reverse" begin
+        # The squared norm of the gradient is `16 s^3`.
+        g = zero(x)
+        autodiff(Reverse, Const(nt_gradient_sqnorm), Active, Const(f), Duplicated(x, g))
+        @test g ≈ 96 * s^2 .* x
+    end
+end
+
 @testset "The task bodies an outer derivative differentiates" begin
     Compiler = Enzyme.Compiler
     S = ((false,), false, false)
@@ -231,10 +297,12 @@ end
     Augmented = Compiler.AugmentedForwardThunk{Ptr{Cvoid}, FT, Const{Float64}, Tuple{}, 1, true, Float64}
     Adjoint = Compiler.AdjointThunk{Ptr{Cvoid}, FT, Const{Float64}, Tuple{}, 1, Float64}
     tape = Ref{Float64}()
+    waits = Threads.Atomic{Int}(0)
+    shadow = Task(nt_sumsq)
     for st in (
-            Compiler.ForwardTask{Forward, FT, S, false}(Forward(C_NULL), Const(nt_sumsq)),
-            Compiler.AugmentedTask{Augmented, FT, typeof(tape), S, false}(Augmented(C_NULL), Const(nt_sumsq), tape),
-            Compiler.ReverseTask{Adjoint, FT, typeof(tape), S, false}(Adjoint(C_NULL), Const(nt_sumsq), tape),
+            Compiler.ForwardTask{Forward, FT, S, false}(Forward(C_NULL), Const(nt_sumsq), shadow, Threads.Atomic{Bool}(false)),
+            Compiler.AugmentedTask{Augmented, FT, typeof(tape), Nothing, S, false}(Augmented(C_NULL), Const(nt_sumsq), tape, nothing, shadow),
+            Compiler.ReverseTask{Adjoint, FT, typeof(tape), Nothing, S, false}(Adjoint(C_NULL), Const(nt_sumsq), tape, nothing, waits),
         )
         T = typeof(st)
         R = Compiler.rederived_body(T)

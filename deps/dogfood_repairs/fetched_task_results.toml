@@ -1,0 +1,2 @@
+summary = "Forward and Reverse differentiate what a function gets from a task with fetch, also when several waits or tasks use it, instead of returning wrong derivatives or crashing"
+tests = ["test/task_results.jl", "test/nested_threads.jl"]

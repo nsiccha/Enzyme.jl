@@ -7,6 +7,26 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse differentiate the result of a task. With
+  `t = Threads.@spawn x[1]^2`, the derivative of `x[2]^2 + fetch(t)` was wrong, without an
+  error: Reverse left out what went through the task, and Forward took the result itself
+  as its tangent. Reverse could also crash Julia, for example when the result was an array.
+  The rules for tasks gave the result no derivative. Now the shadow of the task holds the
+  shadow of its result, in Reverse also the adjoint that the uses of the result add up.
+  The reverse pass of a task now starts after the reverse of every wait for it; the
+  reverse of each wait used to start it. So `fetch(t) + fetch(t)`, `wait(t)` before
+  `fetch(t)`, and a task whose result several other tasks fetch work. A function that waits
+  for a task another function started no longer stops with "could not find jl_enq_work fn to
+  create shadow of wait". The warning "active variables passed by value to jl_new_task are
+  not yet supported" is gone: they are supported, and it appeared for every task. In
+  Forward mode the shadow of a task is now a task of its own. Where the differentiated
+  function returns a task without starting it, start either the task or its shadow; the
+  shadow returns the tangent. Nested derivatives through a fetched result work too, also
+  Reverse or Forward over Forward with a `Const` direction, which raised an
+  `EnzymeRuntimeActivityError`. Several directions at once (`BatchDuplicated`) through a
+  task remain unsupported.
+  `Enzyme.has_dogfood_repair(:fetched_task_results)` reports this repair; the tests are in
+  `test/task_results.jl` and `test/nested_threads.jl`.
 - A method declared `@noinline` whose every path throws (its return type is `Union{}`),
   such as an entry point that throws until a package extension is loaded, raises its own
   error under Reverse and Forward differentiation, whether it is called dynamically or
