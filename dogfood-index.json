@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "21ff6dbd45457d606ed8e154b448e50c9ffdc45e"
+    "sha": "6dc0c7a9c1cbfd99c397c9b4af5e32228821ff4e"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-16T13:35:13Z",
+  "prepared_at": "2026-12-17T05:03:32Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -939,9 +939,9 @@
       "title": "Expose runtime dispatch and allocations in compiled derivatives",
       "summary": "After differentiating a program it is difficult to find which source expressions still dispatch dynamically, box values or allocate.",
       "draft": {
-        "title": "Expose runtime dispatch and allocations in compiled derivatives",
-        "body": "After differentiating a program it is difficult to find which source expressions still dispatch dynamically, box values or allocate. A report should associate those operations with the derivative and source location, including derivatives loaded from a package image. This is a diagnostic feature request.\n\nOriginal fork commits include [bccbfbcb](https://github.com/nsiccha/Enzyme.jl/commit/bccbfbcb1e88a0c4611d42d6b7d4a339c5970aa6).",
-        "prepared_at": "2026-11-18T15:47:36Z"
+        "title": "Expose the runtime calls in compiled derivatives used by a Julia call",
+        "body": "Could Enzyme provide a way for a library wrapping `gradient` to inspect the derivatives its call actually uses? For example, a library may want to point users to the line where a derivative falls back to runtime dispatch or allocates a native tape, even on a warm call. This is a feature request: upstream computes the right gradient in the example below and has no function that answers the question.\n\n```julia\nusing Enzyme\n\nconst op = Ref{Function}(sin)\nf(x) = op[](x)::Float64\ngrad() = only(Enzyme.gradient(Reverse, f, 0.5))\n\n@show grad() cos(0.5)   # both 0.8775825618903728\nreport = Enzyme.derivative_report(grad)   # main: UndefVarError\nfor d in report.derivatives\n    @show d.func d.mode d.origin\n    @show [c.callee for c in d.findings if c.kind === :enzyme_runtime_fallback]\nend\n```\n\nOn `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0), Linux x86-64, Julia 1.10.12, 1.12.7 and 1.13.4 print `0.8775825618903728` for both values and then raise `UndefVarError` at `Enzyme.derivative_report`. On Julia 1.12.7 and 1.13.4:\n\n```\nUndefVarError: `derivative_report` not defined in `Enzyme`\nSuggestion: check for spelling errors or missing imports.\n```\n\nA fork has a prototype of the function (the `dogfood` branch of nsiccha/Enzyme.jl). At 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d, on the same three Julia versions, the first `grad()` warms the cache, and the report around the second call gives these entries:\n\n| `d.func` | `d.mode` | `d.origin` | Enzyme runtime fallbacks |\n| --- | --- | --- | --- |\n| `typeof(f)` | `:reverse` | `:cached` | `runtime_generic_augfwd`, `runtime_generic_rev` |\n| `typeof(sin)` | `:reverse_split` | `:cached` | none |\n\n### What the existing tools show\n\n`DumpPostOpt` prints LLVM text to standard error for every derivative compiled while the flag is set:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler.jl#L8469-L8476\n\n`enzyme_code_llvm` builds a separate job from the supplied function, annotations and settings:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler/reflection.jl#L3-L61\n\nReflecting on `f` this way misses the derivative Enzyme requests when the dispatched call reaches `sin`, the second entry of the table. Julia's `@allocated` also misses native allocations such as tape storage.\n\n### Proposed API\n\n`Enzyme.derivative_report(f; ir=false)` runs `f()` once and returns its `value` plus one entry in `derivatives` for each distinct derivative compiled, linked from a package image, or requested again in the block or its child tasks. Each entry identifies the function, mode, annotations, origin and call sites in its optimized code. Findings distinguish dispatch, Enzyme runtime fallback, boxing, Julia heap allocation, native allocation and other external calls. They carry the callee, sweep, source frames, loop and error-path flags, and constant allocation size when known. With `ir=true`, derivatives compiled during the block also carry optimized LLVM bitcode.\n\n### The prototype on the fork\n\nThe prototype scans each module just before JIT handoff and retains its findings with the compiled derivative. The check for an active report runs on the host when Enzyme hands out a thunk. This keeps host bookkeeping out of device kernels. An already-compiled deferred call or a call through a split thunk obtained before the report can therefore go unseen. An inlined derivative has `findings === nothing`. [Implementation](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/src/compiler/derivative_report.jl) · [Examples and limits in the FAQ](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/docs/src/faq.md#L589-L668)\n\nThe commits, in the order to read them:\n\n- https://github.com/nsiccha/Enzyme.jl/commit/bccbfbcb1e88a0c4611d42d6b7d4a339c5970aa6 adds the function, the scan and the tests.\n- https://github.com/nsiccha/Enzyme.jl/commit/544e51698fd01ae9378724a33a19e597f44aec91 keeps the count of running reports in an `@atomic` field instead of a `Threads.Atomic`, and adds the test that a warm gradient allocates nothing while no report runs.\n- https://github.com/nsiccha/Enzyme.jl/commit/d2148b0280fe7e4a0ca948aa5f1a6be42c350467 lets an entry state an accumulation setting that exists only with the fork's `set_atomic_add` option; it has no counterpart on `main`.\n- https://github.com/nsiccha/Enzyme.jl/commit/f5c9a48eb516d74143ae45a6e3332e5b788046b1 labels the calls in the reverse sweep of a batched derivative as `:reverse`.\n- https://github.com/nsiccha/Enzyme.jl/commit/e0d762291647718dddf2c2792bca934c75ef85e9 moves the check for a running report out of the generated code of a derivative call to the places where the host hands out a compiled derivative.\n\nTwo later commits extend the findings, and the linked files contain them: reachability from the entry of the derivative (https://github.com/nsiccha/Enzyme.jl/commit/ac07b12134476bffff5d57c8126b0f2917268161) and the call sites of a function that is called from several places (https://github.com/nsiccha/Enzyme.jl/commit/bda7fa0830f80422c3c45fe938127460ce2f7d9d). None of these commits was tested on `main` by itself.\n\nCosts, measured on the fork at e0d762291647718dddf2c2792bca934c75ef85e9, the last of the five commits above, against 157b971ec102180fe44d30ed5b90dc1911d9e354, the commit just before the first of them, both with libEnzyme build 5639cd2f. They were not measured again at 5296a321, and nothing was timed on upstream:\n\n- Storing findings grew the package image of a fixture with seven gradients from 1,704,136 to 1,814,832 bytes (+6.5%).\n- With reporting off, a warm reverse derivative of `x*x` on Julia 1.12.7 took 1.25, 1.34 and 1.28 times as long per call with the change as before it (1.496, 1.504 and 1.500 ns before; 1.872, 2.016 and 1.918 ns with it; three paired runs, best of 60 batches of 200,000 calls per process).\n- On Julia 1.10.12, scanning saved modules of 9,378 and 27,618 instructions took 1.15 ms and 3.80 to 5.17 ms: 0.045% and 0.05% of the first gradient call for the first example, 0.088% and 0.113% for the second (two runs each).\n\nRegression coverage in the fork: [derivative_report.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/derivative_report.jl); the test sets \"a call dispatched at run time\" and \"a derivative compiled earlier is reported from what Enzyme kept\" are the two halves of the example above.\n\nWould it be reasonable to retain findings at compile time so callers can inspect derivatives that are already cached?\n\n### Not covered here\n\nOn `main` only the example above was run. The costs were not measured again for this report, and derivatives compiled inside GPU kernels were not run.\n",
+        "prepared_at": "2026-12-17T05:03:32Z"
       },
       "repairs": [
         {
@@ -1373,9 +1373,9 @@
       "requires": [],
       "validation": [],
       "draft": {
-        "title": "Differentiation depends on how a ccall names its library",
-        "body": "A ccall can get its library from a qualified module binding or from a global that can change at runtime. Differentiation should recognize the same routine across those spellings and preserve runtime library selection for BLAS calls.\n\nOriginal fork commits in historical order: [ac7b9ce5](https://github.com/nsiccha/Enzyme.jl/commit/ac7b9ce5f9cfb52f4ec1769ab1c4c9ef1f985b77), [af62fb54](https://github.com/nsiccha/Enzyme.jl/commit/af62fb548bca0250935f5b6fe1f571600efd4be9).\n\nRegression coverage on the fork: [test/ccall_library.jl](https://github.com/nsiccha/Enzyme.jl/blob/38e0256cd28bc52013dab9174c080d71c0429631/test/ccall_library.jl).",
-        "prepared_at": "2026-11-18T16:11:32Z"
+        "title": "Reverse mode on Julia 1.12 raises `EnzymeRuntimeException` when a `ccall` library is a module-qualified constant",
+        "body": "On Julia 1.12.7, changing only the library operand of a `ccall` from a local constant to the same constant qualified by its module makes reverse-mode differentiation fail with `EnzymeRuntimeException`. Both primal calls return the same value, and the form with the local constant differentiates correctly. On Julia 1.10.12 and 1.13.4 both forms differentiate correctly.\n\n```julia\nusing Enzyme\n\nmodule Lib\n    const libm = \"libopenlibm\"\nend\n\nconst libm = Lib.libm\nlocal_cos(x) = ccall((:cos, libm), Cdouble, (Cdouble,), x)\nqualified_cos(x) = ccall((:cos, Lib.libm), Cdouble, (Cdouble,), x)\n\nx = 1.0\n@show local_cos(x) qualified_cos(x)   # both 0.5403023058681398\n@show -sin(x)   # -0.8414709848078965\n@show autodiff(Reverse, local_cos, Active, Active(x))[1][1]   # -0.8414709848078965\n@show autodiff(Reverse, qualified_cos, Active, Active(x))[1][1]   # main: EnzymeRuntimeException on Julia 1.12.7, -0.8414709848078965 on Julia 1.10.12 and 1.13.4\n```\n\nOn `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0), Linux x86-64. On Julia 1.10.12, 1.12.7 and 1.13.4 both calls to `cos` return `0.5403023058681398` and the derivative of `local_cos` is `-0.8414709848078965`, which is `-sin(1.0)`. The last line returns the same value on Julia 1.10.12 and 1.13.4. On Julia 1.12.7 it raises:\n\n```\nEnzymeRuntimeException: Enzyme execution failed within\n\ngetproperty(::Module, ::Symbol)\n     @ Base Base_compiler.jl:47\n\nHint: catch this exception as `err` and call `code_typed(err)` to inspect the surrounding code.\n\nEnzyme: jl_call calling convention not implemented in aug_forward for   %jl_f_getglobal_ret = call nonnull \"enzyme_type\"=\"{[-1]:Pointer}\" ptr addrspace(10) (ptr, ptr addrspace(10), ...) @julia.call(ptr nonnull @jl_f_getglobal, ptr addrspace(10) null, ptr addrspace(10) nonnull %\"x::Module\", ptr addrspace(10) nonnull %\"f::Symbol\") #5, !dbg !14\n```\n\nThe same error was measured earlier on Julia 1.12.7 with the registered Enzyme 0.13.220 (Enzyme_jll 0.0.310+0) and on `main` at 1ee9a6f86e12601d4912fe45d73ec37ea745a880 (Enzyme_jll 0.0.311+0).\n\n### Cause\n\nOn Julia 1.12 the qualified library is read when the call runs. The message names the place: the derivative of `getproperty(::Module, ::Symbol)`, at its call of the builtin `jl_f_getglobal`. The handler of such builtin calls in the augmented forward pass knows a fixed list of builtins, which does not hold `jl_f_getglobal`, and emits this error for any other that is not marked inactive:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/rules/llvmrules.jl#L254-L325\n\nIn the unoptimized LLVM IR of Julia 1.12.7, the qualified form calls into Julia to read the module binding and passes the result to `ijl_lazy_load_and_lookup`, while the local form goes through the PLT entry of `cos`. That IR was read when the failure was first measured, on 1ee9a6f8, and was not printed again on 63aebf61. `check_ir!` resolves the library of an `ijl_lazy_load_and_lookup` call while the derivative is compiled only when the operand is a load of a constant, a constant expression or a global variable; the result of a call stays an LLVM value, and the lookup is [left as it is](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler/validation.jl#L1332-L1334):\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler/validation.jl#L1182-L1200\n\nUpstream's own BLAS test was changed for Julia 1.12 in the same way as the working form above: EnzymeAD/Enzyme.jl#2953 (8df39c40b4e6806795d14c8ae50b5cb45d8c6f6c) replaced `LinearAlgebra.BLAS.libblastrampoline` in the `ccall` by a local constant:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/test/optimize.jl#L209-L225\n\n### A change that fixes it\n\nTake, in `check_ir!`, the value of the module global that such a run-time read names, and feed the library to the existing path for a library known when the derivative is compiled. This is the change on a fork (the `dogfood` branch of nsiccha/Enzyme.jl), 106 lines in `src/compiler/validation.jl`:\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/13eed25d74f3ad6eea3409e5700284d495f52da0\n\nIt takes the value of a `const` binding always, and the value of a non-constant global only where the compiled code itself resolves the library once per call site. Two further commits belong to the same change. The first differentiates a `ccall` whose library stays a run-time value, such as the result of a function call, by the name of its symbol. The second adds the regression file and keeps a BLAS or LAPACK routine behind such a library an indirect call, which raises `EnzymeNoDerivativeError`; the fork changed that last part again [later](https://github.com/nsiccha/Enzyme.jl/commit/b14d634cdd54761a728dd56d8cf51be00f6b53ce):\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/ac7b9ce5f9cfb52f4ec1769ab1c4c9ef1f985b77\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/af62fb548bca0250935f5b6fe1f571600efd4be9\n\nThe fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d returns `-0.8414709848078965` for both derivatives on Julia 1.10.12, 1.12.7 and 1.13.4. The commits were not tested on `main` by themselves.\n\nRegression coverage in the fork: [ccall_library.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/ccall_library.jl), test set \"ccall libraries\"; its `cos_qualified_constant` is the failing form above.\n\n### Not covered here\n\nOnly the module-qualified constant was run on `main`, and only in Reverse mode. The other spellings the fork's test file covers (a constant in a nested module, `@ccall`, a non-constant global, a library computed by a function call, and LAPACK's `lacpy` with arguments passed by reference) were not run on `main` for this report.\n",
+        "prepared_at": "2026-12-17T05:03:32Z"
       }
     },
     {
@@ -1578,9 +1578,9 @@
       "requires": [],
       "validation": [],
       "draft": {
-        "title": "Deferred GPU AD infers a device call using the wrong method table",
-        "body": "A scalar returned by reading a device-array view may be typed differently in host inference. Deferred differentiation should infer its return type using the caller’s device method table so the annotation agrees with the device implementation.\n\nOriginal fork commit: [eb0b2e0a](https://github.com/nsiccha/Enzyme.jl/commit/eb0b2e0a026567339b439f9563d7b48b56201cf0).\n\nRegression coverage on the fork: [test/cuda.jl](https://github.com/nsiccha/Enzyme.jl/blob/38e0256cd28bc52013dab9174c080d71c0429631/test/cuda.jl), [test/core/deferred.jl](https://github.com/nsiccha/Enzyme.jl/blob/38e0256cd28bc52013dab9174c080d71c0429631/test/core/deferred.jl).",
-        "prepared_at": "2026-11-18T16:11:32Z"
+        "title": "`autodiff_deferred` infers the return type on the host: a GPU kernel with an `Active` return over a device array fails to compile, and an explicit `Active{Float64}` raises on the host",
+        "body": "`autodiff_deferred` infers the return type of the differentiated function with a generated function, and a generator sees only the host method table. Inside a GPU kernel that is the wrong table. CUDA's device array reads are throwing stubs on the host, so a function that reads a `CuDeviceArray` is inferred as `Union{}`, and a kernel that differentiates it with an inferred `Active` return does not compile. The same kernel compiles when the differentiated function returns `nothing`. A second defect in the same method shows without a GPU: the explicit annotation `Active{Float64}` raises in `autodiff_deferred` where `autodiff` accepts it.\n\nThe two cases were measured in different places. The host case was run on `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7. The GPU kernels were run on `main` at 9cc1c3a1c0a59e014a8254d3ac96bc0564245b77 and were not rerun since. Between the two commits the two `autodiff_deferred` methods, `deferred_id_generator`, `default_adjoint` and `src/typeutils/inference.jl` are unchanged.\n\n### The host case (measured on 63aebf61)\n\n```julia\nusing Enzyme\nf(x) = x[1]^2 + 3 * sin(x[2])\nx = [2.0, 0.5]\ndx = zero(x)\nautodiff(Reverse, Const(f), Active{Float64}, Duplicated(x, dx))\ndx   # [4.0, 2.6327476856711183]\ndx = zero(x)\nautodiff_deferred(Reverse, Const(f), Active, Duplicated(x, dx))\ndx   # [4.0, 2.6327476856711183]\ndx = zero(x)\nautodiff_deferred(Reverse, Const(f), Active{Float64}, Duplicated(x, dx))   # main: ErrorException\ndx   # main: [0.0, 0.0]\n```\n\nOn `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0), Linux x86-64, Julia 1.10.12, 1.12.7 and 1.13.4 agree. `autodiff` with `Active{Float64}` and `autodiff_deferred` with `Active` leave `dx == [4.0, 2.6327476856711183]`. `autodiff_deferred` with `Active{Float64}` raises an `ErrorException` and leaves `dx` at zeros:\n\n```\nActive return values with automatic pullback (differential return value) deduction only supported for floating-like values and not type Active{Float64}. If mutable memory, please use Duplicated. Otherwise, you can explicitly specify a pullback by using split mode, e.g. autodiff_thunk(ReverseSplitWithPrimal, ...)\n```\n\nSo an explicit `Active{Float64}` cannot be used to get around the failure in a kernel either.\n\n### The GPU kernels (measured on 9cc1c3a1, not rerun on 63aebf61)\n\n```julia\nusing CUDA, Enzyme\n\nf(x) = x[1]^2 + 3 * sin(x[2])\ng!(y, x) = (y[1] = f(x); nothing)\n\n# Works: the differentiated function returns nothing.\nfunction const_kernel!(y, dy, x, dx)\n    autodiff_deferred(Reverse, Const(g!), Const, Duplicated(y, dy), Duplicated(x, dx))\n    return nothing\nend\n\n# Fails to compile: the differentiated function returns a Float64.\nfunction active_kernel!(dx, x)\n    autodiff_deferred(Reverse, Const(f), Active, Duplicated(x, dx))\n    return nothing\nend\n\nx = CuArray([2.0, 0.5])\ny = CUDA.zeros(Float64, 1)\ndy = CUDA.ones(Float64, 1)\ndx = CUDA.zeros(Float64, 2)\n@cuda const_kernel!(y, dy, x, dx)\nprintln(Array(dx))\n\ndx = CUDA.zeros(Float64, 2)\n@cuda active_kernel!(dx, x)\nprintln(Array(dx))\n```\n\nMeasured with Julia 1.12.7 on Linux x86-64 with an NVIDIA RTX 5060 Ti, on Enzyme.jl `main` at 9cc1c3a1c0a59e014a8254d3ac96bc0564245b77 (Enzyme 0.13.220) with Enzyme_jll 0.0.310+0, EnzymeCore 0.8.27 from the same checkout, CUDA 6.4.2, GPUCompiler 2.22.2 and LLVM.jl 10.4.3.\n\nThe first kernel works and prints `[4.0, 2.6327476856711183]`. The second fails with 161 reasons; these two name the cause (the generic signature is abbreviated), and the rest is the string machinery of the second one:\n\n```\nERROR: LoadError: InvalidIRError: compiling MethodInstance for active_kernel!(::CuDeviceVector{Float64, 1}, ::CuDeviceVector{Float64, 1}) resulted in invalid LLVM IR\nReason: unsupported dynamic function invocation (call to deferred_id_codegen(fa::Type{FA}, a::Type{A}, tt::Type{TT}, mode::Val{Mode}, ...) where {...})\nStacktrace:\n [1] deferred_codegen\n   @ src/compiler.jl:8764\n [2] autodiff_deferred\n   @ src/Enzyme.jl:894\n [3] active_kernel!\n   @ mwe.jl:14\nReason: unsupported use of a constant that is not isbits, a Symbol or a type (of type String)\nStacktrace:\n ...\n [10] string\n    @ ./strings/io.jl:193\n [11] default_adjoint\n    @ src/compiler.jl:7498\n [12] default_adjoint\n    @ src/compiler.jl:7503\n [13] autodiff_deferred\n    @ src/Enzyme.jl:912\n [14] active_kernel!\n    @ mwe.jl:14\n```\n\nExpected: the second kernel compiles and leaves `dx == [4.0, 3cos(0.5)]`, the gradient the first kernel and host `autodiff` give.\n\nThe fork, then based on an older `main`, showed the same failure just before its commit eb0b2e0a (below) on Julia 1.10.12 with CUDA 6.4.1 and GPUCompiler 2.10, in plain `@cuda` kernels and in KernelAbstractions 0.9.48 kernels. That was not rerun either.\n\n### Cause\n\nThe links are to 63aebf61; the trace of the kernel has the line numbers of 9cc1c3a1.\n\n- Reverse `autodiff_deferred` asks [`Compiler.primal_return_type(Reverse, FTy, tt)`](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/Enzyme.jl#L823-L828) for the return type, and the forward method does [the same](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/Enzyme.jl#L982-L987). `primal_return_type` is a generated function; [its generator](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/typeutils/inference.jl#L89-L129) infers [on the global method table](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/typeutils/inference.jl#L16-L35). For `f` on a `CuDeviceVector{Float64, 1}` that gives `Union{}`, and so does `Core.Compiler.return_type(f, Tuple{CuDeviceVector{Float64, 1}})` on the host (both measured in the environment of the kernels above), because the element read of a device array is a throwing stub on the host and the real method is a device overlay. In CUDA 6.6.0 that is `arrayref`, which `getindex` calls and which is marked `@device_function`.\n- With `Union{}` the method continues as if the function returned `Nothing`. [`default_adjoint(Nothing, Val(1))`](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler.jl#L7742-L7757) is an `error` call with an interpolated string, which accounts for the string, `show` and allocation reasons.\n- `deferred_id_generator` [repeats the host query](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler.jl#L8958-L8972) (its comment: \"in cuda context we don't use the device overrides\"), maps `Union{}` to `Nothing` and then refuses a non-`Const` annotation for a constant return type, so the call to `deferred_id_codegen` stays dynamic.\n- Kernels whose function returns `nothing` pass because mapping `Union{}` to `Nothing` happens to be right for them. A scalar argument also passes, since nothing reads a device array.\n- The host case: an explicit reverse annotation is used as the seed type instead of its element type ([`rt = A`](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/Enzyme.jl#L829-L835)), so [`default_adjoint`](https://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/Enzyme.jl#L916-L917) is called with `Active{Float64}` in place of `Float64`.\n\n### A change that fixes it\n\nInfer the return type with `Core.Compiler.return_type(Tuple{F, TT.parameters...})` in `autodiff_deferred`. Julia evaluates that call with the interpreter that is inferring the calling code, which inside a kernel is the GPU compiler's, with its device method table. It folds to a constant when the tuple type is a constant, also for a non-concrete result, and it records the inference edges, so a redefinition is picked up. The concrete annotation is then passed to `deferred_codegen`, which keeps the generator from repeating the host query, and the explicit branch uses `eltype(A)`. This is the change on a fork (the `dogfood` branch of nsiccha/Enzyme.jl):\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/eb0b2e0a026567339b439f9563d7b48b56201cf0\n\nThe commit was written on a base older than `main` and was not tested on `main` by itself. It adds a CUDA test (column views of a `CuMatrix`, Float32 and Float64, `Reverse`, `ReverseWithPrimal` and `ForwardWithPrimal`, inferred and explicit annotations) and a host check of `Active{Float64}`. When it was made, a host comparison of deferred calls (results, inferred result types, type-unstable returns) gave the same answers before and after, apart from the explicit annotation and the text of the error for a return type that cannot be `Active`.\n\nThe fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d leaves `dx == [4.0, 2.6327476856711183]` after all three host calls on Julia 1.10.12, 1.12.7 and 1.13.4.\n\nRegression coverage in the fork: [test/cuda.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/cuda.jl), test set \"Deferred column views, $T\", and [test/core/deferred.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/core/deferred.jl), test set \"Deferred and deferred thunk\".\n\n### Not covered here\n\nThe GPU kernels were run neither on `main` at 63aebf61 nor on the fork at 5296a321; that needs a GPU. Forward-mode `autodiff_deferred` was not run on the host.\n",
+        "prepared_at": "2026-12-17T05:03:32Z"
       }
     },
     {
@@ -1935,9 +1935,9 @@
       "requires": [],
       "validation": [],
       "draft": {
-        "title": "Readonly analysis rejects a captured BLAS input that the callee only reads",
-        "body": "A captured array can be passed to BLAS as a noncaptured raw data pointer together with a Julia GC-root operand. When the call’s operand attributes establish read-only access, the proof should accept the input while continuing to detect writes.\n\nOriginal fork commit: [6082b9a6](https://github.com/nsiccha/Enzyme.jl/commit/6082b9a62c91a6a5c5e99fface7967c04d6eadd3).\n\nRegression coverage on the fork: [test/readonly_blas.jl](https://github.com/nsiccha/Enzyme.jl/blob/38e0256cd28bc52013dab9174c080d71c0429631/test/readonly_blas.jl), [test/readonly_call_operands.jl](https://github.com/nsiccha/Enzyme.jl/blob/38e0256cd28bc52013dab9174c080d71c0429631/test/readonly_call_operands.jl), [test/readonly_argument.jl](https://github.com/nsiccha/Enzyme.jl/blob/38e0256cd28bc52013dab9174c080d71c0429631/test/readonly_argument.jl).",
-        "prepared_at": "2026-11-18T16:11:32Z"
+        "title": "Readonly check refuses a closure that passes a captured array to BLAS as an input (EnzymeMutabilityException at gemv)",
+        "body": "A closure that captures an array and only reads it cannot be differentiated without `Const(f)` when the read happens inside a BLAS call. The readonly check for an unannotated function argument raises `EnzymeMutabilityException` at `gemv`, although the captured matrix is only an input of that call. With `Const(f)` the same call returns the gradient.\n\n```julia\nusing Enzyme, LinearAlgebra\n\nloss(A) = v -> sum(abs2, A * v)   # the closure captures A and only reads it\nf = loss([1.0 2.0; 3.0 4.0; -2.0 0.5])\nx = [0.7, -1.2]\n\n@show f(x)\n@show Enzyme.gradient(Reverse, Const(f), x)   # works\n@show Enzyme.gradient(Reverse, f, x)          # EnzymeMutabilityException\n```\n\nOn `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0), Linux x86-64, the script prints on Julia 1.10.12, 1.12.7 and 1.13.4\n\n```\nf(x) = 14.18\nEnzyme.gradient(Reverse, Const(f), x) = ([-11.600000000000001, -30.400000000000002],)\n```\n\nand its last line raises on all three versions. On Julia 1.12.7:\n\n```\nEnzymeMutabilityException: Function argument passed to autodiff cannot be proven readonly.\nIf the the function argument cannot contain derivative data, instead call autodiff(Mode, Const(f), ...)\nSee https://enzyme.mit.edu/index.fcgi/julia/stable/faq/#Activity-of-temporary-storage for more information.\nThe potentially writing call is   call void @\"ejlstr$dgemv_64_$libblastrampoline.so.5\"(ptr nonnull %\"new::RefValue\", ptr nonnull %\"new::RefValue81\", ptr nonnull %\"new::RefValue87\", ptr nonnull %\"new::RefValue90\", ptr %value_phi65145, ptr nonnull %\"new::RefValue94\", ptr %25, ptr nonnull %\"new::RefValue98\", ptr nonnull %\"new::RefValue102\", ptr %26, ptr nonnull %\"new::RefValue106\", i64 1) [ \"jl_roots\"(ptr addrspace(10) null, ptr addrspace(10) null, ptr addrspace(10) null, ptr addrspace(10) null, ptr addrspace(10) null, ptr addrspace(10) null, ptr addrspace(10) null, ptr addrspace(10) null) ], !dbg !24, using   %value_phi65145 = phi ptr [ %32, %L121 ], [ %27, %L93 ]\n```\n\nJulia 1.13.4 prints the same message with other value names (`%value_phi7326`). Julia 1.10.12 names the call as `call void @dgemv_64_(...)` and the pointer as `%arrayptr5288 = load double*, double** %37`. The expected result of the last line is the gradient of the `Const(f)` line: `f` never writes `A`.\n\n### What it takes\n\nTwo observations from `main` at 7ba3c1e5df97681e2a8339bfef04a32d4d6feef7 (Enzyme 0.13.221 with Enzyme_jll 0.0.310+0) on Julia 1.12.7, which were not rerun on 63aebf61:\n\n- `objective(A) = x -> sum(abs2, A * view(x, 2:length(x)))` fails the same way.\n- The matrix has to be captured. When that `view` variant reads `A` from a global instead, the closure holds no data, the check does not run, and the gradient is returned.\n\n### Cause\n\n`autodiff` wraps an unannotated function as `Const(f)` and turns the check on (`set_err_if_func_written`):\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/Enzyme.jl#L643-L657\n\nThe check runs when the type of the function can hold derivative data, and then follows every use of the function argument:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler.jl#L7227-L7261\n\nFor a call that may write memory, the walk clears the call only when it is an `llvm.memset` whose destination is another value, when the callee is one of the array allocation functions, when the callee is `readonly` as a whole (`is_readonly(called)`), or when the callee has a body and a single use, in which case the walk continues in the callee. Every other call reaches the error:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/compiler.jl#L7290-L7360\n\nA BLAS routine is none of these, so the walk emits the error for any captured pointer that reaches it, whether that argument is read or written. The walk does not look at the attributes of the argument position. Between 7ba3c1e5 and 63aebf61 this code differs only by one more name in the list of allocation functions.\n\n### A change that fixes it\n\nA proof per argument: clear the operand when it is a raw pointer to data without references, every argument position that receives it is `nocapture` and `readonly` or `readnone`, and its only other use in the call is the `jl_roots` bundle. This is the change on a fork (the `dogfood` branch of nsiccha/Enzyme.jl), in two commits:\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/6082b9a62c91a6a5c5e99fface7967c04d6eadd3\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/b6b8063b9f9b2c3dc7e47ba8de2c8cdfd65c9daf\n\nThe first adds the proof (`is_readonly_call_operand`) to the walk's tests of a call. The second lets the proof follow pointer offsets, casts, `phi`s and `select`s and requires it for every possible base, so that it also covers a pointer formed with a run-time byte offset, as Julia's BLAS wrappers form one. A value that the same call also receives in a position without both attributes is still refused.\n\nBoth commits are written on top of the fork's earlier changes to this check, where the walk is a function of its own (`readonly_walk!`), and do not apply to `main` as they are. The commits were not tested on `main` by themselves. The fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d returns `([-11.600000000000001, -30.400000000000002],)` for both `gradient` calls on Julia 1.10.12, 1.12.7 and 1.13.4.\n\nRegression coverage in the fork: [readonly_blas.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/readonly_blas.jl), test set \"Readonly captures passed to BLAS\", with the accepting cases (captured `gemv` and `gemm` inputs, an `axpy!` source) and the refusing ones (a captured `mul!` destination, `BLAS.scal!` on captured data, `BLAS.axpy!(x, b, b)`), and [readonly_call_operands.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/readonly_call_operands.jl), test set \"Readonly call operands: references and escapes\", which checks the proof on calls written out as LLVM IR. The fork's earlier changes to the check are covered by [readonly_argument.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/readonly_argument.jl).\n\n### Not covered here\n\nOnly Reverse mode through `gradient` was run on `main`. The `view` variant and the control that reads the matrix from a global were not rerun on 63aebf61.\n",
+        "prepared_at": "2026-12-17T05:03:32Z"
       }
     },
     {
@@ -5627,8 +5627,8 @@
     {
       "id": "memoryref-offset",
       "role": "fix",
-      "title": "Reverse loses the displacement of an interior array read after LLVM reorders the byte offset",
-      "summary": "Recognize the byte displacement between MemoryRef pointers in reverse and nested derivatives.",
+      "title": "Reverse mode raises `EnzymeNoDerivativeError` (cannot handle unknown binary operator) for an array read at byte offset `(index - base) + data` into an interior MemoryRef",
+      "summary": "Reverse mode fails on an array read when the array starts partway into its backing `Memory` and the byte offset of the read is grouped as `(index - base) + data`.",
       "repairs": [
         {
           "id": "memoryref_offset",
@@ -5653,9 +5653,9 @@
         }
       ],
       "draft": {
-        "title": "Reverse loses the displacement of an interior array read after LLVM reorders the byte offset",
-        "body": "An array can start partway through its backing Memory. When the index is dynamic, LLVM can reassociate the index with the difference between the two data pointers. Reverse must differentiate the element actually read. In the linked Julia 1.12+ case its value is 11; cubing it gives a gradient of 3*11² in just that slot. A directional derivative checks the second derivative at the same slot.\n\nRegression coverage in the fork: [memoryref_offset.jl](https://github.com/nsiccha/Enzyme.jl/blob/29bf71f512e8ef96e42388a4c20bef60e259735e/test/memoryref_offset.jl).\n\nOriginal Julia change: [ea2e4f1a](https://github.com/nsiccha/Enzyme.jl/commit/ea2e4f1aee56765cd8093fce60db3eb1e032f8ee).\n\nThe integrated tests on public Enzyme.jl 29bf71f5 used native compiler 400c1bdc under default and forced bounds checks. `test/memoryref_offset.jl` completed successfully on Julia 1.10.12, 1.12.7 and 1.13.1 with each version’s applicable assertions. The dynamic interior-MemoryRef derivative cases run on Julia 1.12 and later.",
-        "prepared_at": "2026-11-21T11:43:41Z"
+        "title": "Reverse mode raises `EnzymeNoDerivativeError` (cannot handle unknown binary operator) for an array read at byte offset `(index - base) + data` into an interior MemoryRef",
+        "body": "Reverse mode fails on an array read when the array starts partway into its backing `Memory` and the byte offset of the read is grouped as `(index - base) + data`. The example below reads the second visible element and cubes it. The primal returns `1331.0` (`11^3`) and the gradient is `[0, 363, 0]`, but `autodiff(Reverse, ...)` raises `EnzymeNoDerivativeError`. With the same three terms grouped as `(data - base) + index`, the control, the call returns and the gradient is right.\n\n```julia\nusing Enzyme\nconst relative_ir = \"\"\"\n    declare ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10), ptr)\n    define double @read(ptr addrspace(10) %array, i64 %i) {\n      %data = load ptr, ptr addrspace(10) %array\n      %memfield = getelementptr i8, ptr addrspace(10) %array, i64 8\n      %mem = load ptr addrspace(10), ptr addrspace(10) %memfield\n      %basefield = getelementptr i8, ptr addrspace(10) %mem, i64 8\n      %base = load ptr, ptr addrspace(10) %basefield\n      %rooted = call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) %mem, ptr %base)\n      %p = ptrtoint ptr %data to i64\n      %q = ptrtoint ptr %base to i64\n      %delta = sub i64 %i, %q\n      %off = add i64 %delta, %p\n      %addr = getelementptr i8, ptr addrspace(13) %rooted, i64 %off\n      %v = load double, ptr addrspace(13) %addr\n      ret double %v\n    }\n    \"\"\"\nrelative_read(x, i) = Base.llvmcall((relative_ir, \"read\"), Float64, Tuple{Any, Int}, x, i)^3\nconst control_ir = \"\"\"\n    declare ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10), ptr)\n    define double @read(ptr addrspace(10) %array, i64 %i) {\n      %data = load ptr, ptr addrspace(10) %array\n      %memfield = getelementptr i8, ptr addrspace(10) %array, i64 8\n      %mem = load ptr addrspace(10), ptr addrspace(10) %memfield\n      %basefield = getelementptr i8, ptr addrspace(10) %mem, i64 8\n      %base = load ptr, ptr addrspace(10) %basefield\n      %rooted = call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) %mem, ptr %base)\n      %p = ptrtoint ptr %data to i64\n      %q = ptrtoint ptr %base to i64\n      %delta = sub i64 %p, %q\n      %off = add i64 %delta, %i\n      %addr = getelementptr i8, ptr addrspace(13) %rooted, i64 %off\n      %v = load double, ptr addrspace(13) %addr\n      ret double %v\n    }\n    \"\"\"\ncontrol_read(x, i) = Base.llvmcall((control_ir, \"read\"), Float64, Tuple{Any, Int}, x, i)^3\noffset_array(v) = Base.wrap(Array, memoryref(v.ref.mem, 2), 3)\nx = offset_array([3.0, 7.0, 11.0, 17.0])   # [7.0, 11.0, 17.0]\nrelative_read(x, 8)   # 1331.0\ng = offset_array(zeros(4))\nautodiff(Reverse, control_read, Active, Duplicated(x, g), Const(8))   # ((nothing, nothing),)\ncollect(g)   # [0.0, 363.0, 0.0]\ng = offset_array(zeros(4))\nautodiff(Reverse, relative_read, Active, Duplicated(x, g), Const(8))   # main: EnzymeNoDerivativeError\ncollect(g)   # [0.0, 363.0, 0.0], also after the error\n```\n\nThe `llvmcall` fixes the shape of the byte-offset calculation so the example can run on its own. `%p` is the array's data address, `%q` is the backing memory's base address, and `%i` is a byte index. The two functions differ only in the two lines that compute the offset.\n\nOn `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0), Linux x86-64, Julia 1.12.7 and 1.13.4 give the results in the comments. Julia 1.10 has no `Memory`, so the example was not run there. The error is raised while the derivative runs, after the reverse pass has written the adjoint of the read: `g` holds `[0.0, 363.0, 0.0]` after the failing call as well.\n\nThe message prints the function twice and then Enzyme's activity and type result for every instruction. Its beginning and its end on Julia 1.13.4:\n\n```\nEnzymeNoDerivativeError: Current scope: \n; Function Attrs: mustprogress willreturn memory(read)\ndefine internal fastcc double @preprocess_julia_relative_read_1054u1059(ptr addrspace(10) nocapture readonly %array, i64 %i) unnamed_addr #5 {\n  %data = load ptr, ptr addrspace(10) %array, align 8\n  %memfield = getelementptr i8, ptr addrspace(10) %array, i64 8\n  %mem = load ptr addrspace(10), ptr addrspace(10) %memfield, align 8, !enzyme_type !20\n  %basefield = getelementptr i8, ptr addrspace(10) %mem, i64 8\n  %base = load ptr, ptr addrspace(10) %basefield, align 8, !enzyme_nocache !0\n  %rooted = call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) %mem, ptr %base) #8\n  %p = ptrtoint ptr %data to i64\n  %q = ptrtoint ptr %base to i64\n  %delta = sub i64 %i, %q\n  %1 = getelementptr i8, ptr addrspace(13) %rooted, i64 %delta\n  %addr = getelementptr i8, ptr addrspace(13) %1, i64 %p\n  %v = load double, ptr addrspace(13) %addr, align 8\n  ret double %v\n}\n[...]\n constantinst[  %rooted = call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) %mem, ptr %base) #8] = 1 val:0 type: {[-1]:Pointer, [-1,-1]:Float@double}\n constantinst[  %p = ptrtoint ptr %data to i64] = 1 val:0 type: {[-1]:Pointer, [-1,-1]:Float@double}\n constantinst[  %q = ptrtoint ptr %base to i64] = 1 val:0 type: {[-1]:Pointer, [-1,-1]:Float@double}\n constantinst[  %delta = sub i64 %i, %q] = 0 val:0 type: {}\n constantinst[  %1 = getelementptr i8, ptr addrspace(13) %rooted, i64 %delta] = 1 val:0 type: {[-1]:Pointer}\n constantinst[  %addr = getelementptr i8, ptr addrspace(13) %1, i64 %p] = 1 val:0 type: {[-1]:Pointer, [-1,0]:Float@double}\n constantinst[  %v = load double, ptr addrspace(13) %addr, align 8] = 0 val:0 type: {[-1]:Float@double}\n constantinst[  ret double %v] = 1 val:1 type: {}\ncannot handle unknown binary operator:   %delta = sub i64 %i, %q\n```\n\nOn Julia 1.12.7 the message begins the same way (the function is `@preprocess_julia_relative_read_1029u1034`); the record of that run holds only the beginning of the message, not its last lines.\n\n### Cause\n\nThe cause is in the native library, so this concerns EnzymeAD/Enzyme as much as Enzyme.jl. The message comes from the reverse rule for binary operators (v0.0.314, the build that Enzyme_jll 0.0.314 ships). The rule [returns at once](https://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/AdjointGenerator.h#L3007-L3010) for an instruction that activity analysis found constant. An integer `sub` that was not found constant has no adjoint there, and without loose type analysis the rule emits this error:\n\nhttps://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/AdjointGenerator.h#L3300-L3337\n\nThe lines above show the state the rule sees. By the time Enzyme differentiates the function, the `add` is gone: the sum is two byte `getelementptr`s, the first with `%delta` and the second with `%p`. `%delta = sub i64 %i, %q`, an index minus an address, is listed as not constant (`= 0`) and without a type (`type: {}`), while `%p` and `%q` are constant instructions.\n\nEnzyme.jl turns a missing derivative that the native library reports with a builder into a throw inside the generated code, which is why the adjoint of the load is already in `g` when the error is raised:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/errors.jl#L1109-L1166\n\nWhy the control, which subtracts the two addresses from each other first, does not reach this error was not traced.\n\n### A change that fixes it\n\nRegroup the offset before differentiation: a byte `getelementptr` on a `julia.gc_loaded` pointer whose offset is `(index - base) + data`, as one `add` or split across two `getelementptr`s, is rewritten to `(data - base) + index`, the form of the control. This is the change on a fork (the `dogfood` branch of nsiccha/Enzyme.jl), 50 lines in `src/llvm/transforms.jl`, in the pass that already marks the loads that feed `julia.gc_loaded` before Enzyme runs (`force_recompute!`):\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/ea2e4f1aee56765cd8093fce60db3eb1e032f8ee\n\nIt is a pattern match on this one shape in Enzyme.jl; the native rule is unchanged. The fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d returns from both calls with `g == [0.0, 363.0, 0.0]` on Julia 1.12.7 and 1.13.4. The commit was not tested on `main` by itself.\n\nRegression coverage in the fork: [memoryref_offset.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/memoryref_offset.jl), test sets \"Reassociate a rooted byte offset\" (the rewrite on LLVM IR, with a subtraction that is also stored as data) and \"Differentiate an interior MemoryRef with a dynamic byte offset\" (Julia 1.12 and later).\n\nRuns of that file on the fork at 29bf71f512e8ef96e42388a4c20bef60e259735e with compiler build 400c1bdc, under default and under forced bounds checks (the file is the same at 5296a321): it completed without a failure on Julia 1.10.12, 1.12.7 and 1.13.1, each version with the assertions that apply to it.\n\n### Not covered here\n\nThe example fixes the shape with `llvmcall`. No ordinary Julia function that compiles to this shape was run for this report, so how Julia code reaches it is not shown here. An array that starts at the beginning of its `Memory` was not run, and neither was Forward mode.\n",
+        "prepared_at": "2026-12-17T05:03:32Z"
       },
       "fix": {
         "originals": [
@@ -5877,9 +5877,9 @@
         }
       ],
       "draft": {
-        "title": "Reverse fails on a broadcast writer whose overlap check has two GC-preserve exits",
-        "body": "A writer computes x + 0.25g into a destination and sums the result. It can write directly when the inputs are disjoint and must preserve the inputs while choosing a temporary when storage overlaps. Reverse could not handle two preserve ends branching to the same destinations. With x = [2,3] and g = [5,7] the disjoint case should give [1,1] for dx and [0.25,0.25] for dg. The fixture also covers both overlap cases.\n\nRegression coverage in the fork: [gc_preserve_branch.jl](https://github.com/nsiccha/Enzyme.jl/blob/29bf71f512e8ef96e42388a4c20bef60e259735e/test/gc_preserve_branch.jl).\n\nThe implementation is in [the Enzyme compiler](https://github.com/nsiccha/Enzyme/commit/09013d217ca615c127c5e2f64ee2c158eecf544e). The Julia change adds the regression and selects the native build.\n\nOriginal Julia change: [2f158161](https://github.com/nsiccha/Enzyme.jl/commit/2f158161515544d3b41fc52cfeb75691a6ad54ae).\n\nThe integrated tests on public Enzyme.jl 29bf71f5 used native compiler 400c1bdc under default and forced bounds checks. `test/gc_preserve_branch.jl` completed successfully on Julia 1.10.12, 1.12.7 and 1.13.1 with each version’s applicable assertions.",
-        "prepared_at": "2026-11-21T11:43:41Z"
+        "title": "Reverse mode raises `EnzymeNoDerivativeError` (cannot reverse gc preserve region with several ends) for a broadcast writer that checks its arrays for overlap under `GC.@preserve`",
+        "body": "Reverse mode rejects a Julia GC preservation region when each of its two end blocks can branch to either of the same two successors. This occurs in a broadcast writer that checks for overlapping storage under `GC.@preserve` and chooses between writing directly and copying through a temporary. The call raises `EnzymeNoDerivativeError` instead of returning the derivative with respect to `h`, 6.0.\n\n```julia\nusing Enzyme\n@inline function storage_overlaps(a, b)\n    isempty(a) && return false\n    isempty(b) && return false\n    return GC.@preserve a b begin\n        pa, pb = UInt(pointer(a)), UInt(pointer(b))\n        pa <= pb ? pb - pa < sizeof(a) : pa - pb < sizeof(b)\n    end\nend\nfunction checked_broadcast!(dst, x, h, g)\n    length(dst) == length(x) == length(g) || error(\"length mismatch\")\n    if storage_overlaps(dst, x) || storage_overlaps(dst, g)\n        copyto!(dst, x .+ (h / 2) .* g)\n    else\n        dst .= x .+ (h / 2) .* g\n    end\n    return nothing\nend\nx, g, dst = [2.0, 3.0], [5.0, 7.0], zeros(2)\ndx, dg, ddst = zeros(2), zeros(2), ones(2)\nautodiff(Reverse, checked_broadcast!, Const, Duplicated(dst, ddst), Duplicated(x, dx), Active(0.5), Duplicated(g, dg))   # main: EnzymeNoDerivativeError\n(dst, dx, dg)   # ([3.25, 4.75], [1.0, 1.0], [0.25, 0.25]), also after the error\n```\n\nOn `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0), Linux x86-64, the `autodiff` call raises on Julia 1.10.12, 1.12.7 and 1.13.4. The message prints the whole function; its first line and its end on Julia 1.13.4:\n\n```\nEnzymeNoDerivativeError: Current scope: \n; Function Attrs: mustprogress willreturn\ndefine void @preprocess_julia_checked_broadcast__897([...]\n[...]\ncannot reverse gc preserve region with several ends:   %19 = call token (...) @llvm.julia.gc_preserve_begin(ptr addrspace(10) nonnull %\"dst::Array\", ptr addrspace(10) nonnull %\"g::Array\") #14, !dbg !52\n\n\nStacktrace:\n [1] storage_overlaps\n   @ ./none:6\n [2] checked_broadcast!\n   @ ./none:3\n\nFailure within method:\n\nchecked_broadcast!(::Vector{Float64}, ::Vector{Float64}, ::Float64, ::Vector{Float64})\n     @ Main none:1\n\nHint: catch this exception as `err` and call `code_typed(err)` to inspect the surrounding code.\n```\n\nThe example was evaluated one statement at a time, so the line numbers in the trace count from the first line of each definition. Julia 1.10.12 ends with the same reason, for `%31 = call token (...) @llvm.julia.gc_preserve_begin({} addrspace(10)* nonnull %0, {} addrspace(10)* nonnull %3)`. On Julia 1.12.7 the call raises the same error type and the message begins the same way; the record of that run holds only the beginning of the message, not the reason.\n\nThe error is raised while the derivative runs, after the reverse pass has gone through the broadcast: on all three versions `(dst, dx, dg)` is `([3.25, 4.75], [1.0, 1.0], [0.25, 0.25])` after the failing call, the values a successful call leaves. The call itself does not return.\n\n### The same failure in the native library\n\nThe cause is in the native library, so this concerns EnzymeAD/Enzyme as much as Enzyme.jl. A reduced LLVM function gives the same message there. The commands below were run on x86-64 Linux with the LLVM 16 plugin built from [Enzyme `902a80da`](https://github.com/EnzymeAD/Enzyme/commit/902a80da233dc4a1b344d5e2a312277036c166a6) and `opt` from Julia's LLVM 16.0.6 build, and were not rerun for this report. With the matching `opt` on `PATH` and `ENZYME_PLUGIN` set to the path of `LLVMEnzyme-16.so`:\n\n```sh\ncurl -fsSL 'https://raw.githubusercontent.com/nsiccha/Enzyme/09013d217ca615c127c5e2f64ee2c158eecf544e/enzyme/test/Enzyme/ReverseMode/gcpres-branch.ll' -o gcpres-branch.ll\nopt -passes=verify -disable-output gcpres-branch.ll\nopt -load-pass-plugin \"$ENZYME_PLUGIN\" -passes=enzyme,verify -S gcpres-branch.ll -o gradient.ll\n```\n\nThe input passes LLVM verification. The last command exits 1 with `Enzyme: cannot reverse gc preserve region with several ends`. Adding `-enzyme-preopt=false` gives the same error. Expected: Enzyme emits a derivative that passes LLVM verification. The existing `gcpres-multiend.ll` and `gcpres-multiend-loop.ll` tests both pass on the same build.\n\n902a80da is an ancestor of v0.0.314 (19bf76a22c11c55ffeee8fccbe04028a7054c602), the build that Enzyme_jll 0.0.314 ships, and the code that merges the ends and the code that reverses an end are the same in both.\n\n### Cause\n\nIn the reduced function there is one begin, and every path through it executes exactly one end. Both end blocks choose between `first` and `second`, with different incoming PHI values. A path that skips the begin can also reach either block. This leaves the common return reachable from outside the preserve region.\n\nReverse mode mirrors a preserve region, a begin where the end was and an end where the begin was, and needs the region to have a single end. Otherwise it emits this error:\n\nhttps://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/CallDerivatives.cpp#L2785-L2801\n\nBefore differentiation, `CanonicalizeGCPreserveEnds` gives a begin with several ends a single one (EnzymeAD/Enzyme#3210, in v0.0.314 as 42d2ef6cbab56efe1d6b7e1c5d2513986314e78b). It places the merged end at the nearest common post-dominator of the begin's block and the end blocks. When the begin does not dominate that block, it splits off the edges that enter it from blocks the begin dominates, and gives up when there are none:\n\nhttps://github.com/EnzymeAD/Enzyme/blob/19bf76a22c11c55ffeee8fccbe04028a7054c602/enzyme/Enzyme/FunctionUtils.cpp#L3601-L3655\n\nIn the reduced function that post-dominator is the common exit block. Its predecessors are `first` and `second`, which the path that skips the begin also reaches, so the begin dominates neither. The merge gives up and both ends remain. This was established by reading the source for the reduced function; the control flow of the Julia example was not traced.\n\n### A change that fixes it\n\nJoin the two end blocks before dispatching to their original successors. When there is no merge point, or the begin does not dominate it, and the region has exactly two ends, each in a block whose only predecessor is the begin's block and each followed directly by a conditional branch to the same two successors, the two arms get a common block that holds the merged end and then branches to the original successors. This is the change on a fork of the native library (nsiccha/Enzyme), 54 lines in `enzyme/Enzyme/FunctionUtils.cpp` with the LLVM regression `gcpres-branch.ll`:\n\nhttps://github.com/nsiccha/Enzyme/commit/09013d217ca615c127c5e2f64ee2c158eecf544e\n\nThe commit on the Julia side adds the regression file and selects the native build (the `dogfood` branch of nsiccha/Enzyme.jl):\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/2f158161515544d3b41fc52cfeb75691a6ad54ae\n\nThe join handles this one shape only. The fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d returns `((nothing, nothing, 6.0, nothing),)` and leaves `(dst, dx, dg)` at `([3.25, 4.75], [1.0, 1.0], [0.25, 0.25])` on Julia 1.10.12, 1.12.7 and 1.13.4. The native commit was not tested on upstream's `main` by itself.\n\nRegression coverage in the fork: [gc_preserve_branch.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/gc_preserve_branch.jl), test set \"Reverse through a GC-preserved storage overlap check\": a disjoint destination (the example above), a destination that overlaps the first input by one element, and a destination that is the second input.\n\nRuns of that file on the fork at 29bf71f512e8ef96e42388a4c20bef60e259735e with compiler build 400c1bdc, under default and under forced bounds checks (the file is the same at 5296a321): it completed without a failure on Julia 1.10.12, 1.12.7 and 1.13.1.\n\n### Not covered here\n\nThe `opt` commands were not rerun on v0.0.314. The two overlapping cases of the fork's test file were not run on `main`. Forward mode was not run.\n",
+        "prepared_at": "2026-12-17T05:03:32Z"
       },
       "fix": {
         "originals": [
@@ -6722,8 +6722,8 @@
     {
       "id": "typed-dense-solve-cache",
       "role": "fix",
-      "title": "The reverse rule for a dense solve A \\ b dispatches at run time on the factorization it keeps",
-      "summary": "The rule for A \\ b keeps the factorization the solve picks in a field that is not concretely typed, so its solve, its tape and its pullback call through run-time dispatch on every evaluation.",
+      "title": "Julia 1.10: the dense reverse solve rule dispatches dynamically on the cached factorization",
+      "summary": "On Julia 1.10.12, reverse differentiation of `sum(A \\ b)` gives the correct gradient with respect to `b`, but the compiled solve rule uses generic dispatch even when both input types are concrete.",
       "repairs": [
         {
           "id": "typed_dense_solve_cache",
@@ -6744,9 +6744,9 @@
         }
       ],
       "draft": {
-        "title": "The reverse rule for A \\ b calls its solve and its pullback through run-time dispatch",
-        "body": "Enzyme's rule for `A \\ b` solves with the structure `\\` picks for the matrix: a diagonal, lower or upper triangular solve, an LU factorization, or a pivoted QR factorization. Upstream keeps that factorization in a field typed as a union of five factorization types (`src/internal_rules/linalg.jl`, the tape of the rule for `typeof(\\)`), which is more than Julia splits.\n\nOn the fork before this change, the report of what a compiled derivative calls showed two `jl_apply_generic` calls in the rule's augmented pass for `sum(A \\ b)`, and the pullback dispatched as well. A caller that requires a derivative free of run-time dispatch refuses it.\n\nThe change keeps the factorization in fields of concrete types, one per structure, so the solve, the tape and the pullback each compile for the structure actually picked. On Julia 1.10 a warm gradient of a 2×2 solve then takes about half as long and allocates 208 bytes less. The derivative now compiles the solves the matrix may need, so the first such gradient of a session takes a few seconds longer.\n\nWhether upstream's rule dispatches the same way was not measured: the report API is the fork's.\n\nApplied as a set of its own on unmodified upstream 1ec10f8b (measured on 2026-12-05 and 2026-12-06 with Enzyme_jll 0.0.312 on Julia 1.10.12, 1.12.7 and 1.13.1), on top of the dense-solve view change it edits, the commit gives the right solves, and `dense_solve_views.jl` passes 19 of 19. Its own regression file `dense_solve_dispatch.jl` gives 12 passes and 7 errors on every version, all `UndefVarError: derivative_report`: it checks the compiled derivative with the fork's derivative report (`Enzyme.derivative_report`), which upstream does not have. No branch on an upstream base is published for it.\n\nRegression coverage in the fork: [dense_solve_dispatch.jl](https://github.com/nsiccha/Enzyme.jl/blob/3d427caae65bbd307bd3ceb4883aa32b2bab234c/test/rules/internal_rules/dense_solve_dispatch.jl), [dense_solve_views.jl](https://github.com/nsiccha/Enzyme.jl/blob/3d427caae65bbd307bd3ceb4883aa32b2bab234c/test/rules/internal_rules/dense_solve_views.jl), [linear_algebra_rules.jl](https://github.com/nsiccha/Enzyme.jl/blob/3d427caae65bbd307bd3ceb4883aa32b2bab234c/test/rules/internal_rules/linear_algebra_rules.jl).\n\nOriginal Julia change: [5c36e934](https://github.com/nsiccha/Enzyme.jl/commit/5c36e934e554839655e351a526daee9f52e9df6d).\n\nRuns of the regression files on the fork at 3d427caa with compiler build 355bde76, each file in a process of its own, under Julia's default bounds checks:\n\n- `test/rules/internal_rules/dense_solve_dispatch.jl`: Julia 1.10.12: 46 of 46 passed; Julia 1.12.7: 46 of 46 passed; Julia 1.13.1: 46 of 46 passed.\n- `test/rules/internal_rules/dense_solve_views.jl`: Julia 1.10.12: 19 of 19 passed; Julia 1.12.7: 19 of 19 passed; Julia 1.13.1: 19 of 19 passed.\n- `test/rules/internal_rules/linear_algebra_rules.jl`: Julia 1.10.12: 6010 of 6010 passed; Julia 1.12.7: 6010 of 6010 passed; Julia 1.13.1: 6010 of 6010 passed.",
-        "prepared_at": "2026-12-11T09:52:38Z"
+        "title": "Julia 1.10: the dense reverse solve rule dispatches dynamically on the cached factorization",
+        "body": "On Julia 1.10.12, reverse differentiation of `sum(A \\ b)` gives the correct gradient with respect to `b`, but the compiled solve rule uses generic dispatch even when both input types are concrete. Every result is right on every Julia version: this report is about cost, and it concerns Julia 1.10 only. On Julia 1.12.7 and 1.13.4 the same two rule methods hold no generic call. For this two-by-two system the right-hand-side gradient is approximately `[0.2, 0.2]`.\n\n```julia\nusing Enzyme, InteractiveUtils, LinearAlgebra\n\nloss(A, b) = sum(A \\ b)\nA = [3.0 1.0; 2.0 4.0]\nb = [1.0, 2.0]\ndb = zero(b)\nEnzyme.autodiff(Reverse, loss, Active, Const(A), Duplicated(b, db))\n@assert db ≈ A' \\ ones(2)   # passes\n\nconfig = EnzymeRules.RevConfig{true, true, 1, (false, false, false), false, false}()\nrt = Duplicated{Vector{Float64}}\nargs = (config, Const(\\), rt, Const(A), Duplicated(b, zero(b)))\naug = EnzymeRules.augmented_primal(args...)\n@show fieldtype(typeof(aug.tape), 3)   # main: a Union of five factorization types, printed below\n\nfunction dispatch_sites(f, args...)\n    sig = Tuple{map(Core.Typeof, args)...}\n    io = IOBuffer()\n    code_llvm(io, f, sig; debuginfo=:none)\n    count(r\"\\bcall\\b[^\\n]*@ijl_apply_generic\\(\", String(take!(io)))\nend\n\n@show dispatch_sites(EnzymeRules.augmented_primal, args...)   # main: 2 on Julia 1.10.12, 0 on Julia 1.12.7 and 1.13.4\n@show dispatch_sites(EnzymeRules.reverse, args[1:3]..., aug.tape, args[4:5]...)   # main: 3 on Julia 1.10.12, 0 on Julia 1.12.7 and 1.13.4\n```\n\nOn `main` at 63aebf616cff671239de5ebec2a49a5400f1c4f7 (Enzyme 0.13.222 with Enzyme_jll 0.0.314+0), Linux x86-64, the assertion passes on Julia 1.10.12, 1.12.7 and 1.13.4, and the tape field prints on all three as\n\n```\nUnion{Diagonal{Float64, Vector{Float64}}, LU{Float64, Matrix{Float64}, Vector{Int64}}, LowerTriangular{Float64, Matrix{Float64}}, QRPivoted{Float64, Matrix{Float64}, Vector{Float64}, Vector{Int64}}, UpperTriangular{Float64, Matrix{Float64}}}\n```\n\nThe counts differ by version:\n\n| Julia | `augmented_primal` | `reverse` |\n| --- | --- | --- |\n| 1.10.12 | 2 | 3 |\n| 1.12.7 | 0 | 0 |\n| 1.13.4 | 0 | 0 |\n\nThese are static call sites of `ijl_apply_generic` in the two compiled rule methods. The derivative calls those methods separately, so inspecting only the outer derivative can miss them.\n\nTwo further checks were run on `main` with Julia 1.10.12 and 1.13.4, and not with Julia 1.12.7. As a control, the same counter gives 1 for `control(r) = sin(r[])` on a `Ref{Any}(1.0)` on both versions, so it sees a dynamic call on both. A listing of the functions that the two compiled methods call shows on Julia 1.10.12 `ijl_apply_generic` and `jl_f_tuple` in `augmented_primal`, and `ijl_apply_generic` and `ijl_invoke` in `reverse`. On Julia 1.13.4 it shows direct calls of the factorizations and solves (`j_#lu#188_...`, `j_#qr#293_...`, `j_ldiv_...`, `j_trsv!_...`) and neither `ijl_apply_generic` nor `ijl_invoke`.\n\nNo time and no allocation was measured on upstream.\n\n### Cause\n\nThe augmented primal picks the factorization with `compute_lu_cache`, which returns a `Diagonal`, a `LowerTriangular`, an `UpperTriangular`, an `LU` or a `QRPivoted`, solves with it, and stores it in a tape field typed as the union of the five:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/internal_rules/linalg.jl#L95-L148\n\nThe pullback reads the factorization back from that field and solves with its transpose:\n\nhttps://github.com/EnzymeAD/Enzyme.jl/blob/63aebf616cff671239de5ebec2a49a5400f1c4f7/src/internal_rules/linalg.jl#L206-L213\n\nThe typed code on Julia 1.10.12 shows a dynamic `cache_A \\ b.val` and tape construction in the augmented primal, and in the pullback the type uncertainty also reaches `_trisolve` and the accumulation into `db`. That typed code was read on `main` at d21b2e30c16e6c034fac56f9743a2045d0db0b03, where this file is the same as at 63aebf61. Why Julia 1.12 and 1.13 compile the same source without a generic call was not traced.\n\n### A change that fixes it\n\nKeep the factorization in concretely typed storage and branch on the matrix structure, so that the rule specializes each solve. This is the change on a fork (the `dogfood` branch of nsiccha/Enzyme.jl):\n\nhttps://github.com/nsiccha/Enzyme.jl/commit/5c36e934e554839655e351a526daee9f52e9df6d\n\nIt edits the rule as the fork's change for strided right-hand-side views left it (nsiccha/Enzyme.jl@f94b9a92aaca181c0c2013fdbb70bc286ea4b7bc), and does not apply to `main` without that.\n\nThe fork at 5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5 with its libEnzyme build 9d03586d passes the assertion, prints the tape field as `Enzyme.DenseSolveCache{Float64, Matrix{Float64}, 0x05}` and counts 0 and 0 on Julia 1.10.12, 1.12.7 and 1.13.4.\n\nMeasured on the fork when the commit was made, against the fork just before it: on Julia 1.10 a warm gradient of a 2×2 solve takes about half as long and allocates 208 bytes less. The cost: the derivative now compiles the solves the matrix may need, so the first such gradient of a session takes a few seconds longer. Neither was measured again at 5296a321.\n\nApplied as a set of its own on unmodified upstream 1ec10f8b3f9f8c8bf560f169e472f79659ca4b91 (measured on December 5 and 6, 2026 with Enzyme_jll 0.0.312 on Julia 1.10.12, 1.12.7 and 1.13.1), on top of the view change it edits, the commit gives the right solves, and `dense_solve_views.jl` passes 19 of 19. Its own regression file `dense_solve_dispatch.jl` gives 12 passes and 7 errors on every version, all `UndefVarError: derivative_report`: it checks the compiled derivative with a report function that only the fork has. No branch on an upstream base is published for it.\n\nRegression coverage in the fork: [dense_solve_dispatch.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/rules/internal_rules/dense_solve_dispatch.jl), test set \"Dense solve rule: concretely typed factorization\", and [dense_solve_views.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/rules/internal_rules/dense_solve_views.jl) and [linear_algebra_rules.jl](https://github.com/nsiccha/Enzyme.jl/blob/5296a321bc7ab4d1d1ecf2ebfa129416cda41cb5/test/rules/internal_rules/linear_algebra_rules.jl) for the solves themselves.\n\nRuns of the regression files on the fork at 3d427caae65bbd307bd3ceb4883aa32b2bab234c with compiler build 355bde76, each file in a process of its own, under Julia's default bounds checks (the three files are the same at 5296a321):\n\n- `test/rules/internal_rules/dense_solve_dispatch.jl`: Julia 1.10.12: 46 of 46 passed; Julia 1.12.7: 46 of 46 passed; Julia 1.13.1: 46 of 46 passed.\n- `test/rules/internal_rules/dense_solve_views.jl`: Julia 1.10.12: 19 of 19 passed; Julia 1.12.7: 19 of 19 passed; Julia 1.13.1: 19 of 19 passed.\n- `test/rules/internal_rules/linear_algebra_rules.jl`: Julia 1.10.12: 6010 of 6010 passed; Julia 1.12.7: 6010 of 6010 passed; Julia 1.13.1: 6010 of 6010 passed.\n\n### Not covered here\n\nOnly a 2×2 `Matrix{Float64}` with a `Vector{Float64}` right-hand side was run on `main`. The matrix structures the rule can pick other than `LU`, and batched reverse mode, were not run on `main`.\n",
+        "prepared_at": "2026-12-17T05:03:32Z"
       },
       "fix": {
         "originals": [
@@ -18629,6 +18629,298 @@
           "base": "21ff6dbd45457d606ed8e154b448e50c9ffdc45e",
           "tests": [
             "test/inline_memory_phi.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "augmented-call-operand-types",
+      "role": "fix",
+      "title": "Reverse differentiates a select or floating-point cast of the result of a call whose reverse pass needs a tape",
+      "summary": "Reverse differentiates a select or floating-point cast of the result of a call whose reverse pass needs a tape",
+      "repairs": [
+        {
+          "id": "augmented_call_operand_types",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "95e0093adb3c1e2d2e4d26768ba96e783c791d85"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme d303e526",
+          "repo": "nsiccha/Enzyme",
+          "sha": "d303e5261f7d2dcab86bea3a6131e82c5fc50a3d",
+          "build": "d303e5261f7d2dcab86bea3a6131e82c5fc50a3d",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "6dc0c7a9c1cbfd99c397c9b4af5e32228821ff4e",
+          "tests": [
+            "test/augmented_call_operand_types.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "constant-return-fields",
+      "role": "fix",
+      "title": "Activity analysis recognizes a constant field of an aggregate returned by a non-interposable function when all return paths yield the same constant under the call's actual arguments, independently of active neighboring fields or whether the field's uses establish an integer type",
+      "summary": "Activity analysis recognizes a constant field of an aggregate returned by a non-interposable function when all return paths yield the same constant under the call's actual arguments, independently of active neighboring fields or whether the field's uses establish an integer type",
+      "repairs": [
+        {
+          "id": "constant_return_fields",
+          "covers": [
+            "implementation"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "3a05f8973c217e767b5bdc9807af677e98b7606f",
+          "ec82464ba7ea1c120fbf26022ce86cd43e7cc1da"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 3f8006c8",
+          "repo": "nsiccha/Enzyme",
+          "sha": "3f8006c80d8f07f3787b1690de0deebd77e9a23d",
+          "build": "3f8006c80d8f07f3787b1690de0deebd77e9a23d",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "6dc0c7a9c1cbfd99c397c9b4af5e32228821ff4e",
+          "tests": [],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "ignored-call-primals",
+      "role": "fix",
+      "title": "Split reverse mode omits floating-point arguments that the reverse pass never reads, eliminating the per-call tape in Base's pairwise cumsum!",
+      "summary": "Split reverse mode omits floating-point arguments that the reverse pass never reads, eliminating the per-call tape in Base's pairwise cumsum!",
+      "repairs": [
+        {
+          "id": "ignored_call_primals",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "01c371c4cbba41a8df0bfbcdd4c8e83ba5cbba58"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 5e01a16f",
+          "repo": "nsiccha/Enzyme",
+          "sha": "5e01a16fa7d4ccce95b0e9f0242ec82b06a720cc",
+          "build": "5e01a16fa7d4ccce95b0e9f0242ec82b06a720cc",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "6dc0c7a9c1cbfd99c397c9b4af5e32228821ff4e",
+          "tests": [
+            "test/ignored_call_primals.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "noinline-never-returns",
+      "role": "fix",
+      "title": "A method declared @noinline whose every path throws raises its own error under differentiation, instead of failing LLVM verification with noinline and alwaysinline on one function",
+      "summary": "A method declared @noinline whose every path throws raises its own error under differentiation, instead of failing LLVM verification with noinline and alwaysinline on one function",
+      "repairs": [
+        {
+          "id": "noinline_never_returns",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "0f66c9c9278185005bdc2b248f874d9d2f1ccdd6"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "6dc0c7a9c1cbfd99c397c9b4af5e32228821ff4e",
+          "tests": [
+            "test/noinline_never_returns.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "overlap-check-addresses",
+      "role": "fix",
+      "title": "Forward and Reverse compile a check whether two arrays overlap that subtracts one address before it adds the other, (offset - src) + dst < size, which clang's loop vectorizer also writes, instead of aborting in type analysis (TypeTree::orIn, Assertion `LegalOr' failed)",
+      "summary": "Forward and Reverse compile a check whether two arrays overlap that subtracts one address before it adds the other, (offset - src) + dst < size, which clang's loop vectorizer also writes, instead of aborting in type analysis (TypeTree::orIn, Assertion `LegalOr' failed)",
+      "repairs": [
+        {
+          "id": "overlap_check_addresses",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "72d48228436ef5d2add157c21e0a222bc4e89bae"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 32c7df5a",
+          "repo": "nsiccha/Enzyme",
+          "sha": "32c7df5a1a67c2a6d4943e8b5e0568ed44b7af66",
+          "build": "32c7df5a1a67c2a6d4943e8b5e0568ed44b7af66",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "6dc0c7a9c1cbfd99c397c9b4af5e32228821ff4e",
+          "tests": [
+            "test/overlap_check_addresses.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "simd-known-math-adjoints",
+      "role": "fix",
+      "title": "Independent Reverse adjoint sums of a @simd reduction also inherit reassociation permission through calls of known math functions (exp, log1p, ...), and a reassociable sum under a strong-zero select stays a vectorizable fadd",
+      "summary": "Independent Reverse adjoint sums of a @simd reduction also inherit reassociation permission through calls of known math functions (exp, log1p, ...), and a reassociable sum under a strong-zero select stays a vectorizable fadd",
+      "repairs": [
+        {
+          "id": "simd_known_math_adjoints",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "8532c0e00d40ad5c4fa194b2304e80c40e5b1c8b",
+          "ebb32c5f106df0b7d31fbc8b61d7226705c24bcf"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 126d4f11",
+          "repo": "nsiccha/Enzyme",
+          "sha": "126d4f114ffa585c6317d69caecf9bca0512562f",
+          "build": "126d4f114ffa585c6317d69caecf9bca0512562f",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "6dc0c7a9c1cbfd99c397c9b4af5e32228821ff4e",
+          "tests": [
+            "test/simd_known_math_adjoints.jl",
+            "test/simd_adjoint_reduction.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "sparse-mul-batched-view",
+      "role": "fix",
+      "title": "Reverse of mul! on a sparse column view with both factors differentiated shares the primal matrix across all BatchDuplicated directions, even when there are more directions than matrix entries",
+      "summary": "Reverse of mul! on a sparse column view with both factors differentiated shares the primal matrix across all BatchDuplicated directions, even when there are more directions than matrix entries",
+      "repairs": [
+        {
+          "id": "sparse_mul_batched_view",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "a9025468ffeef2a4dd92291ef45bbec64c056400"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "6dc0c7a9c1cbfd99c397c9b4af5e32228821ff4e",
+          "tests": [
+            "test/rules/internal_rules/sparsearrays_rules.jl"
           ],
           "result": "not-run",
           "detail": "Landed after the last catalogue run; no result applies yet."
