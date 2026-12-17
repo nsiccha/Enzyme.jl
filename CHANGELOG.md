@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Combined Reverse checks two more kinds of small calls for overlapping storage without
+  walking their objects. One passes its scratch arrays in a mutable struct; until now only
+  a `Ref` holding one array was compared directly. Each call compares the struct's own
+  bytes and the arrays it holds at that moment, nested structs included. The other passes a
+  `Const` callable that keeps its data in a mutable box. The box counts with its own bytes
+  when the derivative reads no pointer from it. If it does, or if the box holds a raw
+  pointer the derivative loads, the walk still decides. Values and gradients do not change.
+  `Enzyme.has_dogfood_repair(:inline_record_reads)` reports this repair; the test is in
+  `test/inline_const_reads.jl`.
 - On Julia 1.10 with GPUCompiler 2.30, a derivative follows a later redefinition of a
   function its primal calls again. GPUCompiler 2.30 keeps the code it infers valid up to
   `typemax(UInt) - 1` instead of `typemax(UInt)`. Enzyme infers the primal in generated
