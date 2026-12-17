@@ -361,3 +361,90 @@ else
         @test v == v0
     end
 end
+
+# A rule's `Const` argument and a `Const` record share the stack slot of a vararg
+# tuple. A helper reads a field of the record at a nonzero offset, through a pointer
+# into that slot that Julia compares with null before the load. That comparison is
+# not an access: the rule receives its argument as `Const` wherever the field sits
+# (snag static-reverse-p-f8bca74b).
+struct OffsetModel
+    a::Vector{Float64}
+    b::Vector{Float64}
+end
+const OFFSET_SEEN = Type[]
+offset_grad(m, x) = [-m.a[i] * x[i] + m.b[i] for i in eachindex(x)]
+@noinline offset_value(x, m) = sum(i -> -m.a[i] * x[i]^2 / 2 + m.b[i] * x[i], eachindex(x))
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{typeof(offset_value)}, ::Type{<:Active},
+        x::Duplicated, m::Annotation{OffsetModel},
+    )
+    push!(OFFSET_SEEN, typeof(m))
+    y = EnzymeRules.needs_primal(config) ? offset_value(x.val, m.val) : nothing
+    return EnzymeRules.AugmentedReturn(y, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfig, ::Const{typeof(offset_value)}, dy::Active, tape,
+        x::Duplicated, m::Annotation{OffsetModel},
+    )
+    push!(OFFSET_SEEN, typeof(m))
+    x.dval .+= dy.val .* offset_grad(m.val, x.val)
+    if m isa Duplicated
+        m.dval.a .-= dy.val .* x.val .^ 2 ./ 2
+        m.dval.b .+= dy.val .* x.val
+    end
+    return (nothing, nothing)
+end
+
+@noinline function offset_tanh(D, y)
+    out = zeros(D.n)
+    for i in 1:D.n
+        out[i] = tanh(y[i])
+    end
+    return out
+end
+function offset_program(caches, q, m, D)
+    f = offset_tanh(D, q)
+    x = Base.materialize!(caches[2][], Base.Broadcast.broadcasted(+, q, 0.001 * sum(f)))
+    return offset_value(x, m)
+end
+struct OffsetCall end
+@generated function (::OffsetCall)(q, contexts::Vararg{Any, N}) where {N}
+    args = (:(getfield(contexts, $i)) for i in 1:(N - 1))
+    return :(offset_program(getfield(contexts, $N), q, $(args...)))
+end
+
+@testset "A Const rule argument beside a Const record read at an offset, in one vararg slot" begin
+    d = 6
+    q = collect(range(-0.5, 0.5; length = d))
+    model = OffsetModel(0.5 .+ (1:d) ./ d, sin.(1:d) ./ 4)
+    saved = deepcopy(model)
+    x = q .+ 0.001 * sum(tanh.(q))
+    g = offset_grad(model, x)
+    expected = g .+ 0.001 .* sech.(q) .^ 2 .* sum(g)
+    for D in ((; n = d, m = d), (; m = d, n = d), (; m = d, n = d, k = d))
+        dq = zero(q)
+        empty!(OFFSET_SEEN)
+        autodiff(
+            Reverse, Const(OffsetCall()), Active, Duplicated(q, dq), Const(model), Const(D),
+            Duplicated((nothing, Ref(zeros(d))), (nothing, Ref(zeros(d)))),
+        )
+        @test length(OFFSET_SEEN) == 2 && all(==(Const{OffsetModel}), OFFSET_SEEN)
+        @test dq ≈ expected
+        @test model.a == saved.a && model.b == saved.b
+    end
+
+    # An active model in the same slot keeps its shadow and gets its derivative.
+    dq = zero(q)
+    dmodel = OffsetModel(zeros(d), zeros(d))
+    empty!(OFFSET_SEEN)
+    autodiff(
+        Reverse, Const(OffsetCall()), Active, Duplicated(q, dq), Duplicated(model, dmodel),
+        Const((; m = d, n = d)), Duplicated((nothing, Ref(zeros(d))), (nothing, Ref(zeros(d)))),
+    )
+    @test length(OFFSET_SEEN) == 2 && all(==(Duplicated{OffsetModel}), OFFSET_SEEN)
+    @test dq ≈ expected
+    @test dmodel.a ≈ -x .^ 2 ./ 2
+    @test dmodel.b ≈ x
+end

@@ -443,6 +443,12 @@ function walk_constant_field_base!(cf::ConstantFields, @nospecialize(base::LLVM.
             push!(cf.loads[base], (user, offset))
         elseif isa(user, LLVM.StoreInst) && user.operands[2] == ptr && user.operands[1] != ptr
             push!(cf.stores[base], (user, offset))
+        elseif isa(user, LLVM.ICmpInst)
+            # Comparing the address neither reads nor writes the memory, as with
+            # Julia's guard `icmp eq %field_ptr, null` before it loads a field of a
+            # by-reference argument. LLVM folds that guard away only for a field at
+            # offset 0, where the pointer is the `nonnull` argument itself.
+            continue
         elseif isa(user, LLVM.CallInst)
             walk_constant_field_call!(cf, base, user, ptr, offset)
         else

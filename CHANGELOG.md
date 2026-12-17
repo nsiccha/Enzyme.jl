@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse passes a custom rule its `Const` argument as `Const` when the argument
+  shares a vararg tuple with a `Const` record that a callee reads at a nonzero offset,
+  such as `D.n` of `D = (; m, n)`. Julia checks the field pointer against null before
+  such a load (`icmp eq %field_ptr, null`; LLVM folds the check away only for a field at
+  offset 0). The constant-field proof took that comparison for an escape of the whole
+  tuple slot, so the rule's argument in the same slot lost its proof and arrived as
+  `Duplicated`, its shadow a zero-filled copy of its arrays made on every call (1,152
+  extra bytes per gradient for two 64-element vectors). A rule or adapter that refuses
+  an active annotation on read-only data raised instead. A comparison of the address is
+  no access, so the proof now ignores it. A rule argument that can hold active data
+  still gets its shadow. `Enzyme.has_dogfood_repair(:constant_field_address_compares)` reports
+  this repair; the test is in `test/constant_rule_arguments.jl`.
 - A gradient that is called again and again no longer regrows its packed ragged cache on
   every call. Each buffer of such a cache used to start empty and double as it filled,
   copying what it held each time; the blocked Cholesky log-determinant of the report

@@ -1,0 +1,2 @@
+summary = "Static Reverse: a custom rule's Const argument stays Const when a Const record in the same vararg slot is read at a nonzero offset behind Julia's null check of the field pointer"
+tests = ["test/constant_rule_arguments.jl"]
