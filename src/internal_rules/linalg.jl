@@ -573,20 +573,114 @@ end
     end
 end
 
-# Write the pullback into the selected triangle. In lower-factor coordinates,
-# L⁻¹ dA L⁻ᴴ = L⁻¹ dL + (L⁻¹ dL)ᴴ. Its diagonal is twice the real
-# diagonal of L⁻¹ dL. Folding the reflected entries into LAPACK's single
-# stored triangle gives L⁻ᴴ hermitian_lower(Lᴴ dLbar) L⁻¹, with half its diagonal.
-function _potrf_lower_pullback!(L, dA)
-    product = L' * LowerTriangular(dA)
-    G = Matrix(Hermitian(product, :L))
-    _trisolve!(L', G)
-    rdiv!(G, L)
-    for j in axes(dA, 2)
-        dA[j, j] = real(G[j, j]) / 2
-        for i in (j + 1):size(dA, 1)
-            dA[i, j] = G[i, j]
+# The reverse of LAPACK's complex potrf!. F holds the factor in its lower (A = L Lᴴ) or upper
+# (A = Uᴴ U) triangle, and the same triangle of dA holds the factor's adjoint, which becomes
+# the adjoint of A, with a real diagonal. The other triangles are neither read nor written.
+#
+# This is the blocked reverse of the factorization (I. Murray, "Differentiation of the
+# Cholesky decomposition", arXiv:1602.07527): it needs about twice the arithmetic of potrf!
+# and two small buffers, where the closed form L⁻ᴴ Φ(Lᴴ dL) L⁻¹ needs nine times and an n×n
+# matrix or more.
+#
+# The factorization computes a block of columns J = j+1:k of L from the columns to its left.
+# With L[J, 1:j] = R, L[J, J] = D, L[k+1:n, 1:j] = B and L[k+1:n, J] = C it does
+#     D -= R Rᴴ,  D = chol(D),  C -= B Rᴴ,  C = C D⁻ᴴ,
+# which the loop below reverses block by block, from the last to the first.
+const _POTRF_BLOCK = 16
+
+function _potrf_pullback!(lower::Bool, F::AbstractMatrix{T}, dA::AbstractMatrix{T}) where {T <: LinearAlgebra.BlasComplex}
+    n = size(F, 1)
+    nb = min(n, _POTRF_BLOCK)
+    # The diagonal block of Lᴴ = U and its adjoint, in their upper triangles.
+    Ublock = zeros(T, nb, nb)
+    dblock = zeros(T, nb, nb)
+    k = n
+    while k > 0
+        j = max(k - _POTRF_BLOCK, 0)
+        b = k - j
+        left, J, below = 1:j, (j + 1):k, (k + 1):n
+        U = view(Ublock, 1:b, 1:b)
+        dU = view(dblock, 1:b, 1:b)
+        @inbounds for c in 1:b, r in 1:c
+            U[r, c] = lower ? conj(F[j + c, j + r]) : F[j + r, j + c]
+            dU[r, c] = lower ? conj(dA[j + c, j + r]) : dA[j + r, j + c]
         end
+        if k < n
+            # dC = dC D⁻¹ and dD -= dCᴴ C
+            if lower
+                C, dC = view(F, below, J), view(dA, below, J)
+                LinearAlgebra.BLAS.trsm!('R', 'L', 'N', 'N', one(T), view(F, J, J), dC)
+                LinearAlgebra.BLAS.gemm!('C', 'N', -one(T), C, dC, one(T), dU)
+            else
+                C, dC = view(F, J, below), view(dA, J, below)
+                LinearAlgebra.BLAS.trsm!('L', 'U', 'N', 'N', one(T), view(F, J, J), dC)
+                LinearAlgebra.BLAS.gemm!('N', 'C', -one(T), C, dC, one(T), dU)
+            end
+        end
+        _potrf_block_pullback!(U, dU)
+        @inbounds for c in 1:b, r in 1:c
+            if lower
+                dA[j + c, j + r] = conj(dU[r, c])
+            else
+                dA[j + r, j + c] = dU[r, c]
+            end
+        end
+        if j > 0
+            # dR -= (dD + dDᴴ) R
+            @inbounds for c in 1:b
+                dU[c, c] *= 2
+                for r in 1:(c - 1)
+                    dU[c, r] = conj(dU[r, c])
+                end
+            end
+            if lower
+                R, dR = view(F, J, left), view(dA, J, left)
+                LinearAlgebra.BLAS.gemm!('N', 'N', -one(T), dU, R, one(T), dR)
+            else
+                R, dR = view(F, left, J), view(dA, left, J)
+                LinearAlgebra.BLAS.gemm!('N', 'N', -one(T), R, dU, one(T), dR)
+            end
+            if k < n
+                # dB -= dC R and dR -= dCᴴ B
+                if lower
+                    B, dB = view(F, below, left), view(dA, below, left)
+                    LinearAlgebra.BLAS.gemm!('N', 'N', -one(T), dC, R, one(T), dB)
+                    LinearAlgebra.BLAS.gemm!('C', 'N', -one(T), dC, B, one(T), dR)
+                else
+                    B, dB = view(F, left, below), view(dA, left, below)
+                    LinearAlgebra.BLAS.gemm!('N', 'N', -one(T), R, dC, one(T), dB)
+                    LinearAlgebra.BLAS.gemm!('N', 'C', -one(T), B, dC, one(T), dR)
+                end
+            end
+        end
+        k = j
+    end
+    return nothing
+end
+
+# The same for one diagonal block, in the upper triangles of U and dU. Reverses, for column q
+# of L = Uᴴ from the last to the first,
+#     L[q, q] = sqrt(A[q, q] - L[q, 1:q-1] L[q, 1:q-1]ᴴ)
+#     L[i, q] = (A[i, q] - L[i, 1:q-1] L[q, 1:q-1]ᴴ) / L[q, q]  for i > q.
+function _potrf_block_pullback!(U::AbstractMatrix{T}, dU::AbstractMatrix{T}) where {T}
+    b = size(U, 1)
+    @inbounds for q in b:-1:1
+        pivot = real(U[q, q])
+        dpivot = real(dU[q, q])
+        for i in (q + 1):b
+            a = dU[q, i] / pivot
+            dU[q, i] = a
+            dpivot -= real(U[q, i] * conj(a))
+            @simd for p in 1:(q - 1)
+                dU[p, i] -= U[p, q] * a
+                dU[p, q] -= U[p, i] * conj(a)
+            end
+        end
+        a = dpivot / pivot
+        @simd for p in 1:(q - 1)
+            dU[p, q] -= U[p, q] * a
+        end
+        dU[q, q] = a / 2
     end
     return nothing
 end
@@ -625,7 +719,6 @@ function EnzymeRules.reverse(
     cache, info = tape
     factor = cache === nothing ? A.val : cache
     lower = uplo.val == 'L'
-    L = lower ? LowerTriangular(factor) : UpperTriangular(factor)'
     N = EnzymeRules.width(config)
     for b in 1:N
         dA = _lapack_shadow(A, b, N)
@@ -637,7 +730,7 @@ function EnzymeRules.reverse(
             iszero(LowerTriangular(seed)) && continue
             throw(LinearAlgebra.PosDefException(info))
         end
-        _potrf_lower_pullback!(L, seed)
+        _potrf_pullback!(lower, factor, dA)
     end
     return (nothing, nothing)
 end
