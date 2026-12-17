@@ -164,10 +164,20 @@ lower_solve(x, F, y) = sum(abs2, F.L \ (y .- x))
 solve_into!(Y, A, B) = (LinearAlgebra.LAPACK.trtrs!('U', 'N', 'N', A, copy!(Y, B)); nothing)
 triangular_into!(Y, M, B) = (ldiv!(Y, UpperTriangular(M), B); nothing)
 # A buffer of the holder that may grow to fit: filled and read back, or only filled.
-held(b) = b.slot[]::Vector{Float64}
-grown_copy(b, u, x) = (z = held(b); copy!(z, u .* x); sum(abs2, z))
-grown_fill(b, u, x) = (z = held(b); resize!(z, length(x)); z .= u .* x; sum(abs2, z))
-grown_written(b, u, x) = (z = held(b); copy!(z, u .* x); u * sum(x))
+# `reused` keeps the buffer the holder has, whatever its length, and allocates one
+# otherwise. As with `scratch`, the buffer is a merge of the two; the check runs where
+# such a merge would give the `Const` data a zero copy of its own.
+function reused(b, x)
+    z = b.slot[]
+    if !(z isa Vector{Float64})
+        z = similar(x)
+        b.slot[] = z
+    end
+    return z
+end
+grown_copy(b, u, x) = (z = reused(b, x); copy!(z, u .* x); sum(abs2, z))
+grown_fill(b, u, x) = (z = reused(b, x); resize!(z, length(x)); z .= u .* x; sum(abs2, z))
+grown_written(b, u, x) = (z = reused(b, x); copy!(z, u .* x); u * sum(x))
 holding(n) = BufferedSum(Ref{Union{Nothing, Vector{Float64}}}(zeros(n)))
 # Julia 1.11 and 1.12 grow a vector in a closure that receives the vector and its data
 # pointer in separate arguments. The check summarizes a callee one argument at a time,
