@@ -88,11 +88,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   This includes the buffers that grow while a loop runs, such as the packed caches of a
   triangular loop nest, which double several times per gradient. Before, only caches of at
   least 8 MiB were kept, so a blocked Cholesky log-determinant made 47 `malloc` and 47 `free`
-  calls per gradient (17 MB). Where freed blocks go back to the kernel, as on macOS or under
-  glibc with `MALLOC_MMAP_THRESHOLD_=131072`, the next gradient faulted all of them in again:
-  3,235 page faults and 9.6 ms per gradient there, against 12 faults and 5.3 ms with the pool.
-  Gradients are bitwise identical. The pool now also works on macOS (`malloc_size`); Windows
-  keeps `malloc` and `free`. Its parts together keep at most the limit
+  calls per gradient (17 MB). Where freed blocks go back to the kernel, as they do under
+  glibc with `MALLOC_MMAP_THRESHOLD_=131072`, the next gradient faulted them in again: 3,712
+  page faults and 9.4 ms per gradient, against none and 4.9 ms with the pool. With glibc's
+  default settings, which keep these blocks, the gradient takes as long as before. Gradients
+  are bitwise identical. The pool now also runs on macOS (`malloc_size`), where it has not
+  been tested; Windows keeps `malloc` and `free`. Its parts together keep at most the limit
   `Enzyme.Compiler.tape_pool_limit!` sets (1 GiB; 0 turns the pool off), and
   `Enzyme.Compiler.tape_pool_stats()` counts both. A derivative that another derivative
   differentiates again still keeps `malloc` and `free`.
