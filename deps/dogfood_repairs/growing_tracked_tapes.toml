@@ -1,0 +1,2 @@
+summary = "Reverse takes the caches of Julia references of a loop with an unknown trip count from its pool, also where a callee returns them through memory"
+tests = ["test/tracked_tape_pool.jl"]

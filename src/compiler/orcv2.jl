@@ -171,7 +171,7 @@ end
 # The C entry points of the pool of Reverse caches in native memory (repairs `tape_pool` and
 # `thread_tape_pool`) and of the pool of Reverse caches of Julia references (repair
 # `tracked_tape_pool`): `@cfunction`s of `tape_pool_malloc`, `tape_pool_free`,
-# `tracked_tape_take` and `tracked_tape_give`, which derivatives call by name.
+# `tracked_tape_take`, `tracked_tape_give` and `tracked_tape_copy`, which derivatives call by name.
 #
 # Before Julia 1.12, a `@cfunction` compiled into a package image or a system image calls its
 # target through `jl_apply_generic`, boxing each argument and result that is not a Julia
@@ -198,6 +198,7 @@ end
             cfunction_expr(Compiler.tape_pool_free, Cvoid, Ptr{Cvoid}),
             cfunction_expr(Compiler.tracked_tape_take, Any, Any),
             cfunction_expr(Compiler.tracked_tape_give, Cvoid, Any),
+            cfunction_expr(Compiler.tracked_tape_copy, Cvoid, Any, Any, Csize_t),
         ),
     )::Expr
 
@@ -205,7 +206,7 @@ end
         # `eval` rewrites a thunk's code in place (it evaluates the argument types), so it gets
         # a copy.
         thunk = Expr(:thunk, copy(TAPE_POOL_ENTRY_POINTS.args[1]::Core.CodeInfo))
-        return Core.eval(Main, thunk)::NTuple{4, Ptr{Cvoid}}
+        return Core.eval(Main, thunk)::NTuple{5, Ptr{Cvoid}}
     end
 else
     tape_pool_entry_points() = (
@@ -213,6 +214,7 @@ else
         @cfunction(Compiler.tape_pool_free, Cvoid, (Ptr{Cvoid},)),
         @cfunction(Compiler.tracked_tape_take, Any, (Any,)),
         @cfunction(Compiler.tracked_tape_give, Cvoid, (Any,)),
+        @cfunction(Compiler.tracked_tape_copy, Cvoid, (Any, Any, Csize_t)),
     )
 end
 
@@ -226,7 +228,7 @@ function __init__()
 
     pairs = Pair{LLVMSymbol, Ptr{Cvoid}}[]
     # The pools of Reverse caches, which derivatives call by name.
-    malloc_ptr, free_ptr, take_ptr, give_ptr = tape_pool_entry_points()
+    malloc_ptr, free_ptr, take_ptr, give_ptr, copy_ptr = tape_pool_entry_points()
     Compiler.reset_tape_pool!()
     if Compiler.tape_pool_supported()
         push!(pairs, mangle(lljit, "enzyme_tape_pool_malloc") => malloc_ptr)
@@ -235,6 +237,7 @@ function __init__()
     Compiler.reset_tracked_tape_pool!()
     push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_TAKE) => take_ptr)
     push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_GIVE) => give_ptr)
+    push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_COPY) => copy_ptr)
     define!(jd_globals, absolute_symbols(pairs))
 
     return atexit() do

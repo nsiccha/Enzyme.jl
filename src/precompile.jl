@@ -68,6 +68,7 @@ end
     precompile(Compiler.reset_tape_pool!, ())
     precompile(Compiler.tracked_tape_take, (Any,))
     precompile(Compiler.tracked_tape_give, (Any,))
+    precompile(Compiler.tracked_tape_copy, (Any, Any, Csize_t))
     precompile(Compiler.reset_tracked_tape_pool!, ())
 end
 
