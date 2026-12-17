@@ -16,7 +16,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   dynamic call under `false` returns only once the reverse passes of tasks it started have
   ended, also those started by such a pass in turn, by a threaded loop or by
   `Enzyme.pmap`. Passes that one callee starts still run in parallel with each other. The
-  default and `true` were right and are unchanged.
+  default and `true` do not wait, before and after.
   `Enzyme.has_dogfood_repair(:plain_add_split_tasks)` reports this repair; the tests are in
   `test/plain_add_tasks.jl`.
 - A Reverse gradient no longer hangs when it gives a cache back to a pool that is near its
