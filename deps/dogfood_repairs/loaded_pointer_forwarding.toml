@@ -1,0 +1,3 @@
+summary = "Julia 1.10 Reverse keeps the load of an array data pointer when forwarding would require an illegal address space cast"
+libenzyme_build = "d106f97c68953002c629acf0981ccf1d7a6a2e68"
+tests = ["test/array_grow_callee.jl"]

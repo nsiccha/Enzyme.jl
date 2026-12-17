@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse now preserves gradients when a function fills a vector
+  and a call to another function grows it. A non-inlined `push!` loop could
+  move the vector to a new buffer. Reversing the loop freed that buffer before
+  Reverse finished using it, causing incorrect gradients or a later crash in
+  `malloc` or `free`. Split Reverse now saves the original shadow address for
+  calls that may change the vector header and reach a resize. It ignores calls
+  on paths that cannot return, such as those that only construct error messages.
+  The repair is `array_grow_callee_shadow_address`.
+
+- On Julia 1.10, Reverse can compile a function that reads a vector of vectors
+  before growing a second vector, either directly or in a callee. The
+  `loaded_pointer_forwarding` repair keeps the load that Julia's garbage
+  collector needs and avoids `Illegal address space cast involving loaded ptr`.
+  Both regressions are covered by `test/array_grow_callee.jl`.
+
+  libEnzyme build `d106f97c` adds these two repairs to `5e01a16f`.
+
 - On Julia 1.10, a gradient through `map`, `collect` or a generator over a
   `Base.Experimental.@opaque` closure no longer goes back to the compiler for every element.
   Such a collection calls the closure by dynamic dispatch. For each call, in the forward and
