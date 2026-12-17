@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse of a `@simd ivdep` loop that uses a value from outside the loop, such as the bias in
+  `y[i, j] = tanh_fast(x[i, j] + b[j])`, vectorizes. The reverse loop sums into the adjoint of
+  `b[j]`. LLVM could not vectorize that sum, because nothing told it that `@simd` lets the sum be
+  reordered, and because it read `b[j]`, and updated its shadow, in every iteration. The loop
+  stayed scalar, where the zero tests of the repair `select_strong_zero`, one per product of a
+  guarded expression such as `tanh_fast`, made it about three times as slow as with registered
+  Enzyme. Lux layers run such a loop for every bias. Enzyme now reads `b[j]` once before an
+  `ivdep` loop, and tells libEnzyme which loops `@simd` marked. The zero tests are unchanged. A
+  loop without `@simd` keeps the order of its sums and stays scalar.
+  Repair `simd_loop_adjoint_sums`; the tests are in `test/simd_loop_adjoint_sums.jl` and
+  libEnzyme's `test/Enzyme/ReverseMode/adjoint-simd-loop-sum.ll`.
 - Reverse no longer throws `EnzymeNoTypeError` ("Cannot deduce type of phi") in a callee
   declared `@noinline` that merges a scalar argument with an element of an array, as
   `pk(p, i, f) = i > 0 ? p[i] : f` does. Every Reverse derivative that called the callee's

@@ -647,6 +647,7 @@ end
 
 include("compiler/known_math_inline.jl")
 include("compiler/invariant_branch_unswitching.jl")
+include("compiler/simd_loops.jl")
 
 const JuliaGlobalNameMap = Dict{String, Any}(
     "jl_type_type" => Type,

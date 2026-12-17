@@ -202,6 +202,8 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             register!(pb, RestoreAllocaType())
             register!(pb, StripNonPointerLoadInvariantGroups())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
+            register!(pb, MarkSimdLoopsPass())
+            register!(pb, HoistIvdepLoadsPass())
             add!(pb, AAManager()) do aam
                 add!(aam, ScopedNoAliasAA())
                 add!(aam, TypeBasedAA())
@@ -231,6 +233,11 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     # (see `mark_load_dereferenceable!`), so that LICM can hoist loads such as
                     # an array's `Memory` pointer out of loops.
                     add!(fpm, MarkLoadsDereferenceablePass(enzyme_ctx))
+                    # The reverse of a `@simd` loop sums into the adjoints of the values the
+                    # loop takes from outside. Keep the loop's mark through `LowerSIMDLoopPass`,
+                    # so that those sums may be reordered, and read such a value from memory
+                    # once, so that its adjoint stays in a register.
+                    add!(fpm, MarkSimdLoopsPass())
                     add!(fpm, LoopPassManager(use_memory_ssa = true)) do lpm
                         add!(lpm, LoopIdiomRecognizePass())
                         add!(lpm, LoopRotatePass())
@@ -239,6 +246,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                         add!(lpm, JuliaLICMPass())
                         add!(lpm, SimpleLoopUnswitchPass())
                     end
+                    add!(fpm, HoistIvdepLoadsPass())
 
                     add!(fpm, InstCombinePass())
                     add!(fpm, JLInstSimplifyPass())
