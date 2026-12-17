@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Combined Reverse checks two more kinds of small calls for overlapping storage without
+  walking their objects. One passes its scratch arrays in a mutable struct; until now only
+  a `Ref` holding one array was compared directly. Each call compares the struct's own
+  bytes and the arrays it holds at that moment, nested structs included. The other passes a
+  `Const` callable that keeps its data in a mutable box. The box counts with its own bytes
+  when the derivative reads no pointer from it. If it does, or if the box holds a raw
+  pointer the derivative loads, the walk still decides. Values and gradients do not change.
+  `Enzyme.has_dogfood_repair(:inline_record_reads)` reports this repair; the test is in
+  `test/inline_const_reads.jl`.
 - Reverse no longer allocates Julia memory on every gradient for a loop whose trip count is
   known only once it ends, such as a `while` loop, where its body keeps Julia references for the
   reverse sweep (the tape of a call, for example). Such a loop keeps them in a cache that doubles
