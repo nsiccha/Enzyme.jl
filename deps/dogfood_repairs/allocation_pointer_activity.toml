@@ -1,0 +1,3 @@
+summary = "libEnzyme keeps a pointer into an allocation active once the allocation is active, so a store through it also writes the shadow: a callable in a fresh Ref{Any} differentiates in Reverse on Julia 1.13.4 instead of crashing"
+libenzyme_build = "cc7c8a45d0bd1f88bd8398952ff737cda6c3c9aa"
+tests = ["test/fresh_ref_callable.jl"]

@@ -26,6 +26,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the limit over time, since a task's caches are taken on one thread and given back on
   another. `Enzyme.has_dogfood_repair(:full_tape_pool_return)` reports this repair; the tests
   are in `test/tape_pool.jl` and `test/tracked_tape_pool.jl`.
+- On Julia 1.13.4, Reverse through a callable stored in a fresh `Ref{Any}` and called
+  through it (`f[](x)` with `f = Ref{Any}(c)`) no longer crashes with a segmentation
+  fault in `typekeyvalue_hash`. Julia 1.13.4 sets the reference's field with a release
+  store, which LLVM's alias analysis also counts as a read. libEnzyme's activity analysis
+  then found the reference active, but the pointer the store writes through inactive,
+  so the derivative allocated the reference's shadow and never stored the callable into
+  it. libEnzyme now keeps a pointer into an allocation active once the allocation is
+  known to be active. The same examples gave the right gradient on Julia 1.12.7 and
+  1.13.1, where Julia emits the same store; what makes only 1.13.4 reach this order was
+  not determined. Upstream Enzyme has the same code. Repair `allocation_pointer_activity` is
+  tested in `test/fresh_ref_callable.jl` and in libEnzyme's
+  `test/ActivityAnalysis/ordered_store_alloc.ll`. libEnzyme build `cc7c8a45` is
+  `4656d068` plus this repair.
 - Differentiating a branch that returns either its input or a fresh array, such as
   `sum(abs2, size(x, 2) == 0 ? ones(size(x, 1), 1) : x)`, no longer corrupts memory on
   Julia 1.13 with default bounds checks. Where the branch takes the fresh array, Reverse
