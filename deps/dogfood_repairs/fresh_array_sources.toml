@@ -1,0 +1,2 @@
+summary = "A branch that merges active data with a fresh constant array differentiates without runtime activity also where the array comes from a call that is not inlined, such as size(x, 3) == 0 ? ones(n, m, 2) : x, or has a small constant size, such as e ? ones(3, 1) : x on Julia 1.13"
+tests = ["test/constant_array_branch.jl"]
