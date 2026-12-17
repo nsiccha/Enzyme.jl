@@ -1,0 +1,3 @@
+summary = "Julia 1.10 split Reverse preserves the original shadow address when a callee grows a vector, preventing incorrect gradients and writes to freed memory"
+libenzyme_build = "d106f97c68953002c629acf0981ccf1d7a6a2e68"
+tests = ["test/array_grow_callee.jl"]
