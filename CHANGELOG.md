@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.13, a gradient compiled while a package precompiles no longer uses
+  instructions the machine does not offer. A virtual machine can report a CPU that has
+  AVX-512, such as `znver4` or `sapphirerapids`, and hide AVX-512. LLVM switches on every
+  feature a CPU's name implies unless it is told otherwise, and since Julia 1.13
+  `jl_get_cpu_features` no longer names the absent ones (JuliaLang/julia#59080). Enzyme
+  compiles the derivatives it keeps in a package image for that name and those features, so
+  precompilation could stop with `signal 4: Illegal instruction`. Enzyme now takes the
+  absent features from LLVM and names them. Code for a machine that offers AVX-512 still
+  uses it, and on Julia 1.10 to 1.12 the features are the same as before.
+  Repair `absent_cpu_features`; the tests are in `test/cpu_features.jl`.
 - Reverse through a call that returns a Union whose members are all stored unboxed, such
   as Base's sum over a generator (`_foldl_impl` returns `Union{Base._InitialValue,
   Float64}`) or a `@noinline` function returning `Union{Nothing, Float64}`, raised
