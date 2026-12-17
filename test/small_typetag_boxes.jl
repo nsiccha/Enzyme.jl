@@ -146,8 +146,33 @@ function EnzymeRules.reverse(
     return ((tape === nothing ? 3.0 : Float64(tape)) * dret.val, nothing)
 end
 
+# A custom rule whose tape is an isbits value or an object: the rule returns its union boxed
+# whichever member it holds, and the reverse rule must take the tape boxed. It took it as the
+# isbits member alone and failed with "Illegal calling convention fixup". The rule of
+# `Enzyme.pmap` returns such a union when inference cannot tell whether its tapes go in a
+# `Vector` or in malloc'd memory.
+@noinline scaled_mixed(x::Float64, flag::Bool) = flag ? 3.0 * x : 2.0 * x
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, func::Const{typeof(scaled_mixed)}, ::Type{<:Active},
+        x::Active{Float64}, flag::Const{Bool}
+    )
+    primal = EnzymeRules.needs_primal(config) ? func.val(x.val, flag.val) : nothing
+    if flag.val
+        return EnzymeRules.AugmentedReturn(primal, nothing, [3.0])
+    else
+        return EnzymeRules.AugmentedReturn(primal, nothing, (2.0, UInt64(1)))
+    end
+end
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, func::Const{typeof(scaled_mixed)}, dret::Active, tape,
+        x::Active{Float64}, flag::Const{Bool}
+    )
+    return (tape[1] * dret.val, nothing)
+end
+
 rule_inline_loss(x, flag) = scaled_inline(x[1], flag) * x[1]
 rule_split_loss(x, flag) = scaled_split(x[1], flag) * x[1]
+rule_mixed_loss(x, flag) = scaled_mixed(x[1], flag) * x[1]
 
 @testset "a custom rule's small union tape" begin
     for (f, flag, want) in (
@@ -155,6 +180,8 @@ rule_split_loss(x, flag) = scaled_split(x[1], flag) * x[1]
             (rule_inline_loss, true, 12.0),
             (rule_split_loss, false, 8.0),
             (rule_split_loss, true, 12.0),
+            (rule_mixed_loss, false, 8.0),
+            (rule_mixed_loss, true, 12.0),
         )
         x = [2.0]
         dx = zeros(1)

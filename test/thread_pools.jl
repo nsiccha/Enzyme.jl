@@ -24,8 +24,6 @@ function beside_task(x)
     task = Threads.@spawn sumsq(x)
     return sumsq(x) + fetch(task)::Float64
 end
-# One element per iteration. A body with a loop of its own cannot yet run beside a task (todo
-# `1b5wbeb` of the Enzyme plain-add-tasks lane: its tape is a union the rule cannot pass).
 function mapped_body(i, out, x)
     @inbounds out[i] = x[i]^2
     return nothing

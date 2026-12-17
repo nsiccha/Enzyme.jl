@@ -138,6 +138,32 @@ end
     @test Float64[2, 4, 6, 8, 10, 12, 14, 16, 18, 20] ≈ dxs
 end
 
+function pmap_sumsq(x)
+    s = 0.0
+    @inbounds for i in eachindex(x)
+        s += x[i]^2
+    end
+    return s
+end
+pmap_sumsq_body(i, out, x) = (@inbounds out[i] = pmap_sumsq(x); nothing)
+function pmap_beside_task(x)
+    out = zeros(2)
+    task = Threads.@spawn x[1]^2
+    Enzyme.pmap(pmap_sumsq_body, 2, out, x)
+    return sum(out) + fetch(task)::Float64
+end
+
+# With a task beside the loop, the rule of `pmap` gets the arguments as overwritten, and the
+# body's tape is a tuple. Inference cannot tell whether such tapes go in a `Vector` or in
+# malloc'd memory, so the rule returns a union of the two. The reverse rule took the tape as
+# the malloc'd member and failed with "Illegal calling convention fixup".
+@testset "pmap beside a task, with a loop in its body" begin
+    x = collect(1.0:8.0)
+    dx = zero(x)
+    autodiff(Reverse, Const(pmap_beside_task), Active, Duplicated(x, dx))
+    @test dx == 4 .* x .+ [2.0; zeros(7)]
+end
+
 # TODO on 1.8 having `Inactive threads` after `UndefVar` in the main `runtest.jl` leads to a GC verification bug
 @testset "Inactive threads" begin
     function thr_inactive(x, y)

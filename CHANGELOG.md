@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A custom rule whose `augmented_primal` returns a union of tapes of which some are
+  objects, such as `(2.0, UInt64(1))` on one branch and `[3.0]` on another, no longer gives a
+  wrong gradient. Enzyme passed the tape to the reverse rule as the isbits member alone,
+  while the forward pass had stored it boxed. The reverse rule then read the box pointer as
+  that member: in the test the rule's part of the gradient was lost without an error (4.0
+  rather than 8.0). Where the member is passed by value it failed with "Illegal calling
+  convention fixup". `Enzyme.pmap` met the second case for a body with a loop of its own,
+  beside a task the caller spawned: its rule cannot tell at compile time whether its tapes go
+  in a `Vector` or in malloc'd memory. Now the reverse rule takes the union boxed.
+  `Enzyme.has_dogfood_repair(:mixed_union_rule_tape)` reports this repair; the tests are in
+  `test/small_typetag_boxes.jl` and `test/threads.jl`.
 - Reverse no longer loses gradient updates in Julia 1.12 and later started without thread
   flags, when a function runs a task beside its caller, as in
   `t = Threads.@spawn g(x); f(x) + fetch(t)`. Such a session has one thread in the default
