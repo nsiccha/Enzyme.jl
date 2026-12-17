@@ -257,9 +257,9 @@ data, an object it refers to); a `StoragePath` says which.
   block a field points to, from where it points, into memory whose pointer the
   function then stores into that field. Every value stays in the object at the
   place it was, so the copy loses no derivative; a read of the moved values reads
-  the object and is recorded where it happens. This is how a vector grows
-  (`resize!`, `push!`, `append!`, `copy!` to another length), and so are Julia
-  1.10's runtime calls that grow or shrink a vector at its end
+  the object and is recorded where it happens. This is how a Julia 1.13 vector
+  grows (`resize!`, `push!`, `append!`, `copy!` to another length), and so are
+  Julia 1.10's runtime calls that grow or shrink a vector at its end
   (`ARRAY_RELOCATIONS`).
 
 Code on a path that ends in `unreachable` (a bounds error) is ignored. What any
@@ -441,11 +441,14 @@ Whether `move`, a `memcpy` or `memmove` out of the object starting at `at`, move
 the block a field of the object points to: `at` is where that field points (offset
 0 in the block it loads), and the function stores the copy's destination into the
 same field. The destination is used for nothing else but comparisons, so the moved
-values are reached only through the field, at the place they had. A Julia 1.11 and
-later vector grows this way (`_growend_internal!`): its data pointer is loaded from
-the vector, the elements are copied to the new memory, and the pointer to the new
-memory is stored where the old one was. The stores of the destination are added
-to `relocating`: the pointer they store is the moved block, not one the walk loses.
+values are reached only through the field, at the place they had. A Julia 1.13
+vector grows this way (`_growend_internal!`): its data pointer is loaded from the
+vector, the elements are copied to the new memory, and the pointer to the new memory
+is stored where the old one was. Julia 1.11 and 1.12 do this in a closure that
+receives the vector and its data pointer in separate arguments; a summary follows one
+argument, so there the copy still counts as a read. The stores of the destination
+are added to `relocating`: the pointer they store is the moved block, not one the
+walk loses.
 """
 function relocates_block!(
         relocating::Set{LLVM.Instruction},

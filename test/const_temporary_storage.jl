@@ -163,8 +163,16 @@ lower_solve(x, F, y) = sum(abs2, F.L \ (y .- x))
 # written.
 solve_into!(Y, A, B) = (LinearAlgebra.LAPACK.trtrs!('U', 'N', 'N', A, copy!(Y, B)); nothing)
 triangular_into!(Y, M, B) = (ldiv!(Y, UpperTriangular(M), B); nothing)
-# The copy read back into the result.
-copied_and_read(y, b) = (copy!(y, b); sum(abs2, y))
+# A buffer of the holder that may grow to fit: filled and read back, or only filled.
+held(b) = b.slot[]::Vector{Float64}
+grown_copy(b, u, x) = (z = held(b); copy!(z, u .* x); sum(abs2, z))
+grown_fill(b, u, x) = (z = held(b); resize!(z, length(x)); z .= u .* x; sum(abs2, z))
+grown_written(b, u, x) = (z = held(b); copy!(z, u .* x); u * sum(x))
+holding(n) = BufferedSum(Ref{Union{Nothing, Vector{Float64}}}(zeros(n)))
+# Julia 1.11 and 1.12 grow a vector in a closure that receives the vector and its data
+# pointer in separate arguments. The check summarizes a callee one argument at a time,
+# so there a vector that a call may grow still counts as read.
+const GROWTH_IS_NO_READ = VERSION < v"1.11" || VERSION >= v"1.13-"
 
 filled(x) = (b = BufferedSum(); b(0.3, x); b)
 filled(f, x) = (b = BufferedSum(); f(b, 0.3, x); b)
@@ -285,25 +293,29 @@ workspace(A, x) = (w = Workspace(A, Ref{Union{Nothing, Vector{Float64}}}(nothing
         @test autodiff(Forward, refreshed, Const(filled(x)), Duplicated(u, 1.0), Const(x))[1] ≈ sum(abs2, x)
     end
 
-    @testset "A destination that a copy may grow and only the primal reads keeps differentiating" begin
+    @testset "A vector that a call grows is written, not read" begin
         A = [2.0 0.5 0.1; 0.0 1.0 0.3; 0.0 0.0 3.0]
         b = [0.1, 0.3, 0.7]
         solution = UpperTriangular(A) \ b
+        reverse_db(f, n) = (db = zero(b); autodiff(Reverse, f, Const, Const(zeros(n)), Const(copy(A)), Duplicated(copy(b), db)); db)
+        forward_y(f, n) = (y = zeros(n); autodiff(Forward, f, Const, Const(y), Const(copy(A)), Duplicated(copy(b), ones(3))); y)
+        # The reported shape: Julia 1.13 grows `Y` here, earlier versions copy with `copyto!`.
+        @test reverse_db(triangular_into!, 3) == zero(b)
+        @test forward_y(triangular_into!, 3) ≈ solution
         # A destination of length 2 grows to 3 in the call.
-        for (f, n) in ((solve_into!, 3), (solve_into!, 2), (triangular_into!, 3))
-            db = zero(b)
-            autodiff(Reverse, f, Const, Const(zeros(n)), Const(copy(A)), Duplicated(copy(b), db))
-            @test db == zero(b)
-            y = zeros(n)
-            autodiff(Forward, f, Const, Const(y), Const(copy(A)), Duplicated(copy(b), ones(3)))
-            @test y ≈ solution
+        for n in (3, 2)
+            @test reverse_db(solve_into!, n) == zero(b) broken = !GROWTH_IS_NO_READ
+            @test forward_y(solve_into!, n) ≈ solution broken = !GROWTH_IS_NO_READ
         end
-        # Read back into the result, the destination needs derivative storage.
-        @test_throws StorageError autodiff(Reverse, copied_and_read, Active, Const(zeros(3)), Duplicated(copy(b), zero(b)))
-        @test_throws StorageError autodiff(Forward, copied_and_read, Const(zeros(3)), Duplicated(copy(b), ones(3)))
-        db = zero(b)
-        autodiff(Reverse, copied_and_read, Active, Duplicated(zeros(3), zeros(3)), Duplicated(copy(b), db))
-        @test db ≈ 2 .* b
+        # Growing a buffer hides no read of it: filled and read back, it raises.
+        for n in (3, 2), f in (grown_copy, grown_fill)
+            @test_throws StorageError autodiff(Reverse, f, Active, Const(holding(n)), Active(u), Const(x))
+            @test_throws StorageError autodiff(Forward, f, Const(holding(n)), Duplicated(u, 1.0), Const(x))
+        end
+        for n in (3, 2)
+            @test autodiff(Reverse, grown_written, Active, Const(holding(n)), Active(u), Const(x))[1][2] ≈ sum(x) broken = !GROWTH_IS_NO_READ
+            @test autodiff(Forward, grown_written, Const(holding(n)), Duplicated(u, 1.0), Const(x))[1] ≈ sum(x) broken = !GROWTH_IS_NO_READ
+        end
     end
 
     @testset "A read-only factorization stays Const" begin

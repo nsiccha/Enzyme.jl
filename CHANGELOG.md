@@ -49,8 +49,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the stored values; it is a move that keeps every value in the vector at its index, and a
   read of the vector afterwards is still seen. Julia 1.10's runtime calls that grow or
   shrink a vector at its end count the same way. A `Const` vector that is filled and read
-  back still raises. This refines repair `const_storage_error`; the tests are in
-  `test/const_temporary_storage.jl`.
+  back still raises. Julia 1.11 and 1.12 grow a vector in a closure that receives the
+  vector and its data pointer in separate arguments, which the check does not relate:
+  there a `Const` vector that the function may grow still raises, as before (their
+  triangular `ldiv!` copies with `copyto!` and does not grow). This refines repair
+  `const_storage_error`; the tests are in `test/const_temporary_storage.jl`.
 
 - On Julia 1.10, Reverse no longer caches what earlier calls read when a later call fills a
   new array and factors blocks of it in place, as
