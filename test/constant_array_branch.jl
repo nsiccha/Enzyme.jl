@@ -103,6 +103,163 @@ end
     end
 end
 
+# Where the function reads a dimension of the fresh array nowhere, optimization also
+# removes the store of that dimension in the array's own header (Julia 1.13). The shadow
+# then took whatever size the header's cell held before: Reverse corrupted the heap or
+# crashed, and Forward also returned wrong values silently. Freed cells that hold a chosen
+# number make that fail reliably, whatever size is asked for.
+column_or_input(x) = sum(abs2, size(x, 2) == 0 ? ones(size(x, 1), 1) : x)
+square_or_input(x) = sum(abs2, size(x, 2) == 0 ? ones(size(x, 1), size(x, 1)) : x)
+vector_or_input(x, n) = sum(abs2, isempty(x) ? ones(n) : x)
+ones_vector_or_input(x, e) = sum(e ? ones(length(x)) : x)
+ones_matrix_or_input(x, e) = sum(e ? ones(size(x)) : x)
+tuples_or_input(x, e) = sum(prod, e ? fill((1.0, 2.0), size(x)) : tuple.(x, x))
+# Reads the merged array through its Memory only.
+function memory_of_ones_or_input(x, e)
+    y = e ? ones(size(x)) : x
+    n = length(x)
+    @static if VERSION >= v"1.11-"
+        n == 1 && return y.ref.mem[1]
+        s = 0.0
+        for i in 1:n
+            s += y.ref.mem[i]
+        end
+        return s
+    else
+        return sum(y)
+    end
+end
+function two_merges(x, e)
+    y = e ? ones(size(x)) : x
+    z = e ? y : 2 .* x
+    return sum(y) + sum(z)
+end
+
+# With forced bounds checks, Julia 1.12 merges the data pointer of the fresh array beside the
+# array's header, not beside its `Memory`. No shadow is shared between those two merges, so
+# the taken constant arm raises an `EnzymeRuntimeActivityError` there.
+const TWO_MERGES_REFUSED = v"1.12-" <= VERSION < v"1.13-" && Base.JLOptions().check_bounds == 1
+
+mutable struct FreedCell{N}
+    data::NTuple{N, Int}
+end
+@noinline function free_cells!(kept, ::Val{N}, value) where {N}
+    for i in 1:20_000
+        cell = FreedCell{N}(ntuple(Returns(value), Val(N)))
+        i % 40 == 0 && push!(kept, cell)
+    end
+    return kept
+end
+# Fill cells of the sizes that array headers and small memories take, and free most. What
+# is kept keeps the pages, so that the freed cells are used again as they are.
+function leave_in_freed_cells(value)
+    kept = Any[]
+    for N in (Val(3), Val(4), Val(5), Val(8), Val(10), Val(17))
+        free_cells!(kept, N, value)
+    end
+    GC.gc()
+    GC.gc(false)
+    return kept
+end
+
+function split_reverse!(f, x, dx, e)
+    fwd, rev = autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(f)}, Active, Duplicated{typeof(x)}, Const{Bool},
+    )
+    kept = leave_in_freed_cells(1)
+    tape, primal, _ = GC.@preserve kept fwd(Const(f), Duplicated(x, dx), Const(e))
+    kept = leave_in_freed_cells(1)
+    GC.@preserve kept rev(Const(f), Duplicated(x, dx), Const(e), 1.0, tape)
+    return primal
+end
+
+@testset "Branch selecting a fresh constant array whose size nothing reads" begin
+    # The taken arm is constant: no derivative, and nothing added to the input's shadow.
+    for left in (-7, 1), n in (3, 7, 40)
+        cases = (
+            (column_or_input, zeros(n, 0), ()),
+            (square_or_input, zeros(n, 0), ()),
+            (vector_or_input, Float64[], (n,)),
+            (ones_vector_or_input, collect(1.0:n), (true,)),
+            (ones_matrix_or_input, reshape(collect(1.0:2n), n, 2), (true,)),
+            (tuples_or_input, reshape(collect(1.0:2n), n, 2), (true,)),
+            (memory_of_ones_or_input, reshape(collect(1.0:2n), n, 2), (true,)),
+            (two_merges, reshape(collect(1.0:2n), n, 2), (true,)),
+        )
+        for (f, x, args) in cases
+            dx = ones(size(x))
+            if f === two_merges && TWO_MERGES_REFUSED
+                @test_broken autodiff(Forward, f, Duplicated(x, dx), Const.(args)...)[1] == 0.0
+                continue
+            end
+            kept = leave_in_freed_cells(left)
+            GC.@preserve kept autodiff(Reverse, f, Active, Duplicated(x, dx), Const.(args)...)
+            @test dx == ones(size(x))
+            kept = leave_in_freed_cells(left)
+            dret = GC.@preserve kept autodiff(Forward, f, Duplicated(x, dx), Const.(args)...)
+            @test dret[1] == 0.0
+            kept = leave_in_freed_cells(left)
+            dret = GC.@preserve kept autodiff(Forward, f, BatchDuplicated(x, (dx, dx)), Const.(args)...)
+            @test all(iszero, values(dret[1]))
+        end
+    end
+
+    # The other arm is active.
+    for e in (true, false)
+        x = reshape(collect(1.0:6.0), 2, 3)
+        dx = zeros(2, 3)
+        refused = e && TWO_MERGES_REFUSED
+        if !refused
+            autodiff(Reverse, two_merges, Active, Duplicated(x, dx), Const(e))
+            @test dx == fill(e ? 0.0 : 3.0, 2, 3)
+        end
+        for f in (refused ? (ones_matrix_or_input,) : (ones_matrix_or_input, two_merges))
+            # The reverse pass of a split derivative allocates the header again.
+            fill!(dx, 0.0)
+            @test split_reverse!(f, x, dx, e) == f(x, e)
+            @test dx == fill(e ? 0.0 : f === two_merges ? 3.0 : 1.0, 2, 3)
+        end
+    end
+
+    # As reported: every size once, after a derivative of the other arm.
+    x = reshape(collect(1.0:6.0), 2, 3)
+    dx = zeros(2, 3)
+    autodiff(Reverse, column_or_input, Active, Duplicated(x, dx))
+    @test dx == 2x
+    GC.gc()
+    @test all(1:1000) do n
+        dy = ones(n, 0)
+        autodiff(Reverse, column_or_input, Active, Duplicated(zeros(n, 0), dy))
+        size(dy) == (n, 0)
+    end
+end
+
+# How the parts of a header that were not stored are filled in, given the parts that were.
+@static if VERSION >= v"1.11-"
+    @testset "Completing a partly stored array header" begin
+        complete = Enzyme.Compiler.complete_array
+        # The dimensions that are not stored hold garbage.
+        garbled(x, dims) = (setfield!(x, :size, dims); x)
+        data = collect(1.0:12.0)
+        @test complete(garbled(copy(data), (-7,)), (true, false)) == data
+        whole = reshape(copy(data), 3, 4)
+        @test complete(garbled(copy(whole), (3, 99)), (true, true, false)) == whole
+        @test complete(garbled(copy(whole), (99, 4)), (true, false, true)) == whole
+        @test size(complete(garbled(copy(whole), (99, -1)), (true, false, false))) == (12, 1)
+        @test size(complete(garbled(zeros(0, 4), (99, 4)), (true, false, true))) == (0, 4)
+        @test size(complete(garbled(zeros(3, 0), (3, 99)), (true, true, false))) == (3, 0)
+        @test size(complete(garbled(zeros(0, 4), (0, 99)), (true, true, false))) == (0, 0)
+        # The array starts inside its memory, and its data pointer is not stored.
+        tail = Base.wrap(Array, memoryref(copy(data).ref.mem, 3), (10,))
+        @test complete(garbled(tail, (99,)), (true, false)) == data[3:12]
+        @test complete(garbled(tail, (99,)), (false, false)) == data
+        # The argument is left as it was.
+        x = garbled(copy(data), (99,))
+        complete(x, (true, false))
+        @test getfield(x, :size) == (99,)
+    end
+end
+
 # A batched derivative holds one shadow per lane. Where every lane is a constant, such as
 # the empty Memory that an empty matrix has, that shadow is an LLVM constant which nothing
 # uses until the merge is complete. Making the zero-filled shadow of the next operand links
