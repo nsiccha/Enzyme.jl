@@ -9808,6 +9808,12 @@ function clear_caches!()
     unrecorded_derivative_calls[] = 0
     compiled_derivatives[] = 0
     clear_shared_callees!()
+    lock(OPAQUE_CLOSURE_THUNKS_LOCK)
+    try
+        empty!(OPAQUE_CLOSURE_THUNKS)
+    finally
+        unlock(OPAQUE_CLOSURE_THUNKS_LOCK)
+    end
     clear_const_read_plans!()
     reset_retained_statistics!()
 
