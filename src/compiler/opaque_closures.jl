@@ -373,49 +373,31 @@ function opaque_closure_mi(oc::Core.OpaqueClosure, @nospecialize(tt::Type))::Cor
 end
 
 """
-    callee_primal_return_type(mode, f, tt)
+    OpaqueClosureResult
 
-The return type of `f(args...)` for arguments of the types `tt`, as Enzyme's run-time
-rules infer it for a callee they reach by dynamic dispatch: `Compiler.primal_return_type`
-for the type of `f`, and for an opaque closure, the return type of its own method (see
-[`opaque_closure_mi`](@ref)).
-"""
-# `Core.Typeof`: a callee that is a type is dispatched on as `Type{T}`, not by its own type.
-@inline callee_primal_return_type(mode::Mode, f, ::Type{TT}) where {TT} = primal_return_type(mode, Core.Typeof(f), TT)
-
-@static if OPAQUE_CLOSURES_DIFFERENTIATED
-    function callee_primal_return_type(mode::Mode, f::Core.OpaqueClosure, ::Type{TT}) where {TT}
-        return primal_return_type_world(mode, GPUCompiler.tls_world_age(), opaque_closure_mi(f, TT))
-    end
-end
-
-"""
-    OpaqueClosureThunks
-
-The thunks `thunk` gave [`callee_thunk`](@ref) for the method of an opaque closure, the
-world they were compiled in, and a `CodeInstance` that Julia invalidates when the method, a
-rule, or anything the derivative was compiled from changes (see [`track_validity`](@ref)).
+What Enzyme's run-time rules need of the method of an opaque closure, `value` (its thunks,
+see [`callee_thunk`](@ref), or its return type, see [`callee_primal_return_type`](@ref)),
+the world it was found in, and a `CodeInstance` that Julia invalidates when anything it was
+found from changes (see [`track_validity`](@ref)).
 
 `validity` only follows changes made after it was created. `newer` says that nothing was
-defined between `world` and then, so that the thunks also hold for a caller in a later world
-while `validity` holds; otherwise they hold for a caller in `world` only.
+defined between `world` and then, so that the result also holds for a caller in a later
+world while `validity` holds; otherwise it holds for a caller in `world` only.
 """
-struct OpaqueClosureThunks
-    thunks::Any
+struct OpaqueClosureResult
+    value::Any
     world::UInt
     newer::Bool
     validity::Core.CodeInstance
 end
 
 """
-    opaque_closure_thunks_valid(cached::OpaqueClosureThunks, world::UInt) -> Bool
+    OpaqueClosureResults
 
-Whether `cached` holds for a caller running in `world` (see [`OpaqueClosureThunks`](@ref)).
+Results by method instance of the closure's method, and a type that says what else the result
+depends on.
 """
-function opaque_closure_thunks_valid(cached::OpaqueClosureThunks, world::UInt)::Bool
-    world == cached.world || (cached.newer && cached.world < world) || return false
-    return code_instance_max_world(cached.validity) == typemax(UInt)
-end
+const OpaqueClosureResults = Dict{Tuple{Core.MethodInstance, Type}, OpaqueClosureResult}
 
 """
     OPAQUE_CLOSURE_THUNKS
@@ -425,26 +407,109 @@ instance and the rest of what `thunk` takes (see [`callee_thunk`](@ref)). An ord
 derivative is kept by the code the generated `runtime_thunk` returns for the callee's type
 (see [`LazyThunk`](@ref)), but the type of a closure does not say which method it runs.
 """
-const OPAQUE_CLOSURE_THUNKS = Dict{Tuple{Core.MethodInstance, Type}, OpaqueClosureThunks}()
-# Held for a dictionary operation only.
-const OPAQUE_CLOSURE_THUNKS_LOCK = Threads.SpinLock()
+const OPAQUE_CLOSURE_THUNKS = OpaqueClosureResults()
 
 """
-    cached_opaque_closure_thunks(key) -> Any
+    OPAQUE_CLOSURE_RETURN_TYPES
 
-What [`OPAQUE_CLOSURE_THUNKS`](@ref) keeps under `key`, if it holds for the world the
-caller runs in (see [`opaque_closure_thunks_valid`](@ref)), else `nothing`.
+The return types of the methods of opaque closures that Enzyme's run-time rules reached, by
+method instance and the type of the mode (see [`callee_primal_return_type`](@ref)). For an
+ordinary callee, the code the generated `primal_return_type` returns for its type keeps it.
 """
-function cached_opaque_closure_thunks(key::Tuple{Core.MethodInstance, Type})
-    lock(OPAQUE_CLOSURE_THUNKS_LOCK)
+const OPAQUE_CLOSURE_RETURN_TYPES = OpaqueClosureResults()
+
+# Guards both. Held for a dictionary operation only.
+const OPAQUE_CLOSURE_RESULTS_LOCK = Threads.SpinLock()
+
+"""
+    opaque_closure_result_valid(cached::OpaqueClosureResult, world::UInt) -> Bool
+
+Whether `cached` holds for a caller running in `world` (see [`OpaqueClosureResult`](@ref)).
+"""
+function opaque_closure_result_valid(cached::OpaqueClosureResult, world::UInt)::Bool
+    world == cached.world || (cached.newer && cached.world < world) || return false
+    return code_instance_max_world(cached.validity) == typemax(UInt)
+end
+
+"""
+    opaque_closure_result(results::OpaqueClosureResults, key) -> Any
+
+What `results` keeps under `key`, if it holds for the world the caller runs in (see
+[`opaque_closure_result_valid`](@ref)), else `nothing`.
+"""
+function opaque_closure_result(results::OpaqueClosureResults, key::Tuple{Core.MethodInstance, Type})
+    lock(OPAQUE_CLOSURE_RESULTS_LOCK)
     cached = try
-        get(OPAQUE_CLOSURE_THUNKS, key, nothing)
+        get(results, key, nothing)
     finally
-        unlock(OPAQUE_CLOSURE_THUNKS_LOCK)
+        unlock(OPAQUE_CLOSURE_RESULTS_LOCK)
     end
     cached === nothing && return nothing
-    opaque_closure_thunks_valid(cached, GPUCompiler.tls_world_age()) || return nothing
-    return cached.thunks
+    opaque_closure_result_valid(cached, GPUCompiler.tls_world_age()) || return nothing
+    return cached.value
+end
+
+"""
+    keep_opaque_closure_result!(results::OpaqueClosureResults, key, value, world, edges)
+
+Keep `value`, found in `world`, in `results` under `key` until one of `edges` is invalidated.
+Nothing is kept while a package image is written: thunks hold addresses that mean nothing to
+the process that loads it.
+"""
+function keep_opaque_closure_result!(
+        results::OpaqueClosureResults, key::Tuple{Core.MethodInstance, Type}, @nospecialize(value),
+        world::UInt, edges::Vector{Any},
+    )::Nothing
+    generating_output() && return nothing
+    validity = track_validity(edges)
+    # Already invalidated: find it again at the next call.
+    validity === nothing && return nothing
+    # Read after `validity` follows the edges: a definition from here on invalidates it.
+    newer = Base.get_world_counter() == world
+    lock(OPAQUE_CLOSURE_RESULTS_LOCK)
+    try
+        results[key] = OpaqueClosureResult(value, world, newer, validity)
+    finally
+        unlock(OPAQUE_CLOSURE_RESULTS_LOCK)
+    end
+    return nothing
+end
+
+function clear_opaque_closure_results!()::Nothing
+    lock(OPAQUE_CLOSURE_RESULTS_LOCK)
+    try
+        empty!(OPAQUE_CLOSURE_THUNKS)
+        empty!(OPAQUE_CLOSURE_RETURN_TYPES)
+    finally
+        unlock(OPAQUE_CLOSURE_RESULTS_LOCK)
+    end
+    return nothing
+end
+
+"""
+    callee_primal_return_type(mode, f, tt)
+
+The return type of `f(args...)` for arguments of the types `tt`, as Enzyme's run-time
+rules infer it for a callee they reach by dynamic dispatch: `Compiler.primal_return_type`
+for the type of `f`, and for an opaque closure, the return type of its own method (see
+[`opaque_closure_mi`](@ref)), inferred at the first call and kept for the next ones (see
+[`OPAQUE_CLOSURE_RETURN_TYPES`](@ref)).
+"""
+# `Core.Typeof`: a callee that is a type is dispatched on as `Type{T}`, not by its own type.
+@inline callee_primal_return_type(mode::Mode, f, ::Type{TT}) where {TT} = primal_return_type(mode, Core.Typeof(f), TT)
+
+@static if OPAQUE_CLOSURES_DIFFERENTIATED
+    function callee_primal_return_type(mode::Mode, f::Core.OpaqueClosure, ::Type{TT})::Type where {TT}
+        mi = opaque_closure_mi(f, TT)
+        key = (mi, typeof(mode))
+        kept = opaque_closure_result(OPAQUE_CLOSURE_RETURN_TYPES, key)
+        kept === nothing || return kept
+        world = GPUCompiler.tls_world_age()
+        rt = primal_return_type_world(mode, world, mi)
+        # The edge of the generated `primal_return_type` of an ordinary callee.
+        keep_opaque_closure_result!(OPAQUE_CLOSURE_RETURN_TYPES, key, rt, world, add_edge!(Any[], mi))
+        return rt
+    end
 end
 
 """
@@ -455,8 +520,7 @@ end
 `thunk` for the method instance `mi` of an opaque closure, kept in
 [`OPAQUE_CLOSURE_THUNKS`](@ref) under `key` until what it was compiled from changes: `mi`
 itself, the rules and declarations of inactivity (see [`add_rule_edges!`](@ref)), and the
-edges of the compilation. Nothing is kept while a package image is written, where the
-thunks hold addresses that mean nothing to the process that loads it.
+edges of the compilation.
 """
 @noinline function opaque_closure_thunks!(
         key::Tuple{Core.MethodInstance, Type},
@@ -489,18 +553,7 @@ thunks hold addresses that mean nothing to the process that loads it.
         deactivate(ctx)
         dispose(ts_ctx)
     end
-    generating_output() && return thunks
-    validity = track_validity(add_rule_edges!(edges, Mode))
-    # Already invalidated: compile again at the next call.
-    validity === nothing && return thunks
-    # Read after `validity` follows the edges: a definition from here on invalidates it.
-    newer = Base.get_world_counter() == world
-    lock(OPAQUE_CLOSURE_THUNKS_LOCK)
-    try
-        OPAQUE_CLOSURE_THUNKS[key] = OpaqueClosureThunks(thunks, world, newer, validity)
-    finally
-        unlock(OPAQUE_CLOSURE_THUNKS_LOCK)
-    end
+    keep_opaque_closure_result!(OPAQUE_CLOSURE_THUNKS, key, thunks, world, add_rule_edges!(edges, Mode))
     return thunks
 end
 
@@ -532,7 +585,7 @@ end
             abi::Type{ABI}, erriffuncwritten::Val, runtimeactivity::Val, strongzero::Val,
             atomicadd::Val = Val(nothing),
         ) where {FA, A, TT, ABI}
-        mi = opaque_closure_mi(f, Tuple{map(eltype, TT.parameters)...})
+        mi = opaque_closure_mi(f, primal_argument_types(tt))
         key = (
             mi,
             Tuple{
@@ -541,7 +594,7 @@ end
                 typeof(runtimeactivity), typeof(strongzero), typeof(atomicadd),
             },
         )
-        thunks = cached_opaque_closure_thunks(key)
+        thunks = opaque_closure_result(OPAQUE_CLOSURE_THUNKS, key)
         if thunks === nothing
             thunks = opaque_closure_thunks!(
                 key, mi, FA, A, TT, val_parameter(mode), val_parameter(width),
@@ -557,6 +610,10 @@ end
 end
 
 val_parameter(::Val{X}) where {X} = X
+
+# The types of the values of the annotated arguments `TT`, folded where `TT` is known:
+# `callee_thunk` needs them at every call of a closure.
+Base.@assume_effects :foldable primal_argument_types(::Type{TT}) where {TT <: Tuple} = Tuple{map(eltype, TT.parameters)...}
 
 """
     callee_runtime_thunk(f, fakeworld, fa, a, tt, mode, width, modifiedbetween, returnprimal,
