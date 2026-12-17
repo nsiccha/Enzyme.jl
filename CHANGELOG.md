@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through the Cholesky factorization of a dense complex matrix (`cholesky`,
+  `cholesky!` or `LAPACK.potrf!`) costs less. For `ComplexF64` matrices with 4 to 320 rows,
+  a gradient took 6.2 to 9.2 times as long as the function itself on one machine and 8.7 to
+  11.8 on another. It now takes 2.6 to 3.9 and 4.1 to 6.7 times as long (Julia 1.10, one
+  BLAS thread): 1.5 to 3.6 times faster, most for the largest matrices. The old rule multiplied by the whole factor
+  and solved with it twice, on new n×n matrices. The new rule reverses the factorization in
+  blocks of 16 columns (I. Murray, "Differentiation of the Cholesky decomposition",
+  arXiv:1602.07527) and allocates two 16×16 buffers. Gradients are the same up to rounding.
+  Real matrices are unaffected: libEnzyme has their rule.
+  Repair `blocked_complex_potrf_reverse`; the tests are in `test/potrf_blocked_reverse.jl`.
 - On Julia 1.10, Reverse no longer caches what earlier calls read when a later call fills a
   new array and factors blocks of it in place, as
   `LAPACK.potrf!('L', reshape(view(L, r), K, K))` does. libEnzyme proves that a call writes
