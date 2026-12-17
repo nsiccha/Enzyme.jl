@@ -401,11 +401,13 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
     # What a callee inherits from a caller with each setting
     inherited = ((nothing, nothing), (false, Inherited), (true, true))
     VecDup = Tuple{Duplicated{Vector{Float64}}}
+    # The atomic additions into shadows. Other atomics belong to the loop itself, and to what
+    # counts the reverse passes that a caller with plain accumulation waits for.
     function atomics(f, setting)
         ir = sprint() do io
             Enzyme.Compiler.enzyme_code_llvm(io, f, Active, VecDup; dump_module = true, AtomicAdd = setting)
         end
-        return count("atomicrmw", ir)
+        return count("atomicrmw fadd", ir)
     end
     function threaded_sumsq(x)
         out = zeros(4)
@@ -418,6 +420,7 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
     # A callee that inherits plain accumulation accumulates plainly. One that runs work in
     # parallel is compiled with the default instead of refused, as an explicit `false` is
     @test atomics(atomic_sumsq, Inherited) == 0
+    @test (atomics(threaded_sumsq, nothing) > 0) == multithreaded
     @test_throws Enzyme.Compiler.EnzymeAtomicAddError atomics(threaded_sumsq, false)
     @test atomics(threaded_sumsq, Inherited) == atomics(threaded_sumsq, nothing)
     # The variants a package image keeps for sessions with several threads: the default made
