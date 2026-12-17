@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse no longer loses the derivative of an array entry that is read behind
+  a branch, as in `p = 2 .* u; a = i > 0 ? p[i] : 0.0`, when a BLAS call or a call dispatched
+  at run time follows. The gradient came out as zero, or as arbitrary values after a garbage
+  collection, without an error. Split mode was affected, and ordinary Reverse where the read
+  sits in a function that is not inlined. libEnzyme kept the address of the array's shadow on
+  the tape because such a call might resize the array, although the reverse pass allocates
+  that shadow anew; it now uses the new one. The defect came with
+  `array_grow_callee_shadow_address`. Repair `reverse_only_array_shadows`; the tests are in
+  `test/reverse_only_array_shadows.jl` and in libEnzyme's
+  `test/Enzyme/ReverseMode/julia_array_reverse_only_shadow.ll`.
 - On Julia 1.10, Reverse no longer caches what earlier calls read when a later call fills a
   new array and factors blocks of it in place, as
   `LAPACK.potrf!('L', reshape(view(L, r), K, K))` does. libEnzyme proves that a call writes
