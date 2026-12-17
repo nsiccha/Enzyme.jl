@@ -92,8 +92,47 @@ function cpu_name()
     return llvm_compatible_cpu_name(name)
 end
 
+"""
+    with_absent_features(features, host)
+
+The feature string `features`, followed by `-name` for each feature that `host` lists as
+absent and `features` does not name.
+
+They come last, so that LLVM does not switch them on again for a feature that implies them.
+"""
+function with_absent_features(features::String, host::String)::String
+    named = Set{SubString{String}}()
+    for feature in eachsplit(features, ','; keepempty = false)
+        push!(named, SubString(feature, 2))
+    end
+    io = IOBuffer()
+    print(io, features)
+    for feature in eachsplit(host, ','; keepempty = false)
+        startswith(feature, '-') || continue
+        SubString(feature, 2) in named && continue
+        position(io) == 0 || print(io, ',')
+        print(io, feature)
+    end
+    return String(take!(io))
+end
+
+"""
+    cpu_features()
+
+The features of the CPU this process runs on, as a feature string for a target machine whose
+CPU is [`cpu_name`](@ref): `+name` for each one it has, then `-name` for each one it lacks.
+
+LLVM switches on every feature the CPU's name implies unless the string switches it off. A
+virtual machine can hide a feature of the CPU it reports, such as AVX-512, and code that used
+it there would stop with an illegal instruction. `jl_get_cpu_features` names the absent
+features only before Julia 1.13 (JuliaLang/julia#59080), so they are taken from LLVM.
+"""
 function cpu_features()
-    return ccall(:jl_get_cpu_features, String, ())
+    features = ccall(:jl_get_cpu_features, String, ())
+    # The reason Julia stopped: on RISC-V, LLVM refuses to switch off the parts of an
+    # extension that is on (`+v` with `-zve64x`).
+    Sys.ARCH === :riscv64 && return features
+    return with_absent_features(features, LLVM.host_cpu_features())
 end
 
 # Define EnzymeTarget

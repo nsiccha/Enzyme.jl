@@ -1,0 +1,2 @@
+summary = "Julia 1.13 and later: Enzyme's target machine switches off the features the CPU's name implies and the machine does not offer, such as AVX-512 that a virtual machine hides; a derivative compiled while a package image was written used them, and stopped with an illegal instruction"
+tests = ["test/cpu_features.jl"]
