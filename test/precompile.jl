@@ -1111,7 +1111,12 @@ end
         load = "using EnzymeRetainedInvalidator"
 
         @testset "the package does invalidate the compiler" begin
-            check = PRECOMPILED_SPECIALIZATIONS * "print(precompiled_specializations(Enzyme.Compiler.compile_and_publish))"
+            # `enzyme!` differentiates every function, and the package invalidates it on Julia
+            # 1.10, 1.12 and 1.13 with GPUCompiler 2.29 and 2.30. `compile_and_publish`, which calls
+            # GPUCompiler, does not count: since GPUCompiler 2.30 runs its compiler through
+            # `invoke_in_world`, its callers no longer depend on what it calls, so on 1.10 and 1.13
+            # the package leaves them valid.
+            check = PRECOMPILED_SPECIALIZATIONS * "print(precompiled_specializations(Enzyme.Compiler.enzyme!))"
             ok, fields = run_child(load_path, "using Enzyme\n" * check)
             @test ok
             @test parse(Int, only(fields)) > 0
