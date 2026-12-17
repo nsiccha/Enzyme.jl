@@ -1,0 +1,2 @@
+summary = "Reverse on Julia 1.10 compiles a function that passes a vector literal with zeros to a function that may grow it, rather than crashing in llvm::Instruction::insertBefore, and a memset in a Julia address space keeps the declaration for the type of its length"
+tests = ["test/addrspace_memset.jl"]

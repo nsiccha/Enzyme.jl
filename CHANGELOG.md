@@ -27,6 +27,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   pointer the derivative loads, the walk still decides. Values and gradients do not change.
   `Enzyme.has_dogfood_repair(:inline_record_reads)` reports this repair; the test is in
   `test/inline_const_reads.jl`.
+- On Julia 1.10, Reverse no longer crashes with a segmentation fault in
+  `llvm::Instruction::insertBefore` while it compiles a function that creates a vector
+  with zeros in it, such as `[1.0, 0.0, 0.0]`, and passes it to a function that may grow
+  it. Since `array_grow_callee_shadow_address` the reverse pass finds the vector's shadow
+  through a saved plain pointer, and zeroes it with a `memset` through a pointer in one of
+  Julia's address spaces that is cast from the saved one. Julia's
+  `PropagateJuliaAddrspaces` pass, which Enzyme runs before and after differentiation,
+  makes such a `memset` use the plain pointer, but inserted the bitcast that needs without
+  saying where. On Julia 1.10 through 1.13 the same pass also made the `memset` call the
+  declaration for a length of type `i8` whatever the type of its length, which is invalid
+  LLVM IR. Enzyme now runs the pass between two small ones that avoid the crash and
+  restore the declaration. `Enzyme.has_dogfood_repair(:addrspace_memset_lifting)` reports
+  this repair; the test is in `test/addrspace_memset.jl`.
 - Reverse no longer allocates Julia memory on every gradient for a loop whose trip count is
   known only once it ends, such as a `while` loop, where its body keeps Julia references for the
   reverse sweep (the tape of a call, for example). Such a loop keeps them in a cache that doubles
