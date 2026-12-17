@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through a call that returns a Union whose members are all stored unboxed, such
+  as Base's sum over a generator (`_foldl_impl` returns `Union{Base._InitialValue,
+  Float64}`) or a `@noinline` function returning `Union{Nothing, Float64}`, raised
+  `EnzymeRuntimeActivityError` ("Mismatched activity for: ... select ...") since libEnzyme
+  build `3f8006c8`. Such a call returns a null box pointer beside its type index on every
+  path, and `constant_return_fields` proved that null box constant; the caller's select
+  between box and buffer then met an active buffer with a constant pointer, which has no
+  shadow. libEnzyme now proves constant only returned fields that hold no pointer; the
+  integer and floating-point fields that repair targets are still proven constant.
+  libEnzyme build `4656d068` is `d1ba3a87` plus this repair. Registered Enzyme 0.13.224
+  gives the correct gradient. `Enzyme.has_dogfood_repair(:union_return_null_box)` reports
+  it; the tests are in `test/union_return_null_box.jl`.
 - On Julia 1.10, Reverse no longer crashes with a segmentation fault in
   `llvm::Instruction::insertBefore` while it compiles a function that creates a vector
   with zeros in it, such as `[1.0, 0.0, 0.0]`, and passes it to a function that may grow
