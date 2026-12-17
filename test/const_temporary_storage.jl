@@ -156,6 +156,16 @@ end
 
 lower_solve(x, F, y) = sum(abs2, F.L \ (y .- x))
 
+# A destination that a copy may grow, then solved in place. Julia 1.13's triangular
+# `ldiv!(Y, A, B)` copies `B` into `Y` with `copy!`, which grows `Y` when it is shorter
+# (snag ran-test-rules-i-583cd7ff). Growing moves the elements to new memory and reads
+# none of them back, so a `Const` destination that nothing differentiated reads is only
+# written.
+solve_into!(Y, A, B) = (LinearAlgebra.LAPACK.trtrs!('U', 'N', 'N', A, copy!(Y, B)); nothing)
+triangular_into!(Y, M, B) = (ldiv!(Y, UpperTriangular(M), B); nothing)
+# The copy read back into the result.
+copied_and_read(y, b) = (copy!(y, b); sum(abs2, y))
+
 filled(x) = (b = BufferedSum(); b(0.3, x); b)
 filled(f, x) = (b = BufferedSum(); f(b, 0.3, x); b)
 workspace(A, x) = (w = Workspace(A, Ref{Union{Nothing, Vector{Float64}}}(nothing)); multiplied(w, 0.3, x); w)
@@ -273,6 +283,27 @@ workspace(A, x) = (w = Workspace(A, Ref{Union{Nothing, Vector{Float64}}}(nothing
     @testset "A buffer refreshed from Const data keeps differentiating" begin
         @test autodiff(Reverse, refreshed, Active, Const(filled(x)), Active(u), Const(x))[1][2] ≈ sum(abs2, x)
         @test autodiff(Forward, refreshed, Const(filled(x)), Duplicated(u, 1.0), Const(x))[1] ≈ sum(abs2, x)
+    end
+
+    @testset "A destination that a copy may grow and only the primal reads keeps differentiating" begin
+        A = [2.0 0.5 0.1; 0.0 1.0 0.3; 0.0 0.0 3.0]
+        b = [0.1, 0.3, 0.7]
+        solution = UpperTriangular(A) \ b
+        # A destination of length 2 grows to 3 in the call.
+        for (f, n) in ((solve_into!, 3), (solve_into!, 2), (triangular_into!, 3))
+            db = zero(b)
+            autodiff(Reverse, f, Const, Const(zeros(n)), Const(copy(A)), Duplicated(copy(b), db))
+            @test db == zero(b)
+            y = zeros(n)
+            autodiff(Forward, f, Const, Const(y), Const(copy(A)), Duplicated(copy(b), ones(3)))
+            @test y ≈ solution
+        end
+        # Read back into the result, the destination needs derivative storage.
+        @test_throws StorageError autodiff(Reverse, copied_and_read, Active, Const(zeros(3)), Duplicated(copy(b), zero(b)))
+        @test_throws StorageError autodiff(Forward, copied_and_read, Const(zeros(3)), Duplicated(copy(b), ones(3)))
+        db = zero(b)
+        autodiff(Reverse, copied_and_read, Active, Duplicated(zeros(3), zeros(3)), Duplicated(copy(b), db))
+        @test db ≈ 2 .* b
     end
 
     @testset "A read-only factorization stays Const" begin
