@@ -1154,10 +1154,10 @@ end
 end
 
 # A rule whose augmented primal has a constant result. From an image on Julia 1.13 its
-# `CodeInstance` already has the constant-return entry point, and codegen emits nothing for it,
-# so a session that has to compile through it stops at an assertion in GPUCompiler. This happens
-# with or without a derivative kept in the image, which is used in place of compiling when it can
-# be (Enzyme todo `0wovnyy`).
+# `CodeInstance` already has the constant-return entry point, and a session that had to compile
+# a derivative through it used to stop at an assertion in GPUCompiler (Enzyme todo `0wovnyy`).
+# Each session reports how many derivatives it compiled and how many it linked from the image,
+# so that the one meant to compile cannot pass by linking the derivative the image keeps.
 const RETAINED_CONST_RULE = """
 module EnzymeRetainedConstRule
 using Enzyme
@@ -1180,24 +1180,21 @@ end
     precompile_test_harness() do load_path
         write(joinpath(load_path, "EnzymeRetainedConstRule.jl"), RETAINED_CONST_RULE)
         call = """
-        print(join(EnzymeRetainedConstRule.gradient_of(EnzymeRetainedConstRule.through_rule, [1.0, 2.0, 3.0]), " "))
+        g = EnzymeRetainedConstRule.gradient_of(EnzymeRetainedConstRule.through_rule, [1.0, 2.0, 3.0])
+        stats = Enzyme.Compiler.retained_derivative_stats()
+        print(stats.compiled, " ", stats.materialized, " ", join(g, " "))
         """
-        # Linked from the image, where that is supported.
+        # Linked from the image where that is supported, and compiled in the session otherwise.
+        linked = Enzyme.Compiler.retention_supported() ? 1 : 0
         ok, fields = run_child(load_path, "using Enzyme, EnzymeRetainedConstRule\n" * call)
-        if Enzyme.Compiler.retention_supported() || VERSION.minor != 13
-            @test ok
-            ok && @test parse.(Float64, fields) == [4.0, 4.0, 4.0]
-        end
+        @test ok
+        ok && @test parse.(Int, fields[1:2]) == [1 - linked, linked]
+        ok && @test parse.(Float64, fields[3:end]) == [4.0, 4.0, 4.0]
         # Compiled in the session, as it is when the derivative cannot be used.
-        out = IOBuffer()
-        code = "using Enzyme, EnzymeRetainedConstRule\nEnzyme.API.strictAliasing!(false)\n" * call
-        cmd = child_command(load_path, CHILD_PREAMBLE * code)
-        compiled = success(pipeline(cmd; stdout = out, stderr = devnull))
-        if VERSION.minor == 13
-            @test_broken compiled
-        else
-            @test compiled
-        end
+        ok, fields = run_child(load_path, "using Enzyme, EnzymeRetainedConstRule\nEnzyme.API.strictAliasing!(false)\n" * call)
+        @test ok
+        ok && @test parse.(Int, fields[1:2]) == [1, 0]
+        ok && @test parse.(Float64, fields[3:end]) == [4.0, 4.0, 4.0]
     end
 end
 
