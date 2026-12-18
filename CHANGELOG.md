@@ -7,6 +7,27 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through a call that inference splits over methods returning different types of
+  number, such as one returning `Float64` and one `Float32`, no longer raises
+  `IllegalTypeAnalysisException`. Julia returns such a `Union{Float32, Float64}` unboxed:
+  both members go through one payload slot, which each path writes and reads as its own
+  type, and libEnzyme's type analysis, which does not tell the paths apart, found a `float`
+  and a `double` in the same place. On Julia 1.13, which inlines the call, GVN also rereads
+  the slot as a `Float64` right after the `Float32` path stores into it; that load is now
+  read one member at a time, as `simplify_conditioned_selects!` already does for other
+  numbers. On Julia 1.10 to 1.12 the slot is the call's return buffer, which the callee
+  writes and its callers read. Enzyme now gives each member its own offset in it: in the
+  function that returns the union, in each caller's stack slot and in Enzyme's own copies.
+  An access belongs to the member that the returned type index guards it with or selects
+  its value for. Where Julia 1.10 falls back to dynamic dispatch and returns the result
+  boxed, the function first copies a member's box into that member's offset, behind a test
+  of the box's type, which libEnzyme types apart since repair `boxed_union_layouts`. Where
+  Julia 1.10 copies a `Float16` member into the slot through a stack slot of its own, which
+  LLVM reads back as a `float` to keep its low 16 bits, the copy now uses the stored value.
+  Where members of one size, such as `Float64` and `Int64`, share one store that LLVM
+  merged, it is split back into one store per member. Repair `split_union_float_returns`; the test is
+  `test/split_union_float_returns.jl`, which also covers three float members and a
+  `Union{Float64, Int64}`.
 - Static Reverse of C or C++ through the clang or `opt` plugin stopped with
   `Illegal updateAnalysis` in more programs of the kind `guarded_induction_offsets` repaired: a
   loop that reads an element only past its first iteration, in an array stored behind a header

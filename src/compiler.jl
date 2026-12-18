@@ -3902,6 +3902,7 @@ const DumpPostWrap = Ref(false)
 include("compiler/narrow_tuple_fields.jl")
 include("compiler/fold_type_tests.jl")
 include("compiler/conditioned_selects.jl")
+include("compiler/union_payload_slots.jl")
 include("compiler/constant_fields.jl")
 include("compiler/shared_callees.jl")
 include("compiler/empty_array_types.jl")
@@ -3959,6 +3960,9 @@ function enzyme!(
     end
     fold_type_tests!(mod, enzyme_ctx)
     simplify_conditioned_selects!(mod)
+    # Each member of an unboxed union returned through a payload slot gets its own place in
+    # it (repair `split_union_float_returns`).
+    split_union_payload_slots!(mod, enzyme_ctx)
     narrow_tuple_fields!(mod, enzyme_ctx)
     relax_empty_array_types!(mod, enzyme_ctx)
     if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)

@@ -1,0 +1,2 @@
+summary = "Reverse through a call that inference splits over methods returning different number types, such as Float64 and Float32, no longer raises IllegalTypeAnalysisException: each member of the unboxed union gets its own offset in the payload slot, and on Julia 1.13 the slot is read one member at a time"
+tests = ["test/split_union_float_returns.jl"]
