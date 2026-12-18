@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.13 a Reverse derivative that sums over the columns of a matrix of more than 16 rows
+  shares the derivative of `Base.mapreduce_impl` again (repair `shared_callee_derivatives`),
+  instead of differentiating it with each caller. Since `shared_callee_declared_types`, the
+  types Julia declares for the arguments of that function, which calls itself, gave its
+  augmented forward pass a tape of a type only its own module knows, and such a derivative is
+  never shared. Gradients were right, but each caller compiled its own copy, and
+  `test/shared_callee_derivatives.jl` failed its reuse check for `sc_column_sum` there, which
+  ended the file before its later test sets ran. A callee in that case is now made once more
+  without the declared types, as before that repair, and kept only if libEnzyme types all of
+  its code. `Enzyme.has_dogfood_repair(:shared_callee_self_tape)` reports this repair; the
+  test is in `test/shared_callee_derivatives.jl`.
 - A custom rule whose `augmented_primal` returns a union of tapes of which some are
   objects, such as `(2.0, UInt64(1))` on one branch and `[3.0]` on another, no longer gives a
   wrong gradient. Enzyme passed the tape to the reverse rule as the isbits member alone,
