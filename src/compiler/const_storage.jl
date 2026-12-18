@@ -243,8 +243,9 @@ data, an object it refers to); a `StoragePath` says which.
 - A load of floating-point data is recorded in `reads`. So is every use this
   walk cannot follow, since the code behind it may read what the pointer reaches:
   a copy out of the object, a call into code without a body, a pointer that is
-  stored, and an address that may become a pointer again (`never_pointer_again`).
-  The reads that are certain are recorded in `loads` too.
+  stored other than back into the field it was loaded from (`stored_back`), and an
+  address that may become a pointer again (`never_pointer_again`). The reads that
+  are certain are recorded in `loads` too.
 - A callee with a body is summarized once per parameter (`summaries`), without
   activity: its stores count when the call has another operand that is active.
   What it stores then need not depend on that operand, so this may count a store
@@ -252,6 +253,14 @@ data, an object it refers to); a `StoragePath` says which.
 - A call without a body counts as a read, unless it is a BLAS or LAPACK routine
   libEnzyme knows (`blas_operands`): that reads its inputs, and stores into an
   output when another operand is active.
+- Moving a block to new memory is no read (`relocates_block!`): a copy of the
+  block a field points to, from where it points, into memory whose pointer the
+  function then stores into that field. Every value stays in the object at the
+  place it was, so the copy loses no derivative; a read of the moved values reads
+  the object and is recorded where it happens. This is how a Julia 1.13 vector
+  grows (`resize!`, `push!`, `append!`, `copy!` to another length), and so are
+  Julia 1.10's runtime calls that grow or shrink a vector at its end
+  (`ARRAY_RELOCATIONS`).
 
 Code on a path that ends in `unreachable` (a bounds error) is ignored. What any
 other call without a body writes is not seen, and neither is a store through a
@@ -269,6 +278,10 @@ function storage_use(
     returned = nothing
     dead = guaranteed_unreachable(fn)
     todo = LLVM.Value[]
+    # Copies out of the start of a block, and pointers into the object stored
+    # somewhere, decided once every pointer is known.
+    moves = Tuple{StoragePath, LLVM.Instruction}[]
+    stored_pointers = Tuple{StoragePath, LLVM.Instruction}[]
     for root in roots
         reach!(paths, todo, root, StoragePath(Int[], 0, false))
     end
@@ -330,7 +343,8 @@ function storage_use(
                             continue
                         end
                     end
-                    record_access!(use.reads, below(path), user)
+                    # Decided once every pointer is known (`stored_back`).
+                    push!(stored_pointers, (path, user))
                 elseif holds_float(stored.value_type) &&
                         (gutils === nothing || !is_constant_value(gutils, stored))
                     record_access!(use.stores, path, user)
@@ -344,13 +358,134 @@ function storage_use(
                 # 1.12's bounds check of a `MemoryRef`) reads nothing.
                 never_pointer_again(user, Set{LLVM.Value}()) || record_access!(use.reads, below(path), user)
             elseif isa(user, LLVM.CallInst)
-                call_storage_use!(use, paths, todo, user, cur, path, gutils, summaries)
+                call_storage_use!(use, moves, paths, todo, user, cur, path, gutils, summaries)
             else
                 record_access!(use.reads, below(path), user)
             end
         end
     end
+    relocating = Set{LLVM.Instruction}()
+    for (at, move) in moves
+        relocates_block!(relocating, move, at, paths, dead) && continue
+        record_access!(use.reads, below(at), move)
+        record_access!(use.loads, whole_block(at), move)
+    end
+    for (at, store) in stored_pointers
+        (store in relocating || stored_back(store, at, paths)) && continue
+        record_access!(use.reads, below(at), store)
+    end
     return StorageUse(use.stores, use.reads, use.loads, returned)
+end
+
+# Whether `store` puts a pointer that points to `at` back into the field it was
+# loaded from. Loading that field again gives the pointer at the same place, so the
+# walk does not lose it.
+function stored_back(store::LLVM.Instruction, at::StoragePath, paths::Dict{LLVM.Value, StoragePath})::Bool
+    (at.deep || at.offset != 0 || isempty(at.fields)) && return false
+    into = get(paths, store.operands[2], nothing)
+    into === nothing && return false
+    return same_path(into, StoragePath(at.fields[1:(end - 1)], last(at.fields), false))
+end
+
+# Julia 1.10's runtime calls that grow or shrink a vector at its end, or move it to
+# memory of another size. They move the elements to the new memory at the same
+# index and read them for nothing else.
+const ARRAY_RELOCATIONS = (
+    "jl_array_grow_end", "ijl_array_grow_end", "jl_array_del_end", "ijl_array_del_end",
+    "jl_array_sizehint", "ijl_array_sizehint",
+)
+
+# `val` and the casts of the value it is a cast of.
+function cast_equivalents(@nospecialize(val::LLVM.Value))::Vector{LLVM.Value}
+    while isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst)
+        val = val.operands[1]
+    end
+    found = LLVM.Value[val]
+    i = 1
+    while i <= length(found)
+        for u in found[i].uses
+            user = u.user
+            if (isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)) && !(user in found)
+                push!(found, user)
+            end
+        end
+        i += 1
+    end
+    return found
+end
+
+# Whether every use of `val`, an address, only compares it or computes an offset.
+function only_compared(@nospecialize(val::LLVM.Value), dead::Set{LLVM.BasicBlock})::Bool
+    for u in val.uses
+        user = u.user
+        isa(user, LLVM.Instruction) || return false
+        user.parent in dead && continue
+        if isa(user, LLVM.ICmpInst)
+            continue
+        elseif isa(user, LLVM.PtrToIntInst)
+            never_pointer_again(user, Set{LLVM.Value}()) || return false
+        elseif isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
+            user.operands[1] == val || return false
+            only_compared(user, dead) || return false
+        else
+            return false
+        end
+    end
+    return true
+end
+
+"""
+    relocates_block!(relocating, move, at, paths, dead)::Bool
+
+Whether `move`, a `memcpy` or `memmove` out of the object starting at `at`, moves
+the block a field of the object points to: `at` is where that field points (offset
+0 in the block it loads), and the function stores the copy's destination into the
+same field. The destination is used for nothing else but comparisons, so the moved
+values are reached only through the field, at the place they had. A Julia 1.13
+vector grows this way (`_growend_internal!`): its data pointer is loaded from the
+vector, the elements are copied to the new memory, and the pointer to the new memory
+is stored where the old one was. Julia 1.11 and 1.12 do this in a closure that
+receives the vector and its data pointer in separate arguments; a summary follows one
+argument, so there the copy still counts as a read. The stores of the destination
+are added to `relocating`: the pointer they store is the moved block, not one the
+walk loses.
+"""
+function relocates_block!(
+        relocating::Set{LLVM.Instruction},
+        move::LLVM.Instruction,
+        at::StoragePath,
+        paths::Dict{LLVM.Value, StoragePath},
+        dead::Set{LLVM.BasicBlock},
+    )::Bool
+    (at.deep || at.offset != 0 || isempty(at.fields) || last(at.fields) == ANY_OFFSET) && return false
+    field = StoragePath(at.fields[1:(end - 1)], last(at.fields), false)
+    stores = LLVM.Instruction[]
+    for dest in cast_equivalents(move.operands[1])
+        for u in dest.uses
+            user = u.user
+            isa(user, LLVM.Instruction) || return false
+            (user.parent in dead || user == move) && continue
+            if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
+                # Itself one of the destination's casts.
+                continue
+            elseif isa(user, LLVM.StoreInst) && user.operands[1] == dest
+                into = get(paths, user.operands[2], nothing)
+                (into !== nothing && same_path(into, field)) || return false
+                push!(stores, user)
+            elseif isa(user, LLVM.ICmpInst)
+                continue
+            elseif isa(user, LLVM.PtrToIntInst)
+                never_pointer_again(user, Set{LLVM.Value}()) || return false
+            elseif isa(user, LLVM.GetElementPtrInst) && user.operands[1] == dest
+                only_compared(user, dead) || return false
+            else
+                return false
+            end
+        end
+    end
+    isempty(stores) && return false
+    union!(relocating, stores)
+    return true
 end
 
 # Record that `val` points to `path`, and walk it (again) if that is news.
@@ -372,6 +507,7 @@ end
 # points to `path` (see `storage_use`).
 function call_storage_use!(
         use::StorageUse,
+        moves::Vector{Tuple{StoragePath, LLVM.Instruction}},
         paths::Dict{LLVM.Value, StoragePath},
         todo::Vector{LLVM.Value},
         user::LLVM.CallInst,
@@ -387,13 +523,23 @@ function call_storage_use!(
             record_access!(use.stores, whole_block(path), user)
         end
         if user.operands[2] == cur
-            record_access!(use.reads, below(path), user)
-            record_access!(use.loads, whole_block(path), user)
+            if user.operands[1] != cur && !path.deep && path.offset == 0 && !isempty(path.fields)
+                # Possibly the move of the block to new memory (`relocates_block!`).
+                push!(moves, (path, user))
+            else
+                record_access!(use.reads, below(path), user)
+                record_access!(use.loads, whole_block(path), user)
+            end
         end
         return nothing
     end
     # A `memset` stores constant bytes, which carry no derivative.
     (startswith(nm, "llvm.memset.") || is_storage_neutral_call(nm)) && return nothing
+    # Julia 1.10 grows a vector at its end in the runtime: it moves the elements, and
+    # a read of them afterwards reads the vector.
+    if nm in ARRAY_RELOCATIONS && !isempty(user.arguments) && first(user.arguments) == cur
+        return nothing
+    end
     if nm == "julia.gc_loaded" || nm == "julia.pointer_from_objref"
         reach!(paths, todo, user, path)
         return nothing

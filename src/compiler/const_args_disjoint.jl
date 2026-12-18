@@ -765,7 +765,17 @@ end
 # specialized only on the annotation types. Give both the same bounded list of ranges.
 # Each bit selects a Const range to compare on this call. The plan never stores an
 # address from a previous call.
+#
+# An argument that must be covered in full may take this many visits to its fields, and all
+# such arguments of a call share them.
 const INLINE_READ_MAX_FIELDS = 64
+# A `Const` argument compared under a plan has visits of its own, and running out of them only
+# ends its list: a field that is not listed costs a call nothing, and the plan is refused if it
+# reads there. A prepared kernel holds the arrays it reads beside the record of how it was
+# built, which has many times more fields than `INLINE_READ_MAX_FIELDS`.
+const INLINE_READ_MAX_PLANNED_FIELDS = 4096
+# One bit of the mask per `Const` range.
+const INLINE_READ_MAX_RANGES = 8 * sizeof(UInt64)
 
 # The bytes of a mutable object itself, as `walk_value!` adds them, even where its fields are unset.
 @inline function object_range(x)
@@ -810,7 +820,7 @@ end
 # with its own bytes and what its fields hold now, since a scratch slot can be rebound between
 # calls, and the offsets are not used.
 function inline_read_leaves!(leaves, ex, @nospecialize(T), offset, budget, planned, records)
-    (budget[] -= 1) < 0 && return false
+    (budget[] -= 1) < 0 && return planned
     if plain_array_type(T) && plain_memory(T)
         push!(leaves, InlineReadLeaf(offset, :(plain_range($ex)), nothing))
     elseif planned && inline_read_record(T)
@@ -843,7 +853,8 @@ end
 
 # The ranges to compare for arguments of these annotation types, or `nothing` if the walk has to
 # decide. They depend on the types alone, so the code generated for a call and the mask computed
-# for a plan agree on which bit selects which `Const` range.
+# for a plan agree on which bit selects which `Const` range. Under a plan the `Const` ranges
+# past the limit are cut off, in field order, and `spans` may reach past those that are left.
 function inline_read_layout(@nospecialize(types), all_fields, records)
     consts = InlineReadLeaf[]
     others = InlineReadLeaf[]
@@ -854,17 +865,25 @@ function inline_read_layout(@nospecialize(types), all_fields, records)
         leaves = A <: Const ? consts : others
         start = length(leaves) + 1
         planned = !all_fields && A <: Const
-        inline_read_leaves!(leaves, ex, eltype(A), 0, budget, planned, records) || return nothing
+        visits = planned ? Ref(INLINE_READ_MAX_PLANNED_FIELDS) : budget
+        inline_read_leaves!(leaves, ex, eltype(A), 0, visits, planned, records) || return nothing
         push!(spans, start:length(leaves))
     end
-    # The preliminary check duplicates comparisons in the overlap case.
-    limit = all_fields ? 8 : PLAIN_DISJOINT_INLINE_PAIRS
-    length(consts) * length(others) <= limit || return nothing
+    if all_fields
+        # The preliminary check duplicates comparisons in the overlap case.
+        length(consts) * length(others) <= 8 || return nothing
+    else
+        room = min(INLINE_READ_MAX_RANGES, PLAIN_DISJOINT_INLINE_PAIRS ÷ max(length(others), 1))
+        if length(consts) > room
+            records && return nothing
+            resize!(consts, room)
+        end
+    end
     return (; consts, others, spans)
 end
 
-# Mutable objects of a `Const` argument that the plan may not read at all must not push the
-# comparisons past the limit: leave them out then, and walk if the plan does read one.
+# Mutable objects of a `Const` argument that the plan may not read at all must not take the
+# place of its arrays: leave them out past the limit, and walk if the plan does read one.
 function inline_read_layout(@nospecialize(types), all_fields)
     layout = inline_read_layout(types, all_fields, true)
     (layout === nothing && !all_fields) || return layout
@@ -883,14 +902,15 @@ end
 
 function inline_read_leaf_at(leaves, span, offset::Int)
     for j in span
+        j <= length(leaves) || break
         leaves[j].offset == offset && return j
     end
     return nothing
 end
 
 # The `Const` ranges of `layout` that a plan reads, one bit each, or `nothing` if the plan reads
-# something they do not cover: through a raw pointer or an abstract field, or through the fields
-# of a mutable object.
+# something they do not cover: through a raw pointer or an abstract field, through the fields of
+# a mutable object, or through a field past the limits above.
 function inline_read_mask(@nospecialize(types), nodes, layout)
     mask = UInt64(0)
     for (i, A) in enumerate(types)
@@ -908,7 +928,7 @@ function inline_read_mask(@nospecialize(types), nodes, layout)
                 mask |= UInt64(1) << (j - 1)
             end
         else
-            length(span) == 1 || return nothing
+            length(span) == 1 && only(span) <= length(layout.consts) || return nothing
             inline_read_covers(layout.consts[only(span)], node) || return nothing
             mask |= UInt64(1) << (only(span) - 1)
         end

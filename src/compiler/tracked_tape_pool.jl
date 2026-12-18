@@ -1772,7 +1772,10 @@ function use_tracked_tapes!(mod::LLVM.Module)::Bool
         @dispose builder = LLVM.IRBuilder() begin
             for (call, tapes, maybe_null) in lowered
                 for tape in tapes
-                    tape_from_pool(tape) && !(tape in taken) || continue
+                    # A cache that several releases give back, such as the first cache of a loop
+                    # that grows it, is taken at the first of them and erased below: ask
+                    # `taken` before looking at the cache, which is freed memory once taken.
+                    !(tape in taken) && tape_from_pool(tape) || continue
                     push!(taken, tape)
                     LLVM.position!(builder, LLVM.before(tape))
                     new = LLVM.call!(builder, take_ty, take, LLVM.Value[tape.arguments[3]])

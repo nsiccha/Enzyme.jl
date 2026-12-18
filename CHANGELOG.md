@@ -51,6 +51,50 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the limit over time, since a task's caches are taken on one thread and given back on
   another. `Enzyme.has_dogfood_repair(:full_tape_pool_return)` reports this repair; the tests
   are in `test/tape_pool.jl` and `test/tracked_tape_pool.jl`.
+- A Reverse compile no longer reads freed memory when several releases give back one cache
+  of Julia references, as they do the first cache of a loop of unknown trip count: where the
+  loop outgrows it and again at the end. The pool's lowering (`use_tracked_tapes!`) took such
+  a cache at the first of these releases and erased it, and at the next one looked at the
+  erased cache before it asked whether it had already taken it. On macOS that read found a
+  null operand and the compile stopped with `UndefRefError` in `tape_allocation`; on Linux
+  it went unnoticed. The lowering now asks first. Repair `repeated_tape_releases`; the test is
+  in `test/tracked_tape_pool.jl`.
+- On Julia 1.10, Reverse no longer loses the derivative of an array entry that is read behind
+  a branch, as in `p = 2 .* u; a = i > 0 ? p[i] : 0.0`, when a BLAS call or a call dispatched
+  at run time follows. The gradient came out as zero, or as arbitrary values after a garbage
+  collection, without an error. Split mode was affected, and ordinary Reverse where the read
+  sits in a function that is not inlined. libEnzyme kept the address of the array's shadow on
+  the tape because such a call might resize the array, although the reverse pass allocates
+  that shadow anew; it now uses the new one. The defect came with
+  `array_grow_callee_shadow_address`. Repair `reverse_only_array_shadows`; the tests are in
+  `test/reverse_only_array_shadows.jl` and in libEnzyme's
+  `test/Enzyme/ReverseMode/julia_array_reverse_only_shadow.ll`.
+- A repeated Reverse gradient whose cache grows with `realloc` no longer adds a block to the
+  pool of native caches on every call. libEnzyme grows the cache of a loop whose trip count
+  is known only once it ends, such as a `while` loop that stops at a value it reads, with
+  `realloc`. That call went to the C library, so the cache's first block, which came from
+  the pool, was gone, and the grown block went to the pool when the derivative freed it, at
+  a size the next gradient never asked for, since its cache started small again. The pool
+  gained that block on every gradient until it held its limit (1 GiB by default): 262,144
+  bytes per gradient for a loop of 30,000 steps. Near the limit a gradient could then hang
+  (repair `full_tape_pool_return`). The `realloc` now takes the larger block from the pool
+  and gives the smaller one back, so the pool keeps one block of each size the cache passes
+  through, about twice its final size, and the next gradient takes them all back. For that
+  loop the pool holds 11 blocks (524,032 bytes) from the first gradient on. Gradients and
+  their speed do not change. `Enzyme.has_dogfood_repair(:tape_pool_realloc)` reports this
+  repair; the tests are in `test/tape_pool.jl`.
+
+- Combined Reverse no longer walks a `Const` callable before every call because the callable
+  carries many fields that the derivative never reads. The direct comparison of byte ranges
+  gave up after 64 fields of all arguments together, read or not. A prepared kernel keeps
+  the few arrays it reads beside the record of how it was built (505 fields in the reported
+  regression), so each of its gradients paid for the walk, more than for the derivative.
+  Fields of a `Const` argument no longer count against that limit. The check lists the
+  arrays they hold, up to 64 or 256 comparisons, and compares those the derivative reads;
+  a read of anything past them still takes the walk. The other arguments, which are compared
+  in full, keep the limit of 64 fields. Values and gradients do not change.
+  `Enzyme.has_dogfood_repair(:inline_unread_fields)` reports this repair; the test is in
+  `test/inline_const_reads.jl`.
 - Combined Reverse checks two more kinds of small calls for overlapping storage without
   walking their objects. One passes its scratch arrays in a mutable struct; until now only
   a `Ref` holding one array was compared directly. Each call compares the struct's own
@@ -81,6 +125,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   arXiv:1602.07527) and allocates two 16×16 buffers. Gradients are the same up to rounding.
   Real matrices are unaffected: libEnzyme has their rule.
   Repair `blocked_complex_potrf_reverse`; the tests are in `test/potrf_blocked_reverse.jl`.
+
+- A `Const` vector that a function only writes values derived from an active input into
+  no longer raises `EnzymeRuntimeActivityError` ("Constant data is used as temporary
+  storage for differentiated values") because the function may grow it. On Julia 1.13 the
+  triangular `ldiv!(Y, A, B)` copies `B` into `Y` with `copy!`, which grows `Y` when it is
+  shorter, so Reverse and Forward with a `Const` `Y` and an active `B` raised, while Julia
+  1.10 and 1.12 gave the zero derivative such a `Y` has. Growing a vector (`resize!`,
+  `push!`, `append!`, `copy!` to another length) copies its elements to new memory and
+  stores the new pointer where the old one was. The check counted that copy as a read of
+  the stored values; it is a move that keeps every value in the vector at its index, and a
+  read of the vector afterwards is still seen. Julia 1.10's runtime calls that grow or
+  shrink a vector at its end count the same way. A `Const` vector that is filled and read
+  back still raises. Julia 1.11 and 1.12 grow a vector in a closure that receives the
+  vector and its data pointer in separate arguments, which the check does not relate:
+  there a `Const` vector that the function may grow still raises, as before (their
+  triangular `ldiv!` copies with `copyto!` and does not grow). This refines repair
+  `const_storage_error`; the tests are in `test/const_temporary_storage.jl`.
+
 - On Julia 1.10, Reverse no longer caches what earlier calls read when a later call fills a
   new array and factors blocks of it in place, as
   `LAPACK.potrf!('L', reshape(view(L, r), K, K))` does. libEnzyme proves that a call writes

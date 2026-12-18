@@ -147,14 +147,22 @@ end
 # pointers on every call (48 bytes per malloc/free pair).
 const TPE_MALLOC = Ref(C_NULL)
 const TPE_FREE = Ref(C_NULL)
+const TPE_REALLOC = Ref(C_NULL)
 
 tpe_pair(n::Csize_t) = ccall(TPE_FREE[], Cvoid, (Ptr{Cvoid},), ccall(TPE_MALLOC[], Ptr{Cvoid}, (Csize_t,), n))
 
-function tpe_pair_bytes(n::Csize_t)
+# A block of `n` bytes that `realloc` grows to `2n`, then frees.
+function tpe_grown(n::Csize_t)
+    p = ccall(TPE_MALLOC[], Ptr{Cvoid}, (Csize_t,), n)
+    p = ccall(TPE_REALLOC[], Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t), p, 2n)
+    return ccall(TPE_FREE[], Cvoid, (Ptr{Cvoid},), p)
+end
+
+function tpe_pair_bytes(n::Csize_t, pair::F = tpe_pair) where {F}
     for _ in 1:3
-        tpe_pair(n)
+        pair(n)
     end
-    return @allocated tpe_pair(n)
+    return @allocated pair(n)
 end
 
 @testset "The pool's entry points in the JIT allocate nothing" begin
@@ -163,6 +171,7 @@ end
     else
         TPE_MALLOC[] = pointer(TP.JIT.lookup("enzyme_tape_pool_malloc"))
         TPE_FREE[] = pointer(TP.JIT.lookup("enzyme_tape_pool_free"))
+        TPE_REALLOC[] = pointer(TP.JIT.lookup("enzyme_tape_pool_realloc"))
         previous = TP.tape_pool_limit!(0)
         TP.tape_pool_limit!(64 << 20)
         try
@@ -171,6 +180,58 @@ end
             @test TP.tape_pool_stats().blocks == 1
             @test tpe_pair_bytes(Csize_t(4096)) == 0
             @test TP.tape_pool_stats().blocks == 2
+            # The grown block and the one it grew from both come back.
+            @test tpe_pair_bytes(Csize_t(4096), tpe_grown) == 0
+            @test TP.tape_pool_stats().blocks == 3
+        finally
+            TP.tape_pool_limit!(previous)
+        end
+    end
+end
+
+# A cache of a loop whose trip count is known only once it ends grows with `realloc` (repair
+# `tape_pool_realloc`): the larger block comes from the pool, and the smaller one goes back.
+tpa_fill!(p::Ptr{Cvoid}, n) = (foreach(i -> unsafe_store!(Ptr{UInt8}(p), i % UInt8, i), 1:n); p)
+tpa_holds(p::Ptr{Cvoid}, n) = all(i -> unsafe_load(Ptr{UInt8}(p), i) == i % UInt8, 1:n)
+
+@testset "realloc takes a larger block from the pool and gives the smaller one back" begin
+    if !TP.tape_pool_supported()
+        @test_skip TP.tape_pool_supported()
+    else
+        previous = TP.tape_pool_limit!(0)
+        TP.tape_pool_limit!(64 << 20)
+        try
+            # From no block, a new one, as `malloc` would give.
+            p = TP.tape_pool_realloc(C_NULL, Csize_t(100))
+            held = Int(TP.tape_block_size(p))
+            @test held >= 100
+            tpa_fill!(p, held)
+            # A block that holds the size already stays.
+            @test TP.tape_pool_realloc(p, Csize_t(held)) == p
+            @test TP.tape_pool_stats().blocks == 0
+            # A larger one holds what the block held, and the block goes to the pool.
+            q = TP.tape_pool_realloc(p, Csize_t(5000))
+            @test q != p
+            @test tpa_holds(q, held)
+            @test TP.tape_pool_stats().blocks == 1
+            TP.tape_pool_free(q)
+            @test TP.tape_pool_stats().blocks == 2
+            # The next cache starts with the small block, and grows into the larger one.
+            @test TP.tape_pool_malloc(Csize_t(100)) == p
+            @test TP.tape_pool_realloc(p, Csize_t(5000)) == q
+            @test TP.tape_pool_stats().blocks == 1
+            # Into a shared block and back to the pool.
+            tpa_fill!(q, 5000)
+            r = TP.tape_pool_realloc(q, Csize_t(20 << 20))
+            @test tpa_holds(r, 5000)
+            TP.tape_pool_free(r)
+            @test TP.tape_pool_stats().blocks == 3
+            # Turned off, the C library's `realloc`.
+            TP.tape_pool_limit!(0)
+            s = TP.tape_pool_realloc(tpa_fill!(TP.tape_pool_malloc(Csize_t(64)), 64), Csize_t(1 << 16))
+            @test tpa_holds(s, 64)
+            TP.tape_pool_free(s)
+            @test TP.tape_pool_stats() == (; blocks = 0, bytes = 0, limit = 0)
         finally
             TP.tape_pool_limit!(previous)
         end
@@ -367,6 +428,55 @@ end
         if TP.tape_pool_supported() && n > 1
             held = [shard.count for shard in TP.tape_pool.shards]
             @test count(>(0), held) >= min(n, length(held))
+        end
+    finally
+        TP.tape_pool_limit!(previous)
+    end
+end
+
+# A loop that stops at a value it reads: its trip count is known only once it ends, so the
+# cache of `s`, which the reverse sweep needs from every iteration, grows with `realloc` while
+# it runs (repair `tape_pool_realloc`). Before the repair, its first block was gone and the
+# grown one came back to the pool at a size that no request asks for: one block more on every
+# gradient, until the pool held its limit (snag `tape-pool-keeps-3730f09f`).
+function tpg_grow(x)
+    s = 0.0
+    i = 1
+    @inbounds while i <= length(x) && x[i] > -1.0e300
+        s = sin(s) + x[i]
+        i += 1
+    end
+    return s
+end
+
+function tpg_gradient!(dx, x)
+    fill!(dx, 0.0)
+    autodiff(Reverse, tpg_grow, Active, Duplicated(x, dx))
+    return dx
+end
+
+@testset "A cache that grows with realloc goes back to the pool" begin
+    x = collect(range(0.1, 1.0; length = 30_000))
+    dx = zero(x)
+    previous = TP.tape_pool_limit!(0)
+    try
+        expected = copy(tpg_gradient!(dx, x))
+        if TP.tape_pool_supported()
+            TP.tape_pool_limit!(1 << 30)
+            tpg_gradient!(dx, x)
+            before = TP.tape_pool_stats()
+            @test before.blocks > 0
+            for _ in 1:5
+                @test reinterpret(UInt64, tpg_gradient!(dx, x)) == reinterpret(UInt64, expected)
+            end
+            @test TP.tape_pool_stats() == before
+            # The report names the pooled call as the `realloc` it replaces.
+            report = Enzyme.derivative_report() do
+                tpg_gradient!(dx, x)
+            end
+            callees = [f.callee for d in report.derivatives if d.findings !== nothing for f in d.findings]
+            @test "realloc" in callees
+            @test !any(c -> occursin("enzyme_tape", c), callees)
         end
     finally
         TP.tape_pool_limit!(previous)
