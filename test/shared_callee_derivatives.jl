@@ -318,6 +318,9 @@ sc_roots_shadow_plain(x) = sc_totals(x, Val(:plain))
 # `sum(W; dims = 1)` over columns of more than 16 rows calls `Base.mapreduce_impl`, which is
 # declared `@noinline`, for each column. With `W` a reshaped view, every derivative of such a
 # sum after the first failed in the same way on Julia 1.12 and 1.13.0.
+# `Base.mapreduce_impl` calls itself. On Julia 1.13 the types declared for its arguments give
+# its augmented forward pass a tape of a type of its own, so it is shared only through the
+# second attempt without them (`try_define_shared_callee!`, repair `shared_callee_self_tape`).
 sc_matrix(x) = reshape(view(x, 1:48), 24, 2)
 @thrice sc_column_sum(x) = sum(sc_matrix(x); dims = 1)[2]
 @thrice sc_column_sum_vec(x) = vec(sum(sc_matrix(x); dims = 1))[2] * x[1]

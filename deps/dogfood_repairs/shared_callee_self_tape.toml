@@ -1,0 +1,2 @@
+summary = "A @noinline callee that calls itself, whose declared argument types give its augmented forward pass a tape of a type only its own module knows (Base.mapreduce_impl on Julia 1.13), is made again without those types, so its Reverse derivative is shared again instead of differentiated with each caller, as before shared_callee_declared_types"
+tests = ["test/shared_callee_derivatives.jl"]

@@ -129,3 +129,91 @@ end
     @test late.total >= 3
     @test late.tagged > 0
 end
+
+# A plain-Julia program that this fold made wrong on a host that does not unroll
+# the loops above. It merges a sorted copy of each input into two buffers that it
+# swaps after every input, and sorts an input only when it is not sorted already.
+# With registered Enzyme.jl 0.13.225 and stock `Enzyme_jll` 0.0.318 (0.0.312 too),
+# Julia 1.10.12 on a host LLVM names `generic`, static Reverse returned a zero
+# gradient for an unsorted input, without an error; runtime activity was right
+# (Enzyme snag `enzyme-jl-revers-8d9f08c6`). Under registered Enzyme.jl, libEnzyme
+# `1d733454` gives zero and `7eda089c`, which adds `overwritten_branch_cache`, the
+# right gradient.
+#
+# Enzyme.jl hides the defect from a library without the repair as well: on LLVM
+# 15 through 23 `strip_nonpointer_load_invariant_groups!` takes the group off the
+# cache's loads before every GVN (repair `gvn_erased_invariant_group_load`), and
+# with that pass switched off the stock library returned zero again. So here the
+# check fails only when both are missing.
+function merge_sorted!(rv, a, b)
+    i, j = 1, 1
+    for k in 1:(length(a) + length(b))
+        if j > length(b) || (i <= length(a) && !isless(b[j], a[i]))
+            rv[k] = a[i]
+            i += 1
+        else
+            rv[k] = b[j]
+            j += 1
+        end
+    end
+    return rv
+end
+
+function combine2(a1, a2)
+    total = length(a1) + length(a2)
+    sorted, scratch = Vector{Float64}(undef, total), Vector{Float64}(undef, total)
+    n = 0
+    for a in (a1, a2)
+        b = issorted(a) ? a : sort(a)
+        merge_sorted!(scratch, view(sorted, 1:n), b)
+        n += length(b)
+        sorted, scratch = scratch, sorted
+    end
+    return sorted
+end
+
+function combine_va(args::Vararg{Any, N}) where {N}
+    total = sum(length, args; init = 0)
+    sorted, scratch = Vector{Float64}(undef, total), Vector{Float64}(undef, total)
+    n = 0
+    for a in args
+        b = issorted(a) ? a : sort(a)
+        merge_sorted!(scratch, view(sorted, 1:n), b)
+        n += length(b)
+        sorted, scratch = scratch, sorted
+    end
+    return view(sorted, 1:n)
+end
+
+function unique_adjacent(x)
+    rv = eltype(x)[]
+    for v in x
+        (isempty(rv) || v != last(rv)) && push!(rv, v)
+    end
+    return rv
+end
+
+# The shape the snag was met in: the sorted union of a constant and the input.
+@noinline combine_unique(args...) = unique_adjacent(combine_va(args...))
+
+sumsq_combine_after(x) = sum(abs2, combine2(x, [0.5]))
+sumsq_combine_before(x) = sum(abs2, combine2([0.5], x))
+sumsq_combine_twice(x) = sum(abs2, combine2(x, 2 .* x))
+sumsq_combine_unique(x) = sum(abs2, combine_unique([0.5], x))
+
+@testset "A merge of sorted copies into swapped buffers" begin
+    # No entry equals 0.5 or twice another: `unique_adjacent` keeps one of two
+    # equal values, and the sum jumps there.
+    x = [0.7, 1.5, -0.25]
+    cases = (
+        (sumsq_combine_after, 2), (sumsq_combine_before, 2),
+        # No constant input: not a question of mixed activity.
+        (sumsq_combine_twice, 10),
+        (sumsq_combine_unique, 2),
+    )
+    for (f, scale) in cases
+        @test Enzyme.gradient(Reverse, f, x)[1] ≈ scale .* x
+        # Sorted already: the input itself flows into the merge, not a copy.
+        @test Enzyme.gradient(Reverse, f, sort(x))[1] ≈ scale .* sort(x)
+    end
+end

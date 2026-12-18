@@ -42,6 +42,37 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   operations that cannot trap, as well as casts, for the arm a select picks. Repair
   `split_union_float_returns`; the test is `test/split_union_float_returns.jl`, which also
   covers three float members and a `Union{Float64, Int64}`.
+- On Julia 1.10, Reverse of a `@simd ivdep` loop that uses a value from outside the loop, such
+  as the bias in `y[i, j] = tanh_fast(x[i, j] + b[j])`, vectorizes. The reverse loop sums into
+  the adjoint of `b[j]`. LLVM could not vectorize that sum, because nothing told it that `@simd`
+  lets the sum be reordered, and because it read `b[j]`, and updated its shadow, in every
+  iteration. The loop stayed scalar, where the zero tests of the repair `select_strong_zero`, one
+  per product of a guarded expression such as `tanh_fast`, made it about three times as slow as
+  with registered Enzyme. Lux layers run such a loop for every bias, in place, with `x` and `y`
+  two arrays over one buffer. Enzyme now reads `b[j]` once before an `ivdep` loop, and tells
+  libEnzyme which loops `@simd` marked. libEnzyme declares the reverse of an `ivdep` loop
+  parallel when each iteration reads its own elements, so that LLVM no longer runs it scalar
+  behind a check that the adjoints of `x` and `y` do not overlap. The zero tests are unchanged. A
+  loop without `@simd` keeps the order of its sums and stays scalar. From Julia 1.11 on, the
+  reverse loop reads the data pointer of an argument's shadow from the shadow array in every
+  iteration, so it still stays scalar there.
+  Repair `simd_loop_adjoint_sums`; the tests are in `test/simd_loop_adjoint_sums.jl` and
+  libEnzyme's `test/Enzyme/ReverseMode/adjoint-simd-loop-sum.ll` and
+  `test/Enzyme/ReverseMode/parallel-loop-reverse.ll`.
+
+  libEnzyme build `f281abbb` is `1760b5a2` plus this repair.
+
+- On Julia 1.13 a Reverse derivative that sums over the columns of a matrix of more than 16 rows
+  shares the derivative of `Base.mapreduce_impl` again (repair `shared_callee_derivatives`),
+  instead of differentiating it with each caller. Since `shared_callee_declared_types`, the
+  types Julia declares for the arguments of that function, which calls itself, gave its
+  augmented forward pass a tape of a type only its own module knows, and such a derivative is
+  never shared. Gradients were right, but each caller compiled its own copy, and
+  `test/shared_callee_derivatives.jl` failed its reuse check for `sc_column_sum` there, which
+  ended the file before its later test sets ran. A callee in that case is now made once more
+  without the declared types, as before that repair, and kept only if libEnzyme types all of
+  its code. `Enzyme.has_dogfood_repair(:shared_callee_self_tape)` reports this repair; the
+  test is in `test/shared_callee_derivatives.jl`.
 - Static Reverse of C or C++ through the clang or `opt` plugin stopped with
   `Illegal updateAnalysis` in more programs of the kind `guarded_induction_offsets` repaired: a
   loop that reads an element only past its first iteration, in an array stored behind a header
@@ -209,11 +240,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   stores the new pointer where the old one was. The check counted that copy as a read of
   the stored values; it is a move that keeps every value in the vector at its index, and a
   read of the vector afterwards is still seen. Julia 1.10's runtime calls that grow or
-  shrink a vector at its end count the same way. A `Const` vector that is filled and read
-  back still raises. Julia 1.11 and 1.12 grow a vector in a closure that receives the
-  vector and its data pointer in separate arguments, which the check does not relate:
-  there a `Const` vector that the function may grow still raises, as before (their
-  triangular `ldiv!` copies with `copyto!` and does not grow). This refines repair
+  shrink a vector at its end count the same way. Julia 1.11 and 1.12 grow a vector in a
+  closure that gets the vector and its data pointer in the copy of its captures that the
+  caller puts on the stack (and on 1.12 the vector again in an array of the objects they
+  refer to). The check now follows a pointer into the object through such a stack slot,
+  and summarizes a callee that receives one with everything the slot holds, so there too
+  growing is no read (their triangular `ldiv!` copies with `copyto!` and does not grow).
+  A `Const` vector that is filled and read back still raises. This refines repair
   `const_storage_error`; the tests are in `test/const_temporary_storage.jl`.
 
 - On Julia 1.10, Reverse no longer caches what earlier calls read when a later call fills a
