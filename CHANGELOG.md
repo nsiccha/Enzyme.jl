@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- An error raised inside libEnzyme while it makes the shared Reverse derivative of a
+  `@noinline` callee no longer aborts the process. For example, an
+  `IllegalTypeAnalysisException` in a callee of that callee used to abort with libEnzyme's
+  assertion `AssertingReplacingVH::deleted()`: the Julia exception jumps over libEnzyme's
+  cleanup, so its value handles stay on the functions it was making, and erasing those
+  functions in order to differentiate the callee with its caller deleted values that still
+  had handles. Now those functions stay in the module, and the error fails the compilation
+  as it would without shared derivatives. Nothing is cached, so the next attempt fails the
+  same way. Errors raised by the shared-callee code after libEnzyme has returned still
+  decline the shared derivative as before. Repair `shared_callee_unwound_errors`, with a
+  regression in `test/shared_callee_derivatives.jl`.
 - Reverse through a call that inference splits over methods returning different types of
   number, such as one returning `Float64` and one `Float32`, no longer raises
   `IllegalTypeAnalysisException`. Julia returns such a `Union{Float32, Float64}` unboxed:

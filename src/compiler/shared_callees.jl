@@ -110,6 +110,17 @@ end
 
 Base.showerror(io::IO, err::SharedCalleeDeclined) = print(io, "no shared derivative: ", err.reason)
 
+# What was thrown inside libEnzyme while it made a shared derivative: by `julia_error` or by
+# a rule it called. The throw jumped over libEnzyme's own cleanup, which leaves its value
+# handles on the functions the attempt added; deleting one of them aborts the process. The
+# functions stay, and the error goes on to fail the compilation, as it would with no shared
+# derivative (`try_define_shared_callee!`, `shared_callee_use`).
+struct SharedCalleeUnwound <: Exception
+    err::Any
+end
+
+Base.showerror(io::IO, err::SharedCalleeUnwound) = showerror(io, err.err)
+
 """
     SharedCalleeKey
 
@@ -783,45 +794,51 @@ function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_c
     existed = (false, false, false)
     uses_arena = false
     local adjointf
-    LLVM.@dispose logic = Logic() begin
-        TA = TypeAnalysis(logic)
-        typeInfo = FnTypeInfo(ret_typeInfo, args_typeInfo, args_known_values)
-        if key.split
-            augmented = API.EnzymeCreateAugmentedPrimalForCaller(
-                logic, fn, key.retType, args_activity, TA, key.returnUsed,
-                key.shadowReturnUsed, typeInfo, key.subsequent_calls_may_write,
-                key.overwritten_args, key.nowrite_shadows, key.runtimeActivity, key.strongZero,
-                width, key.atomicAdd, key.callerProvidesStorage,
-            )
-            if API.EnzymeExtractUnderlyingTapeTypeFromAugmentation(augmented) != C_NULL
-                throw(SharedCalleeDeclined("it calls itself, and its tape has a type only its own module knows"))
-            end
-            augmented_primalf = LLVM.Function(API.EnzymeExtractFunctionFromAugmentation(augmented))
-            tape = API.EnzymeExtractTapeTypeFromAugmentation(augmented)
-            data = zeros(Int64, 3)
-            found = zeros(UInt8, 3)
-            API.EnzymeExtractReturnInfo(augmented, data, found)
-            returns = (data[1], data[2], data[3])
-            existed = (found[1] != 0, found[2] != 0, found[3] != 0)
-            uses_arena = API.EnzymeAugmentationUsesCallerTapeArena(augmented)
-            adjointf = LLVM.Function(
-                API.EnzymeCreatePrimalAndGradientForCaller(
-                    logic, fn, key.retType, args_activity, TA, false, false,
-                    API.DEM_ReverseModeGradient, key.runtimeActivity, key.strongZero, width,
-                    key.freeMemory, tape, typeInfo, key.subsequent_calls_may_write,
-                    key.overwritten_args, augmented, key.atomicAdd,
-                ),
-            )
-        else
-            adjointf = LLVM.Function(
-                API.EnzymeCreatePrimalAndGradientForCaller(
+    try
+        LLVM.@dispose logic = Logic() begin
+            TA = TypeAnalysis(logic)
+            typeInfo = FnTypeInfo(ret_typeInfo, args_typeInfo, args_known_values)
+            if key.split
+                augmented = API.EnzymeCreateAugmentedPrimalForCaller(
                     logic, fn, key.retType, args_activity, TA, key.returnUsed,
-                    key.shadowReturnUsed, API.DEM_ReverseModeCombined, key.runtimeActivity,
-                    key.strongZero, width, key.freeMemory, C_NULL, typeInfo,
-                    key.subsequent_calls_may_write, key.overwritten_args, C_NULL, key.atomicAdd,
-                ),
-            )
+                    key.shadowReturnUsed, typeInfo, key.subsequent_calls_may_write,
+                    key.overwritten_args, key.nowrite_shadows, key.runtimeActivity, key.strongZero,
+                    width, key.atomicAdd, key.callerProvidesStorage,
+                )
+                if API.EnzymeExtractUnderlyingTapeTypeFromAugmentation(augmented) != C_NULL
+                    throw(SharedCalleeDeclined("it calls itself, and its tape has a type only its own module knows"))
+                end
+                augmented_primalf = LLVM.Function(API.EnzymeExtractFunctionFromAugmentation(augmented))
+                tape = API.EnzymeExtractTapeTypeFromAugmentation(augmented)
+                data = zeros(Int64, 3)
+                found = zeros(UInt8, 3)
+                API.EnzymeExtractReturnInfo(augmented, data, found)
+                returns = (data[1], data[2], data[3])
+                existed = (found[1] != 0, found[2] != 0, found[3] != 0)
+                uses_arena = API.EnzymeAugmentationUsesCallerTapeArena(augmented)
+                adjointf = LLVM.Function(
+                    API.EnzymeCreatePrimalAndGradientForCaller(
+                        logic, fn, key.retType, args_activity, TA, false, false,
+                        API.DEM_ReverseModeGradient, key.runtimeActivity, key.strongZero, width,
+                        key.freeMemory, tape, typeInfo, key.subsequent_calls_may_write,
+                        key.overwritten_args, augmented, key.atomicAdd,
+                    ),
+                )
+            else
+                adjointf = LLVM.Function(
+                    API.EnzymeCreatePrimalAndGradientForCaller(
+                        logic, fn, key.retType, args_activity, TA, key.returnUsed,
+                        key.shadowReturnUsed, API.DEM_ReverseModeCombined, key.runtimeActivity,
+                        key.strongZero, width, key.freeMemory, C_NULL, typeInfo,
+                        key.subsequent_calls_may_write, key.overwritten_args, C_NULL, key.atomicAdd,
+                    ),
+                )
+            end
         end
+    catch err
+        # Our own refusal comes after libEnzyme has returned, and its functions can go.
+        err isa SharedCalleeDeclined && rethrow()
+        throw(SharedCalleeUnwound(err))
     end
     # What libEnzyme could not type here gave the derivative a throw (`julia_error`); its
     # caller's analysis may type it.
@@ -862,9 +879,10 @@ function functions_after(mod::LLVM.Module, last::LLVM.API.LLVMValueRef)::Vector{
     return added
 end
 
-# What an attempt to differentiate a callee left in the module when it failed half way: the
-# functions it added, which nothing outside of them calls. The compilation goes on, and
-# differentiates the callee with its caller.
+# What an attempt to differentiate a callee left in the module when it was declined after
+# libEnzyme returned: the functions it added, which nothing outside of them calls. The
+# compilation goes on, and differentiates the callee with its caller. After a throw inside
+# libEnzyme they stay (`SharedCalleeUnwound`).
 function erase_functions_after!(mod::LLVM.Module, last::LLVM.API.LLVMValueRef)::Nothing
     added = functions_after(mod, last)
     for f in added
@@ -883,10 +901,11 @@ function try_define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzy
     push!(enzyme_ctx.shared_in_progress, key)
     try
         return define_shared_callee!(fn, key, enzyme_ctx)
-    catch
+    catch err
         # What it could not type is erased with it, and counts for no derivative around it.
         enzyme_ctx.shared_untyped = untyped
-        erase_functions_after!(mod, last)
+        # What libEnzyme was making when a throw left it keeps its handles (`SharedCalleeUnwound`).
+        err isa SharedCalleeUnwound || erase_functions_after!(mod, last)
         rethrow()
     finally
         pop!(enzyme_ctx.shared_in_progress)
@@ -1158,6 +1177,9 @@ function shared_callee_use(fn::LLVM.Function, key::SharedCalleeKey, enzyme_ctx::
         try
             try_define_shared_callee!(fn, key, enzyme_ctx)
         catch err
+            # Differentiated with its caller, the callee would be compiled in a module that still
+            # holds what libEnzyme left: the error fails this compilation, and is not cached.
+            err isa SharedCalleeUnwound && throw(err.err)
             err isa InterruptException && rethrow()
             reason = if err isa SharedCalleeDeclined
                 err.reason

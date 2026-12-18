@@ -443,6 +443,36 @@ sc_ruled_c(x) = sc_calls_ruled(x[2], x[3]) * x[1]
     @test reverse_gradient(sc_ruled_c, x) ≈ [x[2]^2 * x[3], 100 * x[3] * x[1], x[2]^2 * x[1], 0.0]
 end
 
+# A read of a Float64 array as Float32 has no legal type. In a callee of a shared callee, type
+# analysis fails inside libEnzyme while it is making the derivative of the shared callee, and
+# the throw leaves libEnzyme's value handles on what it was making. The error fails the
+# compilation, as it does without shared derivatives, and the process goes on; erasing what
+# libEnzyme was making aborted it (`AssertingReplacingVH`, todo 1h62pb9). Nothing is cached:
+# the next attempt fails the same way.
+@noinline function sc_pun_read(v::Vector{Float64})
+    s = unsafe_load(Ptr{Float32}(pointer(v)))
+    return Float64(s) + v[1] * v[1]
+end
+@noinline sc_over_pun_read(v) = sc_pun_read(v) * v[1]
+sc_calls_pun_read(v) = sc_over_pun_read(v) + 1.0
+
+@noinline sc_after_failure(v) = v[1]^2 * v[2]
+sc_calls_after_failure(v) = sc_after_failure(v) + v[2]
+
+@testset "a type analysis that fails inside a shared derivative: $(strict ? "strict" : "fallback")" for strict in (true, false)
+    SC.SharedCalleeStrict[] = strict
+    try
+        declined = ndeclined()
+        @test_throws SC.IllegalTypeAnalysisException Enzyme.autodiff(
+            Reverse, sc_calls_pun_read, Active, Duplicated([3.0], [0.0])
+        )
+        @test ndeclined() == declined
+    finally
+        SC.SharedCalleeStrict[] = true
+    end
+    @test reverse_gradient(sc_calls_after_failure, [3.0, 2.0]) ≈ [12.0, 10.0]
+end
+
 # ---------------------------------------------------------------------------------------------
 # A shared derivative follows the code it was compiled from.
 
