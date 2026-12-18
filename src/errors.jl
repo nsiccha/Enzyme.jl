@@ -2542,6 +2542,15 @@ function julia_error(
         throw(IllegalTypeAnalysisException(msg, mi, world, sval, irstr(), bt))
     elseif errtype == API.ET_NoType
         @assert B != C_NULL
+        # A derivative made for every caller of a callee to share is analyzed without what any
+        # caller knows (`define_shared_callee!`), which can type what the callee alone does not.
+        # The error below makes a derivative that throws whenever it runs: counted, it makes
+        # `define_shared_callee!` decline the shared derivative once libEnzyme is done, and the
+        # callee is differentiated with its caller. Thrown from here, the exception would leave
+        # libEnzyme's handles on the functions it is making.
+        if enzyme_ctx !== nothing && !isempty(enzyme_ctx.shared_in_progress)
+            enzyme_ctx.shared_untyped += 1
+        end
         B = IRBuilder(B)
 
         data = API.EnzymeTypeAnalyzerRef(data)

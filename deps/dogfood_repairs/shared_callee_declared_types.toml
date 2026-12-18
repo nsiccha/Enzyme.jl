@@ -1,0 +1,2 @@
+summary = "The shared Reverse derivative of a @noinline callee is analyzed with the types Julia declares for its arguments and return, so a scalar argument merged with an element of an array (`i > 0 ? p[i] : f`) no longer makes every caller's derivative throw EnzymeNoTypeError; a shared derivative whose code still has a value of no type is declined, and the callee is differentiated with its caller"
+tests = ["test/shared_callee_derivatives.jl"]
