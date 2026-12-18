@@ -1,0 +1,2 @@
+summary = "Reverse accumulates atomically by default whenever the default and the interactive thread pool together have more than one thread, as Julia 1.12 and later have without thread flags, so a task beside its caller no longer loses updates"
+tests = ["test/thread_pools.jl", "test/precompile.jl"]

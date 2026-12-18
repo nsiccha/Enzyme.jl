@@ -110,13 +110,19 @@ end
 
 Base.showerror(io::IO, err::SharedCalleeDeclined) = print(io, "no shared derivative: ", err.reason)
 
+# The declared types of a callee that calls itself gave its augmented forward pass a tape of
+# a type only its own module knows (`define_shared_callee!`). Without them, the same callee
+# can get a tape a shared derivative carries, so `try_define_shared_callee!` makes it again.
+struct SelfTapeWithDeclaredTypes <: Exception end
+
 """
     SharedCalleeKey
 
 Everything the code of a shared derivative depends on: the callee, the form (`split`: an
 augmented forward pass with its reverse pass, otherwise one combined function), what
-libEnzyme asked for at the call, the type of the callee in the caller's module, the caller's
-`set_atomic_add` setting, the options of this process (`retention_conditions`), and whether
+libEnzyme asked for at the call, the type of the callee in the caller's module, the
+`set_atomic_add` setting the caller hands on to what it reaches through dynamic dispatch
+(`shared_callee_setting`), the options of this process (`retention_conditions`), and whether
 the caller's module carries `enzyme_const_args_disjoint` (`constArgsDisjoint`): there
 libEnzyme may take a later write of differentiable data in the callee not to overwrite what
 it read through a `Const` argument, which is right only for calls `autodiff` checked (see
@@ -748,7 +754,7 @@ function declared_typetree(attrs, ctx)::TypeTree
 end
 
 """
-    define_shared_callee!(fn, key, enzyme_ctx)
+    define_shared_callee!(fn, key, enzyme_ctx, declared)
 
 Differentiate `fn`, the code of a callee in the module of the compilation in progress, in the
 form and with the settings libEnzyme asked for at a call (`key`), for every derivative that
@@ -761,8 +767,15 @@ logic that differentiates the caller would fit them to what it knows of this cal
 reads those attributes only where the function is called, so the type information passed
 here has to carry them: a scalar argument without one has no type in the callee, and a
 `phi` of it with a loaded value cannot be typed (`EnzymeNoTypeError`).
+
+With `declared = false` it is told nothing of them, as before those types were passed. That
+is the second attempt for a callee that calls itself (`SelfTapeWithDeclaredTypes`): with the
+declared types, libEnzyme can take the call to itself for the function it is making and give
+it a tape of a type of its own, which no shared derivative carries, while without them it
+makes the call a function of its own and the tape a plain one. On Julia 1.13 that is so for
+`Base.mapreduce_impl`, which a sum over the columns of a matrix of more than 16 rows calls.
 """
-function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_ctx::EnzymeContext)::SharedCalleeUse
+function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_ctx::EnzymeContext, declared::Bool)::SharedCalleeUse
     mod = LLVM.parent(fn)
     nparams = length(LLVM.parameters(fn))
     nparams == length(key.constant_args) || throw(SharedCalleeDeclined("libEnzyme asked for another number of arguments than it has"))
@@ -770,9 +783,9 @@ function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_c
     parameter_attributes = LLVM.parameter_attributes(fn)
     args_typeInfo = Vector{TypeTree}(undef, nparams)
     for i in 1:nparams
-        args_typeInfo[i] = declared_typetree(parameter_attributes[i], ctx)
+        args_typeInfo[i] = declared ? declared_typetree(parameter_attributes[i], ctx) : TypeTree()
     end
-    ret_typeInfo = declared_typetree(LLVM.return_attributes(fn), ctx)
+    ret_typeInfo = declared ? declared_typetree(LLVM.return_attributes(fn), ctx) : TypeTree()
     untyped = enzyme_ctx.shared_untyped
     args_known_values = API.IntList[API.IntList() for _ in 1:nparams]
     args_activity = key.constant_args
@@ -793,6 +806,7 @@ function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_c
                 width, key.atomicAdd, key.callerProvidesStorage,
             )
             if API.EnzymeExtractUnderlyingTapeTypeFromAugmentation(augmented) != C_NULL
+                declared && throw(SelfTapeWithDeclaredTypes())
                 throw(SharedCalleeDeclined("it calls itself, and its tape has a type only its own module knows"))
             end
             augmented_primalf = LLVM.Function(API.EnzymeExtractFunctionFromAugmentation(augmented))
@@ -875,18 +889,31 @@ function erase_functions_after!(mod::LLVM.Module, last::LLVM.API.LLVMValueRef)::
     return nothing
 end
 
+# Differentiate `fn` for every caller to share, first with the types declared for its
+# arguments and then, for a callee whose call to itself those types give a tape no shared
+# derivative carries, without them (`define_shared_callee!`). The second attempt is kept only
+# where libEnzyme types all of its code, as the first.
 function try_define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_ctx::EnzymeContext)::SharedCalleeUse
     mod = LLVM.parent(fn)
     last = LLVM.API.LLVMGetLastFunction(mod)
     untyped = enzyme_ctx.shared_untyped
     push!(enzyme_ctx.shared_in_progress, key)
-    try
-        return define_shared_callee!(fn, key, enzyme_ctx)
-    catch
-        # What it could not type is erased with it, and counts for no derivative around it.
-        enzyme_ctx.shared_untyped = untyped
-        erase_functions_after!(mod, last)
-        rethrow()
+    return try
+        try
+            return define_shared_callee!(fn, key, enzyme_ctx, true)
+        catch err
+            # What it could not type is erased with it, and counts for no derivative around it.
+            enzyme_ctx.shared_untyped = untyped
+            erase_functions_after!(mod, last)
+            err isa SelfTapeWithDeclaredTypes || rethrow()
+        end
+        try
+            return define_shared_callee!(fn, key, enzyme_ctx, false)
+        catch
+            enzyme_ctx.shared_untyped = untyped
+            erase_functions_after!(mod, last)
+            rethrow()
+        end
     finally
         pop!(enzyme_ctx.shared_in_progress)
     end
@@ -1188,6 +1215,16 @@ function shared_later_write_kind(kind::UInt8)::UInt8
     return kinds | property
 end
 
+# The `AtomicAdd` setting that the code of a shared derivative holds: the one it hands on to
+# what it reaches through dynamic dispatch and to the bodies of threaded loops. A callee that
+# inherits plain accumulation and one that also runs work in parallel have the same setting of
+# their own, and with one thread both accumulate plainly, but they hand on different ones (see
+# `atomic_add_for`).
+function shared_callee_setting(enzyme_ctx::EnzymeContext)::Union{AtomicAddSetting, ForSeveralThreads}
+    setting = enzyme_ctx.callee_atomic_add
+    return enzyme_ctx.several_threads ? ForSeveralThreads(setting) : setting
+end
+
 # The key of the derivative libEnzyme asks for, or `nothing` where none is shared.
 function shared_callee_key(
         fn::LLVM.Function, split::Bool, retType::API.CDIFFE_TYPE,
@@ -1232,7 +1269,7 @@ function shared_callee_key(
         callerProvidesStorage != 0,
         freeMemory != 0,
         string(LLVM.function_type(fn)),
-        job.config.params.atomicAdd,
+        shared_callee_setting(enzyme_ctx),
         enzyme_ctx.shared_conditions,
         haskey(LLVM.flags(LLVM.parent(fn)), "enzyme_const_args_disjoint"),
     )

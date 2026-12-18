@@ -1,0 +1,2 @@
+summary = "Type analysis also reads the guards of a loop index that are repeated on several paths into the address's block, merged by a phi before the branch, or written as a switch, so static Reverse through the clang or opt plugin no longer stops with Illegal updateAnalysis at such a guarded read of an array stored behind a header in the same allocation"
+libenzyme_build = "1760b5a23b79a5aa8f13350a0a67ccae3497cb4c"

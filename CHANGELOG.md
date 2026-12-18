@@ -27,6 +27,76 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
   libEnzyme build `f281abbb` is `1760b5a2` plus this repair.
 
+- On Julia 1.13 a Reverse derivative that sums over the columns of a matrix of more than 16 rows
+  shares the derivative of `Base.mapreduce_impl` again (repair `shared_callee_derivatives`),
+  instead of differentiating it with each caller. Since `shared_callee_declared_types`, the
+  types Julia declares for the arguments of that function, which calls itself, gave its
+  augmented forward pass a tape of a type only its own module knows, and such a derivative is
+  never shared. Gradients were right, but each caller compiled its own copy, and
+  `test/shared_callee_derivatives.jl` failed its reuse check for `sc_column_sum` there, which
+  ended the file before its later test sets ran. A callee in that case is now made once more
+  without the declared types, as before that repair, and kept only if libEnzyme types all of
+  its code. `Enzyme.has_dogfood_repair(:shared_callee_self_tape)` reports this repair; the
+  test is in `test/shared_callee_derivatives.jl`.
+- Static Reverse of C or C++ through the clang or `opt` plugin stopped with
+  `Illegal updateAnalysis` in more programs of the kind `guarded_induction_offsets` repaired: a
+  loop that reads an element only past its first iteration, in an array stored behind a header
+  in the same allocation. That repair found a guard only on the single path into the read, and
+  only in a conditional branch. Enzyme now also finds one that LLVM repeated on each of several
+  paths, one whose conditions are merged before the branch, and a `switch` on the index. The
+  first arises where a loop that frees temporaries runs before
+  `out[i - 1] = i == 1 ? x[0] : out[i - 2] + ...`, at `-O2` and above; the last, where the
+  expression tests several indices (`i == 1 ? a : i == 2 ? b : ...`). Type analysis follows every
+  path back from the read through the iteration, and rules out an index value that no path
+  allows. An address that LLVM computes ahead of its guard is typed as before. Julia code goes
+  through the same type analysis, in which only such a guarded address is typed differently.
+  Repair `guarded_induction_paths`; the test is libEnzyme's
+  `test/TypeAnalysis/guarded_induction_paths.ll`. libEnzyme build `1760b5a2` is `9e85705d`
+  plus this repair.
+- A custom rule whose `augmented_primal` returns a union of tapes of which some are
+  objects, such as `(2.0, UInt64(1))` on one branch and `[3.0]` on another, no longer gives a
+  wrong gradient. Enzyme passed the tape to the reverse rule as the isbits member alone,
+  while the forward pass had stored it boxed. The reverse rule then read the box pointer as
+  that member: in the test the rule's part of the gradient was lost without an error (4.0
+  rather than 8.0). Where the member is passed by value it failed with "Illegal calling
+  convention fixup". `Enzyme.pmap` met the second case for a body with a loop of its own,
+  beside a task the caller spawned: its rule cannot tell at compile time whether its tapes go
+  in a `Vector` or in malloc'd memory. Now the reverse rule takes the union boxed.
+  `Enzyme.has_dogfood_repair(:mixed_union_rule_tape)` reports this repair; the tests are in
+  `test/small_typetag_boxes.jl` and `test/threads.jl`.
+- Reverse no longer loses gradient updates in Julia 1.12 and later started without thread
+  flags, when a function runs a task beside its caller, as in
+  `t = Threads.@spawn g(x); f(x) + fetch(t)`. Such a session has one thread in the default
+  pool and one in the interactive pool. The second runs the main task, so a spawned task
+  runs beside it, but Enzyme counted only the default pool (`Threads.nthreads()`, 1) and
+  added into shadow memory with plain updates. No error was raised, and
+  `set_atomic_add(Reverse, true)` did not help, since the body of a task is compiled with the
+  default. Now the threads of both pools count, for a derivative compiled in the session, for
+  the one it takes from a package image, and in `Enzyme.pmap`. Every CPU derivative in such a
+  session therefore accumulates atomically by default, as it does with `--threads=2`, and can
+  be slower than before. `--threads=1`, which starts a single thread, and
+  `set_atomic_add(Reverse, false)` keep plain updates.
+  `Enzyme.has_dogfood_repair(:thread_pools_atomic_add)` reports this repair; the tests are in
+  `test/thread_pools.jl` and `test/precompile.jl`.
+- `set_atomic_add(Reverse, false)` no longer returns a wrong gradient when one function
+  reached through dynamic dispatch starts a task and another waits for it, as in
+  `t = Base.invokelatest(start, x); s = work(x); s + Base.invokelatest(finish, t)`. The
+  reverse of `finish` started the reverse pass of the task and returned. The caller then
+  added into `dx` with plain updates while the task added into it too, and updates were
+  lost without an error, in up to 22 of 50 gradients of the report. Now the reverse of a
+  dynamic call under `false` returns only once the reverse passes of tasks it started have
+  ended, also those started by such a pass in turn, by a threaded loop or by
+  `Enzyme.pmap`. Passes that one callee starts still run in parallel with each other. The
+  default and `true` do not wait, before and after.
+  `Enzyme.has_dogfood_repair(:plain_add_split_tasks)` reports this repair; the tests are in
+  `test/plain_add_tasks.jl`.
+- A Reverse gradient no longer hangs when it gives a cache back to a pool that is near its
+  limit (1 GiB for caches in native memory, 256 MiB for caches of Julia references). The
+  thread asking for room for one more cache also lost what its own quota left unused, so the
+  cache never fitted and the thread tried again without end. Gradients that run tasks reach
+  the limit over time, since a task's caches are taken on one thread and given back on
+  another. `Enzyme.has_dogfood_repair(:full_tape_pool_return)` reports this repair; the tests
+  are in `test/tape_pool.jl` and `test/tracked_tape_pool.jl`.
 - Reverse no longer throws `EnzymeNoTypeError` ("Cannot deduce type of phi") in a callee
   declared `@noinline` that merges a scalar argument with an element of an array, as
   `pk(p, i, f) = i > 0 ? p[i] : f` does. Every Reverse derivative that called the callee's

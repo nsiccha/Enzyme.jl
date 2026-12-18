@@ -263,7 +263,7 @@ end
     unlock(shard.locks[1])
     full && return false
     if lacking > 0
-        room = reserve_pool_bytes!(pool, lacking)
+        room = reserve_pool_bytes!(pool, shard, lacking)
         room == 0 && return false
         lock(shard.locks[1])
         shard.quota += room

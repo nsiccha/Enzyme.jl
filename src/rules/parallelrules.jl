@@ -19,9 +19,10 @@ end
 # the outer derivative takes its code up like that of any other nested derivative.
 #
 # `S` is `(ModifiedBetween, RuntimeActivity, StrongZero)`: the settings of the body's
-# derivative that the type of its thunk does not carry. Its `AtomicAdd` setting is the
-# default, as for every loop body (`threadsfor_common`). The body runs on every thread, and
-# all of them add into the same shadows, so the number of threads decides how it
+# derivative that the type of its thunk does not carry. Below a caller that accumulates
+# plainly it has a fourth element, `true` (`derivative_settings`). Its `AtomicAdd` setting is
+# the default, as for every loop body (`threadsfor_common`). The body runs on every thread,
+# and all of them add into the same shadows, so the number of threads decides how it
 # accumulates. A package image is written with one thread for sessions with any number: the
 # derivative it keeps for sessions with several takes the body's derivative up as such a
 # session compiles it (see `Compiler.ForSeveralThreads`), like everything else that is
@@ -58,6 +59,15 @@ rederived_body(::Type{AugmentedPFor{ThunkTy, FT, AnyJL, byRef, TT, S, false}}) w
     AugmentedPFor{ThunkTy, FT, AnyJL, byRef, TT, S, true}
 rederived_body(::Type{ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, false}}) where {ThunkTy, FT, AnyJL, byRef, TT, S} =
     ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, true}
+
+# The settings `S` of the derivative of the body of a threaded loop or a task (see
+# `ForwardPFor`), whether `S` is of a body that runs below a caller that accumulates plainly,
+# and the `AtomicAdd` setting the derivative of the body was compiled with.
+derivative_settings(modifiedBetween, runtimeActivity::Bool, strongZero::Bool, below_plain::Bool) =
+    below_plain ? (modifiedBetween, runtimeActivity, strongZero, true) : (modifiedBetween, runtimeActivity, strongZero)
+@inline is_below_plain(::Tuple{Any, Bool, Bool}) = false
+@inline is_below_plain(S::Tuple{Any, Bool, Bool, Bool}) = S[4]
+@inline body_atomic_add(S::Tuple) = is_below_plain(S) ? Val(BelowPlainAdd) : Val(nothing)
 
 # The forward derivative of a loop body, for the thunk type and settings the loop's
 # derivative holds it with.
@@ -105,7 +115,7 @@ end
         Val(false),
         Val(S[2]),
         Val(S[3]),
-        Val(nothing),
+        body_atomic_add(S),
     )
 end
 
@@ -185,13 +195,19 @@ function (st::AugmentedPFor{ThunkTy, FT, AnyJL, byRef, TT, S, true})(tid) where 
 end
 
 function (st::ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, false})(tid) where {ThunkTy, FT, AnyJL, byRef, TT, S}
-    return pfor_reverse(st.thunk, st.ft, st.tapes, Val(AnyJL), Val(byRef), tid)
+    enter_loop_task!(st.tapes)
+    pfor_reverse(st.thunk, st.ft, loop_tapes(st.tapes), Val(AnyJL), Val(byRef), tid)
+    leave_loop_task!(st.tapes)
+    return nothing
 end
 
 function (st::ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, true})(tid) where {ThunkTy, FT, AnyJL, byRef, TT, S}
     adjoint = rederived_split(ThunkTy, Val(S))[2]
-    rederived_tape_check(adjoint, TT)
-    return pfor_reverse(adjoint, st.ft, st.tapes, Val(AnyJL), Val(byRef), tid)
+    rederived_tape_check(adjoint, loop_tapes(TT))
+    enter_loop_task!(st.tapes)
+    pfor_reverse(adjoint, st.ft, loop_tapes(st.tapes), Val(AnyJL), Val(byRef), tid)
+    leave_loop_task!(st.tapes)
+    return nothing
 end
 
 function runtime_pfor_fwd(
@@ -240,8 +256,9 @@ function runtime_pfor_rev(
         tapes,
         threading_args...,
     ) where {ThunkTy, FT, AnyJL, byRef, S}
+    loop = is_below_plain(S) ? TeamLoop(tapes) : tapes
     Base.Threads.threading_run(
-        ReversePFor{ThunkTy, FT, AnyJL, byRef, typeof(tapes), S, false}(thunk, ft, tapes),
+        ReversePFor{ThunkTy, FT, AnyJL, byRef, typeof(loop), S, false}(thunk, ft, loop),
         threading_args...,
     )
     if !AnyJL
@@ -291,6 +308,43 @@ struct ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, Rederived}
     waits::Threads.Atomic{Int}
 end
 
+# The reverse passes of tasks below a caller that accumulates plainly are counted: `running` of
+# a team do (the docstring of `ReverseTeam` below says what for). `REVERSE_LOCK` guards the
+# fields of both types.
+mutable struct ReverseTeam
+    running::Int
+    const settled::Threads.Condition
+end
+
+# One such reverse pass, in the team that counts it. `tasks` Julia tasks run it, one or those of
+# a threaded loop, and `blocked` of them wait for the reverse passes of other tasks. `waiting`
+# holds the passes that wait for this one to end, once for each Julia task that does.
+mutable struct ReverseMember
+    team::Union{Nothing, ReverseTeam}
+    finished::Bool
+    tasks::Int
+    blocked::Int
+    const waiting::Vector{ReverseMember}
+end
+ReverseMember() = ReverseMember(nothing, false, 1, 0, ReverseMember[])
+
+# The tapes of a threaded loop below such a caller, with the reverse pass of a task that the
+# loop's is part of, if any, and how many Julia tasks still run a part of the loop.
+struct TeamLoop{TT}
+    tapes::TT
+    member::Union{Nothing, ReverseMember}
+    remaining::Threads.Atomic{Int}
+end
+@inline loop_tapes(tapes) = tapes
+@inline loop_tapes(loop::TeamLoop) = loop.tapes
+@inline loop_tapes(::Type{TeamLoop{TT}}) where {TT} = TT
+
+# The callable of the task of such a reverse pass.
+struct TeamReverse{R <: ReverseTask}
+    reverse::R
+    member::ReverseMember
+end
+
 # The callable of the shadow of a task in Forward mode. Where the differentiated function
 # starts the task, the shadow does not run: it only holds the tangent of the result. Where
 # it returns the task without starting it, the caller of the derivative may have only the
@@ -314,6 +368,7 @@ rederived_body(::Type{AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, S, false}}
     AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, S, true}
 rederived_body(::Type{ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, false}}) where {ThunkTy <: AdjointThunk, FT, TapeRef, AdjointRef, S} =
     ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, true}
+rederived_body(::Type{TeamReverse{R}}) where {R} = TeamReverse{rederived_body(R)}
 
 @inline task_fields(st::ForwardTask) = (st.thunk, st.ft, st.shadow, st.claimed)
 @inline task_fields(st::AugmentedTask) = (st.thunk, st.ft, st.tape, st.adjoint, st.shadow)
@@ -332,6 +387,10 @@ function rederived_task(fn::T, dfn::T) where {T <: Union{ForwardTask, AugmentedT
     R = rederived_body(T)
     R === T && return (fn, dfn)
     return (R(task_fields(fn)...), R(task_fields(dfn)...))
+end
+function rederived_task(fn::T, dfn::T) where {T <: TeamReverse}
+    reverse, dreverse = rederived_task(fn.reverse, dfn.reverse)
+    return (TeamReverse(reverse, fn.member), TeamReverse(dreverse, dfn.member))
 end
 
 # The derivative of a task's body is compiled with `ReturnPrimal` (`runtime_newtask_augfwd`).
@@ -412,6 +471,14 @@ function (st::ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, true})() where {T
     return task_reverse(adjoint, st.ft, st.tape, st.adjoint)
 end
 
+function (st::TeamReverse)()
+    try
+        return st.reverse()
+    finally
+        leave_team!(st.member)
+    end
+end
+
 function (st::TangentTask)()
     claim!(st.claimed)
     return st.thunk(st.ft)[1]
@@ -445,6 +512,7 @@ const REVERSE_STARTED = typemin(Int)
 # derivative passed as a shadow, or with runtime activity a constant task, which has run.
 task_waits(@nospecialize(fn)) = nothing
 task_waits(st::ReverseTask) = st.waits
+task_waits(st::TeamReverse) = task_waits(st.reverse)
 task_waits(st::Union{ForwardTask, AugmentedTask}) = task_waits(st.ft.val)
 task_waits(task::Task) = task_waits(task.code)::Union{Nothing, Threads.Atomic{Int}}
 
@@ -474,10 +542,226 @@ end
     return Threads.atomic_cas!(waits, 0, REVERSE_STARTED) == 0
 end
 
+"""
+    ReverseTeam
+
+The reverse passes of tasks that have to end before a caller that accumulates plainly
+(`set_atomic_add(mode, false)`) continues its own reverse pass.
+
+Such a caller runs no task itself, but a function it reaches through dynamic dispatch may. The
+reverse of a wait starts the reverse pass of the task, and the reverse of starting the task
+waits for it. The two may be in different callees. Between them the caller goes on, and its
+plain additions would lose updates, or undo those of the task, where both add to one shadow.
+So the reverse of a dynamic call from such a caller does not return while the reverse pass of a
+task still runs (`settle_reverses`). Until then those passes run beside each other and beside
+the callee, which all accumulate with the default (`BelowPlainAdd`).
+
+A team counts the reverse passes that a Julia task started, and those they started in turn:
+the reverse pass of a task that waited for another task starts the other's. The passes
+that only wait do not count (`await_reverse!`). One may wait for a pass that has not started,
+since it is the caller that starts it, later: the function got hold of a task before the task
+that spawned it ended. A pass that waited counts again from the moment the one it waited for
+ends, in the team of that one, so no moment goes by in which neither counts.
+
+The caller has its team in its task-local storage. So has any other Julia task that starts such
+a pass and runs in none itself, like those of a threaded loop or of `Enzyme.pmap`: it waits for
+its team before it ends, as the caller does not know of it.
+"""
+ReverseTeam
+
+const REVERSE_LOCK = ReentrantLock()
+const REVERSE_TEAM_KEY = :enzyme_reverse_team
+const REVERSE_MEMBER_KEY = :enzyme_reverse_member
+
+# The reverse passes that count in some team or wait in one. A process that runs none, as any
+# that does not use tasks this way, pays for a dynamic call no more than reading this.
+const TEAM_REVERSES = Threads.Atomic{Int}(0)
+
+ReverseTeam() = ReverseTeam(0, Threads.Condition(REVERSE_LOCK))
+
+team_member(@nospecialize(fn)) = nothing
+team_member(st::TeamReverse) = st.member
+team_member(st::Union{ForwardTask, AugmentedTask}) = team_member(st.ft.val)
+# The task a thread begins with has no callable.
+team_member(task::Task) = (isdefined(task, :code) ? team_member(task.code) : nothing)::Union{Nothing, ReverseMember}
+
+function stored(key::Symbol)
+    storage = current_task().storage
+    return storage === nothing ? nothing : get(storage::IdDict{Any, Any}, key, nothing)
+end
+
+# The team in the storage of the current task.
+own_team() = stored(REVERSE_TEAM_KEY)::Union{Nothing, ReverseTeam}
+
+# The reverse pass of a task that the current task runs, or runs a part of a threaded loop of,
+# unless it is at a derivative of its own that a custom rule takes (`before_callee`).
+function current_member()::Union{Nothing, ReverseMember}
+    own_team() === nothing || return nothing
+    member = stored(REVERSE_MEMBER_KEY)::Union{Nothing, ReverseMember}
+    return member === nothing ? team_member(current_task()) : member
+end
+
+# The reverse pass `task` starts. This comes before, so that it counts from the start.
+@noinline function join_team!(task::Task)
+    member = team_member(task)
+    member === nothing && return nothing
+    starter = current_member()
+    team = starter === nothing ? get!(ReverseTeam, task_local_storage(), REVERSE_TEAM_KEY)::ReverseTeam : nothing
+    Threads.atomic_add!(TEAM_REVERSES, 1)
+    lock(REVERSE_LOCK)
+    try
+        member.team = team === nothing ? starter.team : team
+        member.team.running += 1
+    finally
+        unlock(REVERSE_LOCK)
+    end
+    return nothing
+end
+
+# Whether a reverse pass that has started counts as running.
+is_running(member::ReverseMember) = member.blocked < member.tasks
+
+# One fewer reverse pass of `team` runs.
+function stop_counting!(team::ReverseTeam)
+    team.running -= 1
+    iszero(team.running) && notify(team.settled)
+    return nothing
+end
+
+# The reverse pass `member` ends.
+@noinline function leave_team!(member::ReverseMember)
+    lock(REVERSE_LOCK)
+    try
+        team = member.team::ReverseTeam
+        member.finished = true
+        for other in member.waiting
+            if !is_running(other)
+                other.team = team
+                team.running += 1
+            end
+            other.blocked -= 1
+        end
+        empty!(member.waiting)
+        is_running(member) && stop_counting!(team)
+    finally
+        unlock(REVERSE_LOCK)
+    end
+    Threads.atomic_sub!(TEAM_REVERSES, 1)
+    return nothing
+end
+
+# The current task is about to wait for the reverse pass `task`.
+@noinline function await_reverse!(task::Task)
+    awaited = team_member(task)
+    awaited === nothing && return nothing
+    member = current_member()
+    member === nothing && return nothing
+    lock(REVERSE_LOCK)
+    try
+        if !awaited.finished
+            push!(awaited.waiting, member)
+            member.blocked += 1
+            is_running(member) || stop_counting!(member.team::ReverseTeam)
+        end
+    finally
+        unlock(REVERSE_LOCK)
+    end
+    return nothing
+end
+
+# Wait until no reverse pass runs in the team of the current task.
+@noinline function wait_for_team()
+    team = own_team()
+    team === nothing && return nothing
+    lock(REVERSE_LOCK)
+    try
+        while !iszero(team.running)
+            wait(team.settled)
+        end
+    finally
+        unlock(REVERSE_LOCK)
+    end
+    return nothing
+end
+
+@inline function settle_reverses()
+    iszero(TEAM_REVERSES[]) || wait_for_team()
+    return nothing
+end
+
+# The reverse of a threaded loop runs on `threadpoolsize()` tasks, as many as there are tapes
+# (`runtime_pfor_augfwd`), while the one that runs the loop waits for them.
+@noinline function TeamLoop(tapes)
+    n = Threads.threadpoolsize()
+    member = current_member()
+    if member !== nothing
+        lock(REVERSE_LOCK)
+        try
+            member.tasks += n - 1
+        finally
+            unlock(REVERSE_LOCK)
+        end
+    end
+    return TeamLoop{typeof(tapes)}(tapes, member, Threads.Atomic{Int}(n))
+end
+
+@inline enter_loop_task!(tapes) = nothing
+@noinline function enter_loop_task!(loop::TeamLoop)
+    loop.member === nothing || task_local_storage(REVERSE_MEMBER_KEY, loop.member)
+    return nothing
+end
+
+@inline leave_loop_task!(tapes) = nothing
+@noinline function leave_loop_task!(loop::TeamLoop)
+    settle_reverses()
+    member = loop.member
+    # After the last one, the task that runs the loop goes on.
+    (Threads.atomic_sub!(loop.remaining, 1) == 1 || member === nothing) && return nothing
+    lock(REVERSE_LOCK)
+    try
+        member.tasks -= 1
+        is_running(member) || stop_counting!(member.team::ReverseTeam)
+    finally
+        unlock(REVERSE_LOCK)
+    end
+    return nothing
+end
+
+# Around the reverse of a dynamic call, whose callee got the setting `CalleeAtomicAdd`: from a
+# caller that accumulates plainly (`InheritedPlainAdd`), the reverse passes of the tasks the
+# callee started end before the caller goes on.
+#
+# The caller itself may run in the reverse pass of a task: a custom rule may take a derivative
+# of its own there. That derivative gets a team for itself. The team that counts the pass it
+# runs in could not settle before the pass ends.
+@inline before_callee(::Val) = false
+@inline before_callee(::Val{InheritedPlainAdd}) = !iszero(TEAM_REVERSES[]) && separate_team!()
+
+@noinline function separate_team!()
+    current_member() === nothing && return false
+    task_local_storage(REVERSE_TEAM_KEY, ReverseTeam())
+    return true
+end
+
+@inline after_callee(::Val, separate::Bool) = nothing
+@inline function after_callee(::Val{InheritedPlainAdd}, separate::Bool)
+    settle_reverses()
+    separate && delete!(task_local_storage(), REVERSE_TEAM_KEY)
+    return nothing
+end
+
 EnzymeRules.inactive(::typeof(claim!), args...) = nothing
 EnzymeRules.inactive(::typeof(count_wait!), args...) = nothing
 EnzymeRules.inactive(::typeof(last_wait!), args...) = nothing
 EnzymeRules.inactive(::typeof(never_awaited!), args...) = nothing
+EnzymeRules.inactive(::typeof(join_team!), args...) = nothing
+EnzymeRules.inactive(::typeof(leave_team!), args...) = nothing
+EnzymeRules.inactive(::typeof(await_reverse!), args...) = nothing
+EnzymeRules.inactive(::typeof(settle_reverses), args...) = nothing
+EnzymeRules.inactive(::typeof(enter_loop_task!), args...) = nothing
+EnzymeRules.inactive(::typeof(leave_loop_task!), args...) = nothing
+EnzymeRules.inactive(::typeof(before_callee), args...) = nothing
+EnzymeRules.inactive(::typeof(after_callee), args...) = nothing
 
 # What the rules of `wait` and of starting a task call, with the task of the reverse pass.
 # An outer derivative differentiates them.
@@ -487,12 +771,19 @@ function runtime_wait_aug(task::Task)
 end
 
 function runtime_wait_rev(task::Task)
-    last_wait!(task) && Base.enq_work(task)
+    if last_wait!(task)
+        join_team!(task)
+        Base.enq_work(task)
+    end
     return nothing
 end
 
 function runtime_enq_work_rev(task::Task)
-    never_awaited!(task) && Base.enq_work(task)
+    if never_awaited!(task)
+        join_team!(task)
+        Base.enq_work(task)
+    end
+    await_reverse!(task)
     wait(task)
     return nothing
 end
@@ -546,7 +837,8 @@ function runtime_newtask_augfwd(
         strongZero::Val{StrongZero},
         ::Val{width},
         ::Val{ModifiedBetween},
-    ) where {FT1, FT2, width, ModifiedBetween, RuntimeActivity, StrongZero}
+        ::Val{BelowPlain},
+    ) where {FT1, FT2, width, ModifiedBetween, RuntimeActivity, StrongZero, BelowPlain}
     fn isa Union{TangentTask, NestedTangentTask} && return nested_tangent_tasks(fn, dfn, post, ssize)
     # TODO make this AD subcall type stable
     tfn, tdfn = rederived_task(fn, dfn)
@@ -560,6 +852,7 @@ function runtime_newtask_augfwd(
         Duplicated{FT}
     end
     annotation = guess_activity(callee_primal_return_type(Reverse, tfn, Tuple{}), API.DEM_ReverseModePrimal)
+    S = derivative_settings(ModifiedBetween, RuntimeActivity, StrongZero, BelowPlain)
     forward, adjoint = runtime_thunk(
         Val(0),
         FA,
@@ -573,7 +866,8 @@ function runtime_newtask_augfwd(
         FFIABI,
         Val(false),
         runtimeActivity,
-        strongZero
+        strongZero,
+        body_atomic_add(S),
     ) #=erriffuncwritten=#
     ft = if ghos
         Const(tfn)
@@ -582,7 +876,7 @@ function runtime_newtask_augfwd(
     else
         Duplicated(tfn, tdfn)
     end
-    return newtask_split(forward, adjoint, ft, post, ssize, Val((ModifiedBetween, RuntimeActivity, StrongZero)))
+    return newtask_split(forward, adjoint, ft, post, ssize, Val(S))
 end
 
 # The tape of a task's body, which `runtime_thunk` only knows once it has compiled the body's
@@ -603,9 +897,8 @@ function newtask_split(
     TapeRef = Core.Typeof(tape)
     AdjointRef = Core.Typeof(dres)
     waits = Threads.Atomic{Int}(0)
-    rtask = new_task(
-        ReverseTask{AdjT, FT, TapeRef, AdjointRef, S, false}(adjoint, ft, tape, dres, waits), post, ssize,
-    )
+    reverse = ReverseTask{AdjT, FT, TapeRef, AdjointRef, S, false}(adjoint, ft, tape, dres, waits)
+    rtask = new_task(is_below_plain(S) ? TeamReverse(reverse, ReverseMember()) : reverse, post, ssize)
     ftask = new_task(
         AugmentedTask{AugT, FT, TapeRef, AdjointRef, S, false}(forward, ft, tape, dres, rtask), post, ssize,
     )
@@ -1120,7 +1413,9 @@ end
     push!(vals, new_from_original(gutils, orig.arguments[end]))
 
     # What the body's derivative was compiled with beyond what `thunkTy` says (see `ForwardPFor`).
-    settings = (modifiedBetween, get_runtime_activity(gutils), get_strong_zero(gutils))
+    settings = derivative_settings(
+        modifiedBetween, get_runtime_activity(gutils), get_strong_zero(gutils), Compiler.below_plain_add(enzyme_ctx),
+    )
 
     return refed, subfunc.name, dfuncT, vals, thunkTy, TapeType, copies, settings
 end
@@ -1375,6 +1670,7 @@ function common_newtask_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)
         unsafe_to_llvm(B, Val(get_strong_zero(gutils))),
         unsafe_to_llvm(B, Val(width)),
         unsafe_to_llvm(B, Val(ModifiedBetween)),
+        unsafe_to_llvm(B, Val(Compiler.below_plain_add(enzyme_context()))),
     ]
 
     store_task_pair!(B, orig, gutils, vals, normalR, shadowR)

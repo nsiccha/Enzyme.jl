@@ -81,9 +81,9 @@ function inferred_code(mi::Core.MethodInstance)
 end
 """
 
-function child_command(load_path, code)
+function child_command(load_path, code, flags = ``)
     return addenv(
-        `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`,
+        `$(child_julia_cmd()) $flags --project=$(Base.active_project()) --startup-file=no -e $code`,
         "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"),
     )
 end
@@ -91,12 +91,12 @@ end
 # Run a child, and give back whether it exited cleanly along with the fields it printed. The
 # preamble is flushed before anything else runs, so those two come back even from a child
 # that dies partway.
-function run_child(load_path, code)
+function run_child(load_path, code, flags = ``)
     out = IOBuffer()
     err = IOBuffer()
     ok = success(
         pipeline(
-            child_command(load_path, CHILD_PREAMBLE * code);
+            child_command(load_path, CHILD_PREAMBLE * code, flags);
             stdout = out, stderr = err,
         )
     )
@@ -814,7 +814,7 @@ print(join(reduce(vcat, results), " "))
         retained = Enzyme.Compiler.retention_supported()
         x = [0.5, 1.5, 2.5, 3.5]
 
-        @testset "sessions link them with $threads thread(s)" for threads in (1, 2)
+        @testset "sessions link them with --threads=$threads" for threads in ("1", "2", "1,1")
             exec = `$(child_julia_cmd()) --threads=$threads --project=$(Base.active_project()) --startup-file=no -e $(CHILD_PREAMBLE * RETAINED_CALLEES_CHECK)`
             cmd = addenv(exec, "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"))
             out = IOBuffer()
@@ -991,7 +991,8 @@ print(stats.compiled, " ", stats.materialized, " ", isempty(stats.rejected), " "
 
 # What the image holds of the derivative `autodiff` asked for, for one function, `AtomicAdd`
 # setting and mode: the number of locked exchanges in the variant for one thread and in the
-# one for several, or `none` where there is no such variant.
+# one for several, or `none` where there is no such variant. Then whether this session uses the
+# second one of the first function.
 const RETAINED_THREADS_HELD = """
 using Enzyme, EnzymeRetainedThreads
 const C = Enzyme.Compiler
@@ -1023,6 +1024,9 @@ for (f, setting, mode) in (("threaded", nothing, REVERSE), ("threaded", true, RE
     r = held(f, setting, mode)
     print(r === nothing ? "absent absent " : describe(r.serial) * " " * describe(r.threaded) * " ")
 end
+let r = held("threaded", nothing, REVERSE)
+    print(r === nothing ? "absent" : C.session_variant(r) === r.threaded)
+end
 """
 
 @testset "a package image keeps threaded loops and nested derivatives for several threads" begin
@@ -1030,7 +1034,7 @@ end
         write(joinpath(load_path, "EnzymeRetainedThreads.jl"), RETAINED_THREADS)
         retained = Enzyme.Compiler.retention_supported()
 
-        @testset "sessions with $threads thread(s) lose no update" for threads in (1, 2)
+        @testset "sessions with --threads=$threads lose no update" for threads in ("1", "2", "1,1")
             exec = `$(child_julia_cmd()) --threads=$threads --project=$(Base.active_project()) --startup-file=no -e $(CHILD_PREAMBLE * RETAINED_THREADS_CHECK)`
             cmd = addenv(exec, "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"))
             out = IOBuffer()
@@ -1055,10 +1059,16 @@ end
         end
 
         retained && @testset "what the image holds" begin
+            # A thread in each pool is two threads, as Julia 1.12 and later have without flags.
+            for (flags, several) in ((`--threads=1`, "false"), (`--threads=2`, "true"), (`--threads=1,1`, "true"))
+                ok, fields = run_child(load_path, RETAINED_THREADS_HELD, flags)
+                @test ok
+                @test last(fields) == several
+            end
             ok, fields = run_child(load_path, RETAINED_THREADS_HELD)
             @test ok
-            @test length(fields) == 8
-            if length(fields) == 8 && !("absent" in fields) && !("failed" in fields)
+            @test length(fields) == 9
+            if length(fields) == 9 && !("absent" in fields) && !("failed" in fields)
                 default_serial, default_several, forced_serial, forced_several = fields[1:4]
                 # The counts include what the primal code of a threaded loop holds itself, which
                 # depends on the Julia version, so they are compared with each other.

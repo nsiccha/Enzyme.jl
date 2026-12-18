@@ -167,9 +167,10 @@ end
 # The parts of the threads of a pool (`tape_pool` or `tracked_tape_pool`) each keep a quota of
 # its limit, so that a thread seldom changes what the threads share.
 
-# Give back what the quotas of the threads leave unused.
-function trim_pool_quotas!(pool)
+# Give back what the quotas of the threads leave unused, except for that of `asking`.
+function trim_pool_quotas!(pool, asking = nothing)
     for shard in pool.shards
+        shard === asking && continue
         lock(shard.locks[1])
         unused = shard.quota - shard.bytes
         shard.quota = shard.bytes
@@ -179,9 +180,11 @@ function trim_pool_quotas!(pool)
     return nothing
 end
 
-# Set aside at least `bytes` of the pool's limit for one thread, and return how many, or 0 if
-# that many are not left.
-function reserve_pool_bytes!(pool, bytes::Int)::Int
+# Set aside at least `bytes` of the pool's limit for the thread whose part is `shard`, and return
+# how many, or 0 if that many are not left. `bytes` is what the part lacks beyond its quota, so
+# the part keeps what its quota leaves unused: without that it would lack as much again, and the
+# block it asks for would never fit.
+function reserve_pool_bytes!(pool, shard, bytes::Int)::Int
     trimmed = false
     while true
         limit = @atomic pool.limit
@@ -196,7 +199,7 @@ function reserve_pool_bytes!(pool, bytes::Int)::Int
         elseif trimmed
             return 0
         else
-            trim_pool_quotas!(pool)
+            trim_pool_quotas!(pool, shard)
             trimmed = true
         end
     end
@@ -270,7 +273,7 @@ end
     lacking = shard.bytes + size - shard.quota
     unlock(shard.locks[1])
     lacking > 0 || return true
-    room = reserve_pool_bytes!(pool, lacking)
+    room = reserve_pool_bytes!(pool, shard, lacking)
     # The limit holds the other classes: the blocks the gradients ask for now go first.
     room == 0 && return evict_tape_block!(shard, c)
     lock(shard.locks[1])
