@@ -7,18 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
-- Reverse of a `@simd ivdep` loop that uses a value from outside the loop, such as the bias in
-  `y[i, j] = tanh_fast(x[i, j] + b[j])`, vectorizes. The reverse loop sums into the adjoint of
-  `b[j]`. LLVM could not vectorize that sum, because nothing told it that `@simd` lets the sum be
-  reordered, and because it read `b[j]`, and updated its shadow, in every iteration. The loop
-  stayed scalar, where the zero tests of the repair `select_strong_zero`, one per product of a
-  guarded expression such as `tanh_fast`, made it about three times as slow as with registered
-  Enzyme. Lux layers run such a loop for every bias, in place, with `x` and `y` two arrays over
-  one buffer. Enzyme now reads `b[j]` once before an `ivdep` loop, and tells libEnzyme which
-  loops `@simd` marked. libEnzyme declares the reverse of an `ivdep` loop parallel when each
-  iteration reads its own elements, so that LLVM no longer runs it scalar behind a check that
-  the adjoints of `x` and `y` do not overlap. The zero tests are unchanged. A loop without
-  `@simd` keeps the order of its sums and stays scalar.
+- On Julia 1.10, Reverse of a `@simd ivdep` loop that uses a value from outside the loop, such
+  as the bias in `y[i, j] = tanh_fast(x[i, j] + b[j])`, vectorizes. The reverse loop sums into
+  the adjoint of `b[j]`. LLVM could not vectorize that sum, because nothing told it that `@simd`
+  lets the sum be reordered, and because it read `b[j]`, and updated its shadow, in every
+  iteration. The loop stayed scalar, where the zero tests of the repair `select_strong_zero`, one
+  per product of a guarded expression such as `tanh_fast`, made it about three times as slow as
+  with registered Enzyme. Lux layers run such a loop for every bias, in place, with `x` and `y`
+  two arrays over one buffer. Enzyme now reads `b[j]` once before an `ivdep` loop, and tells
+  libEnzyme which loops `@simd` marked. libEnzyme declares the reverse of an `ivdep` loop
+  parallel when each iteration reads its own elements, so that LLVM no longer runs it scalar
+  behind a check that the adjoints of `x` and `y` do not overlap. The zero tests are unchanged. A
+  loop without `@simd` keeps the order of its sums and stays scalar. From Julia 1.11 on, the
+  reverse loop reads the data pointer of an argument's shadow from the shadow array in every
+  iteration, so it still stays scalar there.
   Repair `simd_loop_adjoint_sums`; the tests are in `test/simd_loop_adjoint_sums.jl` and
   libEnzyme's `test/Enzyme/ReverseMode/adjoint-simd-loop-sum.ll` and
   `test/Enzyme/ReverseMode/parallel-loop-reverse.ll`.

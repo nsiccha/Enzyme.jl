@@ -1,2 +1,2 @@
-summary = "Reverse of a @simd ivdep loop that uses a value from outside it, such as the bias in y[i, j] = tanh_fast(x[i, j] + b[j]), vectorizes, also in place: it reads that value once, may reorder the sum into its adjoint, and is parallel as the loop is"
+summary = "On Julia 1.10, reverse of a @simd ivdep loop that uses a value from outside it, such as the bias in y[i, j] = tanh_fast(x[i, j] + b[j]), vectorizes, also in place: it reads that value once, may reorder the sum into its adjoint, and is parallel as the loop is"
 tests = ["test/simd_loop_adjoint_sums.jl"]
