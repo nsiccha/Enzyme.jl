@@ -219,15 +219,46 @@ function payload_write(@nospecialize(value::LLVM.Value), depth::Int)
     return false
 end
 
+# Whether `value` is a load that reads back, as another type of number, what the
+# store just before it in the same block wrote to the same address. The stack
+# slot of an unboxed union holds one member at a time: Julia stores a `Float32`
+# there on one path and reads the slot as a `Float64` on another, and GVN moves
+# that read up into the `Float32` path, where no use observes its value. Type
+# analysis then sees the slot hold a `float` and a `double` at once.
+function reread_payload(@nospecialize(value::LLVM.Value))
+    value isa LLVM.LoadInst || return false
+    ty = value.value_type
+    ty isa LLVM.IntegerType || ty isa LLVM.FloatingPointType || return false
+    address = pointer_cast_source(value.operands[1])
+    inst = value
+    for _ in 1:32
+        previous = LLVM.API.LLVMGetPreviousInstruction(inst)
+        previous == C_NULL && return false
+        inst = LLVM.Instruction(previous)
+        if inst isa LLVM.StoreInst
+            pointer_cast_source(inst.operands[2]) == address || return false
+            stored = (inst.operands[1]).value_type
+            return stored != ty && (stored isa LLVM.IntegerType || stored isa LLVM.FloatingPointType)
+        end
+        # Anything else that may write memory ends the search.
+        (
+            inst isa LLVM.CallBase || inst isa LLVM.AtomicRMWInst ||
+                inst isa LLVM.AtomicCmpXchgInst || inst isa LLVM.FenceInst
+        ) && return false
+    end
+    return false
+end
+
 # Whether `value`, a PHI or a load, is the payload of a union of numbers: an
-# integer or a float that also holds, or is also read as, the other class.
+# integer or a float that also holds, or is also read as, the other class, or a
+# PHI that takes a slot written as one type of number and read back as another.
 function number_payload(@nospecialize(value::LLVM.Instruction))
     ty = value.value_type
     ty isa LLVM.IntegerType || ty isa LLVM.FloatingPointType || return false
     payload_read(value, 3) && return true
     if value isa LLVM.PHIInst
         for (incoming, _) in value.incoming
-            payload_write(incoming, 3) && return true
+            (payload_write(incoming, 3) || reread_payload(incoming)) && return true
         end
     end
     return false
