@@ -731,6 +731,23 @@ function export_shared_callee!(f::LLVM.Function, name::String, role::String)::St
 end
 
 """
+    declared_typetree(attrs, ctx) -> TypeTree
+
+The type tree of the `enzyme_type` attribute among `attrs`, the attributes of a parameter or
+the return of a function, as `set_module_types!` declared it from the Julia type; an empty
+tree when there is none or it cannot be read back.
+"""
+function declared_typetree(attrs, ctx)::TypeTree
+    for attr in collect(attrs)
+        attr isa LLVM.StringAttribute || continue
+        LLVM.kind(attr) == "enzyme_type" || continue
+        tt = parse_typetree(LLVM.value(attr), ctx)
+        tt === nothing || return tt
+    end
+    return TypeTree()
+end
+
+"""
     define_shared_callee!(fn, key, enzyme_ctx)
 
 Differentiate `fn`, the code of a callee in the module of the compilation in progress, in the
@@ -738,15 +755,25 @@ form and with the settings libEnzyme asked for at a call (`key`), for every deri
 calls the callee to share. The functions stay in the module as libEnzyme returns them,
 exported under names of their own.
 
-They are made by a logic of their own, with nothing known of the arguments beyond their
-types, which are on the function (`set_module_types!`): the logic that differentiates the
-caller would fit them to what it knows of this call.
+They are made by a logic of their own, with nothing known of the arguments and the return
+beyond their types, which `set_module_types!` put on the function (`declared_typetree`): the
+logic that differentiates the caller would fit them to what it knows of this call. libEnzyme
+reads those attributes only where the function is called, so the type information passed
+here has to carry them: a scalar argument without one has no type in the callee, and a
+`phi` of it with a loaded value cannot be typed (`EnzymeNoTypeError`).
 """
 function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_ctx::EnzymeContext)::SharedCalleeUse
     mod = LLVM.parent(fn)
     nparams = length(LLVM.parameters(fn))
     nparams == length(key.constant_args) || throw(SharedCalleeDeclined("libEnzyme asked for another number of arguments than it has"))
-    args_typeInfo = TypeTree[TypeTree() for _ in 1:nparams]
+    ctx = LLVM.context(fn)
+    parameter_attributes = LLVM.parameter_attributes(fn)
+    args_typeInfo = Vector{TypeTree}(undef, nparams)
+    for i in 1:nparams
+        args_typeInfo[i] = declared_typetree(parameter_attributes[i], ctx)
+    end
+    ret_typeInfo = declared_typetree(LLVM.return_attributes(fn), ctx)
+    untyped = enzyme_ctx.shared_untyped
     args_known_values = API.IntList[API.IntList() for _ in 1:nparams]
     args_activity = key.constant_args
     width = 1
@@ -757,7 +784,7 @@ function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_c
     local adjointf
     LLVM.@dispose logic = Logic() begin
         TA = TypeAnalysis(logic)
-        typeInfo = FnTypeInfo(TypeTree(), args_typeInfo, args_known_values)
+        typeInfo = FnTypeInfo(ret_typeInfo, args_typeInfo, args_known_values)
         if key.split
             augmented = API.EnzymeCreateAugmentedPrimalForCaller(
                 logic, fn, key.retType, args_activity, TA, key.returnUsed,
@@ -795,6 +822,10 @@ function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_c
             )
         end
     end
+    # What libEnzyme could not type here gave the derivative a throw (`julia_error`); its
+    # caller's analysis may type it.
+    enzyme_ctx.shared_untyped > untyped &&
+        throw(SharedCalleeDeclined("the types of its code cannot all be deduced without its caller"))
     id = Threads.atomic_add!(SHARED_CALLEE_ID, 1)
     primal = LLVM.name(fn)
     gradient = shared_callee_name("diffe", primal, id)
@@ -847,10 +878,13 @@ end
 function try_define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_ctx::EnzymeContext)::SharedCalleeUse
     mod = LLVM.parent(fn)
     last = LLVM.API.LLVMGetLastFunction(mod)
+    untyped = enzyme_ctx.shared_untyped
     push!(enzyme_ctx.shared_in_progress, key)
     try
         return define_shared_callee!(fn, key, enzyme_ctx)
     catch
+        # What it could not type is erased with it, and counts for no derivative around it.
+        enzyme_ctx.shared_untyped = untyped
         erase_functions_after!(mod, last)
         rethrow()
     finally

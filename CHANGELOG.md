@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer throws `EnzymeNoTypeError` ("Cannot deduce type of phi") in a callee
+  declared `@noinline` that merges a scalar argument with an element of an array, as
+  `pk(p, i, f) = i > 0 ? p[i] : f` does. Every Reverse derivative that called the callee's
+  shared derivative (repair `shared_callee_derivatives`) threw, while split mode and the
+  same callee without `@noinline` were right. The shared derivative is made without its
+  caller, and libEnzyme was told nothing of the callee's arguments and return: it reads the
+  types Julia declares for them only where the function is called. It is now given those
+  types. A shared derivative whose code still has a value of no type is declined, and the
+  callee is differentiated with its caller, rather than made into a derivative that throws
+  whenever it runs. Repair `shared_callee_declared_types`; the test is in
+  `test/shared_callee_derivatives.jl`.
 - A Reverse compile no longer reads freed memory when several releases give back one cache
   of Julia references, as they do the first cache of a loop of unknown trip count: where the
   loop outgrows it and again at the end. The pool's lowering (`use_tracked_tapes!`) took such

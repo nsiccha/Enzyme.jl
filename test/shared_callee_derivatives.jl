@@ -340,6 +340,53 @@ sc_matrix(x) = reshape(view(x, 1:48), 24, 2)
     end
 end
 
+# A shared derivative is made without its caller: libEnzyme knows of the callee's arguments
+# and return only what it is told, and it reads the types `set_module_types!` puts on a
+# function only where the function is called. It was told nothing, so a scalar argument had
+# no type in the callee, and `i > 0 ? p[i] : f` merged it with an element of an array into
+# a value nothing could type: every Reverse derivative that called the shared derivative
+# threw `EnzymeNoTypeError` ("Cannot deduce type of phi"), while the same callee
+# differentiated with its caller was right (repair `shared_callee_declared_types`).
+@noinline sc_pick(p, i, f) = i > 0 ? p[i] : f
+@thrice sc_pick_blas(u, i, P, w) = (p = exp.(u); a = sc_pick(p, i, 0.0); (P * (a .* w))[1])
+@thrice sc_pick_scaled(u, i, P, w) = (p = exp.(u); sc_pick(p, i, 0.0) * u[2])
+@thrice sc_pick_active(u, i, P, w) = (p = exp.(u); sc_pick(p, i, u[3]) * u[2])
+
+function sc_pick_gradient(f, u, i, P, w)
+    du = zero(u)
+    autodiff(Reverse, Const(f), Active, Duplicated(copy(u), du), Const(i), Const(P), Const(w))
+    return du
+end
+
+function sc_pick_expected(name, u, i, P, w)
+    name === :sc_pick_blas && return i > 0 ? [exp(u[1]) * sum(P[1, :] .* w), 0, 0] : zeros(3)
+    name === :sc_pick_scaled && return i > 0 ? [exp(u[1]) * u[2], exp(u[1]), 0] : zeros(3)
+    return i > 0 ? [exp(u[1]) * u[2], exp(u[1]), 0] : [0, u[3], u[2]]
+end
+
+@testset "a scalar argument merged with an element of an array: $name" for name in (:sc_pick_blas, :sc_pick_scaled, :sc_pick_active)
+    u = [-2.5, 0.2, 0.3]
+    P = [sin(0.3i * j) for i in 1:4, j in 1:2]
+    w = [0.3, 0.7]
+    declined = ndeclined()
+    before = shared_stats()
+    first = [sc_pick_gradient(sc_variant(name, :first), u, i, P, w) for i in (1, 0)]
+    compiled = shared_stats()
+    again = [sc_pick_gradient(sc_variant(name, :again), u, i, P, w) for i in (1, 0)]
+    plain = without_sharing() do
+        [sc_pick_gradient(sc_variant(name, :plain), u, i, P, w) for i in (1, 0)]
+    end
+    @test first[1] ≈ sc_pick_expected(name, u, 1, P, w) rtol = 1.0e-12
+    @test first[2] ≈ sc_pick_expected(name, u, 0, P, w) rtol = 1.0e-12
+    @test again == first
+    @test plain ≈ first rtol = 1.0e-12
+    if SHARED
+        # The derivatives called a shared derivative of `sc_pick`: none was declined.
+        @test compiled.compiled + compiled.reused > before.compiled + before.reused
+        @test ndeclined() == declined
+    end
+end
+
 # ---------------------------------------------------------------------------------------------
 # What is not shared computes what it did.
 
