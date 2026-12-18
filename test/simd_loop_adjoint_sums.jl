@@ -7,6 +7,10 @@ using Enzyme, Test
 # register, which `ivdep` permits. Before the repair the loop was scalar, and the zero tests of
 # the repair `select_strong_zero`, one per product of a guarded expression, made it several
 # times as slow as without them.
+#
+# LuxLib calls such a loop in place, with `x` and `y` two arrays over one buffer. LLVM then
+# vectorizes the reverse loop only behind a check that the adjoints of `x` and `y` do not
+# overlap, which fails, unless the reverse loop is declared parallel as its source is.
 
 # A guarded rational function: LLVM turns the `ifelse` into selects, and each product of the
 # reverse then tests for a zero adjoint beside a nonfinite factor.
@@ -56,9 +60,24 @@ end
     return nothing
 end
 
+# In place, as LuxLib's `bias_activation!(y, opmode, σ, y, bias)`: two arrays over one buffer.
+@noinline function sla_inplace!(y, b)
+    m = length(y) ÷ length(b)
+    sla_ivdep!(reshape(y, m, length(b)), reshape(y, m, length(b)), b)
+    return nothing
+end
+
+# Two iterations read `x[i + 1]`, so their reverses both add into its adjoint.
+@noinline function sla_stencil!(y, x)
+    @simd ivdep for i in eachindex(y)
+        @inbounds y[i] = sla_squash(x[i] + x[i + 1])
+    end
+    return nothing
+end
+
 # The optimized module of the derivative, as `_thunk` prints it under `DumpPostOpt`: the code
 # that runs.
-function sla_running_ir(f!, y, x, b)
+function sla_running_ir(f!, args...)
     path, io = mktemp()
     try
         redirect_stderr(io) do
@@ -66,7 +85,7 @@ function sla_running_ir(f!, y, x, b)
             try
                 autodiff(
                     set_atomic_add(Reverse, false), Const(f!), Const,
-                    Duplicated(y, zero(y)), Duplicated(x, zero(x)), Duplicated(b, zero(b)),
+                    (Duplicated(a, zero(a)) for a in args)...,
                 )
             finally
                 Enzyme.Compiler.DumpPostOpt[] = false
@@ -106,6 +125,31 @@ end
     end
 end
 
+@testset "In place" begin
+    for m in (0, 1, 2, 7, 8, 9, 49), n in (1, 3)
+        x = [3 * sin(1.7 * i + 0.3 * j) for i in 1:m, j in 1:n]
+        b = [0.2 * cos(j) for j in 1:n]
+        seed = [1.0 + 0.1 * i - 0.2 * j for i in 1:m, j in 1:n]
+        want = seed .* sla_dsquash.(x .+ b')
+        y, dy, db = vec(copy(x)), vec(copy(seed)), fill(0.5, n)
+        autodiff(Reverse, Const(sla_inplace!), Const, Duplicated(y, dy), Duplicated(b, db))
+        @test y == vec(sla_squash.(x .+ b'))
+        @test dy ≈ vec(want) rtol = 1.0e-13 atol = 1.0e-13
+        @test db ≈ vec(sum(want; dims = 1)) .+ 0.5 rtol = 1.0e-13 atol = 1.0e-13
+    end
+end
+
+@testset "Iterations that read one element" begin
+    for m in (1, 2, 7, 8, 9, 49)
+        x = [3 * sin(1.7 * i) for i in 1:(m + 1)]
+        seed = [1.0 + 0.1 * i for i in 1:m]
+        d = seed .* sla_dsquash.(x[1:m] .+ x[2:(m + 1)])
+        dx = fill(0.25, m + 1)
+        autodiff(Reverse, Const(sla_stencil!), Const, Duplicated(zeros(m), copy(seed)), Duplicated(x, dx))
+        @test dx ≈ [d; 0.0] .+ [0.0; d] .+ 0.25 rtol = 1.0e-13 atol = 1.0e-13
+    end
+end
+
 @testset "A read that follows a write of the same iteration stays there" begin
     y, dy = [5.0], [1.0]
     x, dx = [3.0], [0.0]
@@ -122,7 +166,14 @@ end
     # Under forced bounds checks no such loop vectorizes.
     if Base.JLOptions().check_bounds != 1
         @test occursin(vector_adjoint, sla_running_ir(sla_ivdep!, zero(x), x, b))
+        # Julia marks the accesses of an `ivdep` loop with `llvm.mem.parallel_loop_access`;
+        # `llvm.loop.parallel_accesses` declares the reverse loop parallel.
+        inplace = sla_running_ir(sla_inplace!, vec(copy(x)), b)
+        @test occursin(vector_adjoint, inplace)
+        @test occursin("llvm.loop.parallel_accesses", inplace)
     end
     # A loop without `@simd` keeps its order.
     @test !occursin("reassoc", sla_running_ir(sla_plain!, zero(x), x, b))
+    # Nor is the reverse parallel when two iterations read one element.
+    @test !occursin("llvm.loop.parallel_accesses", sla_running_ir(sla_stencil!, zeros(48), vec(x)[1:49]))
 end
