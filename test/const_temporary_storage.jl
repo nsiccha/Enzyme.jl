@@ -179,10 +179,6 @@ grown_copy(b, u, x) = (z = reused(b, x); copy!(z, u .* x); sum(abs2, z))
 grown_fill(b, u, x) = (z = reused(b, x); resize!(z, length(x)); z .= u .* x; sum(abs2, z))
 grown_written(b, u, x) = (z = reused(b, x); copy!(z, u .* x); u * sum(x))
 holding(n) = BufferedSum(Ref{Union{Nothing, Vector{Float64}}}(zeros(n)))
-# Julia 1.11 and 1.12 grow a vector in a closure that receives the vector and its data
-# pointer in separate arguments. The check summarizes a callee one argument at a time,
-# so there a vector that a call may grow still counts as read.
-const GROWTH_IS_NO_READ = VERSION < v"1.11" || VERSION >= v"1.13-"
 
 filled(x) = (b = BufferedSum(); b(0.3, x); b)
 filled(f, x) = (b = BufferedSum(); f(b, 0.3, x); b)
@@ -312,10 +308,11 @@ workspace(A, x) = (w = Workspace(A, Ref{Union{Nothing, Vector{Float64}}}(nothing
         # The reported shape: Julia 1.13 grows `Y` here, earlier versions copy with `copyto!`.
         @test reverse_db(triangular_into!, 3) == zero(b)
         @test forward_y(triangular_into!, 3) ≈ solution
-        # A destination of length 2 grows to 3 in the call.
+        # A destination of length 2 grows to 3 in the call. Julia 1.11 and 1.12 grow it
+        # in a closure that gets the vector and its data pointer in its captures.
         for n in (3, 2)
-            @test reverse_db(solve_into!, n) == zero(b) broken = !GROWTH_IS_NO_READ
-            @test forward_y(solve_into!, n) ≈ solution broken = !GROWTH_IS_NO_READ
+            @test reverse_db(solve_into!, n) == zero(b)
+            @test forward_y(solve_into!, n) ≈ solution
         end
         # Growing a buffer hides no read of it: filled and read back, it raises.
         for n in (3, 2), f in (grown_copy, grown_fill)
@@ -323,8 +320,8 @@ workspace(A, x) = (w = Workspace(A, Ref{Union{Nothing, Vector{Float64}}}(nothing
             @test_throws StorageError autodiff(Forward, f, Const(holding(n)), Duplicated(u, 1.0), Const(x))
         end
         for n in (3, 2)
-            @test autodiff(Reverse, grown_written, Active, Const(holding(n)), Active(u), Const(x))[1][2] ≈ sum(x) broken = !GROWTH_IS_NO_READ
-            @test autodiff(Forward, grown_written, Const(holding(n)), Duplicated(u, 1.0), Const(x))[1] ≈ sum(x) broken = !GROWTH_IS_NO_READ
+            @test autodiff(Reverse, grown_written, Active, Const(holding(n)), Active(u), Const(x))[1][2] ≈ sum(x)
+            @test autodiff(Forward, grown_written, Const(holding(n)), Duplicated(u, 1.0), Const(x))[1] ≈ sum(x)
         end
     end
 
