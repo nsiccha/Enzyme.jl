@@ -1,0 +1,2 @@
+summary = "A Reverse compile no longer reads freed memory where several releases give back one cache of Julia references, such as the first cache of a loop that outgrows it: the pool's lowering asks whether it has taken a cache before it looks at it"
+tests = ["test/tracked_tape_pool.jl"]

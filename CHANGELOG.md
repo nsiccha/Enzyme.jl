@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse compile no longer reads freed memory when several releases give back one cache
+  of Julia references, as they do the first cache of a loop of unknown trip count: where the
+  loop outgrows it and again at the end. The pool's lowering (`use_tracked_tapes!`) took such
+  a cache at the first of these releases and erased it, and at the next one looked at the
+  erased cache before it asked whether it had already taken it. On macOS that read found a
+  null operand and the compile stopped with `UndefRefError` in `tape_allocation`; on Linux
+  it went unnoticed. The lowering now asks first. Repair `repeated_tape_releases`; the test is
+  in `test/tracked_tape_pool.jl`.
 - On Julia 1.10, Reverse no longer loses the derivative of an array entry that is read behind
   a branch, as in `p = 2 .* u; a = i > 0 ? p[i] : 0.0`, when a BLAS call or a call dispatched
   at run time follows. The gradient came out as zero, or as arbitrary values after a garbage
