@@ -24,6 +24,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Repair `simd_loop_adjoint_sums`; the tests are in `test/simd_loop_adjoint_sums.jl` and
   libEnzyme's `test/Enzyme/ReverseMode/adjoint-simd-loop-sum.ll` and
   `test/Enzyme/ReverseMode/parallel-loop-reverse.ll`.
+
+  libEnzyme build `f281abbb` is `1760b5a2` plus this repair.
+
 - Reverse no longer throws `EnzymeNoTypeError` ("Cannot deduce type of phi") in a callee
   declared `@noinline` that merges a scalar argument with an element of an array, as
   `pk(p, i, f) = i > 0 ? p[i] : f` does. Every Reverse derivative that called the callee's
