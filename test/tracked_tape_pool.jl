@@ -284,6 +284,44 @@ end
     @test all(outcomes)
 end
 
+# The lock of a thread's part does not hold off finalizers (repair `cheap_tape_shard_lock`): no
+# code allocates while it holds the lock, so no finalizer can run then and wait for the lock its
+# own thread holds. A finalizer may take a gradient, and so use the pool.
+mutable struct TTPFinalized
+    given::Base.RefValue{Int}
+end
+function ttp_finalize(x::TTPFinalized)
+    TTP.tracked_tape_give(TTP.tracked_tape_take(TTP_TAG))
+    x.given[] += 1
+    return nothing
+end
+@noinline function ttp_finalizers(given, rounds)
+    for _ in 1:rounds
+        finalizer(ttp_finalize, TTPFinalized(given))
+        held = ttp_take(TTP_TAG, 4)
+        foreach(TTP.tracked_tape_give, held)
+    end
+    return nothing
+end
+
+@testset "A finalizer may use the pool" begin
+    previous = TTP.tracked_tape_pool_limit!(0)
+    try
+        # Room for two of the four caches, so that each round allocates.
+        TTP.tracked_tape_pool_limit!(2 * sizeof(TTP_TAG))
+        given = Ref(0)
+        for _ in 1:20
+            ttp_finalizers(given, 500)
+            GC.gc(false)
+        end
+        GC.gc()
+        @test given[] > 0
+        @test TTP.tracked_tape_pool_stats().caches <= 2
+    finally
+        TTP.tracked_tape_pool_limit!(previous)
+    end
+end
+
 const TTP_TAKE = Ref{Ptr{Cvoid}}(C_NULL)
 const TTP_GIVE = Ref{Ptr{Cvoid}}(C_NULL)
 @noinline function ttp_pair(@nospecialize(tag))

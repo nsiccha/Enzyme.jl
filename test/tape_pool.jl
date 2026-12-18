@@ -1,4 +1,4 @@
-using Enzyme, LinearAlgebra, Libdl, Test
+using Enzyme, InteractiveUtils, LinearAlgebra, Libdl, Test
 using Enzyme: EnzymeRules
 
 # Every block a Reverse derivative frees goes to a pool, and the next derivative that needs a
@@ -75,6 +75,46 @@ const TP = Enzyme.Compiler
         TP.tape_pool_limit!(previous)
         @test_throws ArgumentError TP.tape_pool_limit!(-1)
     end
+end
+
+# A thread takes and releases the lock of its own part for every cache, nearly always without
+# waiting, so that must cost little: one atomic swap, no second one to release it, and no calls
+# that hold off finalizers (repair `cheap_tape_shard_lock`).
+function tpl_sync(f, types)
+    ir = sprint(io -> code_llvm(io, f, types; debuginfo = :none))
+    return (; swaps = count("atomicrmw xchg", ir), finalizers = count("finalizers", ir))
+end
+
+mutable struct TPLCounter
+    n::Int
+end
+# Add to `counter` in a load and a store, which lose updates unless the lock keeps others out.
+function tpl_count!(counter, l, rounds)
+    for _ in 1:rounds
+        lock(l)
+        n = counter.n
+        ccall(:jl_cpu_pause, Cvoid, ())
+        counter.n = n + 1
+        unlock(l)
+    end
+    return nothing
+end
+
+@testset "The lock of a thread's part" begin
+    for (f, types) in (
+            (TP.pop_tape_block!, (TP.TapeShard, Int)),
+            (TP.push_tape_block!, (TP.TapeShard, Int, Ptr{Cvoid})),
+            (TP.pop_tracked_tape!, (TP.TrackedTapeShard, TP.TrackedTapeKind)),
+            (TP.push_tracked_tape!, (TP.TrackedTapeShard, TP.TrackedTapeKind, Any)),
+        )
+        @test tpl_sync(f, types) == (; swaps = 1, finalizers = 0)
+    end
+    counter, l = TPLCounter(0), TP.TapeShardLock()
+    @sync for _ in 1:4
+        Threads.@spawn tpl_count!(counter, l, 100_000)
+    end
+    @test counter.n == 400_000
+    @test l.held == 0
 end
 
 # Its size classes: a request takes a class at least its size, a freed block goes to a class at
