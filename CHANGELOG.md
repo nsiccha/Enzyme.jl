@@ -7,6 +7,41 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- An error raised inside libEnzyme while it makes the shared Reverse derivative of a
+  `@noinline` callee no longer aborts the process. For example, an
+  `IllegalTypeAnalysisException` in a callee of that callee used to abort with libEnzyme's
+  assertion `AssertingReplacingVH::deleted()`: the Julia exception jumps over libEnzyme's
+  cleanup, so its value handles stay on the functions it was making, and erasing those
+  functions in order to differentiate the callee with its caller deleted values that still
+  had handles. Now those functions stay in the module, and the error fails the compilation
+  as it would without shared derivatives. Nothing is cached, so the next attempt fails the
+  same way. Errors raised by the shared-callee code after libEnzyme has returned still
+  decline the shared derivative as before. Repair `shared_callee_unwound_errors`, with a
+  regression in `test/shared_callee_derivatives.jl`.
+- Reverse through a call that inference splits over methods returning different types of
+  number, such as one returning `Float64` and one `Float32`, no longer raises
+  `IllegalTypeAnalysisException`. Julia returns such a `Union{Float32, Float64}` unboxed:
+  both members go through one payload slot, which each path writes and reads as its own
+  type, and libEnzyme's type analysis, which does not tell the paths apart, found a `float`
+  and a `double` in the same place. On Julia 1.13, which inlines the call, GVN also rereads
+  the slot as a `Float64` right after the `Float32` path stores into it; that load is now
+  read one member at a time, as `simplify_conditioned_selects!` already does for other
+  numbers. On Julia 1.10 to 1.12 the slot is the call's return buffer, which the callee
+  writes and its callers read. Enzyme now gives each member its own offset in it: in the
+  function that returns the union, in each caller's stack slot and in Enzyme's own copies.
+  An access belongs to the member that the returned type index guards it with or selects
+  its value for. Where Julia 1.10 falls back to dynamic dispatch and returns the result
+  boxed, the function first copies a member's box into that member's offset, behind a test
+  of the box's type, which libEnzyme types apart since repair `boxed_union_layouts`. Where
+  Julia 1.10 copies a `Float16` member into the slot through a stack slot of its own, which
+  LLVM reads back as a `float` to keep its low 16 bits, the copy now uses the stored value.
+  Where members of one size, such as `Float64` and `Int64`, share one store that LLVM
+  merged, it is split back into one store per member. On Julia 1.13 such members never reach
+  memory: their bits meet in a PHI, which the `Float64` arm reads through arithmetic such as
+  the `+ zero(x)` of `f(x) + zero(x)`. `simplify_conditioned_selects!` now specializes
+  operations that cannot trap, as well as casts, for the arm a select picks. Repair
+  `split_union_float_returns`; the test is `test/split_union_float_returns.jl`, which also
+  covers three float members and a `Union{Float64, Int64}`.
 - On Julia 1.10, Reverse of a `@simd ivdep` loop that uses a value from outside the loop, such
   as the bias in `y[i, j] = tanh_fast(x[i, j] + b[j])`, vectorizes. The reverse loop sums into
   the adjoint of `b[j]`. LLVM could not vectorize that sum, because nothing told it that `@simd`

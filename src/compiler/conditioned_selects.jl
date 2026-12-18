@@ -219,15 +219,46 @@ function payload_write(@nospecialize(value::LLVM.Value), depth::Int)
     return false
 end
 
+# Whether `value` is a load that reads back, as another type of number, what the
+# store just before it in the same block wrote to the same address. The stack
+# slot of an unboxed union holds one member at a time: Julia stores a `Float32`
+# there on one path and reads the slot as a `Float64` on another, and GVN moves
+# that read up into the `Float32` path, where no use observes its value. Type
+# analysis then sees the slot hold a `float` and a `double` at once.
+function reread_payload(@nospecialize(value::LLVM.Value))
+    value isa LLVM.LoadInst || return false
+    ty = value.value_type
+    ty isa LLVM.IntegerType || ty isa LLVM.FloatingPointType || return false
+    address = pointer_cast_source(value.operands[1])
+    inst = value
+    for _ in 1:32
+        previous = LLVM.API.LLVMGetPreviousInstruction(inst)
+        previous == C_NULL && return false
+        inst = LLVM.Instruction(previous)
+        if inst isa LLVM.StoreInst
+            pointer_cast_source(inst.operands[2]) == address || return false
+            stored = (inst.operands[1]).value_type
+            return stored != ty && (stored isa LLVM.IntegerType || stored isa LLVM.FloatingPointType)
+        end
+        # Anything else that may write memory ends the search.
+        (
+            inst isa LLVM.CallBase || inst isa LLVM.AtomicRMWInst ||
+                inst isa LLVM.AtomicCmpXchgInst || inst isa LLVM.FenceInst
+        ) && return false
+    end
+    return false
+end
+
 # Whether `value`, a PHI or a load, is the payload of a union of numbers: an
-# integer or a float that also holds, or is also read as, the other class.
+# integer or a float that also holds, or is also read as, the other class, or a
+# PHI that takes a slot written as one type of number and read back as another.
 function number_payload(@nospecialize(value::LLVM.Instruction))
     ty = value.value_type
     ty isa LLVM.IntegerType || ty isa LLVM.FloatingPointType || return false
     payload_read(value, 3) && return true
     if value isa LLVM.PHIInst
         for (incoming, _) in value.incoming
-            payload_write(incoming, 3) && return true
+            (payload_write(incoming, 3) || reread_payload(incoming)) && return true
         end
     end
     return false
@@ -480,6 +511,24 @@ function conditioned_edge_phi!(edge_phis, phi::LLVM.PHIInst, blocks::Vector{LLVM
     return edge
 end
 
+# Arithmetic that has no effect but its result and cannot trap, whatever its operands:
+# every unary and binary operator but integer division and remainder.
+function nontrapping_arithmetic(@nospecialize(inst::LLVM.Instruction))
+    LLVM.API.LLVMIsABinaryOperator(inst) != C_NULL || LLVM.API.LLVMIsAUnaryOperator(inst) != C_NULL || return false
+    opcode = LLVM.API.LLVMGetInstructionOpcode(inst)
+    return !(opcode in (LLVM.API.LLVMSDiv, LLVM.API.LLVMUDiv, LLVM.API.LLVMSRem, LLVM.API.LLVMURem))
+end
+
+# Recreate `inst` on other operands, at the builder's position.
+function reoperand_conditioned_value!(builder, @nospecialize(inst::LLVM.Instruction), operands::Vector{LLVM.Value})
+    clone = LLVM.Instruction(LLVM.API.LLVMInstructionClone(inst))
+    for index in 1:length(operands)
+        LLVM.API.LLVMSetOperand(clone, index - 1, operands[index])
+    end
+    LLVM.API.LLVMInsertIntoBuilderWithName(builder, clone, "select.op")
+    return clone
+end
+
 function specialize_conditioned_select!(builder, @nospecialize(value), @nospecialize(user), @nospecialize(local_condition), local_taken::Bool, tree, tests, domains, proofs, phis, edge_phis, depth::Int = 8)
     depth == 0 && return value
     if value.value_type == LLVM.Int1Type() && !(value isa LLVM.ConstantInt)
@@ -507,6 +556,19 @@ function specialize_conditioned_select!(builder, @nospecialize(value), @nospecia
         # Clone only casts. Loads and calls must retain their execution order,
         # and other users must keep the original (potentially mixed) value.
         return recast_conditioned_value!(builder, value, replacement, "select.cast")
+    elseif value isa LLVM.Instruction && nontrapping_arithmetic(value)
+        # Arithmetic between the cast and the use, such as the `+ zero(x)` of
+        # `f(x) + zero(x)`, which LLVM folds on an integer arm and keeps on a float
+        # arm: the same operation on the operands it has under the condition.
+        operands = LLVM.Value[]
+        changed = false
+        for operand in value.operands
+            replacement = specialize_conditioned_select!(builder, operand, user, local_condition, local_taken, tree, tests, domains, proofs, phis, edge_phis, depth - 1)
+            changed |= replacement != operand
+            push!(operands, replacement)
+        end
+        changed || return value
+        return reoperand_conditioned_value!(builder, value, operands)
     end
     return value
 end
