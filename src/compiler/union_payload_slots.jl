@@ -775,9 +775,7 @@ end
 
 # Arithmetic on `value` and constants only, which cannot trap whatever `value` is.
 function union_constant_arithmetic(user::LLVM.Instruction, @nospecialize(value::LLVM.Value))
-    LLVM.API.LLVMIsABinaryOperator(user) != C_NULL || LLVM.API.LLVMIsAUnaryOperator(user) != C_NULL || return false
-    opcode = LLVM.API.LLVMGetInstructionOpcode(user)
-    opcode in (LLVM.API.LLVMSDiv, LLVM.API.LLVMUDiv, LLVM.API.LLVMSRem, LLVM.API.LLVMURem) && return false
+    nontrapping_arithmetic(user) || return false
     for operand in user.operands
         operand == value || operand isa LLVM.Constant || return false
     end

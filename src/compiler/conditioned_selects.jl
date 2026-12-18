@@ -511,6 +511,24 @@ function conditioned_edge_phi!(edge_phis, phi::LLVM.PHIInst, blocks::Vector{LLVM
     return edge
 end
 
+# Arithmetic that has no effect but its result and cannot trap, whatever its operands:
+# every unary and binary operator but integer division and remainder.
+function nontrapping_arithmetic(@nospecialize(inst::LLVM.Instruction))
+    LLVM.API.LLVMIsABinaryOperator(inst) != C_NULL || LLVM.API.LLVMIsAUnaryOperator(inst) != C_NULL || return false
+    opcode = LLVM.API.LLVMGetInstructionOpcode(inst)
+    return !(opcode in (LLVM.API.LLVMSDiv, LLVM.API.LLVMUDiv, LLVM.API.LLVMSRem, LLVM.API.LLVMURem))
+end
+
+# Recreate `inst` on other operands, at the builder's position.
+function reoperand_conditioned_value!(builder, @nospecialize(inst::LLVM.Instruction), operands::Vector{LLVM.Value})
+    clone = LLVM.Instruction(LLVM.API.LLVMInstructionClone(inst))
+    for index in 1:length(operands)
+        LLVM.API.LLVMSetOperand(clone, index - 1, operands[index])
+    end
+    LLVM.API.LLVMInsertIntoBuilderWithName(builder, clone, "select.op")
+    return clone
+end
+
 function specialize_conditioned_select!(builder, @nospecialize(value), @nospecialize(user), @nospecialize(local_condition), local_taken::Bool, tree, tests, domains, proofs, phis, edge_phis, depth::Int = 8)
     depth == 0 && return value
     if value.value_type == LLVM.Int1Type() && !(value isa LLVM.ConstantInt)
@@ -538,6 +556,19 @@ function specialize_conditioned_select!(builder, @nospecialize(value), @nospecia
         # Clone only casts. Loads and calls must retain their execution order,
         # and other users must keep the original (potentially mixed) value.
         return recast_conditioned_value!(builder, value, replacement, "select.cast")
+    elseif value isa LLVM.Instruction && nontrapping_arithmetic(value)
+        # Arithmetic between the cast and the use, such as the `+ zero(x)` of
+        # `f(x) + zero(x)`, which LLVM folds on an integer arm and keeps on a float
+        # arm: the same operation on the operands it has under the condition.
+        operands = LLVM.Value[]
+        changed = false
+        for operand in value.operands
+            replacement = specialize_conditioned_select!(builder, operand, user, local_condition, local_taken, tree, tests, domains, proofs, phis, edge_phis, depth - 1)
+            changed |= replacement != operand
+            push!(operands, replacement)
+        end
+        changed || return value
+        return reoperand_conditioned_value!(builder, value, operands)
     end
     return value
 end

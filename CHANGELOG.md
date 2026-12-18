@@ -36,9 +36,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Julia 1.10 copies a `Float16` member into the slot through a stack slot of its own, which
   LLVM reads back as a `float` to keep its low 16 bits, the copy now uses the stored value.
   Where members of one size, such as `Float64` and `Int64`, share one store that LLVM
-  merged, it is split back into one store per member. Repair `split_union_float_returns`; the test is
-  `test/split_union_float_returns.jl`, which also covers three float members and a
-  `Union{Float64, Int64}`.
+  merged, it is split back into one store per member. On Julia 1.13 such members never reach
+  memory: their bits meet in a PHI, which the `Float64` arm reads through arithmetic such as
+  the `+ zero(x)` of `f(x) + zero(x)`. `simplify_conditioned_selects!` now specializes
+  operations that cannot trap, as well as casts, for the arm a select picks. Repair
+  `split_union_float_returns`; the test is `test/split_union_float_returns.jl`, which also
+  covers three float members and a `Union{Float64, Int64}`.
 - Static Reverse of C or C++ through the clang or `opt` plugin stopped with
   `Illegal updateAnalysis` in more programs of the kind `guarded_induction_offsets` repaired: a
   loop that reads an element only past its first iteration, in an array stored behind a header
