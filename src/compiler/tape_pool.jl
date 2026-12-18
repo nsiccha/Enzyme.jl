@@ -76,13 +76,46 @@ end
     return 4 * (b - 5) + Int(n >> (b - 2)) - 4
 end
 
+# The lock of one thread's part of a pool (`TapeShard` here, `TrackedTapeShard` in
+# `tracked_tape_pool`). A thread takes the lock of its own part for every cache, and hardly ever
+# waits for it, so what matters is what it costs then: a `Threads.SpinLock` was half or more of
+# the time of taking a cache and giving it back (repair `cheap_tape_shard_lock`). Two things make
+# a `SpinLock` dearer than this one:
+#
+# - It is released with an atomic swap, which checks that it was held. A store releases it too.
+# - It keeps finalizers from running while it is held, because one that waited for the lock its
+#   own thread holds would wait forever. They run where a thread allocates, or at the end of a
+#   garbage collection, and a thread that holds this lock does neither: nothing may throw,
+#   allocate or reach a safepoint before it is released.
+#
+# It is no `AbstractLock`: on Julia 1.10 a `lock` method for one more of those invalidates the
+# compiled code of `print`.
+mutable struct TapeShardLock
+    @atomic held::Int
+end
+TapeShardLock() = TapeShardLock(0)
+
+@inline function Base.lock(l::TapeShardLock)
+    while (@atomic :monotonic l.held) != 0 || (@atomicswap :acquire l.held = 1) != 0
+        ccall(:jl_cpu_pause, Cvoid, ())
+        # A garbage collection need not wait until this thread has the lock.
+        ccall(:jl_gc_safepoint, Cvoid, ())
+    end
+    return nothing
+end
+
+@inline function Base.unlock(l::TapeShardLock)
+    @atomic :release l.held = 0
+    return nothing
+end
+
 # One thread's part of the pool. Nothing throws, allocates or reaches a safepoint while its lock
 # is held, and taking or keeping a block allocates no Julia memory: `tape_pool_free` runs where
 # the derivative called `free`.
 mutable struct TapeShard
     # Only the first is used. The others keep it, and the fields below, out of the cache lines
     # of the next part.
-    const locks::NTuple{8, Threads.SpinLock}
+    const locks::NTuple{8, TapeShardLock}
     # The first block of each class, or `C_NULL`. A block the pool keeps holds the next block of
     # its class in its first word (every class is at least 16 bytes).
     const heads::Vector{Ptr{Cvoid}}
@@ -92,7 +125,7 @@ mutable struct TapeShard
     bytes::Int
     quota::Int
 end
-tape_shard_lock(::Int) = Threads.SpinLock()
+tape_shard_lock(::Int) = TapeShardLock()
 TapeShard() = TapeShard(
     ntuple(tape_shard_lock, Val(8)), fill(C_NULL, TAPE_POOL_CLASSES), 0, 0, 0,
 )

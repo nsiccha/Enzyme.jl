@@ -91,7 +91,7 @@ const NO_TRACKED_TAPES = TrackedTapeList(Any[], 0)
 mutable struct TrackedTapeShard
     # Only the first is used. The others keep it, and the fields below, out of the cache lines
     # of the next part.
-    const locks::NTuple{8, Threads.SpinLock}
+    const locks::NTuple{8, TapeShardLock}
     # By `TrackedTapeKind.index`.
     lists::Vector{TrackedTapeList}
     # What the lists hold, and how many bytes they may hold.
@@ -99,8 +99,7 @@ mutable struct TrackedTapeShard
     bytes::Int
     quota::Int
 end
-tracked_tape_lock(::Int) = Threads.SpinLock()
-TrackedTapeShard() = TrackedTapeShard(ntuple(tracked_tape_lock, Val(8)), TrackedTapeList[], 0, 0, 0)
+TrackedTapeShard() = TrackedTapeShard(ntuple(tape_shard_lock, Val(8)), TrackedTapeList[], 0, 0, 0)
 
 mutable struct TrackedTapePool
     @atomic table::TrackedTapeTable

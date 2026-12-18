@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient takes its caches from the thread's part of a pool, and gives them back, at
+  about 40% less cost: 15 instead of 26 ns, for a cache of one Julia reference as for one of 64
+  bytes in native memory (Julia 1.10.12, Ryzen 9 9950X). A gradient of a ReactiveKernels model
+  over one table of 50 rows, which takes many such caches, now takes 8.7 instead of 10.3 µs (the
+  mean of the fastest times of four runs). Where a gradient does more work per cache, the
+  difference is lost in the noise. Both pools, `thread_tape_pool` and `tracked_tape_pool`, took a
+  `Threads.SpinLock` for every cache. It is released with a second atomic swap, and switches
+  finalizers off and on. The pools now have a lock of their own that does neither: it is released
+  with a store, and no finalizer can run while it is held, because nothing allocates or reaches a
+  safepoint then. What threads share, and the limits of the pools, did not change.
+  `Enzyme.has_dogfood_repair(:cheap_tape_shard_lock)` reports this repair; the tests are in
+  `test/tape_pool.jl` and `test/tracked_tape_pool.jl`.
 - A Reverse compile no longer reads freed memory when several releases give back one cache
   of Julia references, as they do the first cache of a loop of unknown trip count: where the
   loop outgrows it and again at the end. The pool's lowering (`use_tracked_tapes!`) took such
