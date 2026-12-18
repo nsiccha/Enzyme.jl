@@ -48,6 +48,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   arXiv:1602.07527) and allocates two 16×16 buffers. Gradients are the same up to rounding.
   Real matrices are unaffected: libEnzyme has their rule.
   Repair `blocked_complex_potrf_reverse`; the tests are in `test/potrf_blocked_reverse.jl`.
+
+- A `Const` vector that a function only writes values derived from an active input into
+  no longer raises `EnzymeRuntimeActivityError` ("Constant data is used as temporary
+  storage for differentiated values") because the function may grow it. On Julia 1.13 the
+  triangular `ldiv!(Y, A, B)` copies `B` into `Y` with `copy!`, which grows `Y` when it is
+  shorter, so Reverse and Forward with a `Const` `Y` and an active `B` raised, while Julia
+  1.10 and 1.12 gave the zero derivative such a `Y` has. Growing a vector (`resize!`,
+  `push!`, `append!`, `copy!` to another length) copies its elements to new memory and
+  stores the new pointer where the old one was. The check counted that copy as a read of
+  the stored values; it is a move that keeps every value in the vector at its index, and a
+  read of the vector afterwards is still seen. Julia 1.10's runtime calls that grow or
+  shrink a vector at its end count the same way. A `Const` vector that is filled and read
+  back still raises. Julia 1.11 and 1.12 grow a vector in a closure that receives the
+  vector and its data pointer in separate arguments, which the check does not relate:
+  there a `Const` vector that the function may grow still raises, as before (their
+  triangular `ldiv!` copies with `copyto!` and does not grow). This refines repair
+  `const_storage_error`; the tests are in `test/const_temporary_storage.jl`.
+
 - On Julia 1.10, Reverse no longer caches what earlier calls read when a later call fills a
   new array and factors blocks of it in place, as
   `LAPACK.potrf!('L', reshape(view(L, r), K, K))` does. libEnzyme proves that a call writes
