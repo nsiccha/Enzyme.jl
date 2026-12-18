@@ -893,6 +893,7 @@ function body_runtime_generic_rev(
                 calleeAtomicAdd,
             ) #=erriffuncwritten=#
 
+            separate = before_callee(calleeAtomicAdd)
             tup =
             if annotation0 <: Active ||
                     annotation0 <: MixedDuplicated ||
@@ -906,6 +907,7 @@ function body_runtime_generic_rev(
             else
                 adjoint(dupClosure0 ? $dup : Const(f), args..., tape.internal_tape)[1]
             end
+            after_callee(calleeAtomicAdd, separate)
 
             $(outs...)
         end
@@ -2145,11 +2147,13 @@ end
                 calleeAtomicAdd,
             ) #=erriffuncwritten=#
 
+            separate = before_callee(calleeAtomicAdd)
             tup = if tape.shadow_return !== nothing
                 $shadadj
             else
                 adjoint(fa, args..., tape.internal_tape)[1]
             end
+            after_callee(calleeAtomicAdd, separate)
         end
     end
 

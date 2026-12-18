@@ -2034,11 +2034,16 @@ end
     return true
 end
 
+# The tape type of a rule whose `augmented_primal` returns a union of `AugmentedReturn`s: the
+# union of the tapes of every member. The forward pass stores the tape boxed whichever member
+# the rule returned, a member Julia returns boxed included, and the reverse rule must take it
+# so. Counting the isbits members alone gave a member the rule may not have returned, which
+# the reverse rule took by value or by reference: a wrong gradient without an error, or
+# "Illegal calling convention fixup".
 function sret_union_tape_type(@nospecialize(aug_RT))
     InnerTypes = Type[]
-    for_each_uniontype_small(aug_RT) do T
-        TapeT = EnzymeRules.tape_type(T)
-        push!(InnerTypes, TapeT)
+    for T in Base.uniontypes(aug_RT)
+        push!(InnerTypes, EnzymeRules.tape_type(T))
     end
     return Union{InnerTypes...}
 end

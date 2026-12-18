@@ -115,8 +115,9 @@ Base.showerror(io::IO, err::SharedCalleeDeclined) = print(io, "no shared derivat
 
 Everything the code of a shared derivative depends on: the callee, the form (`split`: an
 augmented forward pass with its reverse pass, otherwise one combined function), what
-libEnzyme asked for at the call, the type of the callee in the caller's module, the caller's
-`set_atomic_add` setting, the options of this process (`retention_conditions`), and whether
+libEnzyme asked for at the call, the type of the callee in the caller's module, the
+`set_atomic_add` setting the caller hands on to what it reaches through dynamic dispatch
+(`shared_callee_setting`), the options of this process (`retention_conditions`), and whether
 the caller's module carries `enzyme_const_args_disjoint` (`constArgsDisjoint`): there
 libEnzyme may take a later write of differentiable data in the callee not to overwrite what
 it read through a `Const` argument, which is right only for calls `autodiff` checked (see
@@ -1188,6 +1189,16 @@ function shared_later_write_kind(kind::UInt8)::UInt8
     return kinds | property
 end
 
+# The `AtomicAdd` setting that the code of a shared derivative holds: the one it hands on to
+# what it reaches through dynamic dispatch and to the bodies of threaded loops. A callee that
+# inherits plain accumulation and one that also runs work in parallel have the same setting of
+# their own, and with one thread both accumulate plainly, but they hand on different ones (see
+# `atomic_add_for`).
+function shared_callee_setting(enzyme_ctx::EnzymeContext)::Union{AtomicAddSetting, ForSeveralThreads}
+    setting = enzyme_ctx.callee_atomic_add
+    return enzyme_ctx.several_threads ? ForSeveralThreads(setting) : setting
+end
+
 # The key of the derivative libEnzyme asks for, or `nothing` where none is shared.
 function shared_callee_key(
         fn::LLVM.Function, split::Bool, retType::API.CDIFFE_TYPE,
@@ -1232,7 +1243,7 @@ function shared_callee_key(
         callerProvidesStorage != 0,
         freeMemory != 0,
         string(LLVM.function_type(fn)),
-        job.config.params.atomicAdd,
+        shared_callee_setting(enzyme_ctx),
         enzyme_ctx.shared_conditions,
         haskey(LLVM.flags(LLVM.parent(fn)), "enzyme_const_args_disjoint"),
     )

@@ -265,6 +265,25 @@ ttp_give(caches) = foreach(TTP.tracked_tape_give, caches)
     end
 end
 
+# The same as "A block given back to a nearly full pool is kept or freed" in test/tape_pool.jl.
+@testset "A cache given back to a nearly full pool is kept or dropped" begin
+    cache = only(ttp_take(TTP_TAG, 1))
+    kind = TTP.tracked_tape_kind(TTP.tracked_tape_pool.table, TTP.tracked_tape_address(TTP_TAG))
+    size = kind.size
+    outcomes = map(Iterators.product(0:8:(size - 1), 0:8:(2size))) do (unused, left)
+        shard = TTP.TrackedTapeShard()
+        shard.quota = unused
+        pool = TTP.TrackedTapePool(TTP.empty_tracked_tape_table(), TTP.TrackedTapeShard[shard], unused, unused + left)
+        outcome = nothing
+        for _ in 1:1000
+            TTP.push_tracked_tape!(shard, kind, cache) && (outcome = true; break)
+            TTP.make_tracked_tape_room!(pool, shard, kind) || (outcome = false; break)
+        end
+        return pool.reserved == shard.quota <= pool.limit && outcome === (size <= unused + left)
+    end
+    @test all(outcomes)
+end
+
 # The lock of a thread's part does not hold off finalizers (repair `cheap_tape_shard_lock`): no
 # code allocates while it holds the lock, so no finalizer can run then and wait for the lock its
 # own thread holds. A finalizer may take a gradient, and so use the pool.

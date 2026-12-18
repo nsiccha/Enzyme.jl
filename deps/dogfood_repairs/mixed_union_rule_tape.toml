@@ -1,0 +1,2 @@
+summary = "A custom rule whose augmented_primal returns a union of tapes, some of them objects, passes the tape to its reverse rule boxed, as Enzyme.pmap's rule needs beside a task when its body caches a loop"
+tests = ["test/small_typetag_boxes.jl", "test/threads.jl"]

@@ -1291,6 +1291,7 @@ end
 
 reported_atomic_add(setting::Union{Nothing, Bool}) = setting
 reported_atomic_add(::Type{InheritedPlainAdd}) = :inherited_plain
+reported_atomic_add(::Type{BelowPlainAdd}) = nothing
 reported_atomic_add(variant::ForSeveralThreads) = reported_atomic_add(variant.setting)
 
 function reported_derivative(record::DerivativeRecord, origin::Symbol, ir::Union{Nothing, Vector{UInt8}})::ReportedDerivative
