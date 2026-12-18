@@ -7,6 +7,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A repeated Reverse gradient whose cache grows with `realloc` no longer adds a block to the
+  pool of native caches on every call. libEnzyme grows the cache of a loop whose trip count
+  is known only once it ends, such as a `while` loop that stops at a value it reads, with
+  `realloc`. That call went to the C library, so the cache's first block, which came from
+  the pool, was gone, and the grown block went to the pool when the derivative freed it, at
+  a size the next gradient never asked for, since its cache started small again. The pool
+  gained that block on every gradient until it held its limit (1 GiB by default): 262,144
+  bytes per gradient for a loop of 30,000 steps. Near the limit a gradient could then hang
+  (repair `full_tape_pool_return`). The `realloc` now takes the larger block from the pool
+  and gives the smaller one back, so the pool keeps one block of each size the cache passes
+  through, about twice its final size, and the next gradient takes them all back. For that
+  loop the pool holds 11 blocks (524,032 bytes) from the first gradient on. Gradients and
+  their speed do not change. `Enzyme.has_dogfood_repair(:tape_pool_realloc)` reports this
+  repair; the tests are in `test/tape_pool.jl`.
+
 - Combined Reverse no longer walks a `Const` callable before every call because the callable
   carries many fields that the derivative never reads. The direct comparison of byte ranges
   gave up after 64 fields of all arguments together, read or not. A prepared kernel keeps

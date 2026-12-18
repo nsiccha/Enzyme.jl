@@ -24,15 +24,25 @@
 #   thread freed, without waiting for gradients on other threads, and does not look into other
 #   threads' parts: a block that a task freed after it moved to another thread waits there.
 #
+# A cache of a loop whose trip count is known only once it ends grows with `realloc` instead
+# (libEnzyme's dynamic loop caches): its first block comes from `malloc`, and `realloc` moves it
+# to a larger block as the loop runs. Such a `realloc` goes to the pool as well (repair
+# `tape_pool_realloc`): it takes the larger block from the pool and gives the smaller one back,
+# so the pool keeps one block of each size the cache passes through and the next gradient takes
+# each of them back. Through the C library's `realloc`, the first block was gone and the grown
+# one came back to the pool at a size that no request asks for, since the next gradient starts
+# its cache small again: one block more on every gradient, until the pool held its limit.
+#
 # All parts together keep at most `tape_pool_limit!` bytes. Each thread's part sets aside some
 # of the limit for itself (its quota), as the parts of the pool of caches of Julia references
 # do (`tracked_tape_pool`), so that a gradient seldom touches what the threads share. A pooled
 # block is a block `malloc` allocated: `free` can release it wherever it is, a block may move
 # from one thread's part to another's, and the pool takes back blocks it did not hand out.
 #
-# The derivative reaches the pool by name: `enzyme_tape_pool_malloc` and
-# `enzyme_tape_pool_free` are defined in Enzyme's JIT when Enzyme loads (`JIT.__init__`), so the
-# code holds no address and a derivative kept in a package image links them in a later session.
+# The derivative reaches the pool by name: `enzyme_tape_pool_malloc`, `enzyme_tape_pool_free`
+# and `enzyme_tape_pool_realloc` are defined in Enzyme's JIT when Enzyme loads (`JIT.__init__`),
+# so the code holds no address and a derivative kept in a package image links them in a later
+# session.
 # A derivative that another derivative may differentiate again does not use the pool, as it
 # does not use libEnzyme's tape arena: an outer derivative cannot differentiate the pool's calls.
 
@@ -379,6 +389,31 @@ function tape_pool_free(ptr::Ptr{Cvoid})::Cvoid
     return nothing
 end
 
+"""
+    tape_pool_realloc(ptr, size)
+
+`realloc` for a Reverse cache that grows while a loop runs: a block of at least `size` bytes
+that holds what the block at `ptr` held, which `malloc` allocated. The block at `ptr` itself
+when it holds `size` bytes already. Otherwise a block from [`tape_pool_malloc`](@ref), into which
+the contents are copied, and the block at `ptr` goes back to the pool as with
+[`tape_pool_free`](@ref). As with `realloc`, `C_NULL` for `ptr` asks for a new block, and a
+failed allocation returns `C_NULL` and leaves the block at `ptr` as it was.
+"""
+function tape_pool_realloc(ptr::Ptr{Cvoid}, size::Csize_t)::Ptr{Cvoid}
+    ptr == C_NULL && return tape_pool_malloc(size)
+    # Turned off, and for a size of 0, which C libraries treat differently, the C library's own.
+    if (@atomic :monotonic tape_pool.limit) == 0 || size == 0
+        return ccall(:realloc, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t), ptr, size)
+    end
+    held = tape_block_size(ptr)
+    size <= held && return ptr
+    grown = tape_pool_malloc(size)
+    grown == C_NULL && return grown
+    ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), grown, ptr, held)
+    tape_pool_free(ptr)
+    return grown
+end
+
 # Free every block of the threads' parts.
 function empty_tape_shards!(pool::TapePool)
     for shard in pool.shards
@@ -486,12 +521,12 @@ function mark_tape_pool!(mod::LLVM.Module)
     return nothing
 end
 
-# The calls of `fn`, a declaration of `malloc` or `free` that takes one argument.
-function tape_pool_calls(mod::LLVM.Module, name::String)
+# The calls of `fn`, a declaration of `malloc`, `free` or `realloc` that takes `nargs` arguments.
+function tape_pool_calls(mod::LLVM.Module, name::String, nargs::Int = 1)
     calls = LLVM.CallInst[]
     haskey(mod.functions, name) || return calls
     fn = mod.functions[name]
-    length(LLVM.parameters(fn)) == 1 || return calls
+    length(LLVM.parameters(fn)) == nargs || return calls
     for u in fn.uses
         call = u.user
         call isa LLVM.CallInst && call.called_operand == fn || continue
@@ -500,8 +535,8 @@ function tape_pool_calls(mod::LLVM.Module, name::String)
     return calls
 end
 
-# `name`, a new internal function of `mod` with the type of `like` (`malloc` or `free`), which
-# calls `target`, the pool's entry point of that type.
+# `name`, a new internal function of `mod` with the type of `like` (`malloc`, `free` or
+# `realloc`), which calls `target`, the pool's entry point of that type.
 function tape_pool_function!(mod::LLVM.Module, name::String, like::LLVM.Function, target::String)
     haskey(mod.functions, name) && return mod.functions[name]
     fty = LLVM.function_type(like)
@@ -525,11 +560,12 @@ end
     use_tape_pool!(mod)::Bool
 
 Take the caches of the derivative in `mod` from the pool of Reverse caches in native memory
-(repairs `tape_pool` and `thread_tape_pool`): every `malloc` calls `enzyme_tape_alloc`, which
-takes a pooled block, and every `free` calls `enzyme_tape_free`, which gives the block back. A
-pooled block is a block `malloc` allocated, so either may get a block the other did not hand
-out. Runs where [`tape_pool_enabled`](@ref), after the optimizations and before GC lowering: the
-calls it adds are safepoints.
+(repairs `tape_pool`, `thread_tape_pool` and `tape_pool_realloc`): every `malloc` calls
+`enzyme_tape_alloc`, which takes a pooled block, every `free` calls `enzyme_tape_free`, which
+gives the block back, and every `realloc` calls `enzyme_tape_realloc`, which does both. A pooled
+block is a block `malloc` allocated, so each may get a block the others did not hand out. Runs
+where [`tape_pool_enabled`](@ref), after the optimizations and before GC lowering: the calls it
+adds are safepoints.
 """
 function use_tape_pool!(mod::LLVM.Module)::Bool
     tape_pool_enabled(mod) || return false
@@ -550,6 +586,14 @@ function use_tape_pool!(mod::LLVM.Module)::Bool
         end
         changed = true
     end
+    calls = tape_pool_calls(mod, "realloc", 2)
+    if !isempty(calls)
+        grow = tape_pool_function!(mod, "enzyme_tape_realloc", mod.functions["realloc"], "enzyme_tape_pool_realloc")
+        for call in calls
+            call.called_operand = grow
+        end
+        changed = true
+    end
     return changed
 end
 
@@ -557,4 +601,6 @@ TapePoolPass() = ModulePass("enzyme_tape_pool", use_tape_pool!)
 
 # The functions `use_tape_pool!` defines, by the C function each replaces (see
 # `called_function` in the derivative report).
-const TAPE_POOL_FUNCTIONS = Dict{String, String}("enzyme_tape_alloc" => "malloc", "enzyme_tape_free" => "free")
+const TAPE_POOL_FUNCTIONS = Dict{String, String}(
+    "enzyme_tape_alloc" => "malloc", "enzyme_tape_free" => "free", "enzyme_tape_realloc" => "realloc",
+)
