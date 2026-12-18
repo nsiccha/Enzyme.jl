@@ -168,10 +168,11 @@ function dylib()
     end
 end
 
-# The C entry points of the pool of Reverse caches in native memory (repairs `tape_pool` and
-# `thread_tape_pool`) and of the pool of Reverse caches of Julia references (repair
-# `tracked_tape_pool`): `@cfunction`s of `tape_pool_malloc`, `tape_pool_free`,
-# `tracked_tape_take`, `tracked_tape_give` and `tracked_tape_copy`, which derivatives call by name.
+# The C entry points of the pool of Reverse caches in native memory (repairs `tape_pool`,
+# `thread_tape_pool` and `tape_pool_realloc`) and of the pool of Reverse caches of Julia
+# references (repair `tracked_tape_pool`): `@cfunction`s of `tape_pool_malloc`, `tape_pool_free`,
+# `tape_pool_realloc`, `tracked_tape_take`, `tracked_tape_give` and `tracked_tape_copy`, which
+# derivatives call by name.
 #
 # Before Julia 1.12, a `@cfunction` compiled into a package image or a system image calls its
 # target through `jl_apply_generic`, boxing each argument and result that is not a Julia
@@ -196,6 +197,7 @@ end
             :tuple,
             cfunction_expr(Compiler.tape_pool_malloc, Ptr{Cvoid}, Csize_t),
             cfunction_expr(Compiler.tape_pool_free, Cvoid, Ptr{Cvoid}),
+            cfunction_expr(Compiler.tape_pool_realloc, Ptr{Cvoid}, Ptr{Cvoid}, Csize_t),
             cfunction_expr(Compiler.tracked_tape_take, Any, Any),
             cfunction_expr(Compiler.tracked_tape_give, Cvoid, Any),
             cfunction_expr(Compiler.tracked_tape_copy, Cvoid, Any, Any, Csize_t),
@@ -206,12 +208,13 @@ end
         # `eval` rewrites a thunk's code in place (it evaluates the argument types), so it gets
         # a copy.
         thunk = Expr(:thunk, copy(TAPE_POOL_ENTRY_POINTS.args[1]::Core.CodeInfo))
-        return Core.eval(Main, thunk)::NTuple{5, Ptr{Cvoid}}
+        return Core.eval(Main, thunk)::NTuple{6, Ptr{Cvoid}}
     end
 else
     tape_pool_entry_points() = (
         @cfunction(Compiler.tape_pool_malloc, Ptr{Cvoid}, (Csize_t,)),
         @cfunction(Compiler.tape_pool_free, Cvoid, (Ptr{Cvoid},)),
+        @cfunction(Compiler.tape_pool_realloc, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t)),
         @cfunction(Compiler.tracked_tape_take, Any, (Any,)),
         @cfunction(Compiler.tracked_tape_give, Cvoid, (Any,)),
         @cfunction(Compiler.tracked_tape_copy, Cvoid, (Any, Any, Csize_t)),
@@ -228,11 +231,12 @@ function __init__()
 
     pairs = Pair{LLVMSymbol, Ptr{Cvoid}}[]
     # The pools of Reverse caches, which derivatives call by name.
-    malloc_ptr, free_ptr, take_ptr, give_ptr, copy_ptr = tape_pool_entry_points()
+    malloc_ptr, free_ptr, realloc_ptr, take_ptr, give_ptr, copy_ptr = tape_pool_entry_points()
     Compiler.reset_tape_pool!()
     if Compiler.tape_pool_supported()
         push!(pairs, mangle(lljit, "enzyme_tape_pool_malloc") => malloc_ptr)
         push!(pairs, mangle(lljit, "enzyme_tape_pool_free") => free_ptr)
+        push!(pairs, mangle(lljit, "enzyme_tape_pool_realloc") => realloc_ptr)
     end
     Compiler.reset_tracked_tape_pool!()
     push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_TAKE) => take_ptr)

@@ -1,0 +1,2 @@
+summary = "A Reverse cache that grows with realloc, as the cache of a loop whose trip count is known only once it ends does, takes each larger block from the pool of Reverse caches and gives the smaller one back, so a repeated gradient keeps the pool at a fixed size instead of adding the grown block to it on every call"
+tests = ["test/tape_pool.jl"]
