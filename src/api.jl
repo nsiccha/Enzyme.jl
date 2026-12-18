@@ -94,6 +94,16 @@ EnzymeNewTypeTreeCT(T, ctx) = ccall(
 )
 EnzymeNewTypeTreeTR(tt) =
     ccall((:EnzymeNewTypeTreeTR, libEnzyme), CTypeTreeRef, (CTypeTreeRef,), tt)
+EnzymeTypeTreeInsertEq(dst, indices::Vector{Int64}, T, ctx) = ccall(
+    (:EnzymeTypeTreeInsertEq, libEnzyme),
+    Cvoid,
+    (CTypeTreeRef, Ptr{Int64}, Csize_t, CConcreteType, LLVMContextRef),
+    dst,
+    indices,
+    length(indices),
+    T,
+    ctx,
+)
 
 EnzymeFreeTypeTree(tt) = ccall((:EnzymeFreeTypeTree, libEnzyme), Cvoid, (CTypeTreeRef,), tt)
 EnzymeSetTypeTree(dst, src) =

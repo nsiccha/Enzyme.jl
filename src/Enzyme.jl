@@ -207,14 +207,16 @@ mutable struct EnzymeContext
     # `src/compiler/shared_callees.jl`): the job of this compilation (a `CompilerJob`),
     # whether it may call them, the ones its module calls or defines by what libEnzyme asked
     # for (`Compiler.SharedCalleeKey` to `Compiler.SharedCalleeUse`) and by the name of their
-    # augmented forward pass, the keys of the shared derivatives it is making, and the
-    # options of the process the code depends on, once something asked for them.
+    # augmented forward pass, the keys of the shared derivatives it is making, the
+    # options of the process the code depends on, once something asked for them, and how
+    # many values of a shared derivative in the making had no type (`ET_NoType`).
     job::Any
     share_callees::Bool
     shared_callees::Dict{Any, Any}
     shared_augmented::Dict{String, Any}
     shared_in_progress::Vector{Any}
     shared_conditions::String
+    shared_untyped::Int
     # Compile-time read plan of the `Const` arguments for a derivative compiled with
     # `ConstArgsDisjoint` (see `src/compiler/const_args_disjoint.jl`).
     const_read_plan::Any
@@ -243,6 +245,7 @@ mutable struct EnzymeContext
         Dict{String, Any}(),
         Any[],
         "",
+        0,
         nothing,
         Dict{Any, Any}(),
     )

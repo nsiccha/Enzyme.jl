@@ -25,6 +25,7 @@ import Enzyme:
     typetree,
     typetree_in_world,
     TypeTreeTable,
+    parse_typetree,
     only!,
     shift!,
     data0!,

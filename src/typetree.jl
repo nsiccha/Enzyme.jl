@@ -27,6 +27,54 @@ function Base.string(tt::TypeTree)
     return str
 end
 
+# The type a name in the string of a type tree stands for (libEnzyme's `ConcreteType::str`).
+function concrete_type_named(name::AbstractString)::Union{Nothing, API.CConcreteType}
+    name == "Pointer" && return API.DT_Pointer
+    name == "Integer" && return API.DT_Integer
+    name == "Anything" && return API.DT_Anything
+    name == "Float@double" && return API.DT_Double
+    name == "Float@float" && return API.DT_Float
+    name == "Float@half" && return API.DT_Half
+    name == "Float@bf16" && return API.DT_BFloat16
+    name == "Float@fp80" && return API.DT_FP80
+    return nothing
+end
+
+"""
+    parse_typetree(str, ctx) -> Union{Nothing, TypeTree}
+
+The type tree that `str` describes in the form `string(::TypeTree)` gives it, which is the
+form of an `enzyme_type` attribute (libEnzyme's `TypeTree::str`, read back by its
+`TypeTree::parse`). `nothing` when `str` names a type this function does not know, or when
+the tree it builds does not print as `str`.
+"""
+function parse_typetree(str::AbstractString, ctx)::Union{Nothing, TypeTree}
+    (startswith(str, "{") && endswith(str, "}")) || return nothing
+    tt = TypeTree()
+    for m in eachmatch(r"\[([-0-9, ]*)\]:([A-Za-z0-9@_]+)", str)
+        ct = concrete_type_named(m.captures[2])
+        indices = Int64[]
+        for part in split(m.captures[1], ',')
+            index = tryparse(Int64, strip(part))
+            if index === nothing
+                ct = nothing
+                break
+            end
+            push!(indices, index)
+        end
+        if ct === nothing
+            LLVM.dispose(tt)
+            return nothing
+        end
+        API.EnzymeTypeTreeInsertEq(tt, indices, ct, ctx)
+    end
+    if string(tt) != str
+        LLVM.dispose(tt)
+        return nothing
+    end
+    return tt
+end
+
 # function Base.show(io::IO, ::MIME"text/plain", tt::TypeTree)
 #     print(io, "TypeTree: ")
 #     for data in tt.data
