@@ -7,6 +7,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse of C or C++ through the clang or `opt` plugin stopped with
+  `Illegal updateAnalysis` in more programs of the kind `guarded_induction_offsets` repaired: a
+  loop that reads an element only past its first iteration, in an array stored behind a header
+  in the same allocation. That repair found a guard only on the single path into the read, and
+  only in a conditional branch. Enzyme now also finds one that LLVM repeated on each of several
+  paths, one whose conditions are merged before the branch, and a `switch` on the index. The
+  first arises where a loop that frees temporaries runs before
+  `out[i - 1] = i == 1 ? x[0] : out[i - 2] + ...`, at `-O2` and above; the last, where the
+  expression tests several indices (`i == 1 ? a : i == 2 ? b : ...`). Type analysis follows every
+  path back from the read through the iteration, and rules out an index value that no path
+  allows. An address that LLVM computes ahead of its guard is typed as before. Julia code goes
+  through the same type analysis, in which only such a guarded address is typed differently.
+  Repair `guarded_induction_paths`; the test is libEnzyme's
+  `test/TypeAnalysis/guarded_induction_paths.ll`. libEnzyme build `1760b5a2` is `9e85705d`
+  plus this repair.
 - A custom rule whose `augmented_primal` returns a union of tapes of which some are
   objects, such as `(2.0, UInt64(1))` on one branch and `[3.0]` on another, no longer gives a
   wrong gradient. Enzyme passed the tape to the reverse rule as the isbits member alone,
