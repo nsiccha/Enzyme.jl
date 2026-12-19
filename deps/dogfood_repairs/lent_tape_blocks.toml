@@ -1,0 +1,2 @@
+summary = "The pool of a Julia gradient's native caches keeps a block only in place of one it handed out, in the part of the thread that handed it out, and a full pool frees the block it is given, so gradients whose tasks free their caches on other threads no longer fill it with small blocks that glibc's heap then grows around"
+tests = ["test/tape_pool.jl"]

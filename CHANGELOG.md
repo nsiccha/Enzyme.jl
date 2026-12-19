@@ -7,6 +7,28 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The pool of a Reverse gradient's native caches below 8 MiB no longer fills with small
+  blocks that no gradient takes back, and memory no longer grows once it is full. Each
+  thread's part kept every block freed on its thread, so when a gradient's tasks took caches
+  on one thread and freed them on another, the first thread called `malloc` for every cache
+  while the second kept the blocks. The pool grew by hundreds of thousands of blocks a second
+  until it held its limit (1 GiB) in tens of millions of blocks of 16 to 48 bytes. From then
+  on each block given back freed one of the largest other class to make room, and a large
+  block given back freed small ones one at a time until it fitted, so the set of blocks the
+  pool kept moved through glibc's heap, which grew around them by about 1 GiB every 20
+  seconds; only a full garbage collection gave the memory back. Now a part keeps a block
+  only in place of a block of its class that it handed out and that has not come back. A
+  block freed on another thread goes back to the part that handed it out, a block no part
+  handed out is freed, and a full pool frees the block it is given instead of other blocks.
+  A request of at least 64 KiB that its thread's part cannot serve takes a block from
+  another thread's part, as the pool of Julia references does. In a synthetic load of four
+  threads whose caches are freed by tasks on other threads, memory peaks at 1.7 GiB, against
+  2.9 GiB before and 2.0 GiB with the pool off. With 200 blocks per gradient that the pool did
+  not hand out, it peaks at 1.6 GiB, against 8.6 GiB before and 1.6 GiB with the pool off. A
+  `malloc` and `free` pair through the pool costs 12.1 to 12.5 ns on one thread, against 11.8
+  to 12.2 ns before.
+  `Enzyme.has_dogfood_repair(:lent_tape_blocks)` reports this repair; the tests are in
+  `test/tape_pool.jl`.
 - An error raised inside libEnzyme while it makes the shared Reverse derivative of a
   `@noinline` callee no longer aborts the process. For example, an
   `IllegalTypeAnalysisException` in a callee of that callee used to abort with libEnzyme's
