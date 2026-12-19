@@ -244,9 +244,15 @@ end
 
     # Runtime activity: a shadow aliasing the primal marks `b` as constant, so only
     # `a` contributes and `b` is left holding the primal factor.
-    res = Enzyme.autodiff(set_runtime_activity(Forward), two_blas, Duplicated(a, da), Duplicated(b, b))[1]
-    @test res ≈ 7.2 / (2 * sqrt(2.7))
-    @test LowerTriangular(b) ≈ cholesky([3.1 5.6; 5.6 19]).L
+    if Enzyme.dogfood_libenzyme().matches
+        # The declared libEnzyme build predates EnzymeAD/Enzyme#4183 and refuses this call. Drop
+        # this branch when `deps/dogfood_libenzyme.toml` declares a build with that change.
+        @test_throws Enzyme.Compiler.EnzymeNoDerivativeError Enzyme.autodiff(set_runtime_activity(Forward), two_blas, Duplicated(a, da), Duplicated(b, b))
+    else
+        res = Enzyme.autodiff(set_runtime_activity(Forward), two_blas, Duplicated(a, da), Duplicated(b, b))[1]
+        @test res ≈ 7.2 / (2 * sqrt(2.7))
+        @test LowerTriangular(b) ≈ cholesky([3.1 5.6; 5.6 19]).L
+    end
 
 end
 
