@@ -1,0 +1,2 @@
+summary = "Forward and Reverse through Float64 conversion of Int128 data loaded from an array, including implicit promotion in multiplication"
+tests = ["test/wide_integer_conversion.jl"]

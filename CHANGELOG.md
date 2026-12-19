@@ -29,6 +29,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   to 12.2 ns before.
   `Enzyme.has_dogfood_repair(:lent_tape_blocks)` reports this repair; the tests are in
   `test/tape_pool.jl`.
+- Forward and Reverse now differentiate products of a `Float64` coefficient
+  and `Int128` array elements, including sums with bounds checking enabled.
+  Enzyme treats `Float64(::Int128)` as inactive instead of inferring conflicting
+  integer and floating-point types for the bits Julia uses to build the result.
+
 - An error raised inside libEnzyme while it makes the shared Reverse derivative of a
   `@noinline` callee no longer aborts the process. For example, an
   `IllegalTypeAnalysisException` in a callee of that callee used to abort with libEnzyme's
