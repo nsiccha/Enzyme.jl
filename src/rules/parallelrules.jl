@@ -979,10 +979,11 @@ task_tape_type(::Type) = Any
 # Where the tasks keep the `Ref` that takes the adjoint of the body's result, or the tuple of
 # the lanes' `Ref`s.
 adjoint_ref(::Type, ::Val) = nothing
-adjoint_ref(::Type{<:Union{Active{T}, MixedDuplicated{T}}}, ::Val{1}) where {T} =
-    isconcretetype(T) ? Ref{Base.RefValue{T}}() : Ref{Any}()
-adjoint_ref(::Type{<:Union{Active{T}, BatchMixedDuplicated{T}}}, ::Val{width}) where {T, width} =
-    isconcretetype(T) ? Ref{NTuple{width, Base.RefValue{T}}}() : Ref{Any}()
+adjoint_ref(::Type{<:Union{Active{T}, MixedDuplicated{T}, BatchMixedDuplicated{T}}}, width::Val) where {T} =
+    isconcretetype(T) ? Ref{lane_refs_type(T, width)}() : Ref{Any}()
+
+lane_refs_type(::Type{T}, ::Val{1}) where {T} = Base.RefValue{T}
+lane_refs_type(::Type{T}, ::Val{width}) where {T, width} = NTuple{width, Base.RefValue{T}}
 
 struct NewLaneTask
     reverse::Task
@@ -1964,9 +1965,17 @@ end
 # The task of the reverse pass of the task that `orig` starts or waits for: its shadow, the
 # first lane's of several (see `LaneTask`).
 function reverse_task(B, gutils, orig)
-    shadowtask = invert_pointer(gutils, orig.operands[1], B)
-    return get_width(gutils) == 1 ? shadowtask : extract_value!(B, shadowtask, 0)
+    return first_lane(B, gutils, invert_pointer(gutils, orig.operands[1], B))
 end
+
+# The same in the reverse pass, which has to look the shadow up before it takes the lane: only
+# values of the forward pass can be looked up.
+function lookup_reverse_task(B, gutils, orig)
+    shadowtask = invert_pointer(gutils, orig.operands[1], B)
+    return first_lane(B, gutils, lookup_value(gutils, shadowtask, B))
+end
+
+first_lane(B, gutils, shadow) = get_width(gutils) == 1 ? shadow : extract_value!(B, shadow, 0)
 
 # Whether a call that starts or waits for a task needs no derivative. The shadow of a
 # constant task is that task, which has no reverse pass.
@@ -1977,7 +1986,7 @@ end
 
 @register_rev function enq_work_rev(B, orig, gutils, tape)
     is_constant_task(gutils, orig) && return nothing
-    emit_task_rule!(B, orig, gutils, runtime_enq_work_rev, lookup_value(gutils, reverse_task(B, gutils, orig), B))
+    emit_task_rule!(B, orig, gutils, runtime_enq_work_rev, lookup_reverse_task(B, gutils, orig))
     return nothing
 end
 
@@ -2027,6 +2036,6 @@ end
 
 @register_rev function wait_rev(B, orig, gutils, tape)
     is_constant_task(gutils, orig) && return nothing
-    emit_task_rule!(B, orig, gutils, runtime_wait_rev, lookup_value(gutils, reverse_task(B, gutils, orig), B))
+    emit_task_rule!(B, orig, gutils, runtime_wait_rev, lookup_reverse_task(B, gutils, orig))
     return nothing
 end

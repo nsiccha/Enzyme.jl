@@ -902,7 +902,8 @@ end
     gtape, gprim, gshad = gfwd(Const(get_field_4266), Duplicated(sb, dsb), Const(:u))
     @test gprim === sb.u
     @test gshad === dsb.u
-    @test !tape_holds_4266(gtape, Box4266)
+    # The libEnzyme build of this line does not have EnzymeAD/Enzyme#4104 yet.
+    @test !tape_holds_4266(gtape, Box4266) broken = Enzyme.dogfood_libenzyme().matches
     gshad .= 1.0
     grev(Const(get_field_4266), Duplicated(sb, dsb), Const(:u), gtape)
     @test dsb.u ≈ [1.0, 1.0, 1.0]

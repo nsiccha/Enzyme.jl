@@ -66,6 +66,28 @@ arguments stays statically dispatched and allocation-free.
     end
 end
 
+"""
+    splatcall(f, head::Tuple, ::Type{A}, tail::Tuple)
+
+Call `f(head..., A, tail...)`.
+
+A tuple that holds the type `A` is only known to hold some `DataType`. Inference would first
+see `f` called with that, and learn `A` from constant propagation alone. Julia 1.10 drops the
+worlds a constant-propagated callee is valid in, so a caller of a `thunk` that holds in older
+worlds only would stay valid in the newer ones.
+"""
+@inline function splatcall(f::F, head::Tuple, ::Type{A}, tail::Tuple) where {F, A}
+    if @generated
+        args = Any[:(getfield(head, $i)) for i in 1:fieldcount(head)]
+        push!(args, :A)
+        append!(args, Any[:(getfield(tail, $i)) for i in 1:fieldcount(tail)])
+        # See above for why the body asks to be inlined.
+        return Expr(:block, Expr(:meta, :inline), :(f($(args...))))
+    else
+        return Core._apply_iterate(iterate, f, head, (A,), tail)
+    end
+end
+
 const Tracked = 10
 const Derived = 11
 export Tracked, Derived

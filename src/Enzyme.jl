@@ -847,7 +847,7 @@ end
         ::Type{RT},
         args::Vararg{Annotation, Nargs},
     ) where {F, RT <: Annotation, CMode <: Mode, Nargs}
-    return splatcall(autodiff, (EnzymeCore.set_err_if_func_written(mode), Const(f), RT), args)
+    return splatcall(autodiff, (EnzymeCore.set_err_if_func_written(mode), Const(f)), RT, args)
 end
 
 """
@@ -867,7 +867,7 @@ Like [`autodiff`](@ref) but will try to guess the activity of the return value.
         tt,
     )
     A = guess_activity(rt, mode)
-    return splatcall(autodiff, (mode, f, A), args)
+    return splatcall(autodiff, (mode, f), A, args)
 end
 
 """
@@ -1362,7 +1362,7 @@ end
         ::Type{A},
         args::Vararg{Annotation, Nargs},
     ) where {A <: Annotation, Nargs, MMode <: Mode}
-    return splatcall(autodiff, (m, f, A), args)
+    return splatcall(autodiff, (m, f), A, args)
 end
 @inline function autodiff(
         f::Function,

@@ -4386,6 +4386,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - The reverse pass of `@sync`, which upstream's rule for `Base.sync_end` starts, counts the
   waits for each task as `wait` and `fetch` do. A task that is also fetched is reversed once,
   after the last of them.
+- On Julia 1.10, an `autodiff` call first compiled in a world from before a rule was added or
+  deleted no longer keeps serving its callers in later worlds. The entry points now pass the
+  activity of the return value as a type, not in a tuple, so inference sees the worlds the
+  derivative is valid in.
 
 ## 0.13.224
 
