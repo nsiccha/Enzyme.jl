@@ -318,6 +318,9 @@ sc_roots_shadow_plain(x) = sc_totals(x, Val(:plain))
 # `sum(W; dims = 1)` over columns of more than 16 rows calls `Base.mapreduce_impl`, which is
 # declared `@noinline`, for each column. With `W` a reshaped view, every derivative of such a
 # sum after the first failed in the same way on Julia 1.12 and 1.13.0.
+# `Base.mapreduce_impl` calls itself. On Julia 1.13 the types declared for its arguments give
+# its augmented forward pass a tape of a type of its own, so it is shared only through the
+# second attempt without them (`try_define_shared_callee!`, repair `shared_callee_self_tape`).
 sc_matrix(x) = reshape(view(x, 1:48), 24, 2)
 @thrice sc_column_sum(x) = sum(sc_matrix(x); dims = 1)[2]
 @thrice sc_column_sum_vec(x) = vec(sum(sc_matrix(x); dims = 1))[2] * x[1]
@@ -337,6 +340,53 @@ sc_matrix(x) = reshape(view(x, 1:48), 24, 2)
     # Where Julia has no such array, `Base.mapreduce_impl` is not always shared.
     if SHARED && VERSION >= v"1.12"
         @test after.reused > compiled.reused
+    end
+end
+
+# A shared derivative is made without its caller: libEnzyme knows of the callee's arguments
+# and return only what it is told, and it reads the types `set_module_types!` puts on a
+# function only where the function is called. It was told nothing, so a scalar argument had
+# no type in the callee, and `i > 0 ? p[i] : f` merged it with an element of an array into
+# a value nothing could type: every Reverse derivative that called the shared derivative
+# threw `EnzymeNoTypeError` ("Cannot deduce type of phi"), while the same callee
+# differentiated with its caller was right (repair `shared_callee_declared_types`).
+@noinline sc_pick(p, i, f) = i > 0 ? p[i] : f
+@thrice sc_pick_blas(u, i, P, w) = (p = exp.(u); a = sc_pick(p, i, 0.0); (P * (a .* w))[1])
+@thrice sc_pick_scaled(u, i, P, w) = (p = exp.(u); sc_pick(p, i, 0.0) * u[2])
+@thrice sc_pick_active(u, i, P, w) = (p = exp.(u); sc_pick(p, i, u[3]) * u[2])
+
+function sc_pick_gradient(f, u, i, P, w)
+    du = zero(u)
+    autodiff(Reverse, Const(f), Active, Duplicated(copy(u), du), Const(i), Const(P), Const(w))
+    return du
+end
+
+function sc_pick_expected(name, u, i, P, w)
+    name === :sc_pick_blas && return i > 0 ? [exp(u[1]) * sum(P[1, :] .* w), 0, 0] : zeros(3)
+    name === :sc_pick_scaled && return i > 0 ? [exp(u[1]) * u[2], exp(u[1]), 0] : zeros(3)
+    return i > 0 ? [exp(u[1]) * u[2], exp(u[1]), 0] : [0, u[3], u[2]]
+end
+
+@testset "a scalar argument merged with an element of an array: $name" for name in (:sc_pick_blas, :sc_pick_scaled, :sc_pick_active)
+    u = [-2.5, 0.2, 0.3]
+    P = [sin(0.3i * j) for i in 1:4, j in 1:2]
+    w = [0.3, 0.7]
+    declined = ndeclined()
+    before = shared_stats()
+    first = [sc_pick_gradient(sc_variant(name, :first), u, i, P, w) for i in (1, 0)]
+    compiled = shared_stats()
+    again = [sc_pick_gradient(sc_variant(name, :again), u, i, P, w) for i in (1, 0)]
+    plain = without_sharing() do
+        [sc_pick_gradient(sc_variant(name, :plain), u, i, P, w) for i in (1, 0)]
+    end
+    @test first[1] ≈ sc_pick_expected(name, u, 1, P, w) rtol = 1.0e-12
+    @test first[2] ≈ sc_pick_expected(name, u, 0, P, w) rtol = 1.0e-12
+    @test again == first
+    @test plain ≈ first rtol = 1.0e-12
+    if SHARED
+        # The derivatives called a shared derivative of `sc_pick`: none was declined.
+        @test compiled.compiled + compiled.reused > before.compiled + before.reused
+        @test ndeclined() == declined
     end
 end
 
@@ -394,6 +444,36 @@ sc_ruled_c(x) = sc_calls_ruled(x[2], x[3]) * x[1]
     @test reverse_gradient(sc_ruled_a, x) ≈ [100.0, 1.0, 0.0, 0.0]
     @test reverse_gradient(sc_ruled_b, x) ≈ [100 * x[2], x[1]^2, 1.0, 0.0]
     @test reverse_gradient(sc_ruled_c, x) ≈ [x[2]^2 * x[3], 100 * x[3] * x[1], x[2]^2 * x[1], 0.0]
+end
+
+# A read of a Float64 array as Float32 has no legal type. In a callee of a shared callee, type
+# analysis fails inside libEnzyme while it is making the derivative of the shared callee, and
+# the throw leaves libEnzyme's value handles on what it was making. The error fails the
+# compilation, as it does without shared derivatives, and the process goes on; erasing what
+# libEnzyme was making aborted it (`AssertingReplacingVH`, todo 1h62pb9). Nothing is cached:
+# the next attempt fails the same way.
+@noinline function sc_pun_read(v::Vector{Float64})
+    s = unsafe_load(Ptr{Float32}(pointer(v)))
+    return Float64(s) + v[1] * v[1]
+end
+@noinline sc_over_pun_read(v) = sc_pun_read(v) * v[1]
+sc_calls_pun_read(v) = sc_over_pun_read(v) + 1.0
+
+@noinline sc_after_failure(v) = v[1]^2 * v[2]
+sc_calls_after_failure(v) = sc_after_failure(v) + v[2]
+
+@testset "a type analysis that fails inside a shared derivative: $(strict ? "strict" : "fallback")" for strict in (true, false)
+    SC.SharedCalleeStrict[] = strict
+    try
+        declined = ndeclined()
+        @test_throws SC.IllegalTypeAnalysisException Enzyme.autodiff(
+            Reverse, sc_calls_pun_read, Active, Duplicated([3.0], [0.0])
+        )
+        @test ndeclined() == declined
+    finally
+        SC.SharedCalleeStrict[] = true
+    end
+    @test reverse_gradient(sc_calls_after_failure, [3.0, 2.0]) ≈ [12.0, 10.0]
 end
 
 # ---------------------------------------------------------------------------------------------

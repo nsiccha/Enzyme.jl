@@ -40,7 +40,10 @@ end
         check_inline_read(f, tail, root, false)
     end
     args = (Duplicated(b, zero(b)),)
-    root.children[fieldoffset(typeof(data), 3)] = IC.BuildReadNode()
+    meta = root.children[fieldoffset(typeof(data), 3)] = IC.BuildReadNode()
+    check_inline_read(f, a, root, true)
+    check_inline_read(f, b, root, false)
+    meta.children[0] = IC.BuildReadNode()
     @test inline_plan(f, args, root).inline_signature === nothing
     root.all = true
     @test inline_plan(f, args, root).inline_signature === nothing
@@ -51,8 +54,89 @@ end
     push!(root.ptrints, 0)
     @test inline_plan(Const((pointer(b), a)), args, root).inline_signature === nothing
     @test inline_plan(f, (Duplicated(Ref{Any}(b), Ref{Any}(zero(b))),), root).inline_signature === nothing
-    many = ntuple(Returns(a), IC.INLINE_READ_MAX_FIELDS + 1)
-    @test inline_plan(Const((many, Ref(0))), args, root).inline_signature === nothing
+end
+
+# What a prepared kernel records about how it was built: many fields, none of them read.
+struct BuildStep
+    name::Symbol
+    op::Any
+    inputs::Tuple{Vararg{Symbol}}
+    cost::Float64
+end
+
+# The plan of a derivative that reads the pointers at these byte offsets of `f.val`.
+function offsets_plan(f, args, offsets)
+    root = IC.BuildReadNode()
+    for offset in offsets
+        root.children[offset] = IC.BuildReadNode()
+    end
+    return root, inline_plan(f, args, root)
+end
+
+@testset "Fields the derivative never reads do not use up the limits" begin
+    a, b = [1.0, 2.0], [3.0, 4.0]
+    steps = ntuple(i -> BuildStep(:step, b, (:x,), 1.0), 100)
+    @test 4 * length(steps) > IC.INLINE_READ_MAX_FIELDS
+    for data in ((; a, steps), (; steps, a))
+        f = Const(data)
+        at = Int(fieldoffset(typeof(data), findfirst(==(:a), keys(data))))
+        root, _ = offsets_plan(f, (Duplicated(a, zero(a)),), (at,))
+        check_inline_read(f, copy(a), root, true)
+        check_inline_read(f, a, root, false)
+        # Only the steps lead to `b`.
+        check_inline_read(f, b, root, true)
+        args = (Duplicated(a, zero(a)),)
+        op = Int(fieldoffset(typeof(data), findfirst(==(:steps), keys(data))) + fieldoffset(BuildStep, 2))
+        @test offsets_plan(f, args, (at, op))[2].inline_signature === nothing
+        _, plan = offsets_plan(f, args, (at,))
+        ptr = Ptr{Cvoid}(UInt(104))
+        IC.record_const_read_plan!(ptr, plan)
+        @test !IC.disjoint_derivative_applies(ptr, f, args)
+        @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
+    end
+end
+
+@testset "A read past the listed ranges takes the walk" begin
+    a = [1.0]
+    arrays = ntuple(i -> [Float64(i)], IC.INLINE_READ_MAX_RANGES + 2)
+    f = Const(arrays)
+    for (buf, room) in (
+            (a, IC.INLINE_READ_MAX_RANGES),
+            (ntuple(i -> [Float64(i)], 7), IC.PLAIN_DISJOINT_INLINE_PAIRS ÷ 7),
+        )
+        args = (Duplicated(buf, deepcopy(buf)),)
+        @test length(IC.inline_read_layout((typeof(f), typeof(args[1])), false).consts) == room
+        last_listed, _ = offsets_plan(f, args, ((room - 1) * sizeof(Int),))
+        check_inline_read(f, buf, last_listed, true)
+        alias = buf isa Tuple ? (arrays[room], Base.tail(buf)...) : arrays[room]
+        check_inline_read(f, alias, last_listed, false)
+        # The next array is not listed, so only the walk sees that the buffer is it.
+        args = (Duplicated(alias, deepcopy(alias)),)
+        _, plan = offsets_plan(f, args, (room * sizeof(Int),))
+        @test plan.inline_signature === nothing
+        @test IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_DISJOINT
+        alias = buf isa Tuple ? (arrays[room + 1], Base.tail(buf)...) : arrays[room + 1]
+        args = (Duplicated(alias, deepcopy(alias)),)
+        @test IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_SHARED
+    end
+    # An argument that must be covered in full is refused past its limit, and each `Const`
+    # argument is listed on its own.
+    x = [1.0]
+    root = IC.BuildReadNode()
+    root.children[0] = IC.BuildReadNode()
+    many = ntuple(i -> [Float64(i)], IC.INLINE_READ_MAX_FIELDS)
+    @test inline_plan(Const((x, :name)), (Duplicated(many, deepcopy(many)),), root).inline_signature === nothing
+    steps = ntuple(i -> BuildStep(:step, x, (:x,), 1.0), 100)
+    f, second = Const((x, steps)), Const((a, steps))
+    nodes = Union{Nothing, IC.ConstReadNode}[IC.compile_read_node(root, Ref(UInt32(0))) for _ in 1:3]
+    nodes[2] = nothing
+    for (buf, expected) in (([1.0], true), (x, false), (a, false))
+        args = (Duplicated(buf, zero(buf)), second)
+        plan = IC.ConstReadPlan(nodes, Tuple{typeof(f), typeof(args[1]), typeof(second)})
+        @test plan.inline_signature === Tuple{typeof(f), typeof(args)}
+        @test IC.inline_planned_disjoint(f, args, plan.read_mask) == expected
+        @test (IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_DISJOINT) == expected
+    end
 end
 
 @testset "A scratch slot can acquire or drop an alias between calls" begin
@@ -77,6 +161,117 @@ end
     end
     @test !IC.inline_planned_disjoint(Const(slot), args, nothing)
     @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
+end
+
+mutable struct ScratchRecord
+    tape::Vector{Float64}
+    mask::Vector{UInt64}
+    keep::Bool
+end
+
+mutable struct NestedScratch
+    const pair::Tuple{Vector{Float64}, Int}
+    inner::ScratchRecord
+    NestedScratch(pair) = new(pair)
+end
+
+@testset "A scratch record counts with the arrays it holds now" begin
+    a, b, m = [1.0], [2.0], UInt64[3]
+    record = ScratchRecord([0.0], UInt64[0], true)
+    nested = NestedScratch(([0.0], 1))
+    f = Const((a, m, b, Ref{Any}(b)))
+    root = IC.BuildReadNode()
+    root.children[0] = IC.BuildReadNode()
+    root.children[sizeof(Int)] = IC.BuildReadNode()
+    for buf in ((nothing, nested), (nothing, record))
+        args = (Duplicated(buf, deepcopy(buf)),)
+        plan = inline_plan(f, args, root)
+        @test plan.inline_signature === Tuple{typeof(f), typeof(args)}
+        agrees(expected) =
+            IC.inline_planned_disjoint(f, args, plan.read_mask) == expected &&
+            (IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_DISJOINT) == expected
+        # In the first round `nested.inner` is still undefined here.
+        @test agrees(true)
+        nested.inner = record
+        for (tape, mask, expected) in (
+                (a, UInt64[0], false), ([0.0], m, false), (b, UInt64[0], true), ([0.0], UInt64[0], true),
+            )
+            record.tape, record.mask = tape, mask
+            @test agrees(expected)
+        end
+        ptr = Ptr{Cvoid}(UInt(88))
+        IC.record_const_read_plan!(ptr, plan)
+        @test IC.disjoint_derivative_applies(ptr, f, args)
+        @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
+    end
+    # A field whose type does not name the memory it reaches leaves the answer to the walk.
+    for buf in (Ref{Any}(b), Ref{Union{Nothing, Vector{Float64}}}(b), Ref(Any[b]), Ref(pointer(b)))
+        @test inline_plan(f, (Duplicated(buf, deepcopy(buf)),), root).inline_signature === nothing
+    end
+end
+
+mutable struct ConstBox{T}
+    const value::T
+end
+
+# A plan that loads the pointer at offset 0 of `f.val`, a box here, and reads through it what
+# `change!` adds to the node of the box.
+function boxed_plan(f, args, change!)
+    root = IC.BuildReadNode()
+    box = root.children[0] = IC.BuildReadNode()
+    change!(box)
+    return inline_plan(f, args, root)
+end
+
+@testset "A Const box counts with its own bytes unless the plan reads a pointer in it" begin
+    a = [1.0]
+    box = ConstBox((; scale = 2.0, n = 1, data = a))
+    f = Const((box, :unread))
+    # The array in the box is never read, so it may be the buffer the derivative writes.
+    for (buf, expected) in ((copy(a), true), (a, true), (box, false), ((ConstBox(box.value), 1), true))
+        args = (Duplicated(buf, deepcopy(buf)),)
+        # Loading the integer field is no read of a pointer: the box has no raw pointer field.
+        for change! in (identity, node -> push!(node.ptrints, 8), node -> (node.any_ptrint = true))
+            plan = boxed_plan(f, args, change!)
+            @test plan.inline_signature === Tuple{typeof(f), typeof(args)}
+            @test IC.inline_planned_disjoint(f, args, plan.read_mask) == expected
+            @test (IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_DISJOINT) == expected
+        end
+    end
+    args = (Duplicated(a, zero(a)),)
+    for change! in (
+            node -> (node.children[16] = IC.BuildReadNode()),
+            node -> (node.elements = IC.BuildReadNode()),
+            node -> (node.all = true),
+        )
+        plan = boxed_plan(f, args, change!)
+        @test plan.inline_signature === nothing
+        @test IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_SHARED
+    end
+    # Julia before 1.12 loads a `Ptr` field as an integer. The walk cannot tell what it points at.
+    raw = Const((ConstBox(pointer(a)), :unread))
+    for change! in (node -> push!(node.ptrints, 0), node -> (node.any_ptrint = true))
+        plan = boxed_plan(raw, args, change!)
+        @test plan.inline_signature === nothing
+        @test IC.walk_args_disjointness(raw, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_SHARED
+    end
+    # The walk reads these by rules of their own.
+    for value in (Any[a], [a], current_task())
+        @test boxed_plan(Const((value, :unread)), args, identity).inline_signature === nothing
+    end
+end
+
+@testset "Boxes the derivative never reads do not force the walk" begin
+    a = [1.0]
+    f = Const((a, ntuple(i -> Ref{Any}(i), 40)...))
+    buf = ntuple(i -> [Float64(i)], 7)
+    args = (Duplicated(buf, deepcopy(buf)),)
+    root = IC.BuildReadNode()
+    root.children[0] = IC.BuildReadNode()
+    check_inline_read(f, buf, root, true)
+    check_inline_read(f, (a, Base.tail(buf)...), root, false)
+    root.children[sizeof(Int)] = IC.BuildReadNode()
+    @test inline_plan(f, args, root).inline_signature === nothing
 end
 
 @testset "An overlap in an unread field still consults the plan" begin
@@ -136,4 +331,77 @@ end
     @test inline_gradient!(f, alias) == 3.0
     @test c.y[1] == -6.5
     @test IC.disjoint_derivative_applies(ptr, f, args)
+end
+
+# As above, with the buffer in a scratch record and a coefficient in a box held by `c`.
+struct BoxedCoefficients{T}
+    x::Vector{Float64}
+    y::Vector{Float64}
+    box::ConstBox{T}
+end
+
+function (c::BoxedCoefficients)(u, slot)
+    d = u[1]
+    tape = slot.tape
+    s = 0.0
+    @inbounds for i in eachindex(c.y)
+        z = c.y[i] - d - c.x[i]
+        s += -c.box.value.scale * z * z
+    end
+    tape[1] = s
+    return tape[1] - 0.5 * d * d
+end
+
+function record_gradient!(f, point, slot)
+    point.dval[1] = 0.0
+    fill!(slot.dval.tape, 0.0)
+    autodiff(Reverse, f, Active, point, slot)
+    return point.dval[1]
+end
+
+@testset "A scratch record and a boxed Const beside arrays the derivative rereads" begin
+    c = BoxedCoefficients([1.0, 2.0], [5.0, 7.0], ConstBox((; scale = 0.5, name = :half)))
+    f = Const(c)
+    point = Duplicated([2.0], [0.0])
+    slot = Duplicated(ScratchRecord(zeros(2), UInt64[], true), ScratchRecord(zeros(2), UInt64[], true))
+    before = Set(keys(@atomic :acquire IC.CONST_READ_PLANS.plans))
+    @test record_gradient!(f, point, slot) == 3.0
+    plans = @atomic :acquire IC.CONST_READ_PLANS.plans
+    ptr = only(setdiff(keys(plans), before))
+    @test plans[ptr].inline_signature === Tuple{typeof(f), Tuple{typeof(point), typeof(slot)}}
+    @test IC.disjoint_derivative_applies(ptr, f, (point, slot))
+    @test (@allocated IC.disjoint_derivative_applies(ptr, f, (point, slot))) == 0
+    # The same record, now holding the array the derivative rereads.
+    scratch = slot.val.tape
+    slot.val.tape = c.y
+    @test !IC.disjoint_derivative_applies(ptr, f, (point, slot))
+    @test record_gradient!(f, point, slot) == 3.0
+    @test c.y[1] == -6.5
+    slot.val.tape = scratch
+    @test IC.disjoint_derivative_applies(ptr, f, (point, slot))
+end
+
+# As `InlineCoefficients`, beside a record of how the callable was built.
+struct BuiltCoefficients{S}
+    c::InlineCoefficients
+    steps::S
+end
+(b::BuiltCoefficients)(u, buf) = b.c(u, buf)
+
+@testset "A callable that carries its build record" begin
+    c = InlineCoefficients([1.0, 2.0], [5.0, 7.0], Ref(0))
+    f = Const(BuiltCoefficients(c, ntuple(i -> BuildStep(:step, c.x, (:x,), 1.0), 100)))
+    point = Duplicated([2.0], [0.0])
+    args = (point, Duplicated(zeros(2), zeros(2)))
+    before = Set(keys(@atomic :acquire IC.CONST_READ_PLANS.plans))
+    @test inline_gradient!(f, args) == 3.0
+    plans = @atomic :acquire IC.CONST_READ_PLANS.plans
+    ptr = only(setdiff(keys(plans), before))
+    @test plans[ptr].inline_signature === Tuple{typeof(f), typeof(args)}
+    @test IC.disjoint_derivative_applies(ptr, f, args)
+    @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
+    alias = (point, Duplicated(c.y, zeros(2)))
+    @test !IC.disjoint_derivative_applies(ptr, f, alias)
+    @test inline_gradient!(f, alias) == 3.0
+    @test c.y[1] == -6.5
 end

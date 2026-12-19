@@ -732,6 +732,10 @@ function track_retained_validity(edges::Vector{Any})
     return validity
 end
 
+# The variant this session uses: what it would compile itself (see `atomic_add_for`).
+session_variant(retained::RetainedDerivatives)::Union{RetainedDerivative, String} =
+    retained.threaded !== nothing && runs_several_threads() ? retained.threaded : retained.serial
+
 """
     retained_result(retained, job)::Union{CompileResult, Nothing}
 
@@ -739,8 +743,7 @@ The derivative an image kept for `job`, linked into this process, or `nothing` w
 none that fits this process.
 """
 function retained_result(retained::RetainedDerivatives, @nospecialize(job::CompilerJob))::Union{CompileResult, Nothing}
-    threaded = retained.threaded !== nothing && Threads.nthreads() > 1
-    variant = threaded ? retained.threaded : retained.serial
+    variant = session_variant(retained)
     if variant isa String
         count_retained!(:absent, variant)
         return nothing
@@ -813,7 +816,7 @@ function retained_derivatives!(@nospecialize(job::CompilerJob), edges::Vector{An
     # since it may do so in a derivative linked into it only. A variant that did not compile
     # does not say.
     by_threads = serial isa RetainedDerivative ? serial.by_threads :
-        setting === nothing || setting === InheritedPlainAdd
+        setting === nothing || setting === InheritedPlainAdd || setting === BelowPlainAdd
     threaded = by_threads ? retained_variant(for_several_threads(job)) : nothing
     if threaded isa RetainedDerivative && serial isa RetainedDerivative && threaded.TapeType !== serial.TapeType
         threaded = "the threaded variant has another tape type"

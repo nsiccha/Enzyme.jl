@@ -153,6 +153,18 @@ apart, so an instance would share a derivative with `nothing`.
 struct InheritedPlainAdd end
 
 """
+    BelowPlainAdd
+
+The `AtomicAdd` setting of what runs below a callee that got [`InheritedPlainAdd`](@ref) and
+runs work on other threads: the functions that callee reaches through dynamic dispatch, and the
+bodies of its threaded loops and tasks. It accumulates with the default. It also says that a
+caller further up accumulates plainly, so the reverse pass of a task started here may not run
+on once that caller continues (see `Compiler.ReverseTeam`). Like `InheritedPlainAdd`, it is the
+type itself and never appears in a mode.
+"""
+struct BelowPlainAdd end
+
+"""
     EnzymeContext
 
 The state one differentiation of one module accumulates: the modules
@@ -197,7 +209,7 @@ mutable struct EnzymeContext
     inserted_names::IdDict{Any, String}
     relocations::Vector{Any}
     bakes::Bool
-    callee_atomic_add::Union{Bool, Nothing, Type{InheritedPlainAdd}}
+    callee_atomic_add::Union{Bool, Nothing, Type{InheritedPlainAdd}, Type{BelowPlainAdd}}
     several_threads::Bool
     by_threads::Bool
     # Compile without libEnzyme's tape arena: another compilation is in progress, which may
@@ -207,14 +219,16 @@ mutable struct EnzymeContext
     # `src/compiler/shared_callees.jl`): the job of this compilation (a `CompilerJob`),
     # whether it may call them, the ones its module calls or defines by what libEnzyme asked
     # for (`Compiler.SharedCalleeKey` to `Compiler.SharedCalleeUse`) and by the name of their
-    # augmented forward pass, the keys of the shared derivatives it is making, and the
-    # options of the process the code depends on, once something asked for them.
+    # augmented forward pass, the keys of the shared derivatives it is making, the
+    # options of the process the code depends on, once something asked for them, and how
+    # many values of a shared derivative in the making had no type (`ET_NoType`).
     job::Any
     share_callees::Bool
     shared_callees::Dict{Any, Any}
     shared_augmented::Dict{String, Any}
     shared_in_progress::Vector{Any}
     shared_conditions::String
+    shared_untyped::Int
     # Compile-time read plan of the `Const` arguments for a derivative compiled with
     # `ConstArgsDisjoint` (see `src/compiler/const_args_disjoint.jl`).
     const_read_plan::Any
@@ -243,6 +257,7 @@ mutable struct EnzymeContext
         Dict{String, Any}(),
         Any[],
         "",
+        0,
         nothing,
         Dict{Any, Any}(),
     )

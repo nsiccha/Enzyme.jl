@@ -630,9 +630,10 @@ end
 # of the body's derivative goes wherever the rule's value goes, so when a package image keeps
 # it, it runs in another process than the one that compiled it, with another number of
 # threads. The rules hold both derivatives of the body and take the atomic one with several
-# threads. With one thread the body accumulates plainly, unless it runs work on other
-# threads itself (`InheritedPlainAdd`).
-@inline pmap_runs_in_parallel() = Threads.nthreads() > 1
+# threads, also where only one of them is in the default pool and the loop is a single task:
+# a task that the loop's caller started may run beside it. With one thread the body
+# accumulates plainly, unless it runs work on other threads itself (`InheritedPlainAdd`).
+@inline pmap_runs_in_parallel() = Enzyme.Compiler.runs_several_threads()
 
 function pmap_augmented(
         config2::ReverseModeSplit,
@@ -671,6 +672,9 @@ function EnzymeRules.augmented_primal(
     return EnzymeRules.AugmentedReturn(nothing, nothing, tapes)
 end
 
+# An iteration may start the reverse pass of a task that the loop's caller started, in a
+# function below one that accumulates plainly. That pass ends before the loop does (see
+# `Compiler.ReverseTeam`).
 @inline function pmap_rev(
         idx,
         tapes::Vector,
@@ -678,7 +682,9 @@ end
         f::F,
         fargs::Vararg{Annotation, N},
     ) where {ThunkTy, F, N}
-    return thunk(f, Const(idx), fargs..., @inbounds tapes[idx])
+    thunk(f, Const(idx), fargs..., @inbounds tapes[idx])
+    Enzyme.Compiler.settle_reverses()
+    return nothing
 end
 
 @inline function pmap_rev(
@@ -688,7 +694,9 @@ end
         f::F,
         fargs::Vararg{Annotation, N},
     ) where {ThunkTy, F, N}
-    return thunk(f, Const(idx), fargs..., unsafe_load(tapes, idx))
+    thunk(f, Const(idx), fargs..., unsafe_load(tapes, idx))
+    Enzyme.Compiler.settle_reverses()
+    return nothing
 end
 
 function pmap_reverse(

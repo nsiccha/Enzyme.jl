@@ -91,7 +91,7 @@ const NO_TRACKED_TAPES = TrackedTapeList(Any[], 0)
 mutable struct TrackedTapeShard
     # Only the first is used. The others keep it, and the fields below, out of the cache lines
     # of the next part.
-    const locks::NTuple{8, Threads.SpinLock}
+    const locks::NTuple{8, TapeShardLock}
     # By `TrackedTapeKind.index`.
     lists::Vector{TrackedTapeList}
     # What the lists hold, and how many bytes they may hold.
@@ -99,8 +99,7 @@ mutable struct TrackedTapeShard
     bytes::Int
     quota::Int
 end
-tracked_tape_lock(::Int) = Threads.SpinLock()
-TrackedTapeShard() = TrackedTapeShard(ntuple(tracked_tape_lock, Val(8)), TrackedTapeList[], 0, 0, 0)
+TrackedTapeShard() = TrackedTapeShard(ntuple(tape_shard_lock, Val(8)), TrackedTapeList[], 0, 0, 0)
 
 mutable struct TrackedTapePool
     @atomic table::TrackedTapeTable
@@ -264,7 +263,7 @@ end
     unlock(shard.locks[1])
     full && return false
     if lacking > 0
-        room = reserve_pool_bytes!(pool, lacking)
+        room = reserve_pool_bytes!(pool, shard, lacking)
         room == 0 && return false
         lock(shard.locks[1])
         shard.quota += room
@@ -1772,7 +1771,10 @@ function use_tracked_tapes!(mod::LLVM.Module)::Bool
         @dispose builder = LLVM.IRBuilder() begin
             for (call, tapes, maybe_null) in lowered
                 for tape in tapes
-                    tape_from_pool(tape) && !(tape in taken) || continue
+                    # A cache that several releases give back, such as the first cache of a loop
+                    # that grows it, is taken at the first of them and erased below: ask
+                    # `taken` before looking at the cache, which is freed memory once taken.
+                    !(tape in taken) && tape_from_pool(tape) || continue
                     push!(taken, tape)
                     LLVM.position!(builder, LLVM.before(tape))
                     new = LLVM.call!(builder, take_ty, take, LLVM.Value[tape.arguments[3]])

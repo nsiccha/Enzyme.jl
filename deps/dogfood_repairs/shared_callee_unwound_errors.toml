@@ -1,0 +1,2 @@
+summary = "An error raised inside libEnzyme while it makes the shared Reverse derivative of a @noinline callee, such as an IllegalTypeAnalysisException in a callee of that callee, fails the compilation with that error instead of aborting the process (AssertingReplacingVH) while what libEnzyme was making is erased"
+tests = ["test/shared_callee_derivatives.jl"]

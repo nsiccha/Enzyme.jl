@@ -265,6 +265,63 @@ ttp_give(caches) = foreach(TTP.tracked_tape_give, caches)
     end
 end
 
+# The same as "A block given back to a nearly full pool is kept or freed" in test/tape_pool.jl.
+@testset "A cache given back to a nearly full pool is kept or dropped" begin
+    cache = only(ttp_take(TTP_TAG, 1))
+    kind = TTP.tracked_tape_kind(TTP.tracked_tape_pool.table, TTP.tracked_tape_address(TTP_TAG))
+    size = kind.size
+    outcomes = map(Iterators.product(0:8:(size - 1), 0:8:(2size))) do (unused, left)
+        shard = TTP.TrackedTapeShard()
+        shard.quota = unused
+        pool = TTP.TrackedTapePool(TTP.empty_tracked_tape_table(), TTP.TrackedTapeShard[shard], unused, unused + left)
+        outcome = nothing
+        for _ in 1:1000
+            TTP.push_tracked_tape!(shard, kind, cache) && (outcome = true; break)
+            TTP.make_tracked_tape_room!(pool, shard, kind) || (outcome = false; break)
+        end
+        return pool.reserved == shard.quota <= pool.limit && outcome === (size <= unused + left)
+    end
+    @test all(outcomes)
+end
+
+# The lock of a thread's part does not hold off finalizers (repair `cheap_tape_shard_lock`): no
+# code allocates while it holds the lock, so no finalizer can run then and wait for the lock its
+# own thread holds. A finalizer may take a gradient, and so use the pool.
+mutable struct TTPFinalized
+    given::Base.RefValue{Int}
+end
+function ttp_finalize(x::TTPFinalized)
+    TTP.tracked_tape_give(TTP.tracked_tape_take(TTP_TAG))
+    x.given[] += 1
+    return nothing
+end
+@noinline function ttp_finalizers(given, rounds)
+    for _ in 1:rounds
+        finalizer(ttp_finalize, TTPFinalized(given))
+        held = ttp_take(TTP_TAG, 4)
+        foreach(TTP.tracked_tape_give, held)
+    end
+    return nothing
+end
+
+@testset "A finalizer may use the pool" begin
+    previous = TTP.tracked_tape_pool_limit!(0)
+    try
+        # Room for two of the four caches, so that each round allocates.
+        TTP.tracked_tape_pool_limit!(2 * sizeof(TTP_TAG))
+        given = Ref(0)
+        for _ in 1:20
+            ttp_finalizers(given, 500)
+            GC.gc(false)
+        end
+        GC.gc()
+        @test given[] > 0
+        @test TTP.tracked_tape_pool_stats().caches <= 2
+    finally
+        TTP.tracked_tape_pool_limit!(previous)
+    end
+end
+
 const TTP_TAKE = Ref{Ptr{Cvoid}}(C_NULL)
 const TTP_GIVE = Ref{Ptr{Cvoid}}(C_NULL)
 @noinline function ttp_pair(@nospecialize(tag))
@@ -1572,6 +1629,56 @@ end
     _, calls, marked = ttp_lowered(ttp_grow_module(); enabled = false)
     @test calls == (0, 0, 0, 1)
     @test !marked
+end
+
+# The first and the last release of `ttp_grow_module` both give back `%first` and `%larger`, so
+# the last one meets caches the first one has already taken from the pool and erased. The lowering
+# looked at such a cache again before it asked whether it had taken it, and so read freed memory:
+# an `UndefRefError` while compiling a gradient on macOS, which clears what is freed, and nothing
+# to see on Linux, where glibc leaves most of it as it was. This child lowers the module with glibc
+# filling what is freed (it does so only for memory its per-thread cache does not keep), so that
+# such a read fails on Linux too. Other systems ignore both variables.
+const TTP_LOWER_CHILD = raw"""
+using Enzyme
+const TTP = Enzyme.Compiler
+function pool_calls(mod, name)
+    haskey(mod.functions, name) || return 0
+    n = 0
+    for u in TTP.LLVM.uses(mod.functions[name])
+        TTP.LLVM.user(u) isa TTP.LLVM.CallInst && (n += 1)
+    end
+    return n
+end
+ir = read(stdin, String)
+for round in 1:20
+    TTP.LLVM.Context() do _
+        mod = parse(TTP.LLVM.Module, ir)
+        try
+            TTP.mark_tracked_tape_pool!(mod, "enzyme_tracked_tape_pool")
+            TTP.mark_tape_allocations!(mod)
+            TTP.use_tracked_tape_pool!(mod)
+            TTP.LLVM.verify(mod)
+            round == 1 && println("CALLS ", pool_calls(mod, TTP.TRACKED_TAPE_TAKE), " ", pool_calls(mod, TTP.TRACKED_TAPE_GIVE))
+        finally
+            TTP.LLVM.dispose(mod)
+        end
+    end
+end
+println("DONE")
+"""
+
+@testset "A cache that several releases give back is not looked at once it is taken" begin
+    cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $TTP_LOWER_CHILD`
+    cmd = addenv(cmd, "GLIBC_TUNABLES" => "glibc.malloc.tcache_count=0", "MALLOC_PERTURB_" => "165")
+    for (kind, calls) in ((TTP.TRACKED_TAPE_TUPLE, "CALLS 3 3"), (TTP.TRACKED_TAPE_SLOT, "CALLS 2 3"))
+        out = IOBuffer()
+        proc = run(pipeline(ignorestatus(cmd); stdin = IOBuffer(ttp_grow_module(; kind)), stdout = out, stderr = out))
+        output = String(take!(out))
+        @test success(proc)
+        @test occursin(calls, output)
+        @test occursin("DONE", output)
+        success(proc) && occursin("DONE", output) || println(stderr, "Child output:\n", first(output, 6000))
+    end
 end
 
 @testset "A cache returned through memory is followed to its release" begin

@@ -19,20 +19,44 @@
 # - A block of at least `TAPE_POOL_SHARED_BYTES` goes to the part that all threads share
 #   (repair `tape_pool`). It keeps at most `TAPE_POOL_SLOTS` blocks, frees the oldest to make
 #   room, and hands out the smallest block that holds a request and is at most a quarter larger.
-# - A smaller block goes to the running thread's part (repair `thread_tape_pool`), into the list
-#   of its size class (`tape_class_size`). A gradient takes the blocks its last call on that
-#   thread freed, without waiting for gradients on other threads, and does not look into other
-#   threads' parts: a block that a task freed after it moved to another thread waits there.
+# - A smaller block goes to a thread's part (repair `thread_tape_pool`), into the list of its
+#   size class (`tape_class_size`). A gradient takes the blocks its last call on that thread
+#   freed, without waiting for gradients on other threads. A block of at least
+#   `TAPE_POOL_ELSEWHERE_BYTES` it takes from another thread's part when its own has none: a
+#   task may have moved since.
+#
+# A thread's part keeps a smaller block only in place of one of its class that it handed out
+# and that has not come back (`TapeShard.lent`; repair `lent_tape_blocks`). A block goes to the
+# running thread's part if that part lent such a block, and otherwise to the part of another
+# thread that did: a task that took blocks on one thread and freed them after it moved to
+# another gives them back to the part that takes them again, instead of filling the part of a
+# thread that does not, while the first calls `malloc` again. A block that no part lent is
+# freed. So the parts hold no more blocks of a class than gradients took from them at once, and
+# a full pool frees the block it is given rather than other blocks it holds. A pool that kept
+# every block it was given, freeing blocks of other classes to make room, filled with tens of
+# millions of small blocks that no gradient took back, and glibc, which could not reuse the
+# memory between them, kept growing its heap.
+#
+# A cache of a loop whose trip count is known only once it ends grows with `realloc` instead
+# (libEnzyme's dynamic loop caches): its first block comes from `malloc`, and `realloc` moves it
+# to a larger block as the loop runs. Such a `realloc` goes to the pool as well (repair
+# `tape_pool_realloc`): it takes the larger block from the pool and gives the smaller one back,
+# so the pool keeps one block of each size the cache passes through and the next gradient takes
+# each of them back. Through the C library's `realloc`, the first block was gone and the grown
+# one came back to the pool at a size that no request asks for, since the next gradient starts
+# its cache small again: one block more on every gradient, until the pool held its limit.
 #
 # All parts together keep at most `tape_pool_limit!` bytes. Each thread's part sets aside some
 # of the limit for itself (its quota), as the parts of the pool of caches of Julia references
 # do (`tracked_tape_pool`), so that a gradient seldom touches what the threads share. A pooled
 # block is a block `malloc` allocated: `free` can release it wherever it is, a block may move
-# from one thread's part to another's, and the pool takes back blocks it did not hand out.
+# from one thread's part to another's, and a part keeps a block given back in place of any block
+# of its class that it lent, not only in place of that block.
 #
-# The derivative reaches the pool by name: `enzyme_tape_pool_malloc` and
-# `enzyme_tape_pool_free` are defined in Enzyme's JIT when Enzyme loads (`JIT.__init__`), so the
-# code holds no address and a derivative kept in a package image links them in a later session.
+# The derivative reaches the pool by name: `enzyme_tape_pool_malloc`, `enzyme_tape_pool_free`
+# and `enzyme_tape_pool_realloc` are defined in Enzyme's JIT when Enzyme loads (`JIT.__init__`),
+# so the code holds no address and a derivative kept in a package image links them in a later
+# session.
 # A derivative that another derivative may differentiate again does not use the pool, as it
 # does not use libEnzyme's tape arena: an outer derivative cannot differentiate the pool's calls.
 
@@ -48,6 +72,11 @@ const TAPE_POOL_SLOTS = 32
 const TAPE_POOL_CLASSES = 71
 # A request takes a block of its class or of the next four: at most twice its class's size.
 const TAPE_POOL_CLASS_REACH = 4
+# A request from a class at least this large that the running thread's part has no block for
+# takes one from another thread's part (`take_tape_block_elsewhere!`). That looks into every
+# other part, which costs more than `malloc` for a smaller block, but less than the page faults
+# that a new block this large may cost.
+const TAPE_POOL_ELSEWHERE_BYTES = UInt(64) << 10
 
 @inline tape_class_size(c::Int)::UInt =
     c <= 4 ? UInt(16 * c) : UInt(4 + ((c - 4) & 3)) << (4 + ((c - 4) >> 2))
@@ -66,25 +95,62 @@ end
     return 4 * (b - 5) + Int(n >> (b - 2)) - 4
 end
 
+# The lock of one thread's part of a pool (`TapeShard` here, `TrackedTapeShard` in
+# `tracked_tape_pool`). A thread takes the lock of its own part for every cache, and hardly ever
+# waits for it, so what matters is what it costs then: a `Threads.SpinLock` was half or more of
+# the time of taking a cache and giving it back (repair `cheap_tape_shard_lock`). Two things make
+# a `SpinLock` dearer than this one:
+#
+# - It is released with an atomic swap, which checks that it was held. A store releases it too.
+# - It keeps finalizers from running while it is held, because one that waited for the lock its
+#   own thread holds would wait forever. They run where a thread allocates, or at the end of a
+#   garbage collection, and a thread that holds this lock does neither: nothing may throw,
+#   allocate or reach a safepoint before it is released.
+#
+# It is no `AbstractLock`: on Julia 1.10 a `lock` method for one more of those invalidates the
+# compiled code of `print`.
+mutable struct TapeShardLock
+    @atomic held::Int
+end
+TapeShardLock() = TapeShardLock(0)
+
+@inline function Base.lock(l::TapeShardLock)
+    while (@atomic :monotonic l.held) != 0 || (@atomicswap :acquire l.held = 1) != 0
+        ccall(:jl_cpu_pause, Cvoid, ())
+        # A garbage collection need not wait until this thread has the lock.
+        ccall(:jl_gc_safepoint, Cvoid, ())
+    end
+    return nothing
+end
+
+@inline function Base.unlock(l::TapeShardLock)
+    @atomic :release l.held = 0
+    return nothing
+end
+
 # One thread's part of the pool. Nothing throws, allocates or reaches a safepoint while its lock
 # is held, and taking or keeping a block allocates no Julia memory: `tape_pool_free` runs where
 # the derivative called `free`.
 mutable struct TapeShard
     # Only the first is used. The others keep it, and the fields below, out of the cache lines
     # of the next part.
-    const locks::NTuple{8, Threads.SpinLock}
+    const locks::NTuple{8, TapeShardLock}
     # The first block of each class, or `C_NULL`. A block the pool keeps holds the next block of
     # its class in its first word (every class is at least 16 bytes).
     const heads::Vector{Ptr{Cvoid}}
+    # By class, how many blocks this part handed out (from its lists or from `malloc`) that have
+    # not come back to the pool, as far as it knows: a block given back to the pool is kept only
+    # in place of one of these.
+    const lent::Vector{Int}
     # How many blocks the lists hold and their bytes, each block counted at its class's size, at
     # most a quarter below the size `malloc` gave it; and how many bytes the lists may hold.
     count::Int
     bytes::Int
     quota::Int
 end
-tape_shard_lock(::Int) = Threads.SpinLock()
+tape_shard_lock(::Int) = TapeShardLock()
 TapeShard() = TapeShard(
-    ntuple(tape_shard_lock, Val(8)), fill(C_NULL, TAPE_POOL_CLASSES), 0, 0, 0,
+    ntuple(tape_shard_lock, Val(8)), fill(C_NULL, TAPE_POOL_CLASSES), zeros(Int, TAPE_POOL_CLASSES), 0, 0, 0,
 )
 
 mutable struct TapePool
@@ -124,9 +190,10 @@ end
 # The parts of the threads of a pool (`tape_pool` or `tracked_tape_pool`) each keep a quota of
 # its limit, so that a thread seldom changes what the threads share.
 
-# Give back what the quotas of the threads leave unused.
-function trim_pool_quotas!(pool)
+# Give back what the quotas of the threads leave unused, except for that of `asking`.
+function trim_pool_quotas!(pool, asking = nothing)
     for shard in pool.shards
+        shard === asking && continue
         lock(shard.locks[1])
         unused = shard.quota - shard.bytes
         shard.quota = shard.bytes
@@ -136,9 +203,11 @@ function trim_pool_quotas!(pool)
     return nothing
 end
 
-# Set aside at least `bytes` of the pool's limit for one thread, and return how many, or 0 if
-# that many are not left.
-function reserve_pool_bytes!(pool, bytes::Int)::Int
+# Set aside at least `bytes` of the pool's limit for the thread whose part is `shard`, and return
+# how many, or 0 if that many are not left. `bytes` is what the part lacks beyond its quota, so
+# the part keeps what its quota leaves unused: without that it would lack as much again, and the
+# block it asks for would never fit.
+function reserve_pool_bytes!(pool, shard, bytes::Int)::Int
     trimmed = false
     while true
         limit = @atomic pool.limit
@@ -153,7 +222,7 @@ function reserve_pool_bytes!(pool, bytes::Int)::Int
         elseif trimmed
             return 0
         else
-            trim_pool_quotas!(pool)
+            trim_pool_quotas!(pool, shard)
             trimmed = true
         end
     end
@@ -176,47 +245,84 @@ end
     return ptr
 end
 
-# Take a block of class `c` or of one of the next classes out of `shard`, or return `C_NULL`.
+# Take a block of class `c` or of one of the next classes out of `shard`, or return `C_NULL`,
+# and count it as lent: a pooled block in its own class, and the block that `malloc` gives in
+# place of `C_NULL` in class `c`, which a block of class `c`'s size returns to (or to one of the
+# next classes, which `lent_tape_class` looks below).
 @inline function pop_tape_block!(shard::TapeShard, c::Int)::Ptr{Cvoid}
     ptr = C_NULL
+    lent = c
     lock(shard.locks[1])
     for k in c:min(c + TAPE_POOL_CLASS_REACH, TAPE_POOL_CLASSES)
         ptr = unlink_tape_block!(shard, k)
-        ptr == C_NULL || break
+        if ptr != C_NULL
+            lent = k
+            break
+        end
     end
+    @inbounds shard.lent[lent] += 1
     unlock(shard.locks[1])
     return ptr
 end
 
-# Put `ptr`, a block of class `c`, into `shard`, or return `false` if it has no room.
-@inline function push_tape_block!(shard::TapeShard, c::Int, ptr::Ptr{Cvoid})::Bool
+# Take a block of class `c` or of one of the next classes out of the part of another thread than
+# that of `shard`, which has none, or return `C_NULL`. `shard` counted it as lent already.
+@noinline function take_tape_block_elsewhere!(pool::TapePool, shard::TapeShard, c::Int)::Ptr{Cvoid}
+    for other in pool.shards
+        other === shard && continue
+        ptr = C_NULL
+        lock(other.locks[1])
+        for k in c:min(c + TAPE_POOL_CLASS_REACH, TAPE_POOL_CLASSES)
+            ptr = unlink_tape_block!(other, k)
+            ptr == C_NULL || break
+        end
+        unlock(other.locks[1])
+        ptr == C_NULL || return ptr
+    end
+    return C_NULL
+end
+
+# The class, `c` or one of the classes below it that a request reaches, in which `shard`, whose
+# lock is held, lent a block that a block of class `c` comes back in place of; or 0.
+@inline function lent_tape_class(shard::TapeShard, c::Int)::Int
+    for k in c:-1:max(1, c - TAPE_POOL_CLASS_REACH)
+        (@inbounds shard.lent[k]) > 0 && return k
+    end
+    return 0
+end
+
+# What `push_tape_block!` did with a block.
+const TAPE_BLOCK_KEPT = 0
+const TAPE_BLOCK_NO_ROOM = 1
+const TAPE_BLOCK_NOT_LENT = 2
+
+# Put `ptr`, a block of class `c`, into `shard` in place of a block that `shard` lent, and
+# return `TAPE_BLOCK_KEPT`; or return `TAPE_BLOCK_NOT_LENT` if it lent none such, or
+# `TAPE_BLOCK_NO_ROOM` if it has no room.
+@inline function push_tape_block!(shard::TapeShard, c::Int, ptr::Ptr{Cvoid})::Int
     size = Int(tape_class_size(c))
     lock(shard.locks[1])
-    room = shard.bytes + size <= shard.quota
-    if room
+    lent = lent_tape_class(shard, c)
+    status = lent == 0 ? TAPE_BLOCK_NOT_LENT :
+        shard.bytes + size <= shard.quota ? TAPE_BLOCK_KEPT : TAPE_BLOCK_NO_ROOM
+    if status == TAPE_BLOCK_KEPT
+        @inbounds shard.lent[lent] -= 1
         unsafe_store!(Ptr{Ptr{Cvoid}}(ptr), @inbounds shard.heads[c])
         @inbounds shard.heads[c] = ptr
         shard.count += 1
         shard.bytes += size
     end
     unlock(shard.locks[1])
-    return room
+    return status
 end
 
-# Free a block of the largest class other than `c` that `shard` holds, and return `false` if it
-# holds none.
-function evict_tape_block!(shard::TapeShard, c::Int)::Bool
-    ptr = C_NULL
+# Count a block of class `c` that `shard` lent as come back, without keeping it.
+function forget_lent_tape_block!(shard::TapeShard, c::Int)
     lock(shard.locks[1])
-    for k in TAPE_POOL_CLASSES:-1:1
-        k == c && continue
-        ptr = unlink_tape_block!(shard, k)
-        ptr == C_NULL || break
-    end
+    lent = lent_tape_class(shard, c)
+    lent == 0 || (@inbounds shard.lent[lent] -= 1)
     unlock(shard.locks[1])
-    ptr == C_NULL && return false
-    ccall(:free, Cvoid, (Ptr{Cvoid},), ptr)
-    return true
+    return nothing
 end
 
 # Make room in `shard` for one more block of class `c`, or return `false` if the pool has none.
@@ -227,13 +333,41 @@ end
     lacking = shard.bytes + size - shard.quota
     unlock(shard.locks[1])
     lacking > 0 || return true
-    room = reserve_pool_bytes!(pool, lacking)
-    # The limit holds the other classes: the blocks the gradients ask for now go first.
-    room == 0 && return evict_tape_block!(shard, c)
+    room = reserve_pool_bytes!(pool, shard, lacking)
+    # A full pool keeps what it holds. Freeing other blocks to keep this one would only move
+    # which blocks stay allocated in the C library's heap; freeing this one is what no pool
+    # would do.
+    room == 0 && return false
     lock(shard.locks[1])
     shard.quota += room
     unlock(shard.locks[1])
     return true
+end
+
+# Give `ptr`, a block of class `c`, back to `shard`, making room for it, and return what
+# `push_tape_block!` did. A block that finds no room counts as come back: the caller frees it.
+@inline function return_tape_block!(pool::TapePool, shard::TapeShard, c::Int, ptr::Ptr{Cvoid})::Int
+    status = push_tape_block!(shard, c, ptr)
+    while status == TAPE_BLOCK_NO_ROOM
+        if !make_tape_room!(pool, shard, c)
+            forget_lent_tape_block!(shard, c)
+            break
+        end
+        status = push_tape_block!(shard, c, ptr)
+    end
+    return status
+end
+
+# Give `ptr`, a block of class `c` that `shard` did not lend, to the part of another thread that
+# lent one, and return whether it was kept. A task that moved to another thread frees its
+# blocks there.
+@noinline function return_tape_block_elsewhere!(pool::TapePool, shard::TapeShard, c::Int, ptr::Ptr{Cvoid})::Bool
+    for other in pool.shards
+        other === shard && continue
+        status = return_tape_block!(pool, other, c, ptr)
+        status == TAPE_BLOCK_NOT_LENT || return status == TAPE_BLOCK_KEPT
+    end
+    return false
 end
 
 # Remove the shared block at `i`, which the lock holds.
@@ -332,16 +466,22 @@ end
 
 A block of at least `size` bytes for a Reverse cache: a block the pool keeps, or a new one from
 `malloc`. Below `TAPE_POOL_SHARED_BYTES`, a block of the size class of `size` or of one of the
-next four classes, from the running thread's part of the pool; from `size` up, the smallest
-shared block that holds it and is at most a quarter larger.
+next four classes, from the running thread's part of the pool, which counts it as lent; from
+`size` up, the smallest shared block that holds it and is at most a quarter larger.
 """
 function tape_pool_malloc(size::Csize_t)::Ptr{Cvoid}
     pool = tape_pool
     (@atomic :monotonic pool.limit) == 0 && return ccall(:malloc, Ptr{Cvoid}, (Csize_t,), size)
     if size <= tape_class_size(TAPE_POOL_CLASSES)
         c = tape_class_above(size)
-        ptr = pop_tape_block!(tape_shard(pool), c)
+        shard = tape_shard(pool)
+        ptr = pop_tape_block!(shard, c)
         ptr == C_NULL || return ptr
+        # One that a task gave back on another thread.
+        if tape_class_size(c) >= TAPE_POOL_ELSEWHERE_BYTES
+            ptr = take_tape_block_elsewhere!(pool, shard, c)
+            ptr == C_NULL || return ptr
+        end
         # A block of the class's size returns to the class when it is freed.
         return ccall(:malloc, Ptr{Cvoid}, (Csize_t,), tape_class_size(c))
     end
@@ -357,7 +497,8 @@ end
 
 Keep the block at `ptr`, which `malloc` allocated, in the pool if it has room; otherwise free it.
 A block of at least `TAPE_POOL_SHARED_BYTES` goes to the shared blocks, freeing the oldest to
-make room; a smaller one to the running thread's part.
+make room. A smaller one goes to the part of the thread that lent it, the running thread's
+first, in place of the block it lent; a block that no thread's part lent is freed.
 """
 function tape_pool_free(ptr::Ptr{Cvoid})::Cvoid
     ptr == C_NULL && return nothing
@@ -369,18 +510,42 @@ function tape_pool_free(ptr::Ptr{Cvoid})::Cvoid
         elseif size >= 16
             c = tape_class_below(size)
             shard = tape_shard(pool)
-            while true
-                push_tape_block!(shard, c, ptr) && return nothing
-                make_tape_room!(pool, shard, c) || break
-            end
+            status = return_tape_block!(pool, shard, c, ptr)
+            status == TAPE_BLOCK_KEPT && return nothing
+            status == TAPE_BLOCK_NOT_LENT && return_tape_block_elsewhere!(pool, shard, c, ptr) && return nothing
         end
     end
     ccall(:free, Cvoid, (Ptr{Cvoid},), ptr)
     return nothing
 end
 
-# Free every block of the threads' parts.
-function empty_tape_shards!(pool::TapePool)
+"""
+    tape_pool_realloc(ptr, size)
+
+`realloc` for a Reverse cache that grows while a loop runs: a block of at least `size` bytes
+that holds what the block at `ptr` held, which `malloc` allocated. The block at `ptr` itself
+when it holds `size` bytes already. Otherwise a block from [`tape_pool_malloc`](@ref), into which
+the contents are copied, and the block at `ptr` goes back to the pool as with
+[`tape_pool_free`](@ref). As with `realloc`, `C_NULL` for `ptr` asks for a new block, and a
+failed allocation returns `C_NULL` and leaves the block at `ptr` as it was.
+"""
+function tape_pool_realloc(ptr::Ptr{Cvoid}, size::Csize_t)::Ptr{Cvoid}
+    ptr == C_NULL && return tape_pool_malloc(size)
+    # Turned off, and for a size of 0, which C libraries treat differently, the C library's own.
+    if (@atomic :monotonic tape_pool.limit) == 0 || size == 0
+        return ccall(:realloc, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t), ptr, size)
+    end
+    held = tape_block_size(ptr)
+    size <= held && return ptr
+    grown = tape_pool_malloc(size)
+    grown == C_NULL && return grown
+    ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), grown, ptr, held)
+    tape_pool_free(ptr)
+    return grown
+end
+
+# Free every block of the threads' parts, and with `lent`, forget the blocks they lent too.
+function empty_tape_shards!(pool::TapePool, lent::Bool = false)
     for shard in pool.shards
         lock(shard.locks[1])
         for k in 1:TAPE_POOL_CLASSES
@@ -389,6 +554,7 @@ function empty_tape_shards!(pool::TapePool)
                 ptr == C_NULL && break
                 ccall(:free, Cvoid, (Ptr{Cvoid},), ptr)
             end
+            lent && (@inbounds shard.lent[k] = 0)
         end
         unlock(shard.locks[1])
     end
@@ -407,7 +573,8 @@ function tape_pool_limit!(bytes::Integer)
     limit = Int(bytes)
     pool = tape_pool
     previous = @atomicswap pool.limit = limit
-    tape_pool_stats().bytes > limit && empty_tape_shards!(pool)
+    # Turned off, the pool frees what derivatives give back, so it forgets what it lent.
+    (limit == 0 || tape_pool_stats().bytes > limit) && empty_tape_shards!(pool, limit == 0)
     lock(pool.lock)
     try
         while pool.count > 0 && pool.bytes > limit
@@ -486,12 +653,12 @@ function mark_tape_pool!(mod::LLVM.Module)
     return nothing
 end
 
-# The calls of `fn`, a declaration of `malloc` or `free` that takes one argument.
-function tape_pool_calls(mod::LLVM.Module, name::String)
+# The calls of `fn`, a declaration of `malloc`, `free` or `realloc` that takes `nargs` arguments.
+function tape_pool_calls(mod::LLVM.Module, name::String, nargs::Int = 1)
     calls = LLVM.CallInst[]
     haskey(mod.functions, name) || return calls
     fn = mod.functions[name]
-    length(LLVM.parameters(fn)) == 1 || return calls
+    length(LLVM.parameters(fn)) == nargs || return calls
     for u in fn.uses
         call = u.user
         call isa LLVM.CallInst && call.called_operand == fn || continue
@@ -500,8 +667,8 @@ function tape_pool_calls(mod::LLVM.Module, name::String)
     return calls
 end
 
-# `name`, a new internal function of `mod` with the type of `like` (`malloc` or `free`), which
-# calls `target`, the pool's entry point of that type.
+# `name`, a new internal function of `mod` with the type of `like` (`malloc`, `free` or
+# `realloc`), which calls `target`, the pool's entry point of that type.
 function tape_pool_function!(mod::LLVM.Module, name::String, like::LLVM.Function, target::String)
     haskey(mod.functions, name) && return mod.functions[name]
     fty = LLVM.function_type(like)
@@ -525,11 +692,12 @@ end
     use_tape_pool!(mod)::Bool
 
 Take the caches of the derivative in `mod` from the pool of Reverse caches in native memory
-(repairs `tape_pool` and `thread_tape_pool`): every `malloc` calls `enzyme_tape_alloc`, which
-takes a pooled block, and every `free` calls `enzyme_tape_free`, which gives the block back. A
-pooled block is a block `malloc` allocated, so either may get a block the other did not hand
-out. Runs where [`tape_pool_enabled`](@ref), after the optimizations and before GC lowering: the
-calls it adds are safepoints.
+(repairs `tape_pool`, `thread_tape_pool` and `tape_pool_realloc`): every `malloc` calls
+`enzyme_tape_alloc`, which takes a pooled block, every `free` calls `enzyme_tape_free`, which
+gives the block back, and every `realloc` calls `enzyme_tape_realloc`, which does both. A pooled
+block is a block `malloc` allocated, so each may get a block the others did not hand out. Runs
+where [`tape_pool_enabled`](@ref), after the optimizations and before GC lowering: the calls it
+adds are safepoints.
 """
 function use_tape_pool!(mod::LLVM.Module)::Bool
     tape_pool_enabled(mod) || return false
@@ -550,6 +718,14 @@ function use_tape_pool!(mod::LLVM.Module)::Bool
         end
         changed = true
     end
+    calls = tape_pool_calls(mod, "realloc", 2)
+    if !isempty(calls)
+        grow = tape_pool_function!(mod, "enzyme_tape_realloc", mod.functions["realloc"], "enzyme_tape_pool_realloc")
+        for call in calls
+            call.called_operand = grow
+        end
+        changed = true
+    end
     return changed
 end
 
@@ -557,4 +733,6 @@ TapePoolPass() = ModulePass("enzyme_tape_pool", use_tape_pool!)
 
 # The functions `use_tape_pool!` defines, by the C function each replaces (see
 # `called_function` in the derivative report).
-const TAPE_POOL_FUNCTIONS = Dict{String, String}("enzyme_tape_alloc" => "malloc", "enzyme_tape_free" => "free")
+const TAPE_POOL_FUNCTIONS = Dict{String, String}(
+    "enzyme_tape_alloc" => "malloc", "enzyme_tape_free" => "free", "enzyme_tape_realloc" => "realloc",
+)

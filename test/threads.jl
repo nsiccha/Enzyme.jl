@@ -138,6 +138,32 @@ end
     @test Float64[2, 4, 6, 8, 10, 12, 14, 16, 18, 20] ≈ dxs
 end
 
+function pmap_sumsq(x)
+    s = 0.0
+    @inbounds for i in eachindex(x)
+        s += x[i]^2
+    end
+    return s
+end
+pmap_sumsq_body(i, out, x) = (@inbounds out[i] = pmap_sumsq(x); nothing)
+function pmap_beside_task(x)
+    out = zeros(2)
+    task = Threads.@spawn x[1]^2
+    Enzyme.pmap(pmap_sumsq_body, 2, out, x)
+    return sum(out) + fetch(task)::Float64
+end
+
+# With a task beside the loop, the rule of `pmap` gets the arguments as overwritten, and the
+# body's tape is a tuple. Inference cannot tell whether such tapes go in a `Vector` or in
+# malloc'd memory, so the rule returns a union of the two. The reverse rule took the tape as
+# the malloc'd member and failed with "Illegal calling convention fixup".
+@testset "pmap beside a task, with a loop in its body" begin
+    x = collect(1.0:8.0)
+    dx = zero(x)
+    autodiff(Reverse, Const(pmap_beside_task), Active, Duplicated(x, dx))
+    @test dx == 4 .* x .+ [2.0; zeros(7)]
+end
+
 # TODO on 1.8 having `Inactive threads` after `UndefVar` in the main `runtest.jl` leads to a GC verification bug
 @testset "Inactive threads" begin
     function thr_inactive(x, y)
@@ -251,7 +277,7 @@ atomic_via_dynamic(x, N) = atomic_threaded_ref[](x, N)::Float64
     @test atomic_add(set_atomic_add(Reverse, false)) === false
     @test atomic_add(set_atomic_add(ReverseSplitWithPrimal, true)) === true
 
-    multithreaded = Threads.nthreads() > 1
+    multithreaded = Enzyme.Compiler.runs_several_threads()
     VecDup = Tuple{Duplicated{Vector{Float64}}}
     # By default a CPU derivative accumulates atomically exactly when Julia runs several threads
     @test (atomics(sumsq, Active, VecDup, nothing) > 0) == multithreaded
@@ -395,16 +421,19 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
 
 @testset "Atomic accumulation in dynamically dispatched callees $(Threads.nthreads())" begin
     Inherited = Enzyme.InheritedPlainAdd
+    Below = Enzyme.BelowPlainAdd
     ForSeveralThreads = Enzyme.Compiler.ForSeveralThreads
-    multithreaded = Threads.nthreads() > 1
+    multithreaded = Enzyme.Compiler.runs_several_threads()
     # What a callee inherits from a caller with each setting
     inherited = ((nothing, nothing), (false, Inherited), (true, true))
     VecDup = Tuple{Duplicated{Vector{Float64}}}
+    # The atomic additions into shadows. Other atomics belong to the loop itself, and to what
+    # counts the reverse passes that a caller with plain accumulation waits for.
     function atomics(f, setting)
         ir = sprint() do io
             Enzyme.Compiler.enzyme_code_llvm(io, f, Active, VecDup; dump_module = true, AtomicAdd = setting)
         end
-        return count("atomicrmw", ir)
+        return count("atomicrmw fadd", ir)
     end
     function threaded_sumsq(x)
         out = zeros(4)
@@ -417,6 +446,7 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
     # A callee that inherits plain accumulation accumulates plainly. One that runs work in
     # parallel is compiled with the default instead of refused, as an explicit `false` is
     @test atomics(atomic_sumsq, Inherited) == 0
+    @test (atomics(threaded_sumsq, nothing) > 0) == multithreaded
     @test_throws Enzyme.Compiler.EnzymeAtomicAddError atomics(threaded_sumsq, false)
     @test atomics(threaded_sumsq, Inherited) == atomics(threaded_sumsq, nothing)
     # The variants a package image keeps for sessions with several threads: the default made
@@ -425,10 +455,15 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
     @test atomics(atomic_sumsq, ForSeveralThreads(Inherited)) == 0
     @test atomics(threaded_sumsq, ForSeveralThreads(Inherited)) == atomics(threaded_sumsq, ForSeveralThreads(nothing))
     @test atomics(threaded_sumsq, ForSeveralThreads(Inherited)) > atomics(threaded_sumsq, Inherited) || multithreaded
+    # What runs below such a callee accumulates with the default
+    for f in (atomic_sumsq, threaded_sumsq)
+        @test atomics(f, Below) == atomics(f, nothing)
+        @test atomics(f, ForSeveralThreads(Below)) == atomics(f, ForSeveralThreads(nothing))
+    end
     # The compile cache is keyed by the hash of a job, which must tell the settings apart
     jobs = [
         Enzyme.Compiler.get_job(atomic_sumsq, Active, VecDup; AtomicAdd = setting)
-            for setting in (nothing, false, true, Inherited)
+            for setting in (nothing, false, true, Inherited, Below)
     ]
     @test allunique(map(hash, jobs))
 
@@ -496,9 +531,9 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
     end
 
     # A callee that runs a threaded loop is not refused under an inherited `false`: it keeps the
-    # default, and so do the callees it reaches, outside of the loop and inside. The iterations
-    # share one shadow, which stays exact
-    for (setting, own, callees) in ((nothing, nothing, nothing), (false, Inherited, nothing), (true, true, true))
+    # default, and so do the callees it reaches, outside of the loop and inside, which know that
+    # a caller further up accumulates plainly. The iterations share one shadow, which stays exact
+    for (setting, own, callees, inside) in ((nothing, nothing, nothing, nothing), (false, Inherited, Below, Below), (true, true, true, nothing))
         case = (:threaded, setting)
         dx = zero(x)
         autodiff(set_atomic_add(Reverse, setting), Const(atomic_generic), Active, Duplicated(x, dx), Const(Ref{Any}(AtomicThreaded{case}())))
@@ -506,10 +541,10 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
         @test callee_settings(AtomicThreaded{case}) == Set{Any}((own,))
         @test callee_settings((case, :outside)) == Set{Any}((callees,))
         # The loop body is compiled with the default under every setting
-        @test callee_settings((case, :inside)) == Set{Any}((nothing,))
+        @test callee_settings((case, :inside)) == Set{Any}((inside,))
     end
     # A callee that spawns a task keeps the default too, with what it reaches while the task runs
-    for (setting, own, callees) in ((nothing, nothing, nothing), (false, Inherited, nothing), (true, true, true))
+    for (setting, own, callees) in ((nothing, nothing, nothing), (false, Inherited, Below), (true, true, true))
         case = (:spawning, setting)
         dx = zero(x)
         autodiff(set_atomic_add(Reverse, setting), Const(atomic_generic), Active, Duplicated(x, dx), Const(Ref{Any}(AtomicSpawning{case}())))
@@ -527,7 +562,7 @@ atomic_gather_latest(x, c) = Base.invokelatest(atomic_gather, x, c)::Float64
         @test dx == 2N .* x
     end
     # The callee inside that loop was only ever compiled with the default
-    @test callee_settings(typeof(atomic_sumsq)) == Set{Any}((nothing,))
+    @test callee_settings(typeof(atomic_sumsq)) == Set{Any}((nothing, Below))
 end
 
 # The inner derivatives of nested ones: taken with `autodiff`, whose thunk is compiled while
@@ -563,7 +598,7 @@ end
         return count("atomicrmw", ir)
     end
     several = Enzyme.Compiler.ForSeveralThreads
-    multithreaded = Threads.nthreads() > 1
+    multithreaded = Enzyme.Compiler.runs_several_threads()
     VecDup = Tuple{Duplicated{Vector{Float64}}}
 
     # A serial function for several threads is the function compiled with atomics

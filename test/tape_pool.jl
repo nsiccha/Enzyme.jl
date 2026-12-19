@@ -1,4 +1,4 @@
-using Enzyme, LinearAlgebra, Libdl, Test
+using Enzyme, InteractiveUtils, LinearAlgebra, Libdl, Test
 using Enzyme: EnzymeRules
 
 # Every block a Reverse derivative frees goes to a pool, and the next derivative that needs a
@@ -52,6 +52,9 @@ const TP = Enzyme.Compiler
         @test t != s
         TP.tape_pool_free(t)
         @test TP.tape_pool_stats().blocks == 4
+        # A block that the pool did not lend goes back to the C library.
+        TP.tape_pool_free(Libc.malloc(UInt(4000)))
+        @test TP.tape_pool_stats().blocks == 4
         # The limit holds the shared blocks, the oldest going to make room.
         blocks = [TP.tape_pool_malloc(UInt(20 << 20)) for _ in 1:4]
         foreach(TP.tape_pool_free, blocks)
@@ -61,7 +64,7 @@ const TP = Enzyme.Compiler
         # A block larger than the limit is freed.
         TP.tape_pool_free(TP.tape_pool_malloc(UInt(80 << 20)))
         @test TP.tape_pool_stats().bytes <= 64 << 20
-        # The limit holds the threads' parts as well: the blocks of other classes go first.
+        # The limit holds the threads' parts as well: what does not fit goes back to the C library.
         TP.tape_pool_limit!(1 << 20)
         @test TP.tape_pool_stats().bytes <= 1 << 20
         blocks = [TP.tape_pool_malloc(UInt(64 << 10)) for _ in 1:32]
@@ -75,6 +78,46 @@ const TP = Enzyme.Compiler
         TP.tape_pool_limit!(previous)
         @test_throws ArgumentError TP.tape_pool_limit!(-1)
     end
+end
+
+# A thread takes and releases the lock of its own part for every cache, nearly always without
+# waiting, so that must cost little: one atomic swap, no second one to release it, and no calls
+# that hold off finalizers (repair `cheap_tape_shard_lock`).
+function tpl_sync(f, types)
+    ir = sprint(io -> code_llvm(io, f, types; debuginfo = :none))
+    return (; swaps = count("atomicrmw xchg", ir), finalizers = count("finalizers", ir))
+end
+
+mutable struct TPLCounter
+    n::Int
+end
+# Add to `counter` in a load and a store, which lose updates unless the lock keeps others out.
+function tpl_count!(counter, l, rounds)
+    for _ in 1:rounds
+        lock(l)
+        n = counter.n
+        ccall(:jl_cpu_pause, Cvoid, ())
+        counter.n = n + 1
+        unlock(l)
+    end
+    return nothing
+end
+
+@testset "The lock of a thread's part" begin
+    for (f, types) in (
+            (TP.pop_tape_block!, (TP.TapeShard, Int)),
+            (TP.push_tape_block!, (TP.TapeShard, Int, Ptr{Cvoid})),
+            (TP.pop_tracked_tape!, (TP.TrackedTapeShard, TP.TrackedTapeKind)),
+            (TP.push_tracked_tape!, (TP.TrackedTapeShard, TP.TrackedTapeKind, Any)),
+        )
+        @test tpl_sync(f, types) == (; swaps = 1, finalizers = 0)
+    end
+    counter, l = TPLCounter(0), TP.TapeShardLock()
+    @sync for _ in 1:4
+        Threads.@spawn tpl_count!(counter, l, 100_000)
+    end
+    @test counter.n == 400_000
+    @test l.held == 0
 end
 
 # Its size classes: a request takes a class at least its size, a freed block goes to a class at
@@ -106,19 +149,167 @@ end
     end
 end
 
+# The rounds of the loop in `tape_pool_free` for a block of class `c` that `shard` lent: whether
+# the block was kept, or `nothing` if the loop is still at it after many.
+function tpq_give(pool, shard, c)
+    ptr = Libc.malloc(TP.tape_class_size(c))
+    shard.lent[c] += 1
+    for _ in 1:1000
+        TP.push_tape_block!(shard, c, ptr) == TP.TAPE_BLOCK_KEPT && return true
+        TP.make_tape_room!(pool, shard, c) || (Libc.free(ptr); return false)
+    end
+    Libc.free(ptr)
+    return nothing
+end
+
+# A part that asks for room while the pool is near its limit has the quotas of the others
+# trimmed. Trimmed itself, it got only what it had lacked before that, the block did not fit, and
+# the next round did the same: the gradient never returned.
+@testset "A block given back to a nearly full pool is kept or freed" begin
+    c = TP.tape_class_above(UInt(4096))
+    size = Int(TP.tape_class_size(c))
+    outcomes = map(Iterators.product(0:2, 0:(size >> 3):(size - 1), 0:(size >> 3):(2size), 0:(size >> 1):size)) do (held, unused, left, others)
+        shard, other = TP.TapeShard(), TP.TapeShard()
+        shard.quota = held * size
+        kept = all(_ -> tpq_give(nothing, shard, c) === true, 1:held)
+        shard.quota += unused
+        other.quota = others
+        reserved = shard.quota + other.quota
+        pool = TP.TapePool(Threads.SpinLock(), Ptr{Cvoid}[], UInt[], 0, 0, TP.TapeShard[shard, other], reserved, reserved + left)
+        outcome = tpq_give(pool, shard, c)
+        books = pool.reserved == shard.quota + other.quota <= pool.limit && shard.bytes <= shard.quota
+        # It fits where the limit has room for it beside what the parts hold.
+        fits = (held + 1) * size <= pool.limit
+        TP.empty_tape_shards!(pool)
+        return kept && books && outcome === fits
+    end
+    @test all(outcomes)
+end
+
+# A pool that kept every block it was given, freeing a block of the largest other class to make
+# room, filled with small blocks that no gradient took back; a large block given back freed
+# small blocks one at a time until it fitted, and the C library could not reuse the memory
+# between those it kept (repair `lent_tape_blocks`). Now a part keeps a block only in place of
+# one it lent, and a full pool frees the block it is given.
+function tpf_lend(sizes)
+    blocks = [TP.tape_pool_malloc(UInt(n)) for n in sizes]
+    foreach(TP.tape_pool_free, blocks)
+    return blocks
+end
+
+@testset "A full pool keeps what it holds" begin
+    if !TP.tape_pool_supported()
+        @test_skip TP.tape_pool_supported()
+    else
+        previous = TP.tape_pool_limit!(0)
+        try
+            for (held, given) in ((64 << 10, 4096), (4096, 64 << 10))
+                TP.tape_pool_limit!(0)
+                TP.tape_pool_limit!(1 << 20)
+                tpf_lend(fill(held, (2 << 20) ÷ held))
+                full = TP.tape_pool_stats()
+                @test full.bytes > (1 << 20) - 2 * held
+                # Another class, given back to the full pool, is freed; nothing it holds is.
+                tpf_lend(fill(given, 4))
+                @test TP.tape_pool_stats() == full
+                # What it holds, the next gradient takes back and gives back again.
+                tpf_lend(fill(held, full.blocks))
+                @test TP.tape_pool_stats() == full
+            end
+        finally
+            TP.tape_pool_limit!(previous)
+        end
+    end
+end
+
+@testset "A block goes back to the part that lent it" begin
+    c = TP.tape_class_above(UInt(100))
+    lender, other = TP.TapeShard(), TP.TapeShard()
+    pool = TP.TapePool(Threads.SpinLock(), Ptr{Cvoid}[], UInt[], 0, 0, TP.TapeShard[lender, other], 0, 1 << 20)
+    lent = map(1:100) do _
+        ptr = TP.pop_tape_block!(lender, c)
+        @test ptr == C_NULL
+        return Libc.malloc(TP.tape_class_size(c))
+    end
+    @test lender.lent[c] == 100
+    # Freed on another thread, whose part lent none.
+    for ptr in lent
+        @test TP.return_tape_block!(pool, other, c, ptr) == TP.TAPE_BLOCK_NOT_LENT
+        @test TP.return_tape_block_elsewhere!(pool, other, c, ptr)
+    end
+    @test (lender.count, other.count, lender.lent[c]) == (100, 0, 0)
+    # A block that no part lent is not kept.
+    stray = Libc.malloc(TP.tape_class_size(c))
+    @test !TP.return_tape_block_elsewhere!(pool, other, c, stray)
+    Libc.free(stray)
+    # The lender takes them again.
+    @test all(_ -> TP.pop_tape_block!(lender, c) in lent, 1:100)
+    foreach(Libc.free, lent)
+    # A large block a part has none of it takes from another part.
+    big = TP.tape_class_above(TP.TAPE_POOL_ELSEWHERE_BYTES)
+    ptr = Libc.malloc(TP.tape_class_size(big))
+    other.lent[big] += 1
+    @test TP.return_tape_block!(pool, other, big, ptr) == TP.TAPE_BLOCK_KEPT
+    @test TP.pop_tape_block!(lender, big) == C_NULL
+    @test TP.take_tape_block_elsewhere!(pool, lender, big) == ptr
+    @test other.count == 0 && lender.lent[big] == 1
+    Libc.free(ptr)
+end
+
+# A gradient whose tasks take caches on one thread and free them on another.
+@testset "Blocks freed on another thread do not pile up" begin
+    if TP.tape_pool_supported() && Threads.nthreads() >= 2
+        previous = TP.tape_pool_limit!(0)
+        TP.tape_pool_limit!(64 << 20)
+        try
+            sizes = [UInt(16 + 16 * (i % 8)) for i in 1:200]
+            push!(sizes, UInt(256 << 10), UInt(1 << 20))
+            blocks = Ptr{Cvoid}[]
+            for _ in 1:100
+                Threads.@threads :static for i in 1:2
+                    i == 1 && append!(blocks, TP.tape_pool_malloc.(sizes))
+                end
+                Threads.@threads :static for i in 1:2
+                    i == 2 && foreach(TP.tape_pool_free, blocks)
+                end
+                empty!(blocks)
+            end
+            @test TP.tape_pool_stats().blocks <= length(sizes)
+            # Taken on the other thread, the large ones come from the first thread's part.
+            before = TP.tape_pool_stats()
+            Threads.@threads :static for i in 1:2
+                i == 2 && append!(blocks, TP.tape_pool_malloc.(sizes[(end - 1):end]))
+            end
+            @test TP.tape_pool_stats().blocks == before.blocks - 2
+            foreach(TP.tape_pool_free, blocks)
+            @test TP.tape_pool_stats() == before
+        finally
+            TP.tape_pool_limit!(previous)
+        end
+    end
+end
+
 # Derivatives call the pool through C entry points that Enzyme's JIT defines at load. Before
 # Julia 1.12, a `@cfunction` compiled into Enzyme's package image boxed the size and both
 # pointers on every call (48 bytes per malloc/free pair).
 const TPE_MALLOC = Ref(C_NULL)
 const TPE_FREE = Ref(C_NULL)
+const TPE_REALLOC = Ref(C_NULL)
 
 tpe_pair(n::Csize_t) = ccall(TPE_FREE[], Cvoid, (Ptr{Cvoid},), ccall(TPE_MALLOC[], Ptr{Cvoid}, (Csize_t,), n))
 
-function tpe_pair_bytes(n::Csize_t)
+# A block of `n` bytes that `realloc` grows to `2n`, then frees.
+function tpe_grown(n::Csize_t)
+    p = ccall(TPE_MALLOC[], Ptr{Cvoid}, (Csize_t,), n)
+    p = ccall(TPE_REALLOC[], Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t), p, 2n)
+    return ccall(TPE_FREE[], Cvoid, (Ptr{Cvoid},), p)
+end
+
+function tpe_pair_bytes(n::Csize_t, pair::F = tpe_pair) where {F}
     for _ in 1:3
-        tpe_pair(n)
+        pair(n)
     end
-    return @allocated tpe_pair(n)
+    return @allocated pair(n)
 end
 
 @testset "The pool's entry points in the JIT allocate nothing" begin
@@ -127,6 +318,7 @@ end
     else
         TPE_MALLOC[] = pointer(TP.JIT.lookup("enzyme_tape_pool_malloc"))
         TPE_FREE[] = pointer(TP.JIT.lookup("enzyme_tape_pool_free"))
+        TPE_REALLOC[] = pointer(TP.JIT.lookup("enzyme_tape_pool_realloc"))
         previous = TP.tape_pool_limit!(0)
         TP.tape_pool_limit!(64 << 20)
         try
@@ -135,6 +327,58 @@ end
             @test TP.tape_pool_stats().blocks == 1
             @test tpe_pair_bytes(Csize_t(4096)) == 0
             @test TP.tape_pool_stats().blocks == 2
+            # The grown block and the one it grew from both come back.
+            @test tpe_pair_bytes(Csize_t(4096), tpe_grown) == 0
+            @test TP.tape_pool_stats().blocks == 3
+        finally
+            TP.tape_pool_limit!(previous)
+        end
+    end
+end
+
+# A cache of a loop whose trip count is known only once it ends grows with `realloc` (repair
+# `tape_pool_realloc`): the larger block comes from the pool, and the smaller one goes back.
+tpa_fill!(p::Ptr{Cvoid}, n) = (foreach(i -> unsafe_store!(Ptr{UInt8}(p), i % UInt8, i), 1:n); p)
+tpa_holds(p::Ptr{Cvoid}, n) = all(i -> unsafe_load(Ptr{UInt8}(p), i) == i % UInt8, 1:n)
+
+@testset "realloc takes a larger block from the pool and gives the smaller one back" begin
+    if !TP.tape_pool_supported()
+        @test_skip TP.tape_pool_supported()
+    else
+        previous = TP.tape_pool_limit!(0)
+        TP.tape_pool_limit!(64 << 20)
+        try
+            # From no block, a new one, as `malloc` would give.
+            p = TP.tape_pool_realloc(C_NULL, Csize_t(100))
+            held = Int(TP.tape_block_size(p))
+            @test held >= 100
+            tpa_fill!(p, held)
+            # A block that holds the size already stays.
+            @test TP.tape_pool_realloc(p, Csize_t(held)) == p
+            @test TP.tape_pool_stats().blocks == 0
+            # A larger one holds what the block held, and the block goes to the pool.
+            q = TP.tape_pool_realloc(p, Csize_t(5000))
+            @test q != p
+            @test tpa_holds(q, held)
+            @test TP.tape_pool_stats().blocks == 1
+            TP.tape_pool_free(q)
+            @test TP.tape_pool_stats().blocks == 2
+            # The next cache starts with the small block, and grows into the larger one.
+            @test TP.tape_pool_malloc(Csize_t(100)) == p
+            @test TP.tape_pool_realloc(p, Csize_t(5000)) == q
+            @test TP.tape_pool_stats().blocks == 1
+            # Into a shared block and back to the pool.
+            tpa_fill!(q, 5000)
+            r = TP.tape_pool_realloc(q, Csize_t(20 << 20))
+            @test tpa_holds(r, 5000)
+            TP.tape_pool_free(r)
+            @test TP.tape_pool_stats().blocks == 3
+            # Turned off, the C library's `realloc`.
+            TP.tape_pool_limit!(0)
+            s = TP.tape_pool_realloc(tpa_fill!(TP.tape_pool_malloc(Csize_t(64)), 64), Csize_t(1 << 16))
+            @test tpa_holds(s, 64)
+            TP.tape_pool_free(s)
+            @test TP.tape_pool_stats() == (; blocks = 0, bytes = 0, limit = 0)
         finally
             TP.tape_pool_limit!(previous)
         end
@@ -331,6 +575,55 @@ end
         if TP.tape_pool_supported() && n > 1
             held = [shard.count for shard in TP.tape_pool.shards]
             @test count(>(0), held) >= min(n, length(held))
+        end
+    finally
+        TP.tape_pool_limit!(previous)
+    end
+end
+
+# A loop that stops at a value it reads: its trip count is known only once it ends, so the
+# cache of `s`, which the reverse sweep needs from every iteration, grows with `realloc` while
+# it runs (repair `tape_pool_realloc`). Before the repair, its first block was gone and the
+# grown one came back to the pool at a size that no request asks for: one block more on every
+# gradient, until the pool held its limit (snag `tape-pool-keeps-3730f09f`).
+function tpg_grow(x)
+    s = 0.0
+    i = 1
+    @inbounds while i <= length(x) && x[i] > -1.0e300
+        s = sin(s) + x[i]
+        i += 1
+    end
+    return s
+end
+
+function tpg_gradient!(dx, x)
+    fill!(dx, 0.0)
+    autodiff(Reverse, tpg_grow, Active, Duplicated(x, dx))
+    return dx
+end
+
+@testset "A cache that grows with realloc goes back to the pool" begin
+    x = collect(range(0.1, 1.0; length = 30_000))
+    dx = zero(x)
+    previous = TP.tape_pool_limit!(0)
+    try
+        expected = copy(tpg_gradient!(dx, x))
+        if TP.tape_pool_supported()
+            TP.tape_pool_limit!(1 << 30)
+            tpg_gradient!(dx, x)
+            before = TP.tape_pool_stats()
+            @test before.blocks > 0
+            for _ in 1:5
+                @test reinterpret(UInt64, tpg_gradient!(dx, x)) == reinterpret(UInt64, expected)
+            end
+            @test TP.tape_pool_stats() == before
+            # The report names the pooled call as the `realloc` it replaces.
+            report = Enzyme.derivative_report() do
+                tpg_gradient!(dx, x)
+            end
+            callees = [f.callee for d in report.derivatives if d.findings !== nothing for f in d.findings]
+            @test "realloc" in callees
+            @test !any(c -> occursin("enzyme_tape", c), callees)
         end
     finally
         TP.tape_pool_limit!(previous)

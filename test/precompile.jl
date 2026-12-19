@@ -81,9 +81,9 @@ function inferred_code(mi::Core.MethodInstance)
 end
 """
 
-function child_command(load_path, code)
+function child_command(load_path, code, flags = ``)
     return addenv(
-        `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`,
+        `$(child_julia_cmd()) $flags --project=$(Base.active_project()) --startup-file=no -e $code`,
         "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"),
     )
 end
@@ -91,12 +91,12 @@ end
 # Run a child, and give back whether it exited cleanly along with the fields it printed. The
 # preamble is flushed before anything else runs, so those two come back even from a child
 # that dies partway.
-function run_child(load_path, code)
+function run_child(load_path, code, flags = ``)
     out = IOBuffer()
     err = IOBuffer()
     ok = success(
         pipeline(
-            child_command(load_path, CHILD_PREAMBLE * code);
+            child_command(load_path, CHILD_PREAMBLE * code, flags);
             stdout = out, stderr = err,
         )
     )
@@ -814,7 +814,7 @@ print(join(reduce(vcat, results), " "))
         retained = Enzyme.Compiler.retention_supported()
         x = [0.5, 1.5, 2.5, 3.5]
 
-        @testset "sessions link them with $threads thread(s)" for threads in (1, 2)
+        @testset "sessions link them with --threads=$threads" for threads in ("1", "2", "1,1")
             exec = `$(child_julia_cmd()) --threads=$threads --project=$(Base.active_project()) --startup-file=no -e $(CHILD_PREAMBLE * RETAINED_CALLEES_CHECK)`
             cmd = addenv(exec, "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"))
             out = IOBuffer()
@@ -991,7 +991,8 @@ print(stats.compiled, " ", stats.materialized, " ", isempty(stats.rejected), " "
 
 # What the image holds of the derivative `autodiff` asked for, for one function, `AtomicAdd`
 # setting and mode: the number of locked exchanges in the variant for one thread and in the
-# one for several, or `none` where there is no such variant.
+# one for several, or `none` where there is no such variant. Then whether this session uses the
+# second one of the first function.
 const RETAINED_THREADS_HELD = """
 using Enzyme, EnzymeRetainedThreads
 const C = Enzyme.Compiler
@@ -1023,6 +1024,9 @@ for (f, setting, mode) in (("threaded", nothing, REVERSE), ("threaded", true, RE
     r = held(f, setting, mode)
     print(r === nothing ? "absent absent " : describe(r.serial) * " " * describe(r.threaded) * " ")
 end
+let r = held("threaded", nothing, REVERSE)
+    print(r === nothing ? "absent" : C.session_variant(r) === r.threaded)
+end
 """
 
 @testset "a package image keeps threaded loops and nested derivatives for several threads" begin
@@ -1030,7 +1034,7 @@ end
         write(joinpath(load_path, "EnzymeRetainedThreads.jl"), RETAINED_THREADS)
         retained = Enzyme.Compiler.retention_supported()
 
-        @testset "sessions with $threads thread(s) lose no update" for threads in (1, 2)
+        @testset "sessions with --threads=$threads lose no update" for threads in ("1", "2", "1,1")
             exec = `$(child_julia_cmd()) --threads=$threads --project=$(Base.active_project()) --startup-file=no -e $(CHILD_PREAMBLE * RETAINED_THREADS_CHECK)`
             cmd = addenv(exec, "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"))
             out = IOBuffer()
@@ -1055,10 +1059,16 @@ end
         end
 
         retained && @testset "what the image holds" begin
+            # A thread in each pool is two threads, as Julia 1.12 and later have without flags.
+            for (flags, several) in ((`--threads=1`, "false"), (`--threads=2`, "true"), (`--threads=1,1`, "true"))
+                ok, fields = run_child(load_path, RETAINED_THREADS_HELD, flags)
+                @test ok
+                @test last(fields) == several
+            end
             ok, fields = run_child(load_path, RETAINED_THREADS_HELD)
             @test ok
-            @test length(fields) == 8
-            if length(fields) == 8 && !("absent" in fields) && !("failed" in fields)
+            @test length(fields) == 9
+            if length(fields) == 9 && !("absent" in fields) && !("failed" in fields)
                 default_serial, default_several, forced_serial, forced_several = fields[1:4]
                 # The counts include what the primal code of a threaded loop holds itself, which
                 # depends on the Julia version, so they are compared with each other.
@@ -1111,7 +1121,12 @@ end
         load = "using EnzymeRetainedInvalidator"
 
         @testset "the package does invalidate the compiler" begin
-            check = PRECOMPILED_SPECIALIZATIONS * "print(precompiled_specializations(Enzyme.Compiler.compile_and_publish))"
+            # `enzyme!` differentiates every function, and the package invalidates it on Julia
+            # 1.10, 1.12 and 1.13 with GPUCompiler 2.29 and 2.30. `compile_and_publish`, which calls
+            # GPUCompiler, does not count: since GPUCompiler 2.30 runs its compiler through
+            # `invoke_in_world`, its callers no longer depend on what it calls, so on 1.10 and 1.13
+            # the package leaves them valid.
+            check = PRECOMPILED_SPECIALIZATIONS * "print(precompiled_specializations(Enzyme.Compiler.enzyme!))"
             ok, fields = run_child(load_path, "using Enzyme\n" * check)
             @test ok
             @test parse(Int, only(fields)) > 0
@@ -1149,10 +1164,10 @@ end
 end
 
 # A rule whose augmented primal has a constant result. From an image on Julia 1.13 its
-# `CodeInstance` already has the constant-return entry point, and codegen emits nothing for it,
-# so a session that has to compile through it stops at an assertion in GPUCompiler. This happens
-# with or without a derivative kept in the image, which is used in place of compiling when it can
-# be (Enzyme todo `0wovnyy`).
+# `CodeInstance` already has the constant-return entry point, and a session that had to compile
+# a derivative through it used to stop at an assertion in GPUCompiler (Enzyme todo `0wovnyy`).
+# Each session reports how many derivatives it compiled and how many it linked from the image,
+# so that the one meant to compile cannot pass by linking the derivative the image keeps.
 const RETAINED_CONST_RULE = """
 module EnzymeRetainedConstRule
 using Enzyme
@@ -1175,24 +1190,21 @@ end
     precompile_test_harness() do load_path
         write(joinpath(load_path, "EnzymeRetainedConstRule.jl"), RETAINED_CONST_RULE)
         call = """
-        print(join(EnzymeRetainedConstRule.gradient_of(EnzymeRetainedConstRule.through_rule, [1.0, 2.0, 3.0]), " "))
+        g = EnzymeRetainedConstRule.gradient_of(EnzymeRetainedConstRule.through_rule, [1.0, 2.0, 3.0])
+        stats = Enzyme.Compiler.retained_derivative_stats()
+        print(stats.compiled, " ", stats.materialized, " ", join(g, " "))
         """
-        # Linked from the image, where that is supported.
+        # Linked from the image where that is supported, and compiled in the session otherwise.
+        linked = Enzyme.Compiler.retention_supported() ? 1 : 0
         ok, fields = run_child(load_path, "using Enzyme, EnzymeRetainedConstRule\n" * call)
-        if Enzyme.Compiler.retention_supported() || VERSION.minor != 13
-            @test ok
-            ok && @test parse.(Float64, fields) == [4.0, 4.0, 4.0]
-        end
+        @test ok
+        ok && @test parse.(Int, fields[1:2]) == [1 - linked, linked]
+        ok && @test parse.(Float64, fields[3:end]) == [4.0, 4.0, 4.0]
         # Compiled in the session, as it is when the derivative cannot be used.
-        out = IOBuffer()
-        code = "using Enzyme, EnzymeRetainedConstRule\nEnzyme.API.strictAliasing!(false)\n" * call
-        cmd = child_command(load_path, CHILD_PREAMBLE * code)
-        compiled = success(pipeline(cmd; stdout = out, stderr = devnull))
-        if VERSION.minor == 13
-            @test_broken compiled
-        else
-            @test compiled
-        end
+        ok, fields = run_child(load_path, "using Enzyme, EnzymeRetainedConstRule\nEnzyme.API.strictAliasing!(false)\n" * call)
+        @test ok
+        ok && @test parse.(Int, fields[1:2]) == [1, 0]
+        ok && @test parse.(Float64, fields[3:end]) == [4.0, 4.0, 4.0]
     end
 end
 

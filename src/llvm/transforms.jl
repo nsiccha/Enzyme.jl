@@ -165,6 +165,59 @@ function strip_nonpointer_load_invariant_groups!(f::LLVM.Function)::Bool
     return changed
 end
 
+# Julia's `PropagateJuliaAddrspaces` lets an access in one of its special address spaces
+# (10 to 13) use the pointer it was cast from, such as the `alloca` behind it. Its
+# `visitMemSetInst` gets two things wrong, so the pass runs between the two functions below
+# (see `add_propagate_addrspaces!`):
+#
+# - It names no place for the bitcast that typed pointers (Julia 1.10 and 1.11) need when
+#   the address is itself a cast of a pointer to another type, such as the `double*` to
+#   an element of a shadow whose data pointer Reverse saved. The bitcast is then inserted
+#   before a null instruction, which crashes the compiler (SIGSEGV in
+#   `llvm::Instruction::insertBefore`).
+#   `index_cast_memset_dests!` gives such a memset a zero-index `getelementptr` of the
+#   cast as its address. The pass clones that and puts the bitcast before the clone.
+# - It takes the type of the length from the byte that is stored, so a memset of an `i64`
+#   length calls `llvm.memset.p0.i8`, which is invalid IR. Julia 1.10 through 1.13 do
+#   this. `restore_memset_length_types!` makes the call name the declaration for the
+#   length it passes.
+function index_cast_memset_dests!(f::LLVM.Function)::Bool
+    LLVM.supports_typed_pointers(f.context) || return false
+    memsets = LLVM.CallInst[]
+    for bb in f.blocks, inst in bb.instructions
+        is_memset(inst) || continue
+        dest = inst.operands[1]
+        dest isa LLVM.BitCastInst || dest isa LLVM.AddrSpaceCastInst || continue
+        10 <= dest.value_type.addrspace <= 13 || continue
+        push!(memsets, inst)
+    end
+    isempty(memsets) && return false
+    @dispose B = IRBuilder() begin
+        for inst in memsets
+            position!(B, LLVM.before(inst))
+            zero_index = LLVM.ConstantInt(LLVM.Int64Type(), 0)
+            inst.operands[1] = gep!(B, LLVM.Int8Type(), inst.operands[1], LLVM.Value[zero_index])
+        end
+    end
+    return true
+end
+
+function restore_memset_length_types!(f::LLVM.Function)::Bool
+    changed = false
+    for bb in f.blocks, inst in bb.instructions
+        is_memset(inst) || continue
+        length_type = inst.operands[3].value_type
+        inst.called_type.parameters[3] == length_type && continue
+        overloads = LLVMType[inst.operands[1].value_type, length_type]
+        inst.called_function = LLVM.Function(f.parent, LLVM.Intrinsic("llvm.memset"), overloads)
+        changed = true
+    end
+    return changed
+end
+
+is_memset(@nospecialize(inst::LLVM.Instruction))::Bool =
+    inst isa LLVM.CallInst && LLVM.isintrinsic(inst.called_operand, LLVM.Intrinsic("llvm.memset"))
+
 # Rewrite calls with "jl_roots" to only have the jl_value_t attached and not  { { {} addrspace(10)*, [1 x [2 x i64]], i64, i64 }, [2 x i64] } %unbox110183_replacementA
 function rewrite_ccalls!(mod::LLVM.Module)
     @dispose B = IRBuilder() begin

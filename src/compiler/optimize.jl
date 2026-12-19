@@ -49,6 +49,23 @@ function add_gvn!(fpm)
     add!(fpm, GVNPass())
     return
 end
+
+# `required`, like the pass between them, which also runs on `optnone` functions.
+IndexCastMemsetDestsPass() =
+    FunctionPass("index_cast_memset_dests", index_cast_memset_dests!; required = true)
+RestoreMemsetLengthTypesPass() =
+    FunctionPass("restore_memset_length_types", restore_memset_length_types!; required = true)
+
+# Every `PropagateJuliaAddrspaces` in Enzyme's pipelines is added through this. The pass
+# crashes on, or leaves invalid IR for, a memset of memory in a special address space; see
+# `index_cast_memset_dests!`. The pass builder must `register!` both passes around it.
+function add_propagate_addrspaces!(fpm)
+    add!(fpm, IndexCastMemsetDestsPass())
+    add!(fpm, PropagateJuliaAddrspacesPass())
+    add!(fpm, RestoreMemsetLengthTypesPass())
+    return
+end
+
 SafeAtomicToRegularStorePass() = FunctionPass("safe_atomic_to_regular_store", safe_atomic_to_regular_store!)
 Addr13NoAliasPass() = ModulePass("addr13_noalias", addr13NoAlias)
 RemoveAlwaysInlineRootsPass() = ModulePass("remove_alwaysinline_roots", remove_alwaysinline_roots!)
@@ -116,6 +133,8 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
         register!(pb, RemoveAlwaysInlineRootsPass())
+        register!(pb, IndexCastMemsetDestsPass())
+        register!(pb, RestoreMemsetLengthTypesPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -125,7 +144,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             add!(mpm, Addr13NoAliasPass())
 
             add!(mpm, FunctionPassManager()) do fpm
-                add!(fpm, PropagateJuliaAddrspacesPass())
+                add_propagate_addrspaces!(fpm)
                 add!(fpm, SimplifyCFGPass())
                 add!(fpm, DCEPass())
             end
@@ -183,6 +202,8 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             register!(pb, RestoreAllocaType())
             register!(pb, StripNonPointerLoadInvariantGroups())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
+            register!(pb, MarkSimdLoopsPass())
+            register!(pb, HoistIvdepLoadsPass())
             add!(pb, AAManager()) do aam
                 add!(aam, ScopedNoAliasAA())
                 add!(aam, TypeBasedAA())
@@ -212,6 +233,11 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     # (see `mark_load_dereferenceable!`), so that LICM can hoist loads such as
                     # an array's `Memory` pointer out of loops.
                     add!(fpm, MarkLoadsDereferenceablePass(enzyme_ctx))
+                    # The reverse of a `@simd` loop sums into the adjoints of the values the
+                    # loop takes from outside. Keep the loop's mark through `LowerSIMDLoopPass`,
+                    # so that those sums may be reordered, and read such a value from memory
+                    # once, so that its adjoint stays in a register.
+                    add!(fpm, MarkSimdLoopsPass())
                     add!(fpm, LoopPassManager(use_memory_ssa = true)) do lpm
                         add!(lpm, LoopIdiomRecognizePass())
                         add!(lpm, LoopRotatePass())
@@ -220,6 +246,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                         add!(lpm, JuliaLICMPass())
                         add!(lpm, SimpleLoopUnswitchPass())
                     end
+                    add!(fpm, HoistIvdepLoadsPass())
 
                     add!(fpm, InstCombinePass())
                     add!(fpm, JLInstSimplifyPass())
@@ -351,7 +378,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
     add!(mpm, ConstantMergePass())
 
     add!(mpm, FunctionPassManager()) do fpm
-        add!(fpm, PropagateJuliaAddrspacesPass())
+        add_propagate_addrspaces!(fpm)
 
         add!(fpm, SimplifyCFGPass())
         add!(fpm, DCEPass())
@@ -841,6 +868,8 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, StripNonPointerLoadInvariantGroups())
         register!(pb, MarkReturnRootsPass())
         register!(pb, RemoveAlwaysInlineRootsPass())
+        register!(pb, IndexCastMemsetDestsPass())
+        register!(pb, RestoreMemsetLengthTypesPass())
         register!(pb, RestoreSafepointEffectsPass())
         register!(pb, TapePoolPass())
         register!(pb, RemoveUnreadTrackedTapesPass())

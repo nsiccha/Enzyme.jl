@@ -17,6 +17,7 @@ import Enzyme:
     API,
     EnzymeContext,
     InheritedPlainAdd,
+    BelowPlainAdd,
     ENZYME_CONTEXT,
     enzyme_context,
     enzyme_world,
@@ -25,6 +26,7 @@ import Enzyme:
     typetree,
     typetree_in_world,
     TypeTreeTable,
+    parse_typetree,
     only!,
     shift!,
     data0!,
@@ -91,8 +93,47 @@ function cpu_name()
     return llvm_compatible_cpu_name(name)
 end
 
+"""
+    with_absent_features(features, host)
+
+The feature string `features`, followed by `-name` for each feature that `host` lists as
+absent and `features` does not name.
+
+They come last, so that LLVM does not switch them on again for a feature that implies them.
+"""
+function with_absent_features(features::String, host::String)::String
+    named = Set{SubString{String}}()
+    for feature in eachsplit(features, ','; keepempty = false)
+        push!(named, SubString(feature, 2))
+    end
+    io = IOBuffer()
+    print(io, features)
+    for feature in eachsplit(host, ','; keepempty = false)
+        startswith(feature, '-') || continue
+        SubString(feature, 2) in named && continue
+        position(io) == 0 || print(io, ',')
+        print(io, feature)
+    end
+    return String(take!(io))
+end
+
+"""
+    cpu_features()
+
+The features of the CPU this process runs on, as a feature string for a target machine whose
+CPU is [`cpu_name`](@ref): `+name` for each one it has, then `-name` for each one it lacks.
+
+LLVM switches on every feature the CPU's name implies unless the string switches it off. A
+virtual machine can hide a feature of the CPU it reports, such as AVX-512, and code that used
+it there would stop with an illegal instruction. `jl_get_cpu_features` names the absent
+features only before Julia 1.13 (JuliaLang/julia#59080), so they are taken from LLVM.
+"""
 function cpu_features()
-    return ccall(:jl_get_cpu_features, String, ())
+    features = ccall(:jl_get_cpu_features, String, ())
+    # The reason Julia stopped: on RISC-V, LLVM refuses to switch off the parts of an
+    # extension that is on (`+v` with `-zve64x`).
+    Sys.ARCH === :riscv64 && return features
+    return with_absent_features(features, LLVM.host_cpu_features())
 end
 
 # Define EnzymeTarget
@@ -116,9 +157,10 @@ module Runtime end
 abstract type AbstractEnzymeCompilerParams <: AbstractCompilerParams end
 
 # The `AtomicAdd` settings a derivative is compiled with: those of a mode (see
-# `EnzymeCore.set_atomic_add`), and the one a callee reached through dynamic dispatch inherits
-# from a caller that accumulates plainly.
-const AtomicAddSetting = Union{Bool, Nothing, Type{InheritedPlainAdd}}
+# `EnzymeCore.set_atomic_add`), the one a callee reached through dynamic dispatch inherits
+# from a caller that accumulates plainly, and the one of what runs below such a callee that runs
+# work in parallel.
+const AtomicAddSetting = Union{Bool, Nothing, Type{InheritedPlainAdd}, Type{BelowPlainAdd}}
 
 # `setting`, with every choice the number of threads decides made as a process with several
 # makes it. A package image is written by a process with one thread for sessions with any
@@ -167,10 +209,10 @@ struct EnzymeCompilerParams{Params <: AbstractCompilerParams} <: AbstractEnzymeC
     strongZero::Bool
 
     # Whether to accumulate into shadow memory atomically: `true`, `false`, `nothing` to
-    # decide in `codegen`, or `InheritedPlainAdd` for a callee that a caller compiled with
-    # `false` reaches through dynamic dispatch (see `atomic_add_for`). A `ForSeveralThreads`
-    # is the variant of one of them that a package image keeps for sessions with several
-    # threads.
+    # decide in `codegen`, `InheritedPlainAdd` for a callee that a caller compiled with
+    # `false` reaches through dynamic dispatch, or `BelowPlainAdd` for what runs below such a
+    # callee that runs work in parallel (see `atomic_add_for`). A `ForSeveralThreads` is the
+    # variant of one of them that a package image keeps for sessions with several threads.
     atomicAdd::Union{AtomicAddSetting, ForSeveralThreads}
 
     # Whether the caller checks, before each call, that the memory reachable from the `Const`
@@ -607,6 +649,7 @@ end
 
 include("compiler/known_math_inline.jl")
 include("compiler/invariant_branch_unswitching.jl")
+include("compiler/simd_loops.jl")
 
 const JuliaGlobalNameMap = Dict{String, Any}(
     "jl_type_type" => Type,
@@ -1710,6 +1753,12 @@ function parallel_work_in(mod::LLVM.Module)
     return nothing
 end
 
+# Whether Julia runs tasks on more than one thread, in whichever thread pool. `Threads.nthreads()`
+# does not say: it counts the default pool only. Julia 1.12 and later, started without thread
+# flags, have one thread there and one in the interactive pool, and it is the second that runs
+# the main task, so a task it spawns runs beside it.
+@inline runs_several_threads()::Bool = Threads.nthreads(:default) + Threads.nthreads(:interactive) > 1
+
 # Whether a CPU derivative accumulates into shadow memory atomically, given its `AtomicAdd`
 # setting, and the setting the callees it reaches through dynamic dispatch are compiled with.
 # By default it does whenever Julia runs more than one thread (`threads`), because a shadow may
@@ -1724,26 +1773,30 @@ end
 # compiled with the caller's setting. One reached from plain accumulation gets
 # `InheritedPlainAdd` rather than `false`: the caller cannot know which method the call
 # reaches, so a callee that runs work in parallel is compiled with the default instead of
-# refused. Its own callees get the default too, since they may run while its tasks do.
-#
-# The callees get `nothing` exactly when the number of threads made the choice (see
-# `atomic_add_by_threads`).
+# refused. What runs below it, its own callees and the bodies of its loops and tasks, gets the
+# default too, since it may run while its tasks do. That is `BelowPlainAdd` rather than
+# `nothing`: the reverse passes of the tasks started there have to end before the caller that
+# accumulates plainly continues (see `ReverseTeam`).
 function atomic_add_for(setting::AtomicAddSetting, threads::Bool, mod::LLVM.Module, mi::Core.MethodInstance)
     setting === true && return (true, true)
-    setting === nothing && return (threads, nothing)
+    (setting === nothing || setting === BelowPlainAdd) && return (threads, setting)
     call = parallel_work_in(mod)
     call === nothing && return (false, InheritedPlainAdd)
     setting === false && throw(EnzymeAtomicAddError(call, mi))
-    return (threads, nothing)
+    return (threads, BelowPlainAdd)
 end
 atomic_add_for(setting::AtomicAddSetting, mod::LLVM.Module, mi::Core.MethodInstance) =
-    atomic_add_for(setting, Base.Threads.nthreads() > 1, mod, mi)
+    atomic_add_for(setting, runs_several_threads(), mod, mi)
 atomic_add_for(variant::ForSeveralThreads, mod::LLVM.Module, mi::Core.MethodInstance) =
     atomic_add_for(variant.setting, true, mod, mi)
 
 # Whether the number of threads made the choice of `atomic_add_for` for a derivative, given
 # the setting its callees got: its code is then another in a process with another number.
-atomic_add_by_threads(callees::AtomicAddSetting)::Bool = callees === nothing
+atomic_add_by_threads(callees::AtomicAddSetting)::Bool = callees === nothing || callees === BelowPlainAdd
+
+# Whether the code that the compilation of `enzyme_ctx` makes runs below a caller that
+# accumulates plainly, and runs work in parallel or may run beside such work.
+below_plain_add(enzyme_ctx::EnzymeContext)::Bool = enzyme_ctx.callee_atomic_add === BelowPlainAdd
 
 # The `AtomicAdd` setting of a derivative that the compilation of `enzyme_ctx` compiles with
 # the default and links into its module, as it does the body of a threaded loop under every
@@ -1751,7 +1804,8 @@ atomic_add_by_threads(callees::AtomicAddSetting)::Bool = callees === nothing
 # something in the module, and a compilation for several threads has it decided for several.
 function linked_default_atomic_add(enzyme_ctx::EnzymeContext)
     enzyme_ctx.by_threads = true
-    return enzyme_ctx.several_threads ? ForSeveralThreads(nothing) : nothing
+    setting = below_plain_add(enzyme_ctx) ? BelowPlainAdd : nothing
+    return enzyme_ctx.several_threads ? ForSeveralThreads(setting) : setting
 end
 
 function handleCustom(state::HandlerState, custom, k_name::String, llvmfn::LLVM.Function, name::String, attrs::Vector{LLVM.Attribute} = LLVM.Attribute[], setlink::Bool = true, noinl::Bool = true; memory_effects::Union{Nothing, LLVM.MemoryEffects} = nothing)
@@ -3849,6 +3903,7 @@ const DumpPostWrap = Ref(false)
 include("compiler/narrow_tuple_fields.jl")
 include("compiler/fold_type_tests.jl")
 include("compiler/conditioned_selects.jl")
+include("compiler/union_payload_slots.jl")
 include("compiler/constant_fields.jl")
 include("compiler/shared_callees.jl")
 include("compiler/empty_array_types.jl")
@@ -3906,6 +3961,9 @@ function enzyme!(
     end
     fold_type_tests!(mod, enzyme_ctx)
     simplify_conditioned_selects!(mod)
+    # Each member of an unboxed union returned through a payload slot gets its own place in
+    # it (repair `split_union_float_returns`).
+    split_union_payload_slots!(mod, enzyme_ctx)
     narrow_tuple_fields!(mod, enzyme_ctx)
     relax_empty_array_types!(mod, enzyme_ctx)
     if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)

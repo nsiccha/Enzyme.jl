@@ -156,6 +156,30 @@ end
 
 lower_solve(x, F, y) = sum(abs2, F.L \ (y .- x))
 
+# A destination that a copy may grow, then solved in place. Julia 1.13's triangular
+# `ldiv!(Y, A, B)` copies `B` into `Y` with `copy!`, which grows `Y` when it is shorter
+# (snag ran-test-rules-i-583cd7ff). Growing moves the elements to new memory and reads
+# none of them back, so a `Const` destination that nothing differentiated reads is only
+# written.
+solve_into!(Y, A, B) = (LinearAlgebra.LAPACK.trtrs!('U', 'N', 'N', A, copy!(Y, B)); nothing)
+triangular_into!(Y, M, B) = (ldiv!(Y, UpperTriangular(M), B); nothing)
+# A buffer of the holder that may grow to fit: filled and read back, or only filled.
+# `reused` keeps the buffer the holder has, whatever its length, and allocates one
+# otherwise. As with `scratch`, the buffer is a merge of the two; the check runs where
+# such a merge would give the `Const` data a zero copy of its own.
+function reused(b, x)
+    z = b.slot[]
+    if !(z isa Vector{Float64})
+        z = similar(x)
+        b.slot[] = z
+    end
+    return z
+end
+grown_copy(b, u, x) = (z = reused(b, x); copy!(z, u .* x); sum(abs2, z))
+grown_fill(b, u, x) = (z = reused(b, x); resize!(z, length(x)); z .= u .* x; sum(abs2, z))
+grown_written(b, u, x) = (z = reused(b, x); copy!(z, u .* x); u * sum(x))
+holding(n) = BufferedSum(Ref{Union{Nothing, Vector{Float64}}}(zeros(n)))
+
 filled(x) = (b = BufferedSum(); b(0.3, x); b)
 filled(f, x) = (b = BufferedSum(); f(b, 0.3, x); b)
 workspace(A, x) = (w = Workspace(A, Ref{Union{Nothing, Vector{Float64}}}(nothing)); multiplied(w, 0.3, x); w)
@@ -273,6 +297,32 @@ workspace(A, x) = (w = Workspace(A, Ref{Union{Nothing, Vector{Float64}}}(nothing
     @testset "A buffer refreshed from Const data keeps differentiating" begin
         @test autodiff(Reverse, refreshed, Active, Const(filled(x)), Active(u), Const(x))[1][2] ≈ sum(abs2, x)
         @test autodiff(Forward, refreshed, Const(filled(x)), Duplicated(u, 1.0), Const(x))[1] ≈ sum(abs2, x)
+    end
+
+    @testset "A vector that a call grows is written, not read" begin
+        A = [2.0 0.5 0.1; 0.0 1.0 0.3; 0.0 0.0 3.0]
+        b = [0.1, 0.3, 0.7]
+        solution = UpperTriangular(A) \ b
+        reverse_db(f, n) = (db = zero(b); autodiff(Reverse, f, Const, Const(zeros(n)), Const(copy(A)), Duplicated(copy(b), db)); db)
+        forward_y(f, n) = (y = zeros(n); autodiff(Forward, f, Const, Const(y), Const(copy(A)), Duplicated(copy(b), ones(3))); y)
+        # The reported shape: Julia 1.13 grows `Y` here, earlier versions copy with `copyto!`.
+        @test reverse_db(triangular_into!, 3) == zero(b)
+        @test forward_y(triangular_into!, 3) ≈ solution
+        # A destination of length 2 grows to 3 in the call. Julia 1.11 and 1.12 grow it
+        # in a closure that gets the vector and its data pointer in its captures.
+        for n in (3, 2)
+            @test reverse_db(solve_into!, n) == zero(b)
+            @test forward_y(solve_into!, n) ≈ solution
+        end
+        # Growing a buffer hides no read of it: filled and read back, it raises.
+        for n in (3, 2), f in (grown_copy, grown_fill)
+            @test_throws StorageError autodiff(Reverse, f, Active, Const(holding(n)), Active(u), Const(x))
+            @test_throws StorageError autodiff(Forward, f, Const(holding(n)), Duplicated(u, 1.0), Const(x))
+        end
+        for n in (3, 2)
+            @test autodiff(Reverse, grown_written, Active, Const(holding(n)), Active(u), Const(x))[1][2] ≈ sum(x)
+            @test autodiff(Forward, grown_written, Const(holding(n)), Duplicated(u, 1.0), Const(x))[1] ≈ sum(x)
+        end
     end
 
     @testset "A read-only factorization stays Const" begin
