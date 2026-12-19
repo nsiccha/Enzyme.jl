@@ -450,18 +450,19 @@ function opaque_closure_result(results::OpaqueClosureResults, key::Tuple{Core.Me
 end
 
 """
-    keep_opaque_closure_result!(results::OpaqueClosureResults, key, value, world, edges)
+    keep_opaque_closure_result!(results::OpaqueClosureResults, key, value, world, edges, activity_deps = Any[])
 
-Keep `value`, found in `world`, in `results` under `key` until one of `edges` is invalidated.
+Keep `value`, found in `world`, in `results` under `key` until one of `edges` is invalidated, or
+one of the hook calls `activity_deps` changes (see [`track_validity`](@ref)).
 Nothing is kept while a package image is written: thunks hold addresses that mean nothing to
 the process that loads it.
 """
 function keep_opaque_closure_result!(
         results::OpaqueClosureResults, key::Tuple{Core.MethodInstance, Type}, @nospecialize(value),
-        world::UInt, edges::Vector{Any},
+        world::UInt, edges::Vector{Any}, activity_deps::Vector{Any} = Any[],
     )::Nothing
     generating_output() && return nothing
-    validity = track_validity(edges)
+    validity = track_validity(edges, activity_deps, world)
     # Already invalidated: find it again at the next call.
     validity === nothing && return nothing
     # Read after `validity` follows the edges: a definition from here on invalidates it.
@@ -541,19 +542,21 @@ edges of the compilation.
     )
     world = GPUCompiler.tls_world_age()
     edges = add_edge!(Any[], mi)
+    activity_deps = Base.IdSet{Any}()
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)
     thunks = try
         thunkbase(
             mi, nothing, FA, A, TT, Mode, width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI,
-            ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, edges,
+            ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, edges;
+            activity_deps,
         )
     finally
         deactivate(ctx)
         dispose(ts_ctx)
     end
-    keep_opaque_closure_result!(OPAQUE_CLOSURE_THUNKS, key, thunks, world, add_rule_edges!(edges, Mode))
+    keep_opaque_closure_result!(OPAQUE_CLOSURE_THUNKS, key, thunks, world, add_rule_edges!(edges, Mode), collect(Any, activity_deps))
     return thunks
 end
 

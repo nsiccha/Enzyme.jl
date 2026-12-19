@@ -447,6 +447,20 @@ end
     return nothing
 end
 
+@register_diffuse function jlcall_diffuse(orig::LLVM.CallInst, gutils::GradientUtils, @nospecialize(val::LLVM.Value), isshadow::Bool, mode::API.CDerivativeMode)
+    if mode != API.DEM_ReverseModeGradient && mode != API.DEM_ReverseModeCombined
+        return (false, true)
+    end
+    F = orig.operands[1]
+    if isa(F, LLVM.Function)
+        name = F.name
+        if in(name, ("ijl_f_getfield", "jl_f_getfield"))
+            return common_jl_getfield_diffuse(2, orig, gutils, val, isshadow, mode)
+        end
+    end
+    return (false, true)
+end
+
 @register_fwd function jlcall2_fwd(B, orig, gutils, normalR, shadowR)
     F = orig.operands[1]
     if isa(F, LLVM.Function)
@@ -2368,13 +2382,16 @@ end
 end
 
 
-function register_handler!(variants, augfwd_handler, rev_handler, fwd_handler = nothing)
+function register_handler!(variants, augfwd_handler, rev_handler, fwd_handler = nothing, diffuse_handler = nothing)
     for variant in variants
         if augfwd_handler !== nothing && rev_handler !== nothing
             API.EnzymeRegisterCallHandler(variant, augfwd_handler, rev_handler)
         end
         if fwd_handler !== nothing
             API.EnzymeRegisterFwdCallHandler(variant, fwd_handler)
+        end
+        if diffuse_handler !== nothing
+            API.EnzymeRegisterDiffUseCallHandler(variant, diffuse_handler)
         end
     end
     return
@@ -2459,6 +2476,7 @@ end
         @augfunc(jlcall_augfwd),
         @revfunc(jlcall_rev),
         @fwdfunc(jlcall_fwd),
+        @diffusefunc(jlcall_diffuse),
     )
     register_handler!(
         ("julia.call2",),
@@ -2666,12 +2684,14 @@ end
         @augfunc(jl_getfield_augfwd),
         @revfunc(jl_getfield_rev),
         @fwdfunc(jl_getfield_fwd),
+        @diffusefunc(jl_getfield_diffuse),
     )
     register_handler!(
         ("ijl_get_nth_field_checked", "jl_get_nth_field_checked"),
         @augfunc(jl_nthfield_augfwd),
         @revfunc(jl_nthfield_rev),
         @fwdfunc(jl_nthfield_fwd),
+        @diffusefunc(jl_nthfield_diffuse),
     )
     # The element reads of `boxed_memory_getindex`: Julia 1.10 reads an `Array` with
     # `jl_arrayref`, later versions read its `Memory` with `jl_genericmemoryref`.

@@ -92,6 +92,9 @@ end
         push!(cargs, :(args[$i]))
     end
     cexp = Expr(:call, F.instance, cargs...)
+    if F === typeof(Core.apply_type)
+        cexp = :($cexp::Union{Type, Core.TypeofVararg, TypeVar})
+    end
     return quote
         Base.@_inline_meta
         $cexp
@@ -1387,13 +1390,13 @@ function splat_operands_exprs(N::Int, wrapped, kept; reverse::Bool, kept_index::
     return exprs
 end
 
-# The callee's operands, all splatted arguments' in order.
+# The callee's operands, all splatted arguments' in order (see `invoke_target_as_type`).
 function splat_args_expr(N::Int)
     expanded = Vector{Expr}(undef, N)
     for i in 1:N
         expanded[i] = :($(splat_operands_var(i))...)
     end
-    return :(($(expanded...),))
+    return :(invoke_target_as_type(f, $(expanded...)))
 end
 
 # The operands (primal, then `Width` shadows) of the `i`th splatted argument, as
@@ -1521,6 +1524,33 @@ end
     return nothing
 end
 
+# Julia 1.12 and later accept a `Method` as the target of `invoke`. SparseArrays on
+# Julia 1.14 uses this in `hcat`, `vcat` and `hvcat` for numbers. In the runtime iterate
+# path, the target is a value of the abstract type `Method`. Thus the thunk for
+# `RuntimeCallWrapper(invoke)` keeps a dynamic `jl_f_invoke` call, and Enzyme cannot
+# differentiate it. This function replaces the `Method` with its signature type. A type
+# target has a singleton type, thus inference resolves the `invoke` statically.
+# The replacement occurs only if the lookup for the signature type gives the same
+# `Method`. If not (for example, an overlay method), the `Method` stays.
+@inline invoke_target_as_type(@nospecialize(f), args::Vararg{Any, N}) where {N} = args
+
+@static if VERSION >= v"1.12.0-"
+    @inline function invoke_target_as_type(
+            ::typeof(Core.invoke),
+            fa::Annotation,
+            target::Annotation{Method},
+            rest::Vararg{Any, N},
+        ) where {N}
+        m = target.val
+        sig = Base.signature_type(fa.val, Base.tuple_type_tail(m.sig))
+        found = ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), sig, nothing, Base.tls_world_age())
+        if found === m
+            return (fa, Const(Base.tuple_type_tail(m.sig)), rest...)
+        end
+        return (fa, target, rest...)
+    end
+end
+
 function body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs; collect_exprs = Expr[])
     wrappedexexpand = Vector{Expr}(undef, N)
     for i in 1:N
@@ -1529,7 +1559,7 @@ function body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs; col
     return quote
         $(collect_exprs...)
         $(active_refs...)
-        args = ($(wrappedexexpand...),)
+        args = invoke_target_as_type(f, $(wrappedexexpand...))
         tt′ = Enzyme.vaTypeof(args...)
         f = runtime_function(f, Enzyme.vaEltypes(tt′))
         FT = Core.Typeof(f)
@@ -2470,11 +2500,15 @@ function generic_setup(
         endcast = true,
         firstconst_after_tape = true,
         runtime_activity = true,
-        strong_zero = true
+        strong_zero = true,
+        # The value of a constant function to call, in place of an argument of `orig`.
+        callee = nothing,
+        # The index of the last argument of `orig` to pass.
+        stop = lastindex(orig.arguments),
     )
     width = get_width(gutils)
     mode = get_mode(gutils)
-    ops = @view orig.arguments[(start + firstconst):end]
+    ops = @view orig.arguments[(start + firstconst):stop]
     ops_count = length(ops)
 
     T_int8 = LLVM.Int8Type()
@@ -2501,6 +2535,14 @@ function generic_setup(
 
     # Operands holding data the readonly check left to the method this call reaches.
     readonly = readonly_operands(orig)
+
+    if callee !== nothing
+        push!(ActivityList, unsafe_to_llvm(B, false))
+        push!(vals, callee)
+        for _ in 1:width
+            push!(vals, fill_val)
+        end
+    end
 
     for (i, op) in enumerate(ops)
         val = new_from_original(gutils, op)
@@ -2554,7 +2596,7 @@ function generic_setup(
             push!(vals, ev)
         end
     end
-    @assert length(ActivityList) == ops_count
+    @assert length(ActivityList) == ops_count + (callee !== nothing)
 
     if tape !== nothing
         if tape isa Vector
@@ -2582,6 +2624,9 @@ function generic_setup(
         returnRoots = false
 
         ModifiedBetween = Bool[]
+        if callee !== nothing
+            push!(ModifiedBetween, false)
+        end
 
         for idx in 1:(ops_count + firstconst)
             push!(ModifiedBetween, uncacheable[(start - 1) + idx] != 0)

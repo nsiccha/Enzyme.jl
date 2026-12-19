@@ -520,6 +520,100 @@ d3_default_ccall(x) = only(autodiff(Forward, d2_default_ccall, Duplicated(x, 1.0
     @test d1_inline_ccall(x) ≈ -2 / sqrt(pi) * exp(-x^2)
     @test d1_inline_ccall(x) ≈ d1_default_ccall(x)
     @test d2_inline_ccall(x) ≈ d2_default_ccall(x)
-    @test d3_inline_ccall(x) ≈ d3_default_ccall(x)
+    # Before julia#65684 (on release-1.14 since 1.14.0-beta2.148) the compile of an `llvmcall`
+    # adds the stack protector module flags a second time, and the third derivative does not verify.
+    @test d3_inline_ccall(x) ≈ d3_default_ccall(x) broken = (v"1.14-" <= VERSION < v"1.14.0-beta2.148")
     @test sum_d1_inline_ccall([x, x]) ≈ 2 * d1_default_ccall(x)
+end
+
+# A pointer-free struct that is not `isbits`: in a union it sorts after `Type{Union{}}`.
+struct UnionAfterBottom
+    a::Union{Float64, Nothing}
+end
+
+@noinline function bottom_union_ret(x::Float64, c::Int)
+    c == 0 && return Union{}
+    c == 1 && return x * x
+    return UnionAfterBottom(x * x)
+end
+
+@noinline function bottom_ghost_union_ret(c::Int)
+    c == 0 && return Union{}
+    return nothing
+end
+
+bottom_ghost_union_caller(x, c) = bottom_ghost_union_ret(c) === Union{} ? x * x : x
+
+@testset "Union return with a typeof(Union{}) member" begin
+    # Julia 1.12 and later give `Type{Union{}}` a selector index in a split union return,
+    # so the index of `UnionAfterBottom` is 3, not 2.
+    for c in 0:2
+        res = autodiff(ForwardWithPrimal, bottom_union_ret, Const, Duplicated(3.0, 1.0), Const(c))
+        @test res[1] === bottom_union_ret(3.0, c)
+    end
+    # Julia 1.14 returns `Union{Nothing, typeof(Union{})}` boxed, not as a selector byte.
+    # Julia 1.12 and later hold that union inline in a struct, with a selector byte, so the
+    # box cannot be stored as is in the result.
+    for c in 0:1
+        res = autodiff(ForwardWithPrimal, bottom_ghost_union_ret, Const, Const(c))
+        @test res[1] === bottom_ghost_union_ret(c)
+        res = autodiff(ReverseWithPrimal, bottom_ghost_union_ret, Const, Const(c))
+        @test res[2] === bottom_ghost_union_ret(c)
+        res = autodiff(ReverseWithPrimal, bottom_ghost_union_caller, Active, Active(3.0), Const(c))
+        @test res[1][1] ≈ (c == 0 ? 6.0 : 1.0)
+        @test res[2] ≈ (c == 0 ? 9.0 : 3.0)
+    end
+end
+
+struct RootedSretLifetime
+    v::Vector{Float64}
+    t::NTuple{2, Int}
+end
+
+@noinline rooted_sret_lifetime(x) = RootedSretLifetime(x, (length(x), 2))
+# The caller's sret buffer has an `llvm.lifetime.start` marker.
+@noinline rooted_sret_lifetime_caller(x, i) = rooted_sret_lifetime(x).t[i] == 2
+rooted_sret_lifetime_branch(x, i) = rooted_sret_lifetime_caller(x, i) ? sum(x) : 2 * sum(x)
+
+@testset "Lifetime markers of an sret buffer replaced by enzyme-fixup-julia" begin
+    # Since LLVM 22 the pass turns the markers of a buffer it replaces into calls of the
+    # `llvm.enzyme.lifetime_start/end` placeholders, which must not reach the JIT.
+    x = ones(4)
+    for i in 1:2
+        dx = zero(x)
+        autodiff(Reverse, rooted_sret_lifetime_branch, Active, Duplicated(x, dx), Const(i))
+        @test dx == fill(i == 2 ? 1.0 : 2.0, 4)
+        res = autodiff(Forward, rooted_sret_lifetime_branch, Duplicated(x, ones(4)), Const(i))
+        @test res[1] ≈ (i == 2 ? 4.0 : 8.0)
+    end
+end
+
+# `LongName{Val{Symbol("x"^1200)}}` has a name of more than the 1024 characters LLVM keeps
+# of a local value name. The type is spelled out at the use, since Julia prints an alias of
+# a type by the name of the alias.
+struct LongName{T}
+    x::Float64
+end
+
+f_longname(a::LongName{T}, b::LongName{T}) where {T} = a.x * b.x
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{typeof(f_longname)}, ::Type{<:DuplicatedNoNeed},
+        a::Duplicated{LongName{T}}, b::Duplicated{LongName{T}}
+    ) where {T}
+    return a.dval.x * b.val.x + a.val.x * b.dval.x
+end
+
+@testset "InlineABI custom rule with long argument type names" begin
+    # The rule boxes every argument into an alloca. Named after the argument type, the two
+    # allocas got names that agree on the first 1024 characters. The text round trip of
+    # `InlineABI` resolved the uses of the second one to the first, so the rule saw `b`
+    # twice, or it failed with "multiple definition of local value".
+    T = LongName{Val{Symbol("x"^1200)}}
+    a = T(2.0)
+    b = T(3.0)
+    da = T(1.0)
+    db = T(0.5)
+    @test only(autodiff(ForwardInline, f_longname, Duplicated(a, da), Duplicated(b, db))) ≈ 1.0 * 3.0 + 2.0 * 0.5
+    @test only(autodiff(Forward, f_longname, Duplicated(a, da), Duplicated(b, db))) ≈ 1.0 * 3.0 + 2.0 * 0.5
 end

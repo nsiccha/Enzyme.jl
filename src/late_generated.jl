@@ -26,6 +26,10 @@
 # defined before its method, or loading Enzyme from source breaks it (test/source_loaded.jl).
 
 @eval Base.@assume_effects :removable :foldable :nothrow @inline function Compiler.primal_return_type(mode::Mode, ft::Type, tt::Type)
+    # `@assume_effects` and `@inline` add their tags to the first `:meta` of the body. If that
+    # is the `generated_only` meta, Julia 1.14.0-beta2 does not see it and uses the empty
+    # fallback body (fixed by JuliaLang/julia#65531). This empty `:meta` takes the tags.
+    $(Expr(:meta))
     $(Expr(:meta, :generated_only))
     $(Expr(:meta, :generated, Compiler.primal_return_type_generator))
 end

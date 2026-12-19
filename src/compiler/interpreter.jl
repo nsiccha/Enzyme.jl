@@ -51,6 +51,10 @@ function rule_backedge_holder_generator(world::UInt, source, self, ft::Type)
 end
 
 @eval Base.@assume_effects :removable :foldable :nothrow @inline function rule_backedge_holder(ft)
+    # `@assume_effects` and `@inline` add their tags to the first `:meta` of the body. If that
+    # is the `generated_only` meta, Julia 1.14.0-beta2 does not see it and uses the empty
+    # fallback body (fixed by JuliaLang/julia#65531). This empty `:meta` takes the tags.
+    $(Expr(:meta))
     $(Expr(:meta, :generated_only))
     $(Expr(:meta, :generated, rule_backedge_holder_generator))
 end
@@ -121,6 +125,10 @@ function get_rule_signatures(f, TT, world)
     end
 end
 
+# Whether the rules an interpreter uses (`nothing`: it uses none of this kind) are other than
+# those the results in its cache were made with (`nothing`: none were yet).
+rules_changed(rules, last) = rules !== nothing && last !== nothing && !rule_sigs_equal(rules, last)
+
 function rule_sigs_equal(a, b)
     if length(a) != length(b)
         return false
@@ -134,9 +142,9 @@ function rule_sigs_equal(a, b)
     return true
 end
 
-const LastFwdWorld = Ref(Base.IdSet{Type}())
-const LastRevWorld = Ref(Base.IdSet{Type}())
-const LastInaWorld = Ref(Base.IdSet{Type}())
+# Before Julia 1.11: for each private inference cache, the rules (forward, reverse, inactive)
+# its results were made with.
+const LastRuleWorlds = IdDict{Any, Any}()
 
 function EnzymeInterpreter(
         cache_or_token,
@@ -179,27 +187,18 @@ function EnzymeInterpreter(
         end
 
         cache_or_token = cache_or_token::CodeCache
-        invalid = false
-        lock(InterpreterLock) do
-            if forward_rules
-                if !rule_sigs_equal(fwdrules, LastFwdWorld[])
-                    LastFwdWorld[] = fwdrules
-                    invalid = true
-                end
-            end
-            if reverse_rules
-                if !rule_sigs_equal(revrules, LastRevWorld[])
-                    LastRevWorld[] = revrules
-                    invalid = true
-                end
-            end
-
-            if inactive_rules
-                if !rule_sigs_equal(inarules, LastInaWorld[])
-                    LastInaWorld[] = inarules
-                    invalid = true
-                end
-            end
+        # The inference results in the cache were made with the rules of `last`: they are
+        # of no use with other rules. Each cache has its own `last`: the forward and the
+        # reverse mode caches both depend on the `inactive` rules, and emptying the one
+        # that asks first must not make the other look current.
+        invalid = Base.@lock InterpreterLock begin
+            last = get(LastRuleWorlds, cache_or_token, (nothing, nothing, nothing))
+            LastRuleWorlds[cache_or_token] = (
+                fwdrules === nothing ? last[1] : fwdrules,
+                revrules === nothing ? last[2] : revrules,
+                inarules === nothing ? last[3] : inarules,
+            )
+            rules_changed(fwdrules, last[1]) || rules_changed(revrules, last[2]) || rules_changed(inarules, last[3])
         end
         if invalid
             # Julia's codegen lock guards this cache, as it does GPUCompiler's inference into
@@ -356,11 +355,12 @@ Core.Compiler.unlock_mi_inference(@nospecialize(::EnzymeInterpreter), ::MethodIn
 
 Core.Compiler.may_optimize(@nospecialize(::EnzymeInterpreter)) = true
 Core.Compiler.may_compress(@nospecialize(::EnzymeInterpreter)) = true
-# From @aviatesk:
-#     `may_discard_trees = true`` means a complicated (in terms of inlineability) source will be discarded,
-#      but as far as I understand Enzyme wants "always inlining, except special cased functions",
-#      so I guess we really don't want to discard sources?
-Core.Compiler.may_discard_trees(@nospecialize(::EnzymeInterpreter)) = false
+# Before Julia 1.12.0-DEV.1823, codegen looks up callees in our cache itself and
+# re-infers discarded ones with NativeInterpreter (bypassing our interpreter).
+# From 1.12.0-DEV.1823 onward, GPUCompiler/CompilerCaching recovers discarded
+# non-inlineable sources by re-inferring them at top level with our interpreter,
+# which avoids retaining cycle-limited inference trees (e.g. nested `_foldl_impl`).
+Core.Compiler.may_discard_trees(@nospecialize(::EnzymeInterpreter)) = VERSION >= v"1.12.0-DEV.1823"
 if isdefined(Core.Compiler, :verbose_stmt_inf)
     Core.Compiler.verbose_stmt_info(@nospecialize(::EnzymeInterpreter)) = false
 end
@@ -2038,7 +2038,7 @@ function enzyme_abstract_call_known(
         end
         if f === Base.copyto! && length(argtypes) == 3
             # Ideally we just override uses of the AbstractArray base class, but
-            # I don't know how to override the method in base, without accidentally overridding
+            # I don't know how to override the method in base, without accidentally overriding
             # it for say CuArray or other users. For safety, we only override for Array
             if widenconst(argtypes[2]) <: Array &&
                     widenconst(argtypes[3]) <: Base.Broadcast.Broadcasted{Nothing}

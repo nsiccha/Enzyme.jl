@@ -1,5 +1,38 @@
 # For julia runtime function emission
 
+"""
+    is_device_triple(triple::String)
+
+Whether `triple` names a GPU/accelerator target. Such modules have no Julia
+runtime, so exceptions have to go through GPUCompiler's `gpu_report_exception`
+family instead of `jl_throw`.
+"""
+function is_device_triple(triple::String)
+    # NOTE: Metal (air64-apple-macosx) is deliberately not listed here yet; it has
+    #       never taken this path and enabling it is untested.
+    return occursin("ptx", triple) ||      # nvptx64-nvidia-cuda
+        occursin("amdgcn", triple) ||      # amdgcn-amd-amdhsa
+        occursin("spir", triple)           # spirv64-unknown-unknown / spir64-unknown-unknown
+end
+
+"""
+    coerce_ptr!(B, val, ty)
+
+Bring pointer `val` into the representation `ty`. Targets whose datalayout sets a
+non-zero global address space (`-G1`: SPIR-V, AMDGPU) put string constants in
+`addrspace(1)`, while the GPUCompiler runtime declarations take an `addrspace(0)`
+pointer, so an explicit `addrspacecast` is needed -- this is what GPUCompiler
+itself emits. On targets where both are `addrspace(0)` this is a no-op.
+"""
+function coerce_ptr!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), @nospecialize(ty::LLVM.LLVMType))
+    vty = val.value_type
+    vty == ty && return val
+    if vty isa LLVM.PointerType && ty isa LLVM.PointerType
+        return addrspacecast!(B, val, ty)
+    end
+    return ptrtoint!(B, val, ty)
+end
+
 function emit_allocobj!(
         B::LLVM.IRBuilder,
         @nospecialize(tag::LLVM.Value),
@@ -7,8 +40,8 @@ function emit_allocobj!(
         needs_workaround::Bool,
         name::String = "",
     )
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -61,47 +94,6 @@ function emit_allocobj!(
 
     return call!(B, alty, alloc_obj, LLVM.Value[ct, Size, tag], name)
 end
-# From Julia 1.10 some types have a small type tag (`enum jl_small_typeof_tags` in
-# julia.h): `Bool`, `Char`, the `Int` and `UInt` types, and the runtime's own kinds. An
-# object of such a type carries `tag << 4` in its header word, not a pointer to its
-# datatype, and the garbage collector aborts the process ("GC error (probable corruption)",
-# printing the type) when it marks a pointer-tagged object of a small-tag type.
-# `jl_small_typeof` maps each header value, divided by the pointer size, to its datatype;
-# `small_typetag` is that map inverted.
-"""
-    small_typetag(T::DataType)
-
-The header word Julia gives an object of type `T` when `T` has a small type tag, or
-`nothing` when the header of such an object is the pointer to `T`.
-"""
-function small_typetag(@nospecialize(T::DataType))::Union{Nothing, UInt}
-    table = cglobal(:jl_small_typeof, Ptr{Cvoid})
-    want = convert(UInt, unsafe_to_pointer(T))
-    for k in 0:((JL_MAX_TAGS << 4) ÷ sizeof(Ptr{Cvoid}) - 1)
-        if convert(UInt, unsafe_load(table, k + 1)) == want
-            return UInt(k * sizeof(Ptr{Cvoid}))
-        end
-    end
-    return nothing
-end
-
-"""
-    emit_typetag!(B, T::Type)
-
-The type tag of a new object of type `T`, as `julia.gc_alloc_obj` and `jl_gc_alloc_typed`
-take it: `T`'s small type tag as Julia's codegen emits it (`emit_tagfrom`: the header word
-cast to a pointer, which absint decodes through `jl_small_typeof`), or else `T` itself.
-"""
-function emit_typetag!(B::LLVM.IRBuilder, @nospecialize(T::Type))::LLVM.Value
-    tag = T isa DataType ? small_typetag(T) : nothing
-    tag === nothing && return unsafe_to_llvm(B, T)
-    T_jlvalue = LLVM.StructType(LLVMType[])
-    T_pjlvalue = LLVM.PointerType(T_jlvalue)
-    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
-    tagv = LLVM.const_inttoptr(LLVM.ConstantInt(convert(LLVM.LLVMType, UInt), tag), T_pjlvalue)
-    return LLVM.const_addrspacecast(tagv, T_prjlvalue)
-end
-
 """
     emit_bool_box!(B, val)
 
@@ -120,8 +112,8 @@ function emit_bool_box!(B::LLVM.IRBuilder, val::LLVM.Value)::LLVM.Value
 end
 
 function emit_allocobj!(B::LLVM.IRBuilder, @nospecialize(T::DataType), name::String = "")
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -129,11 +121,52 @@ function emit_allocobj!(B::LLVM.IRBuilder, @nospecialize(T::DataType), name::Str
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
 
     # Obtain tag
-    tag = emit_typetag!(B, T)
+    tag = type_tag_to_llvm(B, T)
 
     T_size_t = convert(LLVM.LLVMType, UInt)
     Size = LLVM.ConstantInt(T_size_t, sizeof(T))
     return emit_allocobj!(B, tag, Size, false, name) #=needs_workaround=#
+end
+
+"""
+    small_type_tag(T) -> Union{UInt, Nothing}
+
+Return the header of an object of type `T` if `T` has a small type tag, such
+as `Int64`, `Bool` or `UInt8` (see `enum jl_small_typeof_tags` in julia.h), and
+`nothing` otherwise. The header of such an object holds the tag and not the
+address of `T`.
+"""
+function small_type_tag(@nospecialize(T::DataType))::Union{UInt, Nothing}
+    table = cglobal(:jl_small_typeof, Ptr{Cvoid})
+    ptr = Base.pointer_from_objref(T)
+    # `jl_small_typeof` is indexed by the header, in bytes.
+    for tag in 1:63 # jl_max_tags - 1
+        header = UInt(tag) << 4
+        if unsafe_load(table, header ÷ sizeof(Ptr{Cvoid}) + 1) == ptr
+            return header
+        end
+    end
+    return nothing
+end
+
+"""
+    type_tag_to_llvm(B, T) -> LLVM.Value
+
+Return the type tag to give `emit_allocobj!` for an object of type `T`: the
+value that the header of the object holds. This is the address of `T`
+(`unsafe_to_llvm`), but for a type with a small type tag it is the tag.
+Compiled code compares the header against the tag to test for such a type, so
+an `Int64` whose header holds the address of `Int64` is not an `Int64` to
+`isa`.
+"""
+function type_tag_to_llvm(B::LLVM.IRBuilder, @nospecialize(T::DataType))::LLVM.Value
+    header = small_type_tag(T)
+    header === nothing && return unsafe_to_llvm(B, T)
+    T_jlvalue = LLVM.StructType(LLVMType[])
+    T_pjlvalue = LLVM.PointerType(T_jlvalue)
+    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+    T_size_t = convert(LLVM.LLVMType, UInt)
+    return LLVM.const_addrspacecast(LLVM.const_inttoptr(LLVM.ConstantInt(T_size_t, header), T_pjlvalue), T_prjlvalue)
 end
 
 declare_pointerfromobjref!(mod::LLVM.Module) = begin
@@ -148,8 +181,8 @@ declare_pointerfromobjref!(mod::LLVM.Module) = begin
 end
 
 function emit_pointerfromobjref!(B::LLVM.IRBuilder, @nospecialize(T::LLVM.Value))
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
     func, fty = declare_pointerfromobjref!(mod)
     return call!(B, fty, func, [T])
@@ -216,8 +249,8 @@ declare_juliacall!(mod::LLVM.Module) =
 end
 
 function emit_jl!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value))::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
@@ -227,8 +260,8 @@ function emit_jl!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value))::LLVM.Value
 end
 
 function emit_jl_isa!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), @nospecialize(ty::LLVM.Value))::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
@@ -243,8 +276,8 @@ function emit_jl_isa!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), @nospec
 end
 
 function emit_getfield!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), @nospecialize(fld::LLVM.Value))::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -273,8 +306,8 @@ end
 
 
 function emit_nthfield!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), @nospecialize(fld::LLVM.Value))::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -293,8 +326,8 @@ function emit_nthfield!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), fld::
 end
 
 function emit_jl_throw!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value))::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
     T_void = LLVM.VoidType()
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -327,8 +360,8 @@ end
 
 # Throws an `errty` built from the message `str` and `fields` when `cond` holds.
 function emit_conditional_throw!(B::LLVM.IRBuilder, @nospecialize(cond::LLVM.Value), @nospecialize(errty::Type), @nospecialize(str::LLVM.Value), fields::LLVM.Value...)::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
     T_void = LLVM.VoidType()
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -373,8 +406,8 @@ function emit_conditional_throw!(B::LLVM.IRBuilder, @nospecialize(cond::LLVM.Val
 end
 
 function emit_box_int32!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value))::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -387,8 +420,8 @@ function emit_box_int32!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value))::LLV
 end
 
 function emit_box_int64!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value))::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -401,8 +434,8 @@ function emit_box_int64!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value))::LLV
 end
 
 function emit_apply_generic!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -433,8 +466,8 @@ function emit_apply_generic!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.
 end
 
 function emit_invoke!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -467,8 +500,8 @@ function emit_invoke!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.Value
 end
 
 function emit_svec!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     fn, fty = get_function!(mod, "jl_svec")
@@ -735,8 +768,8 @@ function emit_ntuple_type!(B::LLVM.IRBuilder, @nospecialize(count::LLVM.Value), 
 end
 
 function emit_apply_type!(B::LLVM.IRBuilder, @nospecialize(Ty::Type), args::Vector{LLVM.Value}, enzyme_ctx::Union{EnzymeContext, Nothing})::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     legal = true
@@ -790,8 +823,8 @@ function emit_apply_type!(B::LLVM.IRBuilder, @nospecialize(Ty::Type), args::Vect
 end
 
 function emit_tuple!(B::LLVM.IRBuilder, args::Vector{LLVM.Value}, enzyme_ctx::Union{EnzymeContext, Nothing})::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     legal = true
@@ -844,8 +877,8 @@ function emit_tuple!(B::LLVM.IRBuilder, args::Vector{LLVM.Value}, enzyme_ctx::Un
 end
 
 function emit_jltypeof!(B::LLVM.IRBuilder, @nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     legal, val, byref = abs_typeof(arg, enzyme_ctx)
@@ -861,8 +894,8 @@ function emit_jltypeof!(B::LLVM.IRBuilder, @nospecialize(arg::LLVM.Value), enzym
 end
 
 function emit_methodinstance!(B::LLVM.IRBuilder, @nospecialize(func), args::Vector{LLVM.Value}, enzyme_ctx::Union{EnzymeContext, Nothing})::LLVM.Value
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     world = enzyme_world()
@@ -944,8 +977,8 @@ function emit_methodinstance!(B::LLVM.IRBuilder, @nospecialize(func), args::Vect
 end
 
 function emit_writebarrier!(B::LLVM.IRBuilder, T::Vector{LLVM.Value})
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
     func, FT = declare_writebarrier!(mod)
     return call!(B, FT, func, T)
@@ -1410,8 +1443,8 @@ function get_array_nrows(B::LLVM.IRBuilder, @nospecialize(array::LLVM.Value))
 end
 
 function emit_gc_preserve_begin(B::LLVM.IRBuilder, args::Vector{LLVM.Value} = LLVM.Value[])
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
     func, FT = get_function!(
         mod,
@@ -1424,8 +1457,8 @@ function emit_gc_preserve_begin(B::LLVM.IRBuilder, args::Vector{LLVM.Value} = LL
 end
 
 function emit_gc_preserve_end(B::LLVM.IRBuilder, @nospecialize(token::LLVM.Value))
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     func, FT = get_function!(
@@ -1452,8 +1485,8 @@ function allocate_sret!(gutils::API.EnzymeGradientUtilsRef, @nospecialize(N::LLV
 end
 
 function emit_printf(B::LLVM.IRBuilder, string::String, v::LLVM.Value...)
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     string = globalstring_ptr!(B, string, "enz_printf")
@@ -1474,8 +1507,8 @@ function emit_printf(B::LLVM.IRBuilder, string::String, v::LLVM.Value...)
 end
 
 function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.Instruction}), string::Union{String, LLVM.Value, Tuple{String, Core.MethodInstance, UInt}}, @nospecialize(errty::Type) = EnzymeRuntimeException, @nospecialize(cond::Union{Nothing, LLVM.Value}) = nothing)
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
 
     stringv = string
@@ -1486,7 +1519,7 @@ function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.I
         stringv = globalstring_ptr!(B, stringv, "enz_exception")
     end
 
-    ct = if occursin("ptx", mod.triple) || occursin("amdgcn", mod.triple)
+    ct = if is_device_triple(mod.triple)
         if string isa Tuple
             errty = errty.name.wrapper{Nothing, Nothing}
         end
@@ -1496,7 +1529,7 @@ function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.I
         exc, _ =
             get_function!(mod, "gpu_report_exception", LLVM.FunctionType(vt, [ptr]))
 
-        stringv = ptrtoint!(B, stringv, ptr)
+        stringv = coerce_ptr!(B, stringv, ptr)
 
         call!(B, exc.function_type, exc, [stringv])
 
@@ -1511,9 +1544,9 @@ function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.I
             for (i, frame) in enumerate(bt)
                 idx = ConstantInt(ft.parameters[1], i)
                 func = globalstring_ptr!(B, String(frame.func), "di_func")
-                func = ptrtoint!(B, func, ptr)
+                func = coerce_ptr!(B, func, ptr)
                 file = globalstring_ptr!(B, String(frame.file), "di_file")
-                file = ptrtoint!(B, file, ptr)
+                file = coerce_ptr!(B, file, ptr)
                 line = ConstantInt(ft.parameters[4], frame.line)
                 call!(B, ft, framefn, [idx, func, file, line])
             end
@@ -1555,7 +1588,7 @@ function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.I
     end
     # An error in a block that already ends in `unreachable` adds no new
     # unreachable path; see `strip_invariant_group_after_inserted_errors!`.
-    if !isa(curent_bb.terminator, LLVM.UnreachableInst)
+    if !isa(current_bb.terminator, LLVM.UnreachableInst)
         mark_inserted_error!(ct)
     end
     return ct

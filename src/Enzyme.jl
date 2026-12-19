@@ -235,6 +235,9 @@ mutable struct EnzymeContext
     # Zero-filled `Memory` shadows shared between a split `MemoryRef`'s `mem` and `ptr_or_offset`
     # PHIs/selects on Julia 1.11+ (see `src/errors.jl`).
     fresh_memory_shadows::Dict{Any, Any}
+    # The `deps` of the activity results the compilation used, one vector per result; see
+    # `Compiler.active_reg` and `Compiler.activity_deps`.
+    activity_deps::Base.IdSet{Any}
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -260,6 +263,7 @@ mutable struct EnzymeContext
         0,
         nothing,
         Dict{Any, Any}(),
+        Base.IdSet{Any}(),
     )
 end
 

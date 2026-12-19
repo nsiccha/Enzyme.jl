@@ -1129,3 +1129,162 @@ absint_reshape_loss(x) = (r = absint_prep_reshape(x); sum(abs2, r[1]) + sum(r[2]
     x = [1.0 2.0; 3.0 4.0]
     @test Enzyme.gradient(Reverse, absint_reshape_loss, x)[1] ≈ 2x
 end
+
+struct InnerParmAllocartTest
+    a::Float64
+    b::Float64
+    c::Float64
+    d::Float64
+    e::Float64
+    n::Int
+end
+@noinline innerparm_allocart_use(s::InnerParmAllocartTest) = s.a + s.e
+innerparm_allocart_entry(s::InnerParmAllocartTest) = innerparm_allocart_use(s)
+
+@testset "enzymejl_allocart metadata on .innerparm allocas" begin
+    Enzyme.Compiler.JuliaContext() do ctx
+        entry_fn, mod = Enzyme.Compiler.reflect(
+            innerparm_allocart_entry,
+            Active,
+            Tuple{Active{InnerParmAllocartTest}};
+            run_enzyme = false,
+            optimize = false,
+            second_stage = false,
+        )
+        innerparms = LLVM.AllocaInst[
+            inst for bb in entry_fn.blocks for inst in bb.instructions if
+                inst isa LLVM.AllocaInst && endswith(LLVM.name(inst), ".innerparm")
+        ]
+        @test !isempty(innerparms)
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+        for inst in innerparms
+            @test haskey(inst.metadata, "enzymejl_allocart")
+            legal, T, byref = Enzyme.Compiler.abs_typeof(inst, enzyme_ctx)
+            @test legal
+            @test T === InnerParmAllocartTest
+            @test byref == GPUCompiler.MUT_REF
+        end
+    end
+end
+
+mutable struct NonSretInactiveHandle
+    handle::Ptr{Cvoid}
+end
+Enzyme.EnzymeRules.inactive_type(::Type{NonSretInactiveHandle}) = true
+
+mutable struct NonSretMixedTLS
+    idx::Int32
+    handles::Vector{Union{Nothing, NonSretInactiveHandle}}
+    active_bufs::Vector{Any}
+end
+
+@noinline function get_non_sret_mixed_tls()
+    tls = task_local_storage()
+    if haskey(tls, :ENZYME_TEST_NON_SRET_MIXED_TLS)
+        return tls[:ENZYME_TEST_NON_SRET_MIXED_TLS]::NonSretMixedTLS
+    else
+        st = NonSretMixedTLS(Int32(0), Union{Nothing, NonSretInactiveHandle}[nothing], Any[])
+        tls[:ENZYME_TEST_NON_SRET_MIXED_TLS] = st
+        return st
+    end
+end
+
+@noinline function make_non_sret_handle(st::NonSretMixedTLS)
+    return NonSretInactiveHandle(Ptr{Cvoid}(Int(st.idx)))
+end
+Enzyme.EnzymeRules.inactive_noinl(::typeof(make_non_sret_handle), args...) = nothing
+
+@noinline function non_sret_active_op(x::Vector{Float64}, y::Vector{Float64}; handle = nothing)
+    x[1] = y[1] * 2.0
+    return nothing
+end
+Enzyme.EnzymeRules.inactive_kwarg(
+    ::typeof(non_sret_active_op), ::Vector{Float64}, ::Vector{Float64}; kwargs...
+) = nothing
+
+function non_sret_mixed_tls_caller(x::Vector{Float64}, y::Vector{Float64})
+    st = get_non_sret_mixed_tls()
+    i = st.idx + 1
+    h = if st.handles[i] === nothing
+        st.handles[i] = make_non_sret_handle(st)
+    else
+        st.handles[i]::NonSretInactiveHandle
+    end
+    non_sret_active_op(x, y; handle = h)
+    return nothing
+end
+
+@testset "abs_typeof on non-sret CallInst returns" begin
+    x = [0.0]
+    dx = [0.0]
+    y = [3.0]
+    dy = [1.0]
+    autodiff(Forward, non_sret_mixed_tls_caller, Duplicated(x, dx), Duplicated(y, dy))
+    @test x == [6.0]
+    @test dx == [2.0]
+
+    x = [0.0]
+    dx = [1.0]
+    y = [3.0]
+    dy = [0.0]
+    autodiff(Reverse, non_sret_mixed_tls_caller, Duplicated(x, dx), Duplicated(y, dy))
+    @test dy == [2.0]
+end
+
+struct AbsIntNthFieldBox
+    x::Float64
+end
+
+mutable struct AbsIntNthFieldMutBox
+    x::Float64
+end
+
+@testset "absint and abs_typeof on jl_get_nth_field_checked" begin
+    LLVM.Context() do ctx
+        mod = LLVM.Module("nthfield_test")
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, 10)
+        T_i64 = LLVM.Int64Type()
+        nth_fn = LLVM.Function(mod, "ijl_get_nth_field_checked", LLVM.FunctionType(T_prjlvalue, [T_prjlvalue, T_i64]))
+        f = LLVM.Function(mod, "entry", LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue]))
+        bb = LLVM.BasicBlock(f, "entry")
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+        tup = (AbsIntNthFieldBox(1.5), AbsIntNthFieldMutBox(2.5))
+        gv_tup = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_inserted\$1", 10)
+        enzyme_ctx.inserted_values["inserted\$1"] = tup
+
+        gv_mut = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_inserted\$2", 10)
+        enzyme_ctx.inserted_values["inserted\$2"] = AbsIntNthFieldMutBox(3.5)
+
+        c0, c1, c_oob, c_mut = LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(bb))
+            ft = LLVM.function_type(nth_fn)
+            c0 = LLVM.call!(B, ft, nth_fn, [gv_tup, LLVM.ConstantInt(T_i64, 0)])
+            c1 = LLVM.call!(B, ft, nth_fn, [gv_tup, LLVM.ConstantInt(T_i64, 1)])
+            c_oob = LLVM.call!(B, ft, nth_fn, [gv_tup, LLVM.ConstantInt(T_i64, 5)])
+            c_mut = LLVM.call!(B, ft, nth_fn, [gv_mut, LLVM.ConstantInt(T_i64, 0)])
+            LLVM.ret!(B)
+            (c0, c1, c_oob, c_mut)
+        end
+
+        legal, val = Enzyme.Compiler.absint(c0, enzyme_ctx)
+        @test legal && val === AbsIntNthFieldBox(1.5)
+        legal, T, byref = Enzyme.Compiler.abs_typeof(c0, enzyme_ctx)
+        @test legal && T === AbsIntNthFieldBox && byref == GPUCompiler.BITS_REF
+
+        legal, val = Enzyme.Compiler.absint(c1, enzyme_ctx)
+        @test legal && val === tup[2]
+        legal, T, byref = Enzyme.Compiler.abs_typeof(c1, enzyme_ctx)
+        @test legal && T === AbsIntNthFieldMutBox && byref == GPUCompiler.MUT_REF
+
+        @test !Enzyme.Compiler.absint(c_oob, enzyme_ctx)[1]
+        @test !Enzyme.Compiler.abs_typeof(c_oob, enzyme_ctx)[1]
+
+        # Mutable container: absint must not fold the field value, but abs_typeof still knows the field type.
+        @test !Enzyme.Compiler.absint(c_mut, enzyme_ctx)[1]
+        legal, T, byref = Enzyme.Compiler.abs_typeof(c_mut, enzyme_ctx)
+        @test legal && T === Float64 && byref == GPUCompiler.BITS_REF
+
+        LLVM.dispose(mod)
+    end
+end

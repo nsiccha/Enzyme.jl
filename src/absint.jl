@@ -180,6 +180,18 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
             vals = abs_typeof(arg.operands[1], enzyme_ctx, partial)
             return (vals[1], vals[2])
         end
+        if nm == "jl_get_nth_field_checked" || nm == "ijl_get_nth_field_checked"
+            if length(arg.arguments) == 2 && isa(arg.operands[2], LLVM.ConstantInt)
+                idx = convert(Int, arg.operands[2]) + 1
+                legal, obj = absint(arg.operands[1], enzyme_ctx, partial, false, false, phis)
+                if legal
+                    obj = unbind(obj)
+                    if !ismutable(obj) && 1 <= idx <= Base.nfields(obj) && isdefined(obj, idx)
+                        return (true, getfield(obj, idx))
+                    end
+                end
+            end
+        end
         ntuple = abs_ntuple_type(arg, enzyme_ctx)
         if ntuple !== nothing
             count, T = ntuple
@@ -626,6 +638,33 @@ function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{
     return (false, nothing, nothing, 0)
 end
 
+"""
+    abs_typeof_memory_data(mem, enzyme_ctx, partial, seenphis)
+
+If `mem` is a `GenericMemory` of known concrete type, return `(true, Ptr{T}, BITS_VALUE)`
+for a pointer to the start of an element of `mem`, where `T` is the element type.
+Otherwise `(false, nothing, nothing)`.
+
+Only non-atomic memory is accepted. The elements of an `AtomicMemory` can carry a lock,
+thus the size of `T` is not the distance between elements. A memory of an inline `Union`
+is not accepted either, since its selector bytes follow the elements.
+"""
+function abs_typeof_memory_data(@nospecialize(mem::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis)
+    @static if VERSION < v"1.11-"
+        return (false, nothing, nothing)
+    else
+        legal, MT, _ = abs_typeof(mem, enzyme_ctx, partial, seenphis)
+        (
+            legal && MT isa DataType && MT <: GenericMemory && Base.isconcretetype(MT) &&
+                MT.parameters[1] === :not_atomic
+        ) || return (false, nothing, nothing)
+        ET = eltype(MT)
+        # The selector bytes of an inline `Union` follow all the elements.
+        (Base.isconcretetype(ET) || !Base.allocatedinline(ET)) || return (false, nothing, nothing)
+        return (true, Ptr{ET}, GPUCompiler.BITS_VALUE)
+    end
+end
+
 const TypesNotToDisect = Set{Type}([BigFloat])
 
 # The Julia type of the values a load returns, set by `type_slot_field_loads!`.
@@ -754,6 +793,11 @@ function abs_typeof(
 
         if nm == "julia.gc_loaded"
             legal, res, byref = abs_typeof(arg.operands[2], enzyme_ctx, partial, seenphis)
+            if !legal
+                # The data pointer of a memory reference points to the start of an
+                # element of the memory (the first operand).
+                legal, res, byref = abs_typeof_memory_data(arg.operands[1], enzyme_ctx, partial, seenphis)
+            end
             return legal, res, byref
         end
 
@@ -768,6 +812,8 @@ function abs_typeof(
                 ("ijl_box_uint32", UInt32),
                 ("jl_box_float32", Float32),
                 ("ijl_box_float32", Float32),
+                ("jl_box_float64", Float64),
+                ("ijl_box_float64", Float64),
                 ("jl_box_char", Char),
                 ("ijl_box_char", Char),
                 ("jl_specializations_get_linfo", Core.MethodInstance),
@@ -939,12 +985,33 @@ function abs_typeof(
             end
         end
 
+        if nm == "jl_get_nth_field_checked" || nm == "ijl_get_nth_field_checked"
+            if length(arg.arguments) == 2 && isa(arg.operands[2], LLVM.ConstantInt)
+                idx = convert(Int, arg.operands[2]) + 1
+                legal, obj = absint(arg.operands[1], enzyme_ctx, partial)
+                if legal
+                    obj = unbind(obj)
+                    if !ismutable(obj) && 1 <= idx <= Base.nfields(obj) && isdefined(obj, idx)
+                        ft = Core.Typeof(getfield(obj, idx))
+                        return (true, ft, ismutabletype(ft) ? GPUCompiler.MUT_REF : GPUCompiler.BITS_REF)
+                    end
+                end
+                legal, typ, _ = abs_typeof(arg.operands[1], enzyme_ctx, partial, seenphis)
+                if legal && Base.isconcretetype(typ) && 1 <= idx <= fieldcount(typ)
+                    ft = fieldtype(typ, idx)
+                    if partial || Base.isconcretetype(ft)
+                        return (true, ft, ismutabletype(ft) ? GPUCompiler.MUT_REF : GPUCompiler.BITS_REF)
+                    end
+                end
+            end
+        end
+
         # The value a Julia function returns directly, i.e. without an sret
         # buffer. A boxed return is a tracked pointer to the object. `japi1` and
         # `jlcapi` wrappers carry the same `enzymejl_rt` but box every return,
         # so the call's LLVM type must match the specsig return as well.
         _, RT = enzyme_custom_extract_mi(arg, false)
-        if RT !== nothing && isconcretetype(RT)
+        if RT !== nothing && (partial || isconcretetype(RT))
             llrt, sret, returnRoots = get_return_info(RT)
             if sret === nothing
                 ty = arg.value_type
@@ -1011,7 +1078,7 @@ function abs_typeof(
             # julia code (for example pointer(x) ), or is a storage container for an array / memory
             # in the latter case, it may need an extra level of indirection because of boxing. It is semantically
             # consistent here to consider Ptr{T} to represent the ptr to the boxed value in that case [and we essentially
-            # add the extra poitner offset when loading here]. However for pointers constructed by ccall outside julia
+            # add the extra pointer offset when loading here]. However for pointers constructed by ccall outside julia
             # to a julia object, which are not inline by type but appear so, like SparseArrays, this is a problem
             # and merits further investigation. x/ref https://github.com/EnzymeAD/Enzyme.jl/issues/2085
             @static if Base.USE_GPL_LIBS
