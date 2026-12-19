@@ -27,12 +27,17 @@
 #
 # The derivative calls these helpers without run-time dispatch where it can
 # (`grown_shadow_relocation` in `src/rules/llvmrules.jl`): a vector whose element type is known
-# and not a bits type never moves here, so a grow of it calls nothing, and one of a known bits
-# element type calls the helpers compiled for it. One tape value serves every batch lane: the
-# record of each lane the grow moved, linked to those of the lanes before it, whichever way the
-# augmented forward pass and the reverse pass each call the helpers. A chain ends at
-# `NO_GROWN_SHADOW_STORAGE`, so a record always has the one concrete type, which an outer
-# derivative of the helpers' calls needs (see their forward rules below).
+# and not a bits type never moves here, so a grow of it calls nothing, one of a known bits
+# element type calls the helpers compiled for it, and one whose element type is not known (read
+# from a `Ref{Any}`) calls them compiled for `Vector`. So the helpers read what depends on the
+# element type from the vector itself, and the two that take a vector from another helper are
+# inlined there: Julia dispatches a call with an argument of the abstract type `Vector`.
+#
+# One tape value serves every batch lane: the record of each lane the grow moved, linked to
+# those of the lanes before it, whichever way the augmented forward pass and the reverse pass
+# each call the helpers. A chain ends at `NO_GROWN_SHADOW_STORAGE`, so a record always has the
+# one concrete type, which an outer derivative of the helpers' calls needs (see their forward
+# rules below).
 @static if VERSION < v"1.11-"
 
     # Julia 1.10's `jl_array_t` header (src/julia.h): data, length, flags, elsize,
@@ -84,9 +89,16 @@
         return maxsize + (UInt(1) << (exp2 * 7 ÷ 8)) * 4 + maxsize ÷ 8
     end
 
+    # Whether the elements of `a` are stored as a bits union, with selector bytes behind them.
+    function stores_bits_union(a::Vector)
+        T = (typeof(a)::DataType).parameters[1]
+        return T isa Union && Base.allocatedinline(T)
+    end
+
     # A private array that marks the GC buffer `data` points into, as the shadow did.
-    function gc_buffer_keeper(shadow::Array{T, 1}, data::Ptr{Cvoid}, offset::UInt32, maxsize::UInt) where {T}
-        keeper = Vector{T}(undef, 0)
+    @inline function gc_buffer_keeper(shadow::Vector, data::Ptr{Cvoid}, offset::UInt32, maxsize::UInt)
+        # `Vector{T}(undef, 0)` for the shadow's element type `T`, known when compiling or not.
+        keeper = ccall(:jl_alloc_array_1d, Any, (Any, Int), typeof(shadow), 0)::typeof(shadow)
         GC.@preserve keeper begin
             set_array_field!(keeper, ARRAY_OFFSET_FIELD, offset)
             set_array_field!(keeper, ARRAY_MAXSIZE_FIELD, maxsize)
@@ -105,12 +117,12 @@
     `restore_grown_shadow!` needs, linked to `earlier` (the record of the lanes before it, or
     `NO_GROWN_SHADOW_STORAGE`). Else return `earlier` and leave the grow to Julia.
     """
-    function relocate_grown_shadow!(shadow::Array{T, 1}, primal, inc::Int, lane::Int, earlier) where {T}
+    function relocate_grown_shadow!(shadow::Vector, primal, inc::Int, lane::Int, earlier)
         # A derivative may pass the record untyped; the result's type is that of a record.
         earlier = earlier::GrownShadowStorage
         # A constant vector under runtime activity is its own shadow, grown by the primal.
         shadow === primal && return earlier
-        Base.isbitsunion(T) && return earlier
+        stores_bits_union(shadow) && return earlier
         GC.@preserve shadow begin
             flags = array_field(shadow, UInt16, ARRAY_FLAGS_FIELD)
             flags & (ARRAY_POINTERS | ARRAY_ISSHARED) == 0 || return earlier
@@ -156,7 +168,7 @@
     `relocate_grown_shadow!` moved the shadow from, free the storage it moved it to, and
     restore the header.
     """
-    function restore_grown_shadow!(shadow::Array{T, 1}, lane::Int, moved) where {T}
+    function restore_grown_shadow!(shadow::Vector, lane::Int, moved)
         moved = moved::GrownShadowStorage
         while moved !== NO_GROWN_SHADOW_STORAGE
             moved.lane == lane && moved.array == pointer_from_objref(shadow) &&
@@ -167,7 +179,7 @@
     end
     restore_grown_shadow!(shadow, lane, moved) = nothing
 
-    function restore_grown_storage!(shadow::Array{T, 1}, saved::GrownShadowStorage) where {T}
+    @inline function restore_grown_storage!(shadow::Vector, saved::GrownShadowStorage)
         GC.@preserve shadow saved begin
             elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
             data = array_field(shadow, Ptr{Cvoid}, 0)

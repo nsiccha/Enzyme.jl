@@ -9658,9 +9658,12 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 # an outer derivative cannot differentiate a call by address (`calls_shared_callees`).
 # So is a module whose caches of Julia references go back to their pool (repair
 # `tracked_tape_pool`): the bitcode an outer derivative would import releases them.
+# So is one that calls the grow-storage helpers directly for a vector read from a place that
+# is not declared as one vector type (see `grown_shadow_relocation`).
 uses_tape_arena(mod::LLVM.Module) =
     haskey(LLVM.functions(mod), "__enzyme_caller_tape_reserve") || calls_shared_callees(mod) ||
-    haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees")
+    haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees") ||
+    haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot")
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()
