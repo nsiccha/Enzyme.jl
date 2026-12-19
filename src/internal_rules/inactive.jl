@@ -66,6 +66,9 @@ end
 function EnzymeRules.inactive(::typeof(Base.prevfloat), args...)
     return nothing
 end
+function EnzymeRules.inactive(::Type{Float64}, ::Int128)
+    return nothing
+end
 function EnzymeRules.inactive(::Type{Base.Val}, args...)
     return nothing
 end
