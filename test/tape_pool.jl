@@ -52,6 +52,9 @@ const TP = Enzyme.Compiler
         @test t != s
         TP.tape_pool_free(t)
         @test TP.tape_pool_stats().blocks == 4
+        # A block that the pool did not lend goes back to the C library.
+        TP.tape_pool_free(Libc.malloc(UInt(4000)))
+        @test TP.tape_pool_stats().blocks == 4
         # The limit holds the shared blocks, the oldest going to make room.
         blocks = [TP.tape_pool_malloc(UInt(20 << 20)) for _ in 1:4]
         foreach(TP.tape_pool_free, blocks)
@@ -61,7 +64,7 @@ const TP = Enzyme.Compiler
         # A block larger than the limit is freed.
         TP.tape_pool_free(TP.tape_pool_malloc(UInt(80 << 20)))
         @test TP.tape_pool_stats().bytes <= 64 << 20
-        # The limit holds the threads' parts as well: the blocks of other classes go first.
+        # The limit holds the threads' parts as well: what does not fit goes back to the C library.
         TP.tape_pool_limit!(1 << 20)
         @test TP.tape_pool_stats().bytes <= 1 << 20
         blocks = [TP.tape_pool_malloc(UInt(64 << 10)) for _ in 1:32]
@@ -146,12 +149,13 @@ end
     end
 end
 
-# The rounds of the loop in `tape_pool_free` for a block of class `c`: whether the block was
-# kept, or `nothing` if the loop is still at it after many.
+# The rounds of the loop in `tape_pool_free` for a block of class `c` that `shard` lent: whether
+# the block was kept, or `nothing` if the loop is still at it after many.
 function tpq_give(pool, shard, c)
     ptr = Libc.malloc(TP.tape_class_size(c))
+    shard.lent[c] += 1
     for _ in 1:1000
-        TP.push_tape_block!(shard, c, ptr) && return true
+        TP.push_tape_block!(shard, c, ptr) == TP.TAPE_BLOCK_KEPT && return true
         TP.make_tape_room!(pool, shard, c) || (Libc.free(ptr); return false)
     end
     Libc.free(ptr)
@@ -180,6 +184,109 @@ end
         return kept && books && outcome === fits
     end
     @test all(outcomes)
+end
+
+# A pool that kept every block it was given, freeing a block of the largest other class to make
+# room, filled with small blocks that no gradient took back; a large block given back freed
+# small blocks one at a time until it fitted, and the C library could not reuse the memory
+# between those it kept (repair `lent_tape_blocks`). Now a part keeps a block only in place of
+# one it lent, and a full pool frees the block it is given.
+function tpf_lend(sizes)
+    blocks = [TP.tape_pool_malloc(UInt(n)) for n in sizes]
+    foreach(TP.tape_pool_free, blocks)
+    return blocks
+end
+
+@testset "A full pool keeps what it holds" begin
+    if !TP.tape_pool_supported()
+        @test_skip TP.tape_pool_supported()
+    else
+        previous = TP.tape_pool_limit!(0)
+        try
+            for (held, given) in ((64 << 10, 4096), (4096, 64 << 10))
+                TP.tape_pool_limit!(0)
+                TP.tape_pool_limit!(1 << 20)
+                tpf_lend(fill(held, (2 << 20) ÷ held))
+                full = TP.tape_pool_stats()
+                @test full.bytes > (1 << 20) - 2 * held
+                # Another class, given back to the full pool, is freed; nothing it holds is.
+                tpf_lend(fill(given, 4))
+                @test TP.tape_pool_stats() == full
+                # What it holds, the next gradient takes back and gives back again.
+                tpf_lend(fill(held, full.blocks))
+                @test TP.tape_pool_stats() == full
+            end
+        finally
+            TP.tape_pool_limit!(previous)
+        end
+    end
+end
+
+@testset "A block goes back to the part that lent it" begin
+    c = TP.tape_class_above(UInt(100))
+    lender, other = TP.TapeShard(), TP.TapeShard()
+    pool = TP.TapePool(Threads.SpinLock(), Ptr{Cvoid}[], UInt[], 0, 0, TP.TapeShard[lender, other], 0, 1 << 20)
+    lent = map(1:100) do _
+        ptr = TP.pop_tape_block!(lender, c)
+        @test ptr == C_NULL
+        return Libc.malloc(TP.tape_class_size(c))
+    end
+    @test lender.lent[c] == 100
+    # Freed on another thread, whose part lent none.
+    for ptr in lent
+        @test TP.return_tape_block!(pool, other, c, ptr) == TP.TAPE_BLOCK_NOT_LENT
+        @test TP.return_tape_block_elsewhere!(pool, other, c, ptr)
+    end
+    @test (lender.count, other.count, lender.lent[c]) == (100, 0, 0)
+    # A block that no part lent is not kept.
+    stray = Libc.malloc(TP.tape_class_size(c))
+    @test !TP.return_tape_block_elsewhere!(pool, other, c, stray)
+    Libc.free(stray)
+    # The lender takes them again.
+    @test all(_ -> TP.pop_tape_block!(lender, c) in lent, 1:100)
+    foreach(Libc.free, lent)
+    # A large block a part has none of it takes from another part.
+    big = TP.tape_class_above(TP.TAPE_POOL_ELSEWHERE_BYTES)
+    ptr = Libc.malloc(TP.tape_class_size(big))
+    other.lent[big] += 1
+    @test TP.return_tape_block!(pool, other, big, ptr) == TP.TAPE_BLOCK_KEPT
+    @test TP.pop_tape_block!(lender, big) == C_NULL
+    @test TP.take_tape_block_elsewhere!(pool, lender, big) == ptr
+    @test other.count == 0 && lender.lent[big] == 1
+    Libc.free(ptr)
+end
+
+# A gradient whose tasks take caches on one thread and free them on another.
+@testset "Blocks freed on another thread do not pile up" begin
+    if TP.tape_pool_supported() && Threads.nthreads() >= 2
+        previous = TP.tape_pool_limit!(0)
+        TP.tape_pool_limit!(64 << 20)
+        try
+            sizes = [UInt(16 + 16 * (i % 8)) for i in 1:200]
+            push!(sizes, UInt(256 << 10), UInt(1 << 20))
+            blocks = Ptr{Cvoid}[]
+            for _ in 1:100
+                Threads.@threads :static for i in 1:2
+                    i == 1 && append!(blocks, TP.tape_pool_malloc.(sizes))
+                end
+                Threads.@threads :static for i in 1:2
+                    i == 2 && foreach(TP.tape_pool_free, blocks)
+                end
+                empty!(blocks)
+            end
+            @test TP.tape_pool_stats().blocks <= length(sizes)
+            # Taken on the other thread, the large ones come from the first thread's part.
+            before = TP.tape_pool_stats()
+            Threads.@threads :static for i in 1:2
+                i == 2 && append!(blocks, TP.tape_pool_malloc.(sizes[(end - 1):end]))
+            end
+            @test TP.tape_pool_stats().blocks == before.blocks - 2
+            foreach(TP.tape_pool_free, blocks)
+            @test TP.tape_pool_stats() == before
+        finally
+            TP.tape_pool_limit!(previous)
+        end
+    end
 end
 
 # Derivatives call the pool through C entry points that Enzyme's JIT defines at load. Before
