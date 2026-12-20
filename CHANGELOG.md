@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Generated derivatives with many calls to the same math function can share its body
+  again. Copying all the branches of `exp` into hundreds of loops made LLVM spend
+  much longer assigning registers on the first gradient. After differentiation,
+  Enzyme now estimates how many instructions inlining known math functions would
+  add to each caller. Above 2,048 instructions it keeps the calls that would grow
+  that caller. A small loop in a separate function can still inline the same `exp`
+  and vectorize.
 - On Julia 1.10, the Reverse derivative of code that grows a vector read from a place that
   can also hold other types no longer dispatches and boxes at run time for the grow. An
   example is `resize!`, `push!` or `append!` of a buffer kept in a

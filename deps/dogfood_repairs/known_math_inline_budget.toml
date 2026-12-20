@@ -1,0 +1,2 @@
+summary = "Limit the estimated code growth from inlining known math functions after differentiation in each caller, so many calls to exp in a generated derivative can share one body"
+tests = ["test/known_math_inline_budget.jl", "test/known_math_inlined.jl", "test/invariant_branch_unswitching.jl"]
