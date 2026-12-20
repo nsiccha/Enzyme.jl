@@ -3799,6 +3799,7 @@ include("compiler/fold_type_tests.jl")
 include("compiler/conditioned_selects.jl")
 include("compiler/union_payload_slots.jl")
 include("compiler/constant_fields.jl")
+include("compiler/array_writes.jl")
 include("compiler/shared_callees.jl")
 include("compiler/empty_array_types.jl")
 include("compiler/record_merges.jl")
@@ -4007,6 +4008,7 @@ function enzyme!(
     # the derivative libEnzyme makes of it here.
     keep_context_free_shared_callees!(mod)
     if job.config.params.constArgsDisjoint
+        infer_array_writes!(primalf)
         enzyme_ctx.const_read_plan = plan_const_args(primalf, TT, boxedArgs, enzyme_ctx)
     end
 
