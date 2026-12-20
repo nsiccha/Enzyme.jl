@@ -1,0 +1,2 @@
+summary = "Reverse can differentiate a computation that chooses between a cached Matrix{Bool} and a fresh BitMatrix when a repeat of the same branch forwards each reference to its own reader"
+tests = ["test/forwarded_references.jl"]
