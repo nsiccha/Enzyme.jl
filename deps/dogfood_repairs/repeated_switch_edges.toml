@@ -1,0 +1,3 @@
+summary = "Reverse adds a selected value's derivative once when multiple switch cases reach the same block from the same predecessor"
+libenzyme_build = "7745f253f9aca58e5bcc0e137b05d2a4693b719a"
+tests = ["test/fresh_buffer_cache.jl"]
