@@ -1,0 +1,3 @@
+summary = "Reverse cache analysis traces a pointer field once per load across calls that precede writes through that pointer"
+libenzyme_build = "2d161fc4959f10fc79451979d89e37d7490ddeb6"
+tests = ["test/fresh_buffer_cache.jl", "test/rules/overwritten_references.jl", "test/cross_iteration_overwrites.jl"]

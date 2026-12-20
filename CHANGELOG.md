@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Compiling a Reverse derivative of a large function can be faster when many
+  calls precede writes through array data pointers. Enzyme now traces the
+  source of each loaded pointer once and checks separately which calls could
+  have read the data. A later write still makes Enzyme save the old values
+  for any call that needs them in reverse.
+
 - On Julia 1.10, Reverse could raise `IllegalTypeAnalysisException` when a comparison
   filled a cached `Matrix{Bool}` or returned a fresh `BitMatrix`. The two arrays store
   their entries differently. When the branch that chose the array runs again to send
