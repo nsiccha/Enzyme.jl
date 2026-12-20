@@ -33,7 +33,8 @@ inline (see [`inline_known_math!`](@ref)).
 function calls_inlined_math(call::LLVM.CallInst)::Bool
     callee = call.called_operand
     callee isa LLVM.Function || return false
-    return haskey(callee.function_attributes, :alwaysinline) && is_known_math_body(callee)
+    return haskey(callee.function_attributes, :alwaysinline) &&
+        !haskey(call.function_attributes, :noinline) && is_known_math_body(callee)
 end
 
 """

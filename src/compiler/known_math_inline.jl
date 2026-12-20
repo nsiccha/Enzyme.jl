@@ -1,4 +1,4 @@
-# Repair `known_math_inlined`.
+# Repairs `known_math_inlined` and `known_math_inline_budget`.
 #
 # Enzyme keeps a call of a Julia math function that it differentiates itself (`known_ops`:
 # `exp`, `log1p`, `sin`, `^`, ...) as a call: the interpreter does not inline it and
@@ -11,10 +11,10 @@
 # safepoint, GC lowering roots the loop's live references before every call
 # (`restore_safepoint_effects!`).
 #
-# The code that runs inlines these bodies. Julia inlines a function at the level of its IR,
-# where the callee has no entry safepoint. The compiled body begins with one, so it is removed
-# before the body is inlined; a math body holds no unbounded loop that it would leave
-# without a safepoint. Only the code that runs is changed: `_thunk` keeps the bitcode an
+# The code that runs inlines these bodies within a per-caller budget. Julia inlines at the
+# level of its IR, where the callee has no entry safepoint. Remove the compiled body's
+# entry safepoint before inlining. A math body has no unbounded loop that it would leave
+# without a safepoint. Only the code that runs is changed. `_thunk` keeps the bitcode an
 # outer derivative imports before it calls `inline_known_math!`, so an outer derivative still
 # sees the calls and differentiates them itself.
 
@@ -95,20 +95,48 @@ function remove_entry_safepoint!(f::LLVM.Function)
     return nothing
 end
 
+# In a generated derivative each unrolled column can contribute two more copies of
+# the same math body, with all its branches. Register allocation then has to split
+# live ranges across hundreds of extra blocks. Allow a few dozen copies of a body
+# the size of Float64 exp (about 50 instructions), independently for each caller.
+const KNOWN_MATH_INLINE_BUDGET = 2048
+
 """
     inline_known_math!(mod::LLVM.Module)
 
-Give the Julia bodies of known math functions in `mod` (see [`is_known_math_body`](@ref)) no
-entry safepoint and `alwaysinline`, so that `post_optimize!` inlines them into the derivative.
+Remove the entry safepoint from each Julia math body in `mod` (see [`is_known_math_body`](@ref))
+and mark it `alwaysinline` for `post_optimize!`. Respect explicit call-site attributes.
+If the estimated growth from the remaining direct calls exceeds `KNOWN_MATH_INLINE_BUDGET`,
+keep all calls that contribute to it. Deciding for the whole caller avoids depending on
+use-list order or inlining only part of a loop.
 Call it only on code that runs, after keeping any copy an outer derivative imports.
 """
 function inline_known_math!(mod::LLVM.Module)
     InlineKnownMath[] || return nothing
+    growth = Dict{LLVM.Function, Int}()
+    sites = LLVM.CallBase[]
     for f in mod.functions
         is_known_math_body(f) || continue
         remove_entry_safepoint!(f)
         delete!(f.function_attributes, :noinline)
         push!(f.function_attributes, EnumAttribute(:alwaysinline))
+
+        # A copy replaces the call and loses its return. Count the body just once.
+        cost = instruction_count(f) - 2
+        cost > 0 || continue
+        for call in f.users
+            call isa LLVM.CallBase && call.called_operand == f || continue
+            haskey(call.function_attributes, :noinline) && continue
+            haskey(call.function_attributes, :alwaysinline) && continue
+            caller = call.parent.parent
+            growth[caller] = get(growth, caller, 0) + cost
+            push!(sites, call)
+        end
+    end
+    # A call-site noinline overrides the callee's alwaysinline in AlwaysInlinerPass.
+    for call in sites
+        growth[call.parent.parent] > KNOWN_MATH_INLINE_BUDGET || continue
+        push!(call.function_attributes, EnumAttribute(:noinline))
     end
     return nothing
 end

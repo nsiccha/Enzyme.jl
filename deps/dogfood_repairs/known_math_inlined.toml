@@ -1,2 +1,2 @@
-summary = "Code that runs inlines the Julia bodies of the math functions Enzyme differentiates itself (exp, log1p, ...) after differentiation, without their entry GC safepoint, so a loop over them vectorizes in Reverse as in its primal"
+summary = "After differentiation, inline known Julia math bodies such as exp and log1p within the caller's budget, without their entry GC safepoint, so small loops can vectorize in Reverse as in the primal"
 tests = ["test/known_math_inlined.jl"]
