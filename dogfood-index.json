@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "898a69e2e2f7bf18f309faffa12056b7f2d11f61"
+    "sha": "851378ed97b4b0097b98103aea4ad37c7566980d"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
-    "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
+    "sha": "b261dbceb5d94209958b3b1e1d6076b1b4abc634"
   },
-  "prepared_at": "2026-12-20T07:43:40Z",
+  "prepared_at": "2026-12-20T11:27:59Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -20376,6 +20376,80 @@
           "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
           "tests": [
             "test/wide_integer_conversion.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "forwarded-references",
+      "role": "fix",
+      "title": "Reverse can differentiate a computation that chooses between a cached Matrix{Bool} and a fresh BitMatrix when a repeat of the same branch forwards each reference to its own reader",
+      "summary": "Reverse can differentiate a computation that chooses between a cached Matrix{Bool} and a fresh BitMatrix when a repeat of the same branch forwards each reference to its own reader",
+      "repairs": [
+        {
+          "id": "forwarded_references",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "f439e45f3bae02dc8ba03e684f7cf9023c77b6a4"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "851378ed97b4b0097b98103aea4ad37c7566980d",
+          "tests": [
+            "test/forwarded_references.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "known-math-inline-budget",
+      "role": "fix",
+      "title": "Limit the estimated code growth from inlining known math functions after differentiation in each caller, so many calls to exp in a generated derivative can share one body",
+      "summary": "Limit the estimated code growth from inlining known math functions after differentiation in each caller, so many calls to exp in a generated derivative can share one body",
+      "repairs": [
+        {
+          "id": "known_math_inline_budget",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "a3bc67365526c938e46be494cd00abda72586bcd"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "851378ed97b4b0097b98103aea4ad37c7566980d",
+          "tests": [
+            "test/known_math_inline_budget.jl",
+            "test/known_math_inlined.jl",
+            "test/invariant_branch_unswitching.jl"
           ],
           "result": "not-run",
           "detail": "Landed after the last catalogue run; no result applies yet."
