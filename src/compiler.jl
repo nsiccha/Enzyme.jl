@@ -3858,7 +3858,8 @@ function enzyme!(
     # Each member of an unboxed union returned through a payload slot gets its own place in
     # it (repair `split_union_float_returns`).
     split_union_payload_slots!(mod, enzyme_ctx)
-    narrow_tuple_fields!(mod, enzyme_ctx)
+    seen = TypeTreeTable()
+    narrow_tuple_fields!(mod, enzyme_ctx, seen)
     relax_empty_array_types!(mod, enzyme_ctx)
     if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
         split_record_merges!(mod)
@@ -3893,8 +3894,6 @@ function enzyme!(
         push!(uncacheable_args, false)
         push!(args_known_values, API.IntList())
     end
-
-    seen = TypeTreeTable()
 
     seen_roots = 0
 
