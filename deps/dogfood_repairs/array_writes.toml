@@ -1,0 +1,2 @@
+summary = "Checked combined Reverse can reread Const arrays across nested helpers that write only to separate dense array arguments and new storage"
+tests = ["test/array_writes.jl"]
