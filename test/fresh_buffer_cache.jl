@@ -17,11 +17,12 @@ function fresh_buffer_loss(x, m)
     return distance + sum(scratch)
 end
 
-# Only the second reader sees the buffer that the final fill overwrites.
-# Reverse must use its old contents even if the first reader needs no tape.
-function two_reader_buffer_loss(x, m)
+# The scratch allocation follows the first call but precedes the second.
+# Only the second reader needs the values from before the final fill.
+function two_reader_buffer_loss(n, m)
+    x = fill(2.0, n)
     a = fresh_buffer_distance(x, m)
-    scratch = fill(3.0, length(x))
+    scratch = fill(3.0, n)
     b = fresh_buffer_distance(scratch, m)
     fill!(scratch, 0.0)
     return a + b + sum(scratch)
@@ -154,8 +155,9 @@ end
         m = 0.2
         expected = 2sum(m .- x)
         @test autodiff(Reverse, fresh_buffer_loss, Active, Const(x), Active(m))[1][2] ≈ expected + length(x)
-        dm = autodiff(Reverse, two_reader_buffer_loss, Active, Const(x), Active(m))[1][2]
-        @test dm ≈ expected + 2length(x) * (m - 3.0)
+        n = length(x)
+        dm = autodiff(Reverse, two_reader_buffer_loss, Active, Const(n), Active(m))[1][2]
+        @test dm ≈ 2n * ((m - 2.0) + (m - 3.0))
         # A genuine overwrite must retain the old values for the reverse pass.
         @test autodiff(Reverse, overwritten_buffer_loss, Active, Const(copy(x)), Active(m))[1][2] ≈ expected
     end
