@@ -7,6 +7,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Ordinary Reverse no longer returns `NaN` when one path skips several uses of a
+  product, each behind its own guard, and the product has an infinite factor. An
+  example is a truncated log density summed over observations whose upper bound is
+  `Inf`: two arms read `upper * rate`, and each read is guarded by `upper == Inf`.
+  LLVM computes the product ahead of all the arms. When none ran, its zero adjoint
+  multiplied the infinite bound. Zero protection already covered a product when one
+  branch could skip all of its uses. It now also covers uses in separate arms whenever
+  some returning path avoids all of them. A product read on every returning path keeps
+  IEEE arithmetic, as before. `Enzyme.has_dogfood_repair(:bypassed_use_adjoints)`
+  reports this repair; the tests are in `test/bypassed_use_adjoints.jl`. The same
+  analysis now decides each value once, after all of its users, instead of again for
+  every user that became protected, so a value with 8,000 protected users costs
+  0.25 s instead of 3.8 s. libEnzyme build `5179460b` is the previously declared
+  `2d161fc4` plus these two changes.
+
 - Static Reverse could raise `EnzymeRuntimeActivityError` when a variadic function
   packed a constant named tuple containing an array and a scalar beside active
   arguments. On Julia 1.12 and later, Enzyme now skips the unused array slot
