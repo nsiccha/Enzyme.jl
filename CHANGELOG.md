@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse could raise `EnzymeRuntimeActivityError` when a variadic function
+  packed a constant named tuple containing an array and a scalar beside active
+  arguments. On Julia 1.12 and later, Enzyme now skips the unused array slot
+  when copying the inline data. Julia passes the array reference separately.
+
 - On Julia 1.10 and 1.12 or later, Reverse now uses the inferred argument
   types for calls such as `deepcopy(x)` on a float when the primal uses `@nospecialize`
   and the call has a reverse rule and only isbits arguments. This avoids
