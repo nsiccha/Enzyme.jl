@@ -107,16 +107,6 @@ dc_unchanged(a, b) = a == b
 
 const DC_MODES = (Reverse, ReverseWithPrimal, set_runtime_activity(ReverseWithPrimal))
 
-# On Julia 1.10 the caller, not the copy, needs runtime activity when it splats a boxed
-# tuple around its constant argument into a call dispatched at run time: the argument's
-# arrays are stored into a box the callee could write to. Any callee does this, with or
-# without a rule, and it does not concern `deepcopy`.
-function dc_caller_needs_runtime_activity(value::Symbol, form::Symbol, mode)
-    VERSION < v"1.11-" || return false
-    Enzyme.runtime_activity(mode) && return false
-    return form === :hidden_splat && value in (:const_arrays_float, :const_arrays, :const_array_float, :const_record)
-end
-
 @testset "deepcopy by value and call form" begin
     seed = [0.5, -0.25]
     for (value, (d, gradient)) in DC_CASES, (form, _) in DC_FORMS
@@ -126,12 +116,6 @@ end
                 x = copy(DC_X)
                 dx = copy(seed)
                 d0 = deepcopy(d)
-                if dc_caller_needs_runtime_activity(value, form, mode)
-                    @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(
-                        mode, Const(f), Active, Duplicated(x, dx), Const(d),
-                    )
-                    continue
-                end
                 res = autodiff(mode, Const(f), Active, Duplicated(x, dx), Const(d))
                 # The derivative is added to what the shadow held.
                 @test dx ≈ seed .+ gradient(DC_X) atol = 1.0e-12
@@ -243,7 +227,6 @@ end
     for value in (:const_arrays_float, :const_arrays, :const_field),
             form in (:hidden_function, :hidden_splat, :invokelatest)
 
-        dc_caller_needs_runtime_activity(value, form, Reverse) && continue
         f = getfield(@__MODULE__, Symbol(:dc_, value, :_, form))
         d, gradient = dc_case(value)
         dx1 = zero(DC_X)
