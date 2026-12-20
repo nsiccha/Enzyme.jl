@@ -1,0 +1,3 @@
+summary = "Preserve zero adjoints when one path bypasses several separately guarded uses of speculated arithmetic"
+libenzyme_build = "5179460b90b9889e6d9f8a8a824c4045862444e9"
+tests = ["test/bypassed_use_adjoints.jl", "test/select_strong_zero.jl"]
