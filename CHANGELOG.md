@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Compiling a Reverse derivative of a large function can be faster when many
+  calls precede writes through array data pointers. Enzyme now traces the
+  source of each loaded pointer once and checks separately which calls could
+  have read the data. A later write still makes Enzyme save the old values
+  for any call that needs them in reverse.
+
 - On Julia 1.10, the Reverse derivative of code that grows a vector read from a place that
   can also hold other types no longer dispatches and boxes at run time for the grow. An
   example is `resize!`, `push!` or `append!` of a buffer kept in a
