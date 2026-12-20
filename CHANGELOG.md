@@ -37,7 +37,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - Combined Reverse can avoid saving a matrix of values or indices when a
   later helper fills an array by calling another function. Enzyme checks
   which arrays the helper writes and whether they share storage with the
-  `Const` inputs. Overlapping inputs still use the ordinary derivative.
+  `Const` inputs. It can also trace an index vector passed together with
+  a computed range to a small loop helper. Overlapping inputs still use
+  the ordinary derivative.
   `Enzyme.has_dogfood_repair(:array_writes)` reports this repair.
   The tests are in `test/array_writes.jl`.
 

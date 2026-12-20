@@ -1,11 +1,64 @@
 using Enzyme, Random, Test
+import LLVM
 
 const AW = Enzyme.Compiler
 
-@noinline function read_rows!(work, values, order)
-    @inbounds for j in axes(work, 2), i in axes(work, 1)
+# A read-only call alone cannot justify forwarding a tuple field. Check
+# the stores directly, before Julia can optimize away the local slot.
+@testset "Copies of array references" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        obj = typed ? "{} addrspace(10)*" : "ptr addrspace(10)"
+        ptr = typed ? "$obj*" : "ptr"
+        store = "store $obj %x, $ptr %slot"
+        for (setup, ok) in (
+                (store, true),
+                ("$store\nstore $obj %y, $ptr %slot", false),
+                ("$store\ncall void @escape($ptr %slot)", false),
+                ("$store\n%prior = load $obj, $ptr %slot", false),
+                ("br i1 %cond, label %set, label %join\nset: $store\nbr label %join\njoin:", false),
+            )
+            ir = """
+            declare void @read($ptr nocapture readonly)
+            declare void @escape($ptr)
+            define void @copy($obj %x, $obj %y, i1 %cond) {
+            entry:
+                %slot = alloca $obj
+                $setup
+                call void @read($ptr %slot)
+                ret void
+            }
+            """
+            LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+                f = mod.functions["copy"]
+                slot = first(first(f.blocks).instructions)
+                call = only(collect(mod.functions["read"].uses)).user
+                LLVM.@dispose tree = LLVM.DomTree(f) begin
+                    found = AW.array_slot_value(slot, 0, call, tree)
+                    @test found == (ok ? f.parameters[1] : nothing)
+                end
+            end
+        end
+    end
+end
+
+function read_block!(work, values, axes_to_read)
+    order, cols = axes_to_read
+    @inbounds for j in cols, i in eachindex(order)
         work[i, j] = values[order[i], j]
     end
+    return nothing
+end
+
+# Pass the index vector and a computed range together. The range is local
+# even when the vector came from the caller's checked inputs.
+@noinline function read_rows!(work, values, order)
+    cols = axes(values, 2)
+    size(work) == (length(order), length(cols)) || throw(DimensionMismatch())
+    for i in order
+        1 <= i <= size(values, 1) || throw(BoundsError(values, i))
+    end
+    read_block!(work, values, (order, cols))
     return nothing
 end
 
@@ -84,9 +137,9 @@ function check_row_loss()
             alias == :indices && @test order != idx
             alias == :basis && @test a[:, 1] ≈ rows
             if alias == :none && VERSION < v"1.11-" && Sys.WORD_SIZE == 64
-                # Only the work array needs a matrix-sized tape. Before
-                # inferring the reduction's writes, the basis and the input
-                # offsets took two more blocks of the same size.
+                # Only the work array needs a matrix-sized tape. An unknown
+                # write in the reduction costs another block for the basis.
+                # Losing the vector's origin costs a block of input offsets.
                 @test 0 < AW.tape_pool_stats().bytes < 2 * sizeof(a)
             end
         end
