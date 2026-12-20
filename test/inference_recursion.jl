@@ -64,6 +64,34 @@ recursion_cell_loss(scale, x, y) = recursion_cell(RecursionOuterCell(scale), x, 
     @test !any(f -> !f.throw_only && f.kind in (:dynamic_dispatch, :enzyme_runtime_fallback), findings)
 end
 
+# Two different generated bodies share a method and a forwarding wrapper.
+# Widening the inner call to Vararg{Any} loses the type of the weight.
+struct RecursionKernel{ID} end
+(k::RecursionKernel)(args::Vararg{Any, N}) where {N} = recursion_body(k, args...)
+@generated function recursion_body(::RecursionKernel{ID}, args...) where {ID}
+    if ID === :inner
+        return :((args[1] + args[2], args[3].weight))
+    end
+    return :(recursion_child(RecursionKernel{:inner}(), args...))
+end
+recursion_child(k, x, y, z) = k(x, y, z)
+function recursion_result(x)
+    a, b = RecursionKernel{:outer}()(x, 1.0, (; weight = x))
+    return a * b
+end
+
+@testset "Nested generated calls retain forwarded argument types" begin
+    interp = recursion_fresh_interp()
+    @test only(Base.code_typed(recursion_result, (Float64,); interp, optimize = false))[2] === Float64
+
+    report = Enzyme.derivative_report() do
+        autodiff(ReverseWithPrimal, recursion_result, Active, Active(2.0))
+    end
+    @test report.value == ((5.0,), 6.0)
+    findings = only(report.derivatives).findings
+    @test !any(f -> !f.throw_only && f.kind in (:dynamic_dispatch, :enzyme_runtime_fallback), findings)
+end
+
 recursion_fixed(n) = n <= 0 ? 1 : recursion_fixed(n - 1) + 1
 recursion_growing_type(x, n) = n <= 0 ? length(x) : recursion_type_step((x,), n - 1)
 recursion_type_step(x, n) = recursion_growing_type(x, n)

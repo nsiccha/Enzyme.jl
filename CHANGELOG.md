@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10 and 1.12 or later, Reverse now uses the inferred argument
+  types for calls such as `deepcopy(x)` on a float when the primal uses `@nospecialize`
+  and the call has a reverse rule and only isbits arguments. This avoids
+  differentiating the copy at run time. Repair `isbits_rule_invokes` is
+  covered by `test/specialized_invokes.jl`.
+
+- On Julia 1.10, nested calls to a generated method through a variadic
+  wrapper can now keep their argument types when the wrapper forwards a
+  different callable. Previously, inference could widen the trailing
+  arguments to `Vararg{Any}`, forcing Reverse to differentiate calls at
+  run time. Repair `forwarded_argument_inference` is covered by
+  `test/inference_recursion.jl`.
+
 - Reverse through a mixed-activity site whose inactive operand holds an LLVM array or
   vector, such as a closure that captures a tuple, no longer fails inside the
   mixed-activity handler with `MethodError: no method matching holds_pointer(::Type{Any})`.

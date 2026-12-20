@@ -1,0 +1,2 @@
+summary = "On Julia 1.10 and 1.12+, Reverse keeps inferred isbits arguments for calls with a reverse rule even when the primal uses @nospecialize"
+tests = ["test/specialized_invokes.jl"]

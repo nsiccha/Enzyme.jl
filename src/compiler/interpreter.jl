@@ -404,12 +404,13 @@ function Core.Compiler.edge_matches_sv(
             # Mutual recursion is normally limited against the unspecialized
             # method signature. This loses unchanged keyword argument types in
             # sum(sum, arrays), even as the array element type becomes simpler.
-            # Keep an edge whose signature is already bounded by its earlier
-            # occurrence. The same limiter still rejects new parameter values
-            # and increasing type depth; exact cycles use the compiler's usual
-            # fixed-point inference.
+            # Compare with the earlier specialization, but use the current
+            # caller as the source of types, as in Julia 1.12. A wrapper can
+            # forward a different callable to the same generated method. Its
+            # type is already in the caller, even if it wasn't in the earlier
+            # call. The limiter still checks for growth along the edge.
             bounded = Core.Compiler.limit_type_size(
-                sig, previous, previous,
+                sig, previous, Core.Compiler.frame_instance(sv).specTypes,
                 InferenceParams(interp).tuple_complexity_limit_depth, length(prev),
             )
             bounded === sig && return false
@@ -524,6 +525,17 @@ include("tfunc.jl")
 
 import Core.Compiler: CallInfo
 
+# A reverse rule can need concrete arguments even when the primal requests
+# @nospecialize, as deepcopy does. In that case only reuse an inferred
+# signature for isbits arguments, which carry no GC roots.
+function can_reuse_inferred_invoke(mi::MethodInstance, @nospecialize(info::CallInfo))
+    mi.def isa Method && Base.isdispatchtuple(mi.specTypes) || return false
+    if mi.def.nospecialize != 0
+        info isa NoInlineCallInfo && info.kind === :rrule && isbitstype(mi.specTypes) || return false
+    end
+    return Core.Compiler.validate_sparams(mi.sparam_vals)
+end
+
 @static if VERSION >= v"1.12-"
     # Julia can widen an argument (e.g. typeof(transpose) to Function) when
     # a call does not inline. If that target has no code in this interpreter's
@@ -540,8 +552,7 @@ import Core.Compiler: CallInfo
         )
         if result isa CC.InvokeCase && result.invoke isa MethodInstance
             mi = code.def
-            if mi isa MethodInstance && mi !== result.invoke && Base.isdispatchtuple(mi.specTypes) &&
-                    mi.def.nospecialize == 0 && CC.validate_sparams(mi.sparam_vals)
+            if mi isa MethodInstance && mi !== result.invoke && can_reuse_inferred_invoke(mi, info)
                 cached = get(CC.code_cache(state), mi, nothing)
                 if cached isa Core.CodeInstance
                     CC.add_inlining_edge!(et, cached)
@@ -563,8 +574,7 @@ elseif VERSION < v"1.11-"
             case, mi::MethodInstance, state::Core.Compiler.InliningState{<:EnzymeInterpreter},
         )
         CC = Core.Compiler
-        if case isa CC.InvokeCase && case.invoke !== mi && Base.isdispatchtuple(mi.specTypes) &&
-                mi.def isa Method && mi.def.nospecialize == 0 && CC.validate_sparams(mi.sparam_vals)
+        if case isa CC.InvokeCase && case.invoke !== mi && can_reuse_inferred_invoke(mi, case.info)
             # On Julia 1.10, `Core.Compiler.get` is not `Base.get`.
             cached = CC.get(CC.code_cache(state), mi, nothing)
             if cached isa Core.CodeInstance && cached.inferred !== nothing
