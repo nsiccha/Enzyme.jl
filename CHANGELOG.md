@@ -4370,10 +4370,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the shadow the callee's derivative gave it, a tape member no reverse pass
   reads needs none, and a merge of `true` and `false` is known to be a `Bool`.
 
-## 0.13.227
+## 0.13.228
 
 - Merge upstream through `b261dbce`, Enzyme 0.13.226 and EnzymeCore 0.8.30. The upstream
-  release notes below list its changes. Activity results and rule lookups now hold for a
+  release notes below list its changes. Upstream's 0.13.227 is not included; it only moves
+  Enzyme_jll to 0.0.320. Activity results and rule lookups now hold for a
   range of worlds and are followed as such, also by the derivatives this line keeps in
   package images, compiles at their first call or shares between callers.
 - BLAS `trmv`, `trmm`, `trsv` and `trsm` in Forward, `trsv` and `trsm` in Reverse, and BLAS
