@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse could reject the integer addition that indexes a view
+  when `vcat` combined a view of a custom vector with a dense vector. Enzyme
+  now uses the layout of a tuple field where a type check identifies the field's
+  concrete type. This lets it recognize the view's offset as an integer.
+  `Enzyme.has_dogfood_repair(:tuple_field_layouts)` reports this repair.
+  The tests are in `test/tuple_field_layouts.jl`.
+
 - Static Reverse could raise `EnzymeRuntimeActivityError` when a variadic function
   packed a constant named tuple containing an array and a scalar beside active
   arguments. On Julia 1.12 and later, Enzyme now skips the unused array slot

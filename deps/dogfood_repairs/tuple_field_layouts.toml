@@ -1,0 +1,2 @@
+summary = "A checked read from a heterogeneous tuple keeps the boxed field layout in the branch that identifies its type, so Reverse can differentiate a view offset used in a sparse lookup during vcat on Julia 1.10"
+tests = ["test/tuple_field_layouts.jl"]
