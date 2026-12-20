@@ -7,6 +7,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- When several cases of a switch lead to the same block, Reverse now counts the
+  contribution of a value selected there only once. This can occur for a singleton
+  array when a partial overwrite precedes a sum. The two-reader example in
+  `test/fresh_buffer_cache.jl` then gave the scratch reader's contribution twice
+  even with the original element saved.
+  `Enzyme.has_dogfood_repair(:repeated_switch_edges)` reports this repair.
+
+- Reverse could silently use the wrong values when a call read a local array and its
+  caller later overwrote it. For example, with `x` passed as `Const`, a non-inlined
+  sum of squared distances from `m` to `fill(3.0, length(x))` could differentiate as
+  if the array already held the zeros written after the call. libEnzyme
+  now checks that the reader's inactive pointers actually come from checked inputs
+  before using their disjointness to ignore a later write. A call that passes such
+  a local array compiles its own derivative of the reader instead of sharing one
+  with other callers. A tuple holding a `Const` struct beside an active array is
+  checked field by field, so the struct's references still count as checked.
+  `Enzyme.has_dogfood_repair(:scratch_reader_overwrite)` reports this repair.
+  See `test/fresh_buffer_cache.jl` for the one- and two-reader cases.
+
 - On Julia 1.10, Reverse could reject the integer addition that indexes a view
   when `vcat` combined a view of a custom vector with a dense vector. Enzyme
   now uses the layout of a tuple field where a type check identifies the field's

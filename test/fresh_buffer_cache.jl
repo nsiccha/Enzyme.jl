@@ -36,9 +36,9 @@ function overwritten_buffer_loss(x, m)
     return distance + sum(x)
 end
 
-# Every loss here takes a `Const` vector, so with repair `const_origin_writes` `autodiff`
-# runs the derivative compiled with `ConstArgsDisjoint` (its other arguments hold no memory,
-# so the check before the call holds); the IR is that derivative's.
+# The losses inspected here take a `Const` vector. With repair `const_origin_writes`
+# `autodiff` uses the derivative compiled with `ConstArgsDisjoint` because the other
+# arguments hold no memory. Inspect that derivative's IR.
 fresh_buffer_ir(f, argtypes) = sprint() do io
     Enzyme.Compiler.enzyme_code_llvm(
         io, f, Active, argtypes;
@@ -166,6 +166,59 @@ end
     # The split callee rereads x in reverse, so its augmented forward pass has
     # no tape to return (on Julia 1.11 and later with the repair).
     test_tape_free(:fresh_buffer_loss, ir)
+end
+
+# The reader sees an inactive header, but the caller can still write the
+# elements through a different pointer. Only x was checked for disjointness.
+function scratch_reader_loss(x, m)
+    scratch = fill(3.0, length(x))
+    b = fresh_buffer_distance(scratch, m)
+    fill!(scratch, 0.0)
+    return b + sum(scratch)
+end
+
+# With just an integer length there is no Const input holding memory.
+function scratch_reader_loss(n::Int, m)
+    scratch = fill(3.0, n)
+    b = fresh_buffer_distance(scratch, m)
+    fill!(scratch, 0.0)
+    return b + sum(scratch)
+end
+
+function two_reader_loss(x, m, ::Val{write}) where {write}
+    a = fresh_buffer_distance(x, m)
+    scratch = fill(3.0, length(x))
+    b = fresh_buffer_distance(scratch, m)
+    if write === :zero
+        fill!(scratch, 0.0)
+    elseif write === :partial
+        isempty(scratch) || (scratch[1] = 0.0)
+    elseif write === :nonzero
+        fill!(scratch, -1.0)
+    else
+        copyto!(scratch, x)
+    end
+    return a + b + sum(scratch)
+end
+
+@testset "Reverse uses the scratch values seen by the reader" begin
+    m = 0.2
+    h = 1.0e-5
+    for x in (Float64[], [0.4], [0.4, -0.7, 1.3])
+        expected = 2length(x) * (m - 3.0)
+        for arg in (x, length(x))
+            dm = autodiff(Reverse, scratch_reader_loss, Active, Const(arg), Active(m))[1][2]
+            fd = (scratch_reader_loss(arg, m + h) - scratch_reader_loss(arg, m - h)) / (2h)
+            @test dm ≈ expected
+            @test dm ≈ fd atol = 1.0e-8
+        end
+        for write in (Val(:zero), Val(:partial), Val(:nonzero), Val(:copy))
+            dm = autodiff(Reverse, two_reader_loss, Active, Const(x), Active(m), Const(write))[1][2]
+            fd = (two_reader_loss(x, m + h, write) - two_reader_loss(x, m - h, write)) / (2h)
+            @test dm ≈ expected + 2sum(m .- x)
+            @test dm ≈ fd atol = 1.0e-8
+        end
+    end
 end
 
 @testset "Fresh boxes and reshapes after the call preserve earlier reads" begin
