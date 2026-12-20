@@ -19,13 +19,13 @@ using Enzyme.EnzymeRules
 header(@nospecialize(obj)) = unsafe_load(Ptr{UInt}(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), obj)), 0) & ~UInt(0x0f)
 
 @testset "small type tags" begin
-    @test Enzyme.Compiler.small_typetag(Bool) == header(true)
-    @test Enzyme.Compiler.small_typetag(Int64) == header(Int64(1) << 40)
-    @test Enzyme.Compiler.small_typetag(UInt8) == header(UInt8(7))
-    @test Enzyme.Compiler.small_typetag(Char) == header('p')
-    @test Enzyme.Compiler.small_typetag(Float64) === nothing
+    @test Enzyme.Compiler.small_type_tag(Bool) == header(true)
+    @test Enzyme.Compiler.small_type_tag(Int64) == header(Int64(1) << 40)
+    @test Enzyme.Compiler.small_type_tag(UInt8) == header(UInt8(7))
+    @test Enzyme.Compiler.small_type_tag(Char) == header('p')
+    @test Enzyme.Compiler.small_type_tag(Float64) === nothing
     @test header(2.5) == UInt(pointer_from_objref(Float64))
-    @test Enzyme.Compiler.small_typetag(Base.RefValue{Float64}) === nothing
+    @test Enzyme.Compiler.small_type_tag(Base.RefValue{Float64}) === nothing
     @test Enzyme.has_dogfood_repair(:small_typetag_boxes)
 end
 

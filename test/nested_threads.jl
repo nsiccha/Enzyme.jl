@@ -300,8 +300,8 @@ end
     waits = Threads.Atomic{Int}(0)
     shadow = Task(nt_sumsq)
     for st in (
-            Compiler.ForwardTask{Forward, FT, S, false}(Forward(C_NULL), Const(nt_sumsq), shadow, Threads.Atomic{Bool}(false)),
-            Compiler.AugmentedTask{Augmented, FT, typeof(tape), Nothing, S, false}(Augmented(C_NULL), Const(nt_sumsq), tape, nothing, shadow),
+            Compiler.ForwardTask{Forward, FT, Task, S, false}(Forward(C_NULL), Const(nt_sumsq), shadow, Threads.Atomic{Bool}(false)),
+            Compiler.AugmentedTask{Augmented, FT, typeof(tape), Nothing, Task, S, false}(Augmented(C_NULL), Const(nt_sumsq), tape, nothing, shadow),
             Compiler.ReverseTask{Adjoint, FT, typeof(tape), Nothing, S, false}(Adjoint(C_NULL), Const(nt_sumsq), tape, nothing, waits),
         )
         T = typeof(st)

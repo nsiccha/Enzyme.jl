@@ -76,7 +76,7 @@ takes to use it in another process.
   [`retention_conditions`](@ref)).
 - `object`: the object file.
 - `adjoint`, `primal`: the names of its entry points.
-- `TapeType`, `edges`: as in a [`CompileResult`](@ref).
+- `TapeType`, `edges`, `activity_deps`: as in a [`CompileResult`](@ref).
 - `relocations`: the words of its data to write (a slot holding a Julia value).
 - `values`: symbols that stand for the address of a Julia value.
 - `foreign`: symbols that stand for the address of a C function.
@@ -94,6 +94,7 @@ struct RetainedDerivative
     primal::Union{Nothing, String}
     TapeType::Type
     edges::Vector{Any}
+    activity_deps::Vector{Any}
     relocations::Vector{RetainedRelocation}
     values::Vector{Pair{String, Any}}
     foreign::Vector{Pair{String, ForeignAddress}}
@@ -574,6 +575,7 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
         primal_name === nothing ? nothing : new_entries[2],
         meta.TapeType,
         edges,
+        flatten_activity_deps(meta.activity_deps),
         records,
         symbols.values,
         symbols.foreign,
@@ -705,7 +707,7 @@ function materialize_retained(retained::RetainedDerivative)::CompileResult
         site = pointer(JIT.lookup(jd, rec.name))
         unsafe_store!(Ptr{UInt}(site + rec.offset), word)
     end
-    result = CompileResult(adjoint, primal, retained.TapeType, retained.edges)
+    result = CompileResult(adjoint, primal, retained.TapeType, retained.edges, retained.activity_deps)
 
     lock(cache_publish_lock)
     try
@@ -719,9 +721,9 @@ function materialize_retained(retained::RetainedDerivative)::CompileResult
 end
 
 # `track_validity` for a derivative taken from an image.
-function track_retained_validity(edges::Vector{Any})
+function track_retained_validity(compile_result::CompileResult, world::UInt)
     started = time()
-    validity = track_validity(edges)
+    validity = track_validity(compile_result.edges, compile_result.activity_deps, world)
     elapsed = time() - started
     lock(cache_publish_lock)
     try
@@ -799,16 +801,16 @@ function retained_variant(@nospecialize(job::CompilerJob))::Union{RetainedDeriva
 end
 
 """
-    retained_derivatives!(job, edges)::Union{RetainedDerivatives, Nothing}
+    retained_derivatives!(job, edges, activity_deps)::Union{RetainedDerivatives, Nothing}
 
 Compile what a package image being written should keep of the derivative of `job`, if any,
-and add what it depends on to `edges`, those of the code the generator of `thunk` returns:
-that code is what Julia checks when it loads the image, and what it invalidates afterwards.
+and add what it depends on to `edges` and `activity_deps`, those of the code the generator of
+`thunk` returns: that code is what Julia checks when it loads the image, and what it invalidates afterwards.
 
 A failure here is not an error. It is the reason the session that calls the derivative
 compiles it, and fails there if it has to, as it would have anyway.
 """
-function retained_derivatives!(@nospecialize(job::CompilerJob), edges::Vector{Any})::Union{RetainedDerivatives, Nothing}
+function retained_derivatives!(@nospecialize(job::CompilerJob), edges::Vector{Any}, activity_deps::Base.IdSet{Any})::Union{RetainedDerivatives, Nothing}
     retains_derivatives(job) || return nothing
     serial = retained_variant(job)
     setting = job.config.params.atomicAdd
@@ -826,6 +828,7 @@ function retained_derivatives!(@nospecialize(job::CompilerJob), edges::Vector{An
         for e in variant.edges
             push!(edges, e)
         end
+        union!(activity_deps, variant.activity_deps)
     end
     return RetainedDerivatives(serial, threaded)
 end

@@ -19,6 +19,26 @@ end
     wait(task)
     @test x ≈ [9.0]
     @test dx ≈ [6.0]
+
+    # Batched forward mode: the task runs the derivative for every lane. Each lane has a
+    # shadow of its own, which holds the lane's tangent of the result.
+    xb = [3.0]
+    dxb1 = [1.0]
+    dxb2 = [2.0]
+    dxb3 = [-0.5]
+    dts, tb = Enzyme.autodiff(
+        ForwardWithPrimal, task_square!, BatchDuplicated,
+        BatchDuplicated(xb, (dxb1, dxb2, dxb3))
+    )
+    @test tb isa Task
+    @test all(dt -> dt isa Task && dt !== tb, values(dts))
+    @test allunique(values(dts))
+    schedule(tb)
+    wait(tb)
+    @test xb ≈ [9.0]
+    @test dxb1 ≈ [6.0]
+    @test dxb2 ≈ [12.0]
+    @test dxb3 ≈ [-3.0]
 end
 
 @testset "Threads $(Threads.nthreads())" begin
@@ -665,4 +685,611 @@ end
     end
     @test only(only(autodiff(set_runtime_activity(Reverse), f_spawn_unused, Active, Active(2.0)))) ≈ 1.0
     @test only(only(autodiff(set_runtime_activity(Reverse), f_spawn_active, Active, Active(3.0)))) ≈ 12.0
+end
+
+@testset "Constant Task in reverse mode (enq_work / wait)" begin
+    function f_const_schedule_wait(x::Float64, t::Task)
+        schedule(t)
+        wait(t)
+        return x^2
+    end
+    t1 = Task(() -> nothing)
+    @test autodiff(Reverse, f_const_schedule_wait, Active, Active(3.0), Const(t1))[1][1] ≈ 6.0
+
+    function f_const_wait_only(x::Float64, t::Task)
+        wait(t)
+        return x^2
+    end
+    t2 = Threads.@spawn nothing
+    wait(t2)
+    @test autodiff(Reverse, f_const_wait_only, Active, Active(3.0), Const(t2))[1][1] ≈ 6.0
+end
+
+@testset "Threads.@spawn with post-task mutation of captured array" begin
+    function f_spawn_mutate_after(p)
+        local buf = copy(p)
+        local acc = zeros(eltype(p), length(p))
+        t = Threads.@spawn begin
+            for i in eachindex(buf)
+                acc[i] = buf[i]^2
+            end
+            nothing
+        end
+        wait(t)
+        buf .= 0.0
+        return sum(acc)
+    end
+    p = [1.0, 2.0, 3.0]
+    @test Enzyme.gradient(Reverse, f_spawn_mutate_after, p)[1] ≈ [2.0, 4.0, 6.0]
+end
+
+@testset "Batched Threads.@spawn (#4190)" begin
+    function f_spawn_wait(p)
+        local buf = zeros(eltype(p), length(p))
+        t = Threads.@spawn begin
+            for i in eachindex(p)
+                buf[i] = p[i]^2
+            end
+            nothing
+        end
+        wait(t)
+        return sum(buf)
+    end
+    p0 = [1.0, 2.0, 3.0, 4.0]
+    @test Enzyme.gradient(Forward, Const(f_spawn_wait), p0)[1] ≈ 2 .* p0
+    @test Enzyme.gradient(set_runtime_activity(Forward), Const(f_spawn_wait), p0)[1] ≈ 2 .* p0
+
+    # Active-by-value closure capture in batched forward mode
+    function f_spawn_fwd_val(p)
+        a, b, c, d = p[1], p[2], p[3], p[4]
+        local acc = Ref(0.0)
+        t = Threads.@spawn begin
+            acc[] = a * b + c * d^2
+            nothing
+        end
+        wait(t)
+        return acc[]
+    end
+    pv = [2.0, 3.0, 4.0, 5.0]
+    @test Enzyme.gradient(Forward, Const(f_spawn_fwd_val), pv)[1] ≈ [3.0, 2.0, 25.0, 40.0]
+    @test Enzyme.gradient(set_runtime_activity(Forward), Const(f_spawn_fwd_val), pv)[1] ≈ [3.0, 2.0, 25.0, 40.0]
+
+    # Constant mutable vector captured in closure under runtime activity
+    function f_spawn_const_vec(v, c)
+        t = Threads.@spawn begin
+            for i in eachindex(c)
+                c[i] += 1.0
+            end
+            nothing
+        end
+        wait(t)
+        return sum(v) + sum(c)
+    end
+    v = [3.0, 4.0]
+    dv1 = [1.0, 0.0]
+    dv2 = [0.0, 1.0]
+    c1 = [1.0, 2.0]
+    dres = Enzyme.autodiff(
+        set_runtime_activity(Forward), f_spawn_const_vec,
+        BatchDuplicated(v, (dv1, dv2)), Const(c1)
+    )[1]
+    @test dres[1] ≈ 1.0
+    @test dres[2] ≈ 1.0
+    @test c1 ≈ [2.0, 3.0]
+
+    c2 = [1.0, 2.0]
+    dv_rev = zeros(2)
+    Enzyme.autodiff(
+        set_runtime_activity(Reverse), f_spawn_const_vec,
+        Active, Duplicated(v, dv_rev), Const(c2)
+    )
+    @test dv_rev ≈ [1.0, 1.0]
+    @test c2 ≈ [2.0, 3.0]
+
+    # Batched reverse mode with Threads.@spawn
+    function f_spawn_rev!(dst, p)
+        t = Threads.@spawn begin
+            for i in eachindex(p)
+                dst[i] = p[i]^2
+            end
+            nothing
+        end
+        wait(t)
+        return nothing
+    end
+    pr = [1.0, 2.0, 3.0]
+    dp1 = zeros(3)
+    dp2 = zeros(3)
+    dst = zeros(3)
+    ddst1 = [1.0, 0.0, 2.0]
+    ddst2 = [0.0, 3.0, -1.0]
+    Enzyme.autodiff(
+        Reverse, f_spawn_rev!, Const,
+        BatchDuplicated(dst, (ddst1, ddst2)), BatchDuplicated(pr, (dp1, dp2))
+    )
+    @test dst ≈ [1.0, 4.0, 9.0]
+    @test dp1 ≈ [2.0, 0.0, 12.0]
+    @test dp2 ≈ [0.0, 12.0, -6.0]
+
+    # Batched reverse mode with mixed-activity closure (BatchMixedDuplicated)
+    function f_spawn_mixed_batch!(dst, a::Float64, p)
+        t = Threads.@spawn begin
+            for i in eachindex(p)
+                dst[i] = a * p[i]^2
+            end
+            nothing
+        end
+        wait(t)
+        return nothing
+    end
+    pm = [1.0, 2.0, 3.0]
+    dpm1 = zeros(3)
+    dpm2 = zeros(3)
+    dstm = zeros(3)
+    ddstm1 = [1.0, 0.0, 2.0]
+    ddstm2 = [0.0, 3.0, -1.0]
+    res_m = Enzyme.autodiff(
+        Reverse, f_spawn_mixed_batch!, Const,
+        BatchDuplicated(dstm, (ddstm1, ddstm2)), Active(2.0), BatchDuplicated(pm, (dpm1, dpm2))
+    )
+    @test dstm ≈ [2.0, 8.0, 18.0]
+    @test res_m[1][2][1] ≈ 19.0
+    @test res_m[1][2][2] ≈ 3.0
+    @test dpm1 ≈ [4.0, 0.0, 24.0]
+    @test dpm2 ≈ [0.0, 24.0, -12.0]
+
+    # Jacobian in batched forward and reverse modes
+    function f_spawn_jac(p)
+        local res = zeros(eltype(p), 2)
+        t1 = Threads.@spawn begin
+            res[1] = p[1]^2 + 3.0 * p[2]
+            nothing
+        end
+        t2 = Threads.@spawn begin
+            res[2] = p[1] * p[2]^2
+            nothing
+        end
+        wait(t1)
+        wait(t2)
+        return res
+    end
+    @test Enzyme.jacobian(set_runtime_activity(Forward), f_spawn_jac, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
+    @test Enzyme.jacobian(set_runtime_activity(Reverse), f_spawn_jac, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
+end
+
+@testset "Runtime Bool argument to threading_run in reverse mode" begin
+    function f_runtime_flag!(out, x, c, flags::Vector{Bool})
+        y = zero(x)
+        for k in eachindex(flags)
+            flag = flags[k]
+            function body(tid)
+                if tid == 1
+                    for i in eachindex(x)
+                        y[i] += c * x[i]^2
+                    end
+                end
+                return nothing
+            end
+            Base.Threads.threading_run(body, flag)
+        end
+        out[1] = sum(y)
+        return nothing
+    end
+
+    x = [1.0, 2.0, 3.0]
+    flags = [true, false]
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        dx = zero(x)
+        autodiff(
+            mode, Const(f_runtime_flag!), Const,
+            Duplicated(zeros(1), [1.0]),
+            Duplicated(copy(x), dx),
+            Const(2.0),
+            Const(flags),
+        )
+        @test dx ≈ 8.0 .* x
+
+        dx2 = zero(x)
+        res = autodiff(
+            mode, Const(f_runtime_flag!), Const,
+            Duplicated(zeros(1), [1.0]),
+            Duplicated(copy(x), dx2),
+            Active(2.0),
+            Const(flags),
+        )[1]
+        @test dx2 ≈ 8.0 .* x
+        @test res[3] ≈ 2 * sum(x .^ 2)
+    end
+end
+
+@testset "Base.sync_end / @sync ($(Threads.nthreads()))" begin
+    function f_sync(x)
+        y = zeros(eltype(x), length(x))
+        @sync begin
+            for i in eachindex(x)
+                Threads.@spawn begin
+                    y[i] = x[i]^2
+                    nothing
+                end
+            end
+        end
+        return sum(y)
+    end
+
+    x = [1.0, 2.0, 3.0, 4.0]
+    @test Enzyme.gradient(Forward, f_sync, x)[1] ≈ 2 .* x
+    @test Enzyme.gradient(Reverse, f_sync, x)[1] ≈ 2 .* x
+    @test Enzyme.gradient(set_runtime_activity(Forward), f_sync, x)[1] ≈ 2 .* x
+    @test Enzyme.gradient(set_runtime_activity(Reverse), f_sync, x)[1] ≈ 2 .* x
+
+    dx_primal = zero(x)
+    _, primal = autodiff(ReverseWithPrimal, f_sync, Active, Duplicated(copy(x), dx_primal))
+    @test primal ≈ sum(abs2, x)
+    @test dx_primal ≈ 2 .* x
+
+    # Batched forward and reverse mode
+    function f_sync!(dst, p)
+        @sync begin
+            for i in eachindex(p)
+                Threads.@spawn begin
+                    dst[i] = p[i]^2
+                    nothing
+                end
+            end
+        end
+        return nothing
+    end
+
+    p = [1.0, 2.0, 3.0]
+    dst = zeros(3)
+    ddst1 = [1.0, 0.0, 2.0]
+    ddst2 = [0.0, 3.0, -1.0]
+    dp1 = zeros(3)
+    dp2 = zeros(3)
+    autodiff(
+        Reverse, f_sync!, Const,
+        BatchDuplicated(dst, (ddst1, ddst2)),
+        BatchDuplicated(p, (dp1, dp2)),
+    )
+    @test dst ≈ [1.0, 4.0, 9.0]
+    @test dp1 ≈ [2.0, 0.0, 12.0]
+    @test dp2 ≈ [0.0, 12.0, -6.0]
+
+    dstf = zeros(3)
+    ddstf1 = zeros(3)
+    ddstf2 = zeros(3)
+    autodiff(
+        Forward, f_sync!, Const,
+        BatchDuplicated(dstf, (ddstf1, ddstf2)),
+        BatchDuplicated(p, ([1.0, 0.0, 2.0], [0.0, 3.0, -1.0])),
+    )
+    @test dstf ≈ [1.0, 4.0, 9.0]
+    @test ddstf1 ≈ [2.0, 0.0, 12.0]
+    @test ddstf2 ≈ [0.0, 12.0, -6.0]
+
+    # Jacobians (batched forward and reverse with and without runtime activity)
+    function f_sync_vec(p)
+        out = zeros(eltype(p), 2)
+        @sync begin
+            Threads.@spawn begin
+                out[1] = p[1]^2 + 3.0 * p[2]
+                nothing
+            end
+            Threads.@spawn begin
+                out[2] = p[1] * p[2]^2
+                nothing
+            end
+        end
+        return out
+    end
+    @test Enzyme.jacobian(Forward, f_sync_vec, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
+    @test Enzyme.jacobian(Reverse, f_sync_vec, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
+    @test Enzyme.jacobian(set_runtime_activity(Forward), f_sync_vec, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
+    @test Enzyme.jacobian(set_runtime_activity(Reverse), f_sync_vec, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
+
+    # Mixed active and constant tasks in the same @sync
+    function f_sync_mixed(x, logvec)
+        y = zeros(eltype(x), length(x))
+        @sync begin
+            Threads.@spawn begin
+                logvec[1] += 1
+                nothing
+            end
+            for i in eachindex(x)
+                Threads.@spawn begin
+                    y[i] = x[i]^3
+                    nothing
+                end
+            end
+        end
+        return sum(y)
+    end
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        logvec = [0]
+        dx = zeros(3)
+        autodiff(mode, f_sync_mixed, Active, Duplicated([1.0, 2.0, 3.0], dx), Const(logvec))
+        @test dx ≈ [3.0, 12.0, 27.0]
+        @test logvec == [1]
+    end
+
+    # All-constant @sync (Const channel)
+    function f_sync_const(x, logvec)
+        @sync begin
+            Threads.@spawn begin
+                logvec[1] += 1
+                nothing
+            end
+        end
+        return sum(abs2, x)
+    end
+    for mode in (Forward, Reverse)
+        logvec = [0]
+        if mode === Forward
+            @test autodiff(Forward, f_sync_const, Duplicated([1.0, 2.0, 3.0], [1.0, 1.0, 1.0]), Const(logvec))[1] ≈ 12.0
+        else
+            dx = zeros(3)
+            autodiff(Reverse, f_sync_const, Active, Duplicated([1.0, 2.0, 3.0], dx), Const(logvec))
+            @test dx ≈ [2.0, 4.0, 6.0]
+        end
+        @test logvec == [1]
+    end
+
+    # @sync with @async (sticky tasks)
+    function f_sync_async(x)
+        y = zeros(eltype(x), length(x))
+        @sync begin
+            for i in eachindex(x)
+                @async begin
+                    y[i] = x[i]^2
+                    nothing
+                end
+            end
+        end
+        return sum(y)
+    end
+    @test Enzyme.gradient(Forward, f_sync_async, x)[1] ≈ 2 .* x
+    @test Enzyme.gradient(Reverse, f_sync_async, x)[1] ≈ 2 .* x
+
+    # Nested @sync inside Threads.@spawn
+    function f_nested_sync(x)
+        y = zeros(eltype(x), length(x))
+        @sync begin
+            Threads.@spawn begin
+                @sync begin
+                    for i in eachindex(x)
+                        Threads.@spawn begin
+                            y[i] = x[i]^2
+                            nothing
+                        end
+                    end
+                end
+                nothing
+            end
+        end
+        return sum(y)
+    end
+    @test Enzyme.gradient(Forward, f_nested_sync, x)[1] ≈ 2 .* x
+    @test Enzyme.gradient(Reverse, f_nested_sync, x)[1] ≈ 2 .* x
+
+    # Dead-branch @sync
+    function f_dead_sync(x, do_sync::Bool)
+        y = zeros(eltype(x), length(x))
+        if do_sync
+            @sync begin
+                for i in eachindex(x)
+                    Threads.@spawn begin
+                        y[i] = x[i]^2
+                        nothing
+                    end
+                end
+            end
+        else
+            for i in eachindex(x)
+                y[i] = x[i]^2
+            end
+        end
+        return sum(y)
+    end
+    for flag in (false, true)
+        dx = zero(x)
+        autodiff(Reverse, f_dead_sync, Active, Duplicated(copy(x), dx), Const(flag))
+        @test dx ≈ 2 .* x
+    end
+
+    # Exception propagation inside @sync
+    function f_sync_throw(x)
+        @sync begin
+            Threads.@spawn begin
+                if x[1] < 0
+                    error("boom")
+                end
+                nothing
+            end
+        end
+        return sum(abs2, x)
+    end
+    @test_throws CompositeException Enzyme.gradient(Forward, f_sync_throw, [-1.0, 2.0])
+    @test_throws CompositeException Enzyme.gradient(Reverse, f_sync_throw, [-1.0, 2.0])
+
+    # Runtime-inactive channel (dc === c) and non-Task waitables
+    function f_sync_chan(c, x)
+        Base.sync_end(c)
+        return x^2
+    end
+    for mode in (set_runtime_activity(Forward), set_runtime_activity(Reverse))
+        c_rt = Channel(Inf)
+        put!(c_rt, Threads.@spawn nothing)
+        if mode isa ForwardMode
+            @test autodiff(mode, f_sync_chan, Duplicated(c_rt, c_rt), Duplicated(3.0, 1.0))[1] ≈ 6.0
+        else
+            @test autodiff(mode, f_sync_chan, Active, Duplicated(c_rt, c_rt), Active(3.0))[1][2] ≈ 6.0
+        end
+        @test !isopen(c_rt)
+    end
+
+    c_ev = Channel(Inf)
+    dc_ev = Channel(Inf)
+    ev = Base.Event()
+    notify(ev)
+    put!(c_ev, ev)
+    put!(dc_ev, ev)
+    @test autodiff(Reverse, f_sync_chan, Active, Duplicated(c_ev, dc_ev), Active(3.0))[1][2] ≈ 6.0
+    @test !isopen(c_ev)
+end
+
+@testset "Threads.@threads loop body of unknown type ($(Threads.nthreads()))" begin
+    # The loop body is a closure. `x` is assigned after it is captured, so it is boxed, and
+    # the type of `eachindex(x)`, which the body captures too, is not inferred. The body is
+    # then made at runtime, and its type is not known where `threading_run` is called.
+    # Since JuliaLang/julia#63184 that call is a direct one, which has a rule of its own.
+    # On earlier versions of Julia it is a dynamic dispatch like any other.
+    function boxed_threads_sum(x, a, flag::Bool)
+        y = zeros(length(x))
+        Threads.@threads for i in eachindex(x)
+            y[i] = a * x[i]^2
+        end
+        if flag
+            x = copy(x)
+        end
+        return sum(y)
+    end
+
+    function boxed_static_threads_sum(x, flag::Bool)
+        y = zeros(length(x))
+        Threads.@threads :static for i in eachindex(x)
+            y[i] = x[i]^3
+        end
+        if flag
+            x = copy(x)
+        end
+        return sum(y)
+    end
+
+    function boxed_threads!(y, x, flag::Bool)
+        Threads.@threads for i in eachindex(x)
+            y[i] = x[i]^2
+        end
+        if flag
+            x = copy(x)
+        end
+        return nothing
+    end
+
+    # One of two loop bodies. Their types are known, but not which of them is run.
+    function square_or_double!(y, x, square::Bool, static::Bool)
+        body::Any = if square
+            tid -> begin
+                if tid == 1
+                    for i in eachindex(x)
+                        y[i] = x[i]^2
+                    end
+                end
+                return nothing
+            end
+        else
+            tid -> begin
+                if tid == 1
+                    for i in eachindex(x)
+                        y[i] = 2 * x[i]
+                    end
+                end
+                return nothing
+            end
+        end
+        Base.Threads.threading_run(body, static)
+        return nothing
+    end
+
+    x = [1.0, 2.0, 3.0, 4.0]
+    for rta in (false, true)
+        # The body has an active scalar and a duplicated array.
+        dx = zero(x)
+        res = autodiff(set_runtime_activity(Reverse, rta), boxed_threads_sum, Active, Duplicated(copy(x), dx), Active(3.0), Const(false))[1]
+        @test dx ≈ 6 .* x
+        @test res[2] ≈ sum(abs2, x)
+
+        dx = zero(x)
+        _, val = autodiff(set_runtime_activity(ReverseWithPrimal, rta), boxed_threads_sum, Active, Duplicated(copy(x), dx), Const(3.0), Const(false))
+        @test val ≈ 3 * sum(abs2, x)
+        @test dx ≈ 6 .* x
+
+        res = autodiff(set_runtime_activity(Forward, rta), boxed_threads_sum, Duplicated, Duplicated(copy(x), ones(4)), Duplicated(3.0, 1.0), Const(false))[1]
+        @test res ≈ sum(6 .* x) + sum(abs2, x)
+
+        d1 = [1.0, 0.0, 0.0, 0.0]
+        d2 = [0.0, 1.0, 2.0, 3.0]
+        res = autodiff(set_runtime_activity(Forward, rta), boxed_threads_sum, BatchDuplicated, BatchDuplicated(copy(x), (d1, d2)), Const(3.0), Const(false))[1]
+        @test res[1] ≈ 6 * x[1]
+        @test res[2] ≈ sum(6 .* x .* d2)
+
+        dx = zero(x)
+        autodiff(set_runtime_activity(Reverse, rta), boxed_static_threads_sum, Active, Duplicated(copy(x), dx), Const(false))
+        @test dx ≈ 3 .* x .^ 2
+        res = autodiff(set_runtime_activity(Forward, rta), boxed_static_threads_sum, Duplicated, Duplicated(copy(x), ones(4)), Const(false))[1]
+        @test res ≈ sum(3 .* x .^ 2)
+
+        # Batched reverse mode, where the schedule is only known at runtime too.
+        for square in (false, true), static in (false, true)
+            y = zeros(4)
+            dy1, dy2 = [1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]
+            dx1, dx2 = zeros(4), zeros(4)
+            autodiff(
+                set_runtime_activity(Reverse, rta), square_or_double!, Const,
+                BatchDuplicated(y, (dy1, dy2)), BatchDuplicated(copy(x), (dx1, dx2)), Const(square), Const(static),
+            )
+            dydx = square ? 2 .* x : fill(2.0, 4)
+            @test y ≈ (square ? x .^ 2 : 2 .* x)
+            @test dx1 ≈ dydx .* [1.0, 2.0, 3.0, 4.0]
+            @test dx2 ≈ dydx .* [4.0, 3.0, 2.0, 1.0]
+        end
+    end
+
+    # Batched reverse mode over the loop itself fails in the rule of `jl_new_structv`, which
+    # makes the body.
+    @test_broken begin
+        dx1, dx2 = zeros(4), zeros(4)
+        autodiff(
+            Reverse, boxed_threads!, Const,
+            BatchDuplicated(zeros(4), ([1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0])), BatchDuplicated(copy(x), (dx1, dx2)), Const(false),
+        )
+        dx1 ≈ 2 .* x .* [1.0, 2.0, 3.0, 4.0] && dx2 ≈ 2 .* x .* [4.0, 3.0, 2.0, 1.0]
+    end
+
+    # Split reverse mode
+    fwd, rev = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(boxed_threads_sum)}, Active{Float64}, Duplicated{Vector{Float64}}, Const{Float64}, Const{Bool})
+    dx = zero(x)
+    args = (Const(boxed_threads_sum), Duplicated(copy(x), dx), Const(3.0), Const(false))
+    tape, primal, _ = fwd(args...)
+    @test primal ≈ 3 * sum(abs2, x)
+    rev(args..., 1.0, tape)
+    @test dx ≈ 6 .* x
+
+    # With runtime activity, an argument that is its own shadow is constant.
+    x_same = copy(x)
+    @test autodiff(set_runtime_activity(Forward), boxed_threads_sum, Duplicated, Duplicated(x_same, x_same), Const(3.0), Const(false))[1] == 0.0
+    @test autodiff(set_runtime_activity(Reverse), boxed_threads_sum, Active, Duplicated(x_same, x_same), Const(3.0), Const(false))[1] == (nothing, nothing, nothing)
+    @test x_same == x
+    @test autodiff(set_runtime_activity(Forward), boxed_threads_sum, Const, Const(copy(x)), Const(3.0), Const(false)) === ()
+    @test autodiff(set_runtime_activity(Reverse), boxed_threads_sum, Const, Const(copy(x)), Const(3.0), Const(false)) === ((nothing, nothing, nothing),)
+
+    # Only a body of unknown type is dispatched on, and only where `threading_run` does not
+    # specialize on it.
+    function typed_threads!(y, x)
+        Threads.@threads for i in eachindex(x)
+            y[i] = x[i]^2
+        end
+        return nothing
+    end
+    function dispatches_on_body(f, TT, mode)
+        ir = sprint() do io
+            Enzyme.Compiler.enzyme_code_llvm(io, f, Const, TT; mode, dump_module = true)
+        end
+        return occursin("typed_threading_run", ir)
+    end
+    unspecialized = only(methods(Base.Threads.threading_run)).nospecialize != 0
+    TT = Tuple{Duplicated{Vector{Float64}}, Duplicated{Vector{Float64}}}
+    for mode in (Enzyme.API.DEM_ForwardMode, Enzyme.API.DEM_ReverseModeCombined)
+        @test !dispatches_on_body(typed_threads!, TT, mode)
+        @test dispatches_on_body(boxed_threads!, Tuple{TT.parameters..., Const{Bool}}, mode) == unspecialized
+    end
 end

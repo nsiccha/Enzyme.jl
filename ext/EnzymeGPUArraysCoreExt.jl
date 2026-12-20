@@ -36,7 +36,7 @@ end
     end
 end
 
-@inline function onehot(x::AbstractArray, start::Int, endl::Int)
+@inline function Enzyme.onehot(x::AbstractGPUArray, start::Int, endl::Int)
     # Enzyme.onehot_internal(Enzyme.zerosetfn, x, start-1, endl-start+1)
     return ntuple(Val(endl - start + 1)) do i
         Base.@_inline_meta
@@ -44,6 +44,21 @@ end
         @allowscalar @inbounds res[i + start - 1] = 1
         return res
     end
+end
+
+@inline function Enzyme.tupstack(
+        data::Tuple{AbstractGPUArray{T}, Vararg{AbstractGPUArray{T}}},
+        outshape::Tuple{Vararg{Int}},
+        inshape::Tuple{Vararg{Int}},
+    ) where {T}
+    num = prod(outshape; init = 1)
+    res = similar(first(data), T, (outshape..., inshape...))
+    off = 1
+    for val in data
+        copyto!(res, off, val, 1, num)
+        off += num
+    end
+    return res
 end
 
 #=

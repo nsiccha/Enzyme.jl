@@ -65,7 +65,7 @@ const SHARED_CALLEES_KEY_IGNORED_PRIMALS = Ref(false)
 # `false` in the task's storage around a compilation in `thunk`'s generator
 # (`compile_without_waiting`) and one for reflection (`compile_unshared`). Not a scoped value:
 # binding one asks the task's logger for
-# its level on Julia 1.10, in the generator's world (see `logger_in_world`).
+# its level on Julia 1.10, in the generator's world, where it may have no methods.
 const SHARE_CALLEES_KEY = :enzyme_share_callee_derivatives
 
 share_callees_here()::Bool = get(task_local_storage(), SHARE_CALLEES_KEY, true)::Bool
@@ -220,6 +220,7 @@ struct SharedCalleeDerivative
     existed::NTuple{3, Bool}
     uses_arena::Bool
     edges::Vector{Any}
+    activity_deps::Vector{Any}
     by_threads::Bool
     findings::Any
     relied::Bool
@@ -719,6 +720,7 @@ function import_shared_callee!(fn::LLVM.Function, entry::SharedCalleeDerivative,
         return nothing
     end
     append!(enzyme_ctx.edges, entry.edges)
+    push!(enzyme_ctx.activity_deps, entry.activity_deps)
     enzyme_ctx.by_threads |= entry.by_threads
     # The derivative is right only for calls whose `Const` arguments share no memory with the
     # others (its key says this module carries `enzyme_const_args_disjoint`): `_link` then
@@ -1028,7 +1030,7 @@ function take_defined_shared_callee!(gradient::String)::Union{Nothing, DefinedSh
 end
 
 # Publish the derivative `defined`, whose functions the JIT just compiled with `mod`.
-function publish_defined_shared_callee!(mod::LLVM.Module, jd, defined::DefinedSharedCallee, world::UInt, validity::Union{Nothing, Core.CodeInstance}, edges::Vector{Any}, findings)::Nothing
+function publish_defined_shared_callee!(mod::LLVM.Module, jd, defined::DefinedSharedCallee, world::UInt, validity::Union{Nothing, Core.CodeInstance}, edges::Vector{Any}, activity_deps::Vector{Any}, findings)::Nothing
     use = defined.use
     functions = LLVM.functions(mod)
     haskey(functions, use.gradient) && (use.augmented == "" || haskey(functions, use.augmented)) ||
@@ -1043,7 +1045,7 @@ function publish_defined_shared_callee!(mod::LLVM.Module, jd, defined::DefinedSh
     declarations = shared_callee_declarations(mod, names)
     entry = SharedCalleeDerivative(
         use.key, world, validity, "", use.augmented, use.gradient, declarations, use.returns,
-        use.existed, use.uses_arena, edges, defined.enzyme_ctx.by_threads, findings,
+        use.existed, use.uses_arena, edges, activity_deps, defined.enzyme_ctx.by_threads, findings,
         haskey(LLVM.flags(mod), "enzyme_const_origin_relied"),
     )
     lock(SHARED_CALLEE_LOCK)
@@ -1089,10 +1091,11 @@ function publish_defined_shared_callees!(mod::LLVM.Module, jd, world::UInt)::Not
             add_edge!(edges, d.use.key.mi)
         end
         append!(edges, defined[1].enzyme_ctx.edges)
-        validity = track_validity(edges)
+        activity_deps = flatten_activity_deps(defined[1].enzyme_ctx.activity_deps)
+        validity = track_validity(edges, activity_deps, world)
         for (d, theirs) in zip(defined, findings)
             try
-                publish_defined_shared_callee!(mod, jd, d, world, validity, edges, theirs)
+                publish_defined_shared_callee!(mod, jd, d, world, validity, edges, activity_deps, theirs)
             catch err
                 err isa SharedCalleeDeclined || rethrow()
                 note_shared_callee_declined!(err.reason)
@@ -1115,7 +1118,7 @@ function declined_shared_callee(key::SharedCalleeKey, world::UInt, reason::Strin
     validity = track_validity(edges)
     return SharedCalleeDerivative(
         key, world, validity, reason, "", "", UInt8[], (0, 0, 0), (false, false, false),
-        false, edges, false, nothing, false,
+        false, edges, Any[], false, nothing, false,
     )
 end
 

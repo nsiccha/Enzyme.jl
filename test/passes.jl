@@ -759,6 +759,50 @@ end
 end
 
 
+# The byte offset of a GEP can be negative. Julia 1.14 emits `getelementptr i8, ptr %p, i64 -8`
+# for the next element of an iteration. An `add nuw` of such an offset is poison.
+@testset "nodecayed_phis! negative GEP offset has no nuw flag" begin
+    ir = LLVM.Context(; opaque_pointers = true) do ctx
+        mod = parse(
+            LLVM.Module, """
+            source_filename = "start"
+            target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+            target triple = "x86_64-linux-gnu"
+
+            define double @kernel_neg(ptr addrspace(10) %a, i64 %n) #0 {
+            top:
+              %c = addrspacecast ptr addrspace(10) %a to ptr addrspace(11)
+              %first = getelementptr inbounds i8, ptr addrspace(11) %c, i64 64
+              br label %loop
+
+            loop:
+              %i = phi i64 [ 0, %top ], [ %inext, %loop ]
+              %p = phi ptr addrspace(11) [ %first, %top ], [ %prev, %loop ]
+              %s = phi double [ 0.0, %top ], [ %snext, %loop ]
+              %v = load double, ptr addrspace(11) %p, align 8
+              %snext = fadd double %s, %v
+              %prev = getelementptr i8, ptr addrspace(11) %p, i64 -8
+              %inext = add i64 %i, 1
+              %done = icmp eq i64 %inext, %n
+              br i1 %done, label %exit, label %loop
+
+            exit:
+              ret double %snext
+            }
+
+            attributes #0 = { "enzymejl_world"="1" }
+            """
+        )
+
+        Enzyme.Compiler.nodecayed_phis!(mod)
+        string(mod)
+    end
+    @test occursin("nodecayedoff.p = phi i64", ir)
+    @test occursin(", -8", ir)
+    @test !occursin("add nuw", ir)
+end
+
+
 # --- fix_decayaddr! -----------------------------------------------------------
 
 struct DecayBig
@@ -2233,4 +2277,68 @@ end
             @test haskey(kept.metadata, kind)
         end
     end
+end
+
+@testset "memcpy to load/store keeps operand alignment" begin
+    # The full-size memcpy into the stack slot becomes a load and a store. They
+    # must use the memcpy's operand alignment, not the ABI alignment of the
+    # slot's type (8 for double), which the source does not guarantee.
+    @test @filecheck begin
+        @check_label "@f"
+        @check_not "llvm.memcpy"
+        @check "load { double, double }"
+        @check_same "align 1"
+        @check "store { double, double }"
+        @check_same "align 4"
+        LLVM.Context() do ctx
+            mod = parse(
+                LLVM.Module, """
+                source_filename = "start"
+                target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+                target triple = "x86_64-linux-gnu"
+
+                declare void @llvm.memcpy.p0i8.p0i8.i64(i8* noalias nocapture writeonly, i8* noalias nocapture readonly, i64, i1 immarg)
+
+                define double @f(i8* %src) {
+                top:
+                  %slot = alloca { double, double }, align 16
+                  %dst = bitcast { double, double }* %slot to i8*
+                  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 4 %dst, i8* align 1 %src, i64 16, i1 false)
+                  %p = bitcast { double, double }* %slot to double*
+                  %v = load double, double* %p, align 8
+                  ret double %v
+                }
+                """
+            )
+            Enzyme.Compiler.memcpy_alloca_to_loadstore(
+                mod,
+                Base.get_world_counter(),
+                Enzyme.Compiler.EnzymeContext(Base.get_world_counter()),
+            )
+            string(mod)
+        end
+    end
+end
+
+@testset "emit_error on a SPIR-V target" begin
+    # A device module has no Julia runtime: the error must go through GPUCompiler's
+    # `gpu_report_exception`, not `jl_throw`. The data layout puts the message string in
+    # addrspace(1).
+    ir = LLVM.Context() do ctx
+        mod = LLVM.Module("spirv")
+        mod.triple = "spirv64-unknown-unknown"
+        mod.datalayout = "e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-G1"
+        f = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType()))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f, "entry")))
+            Enzyme.Compiler.emit_error(B, nothing, "boom")
+            LLVM.unreachable!(B)
+        end
+        LLVM.verify(mod)
+        string(mod)
+    end
+    @test occursin("call void @gpu_report_exception(", ir)
+    @test occursin("call void @gpu_signal_exception()", ir)
+    @test !occursin("jl_throw", ir)
+    @test !occursin("julia.gc_alloc_obj", ir)
 end

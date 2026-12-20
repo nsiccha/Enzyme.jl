@@ -318,6 +318,55 @@ function EnzymeRules.reverse(
     return (nothing, nothing)
 end
 
+# The shadow of `x` in batch lane `i`, or `nothing` if `x` is inactive there: it is `Const`, or
+# runtime activity is on and its shadow is the primal itself.
+@inline function _active_shadow(config, x::Annotation, i)
+    x isa Const && return nothing
+    dx = EnzymeRules.width(config) == 1 ? x.dval : x.dval[i]
+    return EnzymeRules.runtime_activity(config) && dx === x.val ? nothing : dx
+end
+
+# y = inv(A) B
+# dy = inv(A) [ dB - dA y ]
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
+        func::Const{typeof(\)},
+        ::Type{RT},
+        A::Annotation{<:Matrix},
+        B::Annotation{<:VecOrMat},
+    ) where {RT}
+    if !EnzymeRules.needs_shadow(config)
+        return EnzymeRules.needs_primal(config) ? func.val(A.val, B.val) : nothing
+    end
+
+    fact = compute_lu_cache(A.val, B.val)
+    y = (fact \ B.val)::eltype(RT)
+    square = size(A.val, 1) == size(A.val, 2)
+
+    dys = ntuple(Val(EnzymeRules.width(config))) do i
+        Base.@_inline_meta
+        dA = _active_shadow(config, A, i)
+        dB = _active_shadow(config, B, i)
+        dA === nothing && dB === nothing && return zero(y)
+        # For a non-square A, y is a least-squares or minimum-norm solution. It is still linear
+        # in B, but its derivative with respect to A is not the one above.
+        if dA !== nothing && !square
+            throw(ArgumentError("forward mode of `A \\ B` is not implemented for an active non-square `A`"))
+        end
+        # dB - dA y, in the element type of y
+        rhs = similar(y, size(B.val))
+        dB === nothing ? fill!(rhs, 0) : copyto!(rhs, dB)
+        dA === nothing || mul!(rhs, dA, y, -1, 1)
+        return (square ? _trisolve!(fact, rhs) : fact \ rhs)::typeof(y)
+    end
+
+    if EnzymeRules.needs_primal(config)
+        return EnzymeRules.width(config) == 1 ? Duplicated(y, dys[1]) : BatchDuplicated(y, dys)
+    else
+        return EnzymeRules.width(config) == 1 ? dys[1] : dys
+    end
+end
+
 const EnzymeTriangulars = Union{
     UpperTriangular{<:Complex},
     LowerTriangular{<:Complex},
@@ -333,21 +382,26 @@ function EnzymeRules.augmented_primal(
         A::Annotation{AT},
         B::Annotation{BT},
     ) where {RT, YT <: Array, AT <: EnzymeTriangulars, BT <: Array}
-    cache_Y = EnzymeRules.overwritten(config)[1] ? copy(Y.val) : Y.val
-    cache_A = EnzymeRules.overwritten(config)[2] ? copy(A.val) : A.val
-    cache_A = compute_lu_cache(cache_A, B.val)
-    cache_B = EnzymeRules.overwritten(config)[3] ? copy(B.val) : nothing
+    # EnzymeRules.overwritten(config)[3] only tracks the top-level wrapper
+    # reference, not mutations to A.val.data (see Enzyme.jl#3955), so copy A.val
+    # whenever Y is active.
+    cache_A = !(Y isa Const) ? copy(A.val) : A.val
     primal = EnzymeRules.needs_primal(config) ? Y.val : nothing
     shadow = EnzymeRules.needs_shadow(config) ? Y.dval : nothing
     func.val(Y.val, A.val, B.val)
+    cache_Y = if !(Y isa Const) && !(A isa Const) && EnzymeRules.overwritten(config)[2]
+        copy(Y.val)
+    else
+        Y.val
+    end
     return EnzymeRules.AugmentedReturn{
         EnzymeRules.primal_type(config, RT),
         EnzymeRules.shadow_type(config, RT),
-        Tuple{typeof(cache_Y), typeof(cache_A), typeof(cache_B)},
+        Tuple{typeof(cache_Y), typeof(cache_A)},
     }(
         primal,
         shadow,
-        (cache_Y, cache_A, cache_B),
+        (cache_Y, cache_A),
     )
 end
 
@@ -361,17 +415,24 @@ function EnzymeRules.reverse(
         B::Annotation{BT},
     ) where {YT <: Array, RT, AT <: EnzymeTriangulars, BT <: Array}
     if !isa(Y, Const)
-        (cache_Yout, cache_A, cache_B) = cache
-        for b in 1:EnzymeRules.width(config)
-            dY = EnzymeRules.width(config) == 1 ? Y.dval : Y.dval[b]
+        (cache_Yout, cache_A) = cache
+        rta = EnzymeRules.runtime_activity(config)
+        N = EnzymeRules.width(config)
+        for b in 1:N
+            dY = N == 1 ? Y.dval : Y.dval[b]
+            rta && dY === Y.val && continue
             z = _trisolve(adjoint(cache_A), dY)
             if !isa(B, Const)
-                dB = EnzymeRules.width(config) == 1 ? B.dval : B.dval[b]
-                dB .+= z
+                dB = N == 1 ? B.dval : B.dval[b]
+                if !(rta && dB === B.val)
+                    dB .+= z
+                end
             end
             if !isa(A, Const)
-                dA = EnzymeRules.width(config) == 1 ? A.dval : A.dval[b]
-                dA.data .-= _zero_unused_elements!(z * adjoint(cache_Yout), A.val)
+                dA = N == 1 ? A.dval : A.dval[b]
+                if !(rta && dA === A.val)
+                    dA.data .-= _zero_unused_elements!(z * adjoint(cache_Yout), cache_A)
+                end
             end
             dY .= zero(eltype(dY))
         end
@@ -414,14 +475,16 @@ function _chol_trisolve!(C::Cholesky, ::Val{:U}, B)
     return C.uplo == 'U' ? _trisolve!(UpperTriangular(C.factors), B) :
         _trisolve!(UpperTriangular(C.factors'), B)
 end
-function _chol_trimul_sub!(dB, C::Cholesky, ::Val{:L}, B, tmp)
-    return C.uplo == 'L' ? _trimul_sub!(dB, LowerTriangular(C.factors), B, tmp) :
-        _trimul_sub!(dB, LowerTriangular(C.factors'), B, tmp)
+function _chol_trimul_sub!(dB, uplo::Char, factors, ::Val{:L}, B, tmp)
+    return uplo == 'L' ? _trimul_sub!(dB, LowerTriangular(factors), B, tmp) :
+        _trimul_sub!(dB, LowerTriangular(factors'), B, tmp)
 end
-function _chol_trimul_sub!(dB, C::Cholesky, ::Val{:U}, B, tmp)
-    return C.uplo == 'U' ? _trimul_sub!(dB, UpperTriangular(C.factors), B, tmp) :
-        _trimul_sub!(dB, UpperTriangular(C.factors'), B, tmp)
+function _chol_trimul_sub!(dB, uplo::Char, factors, ::Val{:U}, B, tmp)
+    return uplo == 'U' ? _trimul_sub!(dB, UpperTriangular(factors), B, tmp) :
+        _trimul_sub!(dB, UpperTriangular(factors'), B, tmp)
 end
+_chol_trimul_sub!(dB, C::Cholesky, v::Union{Val{:L}, Val{:U}}, B, tmp) =
+    _chol_trimul_sub!(dB, C.uplo, C.factors, v, B, tmp)
 
 # y = inv(A) B
 # dY = inv(A) [ dB - dA y ]
@@ -431,7 +494,7 @@ end
 function EnzymeRules.forward(
         config::EnzymeRules.FwdConfig,
         func::Const{typeof(ldiv!)},
-        RT::Type{<:Union{Const, Duplicated, BatchDuplicated}},
+        RT::Type{<:Union{Const, Duplicated, DuplicatedNoNeed, BatchDuplicated, BatchDuplicatedNoNeed}},
         fact::Annotation{<:Cholesky},
         B::Annotation{<:AbstractVecOrMat};
         kwargs...,
@@ -445,29 +508,44 @@ function EnzymeRules.forward(
         end
     else
         N = EnzymeRules.width(config)
+        rta = EnzymeRules.runtime_activity(config)
         retval = B.val
+        uplo = fact.val.uplo
 
         # Scratch for the products with the factors' shadows, shared by all lanes
-        tmp = fact isa Const ? nothing : similar(B.val)
+        fact_inactive = fact isa Const || (
+            rta && (
+                N == 1 ? (fact.dval === fact.val || fact.dval.factors === fact.val.factors) :
+                    all(df -> df === fact.val || df.factors === fact.val.factors, fact.dval)
+            )
+        )
+        tmp = fact_inactive ? nothing : similar(B.val)
 
         _chol_trisolve!(fact.val, Val(:L), B.val)
         ntuple(Val(N)) do b
             Base.@_inline_meta
             dB = N == 1 ? B.dval : B.dval[b]
+            rta && dB === B.val && return nothing
             if !(fact isa Const)
                 dfact = N == 1 ? fact.dval : fact.dval[b]
-                _chol_trimul_sub!(dB, dfact, Val(:L), B.val, tmp)
+                if !(rta && (dfact === fact.val || dfact.factors === fact.val.factors))
+                    _chol_trimul_sub!(dB, uplo, dfact.factors, Val(:L), B.val, tmp)
+                end
             end
             _chol_trisolve!(fact.val, Val(:L), dB)
+            return nothing
         end
 
         _chol_trisolve!(fact.val, Val(:U), B.val)
         dretvals = ntuple(Val(N)) do b
             Base.@_inline_meta
             dB = N == 1 ? B.dval : B.dval[b]
+            rta && dB === B.val && return dB
             if !(fact isa Const)
                 dfact = N == 1 ? fact.dval : fact.dval[b]
-                _chol_trimul_sub!(dB, dfact, Val(:U), B.val, tmp)
+                if !(rta && (dfact === fact.val || dfact.factors === fact.val.factors))
+                    _chol_trimul_sub!(dB, uplo, dfact.factors, Val(:U), B.val, tmp)
+                end
             end
             _chol_trisolve!(fact.val, Val(:U), dB)
             return dB

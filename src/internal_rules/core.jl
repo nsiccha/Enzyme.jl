@@ -1023,3 +1023,88 @@ function EnzymeRules.reverse(
     end
     return (nothing,)
 end
+
+# Base.sync_end
+#
+# In forward mode, `newtask_fwd` runs the primal and all shadow lanes in a single task, the one
+# in `c.val`, so running `Base.sync_end(c.val)` suffices. The shadow tasks in the shadow
+# channel(s) only hold the tangents of the results.
+#
+# In reverse mode, `newtask_augfwd` makes a primal task and a shadow whose task runs the reverse
+# pass (with several lanes, that of the first lane, see `Compiler.LaneTask`), which `put!` pushes
+# into the shadow channel(s). Running `Base.sync_end(c.val)` in the augmented primal drains
+# `c.val` while leaving each shadow channel's `data` buffer intact (so preceding `put!`/`push!`
+# reverse passes such as `jl_array_grow_end_rev` on Julia 1.10 also see the expected length).
+#
+# `sync_end` waits for every task, so its rule does what the rule of `wait` does for each of
+# them: the augmented primal counts the wait, and the reverse pass starts the reverse pass of
+# the task if this wait is the last one to be reversed (`Compiler.last_wait!`).
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
+        ::Const{typeof(Base.sync_end)},
+        ::Type{<:Const},
+        c::Annotation{Channel{Any}},
+    )
+    Base.sync_end(c.val)
+    return nothing
+end
+
+# The shadow channel that holds the tasks of the reverse passes: the first lane's that is not
+# the channel itself, which is how runtime activity marks an inactive one. The tasks of the
+# other lanes stand for the same reverse passes.
+synced_shadow(config, ::Const{Channel{Any}}) = nothing
+function synced_shadow(config, c::Annotation{Channel{Any}})
+    if EnzymeRules.width(config) == 1
+        return EnzymeRules.runtime_activity(config) && c.dval === c.val ? nothing : c.dval
+    end
+    for dc in c.dval
+        EnzymeRules.runtime_activity(config) && dc === c.val && continue
+        return dc
+    end
+    return nothing
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig,
+        ::Const{typeof(Base.sync_end)},
+        ::Type{<:Const},
+        c::Annotation{Channel{Any}},
+    )
+    Base.sync_end(c.val)
+    dc = synced_shadow(config, c)
+    if dc !== nothing
+        for i in eachindex(dc.data)
+            task = dc.data[i]
+            task isa Task && Enzyme.Compiler.runtime_wait_aug(task)
+        end
+    end
+    return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        ::Const{typeof(Base.sync_end)},
+        ::Type{<:Const},
+        ::Nothing,
+        c::Const{Channel{Any}},
+    )
+    return (nothing,)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        ::Const{typeof(Base.sync_end)},
+        ::Type{<:Const},
+        ::Nothing,
+        c::Annotation{Channel{Any}},
+    )
+    dc = synced_shadow(config, c)
+    if dc !== nothing
+        for i in length(dc.data):-1:1
+            task = dc.data[i]
+            task isa Task && Enzyme.Compiler.runtime_wait_rev(task)
+        end
+    end
+    return (nothing,)
+end

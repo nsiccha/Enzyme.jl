@@ -235,6 +235,9 @@ mutable struct EnzymeContext
     # Zero-filled `Memory` shadows shared between a split `MemoryRef`'s `mem` and `ptr_or_offset`
     # PHIs/selects on Julia 1.11+ (see `src/errors.jl`).
     fresh_memory_shadows::Dict{Any, Any}
+    # The `deps` of the activity results the compilation used, one vector per result; see
+    # `Compiler.active_reg` and `Compiler.activity_deps`.
+    activity_deps::Base.IdSet{Any}
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -260,6 +263,7 @@ mutable struct EnzymeContext
         0,
         nothing,
         Dict{Any, Any}(),
+        Base.IdSet{Any}(),
     )
 end
 
@@ -843,7 +847,7 @@ end
         ::Type{RT},
         args::Vararg{Annotation, Nargs},
     ) where {F, RT <: Annotation, CMode <: Mode, Nargs}
-    return splatcall(autodiff, (EnzymeCore.set_err_if_func_written(mode), Const(f), RT), args)
+    return splatcall(autodiff, (EnzymeCore.set_err_if_func_written(mode), Const(f)), RT, args)
 end
 
 """
@@ -863,7 +867,7 @@ Like [`autodiff`](@ref) but will try to guess the activity of the return value.
         tt,
     )
     A = guess_activity(rt, mode)
-    return splatcall(autodiff, (mode, f, A), args)
+    return splatcall(autodiff, (mode, f), A, args)
 end
 
 """
@@ -1358,7 +1362,7 @@ end
         ::Type{A},
         args::Vararg{Annotation, Nargs},
     ) where {A <: Annotation, Nargs, MMode <: Mode}
-    return splatcall(autodiff, (m, f, A), args)
+    return splatcall(autodiff, (m, f), A, args)
 end
 @inline function autodiff(
         f::Function,

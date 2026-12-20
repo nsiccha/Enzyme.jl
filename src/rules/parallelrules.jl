@@ -280,23 +280,27 @@ end
 # result from the shadow of the task. The body's derivative puts it there (`shadow`) before
 # the task it runs in finishes. A result that holds no derivative is its own shadow.
 # `claimed` says whether the task or its shadow has started (`claim!`).
-struct ForwardTask{ThunkTy, FT, S, Rederived}
+#
+# A batched derivative (`width` > 1) makes one task for all lanes, and a shadow of the task for
+# each lane, as every lane has a shadow of the result of its own. `shadow` is then the tuple of
+# them.
+struct ForwardTask{ThunkTy, FT, ShadowT <: Union{Task, Tuple{Vararg{Task}}}, S, Rederived}
     thunk::ThunkTy
     ft::FT
-    shadow::Task
+    shadow::ShadowT
     claimed::Threads.Atomic{Bool}
 end
 
 # `tape` holds the tape that the augmented forward pass writes and the reverse pass reads.
 # `adjoint` holds the shadow of a result with floating-point numbers it stores by value, a
 # `Ref` into which the uses of the result add its adjoint and from which the reverse pass
-# starts. It is `nothing` for any other result.
-struct AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, S, Rederived}
+# starts, or a tuple with one for each lane. It is `nothing` for any other result.
+struct AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT <: Union{Task, Tuple{Vararg{Task}}}, S, Rederived}
     thunk::ThunkTy
     ft::FT
     tape::TapeRef
     adjoint::AdjointRef
-    shadow::Task
+    shadow::ShadowT
 end
 
 # `waits` counts the waits for the task (`count_wait!`).
@@ -345,11 +349,18 @@ struct TeamReverse{R <: ReverseTask}
     member::ReverseMember
 end
 
-# The callable of the shadow of a task in Forward mode. Where the differentiated function
+# The reverse pass of a task, for all lanes of a batched derivative, runs in the shadow of the
+# first lane. This is the callable of the shadows of the other lanes, which do not run: they
+# only hold their lanes' shadows of the result.
+struct LaneTask
+    reverse::Task
+end
+
+# The callable of the shadow of a task in Forward mode, that of lane `Lane`. Where the differentiated function
 # starts the task, the shadow does not run: it only holds the tangent of the result. Where
 # it returns the task without starting it, the caller of the derivative may have only the
 # shadow. Started there, the shadow runs the derivative of the body and returns the tangent.
-struct TangentTask{ThunkTy, FT}
+struct TangentTask{ThunkTy, FT, Lane}
     thunk::ThunkTy
     ft::FT
     claimed::Threads.Atomic{Bool}
@@ -362,10 +373,10 @@ struct NestedTangentTask{FT}
 end
 
 # A task whose body has no derivative holds a `PrimalErrorThunk`, which is not rederived.
-rederived_body(::Type{ForwardTask{ThunkTy, FT, S, false}}) where {ThunkTy <: ForwardModeThunk, FT, S} =
-    ForwardTask{ThunkTy, FT, S, true}
-rederived_body(::Type{AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, S, false}}) where {ThunkTy <: AugmentedForwardThunk, FT, TapeRef, AdjointRef, S} =
-    AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, S, true}
+rederived_body(::Type{ForwardTask{ThunkTy, FT, ShadowT, S, false}}) where {ThunkTy <: ForwardModeThunk, FT, ShadowT, S} =
+    ForwardTask{ThunkTy, FT, ShadowT, S, true}
+rederived_body(::Type{AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S, false}}) where {ThunkTy <: AugmentedForwardThunk, FT, TapeRef, AdjointRef, ShadowT, S} =
+    AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S, true}
 rederived_body(::Type{ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, false}}) where {ThunkTy <: AdjointThunk, FT, TapeRef, AdjointRef, S} =
     ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, true}
 rederived_body(::Type{TeamReverse{R}}) where {R} = TeamReverse{rederived_body(R)}
@@ -380,7 +391,8 @@ rederived_body(::Type{TeamReverse{R}}) where {R} = TeamReverse{rederived_body(R)
 The callable that an outer derivative starts a task with, and its shadow, in place of the
 callable `fn` of a task and its shadow `dfn`: for one of the callables Enzyme's own
 derivative of a task starts (`ForwardTask`, `AugmentedTask`, `ReverseTask`), the same data
-in the type `rederived_body` gives; for anything else, `fn` and `dfn` themselves.
+in the type `rederived_body` gives; for anything else, `fn` and `dfn` themselves. `dfn` is
+the tuple of the lanes' shadows in a batched derivative.
 """
 rederived_task(fn, dfn) = (fn, dfn)
 function rederived_task(fn::T, dfn::T) where {T <: Union{ForwardTask, AugmentedTask, ReverseTask}}
@@ -391,6 +403,14 @@ end
 function rederived_task(fn::T, dfn::T) where {T <: TeamReverse}
     reverse, dreverse = rederived_task(fn.reverse, dfn.reverse)
     return (TeamReverse(reverse, fn.member), TeamReverse(dreverse, dfn.member))
+end
+@inline rederived_lanes(fn, ::Tuple{}) = ()
+@inline rederived_lanes(fn, dfns::Tuple) =
+    (rederived_task(fn, first(dfns))[2], rederived_lanes(fn, Base.tail(dfns))...)
+function rederived_task(
+        fn::T, dfns::Tuple{T, Vararg{T}},
+    ) where {T <: Union{ForwardTask, AugmentedTask, ReverseTask, TeamReverse}}
+    return (rederived_task(fn, first(dfns))[1], rederived_lanes(fn, dfns))
 end
 
 # The derivative of a task's body is compiled with `ReturnPrimal` (`runtime_newtask_augfwd`).
@@ -407,29 +427,48 @@ end
     return nothing
 end
 
+# Put the shadow `dres` of the result of a task into the shadow of the task, and with several
+# lanes that of each lane into the lane's.
+@inline set_shadow_result!(shadow::Task, @nospecialize(dres)) = set_task_result!(shadow, dres)
+@inline set_shadow_result!(::Tuple{}, ::Tuple{}) = nothing
+@inline function set_shadow_result!(shadows::Tuple, dres::Tuple)
+    set_task_result!(first(shadows), first(dres))
+    return set_shadow_result!(Base.tail(shadows), Base.tail(dres))
+end
+
 @inline function task_forward(thunk, ft, shadow, claimed)
     claim!(claimed)
     # The tangent of the result, if it has one, and the result
     res = thunk(ft)
-    set_task_result!(shadow, res[1])
+    set_shadow_result!(shadow, result_shadow(return_type(thunk), res[end], res[1], shadow))
     return res[end]
 end
 
-# The shadow of the result `primal` of a task's body whose augmented forward pass returned
-# `shadow` for it. That pass allocates none for an `Active` result.
-@inline result_shadow(::Type{<:Const}, primal, shadow) = primal
-@inline result_shadow(::Type{<:Active}, primal, shadow) = Ref(make_zero(primal))
-@inline result_shadow(::Type, primal, shadow) = shadow
+# The shadow of the result `primal` of a task's body whose derivative returned `dres` for it,
+# for the shadow of the task or the tuple of the lanes' shadows. The augmented forward pass
+# allocates none for an `Active` result.
+@inline result_shadow(::Type{<:Const}, primal, dres, ::Task) = primal
+@inline result_shadow(::Type{<:Const}, primal, dres, ::NTuple{N, Task}) where {N} = ntuple(Returns(primal), Val(N))
+@inline result_shadow(::Type{<:Active}, primal, dres, ::Task) = Ref(make_zero(primal))
+@inline result_shadow(::Type{<:Active}, primal, dres, shadows::Tuple{Vararg{Task}}) = zero_refs(primal, shadows)
+@inline result_shadow(::Type, primal, dres, shadow) = dres
+
+@inline zero_refs(primal, ::Tuple{}) = ()
+@inline zero_refs(primal, shadows::Tuple) = (Ref(make_zero(primal)), zero_refs(primal, Base.tail(shadows))...)
 
 @inline keep_adjoint!(::Nothing, shadow) = nothing
 @inline keep_adjoint!(adjoint::Base.RefValue, shadow) = (adjoint[] = shadow; nothing)
 
+# The adjoint of the result that the reverse pass of a task starts from.
+@inline result_adjoint(shadow::Base.RefValue) = shadow[]
+@inline result_adjoint(shadows::Tuple) = map(getindex, shadows)
+
 @inline function task_augmented(thunk, ft, tape, adjoint, shadow)
     res = thunk(ft)
     tape[] = res[1]
-    dres = result_shadow(return_type(thunk), res[2], res[3])
+    dres = result_shadow(return_type(thunk), res[2], res[3], shadow)
     keep_adjoint!(adjoint, dres)
-    set_task_result!(shadow, dres)
+    set_shadow_result!(shadow, dres)
     return res[2]
 end
 
@@ -439,23 +478,23 @@ end
 end
 
 @inline function task_reverse(thunk, ft, tape, adjoint::Base.RefValue)
-    thunk(ft, adjoint[][], tape[])
+    thunk(ft, result_adjoint(adjoint[]), tape[])
     return 0
 end
 
-function (st::ForwardTask{ThunkTy, FT, S, false})() where {ThunkTy, FT, S}
+function (st::ForwardTask{ThunkTy, FT, ShadowT, S, false})() where {ThunkTy, FT, ShadowT, S}
     return task_forward(st.thunk, st.ft, st.shadow, st.claimed)
 end
 
-function (st::ForwardTask{ThunkTy, FT, S, true})() where {ThunkTy, FT, S}
+function (st::ForwardTask{ThunkTy, FT, ShadowT, S, true})() where {ThunkTy, FT, ShadowT, S}
     return task_forward(rederived_forward(ThunkTy, Val(S)), st.ft, st.shadow, st.claimed)
 end
 
-function (st::AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, S, false})() where {ThunkTy, FT, TapeRef, AdjointRef, S}
+function (st::AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S, false})() where {ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S}
     return task_augmented(st.thunk, st.ft, st.tape, st.adjoint, st.shadow)
 end
 
-function (st::AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, S, true})() where {ThunkTy, FT, TapeRef, AdjointRef, S}
+function (st::AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S, true})() where {ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S}
     augmented = task_split(ThunkTy, Val(S))[1]
     rederived_tape_check(augmented, TapeRef)
     return task_augmented(augmented, st.ft, st.tape, st.adjoint, st.shadow)
@@ -479,10 +518,19 @@ function (st::TeamReverse)()
     end
 end
 
-function (st::TangentTask)()
+# The tangent of lane `Lane`, from what the derivative of a task's body returned.
+@inline lane_tangent(::AbstractThunk, res, ::Val{nothing}) = res[1]
+@inline lane_tangent(::AbstractThunk{<:Any, <:Const}, res, ::Val{nothing}) = res[1]
+@inline lane_tangent(::AbstractThunk{<:Any, <:Const}, res, ::Val) = res[1]
+@inline lane_tangent(::AbstractThunk, res, ::Val{Lane}) where {Lane} = res[1][Lane]
+
+function (st::TangentTask{ThunkTy, FT, Lane})() where {ThunkTy, FT, Lane}
     claim!(st.claimed)
-    return st.thunk(st.ft)[1]
+    return lane_tangent(st.thunk, st.thunk(st.ft), Val(Lane))
 end
+
+(::LaneTask)() =
+    error("This task holds the shadow of a result in a batched derivative. It cannot be started.")
 
 (::NestedTangentTask)() =
     error("Enzyme cannot run the derivative of a task from its shadow in a nested derivative. Start the task instead.")
@@ -495,6 +543,10 @@ struct Return2
     ret1::Any
     ret2::Any
 end
+
+# What such a rule returns, with the tuple of the lanes' shadows in a batched derivative.
+task_and_shadow(task::Task, shadow::Task) = Return2(task, shadow)
+task_and_shadow(task::Task, shadows::NTuple{N, Task}) where {N} = AnyArray(1 + N)((task, shadows...))
 
 # The reverse pass of a task has to start after the reverse of everything that used its
 # result or what it wrote. All of that came after a wait for the task, so the reverse of a
@@ -513,6 +565,7 @@ const REVERSE_STARTED = typemin(Int)
 task_waits(@nospecialize(fn)) = nothing
 task_waits(st::ReverseTask) = st.waits
 task_waits(st::TeamReverse) = task_waits(st.reverse)
+task_waits(st::LaneTask) = task_waits(st.reverse)
 task_waits(st::Union{ForwardTask, AugmentedTask}) = task_waits(st.ft.val)
 task_waits(task::Task) = task_waits(task.code)::Union{Nothing, Threads.Atomic{Int}}
 
@@ -765,12 +818,17 @@ EnzymeRules.inactive(::typeof(after_callee), args...) = nothing
 
 # What the rules of `wait` and of starting a task call, with the task of the reverse pass.
 # An outer derivative differentiates them.
+#
+# `sync_end`'s rule may pass the shadow of a lane other than the first: its task does not run.
+reverse_pass_task(task::Task) = (task.code isa LaneTask ? task.code.reverse : task)::Task
+
 function runtime_wait_aug(task::Task)
     count_wait!(task)
     return nothing
 end
 
-function runtime_wait_rev(task::Task)
+function runtime_wait_rev(shadow::Task)
+    task = reverse_pass_task(shadow)
     if last_wait!(task)
         join_team!(task)
         Base.enq_work(task)
@@ -788,8 +846,46 @@ function runtime_enq_work_rev(task::Task)
     return nothing
 end
 
-nested_tangent_tasks(@nospecialize(fn), @nospecialize(dfn), @nospecialize(post), ssize::Int) =
-    Return2(new_task(NestedTangentTask(fn), post, ssize), new_task(NestedTangentTask(dfn), post, ssize))
+function nested_tangent_tasks(@nospecialize(fn), @nospecialize(dfn), @nospecialize(post), ssize::Int, ::Val{width}) where {width}
+    task = new_task(NestedTangentTask(fn), post, ssize)
+    width == 1 && return task_and_shadow(task, new_task(NestedTangentTask(dfn), post, ssize))
+    dfns = dfn === nothing ? ntuple(Returns(nothing), Val(Int(width))) : dfn
+    return task_and_shadow(task, map(NestedTangentLane(post, ssize), dfns))
+end
+
+struct NestedTangentLane
+    post::Any
+    ssize::Int
+end
+(lane::NestedTangentLane)(@nospecialize(dfn)) = new_task(NestedTangentTask(dfn), lane.post, lane.ssize)
+
+# The annotation of the callable `fn` of a task, with the shadow `dfn` that a rule gets for it:
+# `nothing` for a constant one, and the tuple of the lanes' shadows in a batched derivative. A
+# mixed-activity callable has its shadow in a `Ref` (`newtask_fn_shadow`).
+function annotated_task_body(fn::FT, dfn, ::Val{width}) where {FT, width}
+    if dfn === nothing || guaranteed_const(FT)
+        return Const(fn)
+    elseif width == 1
+        dfn isa Base.RefValue && !(fn isa Base.RefValue) && return MixedDuplicated(fn, dfn)
+        return Duplicated(fn, dfn)
+    else
+        first(dfn) isa Base.RefValue && !(fn isa Base.RefValue) && return BatchMixedDuplicated(fn, dfn)
+        return BatchDuplicated(fn, dfn)
+    end
+end
+
+# The activity of the result of a task's body, for the derivative of the body.
+function task_result_activity(@nospecialize(rt), mode::API.CDerivativeMode, width::Int)
+    annotation = guess_activity(rt, mode)
+    if annotation <: Const
+        return Const
+    elseif width != 1 && annotation <: Duplicated
+        return BatchDuplicated{rt, width}
+    elseif width != 1 && annotation <: MixedDuplicated
+        return BatchMixedDuplicated{rt, width}
+    end
+    return annotation
+end
 
 function runtime_newtask_fwd(
         fn::FT1,
@@ -800,15 +896,14 @@ function runtime_newtask_fwd(
         strongZero::Val{StrongZero},
         ::Val{width},
     ) where {FT1, FT2, width, RuntimeActivity, StrongZero}
-    fn isa Union{TangentTask, NestedTangentTask} && return nested_tangent_tasks(fn, dfn, post, ssize)
+    fn isa Union{TangentTask, NestedTangentTask, LaneTask} && return nested_tangent_tasks(fn, dfn, post, ssize, Val(width))
     tfn, tdfn = rederived_task(fn, dfn)
-    FT = Core.Typeof(tfn)
-    ghos = guaranteed_const(FT)
-    annotation = guess_activity(callee_primal_return_type(Forward, tfn, Tuple{}), API.DEM_ForwardMode)
+    ft = annotated_task_body(tfn, tdfn, Val(width))
+    annotation = task_result_activity(callee_primal_return_type(Forward, tfn, Tuple{}), API.DEM_ForwardMode, Int(width))
     forward = thunk(
         Val(0),
-        (ghos ? Const : Duplicated){FT},
-        annotation <: Const ? Const : annotation,
+        Core.Typeof(ft),
+        annotation,
         Tuple{},
         Val(API.DEM_ForwardMode),
         Val(Int(width)),
@@ -820,12 +915,24 @@ function runtime_newtask_fwd(
         runtimeActivity,
         strongZero
     ) #=erriffuncwritten=#
-    ft = ghos ? Const(tfn) : Duplicated(tfn, tdfn)
     S = ((false,), RuntimeActivity, StrongZero)
     claimed = Threads.Atomic{Bool}(false)
-    shadow = new_task(TangentTask(forward, ft, claimed), post, ssize)
-    st = ForwardTask{Core.Typeof(forward), Core.Typeof(ft), S, false}(forward, ft, shadow, claimed)
-    return Return2(new_task(st, post, ssize), shadow)
+    shadow = tangent_tasks(forward, ft, claimed, post, ssize, Val(Int(width)))
+    st = ForwardTask{Core.Typeof(forward), Core.Typeof(ft), Core.Typeof(shadow), S, false}(forward, ft, shadow, claimed)
+    return task_and_shadow(new_task(st, post, ssize), shadow)
+end
+
+tangent_task(forward::T, ft::FT, claimed, post, ssize, ::Val{Lane}) where {T, FT, Lane} =
+    new_task(TangentTask{T, FT, Lane}(forward, ft, claimed), post, ssize)
+
+# The shadow of a task in Forward mode, or the tuple of the lanes' shadows.
+tangent_tasks(forward, ft, claimed, post, ssize, ::Val{1}) = tangent_task(forward, ft, claimed, post, ssize, Val(nothing))
+@generated function tangent_tasks(forward, ft, claimed, post, ssize, ::Val{width}) where {width}
+    lanes = Expr[]
+    for lane in 1:width
+        push!(lanes, :(tangent_task(forward, ft, claimed, post, ssize, Val($lane))))
+    end
+    return :(($(lanes...),))
 end
 
 function runtime_newtask_augfwd(
@@ -839,24 +946,16 @@ function runtime_newtask_augfwd(
         ::Val{ModifiedBetween},
         ::Val{BelowPlain},
     ) where {FT1, FT2, width, ModifiedBetween, RuntimeActivity, StrongZero, BelowPlain}
-    fn isa Union{TangentTask, NestedTangentTask} && return nested_tangent_tasks(fn, dfn, post, ssize)
+    fn isa Union{TangentTask, NestedTangentTask, LaneTask} && return nested_tangent_tasks(fn, dfn, post, ssize, Val(width))
     # TODO make this AD subcall type stable
     tfn, tdfn = rederived_task(fn, dfn)
-    FT = Core.Typeof(tfn)
-    ghos = guaranteed_const(FT)
-    FA = if ghos
-        Const{FT}
-    elseif tdfn isa Base.RefValue && !(tfn isa Base.RefValue)
-        MixedDuplicated{FT}
-    else
-        Duplicated{FT}
-    end
-    annotation = guess_activity(callee_primal_return_type(Reverse, tfn, Tuple{}), API.DEM_ReverseModePrimal)
+    ft = annotated_task_body(tfn, tdfn, Val(width))
+    annotation = task_result_activity(callee_primal_return_type(Reverse, tfn, Tuple{}), API.DEM_ReverseModePrimal, Int(width))
     S = derivative_settings(ModifiedBetween, RuntimeActivity, StrongZero, BelowPlain)
     forward, adjoint = runtime_thunk(
         Val(0),
-        FA,
-        annotation <: Const ? Const : annotation,
+        Core.Typeof(ft),
+        annotation,
         Tuple{},
         Val(API.DEM_ReverseModePrimal),
         Val(Int(width)),
@@ -869,14 +968,7 @@ function runtime_newtask_augfwd(
         strongZero,
         body_atomic_add(S),
     ) #=erriffuncwritten=#
-    ft = if ghos
-        Const(tfn)
-    elseif tdfn isa Base.RefValue && !(tfn isa Base.RefValue)
-        MixedDuplicated(tfn, tdfn)
-    else
-        Duplicated(tfn, tdfn)
-    end
-    return newtask_split(forward, adjoint, ft, post, ssize, Val(S))
+    return newtask_split(forward, adjoint, ft, post, ssize, Val(S), Val(Int(width)))
 end
 
 # The tape of a task's body, which `runtime_thunk` only knows once it has compiled the body's
@@ -884,25 +976,44 @@ end
 task_tape_type(::Type{T}) where {T <: AugmentedForwardThunk} = EnzymeRules.tape_type(T)
 task_tape_type(::Type) = Any
 
-# Where the tasks keep the `Ref` that takes the adjoint of the body's result.
-adjoint_ref(::Type) = nothing
-adjoint_ref(::Type{<:Union{Active{T}, MixedDuplicated{T}}}) where {T} =
-    isconcretetype(T) ? Ref{Base.RefValue{T}}() : Ref{Any}()
+# Where the tasks keep the `Ref` that takes the adjoint of the body's result, or the tuple of
+# the lanes' `Ref`s.
+adjoint_ref(::Type, ::Val) = nothing
+adjoint_ref(::Type{<:Union{Active{T}, MixedDuplicated{T}, BatchMixedDuplicated{T}}}, width::Val) where {T} =
+    isconcretetype(T) ? Ref{lane_refs_type(T, width)}() : Ref{Any}()
+
+lane_refs_type(::Type{T}, ::Val{1}) where {T} = Base.RefValue{T}
+lane_refs_type(::Type{T}, ::Val{width}) where {T, width} = NTuple{width, Base.RefValue{T}}
+
+struct NewLaneTask
+    reverse::Task
+    post::Any
+    ssize::Int
+end
+(lane::NewLaneTask)(::Int) = new_task(LaneTask(lane.reverse), lane.post, lane.ssize)
+
+# The shadow of a task in Reverse mode, whose reverse pass runs in `rtask`, or the tuple of the
+# lanes' shadows.
+reverse_shadow(rtask::Task, post, ssize, ::Val{1}) = rtask
+reverse_shadow(rtask::Task, post, ssize, ::Val{width}) where {width} =
+    (rtask, ntuple(NewLaneTask(rtask, post, ssize), Val(width - 1))...)
 
 function newtask_split(
-        forward::AugT, adjoint::AdjT, ft::FT, post::Any, ssize::Int, ::Val{S},
-    ) where {AugT, AdjT, FT, S}
+        forward::AugT, adjoint::AdjT, ft::FT, post::Any, ssize::Int, ::Val{S}, ::Val{width},
+    ) where {AugT, AdjT, FT, S, width}
     tape = Ref{task_tape_type(AugT)}()
-    dres = adjoint_ref(return_type(forward))
+    dres = adjoint_ref(return_type(forward), Val(width))
     TapeRef = Core.Typeof(tape)
     AdjointRef = Core.Typeof(dres)
     waits = Threads.Atomic{Int}(0)
     reverse = ReverseTask{AdjT, FT, TapeRef, AdjointRef, S, false}(adjoint, ft, tape, dres, waits)
     rtask = new_task(is_below_plain(S) ? TeamReverse(reverse, ReverseMember()) : reverse, post, ssize)
+    shadow = reverse_shadow(rtask, post, ssize, Val(width))
     ftask = new_task(
-        AugmentedTask{AugT, FT, TapeRef, AdjointRef, S, false}(forward, ft, tape, dres, rtask), post, ssize,
+        AugmentedTask{AugT, FT, TapeRef, AdjointRef, Core.Typeof(shadow), S, false}(forward, ft, tape, dres, shadow),
+        post, ssize,
     )
-    return Return2(ftask, rtask)
+    return task_and_shadow(ftask, shadow)
 end
 
 @inline function threadsfor_common(orig, gutils, B, mode, enzyme_ctx, tape = nothing)
@@ -947,8 +1058,10 @@ end
     boxed = funcT === Any
     if boxed
         legal, funcT, _ = abs_typeof(orig.operands[1], enzyme_ctx)
-        if !legal
-            throw(AssertionError("Could not determine the type of the Threads.@threads loop body $(string(orig.operands[1]))"))
+        if !legal || !Base.isconcretetype(funcT)
+            # Nor is it known at the call site. The caller then dispatches on the type of
+            # the body at runtime, see `threadsfor_dynamic`.
+            return nothing
         end
         fwdmodenm = nothing
         augfwdnm = nothing
@@ -1410,7 +1523,11 @@ end
         push!(vals, tape)
     end
 
-    push!(vals, new_from_original(gutils, orig.arguments[end]))
+    lastarg = new_from_original(gutils, orig.arguments[end])
+    if mode == API.DEM_ReverseModeGradient
+        lastarg = lookup_value(gutils, lastarg, B)
+    end
+    push!(vals, lastarg)
 
     # What the body's derivative was compiled with beyond what `thunkTy` says (see `ForwardPFor`).
     settings = derivative_settings(
@@ -1420,19 +1537,70 @@ end
     return refed, subfunc.name, dfuncT, vals, thunkTy, TapeType, copies, settings
 end
 
+# Since JuliaLang/julia#63184, `threading_run` does not specialize on the loop body. These
+# do, so that the type of the body is known within them.
+typed_threading_run(fun::F) where {F} = Base.Threads.threading_run(fun, false)
+typed_threading_run_static(fun::F) where {F} = Base.Threads.threading_run(fun, true)
+
+# Differentiate a call of `threading_run` whose loop body has no known type: call
+# `typed_threading_run` instead, with a dynamic dispatch on the type of the body through
+# `func` (`runtime_generic_fwd`, `runtime_generic_augfwd` or `runtime_generic_rev`).
+function threadsfor_dynamic(orig, func, ReturnType, gutils, B, lookup, enzyme_ctx; tape = nothing)
+    # Within `typed_threading_run` the type of the body is known. If it were not, this would
+    # dispatch to itself without end.
+    caller, _ = enzyme_custom_extract_mi(orig.parent.parent, false)
+    typed = Union{typeof(typed_threading_run), typeof(typed_threading_run_static)}
+    if caller !== nothing && Base.unwrap_unionall(caller.specTypes).parameters[1] <: typed
+        throw(AssertionError("Could not determine the type of the Threads.@threads loop body $(string(orig.operands[1]))"))
+    end
+    @assert length(orig.arguments) == 2
+    static = new_from_original(gutils, orig.arguments[2])
+    if lookup
+        static = lookup_value(gutils, static, B)
+    end
+    static = icmp!(B, LLVM.IntPredicate.NE, static, LLVM.ConstantInt(static.value_type, 0))
+    callee = select!(
+        B,
+        static,
+        unsafe_to_llvm(B, typed_threading_run_static),
+        unsafe_to_llvm(B, typed_threading_run),
+    )
+    return generic_setup(orig, func, ReturnType, gutils, 1, B, lookup, enzyme_ctx; tape, callee, stop = 1)
+end
+
+function erase_threadsfor_primal!(gutils, orig, normal, normalR, repl)
+    if normal !== nothing
+        unsafe_store!(normalR, C_NULL)
+    else
+        ni = new_from_original(gutils, orig)
+        API.EnzymeReplaceOriginalToNew(gutils, orig, repl)
+        API.EnzymeGradientUtilsErase(gutils, ni)
+    end
+    return nothing
+end
+
 @register_fwd function threadsfor_fwd(B, orig, gutils, normalR, shadowR)
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return true
     end
     mod = orig.parent.parent.parent
+    enzyme_ctx = enzyme_context()
 
     normal =
         (unsafe_load(normalR) != C_NULL) ? LLVM.Instruction(unsafe_load(normalR)) : nothing
     shadow =
         (unsafe_load(shadowR) != C_NULL) ? LLVM.Instruction(unsafe_load(shadowR)) : nothing
 
-    _, sname, dfuncT, vals, thunkTy, _, _, settings =
-        threadsfor_common(orig, gutils, B, API.DEM_ForwardMode, enzyme_context())
+    common = threadsfor_common(orig, gutils, B, API.DEM_ForwardMode, enzyme_ctx)
+    if common === nothing
+        cal = threadsfor_dynamic(
+            orig, runtime_generic_fwd, AnyArray(1 + Int(get_width(gutils))), gutils, B, false, enzyme_ctx,
+        )
+        erase_threadsfor_primal!(gutils, orig, normal, normalR, cal)
+        return false
+    end
+
+    _, sname, dfuncT, vals, thunkTy, _, _, settings = common
 
     tt = Tuple{thunkTy, dfuncT, Val{settings}, Bool}
     mode = get_mode(gutils)
@@ -1450,18 +1618,13 @@ end
     debug_from_orig!(gutils, cal, orig)
 
     # Delete the primal code
-    if normal !== nothing
-        unsafe_store!(normalR, C_NULL)
-    else
-        ni = new_from_original(gutils, orig)
-        API.EnzymeReplaceOriginalToNew(gutils, orig, cal)
-        API.EnzymeGradientUtilsErase(gutils, ni)
-    end
+    erase_threadsfor_primal!(gutils, orig, normal, normalR, cal)
     return false
 end
 
 @register_aug function threadsfor_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
     mod = orig.parent.parent.parent
+    enzyme_ctx = enzyme_context()
 
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return true
@@ -1472,8 +1635,25 @@ end
     shadow =
         (unsafe_load(shadowR) != C_NULL) ? LLVM.Instruction(unsafe_load(shadowR)) : nothing
 
-    byRef, sname, dfuncT, vals, thunkTy, _, copies, settings =
-        threadsfor_common(orig, gutils, B, API.DEM_ReverseModePrimal, enzyme_context())
+    common = threadsfor_common(orig, gutils, B, API.DEM_ReverseModePrimal, enzyme_ctx)
+    if common === nothing
+        width = Int(get_width(gutils))
+        sret = threadsfor_dynamic(
+            orig, runtime_generic_augfwd, AnyArray(2 + width), gutils, B, false, enzyme_ctx,
+        )
+        T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+        AT = LLVM.ArrayType(T_prjlvalue, 2 + width)
+        tape = LLVM.load!(
+            B,
+            T_prjlvalue,
+            LLVM.inbounds_gep!(B, AT, sret, [LLVM.ConstantInt(0), LLVM.ConstantInt(1 + width)]),
+        )
+        erase_threadsfor_primal!(gutils, orig, normal, normalR, tape)
+        unsafe_store!(tapeR, tape.ref)
+        return false
+    end
+
+    byRef, sname, dfuncT, vals, thunkTy, _, copies, settings = common
 
     tt = Tuple{
         thunkTy,
@@ -1505,13 +1685,7 @@ end
     end
 
     # Delete the primal code
-    if normal !== nothing
-        unsafe_store!(normalR, C_NULL)
-    else
-        ni = new_from_original(gutils, orig)
-        API.EnzymeReplaceOriginalToNew(gutils, orig, tape)
-        API.EnzymeGradientUtilsErase(gutils, ni)
-    end
+    erase_threadsfor_primal!(gutils, orig, normal, normalR, tape)
 
     unsafe_store!(tapeR, tape.ref)
 
@@ -1520,12 +1694,18 @@ end
 
 @register_rev function threadsfor_rev(B, orig, gutils, tape)
     mod = orig.parent.parent.parent
+    enzyme_ctx = enzyme_context()
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return
     end
 
-    byRef, sname, dfuncT, vals, thunkTy, TapeType, copies, settings =
-        threadsfor_common(orig, gutils, B, API.DEM_ReverseModeGradient, enzyme_context(), tape)
+    common = threadsfor_common(orig, gutils, B, API.DEM_ReverseModeGradient, enzyme_ctx, tape)
+    if common === nothing
+        threadsfor_dynamic(orig, runtime_generic_rev, Nothing, gutils, B, true, enzyme_ctx; tape)
+        return nothing
+    end
+
+    byRef, sname, dfuncT, vals, thunkTy, TapeType, copies, settings = common
 
     STT = if !any_jltypes(TapeType)
         Ptr{TapeType}
@@ -1587,24 +1767,46 @@ function newtask_operands(B, orig, gutils, offset)
     return fn, post, ssize
 end
 
-# Call the function of `vals` that makes a task and its shadow (`Return2`), and store them.
+function newtask_fn_shadow(B, orig, gutils, fn, width)
+    if is_constant_value(gutils, fn)
+        return unsafe_to_llvm(B, nothing)
+    end
+    inv_fn = invert_pointer(gutils, fn, B)
+    if width == 1
+        return inv_fn
+    end
+    dfns = LLVM.Value[extract_value!(B, inv_fn, idx - 1) for idx in 1:width]
+    dfn = emit_tuple!(B, dfns, enzyme_context())
+    if isa(dfn, LLVM.Instruction)
+        debug_from_orig!(gutils, dfn, orig)
+    end
+    return dfn
+end
+
+# Call the function of `vals` that makes a task and its shadow, or the shadow of each lane
+# (`task_and_shadow`), and store them.
 function store_task_pair!(B, orig, gutils, vals, normalR, shadowR)
     ntask = emit_apply_generic!(B, vals)
     debug_from_orig!(gutils, ntask, orig)
 
+    width = Int(get_width(gutils))
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
-    AT = LLVM.ArrayType(T_prjlvalue, 2)
+    AT = LLVM.ArrayType(T_prjlvalue, 1 + width)
     sret = LLVM.addrspacecast!(B, ntask, LLVM.PointerType(T_jlvalue, Derived))
     sret = LLVM.pointercast!(B, sret, LLVM.PointerType(AT, Derived))
 
-    if shadowR != C_NULL
-        shadow = LLVM.load!(
-            B,
-            T_prjlvalue,
-            LLVM.inbounds_gep!(B, AT, sret, [LLVM.ConstantInt(0), LLVM.ConstantInt(1)]),
-        )
-        unsafe_store!(shadowR, shadow.ref)
+    if shadowR != C_NULL && unsafe_load(shadowR) != C_NULL
+        shadows = LLVM.UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
+        for idx in 1:width
+            shadow = LLVM.load!(
+                B,
+                T_prjlvalue,
+                LLVM.inbounds_gep!(B, AT, sret, [LLVM.ConstantInt(0), LLVM.ConstantInt(idx)]),
+            )
+            shadows = width == 1 ? shadow : insert_value!(B, shadows, shadow, idx - 1)
+        end
+        unsafe_store!(shadowR, shadows.ref)
     end
 
     if normalR != C_NULL
@@ -1626,12 +1828,11 @@ function common_newtask_fwd(offset, B, orig, gutils, normalR, shadowR)
     width = get_width(gutils)
     mode = get_mode(gutils)
 
-
     fn, post, ssize = newtask_operands(B, orig, gutils, offset)
     vals = LLVM.Value[
         unsafe_to_llvm(B, runtime_newtask_fwd),
         new_from_original(gutils, fn),
-        invert_pointer(gutils, fn, B),
+        newtask_fn_shadow(B, orig, gutils, fn, width),
         post,
         ssize,
         unsafe_to_llvm(B, Val(get_runtime_activity(gutils))),
@@ -1656,14 +1857,14 @@ function common_newtask_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)
     mode = get_mode(gutils)
 
     uncacheable = get_uncacheable(gutils, orig)
-    ModifiedBetween = (uncacheable[1] != 0,)
-
+    fn_idx = offset === nothing ? 1 : offset + 1
+    ModifiedBetween = (uncacheable[fn_idx] != 0,)
 
     fn, post, ssize = newtask_operands(B, orig, gutils, offset)
     vals = LLVM.Value[
         unsafe_to_llvm(B, runtime_newtask_augfwd),
         new_from_original(gutils, fn),
-        invert_pointer(gutils, fn, B),
+        newtask_fn_shadow(B, orig, gutils, fn, width),
         post,
         ssize,
         unsafe_to_llvm(B, Val(get_runtime_activity(gutils))),
@@ -1705,7 +1906,7 @@ end
     else
         for idx in 1:width
             nops = LLVM.Value[
-                extract_value(B, inv, idx - 1),
+                extract_value!(B, inv, idx - 1),
                 new_from_original(gutils, orig.operands[2]),
             ]
             valTys = API.CValueType[API.VT_Shadow, API.VT_Primal]
@@ -1761,6 +1962,21 @@ function emit_task_rule!(B, orig, gutils, rule, shadowtask)
     return nothing
 end
 
+# The task of the reverse pass of the task that `orig` starts or waits for: its shadow, the
+# first lane's of several (see `LaneTask`).
+function reverse_task(B, gutils, orig)
+    return first_lane(B, gutils, invert_pointer(gutils, orig.operands[1], B))
+end
+
+# The same in the reverse pass, which has to look the shadow up before it takes the lane: only
+# values of the forward pass can be looked up.
+function lookup_reverse_task(B, gutils, orig)
+    shadowtask = invert_pointer(gutils, orig.operands[1], B)
+    return first_lane(B, gutils, lookup_value(gutils, shadowtask, B))
+end
+
+first_lane(B, gutils, shadow) = get_width(gutils) == 1 ? shadow : extract_value!(B, shadow, 0)
+
 # Whether a call that starts or waits for a task needs no derivative. The shadow of a
 # constant task is that task, which has no reverse pass.
 function is_constant_task(gutils, orig)
@@ -1770,8 +1986,7 @@ end
 
 @register_rev function enq_work_rev(B, orig, gutils, tape)
     is_constant_task(gutils, orig) && return nothing
-    shadowtask = lookup_value(gutils, invert_pointer(gutils, orig.operands[1], B), B)
-    emit_task_rule!(B, orig, gutils, runtime_enq_work_rev, shadowtask)
+    emit_task_rule!(B, orig, gutils, runtime_enq_work_rev, lookup_reverse_task(B, gutils, orig))
     return nothing
 end
 
@@ -1815,13 +2030,12 @@ end
         unsafe_store!(shadowR, shadowres.ref)
     end
     is_constant_task(gutils, orig) ||
-        emit_task_rule!(B, orig, gutils, runtime_wait_aug, invert_pointer(gutils, orig.operands[1], B))
+        emit_task_rule!(B, orig, gutils, runtime_wait_aug, reverse_task(B, gutils, orig))
     return false
 end
 
 @register_rev function wait_rev(B, orig, gutils, tape)
     is_constant_task(gutils, orig) && return nothing
-    shadowtask = lookup_value(gutils, invert_pointer(gutils, orig.operands[1], B), B)
-    emit_task_rule!(B, orig, gutils, runtime_wait_rev, shadowtask)
+    emit_task_rule!(B, orig, gutils, runtime_wait_rev, lookup_reverse_task(B, gutils, orig))
     return nothing
 end

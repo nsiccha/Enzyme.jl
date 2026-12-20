@@ -52,7 +52,7 @@ end
     precompile(Compiler.retention_conditions, ())
     precompile(Compiler.retained_result, (Compiler.RetainedDerivatives, Compiler.CompilerJob))
     precompile(Compiler.materialize_retained, (Compiler.RetainedDerivative,))
-    precompile(Compiler.track_retained_validity, (Vector{Any},))
+    precompile(Compiler.track_retained_validity, (Compiler.CompileResult{Ptr{Cvoid}, Ptr{Cvoid}}, UInt))
     precompile(Compiler.first_call_of_thunk, (Compiler.LazyThunk,))
     precompile(Compiler.first_call_of_thunk, (Compiler.LazySplitThunks,))
     precompile(Compiler.compile_lazy_thunk!, (Compiler.LazyThunk,))
@@ -100,6 +100,7 @@ end
     precompile(Compiler.shared_callee_findings, (LLVMModule, Vector{Compiler.DefinedSharedCallee}))
     precompile(Compiler.shared_callee_declarations, (LLVMModule, Vector{Pair{String, Ptr{Cvoid}}}))
     precompile(Compiler.track_validity, (Vector{Any},))
+    precompile(Compiler.track_validity, (Vector{Any}, Vector{Any}, UInt))
     precompile(
         Compiler.external_augmented,
         (
