@@ -13,6 +13,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `test/fresh_buffer_cache.jl` then gave the scratch reader's contribution twice
   even with the original element saved.
   `Enzyme.has_dogfood_repair(:repeated_switch_edges)` reports this repair.
+
 - Reverse could silently use the wrong values when a call read a local array and its
   caller later overwrote it. For example, with `x` passed as `Const`, a non-inlined
   sum of squared distances from `m` to `fill(3.0, length(x))` could differentiate as
@@ -24,6 +25,38 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   checked field by field, so the struct's references still count as checked.
   `Enzyme.has_dogfood_repair(:scratch_reader_overwrite)` reports this repair.
   See `test/fresh_buffer_cache.jl` for the one- and two-reader cases.
+
+- Static Reverse could raise `EnzymeRuntimeActivityError` when a variadic function
+  packed a constant named tuple containing an array and a scalar beside active
+  arguments. On Julia 1.12 and later, Enzyme now skips the unused array slot
+  when copying the inline data. Julia passes the array reference separately.
+
+- On Julia 1.10 and 1.12 or later, Reverse now uses the inferred argument
+  types for calls such as `deepcopy(x)` on a float when the primal uses `@nospecialize`
+  and the call has a reverse rule and only isbits arguments. This avoids
+  differentiating the copy at run time. Repair `isbits_rule_invokes` is
+  covered by `test/specialized_invokes.jl`.
+
+- On Julia 1.10, nested calls to a generated method through a variadic
+  wrapper can now keep their argument types when the wrapper forwards a
+  different callable. Previously, inference could widen the trailing
+  arguments to `Vararg{Any}`, forcing Reverse to differentiate calls at
+  run time. Repair `forwarded_argument_inference` is covered by
+  `test/inference_recursion.jl`.
+
+- Reverse through a mixed-activity site whose inactive operand holds an LLVM array or
+  vector, such as a closure that captures a tuple, no longer fails inside the
+  mixed-activity handler with `MethodError: no method matching holds_pointer(::Type{Any})`.
+  From dogfood `1406ce73` through `3d9a588f`, the check of whether such a site can expose
+  written `Const` memory, and the compile-time read plan of the disjointness check (both
+  part of the `const_origin_pointer_writes` entry below), read the element type of an LLVM
+  array or vector through `Base.eltype`, which LLVM.jl 10 does not define for LLVM types.
+  `4fffc63c`, which dogfood carries from `6b3ce28d`, reads it through `element_type` and
+  `read_plan_array_eltype`. ReactiveKernels' native ODE gradient through a right-hand side
+  that captures an active named tuple beside an integer table failed this way with both
+  FBDF and DP5. `test/const_origin_writes.jl` covers these sites, and
+  `Enzyme.has_dogfood_repair(:mixed_site_array_elements)` reports the repair.
+
 - Compiling a Reverse derivative of a large function can be faster when many
   calls precede writes through array data pointers. Enzyme now traces the
   source of each loaded pointer once and checks separately which calls could

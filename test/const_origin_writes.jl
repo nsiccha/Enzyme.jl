@@ -652,6 +652,46 @@ end
     @test cow_site_exposes(cow_slot_copy_ir(:whole))
 end
 
+# A mixed-activity site whose inactive operand is an LLVM aggregate with an array or vector in
+# it, as a closure that captures a tuple holds (snag `dogfood-holds-po-74043cc4`): `%base` goes
+# into a stack slot that a function which may write through it receives. Whether the site can
+# expose written memory follows the element type of the array or vector.
+function cow_aggregate_site_ir(agg::String)
+    return """
+    source_filename = "start"
+    target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+    target triple = "x86_64-linux-gnu"
+
+    declare void @writes($agg*)
+
+    define void @f($agg %base) {
+    top:
+      %slot = alloca $agg, align 16
+      store $agg %base, $agg* %slot, align 16
+      call void @writes($agg* %slot)
+      ret void
+    }
+    """
+end
+
+@testset "A mixed-activity site whose inactive operand holds an LLVM array or vector" begin
+    @testset "$agg" for (agg, exposes) in (
+            "{ double, [2 x {} addrspace(10)*] }" => true,
+            "[2 x {} addrspace(10)*]" => true,
+            "<2 x {} addrspace(10)*>" => true,
+            "{ double, [2 x double] }" => false,
+            "<2 x double>" => false,
+        )
+        @test cow_site_exposes(cow_aggregate_site_ir(agg)) == exposes
+    end
+    LLVM.Context() do ctx
+        ptr = LLVM.PointerType(LLVM.Int8Type())
+        @test Enzyme.Compiler.read_plan_holds_pointer_or_ptrint(LLVM.VectorType(ptr, 2))
+        @test Enzyme.Compiler.read_plan_holds_pointer_or_ptrint(LLVM.VectorType(LLVM.Int64Type(), 2))
+        @test !Enzyme.Compiler.read_plan_holds_pointer_or_ptrint(LLVM.VectorType(LLVM.DoubleType(), 2))
+    end
+end
+
 # The pointer read back from the slot also goes, on the path of a bounds check, into a second
 # slot that a helper boxes into the error it throws (Julia's `throw_boundserror` with the array
 # it indexed). A helper that never returns ends the run unless a handler on the stack catches

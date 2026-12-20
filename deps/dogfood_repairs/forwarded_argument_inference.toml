@@ -1,0 +1,2 @@
+summary = "Julia 1.10: nested calls to a generated method retain the argument types forwarded by their caller"
+tests = ["test/inference_recursion.jl"]

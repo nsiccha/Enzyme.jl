@@ -427,6 +427,46 @@ function fixup_1p12_sret!(f::LLVM.Function)
     return
 end
 
+# Julia may build a tuple of arguments by copying the entire data half of
+# each split argument. Its tracked pointers travel in the roots argument,
+# leaving undefined words in this copy. SROA can turn one of those words
+# into an integer load and store that Enzyme takes for a live reference.
+# Copy only the runs of inline bytes, before SROA splits the memcpy. As in
+# fixup_1p12_sret!, the last tracked words may already be absent.
+function split_argument_copies!(data::LLVM.Argument, @nospecialize(T::Type))
+    for inst in collect(data.users)
+        inst isa LLVM.CallInst || continue
+        fn = inst.called_operand
+        fn isa LLVM.Function && fn.intrinsic == LLVM.Intrinsic("llvm.memcpy") || continue
+        dst, src, len, volatile = inst.arguments
+        src == data && len isa LLVM.ConstantInt && is_zero(volatile) || continue
+        first(get_base_and_offset(dst)) isa LLVM.AllocaInst || continue
+
+        dl = data.parent.parent.datalayout
+        ty = convert(LLVMType, T)
+        sz = split_value_size(dl, ty)
+        convert(UInt, len) == sz || continue
+        offsets = tracked_pointer_offsets!(Int[], dl, ty)
+        !isempty(offsets) && first(offsets) < sz || continue
+        @dispose b = LLVM.IRBuilder() begin
+            position!(b, LLVM.before(inst))
+            start = 0
+            for stop in push!(offsets, sz)
+                if start < stop
+                    idx = [LLVM.ConstantInt(start)]
+                    to = gep!(b, LLVM.Int8Type(), dst, idx)
+                    from = gep!(b, LLVM.Int8Type(), src, idx)
+                    memcpy!(b, to, 0, from, 0, LLVM.ConstantInt(len.value_type, stop - start))
+                end
+                stop == sz && break
+                start = stop + sizeof(Ptr{Cvoid})
+            end
+        end
+        LLVM.erase!(inst)
+    end
+    return nothing
+end
+
 """
     unfold_root_phi_loads!(f::LLVM.Function) -> Bool
 

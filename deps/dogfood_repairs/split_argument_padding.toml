@@ -1,0 +1,2 @@
+summary = "Copies of split arguments skip the padding left by separately passed GC roots so static Reverse does not mistake it for a live reference"
+tests = ["test/split_argument_padding.jl", "test/callconv.jl"]

@@ -2257,6 +2257,10 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                     StringAttribute("enzymejl_parmtype_ref", string(UInt(arg.cc))),
                 )
                 if arg.rooted_typ !== nothing
+                    if arg.rooted_cc == GPUCompiler.BITS_REF
+                        # The data argument immediately precedes its separate roots.
+                        split_argument_copies!(f.parameters[arg.codegen.i - 1], arg.rooted_typ)
+                    end
                     push!(
                         f.parameter_attributes[arg.codegen.i],
                         StringAttribute("enzymejl_rooted_typ", string(convert(UInt, unsafe_to_pointer(arg.rooted_typ))))
