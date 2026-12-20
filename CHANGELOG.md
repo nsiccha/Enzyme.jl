@@ -7,6 +7,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, the Reverse derivative of code that grows a vector read from a place that
+  can also hold other types no longer dispatches and boxes at run time for the grow. An
+  example is `resize!`, `push!` or `append!` of a buffer kept in a
+  `Ref{Union{Nothing, Vector{Float64}}}`, after the code has checked that it is not
+  `nothing`. The grow calls helpers that keep the vector's derivative storage
+  (`array_grow_storage_adjoints`), and it called them directly only where the place's type was
+  one vector type, so each such grow made two dynamic calls and boxed three integers, also
+  where the vector did not have to move. Only a vector can grow, so the rule now takes the
+  vector type out of the place's type. Where more than one is left (`Union{Vector{Float32},
+  Vector{Float64}}`) or the place says nothing (`Any`), it calls the helpers compiled for any
+  vector. The derivatives were right before and do not change. Where another derivative
+  differentiates this one, such as Forward over Reverse, it gets a variant of this one that
+  makes the dynamic calls for these places, as before.
+  `Enzyme.has_dogfood_repair(:array_grow_dispatch_free_slots)` reports this repair; the tests
+  are in `test/array_grow_storage.jl`.
 - The pool of a Reverse gradient's native caches below 8 MiB no longer fills with small
   blocks that no gradient takes back, and memory no longer grows once it is full. Each
   thread's part kept every block freed on its thread, so when a gradient's tasks took caches

@@ -1623,17 +1623,30 @@ end
     # way in its augmented forward pass and its reverse pass. `nothing`: not at all, for a vector
     # whose element type is known and is not a bits type (its elements are stored as pointers,
     # inline with pointers, or as a bits union), which the helpers never move. Its type `T`: call
-    # them compiled for `T`, with no run-time dispatch. `Any`: through `jl_apply_generic`, where
-    # the type is not known, and where an outer derivative may differentiate this one
-    # (`enzyme_no_tape_arena`): that differentiates them where they run, rather than compiling
-    # their derivatives whether a vector moves or not.
+    # them compiled for `T`, with no run-time dispatch; `Vector` where the element type is not
+    # known. `Any`: through `jl_apply_generic`, where an outer derivative may differentiate this
+    # one (`enzyme_no_tape_arena`): that differentiates them where they run, rather than
+    # compiling their derivatives whether a vector moves or not.
     function grown_shadow_relocation(B::LLVM.IRBuilder, orig::LLVM.CallInst)
-        found, T, _ = abs_typeof(orig.operands[1], enzyme_context())
-        found && T isa DataType && T <: Vector || return Any
-        isbitstype(eltype(T)) || return nothing
+        found, P, _ = abs_typeof(orig.operands[1], enzyme_context())
+        T = grown_vector_type(found ? P : Any)
+        T isa DataType && !isbitstype(eltype(T)) && return nothing
         mod = LLVM.parent(LLVM.parent(B.insert_block))
         haskey(LLVM.flags(mod), "enzyme_no_tape_arena") && return Any
+        # An outer derivative that imports this one gets a variant that calls the helpers
+        # dynamically (see `uses_tape_arena`): a batched forward rule has no valid layout for
+        # an argument of the abstract type `Vector` (`BatchDuplicated{Vector, 2}`).
+        found && P == T || mark_tracked_tape_pool!(mod, "enzyme_grown_shadow_slot")
         return T
+    end
+
+    # The type of a vector that `jl_array_grow_end` grows, read from a place of type `T`. Only a
+    # `Vector` grows, so the other types the place can hold do not matter: a vector read from a
+    # `Ref{Union{Nothing, Vector{Float64}}}` is a `Vector{Float64}`. `Vector` where more than one
+    # vector type is left.
+    function grown_vector_type(@nospecialize(T::Type))::Type
+        V = typeintersect(T, Vector)
+        return V isa DataType ? V : Vector
     end
 
     # An outer derivative differentiates a direct call of a helper with its forward rule
@@ -1658,8 +1671,8 @@ end
     end
 
     # Call the helper `f` with `args` of the Julia types `types`: compiled for those types where
-    # `T` (from `grown_shadow_relocation`) is a type and the compiled code takes each argument
-    # as given, else through `jl_apply_generic`, with the integers boxed.
+    # `T` (from `grown_shadow_relocation`) is a vector type and the compiled code takes each
+    # argument as given, else through `jl_apply_generic`, with the integers boxed.
     function grown_shadow_helper_call!(
             B::LLVM.IRBuilder, gutils::GradientUtils, @nospecialize(T), @nospecialize(f),
             types::Vector{Any}, args::Vector{LLVM.Value},
