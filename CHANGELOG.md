@@ -26,6 +26,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:scratch_reader_overwrite)` reports this repair.
   See `test/fresh_buffer_cache.jl` for the one- and two-reader cases.
 
+- Reverse can now specialize more loops on conditions that stay the same
+  across rows. For example, when a sum runs only for `s > 0`, Enzyme removes
+  a redundant `s == 0` test before LLVM makes copies of the loop. On Julia
+  1.10 this can move the choice between a single value and a vector of values
+  out of the reverse loop even when the sum is inlined.
+  `Enzyme.has_dogfood_repair(:guarded_loop_comparisons)` reports this repair.
+  The tests are in `test/invariant_branch_unswitching.jl`.
+
 - On Julia 1.10, Reverse could reject the integer addition that indexes a view
   when `vcat` combined a view of a custom vector with a dense vector. Enzyme
   now uses the layout of a tuple field where a type check identifies the field's
