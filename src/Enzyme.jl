@@ -762,7 +762,7 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
     end
 
     thunk = if Compiler.const_args_disjoint_candidate(FA, tt′, Val(RuntimeActivity), RABI) &&
-            !within_autodiff()
+            !within_autodiff() && Compiler.try_disjoint_derivative(f, args)
         # A derivative that may take a later write of differentiable data not to overwrite
         # memory read through a `Const` argument, right when that memory is not reachable from
         # another argument (repair `const_origin_writes`, see `Compiler.const_args_disjoint`).

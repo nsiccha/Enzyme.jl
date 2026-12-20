@@ -960,6 +960,70 @@ applies_check(ptr, f, u, du, c) =
     @test (@allocated applies_check(p1, f, u, du, many)) == 0
 end
 
+# Whether Reverse requested the variant compiled with ConstArgsDisjoint. The gradient alone
+# would not reveal that the compiler built a derivative only to throw it away.
+function cow_large_first(u, X, y, z, cells)
+    mul!(y, X, u)
+    return cow_finish!(z, y) + cells[1][]
+end
+
+cow_small_first(u, X, y, z, cells) = cow_large_first(u, X, y, z, cells)
+
+function cow_variants(f)
+    C = Enzyme.Compiler
+    entries = @lock C.cache_publish_lock copy(C.autodiff_cache)
+    variants = Set{Bool}()
+    for cached in values(entries)
+        params = cached.job.config.params
+        params.TT.parameters[1] === Const{typeof(f)} || continue
+        push!(variants, params.constArgsDisjoint)
+    end
+    return variants
+end
+
+function cow_cells_gradient(f, cells)
+    X, u = cow_setup()
+    du = zero(u)
+    y = zeros(COW_N)
+    z = similar(y)
+    dcells = [Ref(0.0) for _ in cells]
+    autodiff(
+        Reverse, f, Active, Duplicated(u, du), Const(X),
+        Duplicated(y, zero(y)), Duplicated(z, zero(y)), Duplicated(cells, dcells),
+    )
+    @test dcells[1][] == 1.0
+    return du
+end
+
+@testset "Skip compiling a checked derivative already over the non-Const budget" begin
+    C = Enzyme.Compiler
+    # One visit for each of u, y, z and cells, and one per distinct Ref.
+    many = [Ref(Float64(i)) for i in 1:(C.DISJOINT_CHECK_MAX_VISITS - 3)]
+    limit = many[1:(end - 1)]
+    few = many[1:1]
+    X, u = cow_setup()
+    reference = X' * (1.0e-3 .* exp.(1.0e-3 .* (X * u)))
+    @test cow_cells_gradient(cow_large_first, many) ≈ reference rtol = 1.0e-12
+    @test cow_cells_gradient(cow_large_first, few) ≈ reference rtol = 1.0e-12
+    @test cow_variants(cow_large_first) == Set([false])
+    @test cow_cells_gradient(cow_small_first, limit) ≈ reference rtol = 1.0e-12
+    @test cow_variants(cow_small_first) == Set([true])
+    @test cow_cells_gradient(cow_small_first, many) ≈ reference rtol = 1.0e-12
+    @test cow_variants(cow_small_first) == Set([false, true])
+
+    # A successful trial says nothing about aliasing, even on a later call of the same type.
+    ptr = Ptr{Cvoid}(UInt(56))
+    f = Const(cow_direct)
+    a = Duplicated(few, [Ref(0.0)])
+    separate = (a, Const(Ref(1.0)))
+    shared = (a, Const(few[1]))
+    @test C.try_disjoint_derivative(f, separate)
+    @test C.disjoint_derivative_applies(ptr, f, separate)
+    @test C.try_disjoint_derivative(f, shared)
+    @test !C.disjoint_derivative_applies(ptr, f, shared)
+    @test C.disjoint_derivative_applies(ptr, f, separate)
+end
+
 # The same through `autodiff`: a Const argument whose *read* memory reaches too much runs the
 # ordinary derivative (copying the matrix) from then on, with the same gradient, while a large
 # *unread* field in the same Const tuple is skipped by the compile-time read plan and keeps the

@@ -56,6 +56,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   0.25 s instead of 3.8 s. libEnzyme build `5179460b` is the previously declared
   `2d161fc4` plus these two changes.
 
+- Combined Reverse now skips compiling a second derivative when the first
+  call already exceeds the disjointness check's budget on the non-`Const`
+  arguments alone. The read plan can still skip unused `Const` fields.
+  Repair `disjoint_compile_budget` is covered by `test/const_origin_writes.jl`.
+
 - Static Reverse could raise `EnzymeRuntimeActivityError` when a variadic function
   packed a constant named tuple containing an array and a scalar beside active
   arguments. On Julia 1.12 and later, Enzyme now skips the unused array slot
