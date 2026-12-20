@@ -12,7 +12,8 @@
 # select of two addresses (`c ? ks[i] : xs[i]`). The last two only apply to a
 # number that is demonstrably read as both an integer and a float. A pointer
 # PHI can also join two layouts when it chooses between a stack slot and a box.
-# For pointers the selected input must always be available at the use.
+# Two boxed members can also share a PHI that forwards each reference to
+# a different successor on a repeat of the branch that chose it.
 
 function select_condition_expression(@nospecialize(value::LLVM.Value))
     return value isa LLVM.ICmpInst || value isa LLVM.TruncInst ||
@@ -282,6 +283,27 @@ function stack_union_payload(phi::LLVM.PHIInst)
     return stack
 end
 
+# A reference forwarded to PHIs in both successors of a conditional branch.
+# Look for this use before walking the arms of a general pointer merge.
+function forwarded_reference(phi::LLVM.PHIInst)
+    ty = phi.value_type
+    ty isa LLVM.PointerType && ty.addrspace == Tracked || return false
+    term = phi.parent.terminator
+    term isa LLVM.BrInst && LLVM.API.LLVMGetNumSuccessors(term) == 2 || return false
+    left = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(term, 0))
+    right = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(term, 1))
+    left != right || return false
+    seen_left = seen_right = false
+    for use in phi.uses
+        user = use.user
+        user isa LLVM.PHIInst || return false
+        user.parent == left || user.parent == right || return false
+        seen_left |= user.parent == left
+        seen_right |= user.parent == right
+    end
+    return seen_left && seen_right
+end
+
 # The conditional branch of a closed diamond: its two successors are the only
 # predecessors of `merge`, each entered by the branch alone and each ending in a
 # jump to `merge`.
@@ -373,7 +395,7 @@ end
 # even when calls or stores prevent LLVM from folding the branch itself. No
 # loop-carried or unrelated edge is admitted.
 #
-# Every PHI of a closed diamond is recorded. For the two union layouts above,
+# Every PHI of a closed diamond is recorded. For the union layouts above,
 # also accept a merge where every predecessor lies behind one edge of the
 # same conditional branch, with at least one predecessor on each edge:
 # a branch that jumps to the merge on one side (`y = c ? f(x) : 0`
@@ -405,7 +427,7 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
     payloads = false
     for phi in merge.instructions
         phi isa LLVM.PHIInst || break
-        if number_payload(phi) || stack_union_payload(phi)
+        if number_payload(phi) || stack_union_payload(phi) || forwarded_reference(phi)
             payloads = true
             break
         end
@@ -430,13 +452,40 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
         for phi in merge.instructions
             phi isa LLVM.PHIInst || break
             number = number_payload(phi)
-            if number || stack_union_payload(phi)
+            if number || stack_union_payload(phi) || forwarded_reference(phi)
                 phis[phi] = (condition, preds, sides, number)
             end
         end
         return
     end
     return
+end
+
+# A PHI reads its operand on an incoming edge. Even if the successor has
+# other predecessors (e.g. a loop ran zero times), this edge knows which
+# reference arrived when the merge repeats the branch that selected it.
+function specialize_forwarded_reference!(phi::LLVM.PHIInst, phis, edge_phis, tree)
+    haskey(phis, phi) && forwarded_reference(phi) || return 0
+    condition, blocks, sides, _ = phis[phi]
+    merge = phi.parent
+    term = merge.terminator
+    LLVM.Value(LLVM.API.LLVMGetCondition(term)) == condition || return 0
+    taken = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(term, 0))
+    changed = 0
+    for use in collect(phi.uses)
+        user = use.user
+        for (index, (input, block)) in enumerate(user.incoming)
+            input == phi && block == merge || continue
+            selected = user.parent == taken
+            value = conditioned_edge_value(phi, blocks, sides, selected)
+            if value === nothing || (value isa LLVM.Instruction && !LLVM.dominates(tree, value, term))
+                value = conditioned_edge_phi!(edge_phis, phi, blocks, sides, selected)
+            end
+            LLVM.API.LLVMSetOperand(user, index - 1, value)
+            changed += 1
+        end
+    end
+    return changed
 end
 
 # Whether the edge from `block` into the merge is taken when the condition holds.
@@ -681,7 +730,10 @@ function simplify_conditioned_selects!(fn::LLVM.Function, split_loads::Bool)
     builder = IRBuilder()
     for user in original_instructions
         # PHI operands are evaluated on incoming edges, not in this block.
-        user isa LLVM.PHIInst && continue
+        if user isa LLVM.PHIInst
+            changed += specialize_forwarded_reference!(user, phis, edge_phis, tree)
+            continue
+        end
         position!(builder, LLVM.before(user))
         for index in 1:length(user.operands)
             value = user.operands[index]

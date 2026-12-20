@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse could raise `IllegalTypeAnalysisException` when a comparison
+  filled a cached `Matrix{Bool}` or returned a fresh `BitMatrix`. The two arrays store
+  their entries differently. When the branch that chose the array runs again to send
+  each reference to its own reader, Enzyme now keeps the two layouts separate.
+  `Enzyme.has_dogfood_repair(:forwarded_references)` reports this repair. The tests
+  are in `test/forwarded_references.jl`.
 - On Julia 1.10, the Reverse derivative of code that grows a vector read from a place that
   can also hold other types no longer dispatches and boxes at run time for the grow. An
   example is `resize!`, `push!` or `append!` of a buffer kept in a
