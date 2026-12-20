@@ -8,9 +8,10 @@ using Enzyme, Test
 # back to the old storage. Without that, only the pushed values' gradients
 # arrived. The same programs run on every Julia version. On Julia 1.11 and later,
 # where a vector's storage is a `Memory`, some of them are still wrong and are
-# marked broken there: a batched grow that reallocates (Enzyme todo 1t9iw45), and
-# a `Duplicated` vector argument grown inside the function or split mode through
-# `sizehint!` (Enzyme todo 04amh9j).
+# marked broken there: a batched grow that reallocates (Enzyme todo 1t9iw45), a
+# `Duplicated` vector argument grown inside the function or split mode through
+# `sizehint!` (Enzyme todo 04amh9j), and a push! onto a vector read from a union
+# or `Any` slot (Enzyme todo 1amzity).
 const GROWN_MEMORY_BROKEN = VERSION >= v"1.11-"
 
 push_static(x) = (v = x[1:3]; push!(v, v[1]); sum(abs2, v))
@@ -272,6 +273,85 @@ end
     end
 end
 
+# The same for a vector read from a place that can hold other types too, such as a buffer that
+# starts as `nothing`, where the code that grows it has checked its type. Only a vector grows,
+# so the grow takes the vector type from the place's type; where more than one is left, or the
+# place says nothing, it calls the helpers compiled for any vector. Each vector is read before
+# it grows, so its first elements' adjoints must come back with its storage.
+function grow_slots(::Type{V}, x, slots) where {V}
+    s = zero(eltype(x))
+    for slot in slots
+        v = slot[]
+        v isa V || continue
+        s += sum(abs2, v)
+        resize!(v, length(x))
+        for i in eachindex(x)
+            @inbounds v[i] = 2 * x[i]
+        end
+        s += sum(abs2, v)
+    end
+    return s
+end
+# Vectors whose elements are pointers, which a grow never moves away.
+function grow_nested_slots(x, slots)
+    s = zero(eltype(x))
+    for slot in slots
+        v = slot[]
+        v === nothing && continue
+        push!(v, x)
+        s += sum(abs2, v[end])
+    end
+    return s
+end
+slots_of(::Type{S}, values) where {S} = [Base.RefValue{S}(copy(v)) for v in values]
+
+@static if VERSION < v"1.11-"
+    @testset "A grow of a vector read from a $S dispatches nothing at run time" for S in (
+            Vector{Float64}, Union{Nothing, Vector{Float64}}, Union{Missing, Nothing, Vector{Float64}},
+            AbstractVector{Float64}, Union{Vector{Float32}, Vector{Float64}}, Vector, Any,
+        )
+        V = Vector{Float64}
+        x = [0.5, 1.25, 2, -1, 3]
+        values = [[0.25, -2.0], [1.5], [3.0, 0.5, -0.75]]
+
+        slots, dslots = slots_of(S, values), slots_of(S, map(zero, values))
+        dx = zero(x)
+        found = unstable_findings() do
+            autodiff(Reverse, grow_slots, Active, Const(V), Duplicated(x, dx), Duplicated(slots, dslots))
+        end
+        @test dx ≈ 24 .* x
+        @test map(getindex, dslots) ≈ 2 .* values
+        @test isempty(found)
+
+        slots = slots_of(S, values)
+        dslots1, dslots2 = slots_of(S, map(zero, values)), slots_of(S, map(zero, values))
+        dx1, dx2 = zero(x), zero(x)
+        found = unstable_findings() do
+            autodiff(
+                Reverse, grow_slots, Active, Const(V), BatchDuplicated(x, (dx1, dx2)),
+                BatchDuplicated(slots, (dslots1, dslots2)),
+            )
+        end
+        @test dx1 ≈ 24 .* x
+        @test dx2 ≈ 24 .* x
+        @test map(getindex, dslots1) ≈ 2 .* values
+        @test map(getindex, dslots2) ≈ 2 .* values
+        @test isempty(found)
+    end
+
+    @testset "A grow of a vector of vectors read from a union dispatches nothing at run time" begin
+        S = Union{Nothing, Vector{Vector{Float64}}}
+        x = [0.5, 1.25, 2, -1, 3]
+        dx = zero(x)
+        slots, dslots = slots_of(S, [[[1.0]], [[2.0]]]), slots_of(S, [[[0.0]], [[0.0]]])
+        found = unstable_findings() do
+            autodiff(Reverse, grow_nested_slots, Active, Duplicated(x, dx), Duplicated(slots, dslots))
+        end
+        @test dx ≈ 4 .* x
+        @test isempty(found)
+    end
+end
+
 # Forward over Reverse (a Hessian-vector product) through a grown vector. The outer Forward
 # derivative gives each shadow vector a tangent vector of its own, which has to move away and
 # come back with the shadow (Enzyme todo 1rw6fpu). The split cases grow inside a call whose
@@ -287,6 +367,13 @@ push_static_split(x) = sum(abs2, grown_static(x))
     return v
 end
 push_many_split(x) = sum(abs2, grown_many(x))
+@noinline slot_of(::Type{S}, v) where {S} = Base.RefValue{S}(v)
+function push_slot(x, ::Type{S}) where {S}
+    v = slot_of(S, x[1:3])[]
+    v isa Vector{Float64} || return 0.0
+    push!(v, v[1])
+    return sum(abs2, v)
+end
 
 function reverse_gradient(f, x, extra...)
     dx = zero(x)
@@ -303,6 +390,8 @@ const HVP_CASES = (
     (push_squares, (), [2, 2, 2, 2, 2]),
     (push_static_split, (), [4, 2, 2, 0, 0]),
     (push_many_split, (), [16, 16, 14, 0, 0]),
+    (push_slot, (Union{Nothing, Vector{Float64}},), [4, 2, 2, 0, 0]),
+    (push_slot, (Any,), [4, 2, 2, 0, 0]),
 )
 
 @testset "Forward over Reverse through a grown vector" begin
@@ -310,10 +399,11 @@ const HVP_CASES = (
     v = [1.0, -0.5, 0.25, 2, 0.75]
     w = [0.3, 0.7, -1.1, 0.4, -2]
     for (f, extra, factor) in HVP_CASES
+        broken = GROWN_MEMORY_BROKEN && f === push_slot
         hv = autodiff(Forward, Const(reverse_gradient), Const(f), Duplicated(copy(x), v), map(Const, extra)...)[1]
-        @test hv ≈ factor .* v
+        @test hv ≈ factor .* v broken = broken
         hvs = autodiff(Forward, Const(reverse_gradient), Const(f), BatchDuplicated(copy(x), (v, w)), map(Const, extra)...)[1]
-        @test hvs[1] ≈ factor .* v
-        @test hvs[2] ≈ factor .* w
+        @test hvs[1] ≈ factor .* v broken = broken
+        @test hvs[2] ≈ factor .* w broken = broken
     end
 end
