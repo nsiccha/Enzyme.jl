@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3"
+    "sha": "898a69e2e2f7bf18f309faffa12056b7f2d11f61"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "1c23303bb720447fd3172b3f71ad28de1c89fe96"
   },
-  "prepared_at": "2026-12-17T18:16:59Z",
+  "prepared_at": "2026-12-20T07:43:40Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -19393,6 +19393,989 @@
           "base": "3b6e9ff7b2018cc57cfcce4a7e1c23ff499d60a3",
           "tests": [
             "test/tape_pool.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "absent-cpu-features",
+      "role": "fix",
+      "title": "Julia 1.13 and later: Enzyme's target machine switches off the features the CPU's name implies and the machine does not offer, such as AVX-512 that a virtual machine hides; a derivative compiled while a package image was written used them, and stopped with an illegal instruction",
+      "summary": "Julia 1.13 and later: Enzyme's target machine switches off the features the CPU's name implies and the machine does not offer, such as AVX-512 that a virtual machine hides; a derivative compiled while a package image was written used them, and stopped with an illegal instruction",
+      "repairs": [
+        {
+          "id": "absent_cpu_features",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "9c255ee41c4610e3ea0da244b4f8e804fea434e4"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/cpu_features.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "addrspace-memset-lifting",
+      "role": "fix",
+      "title": "Reverse on Julia 1.10 compiles a function that passes a vector literal with zeros to a function that may grow it, rather than crashing in llvm::Instruction::insertBefore, and a memset in a Julia address space keeps the declaration for the type of its length",
+      "summary": "Reverse on Julia 1.10 compiles a function that passes a vector literal with zeros to a function that may grow it, rather than crashing in llvm::Instruction::insertBefore, and a memset in a Julia address space keeps the declaration for the type of its length",
+      "repairs": [
+        {
+          "id": "addrspace_memset_lifting",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "976f32085aeea5b58c82e9d159e4fcc2c946f664"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/addrspace_memset.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "array-grow-dispatch-free-slots",
+      "role": "fix",
+      "title": "Julia 1.10: a Reverse derivative through resize!, push! or append! of a vector read from a place that can hold other types too, such as a Ref{Union{Nothing, Vector{Float64}}} or a Ref{Any}, neither dispatches at run time nor boxes for the grow",
+      "summary": "Julia 1.10: a Reverse derivative through resize!, push! or append! of a vector read from a place that can hold other types too, such as a Ref{Union{Nothing, Vector{Float64}}} or a Ref{Any}, neither dispatches at run time nor boxes for the grow",
+      "repairs": [
+        {
+          "id": "array_grow_dispatch_free_slots",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "35be1be34738ae1de311f55f884726bb5a64b667"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/array_grow_storage.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "blocked-complex-potrf-reverse",
+      "role": "fix",
+      "title": "The reverse rule of LAPACK.potrf! for complex matrices reverses the Cholesky factorization in blocks of 16 columns instead of solving with the whole factor: a gradient costs a half to two thirds of what it did for small matrices and about a third for large ones, and the rule allocates no n×n matrix",
+      "summary": "The reverse rule of LAPACK.potrf! for complex matrices reverses the Cholesky factorization in blocks of 16 columns instead of solving with the whole factor: a gradient costs a half to two thirds of what it did for small matrices and about a third for large ones, and the rule allocates no n×n matrix",
+      "repairs": [
+        {
+          "id": "blocked_complex_potrf_reverse",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "ae2a3f17a5f3c20dc8e0eb75f06a85b93ec4382f"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/potrf_blocked_reverse.jl",
+            "test/rules/internal_rules/complex_potrf.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "capped-inference-bounds",
+      "role": "fix",
+      "title": "Derivatives follow redefined callees on Julia 1.10 with GPUCompiler 2.30, which caps the world bounds of inferred code",
+      "summary": "Derivatives follow redefined callees on Julia 1.10 with GPUCompiler 2.30, which caps the world bounds of inferred code",
+      "repairs": [
+        {
+          "id": "capped_inference_bounds",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "a0fa9d20775df4f8251cc6c1b78a8bdf03845495",
+          "76aaf3f32122b9fecd878e7545a00d62536590c5",
+          "6f47cb38be4787b118c748d31b985dd5d8b9585e",
+          "192fd2bc091ed0727253f795f3db27a0da84330d"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/thunk_inference_worlds.jl",
+            "test/shared_callee_derivatives.jl",
+            "test/opaque_closures.jl",
+            "test/tuple_foldl.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "cheap-tape-shard-lock",
+      "role": "fix",
+      "title": "Taking a Reverse cache from its thread's part of a pool and giving it back costs about 40% less: the lock of the part is one atomic swap, not two, and does not switch finalizers off and on",
+      "summary": "Taking a Reverse cache from its thread's part of a pool and giving it back costs about 40% less: the lock of the part is one atomic swap, not two, and does not switch finalizers off and on",
+      "repairs": [
+        {
+          "id": "cheap_tape_shard_lock",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "1de550df0147f540183d3b44ec6619b3296f2f0d",
+          "764f719e365fba4f01ba40e91a5f9f4f078a0a36",
+          "53fcf2570a87cb8b81fa7fa7a9af411f8548d4d2",
+          "0de30a1e3dc4e2aea761d57726b057c69efd1abb",
+          "b91bf17b9a31cabbca63bec64dcaa1f4a0d431ed"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/tape_pool.jl",
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "full-tape-pool-return",
+      "role": "fix",
+      "title": "A Reverse gradient that gives a cache back to a pool near its limit keeps or frees the cache, instead of looking for room without end",
+      "summary": "A Reverse gradient that gives a cache back to a pool near its limit keeps or frees the cache, instead of looking for room without end",
+      "repairs": [
+        {
+          "id": "full_tape_pool_return",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "1de550df0147f540183d3b44ec6619b3296f2f0d",
+          "764f719e365fba4f01ba40e91a5f9f4f078a0a36",
+          "53fcf2570a87cb8b81fa7fa7a9af411f8548d4d2",
+          "0de30a1e3dc4e2aea761d57726b057c69efd1abb",
+          "b91bf17b9a31cabbca63bec64dcaa1f4a0d431ed"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/tape_pool.jl",
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "guarded-induction-paths",
+      "role": "fix",
+      "title": "Type analysis also reads the guards of a loop index that are repeated on several paths into the address's block, merged by a phi before the branch, or written as a switch, so static Reverse through the clang or opt plugin no longer stops with Illegal updateAnalysis at such a guarded read of an array",
+      "summary": "Type analysis also reads the guards of a loop index that are repeated on several paths into the address's block, merged by a phi before the branch, or written as a switch, so static Reverse through the clang or opt plugin no longer stops with Illegal updateAnalysis at such a guarded read of an array stored behind a header in the same allocation",
+      "repairs": [
+        {
+          "id": "guarded_induction_paths",
+          "covers": [
+            "implementation"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "ee29e822246444a242372ec360f6d8c95b3a1efb"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 1760b5a2",
+          "repo": "nsiccha/Enzyme",
+          "sha": "1760b5a23b79a5aa8f13350a0a67ccae3497cb4c",
+          "build": "1760b5a23b79a5aa8f13350a0a67ccae3497cb4c",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "inline-record-reads",
+      "role": "fix",
+      "title": "Combined Reverse compares storage directly, without a walk, when scratch arrays sit in a mutable struct or a Const value sits in a mutable box through which the derivative reads no pointer",
+      "summary": "Combined Reverse compares storage directly, without a walk, when scratch arrays sit in a mutable struct or a Const value sits in a mutable box through which the derivative reads no pointer",
+      "repairs": [
+        {
+          "id": "inline_record_reads",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "a633b8986d825e8aff37598fd6e2d0ef327456a0",
+          "fe40f3a82ccd8ce7a4730968ac44d3bebe62cf12"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/inline_const_reads.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "inline-unread-fields",
+      "role": "fix",
+      "title": "Combined Reverse compares storage directly, without a walk, for a Const argument with many fields, as long as the derivative reads only arrays listed among the first 64",
+      "summary": "Combined Reverse compares storage directly, without a walk, for a Const argument with many fields, as long as the derivative reads only arrays listed among the first 64",
+      "repairs": [
+        {
+          "id": "inline_unread_fields",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "a633b8986d825e8aff37598fd6e2d0ef327456a0",
+          "fe40f3a82ccd8ce7a4730968ac44d3bebe62cf12"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/inline_const_reads.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "lent-tape-blocks",
+      "role": "fix",
+      "title": "The pool of a Julia gradient's native caches keeps a block only in place of one it handed out, in the part of the thread that handed it out, and a full pool frees the block it is given, so gradients whose tasks free their caches on other threads no longer fill it with small blocks that glibc's heap ",
+      "summary": "The pool of a Julia gradient's native caches keeps a block only in place of one it handed out, in the part of the thread that handed it out, and a full pool frees the block it is given, so gradients whose tasks free their caches on other threads no longer fill it with small blocks that glibc's heap then grows around",
+      "repairs": [
+        {
+          "id": "lent_tape_blocks",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "1de550df0147f540183d3b44ec6619b3296f2f0d",
+          "764f719e365fba4f01ba40e91a5f9f4f078a0a36",
+          "0de30a1e3dc4e2aea761d57726b057c69efd1abb",
+          "b91bf17b9a31cabbca63bec64dcaa1f4a0d431ed"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/tape_pool.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "mixed-union-rule-tape",
+      "role": "fix",
+      "title": "A custom rule whose augmented_primal returns a union of tapes, some of them objects, passes the tape to its reverse rule boxed, as Enzyme.pmap's rule needs beside a task when its body caches a loop",
+      "summary": "A custom rule whose augmented_primal returns a union of tapes, some of them objects, passes the tape to its reverse rule boxed, as Enzyme.pmap's rule needs beside a task when its body caches a loop",
+      "repairs": [
+        {
+          "id": "mixed_union_rule_tape",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "30dab42d8a586b729a62ae3c5b29de3659639af0",
+          "66c50ac798e1c835f18d16117d96deb794a2e7fb",
+          "31f88b0a9b124b195818b28ed05dd260be3687d0",
+          "26c9c1f159baacfb69a4f31345bbd387cbcf4a5e"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/small_typetag_boxes.jl",
+            "test/threads.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "owned-view-writes",
+      "role": "fix",
+      "title": "Julia 1.10 Reverse no longer caches what earlier calls read when a later call only writes a new array through a view passed by reference, such as LAPACK.potrf! on a reshaped view",
+      "summary": "Julia 1.10 Reverse no longer caches what earlier calls read when a later call only writes a new array through a view passed by reference, such as LAPACK.potrf! on a reshaped view",
+      "repairs": [
+        {
+          "id": "owned_view_writes",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "7d9f132e61232b3792ac88bd5154e65980987f74"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme d4ea6e59",
+          "repo": "nsiccha/Enzyme",
+          "sha": "d4ea6e59b40417011250234a27fd68644068cac3",
+          "build": "d4ea6e59b40417011250234a27fd68644068cac3",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/lapack_view_owned_writes.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "plain-add-split-tasks",
+      "role": "fix",
+      "title": "set_atomic_add(Reverse, false) waits for the reverse passes of tasks that a dynamically dispatched callee starts, so a task that one callee spawns and another waits for no longer loses updates",
+      "summary": "set_atomic_add(Reverse, false) waits for the reverse passes of tasks that a dynamically dispatched callee starts, so a task that one callee spawns and another waits for no longer loses updates",
+      "repairs": [
+        {
+          "id": "plain_add_split_tasks",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "30dab42d8a586b729a62ae3c5b29de3659639af0"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/plain_add_tasks.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "repeated-tape-releases",
+      "role": "fix",
+      "title": "A Reverse compile no longer reads freed memory where several releases give back one cache of Julia references, such as the first cache of a loop that outgrows it: the pool's lowering asks whether it has taken a cache before it looks at it",
+      "summary": "A Reverse compile no longer reads freed memory where several releases give back one cache of Julia references, such as the first cache of a loop that outgrows it: the pool's lowering asks whether it has taken a cache before it looks at it",
+      "repairs": [
+        {
+          "id": "repeated_tape_releases",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "1de550df0147f540183d3b44ec6619b3296f2f0d",
+          "53fcf2570a87cb8b81fa7fa7a9af411f8548d4d2",
+          "0de30a1e3dc4e2aea761d57726b057c69efd1abb"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/tracked_tape_pool.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "reverse-only-array-shadows",
+      "role": "fix",
+      "title": "Julia 1.10 split Reverse adds every adjoint of a fresh array into the shadow its reverse function allocates: an entry read behind a branch before a BLAS or dynamic call keeps its derivative",
+      "summary": "Julia 1.10 split Reverse adds every adjoint of a fresh array into the shadow its reverse function allocates: an entry read behind a branch before a BLAS or dynamic call keeps its derivative",
+      "repairs": [
+        {
+          "id": "reverse_only_array_shadows",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "45de0eaafc4e2e78334044b26ea34480bf082c52"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 9e85705d",
+          "repo": "nsiccha/Enzyme",
+          "sha": "9e85705d04d57aa8f2900694555bc7c48bb79ba0",
+          "build": "9e85705d04d57aa8f2900694555bc7c48bb79ba0",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/reverse_only_array_shadows.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "shared-callee-declared-types",
+      "role": "fix",
+      "title": "The shared Reverse derivative of a @noinline callee is analyzed with the types Julia declares for its arguments and return, so a scalar argument merged with an element of an array (`i > 0 ? p[i] : f`) no longer makes every caller's derivative throw EnzymeNoTypeError; a shared derivative whose code s",
+      "summary": "The shared Reverse derivative of a @noinline callee is analyzed with the types Julia declares for its arguments and return, so a scalar argument merged with an element of an array (`i > 0 ? p[i] : f`) no longer makes every caller's derivative throw EnzymeNoTypeError; a shared derivative whose code still has a value of no type is declined, and the callee is differentiated with its caller",
+      "repairs": [
+        {
+          "id": "shared_callee_declared_types",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "76aaf3f32122b9fecd878e7545a00d62536590c5",
+          "6f47cb38be4787b118c748d31b985dd5d8b9585e",
+          "192fd2bc091ed0727253f795f3db27a0da84330d"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/shared_callee_derivatives.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "shared-callee-self-tape",
+      "role": "fix",
+      "title": "A @noinline callee that calls itself, whose declared argument types give its augmented forward pass a tape of a type only its own module knows (Base.mapreduce_impl on Julia 1.13), is made again without those types, so its Reverse derivative is shared again instead of differentiated with each caller,",
+      "summary": "A @noinline callee that calls itself, whose declared argument types give its augmented forward pass a tape of a type only its own module knows (Base.mapreduce_impl on Julia 1.13), is made again without those types, so its Reverse derivative is shared again instead of differentiated with each caller, as before shared_callee_declared_types",
+      "repairs": [
+        {
+          "id": "shared_callee_self_tape",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "76aaf3f32122b9fecd878e7545a00d62536590c5",
+          "6f47cb38be4787b118c748d31b985dd5d8b9585e",
+          "192fd2bc091ed0727253f795f3db27a0da84330d"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/shared_callee_derivatives.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "shared-callee-unwound-errors",
+      "role": "fix",
+      "title": "An error raised inside libEnzyme while it makes the shared Reverse derivative of a @noinline callee, such as an IllegalTypeAnalysisException in a callee of that callee, fails the compilation with that error instead of aborting the process (AssertingReplacingVH) while what libEnzyme was making is era",
+      "summary": "An error raised inside libEnzyme while it makes the shared Reverse derivative of a @noinline callee, such as an IllegalTypeAnalysisException in a callee of that callee, fails the compilation with that error instead of aborting the process (AssertingReplacingVH) while what libEnzyme was making is erased",
+      "repairs": [
+        {
+          "id": "shared_callee_unwound_errors",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "76aaf3f32122b9fecd878e7545a00d62536590c5",
+          "6f47cb38be4787b118c748d31b985dd5d8b9585e",
+          "192fd2bc091ed0727253f795f3db27a0da84330d"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/shared_callee_derivatives.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "simd-loop-adjoint-sums",
+      "role": "fix",
+      "title": "On Julia 1.10, reverse of a @simd ivdep loop that uses a value from outside it, such as the bias in y[i, j] = tanh_fast(x[i, j] + b[j]), vectorizes, also in place: it reads that value once, may reorder the sum into its adjoint, and is parallel as the loop is",
+      "summary": "On Julia 1.10, reverse of a @simd ivdep loop that uses a value from outside it, such as the bias in y[i, j] = tanh_fast(x[i, j] + b[j]), vectorizes, also in place: it reads that value once, may reorder the sum into its adjoint, and is parallel as the loop is",
+      "repairs": [
+        {
+          "id": "simd_loop_adjoint_sums",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "3ba2b9a7aa85bdbdceb47b5c3b9aa4b4a7d74a51",
+          "403bad9451ba3e66fd139bf44b41a7cd4aa2288f",
+          "9d603c6145857763841b8756fcebdcdcfc8356a3",
+          "fa9de9ab637a0fe53dfd156926da4a219677c035"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme f281abbb",
+          "repo": "nsiccha/Enzyme",
+          "sha": "f281abbb2fef42819ac1bcd2f1d990cca2918fa6",
+          "build": "f281abbb2fef42819ac1bcd2f1d990cca2918fa6",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/simd_loop_adjoint_sums.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "split-union-float-returns",
+      "role": "fix",
+      "title": "Reverse through a call that inference splits over methods returning different number types, such as Float64 and Float32, no longer raises IllegalTypeAnalysisException: each member of the unboxed union gets its own offset in the payload slot, and on Julia 1.13 the slot is read one member at a time",
+      "summary": "Reverse through a call that inference splits over methods returning different number types, such as Float64 and Float32, no longer raises IllegalTypeAnalysisException: each member of the unboxed union gets its own offset in the payload slot, and on Julia 1.13 the slot is read one member at a time",
+      "repairs": [
+        {
+          "id": "split_union_float_returns",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "ff44d41be153ce845dbbf78fa7a4bdaa9bc246a2",
+          "f5c1e905e99e4678634f0a1aef9f0b0cb4baf09a"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/split_union_float_returns.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "tape-pool-realloc",
+      "role": "fix",
+      "title": "A Reverse cache that grows with realloc, as the cache of a loop whose trip count is known only once it ends does, takes each larger block from the pool of Reverse caches and gives the smaller one back, so a repeated gradient keeps the pool at a fixed size instead of adding the grown block to it on e",
+      "summary": "A Reverse cache that grows with realloc, as the cache of a loop whose trip count is known only once it ends does, takes each larger block from the pool of Reverse caches and gives the smaller one back, so a repeated gradient keeps the pool at a fixed size instead of adding the grown block to it on every call",
+      "repairs": [
+        {
+          "id": "tape_pool_realloc",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "1de550df0147f540183d3b44ec6619b3296f2f0d",
+          "764f719e365fba4f01ba40e91a5f9f4f078a0a36",
+          "0de30a1e3dc4e2aea761d57726b057c69efd1abb",
+          "b91bf17b9a31cabbca63bec64dcaa1f4a0d431ed"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/tape_pool.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "thread-pools-atomic-add",
+      "role": "fix",
+      "title": "Reverse accumulates atomically by default whenever the default and the interactive thread pool together have more than one thread, as Julia 1.12 and later have without thread flags, so a task beside its caller no longer loses updates",
+      "summary": "Reverse accumulates atomically by default whenever the default and the interactive thread pool together have more than one thread, as Julia 1.12 and later have without thread flags, so a task beside its caller no longer loses updates",
+      "repairs": [
+        {
+          "id": "thread_pools_atomic_add",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "66c50ac798e1c835f18d16117d96deb794a2e7fb",
+          "e6f555e7e5422c683f78119a175db38911dade11",
+          "26c9c1f159baacfb69a4f31345bbd387cbcf4a5e",
+          "290829a77acdecca582643eca5ae3d0facfb62b7",
+          "9d48ad73044bd288619abaaf3443fb2c9c2c4b08"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/thread_pools.jl",
+            "test/precompile.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "union-return-null-box",
+      "role": "fix",
+      "title": "Activity analysis proves constant only the fields of a call's returned aggregate that hold no pointer, so Reverse through a call that returns an unboxed Union (Base's sum over a generator, a @noinline function returning Union{Nothing, Float64}) no longer raises EnzymeRuntimeActivityError at the sele",
+      "summary": "Activity analysis proves constant only the fields of a call's returned aggregate that hold no pointer, so Reverse through a call that returns an unboxed Union (Base's sum over a generator, a @noinline function returning Union{Nothing, Float64}) no longer raises EnzymeRuntimeActivityError at the select between its null box and its buffer",
+      "repairs": [
+        {
+          "id": "union_return_null_box",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "c8c6340a9a48a12c804cac7f6aa8c6cf90b7dfc7"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme 4656d068",
+          "repo": "nsiccha/Enzyme",
+          "sha": "4656d068db0f4fdf02019c3926019614ff12a566",
+          "build": "4656d068db0f4fdf02019c3926019614ff12a566",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/union_return_null_box.jl"
+          ],
+          "result": "not-run",
+          "detail": "Landed after the last catalogue run; no result applies yet."
+        }
+      ]
+    },
+    {
+      "id": "wide-integer-conversion",
+      "role": "fix",
+      "title": "Forward and Reverse through Float64 conversion of Int128 data loaded from an array, including implicit promotion in multiplication",
+      "summary": "Forward and Reverse through Float64 conversion of Int128 data loaded from an array, including implicit promotion in multiplication",
+      "repairs": [
+        {
+          "id": "wide_integer_conversion",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "1a0f9abbc6645d30f54ff2c58e8c19f1f5ec99a2"
+        ],
+        "commits": [],
+        "why_together": "Taken from the registration; not yet compared with upstream."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "898a69e2e2f7bf18f309faffa12056b7f2d11f61",
+          "tests": [
+            "test/wide_integer_conversion.jl"
           ],
           "result": "not-run",
           "detail": "Landed after the last catalogue run; no result applies yet."
