@@ -1,0 +1,2 @@
+summary = "Before specializing loops that call known math functions, Enzyme folds floating-point comparisons implied by a branch on the same operands, so redundant tests do not consume LLVM's budget for specializing the reverse loop"
+tests = ["test/invariant_branch_unswitching.jl"]

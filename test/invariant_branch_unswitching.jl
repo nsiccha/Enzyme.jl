@@ -186,3 +186,105 @@ end
     @test gate_marks(cond = :row, call = :arm, optsize = true) ==
         (skipped = false, marked = true, restored = false, optsize = true, marker = false)
 end
+
+# Both passes of a combined derivative need to choose the broadcast indexes.
+# Splitting the forward loop on the redundant zero check as well exhausted
+# LLVM's budget for specializing the reverse loop on Julia 1.10.
+function guarded_rows(mu, y, s)
+    s > 0 || return -Inf
+    ny = length(y)
+    nm = length(mu)
+    t = 0.0
+    @inbounds @simd for i in 1:max(ny, nm)
+        yi = y[ny == 1 ? 1 : i]
+        mi = mu[nm == 1 ? 1 : i]
+        z = (s != 0 || yi != mi) ? (yi - mi) / s : 0.0
+        t += -0.5 * z * z - ((s == 0 && yi == mi) ? 0.0 : log(s))
+    end
+    return t
+end
+
+@testset "A guard shared by the forward and reverse loops" begin
+    s = 0.7
+    for (nm, ny) in ((0, 0), (1, 1), (1, 63), (63, 1), (63, 63))
+        mu = cos.(1:nm)
+        y = sin.(1:ny)
+        dmu = zero(mu)
+        grad, value = autodiff(
+            ReverseWithPrimal, Const(guarded_rows), Active, Duplicated(mu, dmu), Const(y), Active(s),
+        )
+        residual = y .- mu
+        n = length(residual)
+        ss = sum(abs2, residual)
+        @test value ≈ -0.5 * ss / s^2 - n * log(s)
+        @test dmu ≈ (nm == 1 ? [sum(residual)] : residual) ./ s^2
+        @test grad[3] ≈ ss / s^3 - n / s
+    end
+    for scale in (0.0, -0.0, -1.0, NaN)
+        dmu = [0.0]
+        grad, value = autodiff(
+            ReverseWithPrimal, Const(guarded_rows), Active, Duplicated([0.0], dmu), Const([1.0]), Active(scale),
+        )
+        @test value == -Inf
+        @test iszero(dmu) && iszero(grad[3])
+    end
+
+    io = IOBuffer()
+    Enzyme.Compiler.enzyme_code_llvm(
+        io, guarded_rows, Active,
+        Tuple{Duplicated{Vector{Float64}}, Const{Vector{Float64}}, Active{Float64}};
+        returnPrimal = true, debuginfo = :none,
+    )
+    ir = String(take!(io))
+    @test occursin("fdiv", ir)
+    # No row needs to compare yi to mi. Comparisons against constants for
+    # log and for zero adjoints can still be necessary.
+    @test !occursin(r"fcmp oeq double %[^,\n]+, %", ir)
+    if VERSION < v"1.11" && Base.JLOptions().check_bounds != 1
+        @test !occursin(r"select i1 [^,\n]+, i64 0, i64 %", ir)
+    end
+end
+
+# The cold path must still be able to observe the test. Even a single use
+# after the two edges rejoin cannot be replaced from one edge's facts.
+function guarded_comparison(guard, test; other = "%y", both = false, merge = false, inside = false, taken = false, phi = false)
+    cold = both ? "%test" : "false"
+    compare = "%test = fcmp $test double %x, $other"
+    edges = taken ? "label %hot, label %cold" : "label %cold, label %hot"
+    return LLVM.Context() do ctx
+        mod = parse(
+            LLVM.Module, """
+            define i1 @check(double %x, double %y, double %z) {
+            top:
+              %guard = fcmp $guard double %x, %y
+              $(inside ? "" : compare)
+              br i1 %guard, $edges
+            cold:
+              $(merge ? "br label %hot" : "ret i1 $cold")
+            hot:
+              $(inside ? compare : "")
+              $(phi ? "%result = phi i1 [ %test, %top ]" : "")
+              ret i1 $(phi ? "%result" : "%test")
+            }
+            """,
+        )
+        f = LLVM.functions(mod)["check"]
+        changed = Enzyme.Compiler.fold_guarded_fcmps!(f)
+        LLVM.verify(mod)
+        ret = last(collect(f.blocks)).terminator.operands[1]
+        return changed ? convert(Bool, ret) : nothing
+    end
+end
+
+@testset "Only comparisons established on every use are folded" begin
+    @test guarded_comparison("ule", "oeq") === false
+    @test guarded_comparison("ule", "ogt") === true
+    @test guarded_comparison("ogt", "oeq"; inside = true, taken = true) === false
+    # The false edge of ordered <= admits NaN as well as greater values.
+    @test guarded_comparison("ole", "ogt") === nothing
+    @test guarded_comparison("ole", "ugt") === true
+    @test guarded_comparison("ule", "oeq"; other = "%z") === nothing
+    @test guarded_comparison("ule", "oeq"; both = true) === nothing
+    @test guarded_comparison("ule", "oeq"; merge = true) === nothing
+    @test guarded_comparison("ule", "oeq"; phi = true) === nothing
+end

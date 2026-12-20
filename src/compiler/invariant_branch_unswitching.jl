@@ -119,18 +119,88 @@ function has_invariant_branch_math_loop(f::LLVM.Function)::Bool
     return false
 end
 
+# LLVM encodes an fcmp predicate as a set of outcomes: equal, greater, less,
+# unordered. In particular, the false edge of "unordered or <=" proves ">"
+# even with NaNs. Do not infer this from the false edge of ordered "<=".
+function implied_fcmp(outcomes::Int, test::LLVM.FCmpInst)
+    matches = outcomes & Int(test.predicate)
+    matches == 0 && return false
+    matches == outcomes && return true
+    return nothing
+end
+
+# The test can have been hoisted above the guard. Only replace it if every
+# use is reached through the same edge. PHI operands are used on edges.
+function guarded_fcmp_uses(tree, entry::LLVM.BasicBlock, test::LLVM.FCmpInst)::Bool
+    for use in test.uses
+        user = use.user
+        user isa LLVM.Instruction && !(user isa LLVM.PHIInst) || return false
+        LLVM.dominates(tree, entry, user.parent) || return false
+    end
+    return true
+end
+
+"""
+    fold_guarded_fcmps!(f::LLVM.Function)::Bool
+
+Fold a floating-point comparison implied by a branch on the same operands.
+For example, inside a sum guarded by `s > 0`, a test of `s == 0`
+needs no separate loop version. Otherwise LLVM can spend its unswitching
+budget on copies of the forward loop and leave all the invariant tests in
+the reverse loop. Keep LLVM's size and sibling limits for both loops.
+"""
+function fold_guarded_fcmps!(f::LLVM.Function)::Bool
+    guards = Dict{Tuple{LLVM.Value, LLVM.Value}, Vector{Tuple{LLVM.BasicBlock, Int}}}()
+    for bb in f.blocks
+        branch = bb.terminator
+        branch isa LLVM.BrInst && LLVM.isconditional(branch) || continue
+        guard = branch.condition
+        guard isa LLVM.FCmpInst || continue
+        key = (guard.operands[1], guard.operands[2])
+        entries = get!(guards, key, Tuple{LLVM.BasicBlock, Int}[])
+        for (i, entry) in enumerate(branch.successors)
+            # Bound the dominance queries per use, even for repeated guards.
+            length(entries) < 16 || break
+            # A second incoming edge would bypass the guard.
+            count(Returns(true), Iterators.take(entry.predecessors, 2)) == 1 || continue
+            outcomes = Int(guard.predicate)
+            i == 1 || (outcomes ⊻= Int(LLVM.API.LLVMRealPredicateTrue))
+            push!(entries, (entry, outcomes))
+        end
+    end
+    isempty(guards) && return false
+    changed = false
+    @dispose tree = LLVM.DomTree(f) begin
+        for bb in f.blocks, test in bb.instructions
+            test isa LLVM.FCmpInst && !isempty(test.uses) || continue
+            entries = get(guards, (test.operands[1], test.operands[2]), nothing)
+            entries === nothing && continue
+            for (entry, outcomes) in entries
+                result = implied_fcmp(outcomes, test)
+                result === nothing && continue
+                guarded_fcmp_uses(tree, entry, test) || continue
+                LLVM.replace_uses!(test, LLVM.ConstantInt(result))
+                changed = true
+                break
+            end
+        end
+    end
+    return changed
+end
+
 """
     skip_early_unswitch!(f::LLVM.Function)::Bool
 
 Mark `f` `optsize` for the unswitching before the known math bodies are inlined, unless a
 loop of `f` branches on an invariant condition and calls such a body
-([`has_invariant_branch_math_loop`](@ref)) or `f` is `optsize` already.
+([`has_invariant_branch_math_loop`](@ref)) or `f` is `optsize` already. In functions
+admitted to the pass, simplify redundant guards first. Return whether the IR changed.
 """
 function skip_early_unswitch!(f::LLVM.Function)::Bool
     isempty(f.blocks) && return false
     attrs = f.function_attributes
     haskey(attrs, :optsize) && return false
-    has_invariant_branch_math_loop(f) && return false
+    has_invariant_branch_math_loop(f) && return fold_guarded_fcmps!(f)
     push!(attrs, EnumAttribute(:optsize))
     push!(attrs, StringAttribute(EarlyUnswitchSkip))
     return true
