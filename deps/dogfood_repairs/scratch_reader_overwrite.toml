@@ -1,0 +1,3 @@
+summary = "Reverse preserves the original elements when a non-inlined call reads a local array and the caller later overwrites it, including when a Const input supplies the length"
+libenzyme_build = "7745f253f9aca58e5bcc0e137b05d2a4693b719a"
+tests = ["test/fresh_buffer_cache.jl"]

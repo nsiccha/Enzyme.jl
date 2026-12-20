@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse could silently use the wrong values when a call read a local array and its
+  caller later overwrote it. For example, with `x` passed as `Const`, a non-inlined
+  sum of squared distances from `m` to `fill(3.0, length(x))` could differentiate as
+  if the array already held the zeros written after the call. libEnzyme
+  now checks that the reader's inactive pointers actually come from checked inputs
+  before using their disjointness to ignore a later write.
+  `Enzyme.has_dogfood_repair(:scratch_reader_overwrite)` reports this repair.
+  See `test/fresh_buffer_cache.jl` for the one- and two-reader cases.
 - Compiling a Reverse derivative of a large function can be faster when many
   calls precede writes through array data pointers. Enzyme now traces the
   source of each loaded pointer once and checks separately which calls could
