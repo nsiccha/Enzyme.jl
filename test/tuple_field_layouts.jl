@@ -28,7 +28,19 @@ end
     slots = sparsevec([2, 4, 5, 6], Int32[2, 1, 3, 2], 6)
     x = [0.2, -0.3, 0.1]
     dx = zero(x)
-    autodiff(Reverse, gathered_loss, Active, Duplicated(x, dx), Const(base), Const(slots))
+    report = Enzyme.derivative_report() do
+        autodiff(Reverse, gathered_loss, Active, Duplicated(x, dx), Const(base), Const(slots))
+    end
+    @test !isempty(report.derivatives)
+    for d in report.derivatives
+        @test d.findings !== nothing
+        @test isempty(
+            [
+                f.callee for f in d.findings if !f.throw_only &&
+                    f.callee in ("runtime_idx_jl_getfield_aug", "jl_box_int64", "jl_box_int32")
+            ]
+        )
+    end
     @test dx ≈ [2x[1], 2x[2] + 2exp(2x[2]), 2exp(2x[3])]
     @test base == collect(1.0:6.0)
     @test x == [0.2, -0.3, 0.1]
@@ -103,5 +115,30 @@ end
                 end
             end
         end
+    end
+end
+
+# Select either field with the same compiled derivative. The two lanes must
+# keep their own shadows, including the offset of the aliased view.
+@noinline function tuple_field_loss(x, i)
+    parts = (head = view(x, 2:3), tail = x)
+    return sum(abs2, getfield(parts, i))
+end
+
+@testset "Batched Reverse reads the selected shadow tuple field" begin
+    x = [2.0, 3.0, 4.0]
+    fwd, rev = autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(tuple_field_loss)}, Active,
+        BatchDuplicated{Vector{Float64}, 2}, Const{Int},
+    )
+    for i in 1:2
+        dx, dy = zero(x), zero(x)
+        args = (Const(tuple_field_loss), BatchDuplicated(x, (dx, dy)), Const(i))
+        tape, value, _ = fwd(args...)
+        @test value == tuple_field_loss(x, i)
+        rev(args..., (1.0, -2.0), tape)
+        expected = i == 1 ? [0.0, 6.0, 8.0] : 2 .* x
+        @test dx == expected
+        @test dy == -2 .* expected
     end
 end

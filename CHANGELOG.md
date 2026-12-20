@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can read a field of a tuple or named tuple directly from its shadow
+  when the index is known only at run time and the fields need no separate
+  gradient accumulators. For example, on Julia 1.10, concatenating a view of
+  a custom vector with a dense vector no longer boxes the tuple index or
+  dispatches to `idx_jl_getfield_aug` in the copy loop.
+  `Enzyme.has_dogfood_repair(:tuple_field_shadows)` reports this repair.
+  See `test/tuple_field_layouts.jl`.
+
 - When several cases of a switch lead to the same block, Reverse now counts the
   contribution of a value selected there only once. This can occur for a singleton
   array when a partial overwrite precedes a sum. The two-reader example in
