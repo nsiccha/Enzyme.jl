@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse could raise `IllegalTypeAnalysisException` when a comparison
+  filled a cached `Matrix{Bool}` or returned a fresh `BitMatrix`. The two arrays store
+  their entries differently. When the branch that chose the array runs again to send
+  each reference to its own reader, Enzyme now keeps the two layouts separate.
+  `Enzyme.has_dogfood_repair(:forwarded_references)` reports this repair. The tests
+  are in `test/forwarded_references.jl`.
 - Generated derivatives with many calls to the same math function can share its body
   again. Copying all the branches of `exp` into hundreds of loops made LLVM spend
   much longer assigning registers on the first gradient. After differentiation,
