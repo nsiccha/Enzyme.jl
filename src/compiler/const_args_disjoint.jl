@@ -66,14 +66,16 @@ const WALK_SHARED = 0x00
 const WALK_DISJOINT = 0x01
 const WALK_TOO_LARGE = 0x02
 
-@noinline function walk_args_disjointness(f::Annotation, args::Tuple{Vararg{Annotation}}, budget::Int)::UInt8
+@noinline function walk_args_disjointness(
+        f::Annotation, args::Tuple{Vararg{Annotation}}, budget::Int, ::Val{OthersOnly} = Val(false),
+    )::UInt8 where {OthersOnly}
     walks = disjoint_walks()
     others = reset!(walks.others, nothing, budget)
     walks.busy = true
     walk_others!(others, f)
     walk_others!(others, args)
     answer = walk_answer(others)
-    if answer == WALK_DISJOINT && !isempty(others.ranges)
+    if !OthersOnly && answer == WALK_DISJOINT && !isempty(others.ranges)
         sort_ranges!(others.ranges, walks.scratch)
         consts = reset!(walks.consts, others.ranges, budget)
         walk_consts!(consts, f)
@@ -889,6 +891,39 @@ function inline_read_layout(@nospecialize(types), all_fields)
     (layout === nothing && !all_fields) || return layout
     return inline_read_layout(types, all_fields, false)
 end
+
+# If even the non-Const arguments exceed the walk budget, a derivative that relies on
+# disjointness cannot run. Find that out before compiling it. Never count the Const arguments
+# here: the plan built during compilation can omit arbitrarily much of their memory.
+mutable struct DisjointTrial
+    @atomic answer::Union{Nothing, Bool}
+end
+
+@noinline function first_disjoint_trial!(trial::DisjointTrial, f, args)
+    answer = walk_args_disjointness(f, args, DISJOINT_CHECK_MAX_VISITS, Val(true)) != WALK_TOO_LARGE
+    previous = @atomicreplace :acquire_release :acquire trial.answer nothing => answer
+    return previous.success ? answer : previous.old::Bool
+end
+
+# Remember only whether to try compiling the checked variant for this specialization.
+# A positive answer still requires disjoint_derivative_applies on every call. Plain comparisons
+# and either inline layout can bypass the walk, so leave those paths alone.
+@generated function try_disjoint_derivative(f::Annotation, args::Tuple)
+    others = Any[]
+    for A in (f, args.parameters...)
+        A <: Const || push!(others, A)
+    end
+    inline_read_layout(others, true) === nothing || return true
+    trial = DisjointTrial(nothing)
+    return quote
+        $(Expr(:meta, :inline))
+        plain_annotations(f, args) && return true
+        answer = @atomic :acquire $trial.answer
+        return answer === nothing ? first_disjoint_trial!($trial, f, args) : answer
+    end
+end
+
+EnzymeRules.inactive(::typeof(try_disjoint_derivative), args...) = true
 
 # Whether the range of `leaf` covers all that a plan reads through the pointer to it. For a
 # record with fields that hold memory it does when the plan loads no pointer from the record,
