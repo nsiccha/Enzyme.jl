@@ -1,0 +1,3 @@
+summary = "Reverse can reuse paths through wide branches when checking whether a product can go unused"
+libenzyme_build = "c69eb949377df34933d982e335497cb425f721a9"
+tests = ["test/bypassed_use_adjoints.jl", "test/returning_use_adjoints.jl"]
