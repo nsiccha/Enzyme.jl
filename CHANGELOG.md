@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Type analysis keeps the float type of a select between a floating-point value
+  and a constant that may be anything (`0.0`, `undef`, an all-zero vector), as it
+  already did for a phi of the same values. On Julia 1.10, `max(x, 0.0)` and
+  `min(x, 0.0)` compile to such a select, testing the sign bit of `x` rather than
+  comparing `x` with `0.0`; `ifelse(c, x, 0.0)` does on every version. Stored into
+  an array whose element type type analysis had lost, such as a cache slot reloaded
+  through a stack slot in a large non-allocating kernel, it printed `Cannot deduce
+  type of store ... assumed {[-1]:Float@double}`. The derivative was already right,
+  since the assumed type was the right one. Check for `float_select_types` with
+  `Enzyme.has_dogfood_repair`.
+
 - The derivative of `x^y` in `x` is now zero when `y` is a `Float64` or `Float32`
   zero, also at a zero or NaN base. Julia gives `x^0.0 == 1` for every `x`, but the
   rule computed `0 * x^(-1)`, which is `0 * Inf = NaN` at `x = 0`, in Forward and
