@@ -1,0 +1,2 @@
+summary = "Bound the cost of constant propagation after differentiation for wide struct insertions"
+tests = ["test/wide_sccp.jl"]

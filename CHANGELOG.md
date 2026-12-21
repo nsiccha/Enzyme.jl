@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reduce first-call compilation time for derivatives that build a wide
+  record, such as a helper returning a large tape or many adjoints.
+  Check for `wide_struct_sccp` with `Enzyme.has_dogfood_repair`.
+
 - A Reverse gradient call now borrows a workspace for its spare caches and gives it up when
   it returns. Both pools of Reverse caches (`thread_tape_pool` for native memory below 8 MiB,
   `tracked_tape_pool` for caches of Julia references) kept what gradients gave back in one
