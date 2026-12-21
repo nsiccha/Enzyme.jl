@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Avoid allocating a tape for each recursive call when Reverse differentiates
+  a loop that repeatedly sums a view of a reused buffer. Julia still groups
+  the additions in its usual pairwise order. Check for
+  `recursive_array_arguments` with `Enzyme.has_dogfood_repair`.
+
 - Keep Reverse compilation searches local when checking whether a path skips
   every use of a product. A wide branch that joins before the products no
   longer disables sharing later in the function. Derivative rules are

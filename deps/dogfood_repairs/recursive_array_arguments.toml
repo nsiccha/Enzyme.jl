@@ -1,0 +1,2 @@
+summary = "Reverse of a loop summing a view of a reused buffer avoids a heap tape per recursive call and keeps Julia's pairwise sum"
+tests = ["test/recursive_array_arguments.jl"]
