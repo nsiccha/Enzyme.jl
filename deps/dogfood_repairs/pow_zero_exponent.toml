@@ -1,0 +1,2 @@
+summary = "Forward and Reverse derivatives of x^y with a Float32 or Float64 exponent of zero have a zero partial in the base, also at a zero or NaN base"
+tests = ["test/rules/internal_rules/math.jl"]

@@ -229,7 +229,13 @@ _pow_normal(v) = floatmin(v) <= abs(v) <= floatmax(v)
 # normal numbers, so one division replaces the second power. Elsewhere (a zero,
 # subnormal, infinite or NaN power or quotient) evaluate x^(y - 1), as the native
 # rule does.
+#
+# A zero exponent is the exception: x^0 is one for every x, NaN and the infinities
+# included, so its partial in the base is zero. The native formula gives
+# 0 * 0^(-1) = 0 * Inf = NaN at a zero base and 0 * NaN at a NaN base, as the
+# native powi rule avoids with the same test.
 function _pow_dbase(x::T, y::T, z::T) where {T <: PowFloat}
+    iszero(y) && return zero(T)
     q = z / x
     if _pow_normal(z) && _pow_normal(q)
         return y * q
