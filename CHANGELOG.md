@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Keep Reverse compilation searches local when checking whether a path skips
+  every use of a product. A wide branch that joins before the products no
+  longer disables sharing later in the function. Derivative rules are
+  unchanged. Check for `regional_bypass_analysis` with
+  `Enzyme.has_dogfood_repair`.
+
 - Separate the counters and locks of neighbouring threads in the two pools of
   Reverse caches. They used to share 64-byte cache lines, so independent workers
   could slow each other down on every cache access. In a four-thread benchmark

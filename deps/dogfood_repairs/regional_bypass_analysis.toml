@@ -1,0 +1,3 @@
+summary = "Reverse can share searches for skipped uses even when a wide branch joins before the products"
+libenzyme_build = "3fc43a7b70b6cd7dbec6df1fcd032d522e3231c5"
+tests = ["test/bypassed_use_adjoints.jl", "test/returning_use_adjoints.jl"]
