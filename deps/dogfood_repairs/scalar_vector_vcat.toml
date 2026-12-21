@@ -1,0 +1,2 @@
+summary = "Reverse can avoid saving a vararg tuple and its shadow on the heap for a fallback vcat of scalars and dense vectors or their views."
+tests = ["test/scalar_vector_vcat.jl"]

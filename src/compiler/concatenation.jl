@@ -4,7 +4,7 @@
 
 @inline function copy_hcat!(out, offset, arrays::Tuple)
     a = first(arrays)
-    n = length(a)
+    n = Base.cat_length(a)
     copy_vector_block!(out, offset, a)
     return copy_hcat!(out, offset + n, Base.tail(arrays))
 end
@@ -16,6 +16,11 @@ concat_cols(a) = size(a, 2)
 # transpose or adjoint of one takes the block assignment Base's own
 # concatenation uses for it. The output is fresh either way.
 @inline copy_vector_block!(out::Array, offset, a::Array) = copyto!(out, offset, a, 1, length(a))
+
+@inline function copy_vector_block!(out, offset, a::Number)
+    out[offset] = a
+    return out
+end
 
 @inline function copy_vector_block!(out, offset, a)
     out[offset:(offset + length(a) - 1)] = a
@@ -80,6 +85,14 @@ end
 @inline function override_typed_vcat(::Type{T}, arrays::Tuple{Vararg{AbstractVector}}) where {T}
     out = similar(first(arrays), T, concat_sum(length, arrays))
     return copy_hcat!(out, 1, arrays)
+end
+
+# A vcat of scalars and vectors reaches _cat_t. Passing a view inside the
+# vararg tuple to Base's __cat_offset! can keep the tuple and its shadow on
+# the reverse tape even when the branch containing the vcat is never taken.
+@inline function override_vector_cat_t(::Val{1}, ::Type{T}, xs...) where {T}
+    out = Base.cat_similar(first(xs), T, (concat_sum(Base.cat_length, xs),))
+    return copy_hcat!(out, 1, xs)
 end
 
 @inline function override_typed_vcat(::Type{T}, arrays::Tuple) where {T}
@@ -444,6 +457,18 @@ function concat_replacement(::typeof(Core.kwcall), sig)
 end
 
 function concat_replacement(::typeof(Base._cat_t), sig)
+    if sig <: Tuple{typeof(Base._cat_t), Val{1}, Type, Vararg{Union{Number, AbstractVector}}}
+        scalar = vector = false
+        for T in fieldtypes(sig)[4:end]
+            if T <: Number
+                scalar = true
+            else
+                concat_operand(T) || return nothing
+                vector = true
+            end
+        end
+        scalar && vector && return DENSE_CAT_METHOD, override_vector_cat_t
+    end
     sig <: Tuple{typeof(Base._cat_t), Any, Type, Array, Vararg{Array}} || return nothing
     return DENSE_CAT_METHOD, override_cat_t
 end

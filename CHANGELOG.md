@@ -13,6 +13,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   pointer. Enzyme checks the access mode of each argument independently.
   `Enzyme.has_dogfood_repair(:constant_blas_roots)` identifies this change.
 
+- Reverse can avoid saving a tuple and its shadow on the heap when a
+  fallback branch concatenates numbers and dense vectors or their views.
+  For example, a function that uses `vcat(scalar, view)` only when its
+  output buffer is too small can reuse a large enough buffer without
+  these two allocations. Check `Enzyme.has_dogfood_repair(:scalar_vector_vcat)`.
+
 - Reverse can compile faster when many products are computed before a long
   series of branches. libEnzyme now shares the search for paths that skip
   every use of a product. On a chain of diamonds, the analysis takes at most
