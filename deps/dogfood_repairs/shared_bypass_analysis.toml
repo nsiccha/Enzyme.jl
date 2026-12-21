@@ -1,0 +1,3 @@
+summary = "Reverse shares control-flow searches across products when checking whether a returning path skips all uses"
+libenzyme_build = "5326702306e11fbaee710ec87aa1685a716d0133"
+tests = ["test/bypassed_use_adjoints.jl", "test/returning_use_adjoints.jl"]

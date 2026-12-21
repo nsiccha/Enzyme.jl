@@ -7,6 +7,22 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can read a field of a tuple or named tuple directly from its shadow
+  when the index is known only at run time and the fields need no separate
+  gradient accumulators. For example, on Julia 1.10, concatenating a view of
+  a custom vector with a dense vector no longer boxes the tuple index or
+  dispatches to `idx_jl_getfield_aug` in the copy loop.
+  `Enzyme.has_dogfood_repair(:tuple_field_shadows)` reports this repair.
+  See `test/tuple_field_layouts.jl`.
+
+- Reverse can compile faster when many products are computed before a long
+  series of branches. libEnzyme now shares the search for paths that skip
+  every use of a product. On a chain of diamonds, the analysis takes at most
+  log-linear time and linear space. Graphs with shared branch targets can
+  still require a search per product. The rules for zero adjoints and IEEE
+  arithmetic are unchanged. `Enzyme.has_dogfood_repair(:shared_bypass_analysis)`
+  identifies this optimization in libEnzyme build `53267023`.
+
 - When several cases of a switch lead to the same block, Reverse now counts the
   contribution of a value selected there only once. This can occur for a singleton
   array when a partial overwrite precedes a sum. The two-reader example in
