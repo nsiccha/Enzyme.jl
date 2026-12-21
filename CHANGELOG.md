@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.12 and later, combined Reverse can pass a view's existing garbage
+  collection root to a call that would otherwise receive its own copy
+  (`forwarded_argument_roots`). A helper that concatenates a view and a vector
+  into a reusable buffer used to allocate two 16-byte objects on Julia 1.13.1
+  even when both fallback calls to `vcat` were skipped. Its warmed gradient now
+  allocates zero bytes on that path. The fallbacks still return fresh vectors.
+
 - Speed up the first Reverse call when a loop over reusable buffers gets
   its length from many broadcast inputs. Enzyme can reuse the length that
   the forward pass computed. Check for `available_loop_bounds` with

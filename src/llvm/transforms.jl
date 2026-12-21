@@ -467,6 +467,95 @@ function split_argument_copies!(data::LLVM.Argument, @nospecialize(T::Type))
     return nothing
 end
 
+# Julia passes a split argument's roots as an immutable tuple by reference.
+# That ABI guarantee matters: readonly alone would allow a write through
+# another pointer between the original load and the call.
+function single_argument_root(f::LLVM.Function, idx::Int)
+    attrs = f.parameter_attributes[idx]
+    haskey(attrs, "enzymejl_rooted_typ") || return nothing
+    haskey(f.function_attributes, :null_pointer_is_valid) && return nothing
+    haskey(attrs, "enzyme_pointee_size") && attrs["enzyme_pointee_size"].value == string(sizeof(Int)) || return nothing
+    haskey(attrs, :readonly) && any(is_nocapture_attr, attrs) || return nothing
+    haskey(attrs, :align) && attrs[:align].value > sizeof(Int) && return nothing
+    haskey(attrs, :dereferenceable) && attrs[:dereferenceable].value > sizeof(Int) && return nothing
+    (haskey(attrs, :noalias) || haskey(attrs, "enzyme_inactive")) && return nothing
+
+    tracked = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Tracked)
+    arg = f.parameters[idx]
+    load = nothing
+    for user in arg.users
+        load === nothing && root_load_in(user, arg, f.entry, tracked) || return nothing
+        # Julia 1.12 can omit align and dereferenceable on the parameter.
+        # The load feeding the copy already requires a non-null, aligned
+        # address valid for one pointer on every path reaching the call.
+        user.alignment == sizeof(Int) && !haskey(user.metadata, "enzyme_inactive") || return nothing
+        load = user
+    end
+    return load
+end
+
+function forward_root_copy!(st::LLVM.StoreInst, arg::LLVM.Argument, rooted_type::LLVM.StringAttribute)
+    slot = st.operands[2]
+    slot isa LLVM.AllocaInst && slot.allocated_type == st.operands[1].value_type && slot.value_type == arg.value_type || return
+    entry = arg.parent.entry
+    slot.parent == entry && !haskey(slot.metadata, "enzyme_inactive") || return
+    (st.volatile || LLVM.isatomic(st) || haskey(st.metadata, "enzyme_inactive")) && return
+    # The only uses besides the copy are an optional initial zero and one
+    # call in the same block as the copy, in that order.
+    init = call = nothing
+    for user in slot.users
+        user == st && continue
+        if user isa LLVM.StoreInst && init === nothing
+            user.parent == entry && user.operands[2] == slot && is_zero(user.operands[1]) || return
+            (user.volatile || LLVM.isatomic(user)) && return
+            st.parent != entry || comes_before(user, st) || return
+            init = user
+        elseif user isa LLVM.CallInst && call === nothing
+            user.parent == st.parent && comes_before(st, user) || return
+            call = user
+        else
+            return
+        end
+    end
+    call === nothing && return
+    # The callee must read the same Julia root and the call site must not
+    # make stronger promises about the address than the argument does.
+    callee = call.called_operand
+    callee isa LLVM.Function && !isempty(callee.blocks) && callee.linkage in (LLVM.Linkage.Internal, LLVM.Linkage.Private) || return
+    for (idx, operand) in enumerate(call.arguments)
+        operand == slot || continue
+        idx <= length(callee.parameters) && rooted_type in callee.parameter_attributes[idx] || return
+        single_argument_root(callee, idx) === nothing && return
+        for attr in call.argument_attributes[idx]
+            is_nocapture_attr(attr) || (attr isa LLVM.EnumAttribute && attr.kind in (:readonly, :nonnull)) || return
+        end
+        call.operands[idx] = arg
+        LLVM.erase!(st)
+        init === nothing || LLVM.erase!(init)
+        LLVM.erase!(slot)
+        return
+    end
+    return
+end
+
+# Repacking an argument for a branch-local call can copy its root to a
+# temporary alloca. Reverse promotes the slot to the heap at function entry,
+# even on paths that skip the call. Reuse the original root tuple where
+# neither function can observe the address of the copy. The referenced
+# object itself may be mutable and active.
+function forward_argument_roots!(f::LLVM.Function)
+    for (i, arg) in enumerate(f.parameters)
+        ld = single_argument_root(f, i)
+        ld === nothing && continue
+        rooted_type = f.parameter_attributes[i]["enzymejl_rooted_typ"]
+        for st in collect(ld.users)
+            st isa LLVM.StoreInst && st.operands[1] == ld || continue
+            forward_root_copy!(st, arg, rooted_type)
+        end
+    end
+    return nothing
+end
+
 """
     unfold_root_phi_loads!(f::LLVM.Function) -> Bool
 

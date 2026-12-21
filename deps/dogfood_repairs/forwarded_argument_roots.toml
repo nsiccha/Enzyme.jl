@@ -1,0 +1,2 @@
+summary = "Combined Reverse can reuse a single incoming Julia root when a call would otherwise receive a private copy of it."
+tests = ["test/forwarded_argument_roots.jl"]
