@@ -1,0 +1,2 @@
+summary = "Reverse folds comparisons implied by guards after jump threading and runs loop deletion before LLVM specializes loops"
+tests = ["test/invariant_branch_unswitching.jl"]

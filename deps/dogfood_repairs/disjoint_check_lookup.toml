@@ -1,0 +1,2 @@
+summary = "Combined Reverse looks up the storage check once per call and skips comparisons for unread ranges in the inline read plan"
+tests = ["test/inline_const_reads.jl", "test/const_origin_writes.jl"]

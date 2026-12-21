@@ -1,0 +1,2 @@
+summary = "Track small native Reverse caches by address so returning one on another thread does not consume an unrelated loan or require locking every part of the pool"
+tests = ["test/tape_pool.jl"]

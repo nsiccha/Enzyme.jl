@@ -1,0 +1,2 @@
+summary = "Prioritize deeply nested loops when known math calls exceed the caller's inlining budget after differentiation"
+tests = ["test/known_math_inline_budget.jl", "test/known_math_inlined.jl", "test/invariant_branch_unswitching.jl"]
