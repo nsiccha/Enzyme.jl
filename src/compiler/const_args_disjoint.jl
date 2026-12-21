@@ -1990,7 +1990,7 @@ function without_const_args_disjoint(@nospecialize(job::CompilerJob))
     params = EnzymeCompilerParams(
         p.params, p.TT, p.mode, p.width, p.rt, p.run_enzyme, p.abiwrap, p.modifiedBetween,
         p.returnPrimal, p.shadowInit, p.expectedTapeType, p.ABI, p.err_if_func_written,
-        p.runtimeActivity, p.strongZero, p.atomicAdd, false,
+        p.runtimeActivity, p.strongZero, p.atomicAdd, false, p.byPointerArguments,
     )
     return CompilerJob(job.source, CompilerConfig(job.config; params), job.world)
 end

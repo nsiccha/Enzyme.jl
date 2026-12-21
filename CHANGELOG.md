@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A derivative now takes an inline argument of 128 bytes or more by pointer to a copy on
+  the caller's stack. `autodiff(Reverse, Const(c), Active, Active(x))` used to pass an
+  immutable callable `c` by value, with a load and a store for each of its words on every
+  call, also for fields the derivative never reads. With 3,656 unread bytes, a gradient on
+  Julia 1.10 took 945 instructions and now takes 250. Compiling the call was slow for a
+  much larger record, and no longer is: the first gradient over a 32 KB record read from a
+  field took 39 seconds and now takes less than 0.1. The copy remains, so the cost of a
+  call still grows with the size of the record, but more slowly. Smaller arguments are
+  passed as before, and so are records that hold references on Julia 1.12 and 1.13.0,
+  where `unsafe_store!` does not store them correctly. Check for `by_pointer_arguments`
+  with `Enzyme.has_dogfood_repair`.
+
 - The derivative of `x^y` in `x` is now zero when `y` is a `Float64` or `Float32`
   zero, also at a zero or NaN base. Julia gives `x^0.0 == 1` for every `x`, but the
   rule computed `0 * x^(-1)`, which is `0 * Inf = NaN` at `x = 0`, in Forward and

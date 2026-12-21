@@ -1226,8 +1226,8 @@ end
 function used_thunk(@nospecialize(thunk))
     thunk isa AbstractThunk || return nothing
     code = getfield(thunk, 1)
-    if code isa Ptr{Cvoid}
-        used_derivative(code)
+    if code isa Ptr
+        used_derivative(Ptr{Cvoid}(code))
     elseif code isa Val
         used_inlined_derivative(code)
     end
