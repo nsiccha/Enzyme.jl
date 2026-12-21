@@ -473,10 +473,11 @@ end
 function single_argument_root(f::LLVM.Function, idx::Int)
     attrs = f.parameter_attributes[idx]
     haskey(attrs, "enzymejl_rooted_typ") || return nothing
+    haskey(f.function_attributes, :null_pointer_is_valid) && return nothing
     haskey(attrs, "enzyme_pointee_size") && attrs["enzyme_pointee_size"].value == string(sizeof(Int)) || return nothing
     haskey(attrs, :readonly) && any(is_nocapture_attr, attrs) || return nothing
-    haskey(attrs, :align) && attrs[:align].value == sizeof(Int) || return nothing
-    haskey(attrs, :dereferenceable) && attrs[:dereferenceable].value == sizeof(Int) || return nothing
+    haskey(attrs, :align) && attrs[:align].value > sizeof(Int) && return nothing
+    haskey(attrs, :dereferenceable) && attrs[:dereferenceable].value > sizeof(Int) && return nothing
     (haskey(attrs, :noalias) || haskey(attrs, "enzyme_inactive")) && return nothing
 
     tracked = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Tracked)
@@ -484,7 +485,10 @@ function single_argument_root(f::LLVM.Function, idx::Int)
     load = nothing
     for user in arg.users
         load === nothing && root_load_in(user, arg, f.entry, tracked) || return nothing
-        user.alignment <= sizeof(Int) && !haskey(user.metadata, "enzyme_inactive") || return nothing
+        # Julia 1.12 can omit align and dereferenceable on the parameter.
+        # The load feeding the copy already requires a non-null, aligned
+        # address valid for one pointer on every path reaching the call.
+        user.alignment == sizeof(Int) && !haskey(user.metadata, "enzyme_inactive") || return nothing
         load = user
     end
     return load
@@ -523,7 +527,7 @@ function forward_root_copy!(st::LLVM.StoreInst, arg::LLVM.Argument, rooted_type:
         idx <= length(callee.parameters) && rooted_type in callee.parameter_attributes[idx] || return
         single_argument_root(callee, idx) === nothing && return
         for attr in call.argument_attributes[idx]
-            is_nocapture_attr(attr) || (attr isa LLVM.EnumAttribute && attr.kind == :readonly) || return
+            is_nocapture_attr(attr) || (attr isa LLVM.EnumAttribute && attr.kind in (:readonly, :nonnull)) || return
         end
         call.operands[idx] = arg
         LLVM.erase!(st)

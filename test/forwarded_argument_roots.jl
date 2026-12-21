@@ -116,7 +116,14 @@ if VERSION >= v"1.12-" && Sys.WORD_SIZE == 64
         }
         """
         @test forwards_root(ir)
+        # Julia 1.12 supplies the alignment on the load and nonnull at the call.
+        implicit = replace(ir, "align 8 dereferenceable(8) " => "", "ptr %slot)" => "ptr nonnull %slot)")
+        @test forwards_root(implicit)
+        @test !forwards_root(replace(implicit, "%arg, align 8" => "%arg, align 4"))
+        @test !forwards_root(replace(implicit, "%arg) {" => "%arg) null_pointer_is_valid {"))
         for change in (
+                "align 8 dereferenceable(8)" => "align 16 dereferenceable(8)",
+                "dereferenceable(8)" => "dereferenceable(16)",
                 "load ptr" => "load volatile ptr",
                 "load ptr addrspace(10), ptr %arg" => "load atomic ptr addrspace(10), ptr %arg monotonic",
                 "store ptr" => "store volatile ptr",
