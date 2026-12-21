@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can compile faster when many products are computed before a long
+  series of branches. libEnzyme now shares the search for paths that skip
+  every use of a product. On a chain of diamonds, the analysis takes at most
+  log-linear time and linear space. Graphs with shared branch targets can
+  still require a search per product. The rules for zero adjoints and IEEE
+  arithmetic are unchanged. `Enzyme.has_dogfood_repair(:shared_bypass_analysis)`
+  identifies this optimization in libEnzyme build `53267023`.
+
 - When several cases of a switch lead to the same block, Reverse now counts the
   contribution of a value selected there only once. This can occur for a singleton
   array when a partial overwrite precedes a sum. The two-reader example in
