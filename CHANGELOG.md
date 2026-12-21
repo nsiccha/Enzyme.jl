@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can reuse an outer loop's cache when it stores a newly allocated
+  inner cache. Enzyme supplies the write barrier that a reused object needs.
+  It also recognizes barriers for records whose fields pass separately
+  through a loop exit. Check `Enzyme.has_dogfood_repair(:nested_cache_barriers)`.
+
 - Reverse avoids two zero-filled copies of a `Const` matrix reloaded from
   a tuple for a matrix product on Julia 1.10. A BLAS call may keep the
   matrix alive as a GC root while reading its data through a separate

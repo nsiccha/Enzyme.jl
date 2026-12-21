@@ -1432,6 +1432,19 @@ function value_member(@nospecialize(val::LLVM.Value), path::Vector{Cuint})
     return
 end
 
+# At a loop exit LLVM can forward an aggregate and the guarded references the barrier names
+# through separate phis. Look through one such phi only when every edge carries the same value.
+function forwarded_tape_value(@nospecialize(val::LLVM.Value))::LLVM.Value
+    val isa LLVM.PHIInst || return val
+    values = LLVM.operands(val)
+    isempty(values) && return val
+    first = values[1]
+    for value in values
+        value == first || return val
+    end
+    return first
+end
+
 # The member `value_member` gives, of a whole reference through its casts: a barrier names the
 # reference cast to the type of an object, a store writes it as the type of its slot.
 function reference_member(@nospecialize(val::LLVM.Value), path::Vector{Cuint})
@@ -1524,6 +1537,7 @@ function stored_with_barrier(store::LLVM.StoreInst)
         constant_member(member...) || push!(members, member)
     end
     children = LLVM.Value[]
+    forwarded = Set{Tuple{LLVM.BasicBlock, LLVM.Value, Vector{Cuint}}}()
     after = false
     for I in LLVM.instructions(LLVM.parent(store))
         isempty(members) && return true
@@ -1540,10 +1554,24 @@ function stored_with_barrier(store::LLVM.StoreInst)
             child, path = reference_member(barrier_child(args[i]), Cuint[])
             delete!(members, (child, path))
             isempty(path) && push!(children, child)
+            # Index the members before the exit phis too. A wide record can have hundreds
+            # of children, so look up each member once just as for an ordinary store.
+            if child isa LLVM.PHIInst && isempty(path)
+                incoming = forwarded_tape_value(child)
+                incoming == child && continue
+                member = reference_member(barrier_child(incoming), Cuint[])
+                push!(forwarded, (LLVM.parent(child), member...))
+            end
         end
     end
     for (stored, path) in members
-        isempty(path) && is_any_object(children, stored) || return false
+        if isempty(path)
+            is_any_object(children, stored) || return false
+        else
+            stored isa LLVM.PHIInst || return false
+            member = reference_member(forwarded_tape_value(stored), path)
+            (LLVM.parent(stored), member...) in forwarded || return false
+        end
     end
     return true
 end
@@ -1560,14 +1588,29 @@ end
 # writes and releases it, and stores each reference into it with a write barrier, as a pooled
 # cache may be old. It may also keep the cache itself in another cache, as a loop keeps the
 # cache of an inner loop.
-struct PooledUses end
+struct PooledUses
+    # Stores of freshly allocated inner caches that need a barrier if we reuse the outer one.
+    barriers::Union{Nothing, Vector{LLVM.StoreInst}}
+end
 
-function tape_use(::PooledUses, user::LLVM.Value, val::LLVM.Value, whole::Bool)::Bool
+function tape_use(check::PooledUses, user::LLVM.Value, val::LLVM.Value, whole::Bool)::Bool
     (user isa LLVM.LoadInst || user isa LLVM.ICmpInst) && return true
     if user isa LLVM.StoreInst
         stored, ptr = LLVM.operands(user)
         stored == val && return whole && tape_sources(ptr; into = true) !== nothing
-        return !any_jltypes(LLVM.value_type(stored)) || stored_with_barrier(user)
+        (!any_jltypes(LLVM.value_type(stored)) || stored_with_barrier(user)) && return true
+        # A nested loop can initialize a slot with an allocation before the store of its
+        # final cache. The latter has a barrier, but the initializer may have none. We can
+        # supply it when the child is the allocation itself (never NULL) and the parent
+        # is a whole cache, even where a loop carries the previous cache or a larger one.
+        check.barriers === nothing && return false
+        tape_allocation(stored) || return false
+        parent = tape_base(ptr)
+        LLVM.value_type(parent) == LLVM.value_type(stored) || return false
+        parents = tape_sources(parent)
+        (parents === nothing || isempty(parents) || stored in parents) && return false
+        push!(check.barriers, user)
+        return true
     elseif user isa LLVM.CallInst
         is_tracked_tape_free(user) && return true
         # `tracked_tape_copy` makes the write barrier the cache it writes may need.
@@ -1583,8 +1626,8 @@ function tape_use(::PooledUses, user::LLVM.Value, val::LLVM.Value, whole::Bool):
 end
 
 # Whether the pool may take the cache `tape` allocates, and have it back where the derivative
-# releases it (`tape_uses`).
-pooled_tape_uses(tape::LLVM.Value) = tape_uses(PooledUses(), tape)
+# releases it (`tape_uses`). With `barriers`, collect the stores needing a barrier if it does.
+pooled_tape_uses(tape::LLVM.Value, barriers = nothing) = tape_uses(PooledUses(barriers), tape)
 
 # Whether the pool is used where the code runs: on the host.
 tracked_tape_pool_enabled(mod::LLVM.Module) =
@@ -1738,7 +1781,9 @@ function use_tracked_tapes!(mod::LLVM.Module)::Bool
         call isa LLVM.CallInst && call.called_operand == freeF && push!(releases, call)
     end
     enabled = tracked_tape_pool_enabled(mod)
-    pooled = Dict{LLVM.CallInst, Bool}()
+    # For each cache, the stores needing a barrier, or nothing if it cannot be pooled.
+    pooled = Dict{LLVM.CallInst, Union{Nothing, Vector{LLVM.StoreInst}}}()
+    barriers = Set{LLVM.StoreInst}()
     # Each release that gives its cache back, the caches it may give, and whether it may give
     # NULL, before any of them is taken from the pool.
     lowered = Tuple{LLVM.CallInst, Vector{LLVM.CallInst}, Bool}[]
@@ -1748,12 +1793,16 @@ function use_tracked_tapes!(mod::LLVM.Module)::Bool
         if keep
             for tape in tapes
                 if !haskey(pooled, tape)
-                    pooled[tape] = pooled_tape_uses(tape)
+                    stores = LLVM.StoreInst[]
+                    pooled[tape] = pooled_tape_uses(tape, stores) ? stores : nothing
                 end
-                keep &= pooled[tape]
+                keep &= pooled[tape] !== nothing
             end
         end
         if keep
+            for tape in tapes
+                tape_from_pool(tape) && union!(barriers, pooled[tape])
+            end
             push!(lowered, (call, tapes, maybe_null_tape(call.arguments[1])))
         else
             LLVM.erase!(call)
@@ -1769,6 +1818,14 @@ function use_tracked_tapes!(mod::LLVM.Module)::Bool
         )
         taken = Set{LLVM.CallInst}()
         @dispose builder = LLVM.IRBuilder() begin
+            # One store may reach several caches and releases. Emit its barrier once, while
+            # both allocations are still in the module, so replacement updates it too.
+            for store in barriers
+                child, ptr = LLVM.operands(store)
+                LLVM.position!(builder, LLVM.after(store))
+                barrier = emit_writebarrier!(builder, LLVM.Value[tape_base(ptr), child])
+                barrier.debug_location = store.debug_location
+            end
             for (call, tapes, maybe_null) in lowered
                 for tape in tapes
                     # A cache that several releases give back, such as the first cache of a loop
