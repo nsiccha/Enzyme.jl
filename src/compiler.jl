@@ -8121,6 +8121,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     for f in mod.functions
         isempty(f.blocks) && continue
         unfold_root_phi_loads!(f)
+        if VERSION >= v"1.12-" && mode == API.DEM_ReverseModeCombined
+            forward_argument_roots!(f)
+        end
     end
 
     for name in ("gpu_report_exception", "report_exception")
