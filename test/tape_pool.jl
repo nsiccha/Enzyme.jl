@@ -1122,6 +1122,35 @@ end
         @test own.stores["d"] == 1
     end
 
+    # A function of the module that takes no cache may run before the first cache, whatever
+    # else it calls: one that only throws or gives a cache back. One that reaches a cache
+    # through another function may not.
+    quiet = """
+    define internal void @quiet(i8* %p) {
+    entry:
+      call void @other(i8* %p)
+      call void @enzyme_tape_free(i8* %p)
+      ret void
+    }
+    define internal void @outer(i64 %n) {
+    entry:
+      call void @quiet(i8* null)
+      call void @inner(i64 %n)
+      ret void
+    }
+    define double @d(double %x, i64 %n) "enzyme_tape_scope"="extent" {
+    entry:
+      call void @quiet(i8* null)
+      %p = call i8* @enzyme_tape_alloc(i64 %n)
+      call void @enzyme_tape_free(i8* %p)
+      ret double %x
+    }
+    """
+    harmless = tpi_scope(TPI_HEAD * quiet)
+    @test harmless.called["d"] == ["quiet", "enzyme_tape_scope_alloc", "enzyme_tape_free"]
+    reaches = tpi_scope(TPI_HEAD * replace(quiet, "entry:\n  call void @quiet(i8* null)\n  %p" => "entry:\n  call void @outer(i64 %n)\n  %p"))
+    @test reaches.called["d"] == [TP.TAPE_SCOPE_ENTER, "outer", "enzyme_tape_alloc", "enzyme_tape_free"]
+
     # The first call of a split derivative keeps the workspace, and stores nothing.
     keep = tpi_scope(
         TPI_HEAD * """

@@ -606,18 +606,58 @@ function takes_scoped_tape(inst::LLVM.CallInst, alloc::LLVM.Function, reserve::U
     return callee == alloc || (reserve !== nothing && callee == reserve)
 end
 
-# Whether the call `inst` may take a cache from a pool without saying for which derivative: it
-# calls a function that its module defines, which may take one, the pool of caches of Julia
-# references, or the shared derivative of a callee, which another module holds. A call that
-# only gives caches back takes none.
-function may_take_tape(inst::LLVM.CallInst)::Bool
+# Whether the call `inst` itself takes a cache from a pool without saying for which derivative:
+# it calls an entry point of a pool that hands a cache out, or the shared derivative of a
+# callee, which another module holds.
+function takes_tape_directly(inst::LLVM.CallInst)::Bool
     callee = strip_constant_casts(LLVM.called_operand(inst))
     callee isa LLVM.Function || return called_shared_callee(inst) !== nothing
+    isempty(LLVM.blocks(callee)) || return false
     name = LLVM.name(callee)
-    (name == "enzyme_tape_free" || name == TAPE_ARENA_RELEASE || name == TRACKED_TAPE_GIVE) && return false
-    isempty(LLVM.blocks(callee)) || return true
+    (name == "enzyme_tape_pool_malloc" || name == "enzyme_tape_pool_realloc" || name == TAPE_SCOPE_MALLOC) && return true
     (name == TRACKED_TAPE_TAKE || name == TRACKED_TAPE_COPY) && return true
     return haskey(LLVM.function_attributes(callee), SHARED_CALLEE_DECL_ATTR)
+end
+
+# The functions `mod` defines that may take a cache from a pool: those with a call that does
+# ([`takes_tape_directly`](@ref)) and those that call one of them. A function that only throws,
+# or only gives caches back, is none.
+function tape_taking_functions(mod::LLVM.Module)::Set{LLVM.Function}
+    taking = Set{LLVM.Function}()
+    callers = Dict{LLVM.Function, Vector{LLVM.Function}}()
+    for f in LLVM.functions(mod)
+        isempty(LLVM.blocks(f)) && continue
+        for bb in LLVM.blocks(f), inst in LLVM.instructions(bb)
+            inst isa LLVM.CallInst || continue
+            if takes_tape_directly(inst)
+                push!(taking, f)
+                continue
+            end
+            callee = strip_constant_casts(LLVM.called_operand(inst))
+            (callee isa LLVM.Function && !isempty(LLVM.blocks(callee))) || continue
+            haskey(callers, callee) || (callers[callee] = LLVM.Function[])
+            push!(callers[callee], f)
+        end
+    end
+    work = collect(taking)
+    while !isempty(work)
+        f = pop!(work)
+        haskey(callers, f) || continue
+        for caller in callers[f]
+            caller in taking && continue
+            push!(taking, caller)
+            push!(work, caller)
+        end
+    end
+    return taking
+end
+
+# Whether the call `inst` may take a cache from a pool without saying for which derivative: it
+# does so itself, or it calls one of `taking`, the functions of its module that may.
+function may_take_tape(inst::LLVM.CallInst, taking::Set{LLVM.Function})::Bool
+    callee = strip_constant_casts(LLVM.called_operand(inst))
+    callee isa LLVM.Function && !isempty(LLVM.blocks(callee)) && return callee in taking
+    return takes_tape_directly(inst)
 end
 
 # How many pairs of calls `scoped_tape_takers` compares at most.
@@ -636,12 +676,13 @@ function scoped_tape_takers(mod::LLVM.Module, f::LLVM.Function)::Vector{LLVM.Cal
     reserve = haskey(mod.functions, TAPE_ARENA_RESERVE) ? mod.functions[TAPE_ARENA_RESERVE] : nothing
     # A copy of a function with debug information would share its subprogram.
     reserve === nothing || (LLVM.subprogram(reserve) === nothing && calls_tape_function(reserve, alloc)) || (reserve = nothing)
+    taking = tape_taking_functions(mod)
     others = LLVM.CallInst[]
     for bb in LLVM.blocks(f), inst in LLVM.instructions(bb)
         inst isa LLVM.CallInst || continue
         if takes_scoped_tape(inst, alloc, reserve)
             push!(takers, inst)
-        elseif may_take_tape(inst)
+        elseif may_take_tape(inst, taking)
             push!(others, inst)
         end
     end
