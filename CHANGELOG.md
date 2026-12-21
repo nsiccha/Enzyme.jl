@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The derivative of `x^y` in `x` is now zero when `y` is a `Float64` or `Float32`
+  zero, also at a zero or NaN base. Julia gives `x^0.0 == 1` for every `x`, but the
+  rule computed `0 * x^(-1)`, which is `0 * Inf = NaN` at `x = 0`, in Forward and
+  Reverse. A survival weight such as `(1 - a) .^ lags` with `lags = [0.0, 1.0, ...]`
+  therefore gave a NaN gradient at `a = 1`, although its value and the slopes on
+  both sides were finite. An integer exponent already gave zero. `@fastmath` powers
+  and powers in C/C++ code still use the native rule, which keeps the NaN. Check for
+  `pow_zero_exponent` with `Enzyme.has_dogfood_repair`.
+
 - On Julia 1.12 and later, combined Reverse can pass a view's existing garbage
   collection root to a call that would otherwise receive its own copy
   (`forwarded_argument_roots`). A helper that concatenates a view and a vector

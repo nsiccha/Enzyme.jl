@@ -154,6 +154,9 @@ end
 # power they evaluate.
 pow_native_dbase(x, y) = y * x^(y - one(y))
 pow_native_dexp(x, y) = iszero(x) ? zero(x) : x^y * (x < 0 ? oftype(x, NaN) : log(x))
+# x^0 is one for every x, so a zero exponent's partial in the base is zero where the
+# native formula gives 0 * Inf or 0 * NaN.
+pow_dbase(x, y) = iszero(y) ? zero(x) : pow_native_dbase(x, y)
 
 function pow_sum(lambda, x)
     s = zero(lambda)
@@ -188,6 +191,16 @@ function pow_lsq_explog(p, x, y)
     return s
 end
 pow_scaled(x, y) = 0.0 * x^y
+# Survival weights (1 - a)^lag over lags 0, 1, 2, ...: at a = 1 the base is zero
+# and the first lag is a zero exponent.
+pow_lags(a, lags) = sum((1 - a) .^ lags)
+function pow_lags_loop(a, lags)
+    s = zero(a)
+    @inbounds for i in eachindex(lags)
+        s += (1 - a)^lags[i]
+    end
+    return s
+end
 function pow_batch!(out, p)
     out[1] = p[1]^p[2]
     return nothing
@@ -245,11 +258,38 @@ end
             (2.0, 1100.0), (2.0, -1100.0), (1.0e-308, -1.0001),
         )
         for (x, y) in edges
-            @test isequal(autodiff(Reverse, ^, Active(x), Const(y))[1][1], pow_native_dbase(x, y))
-            @test isequal(autodiff(Forward, ^, Duplicated(x, 1.0), Const(y))[1], pow_native_dbase(x, y))
+            @test isequal(autodiff(Reverse, ^, Active(x), Const(y))[1][1], pow_dbase(x, y))
+            @test isequal(autodiff(Forward, ^, Duplicated(x, 1.0), Const(y))[1], pow_dbase(x, y))
             @test isequal(autodiff(Reverse, ^, Const(x), Active(y))[1][2], pow_native_dexp(x, y))
             @test isequal(autodiff(Forward, ^, Const(x), Duplicated(y, 1.0))[1], pow_native_dexp(x, y))
         end
+    end
+    @testset "a zero exponent has a zero partial in the base" begin
+        for T in (Float32, Float64), x in (0.0, -0.0, 2.0, -2.0, Inf, -Inf, NaN), y in (0.0, -0.0)
+            x, y = T(x), T(y)
+            @test autodiff(Reverse, ^, Active(x), Const(y))[1][1] === zero(T)
+            @test autodiff(Forward, ^, Duplicated(x, one(T)), Const(y))[1] === zero(T)
+            dx, dy = autodiff(Reverse, ^, Active(x), Active(y))[1]
+            @test dx === zero(T)
+            @test isequal(dy, pow_native_dexp(x, y))
+        end
+        # The integer power's rule already gives zero here.
+        @test autodiff(Reverse, ^, Active(0.0), Const(0))[1][1] == 0
+        for T in (Float32, Float64)
+            lags = T[0, 1, 2, 3]
+            a = one(T)
+            # d/da of 1 + (1 - a) + (1 - a)^2 + (1 - a)^3 at a = 1
+            @test autodiff(Reverse, pow_lags, Active, Active(a), Const(lags))[1][1] == -1
+            @test autodiff(Reverse, pow_lags_loop, Active, Active(a), Const(lags))[1][1] == -1
+            @test autodiff(Forward, pow_lags, Duplicated(a, one(T)), Const(lags))[1] == -1
+            @test autodiff(Forward, pow_lags_loop, Duplicated(a, one(T)), Const(lags))[1] == -1
+        end
+        # Away from the zero base the gradient is unchanged.
+        lags = [0.0, 1.0, 2.0, 3.0]
+        a = 0.75
+        exact = -sum(l * (1 - a)^(l - 1) for l in lags[2:end])
+        @test autodiff(Reverse, pow_lags, Active, Active(a), Const(lags))[1][1] ≈ exact
+        @test autodiff(Forward, pow_lags, Duplicated(a, 1.0), Const(lags))[1] ≈ exact
     end
     @testset "strong zero" begin
         @test isnan(autodiff(Reverse, pow_scaled, Active(0.0), Const(0.5))[1][1])
