@@ -405,3 +405,136 @@ end
     @test guarded_comparison("ule", "oeq"; merge = true) === nothing
     @test guarded_comparison("ule", "oeq"; phi = true) === nothing
 end
+
+# The forward and reverse helpers can both be out of line. Put the callee
+# first so that the result cannot depend on visiting its caller first.
+function guarded_call(guard, test; linkage = "internal", arg = "%x", rhs = "0.0", cold = "ret i1 false", escape = false, attrs = "")
+    return LLVM.Context() do ctx
+        ptr = LLVM.supports_typed_pointers(ctx) ? "i1 (double)*" : "ptr"
+        mod = parse(
+            LLVM.Module, """
+            $(escape ? "@addr = global $ptr @helper" : "")
+            define $linkage i1 @helper(double %s) $attrs {
+              %test = fcmp $test double %s, $rhs
+              ret i1 %test
+            }
+            define i1 @caller(double %x, double %y) {
+              %guard = fcmp $guard double %x, 0.0
+              br i1 %guard, label %cold, label %hot
+            cold:
+              $cold
+            hot:
+              %r = call i1 @helper(double $arg)
+              ret i1 %r
+            }
+            """,
+        )
+        LLVM.verify(mod)
+        # A function pass must not change another function.
+        @test !Enzyme.Compiler.fold_guarded_fcmps!(LLVM.functions(mod)["caller"])
+        changed = Enzyme.Compiler.fold_guarded_fcmps!(mod)
+        LLVM.verify(mod)
+        ret = first(LLVM.functions(mod)["helper"].blocks).terminator.operands[1]
+        @test changed == (ret isa LLVM.ConstantInt)
+        return changed ? convert(Bool, ret) : nothing
+    end
+end
+
+@testset "A guard reaches the only call of a local helper" begin
+    @test guarded_call("ule", "oeq") === false
+    @test guarded_call("ule", "une"; linkage = "private") === true
+    @test guarded_call("ole", "ogt") === nothing  # NaN also reaches the call.
+    @test guarded_call("ule", "oeq"; arg = "%y") === nothing
+    @test guarded_call("ule", "oeq"; rhs = "1.0") === nothing
+    @test guarded_call("ule", "oeq"; cold = "br label %hot") === nothing
+    @test guarded_call("ule", "oeq"; cold = "%other = call i1 @helper(double %y)\nret i1 %other") === nothing
+    @test guarded_call("ule", "oeq"; linkage = "") === nothing
+    @test guarded_call("ule", "oeq"; escape = true) === nothing
+    @test guarded_call("ule", "oeq"; attrs = "noinline optnone") === nothing
+end
+
+function full_index_ir(; attrs = "", extra = "", third = "%c", lcssa = true, reverse = false)
+    return LLVM.Context() do ctx
+        ptr = LLVM.supports_typed_pointers(ctx) ? "double*" : "ptr"
+        edges = reverse ? "label %exit, label %loop" : "label %loop, label %exit"
+        mod = parse(
+            LLVM.Module, """
+            declare void @other()
+            define double @rows($ptr %p, i1 %a, i1 %b, i1 %c, i64 %n) $attrs {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+              %t = phi double [ 0.0, %entry ], [ %sum, %loop ]
+              %ia = select i1 %a, i64 0, i64 %i
+              %ib = select i1 %b, i64 0, i64 %i
+              %row = icmp eq i64 %i, 1
+              %ic = select i1 $third, i64 0, i64 %i
+              %pa = getelementptr double, $ptr %p, i64 %ia
+              %pb = getelementptr double, $ptr %p, i64 %ib
+              %pc = getelementptr double, $ptr %p, i64 %ic
+              %x = load double, $ptr %pa
+              %y = load double, $ptr %pb
+              %z = load double, $ptr %pc
+              %xy = fadd double %x, %y
+              %xyz = fadd double %xy, %z
+              %sum = fadd double %t, %xyz
+              $extra
+              %next = add i64 %i, 1
+              %more = icmp $(reverse ? "eq" : "ne") i64 %next, %n
+              br i1 %more, $edges
+            exit:
+              $(lcssa ? "%out = phi double [ %sum, %loop ]" : "")
+              ret double $(lcssa ? "%out" : "%sum")
+            }
+            """,
+        )
+        f = LLVM.functions(mod)["rows"]
+        LLVM.verify(mod)
+        changed = Enzyme.Compiler.specialize_full_indexes!(f)
+        LLVM.verify(mod)
+        if changed
+            entry, loop, exit, full = collect(f.blocks)
+            @test collect(entry.successors) == [loop, full]
+            @test count(r"freeze i1", string(entry)) == 3
+            @test length(first(exit.instructions).incoming) == 2
+            for inst in full.instructions
+                inst isa LLVM.GetElementPtrInst || continue
+                @test inst.operands[2] == first(full.instructions)
+            end
+        end
+        return changed
+    end
+end
+
+@testset "One full-index path preserves the general loop" begin
+    @test full_index_ir()
+    @test full_index_ir(; reverse = true)
+    @test !full_index_ir(; third = "%row")
+    @test !full_index_ir(; third = "%b")
+    @test !full_index_ir(; attrs = "optsize")
+    @test !full_index_ir(; extra = "call void @other()")
+    @test !full_index_ir(; lcssa = false)
+    @test !full_index_ir(; extra = join(("%pad$i = add i64 %i, $i" for i in 1:50), "\n"))
+end
+
+function indexed_product(x, y, z, n)
+    t = 0.0
+    @inbounds for i in 1:n
+        t += x[length(x) == 1 ? 1 : i] * y[length(y) == 1 ? 1 : i] * z[length(z) == 1 ? 1 : i]
+    end
+    return t
+end
+
+@testset "Singleton and full indexes in each input" begin
+    for n in (0, 1, 37), nx in (1, n), ny in (1, n), nz in (1, n)
+        x, y, z = sin.(1:nx), cos.(1:ny), sqrt.(1:nz)
+        dx = zero(x)
+        _, value = autodiff(
+            ReverseWithPrimal, Const(indexed_product), Active, Duplicated(x, dx), Const(y), Const(z), Const(n),
+        )
+        weights = ones(n) .* y .* z
+        @test value ≈ sum(x .* weights)
+        @test dx ≈ (nx == 1 ? [sum(weights)] : weights)
+    end
+end
