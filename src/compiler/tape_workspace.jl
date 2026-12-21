@@ -40,9 +40,11 @@
 # has an extent, or when it ends.
 #
 # A workspace counts, by class, the blocks of native memory it handed out that have not come
-# back, and keeps a block only in place of one of these (repair `lent_tape_blocks`). Whatever
-# did not come back when the derivative returned never will, so the counts start again with the
-# next derivative.
+# back, and keeps a block only in place of one of these of the same class (repair
+# `lent_tape_blocks`). A block the C library allocated can so take the place of one the
+# workspace lent, but the number of blocks of a class does not grow with it (repair
+# `exact_tape_loans`). Whatever did not come back when the derivative returned never will, so
+# the counts start again with the next derivative.
 #
 # Each workspace sets aside some of the limit of either pool for itself (its quota), so that a
 # derivative seldom changes what the threads share. A change of a limit reaches the workspaces
@@ -217,42 +219,35 @@ end
     return ptr
 end
 
-# Take a block of class `c` or of one of the next classes out of `ws`, or return `C_NULL`, and
-# count it as lent: a pooled block in its own class, and the block that `malloc` gives in place
-# of `C_NULL` in class `c`, which a block of class `c`'s size returns to (or to one of the next
-# classes, which `lent_tape_class` looks below).
+# Count a block of class `k` as lent by `ws`: the class it comes back to.
+@inline function lend_tape_block!(ws::TapeWorkspace, k::Int)
+    @inbounds ws.lent[k + TAPE_WORKSPACE_PAD] += 1
+    ws.lending += 1
+    return nothing
+end
+
+# Take a block of class `c` or of one of the next classes out of `ws` and count it as lent in
+# its own class, or return `C_NULL`.
 @inline function pop_tape_block!(ws::TapeWorkspace, c::Int)::Ptr{Cvoid}
-    ptr = C_NULL
-    lent = c
     for k in c:min(c + TAPE_POOL_CLASS_REACH, TAPE_POOL_CLASSES)
         ptr = unlink_tape_block!(ws, k)
         if ptr != C_NULL
-            lent = k
-            break
+            lend_tape_block!(ws, k)
+            return ptr
         end
     end
-    @inbounds ws.lent[lent + TAPE_WORKSPACE_PAD] += 1
-    ws.lending += 1
-    return ptr
+    return C_NULL
 end
 
-# The class, `c` or one of the classes below it that a request reaches, in which `ws` lent a
-# block that a block of class `c` comes back in place of; or 0.
-@inline function lent_tape_class(ws::TapeWorkspace, c::Int)::Int
-    for k in c:-1:max(1, c - TAPE_POOL_CLASS_REACH)
-        (@inbounds ws.lent[k + TAPE_WORKSPACE_PAD]) > 0 && return k
-    end
-    return 0
-end
-
-# Put `ptr`, a block of class `c`, into `ws` in place of a block it lent, and return whether it
-# was kept. A block that finds no room counts as come back: a full pool keeps what it holds.
-# Freeing other blocks to keep this one would only move which blocks stay allocated in the C
-# library's heap.
+# Put `ptr`, a block of class `c`, into `ws` in place of a block of that class it lent, and
+# return whether it was kept. In place of one of another class it is not: a block from
+# elsewhere would then stay in a class whose blocks all came back, in place of a block of a
+# class the next derivative allocates anew, and the pool would grow with every derivative. A
+# block that finds no room counts as come back: a full pool keeps what it holds. Freeing other
+# blocks to keep this one would only move which blocks stay allocated in the C library's heap.
 @inline function push_tape_block!(pool::TapePool, ws::TapeWorkspace, c::Int, ptr::Ptr{Cvoid})::Bool
-    lent = lent_tape_class(ws, c)
-    lent == 0 && return false
-    @inbounds ws.lent[lent + TAPE_WORKSPACE_PAD] -= 1
+    (@inbounds ws.lent[c + TAPE_WORKSPACE_PAD]) > 0 || return false
+    @inbounds ws.lent[c + TAPE_WORKSPACE_PAD] -= 1
     ws.lending -= 1
     size = Int(tape_class_size(c))
     if ws.bytes + size > ws.quota
@@ -310,8 +305,9 @@ end
 
 A block of at least `size` bytes for a Reverse cache: a block the pool keeps, or a new one from
 `malloc`. Below `TAPE_POOL_SHARED_BYTES`, a block of the size class of `size` or of one of the
-next four classes, from the workspace of the running task, which counts it as lent; from
-`size` up, the smallest shared block that holds it and is at most a quarter larger.
+next four classes, from the workspace of the running task, which counts it as lent in the
+class it returns to; from `size` up, the smallest shared block that holds it and is at most a
+quarter larger.
 """
 function tape_pool_malloc(size::Csize_t)::Ptr{Cvoid}
     pool = tape_pool
@@ -323,8 +319,11 @@ function tape_pool_malloc(size::Csize_t)::Ptr{Cvoid}
             ptr = pop_tape_block!(ws, c)
             ptr == C_NULL || return ptr
         end
-        # A block of the class's size returns to the class when it is freed.
-        return ccall(:malloc, Ptr{Cvoid}, (Csize_t,), tape_class_size(c))
+        # A block of the class's size returns to the class when it is freed, or to one of the
+        # next classes, where the C library gave more: it is lent in the class it returns to.
+        ptr = ccall(:malloc, Ptr{Cvoid}, (Csize_t,), tape_class_size(c))
+        (ws === nothing || ptr == C_NULL) || lend_tape_block!(ws, min(tape_class_below(tape_block_size(ptr)), TAPE_POOL_CLASSES))
+        return ptr
     end
     ptr = take_shared_tape_block!(pool, size)
     ptr == C_NULL || return ptr
@@ -338,8 +337,9 @@ end
 
 Keep the block at `ptr`, which `malloc` allocated, in the pool if it has room; otherwise free it.
 A block of at least `TAPE_POOL_SHARED_BYTES` goes to the shared blocks, freeing the oldest to
-make room. A smaller one goes to the workspace of the running task in place of a block it
-lent; a block in place of none, or of a task that owns no workspace, is freed.
+make room. A smaller one goes to the workspace of the running task in place of a block of its
+class that the workspace lent; a block in place of none, or of a task that owns no workspace,
+is freed.
 """
 function tape_pool_free(ptr::Ptr{Cvoid})::Cvoid
     ptr == C_NULL && return nothing

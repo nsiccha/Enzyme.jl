@@ -264,14 +264,21 @@ end
         c = TP.tape_class_above(UInt(100))
         try
             lent = [TP.tape_pool_malloc(UInt(100)) for _ in 1:100]
-            @test ws.lent[c + TP.TAPE_WORKSPACE_PAD] == 100 == ws.lending
+            # Lent in the class they come back to, which the C library decides.
+            back = TP.tape_class_below(TP.tape_block_size(first(lent)))
+            @test ws.lent[back + TP.TAPE_WORKSPACE_PAD] == 100 == ws.lending
             # Freed by a task that owns no workspace, and by one whose workspace lent none:
             # freed, kept nowhere.
             fetch(Threads.@spawn foreach(TP.tape_pool_free, lent[1:50]))
             fetch(Threads.@spawn (tpw_keep(); foreach(TP.tape_pool_free, lent[51:100])))
             @test TP.tape_pool_stats().blocks == 0
             @test ws.lending == 100
-            # A block from elsewhere comes back in place of one of them.
+            # A block of another class from elsewhere comes back in place of none of them, as
+            # close as the classes are.
+            TP.tape_pool_free(Libc.malloc(TP.tape_class_size(c + 1)))
+            TP.tape_pool_free(Libc.malloc(TP.tape_class_size(c - 1)))
+            @test TP.tape_pool_stats().blocks == 0 && ws.lending == 100
+            # One of their class comes back in place of one of them.
             TP.tape_pool_free(Libc.malloc(TP.tape_class_size(c)))
             @test TP.tape_pool_stats().blocks == 1 && ws.lending == 99
             # What did not come back by the time the derivative returned never will: the next
@@ -295,6 +302,114 @@ end
             tpw_give_up()
         end
     end
+end
+
+# The caches of one call of a gradient whose sizes differ from call to call.
+tpd_sizes(call) = [UInt(8 * (5 + (37 * (call % 8) + 11 * i) % 400)) for i in 1:60]
+
+# A gradient call in which the C library frees one cache of the pool, and the pool is given one
+# block that the C library allocated, as when Julia's runtime grows an array whose buffer came
+# from `malloc`. Returns how many blocks the pool holds after it.
+function tpd_foreign(call)
+    frame = zeros(UInt, 2)
+    GC.@preserve frame begin
+        TP.tape_scope_enter(pointer(frame))
+        sizes = tpd_sizes(call)
+        blocks = map(sizes) do n
+            ptr = TP.tape_pool_malloc(n)
+            return n % 3 == 0 ? TP.tape_pool_realloc(ptr, 4n) : ptr
+        end
+        TP.tape_pool_free(Libc.malloc(first(sizes)))
+        Libc.free(pop!(blocks))
+        foreach(TP.tape_pool_free, blocks)
+        # The derivative's own store gives the workspace up.
+        unsafe_store!(Ptr{UInt}(frame[2]), frame[1])
+    end
+    return TP.tape_pool_stats().blocks
+end
+
+# One of two gradient calls that run at once, each on its own task: it takes its caches, waits
+# for the other to have taken its own, and gives back its own or, in every third call, the
+# other's.
+function tpd_crossing(call, i, held, took, give)
+    frame = zeros(UInt, 2)
+    GC.@preserve frame begin
+        TP.tape_scope_enter(pointer(frame))
+        append!(held[i], TP.tape_pool_malloc.(tpd_sizes(call + 3i)))
+        put!(took, nothing)
+        take!(give)
+        foreach(TP.tape_pool_free, held[call % 3 == 0 ? 3 - i : i])
+        unsafe_store!(Ptr{UInt}(frame[2]), frame[1])
+    end
+    return nothing
+end
+
+# Both calls on tasks of this thread, which borrow the same workspaces in every run. Returns
+# how many blocks the pool holds after them.
+function tpd_crossed(call)
+    held = [Ptr{Cvoid}[], Ptr{Cvoid}[]]
+    took, give = Channel{Nothing}(2), Channel{Nothing}(2)
+    tasks = [@async(tpd_crossing(call, i, held, took, give)) for i in 1:2]
+    take!(took)
+    take!(took)
+    put!(give, nothing)
+    put!(give, nothing)
+    foreach(wait, tasks)
+    return TP.tape_pool_stats().blocks
+end
+
+# A part of a thread that counted what it lent by class kept blocks of others in place of its
+# own, and never freed the blocks that piled up in the classes the next call took none from
+# (repair `exact_tape_loans`, which made a part know each block it lent). A workspace counts by
+# class again, but only what its own gradient call took, and starts again with the next call.
+@testset "Blocks that the C library allocated or freed do not pile up" begin
+    if !TP.tape_pool_supported()
+        @test_skip TP.tape_pool_supported()
+    else
+        tpw_give_up()
+        previous = TP.tape_pool_limit!(0)
+        TP.tape_pool_limit!(64 << 20)
+        try
+            blocks = map(tpd_foreign, 1:2000)
+            @test minimum(blocks[201:end]) > 0
+            @test maximum(blocks[201:end]) <= maximum(blocks[1:200])
+            @test tpw_idle()
+            # Two gradient calls at once that in every third call free each other's caches.
+            TP.tape_pool_limit!(0)
+            TP.tape_pool_limit!(64 << 20)
+            blocks = map(tpd_crossed, 1:400)
+            @test minimum(blocks[201:end]) > 0
+            @test maximum(blocks[201:end]) <= maximum(blocks[1:200])
+            @test tpw_idle()
+        finally
+            TP.tape_pool_limit!(previous)
+        end
+    end
+end
+
+# The 64-byte cache lines that hold what a workspace's task writes for every cache: its counts,
+# and the first block and the loans of every class.
+function tpd_lines(ws::TP.TapeWorkspace)
+    T = TP.TapeWorkspace
+    address = UInt(pointer_from_objref(ws))
+    first, last = address + fieldoffset(T, 2), address + fieldoffset(T, fieldcount(T)) - 1
+    lines = Set((first ÷ 64):(last ÷ 64))
+    for list in (ws.heads, ws.lent)
+        from = UInt(pointer(list, TP.TAPE_WORKSPACE_PAD + 1))
+        to = UInt(pointer(list, TP.TAPE_WORKSPACE_PAD + TP.TAPE_POOL_CLASSES)) + sizeof(UInt) - 1
+        union!(lines, (from ÷ 64):(to ÷ 64))
+    end
+    return lines
+end
+
+# The parts of the threads were made one after another when Enzyme loaded. A part's counts
+# shared a cache line with the next part's fields, so that two threads that each took their own
+# caches slowed each other down (repair `padded_tape_shards`). Workspaces are made one after
+# another too, and keep words they do not use around what they write.
+@testset "Two workspaces share no cache line" begin
+    spaces = [TP.TapeWorkspace() for _ in 1:32]
+    lines = GC.@preserve spaces map(tpd_lines, spaces)
+    @test length(union(lines...)) == sum(length, lines)
 end
 
 # A task that waits may go on on another thread. The thread only says which workspace to look at
