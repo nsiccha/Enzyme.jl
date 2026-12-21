@@ -3,12 +3,33 @@ using Enzyme: EnzymeRules
 
 # Every block a Reverse derivative frees goes to a pool, and the next derivative that needs a
 # cache of a fitting size takes it back instead of calling `malloc`. A block of at least 8 MiB
-# goes to a part all threads share (repair `tape_pool`): here the copy a BLAS rule makes of a
+# goes to a part all tasks share (repair `tape_pool`): here the copy a BLAS rule makes of a
 # matrix that an integer store after the product may overwrite. A smaller block goes to the
-# running thread's part, in a list for its size class (repair `thread_tape_pool`): here the
-# buffers of a triangular loop nest, which double while the forward sweep fills them.
+# workspace that the gradient call borrowed, in a list for its size class (repairs
+# `thread_tape_pool` and `tape_workspaces`): here the buffers of a triangular loop nest, which
+# double while the forward sweep fills them.
 
 const TP = Enzyme.Compiler
+
+# The running task keeps a workspace, as it does after the first call of a split derivative, so
+# that the pool's entry points act here as they do inside a derivative.
+tpw_keep() = TP.tape_scope_enter(Ptr{UInt}(C_NULL))
+
+# The workspace the running task keeps.
+function tpw_kept()
+    tpw_keep()
+    return TP.tape_workspace()::TP.TapeWorkspace
+end
+
+# The running task gives the workspace up, as its next derivative with an extent would.
+function tpw_give_up()
+    ws = TP.tape_workspace()
+    ws === nothing || @atomic ws.owner = nothing
+    return nothing
+end
+
+tpw_workspaces() = @atomic TP.tape_workspaces.all
+tpw_idle() = all(ws -> (@atomic ws.owner) === nothing, tpw_workspaces())
 
 @testset "The pool of Reverse caches in native memory" begin
     if !TP.tape_pool_supported()
@@ -17,6 +38,7 @@ const TP = Enzyme.Compiler
         previous = TP.tape_pool_limit!(0)
         @test previous > 0
         @test TP.tape_pool_stats().blocks == 0
+        tpw_keep()
         # Turned off, the pool keeps nothing.
         TP.tape_pool_free(TP.tape_pool_malloc(UInt(4096)))
         @test TP.tape_pool_stats() == (; blocks = 0, bytes = 0, limit = 0)
@@ -37,8 +59,8 @@ const TP = Enzyme.Compiler
         @test TP.tape_pool_stats().blocks == 1
         TP.tape_pool_free(r)
         @test TP.tape_pool_stats().blocks == 2
-        # A smaller block goes to this thread's part, at the size of its class, and a request of
-        # that class takes it back.
+        # A smaller block goes to the task's workspace, at the size of its class, and a request
+        # of that class takes it back.
         s = TP.tape_pool_malloc(UInt(4000))
         @test TP.tape_block_size(s) >= 4096
         TP.tape_pool_free(s)
@@ -52,7 +74,7 @@ const TP = Enzyme.Compiler
         @test t != s
         TP.tape_pool_free(t)
         @test TP.tape_pool_stats().blocks == 4
-        # A block that the pool did not lend goes back to the C library.
+        # A block that the workspace did not lend goes back to the C library.
         TP.tape_pool_free(Libc.malloc(UInt(4000)))
         @test TP.tape_pool_stats().blocks == 4
         # The limit holds the shared blocks, the oldest going to make room.
@@ -64,7 +86,7 @@ const TP = Enzyme.Compiler
         # A block larger than the limit is freed.
         TP.tape_pool_free(TP.tape_pool_malloc(UInt(80 << 20)))
         @test TP.tape_pool_stats().bytes <= 64 << 20
-        # The limit holds the threads' parts as well: what does not fit goes back to the C library.
+        # The limit holds the workspaces as well: what does not fit goes back to the C library.
         TP.tape_pool_limit!(1 << 20)
         @test TP.tape_pool_stats().bytes <= 1 << 20
         blocks = [TP.tape_pool_malloc(UInt(64 << 10)) for _ in 1:32]
@@ -77,52 +99,41 @@ const TP = Enzyme.Compiler
         @test TP.tape_pool_stats() == (; blocks = 0, bytes = 0, limit = 0)
         TP.tape_pool_limit!(previous)
         @test_throws ArgumentError TP.tape_pool_limit!(-1)
+        # A task that owns no workspace gets its block from the C library, and frees it.
+        tpw_give_up()
+        s = TP.tape_pool_malloc(UInt(4000))
+        TP.tape_pool_free(s)
+        @test TP.tape_pool_stats().blocks == 0
     end
 end
 
-# A thread takes and releases the lock of its own part for every cache, nearly always without
-# waiting, so that must cost little: one atomic swap, no second one to release it, and no calls
-# that hold off finalizers (repair `cheap_tape_shard_lock`).
+# Only the task that borrowed a workspace touches it, so a cache takes no lock and no atomic
+# operation, and calls nothing that holds off finalizers (repair `cheap_tape_shard_lock`, whose
+# lock went with the threads' parts).
 function tpl_sync(f, types)
     ir = sprint(io -> code_llvm(io, f, types; debuginfo = :none))
-    return (; swaps = count("atomicrmw xchg", ir), finalizers = count("finalizers", ir))
+    return (; atomics = count("atomicrmw", ir) + count("cmpxchg", ir), finalizers = count("finalizers", ir))
 end
 
-mutable struct TPLCounter
-    n::Int
-end
-# Add to `counter` in a load and a store, which lose updates unless the lock keeps others out.
-function tpl_count!(counter, l, rounds)
-    for _ in 1:rounds
-        lock(l)
-        n = counter.n
-        ccall(:jl_cpu_pause, Cvoid, ())
-        counter.n = n + 1
-        unlock(l)
-    end
-    return nothing
-end
-
-@testset "The lock of a thread's part" begin
+@testset "A cache takes no lock" begin
     for (f, types) in (
-            (TP.pop_tape_block!, (TP.TapeShard, Int)),
-            (TP.push_tape_block!, (TP.TapeShard, Int, Ptr{Cvoid})),
-            (TP.pop_tracked_tape!, (TP.TrackedTapeShard, TP.TrackedTapeKind)),
-            (TP.push_tracked_tape!, (TP.TrackedTapeShard, TP.TrackedTapeKind, Any)),
+            (TP.pop_tape_block!, (TP.TapeWorkspace, Int)),
+            (TP.push_tape_block!, (TP.TapePool, TP.TapeWorkspace, Int, Ptr{Cvoid})),
+            (TP.pop_tracked_tape!, (TP.TapeWorkspace, TP.TrackedTapeKind)),
+            (TP.push_tracked_tape!, (TP.TapeWorkspace, TP.TrackedTapeKind, Any)),
+            (TP.tape_workspace, ()),
+            (TP.tape_pool_malloc, (Csize_t,)),
+            (TP.tape_pool_free, (Ptr{Cvoid},)),
         )
-        @test tpl_sync(f, types) == (; swaps = 1, finalizers = 0)
+        @test tpl_sync(f, types) == (; atomics = 0, finalizers = 0)
     end
-    counter, l = TPLCounter(0), TP.TapeShardLock()
-    @sync for _ in 1:4
-        Threads.@spawn tpl_count!(counter, l, 100_000)
-    end
-    @test counter.n == 400_000
-    @test l.held == 0
+    # Borrowing one is one atomic exchange; giving it up is a store in the derivative's code.
+    @test tpl_sync(TP.tape_scope_enter, (Ptr{UInt},)).atomics == 1
 end
 
 # Its size classes: a request takes a class at least its size, a freed block goes to a class at
 # most its size, and a block of a class's size from this C library returns to that class.
-@testset "The size classes of the threads' parts" begin
+@testset "The size classes of a workspace" begin
     sizes = [TP.tape_class_size(c) for c in 1:TP.TAPE_POOL_CLASSES]
     @test sizes[1] == 16
     @test sizes[end] < TP.TAPE_POOL_SHARED_BYTES <= 2 * sizes[end]
@@ -149,48 +160,67 @@ end
     end
 end
 
-# The rounds of the loop in `tape_pool_free` for a block of class `c` that `shard` lent: whether
-# the block was kept, or `nothing` if the loop is still at it after many.
-function tpq_give(pool, shard, c)
+# A block of class `c` that `ws` lent comes back: whether `ws` kept it.
+function tpq_give(pool, ws, c)
     ptr = Libc.malloc(TP.tape_class_size(c))
-    shard.lent[c] += 1
-    for _ in 1:1000
-        TP.push_tape_block!(shard, c, ptr) == TP.TAPE_BLOCK_KEPT && return true
-        TP.make_tape_room!(pool, shard, c) || (Libc.free(ptr); return false)
-    end
+    ws.lent[c + TP.TAPE_WORKSPACE_PAD] += 1
+    ws.lending += 1
+    TP.push_tape_block!(pool, ws, c, ptr) && return true
     Libc.free(ptr)
-    return nothing
+    return false
 end
 
-# A part that asks for room while the pool is near its limit has the quotas of the others
-# trimmed. Trimmed itself, it got only what it had lacked before that, the block did not fit, and
-# the next round did the same: the gradient never returned.
+# A workspace that asks for room while the pool is near its limit has the quotas of the others
+# trimmed. It asks for what it lacks beyond its own quota, so the block fits where the limit has
+# room for it beside what the workspaces hold, and the books stay right either way. (With the
+# threads' parts, a part that was trimmed itself asked again for what it had lacked before, and
+# the gradient never returned.)
 @testset "A block given back to a nearly full pool is kept or freed" begin
-    c = TP.tape_class_above(UInt(4096))
-    size = Int(TP.tape_class_size(c))
-    outcomes = map(Iterators.product(0:2, 0:(size >> 3):(size - 1), 0:(size >> 3):(2size), 0:(size >> 1):size)) do (held, unused, left, others)
-        shard, other = TP.TapeShard(), TP.TapeShard()
-        shard.quota = held * size
-        kept = all(_ -> tpq_give(nothing, shard, c) === true, 1:held)
-        shard.quota += unused
-        other.quota = others
-        reserved = shard.quota + other.quota
-        pool = TP.TapePool(Threads.SpinLock(), Ptr{Cvoid}[], UInt[], 0, 0, TP.TapeShard[shard, other], reserved, reserved + left)
-        outcome = tpq_give(pool, shard, c)
-        books = pool.reserved == shard.quota + other.quota <= pool.limit && shard.bytes <= shard.quota
-        # It fits where the limit has room for it beside what the parts hold.
-        fits = (held + 1) * size <= pool.limit
-        TP.empty_tape_shards!(pool)
-        return kept && books && outcome === fits
+    if !TP.tape_pool_supported()
+        @test_skip TP.tape_pool_supported()
+    else
+        pool = TP.tape_pool
+        # Empties every workspace, so that the two here hold everything the pool has set aside.
+        previous = TP.tape_pool_limit!(0)
+        tpw_give_up()
+        ws = tpw_kept()
+        other = TP.TapeWorkspace()
+        @atomic TP.tape_workspaces.all = push!(copy(tpw_workspaces()), other)
+        c = TP.tape_class_above(UInt(4096))
+        size = Int(TP.tape_class_size(c))
+        try
+            outcomes = map(Iterators.product(0:2, 0:(size >> 3):(size - 1), 0:(size >> 3):(2size), 0:(size >> 1):size)) do (held, unused, left, others)
+                @atomic pool.limit = typemax(Int) >> 1
+                @atomic pool.reserved = held * size
+                ws.quota = held * size
+                kept = all(_ -> tpq_give(pool, ws, c), 1:held)
+                ws.quota += unused
+                other.quota = others
+                reserved = ws.quota + other.quota
+                @atomic pool.reserved = reserved
+                @atomic pool.limit = reserved + left
+                outcome = tpq_give(pool, ws, c)
+                books = (@atomic pool.reserved) == ws.quota + other.quota <= (@atomic pool.limit) && ws.bytes <= ws.quota
+                fits = (held + 1) * size <= reserved + left
+                TP.release_tape_blocks!(pool, ws)
+                @atomic pool.reserved -= other.quota
+                other.quota = 0
+                return kept && books && outcome === fits && (@atomic pool.reserved) == 0
+            end
+            @test all(outcomes)
+        finally
+            @atomic pool.limit = 0
+            TP.tape_pool_limit!(previous)
+            tpw_give_up()
+        end
     end
-    @test all(outcomes)
 end
 
 # A pool that kept every block it was given, freeing a block of the largest other class to make
 # room, filled with small blocks that no gradient took back; a large block given back freed
 # small blocks one at a time until it fitted, and the C library could not reuse the memory
-# between those it kept (repair `lent_tape_blocks`). Now a part keeps a block only in place of
-# one it lent, and a full pool frees the block it is given.
+# between those it kept (repair `lent_tape_blocks`). Now a workspace keeps a block only in place
+# of one it lent, and a full pool frees the block it is given.
 function tpf_lend(sizes)
     blocks = [TP.tape_pool_malloc(UInt(n)) for n in sizes]
     foreach(TP.tape_pool_free, blocks)
@@ -202,6 +232,7 @@ end
         @test_skip TP.tape_pool_supported()
     else
         previous = TP.tape_pool_limit!(0)
+        tpw_keep()
         try
             for (held, given) in ((64 << 10, 4096), (4096, 64 << 10))
                 TP.tape_pool_limit!(0)
@@ -218,73 +249,85 @@ end
             end
         finally
             TP.tape_pool_limit!(previous)
+            tpw_give_up()
         end
     end
 end
 
-@testset "A block goes back to the part that lent it" begin
-    c = TP.tape_class_above(UInt(100))
-    lender, other = TP.TapeShard(), TP.TapeShard()
-    pool = TP.TapePool(Threads.SpinLock(), Ptr{Cvoid}[], UInt[], 0, 0, TP.TapeShard[lender, other], 0, 1 << 20)
-    lent = map(1:100) do _
-        ptr = TP.pop_tape_block!(lender, c)
-        @test ptr == C_NULL
-        return Libc.malloc(TP.tape_class_size(c))
+@testset "A workspace keeps a block only in place of one it lent" begin
+    if !TP.tape_pool_supported()
+        @test_skip TP.tape_pool_supported()
+    else
+        previous = TP.tape_pool_limit!(0)
+        TP.tape_pool_limit!(64 << 20)
+        ws = tpw_kept()
+        c = TP.tape_class_above(UInt(100))
+        try
+            lent = [TP.tape_pool_malloc(UInt(100)) for _ in 1:100]
+            @test ws.lent[c + TP.TAPE_WORKSPACE_PAD] == 100 == ws.lending
+            # Freed by a task that owns no workspace, and by one whose workspace lent none:
+            # freed, kept nowhere.
+            fetch(Threads.@spawn foreach(TP.tape_pool_free, lent[1:50]))
+            fetch(Threads.@spawn (tpw_keep(); foreach(TP.tape_pool_free, lent[51:100])))
+            @test TP.tape_pool_stats().blocks == 0
+            @test ws.lending == 100
+            # A block from elsewhere comes back in place of one of them.
+            TP.tape_pool_free(Libc.malloc(TP.tape_class_size(c)))
+            @test TP.tape_pool_stats().blocks == 1 && ws.lending == 99
+            # What did not come back by the time the derivative returned never will: the next
+            # derivative starts its count again.
+            tpw_give_up()
+            frame = zeros(UInt, 2)
+            TP.tape_scope_enter(pointer(frame))
+            @test TP.tape_workspace() === ws && ws.lending == 0
+            TP.tape_pool_free(Libc.malloc(TP.tape_class_size(c)))
+            @test TP.tape_pool_stats().blocks == 1
+            # What it holds, it lends again.
+            p = TP.tape_pool_malloc(UInt(100))
+            @test TP.tape_pool_stats().blocks == 0 && ws.lending == 1
+            TP.tape_pool_free(p)
+            @test TP.tape_pool_stats().blocks == 1 && ws.lending == 0
+            # The derivative's own store gives the workspace up.
+            GC.@preserve frame unsafe_store!(Ptr{UInt}(frame[2]), frame[1])
+            @test (@atomic ws.owner) === nothing
+        finally
+            TP.tape_pool_limit!(previous)
+            tpw_give_up()
+        end
     end
-    @test lender.lent[c] == 100
-    # Freed on another thread, whose part lent none.
-    for ptr in lent
-        @test TP.return_tape_block!(pool, other, c, ptr) == TP.TAPE_BLOCK_NOT_LENT
-        @test TP.return_tape_block_elsewhere!(pool, other, c, ptr)
-    end
-    @test (lender.count, other.count, lender.lent[c]) == (100, 0, 0)
-    # A block that no part lent is not kept.
-    stray = Libc.malloc(TP.tape_class_size(c))
-    @test !TP.return_tape_block_elsewhere!(pool, other, c, stray)
-    Libc.free(stray)
-    # The lender takes them again.
-    @test all(_ -> TP.pop_tape_block!(lender, c) in lent, 1:100)
-    foreach(Libc.free, lent)
-    # A large block a part has none of it takes from another part.
-    big = TP.tape_class_above(TP.TAPE_POOL_ELSEWHERE_BYTES)
-    ptr = Libc.malloc(TP.tape_class_size(big))
-    other.lent[big] += 1
-    @test TP.return_tape_block!(pool, other, big, ptr) == TP.TAPE_BLOCK_KEPT
-    @test TP.pop_tape_block!(lender, big) == C_NULL
-    @test TP.take_tape_block_elsewhere!(pool, lender, big) == ptr
-    @test other.count == 0 && lender.lent[big] == 1
-    Libc.free(ptr)
 end
 
-# A gradient whose tasks take caches on one thread and free them on another.
-@testset "Blocks freed on another thread do not pile up" begin
-    if TP.tape_pool_supported() && Threads.nthreads() >= 2
+# A task that waits may go on on another thread. The thread only says which workspace to look at
+# first: the task finds its own again, and no block changes hands.
+@testset "A task that changes thread finds its workspace" begin
+    if !TP.tape_pool_supported()
+        @test_skip TP.tape_pool_supported()
+    else
         previous = TP.tape_pool_limit!(0)
         TP.tape_pool_limit!(64 << 20)
         try
+            ws = tpw_kept()
+            other = TP.TapeWorkspace()
             sizes = [UInt(16 + 16 * (i % 8)) for i in 1:200]
             push!(sizes, UInt(256 << 10), UInt(1 << 20))
-            blocks = Ptr{Cvoid}[]
+            tpf_lend(sizes)
+            held = TP.tape_pool_stats()
+            @test held.blocks == length(sizes) == ws.count
+            memo = TP.tape_workspaces.memo
+            unowned = TP.tape_unowned.count
             for _ in 1:100
-                Threads.@threads :static for i in 1:2
-                    i == 1 && append!(blocks, TP.tape_pool_malloc.(sizes))
-                end
-                Threads.@threads :static for i in 1:2
-                    i == 2 && foreach(TP.tape_pool_free, blocks)
-                end
-                empty!(blocks)
+                blocks = [TP.tape_pool_malloc(n) for n in sizes]
+                @test ws.count == 0
+                # As on a thread that last ran another task's gradient.
+                memo[TP.tape_workspace_slot(memo)] = other
+                foreach(TP.tape_pool_free, blocks)
             end
-            @test TP.tape_pool_stats().blocks <= length(sizes)
-            # Taken on the other thread, the large ones come from the first thread's part.
-            before = TP.tape_pool_stats()
-            Threads.@threads :static for i in 1:2
-                i == 2 && append!(blocks, TP.tape_pool_malloc.(sizes[(end - 1):end]))
-            end
-            @test TP.tape_pool_stats().blocks == before.blocks - 2
-            foreach(TP.tape_pool_free, blocks)
-            @test TP.tape_pool_stats() == before
+            @test TP.tape_pool_stats() == held
+            @test TP.tape_unowned.count == unowned
+            @test other.count == 0
         finally
             TP.tape_pool_limit!(previous)
+            tpw_give_up()
         end
     end
 end
@@ -295,6 +338,9 @@ end
 const TPE_MALLOC = Ref(C_NULL)
 const TPE_FREE = Ref(C_NULL)
 const TPE_REALLOC = Ref(C_NULL)
+const TPE_ENTER = Ref(C_NULL)
+const TPE_SCOPE_MALLOC = Ref(C_NULL)
+const TPE_FRAME = zeros(UInt, 2)
 
 tpe_pair(n::Csize_t) = ccall(TPE_FREE[], Cvoid, (Ptr{Cvoid},), ccall(TPE_MALLOC[], Ptr{Cvoid}, (Csize_t,), n))
 
@@ -303,6 +349,31 @@ function tpe_grown(n::Csize_t)
     p = ccall(TPE_MALLOC[], Ptr{Cvoid}, (Csize_t,), n)
     p = ccall(TPE_REALLOC[], Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t), p, 2n)
     return ccall(TPE_FREE[], Cvoid, (Ptr{Cvoid},), p)
+end
+
+# What a derivative does around its caches. Until it has entered, its frame holds a store that
+# changes only the frame; the store before it returns gives the workspace up.
+function tpe_entered(n::Csize_t)
+    frame = TPE_FRAME
+    GC.@preserve frame begin
+        ccall(TPE_ENTER[], Cvoid, (Ptr{UInt},), frame)
+        tpe_pair(n)
+        unsafe_store!(Ptr{UInt}(frame[2]), frame[1])
+    end
+    return nothing
+end
+
+# The same for a derivative whose first cache enters.
+function tpe_entered_by_cache(n::Csize_t)
+    frame = TPE_FRAME
+    GC.@preserve frame begin
+        frame[1] = 0
+        frame[2] = UInt(pointer(frame))
+        p = ccall(TPE_SCOPE_MALLOC[], Ptr{Cvoid}, (Csize_t, Ptr{UInt}), n, frame)
+        ccall(TPE_FREE[], Cvoid, (Ptr{Cvoid},), p)
+        unsafe_store!(Ptr{UInt}(frame[2]), frame[1])
+    end
+    return nothing
 end
 
 function tpe_pair_bytes(n::Csize_t, pair::F = tpe_pair) where {F}
@@ -319,19 +390,29 @@ end
         TPE_MALLOC[] = pointer(TP.JIT.lookup("enzyme_tape_pool_malloc"))
         TPE_FREE[] = pointer(TP.JIT.lookup("enzyme_tape_pool_free"))
         TPE_REALLOC[] = pointer(TP.JIT.lookup("enzyme_tape_pool_realloc"))
+        TPE_ENTER[] = pointer(TP.JIT.lookup(TP.TAPE_SCOPE_ENTER))
+        TPE_SCOPE_MALLOC[] = pointer(TP.JIT.lookup(TP.TAPE_SCOPE_MALLOC))
         previous = TP.tape_pool_limit!(0)
         TP.tape_pool_limit!(64 << 20)
         try
+            # The task's own workspace, borrowed and given up as a derivative does it.
+            tpw_give_up()
+            @test tpe_pair_bytes(Csize_t(256), tpe_entered) == 0
+            @test TP.tape_pool_stats().blocks == 1 && tpw_idle()
+            @test tpe_pair_bytes(Csize_t(256), tpe_entered_by_cache) == 0
+            @test TP.tape_pool_stats().blocks == 1 && tpw_idle()
+            tpw_keep()
             # A size above the values that `jl_box_uint64` caches, so boxing would show.
             @test tpe_pair_bytes(Csize_t(20 << 20)) == 0
-            @test TP.tape_pool_stats().blocks == 1
-            @test tpe_pair_bytes(Csize_t(4096)) == 0
             @test TP.tape_pool_stats().blocks == 2
+            @test tpe_pair_bytes(Csize_t(4096)) == 0
+            @test TP.tape_pool_stats().blocks == 3
             # The grown block and the one it grew from both come back.
             @test tpe_pair_bytes(Csize_t(4096), tpe_grown) == 0
-            @test TP.tape_pool_stats().blocks == 3
+            @test TP.tape_pool_stats().blocks == 4
         finally
             TP.tape_pool_limit!(previous)
+            tpw_give_up()
         end
     end
 end
@@ -347,6 +428,7 @@ tpa_holds(p::Ptr{Cvoid}, n) = all(i -> unsafe_load(Ptr{UInt8}(p), i) == i % UInt
     else
         previous = TP.tape_pool_limit!(0)
         TP.tape_pool_limit!(64 << 20)
+        tpw_keep()
         try
             # From no block, a new one, as `malloc` would give.
             p = TP.tape_pool_realloc(C_NULL, Csize_t(100))
@@ -381,6 +463,7 @@ tpa_holds(p::Ptr{Cvoid}, n) = all(i -> unsafe_load(Ptr{UInt8}(p), i) == i % UInt
             @test TP.tape_pool_stats() == (; blocks = 0, bytes = 0, limit = 0)
         finally
             TP.tape_pool_limit!(previous)
+            tpw_give_up()
         end
     end
 end
@@ -563,7 +646,8 @@ end
             @test reinterpret(UInt64, tpr_gradient!(dP, dL, P, L)) == reinterpret(UInt64, expected)
             @test TP.tape_pool_stats() == before
         end
-        # On every thread the same gradient, each taking its caches from its own part.
+        # On every thread the same gradient, each taking its caches from the workspace it
+        # borrows, and each giving it up.
         n = Threads.nthreads()
         results = [zero(P) for _ in 1:n]
         Threads.@threads :static for i in 1:n
@@ -572,9 +656,9 @@ end
             end
         end
         @test all(r -> reinterpret(UInt64, r) == reinterpret(UInt64, expected), results)
-        if TP.tape_pool_supported() && n > 1
-            held = [shard.count for shard in TP.tape_pool.shards]
-            @test count(>(0), held) >= min(n, length(held))
+        @test tpw_idle()
+        if TP.tape_pool_supported()
+            @test any(ws -> ws.count > 0, tpw_workspaces())
         end
     finally
         TP.tape_pool_limit!(previous)
@@ -628,4 +712,437 @@ end
     finally
         TP.tape_pool_limit!(previous)
     end
+end
+
+# A gradient call borrows a workspace for its caches and gives it up before it returns (repair
+# `tape_workspaces`): its caches are those the workspace keeps, whichever task and thread it
+# runs on, and no other gradient can wait for it. Here a loop that keeps one value per
+# iteration, which libEnzyme cuts out of a chunk the pool gives it.
+function tps_recurrence(x)
+    y = 1.0
+    for i in eachindex(x)
+        y = sin(y * x[i]) + x[i]
+    end
+    return y
+end
+
+function tps_expected(x)
+    ys = ones(length(x) + 1)
+    for i in eachindex(x)
+        ys[i + 1] = sin(ys[i] * x[i]) + x[i]
+    end
+    g = zero(x)
+    bar = 1.0
+    for i in reverse(eachindex(x))
+        c = cos(ys[i] * x[i])
+        g[i] = bar * (c * ys[i] + 1)
+        bar *= c * x[i]
+    end
+    return g
+end
+
+function tps_gradient!(dx, x)
+    fill!(dx, 0.0)
+    autodiff(Reverse, tps_recurrence, Active, Duplicated(x, dx))
+    return dx
+end
+
+@testset "A gradient borrows a workspace for its caches and gives it up" begin
+    x = collect(range(0.1, 0.9; length = 64))
+    dx = zero(x)
+    tpw_give_up()
+    @test tps_gradient!(dx, x) ≈ tps_expected(x)
+    @test tpw_idle()
+    if TP.tape_pool_supported()
+        tps_gradient!(dx, x)
+        before = TP.tape_pool_stats()
+        unowned = TP.tape_unowned.count
+        @test before.blocks > 0
+        # The pool holds the same after a gradient, which took no cache outside a workspace.
+        @test tps_gradient!(dx, x) ≈ tps_expected(x)
+        @test TP.tape_pool_stats() == before
+        @test TP.tape_unowned.count == unowned
+        @test tpw_idle()
+        @test (@allocated tps_gradient!(dx, x)) == 0
+        # It borrows with the first cache it takes, so a call that takes none borrows nothing:
+        # a workspace the task keeps stays with it, which a call that borrows would end.
+        none = Float64[]
+        tps_gradient!(similar(none), none)
+        tpw_keep()
+        tps_gradient!(similar(none), none)
+        @test !tpw_idle()
+        tps_gradient!(dx, x)
+        @test tpw_idle()
+    end
+end
+
+# A derivative that throws does not give its workspace up: the task keeps it, and its next
+# derivative that starts at the same place on the stack, or above, starts over in it.
+function tps_throwing(x, fail)
+    y = tps_recurrence(x)
+    fail && throw(ArgumentError("after the caches of the forward sweep"))
+    return y
+end
+
+@noinline function tps_throwing_gradient!(dx, x, fail)
+    autodiff(Reverse, tps_throwing, Active, Duplicated(x, dx), Const(fail))
+    return nothing
+end
+
+# Both gradients from one frame, so that the second starts where the first did.
+function tps_throw_then_return!(dx, x)
+    threw = try
+        tps_throwing_gradient!(dx, x, true)
+        false
+    catch e
+        e isa ArgumentError
+    end
+    kept = !tpw_idle()
+    fill!(dx, 0.0)
+    tps_throwing_gradient!(dx, x, false)
+    return (; threw, kept, idle = tpw_idle())
+end
+
+@testset "A gradient that throws leaves its workspace usable" begin
+    x = collect(range(0.1, 0.9; length = 64))
+    dx = zero(x)
+    tpw_give_up()
+    for _ in 1:3
+        outcome = tps_throw_then_return!(dx, x)
+        @test outcome.threw && outcome.idle
+        TP.tape_pool_supported() && @test outcome.kept
+        @test dx ≈ tps_expected(x)
+    end
+end
+
+# The first call of a split derivative takes the caches and the second gives them back, so the
+# task keeps the workspace between them, and after: its next derivative that gives one up takes
+# it over.
+@testset "A split derivative keeps a workspace for its caches" begin
+    x = collect(range(0.1, 0.9; length = 64))
+    dx = zero(x)
+    forward, reverse = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(tps_recurrence)}, Active, Duplicated{Vector{Float64}})
+    tpw_give_up()
+    for _ in 1:3
+        fill!(dx, 0.0)
+        tape, primal, _ = forward(Const(tps_recurrence), Duplicated(x, dx))
+        TP.tape_pool_supported() && @test !tpw_idle()
+        reverse(Const(tps_recurrence), Duplicated(x, dx), 1.0, tape)
+        @test primal ≈ tps_recurrence(x)
+        @test dx ≈ tps_expected(x)
+    end
+    TP.tape_pool_supported() && @test !tpw_idle()
+    @test tps_gradient!(dx, x) ≈ tps_expected(x)
+    @test tpw_idle()
+end
+
+@testset "Gradients on several tasks borrow a workspace each" begin
+    x = collect(range(0.1, 0.9; length = 64))
+    expected = tps_expected(x)
+    tpw_give_up()
+    results = [zero(x) for _ in 1:8]
+    exact = fill(false, 8)
+    @sync for k in eachindex(results)
+        Threads.@spawn begin
+            same = true
+            for _ in 1:200
+                same &= tps_gradient!(results[k], x) ≈ expected
+                yield()
+            end
+            exact[k] = same
+        end
+    end
+    @test all(exact)
+    @test tpw_idle()
+    stats = TP.tape_pool_stats()
+    @test stats.bytes <= stats.limit
+end
+
+# A rule that takes a gradient while the derivative that called it runs: the inner derivative
+# uses the workspace of the outer one, and leaves it with the task.
+tps_ruled(x::Vector{Float64}) = tps_recurrence(x)
+const TPS_OWNED = Tuple{Bool, Bool}[]
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, func::Const{typeof(tps_ruled)}, ::Type{<:Active}, x::Duplicated{Vector{Float64}},
+    )
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? func.val(x.val) : nothing, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, func::Const{typeof(tps_ruled)}, dret::Active, tape, x::Duplicated{Vector{Float64}},
+    )
+    before = TP.tape_workspace()
+    inner = zero(x.val)
+    autodiff(Reverse, tps_recurrence, Active, Duplicated(x.val, inner))
+    push!(TPS_OWNED, (before !== nothing, TP.tape_workspace() === before))
+    x.dval .+= dret.val .* inner
+    return (nothing,)
+end
+
+tps_outer(x) = tps_recurrence(x) * tps_ruled(x)
+
+@testset "A derivative inside another one uses its workspace" begin
+    x = collect(range(0.1, 0.9; length = 64))
+    dx = zero(x)
+    expected = 2 .* tps_recurrence(x) .* tps_expected(x)
+    tpw_give_up()
+    empty!(TPS_OWNED)
+    for _ in 1:3
+        fill!(dx, 0.0)
+        autodiff(Reverse, tps_outer, Active, Duplicated(x, dx))
+        @test dx ≈ expected
+        @test tpw_idle()
+    end
+    @test length(TPS_OWNED) == 3
+    # The outer derivative took its caches before the rule ran, and still owns the workspace
+    # after the inner one returned.
+    TP.tape_pool_supported() && @test all(==((true, true)), TPS_OWNED)
+
+    # The same with the two words a derivative keeps in its frame: the store of the inner one
+    # changes only its own frame, which says that it has entered.
+    f1, f2 = zeros(UInt, 2), zeros(UInt, 2)
+    GC.@preserve f1 f2 begin
+        outer, inner = pointer(f1) > pointer(f2) ? (f1, f2) : (f2, f1)
+        TP.tape_scope_enter(pointer(outer))
+        ws = TP.tape_workspace()::TP.TapeWorkspace
+        @test outer[1] == UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), nothing))
+        @test outer[2] == UInt(pointer_from_objref(ws)) + TP.TAPE_WORKSPACE_OWNER
+        TP.tape_scope_enter(pointer(inner))
+        @test inner[1] == 0 && inner[2] == UInt(pointer(inner)) + sizeof(UInt)
+        unsafe_store!(Ptr{UInt}(inner[2]), inner[1])
+        # Compared outside `@test`, which would print a workspace with its caches.
+        kept = TP.tape_workspace() === ws
+        @test kept
+        unsafe_store!(Ptr{UInt}(outer[2]), outer[1])
+        given_up = TP.tape_workspace() === nothing
+        @test given_up
+        @test tpw_idle()
+    end
+end
+
+# What `add_tape_scope!` makes of a derivative, in LLVM IR as the passes before it leave it.
+const TPI_TYPED_POINTERS = TP.LLVM.version() < v"17"
+tpi_ir(ir::String) = TPI_TYPED_POINTERS ? ir : replace(ir, r"i(8|64)\*" => "ptr")
+
+const TPI_HEAD = """
+declare i8* @enzyme_tape_pool_malloc(i64)
+declare void @enzyme_tape_pool_free(i8*)
+declare void @other(i8*)
+define internal i8* @enzyme_tape_alloc(i64 %n) {
+entry:
+  %p = call i8* @enzyme_tape_pool_malloc(i64 %n)
+  ret i8* %p
+}
+define internal void @enzyme_tape_free(i8* %p) {
+entry:
+  call void @enzyme_tape_pool_free(i8* %p)
+  ret void
+}
+define internal void @inner(i64 %n) {
+entry:
+  %p = call i8* @enzyme_tape_alloc(i64 %n)
+  call void @enzyme_tape_free(i8* %p)
+  ret void
+}
+"""
+
+# libEnzyme's functions for small caches, as a derivative uses them.
+const TPI_ARENA = """
+define private i8* @__enzyme_caller_tape_reserve(i64* %arena, i64 %n) noinline {
+entry:
+  %c = icmp ugt i64 %n, 4096
+  br i1 %c, label %large, label %grow
+large:
+  %p = call i8* @enzyme_tape_alloc(i64 %n)
+  ret i8* %p
+grow:
+  %q = call i8* @enzyme_tape_alloc(i64 4096)
+  store i64 %n, i64* %arena
+  ret i8* %q
+}
+define private void @__enzyme_caller_tape_release(i64* %arena) noinline {
+entry:
+  ret void
+}
+"""
+
+# A function of the derivative's module that uses them as well.
+const TPI_CALLEE = """
+define internal void @callee(i64* %arena, i64 %n) {
+entry:
+  %p = call i8* @__enzyme_caller_tape_reserve(i64* %arena, i64 %n)
+  ret void
+}
+"""
+
+# The functions each function of the module calls and the number of its stores, after the
+# pass, and whether a function is still marked.
+function tpi_scope(ir::String)
+    return TP.LLVM.Context() do _
+        mod = parse(TP.LLVM.Module, tpi_ir(ir))
+        try
+            changed = TP.add_tape_scope!(mod)
+            TP.LLVM.verify(mod)
+            called = Dict{String, Vector{String}}()
+            stores = Dict{String, Int}()
+            marked = false
+            for f in TP.LLVM.functions(mod)
+                isempty(TP.LLVM.blocks(f)) && continue
+                marked |= TP.tape_scope_attribute(f) !== nothing
+                names = String[]
+                n = 0
+                for bb in TP.LLVM.blocks(f), inst in TP.LLVM.instructions(bb)
+                    inst isa TP.LLVM.StoreInst && (n += 1)
+                    inst isa TP.LLVM.CallInst && push!(names, TP.LLVM.name(TP.LLVM.called_operand(inst)))
+                end
+                called[TP.LLVM.name(f)] = names
+                stores[TP.LLVM.name(f)] = n
+            end
+            return (; changed, called, stores, marked)
+        finally
+            TP.LLVM.dispose(mod)
+        end
+    end
+end
+
+@testset "A derivative borrows its workspace with its first cache" begin
+    # One cache in a branch: it gets the frame, which starts as two words that the store before
+    # each return leaves in the frame.
+    first = tpi_scope(
+        TPI_HEAD * """
+            define double @d(double %x, i64 %n) "enzyme_tape_scope"="extent" {
+            entry:
+              %slot = alloca double
+              %c = icmp eq i64 %n, 0
+              br i1 %c, label %out, label %work
+            work:
+              %p = call i8* @enzyme_tape_alloc(i64 %n)
+              call void @other(i8* %p)
+              call void @inner(i64 %n)
+              call void @enzyme_tape_free(i8* %p)
+              ret double %x
+            out:
+              ret double 0.0
+            }
+            """
+    )
+    @test first.changed && !first.marked
+    @test first.called["d"] == ["enzyme_tape_scope_alloc", "other", "inner", "enzyme_tape_free"]
+    @test first.called["enzyme_tape_scope_alloc"] == [TP.TAPE_SCOPE_MALLOC]
+    @test first.stores["d"] == 2 + 2
+
+    # Two caches in two branches: either may be the first.
+    branches = tpi_scope(
+        TPI_HEAD * """
+            define double @d(double %x, i64 %n) "enzyme_tape_scope"="extent" {
+            entry:
+              %c = icmp eq i64 %n, 0
+              br i1 %c, label %a, label %b
+            a:
+              %p = call i8* @enzyme_tape_alloc(i64 8)
+              call void @enzyme_tape_free(i8* %p)
+              br label %out
+            b:
+              %q = call i8* @enzyme_tape_alloc(i64 %n)
+              call void @enzyme_tape_free(i8* %q)
+              br label %out
+            out:
+              ret double %x
+            }
+            """
+    )
+    @test branches.called["d"] == ["enzyme_tape_scope_alloc", "enzyme_tape_free", "enzyme_tape_scope_alloc", "enzyme_tape_free"]
+    @test branches.stores["d"] == 2 + 1
+
+    # Small caches come out of chunks: the function that takes a chunk gets the frame in a
+    # copy, and a function of the module that has no frame to pass keeps the one without.
+    reserve = """
+    define double @d(double %x, i64 %n) "enzyme_tape_scope"="extent" {
+    entry:
+      %arena = alloca i64
+      %c = icmp eq i64 %n, 0
+      br i1 %c, label %out, label %work
+    work:
+      %p = call i8* @__enzyme_caller_tape_reserve(i64* %arena, i64 %n)
+      %q = call i8* @enzyme_tape_alloc(i64 %n)
+      call void @callee(i64* %arena, i64 %n)
+      %r = call i8* @__enzyme_caller_tape_reserve(i64* %arena, i64 16)
+      call void @enzyme_tape_free(i8* %q)
+      br label %out
+    out:
+      call void @__enzyme_caller_tape_release(i64* %arena)
+      ret double %x
+    }
+    """
+    chunks = tpi_scope(TPI_HEAD * TPI_ARENA * TPI_CALLEE * reserve)
+    @test chunks.called["d"] == [
+        TP.TAPE_SCOPE_RESERVE, "enzyme_tape_scope_alloc", "callee", TP.TAPE_SCOPE_RESERVE,
+        "enzyme_tape_free", TP.TAPE_ARENA_RELEASE,
+    ]
+    @test chunks.called[TP.TAPE_SCOPE_RESERVE] == ["enzyme_tape_scope_alloc", "enzyme_tape_scope_alloc"]
+    @test chunks.called["callee"] == [TP.TAPE_ARENA_RESERVE]
+    @test chunks.called[TP.TAPE_ARENA_RESERVE] == ["enzyme_tape_alloc", "enzyme_tape_alloc"]
+    @test chunks.stores["d"] == 2 + 1
+    # Where only the derivative used that function, its copy replaces it.
+    only_d = tpi_scope(TPI_HEAD * TPI_ARENA * replace(reserve, "  call void @callee(i64* %arena, i64 %n)\n" => ""))
+    @test only_d.called["d"][1] == TP.TAPE_SCOPE_RESERVE
+    @test !haskey(only_d.called, TP.TAPE_ARENA_RESERVE)
+
+    # A function that may take a cache runs where no cache of the derivative ran before: the
+    # derivative borrows with a call of its own, first of all.
+    for body in (
+            """
+            entry:
+              %arena = alloca i64
+              call void @inner(i64 %n)
+              %p = call i8* @enzyme_tape_alloc(i64 %n)
+              call void @enzyme_tape_free(i8* %p)
+              ret double %x
+            """,
+            """
+            entry:
+              %arena = alloca i64
+              %c = icmp eq i64 %n, 0
+              br i1 %c, label %a, label %b
+            a:
+              %p = call i8* @__enzyme_caller_tape_reserve(i64* %arena, i64 %n)
+              br label %out
+            b:
+              call void @callee(i64* %arena, i64 %n)
+              br label %out
+            out:
+              call void @__enzyme_caller_tape_release(i64* %arena)
+              ret double %x
+            """,
+        )
+        own = tpi_scope(TPI_HEAD * TPI_ARENA * TPI_CALLEE * "define double @d(double %x, i64 %n) \"enzyme_tape_scope\"=\"extent\" {\n" * body * "}\n")
+        @test own.called["d"][1] == TP.TAPE_SCOPE_ENTER
+        @test !("enzyme_tape_scope_alloc" in own.called["d"]) && !haskey(own.called, TP.TAPE_SCOPE_RESERVE)
+        @test own.stores["d"] == 1
+    end
+
+    # The first call of a split derivative keeps the workspace, and stores nothing.
+    keep = tpi_scope(
+        TPI_HEAD * """
+            define i8* @aug(double %x, i64 %n) "enzyme_tape_scope"="keep" {
+            entry:
+              %p = call i8* @enzyme_tape_alloc(i64 %n)
+              ret i8* %p
+            }
+            """
+    )
+    @test keep.called["aug"] == [TP.TAPE_SCOPE_ENTER, "enzyme_tape_alloc"] && keep.stores["aug"] == 0
+
+    # A derivative without pooled caches loses its mark, and nothing else.
+    none = tpi_scope(
+        """
+        define double @d(double %x) "enzyme_tape_scope"="extent" {
+        entry:
+          %y = fmul double %x, %x
+          ret double %y
+        }
+        """
+    )
+    @test none.changed && !none.marked && isempty(none.called["d"]) && none.stores["d"] == 0
 end

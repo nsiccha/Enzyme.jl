@@ -1,2 +1,2 @@
-summary = "Taking a Reverse cache from its thread's part of a pool and giving it back costs about 40% less: the lock of the part is one atomic swap, not two, and does not switch finalizers off and on"
+summary = "Taking a Reverse cache from a pool and giving it back does not switch finalizers off and on: first with a lock of the thread's part that was one atomic swap, not two (about 40% less cost), and with no lock since a gradient call borrows a workspace"
 tests = ["test/tape_pool.jl", "test/tracked_tape_pool.jl"]

@@ -892,6 +892,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, RemoveUnreadTrackedTapesPass())
         register!(pb, KeepUnpooledTapesPass())
         register!(pb, TrackedTapePoolPass())
+        register!(pb, TapeScopePass())
         register!(pb, SkipEarlyUnswitchPass())
         register!(pb, RestoreAfterEarlyUnswitchPass())
         add!(pb, AAManager()) do aam
@@ -904,6 +905,8 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
             # Before `RestoreSafepointEffectsPass`: the calls it adds are safepoints.
             add!(mpm, TapePoolPass())
             add!(mpm, TrackedTapePoolPass())
+            # After both: a derivative borrows its workspace before it takes a cache from either.
+            add!(mpm, TapeScopePass())
             add!(mpm, RestoreSafepointEffectsPass())
             if machine
                 # TODO enable validate_return_roots
