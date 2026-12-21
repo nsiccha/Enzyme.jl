@@ -89,17 +89,19 @@ const NO_TRACKED_TAPES = TrackedTapeList(Any[], 0)
 # One thread's part of the pool. Nothing throws, allocates or reaches a safepoint while its lock
 # is held.
 mutable struct TrackedTapeShard
-    # Only the first is used. The others keep it, and the fields below, out of the cache lines
-    # of the next part.
-    const locks::NTuple{8, TapeShardLock}
+    # Nothing another thread writes shares a cache line with the fields between the paddings
+    # (`CacheLinePad` in `tape_pool`; repair `padded_tape_shards`).
+    const before::CacheLinePad
+    const lock::TapeShardLock
     # By `TrackedTapeKind.index`.
     lists::Vector{TrackedTapeList}
     # What the lists hold, and how many bytes they may hold.
     count::Int
     bytes::Int
     quota::Int
+    const after::CacheLinePad
 end
-TrackedTapeShard() = TrackedTapeShard(ntuple(tape_shard_lock, Val(8)), TrackedTapeList[], 0, 0, 0)
+TrackedTapeShard() = TrackedTapeShard(cache_line_pad(), TapeShardLock(), TrackedTapeList[], 0, 0, 0, cache_line_pad())
 
 mutable struct TrackedTapePool
     @atomic table::TrackedTapeTable
@@ -186,12 +188,12 @@ end
 
 # Take a cache out of `shard`, or return `nothing` if it has none of this type.
 @inline function pop_tracked_tape!(shard::TrackedTapeShard, kind::TrackedTapeKind)::Any
-    lock(shard.locks[1])
+    lock(shard.lock)
     lists = shard.lists
     list = kind.index <= length(lists) ? (@inbounds lists[kind.index]) : NO_TRACKED_TAPES
     n = list.count
     if n == 0
-        unlock(shard.locks[1])
+        unlock(shard.lock)
         return nothing
     end
     caches = list.caches
@@ -201,7 +203,7 @@ end
     list.count = n - 1
     shard.count -= 1
     shard.bytes -= kind.size
-    unlock(shard.locks[1])
+    unlock(shard.lock)
     return cache
 end
 
@@ -238,7 +240,7 @@ end
 
 # Put `cache` into `shard`, or return `false` if it has no room.
 @inline function push_tracked_tape!(shard::TrackedTapeShard, kind::TrackedTapeKind, @nospecialize(cache))::Bool
-    lock(shard.locks[1])
+    lock(shard.lock)
     lists = shard.lists
     list = kind.index <= length(lists) ? (@inbounds lists[kind.index]) : NO_TRACKED_TAPES
     n = list.count + 1
@@ -250,42 +252,42 @@ end
         shard.count += 1
         shard.bytes += kind.size
     end
-    unlock(shard.locks[1])
+    unlock(shard.lock)
     return room
 end
 
 # Make room in `shard` for one more cache, or return `false` if the pool is full.
 @noinline function make_tracked_tape_room!(pool::TrackedTapePool, shard::TrackedTapeShard, kind::TrackedTapeKind)::Bool
-    lock(shard.locks[1])
+    lock(shard.lock)
     full = shard.count >= TRACKED_TAPE_POOL_CACHES
     lacking = shard.bytes + kind.size - shard.quota
     lists = shard.lists
-    unlock(shard.locks[1])
+    unlock(shard.lock)
     full && return false
     if lacking > 0
         room = reserve_pool_bytes!(pool, shard, lacking)
         room == 0 && return false
-        lock(shard.locks[1])
+        lock(shard.lock)
         shard.quota += room
-        unlock(shard.locks[1])
+        unlock(shard.lock)
     end
     # Another thread may have made room meanwhile. Then what this one made goes.
     if kind.index > length(lists)
         longer = fill(NO_TRACKED_TAPES, max(8, 2 * kind.index))
-        lock(shard.locks[1])
+        lock(shard.lock)
         if shard.lists === lists
             for i in eachindex(lists)
                 @inbounds longer[i] = lists[i]
             end
             shard.lists = longer
         end
-        unlock(shard.locks[1])
+        unlock(shard.lock)
         lists = longer
     end
     list = lists[kind.index]
     if list.count >= length(list.caches)
         larger = TrackedTapeList(Vector{Any}(nothing, max(4, 2 * length(list.caches))), 0)
-        lock(shard.locks[1])
+        lock(shard.lock)
         if shard.lists === lists && (@inbounds lists[kind.index]) === list
             for i in 1:list.count
                 @inbounds larger.caches[i] = list.caches[i]
@@ -293,7 +295,7 @@ end
             larger.count = list.count
             @inbounds lists[kind.index] = larger
         end
-        unlock(shard.locks[1])
+        unlock(shard.lock)
     end
     return true
 end
@@ -383,7 +385,7 @@ function tracked_tape_pool_limit!(bytes::Integer)
     previous = @atomicswap pool.limit = limit
     if tracked_tape_pool_stats().bytes > limit
         for shard in pool.shards
-            lock(shard.locks[1])
+            lock(shard.lock)
             for list in shard.lists
                 for i in 1:list.count
                     @inbounds list.caches[i] = nothing
@@ -392,7 +394,7 @@ function tracked_tape_pool_limit!(bytes::Integer)
             end
             shard.count = 0
             shard.bytes = 0
-            unlock(shard.locks[1])
+            unlock(shard.lock)
         end
     end
     trim_pool_quotas!(pool)
@@ -410,10 +412,10 @@ function tracked_tape_pool_stats()
     caches = 0
     bytes = 0
     for shard in pool.shards
-        lock(shard.locks[1])
+        lock(shard.lock)
         caches += shard.count
         bytes += shard.bytes
-        unlock(shard.locks[1])
+        unlock(shard.lock)
     end
     return (; caches, bytes, limit = @atomic pool.limit)
 end
