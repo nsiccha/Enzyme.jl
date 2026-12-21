@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Remove repeated floating-point tests from local helpers when a guard
+  at their only call proves the result. For example, a positive scale
+  checked by the caller rules out a zero scale inside a separate reverse
+  loop. Check for `guarded_call_comparisons` with `Enzyme.has_dogfood_repair`.
+
+- Move repeated singleton checks out of small broadcast loops when all
+  inputs use the row index. One fallback loop still handles every mix of
+  singleton and full inputs. Check for `full_index_loops` with
+  `Enzyme.has_dogfood_repair`.
+
 - Avoid allocating a tape for each recursive call when Reverse differentiates
   a loop that repeatedly sums a view of a reused buffer. Julia still groups
   the additions in its usual pairwise order. Check for

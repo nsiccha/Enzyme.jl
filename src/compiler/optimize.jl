@@ -403,7 +403,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
     add!(mpm, RemoveAlwaysInlineRootsPass())
     add!(mpm, AlwaysInlinerPass())
 
-    return add!(mpm, FunctionPassManager()) do fpm
+    add!(mpm, FunctionPassManager()) do fpm
         # Running `memcpyopt` between this and `sroa` seems to give `sroa` a hard time
         # merging the `alloca` for the unboxed data and the `alloca` created by the `alloc_opt`
         # pass.
@@ -420,7 +420,10 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         add!(fpm, InstSimplifyPass())
         add!(fpm, JLInstSimplifyPass())
         add!(fpm, JumpThreadingPass())
-        add!(fpm, FoldGuardedComparisonsPass())
+    end
+    # Finish jump threading in the caller before specializing its callees.
+    add!(mpm, FoldGuardedComparisonsPass())
+    return add!(mpm, FunctionPassManager()) do fpm
         add!(fpm, CorrelatedValuePropagationPass())
 
         add!(fpm, ReassociatePass())
@@ -503,6 +506,8 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         add!(fpm, LoopPassManager()) do lpm
             add!(lpm, LoopDeletionPass())
         end
+        # Use the simplified loop exits before InstCombine removes their PHIs.
+        add!(fpm, FullIndexLoopsPass())
         add!(fpm, InstCombinePass())
         add!(fpm, JLInstSimplifyPass())
 
@@ -902,6 +907,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, SkipEarlyUnswitchPass())
         register!(pb, RestoreAfterEarlyUnswitchPass())
         register!(pb, FoldGuardedComparisonsPass())
+        register!(pb, FullIndexLoopsPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())

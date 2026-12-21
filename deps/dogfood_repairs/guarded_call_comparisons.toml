@@ -1,0 +1,2 @@
+summary = "A guard at the only call of a local helper can decide its floating-point comparisons against the same constant"
+tests = ["test/invariant_branch_unswitching.jl"]

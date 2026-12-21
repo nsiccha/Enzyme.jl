@@ -1,0 +1,2 @@
+summary = "Small loops with several invariant singleton index choices can run a single copy with full indexes"
+tests = ["test/invariant_branch_unswitching.jl"]
