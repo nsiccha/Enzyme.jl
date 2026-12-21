@@ -985,7 +985,7 @@ function inactive_call_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Va
     return found
 end
 
-# Whether every argument position of `call` that receives `val` is a `nocapture`
+# Whether `call` only roots `val` or every argument position receiving it is a `nocapture`
 # and `readonly` (or `readnone`) parameter of a BLAS or LAPACK routine that
 # libEnzyme differentiates itself (`API.supports_blas_library_call`), as the data
 # pointers `dot` hands to `cblas_ddot64_` and `gemv!` to `dgemv_64_`. A BLAS array
@@ -996,7 +996,11 @@ function blas_read_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Value)
     callee = call.called_operand
     (isa(callee, LLVM.Function) && isempty(callee.blocks)) || return false
     API.supports_blas_library_call(LLVM.name(callee)) === true || return false
-    found = false
+    # A matrix can reach gemm solely through jl_roots. Its data pointer
+    # is a separate use. Still check every actual argument below, including
+    # a value that the call both roots and passes to BLAS.
+    found = rooted_call_operand(call, val)
+    found === nothing && return false
     for (i, arg) in enumerate(call.arguments)
         arg == val || continue
         found = true

@@ -911,6 +911,49 @@ end
     @test ttp_pool_calls(ttp_guarded_module(guarded_parent = true)) == (0, 0)
 end
 
+# A record and its guarded members leave a loop through separate phis. Each phi forwards
+# one value unless the right edge supplies another record or a different barrier child.
+function ttp_forwarded_row(; right = "row", second = "gb")
+    slots = ttp_pointer(TTP_ROW, 10)
+    return """
+    $TTP_DECLARATIONS
+    declare $TTP_ROW @record()
+    @nothing = external addrspace(10) global {}
+
+    define void @sweep($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag, i1 %c) {
+    entry:
+      %tape = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %n, $TTP_OBJECT %tag), !enzyme_cache_alloc !0
+      $(ttp_cast("tape", slots))
+      %row = call $TTP_ROW @record()
+      %other = call $TTP_ROW @record()
+      %a = extractvalue $TTP_ROW %row, 0
+      %b = extractvalue $TTP_ROW %row, 2
+      $(ttp_guard("a", "a"))
+      $(ttp_guard("b", "b"))
+      br i1 %c, label %left, label %right
+    left:
+      br label %join
+    right:
+      br label %join
+    join:
+      %stored = phi $TTP_ROW [ %row, %left ], [ %$right, %right ]
+      %first = phi $TTP_OBJECT [ %ga, %left ], [ %ga, %right ]
+      %second = phi $TTP_OBJECT [ %$second, %right ], [ %gb, %left ]
+      store $TTP_ROW %stored, $slots $(ttp_ref("tape"))
+      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %tape, $TTP_OBJECT %first, $TTP_OBJECT %second)
+      call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %tape)
+      ret void
+    }
+    !0 = distinct !{}
+    """
+end
+
+@testset "A barrier names each reference of a forwarded record" begin
+    @test ttp_pool_calls(ttp_forwarded_row()) == (1, 1)
+    @test ttp_pool_calls(ttp_forwarded_row(right = "other")) == (0, 0)
+    @test ttp_pool_calls(ttp_forwarded_row(second = "ga")) == (0, 0)
+end
+
 @testset "The caches a callee's tape holds are pooled when the derivative alone calls it" begin
     for (linkage, shared) in (("private", false), ("internal", false), ("", true))
         ir = ttp_callee_module(; linkage, shared)
@@ -1460,7 +1503,7 @@ const TTP_MEMCPY = TTP_TYPED_POINTERS ? "llvm.memcpy.p10i8.p10i8.i64" : "llvm.me
 # value `kind` of the attribute `julia_allocator` gives each cache. Each iteration keeps a cache of
 # its own, `%inner`, in a slot, which the reverse sweep releases where it loads it. `%larger` takes
 # a copy of `%<from>`, `skip` bytes into it.
-function ttp_grow_module(; kind = TTP.TRACKED_TAPE_TUPLE, from = "held", skip = 0)
+function ttp_grow_module(; kind = TTP.TRACKED_TAPE_TUPLE, from = "held", skip = 0, barrier = true, content = "inner")
     slots = ttp_pointer(TTP_OBJECT, 10)
     start = TTP_TYPED_POINTERS ? "bitcast $TTP_OBJECT %larger to $TTP_BYTES" : "getelementptr i8, $TTP_OBJECT %larger, i64 0"
     target = skip != 0 ? "%into" : TTP_TYPED_POINTERS ? "%start" : "%larger"
@@ -1496,8 +1539,8 @@ function ttp_grow_module(; kind = TTP.TRACKED_TAPE_TUPLE, from = "held", skip = 
       %newsize = phi i64 [ %size, %loop ], [ %twice, %grow ]
       $(ttp_cast("tape", slots))
       %slot = getelementptr inbounds $TTP_OBJECT, $slots $(ttp_ref("tape")), i64 %i
-      store $TTP_OBJECT %inner, $slots %slot
-      call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %tape, $TTP_OBJECT %inner)
+      store $TTP_OBJECT %$content, $slots %slot
+      $(barrier ? "call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %tape, $TTP_OBJECT %$content)" : "")
       %next = add i64 %i, 1
       %done = icmp eq i64 %next, %n
       br i1 %done, label %reverse, label %loop
@@ -1579,7 +1622,8 @@ end
 
 # What the pool does with the caches of `ir`, in the state the derivative's optimizations get it:
 # the names of the caches each release may give back (`nothing` if unknown), and how often the
-# lowered module takes a cache, gives one back, copies one, and copies with `memcpy`.
+# lowered module takes a cache, gives one back, copies one, and copies with `memcpy`. Also
+# count the write barriers and check whether they cover the stores after replacement.
 function ttp_lowered(ir::String; enabled = true)
     return TTP.LLVM.Context() do _
         mod = parse(TTP.LLVM.Module, ir)
@@ -1599,11 +1643,37 @@ function ttp_lowered(ir::String; enabled = true)
             TTP.LLVM.verify(mod)
             names = (TTP.TRACKED_TAPE_TAKE, TTP.TRACKED_TAPE_GIVE, TTP.TRACKED_TAPE_COPY, TTP_MEMCPY)
             calls = map(Base.Fix1(ttp_calls, mod), names)
-            return released, calls, haskey(mod.functions, TTP.TRACKED_TAPE_COPY_MARK)
+            barriers = 0
+            covered = true
+            for bb in TTP.LLVM.blocks(mod.functions["sweep"]), inst in TTP.LLVM.instructions(bb)
+                inst isa TTP.LLVM.StoreInst && (covered &= TTP.stored_with_barrier(inst))
+                inst isa TTP.LLVM.CallInst || continue
+                fn = inst.called_operand
+                fn isa TTP.LLVM.Function && TTP.is_object_write_barrier(fn.name) && (barriers += 1)
+            end
+            return released, calls, haskey(mod.functions, TTP.TRACKED_TAPE_COPY_MARK), (barriers, covered)
         finally
             TTP.LLVM.dispose(mod)
         end
     end
+end
+
+@testset "Initializing a growing cache with an inner cache needs one barrier" begin
+    for barrier in (true, false)
+        _, calls, _, coverage = ttp_lowered(ttp_grow_module(; barrier))
+        @test calls == (3, 3, 1, 0)
+        @test coverage == (1, true)
+    end
+    # Never assume that another reference is a fresh cache, or add a barrier if pooling
+    # failed on another use or is disabled for this target.
+    for ir in (ttp_grow_module(barrier = false, content = "other"), ttp_grow_module(barrier = false, skip = 8))
+        _, calls, _, coverage = ttp_lowered(ir)
+        @test calls[1:2] == (0, 0)
+        @test coverage == (0, false)
+    end
+    _, calls, _, coverage = ttp_lowered(ttp_grow_module(barrier = false); enabled = false)
+    @test calls == (0, 0, 0, 1)
+    @test coverage == (0, false)
 end
 
 @testset "A cache that grows comes from the pool, with each smaller one" begin

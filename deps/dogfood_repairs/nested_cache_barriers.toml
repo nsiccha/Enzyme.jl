@@ -1,0 +1,2 @@
+summary = "Reverse supplies a write barrier when initializing a reused cache with a new inner cache and recognizes barriers for records forwarded at loop exits."
+tests = ["test/tracked_tape_pool.jl"]

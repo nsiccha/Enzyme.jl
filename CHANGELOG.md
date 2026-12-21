@@ -32,6 +32,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:disjoint_check_lookup)` identifies this change.
   See `test/inline_const_reads.jl` and `test/const_origin_writes.jl`.
 
+- Reverse can reuse an outer loop's cache when it stores a newly allocated
+  inner cache. Enzyme supplies the write barrier that a reused object needs.
+  It also recognizes barriers for records whose fields pass separately
+  through a loop exit. Check `Enzyme.has_dogfood_repair(:nested_cache_barriers)`.
+
+- Reverse avoids two zero-filled copies of a `Const` matrix reloaded from
+  a tuple for a matrix product on Julia 1.10. A BLAS call may keep the
+  matrix alive as a GC root while reading its data through a separate
+  pointer. Enzyme checks the access mode of each argument independently.
+  `Enzyme.has_dogfood_repair(:constant_blas_roots)` identifies this change.
+
+- Reverse can avoid saving a tuple and its shadow on the heap when a
+  fallback branch concatenates numbers and dense vectors or their views.
+  For example, a function that uses `vcat(scalar, view)` only when its
+  output buffer is too small can reuse a large enough buffer without
+  these two allocations. Check `Enzyme.has_dogfood_repair(:scalar_vector_vcat)`.
+
 - Reverse can read a field of a tuple or named tuple directly from its shadow
   when the index is known only at run time and the fields need no separate
   gradient accumulators. For example, on Julia 1.10, concatenating a view of

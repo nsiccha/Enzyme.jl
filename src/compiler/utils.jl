@@ -113,6 +113,18 @@ function is_inactive_operand(call::LLVM.CallInst, fn::LLVM.Function, @nospeciali
     return found
 end
 
+# Whether a bundle keeps val alive. An unknown bundle using val prevents
+# the proof. A rooted value can still occur in the regular arguments.
+function rooted_call_operand(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Union{Bool, Nothing}
+    rooted = false
+    for bundle in call.operand_bundles
+        val in bundle.inputs || continue
+        bundle.tag == "jl_roots" || return nothing
+        rooted = true
+    end
+    return rooted
+end
+
 """
     is_readonly_call_operand(call, fn, val, world, enzyme_ctx)::Bool
 
@@ -125,12 +137,8 @@ For pointer offsets and merges, every possible base must satisfy that proof.
 """
 function is_readonly_call_operand(call::LLVM.CallInst, fn::LLVM.Function, @nospecialize(val::LLVM.Value), world::UInt, enzyme_ctx::EnzymeContext)::Bool
     call.called_operand == val && return false
-    rooted = false
-    for bundle in call.operand_bundles
-        val in bundle.inputs || continue
-        bundle.tag == "jl_roots" || return false
-        rooted = true
-    end
+    rooted = rooted_call_operand(call, val)
+    rooted === nothing && return false
     found = false
     nparms = length(fn.parameters)
     for (i, op) in enumerate(call.arguments)
