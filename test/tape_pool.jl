@@ -28,6 +28,24 @@ function tpw_give_up()
     return nothing
 end
 
+# A block from the C library that comes back to class `k`. The C library decides how large a
+# block is: one it made larger than asked for is set aside until a fitting one comes.
+function tpw_block(k::Int)
+    aside = Ptr{Cvoid}[]
+    block = C_NULL
+    while block == C_NULL && length(aside) < 1000
+        p = Libc.malloc(TP.tape_class_size(k))
+        if TP.tape_class_below(TP.tape_block_size(p)) == k
+            block = p
+        else
+            push!(aside, p)
+        end
+    end
+    foreach(Libc.free, aside)
+    block == C_NULL && error("the C library made no block of class $k")
+    return block
+end
+
 tpw_workspaces() = @atomic TP.tape_workspaces.all
 tpw_idle() = all(ws -> (@atomic ws.owner) === nothing, tpw_workspaces())
 
@@ -264,9 +282,11 @@ end
         c = TP.tape_class_above(UInt(100))
         try
             lent = [TP.tape_pool_malloc(UInt(100)) for _ in 1:100]
-            # Lent in the class they come back to, which the C library decides.
-            back = TP.tape_class_below(TP.tape_block_size(first(lent)))
-            @test ws.lent[back + TP.TAPE_WORKSPACE_PAD] == 100 == ws.lending
+            # Each is lent in the class it comes back to, which the C library decides block by
+            # block: in a heap with holes it makes some blocks larger than asked for.
+            classes = [TP.tape_class_below(TP.tape_block_size(p)) for p in lent]
+            @test all(k -> ws.lent[k + TP.TAPE_WORKSPACE_PAD] == count(==(k), classes), unique(classes))
+            @test ws.lending == 100 && minimum(classes) >= c
             # Freed by a task that owns no workspace, and by one whose workspace lent none:
             # freed, kept nowhere.
             fetch(Threads.@spawn foreach(TP.tape_pool_free, lent[1:50]))
@@ -275,11 +295,12 @@ end
             @test ws.lending == 100
             # A block of another class from elsewhere comes back in place of none of them, as
             # close as the classes are.
-            TP.tape_pool_free(Libc.malloc(TP.tape_class_size(c + 1)))
-            TP.tape_pool_free(Libc.malloc(TP.tape_class_size(c - 1)))
+            TP.tape_pool_free(tpw_block(maximum(classes) + 1))
+            TP.tape_pool_free(tpw_block(minimum(classes) - 1))
             @test TP.tape_pool_stats().blocks == 0 && ws.lending == 100
-            # One of their class comes back in place of one of them.
-            TP.tape_pool_free(Libc.malloc(TP.tape_class_size(c)))
+            # One of a class of theirs comes back in place of one of them.
+            k = minimum(classes)
+            TP.tape_pool_free(tpw_block(k))
             @test TP.tape_pool_stats().blocks == 1 && ws.lending == 99
             # What did not come back by the time the derivative returned never will: the next
             # derivative starts its count again.
@@ -287,7 +308,7 @@ end
             frame = zeros(UInt, 2)
             TP.tape_scope_enter(pointer(frame))
             @test TP.tape_workspace() === ws && ws.lending == 0
-            TP.tape_pool_free(Libc.malloc(TP.tape_class_size(c)))
+            TP.tape_pool_free(tpw_block(k))
             @test TP.tape_pool_stats().blocks == 1
             # What it holds, it lends again.
             p = TP.tape_pool_malloc(UInt(100))
