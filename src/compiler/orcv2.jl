@@ -215,6 +215,8 @@ end
             cfunction_expr(Compiler.tracked_tape_take, Any, Any),
             cfunction_expr(Compiler.tracked_tape_give, Cvoid, Any),
             cfunction_expr(Compiler.tracked_tape_copy, Cvoid, Any, Any, Csize_t),
+            cfunction_expr(Compiler.tape_scope_enter, Cvoid, Ptr{UInt}),
+            cfunction_expr(Compiler.tape_scope_malloc, Ptr{Cvoid}, Csize_t, Ptr{UInt}),
         ),
     )::Expr
 
@@ -222,7 +224,7 @@ end
         # `eval` rewrites a thunk's code in place (it evaluates the argument types), so it gets
         # a copy.
         thunk = Expr(:thunk, copy(TAPE_POOL_ENTRY_POINTS.args[1]::Core.CodeInfo))
-        return Core.eval(Main, thunk)::NTuple{6, Ptr{Cvoid}}
+        return Core.eval(Main, thunk)::NTuple{8, Ptr{Cvoid}}
     end
 else
     tape_pool_entry_points() = (
@@ -232,6 +234,8 @@ else
         @cfunction(Compiler.tracked_tape_take, Any, (Any,)),
         @cfunction(Compiler.tracked_tape_give, Cvoid, (Any,)),
         @cfunction(Compiler.tracked_tape_copy, Cvoid, (Any, Any, Csize_t)),
+        @cfunction(Compiler.tape_scope_enter, Cvoid, (Ptr{UInt},)),
+        @cfunction(Compiler.tape_scope_malloc, Ptr{Cvoid}, (Csize_t, Ptr{UInt})),
     )
 end
 
@@ -253,13 +257,16 @@ function __init__()
 
     pairs = Pair{LLVMSymbol, Ptr{Cvoid}}[]
     # The pools of Reverse caches, which derivatives call by name.
-    malloc_ptr, free_ptr, realloc_ptr, take_ptr, give_ptr, copy_ptr = tape_pool_entry_points()
+    malloc_ptr, free_ptr, realloc_ptr, take_ptr, give_ptr, copy_ptr, enter_ptr, scope_malloc_ptr = tape_pool_entry_points()
     Compiler.reset_tape_pool!()
     if Compiler.tape_pool_supported()
         push!(pairs, mangle(lljit, "enzyme_tape_pool_malloc") => malloc_ptr)
         push!(pairs, mangle(lljit, "enzyme_tape_pool_free") => free_ptr)
         push!(pairs, mangle(lljit, "enzyme_tape_pool_realloc") => realloc_ptr)
+        push!(pairs, mangle(lljit, Compiler.TAPE_SCOPE_MALLOC) => scope_malloc_ptr)
     end
+    # A derivative borrows the workspace its caches of either kind come from.
+    push!(pairs, mangle(lljit, Compiler.TAPE_SCOPE_ENTER) => enter_ptr)
     Compiler.reset_tracked_tape_pool!()
     push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_TAKE) => take_ptr)
     push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_GIVE) => give_ptr)

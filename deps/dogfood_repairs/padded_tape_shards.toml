@@ -1,2 +1,2 @@
-summary = "Separate the locks and counters of neighbouring parts of the native and tracked Reverse cache pools on 64-byte cache lines"
+summary = "What two gradients running at once write for each cache lies on separate 64-byte cache lines in the pools of Reverse caches: first the locks and counters of neighbouring threads' parts, and since a gradient call borrows a workspace, the counts, first blocks and loans of each workspace"
 tests = ["test/tape_pool.jl"]

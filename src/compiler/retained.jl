@@ -537,6 +537,7 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
     # As in `_link`: the code takes its large caches from the pool of large Reverse caches,
     # and inlines the Julia bodies of known math functions.
     mark_tape_pool!(mod)
+    mark_tape_scope!(meta.adjointf, meta.augmented_primalf)
     inline_known_math!(mod)
     post_optimize!(mod, JIT.get_tm(); callconv = false)
 

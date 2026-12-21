@@ -7,6 +7,52 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient call now borrows a workspace for its spare caches and gives it up when
+  it returns. Both pools of Reverse caches (`thread_tape_pool` for native memory below 8 MiB,
+  `tracked_tape_pool` for caches of Julia references) kept what gradients gave back in one
+  part per thread, each behind a lock. A task can give a cache back on another thread than
+  the one it took it on, so a part saw other threads, and a block had to find its way back
+  to the part that handed it out. A workspace belongs to one gradient call from its first
+  cache to its return, on whichever threads its task runs: no lock is taken, no cache passes
+  between threads, and the parts, their locks and their padding are gone. The limits (1 GiB
+  and 256 MiB) and `tape_pool_limit!`, `tracked_tape_pool_limit!` and their `_stats` are as
+  before; blocks of at least 8 MiB stay in the list all tasks share.
+
+  The two repairs of the parts below stay in force by other means. A workspace has no table
+  of the blocks it lent (`exact_tape_loans`): it counts by size class what its own gradient
+  call took, starts again with the next call, and keeps a block only in place of one of the
+  same class, so blocks that the C library allocated or freed do not pile up. And what two
+  workspaces write for each cache lies on separate 64-byte cache lines, as
+  `padded_tape_shards` arranged for the parts.
+
+  The derivative borrows with the first cache it takes, in the same call, and gives the
+  workspace up with one store before it returns. Where something else in it may take a
+  cache first, it borrows with a call of its own when it starts. A derivative without pooled
+  caches does neither.
+
+  This is for robustness, not for speed. With one, two and four tasks taking gradients at
+  once on four threads, a gradient takes the same time as with the parts per thread, to
+  within 2%: 113 ns with one cache of 8 numbers, 6.4 µs with one of 512, 3.2 µs with 64
+  caches (Julia 1.10.12, Ryzen 9 9950X, six processes per build in rotating order). One case
+  differs by more: with four tasks the smallest of these gradients takes 114 instead of
+  120 ns.
+
+  Four things behave differently:
+  - A gradient that throws does not give its workspace up. The task keeps it, and its caches
+    stay pooled there, until its next gradient that starts at the same place on its stack or
+    above, or until the task ends.
+  - A request of at least 64 KiB that the workspace cannot serve calls `malloc`. It no
+    longer takes a block that a gradient on another thread gave back.
+  - A limit of `0`, or a lowered limit that the pool exceeds, empties at once the workspaces
+    that no task holds and the one of the task that lowers it. A workspace that another task
+    holds gives up what is beyond the limit when that task's next derivative borrows it, or
+    when another gradient takes the workspace after the task has ended.
+  - The first call of a split derivative makes its task keep a workspace, which the task
+    gives up with its next combined gradient or when it ends.
+
+  `Enzyme.has_dogfood_repair(:tape_workspaces)` reports this repair; the tests are in
+  `test/tape_pool.jl` and `test/tracked_tape_pool.jl`.
+
 - Remove repeated floating-point tests from local helpers when a guard
   at their only call proves the result. For example, a positive scale
   checked by the caller rules out a zero scale inside a separate reverse

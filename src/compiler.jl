@@ -529,6 +529,7 @@ include("compiler/utils.jl")
 
 # Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
 include("compiler/tape_pool.jl")
+include("compiler/tape_workspace.jl")
 include("compiler/unread_tapes.jl")
 include("compiler/tracked_tape_pool.jl")
 include("compiler/orcv2.jl")
@@ -9596,6 +9597,9 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
             # The code that runs takes its large caches from the pool of large Reverse caches;
             # the bitcode kept above does not (repair `tape_pool`).
             mark_tape_pool!(mod)
+            # The caches it takes come from the workspace its task borrows for this call
+            # (repair `tape_workspaces`).
+            mark_tape_scope!(adjointf, augmented_primalf)
             # It also inlines the Julia bodies of known math functions, which the bitcode
             # kept above keeps as calls for an outer derivative (repair `known_math_inlined`).
             inline_known_math!(mod)
@@ -9668,7 +9672,8 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 # So is one that calls the grow-storage helpers directly for a vector read from a place that
 # is not declared as one vector type (see `grown_shadow_relocation`).
 uses_tape_arena(mod::LLVM.Module) =
-    haskey(LLVM.functions(mod), "__enzyme_caller_tape_reserve") || calls_shared_callees(mod) ||
+    haskey(LLVM.functions(mod), TAPE_ARENA_RESERVE) || haskey(LLVM.functions(mod), TAPE_SCOPE_RESERVE) ||
+    calls_shared_callees(mod) ||
     haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees") ||
     haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot")
 

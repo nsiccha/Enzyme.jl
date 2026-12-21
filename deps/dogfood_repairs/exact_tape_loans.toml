@@ -1,2 +1,2 @@
-summary = "Track small native Reverse caches by address so returning one on another thread does not consume an unrelated loan or require locking every part of the pool"
+summary = "A block given to the pool of native Reverse caches takes the place only of a block the pool lent, so blocks from elsewhere do not pile up: first by the address of each small cache a thread's part lent, which also spared a return on another thread the locks of all parts, and since a gradient call borrows a workspace, by the size class each block of that call comes back to"
 tests = ["test/tape_pool.jl"]

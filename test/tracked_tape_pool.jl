@@ -3,10 +3,22 @@ using Enzyme, Test
 # A Reverse cache of Julia references is a Julia object with one slot per iteration. Where a
 # combined Reverse derivative reads it for the last time, the derivative gives it back, emptied,
 # to a pool, and the next derivative that needs a cache of that type takes it instead of
-# allocating one (repair `tracked_tape_pool`).
+# allocating one (repair `tracked_tape_pool`). The pool is the workspace that the gradient call
+# borrowed (repair `tape_workspaces`).
 
 const TTP = Enzyme.Compiler
 const TTP_TAG = NTuple{200, TTP.AnonymousStruct(Tuple{Any})}
+
+# The running task keeps a workspace, as it does after the first call of a split derivative, so
+# that the pool's entry points act here as they do inside a derivative.
+ttp_keep() = TTP.tape_scope_enter(Ptr{UInt}(C_NULL))
+
+# The running task gives the workspace up, as its next derivative with an extent would.
+function ttp_give_up()
+    ws = TTP.tape_workspace()
+    ws === nothing || @atomic ws.owner = nothing
+    return nothing
+end
 
 # A cache is handled here only as an untyped object, as the derivative handles it: compiled Julia
 # code may copy a value it knows to be an `NTuple`, and so load the empty slots, and takes
@@ -55,6 +67,11 @@ end
         @test previous > 0
         @test TTP.tracked_tape_pool_stats() == (; caches = 0, bytes = 0, limit = 0)
         TTP.tracked_tape_pool_limit!(1 << 20)
+        # A task in no derivative has no workspace: what it gives back is left to the GC.
+        ttp_give_up()
+        TTP.tracked_tape_give(TTP.tracked_tape_take(TTP_TAG))
+        @test TTP.tracked_tape_pool_stats().caches == 0
+        ttp_keep()
         # Each cache is passed to a call outside `@test`: since Julia 1.13 `@test f(cache)`
         # copies its arguments into a tuple, where a cache whose first slot is empty reads as
         # undefined.
@@ -107,6 +124,7 @@ end
         @test_throws ErrorException TTP.tracked_tape_take(Vector{Float64})
     finally
         TTP.tracked_tape_pool_limit!(previous)
+        ttp_give_up()
     end
 end
 
@@ -137,6 +155,7 @@ end
     previous = TTP.tracked_tape_pool_limit!(0)
     try
         TTP.tracked_tape_pool_limit!(1 << 20)
+        ttp_keep()
         # More types than the pool's table has room for at first.
         tags = Any[NTuple{n, TTPSlot{i}} for i in 1:100 for n in 1:2]
         caches = Any[TTP.tracked_tape_take(tag) for tag in tags]
@@ -164,6 +183,7 @@ end
         @test ttp_all_empty(again)
     finally
         TTP.tracked_tape_pool_limit!(previous)
+        ttp_give_up()
     end
 end
 
@@ -195,7 +215,18 @@ function ttp_exclusive(tag, id::UInt, rounds::Int)
     return shared
 end
 
-@testset "Derivatives on several threads share no cache" begin
+# As `ttp_exclusive` for each of `tags`, on a task that keeps a workspace meanwhile.
+function ttp_exclusive_task(tags, id::UInt, rounds::Int)
+    ttp_keep()
+    shared = 0
+    for tag in tags
+        shared += ttp_exclusive(tag, id, rounds)
+    end
+    ttp_give_up()
+    return shared
+end
+
+@testset "Derivatives on several tasks share no cache" begin
     previous = TTP.tracked_tape_pool_limit!(0)
     try
         TTP.tracked_tape_pool_limit!(1 << 20)
@@ -205,7 +236,7 @@ end
         enabled = GC.enable(false)
         try
             @sync for id in eachindex(shared)
-                Threads.@spawn shared[id] = sum(ttp_exclusive(tag, UInt(id), 2000) for tag in tags)
+                Threads.@spawn shared[id] = ttp_exclusive_task(tags, UInt(id), 2000)
             end
         finally
             GC.enable(enabled)
@@ -218,75 +249,123 @@ end
     end
 end
 
-# `f()` on the thread numbered `id` of those that run tasks by default.
-function ttp_on_thread(f, id)
-    result = Ref{Any}(nothing)
-    Threads.@threads :static for i in 1:Threads.nthreads()
-        i == id && (result[] = f())
-    end
-    return result[]
-end
-
 ttp_take(tag, n) = Any[TTP.tracked_tape_take(tag) for _ in 1:n]
 ttp_give(caches) = foreach(TTP.tracked_tape_give, caches)
 
-# Each thread keeps the caches it gave back, so that gradients on several threads do not wait
-# for each other. A task may give back on one thread what its next gradient needs on another.
-@testset "The threads' parts of the pool act as one" begin
-    if Threads.nthreads() == 1
-        @test_skip "needs two threads"
-    else
-        previous = TTP.tracked_tape_pool_limit!(0)
+# `f()` on another task of this thread, which keeps a workspace meanwhile.
+function ttp_on_task(f)
+    task = @async begin
+        ttp_keep()
         try
-            limit = 8 * sizeof(TTP_TAG)
-            TTP.tracked_tape_pool_limit!(limit)
-            caches = ttp_on_thread(() -> ttp_take(TTP_TAG, 8), 1)
-            addresses = sort!(ttp_addresses(caches))
-            ttp_on_thread(() -> ttp_give(caches), 1)
-            @test TTP.tracked_tape_pool_stats() == (; caches = 8, bytes = limit, limit)
-            # The limit is one for all threads: the pool is full for the second one too.
-            ttp_on_thread(() -> ttp_give(Any[ccall(:jl_new_struct_uninit, Any, (Any,), TTP_TAG)]), 2)
-            @test TTP.tracked_tape_pool_stats().caches == 8
-            # The second thread takes what the first gave back, and may then keep as much.
-            for _ in 1:3, id in (2, 1)
-                again = ttp_on_thread(() -> ttp_take(TTP_TAG, 8), id)
-                @test sort!(ttp_addresses(again)) == addresses
-                @test TTP.tracked_tape_pool_stats().caches == 0
-                ttp_on_thread(() -> ttp_give(again), id)
-                @test TTP.tracked_tape_pool_stats().caches == 8
-            end
-            # Lowering the limit empties the part of every thread.
-            ttp_on_thread(() -> ttp_give(ttp_take(TTP_TAG, 4)), 2)
-            TTP.tracked_tape_pool_limit!(sizeof(TTP_TAG))
-            @test TTP.tracked_tape_pool_stats().caches == 0
+            f()
         finally
-            TTP.tracked_tape_pool_limit!(previous)
+            ttp_give_up()
         end
+    end
+    return fetch(task)
+end
+
+# What a task finds in the workspace `expected`, which the thread used last: whether it gets
+# that one, and whether 8 caches it takes are those at `addresses` and all the pool held.
+function ttp_found(expected, addresses)
+    TTP.tape_workspace() === expected || return false
+    again = ttp_take(TTP_TAG, 8)
+    same = sort!(ttp_addresses(again)) == addresses && TTP.tracked_tape_pool_stats().caches == 0
+    ttp_give(again)
+    return same
+end
+
+function ttp_give_new(n)
+    ttp_give(Any[ccall(:jl_new_struct_uninit, Any, (Any,), TTP_TAG) for _ in 1:n])
+    return TTP.tape_workspace()
+end
+
+# Each gradient call borrows a workspace, which keeps the caches given back to it, so that
+# gradients on several tasks share nothing they would wait for. The next call on the thread
+# borrows the workspace the last one gave up, and the limit is one for all of them.
+@testset "The workspaces of the pool share one limit" begin
+    previous = TTP.tracked_tape_pool_limit!(0)
+    try
+        limit = 8 * sizeof(TTP_TAG)
+        TTP.tracked_tape_pool_limit!(limit)
+        ttp_give_up()
+        ttp_keep()
+        mine = TTP.tape_workspace()
+        caches = ttp_take(TTP_TAG, 8)
+        addresses = sort!(ttp_addresses(caches))
+        ttp_give(caches)
+        @test TTP.tracked_tape_pool_stats() == (; caches = 8, bytes = limit, limit)
+        # The next tasks to borrow the workspace find what the last one gave back.
+        ttp_give_up()
+        for _ in 1:3
+            @test ttp_on_task(() -> ttp_found(mine, addresses))
+            @test TTP.tracked_tape_pool_stats().caches == 8
+        end
+        # A task that runs beside its owner has another workspace, for which the pool is full
+        # too. (A workspace is compared outside `@test`, which would print it with its caches.)
+        ttp_keep()
+        same = TTP.tape_workspace() === mine
+        @test same
+        theirs = ttp_on_task(() -> ttp_give_new(1))
+        other = theirs !== mine
+        @test other
+        @test TTP.tracked_tape_pool_stats().caches == 8
+        # What a workspace set aside and no longer holds, another may keep once its owner has
+        # given it up. The thread looks first at the workspace it used last: that of the other
+        # task, as long as this one does not look its own up.
+        held = ttp_take(TTP_TAG, 4)
+        same = ttp_on_task(() -> ttp_give_new(4)) === theirs
+        @test same
+        @test TTP.tracked_tape_pool_stats().caches == 4
+        @atomic mine.owner = nothing
+        same = ttp_on_task(() -> ttp_give_new(4)) === theirs
+        @test same
+        @test TTP.tracked_tape_pool_stats() == (; caches = 8, bytes = limit, limit)
+        @test length(held) == 4
+        # Lowering the limit empties every workspace.
+        TTP.tracked_tape_pool_limit!(sizeof(TTP_TAG))
+        @test TTP.tracked_tape_pool_stats().caches == 0
+    finally
+        TTP.tracked_tape_pool_limit!(previous)
+        ttp_give_up()
     end
 end
 
 # The same as "A block given back to a nearly full pool is kept or freed" in test/tape_pool.jl.
 @testset "A cache given back to a nearly full pool is kept or dropped" begin
+    pool = TTP.tracked_tape_pool
+    # Empties every workspace, so that the one here holds everything the pool has set aside.
+    previous = TTP.tracked_tape_pool_limit!(0)
     cache = only(ttp_take(TTP_TAG, 1))
-    kind = TTP.tracked_tape_kind(TTP.tracked_tape_pool.table, TTP.tracked_tape_address(TTP_TAG))
+    kind = TTP.tracked_tape_kind((@atomic pool.table), TTP.tracked_tape_address(TTP_TAG))
     size = kind.size
-    outcomes = map(Iterators.product(0:8:(size - 1), 0:8:(2size))) do (unused, left)
-        shard = TTP.TrackedTapeShard()
-        shard.quota = unused
-        pool = TTP.TrackedTapePool(TTP.empty_tracked_tape_table(), TTP.TrackedTapeShard[shard], unused, unused + left)
-        outcome = nothing
-        for _ in 1:1000
-            TTP.push_tracked_tape!(shard, kind, cache) && (outcome = true; break)
-            TTP.make_tracked_tape_room!(pool, shard, kind) || (outcome = false; break)
+    ws = TTP.TapeWorkspace()
+    try
+        outcomes = map(Iterators.product(0:8:(size - 1), 0:8:(2size))) do (unused, left)
+            ws.tape_quota = unused
+            @atomic pool.reserved = unused
+            @atomic pool.limit = unused + left
+            outcome = nothing
+            for _ in 1:1000
+                TTP.push_tracked_tape!(ws, kind, cache) && (outcome = true; break)
+                TTP.make_tracked_tape_room!(pool, ws, kind) || (outcome = false; break)
+            end
+            books = (@atomic pool.reserved) == ws.tape_quota <= (@atomic pool.limit)
+            TTP.release_tracked_tapes!(pool, ws)
+            return books && outcome === (size <= unused + left) && (@atomic pool.reserved) == 0
         end
-        return pool.reserved == shard.quota <= pool.limit && outcome === (size <= unused + left)
+        @test all(outcomes)
+    finally
+        @atomic pool.limit = 0
+        TTP.tracked_tape_pool_limit!(previous)
     end
-    @test all(outcomes)
 end
 
-# The lock of a thread's part does not hold off finalizers (repair `cheap_tape_shard_lock`): no
-# code allocates while it holds the lock, so no finalizer can run then and wait for the lock its
-# own thread holds. A finalizer may take a gradient, and so use the pool.
+# A workspace has no lock, so a finalizer waits for none (the lock of a thread's part once held
+# off finalizers, and repair `cheap_tape_shard_lock` made it one that need not). A finalizer
+# runs on the task that allocated and uses the workspace of that task, also in the middle of
+# making room in it: what an allocation there is for is looked up again after it. A finalizer
+# may take a gradient, and so use the pool.
 mutable struct TTPFinalized
     given::Base.RefValue{Int}
 end
@@ -309,6 +388,7 @@ end
     try
         # Room for two of the four caches, so that each round allocates.
         TTP.tracked_tape_pool_limit!(2 * sizeof(TTP_TAG))
+        ttp_keep()
         given = Ref(0)
         for _ in 1:20
             ttp_finalizers(given, 500)
@@ -319,6 +399,7 @@ end
         @test TTP.tracked_tape_pool_stats().caches <= 2
     finally
         TTP.tracked_tape_pool_limit!(previous)
+        ttp_give_up()
     end
 end
 
@@ -350,11 +431,15 @@ end
     previous = TTP.tracked_tape_pool_limit!(0)
     TTP.tracked_tape_pool_limit!(1 << 20)
     try
+        ttp_keep()
         @test ttp_pair_bytes(TTP_TAG) == 0
         @test TTP.tracked_tape_pool_stats().caches == 1
     finally
         TTP.tracked_tape_pool_limit!(previous)
+        ttp_give_up()
     end
+    # A derivative whose only pooled caches are of this kind borrows its workspace by this name.
+    @test pointer(TTP.JIT.lookup(TTP.TAPE_SCOPE_ENTER)) != C_NULL
     # Before Julia 1.12 an entry point that a package image holds calls the pool through
     # `jl_apply_generic`, so these are compiled as Enzyme loads.
     if VERSION < v"1.12-" && Sys.isunix()

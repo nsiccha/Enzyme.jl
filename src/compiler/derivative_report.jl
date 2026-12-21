@@ -295,6 +295,9 @@ function called_function(
         # replace.
         reported = get(TAPE_POOL_FUNCTIONS, name, nothing)
         reported === nothing || return (:named, reported, 0)
+        # Borrowing the workspace those caches come from belongs to them (repair
+        # `tape_workspaces`).
+        name == TAPE_SCOPE_ENTER && return (:skip, "", 0)
         idx = get(defined, name, 0)
         idx == 0 || return (:internal, name, idx)
         startswith(name, "llvm.") && return (:skip, "", 0)
