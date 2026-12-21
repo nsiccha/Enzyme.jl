@@ -1,4 +1,4 @@
-using Enzyme, InteractiveUtils, LinearAlgebra, Libdl, Test
+using Enzyme, InteractiveUtils, LinearAlgebra, Libdl, Random, Test
 using Enzyme: EnzymeRules
 
 # Every block a Reverse derivative frees goes to a pool, and the next derivative that needs a
@@ -153,7 +153,7 @@ end
 # the block was kept, or `nothing` if the loop is still at it after many.
 function tpq_give(pool, shard, c)
     ptr = Libc.malloc(TP.tape_class_size(c))
-    shard.lent[c] += 1
+    TP.record_tape_loan!(shard, ptr)
     for _ in 1:1000
         TP.push_tape_block!(shard, c, ptr) == TP.TAPE_BLOCK_KEPT && return true
         TP.make_tape_room!(pool, shard, c) || (Libc.free(ptr); return false)
@@ -189,8 +189,8 @@ end
 # A pool that kept every block it was given, freeing a block of the largest other class to make
 # room, filled with small blocks that no gradient took back; a large block given back freed
 # small blocks one at a time until it fitted, and the C library could not reuse the memory
-# between those it kept (repair `lent_tape_blocks`). Now a part keeps a block only in place of
-# one it lent, and a full pool frees the block it is given.
+# between those it kept (repair `lent_tape_blocks`). Now a part keeps a block only if it lent
+# it, and a full pool frees the block it is given.
 function tpf_lend(sizes)
     blocks = [TP.tape_pool_malloc(UInt(n)) for n in sizes]
     foreach(TP.tape_pool_free, blocks)
@@ -227,33 +227,110 @@ end
     lender, other = TP.TapeShard(), TP.TapeShard()
     pool = TP.TapePool(Threads.SpinLock(), Ptr{Cvoid}[], UInt[], 0, 0, TP.TapeShard[lender, other], 0, 1 << 20)
     lent = map(1:100) do _
-        ptr = TP.pop_tape_block!(lender, c)
-        @test ptr == C_NULL
-        return Libc.malloc(TP.tape_class_size(c))
+        @test TP.pop_tape_block!(lender, c) == C_NULL
+        ptr = Libc.malloc(TP.tape_class_size(c))
+        TP.record_tape_loan!(lender, ptr)
+        return ptr
     end
-    @test lender.lent[c] == 100
-    # Freed on another thread, whose part lent none.
+    @test lender.lending == 100
+    # A block of the same class that the other part lent does not make it keep these.
+    own = Libc.malloc(TP.tape_class_size(c))
+    TP.record_tape_loan!(other, own)
+    # Freed on another thread.
     for ptr in lent
         @test TP.return_tape_block!(pool, other, c, ptr) == TP.TAPE_BLOCK_NOT_LENT
         @test TP.return_tape_block_elsewhere!(pool, other, c, ptr)
     end
-    @test (lender.count, other.count, lender.lent[c]) == (100, 0, 0)
-    # A block that no part lent is not kept.
-    stray = Libc.malloc(TP.tape_class_size(c))
-    @test !TP.return_tape_block_elsewhere!(pool, other, c, stray)
-    Libc.free(stray)
+    @test TP.return_tape_block!(pool, other, c, own) == TP.TAPE_BLOCK_KEPT
+    @test (lender.count, other.count, lender.lending, other.lending) == (100, 1, 0, 0)
     # The lender takes them again.
     @test all(_ -> TP.pop_tape_block!(lender, c) in lent, 1:100)
+    @test TP.pop_tape_block!(other, c) == own
+    # A block that no part lent is not kept, although both parts lent blocks of its class.
+    stray = Libc.malloc(TP.tape_class_size(c))
+    @test TP.return_tape_block!(pool, other, c, stray) == TP.TAPE_BLOCK_NOT_LENT
+    @test !TP.return_tape_block_elsewhere!(pool, other, c, stray)
+    Libc.free(stray)
     foreach(Libc.free, lent)
+    Libc.free(own)
     # A large block a part has none of it takes from another part.
     big = TP.tape_class_above(TP.TAPE_POOL_ELSEWHERE_BYTES)
     ptr = Libc.malloc(TP.tape_class_size(big))
-    other.lent[big] += 1
+    TP.record_tape_loan!(other, ptr)
     @test TP.return_tape_block!(pool, other, big, ptr) == TP.TAPE_BLOCK_KEPT
     @test TP.pop_tape_block!(lender, big) == C_NULL
     @test TP.take_tape_block_elsewhere!(pool, lender, big) == ptr
-    @test other.count == 0 && lender.lent[big] == 1
+    @test other.count == 0
     Libc.free(ptr)
+end
+
+# A part's table of the blocks it lent against a `Set`, over many loans that come back in any
+# order: every loan is found while it is out, and none after.
+@testset "The loans of a thread's part" begin
+    rng = Random.MersenneTwister(1)
+    for (addresses, most) in ((40, 30), (5000, 1000))
+        shard, model = TP.TapeShard(), Set{Ptr{Cvoid}}()
+        found = map(1:20_000) do _
+            ptr = Ptr{Cvoid}(UInt(16) * rand(rng, 1:addresses))
+            if length(model) < most && rand(rng, Bool)
+                # Again where the C library freed the block and `malloc` gave it out once more.
+                TP.lend_tape_block!(shard, ptr)
+                push!(model, ptr)
+            else
+                loan = TP.find_tape_loan((@atomic shard.loans), ptr)
+                (loan != 0) == (ptr in model) || return false
+                loan == 0 || TP.end_tape_loan!(shard, loan)
+                delete!(model, ptr)
+            end
+            return shard.lending == length(model)
+        end
+        @test all(found)
+        @test all(ptr -> TP.find_tape_loan((@atomic shard.loans), ptr) != 0, model)
+    end
+    # A concurrent reader may have fetched the old table just before a resize. It must
+    # still be readable after the writer publishes the new one.
+    shard = TP.TapeShard()
+    GC.@preserve shard begin
+        original = @atomic shard.loans
+        capacity = 3 * TP.TAPE_LOANS_MOST ÷ 4
+        for i in 1:capacity
+            TP.lend_tape_block!(shard, Ptr{Cvoid}(UInt(16) * i))
+        end
+        @test shard.lending == capacity
+        @test original != (@atomic shard.loans)
+        @test TP.find_tape_loan(original, Ptr{Cvoid}(UInt(16))) != 0
+        # At the limit the next loan replaces the old records. No block is freed here.
+        ptr = Ptr{Cvoid}(UInt(16) * (capacity + 1))
+        TP.lend_tape_block!(shard, ptr)
+        @test shard.lending == 1
+        @test TP.find_tape_loan((@atomic shard.loans), ptr) != 0
+        @test TP.find_tape_loan((@atomic shard.loans), Ptr{Cvoid}(UInt(16))) == 0
+    end
+end
+
+# The 64-byte cache lines that hold what a part's thread writes for every cache.
+function tpl_lines(part::T) where {T}
+    address = UInt(pointer_from_objref(part))
+    first, last = address + fieldoffset(T, 2), address + fieldoffset(T, fieldcount(T)) - 1
+    lines = Set((first ÷ 64):(last ÷ 64))
+    push!(lines, (UInt(pointer_from_objref(part.lock)) + fieldoffset(TP.TapeShardLock, 2)) ÷ 64)
+    if hasfield(T, :loans)
+        loans = @atomic part.loans
+        bytes = sizeof(UInt) * (unsafe_load(loans) + TP.TAPE_LOANS_START)
+        union!(lines, (UInt(loans) ÷ 64):((UInt(loans) + bytes - 1) ÷ 64))
+    end
+    return lines
+end
+
+# The parts are made one after another when Enzyme loads. A part's counts shared a cache line
+# with the next part's fields, so that two threads that each took their own caches slowed each
+# other down (repair `padded_tape_shards`).
+@testset "The parts of two threads share no cache line" begin
+    for T in (TP.TapeShard, TP.TrackedTapeShard)
+        parts = [T() for _ in 1:32]
+        lines = map(tpl_lines, parts)
+        @test length(union(lines...)) == sum(length, lines)
+    end
 end
 
 # A gradient whose tasks take caches on one thread and free them on another.
@@ -283,6 +360,60 @@ end
             @test TP.tape_pool_stats().blocks == before.blocks - 2
             foreach(TP.tape_pool_free, blocks)
             @test TP.tape_pool_stats() == before
+        finally
+            TP.tape_pool_limit!(previous)
+        end
+    end
+end
+
+# The caches of one call of a gradient whose sizes differ from call to call.
+tpd_sizes(call) = [UInt(8 * (5 + (37 * (call % 8) + 11 * i) % 400)) for i in 1:60]
+
+# A call in which the C library frees one cache of the pool, and the pool is given one block that
+# the C library allocated, as when Julia's runtime grows an array whose buffer came from `malloc`.
+function tpd_foreign(call)
+    sizes = tpd_sizes(call)
+    blocks = map(sizes) do n
+        ptr = TP.tape_pool_malloc(n)
+        return n % 3 == 0 ? TP.tape_pool_realloc(ptr, 4n) : ptr
+    end
+    TP.tape_pool_free(Libc.malloc(first(sizes)))
+    Libc.free(pop!(blocks))
+    foreach(TP.tape_pool_free, blocks)
+    return TP.tape_pool_stats().blocks
+end
+
+# A part that counted what it lent by class kept blocks of others in place of its own, and
+# never freed the blocks that piled up in the classes the next call took none from (repair
+# `exact_tape_loans`).
+@testset "Blocks that others lent or freed do not pile up" begin
+    if !TP.tape_pool_supported()
+        @test_skip TP.tape_pool_supported()
+    else
+        previous = TP.tape_pool_limit!(0)
+        TP.tape_pool_limit!(64 << 20)
+        try
+            blocks = map(tpd_foreign, 1:2000)
+            @test maximum(blocks[201:end]) <= maximum(blocks[1:200])
+            # Two tasks that each take their own caches, and in every third call free the
+            # other's, as when both moved to the other thread.
+            if Threads.nthreads() >= 2
+                TP.tape_pool_limit!(0)
+                TP.tape_pool_limit!(64 << 20)
+                held = [Ptr{Cvoid}[], Ptr{Cvoid}[]]
+                blocks = map(1:400) do call
+                    Threads.@threads :static for i in 1:2
+                        append!(held[i], TP.tape_pool_malloc.(tpd_sizes(call + 3i)))
+                    end
+                    Threads.@threads :static for i in 1:2
+                        taken = held[call % 3 == 0 ? 3 - i : i]
+                        foreach(TP.tape_pool_free, taken)
+                        empty!(taken)
+                    end
+                    return TP.tape_pool_stats().blocks
+                end
+                @test maximum(blocks[101:end]) <= maximum(blocks[1:100])
+            end
         finally
             TP.tape_pool_limit!(previous)
         end

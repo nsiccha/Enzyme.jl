@@ -7,6 +7,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Separate the counters and locks of neighbouring threads in the two pools of
+  Reverse caches. They used to share 64-byte cache lines, so independent workers
+  could slow each other down on every cache access. In a four-thread benchmark
+  of the native pool, the slowest worker took 22 ns per take and return, down
+  from 39 ns. The same layout change applies to the pool of Julia references.
+  Check for `padded_tape_shards` with `Enzyme.has_dogfood_repair`.
+
+- Track the addresses of small native Reverse caches lent to a gradient. Counting
+  blocks by size allowed a thread to keep another thread's block while its own
+  was still in use. Returning blocks on different threads could then fill the
+  pool with blocks the next call would never use. A return now checks the
+  address before locking another thread's part of the pool. In a benchmark
+  with 32 parts and two busy workers, returning a block to the last part took
+  69 ns, down from 1.85 µs. A local take and return on a single worker cost
+  about 4% more. These are measurements of the pool alone.
+  Check for `exact_tape_loans` with `Enzyme.has_dogfood_repair`. Both repairs
+  have regression tests in `test/tape_pool.jl`.
+
 - When several cases of a switch lead to the same block, Reverse now counts the
   contribution of a value selected there only once. This can occur for a singleton
   array when a partial overwrite precedes a sum. The two-reader example in
