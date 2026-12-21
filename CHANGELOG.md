@@ -7,10 +7,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
-- Let LLVM load a gradient array's address once before a reverse loop
-  when the caller passes a private stack record to a local helper.
-  Check for `private_stack_arguments` with `Enzyme.has_dogfood_repair`.
-
 - Remove repeated floating-point tests from local helpers when a guard
   at their only call proves the result. For example, a positive scale
   checked by the caller rules out a zero scale inside a separate reverse
@@ -20,6 +16,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   inputs use the row index. One fallback loop still handles every mix of
   singleton and full inputs. Check for `full_index_loops` with
   `Enzyme.has_dogfood_repair`.
+
+- Let LLVM load a gradient array's address once before a reverse loop
+  when the caller passes a private stack record to a local helper.
+  Check for `private_stack_arguments` with `Enzyme.has_dogfood_repair`.
 
 - Avoid allocating a tape for each recursive call when Reverse differentiates
   a loop that repeatedly sums a view of a reused buffer. Julia still groups
