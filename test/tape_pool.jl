@@ -912,6 +912,39 @@ end
     end
 end
 
+# A callee takes the first cache on one arm. The other arm must leave a workspace
+# held from an earlier split call alone, even though both arms return together.
+@noinline tps_helper(x) = tps_recurrence(x)
+tps_conditional(x, work) = work ? tps_helper(x) : x[1]
+
+function tps_conditional_gradient!(dx, x, work)
+    fill!(dx, 0.0)
+    autodiff(Reverse, tps_conditional, Active, Duplicated(x, dx), Const(work))
+    return dx
+end
+
+@testset "A path around the first borrowing helper leaves the workspace alone" begin
+    if TP.tape_pool_supported()
+        x = collect(range(0.1, 0.9; length = 64))
+        dx = zero(x)
+        tps_conditional_gradient!(dx, x, true)
+        tpw_give_up()
+        try
+            ws = tpw_kept()
+            tps_conditional_gradient!(dx, x, false)
+            @test dx[1] == 1 && count(!iszero, dx) == 1
+            kept = TP.tape_workspace() === ws
+            @test kept
+            unowned = TP.tape_unowned.count
+            @test tps_conditional_gradient!(dx, x, true) ≈ tps_expected(x)
+            @test TP.tape_unowned.count == unowned
+            @test tpw_idle()
+        finally
+            tpw_give_up()
+        end
+    end
+end
+
 # A derivative that throws does not give its workspace up: the task keeps it, and its next
 # derivative that starts at the same place on the stack, or above, starts over in it.
 function tps_throwing(x, fail)
@@ -1122,6 +1155,7 @@ function tpi_scope(ir::String)
             TP.LLVM.verify(mod)
             called = Dict{String, Vector{String}}()
             stores = Dict{String, Int}()
+            guards = String[]
             marked = false
             for f in TP.LLVM.functions(mod)
                 isempty(TP.LLVM.blocks(f)) && continue
@@ -1130,12 +1164,21 @@ function tpi_scope(ir::String)
                 n = 0
                 for bb in TP.LLVM.blocks(f), inst in TP.LLVM.instructions(bb)
                     inst isa TP.LLVM.StoreInst && (n += 1)
-                    inst isa TP.LLVM.CallInst && push!(names, TP.LLVM.name(TP.LLVM.called_operand(inst)))
+                    inst isa TP.LLVM.CallInst || continue
+                    name = TP.LLVM.name(TP.LLVM.called_operand(inst))
+                    push!(names, name)
+                    if name == TP.TAPE_SCOPE_ENTER && bb != first(TP.LLVM.blocks(f))
+                        pred = only(TP.LLVM.predecessors(bb))
+                        branch = TP.LLVM.terminator(pred)
+                        @test TP.LLVM.isconditional(branch)
+                        @test first(TP.LLVM.successors(branch)) == bb
+                        push!(guards, TP.LLVM.name(pred))
+                    end
                 end
                 called[TP.LLVM.name(f)] = names
                 stores[TP.LLVM.name(f)] = n
             end
-            return (; changed, called, stores, marked)
+            return (; changed, called, stores, marked, guards)
         finally
             TP.LLVM.dispose(mod)
         end
@@ -1286,6 +1329,59 @@ end
     @test harmless.called["d"] == ["quiet", "enzyme_tape_scope_alloc", "enzyme_tape_free"]
     reaches = tpi_scope(TPI_HEAD * replace(quiet, "entry:\n  call void @quiet(i8* null)\n  %p" => "entry:\n  call void @outer(i64 %n)\n  %p"))
     @test reaches.called["d"] == [TP.TAPE_SCOPE_ENTER, "outer", "enzyme_tape_alloc", "enzyme_tape_free"]
+
+    # A helper can be first, follow a reserve, or run again. The release on the
+    # bypass is not a borrower. Entry must be guarded at the loop, never at entry.
+    mixed = tpi_scope(
+        TPI_HEAD * TPI_ARENA * TPI_CALLEE * """
+            define void @d(i64 %n, i1 %skip, i1 %direct) "enzyme_tape_scope"="extent" {
+            entry:
+              %arena = alloca i64
+              br i1 %skip, label %out, label %work
+            work:
+              br i1 %direct, label %chunk, label %loop
+            chunk:
+              %p = call i8* @__enzyme_caller_tape_reserve(i64* %arena, i64 %n)
+              br label %loop
+            loop:
+              %i = phi i64 [0, %work], [0, %chunk], [%next, %loop]
+              call void @callee(i64* %arena, i64 %n)
+              %next = add i64 %i, 1
+              %again = icmp ult i64 %next, %n
+              br i1 %again, label %loop, label %out
+            out:
+              call void @__enzyme_caller_tape_release(i64* %arena)
+              ret void
+            }
+            """
+    )
+    @test mixed.guards == ["loop"]
+    @test mixed.called["d"] == [TP.TAPE_SCOPE_RESERVE, TP.TAPE_SCOPE_ENTER, "callee", TP.TAPE_ARENA_RELEASE]
+    @test mixed.stores["d"] == 2 + 1
+
+    # A tracked cache can be the only cache in the module.
+    tracked = tpi_scope(
+        """
+        declare i8* @enzyme_tracked_tape_take(i8*)
+        define void @d(i1 %skip) "enzyme_tape_scope"="extent" {
+        entry:
+          br i1 %skip, label %out, label %work
+        work:
+          %p = call i8* @enzyme_tracked_tape_take(i8* null)
+          br label %out
+        out:
+          ret void
+        }
+        """
+    )
+    @test tracked.guards == ["work"]
+    @test tracked.called["d"] == [TP.TAPE_SCOPE_ENTER, TP.TRACKED_TAPE_TAKE]
+
+    # A borrower whose address escapes could be called on either arm.
+    ptr = TPI_TYPED_POINTERS ? "void (i64)*" : "ptr"
+    escaped = tpi_scope(TPI_HEAD * "@callback = global $ptr @inner\n" * quiet)
+    @test escaped.called["d"] == [TP.TAPE_SCOPE_ENTER, "quiet", "enzyme_tape_alloc", "enzyme_tape_free"]
+    @test isempty(escaped.guards)
 
     # The first call of a split derivative keeps the workspace, and stores nothing.
     keep = tpi_scope(

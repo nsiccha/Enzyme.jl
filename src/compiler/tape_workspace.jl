@@ -6,15 +6,14 @@
 # thread, chosen by `Threads.threadid()` and guarded by a lock: a task may give a cache back on
 # another thread than the one it took it on, so a part saw other threads, and a block that came
 # back elsewhere had to find the part that lent it. A workspace instead belongs to one task
-# from the entry of a top-level derivative to its return:
+# from the first possible use in a top-level derivative to its return:
 #
 # - The derivative marks its own extent. Where a derivative has pooled caches, the function
 #   that Julia calls for it (`add_tape_scope!`) keeps two words in its frame and enters with
 #   the first cache it takes: each `malloc` of a cache that may be the first gets the frame
 #   (`enzyme_tape_scope_malloc`), which costs no call more. Where something else may take a
-#   cache first, it enters with a call of `enzyme_tape_scope_enter` first of all. Before it
-#   returns it stores what entering told it to store. A derivative without pooled caches does
-#   neither and pays nothing, and neither does a call that takes no cache.
+#   cache first, it calls `enzyme_tape_scope_enter` before that use. Until then the store
+#   before a return changes only the frame. A derivative without pooled caches needs neither.
 # - Entering (`tape_scope_enter`) gives the running task a workspace that no task owns, and the
 #   store gives it up: it writes `nothing` into `TapeWorkspace.owner`. In between, only that
 #   task touches the workspace, so nothing is locked and nothing passes between threads: a task
@@ -609,7 +608,7 @@ end
 # Whether the call `inst` itself takes a cache from a pool without saying for which derivative:
 # it calls an entry point of a pool that hands a cache out, or the shared derivative of a
 # callee, which another module holds.
-function takes_tape_directly(inst::LLVM.CallInst)::Bool
+function takes_tape_directly(inst::LLVM.CallBase)::Bool
     callee = strip_constant_casts(LLVM.called_operand(inst))
     callee isa LLVM.Function || return called_shared_callee(inst) !== nothing
     isempty(LLVM.blocks(callee)) || return false
@@ -621,90 +620,83 @@ end
 
 # The functions `mod` defines that may take a cache from a pool: those with a call that does
 # ([`takes_tape_directly`](@ref)) and those that call one of them. A function that only throws,
-# or only gives caches back, is none.
-function tape_taking_functions(mod::LLVM.Module)::Set{LLVM.Function}
+# or only gives caches back, is none. If a borrower's address escapes, an indirect
+# call could reach it. Keep the unconditional entry in that case.
+function tape_taking_functions(mod::LLVM.Module)::Union{Nothing, Set{LLVM.Function}}
     taking = Set{LLVM.Function}()
-    callers = Dict{LLVM.Function, Vector{LLVM.Function}}()
+    work = LLVM.Function[]
     for f in LLVM.functions(mod)
         isempty(LLVM.blocks(f)) && continue
         for bb in LLVM.blocks(f), inst in LLVM.instructions(bb)
-            inst isa LLVM.CallInst || continue
+            inst isa LLVM.CallBase || continue
             if takes_tape_directly(inst)
-                push!(taking, f)
-                continue
+                push!(work, f)
+                break
             end
-            callee = strip_constant_casts(LLVM.called_operand(inst))
-            (callee isa LLVM.Function && !isempty(LLVM.blocks(callee))) || continue
-            haskey(callers, callee) || (callers[callee] = LLVM.Function[])
-            push!(callers[callee], f)
         end
     end
-    work = collect(taking)
     while !isempty(work)
         f = pop!(work)
-        haskey(callers, f) || continue
-        for caller in callers[f]
-            caller in taking && continue
-            push!(taking, caller)
-            push!(work, caller)
-        end
+        f in taking && continue
+        push!(taking, f)
+        push_callers!(work, f) || return nothing
     end
     return taking
 end
 
 # Whether the call `inst` may take a cache from a pool without saying for which derivative: it
 # does so itself, or it calls one of `taking`, the functions of its module that may.
-function may_take_tape(inst::LLVM.CallInst, taking::Set{LLVM.Function})::Bool
+function may_take_tape(inst::LLVM.CallBase, taking::Set{LLVM.Function})::Bool
     callee = strip_constant_casts(LLVM.called_operand(inst))
     callee isa LLVM.Function && !isempty(LLVM.blocks(callee)) && return callee in taking
     return takes_tape_directly(inst)
 end
 
-# How many pairs of calls `scoped_tape_takers` compares at most.
-const TAPE_SCOPE_CHECKS = 1 << 16
-
-# The calls in `f` with which the derivative `f` can enter: the `malloc`s of its caches that
-# can say for which derivative they are ([`takes_scoped_tape`](@ref)), if every call in `f`
-# that may take a cache without saying so ([`may_take_tape`](@ref)) runs after one of them.
-# Otherwise none, and `f` enters with a call of its own. Missing that costs this call; a cache
-# taken before `f` has entered would cost that cache its pool, not more: it comes from `malloc`
-# and is freed.
-function scoped_tape_takers(mod::LLVM.Module, f::LLVM.Function)::Vector{LLVM.CallInst}
+# Pass the frame to direct allocations as usual. To find the helpers that need a separate
+# entry, walk only paths on which the derivative has yet to borrow. Stop at the first
+# possible borrower on each path. This visits each block once, even when different calls
+# in different branches precede the same helper.
+function scoped_tape_takers(mod::LLVM.Module, f::LLVM.Function, taking::Set{LLVM.Function})
     takers = LLVM.CallInst[]
-    haskey(mod.functions, "enzyme_tape_alloc") || return takers
-    alloc = mod.functions["enzyme_tape_alloc"]
+    helpers = LLVM.CallBase[]
+    alloc = haskey(mod.functions, "enzyme_tape_alloc") ? mod.functions["enzyme_tape_alloc"] : nothing
     reserve = haskey(mod.functions, TAPE_ARENA_RESERVE) ? mod.functions[TAPE_ARENA_RESERVE] : nothing
     # A copy of a function with debug information would share its subprogram.
-    reserve === nothing || (LLVM.subprogram(reserve) === nothing && calls_tape_function(reserve, alloc)) || (reserve = nothing)
-    taking = tape_taking_functions(mod)
-    others = LLVM.CallInst[]
+    if alloc !== nothing && reserve !== nothing && (LLVM.subprogram(reserve) !== nothing || !calls_tape_function(reserve, alloc))
+        reserve = nothing
+    end
+    # A block with a borrower ends the search. Record nothing if the first borrower
+    # can enter by itself, otherwise record the call that needs the entry.
+    stops = Dict{LLVM.BasicBlock, Union{Nothing, LLVM.CallBase}}()
     for bb in LLVM.blocks(f), inst in LLVM.instructions(bb)
-        inst isa LLVM.CallInst || continue
-        if takes_scoped_tape(inst, alloc, reserve)
+        inst isa LLVM.CallBase || continue
+        if inst isa LLVM.CallInst && alloc !== nothing && takes_scoped_tape(inst, alloc, reserve)
             push!(takers, inst)
-        elseif may_take_tape(inst, taking)
-            push!(others, inst)
+            get!(stops, bb, nothing)
+        elseif !haskey(stops, bb) && may_take_tape(inst, taking)
+            stops[bb] = inst
         end
     end
-    (isempty(takers) || length(takers) * length(others) > TAPE_SCOPE_CHECKS) && return empty!(takers)
-    after = true
-    @dispose tree = LLVM.DomTree(f) begin
-        # Most often one of them runs before everything else: the last one found is tried first.
-        last = first(takers)
-        for other in others
-            LLVM.dominates(tree, last, other) && continue
-            after = false
-            for taker in takers
-                if LLVM.dominates(tree, taker, other)
-                    last = taker
-                    after = true
-                    break
-                end
-            end
-            after || break
+    bypass = false
+    work = LLVM.BasicBlock[first(LLVM.blocks(f))]
+    seen = Set{LLVM.BasicBlock}()
+    while !isempty(work)
+        bb = pop!(work)
+        bb in seen && continue
+        push!(seen, bb)
+        if haskey(stops, bb)
+            helper = stops[bb]
+            helper === nothing || push!(helpers, helper)
+            continue
         end
+        term = LLVM.terminator(bb)
+        bypass |= term isa LLVM.RetInst
+        append!(work, LLVM.successors(term))
     end
-    return after ? takers : empty!(takers)
+    # If every normal path needs a workspace and a helper can be first, keep the single
+    # entry call. A direct allocation alone can enter at no extra call cost.
+    !bypass && !isempty(helpers) && return nothing
+    return (; takers, helpers, alloc)
 end
 
 # `enzyme_tape_scope_alloc`, a new internal function of `mod` that takes what `alloc`
@@ -771,11 +763,10 @@ cache from a pool of Reverse caches, and before it returns store the first of tw
 frame at the address in the second, which entering set (`tape_scope_enter`). Between entering
 and the store the caches come from the workspace of the running task (`tape_workspace.jl`).
 
-It enters with the first `malloc` of a cache that runs, if one of them runs before everything
-else that may take a cache ([`scoped_tape_takers`](@ref)): each of them gets the frame, which
-says whether the derivative has entered (`tape_scope_malloc`). Otherwise it enters with a call
-of `enzyme_tape_scope_enter` first of all. A path that throws does not store, and neither does
-the first call of a split derivative. Runs after [`use_tape_pool!`](@ref) and
+On paths that can skip the workspace, each possible first `malloc` gets the frame
+(`tape_scope_malloc`) and each other possible first borrower gets a guarded call to
+`enzyme_tape_scope_enter` ([`scoped_tape_takers`](@ref)). A path that throws does not store,
+and neither does the first call of a split derivative. Runs after [`use_tape_pool!`](@ref) and
 [`use_tracked_tape_pool!`](@ref) and, like them, before GC lowering: the calls it adds are
 safepoints.
 """
@@ -796,6 +787,7 @@ function add_tape_scope!(mod::LLVM.Module)::Bool
     T_word = LLVM.IntType(8 * sizeof(UInt))
     T_slot = LLVM.PointerType(T_word)
     enter_ty = LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[T_slot])
+    taking = any(extents) ? tape_taking_functions(mod) : nothing
     @dispose builder = LLVM.IRBuilder() begin
         for (f, extent) in zip(marked, extents)
             if !extent
@@ -804,20 +796,33 @@ function add_tape_scope!(mod::LLVM.Module)::Bool
                 LLVM.call!(builder, enter_ty, enter, LLVM.Value[LLVM.PointerNull(T_slot)])
                 continue
             end
-            takers = scoped_tape_takers(mod, f)
+            sites = taking === nothing ? nothing : scoped_tape_takers(mod, f, taking)
+            sites !== nothing && isempty(sites.takers) && isempty(sites.helpers) && continue
             LLVM.position!(builder, LLVM.before(first_tape_scope_instruction(f)))
             frame = LLVM.array_alloca!(builder, T_word, LLVM.ConstantInt(T_word, 2), "enzyme_tape_scope")
             LLVM.alignment!(frame, sizeof(UInt))
             target = LLVM.inbounds_gep!(builder, T_word, frame, LLVM.Value[LLVM.ConstantInt(T_word, 1)])
-            if isempty(takers)
+            if sites === nothing
                 enter, _ = get_function!(mod, TAPE_SCOPE_ENTER, enter_ty)
                 LLVM.call!(builder, enter_ty, enter, LLVM.Value[frame])
             else
                 # Until it has entered, the store before the return changes only the frame.
                 LLVM.alignment!(LLVM.store!(builder, LLVM.ConstantInt(T_word, 0), frame), sizeof(UInt))
-                LLVM.alignment!(LLVM.store!(builder, LLVM.ptrtoint!(builder, frame, T_word), target), sizeof(UInt))
-                alloc = mod.functions["enzyme_tape_alloc"]
-                for taker in takers
+                marker = LLVM.ptrtoint!(builder, frame, T_word)
+                LLVM.alignment!(LLVM.store!(builder, marker, target), sizeof(UInt))
+                # A join or a backedge can reach a first borrower after another cache.
+                # Re-entering would reset the loans that are still outstanding.
+                for helper in sites.helpers
+                    LLVM.position!(builder, LLVM.before(helper))
+                    address = LLVM.load!(builder, T_word, target)
+                    pending = LLVM.icmp!(builder, LLVM.IntPredicate.EQ, address, marker)
+                    branch = LLVM.split_block_and_insert_if_then!(pending, helper)
+                    LLVM.position!(builder, LLVM.before(branch))
+                    enter, _ = get_function!(mod, TAPE_SCOPE_ENTER, enter_ty)
+                    LLVM.call!(builder, enter_ty, enter, LLVM.Value[frame])
+                end
+                for taker in sites.takers
+                    alloc = sites.alloc::LLVM.Function
                     callee = LLVM.called_operand(taker)
                     scoped = if callee == alloc
                         tape_scope_alloc_function!(mod, alloc, T_slot)

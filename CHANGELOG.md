@@ -29,10 +29,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   workspaces write for each cache lies on separate 64-byte cache lines, as
   `padded_tape_shards` arranged for the parts.
 
-  The derivative borrows with the first cache it takes, in the same call, and gives the
-  workspace up with one store before it returns. Where something else in it may take a
-  cache first, it borrows with a call of its own when it starts. A derivative without pooled
-  caches does neither.
+  The derivative can borrow with the first cache it takes, in the same call, and give the
+  workspace up with one store before it returns. If a helper can take the first cache,
+  a combined derivative can now borrow just before calling that helper. Paths around all
+  such calls and allocations leave the workspace alone. A loop or a join still borrows
+  at most once. Enzyme keeps entry at the start when it cannot trace a borrowing helper's
+  callers or when every returning path reaches a possible borrower and a helper can be
+  first. Check for `lazy_tape_scope` with `Enzyme.has_dogfood_repair`.
 
   This is for robustness, not for speed. With one, two and four tasks taking gradients at
   once on four threads, a gradient takes the same time as with the parts per thread, to
