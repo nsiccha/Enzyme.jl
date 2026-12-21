@@ -40,6 +40,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:tuple_field_shadows)` reports this repair.
   See `test/tuple_field_layouts.jl`.
 
+- Reverse now reuses the search for skipped uses when branches repeatedly
+  share successors. On a two-block-wide ladder this analysis takes at most
+  log-linear time and linear space. Wider graphs can still require a search
+  per product. The zero-adjoint rules are unchanged.
+  `Enzyme.has_dogfood_repair(:layered_bypass_analysis)` identifies this
+  optimization in libEnzyme build `9b8b5ff1`.
+
 - Reverse can compile faster when many products are computed before a long
   series of branches. libEnzyme now shares the search for paths that skip
   every use of a product. On a chain of diamonds, the analysis takes at most
