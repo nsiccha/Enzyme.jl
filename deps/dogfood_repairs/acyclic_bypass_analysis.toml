@@ -1,0 +1,3 @@
+summary = "Reverse shares searches for paths that skip distant uses of a product in acyclic branches"
+libenzyme_build = "23808eae9da7d57e915dadd07482c80abf063c42"
+tests = ["test/bypassed_use_adjoints.jl", "test/returning_use_adjoints.jl"]
