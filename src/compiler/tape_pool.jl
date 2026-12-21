@@ -232,16 +232,26 @@ end
 # The slot, counted from 0, where a table whose mask is `mask` looks for `ptr` first.
 @inline tape_loan_slot(ptr::UInt, mask::UInt) = UInt(((ptr >> 4) * 0x9e3779b97f4a7c15) >> 40) & mask
 
-# The word in `loans` that holds `ptr`, or 0. Also for a table that another thread changes: a
-# block it misses is freed, and the part that lent it forgets it later.
-@inline function find_tape_loan(loans::Ptr{UInt}, ptr::Ptr{Cvoid})::Int
+# The word in `loans` that holds `ptr`, or 0. A remote search is only a membership test.
+# If it races with a deletion, an entry can move back into a slot we already passed.
+# On a miss retrace the probe in reverse. Entries only move towards their home slot in
+# this table, and the writer publishes each move before overwriting the old slot.
+@inline function find_tape_loan(loans::Ptr{UInt}, ptr::Ptr{Cvoid}, remote::Bool = false)::Int
     mask = unsafe_load(loans, 1, :monotonic)
     i = tape_loan_slot(UInt(ptr), mask)
+    probed = 0
     for _ in 0:mask
-        held = unsafe_load(loans, i + TAPE_LOANS_START, :monotonic)
+        held = unsafe_load(loans, i + TAPE_LOANS_START, remote ? :acquire : :monotonic)
         held == UInt(ptr) && return Int(i) + TAPE_LOANS_START
-        held == 0 && return 0
+        held == 0 && break
         i = (i + 1) & mask
+        probed += 1
+    end
+    if remote
+        for _ in 1:probed
+            i = (i - 1) & mask
+            unsafe_load(loans, i + TAPE_LOANS_START, :acquire) == UInt(ptr) && return Int(i) + TAPE_LOANS_START
+        end
     end
     return 0
 end
@@ -262,7 +272,7 @@ end
         held == UInt(ptr) && return nothing
         i = (i + 1) & mask
     end
-    unsafe_store!(loans, UInt(ptr), i + TAPE_LOANS_START, :monotonic)
+    unsafe_store!(loans, UInt(ptr), i + TAPE_LOANS_START, :release)
     shard.lending += 1
     return nothing
 end
@@ -315,10 +325,10 @@ end
         # A loan stays where it is if its first slot lies after the hole, up to where it is.
         first = tape_loan_slot(held, mask)
         ((i - first) & mask) < ((i - hole) & mask) && continue
-        unsafe_store!(loans, held, hole + TAPE_LOANS_START, :monotonic)
+        unsafe_store!(loans, held, hole + TAPE_LOANS_START, :release)
         hole = i
     end
-    unsafe_store!(loans, UInt(0), hole + TAPE_LOANS_START, :monotonic)
+    unsafe_store!(loans, UInt(0), hole + TAPE_LOANS_START, :release)
     shard.lending -= 1
     return nothing
 end
@@ -532,7 +542,7 @@ end
     i = @atomic :monotonic shard.lender
     for _ in eachindex(shards)
         other = @inbounds shards[i]
-        if other !== shard && GC.@preserve(other, find_tape_loan((@atomic :acquire other.loans), ptr) != 0)
+        if other !== shard && GC.@preserve(other, find_tape_loan((@atomic :acquire other.loans), ptr, true) != 0)
             status = return_tape_block!(pool, other, c, ptr)
             if status != TAPE_BLOCK_NOT_LENT
                 @atomic :monotonic shard.lender = i

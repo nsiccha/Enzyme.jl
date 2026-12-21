@@ -308,6 +308,40 @@ end
     end
 end
 
+# Several workers return different blocks to one lender. Force collisions across the
+# end of the table so every deletion can shift entries that another worker is reading.
+function tpl_concurrent_returns()
+    shard = TP.TapeShard()
+    mask = UInt(TP.TAPE_LOANS_FIRST - 1)
+    blocks = Ptr{Cvoid}[]
+    for address in UInt(16):UInt(16):UInt(1 << 20)
+        TP.tape_loan_slot(address, mask) == mask || continue
+        push!(blocks, Ptr{Cvoid}(address))
+        length(blocks) == 40 && break
+    end
+    length(blocks) == 40 || return false
+    found = Vector{Bool}(undef, length(blocks))
+    GC.@preserve shard begin
+        loans = @atomic shard.loans
+        for _ in 1:500
+            for ptr in blocks
+                TP.lend_tape_block!(shard, ptr)
+            end
+            Threads.@threads :static for i in eachindex(blocks)
+                ptr = blocks[i]
+                found[i] = TP.find_tape_loan(loans, ptr, true) != 0
+                TP.forget_tape_loan!(shard, ptr)
+            end
+            all(found) && shard.lending == 0 || return false
+        end
+    end
+    return true
+end
+
+@testset "Concurrent returns to one part" begin
+    @test tpl_concurrent_returns()
+end
+
 # The 64-byte cache lines that hold what a part's thread writes for every cache.
 function tpl_lines(part::T) where {T}
     address = UInt(pointer_from_objref(part))
