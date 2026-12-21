@@ -12,9 +12,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   rule computed `0 * x^(-1)`, which is `0 * Inf = NaN` at `x = 0`, in Forward and
   Reverse. A survival weight such as `(1 - a) .^ lags` with `lags = [0.0, 1.0, ...]`
   therefore gave a NaN gradient at `a = 1`, although its value and the slopes on
-  both sides were finite. An integer exponent already gave zero. `@fastmath` powers
-  and powers in C/C++ code still use the native rule, which keeps the NaN. Check for
-  `pow_zero_exponent` with `Enzyme.has_dogfood_repair`.
+  both sides were finite. An integer exponent already gave zero, and `@fastmath`
+  powers call the same rule. A direct `llvm.pow` call still reaches the native
+  libEnzyme rule, which keeps the NaN. Check for `pow_zero_exponent` with
+  `Enzyme.has_dogfood_repair`.
 
 - On Julia 1.12 and later, combined Reverse can pass a view's existing garbage
   collection root to a call that would otherwise receive its own copy
