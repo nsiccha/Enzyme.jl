@@ -3685,7 +3685,7 @@ function __init__()
     )
     register_alloc_rules()
     # Addresses recorded while an image was written name no derivative of this session.
-    @atomic :release NO_DISJOINT_CHECK.ptrs = Dict{Ptr{Cvoid}, Bool}()
+    clear_disjoint_checks!()
     register_shared_callees!()
     return register_llvm_rules()
 end
@@ -9819,7 +9819,7 @@ function clear_caches!()
     compiled_derivatives[] = 0
     clear_shared_callees!()
     clear_opaque_closure_results!()
-    clear_const_read_plans!()
+    clear_disjoint_checks!()
     reset_retained_statistics!()
 
     # Which rules apply, with the worlds of this session the answers hold in.

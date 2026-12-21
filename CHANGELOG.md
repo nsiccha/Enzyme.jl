@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Combined Reverse now looks up a derivative's storage check once per
+  call. When a read plan selects only some fields of a `Const` argument,
+  the inline check skips comparisons for the other fields. It still checks
+  the current buffers on every call that relies on disjoint storage.
+  `Enzyme.has_dogfood_repair(:disjoint_check_lookup)` identifies this change.
+  See `test/inline_const_reads.jl` and `test/const_origin_writes.jl`.
+
 - Reverse can read a field of a tuple or named tuple directly from its shadow
   when the index is known only at run time and the fields need no separate
   gradient accumulators. For example, on Julia 1.10, concatenating a view of
