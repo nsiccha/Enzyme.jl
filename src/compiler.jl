@@ -652,6 +652,7 @@ const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol,
 end
 
 include("compiler/known_math_inline.jl")
+include("compiler/private_stack_arguments.jl")
 include("compiler/invariant_branch_unswitching.jl")
 include("compiler/simd_loops.jl")
 

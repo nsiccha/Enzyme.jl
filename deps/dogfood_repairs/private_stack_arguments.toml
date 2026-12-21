@@ -1,0 +1,2 @@
+summary = "A helper with exclusive access to a stack record can reuse its gradient array pointer across loop iterations"
+tests = ["test/private_stack_arguments.jl"]

@@ -167,13 +167,8 @@ end
 function fold_guarded_call_fcmps!(tree, guards, call::LLVM.CallInst)::Bool
     callee = call.called_operand
     callee isa LLVM.Function || return false
-    callee.linkage in (LLVM.Linkage.Internal, LLVM.Linkage.Private) || return false
-    count(Returns(true), Iterators.take(callee.uses, 2)) == 1 || return false
-    isempty(callee.blocks) && return false
-    haskey(callee.function_attributes, :optnone) && return false
-    call.called_type == LLVM.function_type(callee) || return false
+    sole_direct_call(callee) == call || return false
     actuals = call.arguments
-    length(actuals) == length(callee.parameters) || return false
     changed = false
     # Match the actual SSA value in the caller and the very same constant
     # in both functions. Walk only direct users of each formal parameter.

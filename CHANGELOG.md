@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Let LLVM load a gradient array's address once before a reverse loop
+  when the caller passes a private stack record to a local helper.
+  Check for `private_stack_arguments` with `Enzyme.has_dogfood_repair`.
+
 - Remove repeated floating-point tests from local helpers when a guard
   at their only call proves the result. For example, a positive scale
   checked by the caller rules out a zero scale inside a separate reverse
