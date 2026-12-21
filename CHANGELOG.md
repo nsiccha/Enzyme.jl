@@ -67,6 +67,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:scratch_reader_overwrite)` reports this repair.
   See `test/fresh_buffer_cache.jl` for the one- and two-reader cases.
 
+- Reverse can now remove redundant comparisons even when a loop's only math
+  call has moved outside it. For example, when a sum runs only for `s > 0`
+  and computes `log(s)` once before the loop, the reverse loop can still
+  drop a repeated `s == 0` test. Enzyme also asks LLVM to delete empty
+  reverse loops before it decides which loops to specialize.
+  `Enzyme.has_dogfood_repair(:guarded_reverse_comparisons)` reports this repair.
+  The tests are in `test/invariant_branch_unswitching.jl`.
+
 - Reverse can now specialize more loops on conditions that stay the same
   across rows. For example, when a sum runs only for `s > 0`, Enzyme removes
   a redundant `s == 0` test before LLVM makes copies of the loop. On Julia

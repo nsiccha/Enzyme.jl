@@ -15,6 +15,11 @@
 # LLVM has no per-loop switch for nontrivial unswitching, but it skips nontrivial unswitching
 # in a function marked `optsize`. Every other function carries that mark while the unswitching
 # runs, beside a marker that says the mark was added here.
+#
+# A comparison that a guard of the forward pass already decides is folded twice: before that
+# early unswitching, and again after the later jump threading for every function. Only then
+# does the guard dominate the copy of the comparison that the reverse pass recomputes, since
+# jump threading removes the switch through which the reverse pass is entered.
 
 """
     EarlyUnswitchSkip
@@ -148,6 +153,8 @@ For example, inside a sum guarded by `s > 0`, a test of `s == 0`
 needs no separate loop version. Otherwise LLVM can spend its unswitching
 budget on copies of the forward loop and leave all the invariant tests in
 the reverse loop. Keep LLVM's size and sibling limits for both loops.
+Runs before the early unswitching ([`skip_early_unswitch!`](@ref)) and as
+[`FoldGuardedComparisonsPass`](@ref).
 """
 function fold_guarded_fcmps!(f::LLVM.Function)::Bool
     guards = Dict{Tuple{LLVM.Value, LLVM.Value}, Vector{Tuple{LLVM.BasicBlock, Int}}}()
@@ -219,6 +226,15 @@ function restore_after_early_unswitch!(f::LLVM.Function)::Bool
     return true
 end
 
+"""
+    FoldGuardedComparisonsPass()
+
+Run [`fold_guarded_fcmps!`](@ref) on every function. `addOptimizationPasses!` runs it after
+jump threading has removed the switch that enters the reverse pass, when a guard of the forward
+pass dominates the reverse pass's copies of its comparisons, and before EarlyCSE removes the
+arms that the folded comparisons rule out. The loop passes then measure the loops without them.
+"""
+FoldGuardedComparisonsPass() = FunctionPass("enzyme_fold_guarded_comparisons", fold_guarded_fcmps!)
 SkipEarlyUnswitchPass() = FunctionPass("enzyme_skip_early_unswitch", skip_early_unswitch!)
 RestoreAfterEarlyUnswitchPass() =
     FunctionPass("enzyme_restore_after_early_unswitch", restore_after_early_unswitch!)
