@@ -27,7 +27,7 @@
 # derives a compile-time read plan (`plan_const_args`) from the primal LLVM IR — the byte
 # offsets at which the compiled code reads pointers (or raw pointers) through each `Const`
 # argument, falling back to a full walk (`all = true`) for any use it cannot follow — and
-# `_link` records that plan under `adjoint_ptr` (`CONST_READ_PLANS`). `disjoint_derivative_applies`
+# `_link` records that plan under `adjoint_ptr` (`DISJOINT_CHECKS`). `disjoint_derivative_applies`
 # compares small sets of planned array ranges directly, otherwise walks `Const` arguments
 # along that plan, and still gives up past `DISJOINT_CHECK_MAX_VISITS`
 # objects on one side (for the rest of that derivative's calls too). A derivative with no
@@ -411,7 +411,7 @@ end
 @inline ranges_overlap(a::Tuple{UInt, UInt}, b::Tuple{UInt, UInt}) =
     a[1] < a[2] && b[1] < b[2] && a[1] < b[2] && b[1] < a[2]
 
-function compare_plain_ranges(consts, others)
+function compare_plain_ranges(consts, others, mask = nothing)
     body = Expr(:block)
     # Inlined into `autodiff` unless the comparisons are many (see `const_args_disjoint`).
     length(consts) * length(others) <= PLAIN_DISJOINT_INLINE_PAIRS && push!(body.args, Expr(:meta, :inline))
@@ -421,11 +421,25 @@ function compare_plain_ranges(consts, others)
         push!(names, name)
         push!(body.args, :($name = $leaf))
     end
-    for leaf in consts
+    group = body
+    for (j, leaf) in enumerate(consts)
+        # Skip whole bytes of an otherwise sparse mask, including gaps
+        # before a late read. Inside each byte skip the load and all the
+        # comparisons for each unread range.
+        checks = group
+        if mask !== nothing
+            bit = UInt64(1) << (j - 1)
+            if length(consts) > 8 && (j - 1) % 8 == 0
+                group = Expr(:block)
+                push!(body.args, Expr(:if, :(($mask & $(bit * 0xff)) != 0), group))
+            end
+            checks = Expr(:block)
+            push!(group.args, Expr(:if, :(($mask & $bit) != 0), checks))
+        end
         name = gensym(:const)
-        push!(body.args, :($name = $leaf))
+        push!(checks.args, :($name = $leaf))
         for other in names
-            push!(body.args, :(ranges_overlap($name, $other) && return false))
+            push!(checks.args, :(ranges_overlap($name, $other) && return false))
         end
     end
     push!(body.args, :(return true))
@@ -563,78 +577,6 @@ holds without looking at the `Const` values.
     return false
 end
 
-# Addresses of derivatives compiled with `ConstArgsDisjoint` whose calls need no check: `true` for
-# one whose caching did not rely on it, which every call runs, and `false` for one whose check
-# reached too much (`disjoint_derivative_applies`), which no later call runs.
-# The table is replaced on each addition and never changed in place, so a call reads it without
-# a lock. Enzyme's JIT never frees code, so an address names one derivative for the session.
-# The field holds a `Dict`, not a `Set`: Julia 1.10.12 stores an immutable that holds a
-# reference (`Set` wraps its `Dict`) inline in an `@atomic` field without the GC write barrier
-# (fixed in 1.10.13), so the collector freed the table while this field still pointed at it.
-mutable struct NoDisjointCheck
-    @atomic ptrs::Dict{Ptr{Cvoid}, Bool}
-    const lock::ReentrantLock
-end
-const NO_DISJOINT_CHECK = NoDisjointCheck(Dict{Ptr{Cvoid}, Bool}(), ReentrantLock())
-
-function record_disjoint_answer!(ptr::Ptr{Cvoid}, runs::Bool)
-    @lock NO_DISJOINT_CHECK.lock begin
-        ptrs = copy(@atomic :acquire NO_DISJOINT_CHECK.ptrs)
-        ptrs[ptr] = runs
-        @atomic :release NO_DISJOINT_CHECK.ptrs = ptrs
-    end
-    return nothing
-end
-
-no_disjoint_check!(ptr::Ptr{Cvoid}) = record_disjoint_answer!(ptr, true)
-
-"""
-    needs_disjoint_check(ptr)
-
-Whether a call of the derivative at `ptr`, compiled with `ConstArgsDisjoint`, is right only
-when [`const_args_disjoint`](@ref) holds for its arguments, and no answer is recorded for it:
-libEnzyme reported that its caching did not rely on it, or a check of one of its calls reached
-too much. A derivative linked from a package image is checked.
-"""
-@inline needs_disjoint_check(ptr::Ptr{Cvoid}) = !haskey((@atomic :acquire NO_DISJOINT_CHECK.ptrs), ptr)
-
-EnzymeRules.inactive(::typeof(needs_disjoint_check), args...) = true
-
-"""
-    disjoint_derivative_applies(ptr, f, args)
-
-Whether `autodiff` may run the derivative at `ptr`, compiled with `ConstArgsDisjoint`, for this
-call: when its caching did not rely on the premise, or [`const_args_disjoint`](@ref) holds for
-`f` and `args`. A check that reaches more than `DISJOINT_CHECK_MAX_VISITS` objects on one side,
-or nests deeper than `DISJOINT_WALK_MAX_DEPTH`, is given up: this call and every later one of
-the derivative run the ordinary derivative, which is right for any arguments, without a check.
-"""
-@inline function disjoint_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}})
-    known = get((@atomic :acquire NO_DISJOINT_CHECK.ptrs), ptr, nothing)
-    known === nothing || return known
-    plain_annotations(f, args) && return plain_args_disjoint(f, args)
-    # A few arrays and scalar boxes can prove disjointness without a second
-    # table lookup. An overlap might be in an unread field, so ask the plan.
-    inline_planned_disjoint(f, args, nothing) && return true
-    plan = get((@atomic :acquire CONST_READ_PLANS.plans), ptr, nothing)
-    if plan !== nothing && plan.inline_signature === Tuple{typeof(f), typeof(args)}
-        return inline_planned_disjoint(f, args, plan.read_mask)
-    end
-    return walked_derivative_applies(ptr, f, args, plan)
-end
-
-@noinline function walked_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}}, plan)
-    answer = if plan === nothing
-        walk_args_disjointness(f, args, DISJOINT_CHECK_MAX_VISITS)
-    else
-        walk_args_disjointness(f, args, DISJOINT_CHECK_MAX_VISITS, plan)
-    end
-    answer == WALK_TOO_LARGE && record_disjoint_answer!(ptr, false)
-    return answer == WALK_DISJOINT
-end
-
-EnzymeRules.inactive(::typeof(disjoint_derivative_applies), args...) = true
-
 # ---- Compile-time read plan for `Const` arguments ----
 #
 # Each `ConstReadNode` describes the pointers (and pointer-width integers that may hold raw
@@ -673,30 +615,89 @@ mutable struct ConstReadPlan
 end
 ConstReadPlan(nodes) = ConstReadPlan(nodes, nothing, 0)
 
-# Table of compile-time read plans keyed by `adjoint_ptr`, using the same copy-on-write
-# `@atomic` `Dict` pattern as `NO_DISJOINT_CHECK` (and for the same Julia 1.10.12 GC barrier
-# reason).
-mutable struct ConstReadPlans
-    @atomic plans::Dict{Ptr{Cvoid}, ConstReadPlan}
+# One entry per derivative compiled with ConstArgsDisjoint. A plan describes what to
+# check on each call. A Bool is a decision for all calls: true if caching did not rely
+# on disjointness, false if a walk exceeded the budget. A missing entry (e.g. a package
+# image) still requires a check. The JIT never frees code in this session.
+#
+# Use the full address as a UInt: hashing a Ptr calls jl_object_id on Julia 1.10.
+# Readers take a single snapshot without locking. Publish a new Dict on each change.
+# Keep the Dict directly in the atomic field: Julia 1.10.12 can miss the GC write
+# barrier for an inline immutable wrapper around it.
+const DisjointCheckTable = Dict{UInt, Union{Bool, ConstReadPlan}}
+mutable struct DisjointChecks
+    @atomic entries::DisjointCheckTable
     const lock::ReentrantLock
 end
-const CONST_READ_PLANS = ConstReadPlans(Dict{Ptr{Cvoid}, ConstReadPlan}(), ReentrantLock())
+const DISJOINT_CHECKS = DisjointChecks(DisjointCheckTable(), ReentrantLock())
 
-function record_const_read_plan!(ptr::Ptr{Cvoid}, plan::ConstReadPlan)
-    @lock CONST_READ_PLANS.lock begin
-        plans = copy(@atomic :acquire CONST_READ_PLANS.plans)
-        plans[ptr] = plan
-        @atomic :release CONST_READ_PLANS.plans = plans
+@inline disjoint_checks() = @atomic :acquire DISJOINT_CHECKS.entries
+@inline disjoint_check(ptr::Ptr{Cvoid}) = get(disjoint_checks(), UInt(ptr), nothing)
+
+function record_disjoint_check!(ptr::Ptr{Cvoid}, check::Union{Bool, ConstReadPlan})
+    @lock DISJOINT_CHECKS.lock begin
+        entries = copy(disjoint_checks())
+        entries[UInt(ptr)] = check
+        @atomic :release DISJOINT_CHECKS.entries = entries
     end
     return nothing
 end
 
-function clear_const_read_plans!()
-    @lock CONST_READ_PLANS.lock begin
-        @atomic :release CONST_READ_PLANS.plans = Dict{Ptr{Cvoid}, ConstReadPlan}()
+function clear_disjoint_checks!()
+    @lock DISJOINT_CHECKS.lock begin
+        @atomic :release DISJOINT_CHECKS.entries = DisjointCheckTable()
     end
     return nothing
 end
+
+record_const_read_plan!(ptr::Ptr{Cvoid}, plan::ConstReadPlan) = record_disjoint_check!(ptr, plan)
+record_disjoint_answer!(ptr::Ptr{Cvoid}, runs::Bool) = record_disjoint_check!(ptr, runs)
+no_disjoint_check!(ptr::Ptr{Cvoid}) = record_disjoint_answer!(ptr, true)
+
+"""
+    needs_disjoint_check(ptr)
+
+Whether a call of the derivative at `ptr`, compiled with `ConstArgsDisjoint`, is right only
+when [`const_args_disjoint`](@ref) holds for its arguments, and no answer is recorded for it:
+libEnzyme reported that its caching did not rely on it, or a check of one of its calls reached
+too much. A derivative linked from a package image is checked.
+"""
+@inline needs_disjoint_check(ptr::Ptr{Cvoid}) = !(disjoint_check(ptr) isa Bool)
+
+EnzymeRules.inactive(::typeof(needs_disjoint_check), args...) = true
+
+"""
+    disjoint_derivative_applies(ptr, f, args)
+
+Whether `autodiff` may run the derivative at `ptr`, compiled with `ConstArgsDisjoint`, for this
+call: when its caching did not rely on the premise, or [`const_args_disjoint`](@ref) holds for
+`f` and `args`. A check that reaches more than `DISJOINT_CHECK_MAX_VISITS` objects on one side,
+or nests deeper than `DISJOINT_WALK_MAX_DEPTH`, is given up: this call and every later one of
+the derivative run the ordinary derivative, which is right for any arguments, without a check.
+"""
+@inline function disjoint_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}})
+    plan = disjoint_check(ptr)
+    plan isa Bool && return plan
+    plain_annotations(f, args) && return plain_args_disjoint(f, args)
+    # An overlap in the preliminary check might be in an unread field.
+    inline_planned_disjoint(f, args, nothing) && return true
+    if plan !== nothing && plan.inline_signature === Tuple{typeof(f), typeof(args)}
+        return inline_planned_disjoint(f, args, plan.read_mask)
+    end
+    return walked_derivative_applies(ptr, f, args, plan)
+end
+
+@noinline function walked_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}}, plan)
+    answer = if plan === nothing
+        walk_args_disjointness(f, args, DISJOINT_CHECK_MAX_VISITS)
+    else
+        walk_args_disjointness(f, args, DISJOINT_CHECK_MAX_VISITS, plan)
+    end
+    answer == WALK_TOO_LARGE && record_disjoint_answer!(ptr, false)
+    return answer == WALK_DISJOINT
+end
+
+EnzymeRules.inactive(::typeof(disjoint_derivative_applies), args...) = true
 
 @inline function child_at(node::ConstReadNode, offset::Int)::Union{Nothing, ConstReadNode}
     ch = node.children
@@ -975,12 +976,11 @@ end
     all_fields = mask === Nothing
     layout = inline_read_layout((f, args.parameters...), all_fields)
     layout === nothing && return false
-    consts = Any[]
-    for (j, leaf) in enumerate(layout.consts)
-        bit = UInt64(1) << (j - 1)
-        push!(consts, all_fields ? leaf.range : :((mask & $bit) != 0 ? $(leaf.range) : (UInt(0), UInt(0))))
-    end
-    return compare_plain_ranges(consts, Any[leaf.range for leaf in layout.others])
+    return compare_plain_ranges(
+        Any[leaf.range for leaf in layout.consts],
+        Any[leaf.range for leaf in layout.others],
+        all_fields ? nothing : :mask,
+    )
 end
 
 function ConstReadPlan(nodes, @nospecialize(TT::Type))

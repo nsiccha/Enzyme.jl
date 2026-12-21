@@ -1,4 +1,4 @@
-# Repairs `known_math_inlined` and `known_math_inline_budget`.
+# Repairs `known_math_inlined`, `known_math_inline_budget` and `known_math_loop_budget`.
 #
 # Enzyme keeps a call of a Julia math function that it differentiates itself (`known_ops`:
 # `exp`, `log1p`, `sin`, `^`, ...) as a call: the interpreter does not inline it and
@@ -101,20 +101,59 @@ end
 # the size of Float64 exp (about 50 instructions), independently for each caller.
 const KNOWN_MATH_INLINE_BUDGET = 2048
 
+# For a caller over budget, prefer calls in more deeply nested loops.
+# Keep sites at the same depth together. Picking individual calls in
+# use-list order can leave a loop scalar, or arbitrarily favor one of many
+# unrolled columns. Giving each column a fresh budget defeats the bound.
+struct BudgetMathLoops
+    sites::Vector{Tuple{LLVM.CallBase, Int}}
+end
+
+function (pass::BudgetMathLoops)(::LLVM.Function, am)
+    loops = am[LLVM.LoopInfo]
+    # Number each loop once, without walking up the nest for each call.
+    depth = Dict{LLVM.Loop, Int}()
+    work = collect(loops)
+    for loop in work
+        parent = loop.parent
+        depth[loop] = parent === nothing ? 1 : depth[parent] + 1
+        append!(work, loop.subloops)
+    end
+
+    growth = zeros(Int, length(work))
+    for (call, cost) in pass.sites
+        loop = loops[call.parent]
+        loop === nothing || (growth[depth[loop]] += cost)
+    end
+    remaining = KNOWN_MATH_INLINE_BUDGET
+    inline_depth = falses(length(growth))
+    for d in reverse(eachindex(growth))
+        growth[d] > remaining && continue
+        inline_depth[d] = true
+        remaining -= growth[d]
+    end
+    # A call-site noinline overrides the callee's alwaysinline in AlwaysInlinerPass.
+    for (call, _) in pass.sites
+        loop = loops[call.parent]
+        loop !== nothing && inline_depth[depth[loop]] && continue
+        push!(call.function_attributes, EnumAttribute(:noinline))
+    end
+    return true
+end
+
 """
     inline_known_math!(mod::LLVM.Module)
 
 Remove the entry safepoint from each Julia math body in `mod` (see [`is_known_math_body`](@ref))
 and mark it `alwaysinline` for `post_optimize!`. Respect explicit call-site attributes.
 If the estimated growth from the remaining direct calls exceeds `KNOWN_MATH_INLINE_BUDGET`,
-keep all calls that contribute to it. Deciding for the whole caller avoids depending on
-use-list order or inlining only part of a loop.
+spend that budget on whole loop depths that fit, deepest first. Leave calls outside loops
+and at depths that do not fit as calls.
 Call it only on code that runs, after keeping any copy an outer derivative imports.
 """
 function inline_known_math!(mod::LLVM.Module)
     InlineKnownMath[] || return nothing
-    growth = Dict{LLVM.Function, Int}()
-    sites = LLVM.CallBase[]
+    sites = Dict{LLVM.Function, Vector{Tuple{LLVM.CallBase, Int}}}()
     for f in mod.functions
         is_known_math_body(f) || continue
         remove_entry_safepoint!(f)
@@ -129,14 +168,15 @@ function inline_known_math!(mod::LLVM.Module)
             haskey(call.function_attributes, :noinline) && continue
             haskey(call.function_attributes, :alwaysinline) && continue
             caller = call.parent.parent
-            growth[caller] = get(growth, caller, 0) + cost
-            push!(sites, call)
+            push!(get!(Vector{Tuple{LLVM.CallBase, Int}}, sites, caller), (call, cost))
         end
     end
-    # A call-site noinline overrides the callee's alwaysinline in AlwaysInlinerPass.
-    for call in sites
-        growth[call.parent.parent] > KNOWN_MATH_INLINE_BUDGET || continue
-        push!(call.function_attributes, EnumAttribute(:noinline))
+    for (caller, calls) in sites
+        sum(last, calls) > KNOWN_MATH_INLINE_BUDGET || continue
+        pass = FunctionPass(
+            "enzyme_budget_math_loops", BudgetMathLoops(calls); analyses = true, required = true,
+        )
+        run!(pass, caller)
     end
     return nothing
 end

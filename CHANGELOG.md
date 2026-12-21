@@ -71,6 +71,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Check for `exact_tape_loans` with `Enzyme.has_dogfood_repair`. Both repairs
   have regression tests in `test/tape_pool.jl`.
 
+- Combined Reverse now looks up a derivative's storage check once per
+  call. When a read plan selects only some fields of a `Const` argument,
+  the inline check skips comparisons for the other fields. It still checks
+  the current buffers on every call that relies on disjoint storage.
+  `Enzyme.has_dogfood_repair(:disjoint_check_lookup)` identifies this change.
+  See `test/inline_const_reads.jl` and `test/const_origin_writes.jl`.
+
 - Reverse can read a field of a tuple or named tuple directly from its shadow
   when the index is known only at run time and the fields need no separate
   gradient accumulators. For example, on Julia 1.10, concatenating a view of
@@ -197,9 +204,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   again. Copying all the branches of `exp` into hundreds of loops made LLVM spend
   much longer assigning registers on the first gradient. After differentiation,
   Enzyme now estimates how many instructions inlining known math functions would
-  add to each caller. Above 2,048 instructions it keeps the calls that would grow
-  that caller. A small loop in a separate function can still inline the same `exp`
-  and vectorize.
+  add to each caller. If the total exceeds 2,048 instructions, Enzyme spends that
+  budget on loops, starting with the deepest. Calls at the same depth must fit
+  together. This lets a small inner loop inline `exp` even in a large derivative
+  while keeping the limit across generated columns.
+  `Enzyme.has_dogfood_repair(:known_math_loop_budget)` reports this refinement.
+  See `test/known_math_inline_budget.jl`.
 - On Julia 1.10, the Reverse derivative of code that grows a vector read from a place that
   can also hold other types no longer dispatches and boxes at run time for the grow. An
   example is `resize!`, `push!` or `append!` of a buffer kept in a
