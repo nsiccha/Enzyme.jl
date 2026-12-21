@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Speed up the first Reverse call when a loop over reusable buffers gets
+  its length from many broadcast inputs. Enzyme can reuse the length that
+  the forward pass computed. Check for `available_loop_bounds` with
+  `Enzyme.has_dogfood_repair`.
 - Reduce first-call compilation time for derivatives that build a wide
   record, such as a helper returning a large tape or many adjoints.
   Check for `wide_struct_sccp` with `Enzyme.has_dogfood_repair`.
