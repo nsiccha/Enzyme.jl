@@ -1888,6 +1888,19 @@ end
         return true
     end
 
+    obj, field = orig.arguments
+    constant_obj = is_constant_value(gutils, obj)
+    needs_rev = getfield_needs_rev(gutils, orig, obj, field, true, enzyme_ctx)
+    # With no register adjoint to accumulate, idx_jl_getfield_aug just
+    # returns the selected shadow field. A constant object needs a fresh
+    # zero, and an active or mixed tuple can have a Ref around its shadow.
+    if !constant_obj && !needs_rev && !get_runtime_activity(gutils)
+        found, T, _ = abs_typeof(obj, enzyme_ctx)
+        if found && T <: Union{Tuple, NamedTuple} && field_definitely_nonactive(T, enzyme_world())
+            return jl_nthfield_fwd(B, orig, gutils, normalR, shadowR)
+        end
+    end
+
     width = get_width(gutils)
 
     mod = orig.parent.parent.parent
@@ -1896,8 +1909,8 @@ end
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
 
-    if !is_constant_value(gutils, orig.operands[1])
-        inp = invert_pointer(gutils, orig.operands[1], B)
+    if !constant_obj
+        inp = invert_pointer(gutils, obj, B)
         if width == 1
             inps = [inp]
         else
@@ -1907,20 +1920,20 @@ end
             end
         end
     else
-        inps = [new_from_original(gutils, orig.operands[1])]
+        inps = [new_from_original(gutils, obj)]
     end
 
     AA = Val(AnyArray(Int(width)))
     vals = LLVM.Value[unsafe_to_llvm(B, AA)]
     push!(vals, inps[1])
 
-    sym = new_from_original(gutils, orig.operands[2])
+    sym = new_from_original(gutils, field)
     sym = (sizeof(Int) == sizeof(Int64) ? emit_box_int64! : emit_box_int32!)(B, sym)
     sym = emit_apply_type!(B, Base.Val, LLVM.Value[sym], enzyme_ctx)
     push!(vals, sym)
 
     # TODO properly handle runtime activity here
-    push!(vals, unsafe_to_llvm(B, Val(is_constant_value(gutils, orig.operands[1]))))
+    push!(vals, unsafe_to_llvm(B, Val(constant_obj)))
 
     for v in inps[2:end]
         push!(vals, v)
@@ -1937,7 +1950,7 @@ end
     else
         AT = LLVM.ArrayType(T_prjlvalue, Int(width))
         forgep = cal
-        if !is_constant_value(gutils, orig.operands[1])
+        if !constant_obj
             forgep = LLVM.addrspacecast!(B, forgep, LLVM.PointerType(T_jlvalue, Derived))
             forgep = LLVM.pointercast!(B, forgep, LLVM.PointerType(AT, Derived))
         end
@@ -1945,7 +1958,7 @@ end
         ST = LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type))
         shadow = LLVM.UndefValue(ST)
         for i in 1:width
-            if !is_constant_value(gutils, orig.operands[1])
+            if !constant_obj
                 gep = LLVM.inbounds_gep!(
                     B,
                     AT,
@@ -1962,7 +1975,7 @@ end
     end
 
     unsafe_store!(shadowR, shadowres.ref)
-    if getfield_needs_rev(gutils, orig, orig.operands[1], orig.operands[2], true, enzyme_ctx)
+    if needs_rev
         unsafe_store!(tapeR, cal.ref)
     end
     return false
