@@ -29,8 +29,8 @@
 # argument, falling back to a full walk (`all = true`) for any use it cannot follow — and
 # `_link` records that plan under `adjoint_ptr` (`DISJOINT_CHECKS`). `disjoint_derivative_applies`
 # compares small sets of planned array ranges directly, otherwise walks `Const` arguments
-# along that plan, and still gives up past `DISJOINT_CHECK_MAX_VISITS`
-# objects on one side (for the rest of that derivative's calls too). A derivative with no
+# along that plan, and gives up on costly walks (see `const_walk_answer` and
+# `DISJOINT_CHECK_MAX_VISITS`) for the rest of that derivative's calls too. A derivative with no
 # recorded plan (such as one linked from a package image) keeps the bounded full walk.
 
 """
@@ -61,7 +61,7 @@ walk_args_disjoint(f::Annotation, args::Tuple{Vararg{Annotation}}) =
     walk_args_disjointness(f, args, typemax(Int)) == WALK_DISJOINT
 
 # The answers of a walk: the arguments share memory (or the walk cannot see through what they
-# hold), they do not, or one side reached more than `budget` objects.
+# hold), they do not, or the check exceeded its budget.
 const WALK_SHARED = 0x00
 const WALK_DISJOINT = 0x01
 const WALK_TOO_LARGE = 0x02
@@ -80,7 +80,7 @@ const WALK_TOO_LARGE = 0x02
         consts = reset!(walks.consts, others.ranges, budget)
         walk_consts!(consts, f)
         walk_consts!(consts, args)
-        answer = walk_answer(consts)
+        answer = const_walk_answer(consts)
     end
     walks.busy = false
     return answer
@@ -104,6 +104,12 @@ const DISJOINT_WALK_MAX_DEPTH = 1000
 # a call reaches on one side before `autodiff` gives up on it (`disjoint_derivative_applies`).
 const DISJOINT_CHECK_MAX_VISITS = 1024
 
+# A long walk through small objects can cost more than the copies it avoids.
+# Allow a short walk regardless of size, then require an average of two cache
+# lines of Const storage per visit. This estimates possible savings, not aliasing.
+const DISJOINT_CHECK_SHORT_WALK = 64
+const DISJOINT_CHECK_BYTES_PER_VISIT = 128
+
 # The memory reachable from some values: half-open byte ranges, one per array's data and per
 # mutable object. With `against` set (the sorted ranges of the other side, see `sort_ranges!`)
 # a range is not kept but checked, and an overlap sets `unknown`, which ends the walk. So does
@@ -122,6 +128,7 @@ mutable struct DisjointWalk
     planned_used::Vector{Int}
     depth::Int
     visits::Int
+    checked_bytes::UInt
     budget::Int
     unknown::Bool
     oversize::Bool
@@ -129,7 +136,7 @@ end
 DisjointWalk() = DisjointWalk(
     Tuple{UInt, UInt}[], nothing, zeros(UInt, 64), Int[],
     zeros(UInt, 64), zeros(UInt32, 64), Int[],
-    0, 0, typemax(Int), false, false,
+    0, 0, UInt(0), typemax(Int), false, false,
 )
 
 function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt}}}, budget::Int)
@@ -147,6 +154,7 @@ function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt
     empty!(w.planned_used)
     w.depth = 0
     w.visits = 0
+    w.checked_bytes = 0
     w.budget = budget
     w.unknown = false
     w.oversize = false
@@ -163,6 +171,19 @@ end
 end
 
 walk_answer(w::DisjointWalk) = w.oversize ? WALK_TOO_LARGE : w.unknown ? WALK_SHARED : WALK_DISJOINT
+
+# Only decide after a successful check. A large array can come last, and a
+# shared range rules out the checked derivative for this call alone. The
+# unbounded const_args_disjoint predicate must still give the exact answer.
+function const_walk_answer(w::DisjointWalk)
+    answer = walk_answer(w)
+    if answer == WALK_DISJOINT && w.budget != typemax(Int) &&
+            w.visits > DISJOINT_CHECK_SHORT_WALK &&
+            w.checked_bytes < w.visits * DISJOINT_CHECK_BYTES_PER_VISIT
+        return WALK_TOO_LARGE
+    end
+    return answer
+end
 
 # The two walks of a check and the scratch space of its sort, kept per task and reused: a check
 # allocates only when it reaches more memory than every earlier check of its task. `busy` is
@@ -278,8 +299,9 @@ function add_range!(w::DisjointWalk, start::UInt, stop::UInt)
     against = w.against
     if against === nothing
         push!(w.ranges, (start, stop))
-    elseif overlaps(against, start, stop)
-        w.unknown = true
+    else
+        w.checked_bytes += stop - start
+        overlaps(against, start, stop) && (w.unknown = true)
     end
     return nothing
 end
@@ -672,7 +694,8 @@ EnzymeRules.inactive(::typeof(needs_disjoint_check), args...) = true
 Whether `autodiff` may run the derivative at `ptr`, compiled with `ConstArgsDisjoint`, for this
 call: when its caching did not rely on the premise, or [`const_args_disjoint`](@ref) holds for
 `f` and `args`. A check that reaches more than `DISJOINT_CHECK_MAX_VISITS` objects on one side,
-or nests deeper than `DISJOINT_WALK_MAX_DEPTH`, is given up: this call and every later one of
+nests deeper than `DISJOINT_WALK_MAX_DEPTH`, or visits too many objects for the amount of
+`Const` storage it checks (see `const_walk_answer`), is given up: this call and every later one of
 the derivative run the ordinary derivative, which is right for any arguments, without a check.
 """
 @inline function disjoint_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}})
@@ -1007,7 +1030,7 @@ end
         consts = reset!(walks.consts, others.ranges, budget)
         walk_planned_consts!(consts, f, plan.nodes, 1)
         walk_planned_consts!(consts, args, plan.nodes, 2)
-        answer = walk_answer(consts)
+        answer = const_walk_answer(consts)
     end
     walks.busy = false
     return answer

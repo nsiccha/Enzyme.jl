@@ -175,6 +175,49 @@ end
     end
 end
 
+@testset "Cost of a Const walk over many small arrays" begin
+    x = zeros(5)
+    args = (Duplicated(x, zero(x)),)
+    rows = [zeros(5) for _ in 1:150]
+    small = Const(rows)
+    few = Const(rows[1:4])
+    large = Const([zeros(128) for _ in eachindex(rows)])
+    # The only pointer loaded through the outer array is its data pointer,
+    # then the elements. The inner arrays hold no references.
+    root = IC.BuildReadNode()
+    data = IC.BuildReadNode()
+    root.children[0] = data
+    data.elements = IC.BuildReadNode()
+    plan = inline_plan(small, args, root)
+    @test plan.inline_signature === nothing
+    budget = IC.DISJOINT_CHECK_MAX_VISITS
+    @test IC.walk_args_disjointness(few, args, budget, plan) == IC.WALK_DISJOINT
+    @test IC.walk_args_disjointness(small, args, budget, plan) == IC.WALK_TOO_LARGE
+    @test IC.disjoint_walks().consts.visits < budget
+    @test IC.const_args_disjoint(small, args)
+    @test IC.walk_args_disjointness(small, args, budget) == IC.WALK_TOO_LARGE
+    @test IC.walk_args_disjointness(small, args, typemax(Int), plan) == IC.WALK_DISJOINT
+    @test IC.walk_args_disjointness(large, args, budget, plan) == IC.WALK_DISJOINT
+    # Visit order must not matter when a large buffer follows the small ones.
+    saved = rows[end]
+    rows[end] = zeros(8192)
+    @test IC.walk_args_disjointness(small, args, budget, plan) == IC.WALK_DISJOINT
+    rows[end] = saved
+
+    ptr = Ptr{Cvoid}(UInt(120))
+    IC.record_const_read_plan!(ptr, plan)
+    @test IC.disjoint_derivative_applies(ptr, large, args)
+    rows[end] = x
+    @test !IC.const_args_disjoint(small, args)
+    @test !IC.disjoint_derivative_applies(ptr, small, args)
+    @test IC.needs_disjoint_check(ptr)
+    rows[end] = saved
+    @test !IC.disjoint_derivative_applies(ptr, small, args)
+    @test !IC.needs_disjoint_check(ptr)
+    @test !IC.disjoint_derivative_applies(ptr, few, args)
+    @test (@allocated IC.disjoint_derivative_applies(ptr, small, args)) == 0
+end
+
 @testset "A scratch slot can acquire or drop an alias between calls" begin
     a, b = [1.0], [2.0]
     slot = Ref{Vector{Float64}}()

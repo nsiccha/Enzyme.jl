@@ -49,6 +49,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   output buffer is too small can reuse a large enough buffer without
   these two allocations. Check `Enzyme.has_dogfood_repair(:scalar_vector_vcat)`.
 
+- Combined Reverse avoids repeating a storage check that visits many small
+  objects in `Const` arguments. After a successful scan of more than 64 objects
+  averaging less than 128 bytes per visit, it uses the ordinary derivative
+  for that call and later calls of the same derivative. A large array in the
+  same scan can still make it worthwhile to avoid a copy.
+  `Enzyme.has_dogfood_repair(:const_walk_cost)` reports this change.
+  See `test/inline_const_reads.jl`.
+
 - Reverse can read a field of a tuple or named tuple directly from its shadow
   when the index is known only at run time and the fields need no separate
   gradient accumulators. For example, on Julia 1.10, concatenating a view of
