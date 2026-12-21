@@ -420,6 +420,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         add!(fpm, InstSimplifyPass())
         add!(fpm, JLInstSimplifyPass())
         add!(fpm, JumpThreadingPass())
+        add!(fpm, FoldGuardedComparisonsPass())
         add!(fpm, CorrelatedValuePropagationPass())
 
         add!(fpm, ReassociatePass())
@@ -433,6 +434,12 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         add!(fpm, AllocOptPass())
         add!(fpm, RestoreAllocaType())
 
+        # The reverse of a loop without adjoint work only counts down. SimpleLoopUnswitch
+        # still counts it among the top-level loops that share its budget, so delete it
+        # before the loops are unswitched, not only after IndVarSimplify.
+        add!(fpm, LoopPassManager()) do lpm
+            add!(lpm, LoopDeletionPass())
+        end
         add!(fpm, LoopPassManager(use_memory_ssa = true)) do lpm
             add!(lpm, LoopRotatePass())
             # moving IndVarSimplify here prevented removing the loop in perf_sumcartesian(10:-1:1)
@@ -894,6 +901,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, TrackedTapePoolPass())
         register!(pb, SkipEarlyUnswitchPass())
         register!(pb, RestoreAfterEarlyUnswitchPass())
+        register!(pb, FoldGuardedComparisonsPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
