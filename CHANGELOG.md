@@ -18,6 +18,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and 256 MiB) and `tape_pool_limit!`, `tracked_tape_pool_limit!` and their `_stats` are as
   before; blocks of at least 8 MiB stay in the list all tasks share.
 
+  The two repairs of the parts below stay in force by other means. A workspace has no table
+  of the blocks it lent (`exact_tape_loans`): it counts by size class what its own gradient
+  call took, starts again with the next call, and keeps a block only in place of one of the
+  same class, so blocks that the C library allocated or freed do not pile up. And what two
+  workspaces write for each cache lies on separate 64-byte cache lines, as
+  `padded_tape_shards` arranged for the parts.
+
   The derivative borrows with the first cache it takes, in the same call, and gives the
   workspace up with one store before it returns. Where something else in it may take a
   cache first, it borrows with a call of its own when it starts. A derivative without pooled
@@ -45,6 +52,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
   `Enzyme.has_dogfood_repair(:tape_workspaces)` reports this repair; the tests are in
   `test/tape_pool.jl` and `test/tracked_tape_pool.jl`.
+
+- Separate the counters and locks of neighbouring threads in the two pools of
+  Reverse caches. They used to share 64-byte cache lines, so independent workers
+  could slow each other down on every cache access. In a four-thread benchmark
+  of the native pool, the slowest worker took 22 ns per take and return, down
+  from 39 ns. The same layout change applies to the pool of Julia references.
+  Check for `padded_tape_shards` with `Enzyme.has_dogfood_repair`.
+
+- Track the addresses of small native Reverse caches lent to a gradient. Counting
+  blocks by size allowed a thread to keep another thread's block while its own
+  was still in use. Returning blocks on different threads could then fill the
+  pool with blocks the next call would never use. A return now checks the
+  address before locking another thread's part of the pool. In a benchmark
+  with 32 parts and two busy workers, returning a block to the last part took
+  69 ns, down from 1.85 µs. A local take and return on a single worker cost
+  about 4% more. These are measurements of the pool alone.
+  Check for `exact_tape_loans` with `Enzyme.has_dogfood_repair`. Both repairs
+  have regression tests in `test/tape_pool.jl`.
 
 - Reverse can read a field of a tuple or named tuple directly from its shadow
   when the index is known only at run time and the fields need no separate
