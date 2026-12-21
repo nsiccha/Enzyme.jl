@@ -73,6 +73,42 @@ function offsets_plan(f, args, offsets)
     return root, inline_plan(f, args, root)
 end
 
+@testset "Sparse read masks and current scratch storage" begin
+    arrays = Tuple([Float64(i)] for i in 1:64)
+    f = Const((arrays, Ref{Any}(nothing)))
+    slot = Ref([0.0])
+    args = (Duplicated(slot, deepcopy(slot)),)
+    @test !IC.plain_annotations(f, args)
+    @test !IC.inline_planned_disjoint(f, args, nothing)
+    ptr = Ptr{Cvoid}(UInt(120))
+    for selected in ((), (1, 2), (8, 9, 64), (1, 64), (63, 64), 1:64)
+        offsets = [(i - 1) * sizeof(Int) for i in selected]
+        _, plan = offsets_plan(f, args, offsets)
+        @test plan.inline_signature === Tuple{typeof(f), typeof(args)}
+        IC.record_const_read_plan!(ptr, plan)
+        for i in eachindex(arrays)
+            slot[] = arrays[i]
+            expected = !(i in selected)
+            @test IC.disjoint_derivative_applies(ptr, f, args) == expected
+            @test (IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_DISJOINT) == expected
+        end
+        slot[] = copy(arrays[64])
+        @test IC.disjoint_derivative_applies(ptr, f, args)
+        @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
+    end
+
+    # The plan and a decision to always use the ordinary derivative must
+    # remain distinct even at addresses differing only in the top bit.
+    other = Ptr{Cvoid}(UInt(ptr) ⊻ (UInt(1) << (8 * sizeof(UInt) - 1)))
+    IC.no_disjoint_check!(other)
+    snapshot = IC.disjoint_checks()
+    IC.record_disjoint_answer!(ptr, false)
+    @test snapshot[UInt(ptr)] isa IC.ConstReadPlan
+    @test !IC.needs_disjoint_check(ptr)
+    @test !IC.disjoint_derivative_applies(ptr, f, args)
+    @test IC.disjoint_derivative_applies(other, f, args)
+end
+
 @testset "Fields the derivative never reads do not use up the limits" begin
     a, b = [1.0, 2.0], [3.0, 4.0]
     steps = ntuple(i -> BuildStep(:step, b, (:x,), 1.0), 100)
@@ -319,11 +355,10 @@ end
     point = Duplicated([2.0], [0.0])
     args = (point, Duplicated(zeros(2), zeros(2)))
     @test !IC.plain_annotations(f, args)
-    before = Set(keys(@atomic :acquire IC.CONST_READ_PLANS.plans))
+    before = keys(IC.disjoint_checks())
     @test inline_gradient!(f, args) == 3.0
-    plans = @atomic :acquire IC.CONST_READ_PLANS.plans
-    ptr = only(setdiff(keys(plans), before))
-    @test plans[ptr].inline_signature === Tuple{typeof(f), typeof(args)}
+    ptr = Ptr{Cvoid}(only(setdiff(keys(IC.disjoint_checks()), before)))
+    @test IC.disjoint_check(ptr).inline_signature === Tuple{typeof(f), typeof(args)}
     @test IC.disjoint_derivative_applies(ptr, f, args)
     @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
     alias = (point, Duplicated(c.y, zeros(2)))
@@ -364,11 +399,10 @@ end
     f = Const(c)
     point = Duplicated([2.0], [0.0])
     slot = Duplicated(ScratchRecord(zeros(2), UInt64[], true), ScratchRecord(zeros(2), UInt64[], true))
-    before = Set(keys(@atomic :acquire IC.CONST_READ_PLANS.plans))
+    before = keys(IC.disjoint_checks())
     @test record_gradient!(f, point, slot) == 3.0
-    plans = @atomic :acquire IC.CONST_READ_PLANS.plans
-    ptr = only(setdiff(keys(plans), before))
-    @test plans[ptr].inline_signature === Tuple{typeof(f), Tuple{typeof(point), typeof(slot)}}
+    ptr = Ptr{Cvoid}(only(setdiff(keys(IC.disjoint_checks()), before)))
+    @test IC.disjoint_check(ptr).inline_signature === Tuple{typeof(f), Tuple{typeof(point), typeof(slot)}}
     @test IC.disjoint_derivative_applies(ptr, f, (point, slot))
     @test (@allocated IC.disjoint_derivative_applies(ptr, f, (point, slot))) == 0
     # The same record, now holding the array the derivative rereads.
@@ -393,11 +427,10 @@ end
     f = Const(BuiltCoefficients(c, ntuple(i -> BuildStep(:step, c.x, (:x,), 1.0), 100)))
     point = Duplicated([2.0], [0.0])
     args = (point, Duplicated(zeros(2), zeros(2)))
-    before = Set(keys(@atomic :acquire IC.CONST_READ_PLANS.plans))
+    before = keys(IC.disjoint_checks())
     @test inline_gradient!(f, args) == 3.0
-    plans = @atomic :acquire IC.CONST_READ_PLANS.plans
-    ptr = only(setdiff(keys(plans), before))
-    @test plans[ptr].inline_signature === Tuple{typeof(f), typeof(args)}
+    ptr = Ptr{Cvoid}(only(setdiff(keys(IC.disjoint_checks()), before)))
+    @test IC.disjoint_check(ptr).inline_signature === Tuple{typeof(f), typeof(args)}
     @test IC.disjoint_derivative_applies(ptr, f, args)
     @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
     alias = (point, Duplicated(c.y, zeros(2)))

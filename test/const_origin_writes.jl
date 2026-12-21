@@ -1210,12 +1210,13 @@ end
         du = zero(u)
         y, dy, z, dz = zeros(COW_N), zeros(COW_N), zeros(COW_N), zeros(COW_N)
         s = COWWithType(Float64, X, many)
-        before_plans = Set(keys(@atomic :acquire Enzyme.Compiler.CONST_READ_PLANS.plans))
+        before_plans = keys(Enzyme.Compiler.disjoint_checks())
         cow_run_live(cow_with_type, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
-        after_plans = Set(keys(@atomic :acquire Enzyme.Compiler.CONST_READ_PLANS.plans))
+        after_plans = keys(Enzyme.Compiler.disjoint_checks())
         new_plans = collect(setdiff(after_plans, before_plans))
         @test length(new_plans) == 1
-        plan_ptr = new_plans[1]
+        plan_ptr = Ptr{Cvoid}(new_plans[1])
+        @test Enzyme.Compiler.disjoint_check(plan_ptr) isa Enzyme.Compiler.ConstReadPlan
         fill!(du, 0.0); fill!(dy, 0.0); fill!(dz, 0.0)
         live = cow_run_live(cow_with_type, Duplicated(u, du), Duplicated(y, dy), Duplicated(z, dz), Const(s))
         @test du ≈ reference rtol = 1.0e-12
