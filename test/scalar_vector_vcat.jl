@@ -42,7 +42,14 @@ end
         @test packed_gradient!(Float64[], Float64[], x, dx) == sum(abs2, x)
         @test dx == 2x
     end
-    @test (@allocated packed_gradient!(dest, ddest, x, dx)) == 0
+    bytes = @allocated packed_gradient!(dest, ddest, x, dx)
+    if VERSION < v"1.11-"
+        @test bytes == 0
+    else
+        # Julia 1.12 and 1.13 can save a one-field named tuple. Neither
+        # the argument tuple nor its shadow should reach the heap.
+        @test bytes < sizeof((x[1], view(x, 2:length(x))))
+    end
 end
 
 join_vectors(x, c) = vcat(c, x[1], view(x, 2:length(x)), Float32(3))
