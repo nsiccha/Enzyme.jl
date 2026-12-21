@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Speed up the first Reverse call when a loop over reusable buffers gets
+  its length from many broadcast inputs. Enzyme can reuse the length that
+  the forward pass computed. Check for `available_loop_bounds` with
+  `Enzyme.has_dogfood_repair`.
+
 - A Reverse gradient call now borrows a workspace for its spare caches and gives it up when
   it returns. Both pools of Reverse caches (`thread_tape_pool` for native memory below 8 MiB,
   `tracked_tape_pool` for caches of Julia references) kept what gradients gave back in one

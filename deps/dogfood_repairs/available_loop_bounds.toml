@@ -1,0 +1,3 @@
+summary = "Combined Reverse reuses branch results available to every reverse path when reconstructing loop bounds"
+libenzyme_build = "7ffcafded29766c07e0b891e39d000e3c94e9213"
+tests = ["test/available_loop_bounds.jl"]
