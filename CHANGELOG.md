@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer fails when a non-inlined function passes a number to a
+  non-inlined callee whose reverse pass never reads it, such as a value the
+  callee only subtracts. Since `ignored_call_primals` such a number is not
+  taped, but the forward pass still hands it to the callee. Where that call had
+  no side effect and its result was unused, the forward pass dropped the
+  computation of the number all the same: a number from a call with a custom
+  rule failed with "Illegal replace ficticious phi", one from a plain call
+  aborted Julia with "calling with wrong number of arguments". Registered
+  Enzyme was not affected. Check for `augmented_call_ignored_primals` with
+  `Enzyme.has_dogfood_repair`.
+
 - The derivative of `x^y` in `x` is now zero when `y` is a `Float64` or `Float32`
   zero, also at a zero or NaN base. Julia gives `x^0.0 == 1` for every `x`, but the
   rule computed `0 * x^(-1)`, which is `0 * Inf = NaN` at `x = 0`, in Forward and
