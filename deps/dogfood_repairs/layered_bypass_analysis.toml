@@ -1,0 +1,3 @@
+summary = "Reverse reuses reachability across narrow groups of branches with shared successors when checking for skipped uses"
+libenzyme_build = "9b8b5ff1d5f153f1e7bc1df16b5d7a702a837da8"
+tests = ["test/bypassed_use_adjoints.jl", "test/returning_use_adjoints.jl"]

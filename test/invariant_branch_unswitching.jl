@@ -204,22 +204,17 @@ function guarded_rows(mu, y, s)
     return t
 end
 
+function guarded_rows_ir(f)
+    io = IOBuffer()
+    Enzyme.Compiler.enzyme_code_llvm(
+        io, f, Active,
+        Tuple{Duplicated{Vector{Float64}}, Const{Vector{Float64}}, Active{Float64}};
+        returnPrimal = true, debuginfo = :none,
+    )
+    return String(take!(io))
+end
+
 @testset "A guard shared by the forward and reverse loops" begin
-    s = 0.7
-    for (nm, ny) in ((0, 0), (1, 1), (1, 63), (63, 1), (63, 63))
-        mu = cos.(1:nm)
-        y = sin.(1:ny)
-        dmu = zero(mu)
-        grad, value = autodiff(
-            ReverseWithPrimal, Const(guarded_rows), Active, Duplicated(mu, dmu), Const(y), Active(s),
-        )
-        residual = y .- mu
-        n = length(residual)
-        ss = sum(abs2, residual)
-        @test value ≈ -0.5 * ss / s^2 - n * log(s)
-        @test dmu ≈ (nm == 1 ? [sum(residual)] : residual) ./ s^2
-        @test grad[3] ≈ ss / s^3 - n / s
-    end
     for scale in (0.0, -0.0, -1.0, NaN)
         dmu = [0.0]
         grad, value = autodiff(
@@ -229,13 +224,7 @@ end
         @test iszero(dmu) && iszero(grad[3])
     end
 
-    io = IOBuffer()
-    Enzyme.Compiler.enzyme_code_llvm(
-        io, guarded_rows, Active,
-        Tuple{Duplicated{Vector{Float64}}, Const{Vector{Float64}}, Active{Float64}};
-        returnPrimal = true, debuginfo = :none,
-    )
-    ir = String(take!(io))
+    ir = guarded_rows_ir(guarded_rows)
     # With bounds checks forced on Julia 1.12, the skipped and completed
     # loops rejoin at a switch before the reverse blocks. Only the forward
     # loop is then dominated by the guard when this pass runs.
@@ -248,6 +237,128 @@ end
     @test !occursin(r"fcmp oeq double %[^,\n]+, %", ir)
     if VERSION < v"1.11"
         @test !occursin(r"select i1 [^,\n]+, i64 0, i64 %", ir)
+    end
+end
+
+# The same rows with the log computed before the loop, so no loop calls a known math body
+# and the early unswitching leaves this function alone. Nonpositive scales take a loop whose
+# reverse has no adjoint work. The reverse pass recomputes `s != 0` behind a switch over the
+# forward pass's exits. Only after jump threading removes that switch does `s > 0` decide it.
+function hoisted_guarded_rows(mu, y, s)
+    ny = length(y)
+    nm = length(mu)
+    t = 0.0
+    if s > 0
+        ls = log(s)
+        @inbounds for i in 1:max(ny, nm)
+            yi = y[ny == 1 ? 1 : i]
+            mi = mu[nm == 1 ? 1 : i]
+            z = (s != 0 || yi != mi) ? (yi - mi) / s : yi - mi
+            t += -0.5 * z * z - ((s != 0 || yi == mi) ? ls : 0.0)
+        end
+    else
+        for _ in 1:max(ny, nm)
+            t += -Inf
+        end
+    end
+    return t
+end
+
+# The first loop is small enough to specialize on both lengths once LLVM stops
+# counting the empty reverse of the second loop against the unswitching budget.
+function scaled_squared_error(mu, y, s)
+    ny = length(y)
+    nm = length(mu)
+    t = 0.0
+    if s > 0
+        @inbounds for i in 1:max(ny, nm)
+            z = (y[ny == 1 ? 1 : i] - mu[nm == 1 ? 1 : i]) / s
+            t += z * z
+        end
+    else
+        for _ in 1:max(ny, nm)
+            t += -Inf
+        end
+    end
+    return t
+end
+
+@testset "Guarded row values and derivatives with singleton and full inputs" begin
+    s = 0.7
+    for f in (guarded_rows, hoisted_guarded_rows, scaled_squared_error), (nm, ny) in ((0, 0), (1, 1), (1, 63), (63, 1), (63, 63))
+        mu = cos.(1:nm)
+        y = sin.(1:ny)
+        dmu = zero(mu)
+        grad, value = autodiff(
+            ReverseWithPrimal, Const(f), Active, Duplicated(mu, dmu), Const(y), Active(s),
+        )
+        residual = y .- mu
+        ss = sum(abs2, residual)
+        n = length(residual)
+        summed = nm == 1 ? [sum(residual)] : residual
+        if f === scaled_squared_error
+            @test value ≈ ss / s^2
+            @test dmu ≈ -2 .* summed ./ s^2
+            @test grad[3] ≈ -2 * ss / s^3
+        else
+            @test value ≈ -0.5 * ss / s^2 - n * log(s)
+            @test dmu ≈ summed ./ s^2
+            @test grad[3] ≈ ss / s^3 - n / s
+        end
+    end
+    for f in (hoisted_guarded_rows, scaled_squared_error), scale in (0.0, -0.0, -1.0, NaN), n in (0, 1, 3)
+        dmu = zeros(n)
+        grad, value = autodiff(
+            ReverseWithPrimal, Const(f), Active, Duplicated(ones(n), dmu), Const(zeros(n)), Active(scale),
+        )
+        @test value == (n == 0 ? 0.0 : -Inf)
+        @test iszero(dmu) && iszero(grad[3])
+    end
+end
+
+@testset "An empty reverse loop leaves room to specialize the other loop" begin
+    if VERSION < v"1.11" && Base.JLOptions().check_bounds != 1
+        ir = guarded_rows_ir(scaled_squared_error)
+        @test occursin("fdiv", ir)
+        # With the empty loop still present, both copies of the reverse loop
+        # select an index per row. Only the singleton case needs that choice now.
+        @test count(r"select i1 [^,\n]+, i64 0, i64 %", ir) <= 1
+    end
+end
+
+# `s > 0` decides `s == 0` in the first loop only. The second runs for every scale.
+function partly_guarded_rows(mu, s)
+    t = 0.0
+    if s > 0
+        @inbounds for i in eachindex(mu)
+            t += s == 0 ? mu[i] : mu[i] / s
+        end
+    end
+    @inbounds for i in eachindex(mu)
+        t += s == 0 ? mu[i] : mu[i] * s
+    end
+    return t
+end
+
+@testset "A guard of the forward pass decides the reverse pass's comparisons" begin
+    for scale in (0.7, 0.0, -0.0, -1.0, NaN), n in (0, 1, 5)
+        mu = collect(1.0:n)
+        dmu = zero(mu)
+        grad, value = autodiff(ReverseWithPrimal, Const(partly_guarded_rows), Active, Duplicated(mu, dmu), Active(scale))
+        inner = scale > 0 ? 1 / scale : 0.0
+        outer = scale == 0 ? 1.0 : scale
+        expected = n == 0 ? 0.0 : sum(mu) * (inner + outer)
+        @test value ≈ expected nans = true
+        @test dmu ≈ fill(inner + outer, n) nans = true
+        @test grad[2] ≈ (scale > 0 ? -sum(mu) / scale^2 : 0.0) + (scale == 0 ? 0.0 : sum(mu))
+    end
+
+    # `s > 0` decides every test of `s`, so no comparison of `yi` with `mi` is left.
+    # Comparisons against constants belong to the guard and to zero adjoints.
+    if VERSION < v"1.11"
+        ir = guarded_rows_ir(hoisted_guarded_rows)
+        @test occursin("fdiv", ir)
+        @test !occursin(r"fcmp (?:oeq|une) double %[^,\n]+, %", ir)
     end
 end
 

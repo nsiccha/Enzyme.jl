@@ -1,0 +1,2 @@
+summary = "Reverse avoids zero-filled copies of a Const matrix reloaded from a tuple when BLAS reads its data and the call only keeps the matrix itself alive as a Julia GC root."
+tests = ["test/constant_blas_roots.jl", "test/const_slot_blas.jl"]

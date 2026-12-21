@@ -78,6 +78,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair(:disjoint_check_lookup)` identifies this change.
   See `test/inline_const_reads.jl` and `test/const_origin_writes.jl`.
 
+- Reverse can reuse an outer loop's cache when it stores a newly allocated
+  inner cache. Enzyme supplies the write barrier that a reused object needs.
+  It also recognizes barriers for records whose fields pass separately
+  through a loop exit. Check `Enzyme.has_dogfood_repair(:nested_cache_barriers)`.
+
+- Reverse avoids two zero-filled copies of a `Const` matrix reloaded from
+  a tuple for a matrix product on Julia 1.10. A BLAS call may keep the
+  matrix alive as a GC root while reading its data through a separate
+  pointer. Enzyme checks the access mode of each argument independently.
+  `Enzyme.has_dogfood_repair(:constant_blas_roots)` identifies this change.
+
+- Reverse can avoid saving a tuple and its shadow on the heap when a
+  fallback branch concatenates numbers and dense vectors or their views.
+  For example, a function that uses `vcat(scalar, view)` only when its
+  output buffer is too small can reuse a large enough buffer without
+  these two allocations. Check `Enzyme.has_dogfood_repair(:scalar_vector_vcat)`.
+
 - Reverse can read a field of a tuple or named tuple directly from its shadow
   when the index is known only at run time and the fields need no separate
   gradient accumulators. For example, on Julia 1.10, concatenating a view of
@@ -85,6 +102,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   dispatches to `idx_jl_getfield_aug` in the copy loop.
   `Enzyme.has_dogfood_repair(:tuple_field_shadows)` reports this repair.
   See `test/tuple_field_layouts.jl`.
+
+- Reverse now reuses the search for skipped uses when branches repeatedly
+  share successors. On a two-block-wide ladder this analysis takes at most
+  log-linear time and linear space. Wider graphs can still require a search
+  per product. The zero-adjoint rules are unchanged.
+  `Enzyme.has_dogfood_repair(:layered_bypass_analysis)` identifies this
+  optimization in libEnzyme build `9b8b5ff1`.
 
 - Reverse can compile faster when many products are computed before a long
   series of branches. libEnzyme now shares the search for paths that skip
@@ -112,6 +136,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   checked field by field, so the struct's references still count as checked.
   `Enzyme.has_dogfood_repair(:scratch_reader_overwrite)` reports this repair.
   See `test/fresh_buffer_cache.jl` for the one- and two-reader cases.
+
+- Reverse can now remove redundant comparisons even when a loop's only math
+  call has moved outside it. For example, when a sum runs only for `s > 0`
+  and computes `log(s)` once before the loop, the reverse loop can still
+  drop a repeated `s == 0` test. Enzyme also asks LLVM to delete empty
+  reverse loops before it decides which loops to specialize.
+  `Enzyme.has_dogfood_repair(:guarded_reverse_comparisons)` reports this repair.
+  The tests are in `test/invariant_branch_unswitching.jl`.
 
 - Reverse can now specialize more loops on conditions that stay the same
   across rows. For example, when a sum runs only for `s > 0`, Enzyme removes
