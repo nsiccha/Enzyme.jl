@@ -1707,6 +1707,52 @@ function handleCustom(state::HandlerState, custom, k_name::String, llvmfn::LLVM.
     return nothing
 end
 
+# Julia passes a view by reference to a stack slot. When a loop reuses that slot,
+# Reverse cannot reload its fields. A recursive reader then saves the same parent
+# and offset in a heap tape at every node. Pass the descriptor by value so
+# the caller can save it once and the reader can forward it down both branches.
+# The parent array is still a pointer and its elements may still be overwritten.
+function can_lower_recursive_array_argument(fn::LLVM.Function, mi::Core.MethodInstance, @nospecialize(rt), world::UInt)::Bool
+    rt in (Float16, Float32, Float64) || return false
+    fn.linkage in (LLVM.Linkage.Internal, LLVM.Linkage.Private) || return false
+    recursive = false
+    for use in fn.uses
+        call = use.user
+        call isa LLVM.CallInst && call.called_operand == fn || return false
+        isempty(call.operand_bundles) || return false
+        call.parent.parent == fn && (recursive = true)
+    end
+    recursive || return false
+    isconcretetype(mi.specTypes) || return false
+    LLVM.isvararg(fn.function_type) && return false
+    has_swiftself(fn) && return false
+    haskey(fn.function_attributes, :returns_twice) && return false
+
+    # lower_convention converts every by-reference argument. Limit this to one
+    # small immutable record containing one array and inactive bits (indices,
+    # strides, etc.). In particular a lazy broadcast can mix active and constant
+    # references and must keep the per-field activity proof for its stack slot.
+    found = false
+    for i in 1:length(fn.parameters)
+        haskey(fn.parameter_attributes[i], "enzymejl_rooted_typ") && continue
+        T, cc = enzyme_extract_parm_type(fn, i, false)
+        cc == GPUCompiler.BITS_VALUE && continue
+        cc == GPUCompiler.BITS_REF && !found || return false
+        T isa DataType && isconcretetype(T) && !ismutabletype(T) || return false
+        sizeof(T) <= 16 * sizeof(Int) || return false
+        for j in 1:fieldcount(T)
+            FT = fieldtype(T, j)
+            if FT <: Array && isconcretetype(FT) && !found
+                found = true
+            elseif !(isbitstype(FT) && guaranteed_const_nongen(FT, world))
+                return false
+            end
+        end
+        found || return false
+    end
+    return found
+end
+
 function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, mode::API.CDerivativeMode, world::UInt, method_table, custom::Dict{String, LLVM.Linkage.T}, mod::LLVM.Module, mi::Core.MethodInstance, k_name::String, @nospecialize(rettype::Type), enzyme_ctx::EnzymeContext)::Nothing
     has_custom_rule = false
 
@@ -2007,6 +2053,17 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
 
     name, _, T = find_math_method(func, sparam_vals)
     if name === nothing
+        if run_enzyme && mode != API.DEM_ForwardMode && state.primalf !== nothing &&
+                llvmfn != state.primalf && can_lower_recursive_array_argument(llvmfn, mi, rettype, world)
+            linkage = llvmfn.linkage
+            llvmfn = first(
+                lower_convention(
+                    codegen_signature(mi), mod, llvmfn, rettype, Duplicated, nothing,
+                    run_enzyme, world, mi, enzyme_ctx; internal_callee = true,
+                )
+            )
+            llvmfn.linkage = linkage
+        end
         mark_shared_callee!(state, llvmfn, mi, rettype, enzyme_ctx)
         return
     end
@@ -5975,7 +6032,8 @@ function lower_convention(
         run_enzyme::Bool,
         world::UInt,
         mi::Core.MethodInstance,
-        enzyme_ctx::EnzymeContext,
+        enzyme_ctx::EnzymeContext;
+        internal_callee::Bool = false,
     )
     entry_ft = entry_f.function_type
 
@@ -6143,8 +6201,10 @@ function lower_convention(
     if hasNoInline
         delete!(entry_f.function_attributes, :noinline)
     end
-    push!(wrapper_f.function_attributes, EnumAttribute(:returns_twice))
-    push!(entry_f.function_attributes, EnumAttribute(:returns_twice))
+    if !internal_callee
+        push!(wrapper_f.function_attributes, EnumAttribute(:returns_twice))
+        push!(entry_f.function_attributes, EnumAttribute(:returns_twice))
+    end
     for (i, v) in enumerate(wrapper_attrs)
         for attr in v
             push!(wrapper_f.parameter_attributes[i], attr)
@@ -6732,6 +6792,13 @@ function lower_convention(
         if cached_has_attribute_preserving_rule(simp_spec, world)
             push!(attributes, LLVM.StringAttribute("enzyme_custom_full_attributes"))
         end
+    end
+    if internal_callee
+        # The regular optimization pipeline inlines the original body. Avoid
+        # running whole-module passes once for each recursive callee.
+        hasNoInline && push!(wrapper_f.function_attributes, EnumAttribute(:noinline))
+        push!(attributes, StringAttribute("enzyme_ta_norecur"))
+        return wrapper_f, returnRoots, boxedArgs, loweredArgs, removedRoots, actualRetType
     end
     for prev in collect(entry_f.function_attributes)
         if prev.kind == "enzyme_ta_norecur"
