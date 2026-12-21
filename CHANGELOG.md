@@ -133,9 +133,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   again. Copying all the branches of `exp` into hundreds of loops made LLVM spend
   much longer assigning registers on the first gradient. After differentiation,
   Enzyme now estimates how many instructions inlining known math functions would
-  add to each caller. Above 2,048 instructions it keeps the calls that would grow
-  that caller. A small loop in a separate function can still inline the same `exp`
-  and vectorize.
+  add to each caller. If the total exceeds 2,048 instructions, Enzyme spends that
+  budget on loops, starting with the deepest. Calls at the same depth must fit
+  together. This lets a small inner loop inline `exp` even in a large derivative
+  while keeping the limit across generated columns.
+  `Enzyme.has_dogfood_repair(:known_math_loop_budget)` reports this refinement.
+  See `test/known_math_inline_budget.jl`.
 - On Julia 1.10, the Reverse derivative of code that grows a vector read from a place that
   can also hold other types no longer dispatches and boxes at run time for the grow. An
   example is `resize!`, `push!` or `append!` of a buffer kept in a
