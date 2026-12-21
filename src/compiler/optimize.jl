@@ -50,6 +50,40 @@ function add_gvn!(fpm)
     return
 end
 
+# SCCP tracks a lattice value for every (instruction, struct field) pair.
+# A helper returning a tape or one adjoint per argument can build an N-field
+# struct with N insertvalues. Each visits all N fields and LLVM 15 can queue
+# the same instruction once per changed field, making the work cubic.
+const SCCP_MAX_STRUCT_FIELDS = 64
+
+function has_wide_insertvalue(f::LLVM.Function)::Bool
+    # Scan at the point of use, without allocating a wrapper per instruction.
+    for bb in f.blocks
+        inst = LLVM.API.LLVMGetFirstInstruction(bb)
+        while inst != C_NULL
+            if LLVM.API.LLVMIsAInsertValueInst(inst) != C_NULL
+                ty = LLVM.API.LLVMTypeOf(inst)
+                # SCCP does not track array elements individually.
+                if LLVM.API.LLVMGetTypeKind(ty) == LLVM.API.LLVMStructTypeKind &&
+                        LLVM.API.LLVMCountStructElementTypes(ty) > SCCP_MAX_STRUCT_FIELDS
+                    return true
+                end
+            end
+            inst = LLVM.API.LLVMGetNextInstruction(inst)
+        end
+    end
+    return false
+end
+
+# Limit only the optional runs after differentiation. Use the enclosing
+# analysis manager for SCCP in every other function in the same module.
+function post_sccp!(f::LLVM.Function, am::LLVM.FunctionAnalysisManager)
+    has_wide_insertvalue(f) && return false
+    return run!(SCCPPass(), f, am)
+end
+
+PostSCCPPass() = FunctionPass("enzyme_post_sccp", post_sccp!; analyses = true)
+
 # `required`, like the pass between them, which also runs on `optnone` functions.
 IndexCastMemsetDestsPass() =
     FunctionPass("index_cast_memset_dests", index_cast_memset_dests!; required = true)
@@ -481,7 +515,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
 
         add_gvn!(fpm)
         add!(fpm, MemCpyOptPass())
-        add!(fpm, SCCPPass())
+        add!(fpm, PostSCCPPass())
 
         # Run instcombine after redundancy elimination to exploit opportunities
         # opened up by them.
@@ -666,7 +700,7 @@ function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bo
         # and remove some unnecessary write barrier checks.
         add!(mpm, FunctionPassManager()) do fpm
             add_gvn!(fpm)
-            add!(fpm, SCCPPass())
+            add!(fpm, PostSCCPPass())
             # Remove dead use of ptls
             add!(fpm, DCEPass())
         end
@@ -891,6 +925,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         end
         registerEnzymeAndPassPipeline!(pb)
         register!(pb, ReinsertGCMarkerPass())
+        register!(pb, PostSCCPPass())
         register!(pb, SafeAtomicToRegularStorePass())
         register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
