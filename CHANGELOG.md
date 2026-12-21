@@ -22,6 +22,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the additions in its usual pairwise order. Check for
   `recursive_array_arguments` with `Enzyme.has_dogfood_repair`.
 
+- Speed up Reverse compilation when a wide branch feeds several joins.
+  The compiler can reuse paths through unchanged parts of the branch,
+  even when the uses of a product are far apart. The derivative rules stay
+  the same. Check for `gap_bypass_analysis` with `Enzyme.has_dogfood_repair`.
+
 - Keep Reverse compilation searches local when checking whether a path skips
   every use of a product. A wide branch that joins before the products no
   longer disables sharing later in the function. Derivative rules are
