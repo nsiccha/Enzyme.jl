@@ -456,6 +456,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         add!(fpm, JumpThreadingPass())
     end
     # Finish jump threading in the caller before specializing its callees.
+    add!(mpm, PrivateStackArgumentsPass())
     add!(mpm, FoldGuardedComparisonsPass())
     return add!(mpm, FunctionPassManager()) do fpm
         add!(fpm, CorrelatedValuePropagationPass())
@@ -942,6 +943,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, TapeScopePass())
         register!(pb, SkipEarlyUnswitchPass())
         register!(pb, RestoreAfterEarlyUnswitchPass())
+        register!(pb, PrivateStackArgumentsPass())
         register!(pb, FoldGuardedComparisonsPass())
         register!(pb, FullIndexLoopsPass())
         add!(pb, AAManager()) do aam

@@ -67,6 +67,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   singleton and full inputs. Check for `full_index_loops` with
   `Enzyme.has_dogfood_repair`.
 
+- Let LLVM load a gradient array's address once before a reverse loop
+  when the caller passes a private stack record to a local helper.
+  Check for `private_stack_arguments` with `Enzyme.has_dogfood_repair`.
+
 - Avoid allocating a tape for each recursive call when Reverse differentiates
   a loop that repeatedly sums a view of a reused buffer. Julia still groups
   the additions in its usual pairwise order. Check for
