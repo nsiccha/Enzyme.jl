@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse avoids two zero-filled copies of a `Const` matrix reloaded from
+  a tuple for a matrix product on Julia 1.10. A BLAS call may keep the
+  matrix alive as a GC root while reading its data through a separate
+  pointer. Enzyme checks the access mode of each argument independently.
+  `Enzyme.has_dogfood_repair(:constant_blas_roots)` identifies this change.
+
 - Reverse can compile faster when many products are computed before a long
   series of branches. libEnzyme now shares the search for paths that skip
   every use of a product. On a chain of diamonds, the analysis takes at most
