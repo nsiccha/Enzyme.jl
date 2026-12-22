@@ -515,13 +515,13 @@ function instruction_count(fn::LLVM.Function)::Int
 end
 
 """
-    calls_itself(fn::LLVM.Function, state::ReadonlyWalkState)::Bool
+    calls_itself(fn::LLVM.Function, recursive::Dict{LLVM.Function, Bool})::Bool
 
 Whether `fn` can reach a call of itself through direct calls of functions with a
-body: recursion, also through other functions. Cached in `state`.
+body: recursion, also through other functions. Cached in `recursive`.
 """
-function calls_itself(fn::LLVM.Function, state::ReadonlyWalkState)::Bool
-    cached = get(state.recursive, fn, nothing)
+function calls_itself(fn::LLVM.Function, recursive::Dict{LLVM.Function, Bool})::Bool
+    cached = get(recursive, fn, nothing)
     cached === nothing || return cached
     found = false
     todo = LLVM.Function[fn]
@@ -542,7 +542,7 @@ function calls_itself(fn::LLVM.Function, state::ReadonlyWalkState)::Bool
             end
         end
     end
-    state.recursive[fn] = found
+    recursive[fn] = found
     return found
 end
 
@@ -574,7 +574,7 @@ call of the one above, can add.
 """
 function readonly_callee_copy!(call::LLVM.CallInst, fn::LLVM.Function, state::ReadonlyWalkState)::Union{Nothing, LLVM.Function}
     enzyme_math_name(fn) === nothing || return nothing
-    calls_itself(fn, state) && return nothing
+    calls_itself(fn, state.recursive) && return nothing
     if state.copy_budget[] < 0
         total = 0
         for f in LLVM.parent(fn).functions

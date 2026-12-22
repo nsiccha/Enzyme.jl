@@ -102,6 +102,19 @@
 # object also needs that nothing is written through its pointer (`guarded`), and the handler
 # still makes that check at the store (`constant_object_store`).
 #
+# A function can also get constant data from one call and active data from another, as a
+# vararg method does that multiplies a `Const` matrix here and an active one there.
+# libEnzyme differentiates it once for each, but both read the same code, and a tag on a
+# load holds for every call. So a field that such a function fills from its parameter was
+# given up for the constant call too, whose version then copied the array. The same goes
+# for a slot passed by reference that holds the matrix.
+# `copy_for_constant_callers!` gives the calls that pass constant data a copy of the
+# function, and the proof runs again. What a repeated proof adds had a copy or an error
+# before, so it is held to the rules of a heap object: nothing is written through the
+# pointer, and the handler still makes its check at the store. A custom rule is not taken
+# to only read such data: `readonly` covers the header of an array argument, not its
+# elements, and `reshape` returns a second array with the same elements.
+#
 # The tags hold only for the activities of the current compilation;
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
 const CONSTANT_FIELD_STORE = "enzymejl_constant_field"
@@ -147,9 +160,14 @@ mutable struct ConstantFields
     # pointer with one, stored from either into the other: constant only while nothing is
     # written through their pointers (`constant_field_uses_safe` with `reads_only`).
     guarded::Set{ConstantField}
+    # Whether an earlier proof already tagged this module (`copy_for_constant_callers!`).
+    repeated::Bool
+    # `f => (i => calls)`: the calls that pass constant data for parameter `i` of `f`,
+    # where another call does not (`note_mixed_callers!`).
+    mixed::Dict{LLVM.Function, Dict{Int, Set{LLVM.CallInst}}}
 end
 
-function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value})
+function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value}; repeated::Bool = false)
     return ConstantFields(
         primalf, const_args, Dict{LLVM.Value, Vector{ConstantField}}(), Set{LLVM.Value}(),
         Dict{LLVM.Value, Vector{Tuple{LLVM.LoadInst, Int}}}(),
@@ -159,7 +177,7 @@ function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value})
         Dict{LLVM.Value, Vector{ConstantField}}(), Dict{ConstantField, ConstantField}(),
         Set{ConstantField}(), Dict{ConstantField, Bool}(),
         Dict{LLVM.Value, Vector{Tuple{LLVM.CallInst, Int, Int, Int}}}(),
-        Set{ConstantField}(),
+        Set{ConstantField}(), repeated, Dict{LLVM.Function, Dict{Int, Set{LLVM.CallInst}}}(),
     )
 end
 
@@ -931,7 +949,9 @@ function constant_field_uses_safe(cf::ConstantFields, @nospecialize(val::LLVM.Va
                 constant_field_uses_safe(cf, user, visited, reads_only)
             else
                 # `split_constant_merges!` splits it.
-                kind === :mixed && constant_merge_splittable(cf, user)
+                splittable = kind === :mixed && constant_merge_splittable(cf, user)
+                splittable || note_mixed_callers!(cf, user)
+                splittable
             end
         elseif isa(user, LLVM.ICmpInst)
             true
@@ -1072,7 +1092,8 @@ function constant_field_call_safe(cf::ConstantFields, call::LLVM.CallInst, @nosp
     nm in OBJECT_ID_FUNCTIONS && return true
     inactive_call_arguments(call, val) && return true
     blas_read_arguments(call, val) && return true
-    custom_rule_pointer_arguments(call, val, reads_only) && return true
+    # See the top of the file for custom rules in a repeated proof.
+    !(cf.repeated && reads_only) && custom_rule_pointer_arguments(call, val, reads_only) && return true
     constant_field_callee(cf, callee) || return false
     params = callee.parameters
     for (i, arg) in enumerate(call.arguments)
@@ -1758,6 +1779,190 @@ function constant_rule_region(cf::ConstantFields, @nospecialize(root::LLVM.Value
     return true
 end
 
+# Record in `cf.mixed` every parameter `val` can come from that gets constant data from
+# some calls, as far as is known now, and other data from the rest. `val` just cost a field
+# its proof, and in a copy of the function for those calls alone it is constant.
+function note_mixed_callers!(cf::ConstantFields, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value} = Set{LLVM.Value}())
+    val = constant_data_source(val)
+    while isa(val, LLVM.ExtractValueInst)
+        val = constant_data_source(val.operands[1])
+    end
+    val in seen && return
+    push!(seen, val)
+    if isa(val, LLVM.Argument)
+        val in cf.const_args && return
+        f = LLVM.Function(LLVM.API.LLVMGetParamParent(val))
+        (f != cf.primalf && constant_field_callee(cf, f)) || return
+        idx = findfirst(==(val), collect(f.parameters))::Int
+        constant = Set{LLVM.CallInst}()
+        others = LLVM.Value[]
+        for u in f.uses
+            call = u.user::LLVM.CallInst
+            in_unreachable(cf, call) && continue
+            arg = call.arguments[idx]
+            if constant_field_derived(cf, arg)
+                push!(constant, call)
+            else
+                push!(others, arg)
+            end
+        end
+        if !isempty(constant) && !isempty(others)
+            params = get!(Dict{Int, Set{LLVM.CallInst}}, cf.mixed, f)
+            union!(get!(Set{LLVM.CallInst}, params, idx), constant)
+        end
+        for arg in others
+            note_mixed_callers!(cf, arg, seen)
+        end
+    elseif isa(val, LLVM.PHIInst)
+        for (v, _) in val.incoming
+            note_mixed_callers!(cf, v, seen)
+        end
+    elseif isa(val, LLVM.SelectInst)
+        note_mixed_callers!(cf, val.operands[2], seen)
+        note_mixed_callers!(cf, val.operands[3], seen)
+    elseif isa(val, LLVM.LoadInst)
+        base, _ = constant_field_pointer(val.operands[1])
+        # A field this pass follows is noted where it loses its own proof.
+        is_constant_field_base(cf, base) || note_mixed_callers!(cf, base, seen)
+    end
+    return
+end
+
+# The members of every class with more than one, and the parameters that calls pass
+# different places of slots, for `note_mixed_places!`.
+struct SharedPlaces
+    members::Dict{ConstantField, Vector{ConstantField}}
+    parameters::Vector{LLVM.Argument}
+end
+
+function SharedPlaces(cf::ConstantFields)
+    members = Dict{ConstantField, Vector{ConstantField}}()
+    parameters = LLVM.Argument[]
+    for (base, edges) in cf.edges
+        (isa(base, LLVM.Argument) && length(edges) > 1) && push!(parameters, base)
+    end
+    isempty(parameters) && return SharedPlaces(members, parameters)
+    for field in keys(cf.field_parent)
+        push!(get!(Vector{ConstantField}, members, constant_field_find(cf, field)), field)
+    end
+    return SharedPlaces(members, parameters)
+end
+
+# Record in `cf.mixed` every parameter that joined places with only constant data in the
+# class `key` to others: some calls pass a pointer to a slot whose field holds such data, as
+# far as is known now, and the rest one whose field does not.
+function note_mixed_places!(cf::ConstantFields, key::ConstantField, shared::SharedPlaces, accesses::FieldAccesses)
+    members = get(shared.members, key, nothing)
+    (members === nothing || length(members) < 2) && return
+    constant = Dict{ConstantField, Bool}()
+    for field in members
+        only_constant = true
+        for (inst, off) in get(accesses, field[1], Tuple{LLVM.Instruction, Int}[])
+            (off == field[2] && isa(inst, LLVM.StoreInst)) || continue
+            constant_field_data(cf, inst.operands[1], Set{LLVM.Value}()) && continue
+            only_constant = false
+            break
+        end
+        constant[field] = only_constant
+    end
+    (any(values(constant)) && !all(values(constant))) || return
+    for p in shared.parameters
+        f = LLVM.Function(LLVM.API.LLVMGetParamParent(p))
+        constant_field_callee(cf, f) || continue
+        idx = findfirst(==(p), collect(f.parameters))::Int
+        passed = Set{LLVM.CallInst}()
+        others = false
+        for u in f.uses
+            call = u.user::LLVM.CallInst
+            in_unreachable(cf, call) && continue
+            base, off = constant_field_pointer(call.arguments[idx])
+            is_constant_field_base(cf, base) || continue
+            reached = false
+            holds = true
+            for (root, delta) in constant_field_places(cf, base), field in members
+                (field[1] == root && field[2] >= delta + off) || continue
+                reached = true
+                holds &= constant[field]
+            end
+            reached || continue
+            holds ? push!(passed, call) : (others = true)
+        end
+        if others && !isempty(passed)
+            params = get!(Dict{Int, Set{LLVM.CallInst}}, cf.mixed, f)
+            union!(get!(Set{LLVM.CallInst}, params, idx), passed)
+        end
+    end
+    return
+end
+
+# What the copies `copy_for_constant_callers!` makes in one compilation share: how many more
+# instructions they may add (`-1` until the first), and which functions call themselves.
+struct ConstantCallerCopies
+    budget::Base.RefValue{Int}
+    recursive::Dict{LLVM.Function, Bool}
+end
+ConstantCallerCopies() = ConstantCallerCopies(Ref(-1), Dict{LLVM.Function, Bool}())
+
+# Give the calls that pass constant data to a function of `cf.mixed` a copy of it, one for
+# each set of parameters they pass it for. The other calls keep the function. libEnzyme
+# differentiates a function once for each activity of its arguments anyway, so a copy for
+# constant arguments adds no derivative. One for a slot passed by reference does, since the
+# slot is active either way, in exchange for the copy of the array on every call. A function
+# that calls itself is left alone, since its copy would call the original again. The copies
+# are bounded as in `readonly_callee_copy!`. Returns whether one was made.
+function copy_for_constant_callers!(mod::LLVM.Module, cf::ConstantFields, copies::ConstantCallerCopies)::Bool
+    isempty(cf.mixed) && return false
+    copied = false
+    for f in collect(mod.functions)
+        params = get(cf.mixed, f, nothing)
+        params === nothing && continue
+        calls_itself(f, copies.recursive) && continue
+        idxs = sort!(collect(keys(params)))
+        groups = Vector{Pair{BitVector, Vector{LLVM.CallInst}}}()
+        for u in f.uses
+            call = u.user::LLVM.CallInst
+            pattern = BitVector(undef, length(idxs))
+            for (k, i) in enumerate(idxs)
+                pattern[k] = call in params[i]
+            end
+            at = nothing
+            for (g, group) in enumerate(groups)
+                group.first == pattern && (at = g; break)
+            end
+            if at === nothing
+                push!(groups, pattern => LLVM.CallInst[call])
+            else
+                push!(groups[at].second, call)
+            end
+        end
+        kept = 1
+        for (g, group) in enumerate(groups)
+            any(group.first) || (kept = g; break)
+        end
+        for (g, group) in enumerate(groups)
+            g == kept && continue
+            if copies.budget[] < 0
+                total = 0
+                for h in mod.functions
+                    total += instruction_count(h)
+                end
+                copies.budget[] = max(total, READONLY_COPY_FLOOR)
+            end
+            n = instruction_count(f)
+            n <= copies.budget[] || break
+            copies.budget[] -= n
+            # Both functions stay in the module, so its debug information is copied too.
+            dup = LLVM.clone(f; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
+            dup.linkage = f.linkage
+            for call in group.second
+                call.called_function = dup
+            end
+            copied = true
+        end
+    end
+    return copied
+end
+
 # Drop a field once one of its stores writes data that is not constant, or one of
 # its loads is used unsafely, under the current assumptions. An unobserved field
 # needs no shadow even when its stored object could otherwise hold derivatives.
@@ -1780,6 +1985,7 @@ function settle_constant_fields!(
     end
     unobserved, rule_only = unobserved_fields(cf, rule_observed)
     refused = Set{RuleArgument}()
+    shared = SharedPlaces(cf)
     changed = true
     while changed
         changed = false
@@ -1791,6 +1997,8 @@ function settle_constant_fields!(
                 val = st.operands[1]
                 constant_field_data(cf, val, Set{LLVM.Value}()) && continue
                 key in rule_only && literal_julia_object(val, enzyme_ctx) && continue
+                note_mixed_callers!(cf, val)
+                note_mixed_places!(cf, key, shared, accesses)
                 cf.constant[key] = false
                 changed = true
             end
@@ -1819,9 +2027,10 @@ function settle_constant_fields!(
         changed && continue
         for (key, regions) in rules
             key in refused && continue
-            ok = true
+            ok = !cf.repeated || isdisjoint(rule_classes[key], cf.guarded)
             seen = Set{LLVM.LoadInst}()
             for (root, lo, hi) in regions
+                ok || break
                 if !constant_rule_region(cf, root, lo, hi, accesses, dl, seen)
                     ok = false
                     break
@@ -1853,10 +2062,24 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
         split_constant_merges!(mod, cf)
         return 0
     end
+    marked = tag_constant_fields!(mod, cf, enzyme_ctx)
+    copies = ConstantCallerCopies()
+    while copy_for_constant_callers!(mod, cf, copies)
+        cf = ConstantFields(primalf, const_args; repeated = true)
+        marked += tag_constant_fields!(mod, cf, enzyme_ctx)
+    end
+    # After the tags: this can clone and erase the accesses `cf` recorded, and a clone
+    # keeps its tags.
+    split_constant_merges!(mod, cf)
+    return marked
+end
 
+# Prove which fields only hold constant data and tag their accesses, adding to the tags of
+# an earlier proof of the same module (`cf.repeated`). Returns how many loads it tagged.
+function tag_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ctx::Union{EnzymeContext, Nothing})::Int
     for f in mod.functions
         isempty(f.blocks) && continue
-        if f != primalf && constant_field_callee(cf, f)
+        if f != cf.primalf && constant_field_callee(cf, f)
             for (i, p) in enumerate(f.parameters)
                 isa(p.value_type, LLVM.PointerType) || continue
                 constant_field_base!(cf, p)
@@ -1965,6 +2188,13 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
     for field in keys(cf.field_parent)
         is_fresh_object(field[1]) && push!(cf.guarded, constant_field_find(cf, field))
     end
+    if cf.repeated
+        # Only what no earlier proof tagged is new.
+        proved = tagged_constant_fields(cf)
+        for class in keys(cf.constant)
+            class in proved || push!(cf.guarded, class)
+        end
+    end
     object_fields = copy(cf.guarded)
     # The bytes each by-reference argument of a custom-rule call reads, in the roots.
     rules = RuleRegions()
@@ -1993,7 +2223,11 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
     for (base, ss) in cf.stores
         for (st, off) in ss
             constant_field_is_constant(cf, base, off) || continue
-            object = constant_field_key(cf, base, off) in object_fields
+            key = constant_field_key(cf, base, off)
+            # In a repeated proof a field that shares its pointer with a new one can become
+            # guarded after it was tagged: its stores are checked from then on.
+            object = key in (cf.repeated ? cf.guarded : object_fields)
+            cf.repeated && !object && haskey(st.metadata, CONSTANT_FIELD_STORE) && continue
             st.metadata[CONSTANT_FIELD_STORE] =
                 MDNode(object ? LLVM.Metadata[MDString(CONSTANT_OBJECT_STORE)] : LLVM.Metadata[])
         end
@@ -2002,15 +2236,30 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
     # them as `Const` (`constant_rule_argument`).
     rule_args = Dict{LLVM.CallInst, Vector{Int}}()
     for (call, i) in keys(rules)
-        (call, i) in refused && continue
+        (call, i) in refused && !(cf.repeated && constant_rule_argument(call, i)) && continue
         push!(get!(rule_args, call, Int[]), i)
     end
     for (call, idxs) in rule_args
         sort!(idxs)
         call.metadata[CONSTANT_RULE_ARGS] = MDNode(LLVM.Metadata[MDString(string(i)) for i in idxs])
     end
-    # After the tags: this can clone and erase the accesses `cf` recorded, and a clone
-    # keeps its tags.
-    split_constant_merges!(mod, cf)
+    if cf.repeated
+        # A tag of an earlier proof holds even where its field did not pass again beside
+        # a new one, and `split_constant_merges!` has to split the merges it relied on.
+        for class in tagged_constant_fields(cf)
+            cf.constant[class] = true
+        end
+    end
     return marked
+end
+
+# The classes with a load tagged as constant.
+function tagged_constant_fields(cf::ConstantFields)::Set{ConstantField}
+    tagged = Set{ConstantField}()
+    for (base, ls) in cf.loads, (ld, off) in ls
+        is_constant_field_load(ld) || continue
+        key = constant_field_key(cf, base, off)
+        key === nothing || push!(tagged, key)
+    end
+    return tagged
 end

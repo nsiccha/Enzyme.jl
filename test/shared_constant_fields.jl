@@ -1,0 +1,176 @@
+using Enzyme, LinearAlgebra, Test
+using Enzyme: EnzymeRules
+
+# A `Const` array that one call passes to a function whose other calls pass active data.
+#
+# `product!(out, args...)` collects its operands in a tuple, a stack slot that holds the
+# constant matrix beside the active one. The constant-field proof
+# (src/compiler/constant_fields.jl) asked about every call of the function at once, so a
+# second call with an active matrix made it give the slot up for the first one too, and the
+# constant matrix got a zero-filled copy on every call. The calls that pass constant data
+# now get a copy of the function (`copy_for_constant_callers!`), for which the proof holds.
+#
+# What the copies prove must not turn an error or a right gradient into a wrong one where a
+# `Const` array is temporary storage for differentiated values.
+
+const SCFStorageError = Enzyme.Compiler.EnzymeRuntimeActivityError
+
+@inline scf_fits(out, A, B) = size(out) == (size(A, 1), size(B, 2))
+@inline scf_step!(out, A, B) = scf_fits(out, A, B) ? mul!(out, A, B) : A * B
+@noinline @generated scf_product!(out, args::Vararg{Any, N}) where {N} =
+    :(scf_step!(out, $([:(getfield(args, $i)) for i in 1:N]...)))
+scf_two(x, z, A, o1, o2) =
+    sum(abs2, scf_product!(o1, A, transpose(x))) + sum(abs2, scf_product!(o2, z, transpose(x)))
+
+# The same through two functions, each with a call for each activity.
+@noinline scf_outer!(out, args::Vararg{Any, N}) where {N} = rmul!(scf_product!(out, args...), 2.0)
+scf_nested(x, z, A, o1, o2) =
+    sum(abs2, scf_outer!(o1, A, transpose(x))) + sum(abs2, scf_outer!(o2, z, transpose(x)))
+
+# The operands in one tuple that is passed by reference.
+@noinline scf_product_of!(out, t::Tuple) = scf_step!(out, t[1], t[2])
+scf_tupled(x, z, A, o1, o2) =
+    sum(abs2, scf_product_of!(o1, (A, transpose(x)))) + sum(abs2, scf_product_of!(o2, (z, transpose(x))))
+
+function scf_grad!(dx, dz, d1, d2, f, x, z, A, o1, o2)
+    fill!(dx, 0)
+    fill!(dz, 0)
+    fill!(d1, 0)
+    fill!(d2, 0)
+    autodiff(
+        Reverse, Const(f), Active, Duplicated(x, dx), Duplicated(z, dz), Const(A),
+        Duplicated(o1, d1), Duplicated(o2, d2)
+    )
+    return nothing
+end
+
+# Bytes a warm call allocates.
+function scf_bytes(args...)
+    scf_grad!(args...)
+    best = typemax(Int)
+    for _ in 1:3
+        best = min(best, @allocated(scf_grad!(args...)))
+    end
+    return best
+end
+
+@testset "Const matrix in a function another call gives an active one: $f" for (f, scale) in (
+        (scf_two, 1), (scf_nested, 4), (scf_tupled, 1),
+    )
+    bytes = Int[]
+    for m in (13, 103)
+        A = [sin(i + 3j) for i in 1:m, j in 1:43]
+        z = [cos(i - j) for i in 1:11, j in 1:43]
+        x = [cos(2i + j) for i in 1:19, j in 1:43]
+        A0 = copy(A)
+        dx, dz, o1, o2 = zero(x), zero(z), zeros(m, 19), zeros(11, 19)
+        d1, d2 = zero(o1), zero(o2)
+        scf_grad!(dx, dz, d1, d2, f, x, z, A, o1, o2)
+        @test dx ≈ 2 * scale * ((x * A') * A + (x * z') * z) rtol = 1.0e-10
+        @test dz ≈ 2 * scale * (z * x') * x rtol = 1.0e-10
+        @test A == A0
+        push!(bytes, scf_bytes(dx, dz, d1, d2, f, x, z, A, o1, o2))
+    end
+    # No copy of `A`: what a warm call allocates does not depend on its size. Julia 1.12
+    # copies the matrix of a tuple passed by reference also where every call passes a
+    # constant one (Enzyme todo 1gqj8d5).
+    @test bytes[1] == bytes[2] skip = (f === scf_tupled && VERSION >= v"1.11-")
+end
+
+# The first operand is temporary storage: written with differentiated values, then read by a
+# product. The fallback of `scf_step!` keeps the tuple, whose field the copies prove.
+@noinline function scf_fill!(a, b)
+    for i in eachindex(b)
+        a[i] = 2 * b[i]
+    end
+    return nothing
+end
+@noinline @generated function scf_filled_here!(out, args::Vararg{Any, N}) where {N}
+    return quote
+        a, b = getfield(args, 1), getfield(args, 2)
+        for i in eachindex(a)
+            a[i] = 2 * b[i]
+        end
+        scf_step!(out, $([:(getfield(args, $i)) for i in 1:N]...))
+    end
+end
+@noinline @generated scf_filled_there!(out, args::Vararg{Any, N}) where {N} = quote
+    scf_fill!(getfield(args, 1), parent(getfield(args, 2)))
+    scf_step!(out, $([:(getfield(args, $i)) for i in 1:N]...))
+end
+@noinline function scf_filled_tuple!(out, t::Tuple)
+    scf_fill!(t[1], parent(t[2]))
+    return scf_step!(out, t[1], t[2])
+end
+scf_scratch_here(x, z, A, o1, o2) =
+    sum(abs2, scf_filled_here!(o1, A, transpose(x))) + sum(abs2, scf_filled_here!(o2, z, transpose(x)))
+scf_scratch_there(x, z, A, o1, o2) =
+    sum(abs2, scf_filled_there!(o1, A, transpose(x))) + sum(abs2, scf_filled_there!(o2, z, transpose(x)))
+scf_scratch_tuple(x, z, A, o1, o2) =
+    sum(abs2, scf_filled_tuple!(o1, (A, transpose(x)))) + sum(abs2, scf_filled_tuple!(o2, (z, transpose(x))))
+
+function scf_scratch_grad(f)
+    x = [cos(2i + j) for i in 1:9, j in 1:7]
+    z = [cos(i - j) for i in 1:9, j in 1:7]
+    A = [sin(i + 3j) for i in 1:9, j in 1:7]
+    o1, o2, dx = zeros(9, 9), zeros(9, 9), zero(x)
+    scf_grad!(dx, zero(z), zero(o1), zero(o2), f, x, z, A, o1, o2)
+    return dx, x
+end
+
+# Decision 1bz5l37: such a program raises. Without the check on what the copies prove, all
+# three lost the derivative that went through `A` with no error. From Julia 1.11 on the
+# tuple of the first two is gone before the proof runs, with or without the copies, and `A`
+# is a plain `Const` argument that the program writes (docs/src/faq.md, "Activity of
+# temporary storage").
+@testset "Const matrix used as temporary storage still raises: $f" for f in (
+        scf_scratch_here, scf_scratch_there, scf_scratch_tuple,
+    )
+    (f === scf_scratch_tuple || VERSION < v"1.11-") && @test_throws SCFStorageError scf_scratch_grad(f)
+end
+
+# The matrix is filled where its `readonly` argument does not say so: through `vec`, whose
+# `reshape` has a custom rule that returns a second array with the same elements, and by a
+# function with a custom rule. The copy of the matrix holds the derivative of what is
+# written, so it has to stay.
+@noinline function scf_sum(a, b)
+    s = 0.0
+    for i in eachindex(b)
+        s += a[i] * b[i]
+    end
+    return s
+end
+@noinline scf_vec_tuple(t::Tuple) = (scf_fill!(vec(t[1]), t[2]); scf_sum(t[1], t[2]))
+scf_scratch_vec(x, z, A, o1, o2) = scf_vec_tuple((A, x)) + scf_vec_tuple((z, x))
+@noinline function scf_rule_fill!(a, b)
+    for i in eachindex(b)
+        a[i] = 2 * b[i]
+    end
+    return nothing
+end
+function EnzymeRules.augmented_primal(
+        ::EnzymeRules.RevConfigWidth{1}, f::Const{typeof(scf_rule_fill!)}, ::Type{<:Const}, a::Annotation, b::Annotation,
+    )
+    f.val(a.val, b.val)
+    return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfigWidth{1}, ::Const{typeof(scf_rule_fill!)}, ::Type{<:Const}, tape, a::Annotation, b::Annotation,
+    )
+    if !(a isa Const) && !(b isa Const)
+        b.dval .+= 2 .* a.dval
+        fill!(a.dval, 0)
+    end
+    return (nothing, nothing)
+end
+@noinline scf_ruled(h) = (scf_rule_fill!(h[][1], h[][2]); scf_sum(h[][1], h[][2]))
+scf_scratch_rule(x, z, A, o1, o2) = scf_ruled(Ref((A, x))) + scf_ruled(Ref((z, x)))
+@noinline scf_ruled_args(args::Vararg{Any, N}) where {N} = scf_ruled(Ref(args))
+scf_scratch_rule_args(x, z, A, o1, o2) = scf_ruled_args(A, x) + scf_ruled_args(z, x)
+
+@testset "Const matrix filled by a custom rule keeps its derivative: $f" for f in (
+        scf_scratch_vec, scf_scratch_rule, scf_scratch_rule_args,
+    )
+    dx, x = scf_scratch_grad(f)
+    @test dx ≈ 8 * x rtol = 1.0e-10
+end

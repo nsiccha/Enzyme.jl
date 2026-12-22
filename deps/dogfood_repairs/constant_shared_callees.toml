@@ -1,0 +1,2 @@
+summary = "Static Reverse of a function that one call gives a Const array and another call active data, such as a vararg method around mul!, gives the array no zero-filled copy per call"
+tests = ["test/shared_constant_fields.jl"]
