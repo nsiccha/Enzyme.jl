@@ -1328,6 +1328,48 @@ end
     end
 end
 
+# A large inline argument goes to a derivative by pointer (repair `by_pointer_arguments`). The
+# code that calls it and the derivative both sit in the image, and must agree there too.
+const RETAINED_BY_POINTER = """
+module EnzymeRetainedByPointer
+using Enzyme
+struct Record
+    scale::Float64
+    unused::NTuple{100, Float64}
+    last::Float64
+end
+(r::Record)(x) = r.scale * x * x + r.last * x
+const RECORD = Record(1.5, ntuple(Float64, 100), 2.0)
+gradient_of(r, x) = Enzyme.autodiff(Reverse, Const(r), Active, Active(x))[1][1]
+function split_gradient_of(r, x)
+    fwd, rev = Enzyme.autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(r)}, Active, Active{typeof(x)})
+    tape, y, _ = fwd(Const(r), Active(x))
+    return rev(Const(r), Active(x), 1.0, tape)[1][1] + y
+end
+const WORKLOAD = (gradient_of(RECORD, 1.0), split_gradient_of(RECORD, 1.0))
+end
+"""
+
+@testset "a derivative that takes an argument by pointer, held in an image" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymeRetainedByPointer.jl"), RETAINED_BY_POINTER)
+        call = """
+        using EnzymeRetainedByPointer: RECORD, gradient_of, split_gradient_of
+        g = gradient_of(RECORD, 2.0)
+        stats = Enzyme.Compiler.retained_derivative_stats()
+        print(Int(Enzyme.Compiler.by_pointer_argument(typeof(RECORD))), " ")
+        print(stats.compiled, " ", stats.materialized, " ", g, " ", split_gradient_of(RECORD, 2.0))
+        """
+        linked = Enzyme.Compiler.retention_supported() ? 1 : 0
+        for (setup, compiled) in (("", 1 - linked), ("Enzyme.API.strictAliasing!(false)\n", 1))
+            ok, fields = run_child(load_path, "using Enzyme, EnzymeRetainedByPointer\n" * setup * call)
+            @test ok
+            ok && @test parse.(Int, fields[1:3]) == [1, compiled, 1 - compiled]
+            ok && @test parse.(Float64, fields[4:5]) == [8.0, 18.0]
+        end
+    end
+end
+
 const RETAINED_OFF = """
 module EnzymeNotRetained
 using Enzyme

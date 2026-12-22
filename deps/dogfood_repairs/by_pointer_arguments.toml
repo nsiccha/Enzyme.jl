@@ -1,0 +1,2 @@
+summary = "A derivative called by its address takes inline arguments of 128 bytes or more by pointer to a stack copy, so a call does not load and store each word of a large record"
+tests = ["test/by_pointer_arguments.jl"]

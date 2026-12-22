@@ -224,6 +224,10 @@ struct EnzymeCompilerParams{Params <: AbstractCompilerParams} <: AbstractEnzymeC
     # `const_args_disjoint`). libEnzyme may then take a later write of differentiable data not
     # to overwrite memory it reads through a `Const` argument (repair `const_origin_writes`).
     constArgsDisjoint::Bool
+
+    # Whether the derivative takes its large inline arguments by pointer (see
+    # `by_pointer_argument`). Only the caller of a derivative compiled for its address does so.
+    byPointerArguments::Bool
 end
 
 # FIXME: Should this take something like PTXCompilerParams/CUDAParams?
@@ -236,7 +240,7 @@ function EnzymeCompilerParams(
         modifiedBetween, returnPrimal, shadowInit,
         expectedTapeType, ABI,
         err_if_func_written, runtimeActivity, strongZero,
-        atomicAdd = nothing, constArgsDisjoint::Bool = false
+        atomicAdd = nothing, constArgsDisjoint::Bool = false, byPointerArguments::Bool = false
     )
     params = PrimalCompilerParams(mode)
     return EnzymeCompilerParams(
@@ -256,7 +260,8 @@ function EnzymeCompilerParams(
         runtimeActivity,
         strongZero,
         atomicAdd,
-        constArgsDisjoint
+        constArgsDisjoint,
+        byPointerArguments
     )
 end
 
@@ -366,6 +371,7 @@ const HAS_GPUCOMPILER_2 = isdefined(GPUCompiler, :cache_owner)
         params.returnPrimal && print(io, "_rp")
         params.shadowInit && print(io, "_si")
         params.abiwrap && print(io, "_aw")
+        params.byPointerArguments && print(io, "_bp")
         params.err_if_func_written && print(io, "_ew")
         params.run_enzyme || print(io, "_norun")
         # The arguments that are not overwritten between the forward and the reverse pass.
@@ -785,6 +791,8 @@ end
 @inline fn_type(::Type{<:AugmentedForwardThunk{<:Any, FA}}) where {FA} = FA
 @inline fn_type(::Type{<:AdjointThunk{<:Any, FA}}) where {FA} = FA
 @inline fn_type(::Type{<:PrimalErrorThunk{<:Any, FA}}) where {FA} = FA
+
+include("compiler/by_pointer_arguments.jl")
 
 using .JIT
 
@@ -3769,6 +3777,7 @@ function GPUCompiler.nest_params(params::AbstractEnzymeCompilerParams, parent::A
         params.strongZero,
         params.atomicAdd,
         params.constArgsDisjoint,
+        params.byPointerArguments,
     )
 end
 
@@ -4171,6 +4180,7 @@ function enzyme!(
                     shadow_init,
                     interp,
                     runtimeActivity,
+                    job.config.params.byPointerArguments,
                     enzyme_ctx,
                 )
             end
@@ -4213,6 +4223,7 @@ function enzyme!(
                     shadow_init,
                     interp,
                     runtimeActivity,
+                    job.config.params.byPointerArguments,
                     enzyme_ctx,
                 ) #=returnPrimal=#
             end
@@ -4259,6 +4270,7 @@ function enzyme!(
                     shadow_init,
                     interp,
                     runtimeActivity,
+                    job.config.params.byPointerArguments,
                     enzyme_ctx,
                 )
             end
@@ -4304,6 +4316,7 @@ function enzyme!(
                     shadow_init,
                     interp,
                     runtimeActivity,
+                    job.config.params.byPointerArguments,
                     enzyme_ctx,
                 )
             end
@@ -4373,6 +4386,7 @@ function create_abi_wrapper(
         shadow_init::Bool,
         interp,
         runtime_activity::Bool,
+        by_pointer_arguments::Bool,
         enzyme_ctx::EnzymeContext,
     )
     world = enzyme_world()
@@ -4398,6 +4412,7 @@ function create_abi_wrapper(
 
     # Create Enzyme calling convention
     T_wrapperargs = LLVMType[] # Arguments of the wrapper
+    by_pointer = Tuple{Int, LLVMType}[] # Which of them are pointers to a value of which type
 
     sret_types = Type[]  # Julia types of all returned variables
 
@@ -4425,7 +4440,7 @@ function create_abi_wrapper(
 
         isboxed = GPUCompiler.deserves_argbox(source_typ)
         llvmT = isboxed ? T_prjlvalue : convert(LLVMType, source_typ)
-        push!(T_wrapperargs, llvmT)
+        push_wrapper_argument!(T_wrapperargs, by_pointer, by_pointer_arguments, source_typ, llvmT)
         arg_roots = isboxed ? inline_roots_type(source_typ) : 0
         if arg_rooting && arg_roots != 0
             push!(T_wrapperargs, convert(LLVMType, AnyArray(arg_roots)))
@@ -4447,7 +4462,11 @@ function create_abi_wrapper(
                 end
             end
         elseif T <: Duplicated || T <: DuplicatedNoNeed || T <: BatchDuplicated || T <: BatchDuplicatedNoNeed
-            push!(T_wrapperargs, LLVM.LLVMType(API.EnzymeGetShadowType(width, llvmT)))
+            push_wrapper_argument!(
+                T_wrapperargs, by_pointer, by_pointer_arguments,
+                shadow_argument_type(T, source_typ, width),
+                LLVM.LLVMType(API.EnzymeGetShadowType(width, llvmT)),
+            )
             if inline_roots_type(source_typ) != 0
                 @assert isboxed == GPUCompiler.deserves_argbox(T)
             end
@@ -4674,11 +4693,12 @@ function create_abi_wrapper(
     API.EnzymeCloneFunctionDISubprogramInto(llvm_f, enzymefn)
     dl = mod.datalayout
 
-    params = [llvm_f.parameters...]
+    params = LLVM.Value[llvm_f.parameters...]
 
     builder = LLVM.IRBuilder()
     entry = BasicBlock(llvm_f, "entry")
     position!(builder, LLVM.at_end(entry))
+    load_by_pointer_arguments!(builder, params, by_pointer, returnRoots ? 2 : 0)
 
     realparms = LLVM.Value[]
     i = 1
@@ -8992,44 +9012,24 @@ const DumpLLVMCall = Ref(false)
     sret_types = Type[]  # Julia types of all returned variables
     # By ref values we create and need to preserve
     ccexprs = Union{Expr, Symbol}[] # The expressions passed to the `llvmcall`
+    slots = ArgumentSlot[] # Those of them that go by pointer (see `by_pointer_argument`)
+    by_pointer = PT === ByPointerEntry
 
     if !isghostty(F) && !Core.Compiler.isconstType(F)
-        isboxed = GPUCompiler.deserves_argbox(F)
-        argexpr = :(fn.val)
-
-        if isboxed
-            push!(types, Any)
-        else
-            push!(types, F)
-        end
-
-        push!(ccexprs, argexpr)
+        push_call_argument!(types, ccexprs, slots, by_pointer, F, :(fn.val))
         if (FA <: Active)
             return quote
                 error("Cannot have function with Active annotation, $FA")
             end
         elseif !(FA <: Const)
             argexpr = :(fn.dval)
-            F_ABI = F
-            if width == 1
-                if (FA <: MixedDuplicated)
-                    push!(types, Any)
-                else
-                    push!(types, F_ABI)
-                end
+            if FA <: MixedDuplicated
+                push_call_argument!(types, ccexprs, slots, false, Any, argexpr)
+            elseif FA <: BatchMixedDuplicated
+                push_call_argument!(types, ccexprs, slots, false, NTuple{width, Base.RefValue{F}}, argexpr)
             else
-                if FA <: BatchMixedDuplicated
-                    F_ABI = Base.RefValue{F_ABI}
-                end
-                F_ABI = NTuple{width, F_ABI}
-                isboxedvec = GPUCompiler.deserves_argbox(F_ABI)
-                if isboxedvec
-                    push!(types, Any)
-                else
-                    push!(types, F_ABI)
-                end
+                push_call_argument!(types, ccexprs, slots, by_pointer, shadow_argument_type(FA, F, width), argexpr)
             end
-            push!(ccexprs, argexpr)
         end
     end
 
@@ -9049,21 +9049,13 @@ const DumpLLVMCall = Ref(false)
             continue
         end
 
-        isboxed = GPUCompiler.deserves_argbox(source_typ)
-
         argexpr = if RawCall
             expr
         else
             Expr(:., expr, QuoteNode(:val))
         end
 
-        if isboxed
-            push!(types, Any)
-        else
-            push!(types, source_typ)
-        end
-
-        push!(ccexprs, argexpr)
+        push_call_argument!(types, ccexprs, slots, by_pointer, source_typ, argexpr)
 
         if T <: Const || T <: BatchDuplicatedFunc
             if is_adjoint
@@ -9089,15 +9081,10 @@ const DumpLLVMCall = Ref(false)
             else
                 argexpr = Expr(:., expr, QuoteNode(:dval))
             end
-            if isboxed
-                push!(types, Any)
-            else
-                push!(types, source_typ)
-            end
             if is_adjoint
                 push!(ActiveRetTypes, Nothing)
             end
-            push!(ccexprs, argexpr)
+            push_call_argument!(types, ccexprs, slots, by_pointer, source_typ, argexpr)
         elseif T <: BatchDuplicated || T <: BatchDuplicatedNoNeed
             if RawCall
                 argexpr = argexprs[i]
@@ -9105,16 +9092,10 @@ const DumpLLVMCall = Ref(false)
             else
                 argexpr = Expr(:., expr, QuoteNode(:dval))
             end
-            isboxedvec = GPUCompiler.deserves_argbox(NTuple{width, source_typ})
-            if isboxedvec
-                push!(types, Any)
-            else
-                push!(types, NTuple{width, source_typ})
-            end
             if is_adjoint
                 push!(ActiveRetTypes, Nothing)
             end
-            push!(ccexprs, argexpr)
+            push_call_argument!(types, ccexprs, slots, by_pointer, shadow_argument_type(T, source_typ, width), argexpr)
         elseif T <: MixedDuplicated
             if RawCall
                 argexpr = argexprs[i]
@@ -9453,8 +9434,7 @@ const DumpLLVMCall = Ref(false)
 
 
     if !(isghosttype(PT) || Core.Compiler.isconstType(PT))
-        return quote
-            Base.@_inline_meta
+        call = quote
             Base.llvmcall(
                 ($ir, $fn),
                 $combinedReturn,
@@ -9462,6 +9442,10 @@ const DumpLLVMCall = Ref(false)
                 fptr,
                 $(ccexprs...),
             )
+        end
+        return quote
+            Base.@_inline_meta
+            $(with_argument_slots(call, slots))
         end
     else
         return quote
@@ -10058,7 +10042,8 @@ function thunk_job(
         RuntimeActivity,
         StrongZero,
         AtomicAdd,
-        const_args_disjoint
+        const_args_disjoint,
+        run_enzyme && takes_arguments_by_pointer(ABI, FA, TT, width)
     ) #=abiwrap=#
     job = if World isa Nothing
         Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false))
@@ -10162,20 +10147,21 @@ end
     end
     activity_deps === nothing || union!(activity_deps, compile_result.activity_deps)
     if Mode == API.DEM_ReverseModePrimal || Mode == API.DEM_ReverseModeGradient
-        return split_thunks(compile_result, run_enzyme, FA, rt2, TT, width, ReturnPrimal)
+        return split_thunks(compile_result, job, run_enzyme, FA, rt2, TT, width, ReturnPrimal)
     end
-    ThunkT = untaped_thunk_type(Mode, run_enzyme, typeof(compile_result.adjoint), FA, rt2, TT, width, ReturnPrimal)
+    ThunkT = untaped_thunk_type(Mode, run_enzyme, entry_type(job, typeof(compile_result.adjoint)), FA, rt2, TT, width, ReturnPrimal)
     return ThunkT(compile_result.adjoint)
 end
 
 """
-    split_thunks(compile_result, run_enzyme, FA, RT, TT, width, ReturnPrimal)
+    split_thunks(compile_result, job, run_enzyme, FA, RT, TT, width, ReturnPrimal)
 
 The augmented forward and adjoint thunks of a split-mode derivative, typed with the tape
 type its compilation found.
 """
 function split_thunks(
         compile_result::CompileResult,
+        job::CompilerJob,
         run_enzyme::Bool,
         @nospecialize(FA::Type),
         @nospecialize(RT::Type),
@@ -10189,7 +10175,7 @@ function split_thunks(
     end
     TapeType = compile_result.TapeType
     AugT = AugmentedForwardThunk{
-        typeof(compile_result.primal),
+        entry_type(job, typeof(compile_result.primal)),
         FA,
         RT,
         Tuple{TT.parameters...},
@@ -10198,7 +10184,7 @@ function split_thunks(
         TapeType,
     }
     AdjT = AdjointThunk{
-        typeof(compile_result.adjoint),
+        entry_type(job, typeof(compile_result.adjoint)),
         FA,
         RT,
         Tuple{TT.parameters...},
@@ -10396,7 +10382,7 @@ end
             return compiled.value
         end
         compile_result, validity = lazy_compilation(cell.job, compiled === nothing ? retained_of_cell(cell.retained) : nothing)
-        thunks = split_thunks(compile_result, cell.run_enzyme, cell.FA, cell.RT, cell.TT, cell.width, cell.ReturnPrimal)
+        thunks = split_thunks(compile_result, cell.job, cell.run_enzyme, cell.FA, cell.RT, cell.TT, cell.width, cell.ReturnPrimal)
         if validity !== nothing
             @atomic :release cell.compiled = LazyCompiled{Any}(thunks, validity)
         end
@@ -10839,7 +10825,7 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
             cell = LazySplitThunks(job, retained, run_enzyme, FA, rt2, TT, Width, ReturnPrimal)
             Expr(:call, GlobalRef(Compiler, :lazy_split_thunks), cell)
         else
-            ThunkT = untaped_thunk_type(Mode, run_enzyme, Ptr{Cvoid}, FA, rt2, TT, Width, ReturnPrimal)
+            ThunkT = untaped_thunk_type(Mode, run_enzyme, entry_type(job, Ptr{Cvoid}), FA, rt2, TT, Width, ReturnPrimal)
             Expr(:call, GlobalRef(Compiler, :lazy_thunk), LazyThunk{ThunkT}(job, retained))
         end
         Any[call, Core.Compiler.ReturnNode(Core.SSAValue(1))]
@@ -10883,7 +10869,7 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
             end
             union!(activity_deps, compile_result.activity_deps)
         end
-        aug, adj = split_thunks(compile_result, run_enzyme, FA, rt2, TT, Width, ReturnPrimal)
+        aug, adj = split_thunks(compile_result, job, run_enzyme, FA, rt2, TT, Width, ReturnPrimal)
         cell = LazySplitThunks(job, retained, run_enzyme, FA, rt2, TT, Width, ReturnPrimal)
         Any[
             Expr(:call, GlobalRef(Compiler, :image_split_thunks), cell, typeof(aug), typeof(adj)),
@@ -11025,6 +11011,7 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
         RuntimeActivity,
         StrongZero,
         AtomicAdd,
+        false,
         false
     ) #=abiwrap=#
     job =
