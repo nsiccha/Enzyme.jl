@@ -493,29 +493,6 @@ function later_writes_may_reach((remaining, targets)::Tuple, @nospecialize(T))::
     return false
 end
 
-# Whether the custom rule's argument `arg` may have changed between the augmented call
-# and the reverse pass (`overwritten(config)`).
-#
-# libEnzyme's flags `uncacheable` (of the argument's operand and, with `split_roots`, of
-# its roots' operand) cover the operand's own memory. A value passed in registers or by
-# reference to an immutable (`BITS_VALUE`, `BITS_REF`) reaches the reverse pass as it was
-# at the call even when they are set: `enzyme_custom_setup_args` then keeps its bytes on
-# the tape. Only the memory its references lead to can have changed. A boxed argument's
-# own memory, such as an array's elements, is not kept, so its flags count.
-#
-# Memory behind a reference the argument holds may change when a write follows the call
-# (`later_writes_may_reach`). A write of differentiable data alone does not reach memory
-# that a constant argument of the calling function leads to, when its module carries
-# `enzyme_const_args_disjoint`: the caller has checked that no other argument reaches
-# that memory. libEnzyme says per operand whether it points to such memory
-# (`constant_origin`), and what pointers there lead to is reached from the constant
-# argument too. An argument the constant-field proof shows holds only constant data
-# (`constant_arg`: `constant_rule_argument` at its operand, or at its roots operand when
-# it is split in two, such as a `Const` matrix inline in a tuple beside active arrays)
-# holds only `Const` arguments' data and pointers loaded from it, so what it refers to is
-# such memory too, wherever the operand points. A flag cleared that way holds only
-# for such calls, so it marks the derivative as one that needs the check
-# (`record_const_origin_reliance!`).
 """
     rule_primal_writes(specTypes::Type)::Union{Nothing, Tuple{Vararg{Int}}}
 
@@ -562,6 +539,29 @@ function rule_writes_attribute(
     return join(params, ",")
 end
 
+# Whether the custom rule's argument `arg` may have changed between the augmented call
+# and the reverse pass (`overwritten(config)`).
+#
+# libEnzyme's flags `uncacheable` (of the argument's operand and, with `split_roots`, of
+# its roots' operand) cover the operand's own memory. A value passed in registers or by
+# reference to an immutable (`BITS_VALUE`, `BITS_REF`) reaches the reverse pass as it was
+# at the call even when they are set: `enzyme_custom_setup_args` then keeps its bytes on
+# the tape. Only the memory its references lead to can have changed. A boxed argument's
+# own memory, such as an array's elements, is not kept, so its flags count.
+#
+# Memory behind a reference the argument holds may change when a write follows the call
+# (`later_writes_may_reach`). A write of differentiable data alone does not reach memory
+# that a constant argument of the calling function leads to, when its module carries
+# `enzyme_const_args_disjoint`: the caller has checked that no other argument reaches
+# that memory. libEnzyme says per operand whether it points to such memory
+# (`constant_origin`), and what pointers there lead to is reached from the constant
+# argument too. An argument the constant-field proof shows holds only constant data
+# (`constant_arg`: `constant_rule_argument` at its operand, or at its roots operand when
+# it is split in two, such as a `Const` matrix inline in a tuple beside active arrays)
+# holds only `Const` arguments' data and pointers loaded from it, so what it refers to is
+# such memory too, wherever the operand points. A flag cleared that way holds only
+# for such calls, so it marks the derivative as one that needs the check
+# (`record_const_origin_reliance!`).
 function rule_argument_overwritten(
         arg, uncacheable::Vector{UInt8}, split_roots::Bool, writes::SubsequentWrites,
         constant_origin::Union{Nothing, Vector{UInt8}}, constant_arg::Bool, mod::LLVM.Module,
