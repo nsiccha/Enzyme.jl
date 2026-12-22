@@ -18,6 +18,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Enzyme was not affected. Check for `augmented_call_ignored_primals` with
   `Enzyme.has_dogfood_repair`.
 
+- The native build now also carries the weekly merge of upstream libEnzyme
+  (`78e9f214`). Forward over Reverse through `mul!(C, A, B, α, β)` with an active
+  `β` gives the whole Hessian-vector product, where it raised
+  `EnzymeNoDerivativeError`. Reverse of a complex packed matrix-vector product
+  (`spmv`, `ComplexF64`) is differentiated, where it aborted Julia 1.10 and failed
+  to compile on later versions. The reverse pass no longer keeps the shadow of a
+  GC allocation only to free it (EnzymeAD/Enzyme#4104).
+
 - The derivative of `x^y` in `x` is now zero when `y` is a `Float64` or `Float32`
   zero, also at a zero or NaN base. Julia gives `x^0.0 == 1` for every `x`, but the
   rule computed `0 * x^(-1)`, which is `0 * Inf = NaN` at `x = 0`, in Forward and
