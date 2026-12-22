@@ -49,9 +49,8 @@ Whether `f` is the Julia body of a function in `known_ops` (see [`known_math_nam
 """
 function is_known_math_body(f::LLVM.Function)::Bool
     isempty(f.blocks) && return false
-    attr = get(f.function_attributes, "enzyme_math", nothing)
-    attr isa LLVM.StringAttribute || return false
-    return attr.value in known_math_names
+    name = enzyme_math_name(f)
+    return name !== nothing && name in known_math_names
 end
 
 """

@@ -132,12 +132,14 @@ const BLAS_FOR_CASES = (
         end
     end
 
-    # The scale factor itself carries a derivative: the rule refuses rather than
-    # dropping that part of the Hessian.
-    @testset "active beta is refused" begin
+    # The scale factor itself carries a derivative, and the Hessian includes it.
+    # Before libEnzyme 78e9f214 the rule refused rather than dropping that part.
+    @testset "active beta is differentiated" begin
         n = 27
         x = [0.1 + 0.07i for i in 1:n]
         v = [cos(i) for i in 1:n]
-        @test_throws Enzyme.Compiler.EnzymeNoDerivativeError blas_hvp_forward_over_reverse(blas_active_beta, x, v)
+        rof = blas_hvp_reverse_over_forward(blas_active_beta, x, v)
+        @test isapprox(rof, blas_hvp_central(blas_active_beta, x, v); rtol = 1.0e-6, atol = 1.0e-6)
+        @test isapprox(blas_hvp_forward_over_reverse(blas_active_beta, x, v), rof; rtol = 1.0e-10, atol = 1.0e-10)
     end
 end

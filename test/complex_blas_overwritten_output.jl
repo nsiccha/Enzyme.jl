@@ -162,12 +162,10 @@ const CBO_CASES = [
     ("spmv", "ComplexF64", ("PASS", "REFUSED")),
 ]
 
-# Reverse of a complex spmv still fails, in older code of the same rule: on
-# LLVM 15 (Julia 1.10) the process aborts, in the code that caches the packed
-# matrix or in the update of its diagonal, and on later LLVM versions
-# compilation fails with an internal error. It failed the same way before the
-# helper existed.
-const CBO_BROKEN = [("spmv", "ComplexF64")]
+# Cases expected to fail. Reverse of a complex spmv aborted on LLVM 15 (Julia
+# 1.10) and failed to compile on later LLVM versions, in older code of the same
+# rule; since libEnzyme 78e9f214 it is differentiated on all three.
+const CBO_BROKEN = Tuple{String, String}[]
 
 function cbo_run(case, T)
     cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $CBO_CHILD $case $T`

@@ -1,0 +1,3 @@
+summary = "Split reverse mode still computes a floating-point argument that an augmented call takes and its reverse pass never reads, also when the call has no side effect and its result is unused"
+libenzyme_build = "e53a4ed45a6731e60e83a49ec96f53a289a5bcdd"
+tests = ["test/augmented_call_ignored_primals.jl"]

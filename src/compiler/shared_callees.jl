@@ -91,13 +91,12 @@ is only called by derivatives compiled under the same ones.
 function shared_callee_conditions()::String
     io = IOBuffer()
     print(io, retention_conditions(), '|')
-    handle = Libdl.dlopen(API.libEnzyme)
     for option in SHARED_CALLEE_OPTIONS
-        ptr = Libdl.dlsym_e(handle, option)
+        ptr = API.optional_symbol(option)
         print(io, ptr == C_NULL ? -1 : Int(API.EnzymeGetCLBool(ptr)), ',')
     end
     for option in SHARED_CALLEE_INTEGER_OPTIONS
-        ptr = Libdl.dlsym_e(handle, option)
+        ptr = API.optional_symbol(option)
         value = ptr == C_NULL ? -1 : ccall((:EnzymeGetCLInteger, API.libEnzyme), Int64, (Ptr{Cvoid},), ptr)
         print(io, value, ',')
     end

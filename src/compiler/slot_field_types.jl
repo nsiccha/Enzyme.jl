@@ -139,12 +139,7 @@ function slot_field_call!(
     isempty(positions) && return false
     decay_args_readonly(call, callee, positions) || return false
     for i in positions
-        attrs = collect(call.argument_attributes[i])
-        # vararg arguments only have call site attributes
-        if isa(callee, LLVM.Function) && i <= length(callee.parameters)
-            append!(attrs, collect(callee.parameter_attributes[i]))
-        end
-        any(is_nocapture_attr, attrs) || return false
+        any(is_nocapture_attr, call_argument_attributes(call, i)) || return false
     end
     return true
 end

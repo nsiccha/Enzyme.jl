@@ -18,6 +18,40 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   also with runtime activity. Check for `slot_reload_layouts` with
   `Enzyme.has_dogfood_repair`.
 
+- Fix a wrong Reverse gradient, given without an error, when a custom rule's reverse pass
+  reads data of a `Const` mutable struct that the function itself does not read, such as
+  the derivative values of an interpolation table, and a `Duplicated` argument shares that
+  data and is written after the call. The aliasing check before the derivative covered
+  only what the primal code reads, so the rule was told that nothing overwrites the data
+  and reread it after the write. The check now covers everything the rule can reach.
+  Check for `rule_const_reads` with `Enzyme.has_dogfood_repair`.
+
+- Reverse no longer fails when a non-inlined function passes a number to a
+  non-inlined callee whose reverse pass never reads it, such as a value the
+  callee only subtracts. Since `ignored_call_primals` such a number is not
+  taped, but the forward pass still hands it to the callee. Where that call had
+  no side effect and its result was unused, the forward pass dropped the
+  computation of the number all the same: a number from a call with a custom
+  rule failed with "Illegal replace ficticious phi", one from a plain call
+  aborted Julia with "calling with wrong number of arguments". Registered
+  Enzyme was not affected. Check for `augmented_call_ignored_primals` with
+  `Enzyme.has_dogfood_repair`.
+
+- The native build now also carries the weekly merge of upstream libEnzyme
+  (`78e9f214`). Forward over Reverse through `mul!(C, A, B, α, β)` with an active
+  `β` gives the whole Hessian-vector product, where it raised
+  `EnzymeNoDerivativeError`. Reverse of a complex packed matrix-vector product
+  (`spmv`, `ComplexF64`) is differentiated, where it aborted Julia 1.10 and failed
+  to compile on later versions. The reverse pass no longer keeps the shadow of a
+  GC allocation only to free it (EnzymeAD/Enzyme#4104).
+- A direct `llvm.pow` call, and C or C++ `pow` through the Enzyme plugin, now
+  also give a zero derivative in the base for a zero exponent, at a zero or NaN
+  base too. These reach libEnzyme's native `pow` rule instead of the Julia one
+  below, and that rule computed `y * pow(x, y - 1)`, which is `0 * Inf = NaN` at
+  `x = 0`. It now selects zero for a zero exponent, as its integer `powi` rule
+  already did. Check for `native_pow_zero_exponent` with
+  `Enzyme.has_dogfood_repair`.
+
 - Type analysis keeps the float type of a select between a floating-point value
   and a constant that may be anything (`0.0`, `undef`, an all-zero vector), as it
   already did for a phi of the same values. On Julia 1.10, `max(x, 0.0)` and
@@ -85,8 +119,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Reverse. A survival weight such as `(1 - a) .^ lags` with `lags = [0.0, 1.0, ...]`
   therefore gave a NaN gradient at `a = 1`, although its value and the slopes on
   both sides were finite. An integer exponent already gave zero, and `@fastmath`
-  powers call the same rule. A direct `llvm.pow` call still reaches the native
-  libEnzyme rule, which keeps the NaN. Check for `pow_zero_exponent` with
+  powers call the same rule. A direct `llvm.pow` call reaches the native
+  libEnzyme rule instead (above). Check for `pow_zero_exponent` with
   `Enzyme.has_dogfood_repair`.
 
 - On Julia 1.12 and later, combined Reverse can pass a view's existing garbage
