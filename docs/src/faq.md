@@ -290,13 +290,17 @@ end
 f (generic function with 1 method)
 ```
 
-Marking the argument for `tmp` as Const (aka non-differentiable) means that Enzyme believes that all variables loaded from or stored into `tmp` must also be non-differentiable, since all values inside a non-differentiable variable must also by definition be non-differentiable.
+Marking the argument for `tmp` as Const (aka non-differentiable) means that Enzyme believes that all variables loaded from or stored into `tmp` must also be non-differentiable, since all values inside a non-differentiable variable must also by definition be non-differentiable. The derivative of what is stored in `tmp` would be lost, so Enzyme raises an error where it sees that a function uses a `Const` argument this way.
 ```jldoctest storage
-Enzyme.autodiff(Reverse, f, Active(1.2), Const(Vector{Float64}(undef, 1)), Const(1), Const(5))  # Incorrect
+try
+    Enzyme.autodiff(Reverse, f, Active(1.2), Const(Vector{Float64}(undef, 1)), Const(1), Const(5))  # Incorrect
+catch err
+    err isa Enzyme.Compiler.EnzymeRuntimeActivityError
+end
 
 # output
 
-((0.0, nothing, nothing, nothing),)
+true
 ```
 
 Passing in a duplicated (e.g. differentiable) variable for `tmp` now leads to the correct answer.
@@ -334,7 +338,7 @@ Enzyme.autodiff(Reverse, Duplicated(b, Enzyme.make_zero(b)), Active, Active(0.3)
 
 With `Const(b)`, the reused buffer has no derivative storage. When a branch chooses between constant and active storage, or the function puts constant data beside active data in a tuple or an object, Enzyme can raise `EnzymeRuntimeActivityError` for the constant data if it sees a possible write of differentiated values and a read of the same data. The write and read can occur in separate helpers. The error identifies the argument when the compiler can trace it.
 
-This check cannot catch every misuse. If the function always takes the same buffer, as in the `tmp` example above, or if a call hides the write, the derivative can still be wrong. Turning on runtime activity can also silently lose the derivative. Pass the object that owns the buffer as `Duplicated`.
+This check cannot catch every misuse. If a call hides the write, the derivative can still be wrong. Turning on runtime activity can also silently lose the derivative. Pass the object that owns the buffer as `Duplicated`.
 
 ## Reused zero shadows of constant data
 

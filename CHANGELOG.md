@@ -7,6 +7,22 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse no longer return a wrong derivative, without an error, when a `Const`
+  array argument is temporary storage for differentiated values: the function fills the
+  array with values that depend on a differentiated input and reads them back. They now
+  raise `EnzymeRuntimeActivityError`, as for an array in a tuple or an object. Pass such an
+  array as `Duplicated`. Enzyme without this change, registered releases included, returns
+  the wrong derivative.
+  - An array that is only read, only written or added into, read before it is overwritten,
+    or filled with constant data raises no error.
+  - Two kinds of functions are refused although their derivative was right: one that reads
+    and overwrites the elements in the same loop, and one that has a helper fill the array
+    with constant data, if the helper also gets a differentiated argument and the array is
+    read outside of it.
+  - With runtime activity nothing changes.
+
+  Check for `constant_argument_storage` with `Enzyme.has_dogfood_repair`.
+
 - Reverse no longer returns a wrong gradient, without an error, when a `Const` array in a
   plain tuple is temporary storage for differentiated values: a function takes `(A, x)`,
   writes values that depend on `x` into `A` and reads them back. The derivative of what it
@@ -16,8 +32,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   - An array the function only reads raises no error and is not copied for it.
   - A function that reads the data of a `Const` array and then overwrites it is refused too,
     although its gradient was right. On Julia 1.12 it already was.
-  - A `Const` array passed as an argument of its own, without a tuple or an object, can still
-    lose the derivative.
 
   Check for `constant_tuple_storage` with `Enzyme.has_dogfood_repair`.
 
