@@ -214,12 +214,6 @@ function runtime_function_name(name::String)::Union{Nothing, String}
     return nothing
 end
 
-# The name to report for a callee: Julia's runtime functions by their public `jl_` name.
-function reported_callee_name(name::String)::String
-    startswith(name, "ijl_") && return String(SubString(name, 2))
-    return name
-end
-
 # A reference LLVM hands out, as a key.
 reference_key(ref::Ptr)::UInt = reinterpret(UInt, ref)
 
@@ -361,15 +355,15 @@ function classify_callee(call::LLVM.Instruction, name::String)::Tuple{Symbol, St
                     end
                 end
             end
-            return (:dynamic_dispatch, reported_callee_name(name))
+            return (:dynamic_dispatch, public_runtime_name(name))
         elseif startswith(runtime, "box_")
-            return (:box, reported_callee_name(name))
+            return (:box, public_runtime_name(name))
         elseif runtime in GC_ALLOCATION_RUNTIME_FUNCTIONS
-            return (:gc_allocation, reported_callee_name(name))
+            return (:gc_allocation, public_runtime_name(name))
         elseif runtime in NATIVE_ALLOCATION_FUNCTIONS
-            return (:native_allocation, reported_callee_name(name))
+            return (:native_allocation, public_runtime_name(name))
         end
-        return (:runtime_call, reported_callee_name(name))
+        return (:runtime_call, public_runtime_name(name))
     end
     name in NATIVE_ALLOCATION_FUNCTIONS && return (:native_allocation, name)
     # A Reverse cache of Julia references from their pool (repair `tracked_tape_pool`): a new

@@ -21,15 +21,6 @@
 # Julia 1.10. Functions that already had a body, such as the `ejlrt$` stubs of a
 # library Julia resolves at run time, are not candidates and keep their rules.
 
-function enzyme_math_name(f::LLVM.Function)
-    attr = LLVM.API.LLVMGetStringAttributeAtIndex(
-        f, reinterpret(LLVM.API.LLVMAttributeIndex, LLVM.API.LLVMAttributeFunctionIndex),
-        "enzyme_math", length("enzyme_math"),
-    )
-    attr == C_NULL && return nothing
-    return LLVM.StringAttribute(attr).value
-end
-
 # Declarations whose `enzyme_math` routine is not their own name.
 function bitcode_wrapper_candidates(mod::LLVM.Module)
     candidates = LLVM.Function[]

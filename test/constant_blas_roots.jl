@@ -59,15 +59,16 @@ end
 
 # A GC root can also be an actual argument. A write through that argument
 # must still disqualify the field, as must a bundle with unknown semantics.
-function blas_root_use(input, output, bundle)
+# `name` declares the routine, and `attrs` its function attributes.
+function blas_root_use(input, output, bundle; name = "dgemm_64_", attrs = "")
     L = Enzyme.LLVM
     return L.Context() do ctx
         ptr = L.supports_typed_pointers(ctx) ? "double*" : "ptr"
         mod = parse(
             L.Module, """
-            declare void @dgemm_64_($ptr nocapture readonly, $ptr nocapture)
+            declare void @"$name"($ptr nocapture readonly, $ptr nocapture) $attrs
             define void @caller($ptr %a, $ptr %b) {
-                call void @dgemm_64_($ptr %$input, $ptr %$output) [ "$bundle"($ptr %a) ]
+                call void @"$name"($ptr %$input, $ptr %$output) [ "$bundle"($ptr %a) ]
                 ret void
             }
             """
@@ -90,4 +91,15 @@ end
     @test !blas_root_use("a", "a", "jl_roots")
     @test !blas_root_use("b", "b", "unknown")
     @test !blas_root_use("a", "b", "unknown")
+end
+
+# Julia 1.12 and later declare a routine it resolves at run time under a name of the call
+# site, and `enzyme_math` names the routine.
+@testset "a BLAS routine under a name of its call site" begin
+    name = "ejlstr\$dgemm_64_\$libblastrampoline.so.5"
+    attrs = "\"enzyme_math\"=\"dgemm_64_\""
+    @test blas_root_use("a", "b", "jl_roots"; name, attrs)
+    @test !blas_root_use("b", "a", "jl_roots"; name, attrs)
+    @test !blas_root_use("a", "b", "jl_roots"; name)
+    @test !blas_root_use("a", "b", "jl_roots"; attrs = "\"enzyme_math\"=\"enzyme_custom\"")
 end

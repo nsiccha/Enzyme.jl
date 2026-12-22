@@ -71,7 +71,6 @@ function array_write_call!(written::BitSet, call::LLVM.CallInst, summaries, dept
         end
         return true
     end
-    haskey(call.function_attributes, "enzyme_custom") && return false
     outputs = array_writes!(summaries, f, depth + 1)
     outputs === nothing && return false
     for i in outputs
@@ -91,11 +90,8 @@ function array_writes!(summaries, f::LLVM.Function, depth::Int)::Union{Nothing, 
     isempty(f.blocks) && return nothing
     f.linkage in (LLVM.Linkage.Internal, LLVM.Linkage.Private) || return nothing
     LLVM.isvararg(LLVM.function_type(f)) && return nothing
-    attrs = f.function_attributes
-    (
-        haskey(attrs, "enzyme_math") || haskey(attrs, "enzymejl_rule_writes") ||
-            haskey(attrs, "enzyme_custom")
-    ) && return nothing
+    enzyme_math_name(f) === nothing || return nothing
+    haskey(f.function_attributes, "enzymejl_rule_writes") && return nothing
     for i in 1:length(f.parameters)
         any(is_sret_like_attr, collect(f.parameter_attributes[i])) && return nothing
     end
@@ -187,7 +183,7 @@ function expose_array_input!(call::LLVM.CallInst, summaries)
     g isa LLVM.Function && !isempty(g.blocks) || return false
     g.callconv == call.callconv && length(g.parameters) == length(call.arguments) || return false
     for attrs in (g.function_attributes, call.function_attributes)
-        for key in (:noinline, :optnone, "enzyme_custom", "enzyme_math", "enzyme_external_derivative", "enzyme_inactive")
+        for key in (:noinline, :optnone, "enzyme_math", "enzyme_external_derivative", "enzyme_inactive")
             haskey(attrs, key) && return false
         end
     end
@@ -230,7 +226,6 @@ function infer_array_writes!(primalf::LLVM.Function)
         f isa LLVM.Function && !isempty(f.blocks) || continue
         f.callconv == call.callconv && length(f.parameters) == length(call.arguments) || continue
         f.linkage in (LLVM.Linkage.Internal, LLVM.Linkage.Private) || continue
-        read_plan_has_custom_rule(call, f) && continue
         outputs = array_writes!(summaries, f, 1)
         if outputs !== nothing && !isempty(outputs) && !haskey(call.function_attributes, "enzymejl_rule_writes")
             push!(call.function_attributes, LLVM.StringAttribute("enzymejl_rule_writes", join(outputs .- 1, ",")))
