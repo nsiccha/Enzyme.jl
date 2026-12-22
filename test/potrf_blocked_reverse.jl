@@ -117,8 +117,8 @@ pbr_logdet(A) = logdet(cholesky(Symmetric(A, :L)))
 end
 
 # Differentiating the rule itself, in forward mode.
-function pbr_gradient!(dA, uplo, A, W)
-    autodiff_deferred(Reverse, Const(pbr_weighted!), Active, Const(uplo), Duplicated(A, dA), Const(W))
+function pbr_gradient!(dA, f, uplo, A, W)
+    autodiff_deferred(Reverse, Const(f), Active, Const(uplo), Duplicated(A, dA), Const(W))
     return nothing
 end
 
@@ -127,11 +127,70 @@ end
     for n in (2, 16, 20, 37)
         A, W, D = pbr_matrix(rng, T, n, uplo), randn(rng, T, n, n), randn(rng, T, n, n)
         dA, ddA = zero(A), zero(A)
-        autodiff(Forward, pbr_gradient!, Const, Duplicated(dA, ddA), Const(uplo), Duplicated(copy(A), copy(D)), Const(W))
+        autodiff(Forward, pbr_gradient!, Const, Duplicated(dA, ddA), Const(pbr_weighted!), Const(uplo), Duplicated(copy(A), copy(D)), Const(W))
         h = 1.0e-5
         difference = (pbr_gradient(pbr_weighted!, uplo, A + h * D, W) - pbr_gradient(pbr_weighted!, uplo, A - h * D, W)) / 2h
         @test dA ≈ pbr_gradient(pbr_weighted!, uplo, A, W) rtol = 1.0e-12
         @test ddA ≈ difference rtol = 1.0e-5
+    end
+end
+
+# Zero at A when W is what potrf! returns for A, and so is the adjoint of the factor, but not
+# the derivative of that adjoint.
+function pbr_misfit!(uplo, A, W)
+    F, _ = LAPACK.potrf!(uplo, A)
+    s = zero(real(eltype(A)))
+    @inbounds for i in eachindex(F)
+        s += abs2(F[i] - W[i]) / 2
+    end
+    return s
+end
+
+@testset "Forward over Reverse through potrf! at a zero adjoint: $T, $uplo" for T in (Float64, ComplexF64), uplo in ('L', 'U')
+    rng = Xoshiro(8)
+    for n in (1, 3, 20, 70)
+        A, D = pbr_matrix(rng, T, n, uplo), randn(rng, T, n, n)
+        W, _ = LAPACK.potrf!(uplo, copy(A))
+        dA, ddA = zero(A), zero(A)
+        autodiff(Forward, pbr_gradient!, Const, Duplicated(dA, ddA), Const(pbr_misfit!), Const(uplo), Duplicated(copy(A), copy(D)), Const(W))
+        h = 1.0e-5
+        difference = (pbr_gradient(pbr_misfit!, uplo, A + h * D, W) - pbr_gradient(pbr_misfit!, uplo, A - h * D, W)) / 2h
+        @test iszero(dA)
+        @test ddA ≈ difference rtol = 1.0e-5
+    end
+end
+
+# A factorization that fails leaves a pivot that is zero, negative or NaN. A function that then
+# returns something else gives the factor a zero adjoint, which used to come back as NaN.
+function pbr_fallback(uplo, A)
+    F = copy(A)
+    _, info = LAPACK.potrf!(uplo, F)
+    ok = info == 0 && all(i -> real(F[i, i]) > 0, axes(F, 1))
+    return ok ? real(F[end, end]) : 3 * real(A[1, 1])
+end
+
+pbr_fallback_ref!(uplo, A, out) = (out[] = pbr_fallback(uplo, A); nothing)
+
+@testset "Reverse through a failed potrf! whose factor is not used: $T, $uplo" for T in (Float32, Float64, ComplexF64), uplo in ('L', 'U')
+    rng = Xoshiro(9)
+    for n in (1, 2, 5, 20, 70), k in unique((1, cld(n, 2), n)), pivot in (0, -1, NaN)
+        A = pbr_matrix(rng, T, n, uplo)
+        # Without the entries beside it, the pivot is what the diagonal holds.
+        A[k, :] .= 0
+        A[:, k] .= 0
+        A[k, k] = pivot
+        expected = zero(A)
+        expected[1, 1] = 3
+        dA = zero(A)
+        autodiff(Reverse, pbr_fallback, Active, Const(uplo), Duplicated(copy(A), dA))
+        @test dA == expected
+        dAs = (zero(A), zero(A))
+        R = real(T)
+        autodiff(
+            Reverse, pbr_fallback_ref!, Const, Const(uplo), BatchDuplicated(copy(A), dAs),
+            BatchDuplicated(Ref(zero(R)), (Ref(one(R)), Ref(R(-2)))),
+        )
+        @test dAs == (expected, -2 * expected)
     end
 end
 
