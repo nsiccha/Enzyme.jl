@@ -423,6 +423,8 @@ function storage_use(
                     # An address that only gives a byte offset or a comparison (Julia
                     # 1.12's bounds check of a `MemoryRef`) reads nothing.
                     never_pointer_again(user, Set{LLVM.Value}()) || record_access!(use.reads, below(path), user)
+                elseif isa(user, LLVM.InsertValueInst) && aggregate_only_used_in(dead, user)
+                    # Packed for the error of a bounds check, which is not differentiated.
                 elseif isa(user, LLVM.CallInst)
                     call_storage_use!(use, moves, calls, paths, todo, user, cur, path, gutils)
                 else
@@ -1162,6 +1164,34 @@ function constant_storage_misuse(
     end
     seen = Set{LLVM.Argument}((arg,))
     return caller_read(fn, position, stores, summaries, seen, 1)
+end
+
+"""
+    constant_store_misused(gutils, st, data)::Bool
+
+Whether `st`, a store of the constant object `data` into a field that shares the primal
+as its shadow (`CONSTANT_FIELD_STORE`), needs a check (`constant_store_checked`) that
+finds the object used as temporary storage for differentiated values
+(`constant_storage_misuse`).
+
+Julia copies a tuple for every call it is passed to, so a function that hands `n` arrays
+in a tuple to `n` callees stores each array `n` times, and following one array visits all
+these copies. An array that nothing stores into, whatever is active, is never such storage.
+That holds for every store of it in the function and for every derivative of the function,
+so the other stores are marked as needing no check.
+"""
+function constant_store_misused(gutils::GradientUtils, st::LLVM.StoreInst, @nospecialize(data::LLVM.Value))::Bool
+    constant_store_checked(st) || return false
+    fn = st.parent.parent
+    isempty(storage_use(storage_roots(data), fn, nothing, StorageSummaries()).stores) ||
+        return constant_storage_misuse(gutils, data, fn) !== nothing
+    for u in data.uses
+        other = u.user
+        isa(other, LLVM.StoreInst) && other.operands[1] == data && other.parent.parent == fn || continue
+        haskey(other.metadata, CONSTANT_FIELD_STORE) || continue
+        other.metadata[CONSTANT_FIELD_STORE] = MDNode(LLVM.Metadata[])
+    end
+    return false
 end
 
 # Forward can reload a field from the stack copy of a by-value argument

@@ -71,10 +71,8 @@ end
         @test A == A0
         push!(bytes, scf_bytes(dx, dz, d1, d2, f, x, z, A, o1, o2))
     end
-    # No copy of `A`: what a warm call allocates does not depend on its size. Julia 1.12
-    # copies the matrix of a tuple passed by reference also where every call passes a
-    # constant one (Enzyme todo 1gqj8d5).
-    @test bytes[1] == bytes[2] skip = (f === scf_tupled && VERSION >= v"1.11-")
+    # No copy of `A`: what a warm call allocates does not depend on its size.
+    @test bytes[1] == bytes[2]
 end
 
 # The first operand is temporary storage: written with differentiated values, then read by a

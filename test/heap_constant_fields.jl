@@ -111,11 +111,8 @@ end
         @test A == A0
         push!(bytes, hcf_bytes(hcf_product_grad!, dx, dout, x, A, out))
     end
-    # No copy of `A`: what a warm call allocates does not depend on its size. On Julia 1.12
-    # the proof does not follow `A` through all of `mul!`, from a stack tuple either.
-    if VERSION < v"1.11-"
-        @test bytes[1] == bytes[2]
-    end
+    # No copy of `A`: what a warm call allocates does not depend on its size.
+    @test bytes[1] == bytes[2]
 end
 
 # Bytes of a warm call at n = 3, which the same call at n = 400 has to match.

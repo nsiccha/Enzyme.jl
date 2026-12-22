@@ -356,6 +356,16 @@ function is_pointerfree_copy(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Bo
             return true
         end
     end
+    return array_size_copy(call, enzyme_ctx)
+end
+
+"""
+    array_size_copy(call::LLVM.CallInst, enzyme_ctx)::Bool
+
+Whether the `memcpy` or `memmove` `call` copies nothing but bytes of the size of an
+`Array`, which is a field of the array from Julia 1.11 on.
+"""
+function array_size_copy(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Bool
     @static if VERSION >= v"1.11-"
         # BLAS dimension errors copy A.size into a tuple in a LazyString.
         # Both whole objects hold references, but the copied dimensions cannot
