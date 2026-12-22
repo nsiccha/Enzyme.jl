@@ -2758,8 +2758,7 @@ function julia_error(
         # (`mark_constant_fields!`): no derivative is read from or accumulated into
         # its shadow, so the primal serves, as for data that cannot hold derivatives.
         # The use of the data as temporary storage for differentiated values is still
-        # refused where the proof depends on it (`guarded`), as for a heap object, whose
-        # data can be reached through the object as well as directly.
+        # refused: the primal holds no derivative of a value written into it.
         if isa(val, LLVM.StoreInst) && haskey(val.metadata, CONSTANT_FIELD_STORE)
             if !constant_store_misused(gutils, val, data2)
                 return make_batched(new_from_original(gutils, data2), b).ref

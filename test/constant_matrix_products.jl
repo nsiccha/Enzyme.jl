@@ -134,6 +134,10 @@ cmp_alias_vec_view_ref(x, A, out) = cmp_vec_view_ref(Ref((A, x)))
 @noinline cmp_vec_sum_tuple(t::Tuple) = (cmp_fill!(vec(t[1]), t[2]); cmp_sum(t[1], t[2]))
 cmp_alias_vec_sum_tuple(x, A, out) = cmp_vec_sum_tuple((A, x))
 
+# The second array that `vec` returns is only read.
+@noinline cmp_vec_read(t::Tuple) = cmp_sum(vec(t[1]), t[2])
+cmp_vec_tuple_read(x, A, out) = cmp_vec_read((A, x))
+
 # One function that gets constant data from one call and active data from another, in the
 # same position.
 @noinline cmp_pair(out, a, b) = (mul!(out, a, b); sum(abs2, out))
@@ -210,15 +214,41 @@ end
         )
     @test cmp_right_or_refused(f, n, n, n)
 end
-# Written through a stack tuple. Julia 1.10 passes the matrix to BLAS under the routine's own
-# name, which needs no check, and loses the derivative of what is written into the matrix.
+# Written through a stack tuple, which shares the matrix itself as its shadow.
 @testset "Const matrix as temporary storage in a tuple: $f, n = $n" for n in (7, 3), f in (
             cmp_filled_tuple, cmp_inside_tuple, cmp_alias_view, cmp_alias_field, cmp_alias_arg,
         )
-    @test cmp_right_or_refused(f, n, n, n) broken = VERSION < v"1.11-"
+    @test cmp_right_or_refused(f, n, n, n)
 end
-@testset "Const matrix written through vec of a tuple's field" begin
-    @test cmp_right_or_refused(cmp_alias_vec_sum_tuple, 7, 7, 7) broken = VERSION >= v"1.11-"
+# Overwritten with numbers that carry no derivative, then read, and written but never read:
+# neither loses one.
+@noinline cmp_refill(out, t::Tuple) = (fill!(t[1], 1.5); cmp_product(out, t[1], transpose(t[2])))
+cmp_refilled(x, A, out) = cmp_refill(out, (A, x))
+@noinline cmp_only_fill(t::Tuple) = (cmp_fill!(t[1], t[2]); sum(abs2, t[2]))
+cmp_only_filled(x, A, out) = cmp_only_fill((A, x))
+@testset "Const matrix overwritten in a tuple without losing a derivative: $f" for f in (
+        cmp_refilled, cmp_only_filled,
+    )
+    @test cmp_right(f, 7, 7, 7)
+end
+# Julia copies the tuple for every call it is passed to. Whether one of the calls writes into
+# the matrix is decided for all copies together.
+@noinline cmp_often_read(t::Tuple) = cmp_sum(t[1], t[2])
+@noinline cmp_often_filled(t::Tuple) = (cmp_fill!(t[1], t[2]); cmp_sum(t[1], t[2]))
+cmp_passed_often(x, A, out) = (t = (A, x); cmp_often_read(t) + cmp_read_tuple(out, t) + cmp_often_read(t))
+cmp_filled_between(x, A, out) = (t = (A, x); cmp_often_read(t) + cmp_often_filled(t) + cmp_often_read(t))
+@testset "Const matrix in a tuple that several calls get" begin
+    @test cmp_right(cmp_passed_often, 13, 7, 5)
+    @test cmp_bytes(cmp_passed_often, 13, 7, 5) == cmp_bytes(cmp_passed_often, 103, 7, 5)
+    @test cmp_right_or_refused(cmp_filled_between, 7, 7, 7)
+end
+@testset "Const matrix beside vec of a tuple's field" begin
+    @test cmp_right(cmp_alias_vec_sum_tuple, 7, 7, 7)
+    @test cmp_right(cmp_vec_tuple_read, 13, 7, 5)
+    # One zero-filled copy, no more: from Julia 1.11 on the rule of `reshape` gives its result
+    # one, and before that the matrix goes into a runtime call without a rule.
+    added = cmp_bytes(cmp_vec_tuple_read, 103, 7, 5) - cmp_bytes(cmp_vec_tuple_read, 13, 7, 5)
+    @test added < 1.5 * sizeof(zeros(103 - 13, 7))
 end
 
 @testset "Constant data from one call and active data from another: $f, n = $n" for n in (7, 3, 2), f in (
@@ -287,12 +317,40 @@ end
 @noinline cmp_rule_written(h) = (cmp_rule_fill!(h[][1], h[][2]); cmp_sum(cmp_elements(h[][1]), h[][2]))
 cmp_rule_array(x, A, out) = cmp_rule_written(Ref((A, x)))
 cmp_rule_record(x, A, out) = cmp_rule_written(Ref((CMPRecord(A, 1), x)))
+@noinline cmp_rule_written_tuple(t::Tuple) = (cmp_rule_fill!(t[1], t[2]); cmp_sum(cmp_elements(t[1]), t[2]))
+cmp_rule_tuple(x, A, out) = cmp_rule_written_tuple((A, x))
 @noinline cmp_rule_read(h) = cmp_rule_dot(h[][1], h[][2])
 cmp_rule_read_array(x, A, out) = cmp_rule_read(Ref((A, x)))
 cmp_rule_read_record(x, A, out) = cmp_rule_read(Ref((CMPRecord(A, 1), x)))
 
-@testset "Const matrix that a custom rule writes: $f" for f in (cmp_rule_array, cmp_rule_record)
+@testset "Const matrix that a custom rule writes: $f" for f in (cmp_rule_array, cmp_rule_record, cmp_rule_tuple)
     @test cmp_right_or_refused(f, 7, 7, 7)
+end
+# A custom rule whose result holds the matrix, with a zero shadow for constant data.
+mutable struct CMPHolder{M}
+    a::M
+end
+@noinline cmp_rule_hold(w) = CMPHolder(cmp_elements(w))
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfigWidth{1}, f::Const{typeof(cmp_rule_hold)}, ::Type{RT}, w::Annotation,
+    ) where {RT}
+    held = f.val(w.val)
+    shadow = EnzymeRules.needs_shadow(config) ? (w isa Const ? Enzyme.make_zero(held) : f.val(w.dval)) : nothing
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? held : nothing, shadow, nothing)
+end
+EnzymeRules.reverse(
+    ::EnzymeRules.RevConfigWidth{1}, ::Const{typeof(cmp_rule_hold)}, dret, tape, w::Annotation,
+) = (nothing,)
+@noinline cmp_held_write(r::CMPRecord, x) = (cmp_fill!(cmp_rule_hold(r).a, x); cmp_sum(r.a, x))
+@noinline cmp_held_tuple(t::Tuple) = cmp_held_write(CMPRecord(t[1], 1), t[2])
+cmp_rule_held(x, A, out) = cmp_held_tuple((A, x))
+@noinline cmp_held_read(r::CMPRecord, x) = cmp_sum(cmp_rule_hold(r).a, x)
+@noinline cmp_held_read_tuple(t::Tuple) = cmp_held_read(CMPRecord(t[1], 1), t[2])
+cmp_rule_held_read(x, A, out) = cmp_held_read_tuple((A, x))
+
+@testset "Const matrix in the result of a custom rule" begin
+    @test cmp_right_or_refused(cmp_rule_held, 7, 7, 7)
+    @test cmp_right(cmp_rule_held_read, 7, 7, 7)
 end
 @testset "Const matrix that a custom rule only reads" begin
     for f in (cmp_rule_read_array, cmp_rule_read_record)

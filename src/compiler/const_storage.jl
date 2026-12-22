@@ -238,13 +238,20 @@ function blas_operands(call::LLVM.CallInst, fn::LLVM.Function, positions::Vector
     return BlasOperands(reads, writes)
 end
 
-# Whether an operand of `call` other than those at `positions` is active, so that
+# Whether `val` may depend on a differentiated input. A summary has no activity analysis:
+# there everything may but a number written in the code. A literal address may lead to
+# anything.
+may_be_active(gutils::GradientUtils, @nospecialize(val::LLVM.Value))::Bool = !is_constant_value(gutils, val)
+may_be_active(::Nothing, @nospecialize(val::LLVM.Value))::Bool =
+    !isa(val, LLVM.Constant) || isa(val.value_type, LLVM.PointerType)
+
+# Whether an operand of `call` other than those at `positions` may be active, so that
 # what the callee computes from its other operands and stores may depend on a
 # differentiated input.
-function has_other_active_operand(gutils::GradientUtils, call::LLVM.CallInst, positions::Vector{Int})::Bool
+function has_other_active_operand(gutils::Union{Nothing, GradientUtils}, call::LLVM.CallInst, positions::Vector{Int})::Bool
     for (i, op) in enumerate(call.arguments)
         i in positions && continue
-        is_constant_value(gutils, op) || return true
+        may_be_active(gutils, op) && return true
     end
     return false
 end
@@ -262,8 +269,9 @@ every root at the object itself; the second takes where each root points, and
 with the byte offset of one such pointer and where it points.
 
 - A store of floating-point data is recorded in `stores`, and so is a `memcpy`
-  or `memmove` into the object. With `gutils`, the activity analysis of `fn`,
-  only a stored value or a copied source that may be active counts.
+  or `memmove` into the object. Only a stored value or a copied source that may be
+  active counts, by the activity analysis of `fn` in `gutils` or, in a summary, by
+  not being a number written in the code (`may_be_active`).
 - A load of floating-point data is recorded in `reads`. So is every use this
   walk cannot follow, since the code behind it may read what the pointer reaches:
   a copy out of the object, a call into code without a body, a pointer that is
@@ -272,7 +280,7 @@ with the byte offset of one such pointer and where it points.
   are certain are recorded in `loads` too.
 - A callee with a body is summarized once per parameter that points into the
   object (`summaries`), without activity: its stores count when the call has
-  another operand that is active. What it stores then need not depend on that
+  another operand that may be active. What it stores then need not depend on that
   operand, so this may count a store of constant data.
 - A pointer stored into a stack slot is followed through the slot
   (`follow_slots!`): a load of it gives it back, and a callee that receives the
@@ -411,8 +419,7 @@ function storage_use(
                         end
                         # Decided once every pointer is known (`stored_back`).
                         push!(stored_pointers, (path, user))
-                    elseif holds_float(stored.value_type) &&
-                            (gutils === nothing || !is_constant_value(gutils, stored))
+                    elseif holds_float(stored.value_type) && may_be_active(gutils, stored)
                         record_access!(use.stores, path, user)
                     end
                 elseif isa(user, LLVM.RetInst)
@@ -687,7 +694,7 @@ function body_call_use!(
     for (i, _) in direct
         push!(positions, i)
     end
-    active = gutils === nothing || has_other_active_operand(gutils, call, positions)
+    active = has_other_active_operand(gutils, call, positions)
     changed = false
     if isempty(held)
         for (i, path) in direct
@@ -933,8 +940,7 @@ function call_storage_use!(
     )::Nothing
     nm = called_function_name(user)
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
-        if user.operands[1] == cur &&
-                (gutils === nothing || !is_constant_value(gutils, user.operands[2]))
+        if user.operands[1] == cur && may_be_active(gutils, user.operands[2])
             record_access!(use.stores, whole_block(path), user)
         end
         if user.operands[2] == cur
@@ -986,7 +992,7 @@ function call_storage_use!(
         record_access!(use.reads, whole_block(path), user)
         record_access!(use.loads, whole_block(path), user)
     end
-    blas.writes && (gutils === nothing || has_other_active_operand(gutils, user, positions)) &&
+    blas.writes && has_other_active_operand(gutils, user, positions) &&
         record_access!(use.stores, whole_block(path), user)
     return nothing
 end

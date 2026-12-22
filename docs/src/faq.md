@@ -332,7 +332,7 @@ b(0.3, x)
 Enzyme.autodiff(Reverse, Duplicated(b, Enzyme.make_zero(b)), Active, Active(0.3), Const(x))
 ```
 
-With `Const(b)`, the reused buffer has no derivative storage. When a branch chooses between constant and active storage, Enzyme can raise `EnzymeRuntimeActivityError` on the constant branch if it sees a possible write of differentiated values and a read of the same data. The write and read can occur in separate helpers. The error identifies the argument when the compiler can trace it.
+With `Const(b)`, the reused buffer has no derivative storage. When a branch chooses between constant and active storage, or the function puts constant data beside active data in a tuple or an object, Enzyme can raise `EnzymeRuntimeActivityError` for the constant data if it sees a possible write of differentiated values and a read of the same data. The write and read can occur in separate helpers. The error identifies the argument when the compiler can trace it.
 
 This check cannot catch every misuse. If the function always takes the same buffer, as in the `tmp` example above, or if a call hides the write, the derivative can still be wrong. Turning on runtime activity can also silently lose the derivative. Pass the object that owns the buffer as `Duplicated`.
 
