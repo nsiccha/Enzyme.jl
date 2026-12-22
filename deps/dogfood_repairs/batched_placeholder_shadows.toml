@@ -1,0 +1,2 @@
+summary = "Batched Reverse no longer aborts Julia while compiling when a pass does not use the shadow of an allocation and then compiles a custom rule, such as the reshape rule behind collect(map(vec, (a, c))) on Julia 1.13"
+tests = ["test/const_reshape.jl"]

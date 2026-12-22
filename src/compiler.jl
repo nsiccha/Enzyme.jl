@@ -2796,7 +2796,11 @@ function julia_undef_value_for_type(
     end
     if isa(ty, LLVM.ArrayType)
         st = LLVM.Value(julia_undef_value_for_type(mod, ty.element_type.ref, forceZero))
-        return ConstantArray(ty.element_type, [st for i in 1:ty.length]).ref
+        val = ConstantArray(ty.element_type, [st for i in 1:ty.length])
+        # libEnzyme can hold this as the batched shadow of an allocation that a pass does
+        # not use, while it compiles a custom rule.
+        keep_constant_shadow(val)
+        return val.ref
     end
     if isa(ty, LLVM.StructType)
         vals = LLVM.Constant[]
