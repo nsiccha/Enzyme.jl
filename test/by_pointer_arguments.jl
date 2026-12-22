@@ -64,6 +64,35 @@ mutable struct ByPtrHolder{C}
     c::C
 end
 
+# References of several types between numbers, also in an array of pairs. Each has a weight of its
+# own in `byptr_weighted`, so that no two can be taken for each other.
+struct ByPtrFields
+    a::Vector{Float64}
+    s::Float64
+    pairs::NTuple{3, Tuple{Vector{Float64}, Float64}}
+    unused::NTuple{20, Float64}
+    m::Matrix{Float64}
+end
+byptr_fields(k) = ByPtrFields(
+    [k], 2k, ntuple(i -> ([k * (i + 1)], 10.0 * k * i), 3), ntuple(Float64, 20), fill(100k, 1, 1)
+)
+byptr_weighted(c::ByPtrFields) =
+    c.a[1] + 3 * c.s + 5 * c.pairs[1][1][1] + 7 * c.pairs[1][2] + 11 * c.pairs[2][1][1] +
+    13 * c.pairs[2][2] + 17 * c.pairs[3][1][1] + 19 * c.pairs[3][2] + 23 * c.m[1]
+byptr_weighted_cube(c, x) = byptr_weighted(c) * x^3
+byptr_two_records(c, x, d) = byptr_weighted(c) * x + 1000 * byptr_weighted(d) * x * x
+
+# `R` references and `P` numbers. The derivative reads each reference after a call that may
+# collect garbage, so something has to keep all of them alive until then.
+struct ByPtrMany{R, P}
+    refs::NTuple{R, Vector{Float64}}
+    numbers::NTuple{P, Float64}
+end
+byptr_many(::Val{R}, ::Val{P}) where {R, P} =
+    ByPtrMany{R, P}(ntuple(i -> fill(Float64(i), 8), Val(R)), ntuple(Float64, Val(P)))
+@inline byptr_sum(::Tuple{}) = 0.0
+@inline byptr_sum(t::Tuple) = first(t)[1] + 100 * first(t)[end] + byptr_sum(Base.tail(t))
+
 # Reads `c` after overwriting the memory the caller took it from.
 function byptr_overwrites(c, h, x)
     y = c.scale * x
@@ -80,6 +109,27 @@ function byptr_collects(c, x)
     junk = [fill(-1.0, 2) for _ in 1:100]
     return y * c.nested[1][2] * c.weights[2] + 0.0 * junk[1][1]
 end
+
+function byptr_collects_many(c, x)
+    byptr_gc()
+    junk = [fill(-1.0, 8) for _ in 1:300]
+    return x * byptr_sum(c.refs) * c.numbers[2] + 0.0 * junk[1][1]
+end
+# When the derivative runs, its arguments are all that is left of the record that `h` held.
+@noinline function byptr_taken(h, blank, x)
+    c = h.c
+    h.c = blank
+    return autodiff(Reverse, byptr_collects_many, Active, Const(c), Active(x))[1][2]
+end
+@noinline byptr_refill!(h::ByPtrHolder{ByPtrMany{R, P}}) where {R, P} =
+    (h.c = byptr_many(Val(R), Val(P)); nothing)
+
+@noinline byptr_touch(v, x) = @inbounds v[1] * x
+@inline byptr_touch_all(::Tuple{}, x) = 0.0
+@inline byptr_touch_all(t::Tuple, x) = byptr_touch(first(t), x) + byptr_touch_all(Base.tail(t), x)
+byptr_touches(c, x) = byptr_touch_all(c.refs, x) * c.numbers[end]
+@noinline byptr_touches_gradient(c::C, x) where {C} =
+    autodiff(Reverse, byptr_touches, Active, Const(c), Active(x))[1][2]
 
 byptr_dot(c, d) = c.scale * d.scale + c.table[2] * d.table[2]
 
@@ -111,8 +161,17 @@ function byptr_prepared(thunks, c, x)
     tape, _, _ = thunks[1](Const(byptr_cube), c, Active(x))
     return thunks[2](Const(byptr_cube), c, Active(x), 1.0, tape)[1]
 end
+const BYPTR_WEIGHTED = byptr_weighted(byptr_fields(1.0))
 byptr_prepared_plain(x) = byptr_prepared(BYPTR_CONST_PLAIN, Const(BYPTR_PLAIN), x)[2]
 byptr_prepared_refs(x) = byptr_prepared(BYPTR_CONST_REFS, Const(BYPTR_REFS), x)[2]
+const BYPTR_CONST_FIELDS =
+    autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(byptr_weighted_cube)}, Active, Const{ByPtrFields}, Active{Float64})
+# The arrays that the record refers to depend on `x`: 3 * weighted(1) * x^3.
+function byptr_prepared_fields(x)
+    c = Const(byptr_fields(x))
+    tape, _, _ = BYPTR_CONST_FIELDS[1](Const(byptr_weighted_cube), c, Active(x))
+    return BYPTR_CONST_FIELDS[2](Const(byptr_weighted_cube), c, Active(x), 1.0, tape)[1][2]
+end
 function byptr_prepared_active(x)
     dc, dx = byptr_prepared(BYPTR_ACTIVE, Active(byptr_plain(x)), x)
     return dc.scale + dx
@@ -127,6 +186,12 @@ byptr_prepared_forward(x) =
     @test takes(ByPtrRefs) == Compiler.STORES_REFERENCES
     @test takes(NTuple{Compiler.BY_POINTER_MIN_SIZE ÷ 8, Float64})
     @test !takes(NTuple{Compiler.BY_POINTER_MIN_SIZE ÷ 8 - 1, Float64})
+    # The references a record holds are passed by value in either case, so only the rest counts.
+    @test !takes(NTuple{31, Vector{Float64}})
+    words = Compiler.BY_POINTER_MIN_SIZE ÷ 8
+    @test !takes(ByPtrMany{31, words - 1})
+    @test takes(ByPtrMany{31, words}) == Compiler.STORES_REFERENCES
+    @test takes(ByPtrFields) == Compiler.STORES_REFERENCES
     # Passed as a reference already, or without a layout.
     for T in (ByPtrUnset, Vector{Float64}, Base.RefValue{ByPtrPlain}, Any, Float64, Tuple{Vararg{Float64}}, Union{Int, ByPtrPlain})
         @test !takes(T)
@@ -196,10 +261,11 @@ end
 @testset "an outer derivative of a prepared one" begin
     @test BYPTR_CONST_PLAIN[1] isa Compiler.AugmentedForwardThunk{Compiler.ByPointerEntry}
     @test BYPTR_FORWARD isa Compiler.ForwardModeThunk{Compiler.ByPointerEntry}
-    # The first two are 4.5x^2; the others, where the record's scale is x, are x^3 + 3x^3.
+    # The first two are 4.5x^2; the next two, where the record's scale is x, are x^3 + 3x^3.
     @testset "$f" for (f, y, dy) in (
             (byptr_prepared_plain, 18.0, 18.0), (byptr_prepared_refs, 18.0, 18.0),
             (byptr_prepared_active, 32.0, 48.0), (byptr_prepared_forward, 32.0, 48.0),
+            (byptr_prepared_fields, 24 * BYPTR_WEIGHTED, 36 * BYPTR_WEIGHTED),
         )
         @test f(2.0) == y
         @test autodiff(Reverse, f, Active, Active(2.0))[1][1] == dy
@@ -252,12 +318,65 @@ end
     @test byptr_held(h) == 4800.0
 end
 
+@testset "each reference goes to its own field" begin
+    k = BYPTR_WEIGHTED
+    a, b, c = byptr_fields(1.0), byptr_fields(2.0), byptr_fields(3.0)
+    @test autodiff(Reverse, byptr_weighted_cube, Active, Const(a), Active(2.0))[1][2] ≈ 12k
+    @test autodiff(Reverse, byptr_two_records, Active, Const(a), Active(2.0), Const(b))[1][2] ≈ 8001k
+    # The shadow holds references of its own, and a batch of shadows several sets of them.
+    @test autodiff(Forward, byptr_weighted_cube, Duplicated(a, c), Const(2.0))[1] ≈ 24k
+    @test collect(values(autodiff(Forward, byptr_weighted_cube, BatchDuplicated(a, (b, c)), Const(2.0))[1])) ≈ [16k, 24k]
+    da = Enzyme.make_zero(a)
+    autodiff(Reverse, byptr_weighted, Active, Duplicated(ByPtrHolder(a).c, da)) # numbers have no shadow to go to
+    @test (da.a, da.pairs[1][1], da.pairs[2][1], da.pairs[3][1], da.m) == ([1.0], [5.0], [11.0], [17.0], fill(23.0, 1, 1))
+end
+
 @testset "references stay alive" begin
     for i in 1:20
         # y = 1 * x * 3 * 2
         g = autodiff(Reverse, byptr_collects, Active, Const(byptr_refs()), Active(Float64(i)))
         @test g[1][2] == 6.0
     end
+    @testset "$R references" for R in (6, 31)
+        blank = ByPtrMany{R, 24}(ntuple(Returns(zeros(8)), Val(R)), ntuple(Float64, Val(24)))
+        h = ByPtrHolder(blank)
+        for i in 1:20
+            byptr_refill!(h)
+            @test byptr_taken(h, blank, Float64(i)) == 2 * 101 * sum(1:R)
+        end
+    end
+end
+
+# The size of the largest GC frame in `ir`, in slots: what a call stores to keep references alive.
+byptr_frame(ir) = maximum(m -> parse(Int, m[1]), eachmatch(r"%\S*gcframe\S* = alloca \[(\d+) x", ir); init = 0)
+function byptr_derivative_ir(f, args...)
+    path, io = mktemp()
+    try
+        redirect_stderr(io) do
+            Compiler.DumpPostOpt[] = true
+            try
+                Base.invokelatest(f, args...)
+            finally
+                Compiler.DumpPostOpt[] = false
+            end
+        end
+        close(io)
+        return read(path, String)
+    finally
+        rm(path; force = true)
+    end
+end
+
+@testset "references are not rooted again" begin
+    # 31 references that the caller of `byptr_touches_gradient` keeps alive. Loaded from the slot,
+    # they had 31 more slots in the frame of the derivative, and 31 in that of its caller.
+    c = byptr_many(Val(31), Val(24))
+    ir = byptr_derivative_ir(byptr_touches_gradient, c, 2.0)
+    @test occursin("byptr_touch", ir)
+    @test byptr_frame(ir) < 31
+    @test byptr_touches_gradient(c, 2.0) == sum(1:31) * 24.0
+    caller = sprint(io -> code_llvm(io, byptr_touches_gradient, Tuple{typeof(c), Float64}; debuginfo = :none))
+    @test byptr_frame(caller) < 31
 end
 
 @testset "cost of a call" begin

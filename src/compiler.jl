@@ -4694,7 +4694,7 @@ function create_abi_wrapper(
     builder = LLVM.IRBuilder()
     entry = BasicBlock(llvm_f, "entry")
     position!(builder, LLVM.at_end(entry))
-    load_by_pointer_arguments!(builder, params, by_pointer, returnRoots ? 2 : 0)
+    load_by_pointer_arguments!(builder, dl, params, by_pointer, returnRoots ? 2 : 0)
 
     realparms = LLVM.Value[]
     i = 1
@@ -9296,6 +9296,7 @@ const DumpLLVMCall = Ref(false)
             else
                 lfn = popfirst!(callparams)
             end
+            pass_references!(builder, callparams, slots)
 
             if returnRoots
                 tracked = CountTrackedPointers(jltype)
