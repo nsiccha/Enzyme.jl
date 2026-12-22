@@ -1,0 +1,2 @@
+summary = "An array reloaded from a stack slot, such as a cache a vararg method takes from its argument tuple at a run-time index, keeps its element type, so integers stored into it, which may be the bits of floats, are not taken for pointers: no `Cannot deduce type of store ... assumed {[-1]:Pointer}`, no EnzymeNoDerivativeError and no primal values in the shadow"
+tests = ["test/slot_reload_layouts.jl"]

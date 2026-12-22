@@ -209,16 +209,13 @@ end
     blas_operands(call, fn, positions)::Union{Nothing, BlasOperands}
 
 How `fn`, a function without a body, uses its operands at `positions`, if it is a
-BLAS or LAPACK routine libEnzyme knows (`nothing` otherwise). libEnzyme marks the
-pointer parameters that such a routine only reads as `readonly`, which leaves its
-outputs unmarked; a declaration that marks no parameter says nothing about any of
-them. Julia 1.12 and later declare a library routine that Julia resolves at run time
-under a name of the call site (`ejlstr\$dgemv_64_\$libblastrampoline.so.5`), and its
-`enzyme_math` attribute names the routine.
+BLAS or LAPACK routine libEnzyme knows (`known_blas_routine`; `nothing` otherwise).
+libEnzyme marks the pointer parameters that such a routine only reads as `readonly`,
+which leaves its outputs unmarked; a declaration that marks no parameter says nothing
+about any of them.
 """
 function blas_operands(call::LLVM.CallInst, fn::LLVM.Function, positions::Vector{Int})::Union{Nothing, BlasOperands}
-    routine = enzyme_math_name(fn)
-    API.supports_blas_library_call(routine === nothing ? LLVM.name(fn) : routine) === true || return nothing
+    known_blas_routine(fn) || return nothing
     nparms = length(fn.parameters)
     last(positions) <= nparms || return nothing
     marked = false

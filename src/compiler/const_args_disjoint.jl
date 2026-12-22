@@ -1747,7 +1747,7 @@ function call_only_reads(
     if intr == LLVM.Intrinsic("llvm.memcpy").id || intr == LLVM.Intrinsic("llvm.memmove").id
         args = call.arguments
         if args[2] == v && args[1] != v && args[3] != v &&
-                walk.enzyme_ctx !== nothing && read_plan_pointerfree_copy(call, walk.enzyme_ctx)
+                walk.enzyme_ctx !== nothing && is_pointerfree_copy(call, walk.enzyme_ctx)
             return true
         end
         return false
@@ -1938,7 +1938,7 @@ function slot_call_loads!(
         return args[1] == ptr && args[2] != ptr && args[3] != ptr
     end
     ends_primal(call, walk) && return true
-    stop_on_custom && read_plan_has_custom_rule(call, callee) && return false
+    stop_on_custom && custom_rule_callee(callee) && return false
     (isempty(callee.blocks) || LLVM.isvararg(LLVM.function_type(callee))) && return false
     # The callee reads the slot through the parameter that receives it, `offset` bytes in.
     params = callee.parameters
@@ -2112,80 +2112,6 @@ function read_plan_aggregate_offset(dl::LLVM.DataLayout, @nospecialize(ty::LLVM.
         end
     end
     return off, ty
-end
-
-function read_plan_has_custom_rule(fn::LLVM.Function)::Bool
-    for attr in collect(LLVM.function_attributes(fn))
-        attr isa LLVM.StringAttribute && LLVM.kind(attr) == "enzyme_custom" && return true
-    end
-    return false
-end
-
-function read_plan_has_custom_rule(call::LLVM.CallInst, callee::LLVM.Function)::Bool
-    read_plan_has_custom_rule(callee) && return true
-    for attr in collect(LLVM.function_attributes(call))
-        attr isa LLVM.StringAttribute && LLVM.kind(attr) == "enzyme_custom" && return true
-    end
-    return false
-end
-
-# Stronger than `is_pointerfree_copy`: also rejects raw `Ptr` / opaque primitives (`holds_refs`),
-# because `Base.datatype_pointerfree(Ptr{Float64})` is true.
-function read_plan_pointerfree_copy(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Bool
-    for ptr in (call.operands[1], call.operands[2])
-        base, _ = get_base_and_offset(ptr)
-        legal, jTy, byref = abs_typeof(base, enzyme_ctx)
-        legal || continue
-        if byref == GPUCompiler.BITS_VALUE && jTy <: Ptr
-            jTy = eltype(jTy)
-        end
-        if isa(jTy, DataType) && Base.isconcretetype(jTy) && Base.datatype_pointerfree(jTy) && !holds_refs(jTy)
-            return true
-        end
-    end
-    @static if VERSION >= v"1.11-"
-        count = call.operands[3]
-        count isa LLVM.ConstantInt || return false
-        base, offset = get_base_and_offset(call.operands[2])
-        known, T, byref = abs_typeof(base, enzyme_ctx)
-        known && byref == GPUCompiler.MUT_REF && isconcretetype(T) && T <: Array || return false
-        first = Int(fieldoffset(T, Base.fieldindex(T, :size)))
-        size = sizeof(fieldtype(T, :size))
-        bytes = convert(Int, count)
-        return first <= offset && 0 <= bytes <= size && offset - first <= size - bytes
-    end
-    return false
-end
-
-function read_plan_pointerfree_runtime_copy(call::LLVM.CallInst, @nospecialize(val::LLVM.Value), enzyme_ctx::EnzymeContext)::Bool
-    fn = call.called_operand
-    isa(fn, LLVM.Function) || return false
-    nm = fn.name
-    startswith(nm, "ijl_") && (nm = nm[2:end])
-    if nm == "jl_array_copy"
-        legal, jTy, _ = abs_typeof(call, enzyme_ctx)
-        (legal && isa(jTy, DataType) && jTy <: Array) || return false
-    elseif nm == "jl_genericmemory_copyto"
-        ops = call.arguments
-        length(ops) == 5 || return false
-        (val == ops[1] || val == ops[2]) && return false
-        (val == ops[3] || val == ops[4]) || return false
-        legal, jTy, _ = abs_typeof(ops[3], enzyme_ctx)
-        @static if VERSION >= v"1.11-"
-            (legal && isa(jTy, DataType) && jTy <: GenericMemory) || return false
-        else
-            return false
-        end
-    else
-        return false
-    end
-    E = eltype(jTy)
-    if isbitstype(E)
-        return !holds_refs(E)
-    elseif Base.isbitsunion(E)
-        return !isbitsunion_holds_refs(E)
-    end
-    return false
 end
 
 function read_plan_merge_node!(p::ReadPlanner, a::BuildReadNode, b::BuildReadNode, depth::Int)
@@ -2409,7 +2335,7 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
         args[3] == v && return read_plan_give_up!(n)
         args[2] == v || (n.used = true; return nothing)
         n.used = true
-        if p.walk.enzyme_ctx !== nothing && read_plan_pointerfree_copy(call, p.walk.enzyme_ctx)
+        if p.walk.enzyme_ctx !== nothing && is_pointerfree_copy(call, p.walk.enzyme_ctx)
             return nothing
         end
         base, field = constant_field_pointer(args[1])
@@ -2453,7 +2379,7 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
         return nothing
     end
     ends_primal(call, p.walk) && return nothing
-    if p.walk.enzyme_ctx !== nothing && read_plan_pointerfree_runtime_copy(call, v, p.walk.enzyme_ctx)
+    if p.walk.enzyme_ctx !== nothing && is_pointerfree_runtime_copy(call, v, p.walk.enzyme_ctx)
         n.used = true
         return nothing
     end
@@ -2461,9 +2387,9 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
         n.used = true
         return read_plan_follow!(p, call, n, off, depth)
     end
-    # A custom rule (or an `enzyme_inactive` call without a body) may read anything reachable
-    # from its `Const` argument, including in its reverse pass or when recomputed.
-    read_plan_has_custom_rule(call, callee) && return read_plan_give_up!(n)
+    # A custom rule may read anything reachable from its `Const` argument, in its reverse pass
+    # too, whatever the primal code of `callee` reads (`custom_rule_callee`).
+    custom_rule_callee(callee) && return read_plan_give_up!(n)
     if isempty(LLVM.blocks(callee)) || LLVM.isvararg(LLVM.function_type(callee))
         return read_plan_give_up!(n)
     end

@@ -44,6 +44,54 @@ Base.@assume_effects :removable :foldable :nothrow is_nounwind(f::LLVM.Function)
     haskey(f.function_attributes, :nounwind)
 
 """
+    enzyme_math_name(f::LLVM.Function)::Union{Nothing, String}
+
+The name under which Enzyme handles the calls of `f` itself, instead of differentiating
+its body, or `nothing` for a function it differentiates: the value of the `enzyme_math`
+attribute (`handleCustom`), such as a BLAS routine, a known function or `"enzyme_custom"`
+for a custom rule (`custom_rule_callee`). No other attribute carries this.
+"""
+function enzyme_math_name(f::LLVM.Function)::Union{Nothing, String}
+    attr = LLVM.API.LLVMGetStringAttributeAtIndex(
+        f, reinterpret(LLVM.API.LLVMAttributeIndex, LLVM.API.LLVMAttributeFunctionIndex),
+        "enzyme_math", length("enzyme_math"),
+    )
+    attr == C_NULL && return nothing
+    return LLVM.StringAttribute(attr).value
+end
+
+"""
+    custom_rule_callee(f::LLVM.Value)::Bool
+
+Whether `f` is a function whose derivative is a custom rule (`EnzymeRules`). Its body is
+the primal alone: the rule may also read anything its arguments lead to, in either pass.
+"""
+custom_rule_callee(@nospecialize(f::LLVM.Value))::Bool =
+    isa(f, LLVM.Function) && enzyme_math_name(f) == "enzyme_custom"
+
+"""
+    known_blas_routine(f::LLVM.Function)::Bool
+
+Whether `f` is a BLAS or LAPACK routine libEnzyme handles itself
+(`API.supports_blas_library_call`). Julia 1.12 and later declare a library routine that
+Julia resolves at run time under a name of the call site
+(`ejlstr\$dgemv_64_\$libblastrampoline.so.5`), and `enzyme_math_name` names the routine.
+"""
+known_blas_routine(f::LLVM.Function)::Bool =
+    API.supports_blas_library_call(something(enzyme_math_name(f), f.name)) === true
+
+# The attributes of argument `i` of `call`, those of the callee's parameter included. A vararg
+# argument has no parameter, only the call's own attributes.
+function call_argument_attributes(call::LLVM.CallInst, i::Int)::Vector{LLVM.Attribute}
+    attrs = collect(call.argument_attributes[i])
+    callee = call.called_operand
+    if isa(callee, LLVM.Function) && i <= length(callee.parameters)
+        append!(attrs, collect(callee.parameter_attributes[i]))
+    end
+    return attrs
+end
+
+"""
     clear_nounwind!(f::LLVM.Function)
 
 Remove `nounwind` from `f`, from every call of `f`, and from each calling
@@ -232,6 +280,11 @@ function is_fresh_object(@nospecialize(val::LLVM.Value))::Bool
     return isa(fn, LLVM.Function) && fn.name == "julia.gc_alloc_obj"
 end
 
+# The public `jl_` name of a function of Julia's runtime, which libjulia-internal exports as
+# `ijl_`. Any other name is returned as it is.
+public_runtime_name(name::String)::String =
+    startswith(name, "ijl_") ? String(SubString(name, 2)) : name
+
 """
     is_nonwriting_runtime_call(call::LLVM.CallInst)::Bool
 
@@ -248,10 +301,7 @@ function is_nonwriting_runtime_call(call::LLVM.CallInst)::Bool
         fn = call.operands[1]
         isa(fn, LLVM.Function) || return false
     end
-    nm = fn.name
-    if startswith(nm, "ijl_")
-        nm = nm[2:end]
-    end
+    nm = public_runtime_name(fn.name)
     builtin || return nm == "jl_array_copy"
     return nm in (
         "jl_f_tuple",
@@ -289,7 +339,8 @@ end
     is_pointerfree_copy(call::LLVM.CallInst, enzyme_ctx)::Bool
 
 Whether a `memcpy` / `memmove` copies bytes of a Julia type that holds no
-references, known from the type either pointer points to. Such bytes cannot
+references and no raw pointers (`has_bits_refs`; `Base.datatype_pointerfree` holds
+for a `Ptr`), known from the type either pointer points to. Such bytes cannot
 refer to memory.
 """
 function is_pointerfree_copy(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Bool
@@ -300,7 +351,8 @@ function is_pointerfree_copy(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Bo
         if byref == GPUCompiler.BITS_VALUE && jTy <: Ptr
             jTy = eltype(jTy)
         end
-        if isa(jTy, DataType) && Base.isconcretetype(jTy) && Base.datatype_pointerfree(jTy)
+        if isa(jTy, DataType) && Base.isconcretetype(jTy) && Base.datatype_pointerfree(jTy) &&
+                !has_bits_refs(jTy)
             return true
         end
     end
@@ -324,9 +376,10 @@ end
 """
     is_pointerfree_runtime_copy(call::LLVM.CallInst, val, enzyme_ctx)::Bool
 
-Whether `call` is a Julia runtime copy of elements that hold no references
-(`isbitstype`, or a union of such types), which reads `val` and fills fresh memory
-with bytes: `jl_array_copy` (`copy` of an `Array` before Julia 1.11), or
+Whether `call` is a Julia runtime copy of elements that hold no references and no raw
+pointers (`isbitstype`, or a union of such types, without `has_bits_refs`), which
+reads `val` and fills fresh memory with bytes: `jl_array_copy` (`copy` of an
+`Array` before Julia 1.11), or
 `jl_genericmemory_copyto` (`unsafe_copyto!` of `Memory` on Julia 1.11+, for an
 element type Julia does not copy with a `memmove`, such as
 `Union{Missing, Float64}`) with `val` among its source operands only. The element
@@ -337,10 +390,7 @@ argument; `is_pointerfree_copy` says the same of a `memcpy` / `memmove`.
 function is_pointerfree_runtime_copy(call::LLVM.CallInst, @nospecialize(val::LLVM.Value), enzyme_ctx::EnzymeContext)::Bool
     fn = call.called_operand
     isa(fn, LLVM.Function) || return false
-    nm = fn.name
-    if startswith(nm, "ijl_")
-        nm = nm[2:end]
-    end
+    nm = public_runtime_name(fn.name)
     if nm == "jl_array_copy"
         legal, jTy, _ = abs_typeof(call, enzyme_ctx)
         (legal && isa(jTy, DataType) && jTy <: Array) || return false
@@ -360,7 +410,7 @@ function is_pointerfree_runtime_copy(call::LLVM.CallInst, @nospecialize(val::LLV
         return false
     end
     T = eltype(jTy)
-    return isbitstype(T) || Base.isbitsunion(T)
+    return (isbitstype(T) || Base.isbitsunion(T)) && !has_bits_refs(T)
 end
 
 """
@@ -373,11 +423,7 @@ writes nothing it receives, but a `catch` can read what it throws.
 function is_throw_runtime_call(call::LLVM.CallInst)::Bool
     fn = call.called_operand
     isa(fn, LLVM.Function) || return false
-    nm = fn.name
-    if startswith(nm, "ijl_")
-        nm = nm[2:end]
-    end
-    return nm in (
+    return public_runtime_name(fn.name) in (
         "jl_throw",
         "jl_rethrow_other",
         "jl_bounds_error",
@@ -469,13 +515,13 @@ function instruction_count(fn::LLVM.Function)::Int
 end
 
 """
-    calls_itself(fn::LLVM.Function, state::ReadonlyWalkState)::Bool
+    calls_itself(fn::LLVM.Function, recursive::Dict{LLVM.Function, Bool})::Bool
 
 Whether `fn` can reach a call of itself through direct calls of functions with a
-body: recursion, also through other functions. Cached in `state`.
+body: recursion, also through other functions. Cached in `recursive`.
 """
-function calls_itself(fn::LLVM.Function, state::ReadonlyWalkState)::Bool
-    cached = get(state.recursive, fn, nothing)
+function calls_itself(fn::LLVM.Function, recursive::Dict{LLVM.Function, Bool})::Bool
+    cached = get(recursive, fn, nothing)
     cached === nothing || return cached
     found = false
     todo = LLVM.Function[fn]
@@ -496,7 +542,7 @@ function calls_itself(fn::LLVM.Function, state::ReadonlyWalkState)::Bool
             end
         end
     end
-    state.recursive[fn] = found
+    recursive[fn] = found
     return found
 end
 
@@ -527,8 +573,8 @@ smaller module. That bounds the code a chain of shared callees, each copied for 
 call of the one above, can add.
 """
 function readonly_callee_copy!(call::LLVM.CallInst, fn::LLVM.Function, state::ReadonlyWalkState)::Union{Nothing, LLVM.Function}
-    haskey(fn.function_attributes, "enzyme_math") && return nothing
-    calls_itself(fn, state) && return nothing
+    enzyme_math_name(fn) === nothing || return nothing
+    calls_itself(fn, state.recursive) && return nothing
     if state.copy_budget[] < 0
         total = 0
         for f in LLVM.parent(fn).functions

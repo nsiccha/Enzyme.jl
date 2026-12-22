@@ -22,8 +22,39 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   fact, and the number of searches grew with the square of the kernel's size. A search is
   now repeated only when the value or instruction that decided it is shown inactive. On a
   kernel of 40 records read back from local slots, the searches fell from 777,000 to
-  1,300 and the first gradient from 37 s to 7 s. Which values are active is unchanged.
-  Check for `activity_search_causes` with `Enzyme.has_dogfood_repair`.
+  1,300 and the first gradient from 37 s to 7 s. Of 21,195 analyses of libEnzyme's own
+  test functions, 3 now keep some pointers active that need not be, all with every
+  argument constant. That direction cannot lose a derivative. Check for
+  `activity_search_causes` with `Enzyme.has_dogfood_repair`.
+
+- Reverse and Forward keep the element type of an array reloaded from a stack slot, such as
+  a cache a vararg method takes from its argument tuple at a run-time index
+  (`caches[i][]`). libEnzyme lost that type at the reload. It then took an integer stored
+  into the array for a pointer, although it may be the bits of a float, as in
+  `dest[i] = reinterpret(Float64, reinterpret(UInt64, x) & mask)`. On Julia 1.10 this printed
+  `Cannot deduce type of store ... assumed {[-1]:Pointer}`, copied the stored value into the
+  shadow of the array and raised `EnzymeNoDerivativeError`. Enzyme now attaches the layout of
+  the reloaded object where all writes into the slot store objects of one concrete type,
+  also with runtime activity. Check for `slot_reload_layouts` with
+  `Enzyme.has_dogfood_repair`.
+
+- Fix a wrong Reverse gradient, given without an error, when a custom rule's reverse pass
+  reads data of a `Const` mutable struct that the function itself does not read, such as
+  the derivative values of an interpolation table, and a `Duplicated` argument shares that
+  data and is written after the call. The aliasing check before the derivative covered
+  only what the primal code reads, so the rule was told that nothing overwrites the data
+  and reread it after the write. The check now covers everything the rule can reach.
+  Check for `rule_const_reads` with `Enzyme.has_dogfood_repair`.
+
+- Reverse no longer copies a `Const` array on every call because another call of the same
+  non-inlined function passes active data in its place. On Julia 1.10, a vararg method that
+  multiplies a `Const` matrix in one call and an active one in the next gave the constant
+  matrix two zero-filled copies per gradient, and one where the operands came in a tuple
+  passed by reference. The calls that pass constant data are now differentiated through a
+  copy of the function. The array is still copied where the function hands it to a custom
+  rule. A `Const` array used as temporary storage for differentiated values still raises
+  `EnzymeRuntimeActivityError` where it did. Check for `constant_shared_callees` with
+  `Enzyme.has_dogfood_repair`.
 
 - Reverse no longer fails when a non-inlined function passes a number to a
   non-inlined callee whose reverse pass never reads it, such as a value the

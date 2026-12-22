@@ -844,9 +844,8 @@ end
 function fold_expnegexp!(mod, mode, custom)
     matches = Tuple{LLVM.CallInst, LLVM.Value}[]
     for f in mod.functions
-        attrs = f.function_attributes
-        haskey(attrs, "enzyme_math") && attrs["enzyme_math"].value == "exp" || continue
-        haskey(attrs, "enzyme_inactive") && continue
+        enzyme_math_name(f) == "exp" || continue
+        haskey(f.function_attributes, "enzyme_inactive") && continue
         mi, _ = enzyme_custom_extract_mi(f, false)
         mi !== nothing && mi.specTypes === Tuple{typeof(exp), Float64} || continue
         for outer in f.users
@@ -1632,14 +1631,8 @@ function parallel_work_in(mod::LLVM.Module)
     for f in mod.functions
         name = f.name
         name in parallel_runtime_functions && return name
-        attr = LLVM.API.LLVMGetStringAttributeAtIndex(
-            f, reinterpret(LLVM.API.LLVMAttributeIndex, LLVM.API.LLVMAttributeFunctionIndex),
-            "enzyme_math", length("enzyme_math"),
-        )
-        if attr != C_NULL
-            math = (LLVM.StringAttribute(attr)).value
-            math in parallel_enzyme_math && return math
-        end
+        math = enzyme_math_name(f)
+        math !== nothing && math in parallel_enzyme_math && return math
     end
     return nothing
 end
@@ -4074,6 +4067,7 @@ function enzyme!(
         restore_boxed_reference_copies!(mod, enzyme_ctx)
         mark_constant_fields!(mod, primalf, args_activity, enzyme_ctx)
     end
+    type_slot_reload_layouts!(mod, enzyme_ctx, dl, ctx, seen)
     # A callee whose code now carries facts that hold for this differentiation only keeps
     # the derivative libEnzyme makes of it here.
     keep_context_free_shared_callees!(mod)
@@ -7467,12 +7461,7 @@ function readonly_walk!(
             # check its writes later, and a custom derivative can use the
             # shadow independently of what its primal does.
             if !defer_calls && user isa LLVM.CallInst
-                called = user.called_operand
-                if dynamic_call_operands(user) !== nothing ||
-                        (
-                        called isa LLVM.Function && haskey(called.function_attributes, "enzyme_math") &&
-                            called.function_attributes["enzyme_math"].value == "enzyme_custom"
-                    )
+                if dynamic_call_operands(user) !== nothing || custom_rule_callee(user.called_operand)
                     return (true, returned)
                 end
             end

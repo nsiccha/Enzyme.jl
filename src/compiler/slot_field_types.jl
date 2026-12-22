@@ -139,12 +139,7 @@ function slot_field_call!(
     isempty(positions) && return false
     decay_args_readonly(call, callee, positions) || return false
     for i in positions
-        attrs = collect(call.argument_attributes[i])
-        # vararg arguments only have call site attributes
-        if isa(callee, LLVM.Function) && i <= length(callee.parameters)
-            append!(attrs, collect(callee.parameter_attributes[i]))
-        end
-        any(is_nocapture_attr, attrs) || return false
+        any(is_nocapture_attr, call_argument_attributes(call, i)) || return false
     end
     return true
 end
@@ -254,4 +249,123 @@ function type_slot_field_loads!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContex
         end
     end
     return typed
+end
+
+# The byte offsets, in the stack slot `slot`, of the fields a load through `gep` can read
+# when only its last index is known at run time, as for `caches[i]` with a tuple `caches`
+# of references held in the argument tuple of a vararg method; `nothing` if they are not
+# known. An index past the end of an LLVM array is not undefined by itself, and LLVM may
+# move a constant from the index into the pointer. The indices must therefore walk the
+# slot's own type, from its start, to an array of pointers in it: Julia checks the index
+# of a tuple against the length of just that array.
+function indexed_slot_fields(
+        gep::LLVM.GetElementPtrInst, slot::LLVM.AllocaInst, dl::LLVM.DataLayout,
+    )::Union{Nothing, StepRange{Int, Int}}
+    gep.operands[1] == slot || return nothing
+    ty = slot.allocated_type
+    gep.source_element_type == ty || return nothing
+    indices = gep.operands[2:end]
+    length(indices) >= 2 || return nothing
+    (isa(indices[1], LLVM.ConstantInt) && convert(Int, indices[1]) == 0) || return nothing
+    isa(indices[end], LLVM.ConstantInt) && return nothing
+    offset = 0
+    for idx in indices[2:(end - 1)]
+        isa(idx, LLVM.ConstantInt) || return nothing
+        i = convert(Int, idx)
+        if isa(ty, LLVM.StructType)
+            offset += Int(LLVM.API.LLVMOffsetOfElement(dl, ty, i))
+            ty = ty.elements[i + 1]
+        elseif isa(ty, LLVM.ArrayType) && 0 <= i < ty.length
+            ty = ty.element_type
+            offset += i * Int(LLVM.abi_size(dl, ty))
+        else
+            return nothing
+        end
+    end
+    (isa(ty, LLVM.ArrayType) && ty.length > 0 && isa(ty.element_type, LLVM.PointerType)) || return nothing
+    stride = Int(LLVM.abi_size(dl, ty.element_type))
+    stride == sizeof(Int) || return nothing
+    return range(offset; step = stride, length = Int(ty.length))
+end
+
+# Tell libEnzyme's type analysis what the objects reloaded from a stack slot hold.
+#
+# libEnzyme types a slot from the pointers stored into it, but it keeps what holds at
+# every offset of a stored pointer's memory, such as the element type of an array, for
+# the first offset only, and it keeps nothing about a field more than `maxtypeoffset`
+# bytes into the slot. An array reloaded from the slot then has elements of unknown type.
+# libEnzyme takes an integer stored into such an array for a pointer and copies it into
+# the shadow, although it may be the bits of a float: a wrong derivative, after the
+# warning `Cannot deduce type of store`.
+#
+# The Julia type of the reloaded object is known from the slot's writes by the rule at
+# the top of this file (`slot_field_type`): all of them store one type, or clear the
+# field. Its layout is attached to the load as `enzyme_type`, in place of the bare
+# pointer that a load `abs_typeof` cannot type gets. That says nothing about activity, so
+# unlike `type_slot_field_loads!` this also runs under runtime activity. A field read at a
+# run-time index is typed if all the fields the index can select hold one type.
+#
+# Only concrete types are attached: the layout of a `Union` or an abstract type is no more
+# than a pointer.
+#
+# A bounds check hands the slot to the error it raises. Such uses, in blocks from which
+# every path ends in `unreachable`, are skipped, unless the function may catch the error
+# and read the slot afterwards.
+function type_slot_reload_layouts!(
+        mod::LLVM.Module, enzyme_ctx::EnzymeContext, dl::String, ctx::LLVM.Context, seen::TypeTreeTable,
+    )
+    layout = mod.datalayout
+    typed = 0
+    for f in mod.functions
+        dead = nothing
+        for bb in f.blocks, slot in bb.instructions
+            isa(slot, LLVM.AllocaInst) || continue
+            if dead === nothing
+                dead = catches_exceptions(f) ? Set{LLVM.BasicBlock}() : guaranteed_unreachable(f)
+            end
+            loads = Tuple{LLVM.LoadInst, Int}[]
+            indexed = LLVM.LoadInst[]
+            writes = Tuple{Int, Int, Union{Nothing, Bool, LLVM.Value}}[]
+            slot_field_accesses!(loads, writes, slot, 0, layout; dynamic_loads = indexed, dead) || continue
+            for (ld, off) in loads
+                typed += type_slot_reload_layout!(ld, off:sizeof(Int):off, writes, enzyme_ctx, dl, ctx, seen)
+            end
+            for ld in indexed
+                gep = ld.operands[1]
+                isa(gep, LLVM.GetElementPtrInst) || continue
+                fields = indexed_slot_fields(gep, slot, layout)
+                fields === nothing && continue
+                typed += type_slot_reload_layout!(ld, fields, writes, enzyme_ctx, dl, ctx, seen)
+            end
+        end
+    end
+    return typed
+end
+
+# Attach the layout of the object that `ld` reads from one of the slot's `fields`, if they
+# all hold one concrete type. Returns whether it did.
+function type_slot_reload_layout!(
+        ld::LLVM.LoadInst, fields::StepRange{Int, Int},
+        writes::Vector{Tuple{Int, Int, Union{Nothing, Bool, LLVM.Value}}},
+        enzyme_ctx::EnzymeContext, dl::String, ctx::LLVM.Context, seen::TypeTreeTable,
+    )::Bool
+    is_tracked_pointer(ld.value_type) || return false
+    found = nothing
+    for off in fields
+        field = slot_field_type(writes, off, enzyme_ctx)
+        field === nothing && return false
+        (found === nothing || found == field) || return false
+        found = field
+    end
+    found === nothing && return false
+    T, byref = found
+    isconcretetype(T) || return false
+    tree = copy(typetree_in_world(enzyme_ctx.world, T, ctx, dl, seen))
+    if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
+        merge!(tree, TypeTree(API.DT_Pointer, ctx))
+        only!(tree, -1)
+    end
+    ld.metadata["enzyme_type"] = to_md(tree, ctx)
+    LLVM.dispose(tree)
+    return true
 end

@@ -50,6 +50,11 @@ const BOTH = Cint(3)
 
 LibEnzyme.IntList() = IntList(Ptr{Int64}(0), 0)
 
+# The address of `name` in the loaded libEnzyme, or `C_NULL` if it has no such symbol. The
+# stock library lacks the entry points and options that only the dogfood build has. The
+# handle stays open: the address is only valid while the library is loaded.
+optional_symbol(name::Symbol)::Ptr{Cvoid} = Libdl.dlsym_e(Libdl.dlopen(libEnzyme), name)
+
 # Sets the option `name` of libEnzyme.
 LibEnzyme.EnzymeSetCLBool(name::Symbol, val) = EnzymeSetCLBool(Libdl.dlsym(Libdl.dlopen(libEnzyme), name), val)
 
@@ -597,62 +602,15 @@ EnzymeGradientUtilsGetUncacheableArgs(gutils, orig, uncacheable, size) = ccall(
     size,
 )
 
-# Whether the loaded libEnzyme reports the writes that follow a call
-# (`EnzymeGradientUtilsGetSubsequentWrites`). A build without the entry point gives
-# no answer, and a custom rule's argument that holds a reference then always counts
-# as overwritten.
-function reports_subsequent_writes()
-    handle = Libdl.dlopen(libEnzyme)
-    try
-        return Libdl.dlsym_e(handle, :EnzymeGradientUtilsGetSubsequentWrites) != C_NULL
-    finally
-        Libdl.dlclose(handle)
-    end
-end
-
 # The type that an `"enzyme_sret"` or `"enzyme_sret_v"` attribute value of `mod` names,
 # read by libEnzyme's own reader (`EnzymeSRetTypeFromString`), or `nothing` if the value
 # names no type of `mod`'s context or the loaded libEnzyme has no such reader.
 function EnzymeSRetTypeFromString(mod::LLVM.Module, str::AbstractString)
-    handle = Libdl.dlopen(libEnzyme)
-    try
-        fn = Libdl.dlsym_e(handle, :EnzymeSRetTypeFromString)
-        fn == C_NULL && return nothing
-        ref = ccall(fn, LLVMTypeRef, (LLVMModuleRef, Cstring), mod, str)
-        ref == C_NULL && return nothing
-        return LLVM.LLVMType(ref)
-    finally
-        Libdl.dlclose(handle)
-    end
-end
-
-# Query both parts of one call-site record. Older libraries report only the
-# combined write kind through EnzymeGradientUtilsGetSubsequentWrites.
-function EnzymeGradientUtilsGetSubsequentStores(gutils, orig)
-    handle = Libdl.dlopen(libEnzyme)
-    try
-        fn = Libdl.dlsym_e(handle, :EnzymeGradientUtilsGetSubsequentStores)
-        fn == C_NULL && return nothing
-        remaining = Ref{UInt8}(0)
-        n = ccall(
-            fn, Int64,
-            (EnzymeGradientUtilsRef, LLVMValueRef, Ptr{UInt8}, Ptr{LLVMValueRef}, UInt64),
-            gutils, orig, remaining, C_NULL, 0,
-        )
-        n < 0 && return nothing
-        stores = Vector{LLVMValueRef}(undef, n)
-        if n != 0
-            count = ccall(
-                fn, Int64,
-                (EnzymeGradientUtilsRef, LLVMValueRef, Ptr{UInt8}, Ptr{LLVMValueRef}, UInt64),
-                gutils, orig, remaining, stores, n,
-            )
-            count == n || return nothing
-        end
-        return remaining[], stores
-    finally
-        Libdl.dlclose(handle)
-    end
+    fn = optional_symbol(:EnzymeSRetTypeFromString)
+    fn == C_NULL && return nothing
+    ref = ccall(fn, LLVMTypeRef, (LLVMModuleRef, Cstring), mod, str)
+    ref == C_NULL && return nothing
+    return LLVM.LLVMType(ref)
 end
 
 # The kinds of write libEnzyme reports, as bits (`SubsequentWriteAny` and
@@ -663,10 +621,9 @@ end
 const SubsequentWriteAny = 0x01
 const SubsequentWritePointers = 0x02
 # Writes of differentiable data alone: every one writes through a pointer that
-# activity analysis holds active. Only `EnzymeGradientUtilsGetSubsequentStoreKinds`
-# reports this kind; the other entry points report it as any write. Such a write
-# cannot change memory reached from a constant argument of the function that makes
-# the call (`EnzymeGradientUtilsGetConstantOriginArgs`) when its module carries
+# activity analysis holds active. Such a write cannot change memory reached from a
+# constant argument of the function that makes the call
+# (`EnzymeGradientUtilsGetConstantOriginArgs`) when its module carries
 # `enzyme_const_args_disjoint`, and may change any other memory.
 const SubsequentWriteDifferentiable = 0x04
 # Stores of numbers with a TBAA access tag. No entry point reports this kind; a derivative
@@ -678,81 +635,49 @@ const SubsequentWriteTBAA = 0x08
 # `SubsequentWriteDifferentiable`.
 const SubsequentWritesDifferentiablePointers = 0x10
 
-# `EnzymeGradientUtilsGetSubsequentStores` with each store's own kind, and with writes
-# of differentiable data alone kept as `SubsequentWriteDifferentiable` in both the
-# unclassified kinds and the store kinds: `(unclassified, stores, kinds)`, or `nothing`
-# when the loaded libEnzyme predates the entry point or holds no record for the call.
+# The writes that follow the call `orig` and that its callee cannot see, as libEnzyme
+# recorded them: the kinds of the writes it has no store for, each remaining store
+# (`C_NULL` for one it cannot name) and each store's own kind, `(unclassified, stores,
+# kinds)`; or `nothing` when the loaded libEnzyme has no such records (the stock one) or
+# none for the call.
 function EnzymeGradientUtilsGetSubsequentStoreKinds(gutils, orig)
-    handle = Libdl.dlopen(libEnzyme)
-    try
-        fn = Libdl.dlsym_e(handle, :EnzymeGradientUtilsGetSubsequentStoreKinds)
-        fn == C_NULL && return nothing
-        remaining = Ref{UInt8}(0)
-        n = ccall(
+    fn = optional_symbol(:EnzymeGradientUtilsGetSubsequentStoreKinds)
+    fn == C_NULL && return nothing
+    remaining = Ref{UInt8}(0)
+    n = ccall(
+        fn, Int64,
+        (EnzymeGradientUtilsRef, LLVMValueRef, Ptr{UInt8}, Ptr{LLVMValueRef}, Ptr{UInt8}, UInt64),
+        gutils, orig, remaining, C_NULL, C_NULL, 0,
+    )
+    n < 0 && return nothing
+    stores = Vector{LLVMValueRef}(undef, n)
+    kinds = Vector{UInt8}(undef, n)
+    if n != 0
+        count = ccall(
             fn, Int64,
             (EnzymeGradientUtilsRef, LLVMValueRef, Ptr{UInt8}, Ptr{LLVMValueRef}, Ptr{UInt8}, UInt64),
-            gutils, orig, remaining, C_NULL, C_NULL, 0,
+            gutils, orig, remaining, stores, kinds, n,
         )
-        n < 0 && return nothing
-        stores = Vector{LLVMValueRef}(undef, n)
-        kinds = Vector{UInt8}(undef, n)
-        if n != 0
-            count = ccall(
-                fn, Int64,
-                (EnzymeGradientUtilsRef, LLVMValueRef, Ptr{UInt8}, Ptr{LLVMValueRef}, Ptr{UInt8}, UInt64),
-                gutils, orig, remaining, stores, kinds, n,
-            )
-            count == n || return nothing
-        end
-        return remaining[], stores, kinds
-    finally
-        Libdl.dlclose(handle)
+        count == n || return nothing
     end
+    return remaining[], stores, kinds
 end
 
 # Whether each operand of the call `orig` points to memory reached from a constant
 # argument of the function that makes the call (libEnzyme's `isConstantOrigin`), as a
-# vector of one byte per operand, or `nothing` when the loaded libEnzyme predates the
-# entry point or holds no record for the call. libEnzyme answers no for every operand
+# vector of one byte per operand, or `nothing` when the loaded libEnzyme cannot tell (the
+# stock one) or holds no record for the call. libEnzyme answers no for every operand
 # without the module flag `enzyme_const_args_disjoint` or with runtime activity.
 function EnzymeGradientUtilsGetConstantOriginArgs(gutils, orig::LLVM.CallInst)
-    handle = Libdl.dlopen(libEnzyme)
-    try
-        fn = Libdl.dlsym_e(handle, :EnzymeGradientUtilsGetConstantOriginArgs)
-        fn == C_NULL && return nothing
-        data = Vector{UInt8}(undef, length(LLVM.arguments(orig)))
-        found = ccall(
-            fn, UInt8,
-            (EnzymeGradientUtilsRef, LLVMValueRef, Ptr{UInt8}, UInt64),
-            gutils, orig, data, length(data),
-        )
-        return found == 1 ? data : nothing
-    finally
-        Libdl.dlclose(handle)
-    end
-end
-
-# The kinds of write that follow the call `orig` and that its callee cannot see
-# (0 for none), or `nothing` when the loaded libEnzyme has no answer: it predates
-# this entry point, or holds no record for the call.
-function EnzymeGradientUtilsGetSubsequentWrites(gutils, orig)
-    handle = Libdl.dlopen(libEnzyme)
-    try
-        fn = Libdl.dlsym_e(handle, :EnzymeGradientUtilsGetSubsequentWrites)
-        fn == C_NULL && return nothing
-        writes = Ref{UInt8}(0)
-        found = ccall(
-            fn,
-            UInt8,
-            (EnzymeGradientUtilsRef, LLVMValueRef, Ptr{UInt8}),
-            gutils,
-            orig,
-            writes,
-        )
-        return found == 1 ? writes[] : nothing
-    finally
-        Libdl.dlclose(handle)
-    end
+    fn = optional_symbol(:EnzymeGradientUtilsGetConstantOriginArgs)
+    fn == C_NULL && return nothing
+    data = Vector{UInt8}(undef, length(LLVM.arguments(orig)))
+    found = ccall(
+        fn, UInt8,
+        (EnzymeGradientUtilsRef, LLVMValueRef, Ptr{UInt8}, UInt64),
+        gutils, orig, data, length(data),
+    )
+    return found == 1 ? data : nothing
 end
 
 EnzymeGradientUtilsGetDiffeType(gutils, op, isforeign) = ccall(
@@ -785,25 +710,13 @@ EnzymeGradientUtilsGetAugmentedPrimalReturnUsed(gutils, orig) =
     orig,
 )
 
-# `EnzymeGradientUtilsGetAugmentedPrimalReturnUsed` first ships in Enzyme_jll
-# 0.0.303, whose libEnzyme segfaults on Julia 1.12 (EnzymeAD/Enzyme.jl#3824), so
-# dogfood still allows an older libEnzyme without it.
-has_augmented_primal_return_used() =
-    Libdl.dlsym(
-    Libdl.dlopen(libEnzyme), :EnzymeGradientUtilsGetAugmentedPrimalReturnUsed; throw_error = false
-) !== nothing
-
-# This entry point recognizes the BLAS spellings handled by the loaded libEnzyme.
-# Older builds can generate unqualified BLAS calls when caching overwritten inputs.
+# Whether the loaded libEnzyme handles calls of the BLAS or LAPACK routine `symbol`, or
+# `nothing` if it cannot tell: the stock library, which also generates unqualified BLAS
+# calls when it caches overwritten inputs.
 function supports_blas_library_call(symbol::String)
-    handle = Libdl.dlopen(libEnzyme)
-    try
-        fn = Libdl.dlsym_e(handle, :EnzymeSupportsBLASLibraryCall)
-        fn == C_NULL && return nothing
-        return ccall(fn, UInt8, (Cstring,), symbol) != 0
-    finally
-        Libdl.dlclose(handle)
-    end
+    fn = optional_symbol(:EnzymeSupportsBLASLibraryCall)
+    fn == C_NULL && return nothing
+    return ccall(fn, UInt8, (Cstring,), symbol) != 0
 end
 
 EnzymeGradientUtilsSubTransferHelper(
@@ -1045,11 +958,9 @@ end
 
 Whether the libEnzyme that loaded asks providers for separately compiled derivatives.
 """
-function external_derivatives_supported()::Bool
-    handle = Libdl.dlopen(libEnzyme)
-    return Libdl.dlsym(handle, :EnzymeExternalAugmented; throw_error = false) !== nothing &&
-        Libdl.dlsym(handle, :EnzymeCreateAugmentedPrimalForCaller; throw_error = false) !== nothing
-end
+external_derivatives_supported()::Bool =
+    optional_symbol(:EnzymeExternalAugmented) != C_NULL &&
+    optional_symbol(:EnzymeCreateAugmentedPrimalForCaller) != C_NULL
 
 function EnzymeSetExternalDerivativeProviders(augmented, gradient)
     unsafe_store!(cglobal((:EnzymeExternalAugmented, libEnzyme), Ptr{Ptr{Cvoid}}), augmented)
@@ -1058,15 +969,9 @@ function EnzymeSetExternalDerivativeProviders(augmented, gradient)
 end
 
 # Shared derivatives require both the query and the provider's opt-in flag.
-function ignored_primals_supported()::Bool
-    handle = Libdl.dlopen(libEnzyme)
-    try
-        return Libdl.dlsym_e(handle, :EnzymeReverseIgnoresPrimalArguments) != C_NULL &&
-            Libdl.dlsym_e(handle, :EnzymeExternalKeysIgnoredPrimals) != C_NULL
-    finally
-        Libdl.dlclose(handle)
-    end
-end
+ignored_primals_supported()::Bool =
+    optional_symbol(:EnzymeReverseIgnoresPrimalArguments) != C_NULL &&
+    optional_symbol(:EnzymeExternalKeysIgnoredPrimals) != C_NULL
 
 # Allow libEnzyme to omit primals once the provider includes the mask in its cache key.
 function EnzymeSetExternalKeysIgnoredPrimals(value::Bool)
@@ -1540,9 +1445,8 @@ function __init__()
     # The dogfood build's tape arena (repair `tape_arena`): libEnzyme leaves it off, so its own
     # tests keep one allocation per cache, and Julia turns it on. A library without the options
     # (the stock one) has no arena.
-    handle = Libdl.dlopen(libEnzyme)
     for name in (:EnzymeCallerOwnedTapes, :EnzymeArenaCombinedCaches)
-        option = Libdl.dlsym_e(handle, name)
+        option = optional_symbol(name)
         option == C_NULL || EnzymeSetCLBool(option, true)
     end
     return zcache!(true)
