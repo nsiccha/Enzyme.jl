@@ -3869,6 +3869,7 @@ include("compiler/record_merges.jl")
 include("compiler/retained_shadows.jl")
 include("compiler/const_storage.jl")
 include("compiler/slot_field_types.jl")
+include("compiler/forward_slot_fields.jl")
 include("compiler/memory_lengths.jl")
 include("compiler/undefined_shadow_stores.jl")
 include("compiler/bitcode_wrappers.jl")
@@ -3928,6 +3929,7 @@ function enzyme!(
     if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
         split_record_merges!(mod)
         split_record_loads!(mod)
+        forward_slot_fields!(mod)
     end
     if DumpPreEnzyme[]
         API.EnzymeDumpModuleRef(mod.ref)

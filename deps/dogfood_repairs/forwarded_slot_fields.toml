@@ -1,0 +1,2 @@
+summary = "Reverse keeps a number that a non-inlined vararg method reads back from its operand tuple, such as a divisor behind a bounds check, instead of allocating the tuple on every call"
+tests = ["test/forward_slot_fields.jl"]
