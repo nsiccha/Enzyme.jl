@@ -135,11 +135,6 @@ function two_merges(x, e)
     return sum(y) + sum(z)
 end
 
-# With forced bounds checks, Julia 1.12 merges the data pointer of the fresh array beside the
-# array's header, not beside its `Memory`. No shadow is shared between those two merges, so
-# the taken constant arm raises an `EnzymeRuntimeActivityError` there.
-const TWO_MERGES_REFUSED = v"1.12-" <= VERSION < v"1.13-" && Base.JLOptions().check_bounds == 1
-
 mutable struct FreedCell{N}
     data::NTuple{N, Int}
 end
@@ -188,10 +183,6 @@ end
         )
         for (f, x, args) in cases
             dx = ones(size(x))
-            if f === two_merges && TWO_MERGES_REFUSED
-                @test_broken autodiff(Forward, f, Duplicated(x, dx), Const.(args)...)[1] == 0.0
-                continue
-            end
             kept = leave_in_freed_cells(left)
             GC.@preserve kept autodiff(Reverse, f, Active, Duplicated(x, dx), Const.(args)...)
             @test dx == ones(size(x))
@@ -208,12 +199,9 @@ end
     for e in (true, false)
         x = reshape(collect(1.0:6.0), 2, 3)
         dx = zeros(2, 3)
-        refused = e && TWO_MERGES_REFUSED
-        if !refused
-            autodiff(Reverse, two_merges, Active, Duplicated(x, dx), Const(e))
-            @test dx == fill(e ? 0.0 : 3.0, 2, 3)
-        end
-        for f in (refused ? (ones_matrix_or_input,) : (ones_matrix_or_input, two_merges))
+        autodiff(Reverse, two_merges, Active, Duplicated(x, dx), Const(e))
+        @test dx == fill(e ? 0.0 : 3.0, 2, 3)
+        for f in (ones_matrix_or_input, two_merges)
             # The reverse pass of a split derivative allocates the header again.
             fill!(dx, 0.0)
             @test split_reverse!(f, x, dx, e) == f(x, e)
