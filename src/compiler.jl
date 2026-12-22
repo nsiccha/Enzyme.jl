@@ -7871,13 +7871,26 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     # The BLAS routines that libEnzyme differentiates itself, and that keep their calls; the
     # others are replaced with the fallback implementation. The lists describe the build that
-    # `deps/dogfood_libenzyme.toml` declares. Enzyme_jll 0.0.319 has more rules: `trmv`,
-    # `trmm`, `trsv` and `trsm` in forward mode, `trsv` and `trsm` in reverse mode, and
-    # forward mode with runtime activity. Add them here with a build that has them.
+    # `deps/dogfood_libenzyme.toml` declares.
     disableFallback = String[]
 
-    ForwardModeDerivatives =
-        ("nrm2", "dot", "gemm", "gemv", "axpy", "copy", "scal", "symv", "symm", "syrk", "potrf")
+    ForwardModeDerivatives = (
+        "nrm2",
+        "dot",
+        "gemm",
+        "gemv",
+        "axpy",
+        "copy",
+        "scal",
+        "symv",
+        "symm",
+        "trmv",
+        "trsv",
+        "syrk",
+        "trmm",
+        "trsm",
+        "potrf",
+    )
     ReverseModeDerivatives = (
         "nrm2",
         "dot",
@@ -7889,22 +7902,22 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         "symv",
         "symm",
         "trmv",
+        "trsv",
         "syrk",
         "trmm",
+        "trsm",
         "potrf",
     )
     ForwardModeTypes = ("s", "d", "c", "z")
     ReverseModeTypes = ("s", "d")
-    if !(mode == API.DEM_ForwardMode && params.runtimeActivity)
-        for ty in (mode == API.DEM_ForwardMode ? ForwardModeTypes : ReverseModeTypes)
-            for func in (
-                    mode == API.DEM_ForwardMode ? ForwardModeDerivatives :
-                        ReverseModeDerivatives
-                )
-                for prefix in ("", "cblas_")
-                    for ending in ("", "_", "64_", "_64_")
-                        push!(disableFallback, prefix * ty * func * ending)
-                    end
+    for ty in (mode == API.DEM_ForwardMode ? ForwardModeTypes : ReverseModeTypes)
+        for func in (
+                mode == API.DEM_ForwardMode ? ForwardModeDerivatives :
+                    ReverseModeDerivatives
+            )
+            for prefix in ("", "cblas_")
+                for ending in ("", "_", "64_", "_64_")
+                    push!(disableFallback, prefix * ty * func * ending)
                 end
             end
         end
