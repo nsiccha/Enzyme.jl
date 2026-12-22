@@ -192,8 +192,7 @@ const readers = (unchanged, write_before, fresh_after)
 
 # Whether the loaded libEnzyme reports the writes that follow a call. Without that,
 # an argument that holds a reference always counts as overwritten.
-const precise = isdefined(Enzyme.API, :reports_subsequent_writes) &&
-    Enzyme.API.reports_subsequent_writes()
+const precise = Enzyme.API.optional_symbol(:EnzymeGradientUtilsGetSubsequentStoreKinds) != C_NULL
 
 # A mutable object the function creates, stored into an argument's object before the
 # rule call and written directly afterwards. No pointer the rule received points to

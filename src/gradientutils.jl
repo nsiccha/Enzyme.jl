@@ -118,39 +118,31 @@ const LaterWrites = Tuple{UInt8, Vector{Tuple{DataType, UInt8}}}
 # sets aside the writes of differentiable data alone
 # (`API.SubsequentWriteDifferentiable`), which cannot change memory reached from a
 # constant argument of the calling function under `enzyme_const_args_disjoint`
-# (`API.EnzymeGradientUtilsGetConstantOriginArgs`). The two are equal when the loaded
-# libEnzyme does not tell such writes apart.
+# (`API.EnzymeGradientUtilsGetConstantOriginArgs`).
 struct SubsequentWrites
     all::LaterWrites
     nondifferentiable::LaterWrites
 end
 
 # Keep the kind of inherited and opaque writes, and combine local stores to
-# each known object type. A missing record retains the older kind-only proof.
+# each known object type. Without a record, anything may be written.
 function subsequent_writes(gutils::GradientUtils, orig::LLVM.CallInst)
     if get_mode(gutils) == API.DEM_ForwardMode
         none = (0x00, Tuple{DataType, UInt8}[])
         return SubsequentWrites(none, none)
     end
     writes = API.EnzymeGradientUtilsGetSubsequentStoreKinds(gutils, orig)
-    if writes !== nothing
-        remaining, stores, kinds = writes
-        all = classify_later_stores(remaining, stores, nothing)
-        differentiable = remaining & API.SubsequentWriteDifferentiable != 0x00 ||
-            API.SubsequentWriteDifferentiable in kinds
-        nondifferentiable = differentiable ?
-            classify_later_stores(remaining & ~API.SubsequentWriteDifferentiable, stores, kinds) : all
-        return SubsequentWrites(all, nondifferentiable)
-    end
-    writes = API.EnzymeGradientUtilsGetSubsequentStores(gutils, orig)
     if writes === nothing
-        kind = API.EnzymeGradientUtilsGetSubsequentWrites(gutils, orig)
-        only = (something(kind, API.SubsequentWriteAny), Tuple{DataType, UInt8}[])
-        return SubsequentWrites(only, only)
+        any_write = (API.SubsequentWriteAny, Tuple{DataType, UInt8}[])
+        return SubsequentWrites(any_write, any_write)
     end
-    remaining, stores = writes
-    only = classify_later_stores(remaining, stores, nothing)
-    return SubsequentWrites(only, only)
+    remaining, stores, kinds = writes
+    all = classify_later_stores(remaining, stores, nothing)
+    differentiable = remaining & API.SubsequentWriteDifferentiable != 0x00 ||
+        API.SubsequentWriteDifferentiable in kinds
+    nondifferentiable = differentiable ?
+        classify_later_stores(remaining & ~API.SubsequentWriteDifferentiable, stores, kinds) : all
+    return SubsequentWrites(all, nondifferentiable)
 end
 
 # The unclassified kinds `remaining` and the local `stores` as `LaterWrites`. With
