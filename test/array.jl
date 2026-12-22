@@ -290,17 +290,23 @@ for RTA in (false, true)
         @test y == 1.0
         @test arr ≈ ones(2500)
 
+        # `arr` is temporary storage for `a` here, so the derivative, 1.0, is lost.
         arr = Float64[]
-
-        y = autodiff(
-            set_runtime_activity(Reverse, RTA),
-            aloss,
-            Active,
-            Active(1.0),
-            Const(arr)
-        )[1][1]
-        @test y == 0.0
-        @test arr ≈ ones(2500)
+        if RTA
+            y = autodiff(
+                set_runtime_activity(Reverse),
+                aloss,
+                Active,
+                Active(1.0),
+                Const(arr)
+            )[1][1]
+            @test y == 0.0
+            @test arr ≈ ones(2500)
+        else
+            @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(
+                Reverse, aloss, Active, Active(1.0), Const(arr)
+            )
+        end
 
         if RTA
             arr = Float64[]

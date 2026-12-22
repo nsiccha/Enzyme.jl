@@ -15,10 +15,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the wrong derivative.
   - An array that is only read, only written or added into, read before it is overwritten,
     or filled with constant data raises no error.
-  - Two kinds of functions are refused although their derivative was right: one that reads
-    and overwrites the elements in the same loop, and one that has a helper fill the array
-    with constant data, if the helper also gets a differentiated argument and the array is
-    read outside of it.
+  - Three kinds of functions are refused although their derivative was right: one that reads
+    and overwrites the elements in the same loop, one that fills a part of the array and
+    reads only another part, and one that has a helper fill the array with constant data, if
+    the helper also gets a differentiated argument and the array is read outside of it.
   - With runtime activity nothing changes.
 
   Check for `constant_argument_storage` with `Enzyme.has_dogfood_repair`.
