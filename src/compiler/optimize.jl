@@ -400,7 +400,7 @@ const aggressiveSimplifyCFGOptions = (
     hoist_common_insts = true,
 )
 
-function addOptimizationPasses!(mpm::LLVM.PassManager)
+function addOptimizationPasses!(mpm::LLVM.PassManager, machine::Bool)
     # Enzyme can introduce bare malloc/free declarations for reverse-mode tapes.
     # Infer their target-library attributes so InstCombine can remove a tape
     # whose reads have all been optimized away.
@@ -434,6 +434,9 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
             add!(fpm, RestoreAfterEarlyUnswitchPass())
         end
     end
+    # What the reverse passes do not read is gone. Before `AllocOpt`. Not for a GPU, whose stack
+    # may be in another address space.
+    machine && add!(mpm, StackUnreadCallRecordsPass())
     add!(mpm, RemoveAlwaysInlineRootsPass())
     add!(mpm, AlwaysInlinerPass())
 
@@ -943,6 +946,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, TapeScopePass())
         register!(pb, SkipEarlyUnswitchPass())
         register!(pb, RestoreAfterEarlyUnswitchPass())
+        register!(pb, StackUnreadCallRecordsPass())
         register!(pb, PrivateStackArgumentsPass())
         register!(pb, FoldGuardedComparisonsPass())
         register!(pb, FullIndexLoopsPass())
@@ -953,7 +957,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
             add!(aam, BasicAA())
         end
         add!(pb, ModulePassManager()) do mpm
-            addOptimizationPasses!(mpm)
+            addOptimizationPasses!(mpm, machine)
             # Before `RestoreSafepointEffectsPass`: the calls it adds are safepoints.
             add!(mpm, TapePoolPass())
             add!(mpm, TrackedTapePoolPass())

@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient no longer allocates for a `view`, or another immutable that
+  Julia passes by reference, that one `@noinline` function gives another when the
+  reverse pass does not read it. The outer function allocated the record and its
+  shadow on every call: two 48-byte objects for a `view` of a vector on Julia 1.10,
+  two 16-byte ones on Julia 1.12 and later, and more with more such arguments. Both
+  now stay on the stack, as they already did with either function inlined. A record
+  that the reverse pass reads stays an object. Check for `unread_call_records` with
+  `Enzyme.has_dogfood_repair`.
+
 - Reduce first-call compilation time for a large combined Reverse derivative, such as the
   gradient of a function with hundreds of separate statements or loops. The reverse sweep
   needs values from the start of the forward sweep, such as array addresses, lengths and

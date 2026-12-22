@@ -3624,7 +3624,9 @@ function fix_decayaddr!(mod::LLVM.Module)
                         if !t_sret
                             sret = false
                         end
-                        if readnone
+                        # Copying what the callee does not touch in and back would read and
+                        # write the object, which nothing else may do.
+                        if readnone || i <= length(fop.parameters) && parameter_unread(fop, i)
                             continue
                         end
                         if !readonly
