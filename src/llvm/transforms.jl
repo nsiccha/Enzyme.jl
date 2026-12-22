@@ -4704,7 +4704,10 @@ function checkNoAssumeFalse(mod::LLVM.Module, shouldshow::Bool = false)
     return
 end
 
-function removeDeadArgs!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, post_gc_fixup::Bool; attributor::Bool = RunAttributor[])
+function removeDeadArgs!(
+        mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, post_gc_fixup::Bool;
+        attributor::Bool = RunAttributor[], sink_adjoints::Bool = false,
+    )
     # We need to run globalopt first. This is because remove dead args will otherwise
     # take internal functions and replace their args with undef. Then on LLVM up to
     # and including 12 (but fixed 13+), Attributor will incorrectly change functions that
@@ -4911,6 +4914,7 @@ function removeDeadArgs!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
         registerEnzymeAndPassPipeline!(pb)
         register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
+        sink_adjoints && register!(pb, SinkAdjointInitializersPass())
         add!(pb, ModulePassManager()) do mpm
             add!(mpm, FunctionPassManager()) do fpm
                 add!(fpm, InstCombinePass())
@@ -4918,6 +4922,7 @@ function removeDeadArgs!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
                 add!(fpm, StashGCAllocTypes())
                 add!(fpm, AllocOptPass())
                 add!(fpm, RestoreAllocaType())
+                sink_adjoints && add!(fpm, SinkAdjointInitializersPass())
                 add!(fpm, SROAPass())
                 add!(fpm, EarlyCSEPass())
             end
