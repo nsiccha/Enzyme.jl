@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reduce first-call compilation time for a large combined Reverse derivative, such as the
+  gradient of a function with hundreds of separate statements or loops. The reverse sweep
+  needs values from the start of the forward sweep, such as array addresses, lengths and
+  cache addresses. LLVM tried to keep all of them in registers across the whole function,
+  and the time that took grew with the square of its size. Enzyme now keeps such values in
+  stack slots, in functions large enough for this to matter. Gradients are unchanged.
+  Check for `distant_value_slots` with `Enzyme.has_dogfood_repair`.
+
 - The derivative of `x^y` in `x` is now zero when `y` is a `Float64` or `Float32`
   zero, also at a zero or NaN base. Julia gives `x^0.0 == 1` for every `x`, but the
   rule computed `0 * x^(-1)`, which is `0 * Inf = NaN` at `x = 0`, in Forward and
