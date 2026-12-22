@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward keep the element type of an array reloaded from a stack slot, such as
+  a cache a vararg method takes from its argument tuple at a run-time index
+  (`caches[i][]`). libEnzyme lost that type at the reload. It then took an integer stored
+  into the array for a pointer, although it may be the bits of a float, as in
+  `dest[i] = reinterpret(Float64, reinterpret(UInt64, x) & mask)`. On Julia 1.10 this printed
+  `Cannot deduce type of store ... assumed {[-1]:Pointer}`, copied the stored value into the
+  shadow of the array and raised `EnzymeNoDerivativeError`. Enzyme now attaches the layout of
+  the reloaded object where all writes into the slot store objects of one concrete type,
+  also with runtime activity. Check for `slot_reload_layouts` with
+  `Enzyme.has_dogfood_repair`.
+
 - Fix a wrong Reverse gradient, given without an error, when a custom rule's reverse pass
   reads data of a `Const` mutable struct that the function itself does not read, such as
   the derivative values of an interpolation table, and a `Duplicated` argument shares that
