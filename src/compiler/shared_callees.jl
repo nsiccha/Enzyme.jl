@@ -897,17 +897,82 @@ function functions_after(mod::LLVM.Module, last::LLVM.API.LLVMValueRef)::Vector{
     return added
 end
 
-# What an attempt to differentiate a callee left in the module when it was declined after
+# The functions whose code uses `f`: those with an instruction that names it, by itself or in a
+# constant, such as the initializer of a global variable. Read through the C API, as a wrapper
+# for each use would cost more than the walk.
+function functions_using(f::LLVM.Function)::Set{LLVM.API.LLVMValueRef}
+    users = Set{LLVM.API.LLVMValueRef}()
+    seen = Set{LLVM.API.LLVMValueRef}((f.ref,))
+    todo = LLVM.API.LLVMValueRef[f.ref]
+    while !isempty(todo)
+        use = LLVM.API.LLVMGetFirstUse(pop!(todo))
+        while use != C_NULL
+            user = LLVM.API.LLVMGetUser(use)
+            if LLVM.API.LLVMIsAInstruction(user) != C_NULL
+                push!(users, LLVM.API.LLVMGetBasicBlockParent(LLVM.API.LLVMGetInstructionParent(user)))
+            elseif LLVM.API.LLVMIsAFunction(user) != C_NULL
+                push!(users, user)
+            elseif !(user in seen)
+                push!(seen, user)
+                push!(todo, user)
+            end
+            use = LLVM.API.LLVMGetNextUse(use)
+        end
+    end
+    return users
+end
+
+# The functions among `added` that the shared derivatives this compilation defined or declared
+# consist of, with every function of `added` their code uses.
+function shared_callee_functions(mod::LLVM.Module, added::Vector{LLVM.Function}, enzyme_ctx::EnzymeContext)::Set{LLVM.API.LLVMValueRef}
+    refs = Set{LLVM.API.LLVMValueRef}()
+    for f in added
+        push!(refs, f.ref)
+    end
+    kept = Set{LLVM.API.LLVMValueRef}()
+    todo = LLVM.API.LLVMValueRef[]
+    functions = LLVM.functions(mod)
+    for use in values(enzyme_ctx.shared_callees)
+        for name in (use.gradient, use.augmented)
+            name == "" && continue
+            ref = functions[name].ref
+            (ref in refs && !(ref in kept)) || continue
+            push!(kept, ref)
+            push!(todo, ref)
+        end
+    end
+    isempty(todo) && return kept
+    used = Dict{LLVM.API.LLVMValueRef, Vector{LLVM.API.LLVMValueRef}}()
+    for f in added, user in functions_using(f)
+        push!(get!(Vector{LLVM.API.LLVMValueRef}, used, user), f.ref)
+    end
+    while !isempty(todo)
+        for ref in get(used, pop!(todo), LLVM.API.LLVMValueRef[])
+            ref in kept && continue
+            push!(kept, ref)
+            push!(todo, ref)
+        end
+    end
+    return kept
+end
+
+# Erase what an attempt to differentiate a callee left in the module when it was declined after
 # libEnzyme returned: the functions it added, which nothing outside of them calls. The
 # compilation goes on, and differentiates the callee with its caller. After a throw inside
 # libEnzyme they stay (`SharedCalleeUnwound`).
-function erase_functions_after!(mod::LLVM.Module, last::LLVM.API.LLVMValueRef)::Nothing
+#
+# Among them can be the shared derivatives of what the callee calls. Those are finished, made
+# by a logic of their own, and `shared_callee_use` gives them to whatever in this compilation
+# asks for them next, such as the second attempt: they stay, with what they call. Erased, they
+# were still found by their key, and the next request for one failed with a `KeyError`.
+function erase_functions_after!(mod::LLVM.Module, last::LLVM.API.LLVMValueRef, enzyme_ctx::EnzymeContext)::Nothing
     added = functions_after(mod, last)
+    kept = shared_callee_functions(mod, added, enzyme_ctx)
     for f in added
-        LLVM.replace_uses!(f, LLVM.UndefValue(LLVM.value_type(f)))
+        f.ref in kept || LLVM.replace_uses!(f, LLVM.UndefValue(LLVM.value_type(f)))
     end
     for f in added
-        LLVM.erase!(f)
+        f.ref in kept || LLVM.erase!(f)
     end
     return nothing
 end
@@ -928,14 +993,14 @@ function try_define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzy
             # What it could not type is erased with it, and counts for no derivative around it.
             enzyme_ctx.shared_untyped = untyped
             # What libEnzyme was making when a throw left it keeps its handles (`SharedCalleeUnwound`).
-            err isa SharedCalleeUnwound || erase_functions_after!(mod, last)
+            err isa SharedCalleeUnwound || erase_functions_after!(mod, last, enzyme_ctx)
             err isa SelfTapeWithDeclaredTypes || rethrow()
         end
         try
             return define_shared_callee!(fn, key, enzyme_ctx, false)
         catch err
             enzyme_ctx.shared_untyped = untyped
-            err isa SharedCalleeUnwound || erase_functions_after!(mod, last)
+            err isa SharedCalleeUnwound || erase_functions_after!(mod, last, enzyme_ctx)
             rethrow()
         end
     finally

@@ -1,0 +1,2 @@
+summary = "Reverse over a function that calls itself around a @noinline callee, or whose shared derivative is declined after that of a callee was made, keeps the finished shared derivative of the callee instead of erasing it and then failing with KeyError: key \"augmented_julia_..._shared_0\" not found"
+tests = ["test/shared_callee_derivatives.jl"]
