@@ -537,11 +537,16 @@ end
 # for the part of the workload that has them. On Julia 1.10 loading StaticArrays discards it
 # too, and an extension differentiating only `x^2` left it with none in either load order. On
 # Julia 1.12 StaticArrays leaves it alone, so there this count cannot tell the two apart.
+#
+# A method with keyword arguments only forwards to a hidden method that holds its body. The
+# body is what a session would have to compile again, and an image can hold its code without
+# holding any for the forwarding method, as Julia 1.12 and 1.13 do for `lower_convention`.
 const PRECOMPILED_SPECIALIZATIONS = """
+body_method(m) = isempty(Base.kwarg_decl(m)) ? m : only(methods(Base.bodyfunction(m)))
 function precompiled_specializations(f)
     world = Base.get_world_counter()
     n = 0
-    for m in methods(f), mi in Base.specializations(m)
+    for m in methods(f), mi in Base.specializations(body_method(m))
         mi isa Core.MethodInstance && isdefined(mi, :cache) || continue
         ci = mi.cache
         while true
