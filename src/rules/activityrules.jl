@@ -1,3 +1,17 @@
+# Whether a pointer of type `T` says nothing about the data behind it. `Ptr{Cvoid}` and
+# `Ptr{UInt8}` are what C functions such as `memcpy` take for data of any type, so that their
+# element type holds no derivative does not mean that the data does not.
+opaque_pointer(@nospecialize(T::Type))::Bool = T === Ptr{Cvoid} || T === Ptr{UInt8}
+
+# Whether `inst` only passes on the pointer in its operands. Its Julia type is then theirs, and
+# whether it is active depends on them: before Julia 1.12 a function receives a `Ptr` as an
+# integer and starts by casting it.
+function forwards_pointer(@nospecialize(inst::LLVM.Instruction))::Bool
+    return inst isa LLVM.IntToPtrInst || inst isa LLVM.PtrToIntInst || inst isa LLVM.BitCastInst ||
+        inst isa LLVM.AddrSpaceCastInst || inst isa LLVM.GetElementPtrInst || inst isa LLVM.PHIInst ||
+        inst isa LLVM.SelectInst
+end
+
 function julia_activity_rule(f::LLVM.Function, method_table)
     if startswith(f.name, "japi3") || startswith(f.name, "japi1") || startswith(f.name, "jlcapi")
         return
@@ -51,7 +65,13 @@ function julia_activity_rule(f::LLVM.Function, method_table)
             typ, _ = enzyme_extract_parm_type(f, arg.codegen.i)
             @assert typ == arg.typ
 
-            if (kwarg_inactive && arg.arg_jl_i == 2) || guaranteed_const_nongen(arg.typ, world) || (arg.rooted_typ !== nothing && guaranteed_const_nongen(arg.rooted_typ, world))
+            # Only the caller knows whether the data behind an opaque pointer is active.
+            if (kwarg_inactive && arg.arg_jl_i == 2) || (
+                    !opaque_pointer(arg.typ) && (
+                        guaranteed_const_nongen(arg.typ, world) ||
+                            (arg.rooted_typ !== nothing && guaranteed_const_nongen(arg.rooted_typ, world))
+                    )
+                )
                 push!(
                     f.parameter_attributes[arg.codegen.i],
                     StringAttribute("enzyme_inactive"),

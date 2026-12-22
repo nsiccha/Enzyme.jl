@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A `@noinline` function that moves floating-point data through a `Ptr{Cvoid}` or `Ptr{UInt8}`
+  argument, such as a wrapper of `memcpy`, keeps its derivative. Enzyme took these arguments
+  for constant because their element type holds no derivative, and returned a zero gradient
+  without an error, in Reverse and in Forward mode. The caller now decides whether the data is
+  active. Two kinds of function that counted as constant can fail with an error instead, as
+  they already did with a `Ptr{Float64}` argument: one that copies floating-point data byte by
+  byte (`IllegalTypeAnalysisException`), and one that hands active data to a C function Enzyme
+  has no derivative for (`EnzymeNoDerivativeError`). A pointer that is loaded from a field or
+  returned by a call still counts as constant. Check for `opaque_pointer_arguments` with
+  `Enzyme.has_dogfood_repair`.
+
 - A large record that holds many references no longer costs more by pointer than by
   value. Since `by_pointer_arguments` a derivative loaded the references of such a
   record from the copy on its caller's stack. Julia then rooted each of them again on
