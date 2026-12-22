@@ -577,15 +577,6 @@ function custom_rule_roots_cover_argument(f::LLVM.Function, i::Int)::Bool
     return true
 end
 
-function call_argument_attributes(call::LLVM.CallInst, i::Int)::Vector{LLVM.Attribute}
-    attrs = collect(call.argument_attributes[i])
-    callee = call.called_operand
-    if isa(callee, LLVM.Function) && i <= length(callee.parameters)
-        append!(attrs, collect(callee.parameter_attributes[i]))
-    end
-    return attrs
-end
-
 # Record each by-reference argument of the custom-rule `call` that receives `ptr`,
 # `offset` bytes into `base`, as a read of the argument's bytes, and return true; or
 # return false, and the slot escapes, unless every position receiving `ptr` is a
@@ -1024,8 +1015,7 @@ function inactive_call_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Va
     for (i, arg) in enumerate(call.arguments)
         arg == val || continue
         found = true
-        attrs = collect(call.argument_attributes[i])
-        i <= length(callee.parameters) && append!(attrs, collect(callee.parameter_attributes[i]))
+        attrs = call_argument_attributes(call, i)
         any(is_nocapture_attr, attrs) || return false
     end
     return found
@@ -1033,7 +1023,7 @@ end
 
 # Whether `call` only roots `val` or every argument position receiving it is a `nocapture`
 # and `readonly` (or `readnone`) parameter of a BLAS or LAPACK routine that
-# libEnzyme differentiates itself (`API.supports_blas_library_call`), as the data
+# libEnzyme differentiates itself (`known_blas_routine`), as the data
 # pointers `dot` hands to `cblas_ddot64_` and `gemv!` to `dgemv_64_`. A BLAS array
 # argument points to numbers, never to Julia objects: the routine only reads them
 # and keeps no copy of the pointer, and libEnzyme's rule gives a constant argument
@@ -1041,7 +1031,7 @@ end
 function blas_read_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
     callee = call.called_operand
     (isa(callee, LLVM.Function) && isempty(callee.blocks)) || return false
-    API.supports_blas_library_call(LLVM.name(callee)) === true || return false
+    known_blas_routine(callee) || return false
     # A matrix can reach gemm solely through jl_roots. Its data pointer
     # is a separate use. Still check every actual argument below, including
     # a value that the call both roots and passes to BLAS.
@@ -1050,8 +1040,7 @@ function blas_read_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Value)
     for (i, arg) in enumerate(call.arguments)
         arg == val || continue
         found = true
-        attrs = collect(call.argument_attributes[i])
-        i <= length(callee.parameters) && append!(attrs, collect(callee.parameter_attributes[i]))
+        attrs = call_argument_attributes(call, i)
         any(is_nocapture_attr, attrs) || return false
         any(is_readonly, attrs) || return false
     end
@@ -1430,34 +1419,42 @@ function block_merge_behind_branches(cf::ConstantFields, bb::LLVM.BasicBlock)::B
     return false
 end
 
-# Make a select a phi at the head of a block of its own, for `tail_duplicate_block!`.
-# As in `unselect_constant_load!`, each side of the branch runs only when the select
-# would pick it, though neither does anything yet.
-function branch_on_select!(sel::LLVM.SelectInst)
-    bb = sel.parent
+# End the block of `inst` after it with a branch on `c` to two new blocks, which both lead to
+# a third that takes the instructions after `inst`: `(on true, on false, join)`.
+function branch_after!(builder::LLVM.IRBuilder, inst::LLVM.Instruction, c::LLVM.Value)
+    bb = inst.parent
     f = bb.parent
-    c, p, q = sel.operands
     insts = collect(bb.instructions)
-    tail = insts[(findfirst(Base.Fix2(==, sel), insts)::Int + 1):end]
+    tail = insts[(findfirst(Base.Fix2(==, inst), insts)::Int + 1):end]
     onp = LLVM.BasicBlock(f, "unselect.p")
     onq = LLVM.BasicBlock(f, "unselect.q")
     join = LLVM.BasicBlock(f, "unselect.join")
-    builder = LLVM.IRBuilder()
     position!(builder, LLVM.at_end(join))
-    merged = phi!(builder, sel.value_type, sel.name)
-    for inst in tail
-        LLVM.API.LLVMInstructionRemoveFromParent(inst)
-        LLVM.API.LLVMInsertIntoBuilder(builder, inst)
+    for moved in tail
+        LLVM.API.LLVMInstructionRemoveFromParent(moved)
+        LLVM.API.LLVMInsertIntoBuilder(builder, moved)
     end
     for succ in unique(collect(join.terminator.successors))
         retarget_phis!(builder, succ, bb, join)
     end
     position!(builder, LLVM.at_end(bb))
     br!(builder, c, onp, onq)
-    position!(builder, LLVM.at_end(onp))
-    br!(builder, join)
-    position!(builder, LLVM.at_end(onq))
-    br!(builder, join)
+    for side in (onp, onq)
+        position!(builder, LLVM.at_end(side))
+        br!(builder, join)
+    end
+    return onp, onq, join
+end
+
+# Make a select a phi at the head of a block of its own, for `tail_duplicate_block!`.
+# As in `unselect_constant_load!`, each side of the branch runs only when the select
+# would pick it, though neither does anything yet.
+function branch_on_select!(sel::LLVM.SelectInst)
+    c, p, q = sel.operands
+    builder = LLVM.IRBuilder()
+    onp, onq, join = branch_after!(builder, sel, c)
+    position!(builder, LLVM.before(first(join.instructions)))
+    merged = phi!(builder, sel.value_type, sel.name)
     push!(merged.incoming, (p, onp))
     push!(merged.incoming, (q, onq))
     haskey(sel.metadata, "enzyme_type") && (merged.metadata["enzyme_type"] = sel.metadata["enzyme_type"])
@@ -1521,33 +1518,16 @@ end
 function unselect_constant_load!(sel::LLVM.SelectInst)::Bool
     ld = constant_select_load(sel)
     ld === nothing && return false
-    bb = ld.parent
-    f = bb.parent
     c, p, q = sel.operands
-    insts = collect(bb.instructions)
-    tail = insts[(findfirst(Base.Fix2(==, ld), insts)::Int + 1):end]
-    onp = LLVM.BasicBlock(f, "unselect.p")
-    onq = LLVM.BasicBlock(f, "unselect.q")
-    join = LLVM.BasicBlock(f, "unselect.join")
     builder = LLVM.IRBuilder()
-    position!(builder, LLVM.at_end(join))
-    for inst in tail
-        LLVM.API.LLVMInstructionRemoveFromParent(inst)
-        LLVM.API.LLVMInsertIntoBuilder(builder, inst)
-    end
-    for succ in unique(collect(join.terminator.successors))
-        retarget_phis!(builder, succ, bb, join)
-    end
-    position!(builder, LLVM.at_end(bb))
-    br!(builder, c, onp, onq)
+    onp, onq, join = branch_after!(builder, ld, c)
     loaded = LLVM.Instruction[]
     for (blk, ptr) in ((onp, p), (onq, q))
-        position!(builder, LLVM.at_end(blk))
+        position!(builder, LLVM.before(blk.terminator))
         v = load!(builder, ld.value_type, ptr)
         v.alignment = ld.alignment
         copy_metadata!(v, ld)
         push!(loaded, v)
-        br!(builder, join)
     end
     position!(builder, LLVM.before(first(join.instructions)))
     merged = phi!(builder, ld.value_type, ld.name)

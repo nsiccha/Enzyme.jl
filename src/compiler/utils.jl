@@ -70,6 +70,28 @@ custom_rule_callee(@nospecialize(f::LLVM.Value))::Bool =
     isa(f, LLVM.Function) && enzyme_math_name(f) == "enzyme_custom"
 
 """
+    known_blas_routine(f::LLVM.Function)::Bool
+
+Whether `f` is a BLAS or LAPACK routine libEnzyme handles itself
+(`API.supports_blas_library_call`). Julia 1.12 and later declare a library routine that
+Julia resolves at run time under a name of the call site
+(`ejlstr\$dgemv_64_\$libblastrampoline.so.5`), and `enzyme_math_name` names the routine.
+"""
+known_blas_routine(f::LLVM.Function)::Bool =
+    API.supports_blas_library_call(something(enzyme_math_name(f), f.name)) === true
+
+# The attributes of argument `i` of `call`, those of the callee's parameter included. A vararg
+# argument has no parameter, only the call's own attributes.
+function call_argument_attributes(call::LLVM.CallInst, i::Int)::Vector{LLVM.Attribute}
+    attrs = collect(call.argument_attributes[i])
+    callee = call.called_operand
+    if isa(callee, LLVM.Function) && i <= length(callee.parameters)
+        append!(attrs, collect(callee.parameter_attributes[i]))
+    end
+    return attrs
+end
+
+"""
     clear_nounwind!(f::LLVM.Function)
 
 Remove `nounwind` from `f`, from every call of `f`, and from each calling
@@ -355,8 +377,9 @@ end
     is_pointerfree_runtime_copy(call::LLVM.CallInst, val, enzyme_ctx)::Bool
 
 Whether `call` is a Julia runtime copy of elements that hold no references and no raw
-pointers (`isbitstype`, or a union of such types, without `has_bits_refs`), which reads `val` and fills fresh memory
-with bytes: `jl_array_copy` (`copy` of an `Array` before Julia 1.11), or
+pointers (`isbitstype`, or a union of such types, without `has_bits_refs`), which
+reads `val` and fills fresh memory with bytes: `jl_array_copy` (`copy` of an
+`Array` before Julia 1.11), or
 `jl_genericmemory_copyto` (`unsafe_copyto!` of `Memory` on Julia 1.11+, for an
 element type Julia does not copy with a `memmove`, such as
 `Union{Missing, Float64}`) with `val` among its source operands only. The element
