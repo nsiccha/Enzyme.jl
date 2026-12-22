@@ -96,7 +96,8 @@ function fresh_loop(x, As)
     return acc
 end
 
-# A rule that takes the return only as a type.
+# A rule that takes the return only as a type: `Const` where no argument of the call
+# carries a derivative, else `Duplicated`.
 @noinline typed(A, s) = (A, s)
 
 function EnzymeRules.augmented_primal(
@@ -108,7 +109,7 @@ function EnzymeRules.augmented_primal(
 end
 
 function EnzymeRules.reverse(
-        config::EnzymeRules.RevConfigWidth{1}, ::Const{typeof(typed)}, ::Type{<:Duplicated}, tape, A::Annotation, s::Annotation,
+        config::EnzymeRules.RevConfigWidth{1}, ::Const{typeof(typed)}, ::Type{<:Union{Const, Duplicated}}, tape, A::Annotation, s::Annotation,
     )
     return (nothing, s isa Active ? 0.0 : nothing)
 end
