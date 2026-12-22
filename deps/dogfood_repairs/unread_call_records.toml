@@ -1,0 +1,2 @@
+summary = "Reverse keeps the by-reference arguments of a non-inlined call, such as a view, on the stack where its reverse pass does not read them, instead of allocating each and its shadow per call"
+tests = ["test/unread_call_records.jl"]

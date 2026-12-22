@@ -911,7 +911,7 @@ function tape_sources(
 end
 
 """
-    tape_uses(check, tape; across = true)::Bool
+    tape_uses(check, tape; across = true, path = [])::Bool
 
 Whether `check` accepts each use of `tape`, the allocation of a Reverse cache, and of each
 value the derivative may reach the cache as (`tape_use`). Those values are followed here:
@@ -921,13 +921,14 @@ member taken out of one (`extractvalue`); the value of each call of a function t
 function of the module that a call gives it. Only the
 cache itself, not a pointer into it, may be held in an aggregate, returned or passed (`whole`).
 A value loaded from another cache that holds it is not followed: the derivative only reads its
-caches. Without `across`, what another function does with the cache is taken to be fine.
+caches. Without `across`, what another function does with the cache is taken to be fine. With
+`path`, the cache is that member of `tape`.
 """
-function tape_uses(check, tape::LLVM.Value; across::Bool = true)::Bool
+function tape_uses(check, tape::LLVM.Value; across::Bool = true, path::Vector{Cuint} = Cuint[])::Bool
     seen = Set{Tuple{LLVM.Value, Vector{Cuint}, Bool}}()
     # Each value with the index path of its member that is the cache, and whether it is the
     # whole cache.
-    todo = Tuple{LLVM.Value, Vector{Cuint}, Bool}[(tape, Cuint[], true)]
+    todo = Tuple{LLVM.Value, Vector{Cuint}, Bool}[(tape, path, true)]
     while !isempty(todo)
         item = pop!(todo)
         item in seen && continue
@@ -985,13 +986,16 @@ function tape_uses(check, tape::LLVM.Value; across::Bool = true)::Bool
             elseif isempty(path)
                 tape_use(check, user, val, whole) || return false
             else
-                # An aggregate that holds the cache, stored or given to a declaration.
-                return false
+                tape_member_use(check, user, val, path) || return false
             end
         end
     end
     return true
 end
+
+# Whether `check` accepts `user`, which stores the aggregate `val` that holds the cache at `path`,
+# other than into a stack slot, or gives it to a declaration.
+tape_member_use(check, user::LLVM.Value, val::LLVM.Value, path::Vector{Cuint})::Bool = false
 
 # `idx`, an index of an address computation, as `(c, s)`: `c` plus a multiple of `s` (0 for a
 # constant), through additions, multiplications and shifts by constants and extensions.

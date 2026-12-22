@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient no longer allocates for a `view`, or another immutable that
+  Julia passes by reference, that one `@noinline` function gives another when the
+  reverse pass does not read it. The outer function allocated the record and its
+  shadow on every call: two 48-byte objects for a `view` of a vector on Julia 1.10,
+  two 16-byte ones on Julia 1.12 and later, and more with more such arguments. Both
+  now stay on the stack, as they already did with either function inlined. A record
+  that the reverse pass reads stays an object. Check for `unread_call_records` with
+  `Enzyme.has_dogfood_repair`.
+
 - The derivative of `x^y` in `x` is now zero when `y` is a `Float64` or `Float32`
   zero, also at a zero or NaN base. Julia gives `x^0.0 == 1` for every `x`, but the
   rule computed `0 * x^(-1)`, which is `0 * Inf = NaN` at `x = 0`, in Forward and

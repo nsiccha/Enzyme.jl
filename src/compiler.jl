@@ -532,6 +532,7 @@ include("compiler/tape_pool.jl")
 include("compiler/tape_workspace.jl")
 include("compiler/unread_tapes.jl")
 include("compiler/tracked_tape_pool.jl")
+include("compiler/unread_call_records.jl")
 include("compiler/orcv2.jl")
 
 include("gradientutils.jl")

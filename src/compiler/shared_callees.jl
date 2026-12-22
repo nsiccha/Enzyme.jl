@@ -588,8 +588,9 @@ is_abi_attribute(@nospecialize(attr::LLVM.Attribute))::Bool =
     annotate_shared_callee_calls!(mod)
 
 Give every call of a shared derivative in `mod` the calling convention and the attributes
-its declaration has that decide how arguments are passed. `restore_lookups` replaces the
-declaration by an address, which carries neither.
+its declaration has that decide how arguments are passed, or say what it does with one
+(`is_argument_mark`). `restore_lookups` replaces the declaration by an address, which carries
+neither.
 """
 function annotate_shared_callee_calls!(mod::LLVM.Module)::Nothing
     for f in LLVM.functions(mod)
@@ -605,7 +606,8 @@ function annotate_shared_callee_calls!(mod::LLVM.Module)::Nothing
                 push!(call.return_attributes, attr)
             end
             for idx in 1:nparams, attr in collect(f.parameter_attributes[idx])
-                is_abi_attribute(attr) && push!(call.argument_attributes[idx], attr)
+                is_abi_attribute(attr) || is_argument_mark(attr) || continue
+                push!(call.argument_attributes[idx], attr)
             end
         end
     end
@@ -613,13 +615,14 @@ function annotate_shared_callee_calls!(mod::LLVM.Module)::Nothing
 end
 
 # Whether the declaration of a shared derivative has the attribute `attr` of a parameter of
-# its code: one that decides how the argument is passed, or the one that marks the array of
-# the GC roots of an argument (Julia 1.12+). `fix_decayaddr!` reads the size of that array
-# from the callee, to pass a shadow of it that Enzyme keeps in an object of the heap. The
-# other parameters it reads a size from are those of a return value, and a callee that has
-# them is not shared (`mark_shared_callee!`).
+# its code: one that decides how the argument is passed, one that says what the code does with it
+# (`is_argument_mark`), or the one that marks the array of the GC roots of an argument (Julia
+# 1.12+). `fix_decayaddr!` reads the size of that array from the callee, to pass a shadow of it
+# that Enzyme keeps in an object of the heap. The other parameters it reads a size from are those
+# of a return value, and a callee that has them is not shared (`mark_shared_callee!`).
 is_declared_parameter_attribute(@nospecialize(attr::LLVM.Attribute))::Bool =
-    is_abi_attribute(attr) || (attr isa LLVM.StringAttribute && attr.kind == "enzymejl_rooted_typ")
+    is_abi_attribute(attr) || is_argument_mark(attr) ||
+    (attr isa LLVM.StringAttribute && attr.kind == "enzymejl_rooted_typ")
 
 # The module `declarations` of a `SharedCalleeDerivative`: `names` of `mod`, as declarations
 # bound to the addresses the JIT gave their code.
