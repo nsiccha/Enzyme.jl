@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer returns a wrong gradient, without an error, when a `Const` array in a
+  plain tuple is temporary storage for differentiated values: a function takes `(A, x)`,
+  writes values that depend on `x` into `A` and reads them back. The derivative of what it
+  wrote was lost. It now raises `EnzymeRuntimeActivityError`, as for an array in an object.
+  This includes arrays written through `view` or `vec`, a field of a struct in the tuple, a
+  function with a custom rule, or the result of one. Pass such an array as `Duplicated`.
+  - An array the function only reads raises no error and is not copied for it.
+  - A function that reads the data of a `Const` array and then overwrites it is refused too,
+    although its gradient was right. On Julia 1.12 it already was.
+  - A `Const` array passed as an argument of its own, without a tuple or an object, can still
+    lose the derivative.
+
+  Check for `constant_tuple_storage` with `Enzyme.has_dogfood_repair`.
+
 - Two repairs for a `Const` array held beside active data in a tuple or an object.
   - A gradient could be wrong, without an error, when the array sat in an object and was
     temporary storage for differentiated values. This happened when it was written through
@@ -17,9 +31,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     every gradient call when it reads the matrix from a tuple or an object. A 103×7 matrix
     cost 5,912 bytes per call in a tuple and now costs none, as on Julia 1.10.
 
-  A `Const` array written through a plain tuple can still lose the derivative of the values
-  written into it, as before. Check for `constant_matrix_products` with
-  `Enzyme.has_dogfood_repair`.
+  Check for `constant_matrix_products` with `Enzyme.has_dogfood_repair`.
 
 - On Julia 1.10, a function can take scratch memory from C and give it back: a `Libc.free` of
   memory from `Libc.malloc`, `Libc.calloc` or `Libc.realloc`, or the same through `ccall`. Every

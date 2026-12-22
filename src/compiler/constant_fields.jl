@@ -99,8 +99,12 @@
 # the array one zero-filled copy, through which a value written into the array and read back
 # keeps its derivative, and the handler refuses the uses where it does not
 # (`constant_storage_misuse`). Neither may turn into a lost derivative, so a field of a heap
-# object also needs that nothing is written through its pointer (`guarded`), and the handler
-# still makes that check at the store (`constant_store_checked`).
+# object also needs that nothing is written through its pointer (`guarded`).
+#
+# A field that shares the primal as its shadow has no place for the derivative of a value
+# written into its array and read back. The handler therefore makes the same check at every
+# store of constant data into a field with this proof, in a stack slot as well as in a heap
+# object (`constant_store_checked`): the use is refused, not differentiated wrongly.
 #
 # On Julia 1.12 `mul!` passes a matrix to a BLAS routine under the name of the call site,
 # copies its size with a `memcpy`, and reads both factors of a small product through one
@@ -122,7 +126,7 @@
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
 const CONSTANT_FIELD_STORE = "enzymejl_constant_field"
 const CONSTANT_RULE_ARGS = "enzymejl_constant_rule_args"
-# The operand of `CONSTANT_FIELD_STORE` on a store into a `guarded` field.
+# The operand of `CONSTANT_FIELD_STORE` on a store that `mark_constant_fields!` tags.
 const CONSTANT_CHECKED_STORE = "checked"
 
 const ConstantField = Tuple{LLVM.Value, Int}
@@ -164,6 +168,9 @@ mutable struct ConstantFields
     # it: constant only while nothing is written through their pointers
     # (`constant_field_uses_safe` with `reads_only`).
     guarded::Set{ConstantField}
+    # Where the function of a custom rule leaves pointers it reads from the data a
+    # parameter leads to (`hands_on_data`).
+    handed_on::Dict{Tuple{LLVM.Function, Int}, Symbol}
     # Whether an earlier proof already tagged this module (`copy_for_constant_callers!`).
     repeated::Bool
     # `f => (i => calls)`: the calls that pass constant data for parameter `i` of `f`,
@@ -182,7 +189,8 @@ function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value}, enz
         Dict{LLVM.Value, Vector{ConstantField}}(), Dict{ConstantField, ConstantField}(),
         Set{ConstantField}(), Dict{ConstantField, Bool}(),
         Dict{LLVM.Value, Vector{Tuple{LLVM.CallInst, Int, Int, Int}}}(),
-        Set{ConstantField}(), repeated, Dict{LLVM.Function, Dict{Int, Set{LLVM.CallInst}}}(), enzyme_ctx,
+        Set{ConstantField}(), Dict{Tuple{LLVM.Function, Int}, Symbol}(), repeated,
+        Dict{LLVM.Function, Dict{Int, Set{LLVM.CallInst}}}(), enzyme_ctx,
     )
 end
 
@@ -578,10 +586,12 @@ function constant_rule_argument(call::LLVM.CallInst, i::Int)::Bool
     return false
 end
 
-# Whether `st`, a store tagged `CONSTANT_FIELD_STORE`, writes into a `guarded` field.
-# Before that field shares the primal as its shadow, the mixed-activity handler checks that
-# the stored data is not temporary storage for differentiated values
-# (`constant_storage_misuse`), as it does before it makes a zero-filled copy.
+# Whether `st`, a store tagged `CONSTANT_FIELD_STORE`, puts constant data into a field that
+# `mark_constant_fields!` proved constant, unlike a store of a closure's world or method
+# (`mark_opaque_closure_fields!`). Before that field shares the primal as its shadow, the
+# mixed-activity handler checks that the stored data is not temporary storage for
+# differentiated values (`constant_storage_misuse`), as it does before it makes a
+# zero-filled copy.
 function constant_store_checked(st::LLVM.StoreInst)::Bool
     ops = (st.metadata[CONSTANT_FIELD_STORE]::MDNode).operands
     return !isempty(ops)
@@ -650,7 +660,8 @@ end
 # and reads no shadow of it. `nocapture` shows that the pointer is not kept. Without it, and
 # with `reads_only`, the body of the function the rule stands for has to
 # (`custom_rule_only_reads`): with bounds checks on, the function passes the array to the call
-# that throws the error, and LLVM no longer marks the argument.
+# that throws the error, and LLVM no longer marks the argument. With the attribute, what
+# the function hands on of the data has to be only read (`custom_rule_result_safe`).
 function custom_rule_pointer_arguments(cf::ConstantFields, call::LLVM.CallInst, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value}, reads_only::Bool)::Bool
     callee = call.called_operand
     (custom_rule_callee(callee) && callee != val) || return false
@@ -663,9 +674,116 @@ function custom_rule_pointer_arguments(cf::ConstantFields, call::LLVM.CallInst, 
             custom_rule_only_reads(cf, callee, i, visited) || return false
         elseif !any(is_nocapture_attr, call_argument_attributes(call, i))
             custom_rule_only_reads(cf, callee, i, Set{LLVM.Value}()) || return false
+        else
+            custom_rule_result_safe(cf, call, callee, i) || return false
         end
     end
     return found
+end
+
+# Whether nothing is written through a pointer that `call` hands on from the data its
+# argument `i` leads to. `callee`, the function of its custom rule, may leave such a pointer
+# in its result (`hands_on_data`). The rule then gives the result a shadow of its own, or
+# none, so what is written through it has no derivative where the data is read directly:
+# such a result may only be read.
+function custom_rule_result_safe(cf::ConstantFields, call::LLVM.CallInst, callee::LLVM.Function, i::Int)::Bool
+    kept = get(cf.handed_on, (callee, i), nothing)
+    if kept === nothing
+        kept = hands_on_data(cf, callee, i, Set{Tuple{LLVM.Function, Int}}())
+        cf.handed_on[(callee, i)] = kept
+    end
+    kept === :nowhere && return true
+    return kept === :result && constant_field_uses_safe(cf, call, Set{LLVM.Value}(), true)
+end
+
+# The values the function `f` may return, and what the casts, phis and selects among them
+# are computed from.
+function returned_values(f::LLVM.Function)::Set{LLVM.Value}
+    found = Set{LLVM.Value}()
+    todo = LLVM.Value[]
+    for bb in f.blocks
+        term = bb.terminator
+        isa(term, LLVM.RetInst) && append!(todo, term.operands)
+    end
+    while !isempty(todo)
+        val = pop!(todo)
+        val in found && continue
+        push!(found, val)
+        if isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.FreezeInst)
+            push!(todo, val.operands[1])
+        elseif isa(val, LLVM.PHIInst)
+            for (v, _) in val.incoming
+                push!(todo, v)
+            end
+        elseif isa(val, LLVM.SelectInst)
+            push!(todo, val.operands[2], val.operands[3])
+        end
+    end
+    return found
+end
+
+# Where the function `f` leaves a pointer it reads from the data its parameter `i` leads to:
+# in its `:result`, as `reshape` does on Julia 1.11 and later when it builds a second array
+# with the same elements, in a global or memory another parameter points to (`:elsewhere`), or
+# `:nowhere`. The attributes of the parameter do not say so (`custom_rule_only_reads`).
+# A function without a body, and a pointer stored in memory `f` reads from elsewhere, are not
+# followed.
+function hands_on_data(cf::ConstantFields, f::LLVM.Function, i::Int, seen::Set{Tuple{LLVM.Function, Int}})::Symbol
+    (isempty(f.blocks) || (f, i) in seen) && return :nowhere
+    push!(seen, (f, i))
+    returned = returned_values(f)
+    param = f.parameters[i]
+    # Memory that holds the pointers themselves: what `param` points to, and every object or
+    # stack slot such a pointer is stored in. A copy out of it copies them.
+    holders = Set{LLVM.Value}((param,))
+    found = Set{LLVM.Value}()
+    todo = LLVM.Value[param]
+    while !isempty(todo)
+        val = pop!(todo)
+        val in found && continue
+        push!(found, val)
+        val in returned && return :result
+        for u in val.uses
+            user = u.user
+            (isa(user, LLVM.Instruction) && user.parent.parent == f) || continue
+            in_unreachable(cf, user) && continue
+            target = nothing
+            if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.FreezeInst) ||
+                    isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
+                    isa(user, LLVM.InsertValueInst)
+                push!(todo, user)
+            elseif isa(user, LLVM.LoadInst) || isa(user, LLVM.ExtractValueInst)
+                holds_pointer(user.value_type) && push!(todo, user)
+            elseif isa(user, LLVM.StoreInst)
+                user.operands[1] == val && (target = user.operands[2])
+            elseif isa(user, LLVM.CallInst)
+                nm = called_function_name(user)
+                callee = user.called_operand
+                if nm == "julia.gc_loaded" || nm == "julia.pointer_from_objref"
+                    push!(todo, user)
+                elseif startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
+                    if user.operands[2] == val && first(constant_field_pointer(val)) in holders &&
+                            !(cf.enzyme_ctx !== nothing && array_size_copy(user, cf.enzyme_ctx))
+                        target = user.operands[1]
+                    end
+                elseif isa(callee, LLVM.Function) && callee != val
+                    for (j, arg) in enumerate(user.arguments)
+                        (arg == val && j <= length(callee.parameters)) || continue
+                        kept = hands_on_data(cf, callee, j, seen)
+                        kept === :elsewhere && return :elsewhere
+                        kept === :result && push!(todo, user)
+                    end
+                end
+            end
+            target === nothing && continue
+            holder, _ = constant_field_pointer(target)
+            holder == param && continue
+            isa(holder, LLVM.Instruction) || return :elsewhere
+            push!(holders, holder)
+            push!(todo, holder)
+        end
+    end
+    return :nowhere
 end
 
 # Whether the function `f`, which a custom rule stands for, only reads the data its
@@ -997,8 +1115,8 @@ end
 # (`merges_one_source`), a copy of the size of an array (`array_size_copy`) and a BLAS
 # routine declared under the name of the call site, which is how Julia 1.12 declares it.
 # Without them the array gets a zero-filled copy, and the handler refuses the use of the
-# array as temporary storage for differentiated values. A `guarded` field keeps that check
-# (`constant_store_checked`).
+# array as temporary storage for differentiated values. A field with this proof keeps that
+# check (`constant_store_checked`).
 function constant_field_uses_safe(cf::ConstantFields, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value}, reads_only::Bool = false)::Bool
     val in visited && return true
     push!(visited, val)
@@ -2121,8 +2239,10 @@ function settle_constant_fields!(
             key in refused && continue
             # A `guarded` field may only be read, by the rule too.
             nguarded = length(cf.guarded)
-            ok = isdisjoint(rule_classes[key], cf.guarded) ||
-                custom_rule_only_reads(cf, key[1].called_operand, key[2], Set{LLVM.Value}())
+            call, i = key
+            ok = isdisjoint(rule_classes[key], cf.guarded) ?
+                custom_rule_result_safe(cf, call, call.called_operand, i) :
+                custom_rule_only_reads(cf, call.called_operand, i, Set{LLVM.Value}())
             changed |= length(cf.guarded) != nguarded
             seen = Set{LLVM.LoadInst}()
             for (root, lo, hi) in regions
@@ -2318,11 +2438,7 @@ function tag_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ctx::
     for (base, ss) in cf.stores
         for (st, off) in ss
             constant_field_is_constant(cf, base, off) || continue
-            checked = constant_field_key(cf, base, off) in cf.guarded
-            # The check an earlier proof asked for at this store stays.
-            cf.repeated && !checked && haskey(st.metadata, CONSTANT_FIELD_STORE) && continue
-            st.metadata[CONSTANT_FIELD_STORE] =
-                MDNode(checked ? LLVM.Metadata[MDString(CONSTANT_CHECKED_STORE)] : LLVM.Metadata[])
+            st.metadata[CONSTANT_FIELD_STORE] = MDNode(LLVM.Metadata[MDString(CONSTANT_CHECKED_STORE)])
         end
     end
     # The custom-rule arguments whose bytes hold only constant data: the rule receives

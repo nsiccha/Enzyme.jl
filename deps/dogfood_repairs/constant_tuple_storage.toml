@@ -1,0 +1,2 @@
+summary = "Static Reverse raises EnzymeRuntimeActivityError instead of returning a wrong gradient when a Const array in a plain tuple is temporary storage for differentiated values"
+tests = ["test/constant_matrix_products.jl"]
