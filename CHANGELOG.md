@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The first Reverse gradient of a large kernel no longer spends most of its time in
+  activity analysis. Since the libEnzyme build `e6ad205c`, a search of the function's
+  memory accesses that found an active load of a pointer was repeated after every new
+  fact, and the number of searches grew with the square of the kernel's size. A search is
+  now repeated only when the value or instruction that decided it is shown inactive. On a
+  kernel of 40 records read back from local slots, the searches fell from 777,000 to
+  1,300 and the first gradient from 37 s to 7 s. Which values are active is unchanged.
+  Check for `activity_search_causes` with `Enzyme.has_dogfood_repair`.
+
 - Type analysis keeps the float type of a select between a floating-point value
   and a constant that may be anything (`0.0`, `undef`, an all-zero vector), as it
   already did for a phi of the same values. On Julia 1.10, `max(x, 0.0)` and
