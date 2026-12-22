@@ -258,6 +258,11 @@ function is_fresh_object(@nospecialize(val::LLVM.Value))::Bool
     return isa(fn, LLVM.Function) && fn.name == "julia.gc_alloc_obj"
 end
 
+# The public `jl_` name of a function of Julia's runtime, which libjulia-internal exports as
+# `ijl_`. Any other name is returned as it is.
+public_runtime_name(name::String)::String =
+    startswith(name, "ijl_") ? String(SubString(name, 2)) : name
+
 """
     is_nonwriting_runtime_call(call::LLVM.CallInst)::Bool
 
@@ -274,10 +279,7 @@ function is_nonwriting_runtime_call(call::LLVM.CallInst)::Bool
         fn = call.operands[1]
         isa(fn, LLVM.Function) || return false
     end
-    nm = fn.name
-    if startswith(nm, "ijl_")
-        nm = nm[2:end]
-    end
+    nm = public_runtime_name(fn.name)
     builtin || return nm == "jl_array_copy"
     return nm in (
         "jl_f_tuple",
@@ -315,7 +317,8 @@ end
     is_pointerfree_copy(call::LLVM.CallInst, enzyme_ctx)::Bool
 
 Whether a `memcpy` / `memmove` copies bytes of a Julia type that holds no
-references, known from the type either pointer points to. Such bytes cannot
+references and no raw pointers (`has_bits_refs`; `Base.datatype_pointerfree` holds
+for a `Ptr`), known from the type either pointer points to. Such bytes cannot
 refer to memory.
 """
 function is_pointerfree_copy(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Bool
@@ -326,7 +329,8 @@ function is_pointerfree_copy(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Bo
         if byref == GPUCompiler.BITS_VALUE && jTy <: Ptr
             jTy = eltype(jTy)
         end
-        if isa(jTy, DataType) && Base.isconcretetype(jTy) && Base.datatype_pointerfree(jTy)
+        if isa(jTy, DataType) && Base.isconcretetype(jTy) && Base.datatype_pointerfree(jTy) &&
+                !has_bits_refs(jTy)
             return true
         end
     end
@@ -350,8 +354,8 @@ end
 """
     is_pointerfree_runtime_copy(call::LLVM.CallInst, val, enzyme_ctx)::Bool
 
-Whether `call` is a Julia runtime copy of elements that hold no references
-(`isbitstype`, or a union of such types), which reads `val` and fills fresh memory
+Whether `call` is a Julia runtime copy of elements that hold no references and no raw
+pointers (`isbitstype`, or a union of such types, without `has_bits_refs`), which reads `val` and fills fresh memory
 with bytes: `jl_array_copy` (`copy` of an `Array` before Julia 1.11), or
 `jl_genericmemory_copyto` (`unsafe_copyto!` of `Memory` on Julia 1.11+, for an
 element type Julia does not copy with a `memmove`, such as
@@ -363,10 +367,7 @@ argument; `is_pointerfree_copy` says the same of a `memcpy` / `memmove`.
 function is_pointerfree_runtime_copy(call::LLVM.CallInst, @nospecialize(val::LLVM.Value), enzyme_ctx::EnzymeContext)::Bool
     fn = call.called_operand
     isa(fn, LLVM.Function) || return false
-    nm = fn.name
-    if startswith(nm, "ijl_")
-        nm = nm[2:end]
-    end
+    nm = public_runtime_name(fn.name)
     if nm == "jl_array_copy"
         legal, jTy, _ = abs_typeof(call, enzyme_ctx)
         (legal && isa(jTy, DataType) && jTy <: Array) || return false
@@ -386,7 +387,7 @@ function is_pointerfree_runtime_copy(call::LLVM.CallInst, @nospecialize(val::LLV
         return false
     end
     T = eltype(jTy)
-    return isbitstype(T) || Base.isbitsunion(T)
+    return (isbitstype(T) || Base.isbitsunion(T)) && !has_bits_refs(T)
 end
 
 """
@@ -399,11 +400,7 @@ writes nothing it receives, but a `catch` can read what it throws.
 function is_throw_runtime_call(call::LLVM.CallInst)::Bool
     fn = call.called_operand
     isa(fn, LLVM.Function) || return false
-    nm = fn.name
-    if startswith(nm, "ijl_")
-        nm = nm[2:end]
-    end
-    return nm in (
+    return public_runtime_name(fn.name) in (
         "jl_throw",
         "jl_rethrow_other",
         "jl_bounds_error",
