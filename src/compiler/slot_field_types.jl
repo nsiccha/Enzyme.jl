@@ -28,6 +28,8 @@
 # unless `dynamic_loads` is a vector and loads are the only accesses through that
 # pointer: they are then collected there, since they read some field of the slot.
 #
+# With `writers`, the instruction behind each entry of `writes` is recorded there.
+#
 # Uses in the blocks `dead` are skipped. From such a block every path ends in
 # `unreachable`, so nothing it writes reaches a load in any other block: under
 # `--check-bounds=yes`, the error a bounds check raises receives the slot.
@@ -37,6 +39,7 @@ function slot_field_accesses!(
         @nospecialize(ptr::LLVM.Value), offset::Int, dl::LLVM.DataLayout;
         dynamic_loads::Union{Nothing, Vector{LLVM.LoadInst}} = nothing,
         dead::Union{Nothing, Set{LLVM.BasicBlock}} = nothing,
+        writers::Union{Nothing, Vector{LLVM.Instruction}} = nothing,
     )::Bool
     for u in ptr.uses
         user = u.user
@@ -44,7 +47,7 @@ function slot_field_accesses!(
             continue
         end
         if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
-            slot_field_accesses!(loads, writes, user, offset, dl; dynamic_loads, dead) || return false
+            slot_field_accesses!(loads, writes, user, offset, dl; dynamic_loads, dead, writers) || return false
         elseif isa(user, LLVM.GetElementPtrInst) && user.operands[1] == ptr
             off = constant_gep_offset(user)
             if off === nothing
@@ -52,7 +55,7 @@ function slot_field_accesses!(
                 dynamic_slot_loads!(dynamic_loads, user, dead) || return false
                 continue
             end
-            slot_field_accesses!(loads, writes, user, offset + off, dl; dynamic_loads, dead) || return false
+            slot_field_accesses!(loads, writes, user, offset + off, dl; dynamic_loads, dead, writers) || return false
         elseif isa(user, LLVM.LoadInst)
             push!(loads, (user, offset))
         elseif isa(user, LLVM.StoreInst) && user.operands[2] == ptr && user.operands[1] != ptr
@@ -61,8 +64,11 @@ function slot_field_accesses!(
             # A stored null pointer (or any all-zero constant) clears the field,
             # as a zero `memset` does.
             push!(writes, (offset, len, isa(val, LLVM.Constant) && LLVM.isnull(val) ? false : val))
+            writers === nothing || push!(writers, user)
         elseif isa(user, LLVM.CallInst)
+            count = length(writes)
             slot_field_call!(writes, user, ptr, offset) || return false
+            writers === nothing || length(writes) == count || push!(writers, user)
         else
             return false
         end

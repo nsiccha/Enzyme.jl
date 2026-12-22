@@ -56,6 +56,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and reread it after the write. The check now covers everything the rule can reach.
   Check for `rule_const_reads` with `Enzyme.has_dogfood_repair`.
 
+- On Julia 1.10, a Reverse gradient no longer allocates on each call of a `@noinline`
+  method that collects its operands with `args::Vararg`, only to keep a number that is
+  one of them, such as the divisor of a lazy broadcast. Where a bounds check can pass an
+  operand to its error, the method keeps the operands in a tuple on the stack, and the
+  reverse pass read the number again from there. For that the tuple was made a Julia
+  object and kept in the tape: one 80-byte object per call in the reported program. The
+  tape now holds the number, as it already did with `@inbounds`, with the method inlined,
+  or with operands passed by position. An array that the reverse pass reads from the
+  tuple is still read from there. Check for `forwarded_slot_fields` with
+  `Enzyme.has_dogfood_repair`.
+
 - Reverse no longer copies a `Const` array on every call because another call of the same
   non-inlined function passes active data in its place. On Julia 1.10, a vararg method that
   multiplies a `Const` matrix in one call and an active one in the next gave the constant
