@@ -1,0 +1,2 @@
+summary = "The aliasing check before a static-activity Reverse derivative covers all memory that a custom rule can reach from a Const argument, not only what the primal code of the function reads, so a rule whose reverse pass reads more than its primal gets a copy of data overwritten in between"
+tests = ["test/const_origin_rule_args.jl"]

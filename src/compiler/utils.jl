@@ -44,6 +44,32 @@ Base.@assume_effects :removable :foldable :nothrow is_nounwind(f::LLVM.Function)
     haskey(f.function_attributes, :nounwind)
 
 """
+    enzyme_math_name(f::LLVM.Function)::Union{Nothing, String}
+
+The name under which Enzyme handles the calls of `f` itself, instead of differentiating
+its body, or `nothing` for a function it differentiates: the value of the `enzyme_math`
+attribute (`handleCustom`), such as a BLAS routine, a known function or `"enzyme_custom"`
+for a custom rule (`custom_rule_callee`). No other attribute carries this.
+"""
+function enzyme_math_name(f::LLVM.Function)::Union{Nothing, String}
+    attr = LLVM.API.LLVMGetStringAttributeAtIndex(
+        f, reinterpret(LLVM.API.LLVMAttributeIndex, LLVM.API.LLVMAttributeFunctionIndex),
+        "enzyme_math", length("enzyme_math"),
+    )
+    attr == C_NULL && return nothing
+    return LLVM.StringAttribute(attr).value
+end
+
+"""
+    custom_rule_callee(f::LLVM.Value)::Bool
+
+Whether `f` is a function whose derivative is a custom rule (`EnzymeRules`). Its body is
+the primal alone: the rule may also read anything its arguments lead to, in either pass.
+"""
+custom_rule_callee(@nospecialize(f::LLVM.Value))::Bool =
+    isa(f, LLVM.Function) && enzyme_math_name(f) == "enzyme_custom"
+
+"""
     clear_nounwind!(f::LLVM.Function)
 
 Remove `nounwind` from `f`, from every call of `f`, and from each calling
@@ -527,7 +553,7 @@ smaller module. That bounds the code a chain of shared callees, each copied for 
 call of the one above, can add.
 """
 function readonly_callee_copy!(call::LLVM.CallInst, fn::LLVM.Function, state::ReadonlyWalkState)::Union{Nothing, LLVM.Function}
-    haskey(fn.function_attributes, "enzyme_math") && return nothing
+    enzyme_math_name(fn) === nothing || return nothing
     calls_itself(fn, state) && return nothing
     if state.copy_budget[] < 0
         total = 0

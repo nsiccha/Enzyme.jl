@@ -1938,7 +1938,7 @@ function slot_call_loads!(
         return args[1] == ptr && args[2] != ptr && args[3] != ptr
     end
     ends_primal(call, walk) && return true
-    stop_on_custom && read_plan_has_custom_rule(call, callee) && return false
+    stop_on_custom && custom_rule_callee(callee) && return false
     (isempty(callee.blocks) || LLVM.isvararg(LLVM.function_type(callee))) && return false
     # The callee reads the slot through the parameter that receives it, `offset` bytes in.
     params = callee.parameters
@@ -2112,21 +2112,6 @@ function read_plan_aggregate_offset(dl::LLVM.DataLayout, @nospecialize(ty::LLVM.
         end
     end
     return off, ty
-end
-
-function read_plan_has_custom_rule(fn::LLVM.Function)::Bool
-    for attr in collect(LLVM.function_attributes(fn))
-        attr isa LLVM.StringAttribute && LLVM.kind(attr) == "enzyme_custom" && return true
-    end
-    return false
-end
-
-function read_plan_has_custom_rule(call::LLVM.CallInst, callee::LLVM.Function)::Bool
-    read_plan_has_custom_rule(callee) && return true
-    for attr in collect(LLVM.function_attributes(call))
-        attr isa LLVM.StringAttribute && LLVM.kind(attr) == "enzyme_custom" && return true
-    end
-    return false
 end
 
 # Stronger than `is_pointerfree_copy`: also rejects raw `Ptr` / opaque primitives (`holds_refs`),
@@ -2461,9 +2446,9 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
         n.used = true
         return read_plan_follow!(p, call, n, off, depth)
     end
-    # A custom rule (or an `enzyme_inactive` call without a body) may read anything reachable
-    # from its `Const` argument, including in its reverse pass or when recomputed.
-    read_plan_has_custom_rule(call, callee) && return read_plan_give_up!(n)
+    # A custom rule may read anything reachable from its `Const` argument, in its reverse pass
+    # too, whatever the primal code of `callee` reads (`custom_rule_callee`).
+    custom_rule_callee(callee) && return read_plan_give_up!(n)
     if isempty(LLVM.blocks(callee)) || LLVM.isvararg(LLVM.function_type(callee))
         return read_plan_give_up!(n)
     end

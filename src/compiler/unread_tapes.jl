@@ -30,13 +30,7 @@ function only_writes_tape(call::LLVM.CallInst, val::LLVM.Value)::Bool
         return volatile isa LLVM.ConstantInt && iszero(convert(Int, volatile))
     end
     # `zero_allocation`
-    for attr in collect(fn.function_attributes)
-        if attr isa LLVM.StringAttribute && attr.kind == "enzyme_math" &&
-                attr.value == "enzyme_zerotype"
-            return true
-        end
-    end
-    return false
+    return enzyme_math_name(fn) == "enzyme_zerotype"
 end
 
 # Append to `dead` `val`, a phi or select over a cache, or a cache loaded from a slot of this

@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Fix a wrong Reverse gradient, given without an error, when a custom rule's reverse pass
+  reads data of a `Const` mutable struct that the function itself does not read, such as
+  the derivative values of an interpolation table, and a `Duplicated` argument shares that
+  data and is written after the call. The aliasing check before the derivative covered
+  only what the primal code reads, so the rule was told that nothing overwrites the data
+  and reread it after the write. The check now covers everything the rule can reach.
+  Check for `rule_const_reads` with `Enzyme.has_dogfood_repair`.
+
 - Reverse no longer fails when a non-inlined function passes a number to a
   non-inlined callee whose reverse pass never reads it, such as a value the
   callee only subtracts. Since `ignored_call_primals` such a number is not

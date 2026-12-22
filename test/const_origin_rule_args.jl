@@ -623,3 +623,77 @@ ra_sparse_each_loss(x, A, B, c1, c2) = (ra_sparse_each!(c1, c2, (A, B), x); ra_s
         @test dx ≈ (A + 2 * A3)' * (2 .* (A * x .+ 2 .* (A3 * x)))
     end
 end
+
+# A rule may read more of a `Const` argument than the primal does, here `derivs` in its
+# reverse pass. The check before the call has to cover that memory too, although the
+# compiled primal code never reads it.
+struct RATable
+    vals::Vector{Float64}
+    derivs::Vector{Float64}
+end
+
+# The code that calls the rule loads both fields of the immutable table, to pass it on. It
+# passes this one as it is, so nothing but the rule reads `derivs`.
+mutable struct RAMutableTable
+    vals::Vector{Float64}
+    derivs::Vector{Float64}
+end
+
+@noinline ra_lookup(x::Float64, t) = @inbounds x * t.vals[1]
+
+function EnzymeRules.augmented_primal(
+        config, ::Const{typeof(ra_lookup)}, ::Type{<:Active}, x::Active, t::Const,
+    )
+    saved = EnzymeRules.overwritten(config)[3] ? copy(t.val.derivs) : nothing
+    primal = EnzymeRules.needs_primal(config) ? ra_lookup(x.val, t.val) : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, saved)
+end
+
+function EnzymeRules.reverse(
+        config, ::Const{typeof(ra_lookup)}, dret::Active, saved, x::Active, t::Const,
+    )
+    derivs = saved === nothing ? t.val.derivs : saved
+    return (dret.val * derivs[1], nothing)
+end
+
+@noinline function ra_lookup_loss(x, t, y)
+    r = ra_lookup(x[1], t)
+    @inbounds for i in eachindex(y)
+        y[i] = 7.0 * x[1]
+    end
+    return r + y[1]
+end
+
+# The same, with the rule's call in a function that is not inlined.
+@noinline ra_lookup_middle(x, t) = 1.0 * ra_lookup(x, t)
+@noinline function ra_lookup_nested_loss(x, t, y)
+    r = ra_lookup_middle(x[1], t)
+    @inbounds for i in eachindex(y)
+        y[i] = 7.0 * x[1]
+    end
+    return r + y[1]
+end
+
+# The same, with the rule's argument made in the differentiated code, in a stack slot.
+ra_lookup_slot_loss(x, vals, derivs, y) = ra_lookup_loss(x, RATable(vals, derivs), y)
+
+@testset "a rule's reverse pass reads what its primal does not" begin
+    y = [2.0]
+    # `derivs` or `vals` may be the buffer that the primal writes after the rule's call.
+    for (vals, derivs) in (([2.0], [2.0]), (y, [2.0]), ([2.0], y))
+        for (loss, consts) in (
+                (ra_lookup_loss, (Const(RATable(vals, derivs)),)),
+                (ra_lookup_loss, (Const(RAMutableTable(vals, derivs)),)),
+                (ra_lookup_nested_loss, (Const(RAMutableTable(vals, derivs)),)),
+                (ra_lookup_slot_loss, (Const(vals), Const(derivs))),
+            )
+            fill!(y, 2.0)
+            dx = [0.0]
+            Enzyme.autodiff(
+                Reverse, loss, Active, Duplicated([3.0], dx), consts..., Duplicated(y, [0.0]),
+            )
+            # 2 from the rule and 7 from the store; the rule reads 21 for 2 after the store.
+            @test dx == [9.0]
+        end
+    end
+end

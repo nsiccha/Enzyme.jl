@@ -260,15 +260,7 @@ function constant_field_callee(cf::ConstantFields, f::LLVM.Function)::Bool
     known === nothing || return known
     ok = !isempty(f.blocks) && f != cf.primalf &&
         f.linkage in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage) &&
-        !LLVM.isvararg(LLVM.function_type(f))
-    if ok
-        for attr in collect(f.function_attributes)
-            if isa(attr, LLVM.StringAttribute) && attr.kind == "enzyme_math"
-                ok = false
-                break
-            end
-        end
-    end
+        !LLVM.isvararg(LLVM.function_type(f)) && enzyme_math_name(f) === nothing
     if ok
         for u in f.uses
             call = u.user
@@ -557,14 +549,6 @@ end
 function constant_object_store(st::LLVM.StoreInst)::Bool
     ops = (st.metadata[CONSTANT_FIELD_STORE]::MDNode).operands
     return !isempty(ops)
-end
-
-# Whether `f` is handled by a custom rule (`handleCustom` with `"enzyme_custom"`).
-function custom_rule_callee(@nospecialize(f::LLVM.Value))::Bool
-    isa(f, LLVM.Function) || return false
-    attrs = f.function_attributes
-    haskey(attrs, "enzyme_math") || return false
-    return attrs["enzyme_math"].value == "enzyme_custom"
 end
 
 # The Julia argument at position `i` of the custom rule `f`, if it is passed in one
