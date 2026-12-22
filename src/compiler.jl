@@ -4074,6 +4074,7 @@ function enzyme!(
         restore_boxed_reference_copies!(mod, enzyme_ctx)
         mark_constant_fields!(mod, primalf, args_activity, enzyme_ctx)
     end
+    type_slot_reload_layouts!(mod, enzyme_ctx, dl, ctx, seen)
     # A callee whose code now carries facts that hold for this differentiation only keeps
     # the derivative libEnzyme makes of it here.
     keep_context_free_shared_callees!(mod)

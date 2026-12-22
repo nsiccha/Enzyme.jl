@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward keep the element type of an array reloaded from a stack slot, such as
+  a cache a vararg method takes from its argument tuple at a run-time index
+  (`caches[i][]`). libEnzyme lost that type at the reload. It then took an integer stored
+  into the array for a pointer, although it may be the bits of a float, as in
+  `dest[i] = reinterpret(Float64, reinterpret(UInt64, x) & mask)`. On Julia 1.10 this printed
+  `Cannot deduce type of store ... assumed {[-1]:Pointer}`, copied the stored value into the
+  shadow of the array and raised `EnzymeNoDerivativeError`. Enzyme now attaches the layout of
+  the reloaded object where all writes into the slot store objects of one concrete type,
+  also with runtime activity. Check for `slot_reload_layouts` with
+  `Enzyme.has_dogfood_repair`.
+
 - Type analysis keeps the float type of a select between a floating-point value
   and a constant that may be anything (`0.0`, `undef`, an all-zero vector), as it
   already did for a phi of the same values. On Julia 1.10, `max(x, 0.0)` and
@@ -16,6 +27,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   through a stack slot in a large non-allocating kernel, it printed `Cannot deduce
   type of store ... assumed {[-1]:Float@double}`. The derivative was already right,
   since the assumed type was the right one. Check for `float_select_types` with
+  `Enzyme.has_dogfood_repair`.
+
 - Reverse no longer fails with `KeyError: key "augmented_julia_..._shared_0" not found` over a
   function that calls itself around a `@noinline` function, such as a recursion over rows that
   fills one row per level. The first gradient threw while it compiled. Enzyme can give up its
