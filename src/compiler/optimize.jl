@@ -726,7 +726,10 @@ const DumpPostCallConv = Ref(false)
 function fixup_callconv!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, tti = nothing)
     addr13NoAlias(mod)
 
-    removeDeadArgs!(mod, tm, #=post_gc_fixup=# false; attributor = attributor_after_ad())
+    removeDeadArgs!(
+        mod, tm, #=post_gc_fixup=# false;
+        attributor = attributor_after_ad(), share_adjoints = any(large_reverse_function, mod.functions),
+    )
 
     memcpy_sret_split!(mod)
     # if we did the move_sret_tofrom_roots, we will have loaded out of the sret, then stored into the rooted.
