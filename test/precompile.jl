@@ -1398,6 +1398,66 @@ const WORKLOAD = (rev(2.0, "banana"), fwd(2.0, "banana"))
 end
 """
 
+# A record that a call takes by reference goes to the stack where the reverse pass does not read it
+# (repair `unread_call_records`), and while an image is written its type is known by a name only.
+const RETAINED_RECORD = """
+module EnzymeRetainedRecord
+using Enzyme
+@noinline function gather!(out, x)
+    for j in eachindex(out)
+        out[j] = x[j]^2
+    end
+    return nothing
+end
+@noinline function rows!(rows, x, n)
+    for i in eachindex(rows)
+        gather!(rows[i], view(x, ((i - 1) * n + 1):(i * n)))
+    end
+    return nothing
+end
+function loss(x, rows, n)
+    rows!(rows, x, n)
+    s = 0.0
+    for row in rows, r in row
+        s += r
+    end
+    return s
+end
+function gradient!(dx, x, rows, drows, n)
+    Enzyme.autodiff(Reverse, loss, Active, Duplicated(x, dx), Duplicated(rows, drows), Const(n))
+    return nothing
+end
+function bytes(n)
+    x = collect(1.0:(3n))
+    dx = zero(x)
+    rows = [zeros(n) for _ in 1:3]
+    drows = [zeros(n) for _ in 1:3]
+    gradient!(dx, x, rows, drows, n)
+    fill!(dx, 0.0)
+    foreach(Base.Fix2(fill!, 0.0), drows)
+    allocated = @allocated gradient!(dx, x, rows, drows, n)
+    return allocated, dx == 2 .* x
+end
+const WORKLOAD = bytes(2)
+end
+"""
+
+@testset "a derivative linked from an image keeps call records on the stack" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymeRetainedRecord.jl"), RETAINED_RECORD)
+        code = """
+        using Enzyme, EnzymeRetainedRecord
+        allocated, correct = EnzymeRetainedRecord.bytes(5)
+        stats = Enzyme.Compiler.retained_derivative_stats()
+        print(allocated, " ", correct, " ", stats.compiled, " ", stats.materialized)
+        """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        @test fields[1:2] == ["0", "true"]
+        Enzyme.Compiler.retention_supported() && @test fields[3:4] == ["0", "1"]
+    end
+end
+
 @testset "retained foreign functions with unnamed implementations" begin
     if Enzyme.Compiler.retention_supported()
         C = Enzyme.Compiler

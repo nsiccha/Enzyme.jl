@@ -539,7 +539,7 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
     mark_tape_pool!(mod)
     mark_tape_scope!(meta.adjointf, meta.augmented_primalf)
     inline_known_math!(mod)
-    post_optimize!(mod, JIT.get_tm(); callconv = false)
+    post_optimize!(mod, JIT.get_tm(); callconv = false, names = Dict{String, Any}(symbols.values))
 
     # What the code calls. An address is still the global `symbolic_addresses!` gave it.
     global_names = Dict{String, String}()

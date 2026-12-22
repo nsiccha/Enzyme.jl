@@ -899,7 +899,7 @@ function restore_runtime_check_hoisting!(ptr::Ptr{Bool})
     return
 end
 
-function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, machine::Bool = true; callconv::Bool = true, tti = nothing)
+function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, machine::Bool = true; callconv::Bool = true, tti = nothing, names::Union{Nothing, Dict{String, Any}} = nothing)
     modern_write_barriers!(mod)
     define_ntuple_type!(mod)
     if callconv
@@ -946,7 +946,8 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, TapeScopePass())
         register!(pb, SkipEarlyUnswitchPass())
         register!(pb, RestoreAfterEarlyUnswitchPass())
-        register!(pb, StackUnreadCallRecordsPass())
+        # The pipeline finds a pass by its name, so this is the one that runs.
+        register!(pb, StackUnreadCallRecordsPass(names))
         register!(pb, PrivateStackArgumentsPass())
         register!(pb, FoldGuardedComparisonsPass())
         register!(pb, FullIndexLoopsPass())
