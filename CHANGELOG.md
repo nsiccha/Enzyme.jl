@@ -15,6 +15,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and reread it after the write. The check now covers everything the rule can reach.
   Check for `rule_const_reads` with `Enzyme.has_dogfood_repair`.
 
+- Reverse no longer copies a `Const` array on every call because another call of the same
+  non-inlined function passes active data in its place. On Julia 1.10, a vararg method that
+  multiplies a `Const` matrix in one call and an active one in the next gave the constant
+  matrix two zero-filled copies per gradient, and one where the operands came in a tuple
+  passed by reference. The calls that pass constant data are now differentiated through a
+  copy of the function. The array is still copied where the function hands it to a custom
+  rule. A `Const` array used as temporary storage for differentiated values still raises
+  `EnzymeRuntimeActivityError` where it did. Check for `constant_shared_callees` with
+  `Enzyme.has_dogfood_repair`.
+
 - Reverse no longer fails when a non-inlined function passes a number to a
   non-inlined callee whose reverse pass never reads it, such as a value the
   callee only subtracts. Since `ignored_call_primals` such a number is not
