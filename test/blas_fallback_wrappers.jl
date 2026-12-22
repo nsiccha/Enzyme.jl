@@ -2,11 +2,12 @@ using Enzyme
 using LinearAlgebra
 using Test
 
-# BLAS routines libEnzyme has no derivative for in a mode (Forward `trmm`, `trmv`,
-# `spmv`) are differentiated through their reference bitcode. On Julia 1.12 and later
-# a BLAS call is named `ejlstr$<routine>$<library>`; that declaration must be inlined
-# into the bitcode, as the plainly named one is on Julia 1.10, instead of reaching
-# libEnzyme's native rule for the routine ("cannot handle blas argument within trmm").
+# A BLAS routine libEnzyme has no derivative for in a mode, such as Forward `spmv`, is
+# differentiated through its reference bitcode. On Julia 1.12 and later a BLAS call is
+# named `ejlstr$<routine>$<library>`; that declaration must be inlined into the bitcode,
+# as the plainly named one is on Julia 1.10. Forward `trmm` and `trmv` took this path
+# until Enzyme selected libEnzyme's own rules for them. The same derivatives must come
+# out of those rules, under both kinds of name.
 
 const TRI_L0 = [2.0 0 0; 0.5 3 0; -1 0.25 1.5]
 const TRI_M = [1.0 0 0; 2 1 0; -1 0.5 3]
@@ -43,11 +44,9 @@ tri_tangent(f, W, t) = autodiff(Forward, Base.Fix1(f, W), Duplicated(t, 1.0))[1]
 tri_second(f, W, t) = autodiff(Forward, tri_tangent, Const(f), Const(W), Duplicated(t, 1.0))[1]
 
 # Forward over Forward through libEnzyme's Forward rule for potrf, which calls trmm.
-# `chol22_literal` is the reporter's form. Its matrix literal mixes Float64 and Int, and
-# on Julia 1.10 Forward over Forward through it raises EnzymeRuntimeActivityError at
-# `hvcat_fill!` before it reaches potrf, a separate defect (noted on Enzyme todo
-# `1kiq87k`). `chol22` fills the same matrix entry by entry, so that Julia 1.10 checks
-# potrf too.
+# `chol22_literal` is the reporter's form, with a matrix literal that mixes Float64 and
+# Int. `chol22` fills the same matrix entry by entry, so that it still checks potrf if
+# the literal itself fails.
 chol22_literal(t) = LAPACK.potrf!('L', [4.0 0; 1 + t 9])[1][2, 2]
 function chol22(t)
     A = Matrix{Float64}(undef, 2, 2)
@@ -129,11 +128,7 @@ packed_symv_reference(t) = sum(abs2, packed_dense(SPMV_AP0 .+ t .* SPMV_DAP) * (
             @test dchol22(t) ≈ -(a / 4) / l22
             @test autodiff(Forward, dchol22, Duplicated(t, 1.0))[1] ≈ second
             @test dchol22_literal(t) ≈ -(a / 4) / l22
-            if VERSION >= v"1.12"
-                @test autodiff(Forward, dchol22_literal, Duplicated(t, 1.0))[1] ≈ second
-            else
-                @test_broken autodiff(Forward, dchol22_literal, Duplicated(t, 1.0))[1] ≈ second
-            end
+            @test autodiff(Forward, dchol22_literal, Duplicated(t, 1.0))[1] ≈ second
         end
     end
 

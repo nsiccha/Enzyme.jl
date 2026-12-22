@@ -48,6 +48,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   also with runtime activity. Check for `slot_reload_layouts` with
   `Enzyme.has_dogfood_repair`.
 
+- Reverse and Forward now use libEnzyme's own derivatives of the triangular BLAS
+  routines `trsv` and `trsm`, and Forward also those of `trmv` and `trmm`. Forward
+  with runtime activity uses the native BLAS derivatives too. This line had kept
+  the slower fallback implementations for these calls, because the libEnzyme build
+  it declared did not have the rules. Upstream made the same changes in #4292 and
+  #4298. The derivatives are the same, except that Forward with runtime activity no
+  longer raises `EnzymeNoDerivativeError` for a Cholesky factorization of a constant
+  matrix whose shadow is the matrix itself.
+
 - Fix a wrong Reverse gradient, given without an error, when a custom rule's reverse pass
   reads data of a `Const` mutable struct that the function itself does not read, such as
   the derivative values of an interpolation table, and a `Duplicated` argument shares that
