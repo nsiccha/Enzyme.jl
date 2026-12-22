@@ -1,0 +1,3 @@
+summary = "Reverse through a LAPACK.potrf! that fails, in a function that then does not use the factor, gives the matrix a zero gradient through the factor instead of NaN, for real and complex matrices and for zero and NaN pivots"
+libenzyme_build = "2418c1dafad3aea2b708d48207c065aab0a2f6b0"
+tests = ["test/potrf_blocked_reverse.jl"]
