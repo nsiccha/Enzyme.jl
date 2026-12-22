@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Type analysis keeps the float type of a select between a floating-point value
+  and a constant that may be anything (`0.0`, `undef`, an all-zero vector), as it
+  already did for a phi of the same values. On Julia 1.10, `max(x, 0.0)` and
+  `min(x, 0.0)` compile to such a select, testing the sign bit of `x` rather than
+  comparing `x` with `0.0`; `ifelse(c, x, 0.0)` does on every version. Stored into
+  an array whose element type type analysis had lost, such as a cache slot reloaded
+  through a stack slot in a large non-allocating kernel, it printed `Cannot deduce
+  type of store ... assumed {[-1]:Float@double}`. The derivative was already right,
+  since the assumed type was the right one. Check for `float_select_types` with
 - Reverse no longer fails with `KeyError: key "augmented_julia_..._shared_0" not found` over a
   function that calls itself around a `@noinline` function, such as a recursion over rows that
   fills one row per level. The first gradient threw while it compiled. Enzyme can give up its
