@@ -2757,8 +2757,13 @@ function julia_error(
         # A field that only holds constant data, and whose every load is inactive
         # (`mark_constant_fields!`): no derivative is read from or accumulated into
         # its shadow, so the primal serves, as for data that cannot hold derivatives.
+        # Data in a heap object can be reached through the object as well as directly, so
+        # there the use as temporary storage for differentiated values is still refused.
         if isa(val, LLVM.StoreInst) && haskey(val.metadata, CONSTANT_FIELD_STORE)
-            return make_batched(new_from_original(gutils, data2), b).ref
+            site = constant_object_store(val) ? mixed_activity_function(val) : nothing
+            if site === nothing || constant_storage_misuse(gutils, data2, site) === nothing
+                return make_batched(new_from_original(gutils, data2), b).ref
+            end
         end
 
         if isa(val, LLVM.InsertValueInst) && tape_member_never_read(val)

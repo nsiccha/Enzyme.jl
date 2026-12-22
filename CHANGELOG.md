@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A `Const` array held beside active data in an object on the heap no longer gets a
+  zero-filled copy on every gradient call. `Ref((A, transpose(x)))` passed to a function
+  that is not inlined cost one copy of `A` per call, 35,568 bytes for a 103×43 matrix. It
+  now costs 64 bytes at any size, the `Ref` and its shadow. This holds while the function
+  only reads `A` through the object, and nothing it calls can keep the object. Otherwise
+  the copy stays, as does the error for a `Const` array used as temporary storage for
+  differentiated values. On Julia 1.12, `mul!` still copies a `Const` matrix read from an
+  object or a stack tuple. Check for `constant_object_fields` with
+  `Enzyme.has_dogfood_repair`.
+
 - The derivative of `x^y` in `x` is now zero when `y` is a `Float64` or `Float32`
   zero, also at a zero or NaN base. Julia gives `x^0.0 == 1` for every `x`, but the
   rule computed `0 * x^(-1)`, which is `0 * Inf = NaN` at `x = 0`, in Forward and

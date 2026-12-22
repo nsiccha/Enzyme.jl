@@ -1,0 +1,2 @@
+summary = "Static Reverse of a function that reads a Const array through an object it allocates on the heap, such as Ref((A, x)), gives the array no zero-filled copy per call"
+tests = ["test/heap_constant_fields.jl"]
