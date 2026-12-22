@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer returns a wrong derivative, or crashes with `free(): invalid size`, over a
+  function that saves values in branches that exclude each other and then in a loop, when it
+  is differentiated in two passes: a `@noinline` helper called in a loop, or any split
+  Reverse. Since the libEnzyme build `e6ad205c`, values of such branches share a slot of the
+  tape, but the notes on the loop caches after it kept their old slot numbers, so the
+  reverse pass freed memory of the caller or read one cache as another. Gradients of such
+  functions computed with that build should be recomputed. Check for `shared_tape_slots` with
+  `Enzyme.has_dogfood_repair`.
+
 - The first Reverse gradient of a large kernel no longer spends most of its time in
   activity analysis. Since the libEnzyme build `e6ad205c`, a search of the function's
   memory accesses that found an active load of a pointer was repeated after every new
