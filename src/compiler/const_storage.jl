@@ -229,11 +229,10 @@ function holds_float(ty::LLVM.StructType)::Bool
     return false
 end
 
-# Calls that take a pointer without reading or writing what it points to.
-# The function a call of which asks for a check of a `Const` argument
-# (`mark_constant_storage!`).
+# A call of this function asks for a check of a `Const` argument (`mark_constant_storage!`).
 const CONSTANT_STORAGE_CHECK = "julia.enzyme.constant_storage_check"
 
+# Calls that take a pointer without reading or writing what it points to.
 const STORAGE_NEUTRAL_CALLS = (
     "julia.write_barrier", "julia.write_barrier_binding", "julia.typeof",
     "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
