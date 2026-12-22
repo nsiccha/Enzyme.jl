@@ -1,28 +1,34 @@
 # libEnzyme gives each scalar adjoint a stack slot initialized to zero in the entry
 # block. In a long sequence of independent loops most adjoints are used in just
-# one loop. But when SROA promotes them, LLVM walks the dominator tree from the
-# entry for each slot to decide where to insert PHIs. Share one slot among
-# disjoint regions, giving it a fresh zero at the entrance to each region.
-# SROA still constructs the SSA values, including all loop-carried PHIs.
+# one loop. During promotion LLVM walks back from each read to the preceding
+# stores, then walks the dominator tree from those stores to place PHIs. An
+# entry store makes both searches span much of the function. Sink just that
+# store to a block which executes once before all accesses on any path that
+# uses the slot. Keep the slots separate and in their original order so SROA
+# can generate the same PHIs in the same order.
 
 struct AdjointInterval
-    slot::LLVM.AllocaInst
     init::LLVM.StoreInst
     lo::Int
     hi::Int
 end
 
-function adjoint_lifetime_marker(inst)
+# A moved store must stay within the lifetime of the slot. Start markers
+# in the entry and end markers in terminal blocks cannot be crossed.
+function adjoint_lifetime_marker(inst, entry)
     inst isa LLVM.CallInst || return false
     callee = inst.called_operand
     callee isa LLVM.Function && isempty(inst.operand_bundles) || return false
     id = LLVM.API.LLVMGetIntrinsicID(callee)
-    return id == LLVM.Intrinsic("llvm.lifetime.start").id || id == LLVM.Intrinsic("llvm.lifetime.end").id
+    if id == LLVM.Intrinsic("llvm.lifetime.start").id
+        return inst.parent == entry
+    end
+    return id == LLVM.Intrinsic("llvm.lifetime.end").id && isempty(inst.parent.terminator.successors)
 end
 
 # Only direct accesses of exactly the allocated type. The sole access in
 # the entry block must be the initial zero. An escaping address, even one
-# passed to a readonly call, rules out sharing.
+# passed to a readonly call, rules out sinking.
 function adjoint_interval(slot::LLVM.AllocaInst, index)::Union{Nothing, AdjointInterval}
     ty = slot.allocated_type
     ty isa Union{LLVM.DoubleType, LLVM.FloatType} || return nothing
@@ -35,9 +41,11 @@ function adjoint_interval(slot::LLVM.AllocaInst, index)::Union{Nothing, AdjointI
     for use in slot.uses
         inst = use.user
         if inst isa LLVM.BitCastInst
-            all(adjoint_lifetime_marker, inst.users) || return nothing
+            for user in inst.users
+                adjoint_lifetime_marker(user, slot.parent) || return nothing
+            end
             continue
-        elseif adjoint_lifetime_marker(inst)
+        elseif adjoint_lifetime_marker(inst, slot.parent)
             continue
         elseif inst isa LLVM.LoadInst
             inst.value_type == ty || return nothing
@@ -64,12 +72,12 @@ function adjoint_interval(slot::LLVM.AllocaInst, index)::Union{Nothing, AdjointI
         end
     end
     init !== nothing && written && read || return nothing
-    return AdjointInterval(slot, init, lo, hi)
+    return AdjointInterval(init, lo, hi)
 end
 
 # Number the strongly connected components in topological order, so no path can
 # revisit an interval it left, even in an irreducible loop. Only single blocks
-# outside cycles may start an interval: the initial store must execute at most once.
+# outside cycles may start an interval because the zero must execute at most once.
 function adjoint_regions(f::LLVM.Function)
     blocks = collect(f.blocks)
     index = Dict{LLVM.BasicBlock, Int}()
@@ -92,6 +100,9 @@ function adjoint_regions(f::LLVM.Function)
             firstpred[w] = min(firstpred[w], k)
         end
     end
+    # Unreachable components can precede entry. Treat entry as having an
+    # edge from outside the function so none of them can supply its zero.
+    firstpred[index[first(blocks)]] = 0
     return blocks, index, starts, firstpred
 end
 
@@ -99,9 +110,9 @@ end
 # incoming edge from p to k rules out all starts strictly between p and k:
 # it would enter the interval past its initial store. Each start is pushed
 # and popped at most once. Find the latest one no later than the first use.
-function adjoint_starts(ending, starts, firstpred)
+function sink_adjoint_stores!(ending, blocks, starts, firstpred)
     stack = Int[]
-    beginning = [AdjointInterval[] for _ in starts]
+    changed = false
     for k in eachindex(starts)
         while !isempty(stack) && last(stack) > firstpred[k]
             pop!(stack)
@@ -110,45 +121,21 @@ function adjoint_starts(ending, starts, firstpred)
         for a in ending[k]
             i = searchsortedlast(stack, a.lo)
             i == 0 && continue
-            lo = stack[i]
-            push!(beginning[lo], AdjointInterval(a.slot, a.init, lo, k))
+            LLVM.move!(a.init, LLVM.after_phis(blocks[starts[stack[i]]]))
+            changed = true
         end
     end
-    return beginning
+    return changed
 end
 
-# Assign slots in order of initialization. Return each one to its pool
-# after the last component that uses it, including the entire last loop.
-function adjoint_groups(beginning)
-    groups = Vector{AdjointInterval}[]
-    free = Dict{LLVM.LLVMType, Vector{Int}}()
-    release = [Int[] for _ in beginning]
-    for k in eachindex(beginning)
-        for a in beginning[k]
-            pool = get!(Vector{Int}, free, a.slot.allocated_type)
-            if isempty(pool)
-                push!(groups, AdjointInterval[])
-                g = length(groups)
-            else
-                g = pop!(pool)
-            end
-            push!(groups[g], a)
-            push!(release[a.hi], g)
-        end
-        for g in release[k]
-            push!(free[first(groups[g]).slot.allocated_type], g)
-        end
-    end
-    return groups
-end
-
-# Check the block count before registering the pass, and again on each
-# individual function. A large derivative must not switch on sharing in its
-# smaller callees. The slot threshold counts only eligible accumulators.
-large_reverse_function(f::LLVM.Function, min_blocks::Int = 2048) =
+# The first call compiles this callback as well. Limit it to functions large
+# enough to recover that cost, checking again on each function in a mixed
+# module. The slot threshold counts only eligible accumulators.
+const ADJOINT_MIN_BLOCKS = 4096
+large_reverse_function(f::LLVM.Function, min_blocks::Int = ADJOINT_MIN_BLOCKS) =
     length(f.blocks) >= min_blocks && startswith(f.name, "diffe")
 
-function share_adjoint_slots!(f::LLVM.Function, min_blocks::Int = 2048, min_slots::Int = 1024)::Bool
+function sink_adjoint_initializers!(f::LLVM.Function, min_blocks::Int = ADJOINT_MIN_BLOCKS, min_slots::Int = 2048)::Bool
     large_reverse_function(f, min_blocks) || return false
     slots = LLVM.AllocaInst[
         i for i in first(f.blocks).instructions if i isa LLVM.AllocaInst && i.allocated_type isa LLVM.FloatingPointType
@@ -165,30 +152,7 @@ function share_adjoint_slots!(f::LLVM.Function, min_blocks::Int = 2048, min_slot
         eligible += 1
     end
     eligible >= min_slots || return false
-    beginning = adjoint_starts(ending, starts, firstpred)
-    changed = false
-    @dispose builder = IRBuilder() begin
-        for group in adjoint_groups(beginning)
-            length(group) > 1 || continue
-            # Keep the original lifetime markers on the old, now unused
-            # allocas. SROA removes those and promotes the new scalar.
-            slot = first(group).slot
-            position!(builder, LLVM.before(slot))
-            shared = alloca!(builder, slot.allocated_type, "adjoint"; addrspace = 0)
-            for a in group
-                shared.alignment = max(shared.alignment, a.slot.alignment)
-                position!(builder, LLVM.after_phis(blocks[starts[a.lo]]))
-                store!(builder, a.init.operands[1], shared)
-                erase!(a.init)
-                for inst in collect(a.slot.users)
-                    inst isa LLVM.LoadInst && (inst.operands[1] = shared)
-                    inst isa LLVM.StoreInst && (inst.operands[2] = shared)
-                end
-            end
-            changed = true
-        end
-    end
-    return changed
+    return sink_adjoint_stores!(ending, blocks, starts, firstpred)
 end
 
-ShareAdjointSlotsPass() = FunctionPass("enzyme_share_adjoint_slots", share_adjoint_slots!)
+SinkAdjointInitializersPass() = FunctionPass("enzyme_sink_adjoint_initializers", sink_adjoint_initializers!)

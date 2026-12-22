@@ -4706,7 +4706,7 @@ end
 
 function removeDeadArgs!(
         mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, post_gc_fixup::Bool;
-        attributor::Bool = RunAttributor[], share_adjoints::Bool = false,
+        attributor::Bool = RunAttributor[], sink_adjoints::Bool = false,
     )
     # We need to run globalopt first. This is because remove dead args will otherwise
     # take internal functions and replace their args with undef. Then on LLVM up to
@@ -4914,7 +4914,7 @@ function removeDeadArgs!(
         registerEnzymeAndPassPipeline!(pb)
         register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
-        share_adjoints && register!(pb, ShareAdjointSlotsPass())
+        sink_adjoints && register!(pb, SinkAdjointInitializersPass())
         add!(pb, ModulePassManager()) do mpm
             add!(mpm, FunctionPassManager()) do fpm
                 add!(fpm, InstCombinePass())
@@ -4922,7 +4922,7 @@ function removeDeadArgs!(
                 add!(fpm, StashGCAllocTypes())
                 add!(fpm, AllocOptPass())
                 add!(fpm, RestoreAllocaType())
-                share_adjoints && add!(fpm, ShareAdjointSlotsPass())
+                sink_adjoints && add!(fpm, SinkAdjointInitializersPass())
                 add!(fpm, SROAPass())
                 add!(fpm, EarlyCSEPass())
             end

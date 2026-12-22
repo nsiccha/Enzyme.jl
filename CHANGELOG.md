@@ -27,9 +27,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 - When compiling a large Reverse gradient with many separate loops, LLVM can
   spend much of the first call walking the whole function once for each scalar
-  adjoint. Enzyme now lets adjoints in disjoint parts of the derivative share a
-  stack slot before LLVM turns the slots into registers. This applies only to
-  derivatives with at least 2,048 basic blocks and 1,024 eligible slots.
+  adjoint. Enzyme now moves the initial zero for each private scalar adjoint
+  closer to its uses when it can do so outside loops. This applies only to
+  derivatives with at least 4,096 basic blocks and 2,048 eligible slots.
   Check for `adjoint_slots` with `Enzyme.has_dogfood_repair`.
 
 - A derivative now takes an inline argument of 128 bytes or more by pointer to a copy on

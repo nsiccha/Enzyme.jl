@@ -1,2 +1,2 @@
-summary = "Large Reverse derivatives share scalar adjoint slots across disjoint regions so LLVM can promote them with fewer walks of the function"
+summary = "Large Reverse derivatives initialize scalar adjoints near their uses to reduce the work LLVM does to promote stack slots"
 tests = ["test/adjoint_slots.jl"]

@@ -728,7 +728,7 @@ function fixup_callconv!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
 
     removeDeadArgs!(
         mod, tm, #=post_gc_fixup=# false;
-        attributor = attributor_after_ad(), share_adjoints = any(large_reverse_function, mod.functions),
+        attributor = attributor_after_ad(), sink_adjoints = any(large_reverse_function, mod.functions),
     )
 
     memcpy_sret_split!(mod)
