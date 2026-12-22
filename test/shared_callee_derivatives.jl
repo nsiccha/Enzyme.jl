@@ -390,6 +390,111 @@ end
     end
 end
 
+# A callee that calls itself around another callee. While libEnzyme makes the shared derivative
+# of the outer one, it asks for that of the inner one, which is defined, or declared, in the same
+# module. An attempt at the outer one that was given up (`SelfTapeWithDeclaredTypes`, or a
+# decline) erased every function the module got since it began, the inner derivative among them,
+# which was still found by its key: whatever asked for it next failed with `KeyError: key
+# "augmented_julia_..._shared_0" not found` (repair `shared_callee_in_recursion`).
+@noinline function sc_square!(out, x, ::Val)
+    for j in eachindex(out, x)
+        @inbounds out[j] = x[j]^2
+    end
+    return nothing
+end
+@noinline function sc_square_rows!(rows, x, i, tag::Val)
+    i > length(rows) && return nothing
+    sc_square!(rows[i], x, tag)
+    sc_square_rows!(rows, x, i + 1, tag)
+    return nothing
+end
+# Two levels of such callees.
+@noinline function sc_square_blocks!(blocks, x, i, tag::Val)
+    i > length(blocks) && return nothing
+    sc_square_rows!(blocks[i], x, 1, tag)
+    sc_square_blocks!(blocks, x, i + 1, tag)
+    return nothing
+end
+# Two callees that call each other around it.
+@noinline function sc_square_even!(rows, x, i, tag::Val)
+    i > length(rows) && return nothing
+    sc_square!(rows[i], x, tag)
+    sc_square_odd!(rows, x, i + 1, tag)
+    return nothing
+end
+@noinline function sc_square_odd!(rows, x, i, tag::Val)
+    i > length(rows) && return nothing
+    sc_square!(rows[i], x, tag)
+    sc_square_even!(rows, x, i + 1, tag)
+    return nothing
+end
+sc_in_recursion(x, rows, tag) = (sc_square_rows!(rows, x, 1, tag); sum(sum, rows))
+sc_in_two_recursions(x, rows, tag) = (sc_square_blocks!((rows, rows), x, 1, tag); sum(sum, rows))
+sc_in_mutual_recursion(x, rows, tag) = (sc_square_even!(rows, x, 1, tag); sum(sum, rows))
+sc_outside_recursion(x, rows, tag) = (sc_square!(rows[1], x, tag); sum(rows[1]))
+
+function sc_rows_gradient(f, x, tag)
+    dx = zero(x)
+    rows = [zero(x), zero(x)]
+    res = autodiff(ReverseWithPrimal, f, Active, Duplicated(x, dx), Duplicated(rows, map(zero, rows)), Const(tag))
+    return dx, res[2]
+end
+
+@testset "a callee that calls itself around another callee: $name" for (name, f, other) in (
+        (:one, sc_in_recursion, sc_in_mutual_recursion),
+        (:two, sc_in_two_recursions, sc_in_mutual_recursion),
+        (:mutual, sc_in_mutual_recursion, sc_in_recursion),
+    )
+    x = [1.0, 2.0]
+    expected = ([4.0, 8.0], 10.0)
+    # Each tag gives the callees code of their own: with this one, nothing is shared yet.
+    @test sc_rows_gradient(f, x, Val((name, :first))) == expected
+    # With this one, other gradients compiled the shared derivative of `sc_square!` before, in
+    # both forms, and `f` declares it at its address.
+    tag = Val((name, :after))
+    @test sc_rows_gradient(sc_outside_recursion, x, tag) == ([2.0, 4.0], 5.0)
+    @test sc_rows_gradient(other, x, tag) == expected
+    before = shared_stats()
+    @test sc_rows_gradient(f, x, tag) == expected
+    SHARED && @test shared_stats().reused > before.reused
+    plain = without_sharing() do
+        sc_rows_gradient(f, x, Val((name, :plain)))
+    end
+    @test plain == expected
+end
+
+# The same without a recursion. The copy goes through pointers whose element type only the caller
+# knows, so the shared derivative of this callee is declined once libEnzyme has made it, and the
+# callee is differentiated with its caller, which asks for the derivative of `sc_square!` again.
+# Julia 1.10 does not decline it. The result leaves the copied values out: whether a derivative
+# passes through such pointers is not what this tests.
+@noinline function sc_square_and_copy!(out, x, dst::Ptr{Cvoid}, src::Ptr{Cvoid}, n, tag::Val)
+    sc_square!(out, x, tag)
+    ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), dst, src, n)
+    return nothing
+end
+function sc_around_declined(x, rows, tag)
+    out, copied = rows
+    GC.@preserve x copied begin
+        sc_square_and_copy!(out, x, Ptr{Cvoid}(pointer(copied)), Ptr{Cvoid}(pointer(x)), sizeof(x), tag)
+    end
+    return sum(out)
+end
+
+@testset "a declined callee around another callee" begin
+    x = [1.0, 2.0]
+    expected = ([2.0, 4.0], 5.0)
+    declined = ndeclined()
+    @test sc_rows_gradient(sc_around_declined, x, Val(:first)) == expected
+    if SHARED && VERSION >= v"1.12"
+        @test ndeclined() > declined
+    end
+    plain = without_sharing() do
+        sc_rows_gradient(sc_around_declined, x, Val(:plain))
+    end
+    @test plain == expected
+end
+
 # ---------------------------------------------------------------------------------------------
 # What is not shared computes what it did.
 

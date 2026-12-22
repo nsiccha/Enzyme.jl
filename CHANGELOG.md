@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer fails with `KeyError: key "augmented_julia_..._shared_0" not found` over a
+  function that calls itself around a `@noinline` function, such as a recursion over rows that
+  fills one row per level. The first gradient threw while it compiled. Enzyme can give up its
+  first attempt at the shared derivative of such a function, and it then erased all functions
+  that attempt had added. The finished derivative of the inner function was among them, and the
+  second attempt still looked it up by name. Enzyme now keeps it, so it is also made only once.
+  The same error met a `@noinline` function that calls another one and gets no shared derivative
+  because its types cannot all be deduced without its caller.
+  Check for `shared_callee_in_recursion` with `Enzyme.has_dogfood_repair`.
+
 - A Reverse gradient no longer allocates for a `view`, or another immutable that
   Julia passes by reference, that one `@noinline` function gives another when the
   reverse pass does not read it. The outer function allocated the record and its
