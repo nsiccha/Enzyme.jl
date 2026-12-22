@@ -92,16 +92,9 @@ println("DONE")
     output = String(take!(out))
     results = filter(startswith("RESULT "), split(output, '\n'))
     expected = ["RESULT $f $round exact" for f in (:fm_squares, :fm_indexed) for round in 1:3]
-    @static if VERSION < v"1.11-"
-        # Julia 1.10 passes the pointer to `free` as an integer (`call void @free(i64 %p)`),
-        # and type analysis stops earlier, with `IllegalTypeAnalysisException`: a separate
-        # defect, also for a single allocation freed directly (todo `14484bn`).
-        @test_broken results == expected
-    else
-        @test success(proc)
-        @test results == expected
-        @test any(==("DONE"), split(output, '\n'))
-    end
+    @test success(proc)
+    @test results == expected
+    @test any(==("DONE"), split(output, '\n'))
     if results != expected
         println(stderr, "Child output:\n", output)
     end

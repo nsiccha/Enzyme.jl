@@ -463,12 +463,14 @@ end
     @test plain == expected
 end
 
-# The same without a recursion. The copy goes through pointers whose element type only the caller
-# knows, so the shared derivative of this callee is declined once libEnzyme has made it, and the
-# callee is differentiated with its caller, which asks for the derivative of `sc_square!` again.
-# Julia 1.10 does not decline it. The result leaves the copied values out: whether a derivative
-# passes through such pointers is not what this tests.
-@noinline function sc_square_and_copy!(out, x, dst::Ptr{Cvoid}, src::Ptr{Cvoid}, n, tag::Val)
+# The same without a recursion. The copy goes through pointers to a union, and only the caller
+# knows which of its types the data has, so the shared derivative of this callee is declined once
+# libEnzyme has made it, and the callee is differentiated with its caller, which asks for the
+# derivative of `sc_square!` again. (A callee that takes a `Ptr{Cvoid}` is not shared at all.)
+# The result leaves the copied values out: whether a derivative passes through such pointers is
+# not what this tests.
+const SCEither = Union{Float64, Int64}
+@noinline function sc_square_and_copy!(out, x, dst::Ptr{SCEither}, src::Ptr{SCEither}, n, tag::Val)
     sc_square!(out, x, tag)
     ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), dst, src, n)
     return nothing
@@ -476,7 +478,7 @@ end
 function sc_around_declined(x, rows, tag)
     out, copied = rows
     GC.@preserve x copied begin
-        sc_square_and_copy!(out, x, Ptr{Cvoid}(pointer(copied)), Ptr{Cvoid}(pointer(x)), sizeof(x), tag)
+        sc_square_and_copy!(out, x, Ptr{SCEither}(pointer(copied)), Ptr{SCEither}(pointer(x)), sizeof(x), tag)
     end
     return sum(out)
 end
@@ -486,9 +488,7 @@ end
     expected = ([2.0, 4.0], 5.0)
     declined = ndeclined()
     @test sc_rows_gradient(sc_around_declined, x, Val(:first)) == expected
-    if SHARED && VERSION >= v"1.12"
-        @test ndeclined() > declined
-    end
+    SHARED && @test ndeclined() > declined
     plain = without_sharing() do
         sc_rows_gradient(sc_around_declined, x, Val(:plain))
     end

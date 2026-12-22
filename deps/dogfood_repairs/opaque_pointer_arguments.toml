@@ -1,0 +1,2 @@
+summary = "A @noinline function that moves floating-point data through a Ptr{Cvoid} or Ptr{UInt8} argument, as a wrapper of memcpy does, keeps its derivative instead of giving a zero gradient without an error"
+tests = ["test/opaque_pointer_arguments.jl"]

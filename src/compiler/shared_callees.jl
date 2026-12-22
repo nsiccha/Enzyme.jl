@@ -406,6 +406,10 @@ function mark_shared_callee!(state::HandlerState, llvmfn::LLVM.Function, mi::Cor
     meth = mi.def
     (meth isa Method && Core.Compiler.is_declared_noinline(meth)) || return nothing
     (mi.specTypes isa DataType && Base.isconcretetype(mi.specTypes)) || return nothing
+    # A shared derivative knows its arguments by their declared types only. Behind an opaque
+    # pointer that leaves copies of words untyped, which libEnzyme takes for pointers and so
+    # loses their derivative; the caller knows what it points to.
+    any(opaque_pointer, mi.specTypes.parameters) && return nothing
     LLVM.isvararg(LLVM.function_type(llvmfn)) && return nothing
     _, sret, returnRoots = get_return_info(rettype)
     (sret === nothing && returnRoots === nothing) || return nothing

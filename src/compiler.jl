@@ -8413,6 +8413,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         if !guaranteed_const_nongen(jTy, job.world)
             continue
         end
+        if byref == GPUCompiler.BITS_VALUE && opaque_pointer(jTy) && forwards_pointer(inst)
+            continue
+        end
         if isa(inst, LLVM.CallInst)
             push!(inst.return_attributes, StringAttribute("enzyme_inactive"))
         else
