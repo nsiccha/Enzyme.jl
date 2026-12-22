@@ -522,6 +522,20 @@ end
     return true
 end
 
+@register_fwd function constant_storage_fwd(B, orig, gutils, normalR, shadowR)
+    check_constant_storage!(B, gutils, orig)
+    return true
+end
+
+@register_aug function constant_storage_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    check_constant_storage!(B, gutils, orig)
+    return true
+end
+
+@register_rev function constant_storage_rev(B, orig, gutils, tape)
+    return nothing
+end
+
 @register_rev function duplicate_rev(B, orig, gutils, tape)
     origops = orig.arguments
     ops = [new_from_original(gutils, o) for o in origops]
@@ -2556,6 +2570,12 @@ end
         @augfunc(wait_augfwd),
         @revfunc(wait_rev),
         @fwdfunc(wait_fwd),
+    )
+    register_handler!(
+        (CONSTANT_STORAGE_CHECK,),
+        @augfunc(constant_storage_augfwd),
+        @revfunc(constant_storage_rev),
+        @fwdfunc(constant_storage_fwd),
     )
     register_handler!(
         ("jl_", "jl_breakpoint"),
