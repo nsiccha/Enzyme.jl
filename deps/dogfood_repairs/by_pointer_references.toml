@@ -1,0 +1,2 @@
+summary = "A derivative that takes a large record by pointer takes the references it holds as arguments of their own, so neither the derivative nor its caller roots them again on every call"
+tests = ["test/by_pointer_arguments.jl"]

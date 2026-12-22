@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A large record that holds many references no longer costs more by pointer than by
+  value. Since `by_pointer_arguments` a derivative loaded the references of such a
+  record from the copy on its caller's stack. Julia then rooted each of them again on
+  every call, in the derivative and also in its caller. A gradient over a record of 31
+  arrays took up to 222 more instructions than by value on Julia 1.10 (942 against 720),
+  and one over 31 arrays and 16 numbers up to 164 more on 1.13.1 (952 against 788). The
+  references are now arguments of their own, as they are by value, and only the rest of
+  the record goes by pointer, if that is 128 bytes or more. Gradients are unchanged.
+  Check for `by_pointer_references` with `Enzyme.has_dogfood_repair`.
+
 - Reverse no longer returns a wrong derivative, or crashes with `free(): invalid size`, over a
   function that saves values in branches that exclude each other and then in a loop, when it
   is differentiated in two passes: a `@noinline` helper called in a loop, or any split
