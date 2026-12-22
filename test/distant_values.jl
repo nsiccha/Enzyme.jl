@@ -94,7 +94,7 @@ function peak_live(f)
 end
 
 @testset "Values read in the opposite order" begin
-    n = 1500
+    n = 2000
     LLVM.Context() do ctx
         LLVM.@dispose mod = parse(LLVM.Module, mirrored_ir(n)) begin
             f = mod.functions["mirrored"]

@@ -23,13 +23,14 @@ What `demote_distant_values!` acts on:
 - `values`: the fewest distant values for which a function is changed. With fewer, a register may
   well hold one.
 - `work`: the least product of distant values and blocks for which a function is changed. The
-  time this saves is about proportional to it, and is a second or two here.
+  time this saves is about proportional to it. Each call of the changed function may take a few
+  percent longer, so functions where it would save less than a few seconds are left alone.
 """
 Base.@kwdef struct DistantLimits
     blocks::Int = 128
     window::Int = 16
     values::Int = 64
-    work::Int = 2^21
+    work::Int = 2^22
 end
 
 """
