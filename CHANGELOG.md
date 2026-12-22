@@ -1190,6 +1190,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `test/split_loop_tape.jl`. The declared libEnzyme build also contains upstream Enzyme
   through `99ffcd64` (11 December).
 
+- Batched Reverse no longer aborts Julia while it compiles a function that stores reshaped
+  arrays in a new array, such as `collect(map(vec, (a, c)))`, with `BatchDuplicated` on Julia
+  1.13 (`erasing something in invertedPointers map`). A pass that does not use the shadow of
+  the new array has a placeholder in its place, for several directions an LLVM constant
+  array that nothing uses. Compiling the rule of `reshape` then links a module, and LLVM
+  ends a link by destroying such arrays, as in `batched_constant_shadows` below. The
+  placeholder is now kept alive too. Derivatives of width 1 were not affected.
+
+  Check for `batched_placeholder_shadows` with `Enzyme.has_dogfood_repair`.
+
 - Batched Forward and Reverse no longer crash Julia while they compile a branch that picks
   a fresh constant matrix, such as `sum(e ? zeros(n, n) : x .* x')` with `BatchDuplicated`
   on Julia 1.13 with default bounds checks (a segmentation fault, or the LLVM assertion

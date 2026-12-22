@@ -1977,8 +1977,9 @@ end
 # constant arrays in the context that have no use (`dropTriviallyDeadConstantArrays`).
 # libEnzyme may hold the shadow of one operand without attaching it, as for a phi of
 # a batched derivative, while this handler makes the shadow of the next one, which can
-# compile and link a helper (`emit_zero_shadows!`). A constant struct around the array
-# is a use of it, and is not destroyed itself.
+# compile and link a helper (`emit_zero_shadows!`). It also holds the placeholder shadow of
+# an allocation (`julia_undef_value_for_type`) while the handler of a custom rule links that
+# rule. A constant struct around the array is a use of it, and is not destroyed itself.
 function keep_constant_shadow(@nospecialize(shadow::LLVM.Value))::Nothing
     isa(shadow, LLVM.ConstantArray) && LLVM.ConstantStruct(LLVM.Constant[shadow])
     return nothing
