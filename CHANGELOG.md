@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, a function can take scratch memory from C and give it back: a `Libc.free` of
+  memory from `Libc.malloc`, `Libc.calloc` or `Libc.realloc`, or the same through `ccall`. Every
+  derivative of such a function failed with `IllegalTypeAnalysisException`, and Reverse over
+  `Libc.realloc` aborted the process with a failed assertion, also without a `free`. Before
+  Julia 1.12 a `Ptr` is an integer in a `ccall`; Enzyme now passes these functions pointers.
+  Julia 1.12 and 1.13 were not affected. Check for `c_allocation_pointers` with
+  `Enzyme.has_dogfood_repair`.
+
 - A `@noinline` function that moves floating-point data through a `Ptr{Cvoid}` or `Ptr{UInt8}`
   argument, such as a wrapper of `memcpy`, keeps its derivative. Enzyme took these arguments
   for constant because their element type holds no derivative, and returned a zero gradient

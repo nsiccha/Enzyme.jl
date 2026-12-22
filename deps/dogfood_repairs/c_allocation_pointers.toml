@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, a function that frees memory from Libc.malloc, Libc.calloc or Libc.realloc has a derivative instead of failing with IllegalTypeAnalysisException, and one that calls Libc.realloc no longer aborts the process in Reverse"
+tests = ["test/c_allocation_pointers.jl", "test/free_of_merged_allocations.jl"]

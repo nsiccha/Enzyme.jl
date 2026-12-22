@@ -310,8 +310,112 @@ function restore_lookups(mod::LLVM.Module; native_invokes::Bool = true)::Nothing
     return
 end
 
+# The C functions that allocate and free memory, each with the number of its pointer parameter
+# (0 if it has none).
+const C_ALLOCATION_FUNCTIONS = (("malloc", 0), ("calloc", 0), ("realloc", 1), ("free", 1))
+
+# `ft`, the type of such a function or of a call of one, with a pointer for each integer that
+# stands for one.
+function pointer_allocation_type(ft::LLVM.FunctionType, ptr8::LLVM.PointerType, param::Int)::LLVM.FunctionType
+    params = collect(LLVM.LLVMType, ft.parameters)
+    if 0 < param <= length(params) && params[param] isa LLVM.IntegerType
+        params[param] = ptr8
+    end
+    rt = ft.return_type
+    return LLVM.FunctionType(rt isa LLVM.IntegerType ? ptr8 : rt, params)
+end
+
+# The calls of `f`, those through a cast of it included: with typed pointers, a call of another
+# type than the one `f` is declared with goes through one.
+function calls_through_casts(f::LLVM.Function)::Vector{LLVM.CallInst}
+    calls = LLVM.CallInst[]
+    todo = LLVM.Value[f]
+    while !isempty(todo)
+        called = pop!(todo)
+        for use in called.uses
+            user = use.user
+            if user isa LLVM.CallInst
+                user.called_operand == called && push!(calls, user)
+            elseif user isa LLVM.ConstantExpr && user.opcode == LLVM.API.LLVMBitCast
+                push!(todo, user)
+            end
+        end
+    end
+    return calls
+end
+
+function pass_allocation_pointers!(B::IRBuilder, call::LLVM.CallInst, f::LLVM.Function, ptr8::LLVM.PointerType, param::Int)::Nothing
+    ft = call.called_type
+    nft = pointer_allocation_type(ft, ptr8, param)
+    nft == ft && return nothing
+    position!(B, LLVM.before(call))
+    args = collect(LLVM.Value, call.arguments)
+    converted = 0 < param <= length(args) && args[param].value_type isa LLVM.IntegerType
+    if converted
+        args[param] = inttoptr!(B, args[param], ptr8)
+    end
+    called = f.function_type == nft ? f : const_pointercast(f, LLVM.PointerType(nft))
+    new = call!(B, nft, called, args, collect(call.operand_bundles))
+    append!(new.function_attributes, call.function_attributes)
+    for i in eachindex(args)
+        converted && i == param && continue
+        append!(new.argument_attributes[i], call.argument_attributes[i])
+    end
+    API.EnzymeCopyMetadata(new, call)
+    new.callconv = call.callconv
+    rt = ft.return_type
+    if nft.return_type != rt
+        replace_uses!(call, ptrtoint!(B, new, rt))
+    elseif !(rt isa LLVM.VoidType)
+        append!(new.return_attributes, call.return_attributes)
+        replace_uses!(call, new)
+    end
+    erase!(call)
+    return nothing
+end
+
+"""
+    pass_allocation_pointers!(mod)
+
+Make every call of `malloc`, `calloc`, `realloc` and `free` return and take pointers.
+
+Before Julia 1.12 a `Ptr` is an integer in a `ccall`: `Libc.malloc` returns an `i64`, which
+`Libc.free` takes. libEnzyme knows these functions by name. It types what they return as a
+pointer and an integer argument of `free` as an integer, so memory that was allocated and freed
+in one function had two types (`IllegalTypeAnalysisException`), and it aborted the process where
+it replaces a `realloc` that returns an integer.
+"""
+function pass_allocation_pointers!(mod::LLVM.Module)::Nothing
+    ptr8 = LLVM.PointerType(LLVM.IntType(8))
+    @dispose B = IRBuilder() begin
+        for (name, param) in C_ALLOCATION_FUNCTIONS
+            haskey(mod.functions, name) || continue
+            f = mod.functions[name]
+            isempty(f.blocks) || continue
+            calls = calls_through_casts(f)
+            ft = f.function_type
+            nft = pointer_allocation_type(ft, ptr8, param)
+            declared = f
+            if nft != ft
+                f.name = ""
+                declared = LLVM.Function(mod, name, nft)
+                append!(declared.function_attributes, collect(f.function_attributes))
+            end
+            for call in calls
+                pass_allocation_pointers!(B, call, declared, ptr8, param)
+            end
+            if nft != ft
+                replace_uses!(f, const_pointercast(declared, f.value_type))
+                eraseInst(mod, f)
+            end
+        end
+    end
+    return nothing
+end
+
 function check_ir(interp, @nospecialize(job::CompilerJob), mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     errors = check_ir!(interp, job, IRError[], mod, enzyme_ctx)
+    pass_allocation_pointers!(mod)
     unique!(errors)
     return if !isempty(errors)
         throw(InvalidIRError(job, errors))
