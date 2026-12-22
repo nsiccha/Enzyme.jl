@@ -189,14 +189,26 @@ struct CallRecord
     holders::Vector{ReferenceHolder}
 end
 
+# What the type tag `tag` of an allocation stands for, or `nothing` if that is unknown. A module
+# compiled for a package image has names where a session has addresses, and `names` holds their
+# values (see `RetainedSymbols`).
+function tagged_type(tag::LLVM.Value, names::Union{Nothing, Dict{String, Any}})
+    if names !== nothing
+        base, _ = get_base_and_offset(tag; offsetAllowed = false, inttoptr = true)
+        base isa LLVM.GlobalVariable && haskey(names, base.name) && return names[base.name]
+    end
+    known, T = absint(tag, nothing, false, false, true)
+    return known ? T : nothing
+end
+
 # `inst` as a `CallRecord`, or `nothing`: an object of a constant size and a known type that is not
 # a cache of a loop.
-function call_record(inst::LLVM.Instruction)::Union{Nothing, CallRecord}
+function call_record(inst::LLVM.Instruction, names::Union{Nothing, Dict{String, Any}})::Union{Nothing, CallRecord}
     is_fresh_object(inst) && !haskey(LLVM.metadata(inst), "enzyme_cache_alloc") || return nothing
     _, bytes, tag = inst.arguments
     bytes isa LLVM.ConstantInt || return nothing
-    known, T = absint(tag, nothing, false, false, true)
-    known && T isa DataType && isconcretetype(T) && !ismutabletype(T) || return nothing
+    T = tagged_type(tag, names)
+    T isa DataType && isconcretetype(T) && !ismutabletype(T) || return nothing
     size = convert(Int, bytes)
     size > 0 && sizeof(T) == size || return nothing
     type = struct_to_llvm(T)
@@ -451,19 +463,20 @@ function record_to_stack!(record::CallRecord)
 end
 
 """
-    stack_unread_call_records!(mod::LLVM.Module)::Bool
+    stack_unread_call_records!(mod::LLVM.Module, names = nothing)::Bool
 
 Put each object back on the stack that a function of `mod` allocates for its own use and that of the
 functions it calls (`record_uses!`), and otherwise only keeps where nothing reads it
 (`reference_unread`): in a tape whose reverse pass does not need it. An object that is not kept
 anywhere is left to `AllocOpt`. Also mark what the shared derivatives of `mod` do with their
-arguments (`mark_shared_arguments!`).
+arguments (`mark_shared_arguments!`). `names` holds the values of the names in a module compiled for
+a package image (`tagged_type`).
 """
-function stack_unread_call_records!(mod::LLVM.Module)::Bool
+function stack_unread_call_records!(mod::LLVM.Module, names::Union{Nothing, Dict{String, Any}} = nothing)::Bool
     changed = false
     records = CallRecord[]
     for f in LLVM.functions(mod), bb in LLVM.blocks(f), inst in LLVM.instructions(bb)
-        record = call_record(inst)
+        record = call_record(inst, names)
         record === nothing || push!(records, record)
     end
     for record in records
@@ -474,4 +487,10 @@ function stack_unread_call_records!(mod::LLVM.Module)::Bool
     return mark_shared_arguments!(mod) || changed
 end
 
-StackUnreadCallRecordsPass() = ModulePass("enzyme_stack_unread_call_records", stack_unread_call_records!)
+struct StackUnreadCallRecords
+    names::Union{Nothing, Dict{String, Any}}
+end
+(pass::StackUnreadCallRecords)(mod::LLVM.Module)::Bool = stack_unread_call_records!(mod, pass.names)
+
+StackUnreadCallRecordsPass(names::Union{Nothing, Dict{String, Any}} = nothing) =
+    ModulePass("enzyme_stack_unread_call_records", StackUnreadCallRecords(names))

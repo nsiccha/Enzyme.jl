@@ -258,15 +258,20 @@ struct UCRRecord
     offset::Int
 end
 
+# A type tag as a module compiled for a package image has it: a name in place of the address.
+const UCR_NAMED_TAG = "@\"ejl_inserted\$3\""
+
 # `forward` makes a record, gives its address to `borrow` and returns it in its tape. `gradient`
 # gives the tape to `reverse`. The keywords replace parts of this.
 function ucr_module(;
         linkage = "internal", tag = pointer_from_objref(UCRRecord), before = "", forward = "", callee = "ret void",
         caller = "", reverse = "ret i64 %count",
+        tag_value = "addrspacecast ($(ucr_pointer("{}")) inttoptr (i64 $(UInt(tag)) to $(ucr_pointer("{}"))) to $UCR_OBJECT)",
     )
     cast(value, to) = UCR_TYPED_POINTERS ? "bitcast $UCR_OBJECT %$value to $to" : "getelementptr i8, $UCR_OBJECT %$value, i64 0"
     return """
     @kept = external global $UCR_OBJECT
+    $UCR_NAMED_TAG = external addrspace(10) global {}
     declare $UCR_OBJECT @julia.gc_alloc_obj($UCR_TASK, i64, $UCR_OBJECT)
     declare void @julia.write_barrier($UCR_OBJECT, ...)
     declare void @unknown($UCR_ADDRESS)
@@ -281,7 +286,7 @@ function ucr_module(;
     }
 
     define $linkage $UCR_TAPE @forward($UCR_TASK %task, $UCR_OBJECT %parent, i64 %n) {
-      %record = call noalias nonnull $UCR_OBJECT @julia.gc_alloc_obj($UCR_TASK %task, i64 16, $UCR_OBJECT addrspacecast ($(ucr_pointer("{}")) inttoptr (i64 $(UInt(tag)) to $(ucr_pointer("{}"))) to $UCR_OBJECT))
+      %record = call noalias nonnull $UCR_OBJECT @julia.gc_alloc_obj($UCR_TASK %task, i64 16, $UCR_OBJECT $tag_value)
       %fields = $(cast("record", UCR_REFERENCE))
       %address = addrspacecast $UCR_REFERENCE %fields to $UCR_ADDRESS
       %field = getelementptr $UCR_RECORD, $UCR_ADDRESS %address, i64 0, i32 0
@@ -310,11 +315,11 @@ function ucr_module(;
 end
 
 # Whether the record went to the stack, and then what `forward` has.
-function ucr_run(; kwargs...)
+function ucr_run(; names = nothing, kwargs...)
     return LLVM.Context() do _
         mod = parse(LLVM.Module, ucr_module(; kwargs...))
         try
-            changed = Compiler.stack_unread_call_records!(mod)
+            changed = Compiler.stack_unread_call_records!(mod, names)
             LLVM.verify(mod)
             slots = 0
             objects = 0
@@ -359,6 +364,14 @@ end
         ret i64 %flag
         """,
     )
+end
+
+@testset "a record of a type that is only named goes to the stack too" begin
+    # What the writer of a package image says the name stands for decides.
+    named(T) = (; tag_value = UCR_NAMED_TAG, names = Dict{String, Any}("ejl_inserted\$3" => T))
+    @test ucr_moves(; named(UCRRecord)...)
+    @test ucr_stays(; named(Base.RefValue{Tuple{Any, Int}})...)
+    @test ucr_stays(; named(:no_type)...)
 end
 
 @testset "a record that something may read stays an object" begin
