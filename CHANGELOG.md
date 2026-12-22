@@ -7,6 +7,26 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer returns a wrong derivative, or crashes with `free(): invalid size`, over a
+  function that saves values in branches that exclude each other and then in a loop, when it
+  is differentiated in two passes: a `@noinline` helper called in a loop, or any split
+  Reverse. Since the libEnzyme build `e6ad205c`, values of such branches share a slot of the
+  tape, but the notes on the loop caches after it kept their old slot numbers, so the
+  reverse pass freed memory of the caller or read one cache as another. Gradients of such
+  functions computed with that build should be recomputed. Check for `shared_tape_slots` with
+  `Enzyme.has_dogfood_repair`.
+
+- The first Reverse gradient of a large kernel no longer spends most of its time in
+  activity analysis. Since the libEnzyme build `e6ad205c`, a search of the function's
+  memory accesses that found an active load of a pointer was repeated after every new
+  fact, and the number of searches grew with the square of the kernel's size. A search is
+  now repeated only when the value or instruction that decided it is shown inactive. On a
+  kernel of 40 records read back from local slots, the searches fell from 777,000 to
+  1,300 and the first gradient from 37 s to 7 s. Of 21,195 analyses of libEnzyme's own
+  test functions, 3 now keep some pointers active that need not be, all with every
+  argument constant. That direction cannot lose a derivative. Check for
+  `activity_search_causes` with `Enzyme.has_dogfood_repair`.
+
 - Reverse and Forward keep the element type of an array reloaded from a stack slot, such as
   a cache a vararg method takes from its argument tuple at a run-time index
   (`caches[i][]`). libEnzyme lost that type at the reload. It then took an integer stored

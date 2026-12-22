@@ -1,0 +1,3 @@
+summary = "Activity analysis repeats a search of memory only when the value or instruction that decided it is shown inactive, so the first Reverse gradient of a large kernel no longer spends its time repeating searches"
+libenzyme_build = "33ffdec276f09fae64db93bc70621ad04b7c5dd5"
+tests = ["test/activity_search_growth.jl"]

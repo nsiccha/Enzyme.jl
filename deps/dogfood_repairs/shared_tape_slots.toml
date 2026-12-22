@@ -1,0 +1,3 @@
+summary = "Where values saved in mutually exclusive branches share a tape slot, the reverse pass still knows which later loop caches the caller owns and where each cache of a packed group is, instead of freeing the caller's memory or returning a wrong derivative"
+libenzyme_build = "33ffdec276f09fae64db93bc70621ad04b7c5dd5"
+tests = ["test/shared_tape_slots.jl"]
