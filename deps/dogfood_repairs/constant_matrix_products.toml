@@ -1,0 +1,2 @@
+summary = "Static Reverse of mul! with a Const matrix read from a tuple or an object gives the matrix no zero-filled copy per call on Julia 1.12 either, and a Const array in an object that is written through reshape, a custom rule or a tuple no longer loses its derivative"
+tests = ["test/constant_matrix_products.jl", "test/heap_constant_fields.jl"]

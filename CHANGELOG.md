@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Two repairs for a `Const` array held beside active data in a tuple or an object.
+  - A gradient could be wrong, without an error, when the array sat in an object and was
+    temporary storage for differentiated values. This happened when it was written through
+    `vec` or `reshape` on Julia 1.12 and later, or by a function with a custom rule, or was
+    moved into the object from a tuple. `constant_object_fields`, below, brought this in.
+    Such a gradient is right again, or raises the error it raised before.
+  - On Julia 1.12 and later, `mul!` no longer gives a `Const` matrix a zero-filled copy on
+    every gradient call when it reads the matrix from a tuple or an object. A 103×7 matrix
+    cost 5,912 bytes per call in a tuple and now costs none, as on Julia 1.10.
+
+  A `Const` array written through a plain tuple can still lose the derivative of the values
+  written into it, as before. Check for `constant_matrix_products` with
+  `Enzyme.has_dogfood_repair`.
+
 - On Julia 1.10, a function can take scratch memory from C and give it back: a `Libc.free` of
   memory from `Libc.malloc`, `Libc.calloc` or `Libc.realloc`, or the same through `ccall`. Every
   derivative of such a function failed with `IllegalTypeAnalysisException`, and Reverse over
@@ -195,9 +209,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   now costs 64 bytes at any size, the `Ref` and its shadow. This holds while the function
   only reads `A` through the object, and nothing it calls can keep the object. Otherwise
   the copy stays, as does the error for a `Const` array used as temporary storage for
-  differentiated values. On Julia 1.12, `mul!` still copies a `Const` matrix read from an
-  object or a stack tuple. Check for `constant_object_fields` with
-  `Enzyme.has_dogfood_repair`.
+  differentiated values. Check for
+  `constant_object_fields` with `Enzyme.has_dogfood_repair`.
 
 - The derivative of `x^y` in `x` is now zero when `y` is a `Float64` or `Float32`
   zero, also at a zero or NaN base. Julia gives `x^0.0 == 1` for every `x`, but the

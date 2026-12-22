@@ -152,8 +152,8 @@ end
             @test LLVM.linkage(dup) == LLVM.API.LLVMInternalLinkage
             @test state.copy_budget[] >= Enzyme.Compiler.READONLY_COPY_FLOOR - 1
 
-            @test Enzyme.Compiler.calls_itself(rec, state)
-            @test !Enzyme.Compiler.calls_itself(leaf, state)
+            @test Enzyme.Compiler.calls_itself(rec, state.recursive)
+            @test !Enzyme.Compiler.calls_itself(leaf, state.recursive)
             @test Enzyme.Compiler.readonly_callee_copy!(calls[3], rec, state) === nothing
             @test calls[3].called_operand == rec
             @test Enzyme.Compiler.readonly_callee_copy!(calls[4], named, state) === nothing
