@@ -12,7 +12,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   needs values from the start of the forward sweep, such as array addresses, lengths and
   cache addresses. LLVM tried to keep all of them in registers across the whole function,
   and the time that took grew with the square of its size. Enzyme now keeps such values in
-  stack slots, in functions large enough for this to matter. Gradients are unchanged.
+  stack slots, in functions large enough for this to matter. Gradients are unchanged. A
+  warm gradient of such a function runs about 2% more instructions.
   Check for `distant_value_slots` with `Enzyme.has_dogfood_repair`.
 
 - The derivative of `x^y` in `x` is now zero when `y` is a `Float64` or `Float32`
