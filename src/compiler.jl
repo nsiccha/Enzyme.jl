@@ -962,6 +962,7 @@ end
 
 include("rule_deps.jl")
 
+include("compiler/distant_values.jl")
 include("compiler/optimize.jl")
 include("compiler/interpreter.jl")
 include("compiler/callconv.jl")

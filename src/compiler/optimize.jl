@@ -946,6 +946,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, PrivateStackArgumentsPass())
         register!(pb, FoldGuardedComparisonsPass())
         register!(pb, FullIndexLoopsPass())
+        register!(pb, DemoteDistantValuesPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -964,6 +965,10 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
                 # validate_return_roots!(mod)
                 addJuliaLegalizationPasses!(mpm, true)
                 addMachinePasses!(mpm)
+                # Last: a later promotion of stack slots to registers would undo it.
+                add!(mpm, FunctionPassManager()) do fpm
+                    add!(fpm, DemoteDistantValuesPass())
+                end
             end
         end
         hoisting = disable_runtime_check_hoisting!()

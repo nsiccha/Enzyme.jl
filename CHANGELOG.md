@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reduce first-call compilation time for a large combined Reverse derivative, such as the
+  gradient of a function with hundreds of separate statements or loops. The reverse sweep
+  needs values from the start of the forward sweep, such as array addresses, lengths and
+  cache addresses. LLVM tried to keep all of them in registers across the whole function,
+  and the time that took grew with the square of its size. Enzyme now keeps such values in
+  stack slots, in functions large enough for this to matter. Gradients are unchanged. A
+  warm gradient of such a function runs about 2% more instructions.
+  Check for `distant_value_slots` with `Enzyme.has_dogfood_repair`.
+
 - A derivative now takes an inline argument of 128 bytes or more by pointer to a copy on
   the caller's stack. `autodiff(Reverse, Const(c), Active, Active(x))` used to pass an
   immutable callable `c` by value, with a load and a store for each of its words on every
