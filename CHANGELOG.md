@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A direct `llvm.pow` call, and C or C++ `pow` through the Enzyme plugin, now
+  also give a zero derivative in the base for a zero exponent, at a zero or NaN
+  base too. These reach libEnzyme's native `pow` rule instead of the Julia one
+  below, and that rule computed `y * pow(x, y - 1)`, which is `0 * Inf = NaN` at
+  `x = 0`. It now selects zero for a zero exponent, as its integer `powi` rule
+  already did. Check for `native_pow_zero_exponent` with
+  `Enzyme.has_dogfood_repair`.
+
 - Type analysis keeps the float type of a select between a floating-point value
   and a constant that may be anything (`0.0`, `undef`, an all-zero vector), as it
   already did for a phi of the same values. On Julia 1.10, `max(x, 0.0)` and
@@ -16,6 +24,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   through a stack slot in a large non-allocating kernel, it printed `Cannot deduce
   type of store ... assumed {[-1]:Float@double}`. The derivative was already right,
   since the assumed type was the right one. Check for `float_select_types` with
+  `Enzyme.has_dogfood_repair`.
+
 - Reverse no longer fails with `KeyError: key "augmented_julia_..._shared_0" not found` over a
   function that calls itself around a `@noinline` function, such as a recursion over rows that
   fills one row per level. The first gradient threw while it compiled. Enzyme can give up its
@@ -72,8 +82,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Reverse. A survival weight such as `(1 - a) .^ lags` with `lags = [0.0, 1.0, ...]`
   therefore gave a NaN gradient at `a = 1`, although its value and the slopes on
   both sides were finite. An integer exponent already gave zero, and `@fastmath`
-  powers call the same rule. A direct `llvm.pow` call still reaches the native
-  libEnzyme rule, which keeps the NaN. Check for `pow_zero_exponent` with
+  powers call the same rule. A direct `llvm.pow` call reaches the native
+  libEnzyme rule instead (above). Check for `pow_zero_exponent` with
   `Enzyme.has_dogfood_repair`.
 
 - On Julia 1.12 and later, combined Reverse can pass a view's existing garbage
