@@ -628,6 +628,35 @@ function custom_rule_pointer_arguments(call::LLVM.CallInst, @nospecialize(val::L
     return found
 end
 
+# Whether `holds(cf, source, seen)` for everything the argument, phi or select `val` can be:
+# what each call passes for the argument of an internal function (`constant_field_callee`), or
+# each value merged. True for a `Const` argument, and `nothing` if `val` is none of these.
+function all_sources(holds::F, cf::ConstantFields, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Union{Nothing, Bool} where {F}
+    if isa(val, LLVM.Argument)
+        val in cf.const_args && return true
+        f = LLVM.Function(LLVM.API.LLVMGetParamParent(val))
+        (f != cf.primalf && constant_field_callee(cf, f)) || return false
+        push!(seen, val)
+        idx = findfirst(==(val), collect(f.parameters))::Int
+        for u in f.uses
+            call = u.user::LLVM.CallInst
+            in_unreachable(cf, call) && continue
+            holds(cf, call.arguments[idx], seen) || return false
+        end
+        return true
+    elseif isa(val, LLVM.PHIInst)
+        push!(seen, val)
+        for (v, _) in val.incoming
+            holds(cf, v, seen) || return false
+        end
+        return true
+    elseif isa(val, LLVM.SelectInst)
+        push!(seen, val)
+        return holds(cf, val.operands[2], seen) && holds(cf, val.operands[3], seen)
+    end
+    return nothing
+end
+
 # Whether `val` is constant data: a `Const` argument of the differentiated
 # function, a value read from memory reached from one, a value loaded from a
 # field still assumed constant, or a merge of such values. `seen` breaks cycles
@@ -643,31 +672,8 @@ function constant_field_data(cf::ConstantFields, @nospecialize(val::LLVM.Value),
         return true
     end
     val in seen && return true
-    if isa(val, LLVM.Argument)
-        val in cf.const_args && return true
-        f = LLVM.Function(LLVM.API.LLVMGetParamParent(val))
-        (f != cf.primalf && constant_field_callee(cf, f)) || return false
-        push!(seen, val)
-        idx = findfirst(==(val), collect(f.parameters))::Int
-        for u in f.uses
-            call = u.user::LLVM.CallInst
-            in_unreachable(cf, call) && continue
-            constant_field_data(cf, call.arguments[idx], seen) || return false
-        end
-        return true
-    end
-    if isa(val, LLVM.PHIInst)
-        push!(seen, val)
-        for (v, _) in val.incoming
-            constant_field_data(cf, v, seen) || return false
-        end
-        return true
-    end
-    if isa(val, LLVM.SelectInst)
-        push!(seen, val)
-        return constant_field_data(cf, val.operands[2], seen) &&
-            constant_field_data(cf, val.operands[3], seen)
-    end
+    sources = all_sources(constant_field_data, cf, val, seen)
+    sources === nothing || return sources
     isa(val, LLVM.LoadInst) || return false
     push!(seen, val)
     base, offset = constant_field_pointer(val.operands[1])
@@ -1134,31 +1140,8 @@ function merge_local_data(cf::ConstantFields, @nospecialize(val::LLVM.Value), se
         end
     end
     val in seen && return true
-    if isa(val, LLVM.Argument)
-        val in cf.const_args && return true
-        f = LLVM.Function(LLVM.API.LLVMGetParamParent(val))
-        (f != cf.primalf && constant_field_callee(cf, f)) || return false
-        push!(seen, val)
-        idx = findfirst(==(val), collect(f.parameters))::Int
-        for u in f.uses
-            call = u.user::LLVM.CallInst
-            in_unreachable(cf, call) && continue
-            merge_local_data(cf, call.arguments[idx], seen) || return false
-        end
-        return true
-    end
-    if isa(val, LLVM.PHIInst)
-        push!(seen, val)
-        for (v, _) in val.incoming
-            merge_local_data(cf, v, seen) || return false
-        end
-        return true
-    end
-    if isa(val, LLVM.SelectInst)
-        push!(seen, val)
-        return merge_local_data(cf, val.operands[2], seen) &&
-            merge_local_data(cf, val.operands[3], seen)
-    end
+    sources = all_sources(merge_local_data, cf, val, seen)
+    sources === nothing || return sources
     return isa(val, LLVM.CallInst) || isa(val, LLVM.AllocaInst) || isa(val, LLVM.Constant)
 end
 
