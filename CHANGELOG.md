@@ -7,6 +7,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer fails when a non-inlined function passes a number to a
+  non-inlined callee whose reverse pass never reads it, such as a value the
+  callee only subtracts. Since `ignored_call_primals` such a number is not
+  taped, but the forward pass still hands it to the callee. Where that call had
+  no side effect and its result was unused, the forward pass dropped the
+  computation of the number all the same: a number from a call with a custom
+  rule failed with "Illegal replace ficticious phi", one from a plain call
+  aborted Julia with "calling with wrong number of arguments". Registered
+  Enzyme was not affected. Check for `augmented_call_ignored_primals` with
+  `Enzyme.has_dogfood_repair`.
+
+- The native build now also carries the weekly merge of upstream libEnzyme
+  (`78e9f214`). Forward over Reverse through `mul!(C, A, B, α, β)` with an active
+  `β` gives the whole Hessian-vector product, where it raised
+  `EnzymeNoDerivativeError`. Reverse of a complex packed matrix-vector product
+  (`spmv`, `ComplexF64`) is differentiated, where it aborted Julia 1.10 and failed
+  to compile on later versions. The reverse pass no longer keeps the shadow of a
+  GC allocation only to free it (EnzymeAD/Enzyme#4104).
 - A direct `llvm.pow` call, and C or C++ `pow` through the Enzyme plugin, now
   also give a zero derivative in the base for a zero exponent, at a zero or NaN
   base too. These reach libEnzyme's native `pow` rule instead of the Julia one
