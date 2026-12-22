@@ -25,6 +25,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   warm gradient of such a function runs about 2% more instructions.
   Check for `distant_value_slots` with `Enzyme.has_dogfood_repair`.
 
+- When compiling a large Reverse gradient with many separate loops, LLVM can
+  spend much of the first call walking the whole function once for each scalar
+  adjoint. Enzyme now lets adjoints in disjoint parts of the derivative share a
+  stack slot before LLVM turns the slots into registers. This applies only to
+  derivatives with at least 2,048 basic blocks and 1,024 eligible slots.
+  Check for `adjoint_slots` with `Enzyme.has_dogfood_repair`.
+
 - A derivative now takes an inline argument of 128 bytes or more by pointer to a copy on
   the caller's stack. `autodiff(Reverse, Const(c), Active, Active(x))` used to pass an
   immutable callable `c` by value, with a load and a store for each of its words on every
