@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer returns `NaN` when a Cholesky factorization fails and the function then
+  does not use the factor, such as one that calls `LAPACK.potrf!`, sees that it failed and
+  returns something else. The factor has a zero adjoint there, which the reverse of `potrf!`
+  divided by a pivot that was zero or `NaN`. The gradient through the factor is now zero, for
+  real and complex matrices. A function that does use a failed factor gets what it got before:
+  a gradient without meaning for a real matrix, often `NaN`, and a `PosDefException` for a
+  complex one whose status reports the failure. Check for `failed_potrf_zero_adjoint` with
+  `Enzyme.has_dogfood_repair`.
 - Forward and Reverse no longer return a wrong derivative, without an error, when a `Const`
   array argument is temporary storage for differentiated values: the function fills the
   array with values that depend on a differentiated input and reads them back. They now

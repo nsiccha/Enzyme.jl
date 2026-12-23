@@ -763,6 +763,29 @@ function _potrf_block_pullback!(U::AbstractMatrix{T}, dU::AbstractMatrix{T}) whe
     return nothing
 end
 
+# Whether the stored triangle of dA is zero.
+function _potrf_zero_adjoint(lower::Bool, dA::AbstractMatrix)
+    n = size(dA, 1)
+    @inbounds for j in 1:n, i in (lower ? (j:n) : (1:j))
+        iszero(dA[i, j]) || return false
+    end
+    return true
+end
+
+# Whether F holds a factor that can be differentiated: positive pivots, finite entries. A
+# factorization that fails leaves one that is not. LAPACK can report success for a NaN pivot,
+# so the status does not tell.
+function _potrf_usable_factor(lower::Bool, F::AbstractMatrix)
+    n = size(F, 1)
+    @inbounds for j in 1:n
+        real(F[j, j]) > 0 || return false
+        for i in (lower ? (j:n) : (1:j))
+            isfinite(F[i, j]) || return false
+        end
+    end
+    return true
+end
+
 function EnzymeRules.augmented_primal(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(LinearAlgebra.LAPACK.potrf!)},
@@ -801,13 +824,15 @@ function EnzymeRules.reverse(
     for b in 1:N
         dA = _lapack_shadow(A, b, N)
         dA === nothing && continue
-        seed = lower ? dA : dA'
-        if !iszero(info)
-            # A failed potrf! returns a partial factor. Its status can still
-            # select a fallback whose result is independent of that factor.
-            iszero(LowerTriangular(seed)) && continue
-            throw(LinearAlgebra.PosDefException(info))
+        # A failed potrf! returns a partial factor. The caller can still select a fallback
+        # whose result is independent of that factor, which gives the factor, and so A, a
+        # zero adjoint. The pullback would divide it by the failed pivot. A usable factor
+        # takes the pullback also for a zero adjoint, because forward mode over this rule
+        # differentiates it, and the adjoint's own derivative need not be zero.
+        if _potrf_zero_adjoint(lower, dA)
+            iszero(info) && _potrf_usable_factor(lower, factor) || continue
         end
+        iszero(info) || throw(LinearAlgebra.PosDefException(info))
         _potrf_pullback!(lower, factor, dA)
     end
     return (nothing, nothing)
