@@ -65,6 +65,43 @@ function adjoint_block(n, ptr)
     return String(take!(io))
 end
 
+# A loop whose body is one block per `per` slots. Each slot is added to and then read and set
+# back to zero, as the reverse pass of a loop body does; with `carry` the last slot instead
+# keeps its sum across iterations, and with `after` that sum is also read after the loop.
+function adjoint_loop_body(n, ptr; per = n, carry = false, after = false)
+    io = IOBuffer()
+    println(io, "define double @diffe_body(i64 %n, double %x) {\nentry:")
+    for i in 1:n
+        println(io, "  %s$i = alloca double, align 8")
+        println(io, "  store double 0.0, $ptr %s$i, align 8")
+    end
+    last = "b$(cld(n, per))"
+    println(io, "  br label %b1\nb1:")
+    println(io, "  %i = phi i64 [0, %entry], [%next, %$last]")
+    println(io, "  %acc = phi double [%x, %entry], [%q$n, %$last]")
+    for i in 1:n
+        i > 1 && rem(i - 1, per) == 0 && println(io, "  br label %b$(div(i - 1, per) + 1)\nb$(div(i - 1, per) + 1):")
+        prev = i == 1 ? "%acc" : "%q$(i - 1)"
+        println(io, "  %v$i = load double, $ptr %s$i, align 8")
+        println(io, "  %r$i = fadd double %v$i, $prev")
+        println(io, "  store double %r$i, $ptr %s$i, align 8")
+        println(io, "  %w$i = load double, $ptr %s$i, align 8")
+        carry && i == n || println(io, "  store double 0.0, $ptr %s$i, align 8")
+        println(io, "  %q$i = fmul double %w$i, 5.000000e-01")
+    end
+    println(io, "  %next = add i64 %i, 1")
+    println(io, "  %done = icmp eq i64 %next, %n")
+    println(io, "  br i1 %done, label %exit, label %b1\nexit:")
+    if after
+        println(io, "  %o = load double, $ptr %s$n, align 8")
+        println(io, "  %sum = fadd double %o, %q$n")
+        println(io, "  ret double %sum\n}")
+    else
+        println(io, "  ret double %q$n\n}")
+    end
+    return String(take!(io))
+end
+
 function adjoint_pointers(f)
     return Set(i.operands[1] for bb in f.blocks for i in bb.instructions if i isa LLVM.LoadInst)
 end
@@ -141,6 +178,62 @@ end
             runblock = @eval x -> Base.llvmcall(($ir, "diffe_block"), Float64, Tuple{Float64}, x)
             for x in (0.25, -2.0)
                 @test Base.invokelatest(runblock, x) == 2101 * x
+            end
+        end
+    end
+end
+
+function loop_body_value(n, x, slots, carry, after)
+    acc, kept, out = x, 0.0, 0.0
+    for _ in 1:n, i in 1:slots
+        if carry && i == slots
+            kept += acc
+            out = kept
+        else
+            out = 0.0 + acc
+        end
+        acc = out * 0.5
+    end
+    return after ? kept + acc : acc
+end
+
+@testset "Initialize adjoints in the loop block that uses them" begin
+    LLVM.Context() do ctx
+        ptr = LLVM.supports_typed_pointers(ctx) ? "double*" : "ptr"
+        for (per, carry, after) in ((6, false, false), (2, false, false), (6, true, true), (2, true, true), (6, true, false))
+            text = adjoint_loop_body(6, ptr; per, carry, after)
+            LLVM.@dispose m = parse(LLVM.Module, text) begin
+                f = m.functions["diffe_body"]
+                @test length(entry_stores(f)) == 6
+                @test sink_adjoint_initializers!(f, 2)
+                LLVM.verify(m)
+                # Each slot is zeroed in the block that uses it, at its top. A slot that keeps
+                # its sum across iterations has no block that may zero it, whether or not
+                # another block reads it.
+                @test entry_stores(f) == Set(carry ? ["s6"] : String[])
+                moved = String[]
+                for bb in f.blocks
+                    for i in bb.instructions
+                        i isa LLVM.PHIInst && continue
+                        i isa LLVM.StoreInst && i.operands[1] isa LLVM.ConstantFP || break
+                        slot = LLVM.name(i.operands[2])
+                        push!(moved, slot)
+                        @test LLVM.name(bb) == "b$(cld(parse(Int, slot[2:end]), per))"
+                    end
+                end
+                @test sort!(moved) == sort!(["s$i" for i in 1:(carry ? 5 : 6)])
+                LLVM.run!(LLVM.SROAPass(), m)
+                LLVM.verify(m)
+                ir = string(m)
+                @test !occursin("alloca", string(f))
+                LLVM.@dispose control = parse(LLVM.Module, text) begin
+                    LLVM.run!(LLVM.SROAPass(), control)
+                    @test string(control.functions["diffe_body"]) == string(f)
+                end
+                runbody = @eval (n, x) -> Base.llvmcall(($ir, "diffe_body"), Float64, Tuple{Int64, Float64}, n, x)
+                for n in (1, 2, 5), x in (0.25, -2.0)
+                    @test Base.invokelatest(runbody, Int64(n), x) == loop_body_value(n, x, 6, carry, after)
+                end
             end
         end
     end

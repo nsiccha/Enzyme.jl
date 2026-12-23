@@ -8,11 +8,21 @@
 # store to a block which executes once before all accesses on any path that
 # uses the slot. Keep the slots separate and in their original order so SROA
 # can generate the same PHIs in the same order.
+#
+# Inside a loop no block executes just once. But the reverse pass of a loop
+# body adds to an adjoint and then reads it and sets it back to zero, often in
+# one block. Such a slot holds zero whenever that block starts, so the block
+# can zero it itself, and LLVM again sees a slot of one block. Without this
+# the zero stays in front of the loop, and LLVM carries each slot around the
+# whole loop only to find that it is zero at the top.
 
 struct AdjointInterval
     init::LLVM.StoreInst
     lo::Int
     hi::Int
+    # The one block besides the entry block that loads or stores the slot, if
+    # its last store there is a zero.
+    zeroed::Union{Nothing, LLVM.BasicBlock}
 end
 
 # A moved store must stay within the lifetime of the slot. Start markers
@@ -40,6 +50,10 @@ function adjoint_interval(slot::LLVM.AllocaInst, index)::Union{Nothing, AdjointI
     init = nothing
     lo, hi = typemax(Int), 0
     read = written = false
+    # While one block has every access seen so far: that block and its last store.
+    only_block = nothing
+    last_store = nothing
+    several = false
     for use in slot.uses
         inst = use.user
         if inst isa LLVM.BitCastInst
@@ -71,10 +85,23 @@ function adjoint_interval(slot::LLVM.AllocaInst, index)::Union{Nothing, AdjointI
             lo = min(lo, k)
             hi = max(hi, k)
             written |= inst isa LLVM.StoreInst
+            if only_block === nothing
+                only_block = inst.parent
+            elseif only_block != inst.parent
+                several = true
+            end
+            if !several && inst isa LLVM.StoreInst && (last_store === nothing || comes_before(last_store, inst))
+                last_store = inst
+            end
         end
     end
     init !== nothing && written && read || return nothing
-    return AdjointInterval(init, lo, hi)
+    zeroed = nothing
+    if !several && last_store !== nothing
+        v = last_store.operands[1]
+        v isa LLVM.ConstantFP && LLVM.isnull(v) && (zeroed = only_block)
+    end
+    return AdjointInterval(init, lo, hi, zeroed)
 end
 
 # Number the strongly connected components in topological order, so no path can
@@ -112,6 +139,8 @@ end
 # incoming edge from p to k rules out all starts strictly between p and k:
 # it would enter the interval past its initial store. Each start is pushed
 # and popped at most once. Find the latest one no later than the first use.
+# A slot that one block alone uses and leaves at zero needs no such start:
+# it is zero whenever that block begins, in a loop as well.
 function sink_adjoint_stores!(ending, blocks, starts, firstpred)
     stack = Int[]
     changed = false
@@ -121,6 +150,11 @@ function sink_adjoint_stores!(ending, blocks, starts, firstpred)
         end
         starts[k] > 0 && push!(stack, k)
         for a in ending[k]
+            if a.zeroed !== nothing
+                LLVM.move!(a.init, LLVM.after_phis(a.zeroed))
+                changed = true
+                continue
+            end
             i = searchsortedlast(stack, a.lo)
             i == 0 && continue
             LLVM.move!(a.init, LLVM.after_phis(blocks[starts[stack[i]]]))
