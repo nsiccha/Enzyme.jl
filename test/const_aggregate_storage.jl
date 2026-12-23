@@ -153,6 +153,16 @@ end
     @test dx ≈ cgs_difference(cgs_helpers, CGS_X) rtol = 1.0e-6
 end
 
+# More arrays than the check records places: only the last one is written, and only the others
+# are read. Then the last one is read too.
+cgs_many() = ntuple(i -> [1.0i, 2.0], 41)
+@eval cgs_many_read(t, x) = (cgs_fill!(t[41], x); s = 0.0; $((:(s += t[$i][1] * x[1]) for i in 1:40)...); s)
+@eval cgs_many_lost(t, x) = (cgs_fill!(t[41], x); s = 0.0; $((:(s += t[$i][1] * x[1]) for i in 1:41)...); s)
+@testset "Many arrays in a Const tuple: $mode" for mode in CGS_MODES
+    @test mode(cgs_many_read, cgs_many()) ≈ [820, 0]
+    @test_throws AggregateStorageError mode(cgs_many_lost, cgs_many())
+end
+
 # Two buffers that change places in a mutable object, as a solver swaps them. No derivative is
 # lost, but the check may not see that, and it followed the two in a circle without an end.
 mutable struct AggregateWork{A}

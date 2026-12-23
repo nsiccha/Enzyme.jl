@@ -78,9 +78,6 @@ StoragePath(path::StoragePath, fields::Vector{Int}, offset::Int, deep::Bool) =
 # Not known which copy, so none is the same.
 const ANY_COPY = -1
 
-# In the summary of a function, any copy that stays inside it (`private_accesses`).
-const PRIVATE_COPY = -2
-
 same_path(a::StoragePath, b::StoragePath)::Bool =
     a.deep == b.deep && a.offset == b.offset && a.fields == b.fields && a.copy == b.copy && a.own == b.own &&
     a.via == b.via
@@ -339,12 +336,14 @@ beside_active(summaries::StorageSummaries, store::LLVM.Instruction, path::Storag
 # The block of memory a pointer at `path` points into, at any offset.
 whole_block(path::StoragePath)::StoragePath = StoragePath(path, path.fields, ANY_OFFSET, path.deep)
 
-# More places than this are recorded as one: anywhere in the object.
+# With more places than this, any other is recorded as anywhere in the field of the object that
+# leads to it.
 const MAX_STORAGE_PLACES = 32
 
 function record_access!(accesses::StorageAccesses, path::StoragePath, inst::LLVM.Instruction)::Nothing
     in_own_block(path) && return nothing
     found = accesses.found
+    length(found) >= MAX_STORAGE_PLACES && (path = in_same_field(path))
     for (i, (known, other)) in enumerate(found)
         same_path(known, path) || continue
         accesses.per_block || return nothing
@@ -355,17 +354,13 @@ function record_access!(accesses::StorageAccesses, path::StoragePath, inst::LLVM
         return nothing
     end
     push!(found, (path, inst))
-    (length(found) > MAX_STORAGE_PLACES && !same_path(path, anywhere(path))) || return nothing
-    all = copy(found)
-    empty!(found)
-    for (known, other) in all
-        record_access!(accesses, anywhere(known), other)
-    end
     return nothing
 end
 
-# Any place in the object, reached through the same copy as `path`.
-anywhere(path::StoragePath)::StoragePath = StoragePath(Int[], ANY_OFFSET, true, path.copy, 0)
+# Any place in the field of the object that `path` goes through, or in the object's own block,
+# reached through the same copy as `path`.
+in_same_field(path::StoragePath)::StoragePath =
+    StoragePath(path.fields[1:min(1, end)], ANY_OFFSET, path.deep || !isempty(path.fields), path.copy, 0)
 
 # Record that `inst` gives a pointer to `path` to code the walk does not follow.
 function record_lost!(use::StorageUse, path::StoragePath, inst::LLVM.Instruction)::Nothing
@@ -760,40 +755,10 @@ function storage_use(
         find_misuse!(use, summary && fn in summaries.recursive, summaries)
         summaries.copies_only && add_writers!(use, paths, slots, summaries)
     end
-    stores, reads, loads, lost = use.stores, use.reads, use.loads, use.lost
-    if summary && summaries.headers && !summaries.direct
-        known = Set{Int}((0, ANY_COPY))
-        returned === nothing || push!(known, returned.copy)
-        for (_, path) in roots
-            push!(known, path.copy)
-        end
-        for (_, _, path) in held_roots
-            push!(known, path.copy)
-        end
-        for (_, path) in use.returned_held
-            push!(known, path.copy)
-        end
-        for (_, _, path, _) in use.outputs
-            push!(known, path.copy)
-        end
-        stores, reads = private_accesses(stores, known), private_accesses(reads, known)
-        loads, lost = private_accesses(loads, known), private_accesses(lost, known)
-    end
     return StorageUse(
-        stores, reads, loads, returned, use.outputs, use.returned_held, lost, use.misused, use.writers, use.late,
+        use.stores, use.reads, use.loads, returned, use.outputs, use.returned_held, use.lost, use.misused,
+        use.writers, use.late,
     )
-end
-
-# `accesses` of a function as its callers see them: the copies in `known` can be reached from
-# outside. All others are one to a caller (`PRIVATE_COPY`), which gives them one number for each
-# call: what a call does with them by itself is checked in the function. With a number for each,
-# a function that calls another one twice would double them, and so would its callers.
-function private_accesses(accesses::StorageAccesses, known::Set{Int})::StorageAccesses
-    seen = StorageAccesses(accesses.per_block, accesses.latest)
-    for (path, inst) in accesses
-        record_access!(seen, path.copy in known ? path : with_copy(path, PRIVATE_COPY), inst)
-    end
-    return seen
 end
 
 # Steps that compute floating-point data from their operands and nothing else.
