@@ -52,6 +52,9 @@ end
         EnzymeCore.make_zero(Any[Ref{Any}([1.0])], copy_if_inactive)
         precompile(Compiler.make_zero_struct_shared, (Type, IdDict{Any, Any}, Any, typeof(copy_if_inactive)))
     end
+    # Both calls keep what they learn about a type's activity, as the workload above does, and
+    # that must not get into the image either.
+    Compiler.clear_caches!()
 end
 
 # A derivative taken from a package image spends its first call on nothing but this, so have it
