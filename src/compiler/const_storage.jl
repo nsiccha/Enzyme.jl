@@ -39,6 +39,10 @@ for the object itself and `ANY_COPY` for one of several copies.
 The object itself gets such a shadow, too, where a function puts it into memory beside active
 data: a zero-filled one for that memory alone. `copy` then says which memory it was reached
 through (`beside_active`), and `own` is -1, as every block belongs to the object.
+
+A pointer to other memory that holds such a pointer has the path of the latter, and `via` has
+the offset where that memory holds it. With more offsets there is more memory on the way: an
+object in an object, or the elements of an array.
 """
 struct StoragePath
     fields::Vector{Int}
@@ -46,8 +50,22 @@ struct StoragePath
     deep::Bool
     copy::Int
     own::Int
+    via::Vector{Int}
 end
+
+# The `via` of a pointer into the object. Never changed.
+const NO_MEMORY = Int[]
+
+# With more memory than this on the way, a pointer into the object is not followed.
+const MAX_MEMORY_DEPTH = 4
+
+StoragePath(fields::Vector{Int}, offset::Int, deep::Bool, copy::Int, own::Int) =
+    StoragePath(fields, offset, deep, copy, own, NO_MEMORY)
 StoragePath(fields::Vector{Int}, offset::Int, deep::Bool) = StoragePath(fields, offset, deep, 0, 0)
+
+# `path`, reached through the memory that `via` says.
+with_via(path::StoragePath, via::Vector{Int})::StoragePath =
+    path.via == via ? path : StoragePath(path.fields, path.offset, path.deep, path.copy, path.own, via)
 
 # Another place reached through the same copy as `path`.
 StoragePath(path::StoragePath, fields::Vector{Int}, offset::Int, deep::Bool) =
@@ -57,7 +75,8 @@ StoragePath(path::StoragePath, fields::Vector{Int}, offset::Int, deep::Bool) =
 const ANY_COPY = -1
 
 same_path(a::StoragePath, b::StoragePath)::Bool =
-    a.deep == b.deep && a.offset == b.offset && a.fields == b.fields && a.copy == b.copy && a.own == b.own
+    a.deep == b.deep && a.offset == b.offset && a.fields == b.fields && a.copy == b.copy && a.own == b.own &&
+    a.via == b.via
 
 # Whether `path` points into the block a copy has of its own.
 in_own_block(path::StoragePath)::Bool = path.copy != 0 && !path.deep && length(path.fields) <= path.own
@@ -65,7 +84,7 @@ in_own_block(path::StoragePath)::Bool = path.copy != 0 && !path.deep && length(p
 # Paths are part of the keys of `StorageSummaries`.
 Base.:(==)(a::StoragePath, b::StoragePath) = same_path(a, b)
 Base.hash(p::StoragePath, h::UInt) =
-    hash(p.fields, hash(p.offset, hash(p.deep, hash(p.copy, hash(p.own, hash(:StoragePath, h))))))
+    hash(p.fields, hash(p.offset, hash(p.deep, hash(p.copy, hash(p.own, hash(p.via, hash(:StoragePath, h)))))))
 
 # Where a pointer to the object itself points.
 object_path()::StoragePath = StoragePath(Int[], 0, false)
@@ -112,7 +131,8 @@ end
 
 # The path `rel`, which is relative to the block and offset `base` points to, in the same
 # copy unless it names another.
-function extend_path(base::StoragePath, rel::StoragePath)::StoragePath
+extend_path(base::StoragePath, rel::StoragePath)::StoragePath = with_via(extend_object_path(base, rel), rel.via)
+function extend_object_path(base::StoragePath, rel::StoragePath)::StoragePath
     same = rel.copy == 0 || (rel.copy > 0 && rel.copy == base.copy)
     copy = same ? base.copy : rel.copy
     base.deep && return same ? base : StoragePath(base.fields, base.offset, true, ANY_COPY, 0)
@@ -274,7 +294,7 @@ function path_in_caller(
         summaries::StorageSummaries, call::LLVM.CallInst, path::StoragePath, passed::Vector{Int},
     )::StoragePath
     (path.copy == 0 || path.copy in passed) && return path
-    return StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, call, path.copy), path.own)
+    return StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, call, path.copy), path.own, path.via)
 end
 
 # `path`, a block of the object, in the copy of that block which `inst` makes.
@@ -288,7 +308,7 @@ end
 # `path`, a place in the object itself, as reached through the memory beside active data that
 # `store` puts it into.
 beside_active(summaries::StorageSummaries, store::LLVM.Instruction, path::StoragePath)::StoragePath =
-    StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, store), -1)
+    StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, store), -1, path.via)
 
 # The block of memory a pointer at `path` points into, at any offset.
 whole_block(path::StoragePath)::StoragePath = StoragePath(path, path.fields, ANY_OFFSET, path.deep)
@@ -619,7 +639,7 @@ function storage_use(
                         end
                         if isa(cur.value_type, LLVM.PointerType) && !haskey(paths, slot)
                             fresh = is_fresh_object(slot)
-                            followed = fresh || (!summaries.direct && isa(slot, LLVM.Argument))
+                            followed = fresh || (!summaries.direct && in_known_memory(user.operands[2], paths))
                             if (followed && summaries.headers) ||
                                     ((summaries.direct || path.copy != 0) && (fresh || is_stack_slot(slot)))
                                 # Decided once every pointer is known (`follows_holder`).
@@ -657,8 +677,7 @@ function storage_use(
                 follows_holder(base, paths, gutils, summaries, summary) && hold!(slots, base, at, path)
             else
                 # No zero-filled copy, whose check would decide, is made of what a copy refers to.
-                put = path.copy == 0 ? beside_active(summaries, store, path) : path
-                hold_pointer!(use, slots, paths, store, base, at, put, fn, summary)
+                put_pointer!(use, slots, paths, store, store.operands[2], 0, path, fn, gutils, summaries, summary)
             end
         end
         follow_slots!(use, slots, calls, paths, todo, fn, gutils, summaries, dead, summary)
@@ -889,9 +908,8 @@ function follows_holder(
         @nospecialize(base::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
         gutils::Union{Nothing, GradientUtils}, summaries::StorageSummaries, summary::Bool,
     )::Bool
-    gutils !== nothing && (summaries.direct || is_constant_value(gutils, base)) &&
-        return is_constant_value(gutils, base)
     summaries.direct || return is_fresh_object(base) && holds_only_object(base, paths)
+    gutils === nothing || return is_constant_value(gutils, base)
     return !summary || holds_only_object(base, paths)
 end
 
@@ -939,8 +957,8 @@ function hold!(
     )::Bool
     held = get!(Vector{Tuple{Int, StoragePath}}, slots, slot)
     for (i, (known_at, known)) in enumerate(held)
-        known_at == at || continue
-        merged = merge_paths(known, path)
+        (known_at == at && known.via == path.via) || continue
+        merged = with_via(merge_paths(known, path), path.via)
         same_path(merged, known) && return false
         held[i] = (at, merged)
         return true
@@ -1019,8 +1037,8 @@ function follow_slots!(
         summary::Bool,
     )::Nothing
     dl = fn.parent.datalayout
-    # Copies out of that memory, each with the offset of its source.
-    copies = Tuple{LLVM.CallInst, Int}[]
+    # What puts pointers from that memory, or its address, elsewhere (`follow_memory!`).
+    moved = summaries.headers && !summaries.direct ? Tuple{LLVM.Instruction, Int}[] : nothing
     # A callee can store pointers into another slot it receives, which then needs
     # following too.
     changed = true
@@ -1029,15 +1047,11 @@ function follow_slots!(
         receiving = LLVM.CallInst[]
         for slot in collect(keys(slots))
             held = slots[slot]
-            empty!(copies)
-            unseen = slot_uses!(paths, todo, receiving, copies, slot, 0, held, dl, dead, summary && summaries.headers)
-            for (copy, from) in copies
-                if !summaries.headers || summaries.direct
-                    unseen === nothing && (unseen = copy)
-                    continue
-                end
-                changed |= follow_copy!(use, slots, paths, copy, from, held, fn, gutils, summaries, summary)
+            unseen = slot_uses!(paths, todo, receiving, moved, slot, 0, held, dl, dead, summary && summaries.headers)
+            for (inst, from) in something(moved, ())
+                changed |= follow_memory!(use, slots, paths, inst, from, held, fn, gutils, summaries, summary)
             end
+            moved === nothing || empty!(moved)
             unseen === nothing && continue
             for (_, path) in held
                 record_lost!(use, below(path), unseen)
@@ -1052,14 +1066,16 @@ function follow_slots!(
     return nothing
 end
 
-# Follow the pointers into the object in `held`, each at a byte offset in some memory, that
-# `copy` copies from there, starting at offset `from`: as Julia makes an object of a tuple.
+# Follow what `inst` does with some memory that holds the pointers `held` lists, each at a byte
+# offset, or with the pointer to its byte `from`: a load of a pointer to more such memory, a
+# store of the pointer, a copy out of the memory, as Julia makes an object of a tuple, or a
+# call that returns the pointer (`same_memory`).
 # Returns whether a slot holds a pointer it did not.
-function follow_copy!(
+function follow_memory!(
         use::StorageUse,
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
         paths::Dict{LLVM.Value, StoragePath},
-        copy::LLVM.CallInst,
+        inst::LLVM.Instruction,
         from::Int,
         held::Vector{Tuple{Int, StoragePath}},
         fn::LLVM.Function,
@@ -1067,38 +1083,138 @@ function follow_copy!(
         summaries::StorageSummaries,
         summary::Bool,
     )::Bool
-    size = copy.arguments[3]
-    to = isa(size, LLVM.ConstantInt) ? from + convert(Int, size) : typemax(Int)
-    base, _ = constant_field_pointer(copy.arguments[1])
-    # As in a store of one pointer, an object that also holds active data has a shadow of its own.
-    beside = !is_stack_slot(base) && !(gutils !== nothing && is_constant_value(gutils, base))
     changed = false
+    alias = isa(inst, LLVM.CallInst) && same_memory(inst) !== nothing
+    if isa(inst, LLVM.CallInst) && !alias
+        size = inst.arguments[3]
+        to = isa(size, LLVM.ConstantInt) ? from + convert(Int, size) : typemax(Int)
+    end
     for (at, path) in collect(held)
-        from <= at < to || continue
-        put = beside && path.copy == 0 ? beside_active(summaries, copy, path) : path
-        changed |= hold_pointer!(use, slots, paths, copy, copy.arguments[1], at - from, put, fn, summary)
+        if isa(inst, LLVM.LoadInst)
+            (at == from && !isempty(path.via)) || continue
+            changed |= hold!(slots, inst, path.via[1], with_via(path, path.via[2:end]))
+        elseif isa(inst, LLVM.StoreInst)
+            0 <= from <= at || continue
+            inside = with_via(path, pushfirst!(copy(path.via), at - from))
+            changed |= put_pointer!(use, slots, paths, inst, inst.operands[2], 0, inside, fn, gutils, summaries, summary)
+        elseif alias
+            from <= at && (changed |= hold!(slots, inst, at - from, path))
+        elseif from <= at < to
+            changed |= put_pointer!(
+                use, slots, paths, inst, inst.arguments[1], at - from, path, fn, gutils, summaries, summary,
+            )
+        end
     end
     return changed
 end
 
+# The pointer that `call` returns as it got it, or `nothing` if it does something else.
+function same_memory(call::LLVM.CallInst)::Union{Nothing, LLVM.Value}
+    nm = called_function_name(call)
+    nm == "julia.pointer_from_objref" && return call.arguments[1]
+    return nm == "julia.gc_loaded" ? call.arguments[2] : nothing
+end
+
 """
-    slot_uses!(paths, todo, calls, copies, ptr, offset, held, dl, dead, to_caller)::Union{Nothing, LLVM.Instruction}
+    memory_root(addr, paths)::Tuple{LLVM.Value, Vector{Int}}
+
+The memory that `addr` is reached from, and the byte offsets on the way: the first in that
+memory, and each other one behind the pointer loaded there. The elements of an array are
+reached from the array this way, by a load of its data pointer. Pointers in `paths` are not
+followed further.
+"""
+function memory_root(
+        @nospecialize(addr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath}, depth::Int = 0,
+    )::Tuple{LLVM.Value, Vector{Int}}
+    base, off = constant_field_pointer(addr)
+    same = isa(base, LLVM.CallInst) ? same_memory(base) : nothing
+    if same !== nothing
+        root, offsets = memory_root(same, paths, depth)
+        offsets[end] += off
+        return root, offsets
+    end
+    (haskey(paths, base) || depth >= MAX_MEMORY_DEPTH) && return base, Int[off]
+    if isa(base, LLVM.LoadInst)
+        root, offsets = memory_root(base.operands[1], paths, depth + 1)
+        return root, push!(offsets, off)
+    elseif isa(base, LLVM.PHIInst)
+        # Julia 1.10 loads the data pointer once for each way to find the owner of the elements.
+        found = nothing
+        for (incoming, _) in base.incoming
+            reached = memory_root(incoming, paths, depth + 1)
+            found === nothing || found == reached || return base, Int[off]
+            found = reached
+        end
+        if found !== nothing
+            root, offsets = found
+            offsets[end] += off
+            return root, offsets
+        end
+    end
+    return base, Int[off]
+end
+
+# Whether `addr` points into memory that a walk follows for an object with a shadow
+# (`put_pointer!`), other than a stack slot itself.
+function in_known_memory(@nospecialize(addr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath})::Bool
+    root, offsets = memory_root(addr, paths)
+    haskey(paths, root) && return false
+    return isa(root, LLVM.CallInst) || isa(root, LLVM.Argument) || (length(offsets) > 1 && is_stack_slot(root))
+end
+
+# Record that `inst` puts a pointer with `path` `off` bytes past `addr`, in memory that is
+# reached from elsewhere (`memory_root`). Where that may be active, the object has a shadow of
+# its own there. Returns whether a slot holds a pointer it did not.
+function put_pointer!(
+        use::StorageUse,
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+        paths::Dict{LLVM.Value, StoragePath},
+        inst::LLVM.Instruction,
+        @nospecialize(addr::LLVM.Value),
+        off::Int,
+        path::StoragePath,
+        fn::LLVM.Function,
+        gutils::Union{Nothing, GradientUtils},
+        summaries::StorageSummaries,
+        summary::Bool,
+    )::Bool
+    (summaries.headers && !summaries.direct) ||
+        return hold_pointer!(use, slots, paths, inst, addr, off, path, fn, summary)
+    root, offsets = memory_root(addr, paths)
+    offsets[end] += off
+    via = vcat(offsets[2:end], path.via)
+    if length(via) > MAX_MEMORY_DEPTH
+        record_lost!(use, below(path), inst)
+        return false
+    end
+    path = with_via(path, via)
+    base, _ = constant_field_pointer(addr)
+    if path.copy == 0 && !is_stack_slot(base) && !haskey(paths, root)
+        gutils !== nothing && is_constant_value(gutils, base) && return hold!(slots, root, offsets[1], path)
+        path = beside_active(summaries, inst, path)
+    end
+    return hold_pointer!(use, slots, paths, inst, root, offsets[1], path, fn, summary)
+end
+
+"""
+    slot_uses!(paths, todo, calls, moved, ptr, offset, held, dl, dead, to_caller)::Union{Nothing, LLVM.Instruction}
 
 Follow the uses of `ptr`, which points `offset` bytes into memory that holds the
 pointers into the object `held` lists, each at a byte offset. A load of one such
 pointer gives it back (`reach!`). A load that reads one as a number that never
 becomes an address again (`never_pointer_again`), a store into the memory, a
 comparison, and a call that clears the memory or does not touch it read none of
-them; `calls` receives the calls into a body that receive the memory, and `copies` those
-that copy some of it elsewhere, with the offset they start at. Returns the first use that
-may read the pointers some other way, or `nothing`; the uses after it are followed all the
-same. Uses in the blocks `dead` are ignored.
+them; `calls` receives the calls into a body that receive the memory. Unless `moved` is
+`nothing`, it receives what loads a pointer to more such memory, stores the address of this
+one or copies some of it, with the offset (`follow_memory!`). Returns the first use that may
+read the pointers some other way, or `nothing`; the uses after it are followed all the same.
+Uses in the blocks `dead` are ignored.
 """
 function slot_uses!(
         paths::Dict{LLVM.Value, StoragePath},
         todo::Vector{LLVM.Value},
         calls::Vector{LLVM.CallInst},
-        copies::Vector{Tuple{LLVM.CallInst, Int}},
+        moved::Union{Nothing, Vector{Tuple{LLVM.Instruction, Int}}},
         @nospecialize(ptr::LLVM.Value),
         offset::Int,
         held::Vector{Tuple{Int, StoragePath}},
@@ -1113,24 +1229,30 @@ function slot_uses!(
         user.parent in dead && continue
         found = nothing
         if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
-            found = slot_uses!(paths, todo, calls, copies, user, offset, held, dl, dead, to_caller)
+            found = slot_uses!(paths, todo, calls, moved, user, offset, held, dl, dead, to_caller)
         elseif isa(user, LLVM.GetElementPtrInst)
             off = user.operands[1] == ptr ? constant_gep_offset(user) : nothing
-            found = off === nothing ? user : slot_uses!(paths, todo, calls, copies, user, offset + off, held, dl, dead, to_caller)
+            found = off === nothing ? user : slot_uses!(paths, todo, calls, moved, user, offset + off, held, dl, dead, to_caller)
         elseif isa(user, LLVM.LoadInst)
             ty = user.value_type
             len = Int(LLVM.storage_size(dl, ty))
             for (at, path) in held
                 (at < offset + len && offset < at + sizeof(Int)) || continue
                 if at == offset && isa(ty, LLVM.PointerType)
-                    reach!(paths, todo, user, path)
+                    if isempty(path.via)
+                        reach!(paths, todo, user, path)
+                    elseif moved !== nothing
+                        push!(moved, (user, offset))
+                    end
                 elseif !(isa(ty, LLVM.IntegerType) && never_pointer_again(user, Set{LLVM.Value}()))
                     found = user
                 end
             end
         elseif isa(user, LLVM.StoreInst)
-            # Storing the address of the memory hands it to code this walk does not see.
-            user.operands[1] == ptr && (found = user)
+            if user.operands[1] == ptr
+                # Otherwise this hands the address to code the walk does not see.
+                moved === nothing ? (found = user) : push!(moved, (user, offset))
+            end
         elseif isa(user, LLVM.RetInst)
             # With `to_caller`, the caller follows what the memory holds (`returned_held`).
             to_caller || (found = user)
@@ -1140,9 +1262,14 @@ function slot_uses!(
             never_pointer_again(user, Set{LLVM.Value}()) || only_copied_from(user) || (found = user)
         elseif isa(user, LLVM.CallInst)
             nm = called_function_name(user)
-            if (startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")) &&
-                    user.arguments[2] == ptr && user.arguments[1] != ptr
-                push!(copies, (user, offset))
+            args = user.arguments
+            if moved === nothing
+                slot_call!(calls, user, ptr) || (found = user)
+            elseif same_memory(user) !== nothing
+                same_memory(user) == ptr && push!(moved, (user, offset))
+            elseif (startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")) &&
+                    args[2] == ptr && args[1] != ptr
+                push!(moved, (user, offset))
             else
                 slot_call!(calls, user, ptr) || (found = user)
             end
@@ -1240,7 +1367,7 @@ function body_call_use!(
             inner = callee_storage_use(called, Tuple{Int, StoragePath}[(i, from)], held, summaries)::StorageUse
             changed |= apply_callee_use!(
                 use, slots, paths, todo, call, fn, summary, active, inner, path, asks_for_check(called.parameters[i]),
-                summaries, in_copy ? Int[path.copy] : Int[],
+                summaries, in_copy ? Int[path.copy] : Int[], gutils,
             )
             push!(inners, (inner, path))
         end
@@ -1267,7 +1394,7 @@ function body_call_use!(
         push!(passed, path.copy)
     end
     return apply_callee_use!(
-        use, slots, paths, todo, call, fn, summary, active, inner, object_path(), false, summaries, passed,
+        use, slots, paths, todo, call, fn, summary, active, inner, object_path(), false, summaries, passed, gutils,
     )
 end
 
@@ -1347,6 +1474,7 @@ function apply_callee_use!(
         checked::Bool,
         summaries::StorageSummaries,
         passed::Vector{Int},
+        gutils::Union{Nothing, GradientUtils},
     )::Bool
     if active
         for (rel, _) in inner.stores
@@ -1376,7 +1504,8 @@ function apply_callee_use!(
         end
     end
     for (position, at, rel, _) in inner.outputs
-        changed |= hold_pointer!(use, slots, paths, call, call.arguments[position], at, extend_path(base, path_in_caller(summaries, call, rel, passed)), fn, summary)
+        put = extend_path(base, path_in_caller(summaries, call, rel, passed))
+        changed |= put_pointer!(use, slots, paths, call, call.arguments[position], at, put, fn, gutils, summaries, summary)
     end
     return changed
 end
