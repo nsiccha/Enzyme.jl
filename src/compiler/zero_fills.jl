@@ -88,10 +88,17 @@ function zero_fill_function!(
         if T_cache.addrspace == Tracked
             base = addrspacecast!(builder, base, LLVM.PointerType(T_int8, Derived))
         end
-        br!(builder, icmp!(builder, LLVM.IntPredicate.EQ, size, LLVM.ConstantInt(T_size, 0)), exit, loop)
+        # The loop counts elements. LLVM unrolls a loop only where it can compute the trip count,
+        # and it cannot from a byte offset that is compared for equality with the size: for all
+        # it knows the offset steps past it. The copy in place counted elements too, and LLVM
+        # unrolls it eight times, which is 1.4 instead of 4 instructions for each element.
+        stride_size = LLVM.ConstantInt(T_size, parse(Int, stride))
+        count = exactudiv!(builder, size, stride_size, "zero_alloc_count")
+        br!(builder, icmp!(builder, LLVM.IntPredicate.EQ, count, LLVM.ConstantInt(T_size, 0)), exit, loop)
 
         position!(builder, LLVM.at_end(loop))
-        element = LLVM.phi!(builder, T_size, "zero_alloc_offset")
+        index = LLVM.phi!(builder, T_size, "zero_alloc_idx")
+        element = nuwmul!(builder, index, stride_size)
         value = unsafe_nothing_to_llvm(mod)
         for offset in eachsplit(offsets, ',')
             at = add!(builder, element, LLVM.ConstantInt(T_size, parse(Int, offset)))
@@ -103,9 +110,9 @@ function zero_fill_function!(
             st.syncscope = LLVM.SyncScope("singlethread")
             st.metadata["enzymejl_atomicgc"] = LLVM.MDNode(LLVM.Metadata[])
         end
-        next = add!(builder, element, LLVM.ConstantInt(T_size, parse(Int, stride)))
-        append!(element.incoming, [(LLVM.ConstantInt(T_size, 0), entry), (next, loop)])
-        br!(builder, icmp!(builder, LLVM.IntPredicate.EQ, next, size), exit, loop)
+        next = nuwadd!(builder, index, LLVM.ConstantInt(T_size, 1))
+        append!(index.incoming, [(LLVM.ConstantInt(T_size, 0), entry), (next, loop)])
+        br!(builder, icmp!(builder, LLVM.IntPredicate.EQ, next, count), exit, loop)
 
         position!(builder, LLVM.at_end(exit))
         ret!(builder)

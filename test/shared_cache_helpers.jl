@@ -166,6 +166,27 @@ end
     end
 end
 
+# How many slots the function `f` writes.
+shared_helpers_stores(f) = count(inst -> inst isa LLVM.StoreInst, [inst for bb in LLVM.blocks(f) for inst in LLVM.instructions(bb)])
+
+@testset "LLVM can unroll the loop of a fill, layout $layout" for layout in ("8:0", "32:8,24")
+    # The loop counts elements, so LLVM can compute its trip count and write eight elements per
+    # iteration, as it does where the loop stands in the derivative itself. From a byte offset that
+    # is compared for equality with the size it could not, and a fill took 4 instead of 1.4
+    # instructions for each element: a warm gradient of loops that keep an array for each of 20
+    # or more iterations executed 1.1% more instructions.
+    Enzyme.Compiler.JuliaContext() do ctx
+        mod = LLVM.Module("fill")
+        object = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), 10)
+        f = Enzyme.Compiler.zero_fill_function!(mod, layout, object, LLVM.Int64Type())
+        slots = length(split(split(layout, ':')[2], ','))
+        @test shared_helpers_stores(f) == slots
+        LLVM.run!(LLVM.LoopUnrollPass(; opt_level = 2, partial = true, runtime = true), mod)
+        LLVM.verify(mod)
+        @test shared_helpers_stores(f) >= 8 * slots
+    end
+end
+
 @testset "gradients through shared fills, n = $n" for n in (0, 1, 7, 20)
     x = [0.1 + 0.05i for i in 1:20]
     expected = [i <= n ? shared_helpers_derivative(x[i]) : 0.0 for i in 1:20]
