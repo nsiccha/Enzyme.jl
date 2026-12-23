@@ -2089,7 +2089,7 @@ function mark_constant_storage!(
         )
     end
     for (store, p) in late
-        position!(builder, store)
+        position!(builder, LLVM.before(store))
         call!(builder, fty, check, LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), CHECK_STORE)])
         fn = store.parent.parent
         fn == primalf || withdraw_shared_callee!(fn, "a check of a constant argument needs the activity of its caller")
