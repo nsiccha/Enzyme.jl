@@ -1358,7 +1358,9 @@ function brings_only_object(
             isa(user, LLVM.Instruction) || return false
             (user.parent in dead || !holds_pointer(user.value_type) || user in within || user in from) && continue
             same = isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
-            (same || isa(user, LLVM.LoadInst) || isa(user, LLVM.CallInst)) || return false
+            # One of several pointers: what happens to it may happen to this one.
+            chosen = ptr in from && (isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst))
+            (same || chosen || isa(user, LLVM.LoadInst) || isa(user, LLVM.CallInst)) || return false
             push!(same && ptr in within ? within : from, user)
             push!(todo, user)
         end

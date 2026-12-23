@@ -196,6 +196,14 @@ function cgs_swap_read(t, x)
     end
     return cgs_dot(w.a, x)
 end
+function cgs_swap_rounds(t, x)
+    w = AggregateWork(t[1], t[2])
+    for _ in eachindex(x)
+        cgs_smooth!(w)
+        cgs_exchange!(w)
+    end
+    return cgs_dot(w.a, x)
+end
 # Differentiated numbers that one buffer hands on to the other.
 function cgs_swap_filled(t, x)
     w = AggregateWork(t[1], t[2])
@@ -217,7 +225,7 @@ function cgs_swap_set(t, x)
 end
 @testset "Buffers that change places: $mode" for mode in CGS_MODES
     data = (ones(5), ones(5), 1)
-    for f in (cgs_swap, cgs_swap_read)
+    for f in (cgs_swap, cgs_swap_read, cgs_swap_rounds)
         @test mode(f, deepcopy(data)) ≈ [f(deepcopy(data), CGS_X) / CGS_X[1], 0]
     end
     for f in (cgs_swap_filled, cgs_swap_set)
