@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The first derivative of a session no longer compiles most of Enzyme's own compiler
+  again after DataStructures (which Distributions loads) or CategoricalArrays was loaded,
+  before or after Enzyme. Those packages add methods to `merge`, `isequal`, `similar`,
+  `iterate` and `==`, and Julia then discarded the compiler's native code wherever it made
+  such a call with an argument of unknown type. With the public packages of a large model
+  loaded first, the first Reverse gradient of a three-argument function took 17.1 CPU s
+  and takes 3.6. Enzyme alone takes 2.1. Warm calls are unchanged.
+  Check for `compiler_code_kept` with `Enzyme.has_dogfood_repair`.
 - Reverse derivatives with many caches are smaller. Where a derivative keeps Julia objects,
   such as an array per iteration, in a cache whose size is known only at run time, it now calls
   one function to fill the cache and one to look up its type. Before, it held a copy of both for
