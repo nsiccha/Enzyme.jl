@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- An array in a `Const` tuple or callable object, such as `Const((buffer, 1))`, now raises
+  `EnzymeRuntimeActivityError` when the function uses it as temporary storage for
+  differentiated values, as an array passed on its own does. Reverse and Forward lost the
+  derivative of what was written there without an error. The error comes where the function
+  writes, so a call that does not take that path, or that allocates a buffer of its own
+  instead, still gets its derivative. Pass such an argument as
+  `Duplicated(x, make_zero(x))`. Check for `constant_aggregate_storage` with
+  `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
   field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.
@@ -44,9 +52,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     reads them through `W` or another copy, `W` is temporary storage. That raises
     `EnzymeRuntimeActivityError`, as for other `Const` arrays; the gradient was wrong.
     Writing and reading through the same copy raises no error.
-  - This holds too where `W` sits in a `Const` tuple or object, such as `Const((W, 1))`. An
-    array in one that the function writes and reads without a copy is not checked: what
-    was written still loses its derivative without an error.
+  - This holds too where `W` sits in a `Const` tuple or object, such as `Const((W, 1))`.
   - With runtime activity such a function still loses the derivative.
   - Check for `constant_reference_copies` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer copies a `Const` array on every call when a dotted expression combines it
