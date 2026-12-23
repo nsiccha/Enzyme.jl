@@ -595,6 +595,9 @@ function walk_constant_field_call!(cf::ConstantFields, @nospecialize(base::LLVM.
     end
     # A call that only roots the object does not receive it.
     rooted && callee != ptr && !(ptr in call.arguments) && return
+    # A call libEnzyme never differentiates that only reads the slot, as Base's overlap check
+    # `mightalias` reads one operand of a dotted expression, leaves every field as it is.
+    inactive_call_arguments(call, ptr, true) && return
     if !isa(callee, LLVM.Function) || callee == ptr || !constant_field_callee(cf, callee)
         push!(cf.escaped, base)
         return
@@ -1552,7 +1555,11 @@ end
 # and the pointer does not outlive it, so passing a constant field's pointer to it
 # needs no shadow of the field. Its body is not followed: being external, with a
 # special handler, it is never a `constant_field_callee`.
-function inactive_call_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
+#
+# With `reads_only`, each of those positions must also be `readonly` (or `readnone`). `val`
+# then points into a slot whose fields are being proved, and the call could otherwise put
+# another pointer into one of them, which the proof would not see.
+function inactive_call_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Value), reads_only::Bool = false)::Bool
     callee = call.called_operand
     isa(callee, LLVM.Function) || return false
     (
@@ -1565,6 +1572,7 @@ function inactive_call_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Va
         found = true
         attrs = call_argument_attributes(call, i)
         any(is_nocapture_attr, attrs) || return false
+        reads_only && !any(is_readonly, attrs) && return false
     end
     return found
 end
