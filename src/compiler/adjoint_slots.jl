@@ -2,7 +2,9 @@
 # block. In a long sequence of independent loops most adjoints are used in just
 # one loop. During promotion LLVM walks back from each read to the preceding
 # stores, then walks the dominator tree from those stores to place PHIs. An
-# entry store makes both searches span much of the function. Sink just that
+# entry store makes both searches span much of the function. It also keeps a
+# slot that only one block uses off the path LLVM has for such slots, and LLVM
+# then scans that block from its start for each of them. Sink just that
 # store to a block which executes once before all accesses on any path that
 # uses the slot. Keep the slots separate and in their original order so SROA
 # can generate the same PHIs in the same order.
@@ -128,15 +130,31 @@ function sink_adjoint_stores!(ending, blocks, starts, firstpred)
     return changed
 end
 
-# The first call compiles this callback as well. Limit it to functions large
-# enough to recover that cost, checking again on each function in a mixed
-# module. The slot threshold counts only eligible accumulators.
-const ADJOINT_MIN_BLOCKS = 4096
-large_reverse_function(f::LLVM.Function, min_blocks::Int = ADJOINT_MIN_BLOCKS) =
-    length(f.blocks) >= min_blocks && startswith(f.name, "diffe")
+# Limit the pass to functions with enough slots to recover its own cost,
+# checking again on each function in a mixed module. The number of blocks does
+# not decide: promotion also scans a block that reads and writes a slot from
+# its start, once per slot, so a few long blocks cost as much as many short
+# ones. The slot threshold counts only eligible accumulators.
+const ADJOINT_MIN_SLOTS = 2048
 
-function sink_adjoint_initializers!(f::LLVM.Function, min_blocks::Int = ADJOINT_MIN_BLOCKS, min_slots::Int = 2048)::Bool
-    large_reverse_function(f, min_blocks) || return false
+# Whether the entry block of `f` holds at least `min_slots` floating-point slots.
+function has_adjoint_slots(f::LLVM.Function, min_slots::Int)::Bool
+    isempty(f.blocks) && return false
+    n = 0
+    for i in first(f.blocks).instructions
+        if i isa LLVM.AllocaInst && i.allocated_type isa LLVM.FloatingPointType
+            n += 1
+        end
+        n >= min_slots && return true
+    end
+    return false
+end
+
+large_reverse_function(f::LLVM.Function, min_slots::Int = ADJOINT_MIN_SLOTS) =
+    startswith(f.name, "diffe") && has_adjoint_slots(f, min_slots)
+
+function sink_adjoint_initializers!(f::LLVM.Function, min_slots::Int = ADJOINT_MIN_SLOTS)::Bool
+    startswith(f.name, "diffe") && !isempty(f.blocks) || return false
     slots = LLVM.AllocaInst[
         i for i in first(f.blocks).instructions if i isa LLVM.AllocaInst && i.allocated_type isa LLVM.FloatingPointType
     ]

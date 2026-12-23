@@ -41,6 +41,30 @@ function adjoint_loops(n, ptr)
     return String(take!(io))
 end
 
+# One long block reads and writes every adjoint, as the reverse pass of
+# straight-line code does. The result is (n + 1) * x.
+function adjoint_block(n, ptr)
+    io = IOBuffer()
+    println(io, "define double @diffe_block(double %x) {\nentry:")
+    for i in 1:n
+        println(io, "  %s$i = alloca double, align 8")
+        println(io, "  store double 0.0, $ptr %s$i, align 8")
+    end
+    println(io, "  br label %reverse\nreverse:")
+    for i in 1:n
+        prev = i == 1 ? "%x" : "%q$(i - 1)"
+        println(io, "  %v$i = load double, $ptr %s$i, align 8")
+        println(io, "  %r$i = fadd double %v$i, $prev")
+        println(io, "  store double %r$i, $ptr %s$i, align 8")
+        println(io, "  %w$i = load double, $ptr %s$i, align 8")
+        println(io, "  %q$i = fadd double %w$i, %x")
+        println(io, "  store double %q$i, $ptr %s$i, align 8")
+    end
+    println(io, "  %o = load double, $ptr %s$n, align 8")
+    println(io, "  ret double %o\n}")
+    return String(take!(io))
+end
+
 function adjoint_pointers(f)
     return Set(i.operands[1] for bb in f.blocks for i in bb.instructions if i isa LLVM.LoadInst)
 end
@@ -72,10 +96,9 @@ end
             f = m.functions["diffe_loops"]
             before = string(m)
             @test !sink_adjoint_initializers!(f)
-            @test !sink_adjoint_initializers!(f, 20, 2)
-            @test !sink_adjoint_initializers!(f, 1, 13)
+            @test !sink_adjoint_initializers!(f, 13)
             @test before == string(m)
-            @test sink_adjoint_initializers!(f, 1, 2)
+            @test sink_adjoint_initializers!(f, 2)
             LLVM.verify(m)
             @test isempty(entry_stores(f))
             @test length(adjoint_pointers(f)) == 12
@@ -89,6 +112,35 @@ end
             runloops = @eval (n, x) -> Base.llvmcall(($ir, "diffe_loops"), Float64, Tuple{Int64, Float64}, n, x)
             for n in (1, 2, 5), x in (0.25, -2.0)
                 @test Base.invokelatest(runloops, Int64(n), x) == (n == 1 ? 6 : 12) * n * x
+            end
+        end
+    end
+end
+
+@testset "Initialize adjoints in the one long block that uses them" begin
+    LLVM.Context() do ctx
+        ptr = LLVM.supports_typed_pointers(ctx) ? "double*" : "ptr"
+        text = adjoint_block(2100, ptr)
+        LLVM.@dispose m = parse(LLVM.Module, text) begin
+            f = m.functions["diffe_block"]
+            @test length(f.blocks) == 2
+            @test Enzyme.Compiler.large_reverse_function(f)
+            @test !Enzyme.Compiler.large_reverse_function(f, 2101)
+            @test length(entry_stores(f)) == 2100
+            LLVM.run!(Enzyme.Compiler.SinkAdjointInitializersPass(), m)
+            LLVM.verify(m)
+            @test isempty(entry_stores(f))
+            LLVM.run!(LLVM.SROAPass(), m)
+            LLVM.verify(m)
+            @test !occursin("alloca", string(f))
+            ir = string(m)
+            LLVM.@dispose control = parse(LLVM.Module, text) begin
+                LLVM.run!(LLVM.SROAPass(), control)
+                @test string(control.functions["diffe_block"]) == string(f)
+            end
+            runblock = @eval x -> Base.llvmcall(($ir, "diffe_block"), Float64, Tuple{Float64}, x)
+            for x in (0.25, -2.0)
+                @test Base.invokelatest(runblock, x) == 2101 * x
             end
         end
     end
@@ -114,7 +166,7 @@ end
                 f = only(f for f in m.functions if !isempty(f.blocks))
                 LLVM.verify(m)
                 before = string(m)
-                @test !sink_adjoint_initializers!(f, 1, 2)
+                @test !sink_adjoint_initializers!(f, 2)
                 @test before == string(m)
             end
         end
@@ -130,7 +182,7 @@ end
         LLVM.@dispose m = parse(LLVM.Module, marked) begin
             f = m.functions["diffe_loops"]
             LLVM.verify(m)
-            @test sink_adjoint_initializers!(f, 1, 2)
+            @test sink_adjoint_initializers!(f, 2)
             LLVM.verify(m)
             @test entry_stores(f) == Set(["s1"])
         end
@@ -138,8 +190,8 @@ end
         escape = "declare void @borrow($ptr)\n" * replace(ir, "  %skip =" => "  call void @borrow($ptr %s1)\n  call void @borrow($ptr %s2)\n  %skip =")
         LLVM.@dispose m = parse(LLVM.Module, escape) begin
             f = m.functions["diffe_loops"]
-            @test !sink_adjoint_initializers!(f, 1, 3)
-            @test sink_adjoint_initializers!(f, 1, 2)
+            @test !sink_adjoint_initializers!(f, 3)
+            @test sink_adjoint_initializers!(f, 2)
             LLVM.verify(m)
             @test entry_stores(f) == Set(["s1", "s2"])
         end
@@ -152,7 +204,7 @@ end
         )
         LLVM.@dispose m = parse(LLVM.Module, skip) begin
             f = m.functions["diffe_loops"]
-            @test sink_adjoint_initializers!(f, 1, 2)
+            @test sink_adjoint_initializers!(f, 2)
             LLVM.verify(m)
             @test entry_stores(f) == Set(["s3", "s4"])
         end
