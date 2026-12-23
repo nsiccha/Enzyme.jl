@@ -36,8 +36,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   such a call with an argument of unknown type. With the public packages of a large model
   loaded first, the first Reverse gradient of a three-argument function took 17.1 CPU s
   and takes 3.6. Enzyme alone takes 2.1. Warm calls are unchanged.
-  Julia 1.12 and 1.13 infer other calls, and there such packages still discard part of the
-  compiler: a package with methods of those shapes, loaded after Enzyme, takes native code
+  The repair covers the methods of these two packages. Another package that adds generic
+  methods can still discard part of the compiler on Julia 1.10.
+  Julia 1.12 and 1.13 infer other calls, and there these two packages still discard part of
+  the compiler: a package with methods of their shapes, loaded after Enzyme, takes native code
   from 392 of 996 compiler functions on Julia 1.12 and from 29 of 1,029 on Julia 1.13. On
   Julia 1.10 it takes none from 991.
   Check for `compiler_code_kept` with `Enzyme.has_dogfood_repair`.
