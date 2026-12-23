@@ -103,6 +103,26 @@ cos_vector_same(a, x) = (v = [a, x * x']; cos_write_first(v, x); cos_total(v[1],
 cos_vector_other(a, x) = (v = [a, x * x']; cos_write_second(v, x); cos_total(a, x) + sum(v[2]))
 cos_nested_read(a, x) = cos_read(Ref(ObjectStorage(a, x))[]) + cos_total([a, x * x'][1], x) + cos_total(a, x)
 
+# Which element or object it is, is only known when the function runs.
+@noinline cos_total_each(v, x) = (
+    s = 0.0; for m in v
+        s += cos_total(m, x)
+    end; s
+)
+@noinline cos_write_last(v, x) = (cos_fill!(v[end], x); nothing)
+@noinline cos_total_at(v, i, x) = cos_total(v[i], x)
+cos_place(x) = x[1] > 0 ? 2 : 1
+cos_pick(a, x) = x[1] > 0 ? ObjectStorage(a, x) : ObjectStorage(a, 2x)
+cos_each_later(a, x) = (v = [x * x', a]; cos_write_each(v, x); cos_total(a, x))
+cos_put_at(a, x) = (v = [x * x', x * x']; v[cos_place(x)] = a; cos_write_last(v, x); cos_total(a, x))
+cos_picked_after(a, x) = (h = cos_pick(a, x); cos_write(h); cos_total(a, x))
+cos_each_same(a, x) = (v = [x * x', a]; cos_write_each(v, x); cos_total_each(v, x))
+cos_each_unread(a, x) = (v = [x * x', a]; cos_write_each(v, x); sum(abs2, x))
+cos_each_read(a, x) = (v = [x * x', a]; cos_total_each(v, x) + cos_total_at(v, cos_place(x), x))
+cos_put_at_same(a, x) =
+    (v = [x * x', x * x']; v[cos_place(x)] = a; cos_write_last(v, x); cos_total_at(v, 2, x))
+cos_picked_same(a, x) = (h = cos_pick(a, x); cos_write(h); cos_read(h))
+
 # Reverse compiles the derivative of a `@noinline` function once for all its callers. Only
 # some of them read the array another way, and either kind may come first.
 @noinline cos_made_first(a, x) = (h = Ref((a, x)); cos_write_ref(h); h)
@@ -181,6 +201,7 @@ const COS_MODES = (cos_reverse, cos_forward, cos_batched)
             cos_ref_after, cos_ref_other, cos_after, cos_other, cos_vec_after, cos_other_field, cos_carried,
             cos_callee_after, cos_made_after, cos_put_after, cos_moved_after, cos_nested_after,
             cos_deep_after, cos_in_tuple_after, cos_vector_after, cos_vector_second, cos_vector_each,
+            cos_each_later, cos_put_at, cos_picked_after,
         ), mode in COS_MODES
     @test_throws ObjectStorageError mode(f, cos_matrix())
 end
@@ -190,7 +211,8 @@ end
             cos_made_twice, cos_put_same, cos_moved_same, cos_only_read, cos_only_written, cos_read_before,
             cos_read_before_called,
             cos_neighbour, cos_constant, cos_many_places, cos_nested_same, cos_nested_inner,
-            cos_vector_same, cos_vector_other, cos_nested_read,
+            cos_vector_same, cos_vector_other, cos_nested_read, cos_each_same, cos_each_unread,
+            cos_each_read, cos_put_at_same, cos_picked_same,
         ), mode in COS_MODES
     @test mode(f, cos_matrix()) ≈ cos_difference(f, cos_matrix) rtol = 1.0e-6
 end

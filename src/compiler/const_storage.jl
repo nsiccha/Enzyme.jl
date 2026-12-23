@@ -67,6 +67,10 @@ StoragePath(fields::Vector{Int}, offset::Int, deep::Bool) = StoragePath(fields, 
 with_via(path::StoragePath, via::Vector{Int})::StoragePath =
     path.via == via ? path : StoragePath(path.fields, path.offset, path.deep, path.copy, path.own, via)
 
+# `path`, reached through copy `copy`.
+with_copy(path::StoragePath, copy::Int)::StoragePath =
+    StoragePath(path.fields, path.offset, path.deep, copy, path.own, path.via)
+
 # Another place reached through the same copy as `path`.
 StoragePath(path::StoragePath, fields::Vector{Int}, offset::Int, deep::Bool) =
     StoragePath(fields, offset, deep, path.copy, path.own)
@@ -91,6 +95,8 @@ object_path()::StoragePath = StoragePath(Int[], 0, false)
 
 offsets_overlap(a::Int, b::Int)::Bool = a == b || a == ANY_OFFSET || b == ANY_OFFSET
 add_offsets(a::Int, b::Int)::Int = (a == ANY_OFFSET || b == ANY_OFFSET) ? ANY_OFFSET : a + b
+# How far the byte `at` of some memory is behind its byte `from`, which is known.
+offset_from(at::Int, from::Int)::Int = at == ANY_OFFSET ? ANY_OFFSET : at - from
 
 # Whether the blocks `fields` leads to start with the blocks `prefix` leads to.
 function starts_with(fields::Vector{Int}, prefix::Vector{Int})::Bool
@@ -721,7 +727,7 @@ function storage_use(
     for val in (summary && summaries.headers && !isempty(slots) ? returned_values(fn) : ())
         base, off = constant_field_pointer(val)
         for (at, path) in get(slots, base, ())
-            at >= off && push!(use.returned_held, (at - off, path))
+            (at == ANY_OFFSET || at >= off) && push!(use.returned_held, (offset_from(at, off), path))
         end
     end
     if summaries.direct
@@ -1080,7 +1086,7 @@ function hold_pointer!(
         summary::Bool,
     )::Bool
     base, at = constant_field_pointer(addr)
-    at += off
+    at = add_offsets(at, off)
     if haskey(paths, base)
         # Into the object itself.
         record_lost!(use, below(path), inst)
@@ -1185,17 +1191,23 @@ function follow_memory!(
     end
     for (at, path) in collect(held)
         if isa(inst, LLVM.LoadInst)
-            (at == from && !isempty(path.via)) || continue
+            (offsets_overlap(at, from) && !isempty(path.via)) || continue
             changed |= hold!(slots, inst, path.via[1], with_via(path, path.via[2:end]))
+        elseif isa(inst, LLVM.PHIInst) || isa(inst, LLVM.SelectInst)
+            # One of several objects: which one is only known when the function runs, so what goes
+            # through this pointer has a number of its own.
+            (at == ANY_OFFSET || from <= at) || continue
+            path.copy == 0 || (path = with_copy(path, copy_tag(summaries, inst)))
+            changed |= hold!(slots, inst, offset_from(at, from), path)
         elseif isa(inst, LLVM.StoreInst)
-            0 <= from <= at || continue
-            inside = with_via(path, pushfirst!(copy(path.via), at - from))
+            (at == ANY_OFFSET || 0 <= from <= at) || continue
+            inside = with_via(path, pushfirst!(copy(path.via), offset_from(at, from)))
             changed |= put_pointer!(use, slots, paths, inst, inst.operands[2], 0, inside, fn, gutils, summaries, summary)
         elseif alias
-            from <= at && (changed |= hold!(slots, inst, at - from, path))
-        elseif from <= at < to
+            (at == ANY_OFFSET || from <= at) && (changed |= hold!(slots, inst, offset_from(at, from), path))
+        elseif at == ANY_OFFSET || from <= at < to
             changed |= put_pointer!(
-                use, slots, paths, inst, inst.arguments[1], at - from, path, fn, gutils, summaries, summary,
+                use, slots, paths, inst, inst.arguments[1], offset_from(at, from), path, fn, gutils, summaries, summary,
             )
         end
     end
@@ -1224,11 +1236,16 @@ function memory_root(
     same = isa(base, LLVM.CallInst) ? same_memory(base) : nothing
     if same !== nothing
         root, offsets = memory_root(same, paths, depth)
-        offsets[end] += off
+        offsets[end] = add_offsets(offsets[end], off)
         return root, offsets
     end
     (haskey(paths, base) || depth >= MAX_MEMORY_DEPTH) && return base, Int[off]
-    if isa(base, LLVM.LoadInst)
+    if isa(base, LLVM.GetElementPtrInst)
+        # An element at a position only known when the function runs.
+        root, offsets = memory_root(base.operands[1], paths, depth + 1)
+        offsets[end] = ANY_OFFSET
+        return root, offsets
+    elseif isa(base, LLVM.LoadInst)
         root, offsets = memory_root(base.operands[1], paths, depth + 1)
         return root, push!(offsets, off)
     elseif isa(base, LLVM.PHIInst)
@@ -1241,7 +1258,7 @@ function memory_root(
         end
         if found !== nothing
             root, offsets = found
-            offsets[end] += off
+            offsets[end] = add_offsets(offsets[end], off)
             return root, offsets
         end
     end
@@ -1275,7 +1292,7 @@ function put_pointer!(
     (summaries.headers && !summaries.direct) ||
         return hold_pointer!(use, slots, paths, inst, addr, off, path, fn, summary)
     root, offsets = memory_root(addr, paths)
-    offsets[end] += off
+    offsets[end] = add_offsets(offsets[end], off)
     via = vcat(offsets[2:end], path.via)
     if length(via) > MAX_MEMORY_DEPTH
         record_lost!(use, below(path), inst)
@@ -1326,13 +1343,25 @@ function slot_uses!(
             found = slot_uses!(paths, todo, calls, moved, user, offset, held, dl, dead, to_caller)
         elseif isa(user, LLVM.GetElementPtrInst)
             off = user.operands[1] == ptr ? constant_gep_offset(user) : nothing
-            found = off === nothing ? user : slot_uses!(paths, todo, calls, moved, user, offset + off, held, dl, dead, to_caller)
+            if off === nothing && (moved === nothing || user.operands[1] != ptr)
+                found = user
+            else
+                # An element at a position only known when the function runs may be any of them.
+                inside = off === nothing ? ANY_OFFSET : add_offsets(offset, off)
+                found = slot_uses!(paths, todo, calls, moved, user, inside, held, dl, dead, to_caller)
+            end
+        elseif offset == ANY_OFFSET && !isa(user, LLVM.LoadInst)
+            # A store of a pointer to the place into it changes nothing here (`put_pointer!`).
+            (isa(user, LLVM.StoreInst) && user.operands[1] != ptr) || isa(user, LLVM.ICmpInst) ||
+                (isa(user, LLVM.CallInst) && is_storage_neutral_call(called_function_name(user))) || (found = user)
+        elseif moved !== nothing && (isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)) && !in_loop(user)
+            push!(moved, (user, offset))
         elseif isa(user, LLVM.LoadInst)
             ty = user.value_type
             len = Int(LLVM.storage_size(dl, ty))
             for (at, path) in held
-                (at < offset + len && offset < at + sizeof(Int)) || continue
-                if at == offset && isa(ty, LLVM.PointerType)
+                offsets_overlap(at, offset) || (at < offset + len && offset < at + sizeof(Int)) || continue
+                if offsets_overlap(at, offset) && isa(ty, LLVM.PointerType)
                     if isempty(path.via)
                         reach!(paths, todo, user, path)
                     elseif moved !== nothing
@@ -1436,7 +1465,8 @@ function body_call_use!(
         inside = get(slots, base, nothing)
         inside === nothing && continue
         for (at, held_path) in inside
-            at >= off && !makes_copy(summaries, call, held_path.copy) && push!(held, (i, at - off, held_path))
+            (at == ANY_OFFSET || at >= off) && !makes_copy(summaries, call, held_path.copy) &&
+                push!(held, (i, offset_from(at, off), held_path))
         end
     end
     positions = Int[]

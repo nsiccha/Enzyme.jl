@@ -13,9 +13,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   another object. Reverse and Forward lost their derivative without an error. Written and read
   through one object, the array keeps its right gradient, unless the function makes the object
   in a loop or calls a function that does all of this more than once: that raises too. Pass
-  such an array as `Duplicated`. The array is also found in an object inside another object and
-  in a vector of arrays. What a function called through run-time dispatch writes is not seen
-  and can still lose the derivative. Check for `constant_object_storage` with
+  such an array as `Duplicated`. The array is also found in an object inside another object, in
+  a vector of arrays, at any position, and in one of two objects chosen when the function runs.
+  Two cases are not seen and can still lose the derivative: an array added to a vector with
+  `push!`, and what a function called through run-time dispatch writes. Constant numbers
+  written through an object that also holds active data can raise although no derivative is
+  lost. Check for `constant_object_storage` with
   `Enzyme.has_dogfood_repair`.
 - An array in a `Const` tuple or callable object, such as `Const((buffer, 1))`, now raises
   `EnzymeRuntimeActivityError` when the function uses it as temporary storage for
