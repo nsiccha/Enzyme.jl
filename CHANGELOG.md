@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer copies a `Const` array on every call when a dotted expression combines it
+  with an active value, such as `out .= W .* a[1]`, or `out .= W .* C` with a matrix type of
+  your own for `C`. The array is only read, but Base's check whether it overlaps `out` can
+  return a copy of it, which Enzyme took for data that needs a derivative. An expression that
+  reads the array twice, such as `out .= W .* a[1] .+ W .* C`, could also stop with
+  `EnzymeRuntimeActivityError`. A `Const` array used as temporary storage for differentiated
+  values still raises that error. A `view` or `vec` of the array in such an expression can
+  still cost a copy. A call that passes one array as both the `Const` argument and the
+  `Duplicated` destination, against the meaning of `Const`, now gets the same gradient on
+  Julia 1.10 as on later versions and as a loop over the elements gives: without the part
+  that flows through the `Const` argument. Check for `constant_broadcast_copies` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse no longer copies a `Const` array on every call because the function reads it with
   `copyto!`. This happened when the array sat beside active data in a tuple or an object that
   is passed to a function Julia does not inline, such as one that concatenates columns into a

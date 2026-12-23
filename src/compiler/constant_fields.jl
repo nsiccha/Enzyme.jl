@@ -122,6 +122,15 @@
 # before, so it is held to the rules of a heap object: nothing is written through the
 # pointer (`guarded`), also not by a custom rule (`custom_rule_only_reads`).
 #
+# A dotted expression reads an operand `src` that is an array through Base's
+# `dest === src ? src : unalias(dest, src)`, which is `src` or, where the two may overlap, a
+# copy of it. The proof rejected the merge of the two, since a copy is new memory that can
+# hold derivatives, and the constant array got a zero-filled copy on every call. A copy of
+# constant data holds only constant data while nothing is written through it, so it is proved
+# together with the fields (`copies`). Where `dest === src` holds, LLVM also puts `dest` in
+# the place of `src`, which merges active data into it. `restore_unaliased_operands!` undoes
+# that first.
+#
 # The tags hold only for the activities of the current compilation;
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
 const CONSTANT_FIELD_STORE = "enzymejl_constant_field"
@@ -130,6 +139,14 @@ const CONSTANT_RULE_ARGS = "enzymejl_constant_rule_args"
 const CONSTANT_CHECKED_STORE = "checked"
 
 const ConstantField = Tuple{LLVM.Value, Int}
+
+# A copy of the array `source`. From Julia 1.11 on the program allocates the `memory` of the
+# copy and fills it and the copy's header itself (`writes`); before, one call does it all.
+struct ArrayCopy
+    source::LLVM.Value
+    memory::Union{Nothing, LLVM.Value}
+    writes::Vector{LLVM.Instruction}
+end
 
 mutable struct ConstantFields
     primalf::LLVM.Function
@@ -176,6 +193,13 @@ mutable struct ConstantFields
     # `f => (i => calls)`: the calls that pass constant data for parameter `i` of `f`,
     # where another call does not (`note_mixed_callers!`).
     mixed::Dict{LLVM.Function, Dict{Int, Set{LLVM.CallInst}}}
+    # The copies of arrays the module makes (`array_copy`).
+    copies::Dict{LLVM.Value, ArrayCopy}
+    # The ones still assumed to hold only constant data: the array is constant data and the
+    # copy is only read.
+    constant_copies::Set{LLVM.Value}
+    # The memory of a copy and the instructions that fill the copy => the copy.
+    copy_parts::Dict{LLVM.Value, LLVM.Value}
     enzyme_ctx::Union{EnzymeContext, Nothing}
 end
 
@@ -190,7 +214,8 @@ function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value}, enz
         Set{ConstantField}(), Dict{ConstantField, Bool}(),
         Dict{LLVM.Value, Vector{Tuple{LLVM.CallInst, Int, Int, Int}}}(),
         Set{ConstantField}(), Dict{Tuple{LLVM.Function, Int}, Symbol}(), repeated,
-        Dict{LLVM.Function, Dict{Int, Set{LLVM.CallInst}}}(), enzyme_ctx,
+        Dict{LLVM.Function, Dict{Int, Set{LLVM.CallInst}}}(), Dict{LLVM.Value, ArrayCopy}(),
+        Set{LLVM.Value}(), Dict{LLVM.Value, LLVM.Value}(), enzyme_ctx,
     )
 end
 
@@ -484,6 +509,13 @@ function constant_field_pointer(@nospecialize(ptr::LLVM.Value))::Tuple{LLVM.Valu
     return ptr, offset
 end
 
+# Whether `store` clears a word with an integer zero, as Julia 1.12 clears the root of a
+# by-reference argument that holds one reference. With more roots it is a `memset`.
+function stores_zero_word(store::LLVM.StoreInst)::Bool
+    val = store.operands[1]
+    return isa(val, LLVM.ConstantInt) && LLVM.width(val.value_type) == 8 * sizeof(Int) && convert(Int, val) == 0
+end
+
 # Record every access to the memory of `base` reached through `ptr`, which points
 # `offset` bytes into it. Any use that could let other code read or write the
 # memory without going through such an access makes the whole slot escape.
@@ -507,7 +539,11 @@ function walk_constant_field_base!(cf::ConstantFields, @nospecialize(base::LLVM.
         elseif isa(user, LLVM.LoadInst)
             push!(cf.loads[base], (user, offset))
         elseif isa(user, LLVM.StoreInst) && user.operands[2] == ptr && user.operands[1] != ptr
-            push!(cf.stores[base], (user, offset))
+            if stores_zero_word(user)
+                push!(cf.zeroed[base], (offset, sizeof(Int)))
+            else
+                push!(cf.stores[base], (user, offset))
+            end
         elseif isa(user, LLVM.ICmpInst)
             # Comparing the address neither reads nor writes the memory, as with
             # Julia's guard `icmp eq %field_ptr, null` before it loads a field of a
@@ -843,6 +879,9 @@ function constant_field_data(cf::ConstantFields, @nospecialize(val::LLVM.Value),
     val in seen && return true
     sources = all_sources(constant_field_data, cf, val, seen)
     sources === nothing || return sources
+    if isa(val, LLVM.CallInst)
+        return val in cf.constant_copies || get(cf.copy_parts, val, nothing) in cf.constant_copies
+    end
     isa(val, LLVM.LoadInst) || return false
     push!(seen, val)
     base, offset = constant_field_pointer(val.operands[1])
@@ -1093,6 +1132,280 @@ function merges_one_source(merge::LLVM.Instruction, visited::Set{LLVM.Value})::B
     return merge_sources!(sources, merge, visited, Set{LLVM.Value}()) && length(sources) == 1
 end
 
+# Collect the loads from and stores into the object `ptr` points into, and the calls that take
+# a pointer into it, following casts and GEPs at constant offsets, each with the byte offset.
+function collect_object_uses!(uses::Vector{Tuple{LLVM.Instruction, Int}}, @nospecialize(ptr::LLVM.Value), offset::Int)::Nothing
+    for u in ptr.uses
+        user = u.user
+        if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
+            collect_object_uses!(uses, user, offset)
+        elseif isa(user, LLVM.GetElementPtrInst)
+            off = constant_gep_offset(user)
+            off === nothing || collect_object_uses!(uses, user, offset + off)
+        elseif isa(user, LLVM.LoadInst) || isa(user, LLVM.CallInst) ||
+                (isa(user, LLVM.StoreInst) && user.operands[2] == ptr)
+            push!(uses, (user, offset))
+        end
+    end
+    return nothing
+end
+
+# The operands of `call` that point to what it copies elements or bytes from, if it is a
+# `memcpy`, a `memmove` or a `jl_genericmemory_copyto`, which copies references.
+function copy_source_operands(call::LLVM.CallInst)::UnitRange{Int}
+    callee = call.called_operand
+    isa(callee, LLVM.Function) || return 1:0
+    intr = LLVM.API.LLVMGetIntrinsicID(callee)
+    if intr == LLVM.Intrinsic("llvm.memcpy").id || intr == LLVM.Intrinsic("llvm.memmove").id
+        return 2:2
+    end
+    return public_runtime_name(callee.name) == "jl_genericmemory_copyto" ? (3:4) : (1:0)
+end
+
+# Whether `call` is a `memset` that fills memory with zeros from `ptr` on.
+function clears_memory(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Bool
+    callee = call.called_operand
+    isa(callee, LLVM.Function) || return false
+    LLVM.API.LLVMGetIntrinsicID(callee) == LLVM.Intrinsic("llvm.memset").id || return false
+    byte = call.arguments[2]
+    return call.arguments[1] == ptr && isa(byte, LLVM.ConstantInt) && convert(Int, byte) == 0
+end
+
+# Whether `val` is loaded from `offset` bytes into the object `base`, or merges such loads.
+function loaded_from(@nospecialize(val::LLVM.Value), @nospecialize(base::LLVM.Value), offset::Int)::Bool
+    if isa(val, LLVM.PHIInst)
+        for (v, _) in val.incoming
+            (isa(v, LLVM.LoadInst) && loaded_from(v, base, offset)) || return false
+        end
+        return true
+    end
+    isa(val, LLVM.LoadInst) || return false
+    from, off = constant_field_pointer(val.operands[1])
+    return from == base && off == offset
+end
+
+# The copy that the `Array` header `new` becomes on Julia 1.11 and later: its memory is
+# allocated here, and one call fills it from the start with elements of another array.
+function open_coded_array_copy(new::LLVM.CallInst)::Union{Nothing, ArrayCopy}
+    @static if VERSION < v"1.11-"
+        return nothing
+    else
+        is_fresh_object(new) || return nothing
+        refoff = Int(fieldoffset(Vector{Float64}, 1))
+        memoff = refoff + Int(fieldoffset(MemoryRef{Float64}, 2))
+        sizeoff = Int(fieldoffset(Vector{Float64}, 2))
+        ptroff = Int(fieldoffset(Memory{Float64}, 2))
+        header = Tuple{LLVM.Instruction, Int}[]
+        collect_object_uses!(header, new, 0)
+        memory = nothing
+        for (inst, off) in header
+            (isa(inst, LLVM.StoreInst) && off == memoff) || continue
+            memory === nothing || return nothing
+            memory = inst.operands[1]
+        end
+        (memory !== nothing && called_function_name(memory) in FRESH_STORAGE_ALLOCATORS) || return nothing
+        writes = LLVM.Instruction[]
+        filled = false
+        for (inst, off) in header
+            if isa(inst, LLVM.StoreInst)
+                if off == refoff
+                    loaded_from(inst.operands[1], memory, ptroff) || return nothing
+                    filled = true
+                elseif off != memoff && isa(inst.operands[1].value_type, LLVM.PointerType)
+                    return nothing
+                end
+                push!(writes, inst)
+            elseif isa(inst, LLVM.CallInst) && off >= sizeoff && copy_source_operands(inst) == 2:2 &&
+                    constant_field_pointer(inst.arguments[1])[1] == new
+                push!(writes, inst)
+            end
+        end
+        filled || return nothing
+        inner = Tuple{LLVM.Instruction, Int}[]
+        collect_object_uses!(inner, memory, 0)
+        source = nothing
+        for (inst, off) in inner
+            if isa(inst, LLVM.StoreInst)
+                # Its length.
+                off < ptroff && push!(writes, inst)
+                continue
+            end
+            (isa(inst, LLVM.LoadInst) && off == ptroff) || continue
+            for u in inst.uses
+                call = u.user
+                isa(call, LLVM.CallInst) || continue
+                if clears_memory(call, inst)
+                    # Memory for references starts out as null.
+                    push!(writes, call)
+                    continue
+                end
+                from = copy_source_operands(call)
+                (!isempty(from) && call.arguments[first(from) - 1] == inst) || continue
+                source === nothing || return nothing
+                data = call.arguments[last(from)]
+                isa(data, LLVM.LoadInst) || return nothing
+                source, dataoff = constant_field_pointer(data.operands[1])
+                dataoff == refoff || return nothing
+                push!(writes, call)
+            end
+        end
+        source === nothing && return nothing
+        return ArrayCopy(source, memory, writes)
+    end
+end
+
+# The copy of an array that `val` is, or `nothing`: a call of `jl_array_copy`, `copy` of an
+# `Array` before Julia 1.11, or an `Array` made around a copy of the elements of another.
+function array_copy(@nospecialize(val::LLVM.Value))::Union{Nothing, ArrayCopy}
+    isa(val, LLVM.CallInst) || return nothing
+    if public_runtime_name(called_function_name(val)) == "jl_array_copy"
+        return ArrayCopy(val.arguments[1], nothing, LLVM.Instruction[])
+    end
+    return open_coded_array_copy(val)
+end
+
+# The array that `val` is a copy of (`array_copy`), or `nothing`.
+function copied_array(@nospecialize(val::LLVM.Value))::Union{Nothing, LLVM.Value}
+    copy = array_copy(val)
+    return copy === nothing ? nothing : copy.source
+end
+
+# Whether `user` fills a copy that is still assumed to hold only constant data, through `val`.
+function fills_constant_copy(cf::ConstantFields, user::LLVM.Instruction, @nospecialize(val::LLVM.Value))::Bool
+    copy = get(cf.copy_parts, user, nothing)
+    (copy !== nothing && copy in cf.constant_copies) || return false
+    isa(user, LLVM.CallInst) || return true
+    for i in copy_source_operands(user)
+        user.arguments[i] == val && return false
+    end
+    return true
+end
+
+# Whether the copy `copy` holds only constant data: the array is constant data, and beside
+# what fills the copy (`fills_constant_copy`) nothing writes to it or its memory.
+function constant_copy_holds(cf::ConstantFields, @nospecialize(copy::LLVM.Value))::Bool
+    made = cf.copies[copy]
+    constant_field_derived(cf, made.source) || return false
+    constant_field_uses_safe(cf, copy, Set{LLVM.Value}(), true) || return false
+    memory = made.memory
+    return memory === nothing || constant_field_uses_safe(cf, memory, Set{LLVM.Value}(), true)
+end
+
+# Whether the call `call` only reads `val` to copy it: the copy is still assumed to hold only
+# constant data, or the elements hold no references, so that no use of the copy reaches
+# memory of `val`.
+function copies_constant_array(cf::ConstantFields, call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
+    haskey(cf.copies, call) || return get(cf.copy_parts, call, nothing) in cf.constant_copies
+    call in cf.constant_copies && return true
+    return cf.enzyme_ctx !== nothing && is_pointerfree_runtime_copy(call, val, cf.enzyme_ctx)
+end
+
+# Whether the phi or select `merge` merges a copy of an array that is still assumed to hold
+# only constant data.
+function merges_constant_copy(cf::ConstantFields, merge::LLVM.Instruction)::Bool
+    for v in merge.operands
+        constant_data_source(v) in cf.constant_copies && return true
+    end
+    return false
+end
+
+# `val` without its casts.
+function uncast_pointer(@nospecialize(val::LLVM.Value))::LLVM.Value
+    while isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst)
+        val = val.operands[1]
+    end
+    return val
+end
+
+# Whether the pointers `a` and `b` are equal wherever control passes from `pred` to `succ`: a
+# comparison of the two decides that branch, or one that leads only there.
+function equal_on_edge(@nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value), pred::LLVM.BasicBlock, succ::LLVM.BasicBlock)::Bool
+    for _ in 1:MERGE_TAIL_MAX_DEPTH
+        term = pred.terminator
+        succs = term.successors
+        if isa(term, LLVM.BrInst) && length(succs) == 2 && succs[1] != succs[2]
+            cmp = term.condition
+            if isa(cmp, LLVM.ICmpInst) && cmp.predicate in (LLVM.API.LLVMIntEQ, LLVM.API.LLVMIntNE)
+                p, q = uncast_pointer(cmp.operands[1]), uncast_pointer(cmp.operands[2])
+                taken = cmp.predicate == LLVM.API.LLVMIntEQ ? succs[1] : succs[2]
+                taken == succ && ((p == a && q == b) || (p == b && q == a)) && return true
+            end
+        end
+        preds = LLVM.predecessors(pred)
+        length(preds) == 1 || return false
+        pred, succ = only(preds), pred
+    end
+    return false
+end
+
+# How many values the search for the merges of one operand visits. Base's `unalias` makes a
+# few per use of the operand, and a long chain of phis must not be walked from each of them.
+const UNALIASED_MERGE_LIMIT = 64
+
+# The array that the phis and copies `val` leads to make a copy of, or `nothing`.
+function unaliased_source(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Union{Nothing, LLVM.Value}
+    (val in seen || length(seen) >= UNALIASED_MERGE_LIMIT) && return nothing
+    push!(seen, val)
+    src = copied_array(val)
+    src === nothing || return something(unaliased_source(src, seen), src)
+    isa(val, LLVM.PHIInst) || return nothing
+    for (v, _) in val.incoming
+        src = unaliased_source(v, seen)
+        src === nothing || return src
+    end
+    return nothing
+end
+
+# Whether `val` is the array `src`, a copy of it, or a phi that merges only these and pointers
+# that are equal to `src` where they come from.
+function reads_unaliased(@nospecialize(val::LLVM.Value), @nospecialize(src::LLVM.Value), seen::Set{LLVM.Value})::Bool
+    (val == src || val in seen) && return true
+    length(seen) >= UNALIASED_MERGE_LIMIT && return false
+    push!(seen, val)
+    from = copied_array(val)
+    from === nothing || return reads_unaliased(from, src, seen)
+    isa(val, LLVM.PHIInst) || return false
+    for (v, pred) in val.incoming
+        reads_unaliased(v, src, seen) || equal_on_edge(v, src, pred, val.parent) || return false
+    end
+    return true
+end
+
+# The array `src` that the phi `phi` reads as Base's `dest === src ? src : unalias(dest, src)`
+# does (`reads_unaliased`), with the positions at which LLVM put `dest` in its place, or
+# `nothing`. One merge can lead to another: an expression that reads `src` twice compares it
+# with `dest` once.
+function unaliased_operand(phi::LLVM.PHIInst)::Union{Nothing, Tuple{LLVM.Value, Vector{Int}}}
+    src = unaliased_source(phi, Set{LLVM.Value}())
+    (src === nothing || src.value_type != phi.value_type) && return nothing
+    replaced = Int[]
+    for (i, (v, pred)) in enumerate(phi.incoming)
+        reads_unaliased(v, src, Set{LLVM.Value}((phi,))) && continue
+        equal_on_edge(v, src, pred, phi.parent) || return nothing
+        push!(replaced, i)
+    end
+    return src, replaced
+end
+
+# Make every phi that reads an array as Base's `unalias` does (`unaliased_operand`) merge only
+# that array and its copy, as the program says. The array replaces an equal pointer, so no
+# value changes, only which argument it is taken from.
+function restore_unaliased_operands!(mod::LLVM.Module)::Nothing
+    for f in mod.functions, bb in f.blocks
+        for phi in bb.instructions
+            isa(phi, LLVM.PHIInst) || break
+            isa(phi.value_type, LLVM.PointerType) || continue
+            found = unaliased_operand(phi)
+            found === nothing && continue
+            src, replaced = found
+            for i in replaced
+                LLVM.API.LLVMSetOperand(phi, i - 1, src)
+            end
+        end
+    end
+    return nothing
+end
+
 # Whether every use of `val`, a pointer read from a constant field (or derived
 # from one), stays away from active data: a load or store through it, a store
 # into a constant field, a comparison, an argument of an internal function whose
@@ -1118,13 +1431,16 @@ end
 # Without them the array gets a zero-filled copy, and the handler refuses the use of the
 # array as temporary storage for differentiated values. A field with this proof keeps that
 # check (`constant_store_checked`).
+#
+# The same holds for a copy of the array (`copies_constant_array`) and for a merge with one that
+# holds only constant data (`merges_constant_copy`), as Base's `unalias` makes them.
 function constant_field_uses_safe(cf::ConstantFields, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value}, reads_only::Bool = false)::Bool
     val in visited && return true
     push!(visited, val)
     for u in val.uses
         user = u.user
         isa(user, LLVM.Instruction) || return false
-        in_unreachable(cf, user) && continue
+        (in_unreachable(cf, user) || fills_constant_copy(cf, user, val)) && continue
         ok = if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
                 isa(user, LLVM.GetElementPtrInst)
             constant_field_uses_safe(cf, user, visited, reads_only)
@@ -1143,7 +1459,8 @@ function constant_field_uses_safe(cf::ConstantFields, @nospecialize(val::LLVM.Va
             end
         elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)
             kind = constant_field_merge(cf, user)
-            if kind === :constant || (reads_only && merges_one_source(user, visited))
+            constant = kind === :constant && (reads_only || !merges_constant_copy(cf, user))
+            if constant || (reads_only && merges_one_source(user, visited))
                 constant_field_uses_safe(cf, user, visited, reads_only)
             else
                 # `split_constant_merges!` splits it.
@@ -1282,6 +1599,7 @@ end
 function constant_field_call_safe(cf::ConstantFields, call::LLVM.CallInst, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value}, reads_only::Bool)::Bool
     callee = call.called_operand
     (isa(callee, LLVM.Function) && callee != val) || return false
+    copies_constant_array(cf, call, val) && return reads_only
     intr = LLVM.API.LLVMGetIntrinsicID(callee)
     if intr == LLVM.Intrinsic("llvm.lifetime.start").id ||
             intr == LLVM.Intrinsic("llvm.lifetime.end").id
@@ -2236,6 +2554,16 @@ function settle_constant_fields!(
             end
         end
         changed && continue
+        for copy in keys(cf.copies)
+            copy in cf.constant_copies || continue
+            nguarded = length(cf.guarded)
+            if !constant_copy_holds(cf, copy)
+                delete!(cf.constant_copies, copy)
+                changed = true
+            end
+            changed |= length(cf.guarded) != nguarded
+        end
+        changed && continue
         for (key, regions) in rules
             key in refused && continue
             # A `guarded` field may only be read, by the rule too.
@@ -2279,6 +2607,7 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
         split_constant_merges!(mod, cf)
         return 0
     end
+    restore_unaliased_operands!(mod)
     marked = tag_constant_fields!(mod, cf, enzyme_ctx)
     copies = ConstantCallerCopies()
     while copy_for_constant_callers!(mod, cf, copies)
@@ -2316,6 +2645,14 @@ function tag_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ctx::
         end
         for bb in f.blocks, inst in bb.instructions
             constant_field_root(inst, enzyme_ctx) && constant_field_base!(cf, inst)
+            copy = array_copy(inst)
+            (copy === nothing || in_unreachable(cf, inst)) && continue
+            cf.copies[inst] = copy
+            push!(cf.constant_copies, inst)
+            copy.memory === nothing || (cf.copy_parts[copy.memory] = inst)
+            for write in copy.writes
+                cf.copy_parts[write] = inst
+            end
         end
     end
     for base in collect(keys(cf.edges))
@@ -2441,6 +2778,12 @@ function tag_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ctx::
             constant_field_is_constant(cf, base, off) || continue
             st.metadata[CONSTANT_FIELD_STORE] = MDNode(LLVM.Metadata[MDString(CONSTANT_CHECKED_STORE)])
         end
+    end
+    # libEnzyme takes new memory for active where the program fills it itself.
+    for copy in cf.constant_copies, alloc in (copy, cf.copies[copy].memory)
+        alloc === nothing && continue
+        md = (alloc::LLVM.CallInst).metadata
+        haskey(md, "enzyme_inactive") || (md["enzyme_inactive"] = inactive_md(INACTIVE_CONSTANT_FIELD))
     end
     # The custom-rule arguments whose bytes hold only constant data: the rule receives
     # them as `Const` (`constant_rule_argument`).
