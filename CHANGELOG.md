@@ -43,6 +43,22 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   each cache. The derivative of a function with 40 loops that each keep an array per iteration
   has 28% fewer LLVM instructions, and a gradient takes the same time as before.
   Check for `shared_cache_helpers` with `Enzyme.has_dogfood_repair`.
+- Reverse no longer copies a `Const` array on every call because the function reads it with
+  `copyto!`. This happened when the array sat beside active data in a tuple or an object that
+  is passed to a function Julia does not inline, such as one that concatenates columns into a
+  buffer: a constant column of 1,024 numbers cost 8 kB per gradient. The elements have to be
+  numbers or other data without references, such as tuples of numbers. A `Const` array used as
+  temporary storage for differentiated values still raises `EnzymeRuntimeActivityError` where
+  it did. Check for `constant_array_copies` with `Enzyme.has_dogfood_repair`.
+- Forward and Reverse no longer lose an object that the differentiated function stores, inside a
+  loop, into an older mutable object, when that loop also starts a garbage collection before
+  the store. The collector was told of the reference too early, did not see it, and freed the
+  object while it was still in use: a wrong value or derivative, a `TypeError`, or a crash.
+  This repairs derivatives only. Julia 1.10 to 1.14 and a nightly of 1.15 compile the function
+  itself with the same fault
+  ([JuliaLang/julia#65995](https://github.com/JuliaLang/julia/issues/65995)), so calling it
+  without Enzyme can still fail. Check for `loop_write_barriers` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse no longer stops with `Illegal replace ficticious phi` for a comprehension with two
   `for` clauses over a view, such as `sum([d[i] * d[j] for i in 1:n for j in 1:i])` with
   `d = view(x, 1:n)`. This failed on `dogfood` since 22 December 2026, when it took over

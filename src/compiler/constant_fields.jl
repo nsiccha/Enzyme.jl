@@ -1112,8 +1112,9 @@ end
 # `guarded` field is unsafe, since `val` could be written through elsewhere.
 #
 # Three more uses are safe only with `reads_only`: a merge of pointers from one source
-# (`merges_one_source`), a copy of the size of an array (`array_size_copy`) and a BLAS
-# routine declared under the name of the call site, which is how Julia 1.12 declares it.
+# (`merges_one_source`), a copy of bytes that hold no references out of the data, such as
+# `copyto!` of its elements or a copy of the size of an array (`is_pointerfree_copy`), and a
+# BLAS routine declared under the name of the call site, which is how Julia 1.12 declares it.
 # Without them the array gets a zero-filled copy, and the handler refuses the use of the
 # array as temporary storage for differentiated values. A field with this proof keeps that
 # check (`constant_store_checked`).
@@ -1289,7 +1290,7 @@ function constant_field_call_safe(cf::ConstantFields, call::LLVM.CallInst, @nosp
     if intr == LLVM.Intrinsic("llvm.memcpy").id || intr == LLVM.Intrinsic("llvm.memmove").id
         args = call.arguments
         return reads_only && args[2] == val && args[1] != val &&
-            cf.enzyme_ctx !== nothing && array_size_copy(call, cf.enzyme_ctx)
+            cf.enzyme_ctx !== nothing && is_pointerfree_copy(call, cf.enzyme_ctx)
     end
     nm = callee.name
     nm == "julia.gc_loaded" && return constant_field_uses_safe(cf, call, visited, reads_only)

@@ -239,6 +239,8 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
             register!(pb, MarkSimdLoopsPass())
             register!(pb, HoistIvdepLoadsPass())
+            register!(pb, HoldWriteBarriersPass())
+            register!(pb, ReleaseWriteBarriersPass())
             add!(pb, AAManager()) do aam
                 add!(aam, ScopedNoAliasAA())
                 add!(aam, TypeBasedAA())
@@ -273,6 +275,8 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     # so that those sums may be reordered, and read such a value from memory
                     # once, so that its adjoint stays in a register.
                     add!(fpm, MarkSimdLoopsPass())
+                    # For `JuliaLICMPass`, which moves a barrier in front of its store.
+                    add!(fpm, HoldWriteBarriersPass())
                     add!(fpm, LoopPassManager(use_memory_ssa = true)) do lpm
                         add!(lpm, LoopIdiomRecognizePass())
                         add!(lpm, LoopRotatePass())
@@ -281,6 +285,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                         add!(lpm, JuliaLICMPass())
                         add!(lpm, SimpleLoopUnswitchPass())
                     end
+                    add!(fpm, ReleaseWriteBarriersPass())
                     add!(fpm, HoistIvdepLoadsPass())
 
                     add!(fpm, InstCombinePass())
@@ -348,6 +353,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
     run!(GCInvariantVerifierPass(strong = false), mod)
 
     middle_optimize!(true)
+    erase_held_barriers!(mod)
 
     run!(GCInvariantVerifierPass(strong = false), mod)
 
@@ -482,6 +488,8 @@ function addOptimizationPasses!(mpm::LLVM.PassManager, machine::Bool)
         add!(fpm, LoopPassManager()) do lpm
             add!(lpm, LoopDeletionPass())
         end
+        # For `JuliaLICMPass`, which moves a barrier in front of its store.
+        add!(fpm, HoldWriteBarriersPass())
         add!(fpm, LoopPassManager(use_memory_ssa = true)) do lpm
             add!(lpm, LoopRotatePass())
             # moving IndVarSimplify here prevented removing the loop in perf_sumcartesian(10:-1:1)
@@ -495,6 +503,7 @@ function addOptimizationPasses!(mpm::LLVM.PassManager, machine::Bool)
             add!(lpm, SimpleLoopUnswitchPass(; nontrivial = true, trivial = true))
             add!(lpm, JuliaLICMPass())
         end
+        add!(fpm, ReleaseWriteBarriersPass())
         add!(fpm, InstCombinePass())
         add!(fpm, JLInstSimplifyPass())
         add!(fpm, IRCEPass())
@@ -948,6 +957,8 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, KeepUnpooledTapesPass())
         register!(pb, TrackedTapePoolPass())
         register!(pb, TapeScopePass())
+        register!(pb, HoldWriteBarriersPass())
+        register!(pb, ReleaseWriteBarriersPass())
         register!(pb, SkipEarlyUnswitchPass())
         register!(pb, RestoreAfterEarlyUnswitchPass())
         # The pipeline finds a pass by its name, so this is the one that runs.
@@ -987,6 +998,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
             restore_runtime_check_hoisting!(hoisting)
         end
     end
+    erase_held_barriers!(mod)
     for f in mod.functions
         if isempty(f.blocks)
             continue

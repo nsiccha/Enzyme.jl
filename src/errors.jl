@@ -2137,8 +2137,8 @@ end
 
 # Calls that neither allocate nor run the garbage collector, besides LLVM intrinsics.
 const NONCOLLECTING_JULIA_CALLS = (
-    "julia.gc_loaded", "julia.pointer_from_objref", "julia.write_barrier",
-    "julia.typeof", "julia.get_pgcstack",
+    "julia.gc_loaded", "julia.pointer_from_objref", "julia.typeof", "julia.get_pgcstack",
+    OBJECT_WRITE_BARRIERS...,
 )
 
 # Whether the instruction `inst` may run the garbage collector.
