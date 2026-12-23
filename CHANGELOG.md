@@ -12,6 +12,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   one function to fill the cache and one to look up its type. Before, it held a copy of both for
   each cache. The derivative of a function with 40 loops that each keep an array per iteration
   has 28% fewer LLVM instructions, and a gradient takes the same time as before.
+  Check for `shared_cache_helpers` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer stops with `Illegal replace ficticious phi` for a comprehension with two
   `for` clauses over a view, such as `sum([d[i] * d[j] for i in 1:n for j in 1:i])` with
   `d = view(x, 1:n)`. This failed on `dogfood` since 22 December 2026, when it took over
@@ -236,11 +237,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   warm gradient of such a function runs about 2% more instructions.
   Check for `distant_value_slots` with `Enzyme.has_dogfood_repair`.
 
-- When compiling a large Reverse gradient with many separate loops, LLVM can
-  spend much of the first call walking the whole function once for each scalar
-  adjoint. Enzyme now moves the initial zero for each private scalar adjoint
-  closer to its uses when it can do so outside loops. This applies only to
-  derivatives with at least 4,096 basic blocks and 2,048 eligible slots.
+- When compiling a large Reverse gradient, LLVM can spend much of the first call
+  walking the whole function once for each scalar adjoint. Enzyme now moves the
+  initial zero for each private scalar adjoint closer to its uses. Outside loops
+  it moves the zero to a place that runs once before the first use. For an
+  adjoint that a single block reads and writes, and sets back to zero at the end,
+  it moves the zero to the top of that block, also inside a loop. This applies to
+  derivatives with at least 2,048 such adjoints, however few basic blocks they
+  have: one long block with 8,000 adjoints took 4.2 s to promote and takes 0.4 s.
   Check for `adjoint_slots` with `Enzyme.has_dogfood_repair`.
 
 - A derivative now takes an inline argument of 128 bytes or more by pointer to a copy on
