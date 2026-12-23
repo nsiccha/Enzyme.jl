@@ -49,6 +49,60 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   each cache. The derivative of a function with 40 loops that each keep an array per iteration
   has 28% fewer LLVM instructions, and a gradient takes the same time as before.
   Check for `shared_cache_helpers` with `Enzyme.has_dogfood_repair`.
+- `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
+  be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
+  field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.
+- The FAQ now says how to read the derivative of a `const` field from the shadow of a mutable
+  struct. Julia assumes that such a field never changes, so reading it in the function that
+  calls `autodiff` can silently return another value than the derivative Enzyme stored.
+- Reverse no longer copies a `Const` array on every call because a function that Enzyme does
+  not differentiate reads the tuple or object that holds the array beside active data. The
+  usual case is code that fills an array from a lazy broadcast or a tuple of operands and first
+  asks `Base.mightalias` whether one of them overlaps the destination: on Julia 1.10 a constant
+  array of 1,024 numbers cost 8 kB per gradient. The same goes, on Julia 1.12 too, for a function
+  of your own with an `EnzymeRules.inactive` or `EnzymeRules.inactive_noinl` rule that only reads
+  its argument, such as a check of lengths. A `Const` array used as temporary storage for
+  differentiated values still raises `EnzymeRuntimeActivityError` where it did. Check for
+  `constant_inactive_reads` with `Enzyme.has_dogfood_repair`.
+- `make_zero`, `make_zero!` and Reverse through `deepcopy` no longer crash when a package
+  image holds their code for a mutable struct with a `const` or `@atomic` field. A package
+  that calls them while it precompiles, or takes a gradient that needs such a shadow, stored
+  the address at which Julia keeps those marks in that one process. The next process read the
+  marks from that address: a segmentation fault in `isconst` or `isfieldatomic`. The cause is
+  in Julia ([JuliaLang/julia#61590](https://github.com/JuliaLang/julia/issues/61590)): 1.10,
+  1.12 and 1.13 before 1.13.3 have it. Code of your own that calls `Base.isconst` on a type
+  the compiler knows can still fail there. Check for `image_field_marks` with
+  `Enzyme.has_dogfood_repair`.
+- Reverse no longer changes the caller's data, and Forward no longer returns a wrong
+  derivative, when a function copies a `Const` array of arrays, as in `sum(sum, copy(W)) * x`
+  with `W::Vector{Vector{Float64}}`. On Julia 1.12 the copy's shadow referred to the inner
+  arrays of `W` itself: Reverse added adjoints to them, often beside a right gradient, and
+  Forward read their numbers as tangents. On Julia 1.10 the shadow held null references and
+  the derivative crashed, with runtime activity too. The inner arrays of the shadow are now
+  zero-filled copies, which costs their memory on every call where Enzyme does not prove
+  the copy constant. The same holds for `copyto!` between arrays of arrays.
+  Enzyme 0.13.228 has the same defect.
+  - If the function writes differentiated values into an inner array through the copy and
+    reads them through `W` or another copy, `W` is temporary storage. That raises
+    `EnzymeRuntimeActivityError`, as for other `Const` arrays; the gradient was wrong.
+    Writing and reading through the same copy raises no error.
+  - This holds too where `W` sits in a `Const` tuple or object, such as `Const((W, 1))`. An
+    array in one that the function writes and reads without a copy is not checked: what
+    was written still loses its derivative without an error.
+  - With runtime activity such a function still loses the derivative.
+  - Check for `constant_reference_copies` with `Enzyme.has_dogfood_repair`.
+- Reverse no longer copies a `Const` array on every call when a dotted expression combines it
+  with an active value, such as `out .= W .* a[1]`, or `out .= W .* C` with a matrix type of
+  your own for `C`. The array is only read, but Base's check whether it overlaps `out` can
+  return a copy of it, which Enzyme took for data that needs a derivative. An expression that
+  reads the array twice, such as `out .= W .* a[1] .+ W .* C`, could also stop with
+  `EnzymeRuntimeActivityError`. A `Const` array used as temporary storage for differentiated
+  values still raises that error. A `view` or `vec` of the array in such an expression can
+  still cost a copy. A call that passes one array as both the `Const` argument and the
+  `Duplicated` destination, against the meaning of `Const`, now gets the same gradient on
+  Julia 1.10 as on later versions and as a loop over the elements gives: without the part
+  that flows through the `Const` argument. Check for `constant_broadcast_copies` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse no longer copies a `Const` array on every call because the function reads it with
   `copyto!`. This happened when the array sat beside active data in a tuple or an object that
   is passed to a function Julia does not inline, such as one that concatenates columns into a

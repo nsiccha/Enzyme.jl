@@ -1695,6 +1695,79 @@ end
     end
 end
 
+# Which fields of a mutable struct are `const` or `@atomic` is in memory that has another
+# address in every process. Code in an image must not hold that address (JuliaLang/julia#61590).
+const FIELD_MARKS = """
+module EnzymePrecompileFieldMarks
+using Enzyme
+
+mutable struct ConstFields
+    const w::Float64
+    const x::Vector{Float64}
+    y::Float64
+end
+mutable struct AtomicField
+    @atomic v::Float64
+    y::Float64
+end
+
+# Julia takes the `const` fields of an object it sees constructed from the constructor call,
+# not from the object, which the runtime writes to here. The barrier hides the object.
+numbers(s) = fields(Base.inferencebarrier(s)::typeof(s))
+fields(s::ConstFields) = (s.w, s.x..., s.y)
+fields(s::AtomicField) = ((@atomic s.v), s.y)
+
+const_fields() = ConstFields(2.0, [1.0, 2.0], 3.0)
+atomic_field() = AtomicField(2.0, 3.0)
+
+zeroed(s) = numbers(Enzyme.make_zero(s))
+function zeroed!(s)
+    Enzyme.make_zero!(s)
+    return numbers(s)
+end
+
+function loss(s)
+    t = deepcopy(s)
+    return t.w * t.y * sum(abs2, t.x)
+end
+# The rule for `deepcopy` adds the copy's derivative to `ds`, field by field.
+function copied(s)
+    ds = ConstFields(0.0, zero(s.x), 0.0)
+    Enzyme.autodiff(Reverse, loss, Active, Duplicated(s, ds))
+    return numbers(ds)
+end
+
+const AT_BUILD = (
+    zeroed(const_fields()), zeroed!(const_fields()),
+    zeroed(atomic_field()), zeroed!(atomic_field()),
+    copied(const_fields()),
+)
+end
+"""
+
+@testset "const and @atomic fields in a package image" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymePrecompileFieldMarks.jl"), FIELD_MARKS)
+        # One child per call: where the code holds an old address, the child dies.
+        for (call, expected) in (
+                "zeroed(M.const_fields())" => zeros(4),
+                "zeroed!(M.const_fields())" => zeros(4),
+                "zeroed(M.atomic_field())" => zeros(2),
+                "zeroed!(M.atomic_field())" => zeros(2),
+                "copied(M.const_fields())" => [15.0, 12.0, 24.0, 10.0],
+            )
+            code = """
+            using Enzyme, EnzymePrecompileFieldMarks
+            const M = EnzymePrecompileFieldMarks
+            print(join(M.$call, " "))
+            """
+            ok, fields = run_child(load_path, code)
+            @test ok
+            @test parse.(Float64, fields) == expected
+        end
+    end
+end
+
 # A generated function runs its generator in the world of its method's definition (Julia
 # 1.12+), where a helper defined later in `Enzyme.jl` does not exist yet when Enzyme is loaded
 # from source instead of from a package image. `runtime_iterate_rev` calls `vaEltypes` from

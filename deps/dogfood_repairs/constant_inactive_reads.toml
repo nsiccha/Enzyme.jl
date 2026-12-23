@@ -1,0 +1,2 @@
+summary = "Static Reverse gives a Const array that sits beside active data in a tuple, a lazy broadcast or another object no zero-filled copy per call because an undifferentiated call, such as Base.mightalias, reads that object"
+tests = ["test/constant_inactive_reads.jl", "test/inactive_call_constant_fields.jl"]

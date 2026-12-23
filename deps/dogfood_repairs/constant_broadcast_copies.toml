@@ -1,0 +1,2 @@
+summary = "Static Reverse of a dotted expression that combines a Const array with an active value gives the array no zero-filled copy per call, and one that reads the array twice no longer raises EnzymeRuntimeActivityError"
+tests = ["test/constant_broadcast_copies.jl"]
