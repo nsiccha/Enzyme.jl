@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer copies a `Const` array on every call because the function reads it with
+  `copyto!`. This happened when the array sat beside active data in a tuple or an object that
+  is passed to a function Julia does not inline, such as one that concatenates columns into a
+  buffer: a constant column of 1,024 numbers cost 8 kB per gradient. The elements have to be
+  numbers or other data without references, such as tuples of numbers. A `Const` array used as
+  temporary storage for differentiated values still raises `EnzymeRuntimeActivityError` where
+  it did. Check for `constant_array_copies` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse no longer lose an object that the differentiated function stores, inside a
   loop, into an older mutable object, when that loop also starts a garbage collection before
   the store. The collector was told of the reference too early, did not see it, and freed the
