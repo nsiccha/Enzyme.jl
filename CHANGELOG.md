@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.11 and later, `autodiff` no longer throws `Type GenericMemory does not have a
+  definite size.` when the call has a `Const` argument and another argument holds an
+  `AtomicMemory`, in a field of that type or of type `Any`. Before the call, Enzyme checks
+  whether a `Const` argument shares storage with the others. That check does not read an
+  `AtomicMemory`, whose elements can carry a lock, and now answers that storage may be shared,
+  so the call runs the derivative that assumes nothing about sharing. Julia 1.10 has no
+  `AtomicMemory`. Check for `atomic_memory_storage_check` with `Enzyme.has_dogfood_repair`.
 - The first call of a large Reverse gradient spends less time turning stack slots into
   SSA values. For a slot that several blocks store to, LLVM 15, 18 and 20 walk every block
   that one of those blocks dominates, so the time grew with the number of slots times the
