@@ -133,6 +133,8 @@ function cos_read_before(a, x)
     cos_write(ObjectStorage(a, x))
     return s + sum(abs2, x)
 end
+@noinline cos_read_then_write(a, x) = (s = cos_total(a, x); cos_write(ObjectStorage(a, x)); s)
+cos_read_before_called(a, x) = cos_read_then_write(a, x)
 @noinline cos_write_b(h) = (
     for i in eachindex(h.b)
         h.b[i] = h.a[i] * h.x[mod1(i, length(h.x))]
@@ -186,6 +188,7 @@ end
 @testset "Const array beside active data without a lost derivative: $f, $mode" for f in (
             cos_ref_inside, cos_ref_same, cos_same, cos_loop_same, cos_callee_same, cos_made_same,
             cos_made_twice, cos_put_same, cos_moved_same, cos_only_read, cos_only_written, cos_read_before,
+            cos_read_before_called,
             cos_neighbour, cos_constant, cos_many_places, cos_nested_same, cos_nested_inner,
             cos_vector_same, cos_vector_other, cos_nested_read,
         ), mode in COS_MODES

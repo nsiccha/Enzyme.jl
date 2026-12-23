@@ -87,6 +87,22 @@ end
     @test mode(f, cgs_data()) ≈ cgs_difference(f, CGS_X) rtol = 1.0e-6
 end
 
+# Reverse compiles the derivative of a `@noinline` function once for all its callers. The write
+# is one call further down, and only one of the two callers reads the array. Either may come first.
+@noinline cgs_outer!(a, x) = (cgs_fill!(a, x); nothing)
+@noinline cgs_outer_two!(a, x) = (cgs_fill!(a, x); nothing)
+cgs_unread_first(t, x) = (cgs_outer!(t[1], x); cgs_sum(t[2]) * x[1])
+cgs_reread_second(t, x) = (cgs_outer!(t[1], x); cgs_sum(t[1]))
+cgs_reread_first(t, x) = (cgs_outer_two!(t[1], x); cgs_sum(t[1]))
+cgs_unread_second(t, x) = (cgs_outer_two!(t[1], x); cgs_sum(t[2]) * x[1])
+
+@testset "One caller of a function reads the array, another does not: $mode" for mode in CGS_MODES
+    @test mode(cgs_unread_first, cgs_data()) ≈ cgs_difference(cgs_unread_first, CGS_X) rtol = 1.0e-6
+    @test_throws AggregateStorageError mode(cgs_reread_second, cgs_data())
+    @test_throws AggregateStorageError mode(cgs_reread_first, cgs_data())
+    @test mode(cgs_unread_second, cgs_data()) ≈ cgs_difference(cgs_unread_second, CGS_X) rtol = 1.0e-6
+end
+
 @testset "The error comes before the write, and Duplicated gives the derivative" begin
     t = cgs_data()
     err = try

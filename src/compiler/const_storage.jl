@@ -2090,7 +2090,9 @@ function caller_read(
             for (written, store) in use.stores, (read_at, read) in use.loads
                 (put_by(summaries, call, written) || put_by(summaries, call, read_at)) || continue
                 may_overlap(written, read_at) || continue
-                (read == store || may_follow(read, store, after)) && return (store, read)
+                # What one run of `call` does by itself is left to `fn`.
+                past = read == store ? (store != call || in_loop(call)) : may_follow(read, store, after)
+                past && return (store, read)
             end
         end
         (isa(operand, LLVM.Argument) && depth < MAX_CALLER_DEPTH && !(operand in seen)) || continue
@@ -2448,8 +2450,6 @@ function mark_constant_storage!(
         (isempty(use.misused) || !isempty(held) || length(direct) != 1) && continue
         (fn == primalf || haskey(fn.function_attributes, "enzyme_math")) && continue
         marked[fn.parameters[direct[1][1]]] = walk.copies_only
-        # A shared derivative may come from a caller that did not ask for the check.
-        withdraw_shared_callee!(fn, "a check of a constant argument needs the activity of its caller")
     end
     # Variadic, so that it takes a pointer of any type. It may write memory no other
     # code sees, which keeps the call until libEnzyme meets it.
@@ -2458,9 +2458,11 @@ function mark_constant_storage!(
         LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), only_inaccessible_memory()],
     )
     builder = IRBuilder()
+    checked = Set{LLVM.Function}()
     # In the order of the module, so that the derivative is the same every time.
     for fn in mod.functions, p in fn.parameters
         haskey(marked, p) || continue
+        push!(checked, fn)
         position!(builder, LLVM.before(fn.entry.terminator))
         call!(
             builder, fty, check,
@@ -2471,10 +2473,31 @@ function mark_constant_storage!(
         position!(builder, LLVM.before(store))
         kind = held ? CHECK_STORE_BELOW : CHECK_STORE
         call!(builder, fty, check, LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), kind)])
-        fn = store.parent.parent
-        fn == primalf || withdraw_shared_callee!(fn, "a check of a constant argument needs the activity of its caller")
+        push!(checked, store.parent.parent)
     end
     dispose(builder)
+    withdraw_checked_callees!(checked, primalf)
+    return nothing
+end
+
+# Withdraw the functions `checked`, which hold a check of a constant argument, and all that
+# call them from being shared: a shared derivative of one may come from a caller that did not
+# ask for the check, or raise for what another caller did.
+function withdraw_checked_callees!(checked::Set{LLVM.Function}, primalf::LLVM.Function)::Nothing
+    todo = collect(checked)
+    calls = LLVM.CallInst[]
+    while !isempty(todo)
+        fn = pop!(todo)
+        fn == primalf ||
+            withdraw_shared_callee!(fn, "a check of a constant argument needs the activity of its caller")
+        direct_call_sites!(empty!(calls), fn, fn.parent)
+        for call in calls
+            caller = call.parent.parent
+            caller in checked && continue
+            push!(checked, caller)
+            push!(todo, caller)
+        end
+    end
     return nothing
 end
 
