@@ -1750,9 +1750,11 @@ end
     end
     # Never assume that another reference is a fresh cache, or add a barrier if pooling
     # failed on another use or is disabled for this target.
+    # The derivative then allocates the larger cache, so the copy into it is a `memcpy` (repair
+    # `grown_tape_slots`).
     for ir in (ttp_grow_module(barrier = false, content = "other"), ttp_grow_module(barrier = false, skip = 8))
         _, calls, _, coverage = ttp_lowered(ir)
-        @test calls[1:2] == (0, 0)
+        @test calls == (0, 0, 0, 1)
         @test coverage == (0, false)
     end
     _, calls, _, coverage = ttp_lowered(ttp_grow_module(barrier = false); enabled = false)
@@ -1937,6 +1939,188 @@ end
     finally
         TTP.tracked_tape_pool_limit!(previous)
     end
+end
+
+# libEnzyme initializes only the slots of a larger cache that the copy of the smaller one does not
+# write. A derivative that allocates the larger cache itself called the pool's entry point for the
+# copy, which is compiled Julia code and starts with a GC safepoint. A collection that another
+# thread started then found the other slots as the allocator left them: a segmentation fault in
+# `gc_mark_obj8` or `gc_mark_obj16`, or `GC error (probable corruption)` (repair
+# `grown_tape_slots`, snag `brm-learned-orde-66bcd8a1`).
+
+# A copy into a cache that is from the pool or a new object, as an optimization may merge two.
+const TTP_MERGED_COPY = """
+$TTP_DECLARATIONS
+declare $TTP_OBJECT @$(TTP.TRACKED_TAPE_TAKE)($TTP_OBJECT)
+declare void @$(TTP.TRACKED_TAPE_COPY_MARK)($TTP_OBJECT, $TTP_OBJECT, i64)
+
+define void @sweep($TTP_TASK %task, i64 %size, $TTP_OBJECT %tag, $TTP_OBJECT %held, i1 %own) {
+entry:
+  br i1 %own, label %new, label %pooled
+new:
+  %allocated = call noalias nonnull $TTP_OBJECT @julia.gc_alloc_obj($TTP_TASK %task, i64 %size, $TTP_OBJECT %tag)
+  br label %copy
+pooled:
+  %taken = call $TTP_OBJECT @$(TTP.TRACKED_TAPE_TAKE)($TTP_OBJECT %tag)
+  br label %copy
+copy:
+  %larger = phi $TTP_OBJECT [ %allocated, %new ], [ %taken, %pooled ]
+  call void @$(TTP.TRACKED_TAPE_COPY_MARK)($TTP_OBJECT %larger, $TTP_OBJECT %held, i64 %size)
+  ret void
+}
+"""
+
+@testset "A cache that may be new is cleared before the pool copies into it" begin
+    TTP.LLVM.Context() do _
+        mod = parse(TTP.LLVM.Module, TTP_MERGED_COPY)
+        try
+            TTP.mark_tracked_tape_pool!(mod, "enzyme_tracked_tape_pool")
+            @test TTP.use_tracked_tape_pool!(mod)
+            TTP.LLVM.verify(mod)
+            calls = String[]
+            for inst in TTP.LLVM.instructions(last(collect(TTP.LLVM.blocks(mod.functions["sweep"]))))
+                inst isa TTP.LLVM.CallInst && push!(calls, TTP.LLVM.name(inst.called_operand))
+            end
+            @test length(calls) == 2
+            @test startswith(first(calls), "llvm.memset.")
+            @test last(calls) == TTP.TRACKED_TAPE_COPY
+        finally
+            TTP.LLVM.dispose(mod)
+        end
+    end
+end
+
+const TTP_GROW_CHILD = raw"""
+using Enzyme
+const TTP = Enzyme.Compiler
+
+# The tape of each call refers to an array it allocates and to one it overwrites.
+@noinline function term(row, u, k)
+    w = zeros(k)
+    for j in 1:k
+        w[j] = row[1] * u[1] * j
+    end
+    s = sum(abs2, w)
+    row[1] = s
+    return s * w[k]
+end
+
+# The loop ends where the running total says, so the tapes of the calls go to caches that grow.
+@noinline function walk!(y, rows, u, stop)
+    total = 0.0
+    i = 1
+    while i <= length(rows) && total < stop
+        total += term(rows[i], u, 1 + i % 3)
+        i += 1
+    end
+    y[1] = total
+    return total, y
+end
+
+# The caller hands on the address of what `walk!` returns, which is in one stack slot with its
+# tape. The pool does not follow the caches to their release then, so the derivative allocates
+# them.
+@noinline pair_value(r) = r[1] * r[2][1]
+walk_value(rows, u, stop) = pair_value(walk!(zeros(1), rows, u, stop))
+
+# How many caches the derivative allocates and copies a smaller one into.
+function own_copies()
+    return TTP.JuliaContext() do ctx
+        _, mod = TTP.reflect(
+            walk_value, Active, Tuple{Duplicated{Vector{Vector{Float64}}}, Duplicated{Vector{Float64}}, Const{Float64}};
+            second_stage = false,
+        )
+        TTP.post_optimize!(mod, TTP.JIT.get_tm(), false)
+        n = 0
+        for f in TTP.LLVM.functions(mod), bb in TTP.LLVM.blocks(f), inst in TTP.LLVM.instructions(bb)
+            inst isa TTP.LLVM.CallInst || continue
+            fn = inst.called_operand
+            fn isa TTP.LLVM.Function && startswith(TTP.LLVM.name(fn), "llvm.memcpy.") || continue
+            n += TTP.tape_maker(inst.arguments[1]) == "julia.gc_alloc_obj"
+        end
+        return n
+    end
+end
+
+function gradient!(du, rows, drows, u)
+    for i in eachindex(rows)
+        rows[i][1] = 1 / i
+        drows[i][1] = 0
+    end
+    fill!(du, 0)
+    autodiff(Reverse, walk_value, Active, Duplicated(rows, drows), Duplicated(u, du), Const(Inf))
+    return du[1]
+end
+
+# Freed memory of the sizes a growing cache takes keeps words that are not addresses.
+const JUNK = 0x0f0f0f0f0f0f0f01
+@noinline function dirty!(keep)
+    for i in eachindex(keep)
+        keep[i] = fill(JUNK, 64 << (i % 6))
+    end
+    fill!(keep, nothing)
+    return nothing
+end
+
+# Whether every gradient was right, and how many there were.
+function gradients(n, seconds)
+    rows = [zeros(1) for _ in 1:n]
+    drows = Enzyme.make_zero(rows)
+    u = [0.7]
+    du = zero(u)
+    # `walk!` is a sum of cubes of `u[1]`, and `pair_value` squares it.
+    expected = 6 * walk_value([[1 / i] for i in 1:n], u, Inf) / u[1]
+    keep = Vector{Any}(nothing, 512)
+    right, done = true, 0
+    start = time()
+    while done == 0 || time() - start < seconds
+        done % 64 == 0 && dirty!(keep)
+        right &= gradient!(du, rows, drows, u) ≈ expected
+        done += 1
+    end
+    return right, done
+end
+
+# Collect until `work`, on the other thread, is done: each collection stops it at the safepoint
+# it reaches next.
+function collect_during(work)
+    n = 0
+    while !istaskdone(work)
+        GC.gc(false)
+        n += 1
+        pause = time_ns() + 1000 * (n % 64)
+        while time_ns() < pause
+        end
+    end
+    return n
+end
+
+println("OWN ", own_copies())
+gradients(40, 0.0)
+GC.gc()
+flush(stdout)
+work = Threads.@spawn gradients(40, 3.0)
+collections = collect_during(work)
+right, done = fetch(work)
+println("DONE ", right, " ", done > 100 && collections > 100)
+"""
+
+@testset "A collection during the copy into a new cache finds its slots written" begin
+    cmd = `$(Base.julia_cmd()) --threads=2 --startup-file=no --project=$(Base.active_project()) -e $TTP_GROW_CHILD`
+    out = IOBuffer()
+    proc = run(pipeline(ignorestatus(cmd); stdout = out, stderr = out); wait = false)
+    timer = Timer(600) do _
+        kill(proc, Base.SIGKILL)
+    end
+    wait(proc)
+    close(timer)
+    output = String(take!(out))
+    @test success(proc)
+    # The derivative has such caches.
+    own = match(r"^OWN (\d+)$"m, output)
+    @test own !== nothing && parse(Int, own.captures[1]) > 0
+    @test occursin("DONE true true", output)
+    success(proc) && occursin("DONE true true", output) || println(stderr, "Child output:\n", first(output, 6000))
 end
 
 # The derivative of the gradient of `ttp_walk!`. The inner derivative uses no pool, and its

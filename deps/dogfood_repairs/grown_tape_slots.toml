@@ -1,0 +1,2 @@
+summary = "A Reverse cache of Julia references that grows in a loop of unknown trip count, and that the derivative allocates itself, has every slot written before a garbage collection on another thread can see it (segmentation fault in gc_mark_obj8 or gc_mark_obj16, or GC error (probable corruption))"
+tests = ["test/tracked_tape_pool.jl"]
