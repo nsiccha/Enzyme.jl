@@ -16,16 +16,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   such an array as `Duplicated`. The array is also found in an object inside another object, in
   a vector of arrays, at any position, and in one of two objects chosen when the function runs.
   Two cases are not seen and can still lose the derivative: an array added to a vector with
-  `push!`, and what a function called through run-time dispatch writes. Constant numbers
-  written through an object that also holds active data can raise although no derivative is
-  lost. Check for `constant_object_storage` with
+  `push!` (Julia 1.12), and what a function called through run-time dispatch writes. Some
+  functions raise although no derivative is lost: one that writes constant numbers into the
+  array through such an object, or that writes another element of a vector at a position only
+  known when it runs. A function that puts a `Const` array into such an object is
+  differentiated with each of its callers and not once for all of them, which takes longer to
+  compile. Check for `constant_object_storage` with
   `Enzyme.has_dogfood_repair`.
 - An array in a `Const` tuple or callable object, such as `Const((buffer, 1))`, now raises
   `EnzymeRuntimeActivityError` when the function uses it as temporary storage for
   differentiated values, as an array passed on its own does. Reverse and Forward lost the
   derivative of what was written there without an error. The error comes where the function
   writes, so a call that does not take that path, or that allocates a buffer of its own
-  instead, still gets its derivative. Pass such an argument as
+  instead, still gets its derivative. For a write through `vec`, `reshape`, a view, or an array
+  that a function returns, it comes before the call that writes, whether or not that call
+  takes the path. Pass such an argument as
   `Duplicated(x, make_zero(x))`. Check for `constant_aggregate_storage` with
   `Enzyme.has_dogfood_repair`.
 - Reverse no longer copies a `Const` array on every call when a dotted expression reads it

@@ -163,8 +163,8 @@ cgs_many() = ntuple(i -> [1.0i, 2.0], 41)
     @test_throws AggregateStorageError mode(cgs_many_lost, cgs_many())
 end
 
-# Two buffers that change places in a mutable object, as a solver swaps them. No derivative is
-# lost, but the check may not see that, and it followed the two in a circle without an end.
+# Two buffers that change places in a mutable object, as a solver swaps them. libEnzyme takes the
+# object for active, but no derivative is lost while only constant numbers are in the buffers.
 mutable struct AggregateWork{A}
     a::A
     b::A
@@ -174,22 +174,55 @@ end
         w.b[i] = w.a[i - 1] + w.a[i + 1]
     end; nothing
 )
+cgs_exchange!(w) = (b = w.b; w.b = w.a; w.a = b; nothing)
+@noinline cgs_dot(a, x) = (
+    s = 0.0; for i in eachindex(a)
+        s += a[i] * x[1]
+    end; s
+)
 function cgs_swap(t, x)
     w = AggregateWork(t[1], t[2])
     for _ in 1:3
         cgs_smooth!(w)
-        w.a, w.b = w.b, w.a
+        cgs_exchange!(w)
     end
     return sum(w.a) * x[1]
 end
-@testset "Buffers that change places: $mode" for mode in CGS_MODES
-    derivative = try
-        mode(cgs_swap, (ones(5), ones(5), 1))
-    catch err
-        err isa AggregateStorageError || rethrow()
-        nothing
+function cgs_swap_read(t, x)
+    w = AggregateWork(t[1], t[2])
+    for _ in 1:3
+        cgs_smooth!(w)
+        cgs_exchange!(w)
     end
-    @test derivative === nothing || derivative ≈ [cgs_swap((ones(5), ones(5), 1), CGS_X) / CGS_X[1], 0]
+    return cgs_dot(w.a, x)
+end
+# Differentiated numbers that one buffer hands on to the other.
+function cgs_swap_filled(t, x)
+    w = AggregateWork(t[1], t[2])
+    t[1] .= x[1]
+    for _ in 1:3
+        cgs_smooth!(w)
+        cgs_exchange!(w)
+    end
+    return cgs_dot(t[1], x) + cgs_dot(t[2], x)
+end
+function cgs_swap_set(t, x)
+    w = AggregateWork(t[1], t[2])
+    for _ in eachindex(x)
+        w.a[1] = x[1]
+        cgs_smooth!(w)
+        cgs_exchange!(w)
+    end
+    return cgs_dot(t[1], x) + cgs_dot(t[2], x)
+end
+@testset "Buffers that change places: $mode" for mode in CGS_MODES
+    data = (ones(5), ones(5), 1)
+    for f in (cgs_swap, cgs_swap_read)
+        @test mode(f, deepcopy(data)) ≈ [f(deepcopy(data), CGS_X) / CGS_X[1], 0]
+    end
+    for f in (cgs_swap_filled, cgs_swap_set)
+        @test_throws AggregateStorageError mode(f, deepcopy(data))
+    end
 end
 
 # Julia passes the array on beside a differentiated number in one stack slot, at the offset

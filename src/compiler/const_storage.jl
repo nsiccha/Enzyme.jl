@@ -1259,7 +1259,7 @@ function follow_slots!(
         append!(receiving, calls)
         empty!(calls)
         for call in unique(receiving)
-            changed |= body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, summary)
+            changed |= body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, dead, summary)
         end
     end
     return nothing
@@ -1336,6 +1336,74 @@ function chosen_copy(
     length(copies) == 1 && return path.copy
     (ANY_COPY in copies || 0 in copies) && return ANY_COPY
     return copy_tag(summaries, inst, minimum(copies))
+end
+
+# Whether nothing active can be reached through `slot`, an object or stack slot of the function,
+# although libEnzyme takes it for active, as it does in a loop where the fields of an object
+# change places: only constant data is stored there, and nothing that may be active is written
+# through a pointer from there.
+function brings_only_object(
+        gutils::GradientUtils, @nospecialize(slot::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        summaries::StorageSummaries, dead::Set{LLVM.BasicBlock},
+    )::Bool
+    is_fresh_object(slot) || is_stack_slot(slot) || return false
+    # The pointers into `slot`, and those loaded or made from them.
+    within = Set{LLVM.Value}((slot,))
+    from = Set{LLVM.Value}()
+    todo = LLVM.Value[slot]
+    while !isempty(todo)
+        ptr = pop!(todo)
+        for u in ptr.uses
+            user = u.user
+            isa(user, LLVM.Instruction) || return false
+            (user.parent in dead || !holds_pointer(user.value_type) || user in within || user in from) && continue
+            same = isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+            (same || isa(user, LLVM.LoadInst) || isa(user, LLVM.CallInst)) || return false
+            push!(same && ptr in within ? within : from, user)
+            push!(todo, user)
+        end
+    end
+    for ptr in union(within, from), u in ptr.uses
+        user = u.user
+        user.parent in dead && continue
+        if isa(user, LLVM.StoreInst)
+            stored = user.operands[1]
+            # Its address elsewhere: what is written through that is not seen here.
+            stored in within && return false
+            (stored in from || isa(stored, LLVM.Constant) || haskey(paths, stored) || !may_be_active(gutils, stored)) ||
+                return false
+        elseif isa(user, LLVM.CallInst)
+            is_storage_neutral_call(called_function_name(user)) && continue
+            alone = true
+            for op in user.arguments
+                alone &= op in within || op in from || haskey(paths, op) || !may_be_active(gutils, op)
+            end
+            alone || (ptr in from && only_reads(user, ptr, summaries)) || return false
+        elseif !(holds_pointer(user.value_type) || isa(user, LLVM.LoadInst) || isa(user, LLVM.ICmpInst))
+            return false
+        end
+    end
+    return true
+end
+
+# Whether `call` stores nothing into what `ptr`, one of its operands, points to or leads to, and
+# puts it nowhere.
+function only_reads(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), summaries::StorageSummaries)::Bool
+    called = call.called_operand
+    isa(called, LLVM.Function) || return false
+    for (i, op) in enumerate(call.arguments)
+        op == ptr || continue
+        i <= length(called.parameters) || return false
+        if isempty(called.blocks)
+            is_readonly_parameter(call, called, i) || return false
+            continue
+        end
+        use = callee_storage_use(
+            called, Tuple{Int, StoragePath}[(i, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
+        )::StorageUse
+        (isempty(use.stores) && isempty(use.lost) && isempty(use.outputs) && isempty(use.returned_held)) || return false
+    end
+    return true
 end
 
 # The pointer that `call` returns as it got it, or `nothing` if it does something else.
@@ -1461,7 +1529,8 @@ them; `calls` receives the calls into a body that receive the memory. Unless `mo
 `nothing`, it receives what loads a pointer to more such memory, stores the address of this
 one or copies some of it, with the offset (`follow_memory!`). Returns the first use that may
 read the pointers some other way, or `nothing`; the uses after it are followed all the same.
-Uses in the blocks `dead` are ignored.
+Uses in the blocks `dead` are ignored. With a `stride` that is not 0, `ptr` points to `offset`
+plus any multiple of it, as a pointer into an element of an array does.
 """
 function slot_uses!(
         paths::Dict{LLVM.Value, StoragePath},
@@ -1474,6 +1543,7 @@ function slot_uses!(
         dl::LLVM.DataLayout,
         dead::Set{LLVM.BasicBlock},
         to_caller::Bool,
+        stride::Int = 0,
     )::Union{Nothing, LLVM.Instruction}
     unseen = nothing
     for u in ptr.uses
@@ -1482,17 +1552,18 @@ function slot_uses!(
         user.parent in dead && continue
         found = nothing
         if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
-            found = slot_uses!(paths, todo, calls, moved, user, offset, held, dl, dead, to_caller)
+            found = slot_uses!(paths, todo, calls, moved, user, offset, held, dl, dead, to_caller, stride)
         elseif isa(user, LLVM.GetElementPtrInst)
-            off = user.operands[1] == ptr ? constant_gep_offset(user) : nothing
-            if off === nothing && (moved === nothing || user.operands[1] != ptr)
+            off, step = user.operands[1] == ptr ? gep_position(user, dl) : (0, 1)
+            if step != 0 && (moved === nothing || user.operands[1] != ptr)
                 found = user
             else
                 # An element at a position only known when the function runs may be any of them.
-                inside = off === nothing ? ANY_OFFSET : add_offsets(offset, off)
-                found = slot_uses!(paths, todo, calls, moved, user, inside, held, dl, dead, to_caller)
+                found = slot_uses!(
+                    paths, todo, calls, moved, user, offset + off, held, dl, dead, to_caller, gcd(stride, step),
+                )
             end
-        elseif offset == ANY_OFFSET && !isa(user, LLVM.LoadInst)
+        elseif stride != 0 && !isa(user, LLVM.LoadInst)
             # A store of a pointer to the place into it changes nothing here (`put_pointer!`).
             (isa(user, LLVM.StoreInst) && user.operands[1] != ptr) || isa(user, LLVM.ICmpInst) ||
                 (isa(user, LLVM.CallInst) && is_storage_neutral_call(called_function_name(user))) || (found = user)
@@ -1502,12 +1573,13 @@ function slot_uses!(
             ty = user.value_type
             len = Int(LLVM.storage_size(dl, ty))
             for (at, path) in held
-                offsets_overlap(at, offset) || (at < offset + len && offset < at + sizeof(Int)) || continue
-                if offsets_overlap(at, offset) && isa(ty, LLVM.PointerType)
+                exact = at == ANY_OFFSET || (stride == 0 ? at == offset : mod(at - offset, stride) == 0)
+                exact || reaches_pointer(at, offset, stride, len) || continue
+                if exact && isa(ty, LLVM.PointerType)
                     if isempty(path.via)
                         reach!(paths, todo, user, path)
                     elseif moved !== nothing
-                        push!(moved, (user, offset))
+                        push!(moved, (user, stride == 0 ? offset : ANY_OFFSET))
                     end
                 elseif !(isa(ty, LLVM.IntegerType) && never_pointer_again(user, Set{LLVM.Value}()))
                     found = user
@@ -1546,6 +1618,50 @@ function slot_uses!(
     return unseen
 end
 
+# Whether a load of `len` bytes at `offset`, or at that plus any multiple of `stride`, gets some
+# of the pointer at `at`.
+function reaches_pointer(at::Int, offset::Int, stride::Int, len::Int)::Bool
+    stride == 0 && return at < offset + len && offset < at + sizeof(Int)
+    past = mod(at - offset, stride)
+    return past < len || stride - past < sizeof(Int)
+end
+
+# Where `gep` points, in bytes from its base: at the first number, or if the second one is not
+# 0 at that plus a multiple of it, which is only known when the function runs.
+function gep_position(gep::LLVM.GetElementPtrInst, dl::LLVM.DataLayout)::Tuple{Int, Int}
+    off = constant_gep_offset(gep)
+    off === nothing || return off, 0
+    ty = LLVM.LLVMType(LLVM.API.LLVMGetGEPSourceElementType(gep))
+    offset = stride = 0
+    for (i, idx) in enumerate(gep.operands[2:end])
+        if i > 1 && isa(ty, LLVM.StructType)
+            field = convert(Int, idx::LLVM.ConstantInt)
+            offset += Int(LLVM.offsetof(dl, ty, field))
+            ty = ty.elements[field + 1]
+            continue
+        end
+        i > 1 && (ty = ty.element_type)
+        size = Int(LLVM.abi_size(dl, ty))
+        first, step = index_position(idx)
+        offset += size * first
+        stride = gcd(stride, size * step)
+    end
+    return offset, stride
+end
+
+# The number `idx` as a known number and what the rest of it is a multiple of (0: there is none).
+function index_position(@nospecialize(idx::LLVM.Value))::Tuple{Int, Int}
+    isa(idx, LLVM.ConstantInt) && return convert(Int, idx), 0
+    (isa(idx, LLVM.AddInst) || isa(idx, LLVM.MulInst) || isa(idx, LLVM.ShlInst)) || return 0, 1
+    by = idx.operands[2]
+    isa(by, LLVM.ConstantInt) || return 0, 1
+    first, step = index_position(idx.operands[1])
+    by = convert(Int, by)
+    isa(idx, LLVM.AddInst) && return first + by, step
+    isa(idx, LLVM.ShlInst) && (by = 1 << by)
+    return first * by, step * by
+end
+
 # Whether `call`, which receives `ptr`, a pointer into memory holding pointers into
 # the object, reads none of them, or is a call into a body that `calls` receives to
 # be walked (`slot_uses!`). Writing into the memory reads nothing: libEnzyme zeroes
@@ -1570,7 +1686,7 @@ function slot_call!(calls::Vector{LLVM.CallInst}, call::LLVM.CallInst, @nospecia
 end
 
 """
-    body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, summary)::Bool
+    body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, dead, summary)::Bool
 
 What `call`, a call into a body, does with the object, which it reaches through
 operands that point into it and through operands that point to memory in `slots`.
@@ -1593,6 +1709,7 @@ function body_call_use!(
         fn::LLVM.Function,
         gutils::Union{Nothing, GradientUtils},
         summaries::StorageSummaries,
+        dead::Set{LLVM.BasicBlock},
         summary::Bool,
     )::Bool
     called = call.called_operand::LLVM.Function
@@ -1616,6 +1733,13 @@ function body_call_use!(
         push!(positions, i)
     end
     active = has_other_active_operand(gutils, call, positions)
+    if active && gutils !== nothing && !isempty(held)
+        for (i, _, _) in held
+            base, _ = constant_field_pointer(call.arguments[i])
+            i in positions || !brings_only_object(gutils, base, paths, summaries, dead) || push!(positions, i)
+        end
+        active = has_other_active_operand(gutils, call, positions)
+    end
     if !summary
         entries = 0
         for (i, _, _) in held

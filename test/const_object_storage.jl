@@ -106,6 +106,23 @@ function cos_nested_read(a, x)
     return cos_read(Ref(ObjectStorage(a, x))[]) + cos_total(v[1], x) + sum(v[2]) + cos_total(a, x)
 end
 
+# Each round writes into the second array of a pair, and only the first one is `Const`.
+@noinline cos_each_out!(v, x) = (
+    for (m, out) in v, i in eachindex(out)
+        out[i] = m[i] * x[1]
+    end; nothing
+)
+function cos_each_other(a, x)
+    b = similar(a); c = similar(a)
+    cos_each_out!([(a, b), (a, c)], x)
+    return sum(b) + sum(c)
+end
+function cos_each_out(a, x)
+    b = copy(a); c = copy(a)
+    cos_each_out!([(b, a), (c, a)], x)
+    return cos_total(a, x)
+end
+
 # Which element or object it is, is only known when the function runs.
 @noinline cos_total_each(v, x) = (
     s = 0.0; for m in v
@@ -229,7 +246,7 @@ const COS_MODES = (cos_reverse, cos_forward, cos_batched)
             cos_callee_after, cos_made_after, cos_put_after, cos_moved_after, cos_nested_after,
             cos_deep_after, cos_in_tuple_after, cos_vector_after, cos_vector_second, cos_vector_each,
             cos_each_later, cos_put_at, cos_picked_after, cos_picked_field, cos_picked_replaced,
-            cos_picked_put, cos_picked_stored, cos_passed_twice,
+            cos_picked_put, cos_picked_stored, cos_passed_twice, cos_each_out,
         ), mode in COS_MODES
     @test_throws ObjectStorageError mode(f, cos_matrix())
 end
@@ -241,7 +258,7 @@ end
             cos_neighbour, cos_constant, cos_many_places, cos_nested_same, cos_nested_inner,
             cos_vector_same, cos_vector_other, cos_nested_read, cos_each_same, cos_each_unread,
             cos_each_read, cos_put_at_same, cos_picked_same, cos_picked_put_same, cos_picked_kept,
-            cos_passed_once,
+            cos_passed_once, cos_each_other,
         ), mode in COS_MODES
     @test mode(f, cos_matrix()) ≈ cos_difference(f, cos_matrix) rtol = 1.0e-6
 end
