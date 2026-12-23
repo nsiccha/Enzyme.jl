@@ -25,7 +25,7 @@ using Enzyme: EnzymeRules
 
 # `@kernel_<name>(active, base, n)`: `base` (`Const`) goes into a tuple slot, is read
 # back past a fence, passed to `@<callee>`, and stored beside `active` into a view's
-# slot that an internal function reads.
+# slot that an internal function reads. `@<slot_callee>` receives the view's slot itself.
 function inactive_call_ir(typed::Bool)
     obj = typed ? "{} addrspace(10)*" : "ptr addrspace(10)"
     objp = typed ? "{} addrspace(10)**" : "ptr"
@@ -37,7 +37,7 @@ function inactive_call_ir(typed::Bool)
     viewp = typed ? "$view*" : "ptr"
     viewp11 = typed ? "$view addrspace(11)*" : "ptr addrspace(11)"
     objp11 = typed ? "{} addrspace(10)* addrspace(11)*" : "ptr addrspace(11)"
-    kernel(name, callee) = """
+    kernel(name, callee, slot_callee = nothing) = """
     define double @kernel_$name($obj %active, $obj %base, i64 %n) {
     top:
       %tuple = alloca $tuple, align 8
@@ -51,6 +51,7 @@ function inactive_call_ir(typed::Bool)
       store $obj %b, $objp %v0, align 8
       %v1 = getelementptr inbounds $view, $viewp %view, i64 0, i32 1
       store $obj %active, $objp %v1, align 8
+      $(slot_callee === nothing ? "" : "call void @$slot_callee($viewp %view)")
       %vc = addrspacecast $viewp %view to $viewp11
       %r = call double @reader($viewp11 %vc)
       ret double %r
@@ -67,6 +68,10 @@ function inactive_call_ir(typed::Bool)
     declare void @keep($obj readonly, i64) #0
     ; A call libEnzyme differentiates.
     declare void @plain($obj nocapture readonly, i64)
+    ; The same rule on functions that receive the slot: one only reads it, one may store
+    ; another pointer into it.
+    declare void @read_slot($viewp nocapture readonly) #0
+    declare void @write_slot($viewp nocapture) #0
 
     define internal double @reader($viewp11 nocapture readonly %v) {
     top:
@@ -88,6 +93,8 @@ function inactive_call_ir(typed::Bool)
     $(kernel("kept", "keep"))
     $(kernel("plain", "plain"))
     $(kernel("unchecked", nothing))
+    $(kernel("slot_read", nothing, "read_slot"))
+    $(kernel("slot_written", nothing, "write_slot"))
 
     attributes #0 = { "enzyme_inactive" "enzyme_math"="enz_noop" }
     """
@@ -109,7 +116,10 @@ end
         LLVM.Context() do ctx
             typed == LLVM.supports_typed_pointers(ctx) || return
             # Each kernel in a module of its own: the proof tags the shared reader.
-            for (name, want) in (("checked", true), ("unchecked", true), ("kept", false), ("plain", false))
+            for (name, want) in (
+                    ("checked", true), ("unchecked", true), ("kept", false), ("plain", false),
+                    ("slot_read", true), ("slot_written", false),
+                )
                 mod = parse(LLVM.Module, inactive_call_ir(typed))
                 @test LLVM.verify(mod) === nothing
                 @test inactive_call_tagged(mod, name) == want

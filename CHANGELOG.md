@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer copies a `Const` array on every call because a function that Enzyme does
+  not differentiate reads the tuple or object that holds the array beside active data. The
+  usual case is code that fills an array from a lazy broadcast or a tuple of operands and first
+  asks `Base.mightalias` whether one of them overlaps the destination: on Julia 1.10 a constant
+  array of 1,024 numbers cost 8 kB per gradient. The same goes, on Julia 1.12 too, for a function
+  of your own with an `EnzymeRules.inactive` or `EnzymeRules.inactive_noinl` rule that only reads
+  its argument, such as a check of lengths. A `Const` array used as temporary storage for
+  differentiated values still raises `EnzymeRuntimeActivityError` where it did. Check for
+  `constant_inactive_reads` with `Enzyme.has_dogfood_repair`.
 - `make_zero`, `make_zero!` and Reverse through `deepcopy` no longer crash when a package
   image holds their code for a mutable struct with a `const` or `@atomic` field. A package
   that calls them while it precompiles, or takes a gradient that needs such a shadow, stored
