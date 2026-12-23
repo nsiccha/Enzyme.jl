@@ -173,6 +173,61 @@ f(ptr - 46 * sizeof(Float64))
 9.8596
 ```
 
+### `const` fields of a shadow
+
+Reverse mode adds derivatives into the shadow of a mutable struct, also into fields that the struct declares `const`. The derivative that Enzyme stores there is right. But Julia assumes that a `const` field never changes, so code that reads the field from the shadow can get an earlier or a later value, without an error:
+
+```julia
+mutable struct Params
+    const w::Float64
+    y::Float64
+end
+energy(p) = p.w * p.y  # the derivative for `w` is `p.y`
+
+function wrong_constructor(p)
+    dp = Params(0.0, 0.0)
+    Enzyme.autodiff(Reverse, energy, Active, Duplicated(p, dp))
+    return dp.w  # 0.0, the value given to the constructor
+end
+
+function wrong_order(p, dp)
+    Enzyme.autodiff(Reverse, energy, Active, Duplicated(p, dp))
+    dw = dp.w
+    Enzyme.make_zero!(dp)
+    return dw  # 0.0, although `dp.w` was read before `make_zero!`
+end
+```
+
+This concerns fields that hold numbers, or tuples and other immutable data with numbers in them. A `const` field that holds an array is not affected, because the derivative goes into the elements of the array.
+
+The reliable way out is to leave out `const` for a field whose derivative you need. If you cannot change the struct, do both of these:
+
+- Create the shadow with `Enzyme.make_zero`, not with the constructor. Julia can carry the constructor's values even into a function that is not inlined.
+- Read the field in a function marked `@noinline`.
+
+```jldoctest constfields
+mutable struct Params
+    const w::Float64
+    y::Float64
+end
+energy(p) = p.w * p.y
+@noinline weight(p) = p.w
+
+function weight_derivative!(p, dp)
+    Enzyme.autodiff(Reverse, energy, Active, Duplicated(p, dp))
+    dw = weight(dp)
+    Enzyme.make_zero!(dp)
+    return dw
+end
+
+p = Params(2.0, 3.0)
+dp = Enzyme.make_zero(p)
+weight_derivative!(p, dp)
+
+# output
+3.0
+```
+
 ## CUDA support
 
 [CUDA.jl](https://github.com/JuliaGPU/CUDA.jl) is only supported on Julia v1.7.0 and onwards. On v1.6, attempting to differentiate CUDA kernel functions will not use device overloads correctly and thus returns fundamentally wrong results.

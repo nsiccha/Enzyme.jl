@@ -1,0 +1,2 @@
+summary = "autodiff with ReverseHolomorphic accepts a mutable argument whose struct declares a differentiated field const, instead of stopping with a setfield! error"
+tests = ["test/const_field_shadows.jl"]

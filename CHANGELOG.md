@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
+  be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
+  field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.
+- The FAQ now says how to read the derivative of a `const` field from the shadow of a mutable
+  struct. Julia assumes that such a field never changes, so reading it in the function that
+  calls `autodiff` can silently return another value than the derivative Enzyme stored.
 - Reverse no longer copies a `Const` array on every call because a function that Enzyme does
   not differentiate reads the tuple or object that holds the array beside active data. The
   usual case is code that fills an array from a lazy broadcast or a tuple of operands and first
