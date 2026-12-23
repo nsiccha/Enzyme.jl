@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A function that puts a `Const` array into an object beside active data, such as
+  `Ref((A, x))` or a mutable struct, now raises `EnzymeRuntimeActivityError` when it writes
+  differentiated values into the array through that object and reads them directly or through
+  another object. Reverse and Forward lost their derivative without an error. Written and read
+  through one object, the array keeps its right gradient, unless the function makes the object
+  in a loop or calls a function that does all of this more than once: that raises too. Pass
+  such an array as `Duplicated`. An object inside another object and an array of arrays are not
+  followed and can still lose the derivative. Check for `constant_object_storage` with
+  `Enzyme.has_dogfood_repair`.
 - An array in a `Const` tuple or callable object, such as `Const((buffer, 1))`, now raises
   `EnzymeRuntimeActivityError` when the function uses it as temporary storage for
   differentiated values, as an array passed on its own does. Reverse and Forward lost the
