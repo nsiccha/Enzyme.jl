@@ -162,8 +162,9 @@ see what it stored, if there are any (`find_misuse!`).
 
 The next two are for `StorageSummaries.copies_only`. `writers` are the stores that can only go
 into the object itself, not into another one or a copy (`add_writers!`): each with 0, or with
-the position of the parameter through which the body it calls stores. `late` are the stores
-that a read may see without a copy, each with whether the read is outside the call.
+the position of the parameter through which the body it calls stores, and whether what it
+stores into, or that parameter, is the root itself and not a block reached from it. `late` are
+the stores that a read may see without a copy, each with whether the read is outside the call.
 """
 struct StorageUse
     stores::StorageAccesses
@@ -174,7 +175,7 @@ struct StorageUse
     returned_held::Vector{Tuple{Int, StoragePath}}
     lost::StorageAccesses
     misused::Vector{Tuple{LLVM.Instruction, LLVM.Instruction}}
-    writers::Vector{Tuple{LLVM.Instruction, Int}}
+    writers::Vector{Tuple{LLVM.Instruction, Int, Bool}}
     late::Vector{Tuple{LLVM.Instruction, Bool}}
 end
 
@@ -182,7 +183,7 @@ StorageUse(direct::Bool = false) = StorageUse(
     StorageAccesses(direct, false), StorageAccesses(direct, true), StorageAccesses(direct, true),
     nothing, Tuple{Int, Int, StoragePath, LLVM.Instruction}[], Tuple{Int, StoragePath}[],
     StorageAccesses(false, false), Tuple{LLVM.Instruction, LLVM.Instruction}[],
-    Tuple{LLVM.Instruction, Int}[], Tuple{LLVM.Instruction, Bool}[],
+    Tuple{LLVM.Instruction, Int, Bool}[], Tuple{LLVM.Instruction, Bool}[],
 )
 
 """
@@ -767,17 +768,21 @@ function add_writers!(use::StorageUse, paths::Dict{LLVM.Value, StoragePath})::No
             (path !== nothing && path.copy == 0) || continue
             certain = only_in_object(op, paths, Set{LLVM.Value}())
             if in_body
-                writer = (store, i)
+                writer = (store, i, in_root(path))
                 certain && i <= length(store.called_operand.parameters) && !(writer in use.writers) &&
                     push!(use.writers, writer)
             elseif !certain
                 break
             end
         end
-        (certain && !in_body && !((store, 0) in use.writers)) && push!(use.writers, (store, 0))
+        writer = (store, 0, in_root(written))
+        (certain && !in_body && !(writer in use.writers)) && push!(use.writers, writer)
     end
     return nothing
 end
+
+# Whether `path` is in the root of the walk itself: no pointer was loaded on the way.
+in_root(path::StoragePath)::Bool = isempty(path.fields) && !path.deep
 
 # Whether `val`, which may point into the object, cannot point anywhere else: a phi or a
 # select can also give another buffer. The check of mixed activity sees which one it is when
@@ -1196,17 +1201,19 @@ function late_together(inners::Vector{Tuple{StorageUse, StoragePath}})::Bool
 end
 
 # How `CONSTANT_STORAGE_CHECK` checks its argument: for any use as temporary storage, for one
-# that goes through a copy, or for the store that comes next (`late`).
+# that goes through a copy, or for the store that comes next (`late`). With the last one the
+# argument is a tuple or an object passed by value, or points to one.
 const CHECK_ALL = 0
 const CHECK_COPIES = 1
 const CHECK_STORE = 2
+const CHECK_STORE_BELOW = 3
 storage_check_kind(check::LLVM.CallInst)::Int = convert(Int, check.arguments[2]::LLVM.ConstantInt)
 
 # Whether the function of `param` asks for a check of it (`mark_constant_storage!`).
 function asks_for_check(@nospecialize(param::LLVM.Value))::Bool
     for u in param.uses
         user = u.user
-        called_function_name(user) == CONSTANT_STORAGE_CHECK && storage_check_kind(user) != CHECK_STORE && return true
+        called_function_name(user) == CONSTANT_STORAGE_CHECK && storage_check_kind(user) < CHECK_STORE && return true
         isa(user, LLVM.ExtractValueInst) && asks_for_check(user) && return true
     end
     return false
@@ -2054,14 +2061,14 @@ function mark_constant_storage!(
     by_value = StorageSummaries(true; copies_only = true)
     # Each argument to check, and whether only for what goes through a copy.
     marked = Dict{LLVM.Argument, Bool}()
-    late = Tuple{LLVM.Instruction, LLVM.Argument}[]
-    seen = Set{Tuple{LLVM.Argument, Bool}}()
+    late = Tuple{LLVM.Instruction, LLVM.Argument, Bool}[]
+    seen = Set{Tuple{LLVM.Argument, Bool, Bool}}()
     for (p, act) in zip(primalf.parameters, args_activity)
         (act == API.DFT_CONSTANT && holds_pointer(p.value_type)) || continue
         copies_only = !isa(p.value_type, LLVM.PointerType)
         use = storage_use(LLVM.Value[p], primalf, nothing, copies_only ? by_value : summaries)
         isempty(use.misused) || (marked[p] = copies_only)
-        copies_only && add_late_stores!(late, seen, p, use, false, by_value)
+        copies_only && add_late_stores!(late, seen, p, use, false, true, by_value)
     end
     isempty(marked) && isempty(late) && return nothing
     # The full check decides for a function that both walks met.
@@ -2088,9 +2095,10 @@ function mark_constant_storage!(
             LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), marked[p] ? CHECK_COPIES : CHECK_ALL)],
         )
     end
-    for (store, p) in late
+    for (store, p, held) in late
         position!(builder, LLVM.before(store))
-        call!(builder, fty, check, LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), CHECK_STORE)])
+        kind = held ? CHECK_STORE_BELOW : CHECK_STORE
+        call!(builder, fty, check, LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), kind)])
         fn = store.parent.parent
         fn == primalf || withdraw_shared_callee!(fn, "a check of a constant argument needs the activity of its caller")
     end
@@ -2105,28 +2113,33 @@ only_inaccessible_memory()::LLVM.Attribute = LLVM.version().major <= 15 ?
 
 # Add the stores of `use`, what a function does with its parameter `param`, that a read may
 # see (`late`), or all of them if the read is in a caller (`all_stores`): each where it
-# happens, with the parameter of that function it goes through.
+# happens, with the parameter of that function it goes through. With `held`, `param` is a tuple
+# or an object passed by value, or points to one. Such an object is immutable, and its memory
+# is a stack slot of a caller, which can also hold differentiated numbers beside its fields. So
+# a store into the slot itself is no store into the caller's data.
 function add_late_stores!(
-        late::Vector{Tuple{LLVM.Instruction, LLVM.Argument}}, seen::Set{Tuple{LLVM.Argument, Bool}},
-        param::LLVM.Argument, use::StorageUse, all_stores::Bool, summaries::StorageSummaries,
+        late::Vector{Tuple{LLVM.Instruction, LLVM.Argument, Bool}}, seen::Set{Tuple{LLVM.Argument, Bool, Bool}},
+        param::LLVM.Argument, use::StorageUse, all_stores::Bool, held::Bool, summaries::StorageSummaries,
     )::Nothing
-    (param, all_stores) in seen && return nothing
-    push!(seen, (param, all_stores))
-    for (store, position) in use.writers
+    (param, all_stores, held) in seen && return nothing
+    push!(seen, (param, all_stores, held))
+    for (store, position, in_slot) in use.writers
+        in_slot = in_slot && held
+        in_slot && position == 0 && continue
         wanted = outside = all_stores
         for (known, read_outside) in use.late
             known == store && (wanted = true; outside |= read_outside)
         end
         wanted || continue
         if position == 0
-            (store, param) in late || push!(late, (store, param))
+            (store, param, held) in late || push!(late, (store, param, held))
             continue
         end
         called = store.called_operand::LLVM.Function
         inner = callee_storage_use(
             called, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
         )
-        inner === nothing || add_late_stores!(late, seen, called.parameters[position], inner, outside, summaries)
+        inner === nothing || add_late_stores!(late, seen, called.parameters[position], inner, outside, in_slot, summaries)
     end
     return nothing
 end
@@ -2139,6 +2152,23 @@ function unmark_constant_storage!(mod::LLVM.Module)::Nothing
         LLVM.erase!(u.user)
     end
     LLVM.erase!(fn)
+    return nothing
+end
+
+# The store that `mark_constant_storage!` put the call `check` before, or `nothing`.
+function checked_store(check::LLVM.CallInst)::Union{Nothing, LLVM.Instruction}
+    found = false
+    for inst in check.parent.instructions
+        if !found
+            found = inst == check
+        elseif isa(inst, LLVM.StoreInst)
+            return inst
+        elseif isa(inst, LLVM.CallInst)
+            # Another check of the same store, or a note for the debugger.
+            name = called_function_name(inst)
+            (name == CONSTANT_STORAGE_CHECK || startswith(name, "llvm.dbg.")) || return inst
+        end
+    end
     return nothing
 end
 
@@ -2158,9 +2188,11 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
     kind = storage_check_kind(orig)
     use = storage_use(roots, orig.parent.parent, gutils, StorageSummaries(true; copies_only = kind != CHECK_ALL))
     store = read = nothing
-    if kind == CHECK_STORE
-        for (writer, position) in use.writers
-            position == 0 && writer.parent == orig.parent && (store = writer; break)
+    if kind >= CHECK_STORE
+        checked = checked_store(orig)
+        for (writer, position, in_slot) in use.writers
+            (position == 0 && writer == checked) || continue
+            (in_slot && kind == CHECK_STORE_BELOW) || (store = writer)
         end
         store === nothing && return nothing
     else

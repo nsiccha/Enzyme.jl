@@ -103,3 +103,16 @@ end
     autodiff(Reverse, cgs_helpers, Active, Duplicated(t, dt), Duplicated(copy(CGS_X), dx))
     @test dx ≈ cgs_difference(cgs_helpers, CGS_X) rtol = 1.0e-6
 end
+
+# Julia passes the array on beside a differentiated number in one stack slot, at the offset
+# the array has in the tuple. A store of the number into that slot is none into the array.
+struct AggregatePair{A}
+    a::A
+    x::Float64
+end
+@noinline cgs_pair(p) = sum(abs2, p.a) * p.x
+cgs_beside(t, x) = cgs_pair(AggregatePair(t[1], x[1])) + cgs_pair(AggregatePair(t[1], x[2]^2))
+
+@testset "Array passed on beside a differentiated number: $mode" for mode in CGS_MODES
+    @test mode(cgs_beside, cgs_data()) ≈ cgs_difference(cgs_beside, CGS_X) rtol = 1.0e-6
+end
