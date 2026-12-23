@@ -591,6 +591,63 @@ const PRECOMPILED_COMPILER = PRECOMPILED_SPECIALIZATIONS * """
     end
 end
 
+# Methods like those DataStructures and CategoricalArrays add to Base: each matches a call that
+# Enzyme's compiler once made, or GPUCompiler's makes, with an argument it could not infer. Loading such
+# a package then discarded the compiler's native code, in either load order, and the first
+# derivative compiled it again. StaticArrays' `cconvert` and `convert` are not among them: their
+# extension runs the compiler workload instead. GPUCompiler's own methods may be discarded:
+# Enzyme calls those dynamically (`emit_unresolved_llvm`, `instruction_backtrace`), so that its
+# methods, which are what counts here, stay.
+const GENERIC_METHODS = """
+module EnzymeGenericMethods
+# As DataStructures: a sorted set, a dictionary that merges with anything, and tokens compared as tuples.
+struct SortedLike{T} <: AbstractSet{T} end
+Base.IteratorSize(::Type{T} where {T <: SortedLike}) = Base.HasLength()
+struct DictLike end
+Base.merge(d::DictLike, others...) = d
+struct SwissLike{K, V} <: AbstractDict{K, V} end
+Base.iterate(::Union{Base.KeySet{<:Any, <:SwissLike}, Base.ValueIterator{<:SwissLike}}, state = 1) = nothing
+struct Token end
+Base.:(==)(::Tuple{DictLike, Token}, ::Tuple{DictLike, Token}) = true
+# As CategoricalArrays: a value equal to strings and characters, and arrays of it.
+struct ValueLike{T} end
+const Plain = Union{AbstractString, AbstractChar, Number}
+Base.isequal(::ValueLike, ::Plain) = false
+Base.isequal(::Plain, ::ValueLike) = false
+struct ArrayLike{T, N} <: AbstractArray{T, N} end
+Base.similar(::Vector, ::Type{ValueLike{T}}, dims::NTuple{N, Int} = (0,)) where {T, N} = ArrayLike{ValueLike{T}, N}()
+Base.similar(::Type{T}, dims::Dims{N}) where {N, U, T <: Array{ValueLike{U}}} = ArrayLike{eltype(T), N}()
+end
+"""
+
+const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
+    C = Enzyme.Compiler
+    for f in (C.enzyme!, C.compile_unhooked_impl, C.check_ir!, C.thunk_generator, C.handle_compiled)
+        print(precompiled_specializations(f), " ")
+    end
+    ours(mi) = mi.def isa Method && Base.moduleroot(mi.def.module) === Enzyme
+    refused = Set(invalidations[i - 1] for i in 2:length(invalidations) if invalidations[i] == "verify_methods" && ours(invalidations[i - 1]))
+    print(length(refused))
+    """
+
+@testset "packages with generic methods leave Enzyme's compiler precompiled" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymeGenericMethods.jl"), GENERIC_METHODS)
+        for packages in ("EnzymeGenericMethods, Enzyme", "Enzyme, EnzymeGenericMethods")
+            load = """
+            invalidations = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+            using $packages
+            ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+            """
+            ok, fields = run_child(load_path, load * COMPILER_AFTER_LOADING)
+            @test ok
+            @test length(fields) == 6
+            @test all(n -> parse(Int, n) > 0, fields[1:5])
+            @test parse(Int, fields[6]) == 0
+        end
+    end
+end
+
 const RETAINED = """
 module EnzymeRetained
 using Enzyme, LinearAlgebra

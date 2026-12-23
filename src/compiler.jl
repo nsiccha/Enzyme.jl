@@ -22,6 +22,7 @@ import Enzyme:
     enzyme_context,
     enzyme_world,
     enzyme_world_if_active,
+    instruction_backtrace,
     TypeTree,
     typetree,
     typetree_in_world,
@@ -1554,12 +1555,16 @@ end
 nothing is baked into the module before Enzyme is done with it. The relocation records say
 what each slot holds; [`link_julia_values!`](@ref) resolves them once the module is linked.
 GPUCompiler 1.x always resolves; [`make_slots_symbolic!`](@ref) undoes it.
+
+The call is dynamic. Other packages invalidate `emit_llvm` (DataStructures through `merge`,
+CategoricalArrays through `isequal`), and with a static call they would discard the native code
+of everything here that leads to it as well: most of Enzyme's compiler.
 """
 function emit_unresolved_llvm(@nospecialize(job::CompilerJob))
     @static if HAS_GPUCOMPILER_2
-        return GPUCompiler.emit_llvm(job; resolve_relocations = false)
+        return Base.inferencebarrier(GPUCompiler.emit_llvm)(job; resolve_relocations = false)::Tuple{LLVM.Module, Any}
     else
-        return GPUCompiler.emit_llvm(job)
+        return Base.inferencebarrier(GPUCompiler.emit_llvm)(job)::Tuple{LLVM.Module, Any}
     end
 end
 
@@ -2668,7 +2673,7 @@ function julia_sanitize(
 
         stringv = "Enzyme: Found nan while computing derivative of " * string(orig)
         if orig !== nothing && isa(orig, LLVM.Instruction)
-            bt = GPUCompiler.backtrace(orig)
+            bt = instruction_backtrace(orig)
             stringv *= sprint(Base.Fix2(Base.show_backtrace, bt))
         end
 
@@ -2797,7 +2802,7 @@ function julia_undef_value_for_type(
     end
     if isa(ty, LLVM.ArrayType)
         st = LLVM.Value(julia_undef_value_for_type(mod, ty.element_type.ref, forceZero))
-        val = ConstantArray(ty.element_type, [st for i in 1:ty.length])
+        val = ConstantArray(ty.element_type, LLVM.Constant[st for _ in 1:ty.length])
         # libEnzyme can hold this as the batched shadow of an allocation that a pass does
         # not use, while it compiles a custom rule.
         keep_constant_shadow(val)
@@ -3595,7 +3600,7 @@ function emit_inacterror(B::LLVM.API.LLVMBuilderRef, V::LLVM.API.LLVMValueRef, o
     fn = current_bb.parent
     mod = fn.parent
 
-    bt = GPUCompiler.backtrace(orig)
+    bt = instruction_backtrace(orig)
     bts = sprint(Base.Fix2(Base.show_backtrace, bt))
     fmt = globalstring_ptr!(B, "%s:\nBacktrace\n" * bts)
 
@@ -7327,7 +7332,7 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
         # A GEP with a dynamic index into the elements of a `Ptr{T}`, with trailing constant
         # indices that select the byte `inner` in the element. If the dynamic index does not
         # move by whole elements, the result is not legal.
-        legal, jTy, byref, inner = abs_typeof_variable_gep(base, enzyme_ctx, false, Set{LLVM.PHIInst}())
+        legal, jTy, byref, inner = abs_typeof_variable_gep(base, enzyme_ctx, false, Set{LLVM.Instruction}())
         if legal
             offset += inner
         end
@@ -9386,7 +9391,7 @@ const DumpLLVMCall = Ref(false)
             if !inline_abi
                 FT = LLVM.FunctionType(
                     returnRoots ? T_void : T_ret,
-                    [x.value_type for x in callparams],
+                    LLVM.LLVMType[x.value_type for x in callparams],
                 )
                 lfn = inttoptr!(builder, lfn, LLVM.PointerType(FT))
             else
@@ -9641,7 +9646,7 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     # The module string above keeps the rule declarations symbolic for nested
     # differentiation; the compiled module binds them to their addresses.
     restore_native_invokes!(mod)
-    return (mod, meta.edges, adjoint_name, primal_name, meta.TapeType, prepost, value_table, meta.by_threads, meta.const_read_plan, flatten_activity_deps(meta.activity_deps))
+    return (mod, meta.edges::Vector{Any}, adjoint_name, primal_name, meta.TapeType, prepost, value_table, meta.by_threads, meta.const_read_plan, flatten_activity_deps(meta.activity_deps))
 end
 
 const cache = Dict{UInt, CompileResult}()

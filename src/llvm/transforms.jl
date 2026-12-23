@@ -2290,7 +2290,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 println(io, " lhs_skipload", lhs_skipload)
                 println(io, " rhs_skipload", rhs_skipload)
             end
-            bt = GPUCompiler.backtrace(st.inst)
+            bt = instruction_backtrace(st.inst)
             mi, _ = Compiler.enzyme_custom_extract_mi(st.f, false) #=error=#
             world = enzyme_world_if_active()
             if mi !== nothing && world !== nothing
@@ -2312,7 +2312,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         println(io, " offset: ", string(offset))
         println(io, " hasload: ", string(hasload))
     end
-    bt = GPUCompiler.backtrace(st.inst)
+    bt = instruction_backtrace(st.inst)
     mi, _ = Compiler.enzyme_custom_extract_mi(st.f, false) #=error=#
     world = enzyme_world_if_active()
     if mi !== nothing && world !== nothing
@@ -3516,7 +3516,7 @@ function fix_decayaddr!(mod::LLVM.Module)
                 #    end
                 # end
                 if !isa(st, LLVM.CallInst)
-                    bt = GPUCompiler.backtrace(st)
+                    bt = instruction_backtrace(st)
                     msg = sprint() do io::IO
                         println(io, string(f))
                         println(io, inst)

@@ -1949,7 +1949,7 @@ end
             length = LLVM.mul!(B, len, elSize)
 
             if !found && !(eltype(arty) <: Base.IEEEFloat)
-                bt = GPUCompiler.backtrace(orig)
+                bt = instruction_backtrace(orig)
                 btstr = sprint() do io
                     print(io, "\nCaused by:")
                     Base.show_backtrace(io, bt)

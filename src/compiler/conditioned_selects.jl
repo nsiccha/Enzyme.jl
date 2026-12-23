@@ -84,9 +84,32 @@ end
 # through non-interposable definitions. An unknown leaf, including a parameter,
 # undef or poison, invalidates the proof. The work and aggregate paths are bounded
 # even for cyclic PHIs, recursive calls and very large functions.
+#
+# Paths hold `UInt32` indices, and their type says so. Comparing two paths of type `Tuple`
+# calls `==(::Tuple, ::Tuple)`, which a package that adds `==` for some tuple (DataStructures
+# does) invalidates, and with it every compiler function that reaches this pass.
+const SelectPath = Tuple{Vararg{UInt32}}
+
+# Whether two paths agree in their first `n` indices, and a path without its first `n`.
+# Slicing with a range allocates an array of unknown type through `similar`, which a package
+# that adds array types (CategoricalArrays) invalidates.
+function same_select_prefix(a::SelectPath, b::SelectPath, n::Int)
+    for i in 1:n
+        a[i] === b[i] || return false
+    end
+    return true
+end
+
+function drop_select_prefix(path::SelectPath, n::Int)::SelectPath
+    for _ in 1:n
+        path = Base.tail(path)
+    end
+    return path
+end
+
 function finite_select_values(@nospecialize(root::LLVM.Value))
-    todo = Tuple{LLVM.Value, Tuple}[(root, ())]
-    seen = Set{Tuple{LLVM.Value, Tuple}}()
+    todo = Tuple{LLVM.Value, SelectPath}[(root, ())]
+    seen = Set{Tuple{LLVM.Value, SelectPath}}()
     result = LLVM.ConstantInt[]
     budget = 256
     while !isempty(todo)
@@ -106,15 +129,15 @@ function finite_select_values(@nospecialize(root::LLVM.Value))
             push!(todo, (value.operands[2], path), (value.operands[3], path))
         elseif value isa LLVM.ExtractValueInst
             LLVM.API.LLVMGetNumIndices(value) <= 8 || return nothing
-            indices = Tuple(unsafe_wrap(Array, LLVM.API.LLVMGetIndices(value), Int(LLVM.API.LLVMGetNumIndices(value))))
+            indices = Tuple(unsafe_wrap(Array, LLVM.API.LLVMGetIndices(value), Int(LLVM.API.LLVMGetNumIndices(value))))::SelectPath
             push!(todo, (value.operands[1], (indices..., path...)))
         elseif value isa LLVM.InsertValueInst && !isempty(path)
             LLVM.API.LLVMGetNumIndices(value) <= 8 || return nothing
-            indices = Tuple(unsafe_wrap(Array, LLVM.API.LLVMGetIndices(value), Int(LLVM.API.LLVMGetNumIndices(value))))
-            common = min(length(indices), length(path))
-            if length(indices) <= length(path) && path[1:common] == indices
-                push!(todo, (value.operands[2], path[(length(indices) + 1):end]))
-            elseif path[1:common] != indices[1:common]
+            indices = Tuple(unsafe_wrap(Array, LLVM.API.LLVMGetIndices(value), Int(LLVM.API.LLVMGetNumIndices(value))))::SelectPath
+            same = same_select_prefix(path, indices, min(length(indices), length(path)))
+            if length(indices) <= length(path) && same
+                push!(todo, (value.operands[2], drop_select_prefix(path, length(indices))))
+            elseif !same
                 push!(todo, (value.operands[1], path))
             else
                 return nothing

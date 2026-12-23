@@ -717,6 +717,17 @@ function enzyme_sret_type(fn::LLVM.Function, idx::Int, value::String)::LLVM.LLVM
     return ety
 end
 
+"""
+    instruction_backtrace(inst)
+
+`GPUCompiler.backtrace(inst)`, called dynamically: the Julia frames the instruction comes from.
+DataStructures invalidates `backtrace` (through `iterate` on a `Set`), and with static calls it
+would discard the native code of the passes and rules here that report a location as well.
+"""
+function instruction_backtrace(@nospecialize(inst))::Vector{Base.StackTraces.StackFrame}
+    return Base.inferencebarrier(GPUCompiler.backtrace)(inst)::Vector{Base.StackTraces.StackFrame}
+end
+
 # returns the inner type of an sret/enzyme_sret/enzyme_sret_v
 function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruction} = nothing, throw_error = true)::Union{Nothing, LLVM.LLVMType}
 
@@ -806,7 +817,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
     ir = string(fn)
     bt = nothing
     if btval !== nothing
-        bt = GPUCompiler.backtrace(btval)
+        bt = instruction_backtrace(btval)
     end
     if mi !== nothing && world !== nothing
         throw(Compiler.EnzymeInternalError{Core.MethodInstance, UInt}(msg, ir, bt, mi, world))

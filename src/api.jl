@@ -413,8 +413,8 @@ EnzymeCloneFunctionWithoutReturnOrArgs(fn::LLVM.Function, keepret, args) = ccall
     args,
     length(args),
 )
-EnzymeGetShadowType(width, T) =
-    ccall((:EnzymeGetShadowType, libEnzyme), LLVMTypeRef, (UInt64, LLVMTypeRef), width, T)
+EnzymeGetShadowType(width, T::LLVM.LLVMType) =
+    ccall((:EnzymeGetShadowType, libEnzyme), LLVMTypeRef, (UInt64, LLVMTypeRef), width, T.ref::LLVMTypeRef)
 
 EnzymeGradientUtilsReplaceAWithB(gutils, a, b) = ccall(
     (:EnzymeGradientUtilsReplaceAWithB, libEnzyme),

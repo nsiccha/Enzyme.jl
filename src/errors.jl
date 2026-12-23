@@ -2397,13 +2397,13 @@ function julia_error(
                 dbgval === nothing && break
             end
             if dbgval !== nothing
-                bt = GPUCompiler.backtrace(dbgval)
+                bt = instruction_backtrace(dbgval)
             end
         end
         if isa(val, LLVM.ConstantExpr)
             for u in val.users
                 if isa(u, LLVM.Instruction)
-                    bt = GPUCompiler.backtrace(u)
+                    bt = instruction_backtrace(u)
                     break
                 end
             end
