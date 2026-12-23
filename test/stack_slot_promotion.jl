@@ -162,3 +162,109 @@ end
         end
     end
 end
+
+# Many separately allocated buffers handed over as one tuple, each array updated in its own
+# loop. The loop body takes one of two branches, so the reverse pass adds to an adjoint in
+# more than one block of the loop.
+branch_buffer(i) = i % 3 == 0 ? fill(0.1 * i, 3) : i % 3 == 1 ? Ref(0.1 * i) : fill(0.1 * i, 1, 3)
+
+@generated function branch_kernel(bufs::T, x::Vector{Float64}) where {T <: Tuple}
+    body = Expr(:block, :(acc = x[1]), :(total = 0.0))
+    for i in 1:fieldcount(T)
+        b = Symbol(:b, i)
+        push!(body.args, :($b = bufs[$i]))
+        if fieldtype(T, i) <: Base.RefValue
+            push!(body.args, :($b[] = $b[] * acc * x[2] + $(0.01 * i)), :(acc = sin($b[]) * 0.5 + acc * 0.5))
+        else
+            push!(
+                body.args, quote
+                    s = 0.0
+                    for j in eachindex($b)
+                        if isodd(j)
+                            s += sin($b[j])
+                        else
+                            s += cos($b[j]) * x[2]
+                        end
+                        $b[j] = $b[j] * acc + x[2] * $(0.01 * i)
+                    end
+                    acc = s * 0.25 + acc * 0.5
+                end
+            )
+        end
+        # Every buffer reaches the result directly, so no derivative is lost in rounding.
+        push!(body.args, :(total += acc))
+    end
+    push!(body.args, :(return total))
+    return body
+end
+
+first_value(b::Base.RefValue) = b[]
+first_value(b::Array) = b[1]
+add_to_first_value!(b::Base.RefValue, delta) = b[] += delta
+add_to_first_value!(b::Array, delta) = b[1] += delta
+
+# The value with `delta` added to the first entry of buffer `at`, on fresh buffers.
+function branch_value(x, n, at, delta)
+    bufs = ntuple(branch_buffer, n)
+    add_to_first_value!(bufs[at], delta)
+    return branch_kernel(bufs, x)
+end
+
+function largest_reverse_function(m::LLVM.Module)
+    best = nothing
+    for f in LLVM.functions(m)
+        startswith(LLVM.name(f), "diffe") || continue
+        (best === nothing || length(LLVM.blocks(f)) > length(LLVM.blocks(best))) && (best = f)
+    end
+    return best
+end
+
+@testset "A Reverse gradient large enough for the promotion" begin
+    # Enough buffers that the derivative holds more than 2,048 adjoints.
+    n = 240
+    h = 1.0e-6
+    x = [0.3, 0.7]
+    bufs = ntuple(branch_buffer, n)
+    dbufs = map(Enzyme.make_zero, bufs)
+    dx = zero(x)
+    branch_kernel(ntuple(branch_buffer, n), x)
+    # Keep the module as libEnzyme leaves it, to see below that this derivative is one
+    # the promotion applies to.
+    dump = tempname()
+    Enzyme.Compiler.DumpPostEnzyme[] = true
+    result = try
+        open(dump, "w") do io
+            redirect_stderr(io) do
+                autodiff(ReverseWithPrimal, branch_kernel, Active, Duplicated(bufs, dbufs), Duplicated(x, dx))
+            end
+        end
+    finally
+        Enzyme.Compiler.DumpPostEnzyme[] = false
+    end
+    @test result[2] == branch_value(x, n, 1, 0.0)
+    for k in eachindex(x)
+        step = zero(x)
+        step[k] = h
+        @test dx[k] ≈ (branch_value(x + step, n, 1, 0.0) - branch_value(x - step, n, 1, 0.0)) / 2h rtol = 1.0e-6
+    end
+    # One buffer of each type, early and late in the tuple.
+    for at in (1, 2, 3, n - 2, n - 1, n)
+        expected = (branch_value(x, n, at, h) - branch_value(x, n, at, -h)) / 2h
+        @test first_value(dbufs[at]) ≈ expected rtol = 1.0e-6
+    end
+    LLVM.Context() do ctx
+        LLVM.@dispose m = parse(LLVM.Module, read(dump, String)) begin
+            f = largest_reverse_function(m)
+            @test f !== nothing
+            @test Enzyme.Compiler.large_reverse_function(f)
+            # As in the compiler: simplify, place the zeros, then promote.
+            LLVM.run!(LLVM.InstCombinePass(), m)
+            Enzyme.Compiler.sink_adjoint_initializers!(f)
+            before = slot_count(f)
+            @test promote_stack_slots!(f)
+            @test slot_count(f) < before
+            LLVM.verify(f)
+        end
+    end
+    rm(dump; force = true)
+end
