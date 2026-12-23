@@ -35,6 +35,10 @@ what lies below that block belongs to the object. The shadow of a copy refers to
 arrays of its own (`zero_copied_references!`, `src/rules/llvmrules.jl`), so the derivative
 of a value stored through one copy is only lost if it is read some other way. `copy` is 0
 for the object itself and `ANY_COPY` for one of several copies.
+
+The object itself gets such a shadow, too, where a function puts it into memory beside active
+data: a zero-filled one for that memory alone. `copy` then says which memory it was reached
+through (`beside_active`), and `own` is -1, as every block belongs to the object.
 """
 struct StoragePath
     fields::Vector{Int}
@@ -205,8 +209,9 @@ the other stores that a read may see are `late`.
 
 `headers` says to follow the object also into other headers around its memory, as `vec` and
 `reshape` make them: the array the runtime returns on Julia 1.10, and an object that holds
-nothing else (`follows_holder`). `direct` walks do. Any other walk that meets such a header
-and does not follow it notes that in `met_header`, and counts it as a read. `one_slot` are
+nothing else (`follows_holder`). `direct` walks do. Any other walk with `headers` also follows
+it into an object that holds active data (`beside_active`). One that meets such a header or
+object and does not follow it notes that in `met_header`, and counts it as a read. `one_slot` are
 the calls into a body in the walked function itself that get the object through one pointer
 in memory and no other way, so that whatever they do with it goes through one shadow.
 """
@@ -280,6 +285,11 @@ function copied_block(summaries::StorageSummaries, inst::LLVM.Instruction, path:
     return StoragePath(path.fields, path.offset, path.deep, copy, path.deep ? 0 : length(path.fields))
 end
 
+# `path`, a place in the object itself, as reached through the memory beside active data that
+# `store` puts it into.
+beside_active(summaries::StorageSummaries, store::LLVM.Instruction, path::StoragePath)::StoragePath =
+    StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, store), -1)
+
 # The block of memory a pointer at `path` points into, at any offset.
 whole_block(path::StoragePath)::StoragePath = StoragePath(path, path.fields, ANY_OFFSET, path.deep)
 
@@ -299,21 +309,17 @@ function record_access!(accesses::StorageAccesses, path::StoragePath, inst::LLVM
         return nothing
     end
     push!(found, (path, inst))
-    length(found) > MAX_STORAGE_PLACES || return nothing
-    anywhere = StoragePath(Int[], ANY_OFFSET, true)
-    if !accesses.per_block
-        first_inst = found[1][2]
-        empty!(found)
-        push!(found, (anywhere, first_inst))
-    elseif !same_path(path, anywhere)
-        all = copy(found)
-        empty!(found)
-        for (_, other) in all
-            record_access!(accesses, anywhere, other)
-        end
+    (length(found) > MAX_STORAGE_PLACES && !same_path(path, anywhere(path))) || return nothing
+    all = copy(found)
+    empty!(found)
+    for (known, other) in all
+        record_access!(accesses, anywhere(known), other)
     end
     return nothing
 end
+
+# Any place in the object, reached through the same copy as `path`.
+anywhere(path::StoragePath)::StoragePath = StoragePath(Int[], ANY_OFFSET, true, path.copy, 0)
 
 # Record that `inst` gives a pointer to `path` to code the walk does not follow.
 function record_lost!(use::StorageUse, path::StoragePath, inst::LLVM.Instruction)::Nothing
@@ -464,7 +470,8 @@ with the byte offset of one such pointer and where it points.
 - With `summaries.headers`, an object that `fn` allocates and that holds nothing else but
   numbers without a derivative is followed in the same way (`follows_holder`), also by the
   caller if `fn` returns it (`returned_held`). With `summaries.direct`, that goes for a stack
-  slot too.
+  slot too. In any other walk it goes for an object that holds active data as well, where the
+  object has a shadow of its own (`beside_active`).
 - In a summary (`summary`), a pointer stored into memory that a parameter points
   to is recorded in `outputs`, and one stored into memory that `fn` returns in
   `returned_held`, for the caller to follow (`hold_pointer!`, `apply_callee_use!`).
@@ -520,6 +527,8 @@ function storage_use(
     # Pointers into the object that go into memory of `fn`, when `summaries.direct` or
     # reached through a copy.
     held_pointers = Tuple{StoragePath, LLVM.Instruction}[]
+    # The objects among that memory that hold active data too, unless `summaries.direct`.
+    mixed = Set{LLVM.Value}()
     # Loads of data from the object, when `summaries.direct`.
     data_loads = LLVM.LoadInst[]
     # Memory holding pointers into the object, at a byte offset each
@@ -643,16 +652,24 @@ function storage_use(
         end
         for (path, store) in held_pointers
             base, at = constant_field_pointer(store.operands[2])
-            # No zero-filled copy, whose check would decide, is made of what a copy refers to.
-            (path.copy != 0 || follows_holder(base, paths, gutils, summaries, summary)) && hold!(slots, base, at, path)
+            if path.copy == 0 && base in mixed
+                hold!(slots, base, at, beside_active(summaries, store, path))
+            elseif path.copy != 0 || follows_holder(base, paths, gutils, summaries, summary)
+                # No zero-filled copy, whose check would decide, is made of what a copy refers to.
+                hold!(slots, base, at, path)
+            end
         end
         follow_slots!(use, slots, calls, paths, todo, fn, gutils, summaries, dead, summary)
-        isempty(todo) && break
-    end
-    if !summaries.direct
-        for (path, store) in held_pointers
-            haskey(slots, first(constant_field_pointer(store.operands[2]))) || push!(stored_pointers, (path, store))
+        isempty(todo) || continue
+        # Every pointer is known, but for those in objects that hold active data too.
+        settled = true
+        for (path, store) in (summaries.direct ? () : held_pointers)
+            base, _ = constant_field_pointer(store.operands[2])
+            (path.copy != 0 || base in mixed || follows_holder(base, paths, gutils, summaries, summary)) && continue
+            push!(mixed, base)
+            settled = false
         end
+        settled && break
     end
     relocating = Set{LLVM.Instruction}()
     for (at, move) in moves
@@ -862,15 +879,15 @@ end
 # `base` holds active data too, it has a shadow, and so does the object in there: what is
 # written and read through `base` keeps its derivative. A summary has no activity analysis
 # and asks whether `base` may hold anything but the object and numbers that carry no
-# derivative. So does any walk of an object that has a shadow, a zero-filled copy: the
-# activity of `base` says nothing about it. For an object without one
-# (`StorageSummaries.direct`), all of them are followed before there is an activity analysis
-# (`mark_constant_storage!`).
+# derivative. For an object without a shadow (`StorageSummaries.direct`), all of them are
+# followed before there is an activity analysis (`mark_constant_storage!`). Any other walk
+# follows the rest as memory where the object has a shadow of its own (`beside_active`).
 function follows_holder(
         @nospecialize(base::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
         gutils::Union{Nothing, GradientUtils}, summaries::StorageSummaries, summary::Bool,
     )::Bool
-    summaries.direct || return holds_only_object(base, paths)
+    summaries.direct || return holds_only_object(base, paths) ||
+        (gutils !== nothing && is_constant_value(gutils, base))
     gutils === nothing || return is_constant_value(gutils, base)
     return !summary || holds_only_object(base, paths)
 end
@@ -1836,6 +1853,7 @@ function caller_read(
             ]
         end
         use = storage_use(storage_roots(operand), caller, nothing, summaries)
+        passed = stores_seen_by_caller(passed, call, position, offset, summaries)
         after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
         for (written, store) in passed, (read_at, read) in use.loads
             may_overlap(written, read_at) || continue
@@ -1849,6 +1867,40 @@ function caller_read(
         found === nothing || return found
     end
     return nothing
+end
+
+# `stores`, what the function that `call` calls stores into the object `offset` bytes before
+# its parameter number `position`, with the copies as the caller sees them. The function may
+# return the memory it stored through, and what the caller reads there is not lost. A
+# preprocessed copy of the function numbers its copies anew, so those are looked up in the
+# function that `call` names.
+function stores_seen_by_caller(
+        stores::Vector{Tuple{StoragePath, LLVM.Instruction}}, call::LLVM.CallInst,
+        position::Int, offset::Int, summaries::StorageSummaries,
+    )::Vector{Tuple{StoragePath, LLVM.Instruction}}
+    seen = Tuple{StoragePath, LLVM.Instruction}[]
+    through_copy = nothing
+    for (written, store) in stores
+        written.copy == 0 ? push!(seen, (written, store)) : (through_copy = store)
+    end
+    through_copy === nothing && return seen
+    known = length(seen)
+    called = call.called_operand
+    if differentiates_body(called) && position <= length(called.parameters)
+        inner = callee_storage_use(
+            called, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
+        )
+        for (rel, _) in (inner === nothing ? () : inner.stores)
+            rel.copy == 0 && continue
+            at = extend_path(StoragePath(Int[], offset, false), path_in_caller(summaries, call, rel, Int[]))
+            push!(seen, (at, through_copy))
+        end
+    end
+    length(seen) == known || return seen
+    for (written, store) in stores
+        written.copy == 0 || push!(seen, (StoragePath(written.fields, written.offset, written.deep, ANY_COPY, written.own), store))
+    end
+    return seen
 end
 
 """
@@ -1865,10 +1917,10 @@ of `fn`, the read may go another way from that parameter: `fn` hands it to a
 function that fetches the object again, or a function that calls `fn` does
 (`caller_read`). There only a read that is certain counts.
 
-A program that stores through another header of the array, as `vec` makes one, loses the
-derivative only if the read does not go through the same shadow, and has a right one
-otherwise. So such headers are followed in a second walk, which counts a read only where it
-may miss the store (`reads_past`). With `own_shadow` false the object is its own shadow, and
+A program that stores through another header of the array, as `vec` makes one, or through an
+object that also holds active data loses the derivative only if the read does not go through
+the same shadow, and has a right one otherwise. So these are followed in a second walk, which
+counts a read only where it may miss the store (`reads_past`, `beside_active`). With `own_shadow` false the object is its own shadow, and
 every read after the store misses it.
 """
 function constant_storage_misuse(
