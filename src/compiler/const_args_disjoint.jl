@@ -326,18 +326,19 @@ function overlaps(sorted::Vector{Tuple{UInt, UInt}}, start::UInt, stop::UInt)
 end
 
 # Whether a value of type `T` may hold a reference, a raw pointer, or a primitive value that is
-# not a number (such as a device pointer).
-@generated function holds_refs(::Type{T}) where {T}
+# not a number (such as a device pointer). `holds_refs` is the same, known when compiling.
+function type_holds_refs(@nospecialize(T))::Bool
     T <: Ptr && return true
     if isprimitivetype(T)
         return !(T <: Union{Number, Char, Enum})
     end
     isbitstype(T) || return true
     for i in 1:fieldcount(T)
-        holds_refs(fieldtype(T, i)) && return true
+        type_holds_refs(fieldtype(T, i)) && return true
     end
     return false
 end
+@generated holds_refs(::Type{T}) where {T} = type_holds_refs(T)
 
 # Whether a value of type `T` may hold memory. Defined before the generator of
 # `const_args_disjoint_candidate`, which calls it: a generator runs in the world of its own
@@ -923,8 +924,89 @@ mutable struct DisjointTrial
     @atomic answer::Union{Nothing, Bool}
 end
 
-@noinline function first_disjoint_trial!(trial::DisjointTrial, f, args)
-    answer = walk_args_disjointness(f, args, DISJOINT_CHECK_MAX_VISITS, Val(true)) != WALK_TOO_LARGE
+# This runs once for the argument types of a call. The walk above is compiled for each type it
+# reaches: seconds for the caches of a non-allocating kernel, for a walk of microseconds. So one
+# function, compiled with Enzyme, reads the types of the values as it goes. It visits what
+# `walk!` visits, in the same order, and looks at no address: with nothing to compare against,
+# only the number of visits matters. Elements are read by functions of the runtime, as
+# `getindex` would be compiled for each type.
+@static if VERSION >= v"1.11"
+    const new_memoryref = isdefined(Core, :memoryrefnew) ? Core.memoryrefnew : Core.memoryref
+    const ElementMemory = Memory
+    element_type(@nospecialize(x)) = typeof(x).parameters[2]
+    element_count(@nospecialize(x)) = getfield(x, :length)::Int
+    element_ref(@nospecialize(x), i::Int) = new_memoryref(new_memoryref(x), i, false)
+    has_element(@nospecialize(x), i::Int) = Core.memoryref_isassigned(element_ref(x, i), :not_atomic, false)::Bool
+    get_element(@nospecialize(x), i::Int) = Core.memoryrefget(element_ref(x, i), :not_atomic, false)
+else
+    const ElementMemory = Array
+    element_type(@nospecialize(x)) = typeof(x).parameters[1]
+    element_count(@nospecialize(x)) = Base.arraylen(x)
+    has_element(@nospecialize(x), i::Int) = ccall(:jl_array_isassigned, Cint, (Any, Csize_t), x, i - 1) != 0
+    get_element(@nospecialize(x), i::Int) = ccall(:jl_arrayref, Any, (Any, Csize_t), x, i - 1)
+end
+
+function count_visits!(w::DisjointWalk, @nospecialize(x))::Nothing
+    w.unknown && return nothing
+    x isa Union{Symbol, String, Module, Type, Method, Core.MethodInstance, Core.MethodTable, Core.TypeName, Core.CodeInfo, Core.SimpleVector} && return nothing
+    T = typeof(x)
+    if x isa Ptr
+        ccall(:jl_unbox_voidpointer, Ptr{Cvoid}, (Any,), x) == C_NULL || (w.unknown = true)
+    elseif x isa Task
+        w.unknown = true
+    elseif isprimitivetype(T)
+        type_holds_refs(T) && (w.unknown = true)
+    elseif x isa ElementMemory
+        refs = type_holds_refs(element_type(x))
+        refs && seen!(w, x) && return nothing
+        visit!(w) && refs && count_parts!(w, x)
+    elseif x isa Array
+        type_holds_refs(T.parameters[1]) && seen!(w, x) && return nothing
+        count_visits!(w, getfield(getfield(x, :ref), :mem))
+    elseif type_holds_refs(T) || ismutabletype(T)
+        ismutabletype(T) && seen!(w, x) && return nothing
+        visit!(w) && count_parts!(w, x)
+    end
+    return nothing
+end
+
+# The elements of an array or the fields of another value.
+function count_parts!(w::DisjointWalk, @nospecialize(x))::Nothing
+    w.depth += 1
+    if w.depth > DISJOINT_WALK_MAX_DEPTH
+        w.unknown = true
+        w.oversize = true
+    elseif x isa ElementMemory
+        for i in 1:element_count(x)
+            has_element(x, i) && count_visits!(w, get_element(x, i))
+            w.unknown && break
+        end
+    else
+        for i in 1:Core.nfields(x)
+            FT = fieldtype(typeof(x), i)
+            (type_holds_refs(FT) || ismutabletype(FT) || !isconcretetype(FT)) || continue
+            isdefined(x, i) && count_visits!(w, getfield(x, i))
+        end
+    end
+    w.depth -= 1
+    return nothing
+end
+
+function others_within_budget(@nospecialize(f), @nospecialize(args))::Bool
+    walks = disjoint_walks()
+    w = reset!(walks.others, nothing, DISJOINT_CHECK_MAX_VISITS)
+    walks.busy = true
+    f isa Const || count_visits!(w, getfield(f, :val))
+    for i in 1:Core.nfields(args)
+        a = getfield(args, i)
+        a isa Const || count_visits!(w, getfield(a, :val))
+    end
+    walks.busy = false
+    return walk_answer(w) != WALK_TOO_LARGE
+end
+
+Base.@nospecializeinfer @noinline function first_disjoint_trial!(trial::DisjointTrial, @nospecialize(f), @nospecialize(args))
+    answer = others_within_budget(f, args)
     previous = @atomicreplace :acquire_release :acquire trial.answer nothing => answer
     return previous.success ? answer : previous.old::Bool
 end

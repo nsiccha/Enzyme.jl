@@ -481,3 +481,39 @@ end
     @test inline_gradient!(f, alias) == 3.0
     @test c.y[1] == -6.5
 end
+
+# The check of the arguments that are not `Const`, before the derivative is compiled, runs once.
+mutable struct OnceBox
+    x::Any
+    y::Vector{Float64}
+    OnceBox() = new()
+    OnceBox(x) = new(x, [1.0])
+end
+struct OnceRows{T}
+    rows::Vector{T}
+end
+
+@testset "The check made once reads types at run time" begin
+    shared = [1.0]
+    values = Any[
+        1.0, :a, "a", nothing, [1.0], [[1.0], [2.0]], Any[1, "a", [1.0]], Ref(1), Ref{Any}([1.0]), (1, [1.0]), (; a = Ref(1)),
+        OnceBox(), OnceBox(OnceBox([2.0])), Dict(:a => [1.0]), Vector{Vector{Float64}}(undef, 3), reshape(Any[Ref(i) for i in 1:24], 2, 3, 4),
+        Union{Nothing, Vector{Float64}}[nothing, [1.0]], [missing, 1], [(1, C_NULL)], [C_NULL, Ptr{Cvoid}(8)], C_NULL, Ptr{Cvoid}(8),
+        view([Ref(1)], 1:1), big(1.0), Task(() -> 1), [shared, shared], 1:3, x -> x, OnceRows([Ref(1.0), Ref(2.0)]),
+    ]
+    push!(values, foldl((x, _) -> Ref{Any}(x), 1:(IC.DISJOINT_WALK_MAX_DEPTH + 1); init = 1))
+    VERSION >= v"1.11" && append!(values, Any[Memory{Float64}(undef, 2), Memory{Any}(undef, 2), Vector{Any}(undef, 2).ref, resize!([[1.0], [2.0]], 1)])
+    for x in values, budget in (1, 3, IC.DISJOINT_CHECK_MAX_VISITS)
+        a, b = IC.reset!(IC.DisjointWalk(), nothing, budget), IC.reset!(IC.DisjointWalk(), nothing, budget)
+        IC.walk!(a, x)
+        IC.count_visits!(b, x)
+        @test (a.unknown, a.oversize, a.visits, a.depth) == (b.unknown, b.oversize, b.visits, b.depth)
+    end
+    f = Const(sum)
+    rows = OnceRows([Ref{Any}(1.0) for _ in 1:IC.DISJOINT_CHECK_MAX_VISITS])
+    few = OnceRows([Ref{Any}(1.0)])
+    @test !IC.first_disjoint_trial!(IC.DisjointTrial(nothing), f, (Duplicated(rows, rows), Const([1.0])))
+    @test IC.first_disjoint_trial!(IC.DisjointTrial(nothing), f, (Duplicated(few, few), Const(rows)))
+    reached = [mi.specTypes.parameters[3] for m in methods(IC.walk_value!) for mi in Base.specializations(m) if mi isa Core.MethodInstance]
+    @test !(typeof(rows) in reached)
+end

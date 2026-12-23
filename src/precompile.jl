@@ -60,6 +60,12 @@ end
     precompile(Compiler.lazy_compilation, (Compiler.CompilerJob, Compiler.RetainedDerivatives))
 end
 
+# The check of a call's other arguments before its derivative is compiled, once for their types
+# (`try_disjoint_derivative`). The same code serves all types.
+@setup_workload begin
+    precompile(Compiler.first_disjoint_trial!, (Compiler.DisjointTrial, Any, Any))
+end
+
 # Enzyme makes C entry points for these as it loads (`JIT.__init__`), which would compile them
 # then. The workload takes no derivative that uses a pool.
 @setup_workload begin
