@@ -1,0 +1,105 @@
+using Enzyme, LinearAlgebra, Test
+
+# An array in a `Const` tuple or callable object that the function uses as temporary storage
+# for differentiated values. Reverse and Forward returned a derivative without the part that
+# went through the array. An array passed on its own raises (`const_argument_storage.jl`).
+
+const AggregateStorageError = Enzyme.Compiler.EnzymeRuntimeActivityError
+
+@noinline cgs_fill!(a, x) = (
+    for i in eachindex(x)
+        a[i] = 3 * x[i]
+    end; nothing
+)
+@noinline cgs_sum(a) = sum(abs2, a)
+@noinline cgs_fill_sum!(a, x) = (cgs_fill!(a, x); cgs_sum(a))
+@noinline cgs_inner!(t, x) = (cgs_fill!(t[1], x); cgs_sum(t[1]))
+
+# Written and read: here, by helpers, inside one helper, through `vec`, `mul!` and a broadcast.
+cgs_here(t, x) = (a = t[1]; a[1] = x[1]^2; a[2] = x[2]; sum(abs2, a))
+cgs_helpers(t, x) = (cgs_fill!(t[1], x); cgs_sum(t[1]))
+cgs_inside(t, x) = cgs_fill_sum!(t[1], x)
+cgs_passed(t, x) = 2 * cgs_inner!(t, x)
+cgs_vec(t, x) = (cgs_fill!(vec(t[1]), x); cgs_sum(t[1]))
+cgs_broadcast(t, x) = (t[1] .= x .^ 2; cgs_sum(t[1]))
+cgs_mul(t, x) = (mul!(t[1], t[2], x); cgs_sum(t[1]))
+
+# Right as they are: only read, only written, constant numbers written, written after the
+# last read, written on a path not taken, or another buffer used instead.
+cgs_read(t, x) = cgs_sum(t[1]) * x[1]
+cgs_write(t, x) = (cgs_fill!(t[1], x); sum(abs2, x))
+cgs_constant(t, x) = (fill!(t[1], 2.0); cgs_sum(t[1]) * x[1])
+cgs_after(t, x) = (s = cgs_sum(t[1]) * x[1]; cgs_fill!(t[1], x); s)
+@noinline cgs_rare!(a, x) = (abs(x[1]) > 1.0e300 && (a[1] = x[1]); sum(a))
+cgs_not_taken(t, x) = cgs_rare!(t[1], x) * x[1] + cgs_rare!(t[1], x) * x[2]
+function cgs_other(t, x)
+    a = length(t[1]) == length(x) + 1 ? t[1] : similar(x)
+    cgs_fill!(a, x)
+    return cgs_sum(a)
+end
+
+struct AggregateHolder{F, T}
+    f::F
+    t::T
+end
+(h::AggregateHolder)(x) = h.f(h.t, x)
+
+const CGS_X = [0.3, 0.7]
+cgs_data() = ([1.0, 2.0], [1.0 2.0; 3.0 4.0], 1)
+
+function cgs_difference(f, x)
+    g = zero(x)
+    for i in eachindex(x)
+        up, down = copy(x), copy(x)
+        up[i] += 1.0e-6
+        down[i] -= 1.0e-6
+        g[i] = (f(cgs_data(), up) - f(cgs_data(), down)) / 2.0e-6
+    end
+    return g
+end
+cgs_direction(i) = Float64[j == i for j in eachindex(CGS_X)]
+cgs_reverse(f, t) = (dx = zero(CGS_X); autodiff(Reverse, f, Active, Const(t), Duplicated(copy(CGS_X), dx)); dx)
+cgs_forward(f, t) = [only(autodiff(Forward, f, Const(t), Duplicated(copy(CGS_X), cgs_direction(i)))) for i in 1:2]
+function cgs_batched(f, t)
+    dx = (zero(CGS_X), zero(CGS_X))
+    autodiff(Reverse, f, Active, Const(t), BatchDuplicated(copy(CGS_X), dx))
+    @test dx[1] == dx[2]
+    return dx[1]
+end
+function cgs_held_reverse(f, t)
+    dx = zero(CGS_X)
+    autodiff(Reverse, Const(AggregateHolder(f, t)), Active, Duplicated(copy(CGS_X), dx))
+    return dx
+end
+cgs_held_forward(f, t) =
+    [only(autodiff(Forward, Const(AggregateHolder(f, t)), Duplicated(copy(CGS_X), cgs_direction(i)))) for i in 1:2]
+const CGS_MODES = (cgs_reverse, cgs_forward, cgs_batched, cgs_held_reverse, cgs_held_forward)
+
+@testset "Temporary storage in a Const tuple or object: $f, $mode" for f in (
+            cgs_here, cgs_helpers, cgs_inside, cgs_passed, cgs_vec, cgs_broadcast, cgs_mul,
+        ), mode in CGS_MODES
+    @test_throws AggregateStorageError mode(f, cgs_data())
+end
+
+@testset "Other uses of an array in a Const tuple or object: $f, $mode" for f in (
+            cgs_read, cgs_write, cgs_constant, cgs_after, cgs_not_taken, cgs_other,
+        ), mode in CGS_MODES
+    @test mode(f, cgs_data()) ≈ cgs_difference(f, CGS_X) rtol = 1.0e-6
+end
+
+@testset "The error comes before the write, and Duplicated gives the derivative" begin
+    t = cgs_data()
+    err = try
+        cgs_reverse(cgs_helpers, t)
+        nothing
+    catch e
+        e
+    end
+    @test err isa AggregateStorageError
+    @test t[1] == [1.0, 2.0]
+    @test occursin("temporary storage", sprint(showerror, err))
+    dx = zero(CGS_X)
+    dt = Enzyme.make_zero(t)
+    autodiff(Reverse, cgs_helpers, Active, Duplicated(t, dt), Duplicated(copy(CGS_X), dx))
+    @test dx ≈ cgs_difference(cgs_helpers, CGS_X) rtol = 1.0e-6
+end

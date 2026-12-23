@@ -159,6 +159,11 @@ shares the elements, each with its byte offset there and where it points.
 The last two are for `StorageSummaries.direct`. `lost` are the `reads` through a pointer the
 walk loses, which may happen at any later time. `misused` has a store and a read that may
 see what it stored, if there are any (`find_misuse!`).
+
+The next two are for `StorageSummaries.copies_only`. `writers` are the stores that can only go
+into the object itself, not into another one or a copy (`add_writers!`): each with 0, or with
+the position of the parameter through which the body it calls stores. `late` are the stores
+that a read may see without a copy, each with whether the read is outside the call.
 """
 struct StorageUse
     stores::StorageAccesses
@@ -169,12 +174,15 @@ struct StorageUse
     returned_held::Vector{Tuple{Int, StoragePath}}
     lost::StorageAccesses
     misused::Vector{Tuple{LLVM.Instruction, LLVM.Instruction}}
+    writers::Vector{Tuple{LLVM.Instruction, Int}}
+    late::Vector{Tuple{LLVM.Instruction, Bool}}
 end
 
 StorageUse(direct::Bool = false) = StorageUse(
     StorageAccesses(direct, false), StorageAccesses(direct, true), StorageAccesses(direct, true),
     nothing, Tuple{Int, Int, StoragePath, LLVM.Instruction}[], Tuple{Int, StoragePath}[],
     StorageAccesses(false, false), Tuple{LLVM.Instruction, LLVM.Instruction}[],
+    Tuple{LLVM.Instruction, Int}[], Tuple{LLVM.Instruction, Bool}[],
 )
 
 """
@@ -191,7 +199,8 @@ does: there the object gets a zero-filled copy as its shadow, and the check of t
 decides. Such an object loses a derivative only if a read may see what a store left
 (`find_misuse!`), so this walk also keeps the order of the accesses. `recursive` are the
 functions met again while they were summarized, and `copies` numbers the copies (`copy_tag`).
-With `copies_only`, only what goes through a copy of a block of the object counts as lost.
+With `copies_only`, only what goes through a copy of a block of the object is `misused`, and
+the other stores that a read may see are `late`.
 """
 struct StorageSummaries
     known::Dict{
@@ -656,9 +665,11 @@ function storage_use(
             record_access!(use.loads, at, load)
         end
         find_misuse!(use, summary && fn in summaries.recursive, summaries)
+        summaries.copies_only && add_writers!(use, paths)
     end
     return StorageUse(
         use.stores, use.reads, use.loads, returned, use.outputs, use.returned_held, use.lost, use.misused,
+        use.writers, use.late,
     )
 end
 
@@ -714,18 +725,89 @@ data the caller passed, which is constant. With `any_order` nothing is known of 
 function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummaries)::Nothing
     isempty(use.misused) || return nothing
     for (written, store) in use.stores, (read_at, read) in use.lost
-        may_miss(summaries, written, read_at) || continue
+        may_overlap(written, read_at) || continue
+        may_miss(summaries, written, read_at) || (add_late!(use, store, true); continue)
         push!(use.misused, (store, read))
         return nothing
     end
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     for (written, store) in use.stores, (read_at, read) in use.reads
-        may_miss(summaries, written, read_at) || continue
+        may_overlap(written, read_at) || continue
         (any_order || may_follow(read, store, after)) || continue
+        may_miss(summaries, written, read_at) || (add_late!(use, store, true); continue)
         push!(use.misused, (store, read))
         return nothing
     end
     return nothing
+end
+
+function add_late!(use::StorageUse, store::LLVM.Instruction, outside::Bool)::Nothing
+    for (i, (known, was_outside)) in enumerate(use.late)
+        known == store || continue
+        use.late[i] = (store, outside || was_outside)
+        return nothing
+    end
+    push!(use.late, (store, outside))
+    return nothing
+end
+
+# Whether libEnzyme differentiates the body of `fn`: it has one, and no rule.
+differentiates_body(@nospecialize(fn::LLVM.Value))::Bool =
+    isa(fn, LLVM.Function) && !isempty(fn.blocks) && !haskey(fn.function_attributes, "enzyme_math")
+
+# Fill `use.writers`.
+function add_writers!(use::StorageUse, paths::Dict{LLVM.Value, StoragePath})::Nothing
+    for (written, store) in use.stores
+        written.copy == 0 || continue
+        in_body = isa(store, LLVM.CallInst) && differentiates_body(store.called_operand)
+        ops = isa(store, LLVM.CallInst) ? collect(store.arguments) : LLVM.Value[store.operands[2]]
+        certain = false
+        for (i, op) in enumerate(ops)
+            path = get(paths, op, nothing)
+            (path !== nothing && path.copy == 0) || continue
+            certain = only_in_object(op, paths, Set{LLVM.Value}())
+            if in_body
+                writer = (store, i)
+                certain && i <= length(store.called_operand.parameters) && !(writer in use.writers) &&
+                    push!(use.writers, writer)
+            elseif !certain
+                break
+            end
+        end
+        (certain && !in_body && !((store, 0) in use.writers)) && push!(use.writers, (store, 0))
+    end
+    return nothing
+end
+
+# Whether `val`, which may point into the object, cannot point anywhere else: a phi or a
+# select can also give another buffer. The check of mixed activity sees which one it is when
+# the derivative runs.
+function only_in_object(
+        @nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath}, seen::Set{LLVM.Value},
+    )::Bool
+    val in seen && return true
+    push!(seen, val)
+    (isa(val, LLVM.PointerNull) || isa(val, LLVM.UndefValue)) && return true
+    haskey(paths, val) || return false
+    if isa(val, LLVM.PHIInst)
+        for (incoming, _) in val.incoming
+            only_in_object(incoming, paths, seen) || return false
+        end
+        return true
+    elseif isa(val, LLVM.SelectInst)
+        return only_in_object(val.operands[2], paths, seen) && only_in_object(val.operands[3], paths, seen)
+    elseif isa(val, LLVM.CallInst)
+        isa(val.called_operand, LLVM.Function) && isempty(val.called_operand.blocks) || return false
+        for op in val.arguments
+            isa(op.value_type, LLVM.PointerType) && (only_in_object(op, paths, seen) || return false)
+        end
+        return true
+    elseif isa(val, LLVM.LoadInst) || isa(val, LLVM.GetElementPtrInst) || isa(val, LLVM.BitCastInst) ||
+            isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.ExtractValueInst) || isa(val, LLVM.FreezeInst)
+        return only_in_object(val.operands[1], paths, seen)
+    end
+    # An argument, or the stack slot such an argument was put into.
+    return isa(val, LLVM.Argument) || is_stack_slot(val)
 end
 
 # Whether `later` may run after `earlier` in the same call of their function. `after` keeps
@@ -1063,6 +1145,7 @@ function body_call_use!(
             push!(inners, (inner, path))
         end
         summaries.direct && active && misused_together(inners, summaries) && push!(use.misused, (call, call))
+        summaries.copies_only && active && late_together(inners) && add_late!(use, call, true)
         return changed
     end
     inner = callee_storage_use(called, direct, held, summaries)
@@ -1101,11 +1184,29 @@ function misused_together(inners::Vector{Tuple{StorageUse, StoragePath}}, summar
     return false
 end
 
+# The same for what goes through no copy, with `StorageSummaries.copies_only`.
+function late_together(inners::Vector{Tuple{StorageUse, StoragePath}})::Bool
+    for (i, (writer, to)) in enumerate(inners), (j, (reader, from)) in enumerate(inners)
+        i == j && continue
+        for (written, _) in writer.stores, (read_at, _) in reader.reads
+            may_overlap(extend_path(to, written), extend_path(from, read_at)) && return true
+        end
+    end
+    return false
+end
+
+# How `CONSTANT_STORAGE_CHECK` checks its argument: for any use as temporary storage, for one
+# that goes through a copy, or for the store that comes next (`late`).
+const CHECK_ALL = 0
+const CHECK_COPIES = 1
+const CHECK_STORE = 2
+storage_check_kind(check::LLVM.CallInst)::Int = convert(Int, check.arguments[2]::LLVM.ConstantInt)
+
 # Whether the function of `param` asks for a check of it (`mark_constant_storage!`).
 function asks_for_check(@nospecialize(param::LLVM.Value))::Bool
     for u in param.uses
         user = u.user
-        called_function_name(user) == CONSTANT_STORAGE_CHECK && return true
+        called_function_name(user) == CONSTANT_STORAGE_CHECK && storage_check_kind(user) != CHECK_STORE && return true
         isa(user, LLVM.ExtractValueInst) && asks_for_check(user) && return true
     end
     return false
@@ -1146,6 +1247,7 @@ function apply_callee_use!(
             record_access!(use.stores, extend_path(base, path_in_caller(summaries, call, rel, passed)), call)
         end
         (checked || isempty(inner.misused)) || push!(use.misused, (call, call))
+        isempty(inner.late) || add_late!(use, call, false)
     end
     for (rel, _) in inner.lost
         record_access!(use.lost, extend_path(base, path_in_caller(summaries, call, rel, passed)), call)
@@ -1887,12 +1989,12 @@ const CONSTANT_STORAGE_HEADLINE =
 
 The message of the `EnzymeRuntimeActivityError` raised for the constant object
 `cur`, into which `store` stores a value that depends on a differentiated input
-and which `read` reads.
+and which `read` reads, or something later if that is `nothing`.
 """
 function constant_storage_message(
         @nospecialize(cur::LLVM.Value),
         store::LLVM.Instruction,
-        read::LLVM.Instruction,
+        read::Union{Nothing, LLVM.Instruction},
         @nospecialize(bt),
     )::String
     io = IOBuffer()
@@ -1900,8 +2002,8 @@ function constant_storage_message(
     println(io)
     arg = constant_data_argument(cur)
     holder = arg === nothing ? "a global or literal object" : describe_constant_argument(arg)
-    reader = read.parent.parent == store.parent.parent ? "a read in this function" :
-        "a read in a caller"
+    reader = read === nothing ? "a later read, here or in a caller" :
+        read.parent.parent == store.parent.parent ? "a read in this function" : "a read in a caller"
     println(
         io, "This function may write values that depend on a differentiated input to ",
         holder, ". The same storage may supply ", reader,
@@ -1917,7 +2019,7 @@ function constant_storage_message(
     println(io)
     println(io, " LLVM view of the constant data: " * string(cur))
     println(io, " A store into it:                " * string(store))
-    println(io, " A read of it:                   " * string(read))
+    read === nothing || println(io, " A read of it:                   " * string(read))
     if bt !== nothing
         Base.show_backtrace(io, bt)
     end
@@ -1934,12 +2036,15 @@ Such an argument needs no shadow of its own, so nothing that libEnzyme reports l
 check of it, which needs the activity analysis of `primalf`. A call of
 `CONSTANT_STORAGE_CHECK` with the argument, or with a pointer in it if it is a tuple or an
 object passed by value (`first_pointer!`), gives its handler (`check_constant_storage!`)
-that analysis. In a tuple or an object only what goes through a copy is checked
-(`copies_only`): it may hold a buffer that the function replaces where it does not fit, and
-whether it did shows when the derivative runs. Only an argument of which `primalf` may read what it stored gets one
+that analysis. Only an argument of which `primalf` may read what it stored gets one
 (`find_misuse!`). A function that `primalf` hands the argument to and that may do the same
 on its own gets one too: only its own analysis says which of its inputs are constant. One
 with a rule is not differentiated, so its callers decide.
+
+A tuple or an object passed by value may hold a buffer that the function replaces where it
+does not fit, or only writes on some path, which shows when the derivative runs. So what goes
+through no copy is checked right before each store that a read may see, in the function that
+stores (`add_late_stores!`), and only if the store cannot go into another buffer.
 `unmark_constant_storage!` removes what is left of the calls.
 """
 function mark_constant_storage!(
@@ -1949,13 +2054,16 @@ function mark_constant_storage!(
     by_value = StorageSummaries(true; copies_only = true)
     # Each argument to check, and whether only for what goes through a copy.
     marked = Dict{LLVM.Argument, Bool}()
+    late = Tuple{LLVM.Instruction, LLVM.Argument}[]
+    seen = Set{Tuple{LLVM.Argument, Bool}}()
     for (p, act) in zip(primalf.parameters, args_activity)
         (act == API.DFT_CONSTANT && holds_pointer(p.value_type)) || continue
         copies_only = !isa(p.value_type, LLVM.PointerType)
         use = storage_use(LLVM.Value[p], primalf, nothing, copies_only ? by_value : summaries)
         isempty(use.misused) || (marked[p] = copies_only)
+        copies_only && add_late_stores!(late, seen, p, use, false, by_value)
     end
-    isempty(marked) && return nothing
+    isempty(marked) && isempty(late) && return nothing
     # The full check decides for a function that both walks met.
     for walk in (by_value, summaries), ((fn, direct, held), use) in walk.known
         (isempty(use.misused) || !isempty(held) || length(direct) != 1) && continue
@@ -1977,8 +2085,14 @@ function mark_constant_storage!(
         position!(builder, LLVM.before(fn.entry.terminator))
         call!(
             builder, fty, check,
-            LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int1Type(), marked[p] ? 1 : 0)],
+            LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), marked[p] ? CHECK_COPIES : CHECK_ALL)],
         )
+    end
+    for (store, p) in late
+        position!(builder, store)
+        call!(builder, fty, check, LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), CHECK_STORE)])
+        fn = store.parent.parent
+        fn == primalf || withdraw_shared_callee!(fn, "a check of a constant argument needs the activity of its caller")
     end
     dispose(builder)
     return nothing
@@ -1988,6 +2102,34 @@ end
 only_inaccessible_memory()::LLVM.Attribute = LLVM.version().major <= 15 ?
     EnumAttribute(:inaccessiblememonly) :
     EnumAttribute(LLVM.MemoryEffects(inaccessiblemem = :readwrite))
+
+# Add the stores of `use`, what a function does with its parameter `param`, that a read may
+# see (`late`), or all of them if the read is in a caller (`all_stores`): each where it
+# happens, with the parameter of that function it goes through.
+function add_late_stores!(
+        late::Vector{Tuple{LLVM.Instruction, LLVM.Argument}}, seen::Set{Tuple{LLVM.Argument, Bool}},
+        param::LLVM.Argument, use::StorageUse, all_stores::Bool, summaries::StorageSummaries,
+    )::Nothing
+    (param, all_stores) in seen && return nothing
+    push!(seen, (param, all_stores))
+    for (store, position) in use.writers
+        wanted = outside = all_stores
+        for (known, read_outside) in use.late
+            known == store && (wanted = true; outside |= read_outside)
+        end
+        wanted || continue
+        if position == 0
+            (store, param) in late || push!(late, (store, param))
+            continue
+        end
+        called = store.called_operand::LLVM.Function
+        inner = callee_storage_use(
+            called, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
+        )
+        inner === nothing || add_late_stores!(late, seen, called.parameters[position], inner, outside, summaries)
+    end
+    return nothing
+end
 
 # Remove the calls of `mark_constant_storage!` from the derivative and from the primal.
 function unmark_constant_storage!(mod::LLVM.Module)::Nothing
@@ -2013,10 +2155,18 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
         held = held.operands[1]
     end
     held != data && isa(held, LLVM.Argument) && (roots = LLVM.Value[held])
-    copies_only = convert(Int, orig.arguments[2]::LLVM.ConstantInt) != 0
-    use = storage_use(roots, orig.parent.parent, gutils, StorageSummaries(true; copies_only))
-    isempty(use.misused) && return nothing
-    store, read = first(use.misused)
+    kind = storage_check_kind(orig)
+    use = storage_use(roots, orig.parent.parent, gutils, StorageSummaries(true; copies_only = kind != CHECK_ALL))
+    store = read = nothing
+    if kind == CHECK_STORE
+        for (writer, position) in use.writers
+            position == 0 && writer.parent == orig.parent && (store = writer; break)
+        end
+        store === nothing && return nothing
+    else
+        isempty(use.misused) && return nothing
+        store, read = first(use.misused)
+    end
     message = constant_storage_message(data, store, read, GPUCompiler.backtrace(store))
     mi, world = mixed_activity_method(orig)
     if mi === nothing
