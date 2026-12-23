@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- libEnzyme creates the Reverse derivative of a function with a chain of merges faster, such as
+  the length of a broadcast over many arrays when the loop over it is in a function of its own.
+  To rebuild the length, the reverse function rebuilt a step of the chain again for every later
+  step, and tried a step again for both of its uses. The first gradient of such a loop took 41 s
+  with 30 arrays. The gradient is the same.
+  Check for `merge_chain_rebuild` with `Enzyme.has_dogfood_repair`.
+- Creating and optimizing a large Reverse derivative takes less time in libEnzyme, with the same
+  gradient. The promotion of stack slots, described below, also covers the slots that keep a
+  value of the forward part for the reverse part. The Attributor run before differentiation, on
+  Julia 1.10, no longer derives the alignment of pointers, which took about half of its time on
+  a large function. Three steps of the analysis look up what they need where they copied or
+  listed it for every value: the trial types of merged values, the values Reverse needs, and the
+  numbers in messages about mismatched activity. The first gradient of a function that reads and
+  writes 200 buffers with bounds checks executes 369 billion instructions, where it executed 767
+  billion. For 900 buffers without bounds checks it is 104 billion, where it was 111 billion.
+  Check for `stack_slot_promotion_by_uses`, `attributor_without_alignment`, `type_trial_lookup`,
+  `settled_value_lookup` and `mismatch_message_numbering` with `Enzyme.has_dogfood_repair`.
 - The first derivative of a session that calls a function with a rule, or grows, copies or
   sorts an array, compiles less of Enzyme's own compiler on Julia 1.10. Enzyme's package image
   now holds the code that handles these, and that code is compiled once and not once for each
@@ -36,8 +53,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   SSA values. For a slot that several blocks store to, LLVM 15, 18 and 20 walk every block
   that one of those blocks dominates, so the time grew with the number of slots times the
   number of blocks, however few blocks use each slot. libEnzyme now promotes such slots
-  itself, with LLVM's `SSAUpdater`, at a cost per slot of the blocks in which the slot is
-  live. Enzyme asks for that in Reverse functions with at least 2,048 floating-point slots,
+  itself, at a cost per slot of the places that use it. Enzyme asks for that in Reverse functions with at least 2,048 floating-point slots,
   after it has moved the initial zeros of the adjoints. A function of 4,000 loops with one
   slot each took LLVM 15 5.1 s to promote and takes 0.25 s. The promoted code is the same up
   to the order of the PHI nodes in a block.
