@@ -1382,78 +1382,115 @@ const EQUAL_MERGE_LIMIT = 64
 # object, a field of it, or what is loaded there. None for any other instruction.
 function address_operands(@nospecialize(inst::LLVM.Value))::UnitRange{Int}
     isa(inst, LLVM.GetElementPtrInst) && return 1:1
-    isa(inst, LLVM.LoadInst) && return Bool(LLVM.API.LLVMGetVolatile(inst)) ? (1:0) : (1:1)
+    if isa(inst, LLVM.LoadInst)
+        # One that is volatile or atomic must not be repeated.
+        plain = !Bool(LLVM.API.LLVMGetVolatile(inst)) && LLVM.API.LLVMGetOrdering(inst) == LLVM.API.LLVMAtomicOrderingNotAtomic
+        return plain ? (1:1) : (1:0)
+    end
     isa(inst, LLVM.CallInst) || return 1:0
     name = called_function_name(inst)
     name == "julia.pointer_from_objref" && return 1:1
     return name == "julia.gc_loaded" ? (1:2) : (1:0)
 end
 
+# Whether one pointer is computed from an array as another is from a second array: it is not, it is
+# as far as can be told from phis the search is already at, or it is.
+@enum PointerMatch NoMatch OpenMatch FullMatch
+
+# A search through phis (`computed_alike`): the phis it has been to, each with the pointer it was
+# compared with, and those that also merge another pointer.
+struct PointerSearch
+    visited::Vector{Tuple{LLVM.Value, LLVM.Value}}
+    failed::Set{Tuple{LLVM.Value, LLVM.Value, LLVM.Value}}
+end
+PointerSearch() = PointerSearch(Tuple{LLVM.Value, LLVM.Value}[], Set{Tuple{LLVM.Value, LLVM.Value, LLVM.Value}}())
+
 # Whether the pointer `w` is computed from `b` as `v` is from `a`, casts aside. Where `v` is `a`
 # itself, `w` can also be a copy of `b` (`array_copy`), and `w` or what it is computed from can be
 # a phi that merges only such pointers and ones equal to them where they come from.
 function computed_alike(
         @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value),
-        @nospecialize(w::LLVM.Value), @nospecialize(b::LLVM.Value), seen::Set{LLVM.Value}
-    )::Bool
+        @nospecialize(w::LLVM.Value), @nospecialize(b::LLVM.Value), search::PointerSearch
+    )::PointerMatch
     v, w = uncast_pointer(v), uncast_pointer(w)
     if isa(w, LLVM.PHIInst) && w != b
-        w in seen && return true
-        length(seen) >= EQUAL_MERGE_LIMIT && return false
-        push!(seen, w)
-        return sides_computed_alike(v, a, w, b, seen)
+        (v, w) in search.visited && return OpenMatch
+        (v, w, b) in search.failed && return NoMatch
+        before = length(search.visited)
+        before + length(search.failed) < EQUAL_MERGE_LIMIT || return NoMatch
+        push!(search.visited, (v, w))
+        match = sides_computed_alike(v, a, w, b, search)
+        if match == NoMatch
+            # What was found on the way can rest on this phi.
+            resize!(search.visited, before)
+            push!(search.failed, (v, w, b))
+        end
+        return match
     end
     if v == a
-        w == b && return true
+        w == b && return FullMatch
         from = copied_array(w)
-        return from !== nothing && computed_alike(v, a, from, b, seen)
+        return from === nothing ? NoMatch : computed_alike(v, a, from, b, search)
     end
     ops = address_operands(v)
-    (!isempty(ops) && typeof(v) == typeof(w) && address_operands(w) == ops && v.value_type == w.value_type) || return false
+    (!isempty(ops) && typeof(v) == typeof(w) && address_operands(w) == ops && v.value_type == w.value_type) || return NoMatch
+    isa(v, LLVM.GetElementPtrInst) && v.source_element_type != w.source_element_type && return NoMatch
     x, y = v.operands, w.operands
-    length(x) == length(y) || return false
+    length(x) == length(y) || return NoMatch
+    all_match = OpenMatch
     for i in eachindex(x)
-        (i in ops ? computed_alike(x[i], a, y[i], b, seen) : x[i] == y[i]) || return false
+        if i in ops
+            match = computed_alike(x[i], a, y[i], b, search)
+            match == NoMatch && return NoMatch
+            all_match = max(all_match, match)
+        elseif x[i] != y[i]
+            return NoMatch
+        end
     end
-    return !isa(v, LLVM.GetElementPtrInst) || v.source_element_type == w.source_element_type
+    return all_match
 end
 
 # Whether every pointer the phi `phi` merges is computed from `b` as `v` is from `a`, or from a
-# pointer that is equal to `b` where it comes from, and at least one is from `b`. The sides that come
-# from `skip` are left out, and so is `phi` itself.
+# pointer that is equal to `b` where it comes from. It is a `FullMatch` if one is from `b` itself:
+# a phi that only leads back to itself says nothing about `b`. The sides that come from `skip` are
+# left out, and so is `phi` itself.
 function sides_computed_alike(
         @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value), phi::LLVM.PHIInst,
-        @nospecialize(b::LLVM.Value), seen::Set{LLVM.Value}, skip::Union{Nothing, LLVM.BasicBlock} = nothing
-    )::Bool
-    found = false
+        @nospecialize(b::LLVM.Value), search::PointerSearch, skip::Union{Nothing, LLVM.BasicBlock} = nothing
+    )::PointerMatch
+    all_match = OpenMatch
     for (w, pred) in phi.incoming
         (pred == skip || w == phi) && continue
-        if computed_alike(v, a, w, b, seen)
-            found = true
-            continue
+        match = computed_alike(v, a, w, b, search)
+        if match == NoMatch
+            same = false
+            for (p, q) in equal_on_edge(pred, phi.parent)
+                c = p == b ? q : q == b ? p : nothing
+                c === nothing && continue
+                same = computed_alike(v, a, w, c, search) != NoMatch
+                same && break
+            end
+            same || return NoMatch
+        else
+            all_match = max(all_match, match)
         end
-        same = false
-        for (p, q) in equal_on_edge(pred, phi.parent)
-            c = p == b ? q : q == b ? p : nothing
-            c === nothing && continue
-            same = computed_alike(v, a, w, c, seen)
-            same && break
-        end
-        same || return false
     end
-    return found
+    return all_match
 end
 
 # Whether `v` is computed from `a` in a way that `recompute_pointer!` can repeat: every load on
 # the way runs only where `a` is known to equal `b`, so that it can as well load through `b`.
-function recomputable(@nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value))::Bool
+function recomputable(
+        @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value), depth::Int = 0
+    )::Bool
     v = uncast_pointer(v)
     v == a && return true
+    depth < MERGE_TAIL_MAX_DEPTH || return false
     isa(v, LLVM.LoadInst) && !equal_pointers(equal_in_block(v.parent), a, b) && return false
     ops = address_operands(v)
     isempty(ops) && return false
     for i in ops
-        recomputable(v.operands[i], a, b) || return false
+        recomputable(v.operands[i], a, b, depth + 1) || return false
     end
     return true
 end
@@ -1480,7 +1517,9 @@ end
 function restore_equal_side!(builder::LLVM.IRBuilder, phi::LLVM.PHIInst, @nospecialize(v::LLVM.Value), pred::LLVM.BasicBlock)::Nothing
     for pair in equal_on_edge(pred, phi.parent), (a, b) in (pair, reverse(pair))
         recomputable(v, a, b) || continue
-        sides_computed_alike(v, a, phi, b, Set{LLVM.Value}((phi,)), pred) || continue
+        search = PointerSearch()
+        push!(search.visited, (uncast_pointer(v), phi))
+        sides_computed_alike(v, a, phi, b, search, pred) == FullMatch || continue
         new = recompute_pointer!(builder, v, a, b, pred.terminator)
         # A switch can lead from `pred` to `phi` more than once.
         for (i, (_, from)) in enumerate(phi.incoming)
@@ -1497,7 +1536,7 @@ function restore_equal_side!(builder::LLVM.IRBuilder, sel::LLVM.SelectInst, hold
     equal = EqualPointers()
     add_equal_pointers!(equal, sel.operands[1], holds)
     for pair in equal, (a, b) in (pair, reverse(pair))
-        (recomputable(v, a, b) && computed_alike(v, a, w, b, Set{LLVM.Value}())) || continue
+        (recomputable(v, a, b) && computed_alike(v, a, w, b, PointerSearch()) == FullMatch) || continue
         LLVM.API.LLVMSetOperand(sel, holds ? 1 : 2, recompute_pointer!(builder, v, a, b, sel))
         return nothing
     end

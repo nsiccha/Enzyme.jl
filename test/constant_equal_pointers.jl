@@ -167,6 +167,31 @@ end
     @test_throws CEPStorageError cep_grad!(f!, zero(x), zero(g), zero(out), x, W, J, g, out)
 end
 
+# Where the two are equal LLVM may also write to `out` through `W`, with no merge to take from one
+# array again. Julia 1.12 does, and the program is refused: that must not turn into a wrong gradient.
+function cep_where_equal!(out, W, a)
+    W === out && (out[1] += 1)
+    for i in eachindex(out, W, a)
+        out[i] = W[i] * a[i]
+    end
+    return nothing
+end
+
+@testset "Destination written only where it equals the Const matrix" begin
+    n = 24
+    x, W, J = cep_point(), cep_matrix(n), cep_index(n)
+    g, out, dx = zero(x), zeros(n, 1), zero(x)
+    outcome = try
+        cep_grad!(cep_where_equal!, dx, zero(g), zero(out), x, W, J, g, out)
+        isapprox(dx, cep_differences(cep_where_equal!, x, W, J); rtol = 1.0e-6) ? :right : :wrong
+    catch err
+        err isa CEPStorageError || rethrow()
+        :refused
+    end
+    @test outcome != :wrong
+    outcome == :refused && @test_broken outcome == :right
+end
+
 # The rewrite itself, on code whose merges are known.
 const CEP = Enzyme.Compiler
 const LLVM = CEP.LLVM
@@ -271,4 +296,67 @@ end
     @test occursin("phi ptr [ %b, %equal ], [ %c, %other ]", after)
     @test occursin("select i1 %same, ptr %c, ptr %a", after)
     @test occursin("select i1 %d, ptr %p, ptr %q", after)
+
+    # The same through a negated comparison and one of two conditions.
+    after = cep_rewritten(
+        """
+        define double* @f(double* %a, double* %b, i1 %c) {
+        top:
+          %apart = icmp ne double* %a, %b
+          %either = or i1 %apart, %c
+          br i1 %either, label %other, label %equal
+        equal:
+          br label %done
+        other:
+          br label %done
+        done:
+          %p = phi double* [ %b, %equal ], [ %a, %other ]
+          ret double* %p
+        }
+        """
+    )
+    @test occursin("phi ptr [ %a, %equal ], [ %a, %other ]", after)
+
+    # A walk over one array that only leads back to itself is not one over the other array.
+    after = cep_rewritten(
+        """
+        define double* @f(double* %a, double* %b, i1 %c) {
+        top:
+          %same = icmp eq double* %a, %b
+          br i1 %same, label %equal, label %done
+        equal:
+          %x = getelementptr double, double* %a, i64 1
+          br label %loop
+        loop:
+          %p = phi double* [ %x, %equal ], [ %y, %loop ]
+          %y = getelementptr double, double* %p, i64 1
+          br i1 %c, label %loop, label %done
+        done:
+          ret double* %a
+        }
+        """
+    )
+    @test occursin("phi ptr [ %x, %equal ], [ %y, %loop ]", after)
+    @test !occursin("getelementptr double, ptr %b", after)
+
+    # An atomic load must not be repeated.
+    after = cep_rewritten(
+        """
+        define double* @f(double** %a, double** %b) {
+        top:
+          %same = icmp eq double** %a, %b
+          br i1 %same, label %equal, label %other
+        equal:
+          %x = load atomic double*, double** %b unordered, align 8
+          br label %done
+        other:
+          %y = load atomic double*, double** %a unordered, align 8
+          br label %done
+        done:
+          %p = phi double* [ %x, %equal ], [ %y, %other ]
+          ret double* %p
+        }
+        """
+    )
+    @test occursin("phi ptr [ %x, %equal ], [ %y, %other ]", after)
 end
