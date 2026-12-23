@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer stops with `Illegal replace ficticious phi` for a comprehension with two
+  `for` clauses over a view, such as `sum([d[i] * d[j] for i in 1:n for j in 1:i])` with
+  `d = view(x, 1:n)`. This failed on `dogfood` since 22 December 2026, when it took over
+  upstream libEnzyme changes. More generally, the reverse pass now keeps a number that it
+  needs to rebuild the shadow of a tuple or struct, also when that number can be recomputed.
+  Check for `recomputed_shadow_fields` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer crashes when another thread starts a garbage collection while a gradient
   runs a loop whose number of iterations is known only at its end, such as a `while` loop or a
   loop that returns early. The derivative keeps what such a loop needs in a cache that grows. A

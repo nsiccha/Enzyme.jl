@@ -51,3 +51,44 @@ fc_strict_n(u) = sum(Float64[u[i] * u[j] for i in 2:length(u) for j in 1:(i - 1)
     @test val ≈ fc_product(u)
     @test du ≈ expected
 end
+
+# The same collect over a view. The view travels inside the carried record, so
+# the record is active, while the next inner position `j + 1` in it is not. The
+# reverse pass builds the record's shadow again and inserts that position, which
+# libEnzyme dropped because it can be recomputed and nothing else used it. Reverse
+# stopped with "Illegal replace ficticious phi" on libEnzyme builds from 78e9f214
+# to 2418c1da (Enzyme snag reverse-of-a-col-56ab0a5e, repair
+# `recomputed_shadow_fields`). The typed comprehension differentiated there too.
+
+fc_view(u) = (d = view(u, 1:3); sum([d[i] * d[j] for i in 1:3 for j in 1:i]))
+fc_view_n(u, n) = (d = view(u, 1:n); sum([d[i] * d[j] for i in 1:n for j in 1:i]))
+fc_view_typed_n(u, n) = (d = view(u, 1:n); sum(Float64[d[i] * d[j] for i in 1:n for j in 1:i]))
+
+# Generators over callable structs that hold the view, which is how
+# ReactiveKernels writes the comprehension, collected in place and in a callee.
+struct FCOuter{D}
+    d::D
+end
+struct FCInner{D}
+    d::D
+    i::Int
+end
+(f::FCInner)(j) = f.d[f.i] * f.d[j]
+(f::FCOuter)(i) = Base.Generator(FCInner(f.d, i), 1:i)
+fc_flatten(u, n) = Iterators.flatten(Base.Generator(FCOuter(view(u, 1:n)), 1:n))
+fc_view_struct(u, n) = sum(collect(fc_flatten(u, n)))
+@noinline fc_collect(itr) = collect(itr)
+fc_view_callee(u, n) = sum(fc_collect(fc_flatten(u, n)))
+
+@testset "Reverse through collect of a flattened comprehension over a view" begin
+    u = [0.1, -0.2, 0.3]
+    @test Enzyme.gradient(Reverse, fc_view, u)[1] ≈ sum(u) .+ u
+
+    v = [0.5, -1.25, 2.0, 0.75, -0.5]
+    for f in (fc_view_n, fc_view_typed_n, fc_view_struct, fc_view_callee), n in (1, 3, 5)
+        w = v[1:n]
+        expected = [sum(w) .+ w; zeros(5 - n)]
+        @test f(v, n) ≈ (sum(w)^2 + sum(abs2, w)) / 2
+        @test Enzyme.gradient(Reverse, f, v, Const(n))[1] ≈ expected
+    end
+end
