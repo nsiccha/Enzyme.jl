@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Compiling the derivative of a large model takes less time. Julia compiles functions of Enzyme's
+  own compiler for the types of each model, and most of them run once. It now compiles them at
+  optimization level 1 while Enzyme compiles a derivative. The Reverse gradient of a model with 16
+  loops takes 62 CPU s to prepare on Julia 1.10, where it took 78. What a derivative calls each
+  time it runs is compiled later, when it first runs, at the level Julia was started with, so
+  warm calls take the same time as before. If another thread compiles a derivative at that
+  moment, such a function can stay at level 1.
+  Check for `compiler_code_level` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.11 and later, `autodiff` no longer throws `Type GenericMemory does not have a
   definite size.` when the call has a `Const` argument and another argument holds an
   `AtomicMemory`, in a field of that type or of type `Any`. Before the call, Enzyme checks

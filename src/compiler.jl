@@ -746,6 +746,18 @@ include("typeutils/lltypes.jl")
 
 # The generated field walkers call `isghostty` from jltypes.jl at generation time.
 include("compiler/const_args_disjoint.jl")
+using .DisjointCheck:
+    ConstReadNode, ConstReadPlan, DISJOINT_CHECK_MAX_VISITS, DISJOINT_WALK_MAX_DEPTH,
+    DisjointTrial, DisjointWalk, INLINE_READ_MAX_FIELDS, INLINE_READ_MAX_RANGES,
+    PLAIN_DISJOINT_INLINE_PAIRS, READ_PLAN_MAX_DEPTH, READ_PLAN_MAX_NODES,
+    READ_PLAN_MAX_STEPS, READ_PLAN_PTR_SIZE, READ_PLAN_UNKNOWN_OFFSET, WALK_DISJOINT,
+    WALK_SHARED, WALK_TOO_LARGE, clear_disjoint_checks!, const_args_disjoint,
+    const_args_disjoint_candidate, count_visits!, disjoint_check, disjoint_checks,
+    disjoint_derivative_applies, disjoint_walks, first_disjoint_trial!, has_bits_refs,
+    holds_memory, inline_planned_disjoint, inline_read_layout, needs_disjoint_check,
+    no_disjoint_check!, plain_annotations, record_const_read_plan!, record_disjoint_answer!,
+    reset!, try_disjoint_derivative, walk!, walk_args_disjointness, walk_value!
+include("compiler/const_read_plan.jl")
 include("analyses/activity.jl")
 
 # User facing interface
@@ -9558,8 +9570,49 @@ end
 const DumpPrePostOpt = Ref(false)
 const DumpPostOpt = Ref(false)
 
+# Julia compiles the functions of this module for the types of each model, and nearly all of them
+# run once per derivative. While a derivative is compiled, Julia therefore compiles them at
+# optimization level 1, as `Base.Experimental.@compiler_options optimize = 1` in this module would
+# have it do always. A derivative also calls functions of this module each time it runs, such as
+# `runtime_generic_fwd`. Julia compiles those at the level of the process, because they are first
+# called when the derivative runs. They get level 1 only if another thread compiles a derivative at
+# that moment; `DisjointCheck`, which runs before every call, has a level of its own for that
+# reason.
+const OPTLEVEL_LOCK = Threads.SpinLock()
+const OPTLEVEL_COMPILES = Ref(0) # compiles running now, on all threads
+
+function set_compiler_optlevel!(level::Int)::Nothing
+    ccall(:jl_set_module_optlevel, Cvoid, (Any, Cint), Compiler, level)
+    return nothing
+end
+
+function lower_compiler_optlevel!()::Nothing
+    lock(OPTLEVEL_LOCK)
+    OPTLEVEL_COMPILES[] += 1
+    OPTLEVEL_COMPILES[] == 1 && set_compiler_optlevel!(1)
+    unlock(OPTLEVEL_LOCK)
+    return nothing
+end
+
+function restore_compiler_optlevel!()::Nothing
+    lock(OPTLEVEL_LOCK)
+    OPTLEVEL_COMPILES[] -= 1
+    OPTLEVEL_COMPILES[] == 0 && set_compiler_optlevel!(-1) # no level of its own
+    unlock(OPTLEVEL_LOCK)
+    return nothing
+end
+
 # actual compilation
 function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Bool, Union{Nothing, ConstReadPlan}, Vector{Any}}
+    lower_compiler_optlevel!()
+    try
+        return thunk_module(job, postopt)
+    finally
+        restore_compiler_optlevel!()
+    end
+end
+
+function thunk_module(job, postopt::Bool)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Bool, Union{Nothing, ConstReadPlan}, Vector{Any}}
     config = CompilerConfig(job.config; optimize = false)
     job = CompilerJob(job.source, config, job.world)
     mod, meta = compile(:llvm, job)
