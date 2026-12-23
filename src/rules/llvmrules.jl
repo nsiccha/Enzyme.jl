@@ -556,8 +556,100 @@ end
     return nothing
 end
 
-function post_arraycopy_makezero(B, callv, _, _)
-    emit_apply_generic!(B, LLVM.Value[unsafe_to_llvm(B, Enzyme.make_zero!), callv])
+# The shadow of a copy of constant data (repair `constant_reference_copies`).
+#
+# A rule makes the shadow of a copy by running the copy again on the shadow of its source.
+# Constant data has no shadow, so that copies the data itself. The numbers in the copy are
+# then cleared, but not the references: those of a `Vector{Vector{Float64}}` lead to the
+# inner arrays of the caller, where the reverse pass would accumulate adjoints and Forward
+# would read tangents. Cleared to null, they crash the first read through the shadow. Each
+# has to lead to a zero-filled copy of what it refers to.
+#
+# With runtime activity a shadow that is the primal marks data as inactive, so there the
+# copied references stay.
+
+@static if VERSION < v"1.11-"
+    const ElementStorage = Array
+else
+    const ElementStorage = Union{Array, GenericMemory}
+end
+
+# Whether elements of type `T` are stored with references to other objects.
+elements_hold_references(@nospecialize(T))::Bool = !(isbitstype(T) || Base.isbitsunion(T))
+
+# Replace the references in the elements `first:(first + n - 1)` of the shadow `dst`, which
+# lead to constant data, by references to zero-filled copies of that data. Elements that
+# share an object share its copy.
+function zero_copied_references!(dst::ElementStorage, first::Int, n::Int)::Nothing
+    n > 0 || return nothing
+    part = similar(dst, n)
+    unsafe_copyto!(part, 1, dst, first, n)
+    unsafe_copyto!(dst, first, make_zero(part), 1, n)
+    return nothing
+end
+zero_copied_references!(dst::ElementStorage)::Nothing = zero_copied_references!(dst, 1, length(dst))
+
+# The same for the `n` elements from `address` on.
+zero_copied_references_at!(dst::ElementStorage, address::Int, n::Int)::Nothing =
+    zero_copied_references!(dst, div(address - Int(pointer(dst)), Base.elsize(typeof(dst))) + 1, n)
+
+# Clear the elements of `dst`, a shadow that holds a copy of constant data and whose element
+# type is only known at run time.
+function zero_copied_elements!(dst::ElementStorage, runtime_activity::Bool)::Nothing
+    T = eltype(dst)
+    if !elements_hold_references(T)
+        GC.@preserve dst ccall(:memset, Ptr{Cvoid}, (Ptr{Cvoid}, Cint, Csize_t), pointer(dst), 0, sizeof(dst))
+    elseif !(runtime_activity && !Base.allocatedinline(T))
+        zero_copied_references!(dst)
+    end
+    return nothing
+end
+
+function post_copy_zero_references(B, callv, _, _)
+    emit_apply_generic!(B, LLVM.Value[unsafe_to_llvm(B, zero_copied_references!), callv])
+    return nothing
+end
+
+post_copy_keep_references(_, _, _, _) = nothing
+
+function post_copy_zero_elements(B, callv, _, _)
+    emit_apply_generic!(B, LLVM.Value[unsafe_to_llvm(B, zero_copied_elements!), callv, unsafe_to_llvm(B, false)])
+    return nothing
+end
+
+function post_copy_zero_elements_runtime_activity(B, callv, _, _)
+    emit_apply_generic!(B, LLVM.Value[unsafe_to_llvm(B, zero_copied_elements!), callv, unsafe_to_llvm(B, true)])
+    return nothing
+end
+
+# How a rule clears the shadow of a copy of constant data that an `Array` or `Memory` of type
+# `arty` holds. `clear_bytes` does it for elements without references.
+function clear_constant_copy(gutils::GradientUtils, found::Bool, @nospecialize(arty), clear_bytes::Function)::Function
+    runtime_activity = get_runtime_activity(gutils)
+    if !found || !isconcretetype(arty)
+        return runtime_activity ? post_copy_zero_elements_runtime_activity : post_copy_zero_elements
+    end
+    T = eltype(arty)
+    elements_hold_references(T) || return clear_bytes
+    # Data that no derivative can reach is its own shadow.
+    guaranteed_const_nongen(T, enzyme_world()) && return post_copy_keep_references
+    runtime_activity && !Base.allocatedinline(T) && return post_copy_keep_references
+    return post_copy_zero_references
+end
+
+# After a runtime copy of references between arrays or memories, called with `args`: the
+# shadow of the destination, the address of its first copied element there, the same two of
+# the source, and the number of elements.
+function post_reference_copy(B, _, args, _)
+    address = args[2]
+    T_int = LLVM.IntType(8 * sizeof(Int))
+    isa(address.value_type, LLVM.PointerType) && (address = ptrtoint!(B, address, T_int))
+    emit_apply_generic!(
+        B, LLVM.Value[
+            unsafe_to_llvm(B, zero_copied_references_at!), args[1],
+            emit_box_int64!(B, address), emit_box_int64!(B, args[5]),
+        ]
+    )
     return nothing
 end
 
@@ -599,8 +691,6 @@ end
 
     found, arty, byref = abs_typeof(origops[1], enzyme_ctx)
 
-    needs_runtime_zero = !found && !(eltype(arty) <: Base.IEEEFloat)
-
     shadowres = batch_call_same_with_inverted_arg_if_active!(
         B,
         gutils,
@@ -609,7 +699,7 @@ end
         [API.VT_Shadow],
         false,
         "arraycopy";
-        postprocess_const = needs_runtime_zero ? post_arraycopy_makezero : post_arraycopy_memset
+        postprocess_const = clear_constant_copy(gutils, found, arty, post_arraycopy_memset)
     )::LLVM.Value #=lookup=#
 
     unsafe_store!(shadowR, shadowres.ref)
@@ -920,8 +1010,6 @@ end
 
     found, arty, byref = abs_typeof(origops[1], enzyme_ctx)
 
-    needs_runtime_zero = !found && !(eltype(arty) <: Base.IEEEFloat)
-
     shadowres = batch_call_same_with_inverted_arg_if_active!(
         B,
         gutils,
@@ -930,7 +1018,7 @@ end
         [API.VT_Shadow, API.VT_Shadow, API.VT_Primal],
         false,
         "genericmemory_copy_slice";
-        postprocess_const = needs_runtime_zero ? post_arraycopy_makezero : post_genericmemcpy_memset
+        postprocess_const = clear_constant_copy(gutils, found, arty, post_genericmemcpy_memset)
     ) #=lookup=#
 
     unsafe_store!(shadowR, shadowres.ref)
@@ -1992,9 +2080,11 @@ end
         API.VT_Primal,
     ]
 
+    # The elements are references (`clear_constant_copy`).
+    zero_references = is_constant_value(gutils, ops[3]) && !get_runtime_activity(gutils)
     batch_call_same_with_inverted_arg_if_active!(
         B, gutils, orig, args, valTys, false, "array_ptr_copy";
-        need_result = false
+        need_result = false, postprocess = zero_references ? post_reference_copy : nothing
     ) #=lookup=#
 
     return false
@@ -2054,6 +2144,9 @@ end
     width = get_width(gutils)
 
     legal, dest_ty, _ = abs_typeof(first(orig.operands), enzyme_ctx)
+    zero_references = is_constant_value(gutils, orig.operands[3]) && legal &&
+        clear_constant_copy(gutils, legal, dest_ty, post_genericmemcpy_memset) in
+        (post_copy_zero_references, post_copy_zero_elements)
 
     if !legal
         emit_error(B, orig, "Enzyme: could not deduce element type of value within generic_memory_copyto of " * string(first(orig.operands)) * " within " * string(orig))
@@ -2088,6 +2181,7 @@ end
         cal = call_samefunc_with_inverted_bundles!(B, gutils, orig, vargs, valTys, false) #=lookup=#
         debug_from_orig!(gutils, cal, orig)
         cal.callconv = orig.callconv
+        zero_references && post_reference_copy(B, cal, vargs, nothing)
     else
         shadowres =
             UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
@@ -2101,6 +2195,7 @@ end
                 call_samefunc_with_inverted_bundles!(B, gutils, orig, vargs, valTys, false) #=lookup=#
             debug_from_orig!(gutils, cal, orig)
             cal.callconv = orig.callconv
+            zero_references && post_reference_copy(B, cal, vargs, nothing)
         end
     end
 
