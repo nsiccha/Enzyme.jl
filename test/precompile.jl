@@ -591,6 +591,41 @@ const PRECOMPILED_COMPILER = PRECOMPILED_SPECIALIZATIONS * """
     end
 end
 
+@testset "Enzyme's image holds the handlers of rules and growing vectors" begin
+    # `precompile_handlers` names the handlers of calls with a rule and of arrays that grow or
+    # are copied, which no derivative in Enzyme's own image can reach. They do not specialize
+    # on the kind of LLVM value they are given, so one signature each serves every function.
+    precompile_test_harness() do load_path
+        code = PRECOMPILED_SPECIALIZATIONS * """
+            using Enzyme
+            const C = Enzyme.Compiler
+            handlers = (C.enzyme_custom_common_rev, C.enzyme_custom_augfwd, C.jl_array_grow_end_augfwd, C.jl_array_grow_end_rev, C.arraycopy_common, C.sink_adjoint_initializers!)
+            specializations(f) = sum(m -> Base.count(mi -> mi isa Core.MethodInstance, Base.specializations(m)), methods(f))
+            native = map(precompiled_specializations, handlers)
+            before = map(specializations, handlers)
+            function grown(x, scale)
+                y = Float64[]
+                for v in x
+                    push!(y, hypot(v, scale))
+                end
+                return sum(abs2, y)
+            end
+            x = [1.0, 2.0]
+            dx = zero(x)
+            Enzyme.autodiff(Reverse, grown, Active, Duplicated(x, dx), Const(3.0))
+            print(minimum(native), " ", sum(map(specializations, handlers)) - sum(before), " ", join(dx, " "))
+            """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        if ok
+            @test parse(Int, fields[1]) > 0
+            # Nothing of them was compiled again for this function.
+            @test parse(Int, fields[2]) == 0
+            @test parse.(Float64, fields[3:4]) ≈ [2.0, 4.0]
+        end
+    end
+end
+
 # Methods like those DataStructures, CategoricalArrays, CommonWorldInvalidations and
 # VectorizationBase add to Base: each matches a call that Enzyme's compiler once made, or
 # GPUCompiler's makes, with an argument it could not infer. Loading such a package then

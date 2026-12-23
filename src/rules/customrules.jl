@@ -2875,7 +2875,7 @@ function enzyme_custom_common_rev(
         gutils::GradientUtils,
         normalR::Ptr{LLVM.API.LLVMValueRef},
         shadowR::Ptr{LLVM.API.LLVMValueRef},
-        tape::Union{Nothing, LLVM.Value},
+        @nospecialize(tape::Union{Nothing, LLVM.Value}),
     )::LLVM.API.LLVMValueRef
 
     ctx = orig.context

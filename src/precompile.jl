@@ -24,6 +24,7 @@ macro compiler_workload()
                 $PrecompileTools.@compile_workload begin
                     $Enzyme.autodiff($Enzyme.Reverse, precompile_module.f, $Enzyme.Active(2.0))
                     $Enzyme.autodiff($Enzyme.Reverse, precompile_module.g, $Enzyme.Active(2.0))
+                    $Enzyme.precompile_handlers()
                 end
                 $Enzyme.Compiler.RetainDerivatives[] = true
 
@@ -35,6 +36,41 @@ macro compiler_workload()
             end
         end
     )
+end
+
+# What a derivative larger than those of the workload is compiled through besides: the handlers
+# of calls with a rule and of arrays that grow or are copied, and the passes over the caches of
+# such a derivative. Enzyme registers the handlers as it loads (`Compiler.__init__`), so its own
+# image cannot take a derivative that needs them, and names them here instead. None of them
+# specializes on the kind of LLVM value it is given, so each needs one signature.
+function precompile_handlers()
+    C = Compiler
+    Value = C.LLVM.Value
+    IRBuilder = C.LLVM.IRBuilder
+    CallInst = C.LLVM.CallInst
+    GradientUtils = C.GradientUtils
+    Out = Ptr{C.LLVM.API.LLVMValueRef}
+    precompile(C.enzyme_custom_augfwd, (IRBuilder, CallInst, GradientUtils, Out, Out, Out))
+    precompile(C.enzyme_custom_common_rev, (Bool, IRBuilder, CallInst, GradientUtils, Out, Out, Value))
+    precompile(C.enzyme_custom_rev, (IRBuilder, CallInst, GradientUtils, Value))
+    precompile(C.enzyme_custom_diffuse, (CallInst, GradientUtils, Value, Bool, API.CDerivativeMode))
+    precompile(C.jl_array_grow_end_augfwd, (IRBuilder, CallInst, GradientUtils, Out, Out, Out))
+    precompile(C.jl_array_grow_end_rev, (IRBuilder, CallInst, GradientUtils, Any))
+    precompile(C.arraycopy_common, (Bool, IRBuilder, CallInst, Any, GradientUtils, Any, EnzymeContext))
+    for post in (C.post_arraycopy_memset, C.post_copy_zero_references, C.post_copy_keep_references)
+        precompile(
+            Core.kwcall,
+            (
+                @NamedTuple{postprocess_const::typeof(post)}, typeof(C.batch_call_same_with_inverted_arg_if_active!),
+                IRBuilder, GradientUtils, CallInst, Vector{Value}, Vector{API.CValueType}, Bool, String,
+            ),
+        )
+    end
+    precompile(Core.kwcall, (@NamedTuple{path::Vector{Cuint}}, typeof(C.tape_uses), C.ReferenceReads, Value))
+    precompile(C.StackUnreadCallRecords(nothing), (C.LLVM.Module,))
+    precompile(C.sink_adjoint_initializers!, (C.LLVM.Function,))
+    precompile(C.BudgetMathLoops(Tuple{C.LLVM.CallBase, Int}[]), (C.LLVM.Function, C.LLVM.FunctionAnalysisManager))
+    return nothing
 end
 
 # `__init__` sets up the JIT of a loaded Enzyme, and it has not run in the process that writes

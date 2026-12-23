@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The first derivative of a session that calls a function with a rule, or grows, copies or
+  sorts an array, compiles less of Enzyme's own compiler on Julia 1.10. Enzyme's package image
+  now holds the code that handles these, and that code is compiled once and not once for each
+  kind of LLVM value it is given. The first Reverse gradient of a function that pushes to a
+  vector and calls `hypot` took 9.3 CPU s and takes 5.9.
+  Check for `handlers_in_image` with `Enzyme.has_dogfood_repair`.
 - Linking a large derivative takes less time. Enzyme copies a compiled module into a context of
   its own before Julia's JIT compiles it, and made that copy twice. For a module of 93 MB of
   LLVM text, handing it over took 3.2 to 3.7 CPU s and takes 1.7 to 2.2.

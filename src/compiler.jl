@@ -5831,7 +5831,7 @@ function extract_struct_into!(builder::LLVM.IRBuilder, dst::LLVM.Value, src::LLV
     return nothing
 end
 
-function copy_struct_into!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMType, dst::LLVM.Value, src::LLVM.Value, copy_jlvalues::Bool)
+function copy_struct_into!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMType, @nospecialize(dst::LLVM.Value), @nospecialize(src::LLVM.Value), copy_jlvalues::Bool)
     count = 0
     todo = Tuple{Vector{Cuint}, LLVM.LLVMType}[
         (
