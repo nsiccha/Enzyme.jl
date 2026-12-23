@@ -441,7 +441,18 @@ end
 # anything.
 may_be_active(gutils::GradientUtils, @nospecialize(val::LLVM.Value))::Bool = !is_constant_value(gutils, val)
 may_be_active(::Nothing, @nospecialize(val::LLVM.Value))::Bool =
-    !isa(val, LLVM.Constant) || isa(val.value_type, LLVM.PointerType)
+    isa(val.value_type, LLVM.PointerType) || !from_constants(val, Set{LLVM.Value}())
+
+# Whether `val` is a number written in the code or computed from such numbers and integers.
+function from_constants(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
+    (isa(val, LLVM.Constant) || isa(val, LLVM.SIToFPInst) || isa(val, LLVM.UIToFPInst) || val in seen) && return true
+    isa(val, FloatStep) || return false
+    push!(seen, val)
+    for op in val.operands
+        holds_float(op.value_type) && (from_constants(op, seen) || return false)
+    end
+    return true
+end
 
 # Whether an operand of `call` other than those at `positions` may be active, so that
 # what the callee computes from its other operands and stores may depend on a
@@ -1053,6 +1064,9 @@ function follow_slots!(
             end
             moved === nothing || empty!(moved)
             unseen === nothing && continue
+            # A second walk follows these (`follow_memory!`).
+            (isa(unseen, LLVM.StoreInst) || startswith(called_function_name(unseen), "llvm.mem")) &&
+                (summaries.met_header[] = true)
             for (_, path) in held
                 record_lost!(use, below(path), unseen)
             end
@@ -2004,6 +2018,27 @@ function is_finished(fn::LLVM.Function)::Bool
     return true
 end
 
+# Whether `path` goes through memory beside active data that `call` put the object into.
+put_by(summaries::StorageSummaries, call::LLVM.CallInst, path::StoragePath)::Bool =
+    makes_copy(summaries, call, path.copy) || (path.copy == ANY_COPY && in_loop(call))
+
+# Whether `fn` puts the object that parameter number `position` points to into memory that its
+# caller sees, beside active data: an object it returns, or one it gets.
+function leaves_in_memory(fn::LLVM.Function, position::Int, summaries::StorageSummaries)::Bool
+    summaries.headers || return false
+    use = callee_storage_use(
+        fn, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
+    )
+    use === nothing && return false
+    for (_, path) in use.returned_held
+        path.copy != 0 && return true
+    end
+    for (_, _, path, _) in use.outputs
+        path.copy != 0 && return true
+    end
+    return false
+end
+
 """
     caller_read(fn, position, stores, summaries, seen, depth)
 
@@ -2014,7 +2049,8 @@ that `stores` write: `stores` are relative to the object that parameter number
 what was stored. A caller that passes its own parameter on is followed to its
 callers, `MAX_CALLER_DEPTH` functions up. Returns such a store and such a read,
 or `nothing`. With `summaries.headers`, what the call of `fn` itself reads is left to `fn`
-unless the call is in a loop, and so are reads that always come before it.
+unless the call is in a loop, and so are reads that always come before it. The store may
+then also be in a caller, if `fn` leaves the object in memory that the caller sees.
 """
 function caller_read(
         fn::LLVM.Function,
@@ -2049,10 +2085,18 @@ function caller_read(
             may_overlap(written, read_at) || continue
             (!summaries.headers || may_follow(read, call, after)) && return (store, read)
         end
+        if summaries.headers
+            # What this function does with memory that `call` put the object into.
+            for (written, store) in use.stores, (read_at, read) in use.loads
+                (put_by(summaries, call, written) || put_by(summaries, call, read_at)) || continue
+                may_overlap(written, read_at) || continue
+                (read == store || may_follow(read, store, after)) && return (store, read)
+            end
+        end
         (isa(operand, LLVM.Argument) && depth < MAX_CALLER_DEPTH && !(operand in seen)) || continue
         push!(seen, operand)
         at = findfirst(==(operand), collect(caller.parameters))
-        at === nothing && continue
+        (at === nothing || (isempty(passed) && !leaves_in_memory(caller, at, summaries))) && continue
         found = caller_read(caller, at, passed, summaries, seen, depth + 1)
         found === nothing || return found
     end
@@ -2159,11 +2203,16 @@ function constant_storage_misuse(
             (read != store || !(read in one_slot)) && return (store, read)
         end
     end
-    isempty(use.stores) && return nothing
+    isempty(use.stores) && !summaries.headers && return nothing
     arg = constant_data_argument(cur)
     arg === nothing && return nothing
     position = findfirst(==(arg), collect(fn.parameters))
     position === nothing && return nothing
+    isempty(use.stores) && !leaves_in_memory(fn, position, summaries) && return nothing
+    # Another caller may read where this one does not, so the callers of `fn` cannot share its
+    # derivative (`define_shared_callee!`).
+    enzyme_ctx = enzyme_context()
+    isempty(enzyme_ctx.shared_in_progress) || (enzyme_ctx.shared_caller_checks += 1)
     # Where the object is, seen from the parameter it is reached from.
     paths = Dict{LLVM.Value, StoragePath}()
     held = storage_use(LLVM.Value[arg], fn, nothing, summaries, paths)

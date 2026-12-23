@@ -80,6 +80,50 @@ cos_put_same(a, x) = (h = ObjectStorage(zero(a), x); cos_put!(h, a); cos_write(h
 @noinline cos_inside_moved(t) = cos_inside_ref(Ref(t))
 cos_moved_same(a, x) = cos_inside_moved((a, x))
 
+# The object is inside another object, or the array is an element of a vector.
+@noinline cos_write_nested(o) = (cos_write(o[]); nothing)
+@noinline cos_write_deep(o) = (cos_write_nested(o[]); nothing)
+@noinline cos_write_in_tuple(t) = (cos_write(t[1]); nothing)
+@noinline cos_write_first(v, x) = (cos_fill!(v[1], x); nothing)
+@noinline cos_write_second(v, x) = (cos_fill!(v[2], x); nothing)
+@noinline cos_write_each(v, x) = (
+    for m in v
+        cos_fill!(m, x)
+    end; nothing
+)
+cos_nested_after(a, x) = (cos_write_nested(Ref(ObjectStorage(a, x))); cos_total(a, x))
+cos_deep_after(a, x) = (cos_write_deep(Ref(Ref(ObjectStorage(a, x)))); cos_total(a, x))
+cos_in_tuple_after(a, x) = (cos_write_in_tuple((ObjectStorage(a, x), 1)); cos_total(a, x))
+cos_vector_after(a, x) = (v = [a, x * x']; cos_write_first(v, x); cos_total(a, x) + sum(v[2]))
+cos_vector_second(a, x) = (v = [x * x', a]; cos_write_second(v, x); cos_total(a, x) + sum(v[1]))
+cos_vector_each(a, x) = (v = [a, x * x']; cos_write_each(v, x); cos_total(a, x) + sum(v[2]))
+cos_nested_same(a, x) = (o = Ref(ObjectStorage(a, x)); cos_write_nested(o); cos_read(o[]))
+cos_nested_inner(a, x) = (h = ObjectStorage(a, x); cos_write_nested(Ref(h)); cos_read(h))
+cos_vector_same(a, x) = (v = [a, x * x']; cos_write_first(v, x); cos_total(v[1], x) + sum(v[2]))
+cos_vector_other(a, x) = (v = [a, x * x']; cos_write_second(v, x); cos_total(a, x) + sum(v[2]))
+cos_nested_read(a, x) = cos_read(Ref(ObjectStorage(a, x))[]) + cos_total([a, x * x'][1], x) + cos_total(a, x)
+
+# Reverse compiles the derivative of a `@noinline` function once for all its callers. Only
+# some of them read the array another way, and either kind may come first.
+@noinline cos_made_first(a, x) = (h = Ref((a, x)); cos_write_ref(h); h)
+@noinline cos_made_second(a, x) = (h = Ref((a, x)); cos_write_ref(h); h)
+cos_right_first(a, x) = cos_read_ref(cos_made_first(a, x))
+cos_lost_second(a, x) = (cos_made_first(a, x); cos_total(a, x))
+cos_lost_first(a, x) = (cos_made_second(a, x); cos_total(a, x))
+cos_right_second(a, x) = cos_read_ref(cos_made_second(a, x))
+@noinline cos_vector_made(a, x) = (v = [a, x * x']; cos_write_first(v, x); v)
+cos_vector_right(a, x) = (v = cos_vector_made(a, x); cos_total(v[1], x) + sum(v[2]))
+cos_vector_lost(a, x) = (v = cos_vector_made(a, x); cos_total(a, x) + sum(v[2]))
+
+# Each round, or each call, has an object of its own, which the check cannot tell apart. These
+# may raise although the derivative would be right.
+cos_loop_inside(a, x) = (
+    s = 0.0; for k in 1:3
+        s += k * cos_inside_ref(Ref((a, x)))
+    end; s
+)
+cos_callee_twice(a, x) = cos_own_same(a, x) + cos_own_same(a, x)
+
 # No derivative goes through the array: only read, only written, read before the write, a
 # neighbouring array written, or constant numbers written.
 cos_only_read(a, x) = cos_read_ref(Ref((a, x))) + cos_total(a, x) + cos_read(ObjectStorage(a, x))
@@ -123,16 +167,18 @@ cos_difference(f, data) = map(eachindex(COS_X)) do i
     h = 1.0e-5 .* cos_direction(i)
     return (f(data(), COS_X .+ h) - f(data(), COS_X .- h)) / 2.0e-5
 end
+# Each call gets data of its own, since some of the functions overwrite it.
 cos_reverse(f, a) = (dx = zero(COS_X); autodiff(Reverse, f, Active, Const(a), Duplicated(copy(COS_X), dx)); dx)
 cos_forward(f, a) =
-    [only(autodiff(Forward, f, Const(a), Duplicated(copy(COS_X), cos_direction(i)))) for i in 1:3]
+    [only(autodiff(Forward, f, Const(deepcopy(a)), Duplicated(copy(COS_X), cos_direction(i)))) for i in 1:3]
 cos_batched(f, a) =
     collect(values(only(autodiff(Forward, f, Const(a), BatchDuplicated(copy(COS_X), ntuple(cos_direction, 3))))))
 const COS_MODES = (cos_reverse, cos_forward, cos_batched)
 
 @testset "Const array written through one object and read another way: $f, $mode" for f in (
             cos_ref_after, cos_ref_other, cos_after, cos_other, cos_vec_after, cos_other_field, cos_carried,
-            cos_callee_after, cos_made_after, cos_put_after, cos_moved_after,
+            cos_callee_after, cos_made_after, cos_put_after, cos_moved_after, cos_nested_after,
+            cos_deep_after, cos_in_tuple_after, cos_vector_after, cos_vector_second, cos_vector_each,
         ), mode in COS_MODES
     @test_throws ObjectStorageError mode(f, cos_matrix())
 end
@@ -140,9 +186,33 @@ end
 @testset "Const array beside active data without a lost derivative: $f, $mode" for f in (
             cos_ref_inside, cos_ref_same, cos_same, cos_loop_same, cos_callee_same, cos_made_same,
             cos_made_twice, cos_put_same, cos_moved_same, cos_only_read, cos_only_written, cos_read_before,
-            cos_neighbour, cos_constant, cos_many_places,
+            cos_neighbour, cos_constant, cos_many_places, cos_nested_same, cos_nested_inner,
+            cos_vector_same, cos_vector_other, cos_nested_read,
         ), mode in COS_MODES
     @test mode(f, cos_matrix()) ≈ cos_difference(f, cos_matrix) rtol = 1.0e-6
+end
+
+@testset "One caller of a function loses the derivative, another does not: $mode" for mode in COS_MODES
+    for (right, lost, right_first) in (
+            (cos_right_first, cos_lost_second, true), (cos_right_second, cos_lost_first, false),
+            (cos_vector_right, cos_vector_lost, true),
+        )
+        right_first && @test mode(right, cos_matrix()) ≈ cos_difference(right, cos_matrix) rtol = 1.0e-6
+        @test_throws ObjectStorageError mode(lost, cos_matrix())
+        right_first || @test mode(right, cos_matrix()) ≈ cos_difference(right, cos_matrix) rtol = 1.0e-6
+    end
+end
+
+@testset "An object for each round or call raises or is right: $f, $mode" for f in (
+            cos_loop_inside, cos_callee_twice,
+        ), mode in COS_MODES
+    derivative = try
+        mode(f, cos_matrix())
+    catch err
+        err isa ObjectStorageError || rethrow()
+        nothing
+    end
+    @test derivative === nothing || isapprox(derivative, cos_difference(f, cos_matrix); rtol = 1.0e-6)
 end
 
 @testset "Array of a Const tuple or object in another object: $mode" for mode in COS_MODES
