@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `make_zero`, `make_zero!` and Reverse through `deepcopy` no longer crash when a package
+  image holds their code for a mutable struct with a `const` or `@atomic` field. A package
+  that calls them while it precompiles, or takes a gradient that needs such a shadow, stored
+  the address at which Julia keeps those marks in that one process. The next process read the
+  marks from that address: a segmentation fault in `isconst` or `isfieldatomic`. The cause is
+  in Julia ([JuliaLang/julia#61590](https://github.com/JuliaLang/julia/issues/61590)): 1.10,
+  1.12 and 1.13 before 1.13.3 have it. Code of your own that calls `Base.isconst` on a type
+  the compiler knows can still fail there. Check for `image_field_marks` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse no longer copies a `Const` array on every call when a dotted expression combines it
   with an active value, such as `out .= W .* a[1]`, or `out .= W .* C` with a matrix type of
   your own for `C`. The array is only read, but Base's check whether it overlaps `out` can

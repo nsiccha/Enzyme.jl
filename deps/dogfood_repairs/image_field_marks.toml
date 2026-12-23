@@ -1,0 +1,2 @@
+summary = "make_zero, make_zero! and the Reverse rule for deepcopy no longer crash when a package image holds their code for a mutable struct with a const or @atomic field"
+tests = ["test/precompile.jl"]

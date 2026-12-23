@@ -458,12 +458,23 @@ const MakeZeroShared = Union{Task, Core.Binding}
     return prev
 end
 
+# Whether field `i` of `T` is declared `const`, or `@atomic`. Julia keeps these marks in
+# memory that `T.name` points to, and that memory has another address in every process. For
+# a `T` the compiler knows, Julia 1.10, 1.12 and 1.13 before 1.13.3 write the address into
+# the compiled code as a number (JuliaLang/julia#61590). In a package image that number is
+# stale: a process that loads the image reads unmapped or unrelated memory. The barrier
+# hides `T`, so the code reads the pointer from the type each time.
+@inline is_const_field(@nospecialize(T::Type), i::Int) =
+    Base.isconst(Base.inferencebarrier(T)::Type, i)::Bool
+@inline is_atomic_field(@nospecialize(T::Type), i::Int) =
+    Base.isfieldatomic(Base.inferencebarrier(T)::Type, i)::Bool
+
 # Write `v` into field `i` of the mutable struct `x`: a `const` field through the
 # runtime, an `@atomic` field with an atomic store, any other with `setfield!`.
 @inline function make_zero_setfield!(x::T, i::Int, @nospecialize(v)) where {T}
-    if Base.isconst(T, i)
+    if is_const_field(T, i)
         ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), x, i - 1, v)
-    elseif Base.isfieldatomic(T, i)
+    elseif is_atomic_field(T, i)
         setfield!(x, i, v, :sequentially_consistent)
     else
         setfield!(x, i, v)
