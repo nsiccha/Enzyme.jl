@@ -1,0 +1,3 @@
+summary = "The Attributor run before differentiation no longer derives the alignment of pointers, which took about half of its time on a large function; functions keep the align attributes they were emitted with, and every other kind of fact is derived as before"
+libenzyme_build = "f4ef43bf0dce4386ecc42284b3b10d8e1ca83208"
+tests = ["test/attributor_stages.jl"]

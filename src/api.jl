@@ -1522,9 +1522,10 @@ function EnzymeDetectReadonlyOrThrow(mod)
 end
 
 # The number of stack slots of `f` that libEnzyme turned into SSA values: those that
-# are stored to more than once and used in more than one block (`promoteStackSlots`
-# in its `SlotPromotion.cpp`). Zero as well if the loaded libEnzyme has no such entry
-# point, as the stock library does not; LLVM then promotes these slots itself.
+# are used in more than one block and that no single store dominates
+# (`promoteStackSlots` in its `SlotPromotion.cpp`). Zero as well if the loaded
+# libEnzyme has no such entry point, as the stock library does not; LLVM then
+# promotes these slots itself.
 function EnzymePromoteStackSlots(f::LLVM.Function)::Int
     fn = optional_symbol(:EnzymePromoteStackSlots)
     fn == C_NULL && return 0

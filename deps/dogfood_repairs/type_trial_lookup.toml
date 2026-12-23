@@ -1,0 +1,2 @@
+summary = "A trial by which type analysis types a PHI node reads the types already known from the analysis that makes it instead of copying those of every value, so a function no longer pays for its untyped PHI nodes times its values, with the same types"
+libenzyme_build = "f4ef43bf0dce4386ecc42284b3b10d8e1ca83208"
