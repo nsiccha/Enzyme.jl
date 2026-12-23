@@ -1,0 +1,274 @@
+using Enzyme, Test
+
+# A `Const` array that the program compares with the active destination (`out === W`).
+#
+# Where a comparison shows two pointers to be equal, LLVM may use either in place of the other. So a
+# merge that computes the address of `out` on every side, or picks `out` itself, can take it from
+# `W` on the side where the two are equal. The constant-field proof (src/compiler/constant_fields.jl)
+# rejects a merge of constant and active data. The constant array then got a zero-filled copy on
+# every call, although it is only read, or the program was refused with an error.
+# `restore_equal_pointers!` takes such a merge from one array again.
+
+const CEPStorageError = Enzyme.Compiler.EnzymeRuntimeActivityError
+
+# A lazy matrix over an active vector, which has no fast path in Enzyme's own `copyto!`.
+struct CEPGather{X, I} <: AbstractMatrix{Float64}
+    x::X
+    idx::I
+end
+Base.size(g::CEPGather) = size(g.idx)
+Base.IndexStyle(::Type{<:CEPGather}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(g::CEPGather, i::Int) = g.x[g.idx[i]]
+
+cep_lazy(f::F, args...) where {F} = Base.Broadcast.instantiate(Base.Broadcast.broadcasted(f, args...))
+cep_sum(w, v, b) = w * b + v * b * b
+
+function cep_loop!(out, W, a)
+    for i in eachindex(out, W, a)
+        out[i] = W[i] * a[i]
+    end
+    return nothing
+end
+# Base's `copyto!` compares the destination with every array of the expression.
+cep_broadcast!(out, W, a) = (copyto!(out, cep_lazy(*, W, a)); nothing)
+cep_repeated!(out, W, a) = (copyto!(out, cep_lazy(cep_sum, W, W, a)); nothing)
+# An overlap check of the program's own, before Base's.
+function cep_checked!(out, W, a)
+    src = out === W || !Base.mightalias(out, W) ? W : copy(W)
+    copyto!(out, cep_lazy(*, src, a))
+    return nothing
+end
+# The program picks one of the two where they are equal, to write to or to read from.
+function cep_written!(out, W, a)
+    dest = out === W ? W : out
+    for i in eachindex(out, W, a)
+        dest[i] = W[i] * a[i]
+    end
+    return nothing
+end
+function cep_guarded!(out, W, a)
+    dest = length(W) > 3 && out === W ? W : out
+    for i in eachindex(out, W, a)
+        dest[i] = W[i] * a[i]
+    end
+    return nothing
+end
+function cep_read!(out, W, a)
+    src = out === W ? out : W
+    for i in eachindex(out, W, a)
+        out[i] = src[i] * a[i]
+    end
+    return nothing
+end
+
+cep_loss(f!::F, x, W, J, g, out) where {F} = cep_unpacked(f!, x, (W, J, g, out))
+function cep_unpacked(f!::F, x, arrays::T) where {F, T <: Tuple}
+    W, J, g, out = arrays
+    for i in eachindex(x, g)
+        g[i] = exp(x[i])
+    end
+    f!(out, W, CEPGather(g, J))
+    return sum(abs2, out)
+end
+
+function cep_grad!(f!::F, dx, dg, dout, x, W, J, g, out) where {F}
+    fill!(dx, 0)
+    fill!(dg, 0)
+    fill!(dout, 0)
+    autodiff(
+        Reverse, Const(cep_loss), Active, Const(f!), Duplicated(x, dx), Const(W), Const(J),
+        Duplicated(g, dg), Duplicated(out, dout)
+    )
+    return nothing
+end
+
+# Bytes a warm call allocates.
+function cep_bytes(args::Vararg{Any, N}) where {N}
+    cep_grad!(args...)
+    best = typemax(Int)
+    for _ in 1:3
+        best = min(best, @allocated(cep_grad!(args...)))
+    end
+    return best
+end
+
+cep_matrix(n) = reshape(cos.(1.0:n), n, 1)
+cep_index(n) = reshape(mod1.(1:n, 5), n, 1)
+cep_point() = collect(range(0.1, 0.9; length = 5))
+
+function cep_differences(f!, x, W, J)
+    h = 1.0e-6
+    return map(eachindex(x)) do k
+        up, down = copy(x), copy(x)
+        up[k] += h
+        down[k] -= h
+        (cep_loss(f!, up, deepcopy(W), J, zero(x), zeros(size(J))) - cep_loss(f!, down, deepcopy(W), J, zero(x), zeros(size(J)))) / 2h
+    end
+end
+
+@testset "Const matrix compared with the destination: $f!" for f! in (
+        cep_loop!, cep_broadcast!, cep_repeated!, cep_checked!, cep_written!, cep_guarded!, cep_read!,
+    )
+    for n in (24, 1024)
+        x, W, J = cep_point(), cep_matrix(n), cep_index(n)
+        g, out = zero(x), zeros(n, 1)
+        W0 = copy(W)
+        dx, dg, dout = zero(x), zero(g), zero(out)
+        @test cep_bytes(f!, dx, dg, dout, x, W, J, g, out) == 0
+        @test W == W0
+        n == 24 && @test dx ≈ cep_differences(f!, x, W, J) rtol = 1.0e-6
+    end
+end
+
+# Two constant matrices, each compared with the destination, so that one merge leads to the next.
+# Julia 1.10 allocates the tuple of the two itself for the call, as for the element loop.
+cep_two!(out, (W, V), a) = (copyto!(out, cep_lazy(cep_sum, W, V, a)); nothing)
+function cep_two_loop!(out, (W, V), a)
+    for i in eachindex(out, W, V, a)
+        out[i] = cep_sum(W[i], V[i], a[i])
+    end
+    return nothing
+end
+
+@testset "Two Const matrices compared with the destination" begin
+    for n in (24, 1024)
+        x, W, J = cep_point(), (cep_matrix(n), 2 .* cep_matrix(n)), cep_index(n)
+        g, out = zero(x), zeros(n, 1)
+        dx, dg, dout = zero(x), zero(g), zero(out)
+        looped = cep_bytes(cep_two_loop!, dx, dg, dout, x, W, J, g, out)
+        @test looped < 8 * 24
+        @test cep_bytes(cep_two!, dx, dg, dout, x, W, J, g, out) == looped
+        n == 24 && @test dx ≈ cep_differences(cep_two!, x, W, J) rtol = 1.0e-6
+    end
+end
+
+# A merge of the two arrays where they are not equal is a real one. Written through, it stores
+# differentiated values in the constant array: that is refused, not differentiated wrongly.
+function cep_picked!(out, W, a)
+    dest = a[1] > 9 ? W : out
+    for i in eachindex(out, W, a)
+        dest[i] = W[i] * a[i]
+    end
+    return nothing
+end
+function cep_unequal!(out, W, a)
+    dest = out === W ? out : W
+    for i in eachindex(out, W, a)
+        dest[i] = 2 * a[i]
+    end
+    copyto!(out, W)
+    return nothing
+end
+
+@testset "Const matrix used as temporary storage still raises: $f!" for f! in (cep_picked!, cep_unequal!)
+    n = 24
+    x, W, J = cep_point(), cep_matrix(n), cep_index(n)
+    g, out = zero(x), zeros(n, 1)
+    @test_throws CEPStorageError cep_grad!(f!, zero(x), zero(g), zero(out), x, W, J, g, out)
+end
+
+# The rewrite itself, on code whose merges are known.
+const CEP = Enzyme.Compiler
+const LLVM = CEP.LLVM
+
+# The function `ir` after the rewrite, with every type of pointer written as `ptr`.
+function cep_rewritten(ir::String)
+    return LLVM.Context() do ctx
+        LLVM.supports_typed_pointers(ctx) || (ir = replace(ir, r"double\*+" => "ptr"))
+        mod = parse(LLVM.Module, ir)
+        CEP.restore_equal_pointers!(mod)
+        LLVM.verify(mod)
+        replace(string(only(mod.functions)), r"double\*+" => "ptr")
+    end
+end
+
+@testset "Which side of a merge is taken from the other pointer" begin
+    # A load runs only where the comparison has shown the two to be equal: it is repeated there.
+    after = cep_rewritten(
+        """
+        define double* @f(double** %a, double** %b) {
+        top:
+          %same = icmp eq double** %a, %b
+          br i1 %same, label %equal, label %other
+        equal:
+          %x = load double*, double** %b
+          br label %done
+        other:
+          %y = load double*, double** %a
+          br label %done
+        done:
+          %p = phi double* [ %x, %equal ], [ %y, %other ]
+          ret double* %p
+        }
+        """
+    )
+    @test !occursin("phi ptr [ %x, %equal ]", after)
+    @test count("load ptr, ptr %a", after) == 2
+
+    # A load before the comparison could read other memory by now, or run where the two differ.
+    after = cep_rewritten(
+        """
+        define double* @f(double** %a, double** %b) {
+        top:
+          %x = load double*, double** %b
+          %same = icmp eq double** %a, %b
+          br i1 %same, label %done, label %other
+        other:
+          %y = load double*, double** %a
+          br label %done
+        done:
+          %p = phi double* [ %x, %top ], [ %y, %other ]
+          ret double* %p
+        }
+        """
+    )
+    @test occursin("phi ptr [ %x, %top ], [ %y, %other ]", after)
+
+    # Two pointers that differ on that side.
+    after = cep_rewritten(
+        """
+        define double* @f(double* %a, double* %b) {
+        top:
+          %same = icmp eq double* %a, %b
+          br i1 %same, label %equal, label %other
+        equal:
+          br label %done
+        other:
+          br label %done
+        done:
+          %p = phi double* [ %a, %equal ], [ %b, %other ]
+          %q = phi double* [ %b, %other ], [ %a, %equal ]
+          %r = select i1 %same, double* %b, double* %a
+          %s = icmp eq double* %p, %q
+          %t = select i1 %s, double* %r, double* %p
+          ret double* %t
+        }
+        """
+    )
+    @test occursin("phi ptr [ %b, %equal ], [ %b, %other ]", after)
+    @test occursin("phi ptr [ %b, %other ], [ %b, %equal ]", after)
+    @test occursin("select i1 %same, ptr %a, ptr %a", after)
+
+    after = cep_rewritten(
+        """
+        define double* @f(double* %a, double* %b, double* %c) {
+        top:
+          %same = icmp eq double* %a, %b
+          br i1 %same, label %equal, label %other
+        equal:
+          br label %done
+        other:
+          br label %done
+        done:
+          %p = phi double* [ %b, %equal ], [ %c, %other ]
+          %q = select i1 %same, double* %c, double* %a
+          %d = icmp ne double* %p, null
+          %r = select i1 %d, double* %p, double* %q
+          ret double* %r
+        }
+        """
+    )
+    @test occursin("phi ptr [ %b, %equal ], [ %c, %other ]", after)
+    @test occursin("select i1 %same, ptr %c, ptr %a", after)
+    @test occursin("select i1 %d, ptr %p, ptr %q", after)
+end

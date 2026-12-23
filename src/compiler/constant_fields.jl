@@ -127,9 +127,10 @@
 # copy of it. The proof rejected the merge of the two, since a copy is new memory that can
 # hold derivatives, and the constant array got a zero-filled copy on every call. A copy of
 # constant data holds only constant data while nothing is written through it, so it is proved
-# together with the fields (`copies`). Where `dest === src` holds, LLVM also puts `dest` in
-# the place of `src`, which merges active data into it. `restore_unaliased_operands!` undoes
-# that first.
+# together with the fields (`copies`). Where `dest === src` holds, LLVM may put either array in
+# the place of the other, which merges constant data with active data: `dest` in a merge of `src`
+# and its copy, or `src` in one that computes the address of `dest`. `restore_equal_pointers!`
+# undoes that first.
 #
 # The tags hold only for the activities of the current compilation;
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
@@ -1320,91 +1321,211 @@ function uncast_pointer(@nospecialize(val::LLVM.Value))::LLVM.Value
     return val
 end
 
-# Whether the pointers `a` and `b` are equal wherever control passes from `pred` to `succ`: a
-# comparison of the two decides that branch, or one that leads only there.
-function equal_on_edge(@nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value), pred::LLVM.BasicBlock, succ::LLVM.BasicBlock)::Bool
-    for _ in 1:MERGE_TAIL_MAX_DEPTH
-        term = pred.terminator
-        succs = term.successors
-        if isa(term, LLVM.BrInst) && length(succs) == 2 && succs[1] != succs[2]
-            cmp = term.condition
-            if isa(cmp, LLVM.ICmpInst) && cmp.predicate in (LLVM.API.LLVMIntEQ, LLVM.API.LLVMIntNE)
-                p, q = uncast_pointer(cmp.operands[1]), uncast_pointer(cmp.operands[2])
-                taken = cmp.predicate == LLVM.API.LLVMIntEQ ? succs[1] : succs[2]
-                taken == succ && ((p == a && q == b) || (p == b && q == a)) && return true
-            end
+# Pairs of pointers, without their casts, that are equal.
+const EqualPointers = Vector{Tuple{LLVM.Value, LLVM.Value}}
+
+# Add to `equal` the pointers a comparison shows to be equal where the condition `cond` is
+# `holds`. A constant is left out: it is not another way to reach an array.
+function add_equal_pointers!(equal::EqualPointers, @nospecialize(cond::LLVM.Value), holds::Bool, depth::Int = 0)::Nothing
+    depth < MERGE_TAIL_MAX_DEPTH || return nothing
+    if isa(cond, LLVM.ICmpInst)
+        cond.predicate == (holds ? LLVM.API.LLVMIntEQ : LLVM.API.LLVMIntNE) || return nothing
+        a, b = uncast_pointer(cond.operands[1]), uncast_pointer(cond.operands[2])
+        (isa(a, LLVM.Constant) || isa(b, LLVM.Constant)) && return nothing
+        isa(a.value_type, LLVM.PointerType) && a.value_type == b.value_type && a != b && push!(equal, (a, b))
+    elseif isa(cond, holds ? LLVM.AndInst : LLVM.OrInst)
+        for c in cond.operands
+            add_equal_pointers!(equal, c, holds, depth + 1)
         end
-        preds = LLVM.predecessors(pred)
-        length(preds) == 1 || return false
-        pred, succ = only(preds), pred
-    end
-    return false
-end
-
-# How many values the search for the merges of one operand visits. Base's `unalias` makes a
-# few per use of the operand, and a long chain of phis must not be walked from each of them.
-const UNALIASED_MERGE_LIMIT = 64
-
-# The array that the phis and copies `val` leads to make a copy of, or `nothing`.
-function unaliased_source(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Union{Nothing, LLVM.Value}
-    (val in seen || length(seen) >= UNALIASED_MERGE_LIMIT) && return nothing
-    push!(seen, val)
-    src = copied_array(val)
-    src === nothing || return something(unaliased_source(src, seen), src)
-    isa(val, LLVM.PHIInst) || return nothing
-    for (v, _) in val.incoming
-        src = unaliased_source(v, seen)
-        src === nothing || return src
+    elseif isa(cond, LLVM.SelectInst)
+        # `c && d` as `select c, d, false` and `c || d` as `select c, true, d`.
+        c, yes, no = cond.operands
+        decided = holds ? no : yes
+        (isa(decided, LLVM.ConstantInt) && convert(Bool, decided) != holds) || return nothing
+        add_equal_pointers!(equal, c, holds, depth + 1)
+        add_equal_pointers!(equal, holds ? yes : no, holds, depth + 1)
     end
     return nothing
 end
 
-# Whether `val` is the array `src`, a copy of it, or a phi that merges only these and pointers
-# that are equal to `src` where they come from.
-function reads_unaliased(@nospecialize(val::LLVM.Value), @nospecialize(src::LLVM.Value), seen::Set{LLVM.Value})::Bool
-    (val == src || val in seen) && return true
-    length(seen) >= UNALIASED_MERGE_LIMIT && return false
-    push!(seen, val)
-    from = copied_array(val)
-    from === nothing || return reads_unaliased(from, src, seen)
-    isa(val, LLVM.PHIInst) || return false
-    for (v, pred) in val.incoming
-        reads_unaliased(v, src, seen) || equal_on_edge(v, src, pred, val.parent) || return false
+# The pointers that are equal wherever control passes from `pred` to `succ`: a comparison of
+# the two decides that branch, or one that leads only there.
+function equal_on_edge(pred::LLVM.BasicBlock, succ::LLVM.BasicBlock)::EqualPointers
+    equal = EqualPointers()
+    for _ in 1:MERGE_TAIL_MAX_DEPTH
+        term = pred.terminator
+        succs = term.successors
+        if isa(term, LLVM.BrInst) && length(succs) == 2 && succs[1] != succs[2]
+            add_equal_pointers!(equal, term.condition, succs[1] == succ)
+        end
+        preds = LLVM.predecessors(pred)
+        length(preds) == 1 || break
+        pred, succ = only(preds), pred
+    end
+    return equal
+end
+
+# The pointers that are equal wherever `bb` runs.
+function equal_in_block(bb::LLVM.BasicBlock)::EqualPointers
+    preds = LLVM.predecessors(bb)
+    return length(preds) == 1 ? equal_on_edge(only(preds), bb) : EqualPointers()
+end
+
+equal_pointers(equal::EqualPointers, @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value))::Bool =
+    (a, b) in equal || (b, a) in equal
+
+# How many values a search through the phis that lead to one merge visits. Base's `unalias`
+# makes a few per use of an operand, and a long chain of phis must not be walked from each.
+const EQUAL_MERGE_LIMIT = 64
+
+# The operands of `inst` that are the pointers it computes its own from, as the address of an
+# object, a field of it, or what is loaded there. None for any other instruction.
+function address_operands(@nospecialize(inst::LLVM.Value))::UnitRange{Int}
+    isa(inst, LLVM.GetElementPtrInst) && return 1:1
+    isa(inst, LLVM.LoadInst) && return Bool(LLVM.API.LLVMGetVolatile(inst)) ? (1:0) : (1:1)
+    isa(inst, LLVM.CallInst) || return 1:0
+    name = called_function_name(inst)
+    name == "julia.pointer_from_objref" && return 1:1
+    return name == "julia.gc_loaded" ? (1:2) : (1:0)
+end
+
+# Whether the pointer `w` is computed from `b` as `v` is from `a`, casts aside. Where `v` is `a`
+# itself, `w` can also be a copy of `b` (`array_copy`), and `w` or what it is computed from can be
+# a phi that merges only such pointers and ones equal to them where they come from.
+function computed_alike(
+        @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value),
+        @nospecialize(w::LLVM.Value), @nospecialize(b::LLVM.Value), seen::Set{LLVM.Value}
+    )::Bool
+    v, w = uncast_pointer(v), uncast_pointer(w)
+    if isa(w, LLVM.PHIInst) && w != b
+        w in seen && return true
+        length(seen) >= EQUAL_MERGE_LIMIT && return false
+        push!(seen, w)
+        return sides_computed_alike(v, a, w, b, seen)
+    end
+    if v == a
+        w == b && return true
+        from = copied_array(w)
+        return from !== nothing && computed_alike(v, a, from, b, seen)
+    end
+    ops = address_operands(v)
+    (!isempty(ops) && typeof(v) == typeof(w) && address_operands(w) == ops && v.value_type == w.value_type) || return false
+    x, y = v.operands, w.operands
+    length(x) == length(y) || return false
+    for i in eachindex(x)
+        (i in ops ? computed_alike(x[i], a, y[i], b, seen) : x[i] == y[i]) || return false
+    end
+    return !isa(v, LLVM.GetElementPtrInst) || v.source_element_type == w.source_element_type
+end
+
+# Whether every pointer the phi `phi` merges is computed from `b` as `v` is from `a`, or from a
+# pointer that is equal to `b` where it comes from, and at least one is from `b`. The sides that come
+# from `skip` are left out, and so is `phi` itself.
+function sides_computed_alike(
+        @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value), phi::LLVM.PHIInst,
+        @nospecialize(b::LLVM.Value), seen::Set{LLVM.Value}, skip::Union{Nothing, LLVM.BasicBlock} = nothing
+    )::Bool
+    found = false
+    for (w, pred) in phi.incoming
+        (pred == skip || w == phi) && continue
+        if computed_alike(v, a, w, b, seen)
+            found = true
+            continue
+        end
+        same = false
+        for (p, q) in equal_on_edge(pred, phi.parent)
+            c = p == b ? q : q == b ? p : nothing
+            c === nothing && continue
+            same = computed_alike(v, a, w, c, seen)
+            same && break
+        end
+        same || return false
+    end
+    return found
+end
+
+# Whether `v` is computed from `a` in a way that `recompute_pointer!` can repeat: every load on
+# the way runs only where `a` is known to equal `b`, so that it can as well load through `b`.
+function recomputable(@nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value))::Bool
+    v = uncast_pointer(v)
+    v == a && return true
+    isa(v, LLVM.LoadInst) && !equal_pointers(equal_in_block(v.parent), a, b) && return false
+    ops = address_operands(v)
+    isempty(ops) && return false
+    for i in ops
+        recomputable(v.operands[i], a, b) || return false
     end
     return true
 end
 
-# The array `src` that the phi `phi` reads as Base's `dest === src ? src : unalias(dest, src)`
-# does (`reads_unaliased`), with the positions at which LLVM put `dest` in its place, or
-# `nothing`. One merge can lead to another: an expression that reads `src` twice compares it
-# with `dest` once.
-function unaliased_operand(phi::LLVM.PHIInst)::Union{Nothing, Tuple{LLVM.Value, Vector{Int}}}
-    src = unaliased_source(phi, Set{LLVM.Value}())
-    (src === nothing || src.value_type != phi.value_type) && return nothing
-    replaced = Int[]
-    for (i, (v, pred)) in enumerate(phi.incoming)
-        reads_unaliased(v, src, Set{LLVM.Value}((phi,))) && continue
-        equal_on_edge(v, src, pred, phi.parent) || return nothing
-        push!(replaced, i)
+# Repeat the instructions that compute `v` from `a` with `b` in its place (`recomputable`): a load
+# and what it needs right before that load, since memory can change after it, the rest before `at`.
+function recompute_pointer!(
+        builder::LLVM.IRBuilder, @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value),
+        @nospecialize(b::LLVM.Value), at::LLVM.Instruction
+    )::LLVM.Value
+    v == a && return b
+    isa(v, LLVM.LoadInst) && (at = v)
+    clone = LLVM.Instruction(LLVM.API.LLVMInstructionClone(v))
+    for i in (isa(v, LLVM.BitCastInst) || isa(v, LLVM.AddrSpaceCastInst) ? (1:1) : address_operands(v))
+        LLVM.API.LLVMSetOperand(clone, i - 1, recompute_pointer!(builder, v.operands[i], a, b, at))
     end
-    return src, replaced
+    position!(builder, LLVM.before(at))
+    LLVM.API.LLVMInsertIntoBuilder(builder, clone)
+    return clone
 end
 
-# Make every phi that reads an array as Base's `unalias` does (`unaliased_operand`) merge only
-# that array and its copy, as the program says. The array replaces an equal pointer, so no
-# value changes, only which argument it is taken from.
-function restore_unaliased_operands!(mod::LLVM.Module)::Nothing
-    for f in mod.functions, bb in f.blocks
-        for phi in bb.instructions
-            isa(phi, LLVM.PHIInst) || break
-            isa(phi.value_type, LLVM.PointerType) || continue
-            found = unaliased_operand(phi)
-            found === nothing && continue
-            src, replaced = found
-            for i in replaced
-                LLVM.API.LLVMSetOperand(phi, i - 1, src)
-            end
+# Take the side of `phi` that comes from `pred` from the pointer its other sides are computed
+# from, if `pred` is only left for `phi` where the two are equal.
+function restore_equal_side!(builder::LLVM.IRBuilder, phi::LLVM.PHIInst, @nospecialize(v::LLVM.Value), pred::LLVM.BasicBlock)::Nothing
+    for pair in equal_on_edge(pred, phi.parent), (a, b) in (pair, reverse(pair))
+        recomputable(v, a, b) || continue
+        sides_computed_alike(v, a, phi, b, Set{LLVM.Value}((phi,)), pred) || continue
+        new = recompute_pointer!(builder, v, a, b, pred.terminator)
+        # A switch can lead from `pred` to `phi` more than once.
+        for (i, (_, from)) in enumerate(phi.incoming)
+            from == pred && LLVM.API.LLVMSetOperand(phi, i - 1, new)
         end
+        return nothing
+    end
+    return nothing
+end
+
+# The same for the side of the select `sel` that it picks where its condition is `holds`.
+function restore_equal_side!(builder::LLVM.IRBuilder, sel::LLVM.SelectInst, holds::Bool)::Nothing
+    v, w = holds ? (sel.operands[2], sel.operands[3]) : (sel.operands[3], sel.operands[2])
+    equal = EqualPointers()
+    add_equal_pointers!(equal, sel.operands[1], holds)
+    for pair in equal, (a, b) in (pair, reverse(pair))
+        (recomputable(v, a, b) && computed_alike(v, a, w, b, Set{LLVM.Value}())) || continue
+        LLVM.API.LLVMSetOperand(sel, holds ? 1 : 2, recompute_pointer!(builder, v, a, b, sel))
+        return nothing
+    end
+    return nothing
+end
+
+# Where a program has compared two pointers, LLVM may use either in place of the other. So a phi
+# or select that merges, say, the address of one array on every side can compute it from another
+# array on the side where the two are equal, which merges constant data with active data the
+# program keeps apart. Compute it from the same array on every side again. The two are equal
+# there, so no value changes, only which argument it is taken from.
+function restore_equal_pointers!(mod::LLVM.Module)::Nothing
+    merges = LLVM.Instruction[]
+    for f in mod.functions, bb in f.blocks, inst in bb.instructions
+        (isa(inst, LLVM.PHIInst) || isa(inst, LLVM.SelectInst)) && isa(inst.value_type, LLVM.PointerType) && push!(merges, inst)
+    end
+    for merge in merges
+        # A builder of its own, as in `split_constant_merges!`.
+        builder = LLVM.IRBuilder()
+        if isa(merge, LLVM.PHIInst)
+            for (v, pred) in collect(merge.incoming)
+                restore_equal_side!(builder, merge, v, pred)
+            end
+        else
+            restore_equal_side!(builder, merge, true)
+            restore_equal_side!(builder, merge, false)
+        end
+        dispose(builder)
     end
     return nothing
 end
@@ -2615,7 +2736,7 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
         split_constant_merges!(mod, cf)
         return 0
     end
-    restore_unaliased_operands!(mod)
+    restore_equal_pointers!(mod)
     marked = tag_constant_fields!(mod, cf, enzyme_ctx)
     copies = ConstantCallerCopies()
     while copy_for_constant_callers!(mod, cf, copies)

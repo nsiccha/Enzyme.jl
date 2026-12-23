@@ -1,0 +1,2 @@
+summary = "Static Reverse gives a Const array no zero-filled copy per call, and raises no EnzymeRuntimeActivityError, because the program compares it with an active array, as in dest === src"
+tests = ["test/constant_equal_pointers.jl"]

@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer copies a `Const` array on every call because the program compares it with
+  the array it writes to, as in `out === W`. Base's `copyto!` from a lazy broadcast asks this for
+  every array of the expression. Where the two are equal the compiler may use either in place
+  of the other, and Enzyme then took the constant array for data that needs a derivative: on
+  Julia 1.10 a constant array of 1,024 numbers cost 8 kB per gradient. A function that picks
+  between the two itself, such as `dest = out === W ? W : out`, could also stop with
+  `EnzymeRuntimeActivityError`, on Julia 1.12 too. On Julia 1.12 a function that writes to `out`
+  only where `W === out` holds can still stop with that error. A `Const` array used as temporary
+  storage for differentiated values still raises it where it did. Check for
+  `constant_equal_pointers` with `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
   field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.
