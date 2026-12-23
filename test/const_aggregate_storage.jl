@@ -30,6 +30,8 @@ cgs_vec_matrix(t, x) = (cgs_fill!(vec(t[2]), x); cgs_sum(t[2]))
 cgs_reshape_matrix(t, x) = (cgs_fill!(reshape(t[2], 4), x); cgs_sum(t[2]))
 cgs_view_matrix(t, x) = (cgs_fill!(view(t[2], :, 1), x); cgs_sum(t[2]))
 cgs_helper_vec(t, x) = (cgs_fill!(cgs_flat(t[2]), x); cgs_sum(t[2]))
+@noinline cgs_pick(a, b) = length(a) > 100 ? b : a
+cgs_picked(t, x) = (cgs_fill!(cgs_pick(t[2], t[2]), x); cgs_sum(t[2]))
 
 # Right as they are: only read, only written, constant numbers written, written after the
 # last read, written on a path not taken, or another buffer used instead.
@@ -48,6 +50,7 @@ cgs_view_unread(t, x) = (cgs_fill!(view(t[2], :, 1), x); sum(abs2, x))
 cgs_choice(t, x) = length(t[2]) == length(x) ? t[2] : x * x'
 cgs_other_vec(t, x) = (a = cgs_choice(t, x); cgs_fill!(vec(a), x); cgs_sum(a))
 cgs_other_view(t, x) = (a = cgs_choice(t, x); cgs_fill!(view(a, :, 1), x); cgs_sum(a))
+cgs_picked_other(t, x) = (a = cgs_pick(x * x', t[2]); cgs_fill!(a, x); cgs_sum(a))
 
 struct AggregateHolder{F, T}
     f::F
@@ -88,14 +91,14 @@ const CGS_MODES = (cgs_reverse, cgs_forward, cgs_batched, cgs_held_reverse, cgs_
 
 @testset "Temporary storage in a Const tuple or object: $f, $mode" for f in (
             cgs_here, cgs_helpers, cgs_inside, cgs_passed, cgs_vec, cgs_broadcast, cgs_mul,
-            cgs_vec_matrix, cgs_reshape_matrix, cgs_view_matrix, cgs_helper_vec,
+            cgs_vec_matrix, cgs_reshape_matrix, cgs_view_matrix, cgs_helper_vec, cgs_picked,
         ), mode in CGS_MODES
     @test_throws AggregateStorageError mode(f, cgs_data())
 end
 
 @testset "Other uses of an array in a Const tuple or object: $f, $mode" for f in (
             cgs_read, cgs_write, cgs_constant, cgs_after, cgs_not_taken, cgs_other,
-            cgs_view_unread, cgs_other_vec, cgs_other_view,
+            cgs_view_unread, cgs_other_vec, cgs_other_view, cgs_picked_other,
         ), mode in CGS_MODES
     @test mode(f, cgs_data()) ≈ cgs_difference(f, CGS_X) rtol = 1.0e-6
 end
