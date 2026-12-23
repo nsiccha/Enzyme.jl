@@ -160,3 +160,46 @@ end
     second = [i <= n ? (shared_helpers_derivative(x[i] + h) - shared_helpers_derivative(x[i] - h)) / 2h : 0.0 for i in 1:20]
     @test ddx ≈ second .* v rtol = 1.0e-7
 end
+
+# The number of iterations is known only at the end, so the cache of the vectors grows while the
+# loop runs, and libEnzyme rewrites the arguments of the call that fills it.
+function shared_helpers_grown(x, stop)
+    result = 0.0
+    s = x[1]
+    while s < stop
+        v = [s, x[2] * s]
+        s = v[1] * 1.25 + 0.01 * v[2]
+        result += sin(v[2]) * v[1]
+    end
+    return result
+end
+
+# Each iteration calls a function of unknown type.
+const SHARED_HELPERS_FUNCTIONS = Any[x -> x * x, sin, x -> 3x + 1]
+function shared_helpers_dynamic(x)
+    result = 0.0
+    for f in SHARED_HELPERS_FUNCTIONS
+        result += f(x[1])::Float64
+    end
+    return result
+end
+
+@testset "gradients through a cache that grows, stop = $stop" for stop in (0.2, 0.32, 4.0, 2.0e5)
+    x = [0.3, 0.7]
+    expected = map(1:2) do i
+        only(autodiff(Forward, shared_helpers_grown, Duplicated(x, [Float64(i == j) for j in 1:2]), Const(stop)))
+    end
+    for _ in 1:3
+        dx = zero(x)
+        autodiff(Reverse, shared_helpers_grown, Active, Duplicated(x, dx), Const(stop))
+        @test dx ≈ expected
+        GC.gc()
+    end
+end
+
+@testset "calls of unknown type in a loop, $mode" for mode in (Reverse, set_runtime_activity(Reverse))
+    x = [0.3, 0.7]
+    dx = zero(x)
+    autodiff(mode, shared_helpers_dynamic, Active, Duplicated(x, dx))
+    @test dx ≈ [2 * 0.3 + cos(0.3) + 3, 0.0]
+end
