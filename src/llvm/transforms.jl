@@ -4926,6 +4926,7 @@ function removeDeadArgs!(
         register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
         sink_adjoints && register!(pb, SinkAdjointInitializersPass())
+        sink_adjoints && register!(pb, PromoteStackSlotsPass())
         add!(pb, ModulePassManager()) do mpm
             add!(mpm, FunctionPassManager()) do fpm
                 add!(fpm, InstCombinePass())
@@ -4934,6 +4935,7 @@ function removeDeadArgs!(
                 add!(fpm, AllocOptPass())
                 add!(fpm, RestoreAllocaType())
                 sink_adjoints && add!(fpm, SinkAdjointInitializersPass())
+                sink_adjoints && add!(fpm, PromoteStackSlotsPass())
                 add!(fpm, SROAPass())
                 add!(fpm, EarlyCSEPass())
             end
