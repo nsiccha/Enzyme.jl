@@ -325,7 +325,7 @@ end
                     xi_from = getfield(from, i)
                     xi_primal = getfield(primal, i)
                     tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact))
-                    if Base.isconst(RT, i)
+                    if Enzyme.Compiler.is_const_field(RT, i)
                         ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), into, i - 1, tup[1])
                         ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), from, i - 1, tup[2])
                     else
