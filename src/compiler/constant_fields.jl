@@ -142,6 +142,8 @@ const ConstantField = Tuple{LLVM.Value, Int}
 
 # A copy of the array `source`. From Julia 1.11 on the program allocates the `memory` of the
 # copy and fills it and the copy's header itself (`writes`); before, one call does it all.
+# Also another header around the elements of `source` (`reshaped_array`): the same has to hold
+# for it, that `source` is constant data and that nothing is written through the new header.
 struct ArrayCopy
     source::LLVM.Value
     memory::Union{Nothing, LLVM.Value}
@@ -1267,6 +1269,30 @@ function array_copy(@nospecialize(val::LLVM.Value))::Union{Nothing, ArrayCopy}
     return open_coded_array_copy(val)
 end
 
+# `reshape` of an `Array`, which `vec` calls too.
+const ARRAY_RESHAPE_METHOD = which(reshape, Tuple{Matrix{Float64}, Tuple{Int}})
+
+# The array whose elements `val` shares in another shape, or `nothing`. Before Julia 1.11 `vec`
+# and `reshape` of an `Array` call `jl_reshape_array`; later the method, which Julia does not
+# inline, makes the header itself. No copy of the elements, so `array_copy` leaves it out:
+# `restore_unaliased_operands!` must not put `source` in its place.
+function reshaped_array(@nospecialize(val::LLVM.Value))::Union{Nothing, ArrayCopy}
+    isa(val, LLVM.CallInst) || return nothing
+    if public_runtime_name(called_function_name(val)) == "jl_reshape_array"
+        return ArrayCopy(val.arguments[2], nothing, LLVM.Instruction[])
+    end
+    @static if VERSION >= v"1.11-"
+        callee = val.called_operand
+        (isa(callee, LLVM.Function) && is_tracked_pointer(val.value_type)) || return nothing
+        mi, _ = enzyme_custom_extract_mi(callee, false)
+        (isa(mi, Core.MethodInstance) && mi.def === ARRAY_RESHAPE_METHOD) || return nothing
+        # The array, and the shape by reference.
+        (length(val.arguments) == 2 && is_tracked_pointer(val.arguments[1].value_type)) || return nothing
+        return ArrayCopy(val.arguments[1], nothing, LLVM.Instruction[])
+    end
+    return nothing
+end
+
 # The array that `val` is a copy of (`array_copy`), or `nothing`.
 function copied_array(@nospecialize(val::LLVM.Value))::Union{Nothing, LLVM.Value}
     copy = array_copy(val)
@@ -1294,9 +1320,9 @@ function constant_copy_holds(cf::ConstantFields, @nospecialize(copy::LLVM.Value)
     return memory === nothing || constant_field_uses_safe(cf, memory, Set{LLVM.Value}(), true)
 end
 
-# Whether the call `call` only reads `val` to copy it: the copy is still assumed to hold only
-# constant data, or the elements hold no references, so that no use of the copy reaches
-# memory of `val`.
+# Whether the call `call` only reads `val` to copy it or give it another shape: the result is
+# still assumed to hold only constant data, or it is a copy whose elements hold no references,
+# so that no use of the copy reaches memory of `val`.
 function copies_constant_array(cf::ConstantFields, call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
     haskey(cf.copies, call) || return get(cf.copy_parts, call, nothing) in cf.constant_copies
     call in cf.constant_copies && return true
@@ -2653,7 +2679,7 @@ function tag_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ctx::
         end
         for bb in f.blocks, inst in bb.instructions
             constant_field_root(inst, enzyme_ctx) && constant_field_base!(cf, inst)
-            copy = array_copy(inst)
+            copy = something(array_copy(inst), reshaped_array(inst), Some(nothing))
             (copy === nothing || in_unreachable(cf, inst)) && continue
             cf.copies[inst] = copy
             push!(cf.constant_copies, inst)

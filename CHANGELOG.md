@@ -15,6 +15,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   instead, still gets its derivative. Pass such an argument as
   `Duplicated(x, make_zero(x))`. Check for `constant_aggregate_storage` with
   `Enzyme.has_dogfood_repair`.
+- Reverse no longer copies a `Const` array on every call when a dotted expression reads it
+  through `view`, `vec` or `reshape` from a tuple or an object, such as
+  `vec(out) .= vec(W) .* a`: a constant matrix of 1,024 numbers cost 8 kB per gradient. Where
+  an array or a view in a dotted expression may share memory with the destination, the result
+  now goes through a new array instead of a copy of that operand; the values are the same.
+  `vec` and `reshape` still allocate their small headers.
+
+  A gradient could be wrong without an error when a function wrote differentiated values
+  through `vec` or `reshape` into a `Const` array from a tuple or an object that also holds
+  active data, and its caller or a later call read them. This now raises
+  `EnzymeRuntimeActivityError`, as a write through a view did. A function that reads them back
+  itself keeps its right gradient, unless it is called in a loop: that raises too. Pass such an
+  array as `Duplicated`.
+
+  Check for `constant_view_broadcasts` with `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
   field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.
@@ -61,8 +76,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   return a copy of it, which Enzyme took for data that needs a derivative. An expression that
   reads the array twice, such as `out .= W .* a[1] .+ W .* C`, could also stop with
   `EnzymeRuntimeActivityError`. A `Const` array used as temporary storage for differentiated
-  values still raises that error. A `view` or `vec` of the array in such an expression can
-  still cost a copy. A call that passes one array as both the `Const` argument and the
+  values still raises that error. A call that passes one array as both the `Const` argument and the
   `Duplicated` destination, against the meaning of `Const`, now gets the same gradient on
   Julia 1.10 as on later versions and as a loop over the elements gives: without the part
   that flows through the `Const` argument. Check for `constant_broadcast_copies` with
