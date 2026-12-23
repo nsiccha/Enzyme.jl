@@ -87,6 +87,16 @@ function shared_helpers_growing_loop(x, limit)
     return s
 end
 
+# What the first argument of a fill points into, and whether it points past its start.
+function shared_helpers_filled(ptr)
+    inside = false
+    while ptr isa LLVM.BitCastInst || ptr isa LLVM.AddrSpaceCastInst || ptr isa LLVM.GetElementPtrInst
+        inside |= ptr isa LLVM.GetElementPtrInst
+        ptr = LLVM.operands(ptr)[1]
+    end
+    return ptr, inside
+end
+
 # The number of iterations of `shared_helpers_growing_loop`.
 function shared_helpers_growing_trips(x, limit)
     s = 0.0
@@ -115,6 +125,19 @@ end
             @test !isempty(Enzyme.Compiler.calls_of(f))
         end
         LLVM.verify(mod)
+
+        # The fill of the new part takes a pointer into the larger cache. The pool of caches
+        # (`tracked_tape_pool`) gives that cache all the same: a warm gradient allocates none.
+        Enzyme.Compiler.post_optimize!(mod, Enzyme.Compiler.JIT.get_tm(), false)
+        grown = 0
+        for f in shared_helpers_fills(mod), call in Enzyme.Compiler.calls_of(f)
+            cache, inside = shared_helpers_filled(call.arguments[1])
+            inside || continue
+            grown += 1
+            @test cache isa LLVM.CallInst
+            @test LLVM.name(cache.called_operand) == Enzyme.Compiler.TRACKED_TAPE_TAKE
+        end
+        @test grown >= 1
     end
 end
 
