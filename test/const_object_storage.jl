@@ -101,7 +101,10 @@ cos_nested_same(a, x) = (o = Ref(ObjectStorage(a, x)); cos_write_nested(o); cos_
 cos_nested_inner(a, x) = (h = ObjectStorage(a, x); cos_write_nested(Ref(h)); cos_read(h))
 cos_vector_same(a, x) = (v = [a, x * x']; cos_write_first(v, x); cos_total(v[1], x) + sum(v[2]))
 cos_vector_other(a, x) = (v = [a, x * x']; cos_write_second(v, x); cos_total(a, x) + sum(v[2]))
-cos_nested_read(a, x) = cos_read(Ref(ObjectStorage(a, x))[]) + cos_total([a, x * x'][1], x) + cos_total(a, x)
+function cos_nested_read(a, x)
+    v = [a, x * x']
+    return cos_read(Ref(ObjectStorage(a, x))[]) + cos_total(v[1], x) + sum(v[2]) + cos_total(a, x)
+end
 
 # Which element or object it is, is only known when the function runs.
 @noinline cos_total_each(v, x) = (
