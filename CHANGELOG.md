@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Linking a large derivative takes less time. Enzyme copies a compiled module into a context of
+  its own before Julia's JIT compiles it, and made that copy twice. For a module of 93 MB of
+  LLVM text, handing it over took 3.2 to 3.7 CPU s and takes 1.7 to 2.2.
+  Check for `jit_module_copied_once` with `Enzyme.has_dogfood_repair`.
 - Compiling the derivative of a large model takes less time. Julia compiles functions of Enzyme's
   own compiler for the types of each model, and most of them run once. It now compiles them at
   optimization level 1 while Enzyme compiles a derivative. The Reverse gradient of a model with 16
