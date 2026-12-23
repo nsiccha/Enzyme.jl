@@ -242,9 +242,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   initial zero for each private scalar adjoint closer to its uses. Outside loops
   it moves the zero to a place that runs once before the first use. For an
   adjoint that a single block reads and writes, and sets back to zero at the end,
-  it moves the zero to the top of that block, also inside a loop. This applies to
-  derivatives with at least 2,048 such adjoints, however few basic blocks they
-  have: one long block with 8,000 adjoints took 4.2 s to promote and takes 0.4 s.
+  it moves the zero to the top of that block, also inside a loop. Before that it
+  merges each chain of blocks that only follow one another, as the reverse pass
+  of bounds-checked code is, so that an adjoint written in one of them and read
+  in the next counts as used by one block. This applies to derivatives with at
+  least 2,048 such adjoints, however few basic blocks they have: one long block
+  with 8,000 adjoints took 4.2 s to promote and takes 0.4 s.
   Check for `adjoint_slots` with `Enzyme.has_dogfood_repair`.
 
 - A derivative now takes an inline argument of 128 bytes or more by pointer to a copy on
