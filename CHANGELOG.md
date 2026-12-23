@@ -76,7 +76,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   such as an array per iteration, in a cache whose size is known only at run time, it now calls
   one function to fill the cache and one to look up its type. Before, it held a copy of both for
   each cache. The derivative of a function with 40 loops that each keep an array per iteration
-  has 28% fewer LLVM instructions, and a gradient takes the same time as before.
+  has 28% fewer LLVM instructions. A warm gradient of it executes as many instructions as before,
+  to within 0.15%, when each loop runs 20 times or more, and 0.7% to 2.5% more when each runs
+  fewer than ten times: where a cache grows, the derivative now calls the function that fills it.
   Check for `shared_cache_helpers` with `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
