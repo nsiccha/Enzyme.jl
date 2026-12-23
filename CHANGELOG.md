@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse no longer lose an object that the differentiated function stores, inside a
+  loop, into an older mutable object, when that loop also starts a garbage collection before
+  the store. The collector was told of the reference too early, did not see it, and freed the
+  object while it was still in use: a wrong value or derivative, a `TypeError`, or a crash.
+  This repairs derivatives only. Julia 1.10 to 1.14 compile the function itself with the same
+  fault, so calling it without Enzyme can still fail. Check for `loop_write_barriers` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse no longer stops with `Illegal replace ficticious phi` for a comprehension with two
   `for` clauses over a view, such as `sum([d[i] * d[j] for i in 1:n for j in 1:i])` with
   `d = view(x, 1:n)`. This failed on `dogfood` since 22 December 2026, when it took over

@@ -1,0 +1,2 @@
+summary = "The write barrier of a reference stored in a loop that can start a garbage collection stays behind the store in a derivative, so the collector does not free an object that is still referred to (a wrong value or derivative, a TypeError, or a crash in the garbage collector)"
+tests = ["test/loop_write_barriers.jl"]
