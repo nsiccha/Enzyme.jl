@@ -1,0 +1,2 @@
+summary = "Static Forward and Reverse raise EnzymeRuntimeActivityError instead of returning a wrong gradient when a Const array argument is temporary storage for differentiated values"
+tests = ["test/const_argument_storage.jl"]
