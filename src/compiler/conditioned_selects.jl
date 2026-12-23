@@ -180,7 +180,7 @@ function known_condition_at_use(@nospecialize(condition), @nospecialize(user), @
         leaf = something(select_condition_leaf(condition), condition)
         if haskey(tests, leaf)
             for (branch_condition, anchor, taken) in tests[leaf]
-                anchor == user || LLVM.dominates(tree, anchor, user) || continue
+                anchor == user || instruction_dominates(tree, anchor, user) || continue
                 selected = cached_select_condition(condition, branch_condition, taken, domains, proofs)
                 selected === nothing || break
             end
@@ -336,7 +336,7 @@ end
 function conditioned_block_dominates(tree, above::LLVM.BasicBlock, block::LLVM.BasicBlock)
     above == block && return true
     for anchor in above.instructions
-        return LLVM.dominates(tree, anchor, block.terminator)
+        return instruction_dominates(tree, anchor, block.terminator)
     end
     return false
 end
@@ -478,7 +478,7 @@ function specialize_forwarded_reference!(phi::LLVM.PHIInst, phis, edge_phis, tre
             input == phi && block == merge || continue
             selected = user.parent == taken
             value = conditioned_edge_value(phi, blocks, sides, selected)
-            if value === nothing || (value isa LLVM.Instruction && !LLVM.dominates(tree, value, term))
+            if value === nothing || (value isa LLVM.Instruction && !instruction_dominates(tree, value, term))
                 value = conditioned_edge_phi!(edge_phis, phi, blocks, sides, selected)
             end
             LLVM.API.LLVMSetOperand(user, index - 1, value)
@@ -528,7 +528,7 @@ end
 # the selected arm. The original arm and its side effects remain in place.
 function available_conditioned_value!(builder, @nospecialize(value), @nospecialize(user), tree, depth::Int)
     value isa LLVM.Instruction || return value
-    LLVM.dominates(tree, value, user) && return value
+    instruction_dominates(tree, value, user) && return value
     depth == 0 && return nothing
     LLVM.API.LLVMIsACastInst(value) != C_NULL || return nothing
     input = available_conditioned_value!(builder, value.operands[1], user, tree, depth - 1)

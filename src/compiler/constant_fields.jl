@@ -1411,7 +1411,7 @@ function tail_use_successor(domtree::LLVM.DomTree, own::Vector{LLVM.BasicBlock},
     term = block.terminator
     for succ in own
         # An instruction does not dominate itself, as in a block of one instruction.
-        (succ == block || LLVM.dominates(domtree, first(succ.instructions), term)) && return succ
+        (succ == block || instruction_dominates(domtree, first(succ.instructions), term)) && return succ
     end
     return nothing
 end
@@ -1445,7 +1445,7 @@ function tail_duplicable(bb::LLVM.BasicBlock, tree::Set{LLVM.Instruction}, domtr
     if sel === nothing
         first_inst = first(bb.instructions)
         for pred in LLVM.predecessors(bb)
-            LLVM.dominates(domtree, first_inst, pred.terminator) && return false
+            instruction_dominates(domtree, first_inst, pred.terminator) && return false
         end
     end
     own = own_successors(bb)

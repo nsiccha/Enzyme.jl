@@ -2539,8 +2539,19 @@ function fold_redundant_nodecayed_phis!(live::Set{LLVM.PHIInst})
     return
 end
 
+# Whether instruction `a` dominates instruction `b`, as `LLVM.dominates` answers it. That
+# method and the C wrapper under it are compiled once for every pair of instruction types they
+# are called with, and the passes here ask about instructions whose types are known only at run
+# time: for a large derivative Julia compiled this one question a few hundred times. This method
+# is compiled once.
+function instruction_dominates(domtree::LLVM.DomTree, @nospecialize(a::LLVM.Instruction), @nospecialize(b::LLVM.Instruction))::Bool
+    return LLVM.API.LLVMDominatorTreeInstructionDominates(
+        domtree, Base.unsafe_convert(LLVM.API.LLVMValueRef, a), Base.unsafe_convert(LLVM.API.LLVMValueRef, b)
+    ) != 0
+end
+
 nodecayed_dominates(domtree::LLVM.DomTree, @nospecialize(v::LLVM.Value), q::LLVM.PHIInst)::Bool =
-    !isa(v, LLVM.Instruction) || LLVM.dominates(domtree, v, q)
+    !isa(v, LLVM.Instruction) || instruction_dominates(domtree, v, q)
 
 function fold_redundant_nodecayed_phis!(domtree::LLVM.DomTree, live::Set{LLVM.PHIInst})
     changed = true
