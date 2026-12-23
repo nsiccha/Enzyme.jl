@@ -71,6 +71,64 @@ end
     end
 end
 
+# A loop whose trip count is known only when it ends: its cache grows as the loop runs, and
+# libEnzyme takes the call that fills a cache for the part that is new.
+function shared_helpers_growing_loop(x, limit)
+    s = 0.0
+    i = 0
+    while true
+        i += 1
+        v = shared_helpers_work(x, i, 0.5)
+        v[1] = v[1] * v[2]
+        s += v[1] * v[3]
+        s > limit && break
+        i == length(x) && break
+    end
+    return s
+end
+
+# The number of iterations of `shared_helpers_growing_loop`.
+function shared_helpers_growing_trips(x, limit)
+    s = 0.0
+    for i in eachindex(x)
+        s += 0.5 * x[i]^3 * sin(x[i])
+        (s > limit || i == length(x)) && return i
+    end
+    return 0
+end
+
+@testset "a cache that grows is filled by a call of a shared function" begin
+    Enzyme.Compiler.JuliaContext() do ctx
+        _, mod = Enzyme.Compiler.reflect(
+            shared_helpers_growing_loop, Active, Tuple{Duplicated{Vector{Float64}}, Const{Float64}};
+            second_stage = false
+        )
+        fills = shared_helpers_fills(mod)
+        @test !isempty(fills)
+        for f in fills
+            # The parameters of `memset`: libEnzyme sets the first and the third operand of the
+            # call that fills the new part. With two parameters the third operand is the function,
+            # and the module does not verify.
+            parameters = LLVM.parameters(f.function_type)
+            @test length(parameters) == 3
+            @test parameters[2] == LLVM.Int8Type()
+            @test !isempty(Enzyme.Compiler.calls_of(f))
+        end
+        LLVM.verify(mod)
+    end
+end
+
+@testset "gradients through a cache that grows, $trips iterations" for trips in (1, 2, 3, 5, 9, 17, 40)
+    x = [0.6 + 0.01i for i in 1:40]
+    partial = cumsum(0.5 .* x .^ 3 .* sin.(x))
+    limit = trips == 40 ? Inf : (partial[trips] + (trips == 1 ? 0.0 : partial[trips - 1])) / 2
+    @test shared_helpers_growing_trips(x, limit) == trips
+    dx = zero(x)
+    autodiff(Reverse, shared_helpers_growing_loop, Active, Duplicated(x, dx), Const(limit))
+    # One loop with the factor 0.5, where `shared_helpers_two_loops` has 0.5 and 1.5.
+    @test dx ≈ [i <= trips ? shared_helpers_derivative(x[i]) / 4 : 0.0 for i in 1:40]
+end
+
 @testset "the slots a fill writes" begin
     Enzyme.Compiler.JuliaContext() do ctx
         dl = LLVM.DataLayout("e-m:e-p:64:64-i64:64-n8:16:32:64-S128")

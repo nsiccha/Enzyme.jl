@@ -31,8 +31,15 @@ end
 """
     zero_fill_function!(mod, layout, T_cache, T_size)::LLVM.Function
 
-The function of `mod` that takes a cache (a pointer of type `T_cache`) and its size in bytes, and
-writes `nothing` to the slots that `layout` names (see `zero_fill_layout`).
+The function of `mod` that takes a cache (a pointer of type `T_cache`), a byte it ignores and the
+size of the cache in bytes, and writes `nothing` to the slots that `layout` names (see
+`zero_fill_layout`).
+
+The parameters are those of `memset`, which libEnzyme requires of the call that fills a cache.
+Where a cache grows (in a loop whose trip count is known only when it ends), libEnzyme takes that
+call for the new part: it replaces the first operand with the start of that part and the third
+with its size (`getOrInsertExponentialAllocator`). On a call with two arguments the third operand
+is the function.
 
 While `mod` is differentiated, a function found here is one that this made for it: `optimize!` has
 inlined those of the derivatives that `mod` imports (`inline_zero_fills!`).
@@ -41,7 +48,7 @@ function zero_fill_function!(
         mod::LLVM.Module, layout::String, @nospecialize(T_cache::LLVM.LLVMType),
         @nospecialize(T_size::LLVM.LLVMType),
     )::LLVM.Function
-    FT = LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[T_cache, T_size])
+    FT = LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[T_cache, LLVM.Int8Type(), T_size])
     # A decayed reference (`create_recursive_stores`) is of another type.
     name = string("enzyme_zero_fill.", T_cache.addrspace, ".", replace(layout, ':' => '.', ',' => '_'))
     if haskey(mod.functions, name)
@@ -73,7 +80,7 @@ function zero_fill_function!(
         entry = BasicBlock(f, "entry")
         loop = BasicBlock(f, "loop")
         exit = BasicBlock(f, "exit")
-        cache, size = collect(f.parameters)
+        cache, _, size = collect(f.parameters)
         T_int8 = LLVM.Int8Type()
 
         position!(builder, LLVM.at_end(entry))

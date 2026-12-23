@@ -3357,7 +3357,7 @@ function zero_allocation(
     if atomic && !zeroAll && shares_zero_fill(LLVMType, Size)
         layout = zero_fill_layout(LLVM.datalayout(mod), LLVMType, convert(Int, AlignedSize))
         fill = zero_fill_function!(mod, layout, obj.value_type, Size.value_type)
-        return call!(B, fill.function_type, fill, [obj, Size]).ref
+        return call!(B, fill.function_type, fill, LLVM.Value[obj, LLVM.ConstantInt(T_int8, 0), Size]).ref
     end
 
     T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
