@@ -20,7 +20,9 @@ Base.size(g::CEPGather) = size(g.idx)
 Base.IndexStyle(::Type{<:CEPGather}) = IndexLinear()
 Base.@propagate_inbounds Base.getindex(g::CEPGather, i::Int) = g.x[g.idx[i]]
 
-cep_lazy(f::F, args...) where {F} = Base.Broadcast.instantiate(Base.Broadcast.broadcasted(f, args...))
+# Inlined: on Julia 1.10 a call that returns the lazy broadcast of three arrays costs Reverse 128
+# bytes of its own, whatever the size of the arrays.
+@inline cep_lazy(f::F, args...) where {F} = Base.Broadcast.instantiate(Base.Broadcast.broadcasted(f, args...))
 cep_sum(w, v, b) = w * b + v * b * b
 
 function cep_loop!(out, W, a)
@@ -316,6 +318,34 @@ end
         """
     )
     @test occursin("phi ptr [ %a, %equal ], [ %a, %other ]", after)
+
+    # Two phis that merge the same pointers are one pointer: the comparison is of one, and the rest
+    # of the merge uses the other.
+    after = cep_rewritten(
+        """
+        define double* @f(double* %a, double* %b, double* %c, i1 %d) {
+        top:
+          br i1 %d, label %left, label %right
+        left:
+          br label %join
+        right:
+          br label %join
+        join:
+          %m = phi double* [ %b, %left ], [ %c, %right ]
+          %n = phi double* [ %c, %right ], [ %b, %left ]
+          %same = icmp eq double* %a, %m
+          br i1 %same, label %equal, label %other
+        equal:
+          br label %done
+        other:
+          br label %done
+        done:
+          %p = phi double* [ %a, %equal ], [ %n, %other ]
+          ret double* %p
+        }
+        """
+    )
+    @test occursin("phi ptr [ %m, %equal ], [ %n, %other ]", after)
 
     # A walk over one array that only leads back to itself is not one over the other array.
     after = cep_rewritten(

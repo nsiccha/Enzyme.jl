@@ -1321,6 +1321,24 @@ function uncast_pointer(@nospecialize(val::LLVM.Value))::LLVM.Value
     return val
 end
 
+# Whether `a` and `b` are one pointer: the same value, or two phis of a block that merge the same
+# pointers, casts aside. Enzyme makes such a second phi where the first merges derived pointers.
+function same_pointer(@nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value))::Bool
+    a == b && return true
+    (isa(a, LLVM.PHIInst) && isa(b, LLVM.PHIInst) && a.parent == b.parent && a.value_type == b.value_type) || return false
+    others = collect(b.incoming)
+    for (v, pred) in a.incoming
+        same = false
+        for (w, from) in others
+            from == pred || continue
+            same = uncast_pointer(v) == uncast_pointer(w)
+            break
+        end
+        same || return false
+    end
+    return true
+end
+
 # Pairs of pointers, without their casts, that are equal.
 const EqualPointers = Vector{Tuple{LLVM.Value, LLVM.Value}}
 
@@ -1413,7 +1431,7 @@ function computed_alike(
         @nospecialize(w::LLVM.Value), @nospecialize(b::LLVM.Value), search::PointerSearch
     )::PointerMatch
     v, w = uncast_pointer(v), uncast_pointer(w)
-    if isa(w, LLVM.PHIInst) && w != b
+    if isa(w, LLVM.PHIInst) && !same_pointer(w, b)
         (v, w) in search.visited && return OpenMatch
         (v, w, b) in search.failed && return NoMatch
         before = length(search.visited)
@@ -1427,8 +1445,8 @@ function computed_alike(
         end
         return match
     end
-    if v == a
-        w == b && return FullMatch
+    if same_pointer(v, a)
+        same_pointer(w, b) && return FullMatch
         from = copied_array(w)
         return from === nothing ? NoMatch : computed_alike(v, a, from, b, search)
     end
@@ -1465,7 +1483,7 @@ function sides_computed_alike(
         if match == NoMatch
             same = false
             for (p, q) in equal_on_edge(pred, phi.parent)
-                c = p == b ? q : q == b ? p : nothing
+                c = same_pointer(p, b) ? q : same_pointer(q, b) ? p : nothing
                 c === nothing && continue
                 same = computed_alike(v, a, w, c, search) != NoMatch
                 same && break
@@ -1484,7 +1502,7 @@ function recomputable(
         @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value), depth::Int = 0
     )::Bool
     v = uncast_pointer(v)
-    v == a && return true
+    same_pointer(v, a) && return true
     depth < MERGE_TAIL_MAX_DEPTH || return false
     isa(v, LLVM.LoadInst) && !equal_pointers(equal_in_block(v.parent), a, b) && return false
     ops = address_operands(v)
@@ -1501,7 +1519,7 @@ function recompute_pointer!(
         builder::LLVM.IRBuilder, @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value),
         @nospecialize(b::LLVM.Value), at::LLVM.Instruction
     )::LLVM.Value
-    v == a && return b
+    same_pointer(v, a) && return b
     isa(v, LLVM.LoadInst) && (at = v)
     clone = LLVM.Instruction(LLVM.API.LLVMInstructionClone(v))
     for i in (isa(v, LLVM.BitCastInst) || isa(v, LLVM.AddrSpaceCastInst) ? (1:1) : address_operands(v))
