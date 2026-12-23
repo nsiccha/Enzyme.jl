@@ -153,14 +153,11 @@ function slot_reload_split(c, u, base, plan)
     return ds, prim
 end
 
-# Julia 1.12 keeps the tuple's pointers in a separate roots slot, which the
-# constant-field proof does not reach: the reads the proof covers on Julia 1.10 and 1.13
-# with no copy get a zero-filled copy of `base` there (Enzyme todo 0qtmgmj). Every
-# version differentiates every shape here. On 1.12 an augmented pass (split mode, or the
+# Julia 1.12 keeps the tuple's pointers in a separate roots slot. Every version
+# differentiates every shape here. On 1.12 an augmented pass (split mode, or the
 # one a dynamic call compiles for its callee) meets Base's `unalias` merging a reloaded
 # row vector with its copy; libEnzyme has moved the roots slot to the heap by then, and
 # the reload gets its type from the slot's writes (`slot_reload_type`).
-const SLOT_RELOAD_ROOTS_SLOT = v"1.12" <= VERSION < v"1.13"
 
 @testset "Const data read back from a stack tuple beside active data" begin
     u = collect(0.5:0.5:4.0)
@@ -183,13 +180,7 @@ const SLOT_RELOAD_ROOTS_SLOT = v"1.12" <= VERSION < v"1.13"
         big, bigplan = slot_reload_data(40_000)
         g() = slot_reload_reverse!(du, c, u, big, bigplan)
         g()
-        if SLOT_RELOAD_ROOTS_SLOT && K !== :view_inline
-            # Julia 1.12: the constant-field proof does not reach the roots slot, so the
-            # read gets a zero-filled copy of `base`, once per call.
-            @test_broken (@allocated g()) < sizeof(big) ÷ 10
-        else
-            @test (@allocated g()) < sizeof(big) ÷ 10
-        end
+        @test (@allocated g()) < sizeof(big) ÷ 10
         @test du == want
         @test base == 0.25 .* (1:40) && big == 0.25 .* (1:40_000)
     end

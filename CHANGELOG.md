@@ -7,6 +7,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer changes the caller's data, and Forward no longer returns a wrong
+  derivative, when a function copies a `Const` array of arrays, as in `sum(sum, copy(W)) * x`
+  with `W::Vector{Vector{Float64}}`. On Julia 1.12 the copy's shadow referred to the inner
+  arrays of `W` itself: Reverse added adjoints to them, often beside a right gradient, and
+  Forward read their numbers as tangents. On Julia 1.10 the shadow held null references and
+  the derivative crashed, with runtime activity too. The inner arrays of the shadow are now
+  zero-filled copies, which costs their memory on every call where Enzyme does not prove
+  the copy constant. The same holds for `copyto!` between arrays of arrays.
+  Enzyme 0.13.228 has the same defect.
+  - If the function writes differentiated values into an inner array through the copy and
+    reads them through `W` or another copy, `W` is temporary storage. That raises
+    `EnzymeRuntimeActivityError`, as for other `Const` arrays; the gradient was wrong.
+    Writing and reading through the same copy raises no error.
+  - This holds too where `W` sits in a `Const` tuple or object, such as `Const((W, 1))`. An
+    array in one that the function writes and reads without a copy is not checked: what
+    was written still loses its derivative without an error.
+  - With runtime activity such a function still loses the derivative.
+  - Check for `constant_reference_copies` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer copies a `Const` array on every call when a dotted expression combines it
   with an active value, such as `out .= W .* a[1]`, or `out .= W .* C` with a matrix type of
   your own for `C`. The array is only read, but Base's check whether it overlaps `out` can

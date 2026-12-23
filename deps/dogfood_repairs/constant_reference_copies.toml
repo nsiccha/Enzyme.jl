@@ -1,0 +1,2 @@
+summary = "Static Forward and Reverse of a function that copies a Const array of arrays give the shadow of the copy zero-filled inner arrays of its own instead of the caller's arrays or null references"
+tests = ["test/const_reference_copies.jl"]
