@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer stops with `Illegal replace ficticious phi` for a comprehension with two
+  `for` clauses over a view, such as `sum([d[i] * d[j] for i in 1:n for j in 1:i])` with
+  `d = view(x, 1:n)`. This failed on `dogfood` since 22 December 2026, when it took over
+  upstream libEnzyme changes. More generally, the reverse pass now keeps a number that it
+  needs to rebuild the shadow of a tuple or struct, also when that number can be recomputed.
+  Check for `recomputed_shadow_fields` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer returns `NaN` when a Cholesky factorization fails and the function then
   does not use the factor, such as one that calls `LAPACK.potrf!`, sees that it failed and
   returns something else. The factor has a zero adjoint there, which the reverse of `potrf!`

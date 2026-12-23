@@ -1,0 +1,3 @@
+summary = "Reverse keeps a number that the shadow of a tuple or struct is built from when that number can be recomputed, such as the position in the state of an iterator over a view, so collecting a comprehension with two for clauses over a view no longer stops with Illegal replace ficticious phi"
+libenzyme_build = "234703ec1215f3ad9b72d68bdef256696b310bd3"
+tests = ["test/flatten_collect.jl"]
