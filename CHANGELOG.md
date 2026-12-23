@@ -248,7 +248,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   in the next counts as used by one block. This applies to derivatives with at
   least 2,048 such adjoints, however few basic blocks they have: one long block
   with 8,000 adjoints took 4.2 s to promote and takes 0.4 s.
-  Check for `adjoint_slots` with `Enzyme.has_dogfood_repair`.
+  Check for `adjoint_slots` with `Enzyme.has_dogfood_repair`; `adjoint_block_chains`
+  says that the loop-block step, the merging of chains and the threshold without
+  a block count are present.
 
 - A derivative now takes an inline argument of 128 bytes or more by pointer to a copy on
   the caller's stack. `autodiff(Reverse, Const(c), Active, Active(x))` used to pass an
