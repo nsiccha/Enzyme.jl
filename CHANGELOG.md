@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer crashes when another thread starts a garbage collection while a gradient
+  runs a loop whose number of iterations is known only at its end, such as a `while` loop or a
+  loop that returns early. The derivative keeps what such a loop needs in a cache that grows. A
+  collection could see a cache it had just allocated before the smaller one was copied into it,
+  and followed words that are not references: a segmentation fault in `gc_mark_obj8` or
+  `gc_mark_obj16`, or `GC error (probable corruption)`. Most such caches come from a pool and
+  were never affected. Check for `grown_tape_slots` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer returns `NaN` when a Cholesky factorization fails and the function then
   does not use the factor, such as one that calls `LAPACK.potrf!`, sees that it failed and
   returns something else. The factor has a zero adjoint there, which the reverse of `potrf!`

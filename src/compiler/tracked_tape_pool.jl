@@ -43,11 +43,11 @@ const TRACKED_TAPE_TAKE = "enzyme_tracked_tape_take"
 const TRACKED_TAPE_GIVE = "enzyme_tracked_tape_give"
 
 # The call that stands for the copy of a cache into the larger one that takes its place, from
-# `mark_tape_allocations!` until `lower_tape_copies!`, and the entry point that then does it. A
-# copy writes references without a write barrier, which is right only into a new object, and a
-# pooled cache may be old. It has a name of its own before the optimizations, as LLVM may
-# rewrite a `memcpy` of a few bytes to a load and a store of an integer, which hides that it
-# writes references.
+# `mark_tape_allocations!` until `lower_tape_copies!`, and the entry point that then does it for a
+# cache from the pool. A copy writes references without a write barrier, which is right only into
+# a new object, and a pooled cache may be old. It has a name of its own before the optimizations,
+# as LLVM may rewrite a `memcpy` of a few bytes to a load and a store of an integer, which hides
+# that it writes references.
 const TRACKED_TAPE_COPY_MARK = "julia.enzyme.tracked_tape_copy"
 const TRACKED_TAPE_COPY = "enzyme_tracked_tape_copy"
 
@@ -1673,12 +1673,29 @@ function release_unread_tape_members!(mod::LLVM.Module)
     return nothing
 end
 
+# The function whose call made `cache`, or "" if that is not known.
+function tape_maker(@nospecialize(cache::LLVM.Value))::String
+    while cache isa LLVM.BitCastInst
+        cache = cache.operands[1]
+    end
+    cache isa LLVM.CallInst || return ""
+    fn = cache.called_operand
+    return fn isa LLVM.Function ? LLVM.name(fn) : ""
+end
+
 """
     lower_tape_copies!(mod)::Bool
 
 Give each copy of a Reverse cache of Julia references into a larger one
-(`TRACKED_TAPE_COPY_MARK`) its meaning: a call of `enzyme_tracked_tape_copy`, or the `memcpy` it
-was where the pool is not used, so that each cache is a new object.
+(`TRACKED_TAPE_COPY_MARK`) its meaning: a call of `enzyme_tracked_tape_copy` if the larger one is
+from the pool, and the `memcpy` it was if the derivative allocates it.
+
+libEnzyme initializes only the slots of a larger cache that the copy does not write. The pool's
+caches have no slot that was never written, but a new object holds there what the allocator left,
+so no collection may see it before the copy (repair `grown_tape_slots`). The entry point is
+compiled Julia code and starts with a GC safepoint. A `memcpy` has none, and a new object needs no
+write barrier. Where an optimization merged two copies, the larger cache may be either, so that
+part of it is cleared before the call.
 """
 function lower_tape_copies!(mod::LLVM.Module)::Bool
     haskey(mod.functions, TRACKED_TAPE_COPY_MARK) || return false
@@ -1690,18 +1707,23 @@ function lower_tape_copies!(mod::LLVM.Module)::Bool
     end
     if !isempty(copies)
         enabled = tracked_tape_pool_enabled(mod)
-        if enabled
-            copy, copy_ty = get_function!(mod, TRACKED_TAPE_COPY, LLVM.function_type(mark))
-        end
+        T_pint8 = LLVM.PointerType(LLVM.Int8Type(), Tracked)
         @dispose builder = LLVM.IRBuilder() begin
             for call in copies
                 LLVM.position!(builder, LLVM.before(call))
                 cache, from, bytes = call.arguments
-                if enabled
+                maker = tape_maker(cache)
+                if enabled && maker != "julia.gc_alloc_obj"
+                    if maker != TRACKED_TAPE_TAKE
+                        cleared = LLVM.memset!(
+                            builder, pointercast!(builder, cache, T_pint8), LLVM.ConstantInt(LLVM.Int8Type(), 0), bytes, 0,
+                        )
+                        cleared.debug_location = call.debug_location
+                    end
                     maybe_null_tape(from) && (from = nothing_for_null!(builder, from))
+                    copy, copy_ty = get_function!(mod, TRACKED_TAPE_COPY, LLVM.function_type(mark))
                     new = LLVM.call!(builder, copy_ty, copy, LLVM.Value[cache, from, bytes])
                 else
-                    T_pint8 = LLVM.PointerType(LLVM.Int8Type(), Tracked)
                     new = LLVM.memcpy!(
                         builder, pointercast!(builder, cache, T_pint8), 0, pointercast!(builder, from, T_pint8), 0, bytes,
                     )
