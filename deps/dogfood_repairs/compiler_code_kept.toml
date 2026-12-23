@@ -1,2 +1,2 @@
-summary = "Packages that add generic methods to Base functions, such as DataStructures and CategoricalArrays, no longer make Julia discard the native code of Enzyme's compiler when they are loaded before or after Enzyme, so the first derivative of a session does not compile it again"
+summary = "On Julia 1.10, packages that add generic methods to Base functions, such as DataStructures and CategoricalArrays, no longer make Julia discard the native code of Enzyme's compiler when they are loaded before or after Enzyme, so the first derivative of a session does not compile it again; on Julia 1.12 and 1.13 such packages still discard part of it"
 tests = ["test/precompile.jl"]
