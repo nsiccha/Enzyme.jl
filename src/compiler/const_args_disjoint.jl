@@ -654,7 +654,7 @@ mutable struct ConstReadPlan
     const inline_signature::Union{Nothing, DataType}
     const read_mask::UInt64
 end
-ConstReadPlan(nodes) = ConstReadPlan(nodes, nothing, 0)
+ConstReadPlan(nodes::Vector{Union{Nothing, ConstReadNode}}) = ConstReadPlan(nodes, nothing, 0)
 
 # One entry per derivative compiled with ConstArgsDisjoint. A plan describes what to
 # check on each call. A Bool is a decision for all calls: true if caching did not rely
@@ -1111,7 +1111,7 @@ end
     )
 end
 
-function ConstReadPlan(nodes, @nospecialize(TT::Type))
+function ConstReadPlan(nodes::Vector{Union{Nothing, ConstReadNode}}, @nospecialize(TT::Type))
     layout = inline_read_layout(TT.parameters, false)
     layout === nothing && return ConstReadPlan(nodes)
     mask = inline_read_mask(TT.parameters, nodes, layout)

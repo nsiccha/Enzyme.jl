@@ -584,7 +584,7 @@ EnzymeGradientUtilsTypeAnalyzer(gutils) = ccall(
     gutils,
 )
 
-EnzymeGradientUtilsAllocAndGetTypeTree(gutils, val) = ccall(
+EnzymeGradientUtilsAllocAndGetTypeTree(gutils, val::Union{LLVM.Value, LLVM.API.LLVMValueRef}) = ccall(
     (:EnzymeGradientUtilsAllocAndGetTypeTree, libEnzyme),
     CTypeTreeRef,
     (EnzymeGradientUtilsRef, LLVMValueRef),
@@ -1356,7 +1356,7 @@ end
     ET_NoAccumulate = 13,
 )
 
-function EnzymeTypeAnalyzerToString(typeanalyzer)
+function EnzymeTypeAnalyzerToString(typeanalyzer::EnzymeTypeAnalyzerRef)
     return ccall(
         (:EnzymeTypeAnalyzerToString, libEnzyme),
         Cstring,
@@ -1475,7 +1475,7 @@ function EnzymeCloneFunctionDISubprogramInto(i1, i2)
     )
 end
 
-function EnzymeCopyMetadata(i1, i2)
+function EnzymeCopyMetadata(i1::Union{LLVM.Value, LLVM.API.LLVMValueRef}, i2::Union{LLVM.Value, LLVM.API.LLVMValueRef})
     return ccall(
         (:EnzymeCopyMetadata, libEnzyme),
         Cvoid,
@@ -1532,11 +1532,11 @@ function EnzymePromoteStackSlots(f::LLVM.Function)::Int
     return Int(ccall(fn, Cuint, (LLVM.API.LLVMValueRef,), f))
 end
 
-function EnzymeDumpModuleRef(mod)
+function EnzymeDumpModuleRef(mod::Union{LLVM.Module, LLVM.API.LLVMModuleRef})
     return ccall((:EnzymeDumpModuleRef, libEnzyme), Cvoid, (LLVM.API.LLVMModuleRef,), mod)
 end
 
-function EnzymeDumpValueRef(mod)
+function EnzymeDumpValueRef(mod::Union{LLVM.Value, LLVM.API.LLVMValueRef})
     return ccall((:EnzymeDumpValueRef, libEnzyme), Cvoid, (LLVM.API.LLVMValueRef,), mod)
 end
 

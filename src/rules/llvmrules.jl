@@ -2040,7 +2040,7 @@ end
                 bt = instruction_backtrace(orig)
                 btstr = sprint() do io
                     print(io, "\nCaused by:")
-                    Base.show_backtrace(io, bt)
+                    show_frames(io, bt)
                 end
                 @safe_warn "TODO reverse jl_array_del_end zero-set used memset rather than runtime type of $((found, arty)) in $(string(origops[1])) $btstr"
             end

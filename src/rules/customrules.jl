@@ -737,7 +737,7 @@ function enzyme_custom_setup_args(
                         msg_info = """
                         Custom rule for method argument $arg_idx of type $(arg.typ) has constant non-rooted types ($(tuple_non_rooted_types(arg.typ))) but active rooted types ($(tuple_rooted_types(arg.typ))).
                         """
-                        msg2 = msg_info * "\n" * sprint(Base.Fix2(Base.show_backtrace, bt))
+                        msg2 = msg_info * "\n" * sprint(Base.Fix2(show_frames, bt))
                         emit_error(B, orig, (msg2, mi, world), CallingConventionMismatchError{Cstring})
                         return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
                     else
@@ -765,7 +765,7 @@ function enzyme_custom_setup_args(
                               a) Pass this argument as Duplicated(...) or Active(...) instead of Const(...), or
                               b) Enable runtime activity on the autodiff mode, e.g.: autodiff(set_runtime_activity(Forward), ...).
                             """
-                            msg2 = msg_info * "\n" * sprint(Base.Fix2(Base.show_backtrace, bt))
+                            msg2 = msg_info * "\n" * sprint(Base.Fix2(show_frames, bt))
                             emit_error(B, orig, (msg2, mi, world), EnzymeRuntimeActivityError{Cstring, Core.MethodInstance, UInt})
                             return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
                         else
@@ -781,7 +781,7 @@ function enzyme_custom_setup_args(
                           - Non-rooted types: $(tuple_non_rooted_types(arg.typ))
                           - Rooted types: $(tuple_rooted_types(arg.typ))
                         """
-                        msg2 = msg_info * "\n" * sprint(Base.Fix2(Base.show_backtrace, bt))
+                        msg2 = msg_info * "\n" * sprint(Base.Fix2(show_frames, bt))
                         emit_error(B, orig, (msg2, mi, world), CallingConventionMismatchError{Cstring})
                         return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
                     else
@@ -1428,7 +1428,7 @@ function enzyme_custom_setup_ret(
                           - Rooted types: $(tuple_rooted_types(RealRt))
                         """
                     end
-                    msg2 = msg_info * "\n" * sprint(Base.Fix2(Base.show_backtrace, bt))
+                    msg2 = msg_info * "\n" * sprint(Base.Fix2(show_frames, bt))
                     emit_error(B, orig, (msg2, mi, world), CallingConventionMismatchError{Cstring})
                     # The error is thrown at run time. Continue with a constant
                     # return, for which the buffer and the roots agree.
@@ -1458,7 +1458,7 @@ function enzyme_custom_setup_ret(
     elseif activep == API.DFT_OUT_DIFF || may_have_active_reg
         if active_reg(RealRt, world) == MixedState && B !== nothing
             bt = instruction_backtrace(orig)
-            msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+            msg2 = sprint(Base.Fix2(show_frames, bt))
             mi, _ = enzyme_custom_extract_mi(orig)
             emit_error(
                 B,
@@ -1790,7 +1790,7 @@ end
         mi, _ = enzyme_custom_extract_mi(orig)
 
         bt = instruction_backtrace(orig)
-        msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+        msg2 = sprint(Base.Fix2(show_frames, bt))
         emit_error(B, orig, (msg2, mi, world), NonConstantKeywordArgException)
         return false
     end
@@ -1821,7 +1821,7 @@ end
         # single union: the shadows are an `NTuple`, which holds them boxed.
         if fwd_RT != RealRt || (width != 1 && !(RT <: Const))
             bt = instruction_backtrace(orig)
-            msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+            msg2 = sprint(Base.Fix2(show_frames, bt))
             emit_error(B, orig, (msg2, fmi, world), ForwardRuleReturnError{C, RT, fwd_RT})
             return false
         end
@@ -1868,7 +1868,7 @@ end
                 Base.println(io, "sret = ", string(sret))
                 Base.println(io, "returnRoots = ", string(returnRoots))
             end
-            Base.show_backtrace(io, bt)
+            show_frames(io, bt)
         end
         emit_error(B, orig, (msg2, fmi, world), CallingConventionMismatchError{Cstring})
         return false
@@ -1920,7 +1920,7 @@ end
     ExpRT = EnzymeRules.forward_rule_return_type(C, RT)
     if ExpRT != fwd_RT
         bt = instruction_backtrace(orig)
-        msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+        msg2 = sprint(Base.Fix2(show_frames, bt))
         emit_error(
             B,
             orig,
@@ -2949,7 +2949,7 @@ function enzyme_custom_common_rev(
     if kwtup !== nothing && kwtup <: Duplicated
         mi, _ = enzyme_custom_extract_mi(orig)
         bt = instruction_backtrace(orig)
-        msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+        msg2 = sprint(Base.Fix2(show_frames, bt))
         emit_error(B, orig, (msg2, mi, world), NonConstantKeywordArgException)
         # The reverse pass reads the cached arguments from the tape before it
         # reaches this check, so they must still be passed to it.
@@ -3254,7 +3254,7 @@ function enzyme_custom_common_rev(
             end
             if any_nz !== nothing
                 bt = instruction_backtrace(orig)
-                msg2 = MIXED_RETURN_CHECK_MSG * "\n" * sprint(Base.Fix2(Base.show_backtrace, bt))
+                msg2 = MIXED_RETURN_CHECK_MSG * "\n" * sprint(Base.Fix2(show_frames, bt))
                 emit_error(B, orig, (msg2, final_mi, world), MixedReturnException{RealRt, true}, any_nz)
             end
         end
@@ -3457,7 +3457,7 @@ function enzyme_custom_common_rev(
                 Base.println(io, "sret = ", string(sret))
                 Base.println(io, "returnRoots = ", string(returnRoots))
             end
-            Base.show_backtrace(io, bt)
+            show_frames(io, bt)
         end
         emit_error(B, orig, (msg2, final_mi, world), CallingConventionMismatchError{Cstring})
         return tapeV
@@ -3548,7 +3548,7 @@ function enzyme_custom_common_rev(
             )
 
             bt = instruction_backtrace(orig)
-            msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+            msg2 = sprint(Base.Fix2(show_frames, bt))
             emit_error(B, orig, (msg2, ami, world), AugmentedRuleReturnError{C, RT, aug_RT})
             return tapeV
         end
@@ -3667,7 +3667,7 @@ function enzyme_custom_common_rev(
             )
 
             bt = instruction_backtrace(orig)
-            msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+            msg2 = sprint(Base.Fix2(show_frames, bt))
             emit_error(B, orig, (msg2, ami, world), AugmentedRuleReturnError{C, RT, aug_RT})
             return tapeV
         end
@@ -3909,7 +3909,7 @@ function enzyme_custom_common_rev(
         ST = Tuple{Tys...}
         if rev_RT != ST
             bt = instruction_backtrace(orig)
-            msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+            msg2 = sprint(Base.Fix2(show_frames, bt))
             emit_error(B, orig, (msg2, rmi, world), ReverseRuleReturnError{C, Tuple{activity[(2 + isKWCall):end]...}, rev_RT})
             return tapeV
         end

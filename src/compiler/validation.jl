@@ -1356,7 +1356,7 @@ function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, import
                 end
             end
             return llvmbc
-        end
+        end::Union{Nothing, Vector{UInt8}}
 
         if data !== nothing
             try

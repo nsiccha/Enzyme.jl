@@ -591,13 +591,14 @@ const PRECOMPILED_COMPILER = PRECOMPILED_SPECIALIZATIONS * """
     end
 end
 
-# Methods like those DataStructures and CategoricalArrays add to Base: each matches a call that
-# Enzyme's compiler once made, or GPUCompiler's makes, with an argument it could not infer. Loading such
-# a package then discarded the compiler's native code, in either load order, and the first
-# derivative compiled it again. StaticArrays' `cconvert` and `convert` are not among them: their
-# extension runs the compiler workload instead. GPUCompiler's own methods may be discarded:
-# Enzyme calls those dynamically (`emit_unresolved_llvm`, `instruction_backtrace`), so that its
-# methods, which are what counts here, stay.
+# Methods like those DataStructures, CategoricalArrays, CommonWorldInvalidations and
+# VectorizationBase add to Base: each matches a call that Enzyme's compiler once made, or
+# GPUCompiler's makes, with an argument it could not infer. Loading such a package then
+# discarded the compiler's native code, in either load order, and the first derivative compiled
+# it again. StaticArrays' `cconvert` and `convert` are not among them: their extension runs the
+# compiler workload instead. GPUCompiler's own methods may be discarded: Enzyme calls those
+# dynamically (`emit_unresolved_llvm`, `instruction_backtrace`), so that its methods, which are
+# what counts here, stay.
 const GENERIC_METHODS = """
 module EnzymeGenericMethods
 # As DataStructures: a sorted set, a dictionary that merges with anything, and tokens compared as tuples.
@@ -617,6 +618,20 @@ Base.isequal(::Plain, ::ValueLike) = false
 struct ArrayLike{T, N} <: AbstractArray{T, N} end
 Base.similar(::Vector, ::Type{ValueLike{T}}, dims::NTuple{N, Int} = (0,)) where {T, N} = ArrayLike{ValueLike{T}, N}()
 Base.similar(::Type{T}, dims::Dims{N}) where {N, U, T <: Array{ValueLike{U}}} = ArrayLike{eltype(T), N}()
+# As CommonWorldInvalidations: numbers whose comparisons do not return a `Bool`.
+struct NumberLike <: Real end
+Base.:(!)(::NumberLike) = NumberLike()
+for op in (:(==), :(!=), :(<), :(<=), :(>), :(>=), :(&), :(|))
+    @eval Base.\$op(::NumberLike, ::NumberLike) = NumberLike()
+end
+Base.:(==)(::Nothing, ::NumberLike) = NumberLike()
+Base.convert(::Type{T}, ::NumberLike) where {T <: Real} = one(T)
+# As VectorizationBase: vectors of numbers that are numbers themselves.
+abstract type VectorLike{W, T <: Real} <: Real end
+Base.lcm(a::VectorLike, ::Real) = a
+Base.lcm(::Real, b::VectorLike) = b
+struct IndexLike end
+Base.:(+)(a, ::IndexLike) = a
 end
 """
 

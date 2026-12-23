@@ -23,6 +23,7 @@ import Enzyme:
     enzyme_world,
     enzyme_world_if_active,
     instruction_backtrace,
+    show_frames,
     TypeTree,
     typetree,
     typetree_in_world,
@@ -1147,7 +1148,9 @@ function materialized_box_value(ctx::EnzymeContext, gv::LLVM.GlobalVariable)::Un
     bytes = constant_bytes(fields[payload_idx + 1])
     bytes === nothing && return nothing
     length(bytes) == sizeof(T) || return nothing
-    return Some{Any}(reinterpret(T, bytes)[1])
+    # Not `reinterpret(T, bytes)[1]`: with `T` unknown that compiles generic array code, which
+    # another package's method of `lcm` discards together with the callers of this function.
+    return Some{Any}(GC.@preserve bytes ccall(:jl_new_bits, Any, (Any, Ptr{Cvoid}), T, pointer(bytes)))
 end
 
 """
@@ -2687,7 +2690,7 @@ function julia_sanitize(
         stringv = "Enzyme: Found nan while computing derivative of " * string(orig)
         if orig !== nothing && isa(orig, LLVM.Instruction)
             bt = instruction_backtrace(orig)
-            stringv *= sprint(Base.Fix2(Base.show_backtrace, bt))
+            stringv *= sprint(Base.Fix2(show_frames, bt))
         end
 
         fn, _ = get_function!(mod, "julia.sanitize." * string(ty), FT)
@@ -3614,7 +3617,7 @@ function emit_inacterror(B::LLVM.API.LLVMBuilderRef, V::LLVM.API.LLVMValueRef, o
     mod = fn.parent
 
     bt = instruction_backtrace(orig)
-    bts = sprint(Base.Fix2(Base.show_backtrace, bt))
+    bts = sprint(Base.Fix2(show_frames, bt))
     fmt = globalstring_ptr!(B, "%s:\nBacktrace\n" * bts)
 
     funcT = LLVM.FunctionType(
@@ -6103,7 +6106,7 @@ function lower_convention(
         T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
         RT = T_prjlvalue
     elseif sret !== nothing
-        RT = convert(LLVMType, eltype(sret))
+        RT = convert(LLVMType, eltype(sret))::LLVMType
     end
     sret = sret !== nothing
     returnRoots = returnRoots !== nothing
@@ -6122,7 +6125,7 @@ function lower_convention(
         if expected_RT === Any
             expected_RT = Float64
         end
-        RT = convert(LLVMType, expected_RT)
+        RT = convert(LLVMType, expected_RT)::LLVMType
     end
 
     # TODO removed implications
@@ -6221,7 +6224,7 @@ function lower_convention(
                 push!(wrapper_attrs, LLVM.Attribute[EnumAttribute(:noalias)])
             else
 
-                elty = convert(LLVMType, arg.typ)
+                elty = convert(LLVMType, arg.typ)::LLVMType
                 # An opaque closure's method gets the closure through a `{}` pointer.
                 if !LLVM.isopaque(typ) && !is_opaque_closure_self(mi, arg.arg_jl_i, arg.typ)
                     @assert elty == typ.element_type
@@ -6289,11 +6292,11 @@ function lower_convention(
                         # tracked slots a Julia 1.13.1+ data buffer omits.
                         nops[end] = recombine_value_ptr!(builder, convert(LLVMType, arg.rooted_typ), nops[end], parm)
                     elseif arg.rooted_arg_i in raisedArgs
-                        jltype = convert(LLVMType, arg.rooted_typ)
+                        jltype = convert(LLVMType, arg.rooted_typ)::LLVMType
                         tracked = CountTrackedPointers(jltype)
                         @assert tracked.count > 0
                         @assert !tracked.all
-                        root_ty = convert(LLVMType, AnyArray(Int(tracked.count)))
+                        root_ty = convert(LLVMType, AnyArray(Int(tracked.count)))::LLVMType
                         move_sret_tofrom_roots!(builder, jltype, nops[end], root_ty, parm, RootPointerToSRetPointer)
                     else
                         @assert false
@@ -6304,7 +6307,7 @@ function lower_convention(
                     if roots_follow(args, ai, removedRoots)
                         push!(nops, parm)
                     else
-                        elty = convert(LLVMType, arg.typ)
+                        elty = convert(LLVMType, arg.typ)::LLVMType
                         # Julia can erase the pointee type of large by-reference arguments.
                         if !LLVM.isopaque(parm.value_type) && parm.value_type.element_type != elty
                             parm = bitcast!(builder, parm, LLVM.PointerType(elty, parm.value_type.addrspace))
@@ -6414,7 +6417,7 @@ function lower_convention(
             parm = entry_f.parameters[arg.codegen.i]
             if arg.arg_i in removedRoots
                 wrapparm = wrapper_f.parameters[wrapper_idx - 1]
-                root_ty = convert(LLVMType, arg.typ)
+                root_ty = convert(LLVMType, arg.typ)::LLVMType
                 ptr = create_rooted_array(builder, root_ty, parm.name * ".innerparm")
                 if TT !== nothing && TT.parameters[arg.arg_jl_i] <: Const
                     ptr.metadata["enzyme_inactive"] = inactive_md(INACTIVE_FROM_ACTIVITY)
@@ -6431,7 +6434,7 @@ function lower_convention(
                 else
                     @assert (arg.arg_i - 1) in boxedArgs
                     @assert is_mixed(arg.arg_jl_i)
-                    jltype = convert(LLVMType, arg.rooted_typ)
+                    jltype = convert(LLVMType, arg.rooted_typ)::LLVMType
                     move_sret_tofrom_roots!(builder, jltype, wrapparm, root_ty, ptr, SRetPointerToRootPointer)
                 end
 
@@ -6452,7 +6455,7 @@ function lower_convention(
                     )
                 end
 
-                elty = convert(LLVMType, arg.typ)
+                elty = convert(LLVMType, arg.typ)::LLVMType
                 # An opaque closure's method gets the closure through a `{}` pointer;
                 # the bitcast below gives it that type.
                 if !LLVM.isopaque(ty) && !is_opaque_closure_self(mi, arg.arg_jl_i, arg.typ)
@@ -6604,7 +6607,7 @@ function lower_convention(
                         ret!(builder, fill_val)
                     else
                         nobj = if sretPtr !== nothing
-                            llty = convert(LLVMType, jlrettype)
+                            llty = convert(LLVMType, jlrettype)::LLVMType
                             nroots = UNION_INLINE_ROOTS ? datatype_npointers(jlrettype) : 0
                             ld = if nroots != 0
                                 # julia#55045: a member with GC pointers is split, its data in
@@ -9412,7 +9415,7 @@ const DumpLLVMCall = Ref(false)
                 submod, subname = val_inner(PT)
                 # TODO, consider optimization
                 # However, julia will optimize after this, so no need
-                submod = parse(LLVM.Module, String(submod))
+                submod = parse(LLVM.Module, String(submod)::String)
                 # Julia's llvmcall links this module as is into every caller, so any external
                 # definition in it (e.g. the `ccalllib_*` library handle cache that Julia's
                 # codegen emits for a `ccall`) would be defined once per caller, and the JIT
