@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer copies a `Const` array on every call because the function reads it with
+  `copyto!`. This happened when the array sat beside active data in a tuple or an object that
+  is passed to a function Julia does not inline, such as one that concatenates columns into a
+  buffer: a constant column of 1,024 numbers cost 8 kB per gradient. The elements have to be
+  numbers or other data without references, such as tuples of numbers. A `Const` array used as
+  temporary storage for differentiated values still raises `EnzymeRuntimeActivityError` where
+  it did. Check for `constant_array_copies` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer stops with `Illegal replace ficticious phi` for a comprehension with two
   `for` clauses over a view, such as `sum([d[i] * d[j] for i in 1:n for j in 1:i])` with
   `d = view(x, 1:n)`. This failed on `dogfood` since 22 December 2026, when it took over

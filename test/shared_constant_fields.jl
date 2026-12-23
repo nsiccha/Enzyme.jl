@@ -172,3 +172,66 @@ scf_scratch_rule_args(x, z, A, o1, o2) = scf_ruled_args(A, x) + scf_ruled_args(z
     dx, x = scf_scratch_grad(f)
     @test dx ≈ 8 * x rtol = 1.0e-10
 end
+
+# `copyto!` of the constant array's elements, as a concatenation into a buffer makes them: a
+# `memmove` out of the array, which only reads it. The proof took it for a use that needs a
+# shadow, so the array got a zero-filled copy on every call.
+@noinline scf_copy!(out, off, a) = (copyto!(out, off + 1, a, 1, length(a)); nothing)
+@noinline function scf_columns!(out, t::Tuple)
+    scf_copy!(out, 0, t[1])
+    scf_copy!(out, length(t[1]), t[2])
+    return out
+end
+@noinline function scf_paired(out)
+    n = length(out) ÷ 2
+    s = 0.0
+    for i in 1:n
+        s += out[i] * out[n + i]
+    end
+    return s
+end
+# `o2` holds `2x`, so the gradient is twice what stands beside it.
+scf_columns(x, z, A, o1, o2) = (scf_fill!(o2, x); scf_paired(scf_columns!(o1, (o2, A))))
+# Active data takes the place of the constant array in a second call.
+scf_columns_two(x, z, A, o1, o2) = scf_columns(x, z, A, o1, o2) + scf_paired(scf_columns!(o1, (o2, z)))
+@noinline scf_columns_of!(out, h) = scf_columns!(out, h[])
+scf_columns_ref(x, z, A, o1, o2) = (scf_fill!(o2, x); scf_paired(scf_columns_of!(o1, Ref((A, o2)))))
+
+@testset "Const vector that copyto! reads: $f" for f in (scf_columns, scf_columns_two, scf_columns_ref)
+    bytes = Int[]
+    for n in (24, 1024)
+        x, z, A = [sin(i) for i in 1:n], [cos(2i) for i in 1:n], [2 + cos(i) for i in 1:n]
+        A0 = copy(A)
+        dx, dz, o1, o2 = zero(x), zero(z), zeros(2n), zeros(n)
+        d1, d2 = zero(o1), zero(o2)
+        scf_grad!(dx, dz, d1, d2, f, x, z, A, o1, o2)
+        beside = f === scf_columns_two ? A0 + z : A0
+        @test dx ≈ 2 * beside rtol = 1.0e-10
+        @test dz ≈ (f === scf_columns_two ? 2 * x : zero(x)) rtol = 1.0e-10
+        # The array is its own shadow, so a derivative of the copy's source would show here.
+        @test A == A0
+        push!(bytes, scf_bytes(dx, dz, d1, d2, f, x, z, A, o1, o2))
+        tangent = autodiff(
+            Forward, Const(f), Duplicated(x, copy(z)), Const(z), Const(A),
+            Duplicated(o1, zero(o1)), Duplicated(o2, zero(o2))
+        )[1]
+        @test tangent ≈ 2 * dot(beside, z) rtol = 1.0e-10
+        @test A == A0
+    end
+    @test bytes[1] == bytes[2]
+end
+
+# The array holds differentiated values when `copyto!` reads it.
+@noinline scf_columns_filled!(out, t::Tuple) = (scf_fill!(t[1], t[2]); scf_columns!(out, (t[2], t[1])))
+@noinline scf_columns_copied!(out, t::Tuple) = (scf_copy!(t[1], 0, t[2]); scf_columns!(out, (t[2], t[1])))
+scf_scratch_columns(x, z, A, o1, o2) = scf_paired(scf_columns_filled!(o1, (A, x)))
+scf_scratch_columns_copied(x, z, A, o1, o2) = scf_paired(scf_columns_copied!(o1, (A, x)))
+scf_scratch_columns_before(x, z, A, o1, o2) = (scf_fill!(A, x); scf_paired(scf_columns!(o1, (x, A))))
+
+@testset "Const vector used as temporary storage of copyto! still raises: $f" for f in (
+        scf_scratch_columns, scf_scratch_columns_copied, scf_scratch_columns_before,
+    )
+    x, z, A = [sin(i) for i in 1:24], [cos(2i) for i in 1:24], ones(24)
+    o1, o2, dx = zeros(48), zeros(24), zero(x)
+    @test_throws SCFStorageError scf_grad!(dx, zero(z), zero(o1), zero(o2), f, x, z, A, o1, o2)
+end
