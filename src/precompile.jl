@@ -46,6 +46,14 @@ end
 
 @compiler_workload
 
+# `make_zero` of values whose types are known only at run time: the code all structs share.
+@setup_workload begin
+    for copy_if_inactive in (Val(false), Val(true))
+        EnzymeCore.make_zero(Any[Ref{Any}([1.0])], copy_if_inactive)
+        precompile(Compiler.make_zero_struct_shared, (Type, IdDict{Any, Any}, Any, typeof(copy_if_inactive)))
+    end
+end
+
 # A derivative taken from a package image spends its first call on nothing but this, so have it
 # compiled.
 @setup_workload begin
