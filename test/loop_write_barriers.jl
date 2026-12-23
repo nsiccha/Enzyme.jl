@@ -13,18 +13,31 @@ mutable struct Holder
 end
 
 @noinline collect_young() = (GC.gc(false); nothing)
-EnzymeRules.inactive(::typeof(collect_young)) = nothing
+@noinline collect_nothing() = nothing
 
-# A weak reference is cleared when the collector finds no other reference to its object.
-const WATCHED = WeakRef(nothing)
-@noinline watch(array) = (WATCHED.value = array; nothing)
-EnzymeRules.inactive(::typeof(watch)) = nothing
+# Arrays of the size of the stored one. The first ones keep its memory page in use, so that
+# a quick collection sweeps the page. The later ones take the array's memory once it is
+# freed, which is what makes the loss visible as a wrong value.
+const SAME_SIZE = Any[]
+@noinline neighbours() = (append!(SAME_SIZE, [fill(3.0, 12) for _ in 1:20]); nothing)
+@noinline function reuse_freed_memory()
+    for _ in 1:2
+        GC.gc(false)
+        append!(SAME_SIZE, [fill(7.0, 12) for _ in 1:20_000])
+    end
+    return nothing
+end
 
-@noinline function store_in_loop(x, holder, collecting, n)
+for f in (collect_young, collect_nothing, neighbours, reuse_freed_memory)
+    @eval EnzymeRules.inactive(::typeof($f)) = nothing
+end
+
+@noinline function store_in_loop(x, holder, work::F, n) where {F}
+    neighbours()
     squares = x .* x
-    watch(squares)
+    neighbours()
     for _ in 1:n
-        collecting && collect_young()
+        work()
         holder.values = squares
     end
     return nothing
@@ -35,11 +48,13 @@ end
     return y[1] * y[2] + sum(y)
 end
 
-# `store_in_loop` has returned when the last collection runs, so only `holder` refers to the
-# array then.
-function through_holder(x, holder, collecting, n)
-    store_in_loop(x, holder, collecting, n)
-    collect_young()
+# `store_in_loop` has returned when the next collections run, so only `holder` refers to the
+# array then. The array is handed to nothing else: when `store_in_loop` also passed it to a
+# function that kept a weak reference to it, Reverse kept the array alive without the repair,
+# and the test showed nothing.
+function through_holder(x, holder, work::F, n) where {F}
+    store_in_loop(x, holder, work, n)
+    reuse_freed_memory()
     return read_holder(holder)
 end
 
@@ -220,32 +235,34 @@ end
     end
 end
 
-@testset "$name keeps a reference stored in a loop that collects" for (name, mode) in (("Forward", Forward), ("Reverse", Reverse))
+@testset "$name keeps a reference stored in a loop that collects" for name in ("Forward", "Reverse")
     x = [0.5 * i for i in 1:12]
+    value = x[1]^2 * x[2]^2 + sum(abs2, x)
     expected = 2 .* x
     expected[1] += 2 * x[1] * x[2]^2
     expected[2] += 2 * x[2] * x[1]^2
-    for collecting in (false, true), _ in 1:5
+    for work in (collect_nothing, collect_young), _ in 1:5
+        empty!(SAME_SIZE)
         holder, dholder = Holder(nothing), Holder(nothing)
         # Older than the array by one collection
         collect_young()
         if name == "Forward"
-            slope, = autodiff(
-                Forward, through_holder, Duplicated(x, ones(12)), Duplicated(holder, dholder),
-                Const(collecting), Const(1)
+            slope, primal = autodiff(
+                ForwardWithPrimal, through_holder, Duplicated(x, ones(12)), Duplicated(holder, dholder),
+                Const(work), Const(1)
             )
             @test slope ≈ sum(expected)
         else
             dx = zero(x)
-            autodiff(
-                Reverse, through_holder, Active, Duplicated(x, dx), Duplicated(holder, dholder),
-                Const(collecting), Const(1)
+            _, primal = autodiff(
+                ReverseWithPrimal, through_holder, Active, Duplicated(x, dx), Duplicated(holder, dholder),
+                Const(work), Const(1)
             )
             @test dx ≈ expected
         end
-        kept = WATCHED.value !== nothing
+        @test primal ≈ value
         # Leave no reference to a freed array behind.
         holder.values = dholder.values = nothing
-        @test kept
     end
+    empty!(SAME_SIZE)
 end
