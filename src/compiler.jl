@@ -537,6 +537,7 @@ include("compiler/utils.jl")
 include("compiler/tape_pool.jl")
 include("compiler/tape_workspace.jl")
 include("compiler/unread_tapes.jl")
+include("compiler/zero_fills.jl")
 include("compiler/tracked_tape_pool.jl")
 include("compiler/unread_call_records.jl")
 include("compiler/orcv2.jl")
@@ -3346,6 +3347,12 @@ function zero_allocation(
     func = B.insert_block.parent
     mod = func.parent
     T_int8 = LLVM.Int8Type()
+
+    if atomic && !zeroAll && shares_zero_fill(LLVMType, Size)
+        layout = zero_fill_layout(LLVM.datalayout(mod), LLVMType, convert(Int, AlignedSize))
+        fill = zero_fill_function!(mod, layout, obj.value_type, Size.value_type)
+        return call!(B, fill.function_type, fill, [obj, Size]).ref
+    end
 
     T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
@@ -8636,6 +8643,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if !(primal_target isa GPUCompiler.NativeCompilerTarget)
         reinsert_gcmarker!(adjointf)
         augmented_primalf !== nothing && reinsert_gcmarker!(augmented_primalf)
+        inline_zero_fills!(mod)
         post_optimize!(mod, target_machine, false; tti = target_info) #=machine=#
     end
 
@@ -9619,7 +9627,9 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
             # `fixup_callconv!` above may have moved a getter out of its entry block, where
             # Julia's GC lowering of the caller looks for it (repair `inline_abi_pgcstack`).
             julia_pgcstack_getters!(mod)
-            define_ntuple_type!(mod)
+            # Julia optimizes and lowers this code as part of the caller of the llvmcall.
+            define_ntuple_type!(mod; inline = true)
+            inline_zero_fills!(mod)
             propagate_returned!(mod; keep_return_roots = true)
             Compiler.JIT.prepare!(mod)
         end

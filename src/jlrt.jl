@@ -636,9 +636,13 @@ function declare_ntuple_type!(mod::LLVM.Module)
 end
 
 """
-    define_ntuple_type!(mod::LLVM.Module)
+    define_ntuple_type!(mod::LLVM.Module; inline::Bool = false)
 
-Give `julia.enzyme.ntuple_type`, if `mod` declares it, an `alwaysinline` body.
+Give `julia.enzyme.ntuple_type`, if `mod` declares it, a body, which every cache of a size known
+only at run time calls. A copy at each of them (`inline`) is some 50 instructions with two loops
+and a stack array, for a call that takes longer than the copy saves. As a call that only depends
+on its arguments, LLVM can also share its result between caches and take it out of loops;
+`restore_safepoint_effects!` tells GC lowering that it may collect.
 It fills an array with `T` and calls `jl_apply_tuple_type_v`: a stack array for
 `count <= NTUPLE_TYPE_STACK_SIZE`, and otherwise one from `malloc`, which it
 frees, so that finding the interned type allocates no Julia object (a cache of
@@ -649,7 +653,7 @@ several times faster than `jl_f_apply_type(NTuple, count, T)`, which first
 instantiates the `NTuple` `UnionAll`. Call this once differentiation is done,
 after the module for nested differentiation has been saved.
 """
-function define_ntuple_type!(mod::LLVM.Module)
+function define_ntuple_type!(mod::LLVM.Module; inline::Bool = false)
     haskey(mod.functions, "julia.enzyme.ntuple_type") || return
     fn = mod.functions["julia.enzyme.ntuple_type"]
     isempty(fn.blocks) || return
@@ -660,7 +664,7 @@ function define_ntuple_type!(mod::LLVM.Module)
     T_size = convert(LLVMType, Int)
 
     fn.linkage = LLVM.Linkage.Internal
-    push!(fn.function_attributes, EnumAttribute(:alwaysinline))
+    push!(fn.function_attributes, EnumAttribute(inline ? :alwaysinline : :noinline))
 
     let builder = IRBuilder()
         entry = BasicBlock(fn, "entry")

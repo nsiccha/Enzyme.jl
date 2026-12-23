@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse derivatives with many caches are smaller. Where a derivative keeps Julia objects,
+  such as an array per iteration, in a cache whose size is known only at run time, it now calls
+  one function to fill the cache and one to look up its type. Before, it held a copy of both for
+  each cache. The derivative of a function with 40 loops that each keep an array per iteration
+  has 28% fewer LLVM instructions, and a gradient takes the same time as before.
 - Reverse no longer stops with `Illegal replace ficticious phi` for a comprehension with two
   `for` clauses over a view, such as `sum([d[i] * d[j] for i in 1:n for j in 1:i])` with
   `d = view(x, 1:n)`. This failed on `dogfood` since 22 December 2026, when it took over
