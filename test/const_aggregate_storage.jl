@@ -30,6 +30,7 @@ cgs_vec_matrix(t, x) = (cgs_fill!(vec(t[2]), x); cgs_sum(t[2]))
 cgs_reshape_matrix(t, x) = (cgs_fill!(reshape(t[2], 4), x); cgs_sum(t[2]))
 cgs_view_matrix(t, x) = (cgs_fill!(view(t[2], :, 1), x); cgs_sum(t[2]))
 cgs_helper_vec(t, x) = (cgs_fill!(cgs_flat(t[2]), x); cgs_sum(t[2]))
+cgs_vec_twice(t, x) = (cgs_fill!(reshape(vec(t[2]), 2, 2), x); cgs_sum(t[2]))
 @noinline cgs_pick(a, b) = length(a) > 100 ? b : a
 cgs_picked(t, x) = (cgs_fill!(cgs_pick(t[2], t[2]), x); cgs_sum(t[2]))
 
@@ -50,6 +51,20 @@ cgs_view_unread(t, x) = (cgs_fill!(view(t[2], :, 1), x); sum(abs2, x))
 cgs_choice(t, x) = length(t[2]) == length(x) ? t[2] : x * x'
 cgs_other_vec(t, x) = (a = cgs_choice(t, x); cgs_fill!(vec(a), x); cgs_sum(a))
 cgs_other_view(t, x) = (a = cgs_choice(t, x); cgs_fill!(view(a, :, 1), x); cgs_sum(a))
+@noinline cgs_own_vec(t, x) = vec(cgs_choice(t, x))
+@noinline cgs_own_view(t, x) = view(cgs_choice(t, x), :, 1)
+cgs_other_own_vec(t, x) = (v = cgs_own_vec(t, x); cgs_fill!(v, x); cgs_sum(v))
+cgs_other_own_view(t, x) = (v = cgs_own_view(t, x); cgs_fill!(v, x); cgs_sum(v))
+@noinline cgs_scale!(a, v, x) = (
+    for i in eachindex(x)
+        a[i] = v[i] * x[i]
+    end; nothing
+)
+function cgs_view_read(t, x)
+    a = length(t[1]) == length(x) + 1 ? t[1] : similar(x)
+    cgs_scale!(a, view(t[2], :, 1), x)
+    return cgs_sum(a)
+end
 cgs_picked_other(t, x) = (a = cgs_pick(x * x', t[2]); cgs_fill!(a, x); cgs_sum(a))
 
 struct AggregateHolder{F, T}
@@ -92,6 +107,7 @@ const CGS_MODES = (cgs_reverse, cgs_forward, cgs_batched, cgs_held_reverse, cgs_
 @testset "Temporary storage in a Const tuple or object: $f, $mode" for f in (
             cgs_here, cgs_helpers, cgs_inside, cgs_passed, cgs_vec, cgs_broadcast, cgs_mul,
             cgs_vec_matrix, cgs_reshape_matrix, cgs_view_matrix, cgs_helper_vec, cgs_picked,
+            cgs_vec_twice,
         ), mode in CGS_MODES
     @test_throws AggregateStorageError mode(f, cgs_data())
 end
@@ -99,6 +115,7 @@ end
 @testset "Other uses of an array in a Const tuple or object: $f, $mode" for f in (
             cgs_read, cgs_write, cgs_constant, cgs_after, cgs_not_taken, cgs_other,
             cgs_view_unread, cgs_other_vec, cgs_other_view, cgs_picked_other,
+            cgs_other_own_vec, cgs_other_own_view, cgs_view_read,
         ), mode in CGS_MODES
     @test mode(f, cgs_data()) ≈ cgs_difference(f, CGS_X) rtol = 1.0e-6
 end
@@ -134,6 +151,35 @@ end
     dt = Enzyme.make_zero(t)
     autodiff(Reverse, cgs_helpers, Active, Duplicated(t, dt), Duplicated(copy(CGS_X), dx))
     @test dx ≈ cgs_difference(cgs_helpers, CGS_X) rtol = 1.0e-6
+end
+
+# Two buffers that change places in a mutable object, as a solver swaps them. No derivative is
+# lost, but the check may not see that, and it followed the two in a circle without an end.
+mutable struct AggregateWork{A}
+    a::A
+    b::A
+end
+@noinline cgs_smooth!(w) = (
+    for i in 2:(length(w.a) - 1)
+        w.b[i] = w.a[i - 1] + w.a[i + 1]
+    end; nothing
+)
+function cgs_swap(t, x)
+    w = AggregateWork(t[1], t[2])
+    for _ in 1:3
+        cgs_smooth!(w)
+        w.a, w.b = w.b, w.a
+    end
+    return sum(w.a) * x[1]
+end
+@testset "Buffers that change places: $mode" for mode in CGS_MODES
+    derivative = try
+        mode(cgs_swap, (ones(5), ones(5), 1))
+    catch err
+        err isa AggregateStorageError || rethrow()
+        nothing
+    end
+    @test derivative === nothing || derivative ≈ [cgs_swap((ones(5), ones(5), 1), CGS_X) / CGS_X[1], 0]
 end
 
 # Julia passes the array on beside a differentiated number in one stack slot, at the offset
