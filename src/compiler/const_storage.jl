@@ -732,7 +732,7 @@ function storage_use(
             record_access!(use.loads, at, load)
         end
         find_misuse!(use, summary && fn in summaries.recursive, summaries)
-        summaries.copies_only && add_writers!(use, paths)
+        summaries.copies_only && add_writers!(use, paths, slots, summaries)
     end
     return StorageUse(
         use.stores, use.reads, use.loads, returned, use.outputs, use.returned_held, use.lost, use.misused,
@@ -823,7 +823,10 @@ differentiates_body(@nospecialize(fn::LLVM.Value))::Bool =
     isa(fn, LLVM.Function) && !isempty(fn.blocks) && !haskey(fn.function_attributes, "enzyme_math")
 
 # Fill `use.writers`.
-function add_writers!(use::StorageUse, paths::Dict{LLVM.Value, StoragePath})::Nothing
+function add_writers!(
+        use::StorageUse, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+    )::Nothing
     for (written, store) in use.stores
         written.copy == 0 || continue
         in_body = isa(store, LLVM.CallInst) && differentiates_body(store.called_operand)
@@ -831,8 +834,13 @@ function add_writers!(use::StorageUse, paths::Dict{LLVM.Value, StoragePath})::No
         certain = false
         for (i, op) in enumerate(ops)
             path = get(paths, op, nothing)
+            if in_body && path === nothing && in_own_memory(op, paths, slots, summaries)
+                # An array header or a view made here. In the callee it is no argument to check.
+                writer = (store, 0, false)
+                writer in use.writers || push!(use.writers, writer)
+            end
             (path !== nothing && path.copy == 0) || continue
-            certain = only_in_object(op, paths, Set{LLVM.Value}())
+            certain = only_in_object(op, paths, slots, summaries, Set{LLVM.Value}())
             if in_body
                 writer = (store, i, in_root(path))
                 certain && i <= length(store.called_operand.parameters) && !(writer in use.writers) &&
@@ -854,7 +862,9 @@ in_root(path::StoragePath)::Bool = isempty(path.fields) && !path.deep
 # select can also give another buffer. The check of mixed activity sees which one it is when
 # the derivative runs.
 function only_in_object(
-        @nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath}, seen::Set{LLVM.Value},
+        @nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+        seen::Set{LLVM.Value},
     )::Bool
     val in seen && return true
     push!(seen, val)
@@ -862,23 +872,93 @@ function only_in_object(
     haskey(paths, val) || return false
     if isa(val, LLVM.PHIInst)
         for (incoming, _) in val.incoming
-            only_in_object(incoming, paths, seen) || return false
+            only_in_object(incoming, paths, slots, summaries, seen) || return false
         end
         return true
     elseif isa(val, LLVM.SelectInst)
-        return only_in_object(val.operands[2], paths, seen) && only_in_object(val.operands[3], paths, seen)
+        return only_in_object(val.operands[2], paths, slots, summaries, seen) && only_in_object(val.operands[3], paths, slots, summaries, seen)
     elseif isa(val, LLVM.CallInst)
         isa(val.called_operand, LLVM.Function) && isempty(val.called_operand.blocks) || return false
+        # The other pointers it gets are a type and the size.
+        called_function_name(val) in ARRAY_RESHAPES &&
+            return only_in_object(val.arguments[2], paths, slots, summaries, seen)
         for op in val.arguments
-            isa(op.value_type, LLVM.PointerType) && (only_in_object(op, paths, seen) || return false)
+            isa(op.value_type, LLVM.PointerType) && (only_in_object(op, paths, slots, summaries, seen) || return false)
         end
         return true
     elseif isa(val, LLVM.LoadInst) || isa(val, LLVM.GetElementPtrInst) || isa(val, LLVM.BitCastInst) ||
             isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.ExtractValueInst) || isa(val, LLVM.FreezeInst)
-        return only_in_object(val.operands[1], paths, seen)
+        isa(val, LLVM.LoadInst) && in_own_memory(val.operands[1], paths, slots, summaries) && return true
+        return only_in_object(val.operands[1], paths, slots, summaries, seen)
     end
     # An argument, or the stack slot such an argument was put into.
     return isa(val, LLVM.Argument) || is_stack_slot(val)
+end
+
+# Whether `ptr` points to memory that this function or one it calls made, such as the array that
+# `reshape` returns or a view, and that holds a pointer into the object, and no other pointer or
+# number.
+function in_own_memory(
+        @nospecialize(ptr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+    )::Bool
+    isa(ptr.value_type, LLVM.PointerType) || return false
+    base, _ = constant_field_pointer(ptr)
+    haskey(slots, base) || return false
+    (is_stack_slot(base) || is_own_object(base, paths, summaries, 0)) || return false
+    return holds_only_object(base, paths) && stores_only_object(base, paths, slots, summaries, Set{LLVM.Value}())
+end
+
+# Whether `val` is an object made in this function, or in one that it calls and that returns it,
+# around the data of the object: the array that `reshape` returns, which has a rule from Julia
+# 1.11 on, is one.
+function is_own_object(
+        @nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath}, summaries::StorageSummaries, depth::Int,
+    )::Bool
+    is_fresh_object(val) && return holds_only_object(val, paths)
+    reshaped = reshaped_array(val)
+    reshaped === nothing || return haskey(paths, reshaped.source)
+    (isa(val, LLVM.CallInst) && differentiates_body(val.called_operand) && depth < MAX_CALLER_DEPTH) || return false
+    called = val.called_operand::LLVM.Function
+    given = LLVM.Value[]
+    for (param, op) in zip(called.parameters, val.arguments)
+        haskey(paths, op) && push!(given, param)
+    end
+    isempty(given) && return false
+    inner = Dict{LLVM.Value, StoragePath}()
+    storage_use(given, called, nothing, summaries, inner)
+    values = returned_values(called)
+    for returned in values
+        base, _ = constant_field_pointer(returned)
+        is_own_object(base, inner, summaries, depth + 1) || return false
+    end
+    return !isempty(values)
+end
+
+# Whether no pointer that the memory `ptr` holds or was made from may be to another buffer.
+function stores_only_object(
+        @nospecialize(ptr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+        seen::Set{LLVM.Value},
+    )::Bool
+    ptr in seen && return true
+    push!(seen, ptr)
+    if isa(ptr, LLVM.CallInst) && !is_fresh_object(ptr)
+        for op in ptr.arguments
+            haskey(paths, op) && !only_in_object(op, paths, slots, summaries, Set{LLVM.Value}()) && return false
+        end
+    end
+    for u in ptr.uses
+        user = u.user
+        if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+            stores_only_object(user, paths, slots, summaries, seen) || return false
+        elseif isa(user, LLVM.StoreInst)
+            stored = user.operands[1]
+            (stored != ptr && haskey(paths, stored)) || continue
+            only_in_object(stored, paths, slots, summaries, Set{LLVM.Value}()) || return false
+        end
+    end
+    return true
 end
 
 # Whether `later` may run after `earlier` in the same call of their function. `after` keeps
