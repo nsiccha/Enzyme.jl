@@ -1,6 +1,6 @@
 using Enzyme, Test
 using Enzyme: LLVM
-using Enzyme.Compiler: sink_adjoint_initializers!
+using Enzyme.Compiler: merge_block_chains!, sink_adjoint_initializers!
 
 # Each loop carries two independent adjoints. Read them both at the exit,
 # then start the next loop. Every other loop can be skipped entirely.
@@ -65,9 +65,10 @@ function adjoint_block(n, ptr)
     return String(take!(io))
 end
 
-# A loop whose body is one block per `per` slots. Each slot is added to and then read and set
-# back to zero, as the reverse pass of a loop body does; with `carry` the last slot instead
-# keeps its sum across iterations, and with `after` that sum is also read after the loop.
+# A loop whose body is one block per `per` slots, with a branch that can leave the function
+# between two of them. Each slot is added to and then read and set back to zero, as the reverse
+# pass of a loop body does; with `carry` the last slot instead keeps its sum across iterations,
+# and with `after` that sum is also read after the loop.
 function adjoint_loop_body(n, ptr; per = n, carry = false, after = false)
     io = IOBuffer()
     println(io, "define double @diffe_body(i64 %n, double %x) {\nentry:")
@@ -75,12 +76,13 @@ function adjoint_loop_body(n, ptr; per = n, carry = false, after = false)
         println(io, "  %s$i = alloca double, align 8")
         println(io, "  store double 0.0, $ptr %s$i, align 8")
     end
+    println(io, "  %ok = icmp sgt i64 %n, 0")
     last = "b$(cld(n, per))"
     println(io, "  br label %b1\nb1:")
     println(io, "  %i = phi i64 [0, %entry], [%next, %$last]")
     println(io, "  %acc = phi double [%x, %entry], [%q$n, %$last]")
     for i in 1:n
-        i > 1 && rem(i - 1, per) == 0 && println(io, "  br label %b$(div(i - 1, per) + 1)\nb$(div(i - 1, per) + 1):")
+        i > 1 && rem(i - 1, per) == 0 && println(io, "  br i1 %ok, label %b$(div(i - 1, per) + 1), label %stop\nb$(div(i - 1, per) + 1):")
         prev = i == 1 ? "%acc" : "%q$(i - 1)"
         println(io, "  %v$i = load double, $ptr %s$i, align 8")
         println(io, "  %r$i = fadd double %v$i, $prev")
@@ -95,10 +97,46 @@ function adjoint_loop_body(n, ptr; per = n, carry = false, after = false)
     if after
         println(io, "  %o = load double, $ptr %s$n, align 8")
         println(io, "  %sum = fadd double %o, %q$n")
-        println(io, "  ret double %sum\n}")
+        println(io, "  ret double %sum")
     else
-        println(io, "  ret double %q$n\n}")
+        println(io, "  ret double %q$n")
     end
+    per < n && println(io, "stop:\n  unreachable")
+    println(io, "}")
+    return String(take!(io))
+end
+
+# A loop whose body is a chain of `n + 1` blocks, each reached only from the one before, as the
+# reverse pass of a loop body with bounds checks is. Slot `i` is added to in block `i` and read
+# and set back to zero in block `i + 1`.
+function adjoint_chain(n, ptr)
+    io = IOBuffer()
+    println(io, "define double @diffe_chain(i64 %n, double %x) {\nentry:")
+    for i in 1:n
+        println(io, "  %s$i = alloca double, align 8")
+        println(io, "  store double 0.0, $ptr %s$i, align 8")
+    end
+    println(io, "  br label %head\nhead:")
+    println(io, "  %i = phi i64 [0, %entry], [%next, %invertb$(n + 1)]")
+    println(io, "  %acc = phi double [%x, %entry], [%q$n, %invertb$(n + 1)]")
+    println(io, "  br label %invertb1")
+    for i in 1:(n + 1)
+        println(io, "invertb$i:")
+        if i > 1
+            println(io, "  %w$(i - 1) = load double, $ptr %s$(i - 1), align 8")
+            println(io, "  store double 0.0, $ptr %s$(i - 1), align 8")
+            println(io, "  %q$(i - 1) = fmul double %w$(i - 1), 5.000000e-01")
+        end
+        i > n && break
+        println(io, "  %v$i = load double, $ptr %s$i, align 8")
+        println(io, "  %r$i = fadd double %v$i, $(i == 1 ? "%acc" : "%q$(i - 1)")")
+        println(io, "  store double %r$i, $ptr %s$i, align 8")
+        println(io, "  br label %invertb$(i + 1)")
+    end
+    println(io, "  %next = add i64 %i, 1")
+    println(io, "  %done = icmp eq i64 %next, %n")
+    println(io, "  br i1 %done, label %exit, label %head\nexit:")
+    println(io, "  ret double %q$n\n}")
     return String(take!(io))
 end
 
@@ -143,6 +181,7 @@ end
             LLVM.verify(m)
             ir = string(m)
             LLVM.@dispose control = parse(LLVM.Module, before) begin
+                merge_block_chains!(control.functions["diffe_loops"])
                 LLVM.run!(LLVM.SROAPass(), control)
                 @test string(control.functions["diffe_loops"]) == string(f)
             end
@@ -172,6 +211,7 @@ end
             @test !occursin("alloca", string(f))
             ir = string(m)
             LLVM.@dispose control = parse(LLVM.Module, text) begin
+                merge_block_chains!(control.functions["diffe_block"])
                 LLVM.run!(LLVM.SROAPass(), control)
                 @test string(control.functions["diffe_block"]) == string(f)
             end
@@ -227,6 +267,7 @@ end
                 ir = string(m)
                 @test !occursin("alloca", string(f))
                 LLVM.@dispose control = parse(LLVM.Module, text) begin
+                    merge_block_chains!(control.functions["diffe_body"])
                     LLVM.run!(LLVM.SROAPass(), control)
                     @test string(control.functions["diffe_body"]) == string(f)
                 end
@@ -239,28 +280,125 @@ end
     end
 end
 
+@testset "Merge a chain of blocks so that one block uses each adjoint" begin
+    LLVM.Context() do ctx
+        ptr = LLVM.supports_typed_pointers(ctx) ? "double*" : "ptr"
+        text = adjoint_chain(6, ptr)
+        LLVM.@dispose m = parse(LLVM.Module, text) begin
+            f = m.functions["diffe_chain"]
+            @test length(f.blocks) == 10
+            @test sink_adjoint_initializers!(f, 2)
+            LLVM.verify(m)
+            # The chain is one block. It is not merged with the block of the forward sweep
+            # that branches to it, nor is that one with the entry block.
+            @test [LLVM.name(bb) for bb in f.blocks] == ["entry", "head", "invertb1", "exit"]
+            @test isempty(entry_stores(f))
+            zeroed = String[]
+            for i in f.blocks[3].instructions
+                i isa LLVM.StoreInst && i.operands[1] isa LLVM.ConstantFP || break
+                push!(zeroed, LLVM.name(i.operands[2]))
+            end
+            @test sort!(zeroed) == ["s$i" for i in 1:6]
+            LLVM.run!(LLVM.SROAPass(), m)
+            LLVM.verify(m)
+            @test !occursin("alloca", string(f))
+            ir = string(m)
+            # What LLVM makes of the function without the pass, once it has merged the blocks too.
+            LLVM.run!(LLVM.SimplifyCFGPass(), m)
+            LLVM.@dispose control = parse(LLVM.Module, text) begin
+                LLVM.run!(LLVM.SROAPass(), control)
+                LLVM.run!(LLVM.SimplifyCFGPass(), control)
+                @test string(control.functions["diffe_chain"]) == string(f)
+            end
+            runchain = @eval (n, x) -> Base.llvmcall(($ir, "diffe_chain"), Float64, Tuple{Int64, Float64}, n, x)
+            for n in (1, 2, 5), x in (0.25, -2.0)
+                @test Base.invokelatest(runchain, Int64(n), x) == x * 0.5^(6n)
+            end
+        end
+    end
+end
+
+@testset "Blocks that stay apart" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        ptr, bptr, bslot = typed ? ("double*", "i8*", "i8**") : ("ptr", "ptr", "ptr")
+        text = """
+        define double @diffe_apart(i1 %c, double %x, $bslot %out) {
+        entry:
+          br label %a
+        a:
+          %y = fadd double %x, 1.0
+          br label %b
+        b:
+          %p = phi double [%y, %a]
+          store $bptr blockaddress(@diffe_apart, %taken), $bslot %out, align 8
+          br label %taken
+        taken:
+          br i1 %c, label %twice, label %twice
+        twice:
+          br label %invertb
+        invertb:
+          br label %invertc
+        invertc:
+          %q = fmul double %p, 2.0
+          br label %invertc2
+        invertc2:
+          ret double %q
+        }
+        """
+        LLVM.@dispose m = parse(LLVM.Module, text) begin
+            f = m.functions["diffe_apart"]
+            @test merge_block_chains!(f)
+            LLVM.verify(m)
+            # `a` takes in `b`, whose PHI becomes its one value. A block whose address is
+            # taken, one that a branch names twice, and the first block of the reverse sweep
+            # are not merged into the block before them.
+            @test [LLVM.name(bb) for bb in f.blocks] == ["entry", "a", "taken", "twice", "invertb"]
+            @test !occursin("phi", string(f))
+            @test occursin("fmul double %y, 2.0", string(f))
+            @test !merge_block_chains!(f)
+        end
+    end
+end
+
 @testset "Keep entry initialization when needed" begin
     LLVM.Context() do ctx
         ptr = LLVM.supports_typed_pointers(ctx) ? "double*" : "ptr"
         ir = adjoint_loops(2, ptr)
-        variants = [
+        # Functions the pass leaves as they are.
+        untouched = [
             replace(ir, "diffe_loops" => "primal"),
-            replace(ir, "load double" => "load volatile double"),
-            replace(ir, "store double 0.0" => "store double 1.0"),
-            replace(ir, r"store double (%r\d+, (?:double\*|ptr) %s\d+), align" => s"store atomic double \1 monotonic, align"),
             "declare i32 @again() returns_twice\n" * replace(ir, "  %skip =" => "  %twice = call i32 @again()\n  %skip ="),
-            # A back edge spanning both loops prevents either reset from moving into them.
-            replace(ir, "  ret double %sum4" => "  br i1 %skip, label %start1, label %exit\nexit:\n  ret double %sum4"),
-            # An unreachable block can come before entry in topological order.
-            replace(ir, "  ret double %sum4" => "  br i1 %skip, label %start1, label %exit\nexit:\n  ret double %sum4\ndead:\n  unreachable"),
         ]
-        for text in variants
+        for text in untouched
             LLVM.@dispose m = parse(LLVM.Module, text) begin
                 f = only(f for f in m.functions if !isempty(f.blocks))
                 LLVM.verify(m)
                 before = string(m)
                 @test !sink_adjoint_initializers!(f, 2)
                 @test before == string(m)
+            end
+        end
+        # Functions in which it merges chains of blocks and moves no store.
+        unmoved = [
+            replace(ir, "load double" => "load volatile double"),
+            replace(ir, "store double 0.0" => "store double 1.0"),
+            replace(ir, r"store double (%r\d+, (?:double\*|ptr) %s\d+), align" => s"store atomic double \1 monotonic, align"),
+            # A back edge spanning both loops prevents either reset from moving into them.
+            replace(ir, "  ret double %sum4" => "  br i1 %skip, label %start1, label %exit\nexit:\n  ret double %sum4"),
+            # An unreachable block can come before entry in topological order.
+            replace(ir, "  ret double %sum4" => "  br i1 %skip, label %start1, label %exit\nexit:\n  ret double %sum4\ndead:\n  unreachable"),
+        ]
+        for text in unmoved
+            LLVM.@dispose m = parse(LLVM.Module, text) begin
+                f = m.functions["diffe_loops"]
+                LLVM.verify(m)
+                sink_adjoint_initializers!(f, 2)
+                LLVM.verify(m)
+                LLVM.@dispose control = parse(LLVM.Module, text) begin
+                    merge_block_chains!(control.functions["diffe_loops"])
+                    @test string(control) == string(m)
+                end
             end
         end
         # A lifetime starting inside a loop cannot be crossed. The other
@@ -283,7 +421,8 @@ end
         escape = "declare void @borrow($ptr)\n" * replace(ir, "  %skip =" => "  call void @borrow($ptr %s1)\n  call void @borrow($ptr %s2)\n  %skip =")
         LLVM.@dispose m = parse(LLVM.Module, escape) begin
             f = m.functions["diffe_loops"]
-            @test !sink_adjoint_initializers!(f, 3)
+            sink_adjoint_initializers!(f, 3)
+            @test length(entry_stores(f)) == 4
             @test sink_adjoint_initializers!(f, 2)
             LLVM.verify(m)
             @test entry_stores(f) == Set(["s1", "s2"])

@@ -15,6 +15,13 @@
 # can zero it itself, and LLVM again sees a slot of one block. Without this
 # the zero stays in front of the loop, and LLVM carries each slot around the
 # whole loop only to find that it is zero at the top.
+#
+# Code with error branches, such as bounds checks, splits the reverse pass into
+# a chain of blocks, each reached only from the one before and the only block
+# that one branches to. An adjoint added to in one of them and read in the next
+# is a slot of two blocks, which LLVM promotes by its general path however
+# close the blocks are. Merge such chains first, as LLVM's SimplifyCFG does
+# later anyway, so that these are slots of one block as well.
 
 struct AdjointInterval
     init::LLVM.StoreInst
@@ -164,6 +171,71 @@ function sink_adjoint_stores!(ending, blocks, starts, firstpred)
     return changed
 end
 
+# Whether the branch `term` is the only use of the block `succ`: no other block
+# branches to it and no constant holds its address.
+function sole_branch_target(succ::LLVM.BasicBlock, term::LLVM.Instruction)::Bool
+    n = 0
+    for use in succ.uses
+        n += 1
+        n == 1 && use.user == term || return false
+    end
+    return n == 1
+end
+
+# Replace each PHI of a block that has one predecessor by its incoming value.
+# `false`, with nothing changed, if a PHI has no such value.
+function fold_sole_predecessor_phis!(bb::LLVM.BasicBlock)::Bool
+    phis = LLVM.PHIInst[]
+    for inst in bb.instructions
+        inst isa LLVM.PHIInst || break
+        incoming = inst.incoming
+        length(incoming) == 1 && incoming[1][1] != inst || return false
+        push!(phis, inst)
+    end
+    for phi in phis
+        LLVM.replace_uses!(phi, phi.incoming[1][1])
+        LLVM.API.LLVMInstructionEraseFromParent(phi)
+    end
+    return true
+end
+
+"""
+    merge_block_chains!(f::LLVM.Function)::Bool
+
+Merge each block of `f` that ends in an unconditional branch with the block it
+branches to, where that block has no other use, like LLVM's
+`MergeBlockIntoPredecessor`. The merged block keeps the name of the first.
+
+The entry block stays as it is, so that it holds what it held before. A block of
+the reverse sweep (named `invert...`) is not merged with one of the forward
+sweep: the derivative report tells the sweeps apart by that name.
+"""
+function merge_block_chains!(f::LLVM.Function)::Bool
+    blocks = collect(f.blocks)
+    merged = Set{LLVM.BasicBlock}()
+    for i in 2:length(blocks)
+        bb = blocks[i]
+        bb in merged && continue
+        inverted = startswith(bb.name, "invert")
+        while true
+            term = bb.terminator
+            term isa LLVM.BrInst && !LLVM.isconditional(term) || break
+            succ = LLVM.BasicBlock(LLVM.API.LLVMGetSuccessor(term, 0))
+            succ != bb && startswith(succ.name, "invert") == inverted || break
+            sole_branch_target(succ, term) && fold_sole_predecessor_phis!(succ) || break
+            LLVM.API.LLVMInstructionEraseFromParent(term)
+            # Also names `bb` in the PHIs of the blocks `succ` branches to.
+            LLVM.replace_uses!(succ, bb)
+            for inst in collect(succ.instructions)
+                LLVM.move!(inst, LLVM.at_end(bb))
+            end
+            LLVM.erase!(succ)
+            push!(merged, succ)
+        end
+    end
+    return !isempty(merged)
+end
+
 # Limit the pass to functions with enough slots to recover its own cost,
 # checking again on each function in a mixed module. The number of blocks does
 # not decide: promotion also scans a block that reads and writes a slot from
@@ -194,6 +266,7 @@ function sink_adjoint_initializers!(f::LLVM.Function, min_slots::Int = ADJOINT_M
     ]
     length(slots) >= min_slots || return false
     has_irregular_control_flow(f) && return false
+    changed = merge_block_chains!(f)
     blocks, index, starts, firstpred = adjoint_regions(f)
     ending = [AdjointInterval[] for _ in starts]
     eligible = 0
@@ -203,8 +276,8 @@ function sink_adjoint_initializers!(f::LLVM.Function, min_slots::Int = ADJOINT_M
         push!(ending[a.hi], a)
         eligible += 1
     end
-    eligible >= min_slots || return false
-    return sink_adjoint_stores!(ending, blocks, starts, firstpred)
+    eligible >= min_slots || return changed
+    return sink_adjoint_stores!(ending, blocks, starts, firstpred) | changed
 end
 
 SinkAdjointInitializersPass() = FunctionPass("enzyme_sink_adjoint_initializers", sink_adjoint_initializers!)
