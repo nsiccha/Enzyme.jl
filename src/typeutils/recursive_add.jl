@@ -170,13 +170,19 @@ end
         for i in 1:nf
             ST = fieldtype(T, i)
             if !mutable_register(ST)
+                # `setfield!` refuses a `const` field, and an `@atomic` one without an ordering
+                write_field = if Base.isconst(T, i) || Base.isfieldatomic(T, i)
+                    :make_zero_setfield!
+                else
+                    :setfield!
+                end
                 push!(
                     exprs, quote
                         if isdefined(x, $i)
                             xi = getfield(x, $i)
                             yi = getfield(y, $i)
                             nexti = recursive_add(xi, yi, f, mutable_register)
-                            setfield!(x, $i, nexti)
+                            $write_field(x, $i, nexti)
                         end
                     end
                 )
