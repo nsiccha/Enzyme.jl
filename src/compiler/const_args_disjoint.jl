@@ -538,6 +538,12 @@ end
         holds_refs(T) && walk_elements!(w, m)
         return nothing
     end
+    # Memory of another kind, such as `AtomicMemory`. Its elements can carry a lock, so the size
+    # of the element type is not the distance between them, and they are read atomically. The
+    # walk does not read it: the answer is that the arguments may share storage, and the call
+    # runs the ordinary derivative. Without this method it is a mutable struct to the walk,
+    # whose size `sizeof` does not know ("Type GenericMemory does not have a definite size").
+    walk_value!(w::DisjointWalk, ::Core.GenericMemory) = (w.unknown = true; nothing)
     # The whole memory the array uses, not only the part its elements span.
     function walk_value!(w::DisjointWalk, a::Array{T}) where {T}
         if holds_refs(T)
@@ -938,12 +944,15 @@ end
     element_ref(@nospecialize(x), i::Int) = new_memoryref(new_memoryref(x), i, false)
     has_element(@nospecialize(x), i::Int) = Core.memoryref_isassigned(element_ref(x, i), :not_atomic, false)::Bool
     get_element(@nospecialize(x), i::Int) = Core.memoryrefget(element_ref(x, i), :not_atomic, false)
+    # Memory that `walk_value!` does not read, such as `AtomicMemory`.
+    other_memory(@nospecialize(x)) = x isa Core.GenericMemory
 else
     const ElementMemory = Array
     element_type(@nospecialize(x)) = typeof(x).parameters[1]
     element_count(@nospecialize(x)) = Base.arraylen(x)
     has_element(@nospecialize(x), i::Int) = ccall(:jl_array_isassigned, Cint, (Any, Csize_t), x, i - 1) != 0
     get_element(@nospecialize(x), i::Int) = ccall(:jl_arrayref, Any, (Any, Csize_t), x, i - 1)
+    other_memory(@nospecialize(x)) = false
 end
 
 function count_visits!(w::DisjointWalk, @nospecialize(x))::Nothing
@@ -960,6 +969,8 @@ function count_visits!(w::DisjointWalk, @nospecialize(x))::Nothing
         refs = type_holds_refs(element_type(x))
         refs && seen!(w, x) && return nothing
         visit!(w) && refs && count_parts!(w, x)
+    elseif other_memory(x)
+        w.unknown = true
     elseif x isa Array
         type_holds_refs(T.parameters[1]) && seen!(w, x) && return nothing
         count_visits!(w, getfield(getfield(x, :ref), :mem))

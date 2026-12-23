@@ -1,4 +1,4 @@
-using Enzyme, Test
+using Enzyme, LinearAlgebra, Test
 
 const IC = Enzyme.Compiler
 
@@ -503,6 +503,7 @@ end
     ]
     push!(values, foldl((x, _) -> Ref{Any}(x), 1:(IC.DISJOINT_WALK_MAX_DEPTH + 1); init = 1))
     VERSION >= v"1.11" && append!(values, Any[Memory{Float64}(undef, 2), Memory{Any}(undef, 2), Vector{Any}(undef, 2).ref, resize!([[1.0], [2.0]], 1)])
+    VERSION >= v"1.11" && append!(values, Any[AtomicMemory{Float64}(undef, 2), AtomicMemory{Any}(undef, 2), Ref{Any}(AtomicMemory{Float64}(undef, 2)), [AtomicMemory{Int}(undef, 1)]])
     for x in values, budget in (1, 3, IC.DISJOINT_CHECK_MAX_VISITS)
         a, b = IC.reset!(IC.DisjointWalk(), nothing, budget), IC.reset!(IC.DisjointWalk(), nothing, budget)
         IC.walk!(a, x)
@@ -516,4 +517,37 @@ end
     @test IC.first_disjoint_trial!(IC.DisjointTrial(nothing), f, (Duplicated(few, few), Const(rows)))
     reached = [mi.specTypes.parameters[3] for m in methods(IC.walk_value!) for mi in Base.specializations(m) if mi isa Core.MethodInstance]
     @test !(typeof(rows) in reached)
+end
+
+# An `AtomicMemory` is memory the walk does not read: its elements can carry a lock. The check
+# answers that the arguments may share storage, and the call runs the ordinary derivative.
+@static if VERSION >= v"1.11"
+    struct AtomicHolder
+        m::Any
+        v::Vector{Float64}
+    end
+
+    @noinline function atomic_holder_finish!(z, y)
+        s = 0.0
+        for i in eachindex(z, y)
+            z[i] = 2 * y[i]
+            s += z[i] * y[i]
+        end
+        return s
+    end
+
+    atomic_holder_kernel(x, X, y, z) = (mul!(y, X, x.v); atomic_holder_finish!(z, y))
+
+    @testset "A Const argument beside an argument that holds an AtomicMemory" begin
+        X = [sin(0.37i + 1.3j) for i in 1:2000, j in 1:20]
+        expected = 4 * (X' * (X * ones(20)))
+        for (m, dm) in ((Ref(1.0), Ref(0.0)), (AtomicMemory{Float64}(undef, 2), AtomicMemory{Float64}(undef, 2)), (AtomicMemory{Any}(undef, 2), AtomicMemory{Any}(undef, 2)))
+            x, dx = AtomicHolder(m, ones(20)), AtomicHolder(dm, zeros(20))
+            # Storage of its own, and still not disjoint for the check where it cannot read.
+            @test IC.const_args_disjoint(Const(sum), (Duplicated(x, dx), Const(X))) == (m isa Ref)
+            y, dy, z, dz = zeros(2000), zeros(2000), zeros(2000), zeros(2000)
+            autodiff(Reverse, atomic_holder_kernel, Active, Duplicated(x, dx), Const(X), Duplicated(y, dy), Duplicated(z, dz))
+            @test dx.v ≈ expected
+        end
+    end
 end
