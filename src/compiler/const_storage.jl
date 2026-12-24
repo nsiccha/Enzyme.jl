@@ -1525,6 +1525,8 @@ function brings_only_object(
     within = Set{LLVM.Value}((slot,))
     from = Set{LLVM.Value}()
     todo = LLVM.Value[slot]
+    # Calls that return an array of their own, which may hold what another operand brings.
+    makers = Set{LLVM.CallInst}()
     while !isempty(todo)
         ptr = pop!(todo)
         for u in ptr.uses
@@ -1535,10 +1537,20 @@ function brings_only_object(
             # One of several pointers: what happens to it may happen to this one.
             chosen = ptr in from && (isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst))
             (same || chosen || isa(user, LLVM.LoadInst) || isa(user, LLVM.CallInst)) || return false
-            # What such a call returns has nothing to do with the object.
-            isa(user, LLVM.CallInst) && ptr in from && only_reads(user, ptr) && !may_return(user, ptr) && continue
+            if isa(user, LLVM.CallInst) && ptr in from && only_reads(user, ptr) && !may_return(user, ptr)
+                push!(makers, user)
+                continue
+            end
             push!(same && ptr in within ? within : from, user)
             push!(todo, user)
+        end
+        isempty(todo) || continue
+        # Every other pointer is known: without another operand the array holds constant data,
+        # and what is written into it counts.
+        for call in makers
+            (call in from || !gets_only_object(gutils, call, within, from, paths)) && continue
+            push!(from, call)
+            push!(todo, call)
         end
     end
     for ptr in union(within, from), u in ptr.uses
@@ -1556,12 +1568,9 @@ function brings_only_object(
             end
         elseif isa(user, LLVM.CallInst)
             is_storage_neutral_call(called_function_name(user)) && continue
-            alone = true
-            for op in user.arguments
-                alone &= op in within || op in from || is_constant_data(gutils, op, paths)
-            end
             # What such a call returns may be the other operand if it may be this one.
-            alone || (ptr in from && !(user in from) && only_reads(user, ptr)) || return false
+            gets_only_object(gutils, user, within, from, paths) ||
+                (ptr in from && !(user in from) && only_reads(user, ptr)) || return false
         elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)
             for val in choices(user)
                 val in from || is_constant_data(gutils, val, paths) || return false
@@ -1569,6 +1578,17 @@ function brings_only_object(
         elseif !(holds_pointer(user.value_type) || isa(user, LLVM.LoadInst) || isa(user, LLVM.ICmpInst))
             return false
         end
+    end
+    return true
+end
+
+# Whether every operand of `call` is one of the pointers `within` and `from` or constant.
+function gets_only_object(
+        gutils::GradientUtils, call::LLVM.CallInst, within::Set{LLVM.Value}, from::Set{LLVM.Value},
+        paths::Dict{LLVM.Value, StoragePath},
+    )::Bool
+    for op in call.arguments
+        op in within || op in from || is_constant_data(gutils, op, paths) || return false
     end
     return true
 end
@@ -2019,7 +2039,7 @@ function body_call_use!(
     end
     changed = false
     if isempty(held)
-        inners = Tuple{StorageUse, StoragePath}[]
+        inners = Tuple{StorageUse, StoragePath, Bool}[]
         for (i, path) in direct
             # A callee that gets what a copy refers to uses the shadow of that copy.
             in_copy = path.copy > 0
@@ -2038,7 +2058,7 @@ function body_call_use!(
                 use, slots, paths, todo, call, fn, summary, stores, inner, path, asks_for_check(called.parameters[i]),
                 summaries, in_copy ? Int[path.copy] : Int[], gutils, handed,
             )
-            push!(inners, (inner, path))
+            push!(inners, (inner, path, stores))
         end
         summaries.direct && active && misused_together(inners, summaries) && push!(use.misused, (call, call))
         summaries.copies_only && active && late_together(inners) && add_late!(use, call, true)
@@ -2074,9 +2094,9 @@ gets_roots(fn::LLVM.Function, i::Int)::Bool = haskey(fn.parameter_attributes[i],
 # Whether a callee stores through one of the pointers into the object it receives and reads
 # through another: `inners` has what it does with each, and where that points. The
 # summaries of single pointers do not give the order of such accesses.
-function misused_together(inners::Vector{Tuple{StorageUse, StoragePath}}, summaries::StorageSummaries)::Bool
-    for (i, (writer, to)) in enumerate(inners), (j, (reader, from)) in enumerate(inners)
-        i == j && continue
+function misused_together(inners::Vector{Tuple{StorageUse, StoragePath, Bool}}, summaries::StorageSummaries)::Bool
+    for (i, (writer, to, stores)) in enumerate(inners), (j, (reader, from, _)) in enumerate(inners)
+        (i == j || !stores) && continue
         for (written, _) in writer.stores, (read_at, _) in reader.reads
             may_miss(summaries, extend_path(to, written), extend_path(from, read_at)) && return true
         end
@@ -2085,9 +2105,9 @@ function misused_together(inners::Vector{Tuple{StorageUse, StoragePath}}, summar
 end
 
 # The same for what goes through no copy, with `StorageSummaries.copies_only`.
-function late_together(inners::Vector{Tuple{StorageUse, StoragePath}})::Bool
-    for (i, (writer, to)) in enumerate(inners), (j, (reader, from)) in enumerate(inners)
-        i == j && continue
+function late_together(inners::Vector{Tuple{StorageUse, StoragePath, Bool}})::Bool
+    for (i, (writer, to, stores)) in enumerate(inners), (j, (reader, from, _)) in enumerate(inners)
+        (i == j || !stores) && continue
         for (written, _) in writer.stores, (read_at, _) in reader.reads
             may_overlap(extend_path(to, written), extend_path(from, read_at)) && return true
         end

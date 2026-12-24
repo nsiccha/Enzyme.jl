@@ -321,11 +321,49 @@ function cgs_through_result(t, x)
     cgs_copy_first!(w)
     return sum(t[2])
 end
+# A buffer replaced by a new one, made from constant numbers or from the input.
+@noinline cgs_scaled(a, x) = (
+    y = similar(a); for i in eachindex(a)
+        y[i] = a[i] * x[1]
+    end; y
+)
+@noinline cgs_doubled(a) = (
+    y = similar(a); for i in eachindex(a)
+        y[i] = 2 * a[i]
+    end; y
+)
+function cgs_through_new(t, x)
+    w = AggregateCounted(t[1], t[2], 0)
+    cgs_count!(w)
+    w.a = cgs_scaled(w.a, x)
+    cgs_copy_first!(w)
+    return sum(t[2])
+end
+function cgs_through_filled(t, x)
+    w = AggregateCounted(t[1], t[2], 0)
+    cgs_count!(w)
+    y = cgs_doubled(w.a)
+    cgs_put!(y, x)
+    w.a = y
+    cgs_copy_first!(w)
+    return sum(t[2])
+end
+function cgs_constant_new(t, x)
+    w = AggregateCounted(t[1], t[2], 0)
+    cgs_count!(w)
+    w.a = cgs_doubled(w.a)
+    cgs_copy_first!(w)
+    return sum(t[2]) * x[1]
+end
+@testset "Constant numbers in a new buffer: $mode" for mode in CGS_MODES
+    @test mode(cgs_constant_new, (ones(2), ones(2))) ≈ [4, 0]
+end
 @testset "Numbers handed on in an object of Const buffers: $f, $mode" for (f, data) in (
             (cgs_through_view, () -> (ones(3), ones(3))), (cgs_through_unknown, () -> (ones(3), ones(3))),
             (cgs_through_field, () -> (ones(2), AggregateInner(ones(2)))),
             (cgs_through_inner, () -> (ones(2), AggregateInner(ones(2)))),
             (cgs_through_result, () -> (ones(2), ones(2))),
+            (cgs_through_new, () -> (ones(2), ones(2))), (cgs_through_filled, () -> (ones(2), ones(2))),
         ), mode in CGS_MODES
     @test_throws AggregateStorageError mode(f, data())
 end

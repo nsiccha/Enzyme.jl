@@ -389,6 +389,20 @@ function cos_halved(a, x)
     end
     return sum(u)
 end
+@noinline cos_scan!(b, a) = (
+    s = 0.0; for i in eachindex(a)
+        s += a[i]
+        b[i] = s
+    end; nothing
+)
+function cos_scanned(a, x)
+    u = a
+    for _ in 1:2
+        cos_scan!(u, u)
+        u = u .* x
+    end
+    return sum(u)
+end
 function cos_smoothed(c, x)
     h = x[1] > 0 ? ObjectBuffers(2 .* x, zero(x)) : c
     cos_triple!(h.b, h.a)
@@ -436,7 +450,7 @@ end
             (cos_picked_crossed, cos_matrix, true), (cos_pushed_first, cos_matrix, true),
             (cos_pushed_last, cos_matrix, true), (cos_pushed_read, cos_matrix, false),
             (cos_either_object, cos_buffers, true), (cos_halved, cos_vector, false),
-            (cos_smoothed, cos_buffers, false), (cos_grown, cos_vector, false),
+            (cos_scanned, cos_vector, false), (cos_smoothed, cos_buffers, false), (cos_grown, cos_vector, false),
             (cos_fitted, () -> ObjectBuffers(ones(2), ones(3)), false), (cos_fitted, cos_buffers, false),
         ), mode in COS_MODES
     cos_check(mode, f, data, lost)
