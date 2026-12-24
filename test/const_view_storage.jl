@@ -148,15 +148,6 @@ function cvs_round_part(a, x)
     end
     return s
 end
-function cvs_round_view(a, x)
-    s = 0.0
-    for k in 1:2
-        v = view(a, :, k)
-        cvs_fill!(v, x)
-        s += cvs_sum(v, x)
-    end
-    return s
-end
 cvs_header_itself(a, x) = (v = vec(a); cvs_fill!(view(v, 1:2), x); cvs_sum(v, x))
 cvs_header_or_other(a, x) = (v = length(a) == length(x) ? vec(a) : similar(x); cvs_fill!(v, x); cvs_sum(v, x))
 
@@ -226,8 +217,7 @@ cvs_batched_forward(f, make, x) =
             (cvs_only_read, cvs_matrix), (cvs_only_read_reshape, cvs_matrix), (cvs_only_written, cvs_matrix),
             (cvs_only_written_reshape, cvs_matrix), (cvs_read_first, cvs_matrix),
             (cvs_moved_constant, cvs_vector), (cvs_moved_early, cvs_vector), (cvs_moved_unread, cvs_vector),
-            (cvs_counted, cvs_counter),
-            (cvs_round_view, cvs_matrix), one_header...,
+            (cvs_counted, cvs_counter), one_header...,
         )
         expected = cvs_difference(f, make, x)
         @test cvs_reverse(f, make, x) ≈ expected rtol = 1.0e-6

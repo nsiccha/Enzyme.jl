@@ -40,9 +40,11 @@ function property_dispatch(call::LLVM.CallInst)
     dynamic_call_operands(call) == (2, false) || return false
     isempty(call.operand_bundles) || return false
     # Call-site metadata can name argument positions. The new calls have
-    # different arguments, and only the debug location applies to both.
+    # different arguments, and only the debug location applies to both. The mark
+    # of a call in a loop (`mark_loop_rounds!`) names no argument either.
+    round = LLVM.MDKind(LOOP_ROUND; context = LLVM.context(call))
     for (kind, _) in call.metadata
-        kind == LLVM.MD_dbg || return false
+        kind == LLVM.MD_dbg || kind == round || return false
     end
     return true
 end

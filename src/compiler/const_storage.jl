@@ -422,7 +422,7 @@ end
 # such stores of one: on Julia 1.10 `[a, b]` stores `a` in a branch for each way to find the
 # owner of the elements.
 function share_store_tag!(summaries::StorageSummaries, store::LLVM.StoreInst, known::StoragePath)::Nothing
-    (known.copy > 0 && !haskey(summaries.copies, (store, 0)) && !in_rounds(summaries, store)) || return nothing
+    (known.copy > 0 && !haskey(summaries.copies, (store, 0)) && !(shares_rounds(summaries) ? in_rounds(summaries, store) : in_loop(store))) || return nothing
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     for ((maker, _), tag) in summaries.copies
         tag == known.copy || continue
@@ -464,9 +464,10 @@ end
 
 # `path` as reached through a view of the header that a round of a loop gets. Most loops write
 # and read a view of their own in each round, as in
-# `for k in 1:n; v = view(a, :, k); fill!(v, x); s += sum(v); end`, which loses nothing. So the
-# views of all rounds count as one (`shares_rounds`): a number that one round leaves for a view
-# of a later round is lost without an error.
+# `for k in 1:n; v = view(vec(a), k:(k + 1)); fill!(v, x); s += sum(v); end`, which loses nothing.
+# So the views of all rounds count as one (`shares_rounds`): a number that one round leaves for a
+# later one, written through a view and read through a view or header made there, is lost
+# without an error.
 leave_round(path::StoragePath)::StoragePath = path.own == BESIDE_IN_ROUNDS ?
     StoragePath(path.fields, path.offset, path.deep, path.copy, BESIDE_ACTIVE, path.via) : path
 
@@ -2416,7 +2417,7 @@ function body_call_use!(
         for (i, path) in direct
             # A callee that gets what a copy refers to uses the shadow of that copy.
             in_copy = path.copy > 0
-            from = in_copy ? StoragePath(Int[], 0, false, path.copy, in_own_block(path) ? 0 : -1) : object_path()
+            from = in_copy ? StoragePath(Int[], 0, false, path.copy, in_own_block(path) ? 0 : BESIDE_ACTIVE) : object_path()
             inner = callee_storage_use(called, Tuple{Int, StoragePath}[(i, from)], held, summaries)::StorageUse
             ruled && (inner = only_results(inner))
             stores = active

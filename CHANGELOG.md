@@ -15,10 +15,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   place in it, such as `shift!(v) = (v[2] = v[1]; nothing)`. An array that is only read or only
   written this way keeps its gradient and is not copied. Pass such an array as `Duplicated`.
   Check for `constant_view_storage` with `Enzyme.has_dogfood_repair`. Still lost without an error:
-  a number that one round of a loop leaves for a view made in a later round (written and read
-  through `vec(a)` itself, it raises), one that the function
-  itself moves within the array in a loop, and one written in a helper through a view with a
-  vector of indices.
+  a number that one round of a loop writes through a view of `vec` or `reshape` and a later
+  round reads through another one (written through `vec(a)` itself, it raises), one that the
+  function itself moves within the array in a loop, and one written in a helper through a view
+  with a vector of indices.
 - On Julia 1.13, a function that takes a `Const` tuple or object no longer raises
   `EnzymeRuntimeActivityError` for writing into a view that a helper returned when nothing is
   lost, for example because the view is of an array that the helper made. Check for
