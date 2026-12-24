@@ -285,6 +285,29 @@ end
     end
 end
 
+# The same with a reshaped array of what the global holds. It has a header of its own, so the program
+# can only find the two equal by their memory.
+@static if VERSION >= v"1.11"
+    cep_buffer_reshaped() = reshape(CEP_GLOBAL[], (5,))
+    cep_buffer_vec() = vec(reshape(CEP_GLOBAL[], (5, 1)))
+    @noinline cep_buffer_reshaped_called() = reshape(CEP_GLOBAL[], (5,))
+    function cep_global_memory(buffer::F, W, a) where {F}
+        out, given = buffer().ref.mem, W.ref.mem
+        dest = out === given ? given : out
+        for i in eachindex(a)
+            dest[i] = 2 * a[i]
+        end
+        return cep_square_sum(W)
+    end
+
+    @testset "The memory of the Const array is also held by a global: $buffer" for buffer in
+        (cep_buffer, cep_buffer_called, cep_buffer_reshaped, cep_buffer_vec, cep_buffer_reshaped_called)
+        a, W = cep_point(), ones(5)
+        CEP_GLOBAL[] = W
+        @test_throws CEPStorageError autodiff(Reverse, Const(cep_global_memory), Active, Const(buffer), Const(W), Duplicated(a, zero(a)))
+    end
+end
+
 # A buffer that is the destination or a copy of the constant matrix, written to: never the matrix.
 # With a branch, and the loop inlined, Julia 1.10 makes the code of Base's `unalias` of it. That is
 # refused, as it was before.
