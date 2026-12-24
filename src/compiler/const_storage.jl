@@ -1092,6 +1092,8 @@ function only_in_object(
         seen::Set{LLVM.Value},
     )::Bool
     val in seen && return true
+    # Only `fills_only_with_object` puts such an argument into `seen`.
+    isa(val, LLVM.Argument) && !haskey(paths, val) && return false
     push!(seen, val)
     (isa(val, LLVM.PointerNull) || isa(val, LLVM.UndefValue)) && return true
     haskey(paths, val) || return false
@@ -1964,7 +1966,9 @@ function put_pointer!(
     root, offsets = memory_root(addr, paths)
     offsets[end] = add_offsets(offsets[end], off)
     via = vcat(offsets[2:end], path.via)
-    if path.own == BESIDE_IN_ROUNDS && (isa(inst, LLVM.StoreInst) || !isempty(via)) &&
+    # A view holds the address of the header. A summary, which has no `gutils`, cannot tell a view
+    # of its data from another header around that, as `reshape` makes.
+    if path.own == BESIDE_IN_ROUNDS && (!isempty(via) || (isa(inst, LLVM.StoreInst) && gutils !== nothing)) &&
             (gutils === nothing || !is_constant_value(gutils, root))
         path = leave_round(path)
     end

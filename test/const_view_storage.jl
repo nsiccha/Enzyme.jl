@@ -46,6 +46,15 @@ function cvs_rounds(a, x)
     end
     return s
 end
+function cvs_rounds_reshaped(a, x)
+    s = 0.0
+    for k in eachindex(x)
+        v = reshape(vec(a), 3, 3)
+        v[k] = x[k]
+        s += cvs_sum(v, x)
+    end
+    return s
+end
 function cvs_rounds_viewed(a, x)
     s = 0.0
     for k in eachindex(x)
@@ -171,7 +180,8 @@ cvs_batched_forward(f, make, x) =
     @testset "$f raises" for (f, make) in (
             (cvs_vec, cvs_matrix), (cvs_reshape, cvs_matrix), (cvs_view_of_view, cvs_matrix),
             (cvs_column, cvs_matrix), (cvs_read_view, cvs_matrix), (cvs_in_helper, cvs_matrix),
-            (cvs_loop, cvs_matrix), (cvs_rounds, cvs_matrix), (cvs_rounds_viewed, cvs_matrix),
+            (cvs_loop, cvs_matrix), (cvs_rounds, cvs_matrix), (cvs_rounds_reshaped, cvs_matrix),
+            (cvs_rounds_viewed, cvs_matrix),
             (cvs_moved, cvs_vector), (cvs_moved_inside, cvs_vector), (cvs_moved_beside, cvs_vector),
             (cvs_moved_field, cvs_pair), (cvs_moved_chain, cvs_counter), (cvs_moved_views, cvs_vector),
         )
