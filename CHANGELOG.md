@@ -64,6 +64,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   array as `Duplicated`.
 
   Check for `constant_view_broadcasts` with `Enzyme.has_dogfood_repair`.
+- A warm Reverse gradient no longer allocates the caches of a loop anew on every call because
+  the loop is in a function that is not inlined and tests a condition its caller changes after
+  the call. The gradient was right, but allocated memory for each iteration of the loop: 48 bytes
+  with 4 rows and 336 with 40 in the test, now none. Check for `frozen_tapes` with
+  `Enzyme.has_dogfood_repair`.
 - A derivative no longer stops with `(INTERNAL ERROR - IR Validity): Argument type mismatch in
   Expr(:invoke)` on Julia 1.13 at a call marked `@noinline` where it is made, such as
   `@noinline Base.materialize(bc)` or `@noinline vcat(a, b)`. Enzyme computes these calls with

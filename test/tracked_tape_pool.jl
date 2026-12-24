@@ -760,8 +760,12 @@ ttp_shared_attribute(shared, role) = shared ? "\"$(TTP.SHARED_CALLEE_DEFINED_ATT
 # augmented pass returns two caches in its tape, of which the reverse pass reads and releases the
 # first, and never reads the second. `linkage` is that of both passes, `shared` whether they are a
 # shared derivative, `taken` whether the derivative also passes the address of the reverse pass
-# on, and `release` whether the reverse pass releases the cache it reads.
-function ttp_callee_module(; linkage = "private", shared = false, taken = false, release = true)
+# on, and `release` whether the reverse pass releases the cache it reads. With `frozen` the reverse
+# pass reads its tape through a `freeze`. The first member of the tape is `kept`.
+function ttp_callee_module(;
+        linkage = "private", shared = false, taken = false, release = true, frozen = false,
+        kept = "%read",
+    )
     slot = ttp_pointer(TTP_OBJECT, 10)
     reverse_type = ttp_pointer("void ($TTP_PAIR)")
     return """
@@ -776,14 +780,15 @@ function ttp_callee_module(; linkage = "private", shared = false, taken = false,
       $(ttp_cast("read", slot))
       store $TTP_OBJECT %x, $slot $(ttp_ref("read"))
       call void ($TTP_OBJECT, ...) @julia.write_barrier($TTP_OBJECT %read, $TTP_OBJECT %x)
-      %t0 = insertvalue $TTP_PAIR undef, $TTP_OBJECT %read, 0
+      %t0 = insertvalue $TTP_PAIR undef, $TTP_OBJECT $kept, 0
       %t1 = insertvalue $TTP_PAIR %t0, $TTP_OBJECT %unread, 1
       ret $TTP_PAIR %t1
     }
 
     define $linkage void @reverse($TTP_PAIR %tape) $(ttp_shared_attribute(shared, "gradient")) {
     entry:
-      %member = extractvalue $TTP_PAIR %tape, 0
+      $(frozen ? "%frozen = freeze $TTP_PAIR %tape" : "")
+      %member = extractvalue $TTP_PAIR $(frozen ? "%frozen" : "%tape"), 0
       $(ttp_cast("member", slot))
       %x = load $TTP_OBJECT, $slot $(ttp_ref("member"))
       $(release ? "call void @julia.enzyme.tracked_tape_free($TTP_OBJECT %member)" : "")
@@ -1059,6 +1064,19 @@ end
     @test ttp_pool_calls(ttp_callee_module(; release = false)) == (0, 0)
 end
 
+# Repair `frozen_tapes` (snag `tracked-tape-poo-3791042b`).
+@testset "The caches of a tape that LLVM froze are pooled" begin
+    ir = ttp_callee_module(; frozen = true)
+    @test ttp_released(ir; fn = "reverse", poolable = ["read", "unread"]) == (["read"], [true, true])
+    # The cache it never reads is released too.
+    @test ttp_pool_calls(ir) == (2, 2)
+    # A member that is undefined is no cache, frozen or not.
+    for frozen in (false, true)
+        ir = ttp_callee_module(; frozen, kept = "undef")
+        @test ttp_released(ir; fn = "reverse")[1] === nothing
+    end
+end
+
 mutable struct TTPBuffers
     scratch::Vector{Float64}
     out::Vector{Vector{Float64}}
@@ -1156,6 +1174,68 @@ end
 # Buffers whose result array holds no vector yet: every slot is `#undef`.
 ttp_undef_buffers(n) =
     (TTPBuffers(zeros(3), Vector{Vector{Float64}}(undef, n)), TTPBuffers(zeros(3), Vector{Vector{Float64}}(undef, n)))
+
+# Fills reused rows, and tests on each row it does not skip a condition that `ttp_total!` changes
+# after the call: the tape holds the condition beside the caches of the loop. Loop unswitching
+# takes the condition out of the reverse loop and freezes it, as the loop may skip each row, and
+# LLVM then freezes the whole tape.
+@noinline function ttp_fill_rows!(rows, u, w, doubled)
+    twice = doubled[1]
+    for i in eachindex(rows)
+        row = rows[i]
+        u[i] < -2 && continue
+        if twice
+            for l in eachindex(w)
+                row[l] = 2 * u[i] * w[l]
+            end
+        else
+            for l in eachindex(w)
+                row[l] = u[i] * w[l]
+            end
+        end
+    end
+    return rows
+end
+
+function ttp_total!(rows, u, w, doubled)
+    filled = ttp_fill_rows!(rows, u, w, doubled)
+    doubled[1] = !doubled[1]
+    total = 0.0
+    for row in filled, v in row
+        total += v * v
+    end
+    return total
+end
+
+function ttp_total_gradient!(rows, drows, u, du, w, doubled)
+    fill!(du, 0)
+    Enzyme.autodiff(Reverse, Const(ttp_total!), Active, Duplicated(rows, drows), Duplicated(u, du), Const(w), Const(doubled))
+    return nothing
+end
+
+# The bytes a gradient over `n` rows allocates once it has run twice, and whether each was right.
+function ttp_total_bytes(n)
+    u = sin.(1:n)
+    w = [0.5, 1.0, 1.5]
+    du = zero(u)
+    rows = [zeros(3) for _ in 1:n]
+    drows = [zeros(3) for _ in 1:n]
+    doubled = [true]
+    right = true
+    for scale in (4, 1)
+        ttp_total_gradient!(rows, drows, u, du, w, doubled)
+        right &= du ≈ 2 * scale * sum(abs2, w) .* u
+    end
+    bytes = @allocated ttp_total_gradient!(rows, drows, u, du, w, doubled)
+    right &= du ≈ 2 * 4 * sum(abs2, w) .* u
+    return bytes, right
+end
+
+@testset "A callee whose tape LLVM froze gives its caches back" begin
+    for n in (4, 40)
+        @test ttp_total_bytes(n) == (0, true)
+    end
+end
 
 @testset "A cache that holds #undef slots is safe once it is old" begin
     # The forward sweep reads each `#undef` slot (`isassigned`), and its caches keep the NULL it
