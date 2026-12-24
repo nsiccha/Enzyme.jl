@@ -266,8 +266,10 @@ end
 # The destination comes from a global, which can hold the `Const` array. `autodiff` does not compare
 # that with the arguments, so what the program writes must stay visible as written to the array.
 const CEP_GLOBAL = Ref{Vector{Float64}}()
-function cep_global(W, a)
-    out = CEP_GLOBAL[]
+cep_buffer() = CEP_GLOBAL[]
+@noinline cep_buffer_called() = CEP_GLOBAL[]
+function cep_global(buffer::F, W, a) where {F}
+    out = buffer()
     dest = out === W ? W : out
     for i in eachindex(dest, a)
         dest[i] = 2 * a[i]
@@ -275,11 +277,11 @@ function cep_global(W, a)
     return cep_square_sum(W)
 end
 
-@testset "The Const array is also held by a global" begin
+@testset "The Const array is also held by a global: $buffer" for buffer in (cep_buffer, cep_buffer_called)
     a, W = cep_point(), ones(5)
     for out in (zeros(5), W)
         CEP_GLOBAL[] = out
-        @test_throws CEPStorageError autodiff(Reverse, Const(cep_global), Active, Const(W), Duplicated(a, zero(a)))
+        @test_throws CEPStorageError autodiff(Reverse, Const(cep_global), Active, Const(buffer), Const(W), Duplicated(a, zero(a)))
     end
 end
 
@@ -740,4 +742,46 @@ end
             """, 2, false
     )
     @test occursin("phi ptr [ %x, %left ], [ %x, %right ], [ %c, %other ]", after) && !relied
+end
+
+@testset "A merge with a pointer that a call returns" begin
+    ir = """
+    @g = global double* null
+    declare double* @unknown()
+    declare double* @ijl_alloc_array_1d()
+    define internal double* @from_global() {
+      %p = load double*, double** @g
+      ret double* %p
+    }
+    define internal double* @made() {
+      %p = call double* @ijl_alloc_array_1d()
+      ret double* %p
+    }
+    define internal double* @given(double* %p) {
+      ret double* %p
+    }
+    define double @f(double* %x, double* %w) {
+    top:
+      %a = call double* CALLEE
+      %same = icmp eq double* %a, %w
+      br i1 %same, label %equal, label %other
+    equal:
+      br label %done
+    other:
+      br label %done
+    done:
+      %p = phi double* [ %w, %equal ], [ %a, %other ]
+      %y = load double, double* %p
+      ret double %y
+    }
+    """
+    # A global can hold the constant array, which `autodiff` does not see.
+    for callee in ("@from_global()", "@unknown()")
+        after, relied, _ = cep_rewrite(replace(ir, "CALLEE" => callee), 2, true)
+        @test occursin("phi ptr [ %w, %equal ], [ %a, %other ]", after) && !relied
+    end
+    for callee in ("@made()", "@ijl_alloc_array_1d()", "@given(double* %x)")
+        after, relied, _ = cep_rewrite(replace(ir, "CALLEE" => callee), 2, true)
+        @test occursin("phi ptr [ %a, %equal ], [ %a, %other ]", after) && relied
+    end
 end

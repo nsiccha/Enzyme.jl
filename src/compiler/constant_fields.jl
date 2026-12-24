@@ -1661,14 +1661,17 @@ function take_equal_pointer!(
 end
 
 # Whether the pointer `val` can come from a global or a literal object, or be read from one: through
-# merges and the parameters of internal functions, but not through memory it was stored in.
+# merges, the parameters and results of functions, and records. Not through memory it was stored in,
+# where destinations often pass. A call without a body can return any object, unless it makes one.
 function read_from_global(cf::ConstantFields, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
-    val = constant_data_source(val)
-    while isa(val, LLVM.LoadInst)
-        val = constant_data_source(val.operands[1])
+    while true
+        val = constant_data_source(val)
+        isa(val, LLVM.LoadInst) || isa(val, LLVM.ExtractValueInst) ||
+            called_function_name(val) == "julia.pointer_from_objref" || break
+        val = val.operands[1]
     end
     (val in seen || isa(val, LLVM.PointerNull) || isa(val, LLVM.UndefValue) || isa(val, LLVM.PoisonValue)) && return false
-    isa(val, LLVM.Constant) && return true
+    isa(val, LLVM.Constant) && return holds_pointer(val.value_type)
     push!(seen, val)
     if isa(val, LLVM.PHIInst)
         for (v, _) in val.incoming
@@ -1676,12 +1679,24 @@ function read_from_global(cf::ConstantFields, @nospecialize(val::LLVM.Value), se
         end
     elseif isa(val, LLVM.SelectInst)
         return read_from_global(cf, val.operands[2], seen) || read_from_global(cf, val.operands[3], seen)
+    elseif isa(val, LLVM.InsertValueInst)
+        return read_from_global(cf, val.operands[1], seen) || read_from_global(cf, val.operands[2], seen)
     elseif isa(val, LLVM.Argument)
         f = LLVM.Function(LLVM.API.LLVMGetParamParent(val))
         (f != cf.primalf && constant_field_callee(cf, f)) || return false
         idx = findfirst(==(val), collect(f.parameters))::Int
         for u in f.uses
             read_from_global(cf, (u.user::LLVM.CallInst).arguments[idx], seen) && return true
+        end
+    elseif isa(val, LLVM.CallInst)
+        nm = called_function_name(val)
+        (nm in FRESH_STORAGE_ALLOCATORS || nm in GC_OBJECT_ALLOCATORS || haskey(cf.copies, val)) && return false
+        f = val.called_operand
+        (isa(f, LLVM.Function) && !isempty(f.blocks)) || return true
+        for bb in f.blocks
+            ret = bb.terminator
+            isa(ret, LLVM.RetInst) && !isempty(ret.operands) &&
+                read_from_global(cf, ret.operands[1], seen) && return true
         end
     end
     return false
@@ -1775,6 +1790,8 @@ end
 # argument used as storage (`mark_constant_storage!`) needs the reads and writes through it. So
 # this is only for a derivative that relies on the check `autodiff` makes before each call: such a
 # call runs it only if the code no longer reads or writes memory of that array through `Const`.
+# That check takes an array without elements to share no memory, also with itself. So the error is
+# lost for a program that is given one as both arguments, makes it longer and stores active data.
 function restore_equal_pointers!(mod::LLVM.Module, cf::ConstantFields)::Nothing
     haskey(LLVM.flags(mod), "enzyme_const_args_disjoint") || return nothing
     merges = LLVM.Instruction[]
