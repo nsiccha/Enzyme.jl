@@ -234,8 +234,68 @@ function cbc_column_held!(out, W, a)
     out .= W .* a[1]
     return nothing
 end
+# The array of the function that the numbers go through, filled in several ways: by a loop,
+# through a view, as one of two arrays, by a function with a rule, and by one that returns it.
+@inline function cbc_column_through!(c, out, W, a)
+    for i in eachindex(c)
+        W[i] = c[i]
+    end
+    out .= W .* a[1]
+    return nothing
+end
+function cbc_column_computed!(out, W, a)
+    c = similar(a)
+    for i in eachindex(c, a)
+        c[i] = 2 * a[i]
+    end
+    return cbc_column_through!(c, out, W, a)
+end
+cbc_column_viewed!(out, W, a) = (c = similar(a); cbc_fill!(view(c, :), a); cbc_column_through!(c, out, W, a))
+function cbc_column_chosen!(out, W, a)
+    c = W[1] > 0 ? zeros(length(a)) : ones(length(a))
+    cbc_fill!(c, a)
+    return cbc_column_through!(c, out, W, a)
+end
+@noinline cbc_ruled_fill!(c, a) = (copyto!(c, a); nothing)
+function EnzymeRules.augmented_primal(
+        ::EnzymeRules.RevConfigWidth{1}, f::Const{typeof(cbc_ruled_fill!)}, ::Type{<:Const}, c, a,
+    )
+    f.val(c.val, a.val)
+    return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfigWidth{1}, ::Const{typeof(cbc_ruled_fill!)}, ::Type{<:Const}, tape, c, a,
+    )
+    if !(c isa Const)
+        a isa Const || (a.dval .+= c.dval)
+        fill!(c.dval, 0)
+    end
+    return (nothing, nothing)
+end
+function EnzymeRules.forward(
+        ::EnzymeRules.FwdConfigWidth{1}, f::Const{typeof(cbc_ruled_fill!)}, ::Type{<:Const}, c, a,
+    )
+    f.val(c.val, a.val)
+    c isa Const || (a isa Const ? fill!(c.dval, 0) : copyto!(c.dval, a.dval))
+    return nothing
+end
+cbc_column_ruled!(out, W, a) = (c = similar(a); cbc_ruled_fill!(c, a); cbc_column_through!(c, out, W, a))
+@noinline cbc_pair(a) = (2 .* a, 3 .* a)
+cbc_column_paired!(out, W, a) = cbc_column_through!(cbc_pair(a)[1], out, W, a)
+# The number is active, and a function that only reads the array gets it first.
+@noinline cbc_check(c, y) = ((isfinite(c[1]) && y < 1.0e10) || error("too large"); nothing)
+function cbc_column_checked!(out, W, a)
+    c = fill(0.5, length(a))
+    y = 2 * a[1]
+    cbc_check(c, y)
+    W[1] = c[1] - y
+    out .= W .* a[1]
+    return nothing
+end
 const CBC_COLUMN_SCRATCH = (
     cbc_column_plain!, cbc_column_reshaped!, cbc_column_looped!, cbc_column_copied!, cbc_column_held!,
+    cbc_column_computed!, cbc_column_viewed!, cbc_column_chosen!, cbc_column_ruled!, cbc_column_paired!,
+    cbc_column_checked!,
 )
 # The caller, or the next call with the same tuple, reads what a call wrote through `vec`.
 cbc_after(f!::F, x, W, a, out) where {F} = (cbc_fill!(a, x); cbc_unpack!(f!, (out, W, a)); sum(abs2, W))
@@ -267,21 +327,39 @@ const CBC_SCRATCH = [
 end
 
 # What is written holds no derivative, though `a` is active: rounded numbers, the length of `a`,
-# and numbers of the matrix itself.
+# numbers of the matrix itself, one of two constants, a value of an inactive type, and an array
+# of the function that holds constants.
 cbc_column_rounded!(out, W, a) = (view(W, :, 1) .= floor.(4 .* a); out .= W .* a[1]; nothing)
 cbc_column_counted!(out, W, a) = (view(W, :, 1) .= length(a) ./ (1:length(a)); out .= W .* a[1]; nothing)
 cbc_column_own!(out, W, a) = (view(W, :, 1) .= 2 .* view(W, :, 1); out .= W .* a[1]; nothing)
+@noinline cbc_side(x) = x > 0 ? 1.0 : -1.0
+cbc_column_sided!(out, W, a) = (W[1] = cbc_side(a[1]); out .= W .* a[1]; nothing)
+struct CBCPhase
+    v::Float64
+end
+EnzymeRules.inactive_type(::Type{CBCPhase}) = true
+@noinline cbc_phase(x) = CBCPhase(x[1] > 0 ? round(x[2]) : x[2] - x[2])
+cbc_column_phased!(out, W, a) = (W[1] = cbc_phase(a).v; out .= W .* a[1]; nothing)
+function cbc_column_constant!(out, W, a)
+    c = similar(a)
+    cbc_fill!(c, view(W, :, 1))
+    return cbc_column_through!(c, out, W, a)
+end
+const CBC_COLUMN_CONSTANT = (
+    cbc_column_rounded!, cbc_column_counted!, cbc_column_own!, cbc_column_sided!, cbc_column_phased!,
+    cbc_column_constant!,
+)
 
-@testset "Numbers without a derivative in a Const matrix: $f!" for f! in
-    (cbc_column_rounded!, cbc_column_counted!, cbc_column_own!)
+@testset "Numbers without a derivative in a Const matrix: $f! $loss" for
+    f! in CBC_COLUMN_CONSTANT, loss in (cbc_apart, cbc_tuple)
 
     n = 6
     x, a, out = sin.(1.0:n), zeros(n), zeros(n, 1)
     dx = zero(x)
-    cbc_grad!(dx, zero(a), zero(out), cbc_apart, f!, x, cbc_matrix(n), a, out)
-    right = cbc_differences(cbc_apart, f!, x, cbc_matrix(n))
+    cbc_grad!(dx, zero(a), zero(out), loss, f!, x, cbc_matrix(n), a, out)
+    right = cbc_differences(loss, f!, x, cbc_matrix(n))
     @test dx ≈ right rtol = 1.0e-6
-    @test cbc_forward(cbc_apart, f!, x, cbc_matrix(n), zeros(n), zeros(n, 1)) ≈ sum(right) rtol = 1.0e-6
+    @test cbc_forward(loss, f!, x, cbc_matrix(n), zeros(n), zeros(n, 1)) ≈ sum(right) rtol = 1.0e-6
 end
 
 # The same call again, and the matrix twice in one tuple: right or an error, never wrong.
