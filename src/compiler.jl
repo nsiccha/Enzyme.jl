@@ -749,7 +749,7 @@ include("typeutils/lltypes.jl")
 include("compiler/const_args_disjoint.jl")
 using .DisjointCheck:
     ConstReadNode, ConstReadPlan, DISJOINT_CHECK_MAX_VISITS, DISJOINT_WALK_MAX_DEPTH,
-    DisjointTrial, DisjointWalk, INLINE_READ_MAX_FIELDS, INLINE_READ_MAX_RANGES,
+    DisjointTrial, DisjointWalk, FOLLOWED_WALKS, INLINE_READ_MAX_FIELDS, INLINE_READ_MAX_RANGES,
     PLAIN_DISJOINT_INLINE_PAIRS, READ_PLAN_MAX_DEPTH, READ_PLAN_MAX_NODES,
     READ_PLAN_MAX_STEPS, READ_PLAN_PTR_SIZE, READ_PLAN_UNKNOWN_OFFSET, WALK_DISJOINT,
     WALK_SHARED, WALK_TOO_LARGE, clear_disjoint_checks!, const_args_disjoint,
