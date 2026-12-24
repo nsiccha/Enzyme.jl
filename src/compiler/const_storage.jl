@@ -1147,11 +1147,22 @@ function writes_through(
     return use === nothing || !isempty(use.stores)
 end
 
-# Whether `call` gets `ptr` as the memory for what the function returns (`sret`).
-function fills_result(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Bool
+# The number of the operand through which `call` gets `ptr` as memory for what the function
+# returns, or 0: that is the first (`sret`), or the second, for the references in the value
+# (`enzymejl_returnRoots`). From Julia 1.13 on, a function that gets such a value reads the
+# references from there.
+function result_memory(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Int
     fn = call.called_operand
-    (isa(fn, LLVM.Function) && !isempty(call.arguments) && call.arguments[1] == ptr) || return false
-    return any(is_sret_like_attr, collect(fn.parameter_attributes[1]))
+    isa(fn, LLVM.Function) || return 0
+    for i in 1:min(2, length(call.arguments), length(fn.parameters))
+        call.arguments[i] == ptr || continue
+        attrs = fn.parameter_attributes[i]
+        # The references in an argument are marked, too (`enzymejl_rooted_typ`), and are no result.
+        filled = haskey(attrs, "enzymejl_returnRoots") ||
+            i == 1 && !gets_roots(fn, i) && any(is_sret_like_attr, collect(attrs))
+        filled && return i
+    end
+    return 0
 end
 
 # Whether no pointer that the memory `ptr` holds or was made from may be to another buffer.
@@ -1175,8 +1186,8 @@ function stores_only_object(
             stored = user.operands[1]
             (stored != ptr && haskey(paths, stored)) || continue
             only_in_object(stored, paths, slots, summaries, seen) || return false
-        elseif isa(user, LLVM.CallInst) && fills_result(user, ptr)
-            fills_only_with_object(user, paths, slots, summaries, seen) || return false
+        elseif isa(user, LLVM.CallInst) && result_memory(user, ptr) != 0
+            fills_only_with_object(user, result_memory(user, ptr), paths, slots, summaries, seen) || return false
         elseif isa(user, LLVM.CallInst) && startswith(called_function_name(user), "llvm.mem") && user.operands[1] == ptr
             source, _ = constant_field_pointer(user.operands[2])
             is_stack_slot(source) && !stores_only_object(source, paths, slots, summaries, seen) && return false
@@ -1185,29 +1196,66 @@ function stores_only_object(
     return true
 end
 
-# Whether every pointer that `call` puts into the memory for its result (`fills_result`) is one
-# into the object it gets, as in a function that returns a view of its argument.
+# Whether every pointer that `call` puts into the memory for its result that it gets as operand
+# `i` (`result_memory`) is one into the object it gets, as in a function that returns a view of
+# its argument.
 function fills_only_with_object(
-        call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePath},
+        call::LLVM.CallInst, i::Int, paths::Dict{LLVM.Value, StoragePath},
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
         seen::Set{LLVM.Value},
     )::Bool
     called = call.called_operand::LLVM.Function
     (differentiates_body(called) && !(called in seen)) || return false
-    given = given_parameters(call, paths)
-    isempty(given) && return false
-    for op in call.arguments
-        haskey(paths, op) && !only_in_object(op, paths, slots, summaries, seen) && return false
+    direct, reached = reaching_operands(call, paths, slots, summaries)
+    given = Tuple{LLVM.Value, StoragePath}[]
+    for (j, _) in direct
+        only_in_object(call.arguments[j], paths, slots, summaries, seen) || return false
+        push!(given, (called.parameters[j], object_path()))
     end
+    # A tuple or an object that holds the array is passed as memory.
+    given_memory = Tuple{LLVM.Value, Int, StoragePath}[]
+    for (j, at, _) in reached
+        j == i && continue
+        in_own_memory(call.arguments[j], paths, slots, summaries, seen) || return false
+        push!(given_memory, (called.parameters[j], at, object_path()))
+    end
+    isempty(given) && isempty(given_memory) && return false
     push!(seen, called)
     inner = Dict{LLVM.Value, StoragePath}()
     summaries = without_writers(summaries)
     held = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
-    storage_use(given, called, nothing, summaries, inner, held)
-    result = called.parameters[1]
-    only = holds_only_object(result, inner) && stores_only_object(result, inner, held, summaries, seen)
+    storage_use(given, given_memory, called, nothing, summaries, inner, false, held)
+    result = called.parameters[i]
+    only = (i == 1 ? holds_only_object(result, inner) : holds_object_apart(result, inner)) &&
+        stores_only_object(result, inner, held, summaries, seen)
     delete!(seen, called)
     return only
+end
+
+# Whether no place of the memory `result`, which a function fills with the references in what it
+# returns, gets both a pointer in `paths` and another one: a view of an array can also refer to
+# a vector of indices, and that one is elsewhere.
+function holds_object_apart(result::LLVM.Argument, paths::Dict{LLVM.Value, StoragePath})::Bool
+    places = Dict{Int, Bool}()
+    todo = LLVM.Value[result]
+    while !isempty(todo)
+        cur = pop!(todo)
+        for u in cur.uses
+            user = u.user
+            if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+                push!(todo, user)
+            elseif isa(user, LLVM.StoreInst)
+                stored = user.operands[1]
+                (stored == cur || isa(stored, LLVM.Constant)) && continue
+                base, at = constant_field_pointer(user.operands[2])
+                in_object = haskey(paths, stored)
+                (base == result && get!(places, at, in_object) == in_object) || return false
+            elseif isa(user, LLVM.CallInst) && startswith(called_function_name(user), "llvm.mem") && user.operands[1] == cur
+                return false
+            end
+        end
+    end
+    return true
 end
 
 # Whether `later` may run after `earlier` in the same call of their function. `after` keeps
