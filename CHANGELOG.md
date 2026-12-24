@@ -82,8 +82,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   LLVM may use either in place of the other, and Enzyme then took the derivative of the wrong one.
   LLVM no longer sees such comparisons before differentiation. `W === x ? x : copy(W)` was wrong
   on Julia 1.10 and 1.12, `x === W ? x : copy(W)` and the global constant on Julia 1.10. On Julia
-  1.10 such a function now gets a zero-filled copy of the constant array on every call through
-  `autodiff_thunk` and `autodiff_deferred`, which do not check whether the arguments share memory.
+  1.10 such a function now allocates one or two more arrays of that size on every call through
+  `autodiff_deferred` or `autodiff_thunk`, which do not check whether the arguments share memory.
   Check for `constant_or_copy_pick` with `Enzyme.has_dogfood_repair`.
 - A derivative no longer stops with `(INTERNAL ERROR - IR Validity): Argument type mismatch in
   Expr(:invoke)` on Julia 1.13 at a call marked `@noinline` where it is made, such as
