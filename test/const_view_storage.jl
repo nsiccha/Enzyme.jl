@@ -65,6 +65,17 @@ function cvs_rounds_viewed(a, x)
     return s
 end
 
+# Only the first of two rounds writes. LLVM unrolls this loop.
+function cvs_round_once(a, x)
+    s = 0.0
+    for k in 1:2
+        v = view(vec(a), 1:2)
+        k == 1 && cvs_fill!(v, x)
+        s += cvs_sum(v, x)
+    end
+    return s
+end
+
 # A helper that gets nothing but the object moves a number that was stored there.
 mutable struct CvsPair
     a::Float64
@@ -181,7 +192,7 @@ cvs_batched_forward(f, make, x) =
             (cvs_vec, cvs_matrix), (cvs_reshape, cvs_matrix), (cvs_view_of_view, cvs_matrix),
             (cvs_column, cvs_matrix), (cvs_read_view, cvs_matrix), (cvs_in_helper, cvs_matrix),
             (cvs_loop, cvs_matrix), (cvs_rounds, cvs_matrix), (cvs_rounds_reshaped, cvs_matrix),
-            (cvs_rounds_viewed, cvs_matrix),
+            (cvs_rounds_viewed, cvs_matrix), (cvs_round_once, cvs_matrix),
             (cvs_moved, cvs_vector), (cvs_moved_inside, cvs_vector), (cvs_moved_beside, cvs_vector),
             (cvs_moved_field, cvs_pair), (cvs_moved_chain, cvs_counter), (cvs_moved_views, cvs_vector),
         )

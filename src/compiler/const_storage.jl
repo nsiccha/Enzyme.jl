@@ -1055,6 +1055,7 @@ function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummar
             isempty(use.misused) || summaries.copies_only || return nothing
             may_overlap(written, read_at) || continue
             at_any_time || may_follow(read, store, after) || continue
+            !at_any_time && written_again(use, written, store, read_at, read, summaries, after) && continue
             if may_miss(summaries, written, read_at)
                 isempty(use.misused) && push!(use.misused, (store, read))
             else
@@ -1063,6 +1064,45 @@ function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummar
         end
     end
     return nothing
+end
+
+# Whether `store` and `read` belong to different rounds of a loop that LLVM unrolled, and the
+# round of `read` has a store of its own from the same line of the source, through the view it
+# reads. As in a loop (`leave_round`), a view then counts as written again. What is
+# written through a header itself has to be at the same known place.
+function written_again(
+        use::StorageUse, written::StoragePath, store::LLVM.Instruction, read_at::StoragePath,
+        read::LLVM.Instruction, summaries::StorageSummaries, after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}},
+    )::Bool
+    shares_rounds(summaries) && written.copy > 0 && read_at.copy > 0 && written.copy != read_at.copy || return false
+    for (again, other) in use.stores
+        again.copy == read_at.copy && again.deep == written.deep && again.fields == written.fields || continue
+        again.via == written.via || continue
+        isempty(written.via) && (written.offset == ANY_OFFSET || again.offset != written.offset) && continue
+        same_source(store, other) || continue
+        may_follow(other, store, after) && !may_follow(store, other, after) || continue
+        may_follow(read, other, after) && !may_follow(other, read, after) && return true
+    end
+    return false
+end
+
+# Whether two instructions come from the same place in the source, as the copies of one do that
+# LLVM makes when it unrolls a loop.
+function same_source(a::LLVM.Instruction, b::LLVM.Instruction)::Bool
+    (a != b && a.opcode == b.opcode) || return false
+    isa(a, LLVM.CallInst) && a.called_operand != b.called_operand && return false
+    at = a.debug_location
+    return at !== nothing && same_position(at, b.debug_location)
+end
+
+# A call that is inlined after the loop is unrolled has a position of its own in each round.
+function same_position(a::Union{Nothing, LLVM.DILocation}, b::Union{Nothing, LLVM.DILocation})::Bool
+    while a !== nothing && b !== nothing
+        a == b && return true
+        (a.line == b.line && a.column == b.column && a.scope == b.scope) || return false
+        a, b = a.inlined_at, b.inlined_at
+    end
+    return a === b
 end
 
 function add_late!(use::StorageUse, store::LLVM.Instruction, outside::Bool)::Nothing
