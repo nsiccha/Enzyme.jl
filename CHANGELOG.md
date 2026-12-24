@@ -14,6 +14,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   function stores in a `Const` array or mutable struct and that a helper then moves to another
   place in it, such as `shift!(v) = (v[2] = v[1]; nothing)`. An array that is only read or only
   written this way keeps its gradient and is not copied. Pass such an array as `Duplicated`.
+  Whether Enzyme found such a write also depended on the order in which it looked at the code:
+  `view(W, :, 1) .= 2 .* a; out .= W .* a[1]` with a `Const` matrix `W` lost the derivative
+  without an error on Julia 1.12, in Reverse and Forward, and now raises, too.
   Check for `constant_view_storage` with `Enzyme.has_dogfood_repair`. Still lost without an error:
   a number that one round of a loop writes through a view of `vec` or `reshape` and a later
   round reads through another one (written through `vec(a)` itself, it raises), one that the

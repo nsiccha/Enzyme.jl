@@ -1,2 +1,2 @@
 summary = "Diagnose a Const array used as temporary storage through a view of `vec` or `reshape`, or through a helper that moves its numbers"
-tests = ["test/const_view_storage.jl"]
+tests = ["test/const_view_storage.jl", "test/constant_broadcast_copies.jl"]
