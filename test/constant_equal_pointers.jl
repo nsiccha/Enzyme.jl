@@ -263,6 +263,26 @@ cep_pick_copied(x, W, calls) = cep_square_sum(x === W && calls[] == 0 ? x : copy
     end
 end
 
+# The destination comes from a global, which can hold the `Const` array. `autodiff` does not compare
+# that with the arguments, so what the program writes must stay visible as written to the array.
+const CEP_GLOBAL = Ref{Vector{Float64}}()
+function cep_global(W, a)
+    out = CEP_GLOBAL[]
+    dest = out === W ? W : out
+    for i in eachindex(dest, a)
+        dest[i] = 2 * a[i]
+    end
+    return cep_square_sum(W)
+end
+
+@testset "The Const array is also held by a global" begin
+    a, W = cep_point(), ones(5)
+    for out in (zeros(5), W)
+        CEP_GLOBAL[] = out
+        @test_throws CEPStorageError autodiff(Reverse, Const(cep_global), Active, Const(W), Duplicated(a, zero(a)))
+    end
+end
+
 # A buffer that is the destination or a copy of the constant matrix, written to: never the matrix.
 # With a branch, and the loop inlined, Julia 1.10 makes the code of Base's `unalias` of it. That is
 # refused, as it was before.

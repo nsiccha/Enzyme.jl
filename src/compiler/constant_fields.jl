@@ -129,7 +129,8 @@
 # constant data holds only constant data while nothing is written through it, so it is proved
 # together with the fields (`copies`). Where `dest === src` holds, LLVM also puts `dest` in
 # the place of `src`, which merges active data into it. `restore_unaliased_operands!` undoes
-# that first.
+# that first, and `restore_equal_pointers!` the same for other merges of two pointers the program
+# has compared.
 #
 # The tags hold only for the activities of the current compilation;
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
@@ -1642,7 +1643,9 @@ end
 # Compute the operands of `merge` at `positions`, which it computes as `v` from `a`, from `b`
 # instead, where the two are equal, with new instructions before `at`. Returns whether it did.
 #
-# Only where one of the two is constant data: if both are, the side is constant data either way.
+# Only where one of the two is constant data: if both are, the side is constant data either way. And
+# not where the other one is read from a global: that can be the constant array itself, and
+# `autodiff` compares only its arguments.
 function take_equal_pointer!(
         builder::LLVM.IRBuilder, sides::EqualSides, merge::LLVM.Instruction, positions::Vector{Int},
         @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value),
@@ -1651,9 +1654,37 @@ function take_equal_pointer!(
     constant = constant_field_derived(sides.cf, b) ? b : nothing
     constant_field_derived(sides.cf, a) == (constant === nothing) || return false
     constant !== nothing && (merge, first(positions)) in sides.refused && return false
+    read_from_global(sides.cf, constant === nothing ? b : a, Set{LLVM.Value}()) && return false
     push!(sides.taken, EqualSide(merge, positions, v, constant))
     set_operands!(merge, positions, recompute_pointer!(builder, sides.made, v, a, b, at))
     return true
+end
+
+# Whether the pointer `val` can come from a global or a literal object, or be read from one: through
+# merges and the parameters of internal functions, but not through memory it was stored in.
+function read_from_global(cf::ConstantFields, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
+    val = constant_data_source(val)
+    while isa(val, LLVM.LoadInst)
+        val = constant_data_source(val.operands[1])
+    end
+    (val in seen || isa(val, LLVM.PointerNull) || isa(val, LLVM.UndefValue) || isa(val, LLVM.PoisonValue)) && return false
+    isa(val, LLVM.Constant) && return true
+    push!(seen, val)
+    if isa(val, LLVM.PHIInst)
+        for (v, _) in val.incoming
+            read_from_global(cf, v, seen) && return true
+        end
+    elseif isa(val, LLVM.SelectInst)
+        return read_from_global(cf, val.operands[2], seen) || read_from_global(cf, val.operands[3], seen)
+    elseif isa(val, LLVM.Argument)
+        f = LLVM.Function(LLVM.API.LLVMGetParamParent(val))
+        (f != cf.primalf && constant_field_callee(cf, f)) || return false
+        idx = findfirst(==(val), collect(f.parameters))::Int
+        for u in f.uses
+            read_from_global(cf, (u.user::LLVM.CallInst).arguments[idx], seen) && return true
+        end
+    end
+    return false
 end
 
 function set_operands!(inst::LLVM.Instruction, positions::Vector{Int}, @nospecialize(val::LLVM.Value))::Nothing
@@ -1742,7 +1773,8 @@ end
 # Which argument it is matters to a call that passes one array as both `Const` and `Duplicated`:
 # taken from the `Const` one, the derivative of that side is lost, and the error for a `Const`
 # argument used as storage (`mark_constant_storage!`) needs the reads and writes through it. So
-# this is only for a derivative that `autodiff` runs for no such call, which it then relies on.
+# this is only for a derivative that relies on the check `autodiff` makes before each call: such a
+# call runs it only if the code no longer reads or writes memory of that array through `Const`.
 function restore_equal_pointers!(mod::LLVM.Module, cf::ConstantFields)::Nothing
     haskey(LLVM.flags(mod), "enzyme_const_args_disjoint") || return nothing
     merges = LLVM.Instruction[]
