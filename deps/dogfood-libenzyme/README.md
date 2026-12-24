@@ -27,11 +27,33 @@ julia --startup-file=no --project=. Enzyme.jl/deps/dogfood-libenzyme/canaries.jl
 # Run the consumer tests in this environment after setup succeeds.
 ```
 
-The installer uses its own small Julia project to load Preferences. It checks
-that the target environment resolves both Enzyme and EnzymeCore to this
-checkout, downloads the artifact through Julia's artifact store, verifies its
-tree hash and both library SHA256 hashes, and then writes the two
-`Enzyme_jll` paths to the target's local preferences. Preferences may add
+A clone per environment compiles Enzyme, and every package that loads it, once per
+environment, because Julia reuses a compiled package only at the same source path.
+Environments that add both packages by URL and commit share one read-only folder per
+package in the Julia depot, and with it the compiled packages:
+
+```sh
+JULIA_PKG_PRECOMPILE_AUTO=0 julia --startup-file=no --project=. -e '
+    using Pkg
+    url, rev = "https://github.com/nsiccha/Enzyme.jl", "<full dogfood commit>"
+    Pkg.add([
+        PackageSpec(; url, rev, subdir="lib/EnzymeCore"),
+        PackageSpec(; url, rev),
+    ])
+'
+enzyme=$(julia --startup-file=no --project=. -e 'print(dirname(dirname(Base.find_package("Enzyme"))))')
+julia --startup-file=no "$enzyme/deps/dogfood-libenzyme/install.jl" .
+julia --startup-file=no --project=. "$enzyme/deps/dogfood-libenzyme/canaries.jl"
+```
+
+Name EnzymeCore too, at the same commit: Julia 1.10 otherwise installs a registered one.
+
+The installer loads Preferences from a temporary copy of its own small Julia project
+and writes nothing beside itself. It checks that the target environment resolves
+Enzyme to this source directory, and EnzymeCore to its `lib/EnzymeCore` or to a
+separate copy with the same files. It then downloads the artifact through Julia's
+artifact store, verifies its tree hash and both library SHA256 hashes, and writes the
+two `Enzyme_jll` paths to the target's local preferences. Preferences may add
 `Enzyme_jll` to the project's `[extras]` table so those settings take effect.
 Other preferences are preserved. Start a new Julia process afterward.
 

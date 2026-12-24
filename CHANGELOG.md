@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `deps/dogfood-libenzyme/install.jl` also runs from the copy of Enzyme that Pkg installs in a
+  Julia depot, so environments can add Enzyme and EnzymeCore by URL and commit and share their
+  compiled packages. The installer wrote a `Manifest.toml` beside itself, which fails in a
+  read-only folder, and it refused an EnzymeCore outside Enzyme's own directory. It now writes
+  only the target environment's files and accepts an EnzymeCore whose files are the same as in
+  `lib/EnzymeCore`.
 - Reverse of a function that is called once, is not inlined and calls another such function
   in a loop no longer makes one `malloc` and one `free` per cache in every iteration.
   A combined Reverse derivative lent its tape arena only to calls in its own loops, so a
