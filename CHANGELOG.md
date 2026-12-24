@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, a function that calls `dot` on an array, changes the array and calls `dot` on it
+  again gets the right value and derivative, as in
+  `s = dot(x, x); x .= 2 .* x; s + dot(x, x)`. LLVM took the two calls to be the same and kept only
+  the first, in Reverse and Forward, without an error. Julia 1.12 was not affected. One case is
+  still wrong on Julia 1.10, in Reverse: when a function that is not inlined and takes a `Ptr`, such
+  as `BLAS.axpy!`, changes the array between the two calls. Check for `blas_call_pointers` with
+  `Enzyme.has_dogfood_repair`.
 - A package image keeps the derivatives of a large function again. Compiling one can grow the
   heap of the process that writes the image past 4 GiB. From there on, ordinary code and data
   looked like an address in that heap, such as a stored `1` or the constant vector
@@ -38,6 +45,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   differentiated with each of its callers and not once for all of them, which takes longer to
   compile. Check for `constant_object_storage` with
   `Enzyme.has_dogfood_repair`.
+- The check before a Reverse gradient that no `Const` argument shares memory with the others no
+  longer allocates on each call for a value stored inline in a struct whose type does not name
+  that value's type, such as `struct Counters; at::Ptr{Int}; n::Int; end` beside the arrays of a
+  `Duplicated` argument. It took 16 bytes for a pointer, more for a tuple that holds arrays, and
+  one allocation per element for an array of such structs. An array whose elements are a
+  `Union` of `nothing` and a pointer still allocates on Julia before 1.13. Check for
+  `const_walk_inline_values` with `Enzyme.has_dogfood_repair`.
 - An array in a `Const` tuple or callable object, such as `Const((buffer, 1))`, now raises
   `EnzymeRuntimeActivityError` when the function uses it as temporary storage for
   differentiated values, as an array passed on its own does. Reverse and Forward lost the
@@ -106,6 +120,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `@noinline`. A direct call of the internal `Base._mapreduce` on an array that can have one of
   two types no longer runs the code for the wrong type, which could crash Julia; `sum`, `vcat`
   and broadcasts were not affected. Check for `noinline_replaced_calls` with
+  `Enzyme.has_dogfood_repair`.
+- Reverse no longer copies a `Const` array on every call because the compiler merged addresses
+  of fields of the struct that holds the array beside active data. The usual case is a function
+  that checks several fields of a struct for overlap with the destination, with
+  `Base.mightalias`, before it fills it: LLVM duplicates a branch and joins two copies of one
+  field's address. Code that picks one of two fields at run time, `c ? s.a : s.b`, is covered
+  too. A `Const` array used as temporary storage for differentiated values still raises
+  `EnzymeRuntimeActivityError` where it did. Check for `constant_merged_addresses` with
   `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
