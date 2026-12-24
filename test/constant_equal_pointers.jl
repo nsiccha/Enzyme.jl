@@ -194,20 +194,98 @@ end
     outcome == :refused && @test_broken outcome == :right
 end
 
+# One array as both the `Const` argument and the destination. The two are then equal, so a merge taken
+# from the constant array on that side would lose the derivative without an error.
+@testset "The Const matrix is the destination: $f!" for f! in (
+        cep_loop!, cep_broadcast!, cep_repeated!, cep_checked!, cep_written!, cep_guarded!, cep_read!,
+    )
+    x, W, J = cep_point(), cep_matrix(24), cep_index(24)
+    dx, out = zero(x), copy(W)
+    cep_grad!(f!, dx, zero(x), zero(out), x, out, J, zero(x), out)
+    @test dx ≈ cep_differences(f!, x, W, J) rtol = 1.0e-6
+end
+
+# The program picks the differentiated array where it is given the same one twice.
+function cep_square_sum(src)
+    s = 0.0
+    for i in eachindex(src)
+        s += src[i]^2
+    end
+    return s
+end
+cep_pick(x, W, calls) = cep_square_sum(x === W ? x : W)
+function cep_pick_counted(x, W, calls)
+    if x === W
+        calls[] += 1
+        src = x
+    else
+        src = W
+    end
+    return cep_square_sum(src)
+end
+function cep_pick_apart(x, W, calls)
+    if x !== W
+        calls[] += 1
+        src = W
+    else
+        src = x
+    end
+    return cep_square_sum(src)
+end
+
+@testset "One array as Const and Duplicated: $f" for f in (cep_pick, cep_pick_counted, cep_pick_apart)
+    x, W = cep_point(), cep_point() .+ 1
+    # Separate arrays first: that derivative must not serve the call with the same array.
+    for (other, slope) in ((W, 0), (x, 2), (W, 0))
+        dx = zero(x)
+        autodiff(Reverse, Const(f), Active, Duplicated(x, dx), Const(other), Const(Ref(0)))
+        @test dx == slope .* x
+    end
+end
+
+# A buffer that is the destination or a copy of the constant matrix, written to: never the matrix.
+function cep_buffer_sum!(buf, a)
+    for i in eachindex(buf, a)
+        buf[i] += a[i]
+    end
+    return sum(abs2, buf)
+end
+cep_buffer_branch(out, W, a) = cep_buffer_sum!(out === W ? out : copy(W), a)
+function cep_buffer_select(out, W, a)
+    c = copy(W)
+    return cep_buffer_sum!(ifelse(out === W, out, c), a)
+end
+
+@testset "A written buffer that is the destination or a copy of the Const array: $f" for f in (cep_buffer_branch, cep_buffer_select)
+    a, W, out = cep_point(), cos.(1.0:5), zeros(5)
+    da = zero(a)
+    autodiff(Reverse, Const(f), Active, Duplicated(out, zero(out)), Const(W), Duplicated(a, da))
+    @test da ≈ 2 .* (W .+ a)
+    @test W == cos.(1.0:5)
+end
+
 # The rewrite itself, on code whose merges are known.
 const CEP = Enzyme.Compiler
 const LLVM = CEP.LLVM
 
-# The function `ir` after the rewrite, with every type of pointer written as `ptr`.
-function cep_rewritten(ir::String)
+# The function `ir` after the rewrite, where parameter `constant` is a `Const` argument, with every
+# type of pointer written as `ptr`. `disjoint`: the derivative is only for calls whose `Const`
+# arguments share no memory with the others. Second, whether the rewrite relied on that.
+function cep_rewrite(ir::String, constant::Int, disjoint::Bool)
     return LLVM.Context() do ctx
         LLVM.supports_typed_pointers(ctx) || (ir = replace(ir, r"double\*+" => "ptr"))
         mod = parse(LLVM.Module, ir)
-        CEP.restore_equal_pointers!(mod)
+        flag = LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
+        disjoint && (LLVM.flags(mod)["enzyme_const_args_disjoint", LLVM.API.LLVMModuleFlagBehaviorWarning] = flag)
+        f = only(mod.functions)
+        args = Set{LLVM.Value}((f.parameters[constant],))
+        CEP.restore_equal_pointers!(mod, CEP.ConstantFields(f, args))
         LLVM.verify(mod)
-        replace(string(only(mod.functions)), r"double\*+" => "ptr")
+        relied = haskey(LLVM.flags(mod), "enzyme_const_origin_relied")
+        replace(string(f), r"double\*+" => "ptr"), relied
     end
 end
+cep_rewritten(ir::String, constant::Int) = first(cep_rewrite(ir, constant, false))
 
 @testset "Which side of a merge is taken from the other pointer" begin
     # A load runs only where the comparison has shown the two to be equal: it is repeated there.
@@ -227,7 +305,7 @@ end
           %p = phi double* [ %x, %equal ], [ %y, %other ]
           ret double* %p
         }
-        """
+        """, 2
     )
     @test !occursin("phi ptr [ %x, %equal ]", after)
     @test count("load ptr, ptr %a", after) == 2
@@ -247,7 +325,7 @@ end
           %p = phi double* [ %x, %top ], [ %y, %other ]
           ret double* %p
         }
-        """
+        """, 2
     )
     @test occursin("phi ptr [ %x, %top ], [ %y, %other ]", after)
 
@@ -265,16 +343,16 @@ end
         done:
           %p = phi double* [ %a, %equal ], [ %b, %other ]
           %q = phi double* [ %b, %other ], [ %a, %equal ]
-          %r = select i1 %same, double* %b, double* %a
+          %r = select i1 %same, double* %a, double* %b
           %s = icmp eq double* %p, %q
           %t = select i1 %s, double* %r, double* %p
           ret double* %t
         }
-        """
+        """, 1
     )
     @test occursin("phi ptr [ %b, %equal ], [ %b, %other ]", after)
     @test occursin("phi ptr [ %b, %other ], [ %b, %equal ]", after)
-    @test occursin("select i1 %same, ptr %a, ptr %a", after)
+    @test occursin("select i1 %same, ptr %b, ptr %b", after)
 
     after = cep_rewritten(
         """
@@ -293,7 +371,7 @@ end
           %r = select i1 %d, double* %p, double* %q
           ret double* %r
         }
-        """
+        """, 2
     )
     @test occursin("phi ptr [ %b, %equal ], [ %c, %other ]", after)
     @test occursin("select i1 %same, ptr %c, ptr %a", after)
@@ -315,7 +393,7 @@ end
           %p = phi double* [ %b, %equal ], [ %a, %other ]
           ret double* %p
         }
-        """
+        """, 2
     )
     @test occursin("phi ptr [ %a, %equal ], [ %a, %other ]", after)
 
@@ -343,7 +421,7 @@ end
           %p = phi double* [ %a, %equal ], [ %n, %other ]
           ret double* %p
         }
-        """
+        """, 1
     )
     @test occursin("phi ptr [ %m, %equal ], [ %n, %other ]", after)
 
@@ -364,7 +442,7 @@ end
         done:
           ret double* %a
         }
-        """
+        """, 1
     )
     @test occursin("phi ptr [ %x, %equal ], [ %y, %loop ]", after)
     @test !occursin("getelementptr double, ptr %b", after)
@@ -386,7 +464,75 @@ end
           %p = phi double* [ %x, %equal ], [ %y, %other ]
           ret double* %p
         }
-        """
+        """, 2
     )
     @test occursin("phi ptr [ %x, %equal ], [ %y, %other ]", after)
+
+    # The phi `%w` is computed from `%b` where `%b` equals `%c` (`%two`), but not on every side.
+    after = cep_rewritten(
+        """
+        define double* @f(double* %a, double* %b, double* %c, i1 %d, i1 %e) {
+        top:
+          %same = icmp eq double* %a, %b
+          br i1 %same, label %one, label %split
+        split:
+          br i1 %d, label %left, label %right
+        left:
+          br label %join
+        right:
+          br label %join
+        join:
+          %w = phi double* [ %c, %left ], [ %c, %right ]
+          %also = icmp eq double* %b, %c
+          br i1 %also, label %two, label %rest
+        rest:
+          br i1 %e, label %three, label %four
+        one:
+          br label %done
+        two:
+          br label %done
+        three:
+          br label %done
+        four:
+          br label %done
+        done:
+          %p = phi double* [ %a, %one ], [ %w, %two ], [ %w, %three ], [ %b, %four ]
+          ret double* %p
+        }
+        """, 1
+    )
+    @test occursin("[ %a, %one ]", after)
+end
+
+@testset "When a merge is taken from the constant pointer" begin
+    ir = """
+    define double @f(double* %a, double* %b) {
+    top:
+      %same = icmp eq double* %a, %b
+      br i1 %same, label %equal, label %other
+    equal:
+      br label %done
+    other:
+      br label %done
+    done:
+      %p = phi double* [ %b, %equal ], [ %a, %other ]
+      %x = load double, double* %p
+      ret double %x
+    }
+    """
+    kept, taken = "phi ptr [ %b, %equal ], [ %a, %other ]", "phi ptr [ %a, %equal ], [ %a, %other ]"
+    # `%b` is constant: no derivative goes through that side.
+    after, relied = cep_rewrite(ir, 2, false)
+    @test occursin(taken, after) && !relied
+    # `%a` is: only in a derivative for calls where the two cannot be equal, which must say so.
+    after, relied = cep_rewrite(ir, 1, false)
+    @test occursin(kept, after) && !relied
+    after, relied = cep_rewrite(ir, 1, true)
+    @test occursin(taken, after) && relied
+    # Not where the program writes through the merge.
+    written = replace(ir, "ret double %x" => "store double 1.0, double* %p\n  ret double %x")
+    after, relied = cep_rewrite(written, 1, true)
+    @test occursin(kept, after) && !relied
+    after, relied = cep_rewrite(written, 2, true)
+    @test occursin(taken, after) && !relied
 end
