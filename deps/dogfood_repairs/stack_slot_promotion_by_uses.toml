@@ -1,0 +1,3 @@
+summary = "In large Reverse derivatives libEnzyme also promotes the stack slots with one store that does not dominate their loads, which hold what the forward part keeps for the reverse part, and with typed pointers the pointer slots accessed through a cast of their address; it places PHI nodes from dominance frontiers computed once per function, so a slot costs its uses and no longer the blocks in which it is live"
+libenzyme_build = "22dc13fc765a99769d1cc4b40b5bbb3a4acb16d1"
+tests = ["test/stack_slot_promotion.jl"]

@@ -1,0 +1,3 @@
+summary = "When Reverse rebuilds a value that a chain of merges computed, such as the length of a broadcast over many arrays, libEnzyme rebuilds each merge once, where it rebuilt a merge again for every later one and tried it again for both of its uses, so the time to create the derivative no longer grows steeply with the length of the chain"
+libenzyme_build = "22dc13fc765a99769d1cc4b40b5bbb3a4acb16d1"
+tests = ["test/merge_chain_rebuild.jl"]

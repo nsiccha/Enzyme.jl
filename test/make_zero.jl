@@ -1194,4 +1194,79 @@ end
     @test dx == [6.0, 16.0]
 end
 
+# Struct types that only a value holds, so that `make_zero` meets them at run time.
+module ManyStructs
+    using Enzyme
+    const N = 40
+    for i in 1:N
+        @eval struct $(Symbol(:Leaf, i))
+            v::Vector{Float64}
+            s::Float64
+        end
+        @eval mutable struct $(Symbol(:Node, i))
+            const name::Symbol
+            leaf::$(Symbol(:Leaf, i))
+            @atomic count::Float64
+            next::Any
+            unset::Vector{Float64}
+            $(Symbol(:Node, i))(leaf, next) = new(:node, leaf, 1.0, next)
+        end
+    end
+    node(i, next) = getfield(ManyStructs, Symbol(:Node, i))(getfield(ManyStructs, Symbol(:Leaf, i))([1.0, 2.0], 3.0), next)
+    chain() = foldl((next, i) -> node(i, next), 1:N; init = nothing)
+
+    # A field and an element with a method of its own.
+    struct Custom
+        x::Float64
+    end
+    Enzyme.EnzymeCore.make_zero(::Type{Custom}, seen::IdDict, ::Custom, ::Val{C} = Val(false)) where {C} = Custom(-1.0)
+    struct Empty end
+    struct Holder
+        a::Any
+        b::Any
+        c::Any
+    end
+end
+
+@testset "struct types met at run time share one compiled make_zero" begin
+    first_node = ManyStructs.chain()
+    last_node = first_node
+    while last_node.next !== nothing
+        last_node = last_node.next
+    end
+    last_node.next = first_node
+    for copy_if_inactive in (Val(false), Val(true))
+        shadow = make_zero(Any[first_node], copy_if_inactive)[1]
+        x, dx = first_node, shadow
+        for _ in 1:ManyStructs.N
+            @test typeof(dx) === typeof(x) && dx !== x
+            @test dx.name === :node && !isdefined(dx, :unset)
+            @test dx.leaf.v == [0.0, 0.0] && dx.leaf.s === 0.0 && x.leaf.v == [1.0, 2.0]
+            @test (@atomic dx.count) === 0.0 && (@atomic x.count) === 1.0
+            x, dx = x.next, dx.next
+        end
+        @test dx === shadow
+    end
+    # Without the shared method there is one compiled method for each of the 80 types.
+    own = [m.specTypes for g in methods(make_zero) for m in Base.specializations(g) if m isa Core.MethodInstance && occursin("ManyStructs", string(m.specTypes))]
+    @test isempty(own)
+
+    # A method for a type still takes over, wherever the value is found.
+    inside = ManyStructs.Holder(ManyStructs.Custom(1.0), Any[ManyStructs.Custom(2.0)], (ManyStructs.Custom(3.0), 1.0))
+    dinside = make_zero(Any[inside])[1]
+    @test dinside.a === ManyStructs.Custom(-1.0) && dinside.b[1] === ManyStructs.Custom(-1.0)
+    @test dinside.c === (ManyStructs.Custom(-1.0), 0.0)
+    # Values without a derivative are shared, or copied when asked for.
+    ints = [1, 2]
+    plain = ManyStructs.Holder(ManyStructs.Empty(), ints, Any[:a, true, nothing, 1, "a"])
+    dplain = make_zero(Any[plain])[1]
+    @test dplain.a === ManyStructs.Empty() && dplain.b === ints
+    @test dplain.c == Any[:a, true, nothing, 1, "a"] && dplain.c !== plain.c
+    copied = make_zero(Any[plain], Val(true))[1]
+    @test copied.b == ints && copied.b !== ints
+    # The value has to be of the type.
+    @test_throws MethodError make_zero(ManyStructs.Empty, IdDict(), 1)
+    @test_throws MethodError make_zero(ManyStructs.Holder, IdDict(), first_node)
+end
+
 end  # module MakeZeroTests

@@ -1853,8 +1853,8 @@ end
         end
 
         args = LLVM.Value[
-            shadowin
-            new_from_original(gutils, orig.operands[2])
+            shadowin,
+            new_from_original(gutils, orig.operands[2]),
         ]
 
         valTys = API.CValueType[
