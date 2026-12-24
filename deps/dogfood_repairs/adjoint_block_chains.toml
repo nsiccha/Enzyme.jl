@@ -1,0 +1,2 @@
+summary = "The pass that initializes scalar adjoints near their uses applies from 2,048 adjoints whatever the number of basic blocks, zeroes an adjoint at the top of the one loop block that uses it, and first merges chains of blocks that only follow one another, so that LLVM promotes these adjoints without walking the function once for each"
+tests = ["test/adjoint_slots.jl"]

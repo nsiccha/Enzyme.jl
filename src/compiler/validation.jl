@@ -416,8 +416,10 @@ end
 function check_ir(interp, @nospecialize(job::CompilerJob), mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     errors = check_ir!(interp, job, IRError[], mod, enzyme_ctx)
     pass_allocation_pointers!(mod)
-    unique!(errors)
     return if !isempty(errors)
+        # Comparing errors compares values of any type, which a package that adds `isequal`
+        # (CategoricalArrays) invalidates. Only a failing compilation needs the call.
+        Base.inferencebarrier(unique!)(errors)
         throw(InvalidIRError(job, errors))
     end
 end
@@ -1364,7 +1366,7 @@ function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, import
                 if DebugLTO[]
                     ccall(:jl_, Cvoid, (Any,), e2)
                 end
-                cmd = `$(LLVMDowngrader_jll.llvm_as()) --bitcode-version=7.0 -o -`
+                cmd = `$(LLVMDowngrader_jll.llvm_as()::Cmd) --bitcode-version=7.0 -o -`
                 # TODO MethodError: no method matching redir_out(::Cmd, ::ObjectFile.ELF.ELFSectionRef{ObjectFile.ELF.ELFHandle{IOStream}})
                 @static if false
                     data2 = open(flib, "r") do io
@@ -1540,11 +1542,11 @@ end
 
 import GPUCompiler:
     DYNAMIC_CALL, DELAYED_BINDING, RUNTIME_FUNCTION, UNKNOWN_FUNCTION, POINTER_FUNCTION
-import GPUCompiler: backtrace, isintrinsic
+import GPUCompiler: isintrinsic
 function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRError}, imported::Set{String}, inst::LLVM.CallInst, calls::Vector{LLVM.CallInst}, mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     world = job.world
     method_table = Core.Compiler.method_table(interp)
-    bt = backtrace(inst)
+    bt = instruction_backtrace(inst)
     dest = inst.called_operand
 
     if isa(dest, LLVM.PHIInst) && !isempty(dest.operands) && all(Base.Fix1(==, dest.operands[1]), dest.operands)
@@ -2177,8 +2179,13 @@ function runtime_augfwd_result_entry(ptr::LLVM.Value, enzyme_ctx::EnzymeContext)
     return callee === runtime_generic_augfwd || callee === runtime_iterate_augfwd
 end
 
+# The position of a value in nested aggregates. Shorten it with `Base.tail`: slicing with a
+# range allocates an array of unknown type through `similar`, which a package that adds array
+# types (CategoricalArrays) invalidates.
+const AggregatePath = Tuple{Vararg{Int}}
+
 function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world::UInt, width::Int, enzyme_ctx::EnzymeContext)
-    todo = Tuple{LLVM.Value, Tuple}[]
+    todo = Tuple{LLVM.Value, AggregatePath}[]
     for b in enzymefn.blocks
         term = b.terminator
         if term isa LLVM.RetInst
@@ -2192,7 +2199,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
         end
     end
 
-    seen = Set{Tuple{LLVM.Value, Tuple}}()
+    seen = Set{Tuple{LLVM.Value, AggregatePath}}()
     while length(todo) != 0
         cur, off = pop!(todo)
 
@@ -2229,7 +2236,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
 
             # if inserting at the current desired offset, we have found the value we need
             if ind == off[1]
-                push!(todo, (cur.operands[2], off[2:end]))
+                push!(todo, (cur.operands[2], Base.tail(off)))
                 # otherwise it must be inserted at a different point
             else
                 push!(todo, (cur.operands[1], off))
@@ -2265,7 +2272,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
         if isa(cur, LLVM.LoadInst)
             al = cur.operands[1]
             if isa(al, LLVM.AllocaInst)
-                atodo = Tuple{LLVM.Value, Tuple, LLVM.Value}[]
+                atodo = Tuple{LLVM.Value, AggregatePath, LLVM.Value}[]
                 for u in al.uses
                     push!(atodo, (u.user, off, al))
                 end
@@ -2286,7 +2293,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
                         for val in (convert(Int, op) for op in acur.operands[3:end])
                             @assert length(aoff) > 0
                             if val == aoff2[1]
-                                aoff2 = (aoff2[2:end]...,)
+                                aoff2 = Base.tail(aoff2)
                             else
                                 match = false
                                 break
@@ -2337,7 +2344,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
         end
 
         if isa(cur, LLVM.ConstantArray)
-            push!(todo, (cur.elements[off[1]], off[2:end]))
+            push!(todo, (cur.elements[off[1]], Base.tail(off)))
             continue
         end
 
