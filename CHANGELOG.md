@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.12, Enzyme no longer stops with `ArgumentError: Cannot index into non-aggregate type
+  VectorType(<2 x double>)` where a struct holds a tuple of `Core.VecElement`, which Julia stores as
+  one vector, next to an array or another reference. That happened in the forward half of
+  `autodiff_thunk` when it kept such a vector for the reverse half or the function returned one,
+  and with a custom rule whose tape holds one. No gradient was wrong. Check for
+  `vector_tape_fields` with `Enzyme.has_dogfood_repair`.
 - `deps/dogfood-libenzyme/install.jl` also runs from the copy of Enzyme that Pkg installs in a
   Julia depot, so environments can add Enzyme and EnzymeCore by URL and commit and share their
   compiled packages. The installer wrote a `Manifest.toml` beside itself, which fails in a
