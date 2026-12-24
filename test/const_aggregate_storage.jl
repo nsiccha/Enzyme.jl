@@ -386,11 +386,18 @@ end
 cgs_unread(t, x) = (cgs_through!(t[1], x); cgs_through!(t[2], t[3]); cgs_sum(t[2]) * sum(abs2, x))
 cgs_unread_copy(t, x) = (t[1] .= x; t[2] .= t[3]; cgs_sum(t[2]) * sum(abs2, x))
 cgs_unread_other(t, x) = (cgs_through!(t[1], x); cgs_through!(t[2], t[3]); cgs_sum(t[1]) + cgs_sum(t[2]))
+# Constant data first, then what depends on `x`, into the same array.
+cgs_refilled(t, x) = (cgs_through!(t[1], t[3]); cgs_through!(t[1], x); cgs_sum(t[1]))
+cgs_refilled_copy(t, x) = (copyto!(t[1], t[3]); copyto!(t[1], x); cgs_sum(t[1]))
+cgs_refilled_unread(t, x) = (cgs_through!(t[1], t[3]); s = cgs_sum(t[1]); cgs_through!(t[1], x); s * sum(abs2, x))
 
 @testset "Helper that also stores what nothing reads: $mode" for mode in CGS_MODES
     @test mode(cgs_unread, (ones(2), ones(2), ones(2))) ≈ 36 * CGS_X
     @test mode(cgs_unread_copy, (ones(2), ones(2), ones(2))) ≈ 4 * CGS_X
-    @test_throws AggregateStorageError mode(cgs_unread_other, (ones(2), ones(2), ones(2)))
+    @test mode(cgs_refilled_unread, (ones(2), ones(2), ones(2))) ≈ 36 * CGS_X
+    for f in (cgs_unread_other, cgs_refilled, cgs_refilled_copy)
+        @test_throws AggregateStorageError mode(f, (ones(2), ones(2), ones(2)))
+    end
 end
 
 # What a function with a custom rule returns has the shadow its rule gives it. Numbers stored
@@ -463,6 +470,9 @@ cgs_rule_other_assigned(c, x) = (y = zero(x); cgs_fill!(cgs_buffer(c), x); y .= 
 cgs_rule_helper(c, x) = (cgs_rule_filled!(c, x); cgs_sum(c.a))
 cgs_rule_both(c, x) = (cgs_fill!(cgs_buffer(c), x); s = cgs_sum(c.a); s * cgs_sum(cgs_buffer(c)))
 cgs_rule_before(c, x) = (cgs_fill!(c.a, x); cgs_sum(cgs_buffer(c)))
+# After a constant, and read by a function that is only known when this runs.
+cgs_rule_refilled(c, x) = (a = cgs_buffer(c); c.a[1] = c.b[1]; a[1] = x[1]; c.a[1]^2)
+cgs_rule_dynamic(c, x) = (cgs_fill!(cgs_buffer(c), x); Base.inferencebarrier(cgs_sum)(c.a)::Float64)
 
 @testset "Buffer from a function with a custom rule: $mode" for mode in CGS_MODES
     # The sum of the squares of `3x`, once or once and twice.
@@ -473,7 +483,10 @@ cgs_rule_before(c, x) = (cgs_fill!(c.a, x); cgs_sum(cgs_buffer(c)))
         )
         @test mode(f, AggregateCache(ones(2), ones(2))) ≈ 18 * times * CGS_X
     end
-    for f in (cgs_rule_other, cgs_rule_other_assigned, cgs_rule_both, cgs_rule_helper, cgs_rule_before)
+    for f in (
+            cgs_rule_other, cgs_rule_other_assigned, cgs_rule_both, cgs_rule_helper, cgs_rule_before,
+            cgs_rule_refilled, cgs_rule_dynamic,
+        )
         @test_throws AggregateStorageError mode(f, AggregateCache(ones(2), ones(2)))
     end
 end

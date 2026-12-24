@@ -161,17 +161,21 @@ below(path::StoragePath)::StoragePath = StoragePath(path, path.fields, ANY_OFFSE
 
 Places in an object that a function accesses, each with an instruction that does so: one
 for each place or, with `per_block`, one for each place and basic block, the first in the
-block or the last (`latest`).
+block or the last (`latest`). `repeats` are the later ones in the block without a copy, if the
+first is kept: of two stores a check may be about the second (`all_accesses`).
 """
 struct StorageAccesses <: AbstractVector{Tuple{StoragePath, LLVM.Instruction}}
     found::Vector{Tuple{StoragePath, LLVM.Instruction}}
+    repeats::Vector{Tuple{StoragePath, LLVM.Instruction}}
     per_block::Bool
     latest::Bool
 end
 StorageAccesses(per_block::Bool, latest::Bool) =
-    StorageAccesses(Tuple{StoragePath, LLVM.Instruction}[], per_block, latest)
+    StorageAccesses(Tuple{StoragePath, LLVM.Instruction}[], Tuple{StoragePath, LLVM.Instruction}[], per_block, latest)
 Base.size(accesses::StorageAccesses) = size(accesses.found)
 Base.getindex(accesses::StorageAccesses, i::Int) = accesses.found[i]
+all_accesses(accesses::StorageAccesses)::Vector{Tuple{StoragePath, LLVM.Instruction}} =
+    vcat(accesses.found, accesses.repeats)
 
 """
     StorageUse
@@ -374,9 +378,16 @@ function record_access!(accesses::StorageAccesses, path::StoragePath, inst::LLVM
         same_path(known, path) || continue
         accesses.per_block || return nothing
         other.parent == inst.parent || continue
-        if other != inst && comes_before(other, inst) == accesses.latest
+        other == inst && return nothing
+        if comes_before(other, inst) == accesses.latest
             found[i] = (path, inst)
+            inst = other
         end
+        (accesses.latest || path.copy != 0) && return nothing
+        for (again, repeated) in accesses.repeats
+            repeated == inst && same_path(again, path) && return nothing
+        end
+        push!(accesses.repeats, (path, inst))
         return nothing
     end
     push!(found, (path, inst))
@@ -896,24 +907,24 @@ end
     find_misuse!(use, any_order, summaries)
 
 Put a store and a read that may see what it stored into `use.misused`, unless one is there
-from a callee (`apply_callee_use!`). A read that always comes before the store sees the
+from a callee (`apply_callee_use!`), and with `summaries.copies_only` all stores that a read may
+see without a copy into `use.late`. A read that always comes before the store sees the
 data the caller passed, which is constant. With `any_order` nothing is known of the order.
 """
 function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummaries)::Nothing
-    isempty(use.misused) || return nothing
-    for (written, store) in use.stores, (read_at, read) in use.lost
-        may_overlap(written, read_at) || continue
-        may_miss(summaries, written, read_at) || (add_late!(use, store, true); continue)
-        push!(use.misused, (store, read))
-        return nothing
-    end
+    stores = summaries.copies_only ? all_accesses(use.stores) : use.stores.found
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
-    for (written, store) in use.stores, (read_at, read) in use.reads
-        may_overlap(written, read_at) || continue
-        (any_order || may_follow(read, store, after)) || continue
-        may_miss(summaries, written, read_at) || (add_late!(use, store, true); continue)
-        push!(use.misused, (store, read))
-        return nothing
+    for (reads, at_any_time) in ((use.lost, true), (use.reads, any_order))
+        for (written, store) in stores, (read_at, read) in reads
+            isempty(use.misused) || summaries.copies_only || return nothing
+            may_overlap(written, read_at) || continue
+            at_any_time || may_follow(read, store, after) || continue
+            if may_miss(summaries, written, read_at)
+                isempty(use.misused) && push!(use.misused, (store, read))
+            else
+                add_late!(use, store, true)
+            end
+        end
     end
     return nothing
 end
@@ -937,7 +948,7 @@ function add_writers!(
         use::StorageUse, paths::Dict{LLVM.Value, StoragePath},
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
     )::Nothing
-    for (written, store) in use.stores
+    for (written, store) in all_accesses(use.stores)
         written.copy == 0 || continue
         in_body = isa(store, LLVM.CallInst) && differentiates_body(store.called_operand)
         ops = isa(store, LLVM.CallInst) ? collect(store.arguments) : LLVM.Value[store.operands[2]]
@@ -3484,16 +3495,21 @@ end
 
 # The accesses in `accesses` that `others` does not have.
 function only_in(accesses::StorageAccesses, others::StorageAccesses)::Vector{Tuple{StoragePath, LLVM.Instruction}}
+    known = Set{LLVM.Instruction}()
+    for (_, inst) in all_accesses(others)
+        push!(known, inst)
+    end
     found = Tuple{StoragePath, LLVM.Instruction}[]
-    for (at, inst) in accesses
-        known = false
-        for (_, other) in others
-            known |= other == inst
-        end
-        known || push!(found, (at, inst))
+    for (at, inst) in all_accesses(accesses)
+        inst in known || push!(found, (at, inst))
     end
     return found
 end
+
+# Whether an access at `direct` is in the block that `ruled`, a place reached through the result
+# of a rule, is in. A rule that returns one of several arrays says nothing about a certain one.
+in_ruled_block(ruled::StoragePath, direct::StoragePath)::Bool =
+    !ruled.deep && (direct.deep ? starts_with(ruled.fields, direct.fields) : ruled.fields == direct.fields)
 
 """
     add_rule_stores!(late, seen_past, seen_results, compared, param, past, through, held, past_rules, with_results)
@@ -3513,9 +3529,9 @@ function add_rule_stores!(
     )::Nothing
     (param, held) in compared && return nothing
     push!(compared, (param, held))
-    # Each walk keeps only one access of a place in a block, so `through` may lack one of `past`.
-    add_seen_stores!(late, seen_results, param, through, only_in(through.stores, past.stores), past.reads, held, with_results)
-    add_seen_stores!(late, seen_past, param, past, past.stores, only_in(through.reads, past.reads), held, past_rules)
+    # Each walk keeps only one read of a place in a block, so `through` may lack one of `past`.
+    add_seen_stores!(late, seen_results, param, through, only_in(through.stores, past.stores), past.reads, true, held, with_results)
+    add_seen_stores!(late, seen_past, param, past, all_accesses(past.stores), only_in(through.reads, past.reads), false, held, past_rules)
     for (store, position, in_slot) in through.writers
         position == 0 && continue
         called = store.called_operand::LLVM.Function
@@ -3532,19 +3548,20 @@ function add_rule_stores!(
 end
 
 # Add the stores in `stores`, which are some of those of `use`, that one of `reads` may see: each
-# where it happens, as `add_late_stores!` does.
+# where it happens, as `add_late_stores!` does. The stores go through a rule (`ruled_stores`), or
+# the reads do.
 function add_seen_stores!(
         late::LateStores, seen::Set{Tuple{LLVM.Argument, Bool, Bool}},
         param::LLVM.Argument, use::StorageUse, stores::AbstractVector{Tuple{StoragePath, LLVM.Instruction}},
-        reads::AbstractVector{Tuple{StoragePath, LLVM.Instruction}}, held::Bool, summaries::StorageSummaries,
+        reads::AbstractVector{Tuple{StoragePath, LLVM.Instruction}}, ruled_stores::Bool, held::Bool,
+        summaries::StorageSummaries,
     )::Nothing
     lost = Set{LLVM.Instruction}()
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     for (written, store) in stores, (read_at, read) in reads
-        # What goes through a copy, the other walk checks (`StorageSummaries.copies_only`). A rule
-        # that returns one of several arrays says nothing about a read of a certain one.
+        # What goes through a copy, the other walk checks (`StorageSummaries.copies_only`).
         (written.copy == 0 && read_at.copy == 0 && may_overlap(written, read_at)) || continue
-        (written.fields == read_at.fields && !written.deep && !read_at.deep) || continue
+        (ruled_stores ? in_ruled_block(written, read_at) : in_ruled_block(read_at, written)) || continue
         may_follow(read, store, after) && push!(lost, store)
     end
     for (store, position, in_slot) in use.writers
@@ -3608,12 +3625,16 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
     end
     held != data && isa(held, LLVM.Argument) && (roots = LLVM.Value[held])
     kind = storage_check_kind(orig)
+    if kind >= CHECK_STORE
+        # Most stores of a function may store constants, which takes no walk to see.
+        checked = checked_store(orig)
+        isa(checked, LLVM.StoreInst) && !may_be_active(gutils, checked.operands[1]) && return nothing
+    end
     rules = kind >= CHECK_STORE ? RULE_RESULTS : RULES_FOLLOWED
     summaries = StorageSummaries(true; copies_only = kind != CHECK_ALL, rules)
     use = storage_use(roots, orig.parent.parent, gutils, summaries)
     store = read = nothing
     if kind >= CHECK_STORE
-        checked = checked_store(orig)
         for (writer, position, in_slot) in use.writers
             (position == 0 && writer == checked) || continue
             (in_slot && kind == CHECK_STORE_BELOW) || (store = writer)
