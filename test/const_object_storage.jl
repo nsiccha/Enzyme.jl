@@ -366,6 +366,36 @@ cos_in_tuple_copy(a, x) = cos_two_ways(a, (copy(a), 1), x)
 @noinline cos_read_first(b, c, x) = (s = cos_total(c, x); cos_write(ObjectStorage(b, x)); s)
 cos_passed_read_first(a, x) = cos_read_first(a, a, x)
 
+@noinline cos_read_first_in(b, c, x) = cos_read_first(b, c, x)
+cos_passed_read_first_in(a, x) = cos_read_first_in(a, a, x)
+@noinline cos_put_after_read!(h, a, x) = (s = cos_total(a, x); h.a = a; cos_write(h); s + cos_total(h.a, h.x))
+cos_filled_by_call(a, x) = cos_put_after_read!(ObjectStorage(zero(a), x), a, x)
+
+# The numbers come from the array or from the input, which is only known when the function runs.
+cos_either(a, x) = (from = length(a) > 100 ? a : x; cos_triple!(a, from); cos_total(a, x))
+cos_either_in_tuple(t, x) = (cos_triple!(t[2], x[1] > 0 ? x : t[1]); cos_total(t[2], x))
+# The object gets the input itself, not numbers from it.
+@noinline cos_put_input!(h) = (h.a.a = h.x; nothing)
+cos_replaced(c, x) = (h = ObjectStorage(c, x); cos_put_input!(h); cos_triple!(h.a.b, h.a.a); cos_total(c.b, x))
+# Constant numbers are handed on, and differentiated ones come later.
+cos_handed_before(c, x) = (h = ObjectStorage(c, x); cos_triple!(h.a.b, h.a.a); cos_fill_in!(h); cos_total(c.b, x))
+cos_handed_beside(c, x) = (h = ObjectStorage(c, x); cos_fill!(h.a.b, h.x); cos_triple!(h.a.b, h.a.a); cos_total(c.a, x))
+# An array added to a vector of arrays, before or after an active one.
+@noinline cos_write_at!(v, i, x) = (cos_fill!(v[i], x); nothing)
+cos_pushed_first(a, x) = (v = Matrix{Float64}[]; push!(v, a); push!(v, x * x'); cos_write_at!(v, 1, x); cos_total(a, x))
+cos_pushed_last(a, x) = (v = Matrix{Float64}[]; push!(v, x * x'); push!(v, a); cos_write_at!(v, 2, x); cos_total(a, x))
+cos_pushed_read(a, x) = (v = Matrix{Float64}[]; push!(v, x * x'); push!(v, a); cos_total(v[2], x) + cos_total(a, x))
+# One of two objects that hold the same two shadows, in the other order.
+@noinline cos_double!(h) = (h.x = 2 .* h.x; nothing)
+function cos_picked_crossed(a, x)
+    h1 = ObjectStorageTwo(a, a, x)
+    cos_double!(h1)
+    h2 = ObjectStorageTwo(h1.b, h1.a, x)
+    h = x[1] > 0 ? h1 : h2
+    cos_write(h)
+    return cos_total(h.b, h.x)
+end
+
 @testset "Numbers handed on, and other ways to an array: $f, $mode" for (f, data, lost) in (
             (cos_triple_read, cos_vector, false), (cos_triple_lost, cos_vector, true),
             (cos_triple_other, cos_vector, false), (cos_handed, cos_buffers, true),
@@ -373,7 +403,12 @@ cos_passed_read_first(a, x) = cos_read_first(a, a, x)
             (cos_handed_constant, cos_buffers, false), (cos_handed_number, cos_numbers, true),
             (cos_forty_lost, cos_forty, true), (cos_picked_nested, cos_matrix, true),
             (cos_in_tuple_too, cos_matrix, true), (cos_in_tuple_copy, cos_matrix, false),
-            (cos_passed_read_first, cos_matrix, false),
+            (cos_passed_read_first, cos_matrix, false), (cos_passed_read_first_in, cos_matrix, false),
+            (cos_filled_by_call, cos_matrix, false), (cos_either, cos_vector, true),
+            (cos_either_in_tuple, () -> (ones(3), ones(3)), true), (cos_replaced, cos_buffers, true),
+            (cos_handed_before, cos_buffers, false), (cos_handed_beside, cos_buffers, false),
+            (cos_picked_crossed, cos_matrix, true), (cos_pushed_first, cos_matrix, true),
+            (cos_pushed_last, cos_matrix, true), (cos_pushed_read, cos_matrix, false),
         ), mode in COS_MODES
     cos_check(mode, f, data, lost)
 end

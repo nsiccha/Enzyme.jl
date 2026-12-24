@@ -15,11 +15,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   in a loop or calls a function that does all of this more than once: that raises too. Pass
   such an array as `Duplicated`. The array is also found in an object inside another object, in
   a vector of arrays, at any position, and in one of two objects chosen when the function runs.
-  Two cases are not seen and can still lose the derivative: an array added to a vector with
-  `push!` (Julia 1.12), and what a function called through run-time dispatch writes. Some
-  functions raise although no derivative is lost: one that writes constant numbers into the
-  array through such an object, or that writes another element of a vector at a position only
-  known when it runs. A function that puts a `Const` array into such an object is
+  What a function called through run-time dispatch writes is not seen and can still lose the
+  derivative. Some functions raise although no derivative is lost: one that writes constant numbers into the
+  array through such an object, that writes another element of a vector at a position only
+  known when it runs, or in which a `Const` array changes places with a differentiated one in
+  such an object. A function that puts a `Const` array into such an object is
   differentiated with each of its callers and not once for all of them, which takes longer to
   compile. Check for `constant_object_storage` with
   `Enzyme.has_dogfood_repair`.

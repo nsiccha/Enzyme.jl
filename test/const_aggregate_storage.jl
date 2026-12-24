@@ -287,9 +287,27 @@ function cgs_through_unknown(t, x)
     cgs_copy_first!(w)
     return sum(t[2])
 end
+function cgs_through_inner(t, x)
+    w = AggregateOuter(t[1], t[2], 0)
+    cgs_count!(w)
+    cgs_swap_inner!(t[2], x)
+    cgs_take_inner!(w)
+    return t[1][1]
+end
+# A function returns the buffer it gets or the input.
+@noinline cgs_newer(a, x) = length(a) > 1 ? x : a
+function cgs_through_result(t, x)
+    w = AggregateCounted(t[1], t[2], 0)
+    cgs_count!(w)
+    w.a = cgs_newer(w.a, x)
+    cgs_copy_first!(w)
+    return sum(t[2])
+end
 @testset "Numbers handed on in an object of Const buffers: $f, $mode" for (f, data) in (
             (cgs_through_view, () -> (ones(3), ones(3))), (cgs_through_unknown, () -> (ones(3), ones(3))),
             (cgs_through_field, () -> (ones(2), AggregateInner(ones(2)))),
+            (cgs_through_inner, () -> (ones(2), AggregateInner(ones(2)))),
+            (cgs_through_result, () -> (ones(2), ones(2))),
         ), mode in CGS_MODES
     @test_throws AggregateStorageError mode(f, data())
 end
