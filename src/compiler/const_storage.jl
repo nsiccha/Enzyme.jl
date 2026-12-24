@@ -682,13 +682,19 @@ function comes_from_active(
         push!(origins.order, cur)
         is_constant_value(gutils, cur) || return true
         (isa(cur, LLVM.Instruction) && !has_no_derivative(cur)) || continue
-        if isa(cur, LLVM.AllocaInst) || is_fresh_object(cur)
-            filled_from_active(gutils, cur, summaries, origins) && return true
-        elseif isa(cur, LLVM.CallInst)
-            append!(todo, cur.arguments)
-            holds_pointer(cur.value_type) && filled_from_active(gutils, cur, summaries, origins) && return true
-        else
-            append!(todo, cur.operands)
+        operands = isa(cur, LLVM.CallInst) ? cur.arguments : isa(cur, LLVM.IntToPtrInst) ? addressed_by(cur) : cur.operands
+        for op in operands
+            # No need to walk any memory then.
+            op in origins.active && return true
+            holds_pointer(op.value_type) && !is_constant_value(gutils, op) && return true
+        end
+        append!(todo, operands)
+        # A call that returns the pointer it got makes no memory.
+        makes = isa(cur, LLVM.AllocaInst) ||
+            (isa(cur, LLVM.CallInst) && holds_pointer(cur.value_type) && same_memory(cur) === nothing)
+        if makes && filled_from_active(gutils, cur, summaries, origins)
+            push!(origins.active, cur)
+            return true
         end
     end
     return false
@@ -703,6 +709,44 @@ function filled_from_active(
     return !isempty(use.stores)
 end
 
+# Steps from one address, an integer, to another.
+const AddressStep = Union{
+    LLVM.AddInst, LLVM.SubInst, LLVM.AndInst, LLVM.OrInst, LLVM.PHIInst, LLVM.SelectInst, LLVM.FreezeInst,
+}
+
+# The pointers whose addresses `ptr` is computed from, as Julia 1.10 does for `copyto!` with an
+# offset.
+function addressed_by(ptr::LLVM.IntToPtrInst)::Vector{LLVM.Value}
+    found = LLVM.Value[]
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[ptr.operands[1]]
+    while !isempty(todo)
+        cur = pop!(todo)
+        cur in seen && continue
+        push!(seen, cur)
+        isa(cur, LLVM.PtrToIntInst) && push!(found, cur.operands[1])
+        isa(cur, AddressStep) && append!(todo, cur.operands)
+    end
+    return found
+end
+
+# The pointers computed from `address`, an integer.
+function pointers_from_address(address::LLVM.PtrToIntInst)::Vector{LLVM.Value}
+    found = LLVM.Value[]
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[address]
+    while !isempty(todo)
+        for u in pop!(todo).uses
+            user = u.user
+            user in seen && continue
+            push!(seen, user)
+            isa(user, LLVM.IntToPtrInst) && push!(found, user)
+            isa(user, AddressStep) && push!(todo, user)
+        end
+    end
+    return found
+end
+
 # Intrinsics that round a number. The result has a zero derivative.
 const ROUNDING_INTRINSICS = (
     "llvm.floor.", "llvm.ceil.", "llvm.trunc.", "llvm.rint.", "llvm.nearbyint.", "llvm.round.", "llvm.roundeven.",
@@ -710,7 +754,8 @@ const ROUNDING_INTRINSICS = (
 
 # Whether the result of `inst` has no derivative, whatever it is computed from: that is said of
 # it, of the function it calls or of the type of the result (`EnzymeRules.inactive`,
-# `EnzymeRules.inactive_type`), or it is a rounded number or one of several constants.
+# `EnzymeRules.inactive_type`), or it is a rounded number or one of several constants. A rule
+# can give the function that returns those a derivative.
 function has_no_derivative(inst::LLVM.Instruction)::Bool
     (haskey(inst.metadata, "enzyme_inactive") || haskey(inst.metadata, "enzyme_inactive_val")) && return true
     isa(inst, LLVM.CallInst) || return false
@@ -721,7 +766,7 @@ function has_no_derivative(inst::LLVM.Instruction)::Bool
     for prefix in ROUNDING_INTRINSICS
         startswith(fn.name, prefix) && return true
     end
-    (isempty(fn.blocks) || holds_pointer(inst.value_type)) && return false
+    (differentiates_body(fn) && !holds_pointer(inst.value_type)) || return false
     for bb in fn.blocks
         term = bb.terminator
         isa(term, LLVM.RetInst) || continue
@@ -988,8 +1033,14 @@ function storage_use(
                 elseif isa(user, LLVM.PtrToIntInst)
                     # An address that only gives a byte offset or a comparison (Julia
                     # 1.12's bounds check of a `MemoryRef`) reads nothing.
-                    never_pointer_again(user, Set{LLVM.Value}()) || only_copied_from(user) ||
-                        record_lost!(use, below(path), user)
+                    (never_pointer_again(user, Set{LLVM.Value}()) || only_copied_from(user)) && continue
+                    record_lost!(use, below(path), user)
+                    if summaries.origins !== nothing && !summaries.direct
+                        # What is stored through it counts (`filled_from_active`).
+                        for ptr in pointers_from_address(user)
+                            reach!(paths, todo, ptr, whole_block(path))
+                        end
+                    end
                 elseif isa(user, LLVM.InsertValueInst) && aggregate_only_used_in(dead, user)
                     # Packed for the error of a bounds check, which is not differentiated.
                 elseif isa(user, LLVM.CallInst)

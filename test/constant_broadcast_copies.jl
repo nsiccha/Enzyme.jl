@@ -280,6 +280,12 @@ function EnzymeRules.forward(
     return nothing
 end
 cbc_column_ruled!(out, W, a) = (c = similar(a); cbc_ruled_fill!(c, a); cbc_column_through!(c, out, W, a))
+# On Julia 1.10 the address of the first number copied is computed as an integer.
+function cbc_column_shifted!(out, W, a)
+    c = zeros(length(a))
+    copyto!(c, 2, a, 2, length(a) - 1)
+    return cbc_column_through!(c, out, W, a)
+end
 @noinline cbc_pair(a) = (2 .* a, 3 .* a)
 cbc_column_paired!(out, W, a) = cbc_column_through!(cbc_pair(a)[1], out, W, a)
 # The number is active, and a function that only reads the array gets it first.
@@ -295,7 +301,7 @@ end
 const CBC_COLUMN_SCRATCH = (
     cbc_column_plain!, cbc_column_reshaped!, cbc_column_looped!, cbc_column_copied!, cbc_column_held!,
     cbc_column_computed!, cbc_column_viewed!, cbc_column_chosen!, cbc_column_ruled!, cbc_column_paired!,
-    cbc_column_checked!,
+    cbc_column_checked!, cbc_column_shifted!,
 )
 # The caller, or the next call with the same tuple, reads what a call wrote through `vec`.
 cbc_after(f!::F, x, W, a, out) where {F} = (cbc_fill!(a, x); cbc_unpack!(f!, (out, W, a)); sum(abs2, W))
@@ -328,9 +334,12 @@ end
 
 # What is written holds no derivative, though `a` is active: rounded numbers, the length of `a`,
 # numbers of the matrix itself, one of two constants, a value of an inactive type, and an array
-# of the function that holds constants.
+# of the function that holds constants, also if a copy of it gets active data.
 cbc_column_rounded!(out, W, a) = (view(W, :, 1) .= floor.(4 .* a); out .= W .* a[1]; nothing)
-cbc_column_counted!(out, W, a) = (view(W, :, 1) .= length(a) ./ (1:length(a)); out .= W .* a[1]; nothing)
+function cbc_column_counted!(out, W, a)
+    c = [length(a) / i for i in eachindex(a)]
+    return cbc_column_through!(c, out, W, a)
+end
 cbc_column_own!(out, W, a) = (view(W, :, 1) .= 2 .* view(W, :, 1); out .= W .* a[1]; nothing)
 @noinline cbc_side(x) = x > 0 ? 1.0 : -1.0
 cbc_column_sided!(out, W, a) = (W[1] = cbc_side(a[1]); out .= W .* a[1]; nothing)
@@ -345,9 +354,33 @@ function cbc_column_constant!(out, W, a)
     cbc_fill!(c, view(W, :, 1))
     return cbc_column_through!(c, out, W, a)
 end
+function cbc_column_kept!(out, W, a)
+    c = similar(a)
+    cbc_fill!(c, view(W, :, 1))
+    d = copy(c)
+    cbc_fill!(d, a)
+    cbc_column_through!(c, out, W, a)
+    out[1] += d[2]
+    return nothing
+end
+struct CBCPhases
+    v::NTuple{4, Float64}
+end
+EnzymeRules.inactive_type(::Type{CBCPhases}) = true
+@noinline cbc_phases(x) = CBCPhases((round(x[1]), x[2] - x[2], round(x[3]), 1.0))
+cbc_column_phases!(out, W, a) = (p = cbc_phases(a); W[1] = p.v[1] + p.v[4]; out .= W .* a[1]; nothing)
+# The active number goes where nothing reads it.
+@noinline cbc_first(W) = W[1]
+function cbc_column_moved!(out, W, a)
+    y = W[2]
+    W[3] = 2 * a[1]
+    W[1] = y
+    out[1] = cbc_first(W) * a[1]
+    return nothing
+end
 const CBC_COLUMN_CONSTANT = (
     cbc_column_rounded!, cbc_column_counted!, cbc_column_own!, cbc_column_sided!, cbc_column_phased!,
-    cbc_column_constant!,
+    cbc_column_constant!, cbc_column_kept!, cbc_column_phases!, cbc_column_moved!,
 )
 
 @testset "Numbers without a derivative in a Const matrix: $f! $loss" for
@@ -360,6 +393,22 @@ const CBC_COLUMN_CONSTANT = (
     right = cbc_differences(loss, f!, x, cbc_matrix(n))
     @test dx ≈ right rtol = 1.0e-6
     @test cbc_forward(loss, f!, x, cbc_matrix(n), zeros(n), zeros(n, 1)) ≈ sum(right) rtol = 1.0e-6
+end
+
+# A rule can give a function a derivative that returns one of two constants.
+@noinline cbc_step(x) = x > 0 ? 1.0 : 0.0
+function EnzymeRules.forward(config::EnzymeRules.FwdConfigWidth{1}, ::Const{typeof(cbc_step)}, ::Type, x)
+    y, dy = cbc_step(x.val), x isa Const ? 0.0 : x.dval
+    EnzymeRules.needs_shadow(config) || return EnzymeRules.needs_primal(config) ? y : nothing
+    return EnzymeRules.needs_primal(config) ? Duplicated(y, dy) : dy
+end
+cbc_column_stepped!(out, W, a) = (W[1] = cbc_step(a[1]); out .= W .* a[1]; nothing)
+
+@testset "Derivative from a rule in a Const matrix" begin
+    n = 6
+    @test_throws CBCStorageError cbc_forward(
+        cbc_apart, cbc_column_stepped!, sin.(1.0:n), cbc_matrix(n), zeros(n), zeros(n, 1),
+    )
 end
 
 # The same call again, and the matrix twice in one tuple: right or an error, never wrong.
