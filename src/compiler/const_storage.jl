@@ -1165,6 +1165,10 @@ function storage_use(
     end
     for (at, store) in stored_pointers
         (store in relocating || stored_back(store, at, paths)) && continue
+        # What is reached through a pointer that the object holds to itself is followed: from Julia
+        # 1.12 on, small memory of a constant length has its data pointer stored by the program.
+        summaries.origins !== nothing && !summaries.direct &&
+            haskey(paths, constant_field_pointer(store.operands[2])[1]) && continue
         if isa(store.operands[1].value_type, LLVM.PointerType)
             hold_pointer!(use, slots, paths, store, store.operands[2], 0, at, fn, summary)
         else
@@ -3334,10 +3338,13 @@ function call_storage_use!(
         summaries.met_header[] = true
     end
     if summaries.origins !== nothing && !direct && public_runtime_name(nm) in REFERENCE_COPIES &&
-            (cur == user.arguments[1] || cur == user.arguments[2]) &&
-            may_be_active(gutils, user.arguments[3], summaries)
+            (cur == user.arguments[1] || cur == user.arguments[2])
         # References to arrays that may hold active data go into the object.
-        record_access!(use.stores, whole_block(path), user)
+        source = user.arguments[3]
+        if gutils === nothing ? leads_to_active(source, paths, summaries, summaries.origins) :
+                may_be_active(gutils, source, summaries)
+            record_access!(use.stores, whole_block(path), user)
+        end
     end
     runtime_copy_use!(
         use, slots, paths, todo, user, cur, path, public_runtime_name(nm), user.parent.parent, summaries, summary,

@@ -362,6 +362,13 @@ end
 cbc_column_own!(out, W, a) = (view(W, :, 1) .= 2 .* view(W, :, 1); out .= W .* a[1]; nothing)
 @noinline cbc_buffers(a) = (zero(a), fill(2.0, length(a)))
 cbc_column_buffered!(out, W, a) = cbc_column_through!(cbc_buffers(a)[2], out, W, a)
+@noinline function cbc_weights(a)
+    w = Vector{Float64}(undef, 2)
+    w[1] = 0.5
+    w[2] = 0.25
+    return w, length(a)
+end
+cbc_column_weighted!(out, W, a) = cbc_column_through!(cbc_weights(a)[1], out, W, a)
 @noinline cbc_side(x) = x > 0 ? 1.0 : -1.0
 cbc_column_sided!(out, W, a) = (W[1] = cbc_side(a[1]); out .= W .* a[1]; nothing)
 struct CBCPhase
@@ -401,7 +408,7 @@ function cbc_column_moved!(out, W, a)
 end
 const CBC_COLUMN_CONSTANT = (
     cbc_column_rounded!, cbc_column_own!, cbc_column_phased!, cbc_column_phases!, cbc_column_moved!,
-    cbc_column_buffered!,
+    cbc_column_buffered!, cbc_column_weighted!,
     # Julia 1.10 refuses this.
     (VERSION >= v"1.11-" ? (cbc_column_signed!,) : ())...,
 )
