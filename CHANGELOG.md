@@ -64,6 +64,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   array as `Duplicated`.
 
   Check for `constant_view_broadcasts` with `Enzyme.has_dogfood_repair`.
+- A derivative no longer stops with `(INTERNAL ERROR - IR Validity): Argument type mismatch in
+  Expr(:invoke)` on Julia 1.13 at a call marked `@noinline` where it is made, such as
+  `@noinline Base.materialize(bc)` or `@noinline vcat(a, b)`. Enzyme computes these calls with
+  functions of its own, and the compiled call still passed the original function to them. The
+  same error no longer stops a `foldl` over a long tuple of mixed types, which needs no
+  `@noinline`. A direct call of the internal `Base._mapreduce` on an array that can have one of
+  two types no longer runs the code for the wrong type, which could crash Julia; `sum`, `vcat`
+  and broadcasts were not affected. Check for `noinline_replaced_calls` with
+  `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
   field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.
