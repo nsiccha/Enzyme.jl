@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse of a function that is called once, is not inlined and calls another such function
+  in a loop no longer makes one `malloc` and one `free` per cache in every iteration.
+  A combined Reverse derivative lent its tape arena only to calls in its own loops, so a
+  function called outside a loop had no arena to pass on. On Julia 1.10, a gradient that
+  fills an array this way, row by row, took about twice as long as with the function
+  inlined, and now takes the same time. Check for `single_call_tape_arena` with
+  `Enzyme.has_dogfood_repair`.
 - A package image keeps the derivatives of a large function again. Compiling one can grow the
   heap of the process that writes the image past 4 GiB. From there on, ordinary code and data
   looked like an address in that heap, such as a stored `1` or the constant vector
