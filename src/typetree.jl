@@ -475,7 +475,9 @@ function typetree_inner(
     else
         cholmod_exception = true
     end
-    if !allocatedinline(T) && Base.isconcretetype(T) && cholmod_exception
+    # Before Julia 1.11, `Array{Float64}` and a union of arrays are described by the array header too.
+    described = Base.isconcretetype(T) || (VERSION < v"1.11-" && T <: Array && T != Union{})
+    if !allocatedinline(T) && described && cholmod_exception
         merge!(tt, TypeTree(API.DT_Pointer, ctx))
         only!(tt, -1)
     end

@@ -440,3 +440,14 @@ end
     res = autodiff(Forward, eval_monomial_like, Duplicated(x, [1.0, 0.5]), Const(m))
     @test res[1] == 3.5
 end
+
+# An element without its number of dimensions is a pointer to an array, like one with them.
+@testset "Vector of arrays of unknown dimension" begin
+    @test !isempty(tt(Vector{Array{Float64}}))
+    @test !isempty(tt(Vector{VecOrMat{Float64}}))
+    @static if VERSION < v"1.11-"
+        @test tt(Vector{Array{Float64}}) == tt(Vector{Matrix{Float64}})
+        @test tt(Vector{VecOrMat{Float64}}) == tt(Vector{Matrix{Float64}})
+        @test tt(Vector{Array{Matrix{Float64}}}) == tt(Vector{Vector{Matrix{Float64}}})
+    end
+end

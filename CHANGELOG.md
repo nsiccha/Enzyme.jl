@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, a vector whose element type is an array without its number of dimensions, such as
+  `[matrix, vector]` with the type `Vector{Array{Float64}}`, no longer stops a derivative with
+  `EnzymeInternalError` ("Illegal TypeTree::orIn").
+- On Julia 1.10, Reverse no longer writes past the end of the shadow of a vector whose element type
+  is a union of references, such as `Union{Vector{Float64}, Nothing}[x, nothing]`. It cleared one
+  byte per element too many, which could crash Julia in a later garbage collection.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
   field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.
