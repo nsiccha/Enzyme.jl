@@ -104,10 +104,16 @@ cgs_held_forward(f, t) =
     [only(autodiff(Forward, Const(AggregateHolder(f, t)), Duplicated(copy(CGS_X), cgs_direction(i)))) for i in 1:2]
 const CGS_MODES = (cgs_reverse, cgs_forward, cgs_batched, cgs_held_reverse, cgs_held_forward)
 
+# A helper returns a header around a header, or a view.
+@noinline cgs_twice(a) = reshape(vec(a), 2, 2)
+cgs_helper_twice(t, x) = (cgs_fill!(cgs_twice(t[2]), x); cgs_sum(t[2]))
+@noinline cgs_first_column(a) = view(a, :, 1)
+cgs_helper_view(t, x) = (cgs_fill!(cgs_first_column(t[2]), x); cgs_sum(t[2]))
+
 @testset "Temporary storage in a Const tuple or object: $f, $mode" for f in (
             cgs_here, cgs_helpers, cgs_inside, cgs_passed, cgs_vec, cgs_broadcast, cgs_mul,
             cgs_vec_matrix, cgs_reshape_matrix, cgs_view_matrix, cgs_helper_vec, cgs_picked,
-            cgs_vec_twice,
+            cgs_vec_twice, cgs_helper_twice, cgs_helper_view,
         ), mode in CGS_MODES
     @test_throws AggregateStorageError mode(f, cgs_data())
 end
@@ -231,6 +237,61 @@ end
     for f in (cgs_swap_filled, cgs_swap_set)
         @test_throws AggregateStorageError mode(f, deepcopy(data))
     end
+end
+
+# libEnzyme takes the object for active because a function changes it. Differentiated numbers get
+# into the first buffer without the object, and a function that only gets the object hands them on.
+mutable struct AggregateCounted
+    a::Vector{Float64}
+    b::Vector{Float64}
+    n::Int
+end
+mutable struct AggregateInner
+    buffer::Vector{Float64}
+end
+mutable struct AggregateOuter
+    a::Vector{Float64}
+    inner::AggregateInner
+    n::Int
+end
+@noinline cgs_count!(w) = (w.n += 1; nothing)
+@noinline cgs_copy_first!(w) = (
+    for i in eachindex(w.b)
+        w.b[i] = w.a[i]
+    end; nothing
+)
+@noinline cgs_put!(v, x) = (v .= x[1]; nothing)
+function cgs_through_view(t, x)
+    w = AggregateCounted(t[1], t[2], 0)
+    cgs_count!(w)
+    cgs_put!(view(w.a, 1:2), x)
+    cgs_copy_first!(w)
+    return sum(t[2])
+end
+@noinline cgs_swap_inner!(inner, x) = (inner.buffer = x; nothing)
+@noinline cgs_take_inner!(w) = (w.a[1] = w.inner.buffer[1]; nothing)
+function cgs_through_field(t, x)
+    w = AggregateOuter(t[1], t[2], 0)
+    cgs_count!(w)
+    cgs_swap_inner!(w.inner, x)
+    cgs_take_inner!(w)
+    return t[1][1]
+end
+# Which function runs is only known when it does.
+const CGS_SETTERS = Any[(a, x) -> (a[1] = x[1]; nothing)]
+@noinline cgs_set_unknown!(a, x) = (CGS_SETTERS[1](a, x); nothing)
+function cgs_through_unknown(t, x)
+    w = AggregateCounted(t[1], t[2], 0)
+    cgs_count!(w)
+    cgs_set_unknown!(w.a, x)
+    cgs_copy_first!(w)
+    return sum(t[2])
+end
+@testset "Numbers handed on in an object of Const buffers: $f, $mode" for (f, data) in (
+            (cgs_through_view, () -> (ones(3), ones(3))), (cgs_through_unknown, () -> (ones(3), ones(3))),
+            (cgs_through_field, () -> (ones(2), AggregateInner(ones(2)))),
+        ), mode in CGS_MODES
+    @test_throws AggregateStorageError mode(f, data())
 end
 
 # Julia passes the array on beside a differentiated number in one stack slot, at the offset

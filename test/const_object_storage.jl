@@ -293,6 +293,91 @@ end
     @test mode(cos_from_holder_same, cos_holder()) ≈ cos_difference(cos_from_holder_same, cos_holder) rtol = 1.0e-6
 end
 
+# Each case with its own data, and whether the derivative is lost.
+cos_check(mode, f, data, lost::Bool) = lost ? (@test_throws ObjectStorageError mode(f, data())) :
+    (@test mode(f, data()) ≈ cos_difference(f, data) rtol = 1.0e-6)
+cos_vector() = ones(3)
+
+# An array beside other data in each element of a vector, which LLVM reads as fields of a struct.
+@noinline cos_first_each(v) = (
+    s = 0.0; for t in v
+        s += t[1][1] * t[2][1]
+    end; s
+)
+@noinline cos_put_second!(v, x) = (
+    for t in v
+        t[2][1] = x[1]
+    end; nothing
+)
+cos_triple_read(a, x) = cos_first_each([(a, x, 1), (a, x, 2)])
+cos_triple_lost(a, x) = (cos_put_second!([(x, a, 1), (x, a, 2)], x); a[1])
+cos_triple_other(a, x) = (b = similar(a); cos_put_second!([(a, b, 1), (a, b, 2)], x); b[1] + a[1] * x[2])
+
+# One function writes through the object, and another hands on what it wrote.
+mutable struct ObjectBuffers
+    a::Vector{Float64}
+    b::Vector{Float64}
+end
+mutable struct ObjectNumbers
+    f1::Float64
+    f2::Float64
+end
+cos_buffers() = ObjectBuffers(ones(3), ones(3))
+cos_numbers() = ObjectNumbers(1.0, 1.0)
+@noinline cos_triple!(b, a) = (
+    for i in eachindex(a)
+        b[i] = 3 * a[i]
+    end; nothing
+)
+@noinline cos_triple_in!(h) = (cos_triple!(h.a.b, h.a.a); nothing)
+@noinline cos_shift!(p) = (p.f2 = p.f1; nothing)
+cos_handed(c, x) = (h = ObjectStorage(c, x); cos_fill!(h.a.a, h.x); cos_triple!(h.a.b, h.a.a); cos_total(c.b, x))
+cos_handed_in(c, x) = (h = ObjectStorage(c, x); cos_fill!(h.a.a, h.x); cos_triple_in!(h); cos_total(c.b, x))
+@noinline cos_fill_in!(h) = (cos_fill!(h.a.a, h.x); nothing)
+@noinline cos_total_in(h) = cos_total(h.a.b, h.x)
+cos_handed_same(c, x) = (h = ObjectStorage(c, x); cos_fill_in!(h); cos_triple_in!(h); cos_total_in(h))
+cos_handed_constant(c, x) = (h = ObjectStorage(c, x); cos_triple!(h.a.b, h.a.a); cos_total(c.b, h.x))
+@noinline cos_put_number!(h) = (h.a.f1 = h.x[1]; nothing)
+cos_handed_number(p, x) = (h = ObjectStorage(p, x); cos_put_number!(h); cos_shift!(h.a); p.f2)
+
+# More numbers in one object than the check records places.
+@eval mutable struct ObjectForty
+    $((:($(Symbol(:f, i))::Float64) for i in 1:40)...)
+end
+cos_forty() = ObjectForty(ones(40)...)
+@eval @noinline cos_put_forty!(h) = ($((:(h.a.$(Symbol(:f, i)) = $i * h.x[1]) for i in 1:40)...); nothing)
+cos_forty_lost(p, x) = (cos_put_forty!(ObjectStorage(p, x)); p.f40)
+
+# One of three objects.
+function cos_picked_nested(a, x)
+    h1, h2, h3 = ObjectStorage(zero(a), x), ObjectStorage(zero(a), 2x), ObjectStorage(zero(a), 3x)
+    h = x[1] < 0 ? h1 : (x[2] > 0 ? h2 : h3)
+    h.a = a
+    cos_write(h2)
+    return cos_total(a, x)
+end
+
+# The array reaches a function on its own and in a tuple.
+@noinline cos_two_ways(b, t, x) = (cos_write(ObjectStorage(b, x)); cos_total(t[1], x))
+cos_in_tuple_too(a, x) = cos_two_ways(a, (a, 1), x)
+cos_in_tuple_copy(a, x) = cos_two_ways(a, (copy(a), 1), x)
+
+# A function that gets the array twice and reads it before it writes.
+@noinline cos_read_first(b, c, x) = (s = cos_total(c, x); cos_write(ObjectStorage(b, x)); s)
+cos_passed_read_first(a, x) = cos_read_first(a, a, x)
+
+@testset "Numbers handed on, and other ways to an array: $f, $mode" for (f, data, lost) in (
+            (cos_triple_read, cos_vector, false), (cos_triple_lost, cos_vector, true),
+            (cos_triple_other, cos_vector, false), (cos_handed, cos_buffers, true),
+            (cos_handed_in, cos_buffers, true), (cos_handed_same, cos_buffers, false),
+            (cos_handed_constant, cos_buffers, false), (cos_handed_number, cos_numbers, true),
+            (cos_forty_lost, cos_forty, true), (cos_picked_nested, cos_matrix, true),
+            (cos_in_tuple_too, cos_matrix, true), (cos_in_tuple_copy, cos_matrix, false),
+            (cos_passed_read_first, cos_matrix, false),
+        ), mode in COS_MODES
+    cos_check(mode, f, data, lost)
+end
+
 @testset "Duplicated gives the derivative, and a read costs no copy" begin
     dx = zero(COS_X)
     a = cos_matrix()
