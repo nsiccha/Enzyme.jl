@@ -481,6 +481,24 @@ function withdraw_shared_callee!(f::LLVM.Function, reason::String)::Nothing
     return nothing
 end
 
+# The same for `f` and every function that calls it: their derivatives contain the one of `f`.
+function withdraw_shared_callers!(f::LLVM.Function, reason::String)::Nothing
+    seen = Set{LLVM.Function}((f,))
+    todo = LLVM.Function[f]
+    while !isempty(todo)
+        g = pop!(todo)
+        withdraw_shared_callee!(g, reason)
+        for u in g.uses
+            isa(u.user, LLVM.Instruction) || continue
+            caller = LLVM.parent(LLVM.parent(u.user))
+            caller in seen && continue
+            push!(seen, caller)
+            push!(todo, caller)
+        end
+    end
+    return nothing
+end
+
 # The marks mean nothing once the module is differentiated, and must not ask for shared
 # derivatives where a later compilation imports its code. Nor may the primals
 # `restore_shared_callee_linkage!` kept change what follows (`removeDeadArgs!`), wherever
@@ -505,7 +523,6 @@ struct CallerActivityKinds
     inactive::Cuint
     constant_field_store::Cuint
     constant_rule_args::Cuint
-    equal_pointer_side::Cuint
 end
 
 function CallerActivityKinds(mod::LLVM.Module)
@@ -515,14 +532,12 @@ function CallerActivityKinds(mod::LLVM.Module)
         LLVM.API.LLVMGetMDKindIDInContext(ctx, inactive, length(inactive)),
         LLVM.API.LLVMGetMDKindIDInContext(ctx, CONSTANT_FIELD_STORE, length(CONSTANT_FIELD_STORE)),
         LLVM.API.LLVMGetMDKindIDInContext(ctx, CONSTANT_RULE_ARGS, length(CONSTANT_RULE_ARGS)),
-        LLVM.API.LLVMGetMDKindIDInContext(ctx, EQUAL_POINTER_SIDE, length(EQUAL_POINTER_SIDE)),
     )
 end
 
 function has_caller_activity(inst::LLVM.API.LLVMValueRef, kinds::CallerActivityKinds)::Bool
     LLVM.API.LLVMGetMetadata(inst, kinds.constant_field_store) != C_NULL && return true
     LLVM.API.LLVMGetMetadata(inst, kinds.constant_rule_args) != C_NULL && return true
-    LLVM.API.LLVMGetMetadata(inst, kinds.equal_pointer_side) != C_NULL && return true
     LLVM.API.LLVMGetMetadata(inst, kinds.inactive) != C_NULL || return false
     md = LLVM.Instruction(inst).metadata
     return inactive_reason(md["enzyme_inactive"]) in (INACTIVE_FROM_ACTIVITY, INACTIVE_CONSTANT_FIELD)
