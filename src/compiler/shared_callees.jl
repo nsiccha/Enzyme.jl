@@ -461,7 +461,7 @@ function restore_shared_callee_linkage!(mod::LLVM.Module)::Nothing
     for f in LLVM.functions(mod)
         for attr in collect(f.function_attributes)
             (attr isa LLVM.StringAttribute && attr.kind == SHARED_CALLEE_ATTR) || continue
-            LLVM.linkage!(f, attr.value == "private" ? LLVM.API.LLVMPrivateLinkage : LLVM.API.LLVMInternalLinkage)
+            LLVM.linkage!(f, (attr::LLVM.StringAttribute).value == "private" ? LLVM.API.LLVMPrivateLinkage : LLVM.API.LLVMInternalLinkage)
             haskey(f.function_attributes, PRESERVEPRIMAL_ATTR_KIND) ||
                 push!(f.function_attributes, StringAttribute(PRESERVEPRIMAL_ATTR_KIND, SHARED_CALLEE_PRESERVE))
         end

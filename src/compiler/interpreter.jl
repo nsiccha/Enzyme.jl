@@ -391,8 +391,8 @@ function Core.Compiler.edge_matches_sv(
         # nested promote_op queries for an outer cell and its inner step.
         # Compare nominal types in fixed slots only: there are finitely many
         # in a world, even when type parameters or vararg lengths grow.
-        args = Base.unwrap_unionall(sig).parameters
-        prev = Base.unwrap_unionall(previous).parameters
+        args = Base.unwrap_unionall(sig).parameters::Core.SimpleVector
+        prev = Base.unwrap_unionall(previous).parameters::Core.SimpleVector
         nfixed = min(method.nargs - method.isva, length(args), length(prev))
         for i in 2:nfixed
             a, b = args[i], prev[i]
@@ -530,7 +530,7 @@ import Core.Compiler: CallInfo
 # signature for isbits arguments, which carry no GC roots.
 function can_reuse_inferred_invoke(mi::MethodInstance, @nospecialize(info::CallInfo))
     mi.def isa Method && Base.isdispatchtuple(mi.specTypes) || return false
-    if mi.def.nospecialize != 0
+    if (mi.def::Method).nospecialize != 0
         info isa NoInlineCallInfo && info.kind === :rrule && isbitstype(mi.specTypes) || return false
     end
     return Core.Compiler.validate_sparams(mi.sparam_vals)
@@ -2155,7 +2155,7 @@ function enzyme_abstract_call_known(
 
 
             if widenconst(argtypes[3]) <: Base._InitialValue &&
-                    bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle} && ndims(bcty) >= 2 &&
+                    bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle} && ndims(bcty)::Int >= 2 &&
                     bc_or_array_or_number_ty(bcty, false) && has_array(bcty, false)
 
                 return infer_replacement(interp, Enzyme.Compiler.Interpreter.override_bc_foldl, arginfo, si, vtypes, sv, max_methods)

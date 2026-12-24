@@ -716,7 +716,7 @@ end
 function custom_rule_roots_cover_argument(f::LLVM.Function, i::Int)::Bool
     for attr in collect(f.parameter_attributes[i])
         isa(attr, LLVM.StringAttribute) && attr.kind == "enzymejl_rooted_typ" || continue
-        T = Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, attr.value)))
+        T = Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, (attr::LLVM.StringAttribute).value)))
         (T isa DataType && inline_roots_type(T) != 0) || return false
         world = enzyme_world()
         for ty in non_rooted_types(T)

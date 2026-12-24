@@ -40,7 +40,9 @@ function return_type(
                 Core.Compiler.is_inferred(result) ? Core.Compiler.widenconst(Core.Compiler.ignorelimited(result.result)) : Any
             end
         else
-            something(Core.Compiler.typeinf_type(interp, mi), Any)
+            # A dynamic call: other packages' methods can discard Julia's own inference, and with a
+            # static call the functions of the compiler that ask for a return type.
+            something(Base.inferencebarrier(Core.Compiler.typeinf_type)(interp, mi)::Union{Nothing, Type}, Any)
         end
 
         # A callee may already have changed even though the lookup of mi still holds.

@@ -137,6 +137,14 @@ function merge_paths(a::StoragePath, b::StoragePath)::StoragePath
     return StoragePath(a.fields[1:n], ANY_OFFSET, true, copy, own)
 end
 
+# `fields` followed by `offset`. Not `vcat`: SparseArrays' method for these arguments reaches
+# generic array code, which other packages' methods of `similar` discard together with its callers.
+function add_field(fields::Vector{Int}, offset::Int)::Vector{Int}
+    longer = copy(fields)
+    push!(longer, offset)
+    return longer
+end
+
 # The path `rel`, which is relative to the block and offset `base` points to, in the same
 # copy unless it names another.
 extend_path(base::StoragePath, rel::StoragePath)::StoragePath = with_via(extend_object_path(base, rel), rel.via)
@@ -149,7 +157,8 @@ function extend_object_path(base::StoragePath, rel::StoragePath)::StoragePath
         rel.deep && return StoragePath(base.fields, ANY_OFFSET, true, copy, own)
         return StoragePath(base.fields, add_offsets(base.offset, rel.offset), false, copy, own)
     end
-    fields = vcat(base.fields, add_offsets(base.offset, rel.fields[1]), rel.fields[2:end])
+    fields = add_field(base.fields, add_offsets(base.offset, rel.fields[1]))
+    append!(fields, @view(rel.fields[2:end]))
     return StoragePath(fields, rel.offset, rel.deep, copy, own)
 end
 
@@ -673,7 +682,7 @@ function storage_use(
                     end
                     ty = user.value_type
                     if isa(ty, LLVM.PointerType)
-                        loaded = at.deep ? at : StoragePath(at, vcat(at.fields, at.offset), 0, false)
+                        loaded = at.deep ? at : StoragePath(at, add_field(at.fields, at.offset), 0, false)
                         reach!(paths, todo, user, loaded)
                     elseif read_plan_is_aggregate(ty) && holds_pointer(ty)
                         reach!(paths, todo, user, at)
@@ -2565,7 +2574,7 @@ function runtime_copy_use!(
     args = call.arguments
     if nm == "jl_array_copy"
         # The copy of an array has a header like that of the array.
-        elements = path.deep ? path : StoragePath(path, vcat(path.fields, path.offset), 0, false)
+        elements = path.deep ? path : StoragePath(path, add_field(path.fields, path.offset), 0, false)
         copied = copied_block(summaries, call, elements)
         record_access!(use.reads, whole_block(elements), call)
         record_access!(use.loads, whole_block(elements), call)
@@ -2582,7 +2591,7 @@ function runtime_copy_use!(
     @static if VERSION < v"1.11-"
         # The addresses are integers, so the walk starts from the arrays.
         (cur == args[3] && cur != args[1]) || return false
-        path = path.deep ? path : StoragePath(path, vcat(path.fields, path.offset), ANY_OFFSET, false)
+        path = path.deep ? path : StoragePath(path, add_field(path.fields, path.offset), ANY_OFFSET, false)
     else
         # The memory of the source only keeps the elements alive.
         cur == args[4] || return cur == args[3] && cur != args[1]
@@ -3197,11 +3206,11 @@ function describe_constant_argument(arg::LLVM.Argument)::String
         end
     end
     if name === nothing || name === Symbol("")
-        return "a constant argument of type `" * string(typ) * "`"
+        return "a constant argument of type `" * string(typ)::String * "`"
     elseif name === Symbol("#self#")
-        return "the function itself, of type `" * string(typ) * "`"
+        return "the function itself, of type `" * string(typ)::String * "`"
     end
-    return "the constant argument `" * string(name) * "::" * string(typ) * "`"
+    return "the constant argument `" * string(name)::String * "::" * string(typ)::String * "`"
 end
 
 # The first line of the error for constant data used as temporary storage, by which

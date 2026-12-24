@@ -164,6 +164,10 @@ concat_operand(::Type{<:Adjoint{<:Any, P}}) where {P} = concat_operand(P)
 
 concat_operands(types) = all(concat_operand, types)
 
+# The types of a call's arguments after the function and its first two arguments. A range as the
+# index (`[4:end]`) would allocate an array of unknown type first.
+operands_after_two(sig) = Base.tail(Base.tail(Base.tail(fieldtypes(sig))))
+
 concat_replacement(f, sig) = nothing
 
 function concat_replacement(::typeof(Base.vcat), sig)
@@ -440,7 +444,7 @@ const DENSE_NUMERIC_CAT_METHOD = which(Base._cat, Tuple{Int, Vector{Float64}, Ve
 
 function concat_replacement(::typeof(Base.typed_hvcat), sig)
     sig <: Tuple{typeof(Base.typed_hvcat), Type, Tuple{Vararg{Int}}, AbstractVecOrMat, Vararg{AbstractVecOrMat}} || return nothing
-    concat_operands(fieldtypes(sig)[4:end]) || return nothing
+    concat_operands(operands_after_two(sig)) || return nothing
     return DENSE_TYPED_HVCAT_METHOD, override_typed_hvcat
 end
 
@@ -459,7 +463,7 @@ end
 function concat_replacement(::typeof(Base._cat_t), sig)
     if sig <: Tuple{typeof(Base._cat_t), Val{1}, Type, Vararg{Union{Number, AbstractVector}}}
         scalar = vector = false
-        for T in fieldtypes(sig)[4:end]
+        for T in operands_after_two(sig)
             if T <: Number
                 scalar = true
             else

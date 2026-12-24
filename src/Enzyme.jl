@@ -236,7 +236,9 @@ mutable struct EnzymeContext
     const_read_plan::Any
     # Zero-filled `Memory` shadows shared between a split `MemoryRef`'s `mem` and `ptr_or_offset`
     # PHIs/selects on Julia 1.11+ (see `src/errors.jl`).
-    fresh_memory_shadows::Dict{Any, Any}
+    # Its keys hold LLVM values, which are equal only when identical. An `IdDict` compares them without
+    # calling `isequal`, to which packages add methods.
+    fresh_memory_shadows::IdDict{Any, Any}
     # The `deps` of the activity results the compilation used, one vector per result; see
     # `Compiler.active_reg` and `Compiler.activity_deps`.
     activity_deps::Base.IdSet{Any}
@@ -265,7 +267,7 @@ mutable struct EnzymeContext
         0,
         0,
         nothing,
-        Dict{Any, Any}(),
+        IdDict{Any, Any}(),
         Base.IdSet{Any}(),
     )
 end
@@ -484,7 +486,7 @@ end
     if @generated
         width = -1
         deferred = Expr[]
-        for i in 1:N
+        for i in 1:(N::Int)
             if same_or_one_known(args[i])
                 width = same_or_one_helper(width, same_or_one_width(args[i]))
             else
