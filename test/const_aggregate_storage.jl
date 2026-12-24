@@ -380,3 +380,60 @@ cgs_beside(t, x) = cgs_pair(AggregatePair(t[1], x[1])) + cgs_pair(AggregatePair(
 @testset "Array passed on beside a differentiated number: $mode" for mode in CGS_MODES
     @test mode(cgs_beside, cgs_data()) ≈ cgs_difference(cgs_beside, CGS_X) rtol = 1.0e-6
 end
+
+# What a function with a custom rule returns has the shadow its rule gives it. Numbers stored
+# into it are lost only if they are read some other way.
+struct AggregateCache
+    a::Vector{Float64}
+    b::Vector{Float64}
+end
+cgs_buffer(c::AggregateCache) = c.a
+cgs_buffer_shadow(config, c) = Enzyme.EnzymeRules.width(config) == 1 ? zero(c.a) :
+    ntuple(i -> zero(c.a), Val(Enzyme.EnzymeRules.width(config)))
+function Enzyme.EnzymeRules.forward(
+        config::Enzyme.EnzymeRules.FwdConfig, ::Const{typeof(cgs_buffer)}, ::Type{<:Annotation},
+        c::Const{AggregateCache},
+    )
+    shadow = cgs_buffer_shadow(config, c.val)
+    Enzyme.EnzymeRules.needs_primal(config) || return shadow
+    return Enzyme.EnzymeRules.width(config) == 1 ? Duplicated(c.val.a, shadow) : BatchDuplicated(c.val.a, shadow)
+end
+function Enzyme.EnzymeRules.augmented_primal(
+        config::Enzyme.EnzymeRules.RevConfig, ::Const{typeof(cgs_buffer)}, ::Type{<:Annotation},
+        c::Const{AggregateCache},
+    )
+    primal = Enzyme.EnzymeRules.needs_primal(config) ? c.val.a : nothing
+    shadow = Enzyme.EnzymeRules.needs_shadow(config) ? cgs_buffer_shadow(config, c.val) : nothing
+    return Enzyme.EnzymeRules.AugmentedReturn(primal, shadow, nothing)
+end
+Enzyme.EnzymeRules.reverse(
+    ::Enzyme.EnzymeRules.RevConfig, ::Const{typeof(cgs_buffer)}, ::Type{<:Annotation}, tape,
+    ::Const{AggregateCache},
+) = (nothing,)
+
+cgs_rule_same(c, x) = (a = cgs_buffer(c); cgs_fill!(a, x); cgs_sum(a) + sum(c.b))
+function cgs_rule_loop(c, x)
+    s = zero(eltype(x))
+    for i in 1:2
+        a = cgs_buffer(c)
+        cgs_fill!(a, x)
+        s += i * cgs_sum(a)
+    end
+    return s
+end
+@noinline cgs_rule_step!(c, x) = (a = cgs_buffer(c); cgs_fill!(a, x); cgs_sum(a))
+cgs_rule_twice(c, x) = cgs_rule_step!(c, x) + 2 * cgs_rule_step!(c, x)
+cgs_rule_other(c, x) = (cgs_fill!(cgs_buffer(c), x); cgs_sum(c.a))
+@noinline cgs_rule_filled!(c, x) = (a = cgs_buffer(c); cgs_fill!(a, x); a)
+cgs_rule_helper(c, x) = (cgs_rule_filled!(c, x); cgs_sum(c.a))
+cgs_rule_before(c, x) = (cgs_fill!(c.a, x); cgs_sum(cgs_buffer(c)))
+
+@testset "Buffer from a function with a custom rule: $mode" for mode in CGS_MODES
+    # The sum of the squares of `3x`, once or once and twice.
+    for (f, times) in ((cgs_rule_same, 1), (cgs_rule_loop, 3), (cgs_rule_twice, 3))
+        @test mode(f, AggregateCache(ones(2), ones(2))) ≈ 18 * times * CGS_X
+    end
+    for f in (cgs_rule_other, cgs_rule_helper, cgs_rule_before)
+        @test_throws AggregateStorageError mode(f, AggregateCache(ones(2), ones(2)))
+    end
+end

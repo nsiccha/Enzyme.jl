@@ -40,6 +40,9 @@ The object itself gets such a shadow, too, where a function puts it into memory 
 data: a zero-filled one for that memory alone. `copy` then says which memory it was reached
 through (`beside_active`), and `own` is -1, as every block belongs to the object.
 
+What a function with a custom rule returns gets its shadow from that rule, not from the object.
+`copy` is `RULE_COPY` for all of these: whether two calls return the same shadow is up to the rule.
+
 A pointer to other memory that holds such a pointer has the path of the latter, and `via` has
 the offset where that memory holds it. With more offsets there is more memory on the way: an
 object in an object, or the elements of an array.
@@ -77,6 +80,9 @@ StoragePath(path::StoragePath, fields::Vector{Int}, offset::Int, deep::Bool) =
 
 # Not known which copy, so none is the same.
 const ANY_COPY = -1
+
+# The shadow that a custom rule gives what its function returns (`from_rule`).
+const RULE_COPY = typemax(Int)
 
 same_path(a::StoragePath, b::StoragePath)::Bool =
     a.deep == b.deep && a.offset == b.offset && a.fields == b.fields && a.copy == b.copy && a.own == b.own &&
@@ -292,6 +298,7 @@ end
 # The number of the copy that `inst` makes or, if `inst` calls a function that makes copy
 # `inner`, of that copy as the caller sees it. In a loop, `inst` makes several.
 function copy_tag(summaries::StorageSummaries, inst::LLVM.Instruction, inner::Int = 0)::Int
+    inner == RULE_COPY && return RULE_COPY
     (inner == ANY_COPY || in_loop(inst)) && return ANY_COPY
     return get!(summaries.copies, (inst, inner), length(summaries.copies) + 1)
 end
@@ -310,7 +317,8 @@ end
 # such stores of one: on Julia 1.10 `[a, b]` stores `a` in a branch for each way to find the
 # owner of the elements.
 function share_store_tag!(summaries::StorageSummaries, store::LLVM.StoreInst, known::StoragePath)::Nothing
-    (known.copy > 0 && !haskey(summaries.copies, (store, 0)) && !in_loop(store)) || return nothing
+    (known.copy > 0 && known.copy != RULE_COPY) || return nothing
+    (!haskey(summaries.copies, (store, 0)) && !in_loop(store)) || return nothing
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     for ((maker, _), tag) in summaries.copies
         tag == known.copy || continue
@@ -329,6 +337,12 @@ function path_in_caller(
     )::StoragePath
     (path.copy == 0 || path.copy in passed) && return path
     return StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, call, path.copy), path.own, path.via)
+end
+
+# `path`, where a pointer points that `call` hands back, with the shadow a custom rule gives it.
+function from_rule(call::LLVM.CallInst, path::StoragePath)::StoragePath
+    custom_rule_callee(call.called_operand) || return path
+    return StoragePath(path.fields, path.offset, path.deep, RULE_COPY, -1, path.via)
 end
 
 # `path`, a block of the object, in the copy of that block which `inst` makes.
@@ -758,8 +772,14 @@ function storage_use(
     end
     for (at, store) in placed_pointers
         haskey(paths, store.operands[1]) && continue
-        # Without activity, only what the function gets may be active, not an array it makes.
-        gutils === nothing && !isa(memory_root(store.operands[1], paths)[1], LLVM.Argument) && continue
+        if gutils === nothing
+            # Without activity, only what the function gets may be active, not an array it makes.
+            isa(memory_root(store.operands[1], paths)[1], LLVM.Argument) || continue
+            # Nor does it count to put that into an object the function makes, such as a view: the
+            # derivative of this function checks that, with activity.
+            into, _ = constant_field_pointer(store.operands[2])
+            (is_fresh_object(into) || is_stack_slot(into)) && continue
+        end
         # What is read through the new pointer is not the object's, but its derivative is as lost.
         record_access!(use.stores, at.deep ? at : StoragePath(at, vcat(at.fields, at.offset), ANY_OFFSET, true), store)
     end
@@ -2193,18 +2213,20 @@ function apply_callee_use!(
         record_access!(use.loads, extend_path(base, path_in_caller(summaries, call, rel, passed)), call)
     end
     if inner.returned !== nothing && isa(call.value_type, LLVM.PointerType)
-        reach!(paths, todo, call, extend_path(base, path_in_caller(summaries, call, inner.returned, passed)))
+        back = extend_path(base, path_in_caller(summaries, call, inner.returned, passed))
+        reach!(paths, todo, call, from_rule(call, back))
     end
     changed = false
     for (at, rel) in inner.returned_held
+        back = from_rule(call, extend_path(base, path_in_caller(summaries, call, rel, passed)))
         if isa(call.value_type, LLVM.PointerType)
-            changed |= hold!(slots, call, at, extend_path(base, path_in_caller(summaries, call, rel, passed)))
+            changed |= hold!(slots, call, at, back)
         else
-            record_lost!(use, below(extend_path(base, path_in_caller(summaries, call, rel, passed))), call)
+            record_lost!(use, below(back), call)
         end
     end
     for (position, at, rel, _) in inner.outputs
-        put = extend_path(base, path_in_caller(summaries, call, rel, passed))
+        put = from_rule(call, extend_path(base, path_in_caller(summaries, call, rel, passed)))
         changed |= put_pointer!(use, slots, paths, call, call.arguments[position], at, put, fn, gutils, summaries, summary)
     end
     return changed
@@ -2889,7 +2911,7 @@ function stores_seen_by_caller(
     seen = Tuple{StoragePath, LLVM.Instruction}[]
     through_copy = nothing
     for (written, store) in stores
-        written.copy == 0 ? push!(seen, (written, store)) : (through_copy = store)
+        written.copy in (0, RULE_COPY) ? push!(seen, (written, store)) : (through_copy = store)
     end
     through_copy === nothing && return seen
     known = length(seen)
@@ -2899,14 +2921,14 @@ function stores_seen_by_caller(
             called, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
         )
         for (rel, _) in (inner === nothing ? () : inner.stores)
-            rel.copy == 0 && continue
+            rel.copy in (0, RULE_COPY) && continue
             at = extend_path(StoragePath(Int[], offset, false), path_in_caller(summaries, call, rel, Int[]))
             push!(seen, (at, through_copy))
         end
     end
     length(seen) == known || return seen
     for (written, store) in stores
-        written.copy == 0 || push!(seen, (StoragePath(written.fields, written.offset, written.deep, ANY_COPY, written.own), store))
+        written.copy in (0, RULE_COPY) || push!(seen, (StoragePath(written.fields, written.offset, written.deep, ANY_COPY, written.own), store))
     end
     return seen
 end

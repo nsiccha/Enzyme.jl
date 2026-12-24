@@ -31,8 +31,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   instead, still gets its derivative. For a write through `vec`, `reshape`, a view, or an array
   that a function returns, it comes before the call that writes, whether or not that call
   takes the path. Pass such an argument as
-  `Duplicated(x, make_zero(x))`. Check for `constant_aggregate_storage` with
-  `Enzyme.has_dogfood_repair`.
+  `Duplicated(x, make_zero(x))`. An array that a function with a custom rule returns has the
+  shadow its rule gives it, so it still works as such storage if it is read the same way.
+  Check for `constant_aggregate_storage` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer copies a `Const` array on every call when a dotted expression reads it
   through `view`, `vec` or `reshape` from a tuple or an object, such as
   `vec(out) .= vec(W) .* a`: a constant matrix of 1,024 numbers cost 8 kB per gradient. Where
