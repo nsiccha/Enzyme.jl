@@ -348,8 +348,13 @@ end
 # `path`, a block of the object, in the copy of that block which `inst` makes.
 function copied_block(summaries::StorageSummaries, inst::LLVM.Instruction, path::StoragePath)::StoragePath
     copy = copy_tag(summaries, inst)
-    # A function that calls itself with its copy makes another one of the same number.
-    copy == path.copy && (copy = ANY_COPY)
+    if path.copy == RULE_COPY
+        # Its shadow refers to the same arrays as the one the rule gave.
+        copy = RULE_COPY
+    elseif copy == path.copy
+        # A function that calls itself with its copy makes another one of the same number.
+        copy = ANY_COPY
+    end
     return StoragePath(path.fields, path.offset, path.deep, copy, path.deep ? 0 : length(path.fields))
 end
 

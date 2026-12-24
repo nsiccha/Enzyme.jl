@@ -423,17 +423,22 @@ function cgs_rule_loop(c, x)
 end
 @noinline cgs_rule_step!(c, x) = (a = cgs_buffer(c); cgs_fill!(a, x); cgs_sum(a))
 cgs_rule_twice(c, x) = cgs_rule_step!(c, x) + 2 * cgs_rule_step!(c, x)
+# The assignment copies its source if that may be the destination.
+cgs_rule_assigned(c, x) = (y = zero(x); a = cgs_buffer(c); cgs_fill!(a, x); y .= a; sum(abs2, y))
 cgs_rule_other(c, x) = (cgs_fill!(cgs_buffer(c), x); cgs_sum(c.a))
+cgs_rule_other_assigned(c, x) = (y = zero(x); cgs_fill!(cgs_buffer(c), x); y .= c.a; sum(abs2, y))
 @noinline cgs_rule_filled!(c, x) = (a = cgs_buffer(c); cgs_fill!(a, x); a)
 cgs_rule_helper(c, x) = (cgs_rule_filled!(c, x); cgs_sum(c.a))
 cgs_rule_before(c, x) = (cgs_fill!(c.a, x); cgs_sum(cgs_buffer(c)))
 
 @testset "Buffer from a function with a custom rule: $mode" for mode in CGS_MODES
     # The sum of the squares of `3x`, once or once and twice.
-    for (f, times) in ((cgs_rule_same, 1), (cgs_rule_loop, 3), (cgs_rule_twice, 3))
+    for (f, times) in (
+            (cgs_rule_same, 1), (cgs_rule_assigned, 1), (cgs_rule_loop, 3), (cgs_rule_twice, 3),
+        )
         @test mode(f, AggregateCache(ones(2), ones(2))) ≈ 18 * times * CGS_X
     end
-    for f in (cgs_rule_other, cgs_rule_helper, cgs_rule_before)
+    for f in (cgs_rule_other, cgs_rule_other_assigned, cgs_rule_helper, cgs_rule_before)
         @test_throws AggregateStorageError mode(f, AggregateCache(ones(2), ones(2)))
     end
 end
