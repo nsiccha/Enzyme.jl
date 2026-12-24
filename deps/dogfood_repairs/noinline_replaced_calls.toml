@@ -1,0 +1,2 @@
+summary = "A call that Enzyme infers as one of its own functions, such as Base.materialize or vcat, differentiates when Julia does not inline it, for example under @noinline at the call, instead of raising Argument type mismatch in Expr(:invoke) on Julia 1.13"
+tests = ["test/replaced_calls.jl"]
