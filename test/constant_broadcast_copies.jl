@@ -304,6 +304,15 @@ end
 cbc_column_addressed!(out, W, a) = cbc_column_through!(cbc_addressed(a)[1], out, W, a)
 @noinline cbc_boxed(xs) = (copyto!(similar(xs), xs), 1)
 cbc_column_boxed!(out, W, a) = (W[1] = cbc_boxed([a])[1][1][1]; out .= W .* a[1]; nothing)
+# Here a function that is only known when the program runs puts it there.
+cbc_append!(c, a) = (append!(c, 2 .* a); nothing)
+const CBC_APPEND = Ref{Any}(cbc_append!)
+@noinline cbc_grown(a) = (c = Float64[]; CBC_APPEND[](c, a); (c, length(a)))
+cbc_column_grown!(out, W, a) = cbc_column_through!(cbc_grown(a)[1], out, W, a)
+cbc_put!(xs, a) = (push!(xs, 2 .* a); nothing)
+const CBC_PUT = Ref{Any}(cbc_put!)
+@noinline cbc_listed(a) = (xs = Vector{Float64}[]; CBC_PUT[](xs, a); (copyto!(similar(xs), xs), length(a)))
+cbc_column_listed!(out, W, a) = (W[1] = cbc_listed(a)[1][1][1]; out .= W .* a[1]; nothing)
 @noinline cbc_pair(a) = (2 .* a, 3 .* a)
 cbc_column_paired!(out, W, a) = cbc_column_through!(cbc_pair(a)[1], out, W, a)
 # The number is active, and a function that only reads the array gets it first.
@@ -320,6 +329,7 @@ const CBC_COLUMN_SCRATCH = (
     cbc_column_plain!, cbc_column_reshaped!, cbc_column_looped!, cbc_column_copied!, cbc_column_held!,
     cbc_column_computed!, cbc_column_viewed!, cbc_column_chosen!, cbc_column_ruled!, cbc_column_paired!,
     cbc_column_checked!, cbc_column_shifted!, cbc_column_handed!, cbc_column_addressed!, cbc_column_boxed!,
+    cbc_column_grown!, cbc_column_listed!,
 )
 # The caller, or the next call with the same tuple, reads what a call wrote through `vec`.
 cbc_after(f!::F, x, W, a, out) where {F} = (cbc_fill!(a, x); cbc_unpack!(f!, (out, W, a)); sum(abs2, W))

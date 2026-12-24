@@ -3338,13 +3338,10 @@ function call_storage_use!(
         summaries.met_header[] = true
     end
     if summaries.origins !== nothing && !direct && public_runtime_name(nm) in REFERENCE_COPIES &&
-            (cur == user.arguments[1] || cur == user.arguments[2])
+            (cur == user.arguments[1] || cur == user.arguments[2]) &&
+            may_be_active(gutils, user.arguments[3], summaries)
         # References to arrays that may hold active data go into the object.
-        source = user.arguments[3]
-        if gutils === nothing ? leads_to_active(source, paths, summaries, summaries.origins) :
-                may_be_active(gutils, source, summaries)
-            record_access!(use.stores, whole_block(path), user)
-        end
+        record_access!(use.stores, whole_block(path), user)
     end
     runtime_copy_use!(
         use, slots, paths, todo, user, cur, path, public_runtime_name(nm), user.parent.parent, summaries, summary,
@@ -3369,8 +3366,14 @@ function call_storage_use!(
     end
     blas = isa(called, LLVM.Function) ? blas_operands(user, called, positions) : nothing
     if blas === nothing
-        # Code without a body may read what the pointer reaches.
-        record_access!(use.reads, below(path), user)
+        # Code without a body may read what the pointer reaches. For where numbers come from, it
+        # counts that such code, a dynamic call for example, may write there, too.
+        if summaries.origins === nothing || direct || is_inactive_call(user) || is_nonwriting_runtime_call(user) ||
+                public_runtime_name(nm) in REFERENCE_COPIES
+            record_access!(use.reads, below(path), user)
+        else
+            record_lost!(use, below(path), user)
+        end
         return nothing
     end
     # A BLAS routine reads its inputs. It computes an output from its other
