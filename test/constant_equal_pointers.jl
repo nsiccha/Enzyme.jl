@@ -702,3 +702,51 @@ end
     )
     @test occursin("phi ptr [ %x, %left ], [ %x, %right ], [ %c, %other ]", after) && !relied
 end
+
+@testset "What a function stores into a Const argument" begin
+    # A read of `%w` on one side: Enzyme refuses to differentiate this, since that read can see the
+    # stored value. Taken from `%x`, nothing would say so, and equal arrays would lose a derivative.
+    ir = """
+    define double @f(double* %x, double* %w, double %v) {
+    top:
+      %same = icmp eq double* %x, %w
+      br i1 %same, label %done, label %other
+    other:
+      br label %done
+    done:
+      %p = phi double* [ %w, %top ], [ %x, %other ]
+      %y = load double, double* %p
+      ret double %y
+    }
+    """
+    into(target) = replace(ir, "top:\n" => "top:\n  store double %v, double* $target\n")
+    for disjoint in (false, true)
+        after, relied, fitted = cep_rewrite(into("%w"), 2, disjoint)
+        @test occursin("phi ptr [ %w, %top ], [ %x, %other ]", after) && !relied && !fitted
+        after, relied, fitted = cep_rewrite(into("%x"), 2, disjoint)
+        @test occursin("phi ptr [ %x, %top ], [ %x, %other ]", after) && !relied && fitted
+    end
+    # A copy of `%w` is not `%w`.
+    ir = "declare double* @ijl_array_copy(double*)\n" *
+        replace(ir, "top:\n" => "top:\n  %c = call double* @ijl_array_copy(double* %w)\n  store double %v, double* %c\n")
+    after, relied, fitted = cep_rewrite(ir, 2, false)
+    @test occursin("phi ptr [ %x, %top ], [ %x, %other ]", after) && !relied && fitted
+end
+
+@testset "A merge of two constant pointers stays as it is" begin
+    ir = """
+    define double @f(double* %v, double* %w) {
+    top:
+      %same = icmp eq double* %v, %w
+      br i1 %same, label %done, label %other
+    other:
+      br label %done
+    done:
+      %p = phi double* [ %v, %top ], [ %w, %other ]
+      %y = load double, double* %p
+      ret double %y
+    }
+    """
+    after, relied, fitted = cep_rewrite(ir, (1, 2), true)
+    @test occursin("phi ptr [ %v, %top ], [ %w, %other ]", after) && !relied && !fitted
+end

@@ -1647,17 +1647,18 @@ end
 # If `a` is constant data, no derivative goes through that side now, so none is lost. If only `b`
 # is, a call that passes one array as both `Const` and `Duplicated` would lose one: there the two
 # are equal, and `autodiff` supports that. So that is only done if no such call runs this
-# derivative (`disjoint`).
+# derivative (`disjoint`). If both are, the side is constant data either way and stays as it is.
 function take_equal_pointer!(
         builder::LLVM.IRBuilder, sides::EqualSides, merge::LLVM.Instruction, positions::Vector{Int},
         @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value),
         at::LLVM.Instruction
     )::Bool
-    constant = nothing
-    if !constant_field_derived(sides.cf, a)
+    constant = constant_field_derived(sides.cf, b) ? b : nothing
+    if constant_field_derived(sides.cf, a)
+        constant === nothing || return false
+    else
+        constant === nothing && return false
         sides.disjoint && !((merge, first(positions)) in sides.refused) || return false
-        constant_field_derived(sides.cf, b) || return false
-        constant = b
     end
     push!(sides.taken, EqualSide(merge, positions, v, constant))
     set_operands!(merge, positions, recompute_pointer!(builder, sides.made, v, a, b, at))
@@ -1772,12 +1773,43 @@ function restore_equal_pointers!(mod::LLVM.Module, cf::ConstantFields)::Nothing
         settle_stored_data!(cf, fields, copies)
         refuse_equal_sides!(sides) || break
     end
+    isempty(sides.taken) && return nothing
+    if writes_const_data!(cf)
+        put_back_equal_sides!(sides)
+        return nothing
+    end
+    fitted = Set{LLVM.Function}()
     for side in sides.taken
-        # Which side it takes depends on what the caller holds constant.
-        withdraw_shared_callers!(LLVM.parent(side.merge.parent), "its code depends on which data of its caller is constant")
         side.constant === nothing || record_const_origin_reliance!(mod)
+        f = LLVM.parent(side.merge.parent)
+        f in fitted && continue
+        push!(fitted, f)
+        # Which side it takes depends on what the caller holds constant.
+        withdraw_shared_callers!(f, "its code depends on which data of its caller is constant")
     end
     return nothing
+end
+
+# Whether the program stores data that can carry a derivative where a `Const` argument leads to. If
+# it reads what it stored, `mark_constant_storage!` asks for an error, and only finds the read if no
+# side has been taken from another pointer than that argument. Forgets the constant copies in `cf`:
+# what is stored into a copy is not stored into the argument.
+function writes_const_data!(cf::ConstantFields)::Bool
+    empty!(cf.constant_copies)
+    for f in cf.reachable, bb in f.blocks, inst in bb.instructions
+        if isa(inst, LLVM.StoreInst)
+            val, at = inst.operands[1], inst.operands[2]
+            holds_float(val.value_type) && may_be_active(nothing, val) || continue
+        elseif isa(inst, LLVM.CallInst) && isa(inst.called_operand, LLVM.Function)
+            nm = LLVM.name(inst.called_operand)
+            startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.") || continue
+            at = inst.operands[1]
+        else
+            continue
+        end
+        !in_unreachable(cf, inst) && constant_field_derived(cf, at) && return true
+    end
+    return false
 end
 
 # A merge with a side taken from constant data has to be one the proof accepts as such, whatever
@@ -1792,6 +1824,12 @@ function refuse_equal_sides!(sides::EqualSides)::Bool
         push!(sides.refused, (side.merge, first(side.positions)))
     end
     length(sides.refused) == known && return false
+    put_back_equal_sides!(sides)
+    return true
+end
+
+# Put every side back as it was, and erase what was made for them.
+function put_back_equal_sides!(sides::EqualSides)::Nothing
     while !isempty(sides.taken)
         side = pop!(sides.taken)
         set_operands!(side.merge, side.positions, side.before)
@@ -1800,7 +1838,7 @@ function refuse_equal_sides!(sides::EqualSides)::Bool
         inst = pop!(sides.made)
         isempty(inst.uses) && LLVM.erase!(inst)
     end
-    return true
+    return nothing
 end
 
 # Whether every use of `val`, a pointer read from a constant field (or derived
