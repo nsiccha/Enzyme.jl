@@ -824,7 +824,10 @@ starts_with_path(path::Vector{Cuint}, prefix::Vector{Cuint}) =
     tape_sources(val; into = false, depth = 0, across = true, path = [])::Union{Nothing, Vector{LLVM.CallInst}}
 
 The allocations of the Reverse caches of Julia references that `val` may be, or with `into` may
-point into: casts, phis and selects are looked through, with `into` address computations too.
+point into: casts, phis, selects and freezes are looked through, with `into` address computations
+too. A `freeze` changes only an undefined value, which is no cache. LLVM may freeze a whole tape to
+test one member of it, such as a condition that loop unswitching takes out of a loop, and then
+reads every cache from the frozen tape.
 A value loaded from a slot of such a cache may be any value stored into that cache. That is how
 a derivative releases the cache of an inner loop, which it makes on each iteration of the outer
 loop and keeps in a cache of the outer loop (`tape_contents`). A member of a tape may be what
@@ -857,6 +860,8 @@ function tape_sources(
             end
         elseif v isa LLVM.SelectInst
             push!(todo, (LLVM.operands(v)[2], path), (LLVM.operands(v)[3], path))
+        elseif v isa LLVM.FreezeInst
+            push!(todo, (LLVM.operands(v)[1], path))
         elseif v isa LLVM.ExtractValueInst || v isa LLVM.InsertValueInst || !isempty(path) && v isa LLVM.ConstantAggregate
             member = value_member(v, path)
             # Part of the member is what an `insertvalue` changed.
@@ -915,7 +920,7 @@ end
 
 Whether `check` accepts each use of `tape`, the allocation of a Reverse cache, and of each
 value the derivative may reach the cache as (`tape_use`). Those values are followed here:
-casts, address computations, phis and selects of it; an aggregate that holds it, and the
+casts, address computations, phis, selects and freezes of it; an aggregate that holds it, and the
 member taken out of one (`extractvalue`); the value of each call of a function that returns it
 (`tape_callers`), also through memory of the caller (`frame_loads`), and the argument of a
 function of the module that a call gives it. Only the
@@ -936,7 +941,8 @@ function tape_uses(check, tape::LLVM.Value; across::Bool = true, path::Vector{Cu
         val, path, whole = item
         for u in LLVM.uses(val)
             user = LLVM.user(u)
-            if user isa LLVM.PHIInst || user isa LLVM.SelectInst && LLVM.operands(user)[1] != val
+            if user isa LLVM.PHIInst || user isa LLVM.FreezeInst ||
+                    user isa LLVM.SelectInst && LLVM.operands(user)[1] != val
                 push!(todo, (user, path, whole))
             elseif isempty(path) && (user isa LLVM.BitCastInst || user isa LLVM.AddrSpaceCastInst)
                 push!(todo, (user, path, whole))
@@ -1079,7 +1085,7 @@ function tape_offset(dl::LLVM.DataLayout, @nospecialize(ptr::LLVM.Value), tape::
             # `tape` itself, if it is that cache: no pointer into a cache is passed, returned or
             # stored (`tape_uses`).
             offsets[v] = (0, 0)
-        elseif v isa LLVM.BitCastInst || v isa LLVM.AddrSpaceCastInst
+        elseif v isa LLVM.BitCastInst || v isa LLVM.AddrSpaceCastInst || v isa LLVM.FreezeInst
             push!(from, LLVM.operands(v)[1])
         elseif v isa LLVM.GetElementPtrInst
             step = gep_offset(dl, v)
@@ -1260,7 +1266,7 @@ function maybe_null_tape(@nospecialize(val::LLVM.Value))
         v = pop!(todo)
         v in seen && continue
         push!(seen, v)
-        if v isa LLVM.BitCastInst || v isa LLVM.AddrSpaceCastInst
+        if v isa LLVM.BitCastInst || v isa LLVM.AddrSpaceCastInst || v isa LLVM.FreezeInst
             push!(todo, LLVM.operands(v)[1])
         elseif v isa LLVM.PHIInst
             for (incoming, _) in LLVM.incoming(v)
@@ -1318,7 +1324,7 @@ function erase_unused_tape_lookup!(@nospecialize(val::LLVM.Value))
         if v isa LLVM.LoadInst
             v.volatile && continue
         elseif !(
-                v isa LLVM.BitCastInst || v isa LLVM.AddrSpaceCastInst ||
+                v isa LLVM.BitCastInst || v isa LLVM.AddrSpaceCastInst || v isa LLVM.FreezeInst ||
                     v isa LLVM.GetElementPtrInst || v isa LLVM.PHIInst || v isa LLVM.SelectInst
             )
             continue
@@ -1371,14 +1377,16 @@ value_indices(val::Union{LLVM.ExtractValueInst, LLVM.InsertValueInst}) =
 
 The member at index path `path` of `val`, as the value it is taken from and the index path
 there: through each `insertvalue` that built `val`, each `extractvalue` that took it from a
-larger aggregate and each constant aggregate. A member with no value of its own (part of what
-an `insertvalue` changed) stays a member of that `insertvalue`.
+larger aggregate, each `freeze` and each constant aggregate. A member with no value of its own
+(part of what an `insertvalue` changed) stays a member of that `insertvalue`.
 """
 function value_member(@nospecialize(val::LLVM.Value), path::Vector{Cuint})
     path = copy(path)
     while true
         if val isa LLVM.ExtractValueInst
             path = vcat(value_indices(val), path)
+            val = LLVM.operands(val)[1]
+        elseif val isa LLVM.FreezeInst
             val = LLVM.operands(val)[1]
         elseif val isa LLVM.InsertValueInst && !isempty(path)
             indices = value_indices(val)
@@ -1638,15 +1646,21 @@ function release_unread_tape_members!(mod::LLVM.Module)
                 T isa LLVM.StructType || continue
                 paths = Vector{Cuint}[]
                 tracked_paths!(paths, T, Cuint[]) || continue
-                # The members the function reads: all that it does with its tape.
+                # The members the function reads, also from a frozen copy: all that it does with
+                # its tape.
                 read = Vector{Cuint}[]
-                for u in LLVM.uses(arg)
-                    user = LLVM.user(u)
-                    if !(user isa LLVM.ExtractValueInst)
-                        empty!(paths)
-                        break
+                todo = LLVM.Value[arg]
+                while !isempty(todo)
+                    for u in LLVM.uses(pop!(todo))
+                        user = LLVM.user(u)
+                        if user isa LLVM.ExtractValueInst
+                            push!(read, value_indices(user))
+                        elseif user isa LLVM.FreezeInst
+                            push!(todo, user)
+                        else
+                            empty!(paths)
+                        end
                     end
-                    push!(read, value_indices(user))
                 end
                 isempty(paths) || releases_member_of(f, arg, free) || continue
                 for path in paths
