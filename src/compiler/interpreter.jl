@@ -1367,10 +1367,16 @@ end
         if broadcast_can_skip_unalias(dest, bc)
             return broadcast_copyto_loop!(dest, bc, Val(false))
         end
-        # A call here would pass the array references of `bc` in a box on the stack, which
-        # Enzyme moves to the heap where the caller is not inlined, as with forced bounds
-        # checks. On Julia 1.10 it made Reverse allocate on every iteration of an outer loop.
-        return @inline broadcast_copyto_fresh!(dest, bc)
+        # A call passes the array references of `bc` in a box on the stack, which Enzyme moves
+        # to the heap where the caller is not inlined. Forced bounds checks make a dotted
+        # expression too large to inline even without this code, so it is part of it there.
+        # With default ones it would be what makes a small helper too large. On Julia 1.10 a
+        # call made Reverse allocate on every iteration of an outer loop.
+        @static if VERSION < v"1.11-" || Base.JLOptions().check_bounds == 1
+            return @inline broadcast_copyto_fresh!(dest, bc)
+        else
+            return @noinline broadcast_copyto_fresh!(dest, bc)
+        end
     end
     # Let Base preprocess other broadcast arguments, including custom array types.
     @static if VERSION >= v"1.11-"

@@ -80,6 +80,30 @@ cbc_matrix(n) = reshape(cos.(1.0:n), n, 1)
     end
 end
 
+# A small function that gets the arrays in a tuple or a struct. It has to stay small enough for
+# Julia to inline it, or its caller makes the tuple on the heap. Julia 1.10 and forced bounds
+# checks make it too large.
+cbc_step!(t) = (t[1] .= t[2] .* t[3][1]; nothing)
+cbc_step_tuple!(out, W, a) = (cbc_step!((out, W, a)); nothing)
+struct CBCHolder{O, M, A}
+    out::O
+    W::M
+    a::A
+end
+cbc_step!(h::CBCHolder) = (h.out .= h.W .* h.a[1]; nothing)
+cbc_step_struct!(out, W, a) = (cbc_step!(CBCHolder(out, W, a)); nothing)
+
+@testset "Const matrix in a small function: $f! $loss" for f! in (cbc_step_tuple!, cbc_step_struct!), loss in (cbc_apart, cbc_tuple)
+    n = 6
+    x, W, a, out = sin.(1.0:n), cbc_matrix(n), zeros(n), zeros(n, 1)
+    dx, da, dout = zero(x), zero(a), zero(out)
+    bytes = cbc_bytes(dx, da, dout, loss, f!, x, W, a, out)
+    @test dx ≈ cbc_differences(loss, f!, x, W) rtol = 1.0e-6
+    if VERSION >= v"1.11-" && Base.JLOptions().check_bounds != 1
+        @test bytes == 0
+    end
+end
+
 # Several constant matrices in one expression, and an array whose elements are arrays, of
 # which Base's copy holds the same elements. Each costs what the element loop over the same
 # arguments costs: Julia 1.10 allocates the tuple of matrices itself for the call.
