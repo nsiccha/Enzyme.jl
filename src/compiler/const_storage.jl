@@ -222,8 +222,8 @@ are what calls store that get no active operand but the object itself, and `fed_
 where to where numbers move that only go back into the same block (`only_fed_back`): a call that
 moves numbers within the object hands them on, too. The last entry of `handed` are the places
 whose numbers moved to where the call stores (`moved_into`). `reread` are the places that
-the function or one it calls stores into and reads afterwards, and `called_reread` has them for
-each call: a number that such a call moves there is read before the call returns.
+the function or one it calls moves a number to and reads afterwards, and `called_reread` has them
+for each call.
 """
 struct StorageUse
     stores::StorageAccesses
@@ -240,7 +240,7 @@ struct StorageUse
     handed_reads::Dict{LLVM.CallInst, Vector{StoragePath}}
     fed_back::Vector{Tuple{StoragePath, StoragePath}}
     reread::Vector{StoragePath}
-    called_reread::Dict{LLVM.CallInst, Vector{StoragePath}}
+    called_reread::Vector{Tuple{LLVM.CallInst, StoragePath}}
 end
 
 StorageUse(direct::Bool = false) = StorageUse(
@@ -250,7 +250,7 @@ StorageUse(direct::Bool = false) = StorageUse(
     Tuple{LLVM.Instruction, Int, Bool}[], Dict{LLVM.Instruction, Bool}(),
     Tuple{LLVM.CallInst, Vector{Int}, StoragePath, Vector{StoragePath}}[],
     Dict{LLVM.CallInst, Vector{StoragePath}}(), Tuple{StoragePath, StoragePath}[],
-    StoragePath[], Dict{LLVM.CallInst, Vector{StoragePath}}(),
+    StoragePath[], Tuple{LLVM.CallInst, StoragePath}[],
 )
 
 # What a walk does with a call of a function with a custom rule (`StorageSummaries`): the same as
@@ -851,20 +851,22 @@ function storage_use(
         end
     end
     if summaries.direct
+        moving = Tuple{StoragePath, LLVM.StoreInst}[]
         for load in unique(data_loads)
             at = paths[load.operands[1]]
-            into = StoragePath[]
+            into = Tuple{StoragePath, LLVM.StoreInst}[]
             if only_fed_back(load, at, paths, dead, Set{LLVM.Value}(), into)
-                for to in into
+                for (to, _) in into
                     record_move!(use.fed_back, at, to)
                 end
+                append!(moving, into)
                 continue
             end
             record_access!(use.reads, at, load)
             record_access!(use.loads, at, load)
         end
         find_misuse!(use, summary && fn in summaries.recursive, summaries)
-        (summary && !summaries.copies_only) && add_reread!(use, fn in summaries.recursive, summaries)
+        (summary && !summaries.copies_only) && add_reread!(use, moving, fn in summaries.recursive, summaries)
         summaries.copies_only && add_writers!(use, paths, slots, summaries)
     end
     return StorageUse(
@@ -885,8 +887,9 @@ function add_handed!(use::StorageUse, summaries::StorageSummaries)::Nothing
             (call, copies, at, moved) = todo[i]
             reads_stored(use, call, copies, moved, after) || continue
             record_access!(use.stores, at, call)
-            for read_at in get(use.called_reread, call, ())
-                isempty(use.misused) && may_miss(summaries, at, read_at) && push!(use.misused, (call, call))
+            for (other, read_at) in use.called_reread
+                (other == call && isempty(use.misused)) || continue
+                may_miss(summaries, at, read_at) && push!(use.misused, (call, call))
             end
             deleteat!(todo, i)
             again = true
@@ -913,16 +916,20 @@ function reads_stored(
     return false
 end
 
-# Fill `use.reread`. With `any_order` nothing is known of the order.
-function add_reread!(use::StorageUse, any_order::Bool, summaries::StorageSummaries)::Nothing
+# Fill `use.reread`. `moving` are the stores that move a number within a block, each with the
+# place it goes to. With `any_order` nothing is known of the order.
+function add_reread!(
+        use::StorageUse, moving::Vector{Tuple{StoragePath, LLVM.StoreInst}}, any_order::Bool, summaries::StorageSummaries,
+    )::Nothing
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
-    for (written, store) in use.stores
-        reread_later(use, written, store, any_order, summaries, after) && add_place!(use.reread, written)
+    for (at, store) in moving
+        reread_later(use, at, store, any_order, summaries, after) && add_place!(use.reread, at)
     end
-    for (call, _, at, _) in use.handed
+    for (call, _, at, moved) in use.handed
+        isempty(moved) && continue
         reread_later(use, at, call, any_order, summaries, after) && add_place!(use.reread, at)
     end
-    for places in values(use.called_reread), at in places
+    for (_, at) in use.called_reread
         add_place!(use.reread, at)
     end
     return nothing
@@ -930,7 +937,7 @@ end
 
 # Whether what `store` leaves at `written` may be read afterwards, but not by `store` itself.
 function reread_later(
-        use::StorageUse, written::StoragePath, store::LLVM.Instruction, any_order::Bool,
+        use::StorageUse, written::StoragePath, @nospecialize(store::LLVM.Instruction), any_order::Bool,
         summaries::StorageSummaries, after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}},
     )::Bool
     for (accesses, at_any_time) in ((use.lost, true), (use.reads, any_order)), (read_at, read) in accesses
@@ -953,7 +960,9 @@ function forget_handed!(use::StorageUse, call::LLVM.CallInst)::Nothing
         use.handed[i][1] == call && deleteat!(use.handed, i)
     end
     delete!(use.handed_reads, call)
-    delete!(use.called_reread, call)
+    for i in reverse(eachindex(use.called_reread))
+        use.called_reread[i][1] == call && deleteat!(use.called_reread, i)
+    end
     return nothing
 end
 
@@ -968,10 +977,11 @@ const FloatStep = Union{
 # block it came from, as in `a[i] += x`. Unless something else reads that block, no such
 # value leaves the object, and neither does a derivative. A comparison has no derivative.
 # If `at` only says roughly where the data is, a read of what goes back is recorded there too.
-# `stored` gets the places it goes to.
+# `stored` gets the stores that put it back, each with the place it goes to.
 function only_fed_back(
         @nospecialize(val::LLVM.Value), at::StoragePath, paths::Dict{LLVM.Value, StoragePath},
-        dead::Set{LLVM.BasicBlock}, seen::Set{LLVM.Value}, stored::Vector{StoragePath},
+        dead::Set{LLVM.BasicBlock}, seen::Set{LLVM.Value},
+        stored::Vector{Tuple{StoragePath, LLVM.StoreInst}},
     )::Bool
     val in seen && return true
     push!(seen, val)
@@ -982,7 +992,7 @@ function only_fed_back(
         if isa(user, LLVM.StoreInst)
             into = get(paths, user.operands[2], nothing)
             (into !== nothing && same_path(whole_block(into), whole_block(at))) || return false
-            push!(stored, into)
+            push!(stored, (into, user))
         elseif isa(user, FloatStep) || is_float_intrinsic(user)
             only_fed_back(user, at, paths, dead, seen, stored) || return false
         else
@@ -2298,7 +2308,7 @@ function body_call_use!(
     for (i, path) in (summaries.direct ? () : direct)
         path.copy != 0 && may_be_active(gutils, call.arguments[i]) && push!(handed, path.copy)
     end
-    isempty(use.handed) || forget_handed!(use, call)
+    forget_handed!(use, call)
     # In a summary, the caller knows whether what it hands over holds a derivative.
     summary && !isempty(handed) && (active = true)
     if active && gutils !== nothing && !isempty(held)
@@ -2389,7 +2399,7 @@ only_results(use::StorageUse)::StorageUse = StorageUse(
     Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, Int, Bool}[],
     Dict{LLVM.Instruction, Bool}(), Tuple{LLVM.CallInst, Vector{Int}, StoragePath, Vector{StoragePath}}[],
     Dict{LLVM.CallInst, Vector{StoragePath}}(), Tuple{StoragePath, StoragePath}[],
-    StoragePath[], Dict{LLVM.CallInst, Vector{StoragePath}}(),
+    StoragePath[], Tuple{LLVM.CallInst, StoragePath}[],
 )
 
 # Whether parameter `i` of `fn` is the second array that Julia passes from 1.12 on, with the
@@ -2545,11 +2555,9 @@ function hand_on!(
         record_move!(use.fed_back, from, to)
     end
     append!(get!(Vector{StoragePath}, use.handed_reads, call), reads)
-    if !isempty(inner.reread)
-        reread = get!(Vector{StoragePath}, use.called_reread, call)
-        for rel in inner.reread
-            add_place!(reread, extend_path(base, path_in_caller(summaries, call, rel, passed)))
-        end
+    for rel in inner.reread
+        at = extend_path(base, path_in_caller(summaries, call, rel, passed))
+        in_own_block(at) || push!(use.called_reread, (call, at))
     end
     if !active
         for (rel, _) in inner.stores

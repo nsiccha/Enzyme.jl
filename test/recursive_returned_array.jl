@@ -51,6 +51,15 @@ rra_moved_after(a, x) = (a[1] = x[1]; rra_moved(a, 2)[2] * x[2])
     return c
 end
 rra_moved_inside(a, x) = (a[1] = x[1]; rra_moved_read(a, 2)[1] * x[2])
+# Moves it only after the last read.
+@noinline function rra_read_moved(a, c)
+    a[2] = c[1]
+    s = rra_second(a)
+    a[2] = a[1]
+    return s
+end
+const RRA_CONSTANT = [1.5]
+rra_moved_unread(a, x) = (a[1] = x[1]; rra_read_moved(a, RRA_CONSTANT) * x[2])
 
 rra_filled(g) = (a, x) -> (rra_fill!(g(a, 2), x); rra_sum(a, x))
 rra_read(g) = (a, x) -> rra_sum(g(a, 2), x)
@@ -108,6 +117,13 @@ rra_const(a, _) = Const(a)
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_forward(f, rra_const, x)
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_batched(f, rra_const, x)
         @test rra_reverse(f, rra_zero, x) ≈ rra_difference(f, x) rtol = 1.0e-6
+    end
+
+    @testset "A moved number that is not read again" begin
+        expected = rra_difference(rra_moved_unread, x)
+        @test rra_reverse(rra_moved_unread, rra_const, x) ≈ expected rtol = 1.0e-6
+        @test rra_forward(rra_moved_unread, rra_const, x) ≈ sum(expected) rtol = 1.0e-6
+        @test all(≈(expected; rtol = 1.0e-6), rra_batched(rra_moved_unread, rra_const, x))
     end
 
     @testset "$g, Const and read" for g in RRA_RETURNING
