@@ -25,6 +25,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `constant_helper_views` with `Enzyme.has_dogfood_repair`. The same goes for Julia 1.11 and later
   with `--check-bounds=yes` when a mutable struct made in the function holds the arrays of a
   `Const` tuple and exchanges them.
+- On Julia 1.11 and later with `--check-bounds=yes`, the default of `Pkg.test`, Reverse no longer
+  allocates 16 or 32 bytes on every call for a dotted expression such as `out .= W .* a[1]`,
+  where `W` is a `Const` array.
 - A derivative of a function that calls itself and returns its own array argument, such as
   `again(a, n) = n == 0 ? a : again(a, n - 1)`, no longer stops with `AssertionError`
   ("Deleting argument with an unknown dependency"). On Julia 1.11 and later, such a function no
