@@ -39,8 +39,8 @@ for the object itself and `ANY_COPY` for one of several copies.
 The object itself gets such a shadow, too, where a function puts it into memory beside active
 data: a zero-filled one for that memory alone. `copy` then says which memory it was reached
 through (`beside_active`), and `own` is `BESIDE_ACTIVE`, as every block belongs to the object.
-It is `BESIDE_IN_ROUNDS` if there is one such memory for each round of a loop, with one `copy`
-for all of them.
+It is `BESIDE_IN_ROUNDS` for a header that a call returns in each round of a loop, with one
+`copy` for all of them.
 
 A pointer to other memory that holds such a pointer has the path of the latter, and `via` has
 the offset where that memory holds it. With more offsets there is more memory on the way: an
@@ -113,13 +113,12 @@ function starts_with(fields::Vector{Int}, prefix::Vector{Int})::Bool
     return true
 end
 
-# Whether an access at `a` and one at `b` may touch the same bytes through different shadows.
-may_overlap(a::StoragePath, b::StoragePath)::Bool = !through_one_shadow(a, b) && same_place(a, b)
-
-# Whether `a` and `b` were reached through the same shadow. Two rounds of a loop have different
-# ones, but only an access through the memory of each round itself tells (`leave_round`).
-through_one_shadow(a::StoragePath, b::StoragePath)::Bool =
-    a.copy > 0 && a.copy == b.copy && !(a.own == BESIDE_IN_ROUNDS && b.own == BESIDE_IN_ROUNDS)
+# Whether a read at `read_at` may touch bytes that were written at `written` through a different
+# shadow. Two rounds of a loop have different ones, too. That counts for what is written through
+# the header that a round gets, but not for what is written through a view of it (`leave_round`).
+may_overlap(written::StoragePath, read_at::StoragePath)::Bool =
+    !(written.copy > 0 && written.copy == read_at.copy && written.own != BESIDE_IN_ROUNDS) &&
+    same_place(written, read_at)
 
 # Whether an access at `a` and one at `b` may touch the same bytes.
 function same_place(a::StoragePath, b::StoragePath)::Bool
@@ -385,12 +384,14 @@ end
 # `inst` puts it into, or that the call `inst` returns.
 function beside_active(summaries::StorageSummaries, inst::LLVM.Instruction, path::StoragePath)::StoragePath
     shared = shares_rounds(summaries)
-    own = shared && isa(inst, LLVM.CallInst) && in_loop(inst) ? BESIDE_IN_ROUNDS : BESIDE_ACTIVE
+    # With a `via`, the call returns a view of a header.
+    header = isa(inst, LLVM.CallInst) && isempty(path.via)
+    own = shared && header && in_loop(inst) ? BESIDE_IN_ROUNDS : BESIDE_ACTIVE
     return StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, inst; rounds = !shared), own, path.via)
 end
 
-# `path` in memory beside active data that the function itself puts it into, such as a view of a
-# header. Most loops write and read a view of their own in each round, as in
+# `path` as reached through a view of the header that a round of a loop gets. Most loops write
+# and read a view of their own in each round, as in
 # `for k in 1:n; v = view(a, :, k); fill!(v, x); s += sum(v); end`, which loses nothing. So the
 # views of all rounds count as one (`shares_rounds`): a number that one round leaves for a view
 # of a later round is lost without an error.
@@ -1296,15 +1297,19 @@ function fills_only_with_object(
     # array in the same place, what `call` takes from there may be either.
     given_memory = Tuple{LLVM.Value, Int, StoragePath}[]
     known = LLVM.Value[]
+    looked_at = Set{Int}()
+    inside = call.parent.parent in seen
     for (j, at, _) in reached
         j == i && continue
-        memory, _ = constant_field_pointer(call.arguments[j])
         push!(given_memory, (called.parameters[j], at, object_path()))
-        # What an argument of this function holds is up to its callers.
-        isa(memory, LLVM.Argument) ||
-            holds_object_apart(memory, paths) && stores_only_object(memory, paths, slots, summaries, seen) ||
-            continue
-        push!(known, called.parameters[j])
+        j in looked_at && continue
+        push!(looked_at, j)
+        memory, _ = constant_field_pointer(call.arguments[j])
+        # What an argument of this function holds is up to its callers. One of them asks if this
+        # is `inside` another such walk.
+        clean = isa(memory, LLVM.Argument) ? !inside || memory in seen :
+            holds_object_apart(memory, paths) && stores_only_object(memory, paths, slots, summaries, seen)
+        clean && push!(known, called.parameters[j])
     end
     isempty(given) && isempty(given_memory) && return false
     push!(seen, called)
@@ -1959,9 +1964,9 @@ function put_pointer!(
     root, offsets = memory_root(addr, paths)
     offsets[end] = add_offsets(offsets[end], off)
     via = vcat(offsets[2:end], path.via)
-    if path.own == BESIDE_IN_ROUNDS && isa(inst, LLVM.StoreInst) && (is_stack_slot(root) || is_fresh_object(root))
-        # Only a walk with an activity analysis has such a path.
-        is_constant_value(gutils::GradientUtils, root) || (path = leave_round(path))
+    if path.own == BESIDE_IN_ROUNDS && (isa(inst, LLVM.StoreInst) || !isempty(via)) &&
+            (gutils === nothing || !is_constant_value(gutils, root))
+        path = leave_round(path)
     end
     summaries.direct && isempty(via) && return hold_pointer!(use, slots, paths, inst, addr, off, path, fn, summary)
     if length(via) > MAX_MEMORY_DEPTH
