@@ -4045,6 +4045,55 @@ function needs_return_roots(fn::LLVM.Function, i::Integer)
     return any(attr -> attr.kind == sretkind, collect(fn.parameter_attributes[1]))
 end
 
+"""
+    returned_through_itself(fn)::Union{Nothing, Int}
+
+The parameter that `fn`, a function that calls itself, always returns, or `nothing`. LLVM gives
+a parameter the attribute `returned` only if every return names it. A function such as
+`f(a, n) = (n == 0 && return a; b = f(a, n - 1); b[1] *= 2; b)` returns it, too: the
+innermost call returns `a`, and each other one what the call inside it returned.
+"""
+function returned_through_itself(fn::LLVM.Function)::Union{Nothing, Int}
+    isa(fn.function_type.return_type, LLVM.PointerType) || return nothing
+    returned = LLVM.Value[]
+    for bb in fn.blocks
+        isa(bb.terminator, LLVM.RetInst) && push!(returned, bb.terminator.operands[1])
+    end
+    for (i, arg) in enumerate(fn.parameters)
+        arg.value_type == fn.function_type.return_type || continue
+        returns_parameter(fn, i, returned) && return i
+    end
+    return nothing
+end
+
+# Whether each value in `returned` is parameter `i` of `fn` if a call of `fn` returns what it gets
+# there, and one is the parameter itself.
+function returns_parameter(fn::LLVM.Function, i::Int, returned::Vector{LLVM.Value})::Bool
+    arg = fn.parameters[i]
+    todo = copy(returned)
+    seen = Set{LLVM.Value}()
+    direct = false
+    while !isempty(todo)
+        val = pop!(todo)
+        val in seen && continue
+        push!(seen, val)
+        if val == arg
+            direct = true
+        elseif isa(val, LLVM.PHIInst)
+            for (from, _) in val.incoming
+                push!(todo, from)
+            end
+        elseif isa(val, LLVM.SelectInst)
+            push!(todo, val.operands[2], val.operands[3])
+        elseif isa(val, LLVM.CallInst) && val.called_operand == fn && val.called_type == fn.function_type
+            push!(todo, val.arguments[i])
+        else
+            return false
+        end
+    end
+    return direct
+end
+
 function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
     globs = LLVM.GlobalVariable[]
     for g in mod.globals
@@ -4092,6 +4141,7 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
             toremove = Int64[]
             # Don't bother with functions we're about to delete anyways
             if has_user
+                argn = returned_through_itself(fn)
                 for (i, arg) in enumerate(fn.parameters)
                     if any(
                             attr.kind == RETURNED_ATTR_KIND for
