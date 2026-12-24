@@ -4093,6 +4093,7 @@ function enzyme!(
         enzyme_ctx.const_read_plan = plan_const_args(primalf, TT, boxedArgs, enzyme_ctx)
     end
     runtimeActivity || mark_constant_storage!(mod, primalf, args_activity)
+    mark_overwritten_reads!(mod, primalf, args_activity)
 
     # The return of createprimal and gradient has this ABI
     #  It returns a struct containing the following values
