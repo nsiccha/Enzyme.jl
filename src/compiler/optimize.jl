@@ -158,6 +158,7 @@ const UnswitchBeforeMathInlining = Ref(true)
 
 # `enzyme_ctx` is the compilation `mod` belongs to, `nothing` outside of one.
 function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enzyme_ctx::Union{EnzymeContext, Nothing}, tti = nothing)
+    hide_object_comparisons!(mod, enzyme_ctx)
     @dispose pb = PassBuilder() begin
         if tti !== nothing
             LLVM.target_transform_info!(pb, tti)
@@ -169,6 +170,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         register!(pb, RemoveAlwaysInlineRootsPass())
         register!(pb, IndexCastMemsetDestsPass())
         register!(pb, RestoreMemsetLengthTypesPass())
+        register!(pb, FoldObjectComparisonsPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -190,6 +192,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             add!(mpm, RemoveAlwaysInlineRootsPass())
             add!(mpm, AlwaysInlinerPass())
             add!(mpm, FunctionPassManager()) do fpm
+                add!(fpm, FoldObjectComparisonsPass())
                 add!(fpm, StashGCAllocTypes())
                 add!(fpm, AllocOptPass())
                 add!(fpm, RestoreAllocaType())
@@ -235,6 +238,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             register!(pb, StashGCAllocTypes())
             register!(pb, RestoreAllocaType())
             register!(pb, StripNonPointerLoadInvariantGroups())
+            register!(pb, FoldObjectComparisonsPass())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
             register!(pb, MarkSimdLoopsPass())
             register!(pb, HoistIvdepLoadsPass())
@@ -261,6 +265,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     add!(fpm, JLInstSimplifyPass())
                     add!(fpm, ReassociatePass())
                     add!(fpm, EarlyCSEPass())
+                    add!(fpm, FoldObjectComparisonsPass())
                     add!(fpm, StashGCAllocTypes())
                     add!(fpm, AllocOptPass())
                     add!(fpm, RestoreAllocaType())
@@ -387,6 +392,8 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
 
     run!(GCInvariantVerifierPass(strong = false), mod)
 
+    # No pass below uses what a comparison says about its operands.
+    show_object_comparisons!(mod)
     for f in mod.functions
         isempty(f.blocks) && continue
         unfold_field_phi_loads!(f)

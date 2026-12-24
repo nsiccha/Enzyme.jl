@@ -127,12 +127,11 @@
 # copy of it. The proof rejected the merge of the two, since a copy is new memory that can
 # hold derivatives, and the constant array got a zero-filled copy on every call. A copy of
 # constant data holds only constant data while nothing is written through it, so it is proved
-# together with the fields (`copies`). Where `dest === src` holds, LLVM also puts `dest` in
-# the place of `src`, which merges active data into it. `restore_unaliased_operands!` undoes
-# that first, and `restore_equal_pointers!` the same for other merges of two pointers the program
-# has compared. Both take constant data in the place of active data only in the derivative for calls
-# whose `Const` arguments share no memory with the others. Base's check in a dotted expression
-# leaves no such merge (`override_broadcast_unalias`), so it needs neither.
+# together with the fields (`copies`). LLVM does not see what the program compares
+# (`hide_object_comparisons!`), so `src` stays `src` where `dest === src` holds. A program can pick
+# between the two itself. `restore_unaliased_operands!` and `restore_equal_pointers!` take such a
+# merge from one array on every side, in the derivative for calls whose `Const` arguments share no
+# memory with the others.
 #
 # The tags hold only for the activities of the current compilation;
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
@@ -1485,8 +1484,8 @@ end
 # is passed as both `Const` and `Duplicated`, taking that side from the constant one loses its
 # derivative. So where the array can be constant and the pointer in its place is not known to be,
 # only a derivative that relies on the check `autodiff` makes before each call takes the array, as in
-# `restore_equal_pointers!`. In any other, the merge stays, and the constant array gets a zero-filled
-# copy on every call.
+# `restore_equal_pointers!`, and not an array read from a global, which that check does not compare.
+# In any other, the merge stays, and the constant array gets a zero-filled copy on every call.
 function restore_unaliased_operands!(mod::LLVM.Module, cf::ConstantFields)::Nothing
     disjoint = haskey(LLVM.flags(mod), "enzyme_const_args_disjoint")
     found = Tuple{LLVM.PHIInst, LLVM.Value, Vector{Int}}[]
@@ -1508,7 +1507,7 @@ function restore_unaliased_operands!(mod::LLVM.Module, cf::ConstantFields)::Noth
             if source && !constant_field_derived(cf, phi.operands[i])
                 # Whether it does depends on what the caller holds constant.
                 withdraw_shared_callers!(LLVM.parent(phi.parent), "its code depends on which data of its caller is constant")
-                disjoint || continue
+                (disjoint && !read_from_global(cf, src, Set{LLVM.Value}())) || continue
                 record_const_origin_reliance!(mod)
             end
             LLVM.API.LLVMSetOperand(phi, i - 1, src)
@@ -2116,9 +2115,6 @@ end
 # needs no shadow of the field. Its body is not followed: being external, with a
 # special handler, it is never a `constant_field_callee`.
 #
-# A function that writes no memory and returns a `Bool` (`broadcast_same_object`) keeps no pointer
-# either. LLVM does not call its arguments `nocapture`, because the answer depends on their addresses.
-#
 # With `reads_only`, each of those positions must also be `readonly` (or `readnone`). `val`
 # then points into a slot whose fields are being proved, and the call could otherwise put
 # another pointer into one of them, which the proof would not see.
@@ -2129,23 +2125,15 @@ function inactive_call_arguments(call::LLVM.CallInst, @nospecialize(val::LLVM.Va
         haskey(callee.function_attributes, "enzyme_inactive") ||
             haskey(call.function_attributes, "enzyme_inactive")
     ) || return false
-    answers = is_readonly(callee) && returns_bool(callee)
     found = false
     for (i, arg) in enumerate(call.arguments)
         arg == val || continue
         found = true
-        answers && continue
         attrs = call_argument_attributes(call, i)
         any(is_nocapture_attr, attrs) || return false
         reads_only && !any(is_readonly, attrs) && return false
     end
     return found
-end
-
-# Whether `f` returns an integer of at most 8 bits, as a Julia function that returns a `Bool` does.
-function returns_bool(f::LLVM.Function)::Bool
-    T = LLVM.return_type(LLVM.function_type(f))
-    return isa(T, LLVM.IntegerType) && LLVM.width(T) <= 8
 end
 
 # Whether `call` only roots `val` or every argument position receiving it is a `nocapture`

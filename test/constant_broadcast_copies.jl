@@ -83,7 +83,7 @@ end
 # `autodiff_thunk` and `autodiff_deferred` do not check that the `Const` arrays share no memory with
 # the others. So `restore_unaliased_operands!` leaves a merge of the destination and a constant array
 # as it is there. Base's check must leave none, whatever type the destination has
-# (`override_broadcast_unalias`).
+# (`hide_object_comparisons!`).
 function cbc_split!(pair::P, args::Vararg{Any, N}) where {P, N}
     tape, _, _ = pair[1](args...)
     pair[2](args..., 1.0, tape)

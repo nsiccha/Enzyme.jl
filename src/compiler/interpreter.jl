@@ -1443,25 +1443,6 @@ function boxed_index_rewrite(interp, argtypes, sv)
     return checked_method_rewrite(interp, getindex, sig, sv, (method, boxed_memory_getindex))
 end
 
-# Base reads each operand of a dotted expression through `broadcast_unalias(dest, src)`, which is
-# `dest === src ? src : unalias(dest, src)`. LLVM may read `dest` for `src` where the two are equal,
-# and then the code is that of a program that picks between the two arrays itself, whose derivative
-# differs (`restore_unaliased_operands!`). A call for the comparison tells LLVM nothing about the
-# two, so what is left is a merge of `src` and its copy, as Base means it. `inactive_noinl` in
-# src/internal_rules/inactive.jl keeps the call.
-@noinline broadcast_same_object(dest, src) = dest === src
-@inline override_broadcast_unalias(dest, src) = broadcast_same_object(dest, src) ? src : Base.unalias(dest, src)
-
-const BROADCAST_UNALIAS_METHOD = which(Base.Broadcast.broadcast_unalias, Tuple{Any, Any})
-
-function broadcast_unalias_rewrite(interp, argtypes, sv)
-    length(argtypes) == 3 || return nothing
-    sig = Core.Compiler.argtypes_to_type(argtypes)
-    return checked_method_rewrite(
-        interp, Base.Broadcast.broadcast_unalias, sig, sv, (BROADCAST_UNALIAS_METHOD, override_broadcast_unalias)
-    )
-end
-
 concat_rewrite(interp::EnzymeInterpreter, f, argtypes, sv::AbsIntState) = nothing
 
 function concat_rewrite(interp::EnzymeInterpreter, f::DenseConcatFunction, argtypes, sv::AbsIntState)
@@ -2055,9 +2036,6 @@ function enzyme_abstract_call_known(
         end
         if replacement === nothing && f === getindex
             replacement = boxed_index_rewrite(interp, argtypes, sv)
-        end
-        if replacement === nothing && f === Base.Broadcast.broadcast_unalias
-            replacement = broadcast_unalias_rewrite(interp, argtypes, sv)
         end
         if replacement === nothing
             replacement = foreach_rewrite(interp, f, argtypes, sv)

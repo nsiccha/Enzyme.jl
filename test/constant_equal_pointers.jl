@@ -252,11 +252,17 @@ function cep_pick_apart(x, W, calls)
     return cep_square_sum(src)
 end
 cep_pick_copied(x, W, calls) = cep_square_sum(x === W && calls[] == 0 ? x : copy(W))
-# On Julia 1.10 this has the code of Base's `unalias(x, W)`, which means `W` where the two are equal.
+# Base's `unalias(x, W)` compares the two the same way, and means `W` where they are equal.
 cep_pick_or_copy(x, W, calls) = cep_square_sum(x === W ? x : copy(W))
 @noinline cep_pick_from((x, W)::Tuple) = cep_square_sum(x === W ? x : copy(W))
 cep_pick_tuple(x, W, calls) = cep_pick_from((x, W))
-const CEP_PICKS = (cep_pick, cep_pick_counted, cep_pick_apart, cep_pick_copied, cep_pick_or_copy, cep_pick_tuple)
+# LLVM would read `W` for `x` where it sees this comparison.
+cep_pick_reversed(x, W, calls) = cep_square_sum(W === x ? x : copy(W))
+cep_pick_unequal(x, W, calls) = cep_square_sum(W !== x ? copy(W) : x)
+const CEP_PICKS = (
+    cep_pick, cep_pick_counted, cep_pick_apart, cep_pick_copied, cep_pick_or_copy, cep_pick_tuple,
+    cep_pick_reversed, cep_pick_unequal,
+)
 
 @testset "One array as Const and Duplicated: $f" for f in CEP_PICKS
     x, W = cep_point(), cep_point() .+ 1
@@ -305,6 +311,34 @@ cep_copy_active(W, x) = cep_square_sum(x === W ? x : copy(x))
         dx = zero(x)
         autodiff_deferred(Reverse, Const(cep_copy_active), Active, Const(other), Duplicated(x, dx))
         @test dx == 2 .* x
+    end
+end
+
+# A global holds the differentiated array, which no check of the arguments sees.
+const CEP_HELD = cep_point()
+cep_held_copied(x) = cep_square_sum(x === CEP_HELD ? x : copy(CEP_HELD))
+cep_held_reversed(x) = cep_square_sum(CEP_HELD === x ? x : copy(CEP_HELD))
+cep_held_apart(x) = cep_square_sum(x === CEP_HELD ? x : copy(x))
+
+@testset "Differentiated array that a global holds: $f" for f in (cep_held_copied, cep_held_reversed, cep_held_apart)
+    dx = zero(CEP_HELD)
+    autodiff(Reverse, Const(f), Active, Duplicated(CEP_HELD, dx))
+    @test dx == 2 .* CEP_HELD
+    fill!(dx, 0)
+    autodiff_deferred(Reverse, Const(f), Active, Duplicated(CEP_HELD, dx))
+    @test dx == 2 .* CEP_HELD
+    fill!(dx, 0)
+    forward, reverse = autodiff_thunk(ReverseSplitNoPrimal, Const{typeof(f)}, Active, Duplicated{typeof(dx)})
+    tape, _, _ = forward(Const(f), Duplicated(CEP_HELD, dx))
+    reverse(Const(f), Duplicated(CEP_HELD, dx), 1.0, tape)
+    @test dx == 2 .* CEP_HELD
+    @test only(autodiff(Forward, Const(f), Duplicated(CEP_HELD, one.(dx)))) ≈ sum(2 .* CEP_HELD)
+end
+
+@testset "One array as Const and Duplicated in Forward: $f" for f in CEP_PICKS
+    x = cep_point()
+    for (other, slope) in ((x .+ 1, 0), (x, 2))
+        @test only(autodiff(Forward, Const(f), Duplicated(x, one.(x)), Const(other), Const(Ref(0)))) ≈ slope * sum(x)
     end
 end
 
