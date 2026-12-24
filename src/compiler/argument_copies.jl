@@ -10,6 +10,7 @@
 # its shadow Julia objects that the tape holds: two allocations per call. The operand it is a copy
 # of is in the frame of the caller, which has it for the reverse pass as well. A method that takes
 # the operand as an argument of its own gives that address to the call, and allocates nothing.
+# Julia 1.10 needs this for a view of a matrix. Julia 1.12 and 1.13 did not allocate there.
 #
 # Here the function does the same: what it reads from the copy, it reads from the argument. That
 # relies on Julia's calling convention. What an argument passed by reference points to

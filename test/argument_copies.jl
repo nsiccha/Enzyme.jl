@@ -5,8 +5,8 @@ using Enzyme.Compiler: LLVM
 # A method that is not inlined and collects its operands with `args::Vararg` copies each view among
 # them into the tuple `args`, a stack slot. Where the address of that view goes to a call, such as
 # `copy(args[1])` on a branch, the reverse pass needs the slot, and it and its shadow were made
-# Julia objects: 128 bytes per call. The function reads the view it was passed instead (repair
-# `argument_copies`).
+# Julia objects on Julia 1.10: 128 bytes per call. The function reads the view it was passed instead
+# (repair `argument_copies`).
 
 module ArgumentCopies
 

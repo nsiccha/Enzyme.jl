@@ -305,15 +305,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and reread it after the write. The check now covers everything the rule can reach.
   Check for `rule_const_reads` with `Enzyme.has_dogfood_repair`.
 
-- A Reverse gradient no longer allocates on each call of a `@noinline` method that collects
-  its operands with `args::Vararg` and passes a `view` among them to another function, also
-  on a branch that is not taken, such as `fits(c, args[1]) ? copyto!(c, args[1]) :
-  copy(args[1])`. The method copies the view into the tuple `args` on the stack. The reverse
-  pass needs what that call was given, so the copy and its shadow were made Julia objects:
-  two of 64 bytes per call for two columns of a matrix. The method now reads the view it was
-  passed, as one with the operands as arguments of their own already did. An operand that is
-  passed by value, or a tuple that the method itself builds from other values, is still
-  copied. Check for `argument_copies` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, a Reverse gradient no longer allocates on each call of a `@noinline` method
+  that collects its operands with `args::Vararg` and passes a `view` among them to another
+  function, even on a branch that is not taken, such as
+  `fits(c, args[1]) ? copyto!(c, args[1]) : copy(args[1])`. The method copies the view into
+  the tuple `args` on the stack. The reverse pass needs what that call was given, so the copy
+  and its shadow were made Julia objects: 128 bytes per call for two columns of a matrix. The
+  method now reads the view it was passed, as a method that takes it as an argument of its own
+  already did. Julia 1.12 and 1.13 did not allocate here. Check for `argument_copies` with
+  `Enzyme.has_dogfood_repair`.
 
 - On Julia 1.10, a Reverse gradient no longer allocates on each call of a `@noinline`
   method that collects its operands with `args::Vararg`, only to keep a number that is
