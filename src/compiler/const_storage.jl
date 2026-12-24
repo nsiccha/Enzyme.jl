@@ -40,7 +40,8 @@ The object itself gets such a shadow, too, where a function puts it into memory 
 data: a zero-filled one for that memory alone. `copy` then says which memory it was reached
 through (`beside_active`), and `own` is `BESIDE_ACTIVE`, as every block belongs to the object.
 It is `BESIDE_IN_ROUNDS` for a header that a call returns in each round of a loop, with one
-`copy` for all of them.
+`copy` for all of them, and `BESIDE_IN_VIEW` once it is reached through a view of such a header
+or of any other one with a shadow of its own.
 
 A pointer to other memory that holds such a pointer has the path of the latter, and `via` has
 the offset where that memory holds it. With more offsets there is more memory on the way: an
@@ -56,8 +57,10 @@ struct StoragePath
 end
 
 # `own` of a pointer into an object that was reached through memory beside active data.
-const BESIDE_ACTIVE = -1
-const BESIDE_IN_ROUNDS = -2
+# Of several such pointers, the lowest counts (`merge_paths`).
+const BESIDE_IN_VIEW = -1
+const BESIDE_ACTIVE = -2
+const BESIDE_IN_ROUNDS = -3
 
 # The `via` of a pointer into the object. Never changed.
 const NO_MEMORY = Int[]
@@ -154,7 +157,8 @@ function extend_object_path(base::StoragePath, rel::StoragePath)::StoragePath
     same = rel.copy == 0 || (rel.copy > 0 && rel.copy == base.copy)
     copy = same ? base.copy : rel.copy
     base.deep && return same ? base : StoragePath(base.fields, base.offset, true, ANY_COPY, 0)
-    own = same ? base.own : length(base.fields) + rel.own
+    # Beside active data, every block belongs to the object, wherever it starts.
+    own = same ? base.own : rel.own < 0 ? rel.own : length(base.fields) + rel.own
     if isempty(rel.fields)
         rel.deep && return StoragePath(base.fields, ANY_OFFSET, true, copy, own)
         return StoragePath(base.fields, add_offsets(base.offset, rel.offset), false, copy, own)
@@ -373,7 +377,8 @@ function path_in_caller(
         summaries::StorageSummaries, call::LLVM.CallInst, path::StoragePath, passed::Vector{Int},
     )::StoragePath
     (path.copy == 0 || path.copy in passed) && return path
-    copy = copy_tag(summaries, call, path.copy; rounds = path.own != BESIDE_ACTIVE || !shares_rounds(summaries))
+    as_one = shares_rounds(summaries) && path.own in (BESIDE_ACTIVE, BESIDE_IN_VIEW)
+    copy = copy_tag(summaries, call, path.copy; rounds = !as_one)
     return StoragePath(path.fields, path.offset, path.deep, copy, path.own, path.via)
 end
 
@@ -400,8 +405,8 @@ end
 # `for k in 1:n; v = view(a, :, k); fill!(v, x); s += sum(v); end`, which loses nothing. So the
 # views of all rounds count as one (`shares_rounds`): a number that one round leaves for a view
 # of a later round is lost without an error.
-leave_round(path::StoragePath)::StoragePath = path.own == BESIDE_IN_ROUNDS ?
-    StoragePath(path.fields, path.offset, path.deep, path.copy, BESIDE_ACTIVE, path.via) : path
+leave_round(path::StoragePath)::StoragePath =
+    StoragePath(path.fields, path.offset, path.deep, path.copy, BESIDE_IN_VIEW, path.via)
 
 # Whether the shadows that an object without a shadow gets beside active data in the rounds of a
 # loop (`has_shadow_beside`) have one number.
@@ -1066,22 +1071,46 @@ function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummar
     return nothing
 end
 
-# Whether `store` and `read` belong to different rounds of a loop that LLVM unrolled, and the
-# round of `read` has a store of its own from the same line of the source, through the view it
-# reads. As in a loop (`leave_round`), a view then counts as written again. What is
-# written through a header itself has to be at the same known place.
+# Whether `store` and `read` go through the shadows that two rounds of a loop got which LLVM
+# unrolled, and the round of `read` writes the same place first. As in a loop (`leave_round`), a
+# view then counts as written again. What is written through a header itself has to be at the same
+# known place. Both rounds put their header into the same stack slots, and the walk does not know
+# which one a call finds there: the store that writes again may be `store` itself, if LLVM
+# repeated it.
 function written_again(
         use::StorageUse, written::StoragePath, store::LLVM.Instruction, read_at::StoragePath,
         read::LLVM.Instruction, summaries::StorageSummaries, after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}},
     )::Bool
     shares_rounds(summaries) && written.copy > 0 && read_at.copy > 0 && written.copy != read_at.copy || return false
-    for (again, other) in use.stores
-        again.copy == read_at.copy && again.deep == written.deep && again.fields == written.fields || continue
-        again.via == written.via || continue
-        isempty(written.via) && (written.offset == ANY_OFFSET || again.offset != written.offset) && continue
-        same_source(store, other) || continue
-        may_follow(other, store, after) && !may_follow(store, other, after) || continue
-        may_follow(read, other, after) && !may_follow(other, read, after) && return true
+    made_in_rounds(summaries, written.copy, read_at.copy) || return false
+    for (at, other) in use.stores
+        at.copy == read_at.copy && at.deep == written.deep && at.fields == written.fields && at.via == written.via || continue
+        written.own == BESIDE_IN_VIEW || (written.offset != ANY_OFFSET && at.offset == written.offset) || continue
+        may_follow(read, other, after) && !may_follow(other, read, after) || continue
+        if store == other
+            is_repeated(store) && return true
+        elseif same_source(store, other)
+            may_follow(other, store, after) && !may_follow(store, other, after) && return true
+        end
+    end
+    return false
+end
+
+# Whether the function of `inst` has another copy of it (`same_source`).
+function is_repeated(inst::LLVM.Instruction)::Bool
+    for bb in inst.parent.parent.blocks, other in bb.instructions
+        same_source(inst, other) && return true
+    end
+    return false
+end
+
+# Whether the copies `a` and `b` are made by one instruction of the source that LLVM repeated.
+function made_in_rounds(summaries::StorageSummaries, a::Int, b::Int)::Bool
+    for ((first_maker, first_inner), first_tag) in summaries.copies
+        first_tag == a && isa(first_maker, LLVM.Instruction) || continue
+        for ((maker, inner), tag) in summaries.copies
+            tag == b && inner == first_inner && isa(maker, LLVM.Instruction) && same_source(first_maker, maker) && return true
+        end
     end
     return false
 end
@@ -2074,7 +2103,8 @@ function put_pointer!(
     via = vcat(offsets[2:end], path.via)
     # A view holds the address of the header. A summary, which has no `gutils`, cannot tell a view
     # of its data from another header around that, as `reshape` makes.
-    if path.own == BESIDE_IN_ROUNDS && (!isempty(via) || (isa(inst, LLVM.StoreInst) && gutils !== nothing)) &&
+    if shares_rounds(summaries) && path.own in (BESIDE_ACTIVE, BESIDE_IN_ROUNDS) &&
+            (!isempty(via) || (isa(inst, LLVM.StoreInst) && gutils !== nothing)) &&
             (gutils === nothing || !is_constant_value(gutils, root))
         path = leave_round(path)
     end
