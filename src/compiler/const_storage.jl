@@ -214,7 +214,7 @@ struct StorageUse
     writers::Vector{Tuple{LLVM.Instruction, Int, Bool}}
     late::Vector{Tuple{LLVM.Instruction, Bool}}
     handed::Vector{Tuple{LLVM.CallInst, Vector{Int}, StoragePath}}
-    handed_reads::Vector{Tuple{LLVM.CallInst, StoragePath}}
+    handed_reads::Dict{LLVM.CallInst, Vector{StoragePath}}
 end
 
 StorageUse(direct::Bool = false) = StorageUse(
@@ -222,7 +222,7 @@ StorageUse(direct::Bool = false) = StorageUse(
     nothing, Tuple{Int, Int, StoragePath, LLVM.Instruction}[], Tuple{Int, StoragePath}[],
     StorageAccesses(false, false), Tuple{LLVM.Instruction, LLVM.Instruction}[],
     Tuple{LLVM.Instruction, Int, Bool}[], Tuple{LLVM.Instruction, Bool}[],
-    Tuple{LLVM.CallInst, Vector{Int}, StoragePath}[], Tuple{LLVM.CallInst, StoragePath}[],
+    Tuple{LLVM.CallInst, Vector{Int}, StoragePath}[], Dict{LLVM.CallInst, Vector{StoragePath}}(),
 )
 
 """
@@ -758,6 +758,8 @@ function storage_use(
     end
     for (at, store) in placed_pointers
         haskey(paths, store.operands[1]) && continue
+        # Without activity, only what the function gets may be active, not an array it makes.
+        gutils === nothing && !isa(memory_root(store.operands[1], paths)[1], LLVM.Argument) && continue
         # What is read through the new pointer is not the object's, but its derivative is as lost.
         record_access!(use.stores, at.deep ? at : StoragePath(at, vcat(at.fields, at.offset), ANY_OFFSET, true), store)
     end
@@ -811,8 +813,8 @@ function reads_stored(
         (store == call || written.copy == 0) && continue
         (written.copy in copies || written.copy == ANY_COPY || ANY_COPY in copies) || continue
         may_follow(call, store, after) || continue
-        for (reader, read_at) in use.handed_reads
-            reader == call && same_place(written, read_at) && return true
+        for read_at in get(use.handed_reads, call, ())
+            same_place(written, read_at) && return true
         end
     end
     return false
@@ -823,9 +825,7 @@ function forget_handed!(use::StorageUse, call::LLVM.CallInst)::Nothing
     for i in reverse(eachindex(use.handed))
         use.handed[i][1] == call && deleteat!(use.handed, i)
     end
-    for i in reverse(eachindex(use.handed_reads))
-        use.handed_reads[i][1] == call && deleteat!(use.handed_reads, i)
-    end
+    delete!(use.handed_reads, call)
     return nothing
 end
 
@@ -1426,16 +1426,63 @@ function may_be_other(
     push!(seen, val)
     if !haskey(paths, val)
         base, _ = constant_field_pointer(val)
-        return !(isa(base, LLVM.LoadInst) && haskey(slots, constant_field_pointer(base.operands[1])[1]))
+        isa(base, LLVM.LoadInst) || return true
+        from, _ = constant_field_pointer(base.operands[1])
+        return !(haskey(slots, from) || gets_object(from, paths))
     elseif isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)
         for chosen in choices(val)
             may_be_other(chosen, paths, slots, seen) && return true
         end
-    elseif isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.GetElementPtrInst)
+    elseif isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.GetElementPtrInst) ||
+            isa(val, LLVM.LoadInst)
         from = val.operands[1]
         return haskey(paths, from) && may_be_other(from, paths, slots, seen)
     end
     return false
+end
+
+# Whether a pointer in `paths` is stored in the memory `ptr`.
+function gets_object(@nospecialize(ptr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath})::Bool
+    for u in ptr.uses
+        user = u.user
+        if isa(user, LLVM.StoreInst)
+            user.operands[1] != ptr && haskey(paths, user.operands[1]) && return true
+        elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+            gets_object(user, paths) && return true
+        end
+    end
+    return false
+end
+
+# The choice that `val` is reached from, by casts, offsets and loads, or where these end.
+function choice_behind(@nospecialize(val::LLVM.Value))::LLVM.Value
+    while isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.GetElementPtrInst) ||
+            isa(val, LLVM.LoadInst)
+        val = val.operands[1]
+    end
+    return val
+end
+
+# Whether two pointers, each of which may point into the object or not (`may_be_other`), always
+# both do or both do not: they are reached from one choice, or from two made in one step.
+function chosen_together(
+        @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+    )::Bool
+    a, b = choice_behind(a), choice_behind(b)
+    a == b && return true
+    if isa(a, LLVM.SelectInst) && isa(b, LLVM.SelectInst)
+        a.operands[1] == b.operands[1] || return false
+    elseif !(isa(a, LLVM.PHIInst) && isa(b, LLVM.PHIInst) && a.parent == b.parent)
+        return false
+    end
+    if isa(a, LLVM.PHIInst)
+        for (from_a, block) in a.incoming, (from_b, other) in b.incoming
+            block == other && haskey(paths, from_a) != haskey(paths, from_b) && return false
+        end
+        return true
+    end
+    return haskey(paths, a.operands[2]) == haskey(paths, b.operands[2]) &&
+        haskey(paths, a.operands[3]) == haskey(paths, b.operands[3])
 end
 
 # The number of the copy behind the byte `at` of the object that `inst` chooses, which is `path`
@@ -1488,6 +1535,8 @@ function brings_only_object(
             # One of several pointers: what happens to it may happen to this one.
             chosen = ptr in from && (isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst))
             (same || chosen || isa(user, LLVM.LoadInst) || isa(user, LLVM.CallInst)) || return false
+            # What such a call returns has nothing to do with the object.
+            isa(user, LLVM.CallInst) && ptr in from && only_reads(user, ptr) && !may_return(user, ptr) && continue
             push!(same && ptr in within ? within : from, user)
             push!(todo, user)
         end
@@ -1511,8 +1560,8 @@ function brings_only_object(
             for op in user.arguments
                 alone &= op in within || op in from || is_constant_data(gutils, op, paths)
             end
-            # What such a call returns may be the other operand.
-            alone || (ptr in from && !holds_pointer(user.value_type) && only_reads(user, ptr)) || return false
+            # What such a call returns may be the other operand if it may be this one.
+            alone || (ptr in from && !(user in from) && only_reads(user, ptr)) || return false
         elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)
             for val in choices(user)
                 val in from || is_constant_data(gutils, val, paths) || return false
@@ -1550,6 +1599,28 @@ function only_reads(
         end
     end
     return true
+end
+
+# Whether `call`, which only reads what `ptr` leads to (`only_reads`), may return `ptr` or a pointer
+# loaded from there.
+function may_return(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Bool
+    holds_pointer(call.value_type) || return false
+    called = call.called_operand::LLVM.Function
+    pointers = Set{LLVM.Value}()
+    for (param, op) in zip(called.parameters, call.arguments)
+        op == ptr && push!(pointers, param)
+    end
+    todo = collect(LLVM.Value, pointers)
+    while !isempty(todo)
+        for u in pop!(todo).uses
+            user = u.user
+            isa(user, LLVM.RetInst) && return true
+            (holds_pointer(user.value_type) && !(user in pointers)) || continue
+            push!(pointers, user)
+            push!(todo, user)
+        end
+    end
+    return false
 end
 
 function is_only_read(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
@@ -1914,8 +1985,9 @@ function body_call_use!(
         end
     end
     positions = Int[]
+    mixed = Int[]
     for (i, _) in direct
-        may_be_other(call.arguments[i], paths, slots, Set{LLVM.Value}()) || push!(positions, i)
+        push!(may_be_other(call.arguments[i], paths, slots, Set{LLVM.Value}()) ? mixed : positions, i)
     end
     active = has_other_active_operand(gutils, call, positions)
     handed = Int[]
@@ -1953,8 +2025,17 @@ function body_call_use!(
             in_copy = path.copy > 0
             from = in_copy ? StoragePath(Int[], 0, false, path.copy, in_own_block(path) ? 0 : -1) : object_path()
             inner = callee_storage_use(called, Tuple{Int, StoragePath}[(i, from)], held, summaries)::StorageUse
+            stores = active
+            if active && i in mixed
+                # If this operand is not the object, what the call stores through it does not go there.
+                same = copy(positions)
+                for j in mixed
+                    (i == j || chosen_together(call.arguments[i], call.arguments[j], paths)) && push!(same, j)
+                end
+                stores = (summary && !isempty(handed)) || has_other_active_operand(gutils, call, same)
+            end
             changed |= apply_callee_use!(
-                use, slots, paths, todo, call, fn, summary, active, inner, path, asks_for_check(called.parameters[i]),
+                use, slots, paths, todo, call, fn, summary, stores, inner, path, asks_for_check(called.parameters[i]),
                 summaries, in_copy ? Int[path.copy] : Int[], gutils, handed,
             )
             push!(inners, (inner, path))
@@ -2070,8 +2151,9 @@ function apply_callee_use!(
         for (rel, _) in inner.stores
             push!(use.handed, (call, handed, extend_path(base, path_in_caller(summaries, call, rel, passed))))
         end
+        reads = get!(Vector{StoragePath}, use.handed_reads, call)
         for (rel, _) in inner.reads
-            push!(use.handed_reads, (call, extend_path(base, path_in_caller(summaries, call, rel, passed))))
+            push!(reads, extend_path(base, path_in_caller(summaries, call, rel, passed)))
         end
     end
     if active
@@ -2683,13 +2765,15 @@ function misses_inside(
     inner_slots = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
     use = storage_use(roots, held_roots, called, nothing, summaries, inner, true, inner_slots)
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    asked = Set{LLVM.Instruction}()
     for (written, store) in use.stores, (read_at, read) in use.loads
         may_overlap(written, read_at) || continue
         if read != store
             may_follow(read, store, after) && return true
-        elseif !isa(store, LLVM.CallInst) || in_loop(store) ||
-                misses_inside(store, inner, inner_slots, summaries, depth + 1)
-            return true
+        elseif !(store in asked)
+            push!(asked, store)
+            (!isa(store, LLVM.CallInst) || in_loop(store) || misses_inside(store, inner, inner_slots, summaries, depth + 1)) &&
+                return true
         end
     end
     return false
@@ -2745,15 +2829,21 @@ function caller_read(
             (!summaries.headers || may_follow(read, call, after)) && return (store, read)
         end
         if summaries.headers
+            inside = nothing
             # What this function does with memory that `call` put the object into.
             for (written, store) in use.stores, (read_at, read) in use.loads
                 (put_by(summaries, call, written) || put_by(summaries, call, read_at)) || continue
                 may_overlap(written, read_at) || continue
                 # What one run of `call` does by itself is left to `fn`, which does not know that
                 # it gets the object through two parameters (`others`).
-                past = read == store ?
-                    (store != call || in_loop(call) || (others && misses_inside(call, paths, slots, summaries, 0))) :
-                    may_follow(read, store, after)
+                if read != store
+                    past = may_follow(read, store, after)
+                elseif store != call || in_loop(call) || !others
+                    past = store != call || in_loop(call)
+                else
+                    inside === nothing && (inside = misses_inside(call, paths, slots, summaries, 0))
+                    past = inside
+                end
                 past && return (store, read)
             end
         end

@@ -374,6 +374,32 @@ cos_filled_by_call(a, x) = cos_put_after_read!(ObjectStorage(zero(a), x), a, x)
 # The numbers come from the array or from the input, which is only known when the function runs.
 cos_either(a, x) = (from = length(a) > 100 ? a : x; cos_triple!(a, from); cos_total(a, x))
 cos_either_in_tuple(t, x) = (cos_triple!(t[2], x[1] > 0 ? x : t[1]); cos_total(t[2], x))
+cos_either_object(c, x) = (h = length(x) > 100 ? c : ObjectBuffers(x, x); cos_triple!(c.b, h.a); cos_total(c.b, x))
+# A function works in place on whichever array it gets.
+@noinline cos_halve!(u) = (
+    for i in eachindex(u)
+        u[i] /= 2
+    end; nothing
+)
+function cos_halved(a, x)
+    u = a
+    for _ in 1:2
+        cos_halve!(u)
+        u = u .* x
+    end
+    return sum(u)
+end
+function cos_smoothed(c, x)
+    h = x[1] > 0 ? ObjectBuffers(2 .* x, zero(x)) : c
+    cos_triple!(h.b, h.a)
+    return cos_total(h.b, x) + cos_total(c.b, x)
+end
+# A helper replaces an array that does not fit, or makes it longer.
+@noinline cos_fit!(c, x) = (length(c.a) == length(x) || (c.a = similar(x)); nothing)
+@noinline cos_total_first(h) = cos_total(h.a.a, h.x)
+cos_fitted(c, x) = (cos_fit!(c, x); h = ObjectStorage(c, x); cos_fill_in!(h); cos_total_first(h))
+@noinline cos_grow!(v) = (push!(v, 1.0); nothing)
+cos_grown(a, x) = (cos_grow!(a); h = ObjectStorage(a, x); cos_write(h); cos_read(h))
 # The object gets the input itself, not numbers from it.
 @noinline cos_put_input!(h) = (h.a.a = h.x; nothing)
 cos_replaced(c, x) = (h = ObjectStorage(c, x); cos_put_input!(h); cos_triple!(h.a.b, h.a.a); cos_total(c.b, x))
@@ -409,6 +435,9 @@ end
             (cos_handed_before, cos_buffers, false), (cos_handed_beside, cos_buffers, false),
             (cos_picked_crossed, cos_matrix, true), (cos_pushed_first, cos_matrix, true),
             (cos_pushed_last, cos_matrix, true), (cos_pushed_read, cos_matrix, false),
+            (cos_either_object, cos_buffers, true), (cos_halved, cos_vector, false),
+            (cos_smoothed, cos_buffers, false), (cos_grown, cos_vector, false),
+            (cos_fitted, () -> ObjectBuffers(ones(2), ones(3)), false), (cos_fitted, cos_buffers, false),
         ), mode in COS_MODES
     cos_check(mode, f, data, lost)
 end

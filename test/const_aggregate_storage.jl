@@ -210,6 +210,24 @@ function cgs_swap_rounds(t, x)
     end
     return cgs_dot(w.a, x)
 end
+# A function returns an array of its own, and not the buffer.
+@noinline function cgs_times(a, x)
+    y = similar(a)
+    for i in eachindex(a)
+        y[i] = a[i] * x[1]
+    end
+    return y
+end
+function cgs_swap_times(t, x)
+    w = AggregateWork(t[1], t[2])
+    s = 0.0
+    for _ in 1:3
+        cgs_smooth!(w)
+        cgs_exchange!(w)
+        s += sum(cgs_times(w.a, x))
+    end
+    return s
+end
 # Differentiated numbers that one buffer hands on to the other.
 function cgs_swap_filled(t, x)
     w = AggregateWork(t[1], t[2])
@@ -231,7 +249,7 @@ function cgs_swap_set(t, x)
 end
 @testset "Buffers that change places: $mode" for mode in CGS_MODES
     data = (ones(5), ones(5), 1)
-    for f in (cgs_swap, cgs_swap_read, cgs_swap_rounds)
+    for f in (cgs_swap, cgs_swap_read, cgs_swap_rounds, cgs_swap_times)
         @test mode(f, deepcopy(data)) ≈ [f(deepcopy(data), CGS_X) / CGS_X[1], 0]
     end
     for f in (cgs_swap_filled, cgs_swap_set)
