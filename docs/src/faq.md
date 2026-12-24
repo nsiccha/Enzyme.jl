@@ -411,7 +411,7 @@ Enzyme.autodiff(Reverse, Const(f), Active, Const(x), Duplicated(x, zero(x)))  # 
 
 A function that reads each element before it overwrites it, such as `x .= W .* x`, keeps its right gradient. Enzyme proves that order when it compiles the derivative. Where it cannot, it raises although nothing would be lost. Two arrays that share no memory never raise.
 
-This check only covers arrays of numbers that are arguments themselves. It does not see one array that is also held by a view, a struct, a tuple or a closure.
+The array can also sit in a tuple, a struct, a view, a `Ref` or a callable, as in `Const((x, 1))` or `Const(view(x, 1:2))`. Two views of one array, such as two columns of a matrix, only count as sharing memory if they have an element in common. The check does not see an array behind another object: one in a vector of arrays, a `Dict`, a `Ref` inside a tuple, or a field whose type does not name it, such as `a::Any`.
 
 ## Reused zero shadows of constant data
 

@@ -109,9 +109,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   array of other sizes, for loops whose stride is only known at run time, and for functions that
   resize an array, catch an error, or get `W` back from a call that Enzyme cannot look into. Two
   arrays that share no memory never raise. Pass the array as `Duplicated` only, or read what is
-  needed from `W` first. Only arrays of numbers that are arguments themselves are
-  checked, not those in a view, a struct, a tuple or a closure. Check for
-  `overwritten_const_reads` with `Enzyme.has_dogfood_repair`.
+  needed from `W` first. Check for `overwritten_const_reads` with `Enzyme.has_dogfood_repair`.
+- The same goes for an array that sits in a `Const` tuple, struct, view, `Ref` or callable, such as
+  `Const((x, 1))` or `Const(view(x, 1:3))` beside `Duplicated(x, dx)`, and for one that the
+  `Duplicated` argument holds. The gradient lost what the function wrote and read back, without an
+  error, and now raises `EnzymeRuntimeActivityError`. Views of one array are compared by their
+  indices, so two columns, rows or blocks of a matrix that have no element in common never raise.
+  Where one of the two arrays is reached through a view that does share elements, a function that
+  reads each element before it overwrites it in the same loop raises too, although nothing would be
+  lost, and so does one that picks one of two containers when it runs and reads it after the write,
+  whichever it picks. An array behind another object is not checked yet: one in a vector of arrays,
+  a `Dict`, a `Ref` inside a tuple, or a field whose type does not name it. Check for
+  `overwritten_container_reads` with `Enzyme.has_dogfood_repair`.
 - A derivative no longer stops with `(INTERNAL ERROR - IR Validity): Argument type mismatch in
   Expr(:invoke)` on Julia 1.13 at a call marked `@noinline` where it is made, such as
   `@noinline Base.materialize(bc)` or `@noinline vcat(a, b)`. Enzyme computes these calls with

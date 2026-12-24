@@ -341,7 +341,7 @@ end
 
 # The fields after the message of the error object `emit_error` builds from `string`.
 error_fields(B::LLVM.IRBuilder, @nospecialize(string::Union{String, LLVM.Value})) = ()
-error_fields(B::LLVM.IRBuilder, string::Tuple{String, Core.MethodInstance, UInt}) =
+error_fields(B::LLVM.IRBuilder, @nospecialize(string::Tuple{Union{String, LLVM.Value}, Core.MethodInstance, UInt})) =
     (unsafe_to_llvm(B, string[2]), LLVM.ConstantInt(string[3]))
 
 # Stores the message `str` and then `fields` into the pointer-sized fields of the
@@ -1506,7 +1506,7 @@ function emit_printf(B::LLVM.IRBuilder, string::String, v::LLVM.Value...)
     return call!(B, exc.function_type, exc, args)
 end
 
-function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.Instruction}), string::Union{String, LLVM.Value, Tuple{String, Core.MethodInstance, UInt}}, @nospecialize(errty::Type) = EnzymeRuntimeException, @nospecialize(cond::Union{Nothing, LLVM.Value}) = nothing)
+function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.Instruction}), @nospecialize(string::Union{String, LLVM.Value, Tuple{Union{String, LLVM.Value}, Core.MethodInstance, UInt}}), @nospecialize(errty::Type) = EnzymeRuntimeException, @nospecialize(cond::Union{Nothing, LLVM.Value}) = nothing)
     current_bb = B.insert_block
     fn = current_bb.parent
     mod = fn.parent

@@ -268,6 +268,10 @@ object and does not follow it notes that in `met_header`, and counts it as a rea
 the calls into a body in the walked function itself that get the object through one pointer
 in memory and no other way, so that whatever they do with it goes through one shadow.
 `constant_slots` keeps the answers of `brings_only_object` for the pointers known at the time.
+`choices` says to follow memory that holds pointers into the object also where a branch or a loop
+chooses between it and other memory, and where a tuple or an object passed by value is copied to
+the stack. A store of such a pointer into an object with other names then counts as a read
+(`has_other_names`).
 """
 struct StorageSummaries
     known::Dict{
@@ -284,12 +288,15 @@ struct StorageSummaries
     met_header::Base.RefValue{Bool}
     one_slot::Set{LLVM.Instruction}
     constant_slots::Dict{LLVM.Value, Tuple{Int, Bool}}
+    choices::Bool
 end
 StorageSummaries(
     direct::Bool = false; copies_only::Bool = false, rules::Int = RULES_FOLLOWED, headers::Bool = direct,
+    choices::Bool = false,
 ) = StorageSummaries(
     fieldtype(StorageSummaries, :known)(), direct, Set{LLVM.Function}(), Dict{Tuple{LLVM.Value, Int}, Int}(),
     copies_only, rules, Ref(false), headers, Ref(false), Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(),
+    choices,
 )
 
 # Whether a read at `read_at` may miss what was stored at `written` (`StorageSummaries`).
@@ -721,7 +728,7 @@ function storage_use(
                         if isa(cur.value_type, LLVM.PointerType) && !haskey(paths, slot) &&
                                 (haskey(slots, slot) || (!summaries.direct && is_stack_slot(slot)))
                             # Followed through the slot (`follow_slots!`).
-                            hold_pointer!(use, slots, paths, user, user.operands[2], 0, path, fn, summary)
+                            hold_pointer!(use, slots, paths, user, user.operands[2], 0, path, fn, summaries, summary)
                             continue
                         end
                         if isa(cur.value_type, LLVM.PointerType) && !haskey(paths, slot)
@@ -792,7 +799,7 @@ function storage_use(
     for (at, store) in stored_pointers
         (store in relocating || stored_back(store, at, paths)) && continue
         if isa(store.operands[1].value_type, LLVM.PointerType)
-            hold_pointer!(use, slots, paths, store, store.operands[2], 0, at, fn, summary)
+            hold_pointer!(use, slots, paths, store, store.operands[2], 0, at, fn, summaries, summary)
         else
             # An aggregate that holds pointers into the object.
             record_lost!(use, below(at), store)
@@ -1321,7 +1328,7 @@ function hold!(
 end
 
 """
-    hold_pointer!(use, slots, paths, inst, addr, off, path, fn, summary)::Bool
+    hold_pointer!(use, slots, paths, inst, addr, off, path, fn, summaries, summary)::Bool
 
 `inst` puts a pointer into the object, which points to `path`, `off` bytes past
 `addr`. A stack slot of `fn`, an object that holds a copy, or memory a parameter points to
@@ -1339,12 +1346,17 @@ function hold_pointer!(
         off::Int,
         path::StoragePath,
         fn::LLVM.Function,
+        summaries::StorageSummaries,
         summary::Bool,
     )::Bool
     base, at = constant_field_pointer(addr)
     at = add_offsets(at, off)
     if haskey(paths, base)
         # Into the object itself.
+        record_lost!(use, below(path), inst)
+        return false
+    end
+    if summaries.choices && path.copy == 0 && has_other_names(base)
         record_lost!(use, below(path), inst)
         return false
     end
@@ -1366,6 +1378,15 @@ function hold_pointer!(
     slot && return changed
     record_lost!(use, below(path), inst)
     return false
+end
+
+# Whether the function may also reach the object `base` points to some other way: it did not make
+# the object itself, or a branch chose between several. An argument that points to no such object
+# is a stack slot of the caller, which only that argument points to.
+function has_other_names(@nospecialize(base::LLVM.Value))::Bool
+    (is_stack_slot(base) || is_fresh_object(base)) && return false
+    ty = base.value_type
+    return !(isa(base, LLVM.Argument) && isa(ty, LLVM.PointerType) && LLVM.addrspace(ty) != Tracked)
 end
 
 """
@@ -1392,6 +1413,7 @@ function follow_slots!(
     dl = fn.parent.datalayout
     # What puts pointers from that memory, or its address, elsewhere (`follow_memory!`).
     moved = summaries.headers && !summaries.direct ? Tuple{LLVM.Instruction, Int}[] : nothing
+    chosen = summaries.choices ? Tuple{LLVM.Instruction, Int}[] : nothing
     # A callee can store pointers into another slot it receives, which then needs
     # following too.
     changed = true
@@ -1400,7 +1422,13 @@ function follow_slots!(
         receiving = LLVM.CallInst[]
         for slot in collect(keys(slots))
             held = slots[slot]
-            unseen = slot_uses!(paths, todo, receiving, moved, slot, 0, held, dl, dead, summary && summaries.headers)
+            unseen = slot_uses!(
+                paths, todo, receiving, moved, chosen, slot, 0, held, dl, dead, summary && summaries.headers,
+            )
+            for (inst, from) in something(chosen, ())
+                changed |= hold_chosen!(slots, inst, from, held, dl)
+            end
+            chosen === nothing || empty!(chosen)
             for (inst, from) in something(moved, ())
                 changed |= follow_memory!(use, slots, paths, inst, from, held, fn, gutils, summaries, summary)
             end
@@ -1420,6 +1448,26 @@ function follow_slots!(
         end
     end
     return nothing
+end
+
+# Record that `inst` holds the pointers `held` lists from byte `from` on, or if it stores a tuple or
+# an object passed by value, that the stack slot does. Returns whether that is news.
+function hold_chosen!(
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, inst::LLVM.Instruction, from::Int,
+        held::Vector{Tuple{Int, StoragePath}}, dl::LLVM.DataLayout,
+    )::Bool
+    into, start, len = inst, 0, typemax(Int)
+    if isa(inst, LLVM.StoreInst)
+        into, start = constant_field_pointer(inst.operands[2])
+        len = Int(LLVM.abi_size(dl, inst.operands[1].value_type))
+    end
+    changed = false
+    for (at, path) in collect(held)
+        here = offset_from(at, from)
+        (at == ANY_OFFSET || 0 <= here < len) || continue
+        changed |= hold!(slots, into, add_offsets(start, here), path)
+    end
+    return changed
 end
 
 # Follow what `inst` does with some memory that holds the pointers `held` lists, each at a byte
@@ -1807,7 +1855,7 @@ function put_pointer!(
         summary::Bool,
     )::Bool
     (summaries.headers && !summaries.direct) ||
-        return hold_pointer!(use, slots, paths, inst, addr, off, path, fn, summary)
+        return hold_pointer!(use, slots, paths, inst, addr, off, path, fn, summaries, summary)
     root, offsets = memory_root(addr, paths)
     offsets[end] = add_offsets(offsets[end], off)
     via = vcat(offsets[2:end], path.via)
@@ -1847,11 +1895,11 @@ function put_pointer!(
             end
         end
     end
-    return hold_pointer!(use, slots, paths, inst, root, offsets[1], path, fn, summary) || changed
+    return hold_pointer!(use, slots, paths, inst, root, offsets[1], path, fn, summaries, summary) || changed
 end
 
 """
-    slot_uses!(paths, todo, calls, moved, ptr, offset, held, dl, dead, to_caller)::Union{Nothing, LLVM.Instruction}
+    slot_uses!(paths, todo, calls, moved, chosen, ptr, offset, held, dl, dead, to_caller)::Union{Nothing, LLVM.Instruction}
 
 Follow the uses of `ptr`, which points `offset` bytes into memory that holds the
 pointers into the object `held` lists, each at a byte offset. A load of one such
@@ -1860,7 +1908,9 @@ becomes an address again (`never_pointer_again`), a store into the memory, a
 comparison, and a call that clears the memory or does not touch it read none of
 them; `calls` receives the calls into a body that receive the memory. Unless `moved` is
 `nothing`, it receives what loads a pointer to more such memory, stores the address of this
-one or copies some of it, with the offset (`follow_memory!`). Returns the first use that may
+one or copies some of it, with the offset (`follow_memory!`). Unless `chosen` is `nothing`, it
+receives what chooses between the memory and other memory, and the stores of a tuple or an object
+passed by value to the stack (`hold_chosen!`). Returns the first use that may
 read the pointers some other way, or `nothing`; the uses after it are followed all the same.
 Uses in the blocks `dead` are ignored. With a `stride` that is not 0, `ptr` points to `offset`
 plus any multiple of it, as a pointer into an element of an array does.
@@ -1870,6 +1920,7 @@ function slot_uses!(
         todo::Vector{LLVM.Value},
         calls::Vector{LLVM.CallInst},
         moved::Union{Nothing, Vector{Tuple{LLVM.Instruction, Int}}},
+        chosen::Union{Nothing, Vector{Tuple{LLVM.Instruction, Int}}},
         @nospecialize(ptr::LLVM.Value),
         offset::Int,
         held::Vector{Tuple{Int, StoragePath}},
@@ -1885,7 +1936,7 @@ function slot_uses!(
         user.parent in dead && continue
         found = nothing
         if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
-            found = slot_uses!(paths, todo, calls, moved, user, offset, held, dl, dead, to_caller, stride)
+            found = slot_uses!(paths, todo, calls, moved, chosen, user, offset, held, dl, dead, to_caller, stride)
         elseif isa(user, LLVM.GetElementPtrInst)
             off, step = user.operands[1] == ptr ? gep_position(user, dl) : (0, 1)
             if step != 0 && (moved === nothing || user.operands[1] != ptr)
@@ -1894,7 +1945,7 @@ function slot_uses!(
                 # An element at a position only known when the function runs may be any of them, but
                 # the field in it is known.
                 found = slot_uses!(
-                    paths, todo, calls, moved, user, offset + off, held, dl, dead, to_caller, gcd(stride, step),
+                    paths, todo, calls, moved, chosen, user, offset + off, held, dl, dead, to_caller, gcd(stride, step),
                 )
             end
         elseif stride != 0 && !isa(user, LLVM.LoadInst)
@@ -1903,6 +1954,10 @@ function slot_uses!(
                 (isa(user, LLVM.CallInst) && is_storage_neutral_call(called_function_name(user))) || (found = user)
         elseif moved !== nothing && (isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)) && !in_loop(user)
             push!(moved, (user, offset))
+        elseif chosen !== nothing && (isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)) &&
+                (offset == 0 || !in_loop(user))
+            # In a loop, a pointer with an offset could move on in each step, which counts as a read.
+            push!(chosen, (user, offset))
         elseif isa(user, LLVM.LoadInst)
             ty = user.value_type
             len = Int(LLVM.storage_size(dl, ty))
@@ -1919,8 +1974,29 @@ function slot_uses!(
                     found = user
                 end
             end
+        elseif isa(user, LLVM.FreezeInst) && !isa(ptr.value_type, LLVM.PointerType)
+            found = slot_uses!(paths, todo, calls, moved, chosen, user, offset, held, dl, dead, to_caller, stride)
+        elseif isa(user, LLVM.ExtractValueInst)
+            # `ptr` is a tuple or an object passed by value.
+            off, ty = read_plan_aggregate_offset(dl, ptr.value_type, read_plan_extract_indices(user))
+            for (at, path) in held
+                at == ANY_OFFSET || offset + off <= at < offset + off + Int(LLVM.abi_size(dl, ty)) || continue
+                if at == offset + off && isa(ty, LLVM.PointerType) && isempty(path.via)
+                    reach!(paths, todo, user, path)
+                elseif at != ANY_OFFSET && read_plan_is_aggregate(ty)
+                    inner = slot_uses!(
+                        paths, todo, calls, moved, chosen, user, offset + off, held, dl, dead, to_caller, stride,
+                    )
+                    inner === nothing || (found = inner)
+                else
+                    found = user
+                end
+            end
         elseif isa(user, LLVM.StoreInst)
-            if user.operands[1] == ptr
+            if user.operands[1] == ptr && chosen !== nothing && !isa(ptr.value_type, LLVM.PointerType) &&
+                    is_stack_slot(first(constant_field_pointer(user.operands[2])))
+                push!(chosen, (user, offset))
+            elseif user.operands[1] == ptr
                 # Otherwise this hands the address to code the walk does not see.
                 moved === nothing ? (found = user) : push!(moved, (user, offset))
             end
@@ -2608,7 +2684,7 @@ function runtime_copy_use!(
             reach!(paths, todo, start, copied)
         end
     end
-    hold_pointer!(use, slots, paths, call, args[1], ELEMENT_POINTER_OFFSET, whole_block(copied), fn, summary)
+    hold_pointer!(use, slots, paths, call, args[1], ELEMENT_POINTER_OFFSET, whole_block(copied), fn, summaries, summary)
     return true
 end
 
