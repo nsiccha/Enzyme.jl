@@ -1112,7 +1112,7 @@ end
 
 # For a walk that only asks where pointers lead: filling `writers` again would ask the same.
 without_writers(summaries::StorageSummaries)::StorageSummaries =
-    summaries.copies_only ? StorageSummaries(true) : summaries
+    summaries.copies_only ? StorageSummaries(true; summaries.rules) : summaries
 
 # Whether `call` may store into the object through its operand `op`, number `i`, which points to
 # memory that holds pointers into it.
@@ -2020,7 +2020,7 @@ function body_call_use!(
         summary::Bool,
     )::Bool
     called = call.called_operand::LLVM.Function
-    ruled = summaries.copies_only && has_own_shadows(called)
+    ruled = (summaries.copies_only || summaries.rules != RULES_FOLLOWED) && has_own_shadows(called)
     if ruled
         summaries.rules == RULES_SKIPPED && return false
         summaries.met_rule[] = true
@@ -3254,7 +3254,8 @@ with a rule is not differentiated, so its callers decide.
 A tuple or an object passed by value may hold a buffer that the function replaces where it
 does not fit, or only writes on some path, which shows when the derivative runs. So what goes
 through no copy is checked right before each store that a read may see, in the function that
-stores (`add_late_stores!`), and only if the store cannot go into another buffer.
+stores (`add_late_stores!`), and only if the store cannot go into another buffer. Where other
+calls of that function store what nothing reads, it gets a copy of its own (`copy_late_callees!`).
 `unmark_constant_storage!` removes what is left of the calls.
 """
 function mark_constant_storage!(
@@ -3266,7 +3267,7 @@ function mark_constant_storage!(
     with_results = StorageSummaries(true; copies_only = true, rules = RULE_RESULTS)
     # Each argument to check, and whether only for what goes through a copy.
     marked = Dict{LLVM.Argument, Bool}()
-    late = Tuple{LLVM.Instruction, LLVM.Argument, Bool}[]
+    late = LateStores(Tuple{LLVM.Instruction, LLVM.Argument, Bool}[], Set{LLVM.CallInst}())
     seen = Set{Tuple{LLVM.Argument, Bool, Bool}}()
     seen_past = Set{Tuple{LLVM.Argument, Bool, Bool}}()
     seen_results = Set{Tuple{LLVM.Argument, Bool, Bool}}()
@@ -3286,13 +3287,14 @@ function mark_constant_storage!(
         through = storage_use(LLVM.Value[p], primalf, nothing, with_results)
         add_rule_stores!(late, seen_past, seen_results, compared, p, past, through, true, past_rules, with_results)
     end
-    isempty(marked) && isempty(late) && return nothing
+    isempty(marked) && isempty(late.stores) && return nothing
     # The full check decides for a function that both walks met.
     for walk in (by_value, summaries), ((fn, direct, held), use) in walk.known
         (isempty(use.misused) || !isempty(held) || length(direct) != 1) && continue
         (fn == primalf || haskey(fn.function_attributes, "enzyme_math")) && continue
         marked[fn.parameters[direct[1][1]]] = walk.copies_only
     end
+    copy_late_callees!(late, marked, primalf)
     # Variadic, so that it takes a pointer of any type. It may write memory no other
     # code sees, which keeps the call until libEnzyme meets it.
     check, fty = get_function!(
@@ -3311,7 +3313,7 @@ function mark_constant_storage!(
             LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), marked[p] ? CHECK_COPIES : CHECK_ALL)],
         )
     end
-    for (store, p, held) in late
+    for (store, p, held) in late.stores
         position!(builder, LLVM.before(store))
         kind = held ? CHECK_STORE_BELOW : CHECK_STORE
         call!(builder, fty, check, LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), kind)])
@@ -3348,6 +3350,103 @@ only_inaccessible_memory()::LLVM.Attribute = LLVM.version().major <= 15 ?
     EnumAttribute(:inaccessiblememonly) :
     EnumAttribute(LLVM.MemoryEffects(inaccessiblemem = :readwrite))
 
+# The stores to check right before they happen, each with the parameter of its function that it
+# goes through and whether that holds the object (`add_late_stores!`), and the calls that lead to
+# such stores in another function.
+struct LateStores
+    stores::Vector{Tuple{LLVM.Instruction, LLVM.Argument, Bool}}
+    calls::Set{LLVM.CallInst}
+end
+
+"""
+    copy_late_callees!(late, marked, primalf)
+
+Give the calls in `late.calls` a copy of the function they call where other calls reach it too: a
+helper may store what a read sees in one call, and what nothing reads in another. The check of a
+store in the helper would raise for both. The copy gets the checks (`late`, `marked`) and the
+other calls keep the function as it is. A function that can call itself is not copied, nor any
+once the copies would add too much code (`READONLY_COPY_FLOOR`): there the check raises for each
+call.
+"""
+function copy_late_callees!(late::LateStores, marked::Dict{LLVM.Argument, Bool}, primalf::LLVM.Function)::Nothing
+    isempty(late.calls) && return nothing
+    mod = primalf.parent
+    recursive = Dict{LLVM.Function, Bool}()
+    calls = LLVM.CallInst[]
+    budget = 0
+    for fn in mod.functions
+        budget += instruction_count(fn)
+    end
+    budget = max(budget, READONLY_COPY_FLOOR)
+    for fn in callers_first(primalf)
+        wanted = LLVM.CallInst[]
+        for call in late.calls
+            call.called_operand == fn && push!(wanted, call)
+        end
+        (fn == primalf || isempty(wanted)) && continue
+        direct_call_sites!(empty!(calls), fn, mod) && all(in(late.calls), calls) && continue
+        n = instruction_count(fn)
+        (n > budget || calls_itself(fn, recursive)) && continue
+        budget -= n
+        copy_late_callee!(late, marked, fn, wanted)
+    end
+    return nothing
+end
+
+# Make the calls `wanted` of `fn` call a copy of it, which gets the checks in `fn`.
+function copy_late_callee!(
+        late::LateStores, marked::Dict{LLVM.Argument, Bool}, fn::LLVM.Function, wanted::Vector{LLVM.CallInst},
+    )::Nothing
+    # Both functions stay in the module, so its debug information is copied too.
+    dup = LLVM.clone(fn; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
+    dup.linkage = LLVM.Linkage.Internal
+    withdraw_shared_callee!(dup, "a check of a constant argument needs the activity of its caller")
+    for call in wanted
+        call.called_function = dup
+    end
+    twins = Dict{LLVM.Value, LLVM.Value}()
+    for (param, twin) in zip(fn.parameters, dup.parameters)
+        twins[param] = twin
+        haskey(marked, param) && (marked[twin] = marked[param])
+    end
+    for (bb, twin_bb) in zip(fn.blocks, dup.blocks), (inst, twin) in zip(bb.instructions, twin_bb.instructions)
+        twins[inst] = twin
+    end
+    for (i, (store, param, held)) in enumerate(late.stores)
+        store.parent.parent == fn && (late.stores[i] = (twins[store], twins[param], held))
+    end
+    for call in collect(late.calls)
+        call.parent.parent == fn || continue
+        delete!(late.calls, call)
+        push!(late.calls, twins[call])
+    end
+    return nothing
+end
+
+# The functions with a body that `primalf` reaches through direct calls, each after all that call
+# it, unless they call each other.
+function callers_first(primalf::LLVM.Function)::Vector{LLVM.Function}
+    done = LLVM.Function[]
+    seen = Set{LLVM.Function}()
+    todo = Tuple{LLVM.Function, Bool}[(primalf, false)]
+    while !isempty(todo)
+        fn, visited = pop!(todo)
+        if visited
+            push!(done, fn)
+            continue
+        end
+        fn in seen && continue
+        push!(seen, fn)
+        push!(todo, (fn, true))
+        for bb in fn.blocks, inst in bb.instructions
+            isa(inst, LLVM.CallInst) || continue
+            called = inst.called_operand
+            differentiates_body(called) && !(called in seen) && push!(todo, (called, false))
+        end
+    end
+    return reverse!(done)
+end
+
 # Add the stores of `use`, what a function does with its parameter `param`, that a read may
 # see (`late`), or all of them if the read is in a caller (`all_stores`): each where it
 # happens, with the parameter of that function it goes through. With `held`, `param` is a tuple
@@ -3355,7 +3454,7 @@ only_inaccessible_memory()::LLVM.Attribute = LLVM.version().major <= 15 ?
 # is a stack slot of a caller, which can also hold differentiated numbers beside its fields. So
 # a store into the slot itself is no store into the caller's data.
 function add_late_stores!(
-        late::Vector{Tuple{LLVM.Instruction, LLVM.Argument, Bool}}, seen::Set{Tuple{LLVM.Argument, Bool, Bool}},
+        late::LateStores, seen::Set{Tuple{LLVM.Argument, Bool, Bool}},
         param::LLVM.Argument, use::StorageUse, all_stores::Bool, held::Bool, summaries::StorageSummaries,
     )::Nothing
     (param, all_stores, held) in seen && return nothing
@@ -3369,14 +3468,16 @@ function add_late_stores!(
         end
         wanted || continue
         if position == 0
-            (store, param, held) in late || push!(late, (store, param, held))
+            (store, param, held) in late.stores || push!(late.stores, (store, param, held))
             continue
         end
         called = store.called_operand::LLVM.Function
         inner = callee_storage_use(
             called, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
         )
-        inner === nothing || add_late_stores!(late, seen, called.parameters[position], inner, outside, in_slot, summaries)
+        inner === nothing && continue
+        push!(late.calls, store)
+        add_late_stores!(late, seen, called.parameters[position], inner, outside, in_slot, summaries)
     end
     return nothing
 end
@@ -3405,7 +3506,7 @@ has goes through a rule. If both do, the rule decides, and if neither does, `add
 has the store. The other arguments are as there, one set for each walk.
 """
 function add_rule_stores!(
-        late::Vector{Tuple{LLVM.Instruction, LLVM.Argument, Bool}},
+        late::LateStores,
         seen_past::Set{Tuple{LLVM.Argument, Bool, Bool}}, seen_results::Set{Tuple{LLVM.Argument, Bool, Bool}},
         compared::Set{Tuple{LLVM.Argument, Bool}}, param::LLVM.Argument, past::StorageUse, through::StorageUse,
         held::Bool, past_rules::StorageSummaries, with_results::StorageSummaries,
@@ -3433,15 +3534,17 @@ end
 # Add the stores in `stores`, which are some of those of `use`, that one of `reads` may see: each
 # where it happens, as `add_late_stores!` does.
 function add_seen_stores!(
-        late::Vector{Tuple{LLVM.Instruction, LLVM.Argument, Bool}}, seen::Set{Tuple{LLVM.Argument, Bool, Bool}},
+        late::LateStores, seen::Set{Tuple{LLVM.Argument, Bool, Bool}},
         param::LLVM.Argument, use::StorageUse, stores::AbstractVector{Tuple{StoragePath, LLVM.Instruction}},
         reads::AbstractVector{Tuple{StoragePath, LLVM.Instruction}}, held::Bool, summaries::StorageSummaries,
     )::Nothing
     lost = Set{LLVM.Instruction}()
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     for (written, store) in stores, (read_at, read) in reads
-        # What goes through a copy, the other walk checks (`StorageSummaries.copies_only`).
+        # What goes through a copy, the other walk checks (`StorageSummaries.copies_only`). A rule
+        # that returns one of several arrays says nothing about a read of a certain one.
         (written.copy == 0 && read_at.copy == 0 && may_overlap(written, read_at)) || continue
+        (written.fields == read_at.fields && !written.deep && !read_at.deep) || continue
         may_follow(read, store, after) && push!(lost, store)
     end
     for (store, position, in_slot) in use.writers
@@ -3449,14 +3552,16 @@ function add_seen_stores!(
         in_slot = in_slot && held
         if position == 0
             entry = (store, param, held)
-            in_slot || entry in late || push!(late, entry)
+            in_slot || entry in late.stores || push!(late.stores, entry)
             continue
         end
         called = store.called_operand::LLVM.Function
         inner = callee_storage_use(
             called, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
         )
-        inner === nothing || add_late_stores!(late, seen, called.parameters[position], inner, true, in_slot, summaries)
+        inner === nothing && continue
+        push!(late.calls, store)
+        add_late_stores!(late, seen, called.parameters[position], inner, true, in_slot, summaries)
     end
     return nothing
 end

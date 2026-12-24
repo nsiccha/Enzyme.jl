@@ -381,6 +381,18 @@ cgs_beside(t, x) = cgs_pair(AggregatePair(t[1], x[1])) + cgs_pair(AggregatePair(
     @test mode(cgs_beside, cgs_data()) ≈ cgs_difference(cgs_beside, CGS_X) rtol = 1.0e-6
 end
 
+# A helper that stores what nothing reads in one call, and constant data in another.
+@noinline cgs_through!(a, x) = cgs_fill!(a, x)
+cgs_unread(t, x) = (cgs_through!(t[1], x); cgs_through!(t[2], t[3]); cgs_sum(t[2]) * sum(abs2, x))
+cgs_unread_copy(t, x) = (t[1] .= x; t[2] .= t[3]; cgs_sum(t[2]) * sum(abs2, x))
+cgs_unread_other(t, x) = (cgs_through!(t[1], x); cgs_through!(t[2], t[3]); cgs_sum(t[1]) + cgs_sum(t[2]))
+
+@testset "Helper that also stores what nothing reads: $mode" for mode in CGS_MODES
+    @test mode(cgs_unread, (ones(2), ones(2), ones(2))) ≈ 36 * CGS_X
+    @test mode(cgs_unread_copy, (ones(2), ones(2), ones(2))) ≈ 4 * CGS_X
+    @test_throws AggregateStorageError mode(cgs_unread_other, (ones(2), ones(2), ones(2)))
+end
+
 # What a function with a custom rule returns has the shadow its rule gives it. Numbers stored
 # into it are lost only if they are read some other way, or the other way around.
 struct AggregateCache
@@ -392,7 +404,9 @@ cgs_buffer(c::AggregateCache) = c.a
 cgs_copied(c::AggregateCache) = copy(c.a)
 # Writes constant numbers into the array itself.
 cgs_reset!(c::AggregateCache) = fill!(c.a, 1.0)
-const CgsRuled = Union{typeof(cgs_buffer), typeof(cgs_copied), typeof(cgs_reset!)}
+# One of the two arrays.
+cgs_picked(c::AggregateCache) = length(c.a) == 2 ? c.a : c.b
+const CgsRuled = Union{typeof(cgs_buffer), typeof(cgs_copied), typeof(cgs_reset!), typeof(cgs_picked)}
 cgs_buffer_shadow(config, c) = Enzyme.EnzymeRules.width(config) == 1 ? zero(c.a) :
     ntuple(i -> zero(c.a), Val(Enzyme.EnzymeRules.width(config)))
 function Enzyme.EnzymeRules.forward(
@@ -439,6 +453,9 @@ cgs_rule_chosen(c, x) = (a = length(x) == 3 ? cgs_buffer(c) : similar(x); cgs_fi
 cgs_rule_copy(c, x) = (a = cgs_copied(c); cgs_fill!(a, x); cgs_sum(a) + sum(c.a))
 @noinline cgs_copy(a) = copy(a)
 cgs_rule_copy_after(c, x) = (a = cgs_copy(cgs_buffer(c)); cgs_fill!(a, x); cgs_sum(a) + sum(c.a))
+cgs_rule_picked(c, x) = (a = cgs_picked(c); cgs_fill!(a, x); cgs_sum(a) + sum(c.b))
+@noinline cgs_rule_late(c, x) = length(c.a) != length(x) ? c.b : cgs_buffer(c)
+cgs_rule_behind(c, x) = (a = cgs_rule_late(c, x); cgs_fill!(a, x); cgs_sum(a) + sum(c.b))
 cgs_rule_reset(c, x) = (cgs_reset!(c); a = similar(x); cgs_fill!(a, x); cgs_sum(a) * (sum(c.a) / 2))
 cgs_rule_other(c, x) = (cgs_fill!(cgs_buffer(c), x); cgs_sum(c.a))
 cgs_rule_other_assigned(c, x) = (y = zero(x); cgs_fill!(cgs_buffer(c), x); y .= c.a; sum(abs2, y))
@@ -452,6 +469,7 @@ cgs_rule_before(c, x) = (cgs_fill!(c.a, x); cgs_sum(cgs_buffer(c)))
     for (f, times) in (
             (cgs_rule_same, 1), (cgs_rule_assigned, 1), (cgs_rule_loop, 3), (cgs_rule_twice, 3),
             (cgs_rule_chosen, 1), (cgs_rule_copy, 1), (cgs_rule_copy_after, 1), (cgs_rule_reset, 1),
+            (cgs_rule_picked, 1), (cgs_rule_behind, 1),
         )
         @test mode(f, AggregateCache(ones(2), ones(2))) ≈ 18 * times * CGS_X
     end
