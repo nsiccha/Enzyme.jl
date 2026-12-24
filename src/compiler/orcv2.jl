@@ -58,7 +58,7 @@ function handle_cell!(map::Dict{K, Ref{Ptr{Cvoid}}}, key::K) where {K}
     end
 end
 
-function fix_ptr_lookup(name)
+function fix_ptr_lookup(name::String)
     if startswith(name, "ejlstr\$") || startswith(name, "ejlptr\$")
         _, fname, arg1 = split(name, "\$"; limit = 3)
         if startswith(name, "ejlstr\$")

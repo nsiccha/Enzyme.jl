@@ -49,16 +49,16 @@ function stored_field(slot::SlotAccesses, ld::LLVM.LoadInst, off::Int, dl::LLVM.
     last = nothing
     for (i, (at, len, _)) in enumerate(slot.writes)
         at < off + size && off < at + len || continue
-        (last === nothing || LLVM.dominates(tree, slot.writers[last], slot.writers[i])) && (last = i)
+        (last === nothing || instruction_dominates(tree, slot.writers[last], slot.writers[i])) && (last = i)
     end
     last === nothing && return nothing
     store = slot.writers[last]
     store isa LLVM.StoreInst && !store.volatile && slot.writes[last][1] == off || return nothing
     val = store.operands[1]
-    val != ld && val.value_type == ld.value_type && LLVM.dominates(tree, store, ld) || return nothing
+    val != ld && val.value_type == ld.value_type && instruction_dominates(tree, store, ld) || return nothing
     for (i, (at, len, _)) in enumerate(slot.writes)
         i != last && at < off + size && off < at + len || continue
-        LLVM.dominates(tree, slot.writers[i], store) || return nothing
+        instruction_dominates(tree, slot.writers[i], store) || return nothing
     end
     return val
 end
