@@ -1631,35 +1631,26 @@ struct EqualSide
 end
 
 # The sides taken so far with the instructions made for them, operands before their users, and the
-# sides that must not be taken from constant data. `disjoint`: whether `autodiff` runs this
-# derivative only where no other argument leads to memory of a `Const` one.
+# sides that must not be taken from constant data.
 struct EqualSides
     cf::ConstantFields
     taken::Vector{EqualSide}
     made::Vector{LLVM.Instruction}
     refused::Set{Tuple{LLVM.Value, Int}}
-    disjoint::Bool
 end
 
 # Compute the operands of `merge` at `positions`, which it computes as `v` from `a`, from `b`
 # instead, where the two are equal, with new instructions before `at`. Returns whether it did.
 #
-# If `a` is constant data, no derivative goes through that side now, so none is lost. If only `b`
-# is, a call that passes one array as both `Const` and `Duplicated` would lose one: there the two
-# are equal, and `autodiff` supports that. So that is only done if no such call runs this
-# derivative (`disjoint`). If both are, the side is constant data either way and stays as it is.
+# Only where one of the two is constant data: if both are, the side is constant data either way.
 function take_equal_pointer!(
         builder::LLVM.IRBuilder, sides::EqualSides, merge::LLVM.Instruction, positions::Vector{Int},
         @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value),
         at::LLVM.Instruction
     )::Bool
     constant = constant_field_derived(sides.cf, b) ? b : nothing
-    if constant_field_derived(sides.cf, a)
-        constant === nothing || return false
-    else
-        constant === nothing && return false
-        sides.disjoint && !((merge, first(positions)) in sides.refused) || return false
-    end
+    constant_field_derived(sides.cf, a) == (constant === nothing) || return false
+    constant !== nothing && (merge, first(positions)) in sides.refused && return false
     push!(sides.taken, EqualSide(merge, positions, v, constant))
     set_operands!(merge, positions, recompute_pointer!(builder, sides.made, v, a, b, at))
     return true
@@ -1744,11 +1735,16 @@ end
 # Where a program has compared two pointers, LLVM may use either in place of the other. So a phi
 # or select that merges, say, the address of one array on every side can compute it from another
 # array on the side where the two are equal, which merges constant data with active data the
-# program keeps apart. Compute it from the same array on every side again, where that loses no
-# derivative (`take_equal_pointer!`). The two are equal there, so no value changes, only which
-# argument it is taken from. `cf` is a new one for `mod`, which this fills. What
-# `restore_unaliased_operands!` takes from the constant array needs no such check, so that runs first.
+# program keeps apart. Compute it from the same array on every side again. The two are equal
+# there, so no value changes, only which argument it is taken from. `cf` is a new one for `mod`,
+# which this fills.
+#
+# Which argument it is matters to a call that passes one array as both `Const` and `Duplicated`:
+# taken from the `Const` one, the derivative of that side is lost, and the error for a `Const`
+# argument used as storage (`mark_constant_storage!`) needs the reads and writes through it. So
+# this is only for a derivative that `autodiff` runs for no such call, which it then relies on.
 function restore_equal_pointers!(mod::LLVM.Module, cf::ConstantFields)::Nothing
+    haskey(LLVM.flags(mod), "enzyme_const_args_disjoint") || return nothing
     merges = LLVM.Instruction[]
     for f in mod.functions, bb in f.blocks, inst in bb.instructions
         merges_equal_pointers(inst) && push!(merges, inst)
@@ -1756,10 +1752,7 @@ function restore_equal_pointers!(mod::LLVM.Module, cf::ConstantFields)::Nothing
     isempty(merges) && return nothing
     record_constant_fields!(mod, cf, cf.enzyme_ctx)
     fields, copies = copy(cf.constant), copy(cf.constant_copies)
-    sides = EqualSides(
-        cf, EqualSide[], LLVM.Instruction[], Set{Tuple{LLVM.Value, Int}}(),
-        haskey(LLVM.flags(mod), "enzyme_const_args_disjoint")
-    )
+    sides = EqualSides(cf, EqualSide[], LLVM.Instruction[], Set{Tuple{LLVM.Value, Int}}())
     while true
         # One merge can lead to another, and through a field too.
         for _ in 1:MERGE_TAIL_MAX_DEPTH
@@ -1774,13 +1767,9 @@ function restore_equal_pointers!(mod::LLVM.Module, cf::ConstantFields)::Nothing
         refuse_equal_sides!(sides) || break
     end
     isempty(sides.taken) && return nothing
-    if writes_const_data!(cf)
-        put_back_equal_sides!(sides)
-        return nothing
-    end
+    record_const_origin_reliance!(mod)
     fitted = Set{LLVM.Function}()
     for side in sides.taken
-        side.constant === nothing || record_const_origin_reliance!(mod)
         f = LLVM.parent(side.merge.parent)
         f in fitted && continue
         push!(fitted, f)
@@ -1788,28 +1777,6 @@ function restore_equal_pointers!(mod::LLVM.Module, cf::ConstantFields)::Nothing
         withdraw_shared_callers!(f, "its code depends on which data of its caller is constant")
     end
     return nothing
-end
-
-# Whether the program stores data that can carry a derivative where a `Const` argument leads to. If
-# it reads what it stored, `mark_constant_storage!` asks for an error, and only finds the read if no
-# side has been taken from another pointer than that argument. Forgets the constant copies in `cf`:
-# what is stored into a copy is not stored into the argument.
-function writes_const_data!(cf::ConstantFields)::Bool
-    empty!(cf.constant_copies)
-    for f in cf.reachable, bb in f.blocks, inst in bb.instructions
-        if isa(inst, LLVM.StoreInst)
-            val, at = inst.operands[1], inst.operands[2]
-            holds_float(val.value_type) && may_be_active(nothing, val) || continue
-        elseif isa(inst, LLVM.CallInst) && isa(inst.called_operand, LLVM.Function)
-            nm = LLVM.name(inst.called_operand)
-            startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.") || continue
-            at = inst.operands[1]
-        else
-            continue
-        end
-        !in_unreachable(cf, inst) && constant_field_derived(cf, at) && return true
-    end
-    return false
 end
 
 # A merge with a side taken from constant data has to be one the proof accepts as such, whatever
@@ -1824,12 +1791,6 @@ function refuse_equal_sides!(sides::EqualSides)::Bool
         push!(sides.refused, (side.merge, first(side.positions)))
     end
     length(sides.refused) == known && return false
-    put_back_equal_sides!(sides)
-    return true
-end
-
-# Put every side back as it was, and erase what was made for them.
-function put_back_equal_sides!(sides::EqualSides)::Nothing
     while !isempty(sides.taken)
         side = pop!(sides.taken)
         set_operands!(side.merge, side.positions, side.before)
@@ -1838,7 +1799,7 @@ function put_back_equal_sides!(sides::EqualSides)::Nothing
         inst = pop!(sides.made)
         isempty(inst.uses) && LLVM.erase!(inst)
     end
-    return nothing
+    return true
 end
 
 # Whether every use of `val`, a pointer read from a constant field (or derived

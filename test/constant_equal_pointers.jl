@@ -7,7 +7,8 @@ using Enzyme, Test
 # `W` on the side where the two are equal. The constant-field proof (src/compiler/constant_fields.jl)
 # rejects a merge of constant and active data. The constant array then got a zero-filled copy on
 # every call, although it is only read, or the program was refused with an error.
-# `restore_equal_pointers!` takes such a merge from one array again.
+# `restore_equal_pointers!` takes such a merge from one array again, in the derivative that `autodiff`
+# runs where the `Const` arguments share no memory with the others.
 
 const CEPStorageError = Enzyme.Compiler.EnzymeRuntimeActivityError
 
@@ -194,15 +195,33 @@ end
     outcome == :refused && @test_broken outcome == :right
 end
 
-# One array as both the `Const` argument and the destination. The two are then equal, so a merge taken
-# from the constant array on that side would lose the derivative without an error.
+# The second loop reads what the first has written.
+function cep_twice!(out, W, a)
+    dest = out === W ? W : out
+    for _ in 1:2, i in eachindex(out, W, a)
+        dest[i] = W[i] * a[i]
+    end
+    return nothing
+end
+
+# One array as both the `Const` argument and the destination: the derivative for separate arrays must
+# not run, since the one for this call can depend on which of the two an address is taken from. Where
+# the program writes through the merge, this call is refused.
 @testset "The Const matrix is the destination: $f!" for f! in (
-        cep_loop!, cep_broadcast!, cep_repeated!, cep_checked!, cep_written!, cep_guarded!, cep_read!,
+        cep_loop!, cep_broadcast!, cep_repeated!, cep_checked!, cep_written!, cep_guarded!, cep_read!, cep_twice!,
     )
     x, W, J = cep_point(), cep_matrix(24), cep_index(24)
-    dx, out = zero(x), copy(W)
-    cep_grad!(f!, dx, zero(x), zero(out), x, out, J, zero(x), out)
-    @test dx ≈ cep_differences(f!, x, W, J) rtol = 1.0e-6
+    slope = cep_differences(f!, x, W, J)
+    dx, out = zero(x), zero(W)
+    cep_grad!(f!, dx, zero(x), zero(out), x, W, J, zero(x), out)
+    @test dx ≈ slope rtol = 1.0e-6
+    out = copy(W)
+    if f! in (cep_written!, cep_guarded!, cep_twice!)
+        @test_throws CEPStorageError cep_grad!(f!, dx, zero(x), zero(out), x, out, J, zero(x), out)
+    else
+        cep_grad!(f!, dx, zero(x), zero(out), x, out, J, zero(x), out)
+        @test dx ≈ slope rtol = 1.0e-6
+    end
 end
 
 # The program picks the differentiated array where it is given the same one twice.
@@ -302,7 +321,7 @@ function cep_rewrite(ir::String, constant, disjoint::Bool)
         replace(string(f), r"double\*+" => "ptr"), relied, fitted
     end
 end
-cep_rewritten(ir::String, constant::Int) = first(cep_rewrite(ir, constant, false))
+cep_rewritten(ir::String, constant::Int) = first(cep_rewrite(ir, constant, true))
 
 @testset "Which side of a merge is taken from the other pointer" begin
     # A load runs only where the comparison has shown the two to be equal: it is repeated there.
@@ -538,26 +557,26 @@ end
     }
     """
     kept, taken = "phi ptr [ %b, %equal ], [ %a, %other ]", "phi ptr [ %a, %equal ], [ %a, %other ]"
-    # `%b` is constant: no derivative goes through that side.
-    after, relied, fitted = cep_rewrite(ir, 2, false)
-    @test occursin(taken, after) && !relied && fitted
-    # `%a` is: only in a derivative for calls where the two cannot be equal, which must say so.
-    after, relied, fitted = cep_rewrite(ir, 1, false)
-    @test occursin(kept, after) && !relied && !fitted
-    after, relied, fitted = cep_rewrite(ir, 1, true)
-    @test occursin(taken, after) && relied && fitted
-    # Neither or both: there is nothing to keep apart, or no derivative to lose.
-    after, relied, fitted = cep_rewrite(ir, (), true)
-    @test occursin(kept, after) && !relied && !fitted
-    # Not where the program writes through the merge.
+    # Only in a derivative for calls where the constant array is no other argument, which must say so.
+    for constant in (1, 2)
+        after, relied, fitted = cep_rewrite(ir, constant, false)
+        @test occursin(kept, after) && !relied && !fitted
+        after, relied, fitted = cep_rewrite(ir, constant, true)
+        @test occursin(taken, after) && relied && fitted
+    end
+    # Neither or both constant: there is nothing to keep apart.
+    for constant in ((), (1, 2))
+        after, relied, fitted = cep_rewrite(ir, constant, true)
+        @test occursin(kept, after) && !relied && !fitted
+    end
+    # Written through, the merge must not be taken from the constant pointer.
     written = replace(ir, "ret double %x" => "store double 1.0, double* %p\n  ret double %x")
     after, relied, fitted = cep_rewrite(written, 1, true)
     @test occursin(kept, after) && !relied && !fitted
     after, relied, fitted = cep_rewrite(written, 2, true)
-    @test occursin(taken, after) && !relied && fitted
+    @test occursin(taken, after) && relied && fitted
 
-    # `%q` is written to, so it stays a merge of both. Then `%p` can lose a derivative where it is
-    # taken from `%v`, and the derivative has to say so.
+    # `%q` is written to, so it stays a merge of both. `%p` is only read, and taken from `%v`.
     after, relied, fitted = cep_rewrite(
         """
         define double @f(double* %x, double* %w, double* %v) {
@@ -701,52 +720,4 @@ end
             """, 2, false
     )
     @test occursin("phi ptr [ %x, %left ], [ %x, %right ], [ %c, %other ]", after) && !relied
-end
-
-@testset "What a function stores into a Const argument" begin
-    # A read of `%w` on one side: Enzyme refuses to differentiate this, since that read can see the
-    # stored value. Taken from `%x`, nothing would say so, and equal arrays would lose a derivative.
-    ir = """
-    define double @f(double* %x, double* %w, double %v) {
-    top:
-      %same = icmp eq double* %x, %w
-      br i1 %same, label %done, label %other
-    other:
-      br label %done
-    done:
-      %p = phi double* [ %w, %top ], [ %x, %other ]
-      %y = load double, double* %p
-      ret double %y
-    }
-    """
-    into(target) = replace(ir, "top:\n" => "top:\n  store double %v, double* $target\n")
-    for disjoint in (false, true)
-        after, relied, fitted = cep_rewrite(into("%w"), 2, disjoint)
-        @test occursin("phi ptr [ %w, %top ], [ %x, %other ]", after) && !relied && !fitted
-        after, relied, fitted = cep_rewrite(into("%x"), 2, disjoint)
-        @test occursin("phi ptr [ %x, %top ], [ %x, %other ]", after) && !relied && fitted
-    end
-    # A copy of `%w` is not `%w`.
-    ir = "declare double* @ijl_array_copy(double*)\n" *
-        replace(ir, "top:\n" => "top:\n  %c = call double* @ijl_array_copy(double* %w)\n  store double %v, double* %c\n")
-    after, relied, fitted = cep_rewrite(ir, 2, false)
-    @test occursin("phi ptr [ %x, %top ], [ %x, %other ]", after) && !relied && fitted
-end
-
-@testset "A merge of two constant pointers stays as it is" begin
-    ir = """
-    define double @f(double* %v, double* %w) {
-    top:
-      %same = icmp eq double* %v, %w
-      br i1 %same, label %done, label %other
-    other:
-      br label %done
-    done:
-      %p = phi double* [ %v, %top ], [ %w, %other ]
-      %y = load double, double* %p
-      ret double %y
-    }
-    """
-    after, relied, fitted = cep_rewrite(ir, (1, 2), true)
-    @test occursin("phi ptr [ %v, %top ], [ %w, %other ]", after) && !relied && !fitted
 end
