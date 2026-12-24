@@ -1801,6 +1801,8 @@ function brings_only_object(
             user = u.user
             isa(user, LLVM.Instruction) || return false
             (user.parent in dead || !holds_pointer(user.value_type) || user in within || user in from) && continue
+            # Packed for the error of a bounds check, which is not differentiated.
+            isa(user, LLVM.InsertValueInst) && aggregate_only_used_in(dead, user) && continue
             same = isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
             # One of several pointers: what happens to it may happen to this one.
             chosen = ptr in from && (isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst))
@@ -1843,6 +1845,11 @@ function brings_only_object(
             for val in choices(user)
                 val in from || is_constant_data(gutils, val, paths) || return false
             end
+        elseif isa(user, LLVM.PtrToIntInst)
+            # With bounds checks on, Julia 1.11 and later compares addresses.
+            never_pointer_again(user, Set{LLVM.Value}()) || return false
+        elseif isa(user, LLVM.InsertValueInst)
+            aggregate_only_used_in(dead, user) || return false
         elseif !(holds_pointer(user.value_type) || isa(user, LLVM.LoadInst) || isa(user, LLVM.ICmpInst))
             return false
         end
@@ -1923,6 +1930,11 @@ function is_only_read(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
             if isa(user, LLVM.CallInst)
                 is_storage_neutral_call(called_function_name(user)) && continue
                 same_memory(user) !== nothing || only_reads(user, ptr, seen) || return false
+            elseif isa(user, LLVM.PtrToIntInst)
+                never_pointer_again(user, Set{LLVM.Value}()) || return false
+            elseif isa(user, LLVM.InsertValueInst)
+                aggregate_only_used_in(guaranteed_unreachable(user.parent.parent), user) || return false
+                continue
             elseif !(
                     isa(user, LLVM.LoadInst) || isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
                         isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)

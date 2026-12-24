@@ -22,7 +22,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - On Julia 1.13, a function that takes a `Const` tuple or object no longer raises
   `EnzymeRuntimeActivityError` for writing into a view that a helper returned when nothing is
   lost, for example because the view is of an array that the helper made. Check for
-  `constant_helper_views` with `Enzyme.has_dogfood_repair`.
+  `constant_helper_views` with `Enzyme.has_dogfood_repair`. The same goes for Julia 1.11 and later
+  with `--check-bounds=yes` when a mutable struct made in the function holds the arrays of a
+  `Const` tuple and exchanges them.
 - A derivative of a function that calls itself and returns its own array argument, such as
   `again(a, n) = n == 0 ? a : again(a, n - 1)`, no longer stops with `AssertionError`
   ("Deleting argument with an unknown dependency"). On Julia 1.11 and later, such a function no
