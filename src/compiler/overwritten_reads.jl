@@ -1410,10 +1410,6 @@ const ANY_LATER_TIME = 0x02
 # While the callee is searched: a recursive call does what the rest of the callee does.
 const IN_SEARCH = 0x03
 
-holds_pointer(@nospecialize(ty::LLVM.LLVMType))::Bool = isa(ty, LLVM.PointerType)
-holds_pointer(ty::LLVM.ArrayType)::Bool = holds_pointer(read_plan_array_eltype(ty))
-holds_pointer(ty::LLVM.StructType)::Bool = any(holds_pointer, ty.elements)
-
 # Whether only numbers are read from the object at `ptr`, as from the box of the number that a
 # call through run-time dispatch returns, or its type.
 function only_numbers_read(@nospecialize(ptr::LLVM.Value), depth::Int = 0)::Bool
