@@ -13,6 +13,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   function called outside a loop had no arena to pass on. On Julia 1.10, a gradient that
   fills an array this way, row by row, took about twice as long as with the function
   inlined, and now takes the same time. Check for `single_call_tape_arena` with
+  `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, a function that calls `dot` on an array, changes the array and calls `dot` on it
   again gets the right value and derivative, as in
   `s = dot(x, x); x .= 2 .* x; s + dot(x, x)`. LLVM took the two calls to be the same and kept only
