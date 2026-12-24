@@ -404,7 +404,7 @@ function finish_retained_module!(mod::LLVM.Module, symbols::RetainedSymbols, rel
     end
 
     GPUCompiler.emit_patchable_relocations!(mod, relocs)
-    return copy(relocs.records), new_entries
+    return copy(relocs.records)::Vector{RetainedRelocation}, new_entries
 end
 
 # From here on, eight bytes of code or data that match a mapped address are one. Below, they are
@@ -637,7 +637,7 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
 
     # A generated `thunk` holds an edge on the primal only, and leaves the callees to their
     # callers' edges. This code holds the callees too, so it depends on each directly.
-    edges = Any[e for e in meta.edges]
+    edges = Any[e for e in meta.edges::Vector{Any}]
     for mi in keys(meta.compiled)
         push!(edges, mi)
     end

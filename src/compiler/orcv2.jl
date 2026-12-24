@@ -281,9 +281,16 @@ end
 function move_to_threadsafe(ir)
     LLVM.verify(ir) # try to catch broken modules
 
-    # So 1. serialize the module, and 2. deserialize and wrap by a ThreadSafeModule
+    # So 1. serialize the module, and 2. deserialize it in the new context and wrap it by a
+    # ThreadSafeModule. `parse` makes the module in the active context, which is still that of
+    # `ir`: `ThreadSafeModule` would have to serialize and parse the module a second time.
     return @dispose buf = convert(MemoryBuffer, ir) ctx = ThreadSafeContext() begin
-        mod = parse(LLVM.Module, buf)
+        LLVM.activate(LLVM.context(ctx))
+        mod = try
+            parse(LLVM.Module, buf)
+        finally
+            LLVM.deactivate(LLVM.context(ctx))
+        end
         ThreadSafeModule(mod)
     end
 end

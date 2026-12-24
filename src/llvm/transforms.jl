@@ -2333,7 +2333,7 @@ function nodecayed_runtime_message(err::EnzymeInternalError)::String
         print(io, err.msg)
         if err.bt !== nothing && !isempty(err.bt)
             println(io, "Location of the phi:")
-            Base.show_backtrace(io, err.bt)
+            show_frames(io, err.bt)
             println(io)
         end
         if VERBOSE_ERRORS[] && err.ir !== nothing
@@ -3524,7 +3524,7 @@ function fix_decayaddr!(mod::LLVM.Module)
                         print(io, "Illegal decay of nonnull\n")
                         if bt !== nothing
                             print(io, "\nCaused by:")
-                            Base.show_backtrace(io, bt)
+                            show_frames(io, bt)
                             println(io)
                         end
                     end
