@@ -80,6 +80,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   two types no longer runs the code for the wrong type, which could crash Julia; `sum`, `vcat`
   and broadcasts were not affected. Check for `noinline_replaced_calls` with
   `Enzyme.has_dogfood_repair`.
+- Reverse no longer copies a `Const` array on every call because the compiler merged addresses
+  of fields of the struct that holds the array beside active data. The usual case is a function
+  that checks several fields of a struct for overlap with the destination, with
+  `Base.mightalias`, before it fills it: LLVM duplicates a branch and joins two copies of one
+  field's address. Code that picks one of two fields at run time, `c ? s.a : s.b`, is covered
+  too. A `Const` array used as temporary storage for differentiated values still raises
+  `EnzymeRuntimeActivityError` where it did. Check for `constant_merged_addresses` with
+  `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
   field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.
