@@ -1368,10 +1368,11 @@ end
             return broadcast_copyto_loop!(dest, bc, Val(false))
         end
         # A call passes the array references of `bc` in a box on the stack, which Enzyme moves
-        # to the heap where the caller is not inlined. Forced bounds checks make a dotted
-        # expression too large to inline even without this code, so it is part of it there.
-        # With default ones it would be what makes a small helper too large. On Julia 1.10 a
-        # call made Reverse allocate on every iteration of an outer loop.
+        # to the heap where the caller is not inlined. With forced bounds checks most callers
+        # are too large for that anyway, so this code becomes part of them. With default ones
+        # it would itself make a small helper too large, and the tuple or struct of arrays
+        # that the helper gets would be allocated instead. On Julia 1.10 a call made Reverse
+        # allocate on every iteration of an outer loop.
         @static if VERSION < v"1.11-" || Base.JLOptions().check_bounds == 1
             return @inline broadcast_copyto_fresh!(dest, bc)
         else
