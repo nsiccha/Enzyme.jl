@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, a function that calls `dot` on an array, changes the array and calls `dot` on it
+  again gets the right value and derivative, as in
+  `s = dot(x, x); x .= 2 .* x; s + dot(x, x)`. LLVM took the two calls to be the same and kept only
+  the first, in Reverse and Forward, without an error. Julia 1.12 was not affected. One case is
+  still wrong on Julia 1.10, in Reverse: when a function that is not inlined and takes a `Ptr`, such
+  as `BLAS.axpy!`, changes the array between the two calls. Check for `blas_call_pointers` with
+  `Enzyme.has_dogfood_repair`.
 - A package image keeps the derivatives of a large function again. Compiling one can grow the
   heap of the process that writes the image past 4 GiB. From there on, ordinary code and data
   looked like an address in that heap, such as a stored `1` or the constant vector
@@ -71,6 +78,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   array as `Duplicated`.
 
   Check for `constant_view_broadcasts` with `Enzyme.has_dogfood_repair`.
+- A warm Reverse gradient no longer allocates the caches of a loop anew on every call because
+  the loop is in a function that is not inlined and tests a condition its caller changes after
+  the call. The gradient was right, but allocated memory for each iteration of the loop: 48 bytes
+  with 4 rows and 336 with 40 in the test, now none. Check for `frozen_tapes` with
+  `Enzyme.has_dogfood_repair`.
 - A derivative no longer stops with `(INTERNAL ERROR - IR Validity): Argument type mismatch in
   Expr(:invoke)` on Julia 1.13 at a call marked `@noinline` where it is made, such as
   `@noinline Base.materialize(bc)` or `@noinline vcat(a, b)`. Enzyme computes these calls with

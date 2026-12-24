@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, a function that calls a BLAS routine such as dot on an array, changes the array and calls the routine again has the right value and derivative; LLVM merged the two calls, because they passed the addresses as integers to a routine declared to only access memory through pointers"
+tests = ["test/blas_repeated_reads.jl"]
