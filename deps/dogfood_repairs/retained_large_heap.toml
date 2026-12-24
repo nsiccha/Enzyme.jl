@@ -1,0 +1,2 @@
+summary = "A derivative is kept in a package image when the process that writes the image has a heap above 4 GiB: two small 32-bit numbers side by side in its code or data no longer count as an address in that heap"
+tests = ["test/retained_object.jl", "test/precompile.jl"]

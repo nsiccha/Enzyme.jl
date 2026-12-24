@@ -596,6 +596,14 @@ module EnzymeRetained
 using Enzyme, LinearAlgebra
 using Enzyme.EnzymeRules
 
+# Compiling a large function grows the heap of the process that writes the image past 4 GiB,
+# where ordinary code and data can look like an address in it. This takes address space only.
+if Sys.islinux() && Sys.WORD_SIZE == 64
+    for _ in 1:4
+        ccall(:sbrk, Ptr{Cvoid}, (Int,), 4 << 30)
+    end
+end
+
 @noinline callee(x) = x^3
 @inline forced(x) = 2x
 inlined(x) = 5x

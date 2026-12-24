@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A package image keeps the derivatives of a large function again. Compiling one can grow the
+  heap of the process that writes the image past 4 GiB. From there on, ordinary code and data
+  looked like an address in that heap, such as a stored `1` or the constant vector
+  `<0, 1, 2, 3>`. The derivative was left out, and each session compiled it again.
+  `Enzyme.Compiler.retained_derivative_stats().absent` gave the reason `the object holds the
+  address 0x000000012043c748, which is mapped in this process`. Below 2^44 Enzyme now asks the
+  LLVM module, which knows the 64-bit integers among those bytes. Code that holds a real address
+  is still left out. An image written before has to be written again. Check for
+  `retained_large_heap` with `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
   field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.

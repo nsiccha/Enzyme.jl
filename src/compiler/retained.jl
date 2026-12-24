@@ -407,18 +407,87 @@ function finish_retained_module!(mod::LLVM.Module, symbols::RetainedSymbols, rel
     return copy(relocs.records), new_entries
 end
 
-# The regions this process has mapped, above the addresses that any integer might be.
-function mapped_regions()::Vector{Tuple{UInt, UInt}}
+# From here on, eight bytes of code or data that match a mapped address are one. Below, they are
+# mostly two numbers of 32 bits side by side, the upper one small: the end of an instruction and
+# the 1 it stores, or two elements of `<8 x i32> <0, 1, ...>`. The julia executable is not
+# position independent, so its heap starts below 4 GiB and grows through those numbers. Nothing
+# else is mapped there: libraries, stacks and what `mmap` returns are far above.
+const RETAINED_TELLING_ADDRESS = UInt(1) << 44
+
+# The regions this process has mapped, as far as they are within `from` and `below`.
+function mapped_regions(from::UInt, below::UInt)::Vector{Tuple{UInt, UInt}}
     regions = Tuple{UInt, UInt}[]
     for line in eachline("/proc/self/maps")
         range = first(split(line, ' '))
-        from, to = split(range, '-')
-        start = parse(UInt, from; base = 16)
-        stop = parse(UInt, to; base = 16)
-        stop > (UInt(1) << 32) && push!(regions, (max(start, UInt(1) << 32), stop))
+        first_address, last_address = split(range, '-')
+        start = max(parse(UInt, first_address; base = 16), from)
+        stop = min(parse(UInt, last_address; base = 16), below)
+        start < stop && push!(regions, (start, stop))
     end
     sort!(regions)
     return regions
+end
+
+function in_regions(regions::Vector{Tuple{UInt, UInt}}, word::UInt)::Bool
+    k = searchsortedlast(regions, (word, typemax(UInt)))
+    return k >= 1 && regions[k][1] <= word < regions[k][2]
+end
+
+# The integers of 64 bits in the constant `c`.
+function collect_words!(words::Set{UInt}, seen::Set{LLVM.API.LLVMValueRef}, @nospecialize(c::LLVM.Value))
+    if c isa LLVM.ConstantInt
+        T = c.value_type
+        T isa LLVM.IntegerType && LLVM.width(T) == 64 && push!(words, convert(UInt, c))
+    elseif c isa LLVM.ConstantDataSequential
+        T = c.value_type.element_type
+        T isa LLVM.IntegerType && LLVM.width(T) == 64 || return
+        c.ref in seen && return
+        push!(seen, c.ref)
+        for element in c.elements
+            push!(words, convert(UInt, element))
+        end
+    elseif c isa LLVM.ConstantExpr || c isa LLVM.ConstantStruct || c isa LLVM.ConstantArray || c isa LLVM.ConstantVector
+        c.ref in seen && return
+        push!(seen, c.ref)
+        for op in c.operands
+            collect_words!(words, seen, op)
+        end
+    end
+    return
+end
+
+"""
+    address_in_constants(mod[, regions])::Union{UInt, Nothing}
+
+The lowest 64-bit integer in the constants of `mod` that is an address in the part of the heap
+where the bytes of the object cannot tell one (see [`address_in_object`](@ref)), if there is one.
+The module still says which eight bytes are one number.
+
+Two numbers of 32 bits can be one of 64 bits here too: LLVM merges the stores of two fields, and
+counts a loop over `Int32` in the upper half. If the lower one is less than a page from zero, the
+number is not taken for an address, which leaves out two pages in 4 GiB.
+"""
+function address_in_constants(
+        mod::LLVM.Module,
+        regions::Vector{Tuple{UInt, UInt}} = mapped_regions(UInt(1) << 32, RETAINED_TELLING_ADDRESS)
+    )::Union{UInt, Nothing}
+    isempty(regions) && return nothing
+    words = Set{UInt}()
+    seen = Set{LLVM.API.LLVMValueRef}()
+    for gv in mod.globals
+        init = gv.initializer
+        init === nothing || collect_words!(words, seen, init)
+    end
+    for fn in mod.functions, bb in fn.blocks, inst in bb.instructions, op in inst.operands
+        op isa LLVM.Constant && collect_words!(words, seen, op)
+    end
+    lowest = nothing
+    for word in words
+        abs(Int(word % Int32)) < RETAINED_FIRST_ADDRESS && continue
+        in_regions(regions, word) || continue
+        lowest = lowest === nothing ? word : min(lowest, word)
+    end
+    return lowest
 end
 
 """
@@ -429,9 +498,12 @@ if there is one. This is a conservative check after replacing literal pointers i
 An x86-64 instruction holds a 64-bit address as eight consecutive bytes wherever it is, so
 every offset within each file-backed allocated section is checked. ELF metadata (including
 relocation records) is not loaded data: adjacent fields can look like an address by chance.
+
+So can ordinary code and data, if the heap has grown past 4 GiB: addresses there are left to
+[`address_in_constants`](@ref).
 """
 function address_in_object(object::Vector{UInt8})::Union{UInt, Nothing}
-    regions = mapped_regions()
+    regions = mapped_regions(RETAINED_TELLING_ADDRESS, typemax(UInt))
     isempty(regions) && return nothing
     low = regions[1][1]
     high = regions[end][2]
@@ -448,8 +520,7 @@ function address_in_object(object::Vector{UInt8})::Union{UInt, Nothing}
             word = UInt(object[i]) | UInt(object[i + 1]) << 8 | UInt(object[i + 2]) << 16 | UInt(object[i + 3]) << 24 |
                 UInt(object[i + 4]) << 32 | UInt(object[i + 5]) << 40
             (low <= word < high) || continue
-            k = searchsortedlast(regions, (word, typemax(UInt)))
-            k >= 1 && regions[k][1] <= word < regions[k][2] && return word
+            in_regions(regions, word) && return word
         end
     end
     return nothing
@@ -555,6 +626,9 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
         addr = convert(UInt, expr.operands[1])
         addr < RETAINED_FIRST_ADDRESS || error("optimizing left the address $(repr(addr)) in `$(string(expr))`")
     end
+
+    address = address_in_constants(mod)
+    address === nothing || error("the code holds the number $(repr(address)), which is an address mapped in this process")
 
     LLVM.verify(mod)
     object = emit_retained_object(mod)
