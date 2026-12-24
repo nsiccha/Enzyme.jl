@@ -25,7 +25,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `constant_helper_views` with `Enzyme.has_dogfood_repair`.
 - A derivative of a function that calls itself and returns its own array argument, such as
   `again(a, n) = n == 0 ? a : again(a, n - 1)`, no longer stops with `AssertionError`
-  ("Deleting argument with an unknown dependency"). Check for `recursive_returned_argument` with
+  ("Deleting argument with an unknown dependency"). On Julia 1.11 and later, such a function no
+  longer raises `EnzymeRuntimeActivityError` for a `Const` array when it only changes the array
+  with constant numbers. Check for `recursive_returned_argument` with
   `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, a vector whose element type is an array without its number of dimensions, such as
   `[matrix, vector]` with the type `Vector{Array{Float64}}`, no longer stops a derivative with

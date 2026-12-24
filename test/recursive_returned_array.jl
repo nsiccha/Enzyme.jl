@@ -30,6 +30,17 @@ end
     return b
 end
 
+# Moves a number that was there before.
+@noinline function rra_moved(a, n)
+    n == 0 && return a
+    b = rra_moved(a, n - 1)
+    b[2] = b[1]
+    return b
+end
+
+rra_used_after(a, x) = (rra_fill!(a, x); rra_sum(rra_used(a, 2), x))
+rra_moved_after(a, x) = (a[1] = x[1]; rra_moved(a, 2)[2] * x[2])
+
 rra_filled(g) = (a, x) -> (rra_fill!(g(a, 2), x); rra_sum(a, x))
 rra_read(g) = (a, x) -> rra_sum(g(a, 2), x)
 
@@ -78,6 +89,14 @@ rra_const(a, _) = Const(a)
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_reverse(f, rra_const, x)
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_forward(f, rra_const, x)
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_batched(f, rra_const, x)
+    end
+
+    # The function gets nothing differentiated itself: its caller stored the numbers before.
+    @testset "$f" for f in (rra_used_after, rra_moved_after)
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_reverse(f, rra_const, x)
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_forward(f, rra_const, x)
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_batched(f, rra_const, x)
+        @test rra_reverse(f, rra_zero, x) ≈ rra_difference(f, x) rtol = 1.0e-6
     end
 
     @testset "$g, Const and read" for g in RRA_RETURNING

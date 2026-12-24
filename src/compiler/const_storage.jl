@@ -3868,6 +3868,14 @@ end
 # Marks the end of a block of the derivative that raises for a store.
 const RAISES_FOR_STORE = "enzymejl_raises_for_store"
 
+# Whether `fn`, the function that `gutils` differentiates, gets an argument that may be active.
+function gets_active(gutils::GradientUtils, fn::LLVM.Function)::Bool
+    for p in fn.parameters
+        is_constant_value(gutils, p) || return true
+    end
+    return false
+end
+
 # Raise in the derivative if the argument of `orig`, a call of `CONSTANT_STORAGE_CHECK`,
 # is temporary storage for differentiated values.
 function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst)::Nothing
@@ -3882,6 +3890,10 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
     end
     held != data && isa(held, LLVM.Argument) && (roots = LLVM.Value[held])
     kind = storage_check_kind(orig)
+    # libEnzyme may take a number for active that only depends on constants, such as one that a
+    # function reads from the array that a call of itself returns. The check of the caller
+    # follows numbers that were in the object before (`hand_on!`).
+    kind == CHECK_ALL && !gets_active(gutils, orig.parent.parent) && return nothing
     last = nothing
     if kind >= CHECK_STORE
         # What stores a constant takes no walk to see, and one error in a block is enough: a block
