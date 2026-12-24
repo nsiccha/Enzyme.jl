@@ -4373,6 +4373,9 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
                         changed = true
                         push!(next, un.parent.parent.name)
                         LLVM.replace_uses!(un, un.operands[argn])
+                        # In `fn` itself, the argument may now have the uses the result had, which
+                        # the check above has not seen. The next round decides about it.
+                        un.parent.parent == fn && filter!(!=(argn - 1), toremove)
                     end
                 else
                     for u in un.users

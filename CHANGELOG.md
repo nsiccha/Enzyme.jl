@@ -15,6 +15,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   place in it, such as `shift!(v) = (v[2] = v[1]; nothing)`. An array that is only read or only
   written this way keeps its gradient and is not copied. Pass such an array as `Duplicated`.
   Check for `constant_view_storage` with `Enzyme.has_dogfood_repair`.
+- A derivative of a function that calls itself and returns its own array argument, such as
+  `again(a, n) = n == 0 ? a : again(a, n - 1)`, no longer stops with `AssertionError`
+  ("Deleting argument with an unknown dependency"). Check for `recursive_returned_argument` with
+  `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, a vector whose element type is an array without its number of dimensions, such as
   `[matrix, vector]` with the type `Vector{Array{Float64}}`, no longer stops a derivative with
   `EnzymeInternalError` ("Illegal TypeTree::orIn").

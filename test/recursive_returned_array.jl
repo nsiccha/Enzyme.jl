@@ -1,0 +1,90 @@
+using Enzyme, Test
+
+# A function that calls itself and returns its array argument, or another header around its
+# elements. Differentiating it stopped with an `AssertionError` in `propagate_returned!`, aborted
+# Julia ("function failed verification"), or gave a wrong gradient for a `Const` array that the
+# caller fills through the result.
+
+@noinline rra_fill!(a, x) = (
+    for i in eachindex(a)
+        a[i] = 2 * x[mod1(i, length(x))]
+    end; nothing
+)
+@noinline function rra_sum(a, x)
+    s = 0.0
+    for i in eachindex(a)
+        s += a[i] * x[mod1(i, length(x))]
+    end
+    return s
+end
+
+@noinline rra_same(a, n) = n == 0 ? a : rra_same(a, n - 1)
+@noinline rra_vec(a, n) = n == 0 ? vec(a) : vec(rra_vec(a, n - 1))
+@noinline rra_reshape(a, n) = n == 0 ? reshape(vec(a), 3, 3) : reshape(vec(rra_reshape(a, n - 1)), 3, 3)
+@noinline rra_deepest(a, n) = n == 0 ? reshape(vec(a), 3, 3) : rra_deepest(a, n - 1)
+# Uses the result of the call before it returns it.
+@noinline function rra_used(a, n)
+    n == 0 && return a
+    b = rra_used(a, n - 1)
+    b[1] *= 2
+    return b
+end
+
+rra_filled(g) = (a, x) -> (rra_fill!(g(a, 2), x); rra_sum(a, x))
+rra_read(g) = (a, x) -> rra_sum(g(a, 2), x)
+
+const RRA_RETURNING = (rra_same, rra_vec, rra_reshape, rra_deepest, rra_used)
+
+rra_matrix() = [sin(i + j) for i in 1:3, j in 1:3]
+rra_zero(a, ::Val{1}) = Duplicated(a, zero(a))
+rra_zero(a, ::Val{2}) = BatchDuplicated(a, (zero(a), zero(a)))
+
+function rra_difference(f, x)
+    h = 1.0e-6
+    return map(eachindex(x)) do i
+        d = [h * (j == i) for j in eachindex(x)]
+        (f(rra_matrix(), x .+ d) - f(rra_matrix(), x .- d)) / 2h
+    end
+end
+function rra_reverse(f, activity, x)
+    dx = zero(x)
+    autodiff(Reverse, f, Active, activity(rra_matrix(), Val(1)), Duplicated(copy(x), dx))
+    return dx
+end
+rra_forward(f, activity, x) =
+    only(autodiff(Forward, f, activity(rra_matrix(), Val(1)), Duplicated(copy(x), ones(length(x)))))
+function rra_batched(f, activity, x)
+    dxs = (zero(x), zero(x))
+    autodiff(Reverse, f, Active, activity(rra_matrix(), Val(2)), BatchDuplicated(copy(x), dxs))
+    return dxs
+end
+rra_const(a, _) = Const(a)
+
+@testset "A function that calls itself and returns its array argument" begin
+    x = [0.3, 0.7, 1.1]
+
+    @testset "$g, Duplicated" for g in RRA_RETURNING
+        for f in (rra_filled(g), rra_read(g))
+            expected = rra_difference(f, x)
+            @test rra_reverse(f, rra_zero, x) ≈ expected rtol = 1.0e-6
+            @test rra_forward(f, rra_zero, x) ≈ sum(expected) rtol = 1.0e-6
+            @test all(≈(expected; rtol = 1.0e-6), rra_batched(f, rra_zero, x))
+        end
+    end
+
+    # Constant data used as temporary storage: a clear error, never a wrong gradient.
+    @testset "$g, Const and filled" for g in RRA_RETURNING
+        f = rra_filled(g)
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_reverse(f, rra_const, x)
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_forward(f, rra_const, x)
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_batched(f, rra_const, x)
+    end
+
+    @testset "$g, Const and read" for g in RRA_RETURNING
+        f = rra_read(g)
+        expected = rra_difference(f, x)
+        @test rra_reverse(f, rra_const, x) ≈ expected rtol = 1.0e-6
+        @test rra_forward(f, rra_const, x) ≈ sum(expected) rtol = 1.0e-6
+        @test all(≈(expected; rtol = 1.0e-6), rra_batched(f, rra_const, x))
+    end
+end
