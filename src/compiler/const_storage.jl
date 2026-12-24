@@ -290,7 +290,8 @@ object and does not follow it notes that in `met_header`, and counts it as a rea
 the calls into a body in the walked function itself that get the object through one pointer
 in memory and no other way, so that whatever they do with it goes through one shadow.
 `constant_slots` keeps the answers of `brings_only_object` for the pointers known at the time,
-and `rounds` which instructions LLVM repeated when it unrolled a loop (`loop_rounds`).
+`rounds` which instructions LLVM repeated when it unrolled a loop (`loop_rounds`), and
+`from_constants` the values known not to come from active data (`comes_from_active`).
 """
 struct StorageSummaries
     known::Dict{
@@ -308,13 +309,14 @@ struct StorageSummaries
     one_slot::Set{LLVM.Instruction}
     constant_slots::Dict{LLVM.Value, Tuple{Int, Bool}}
     rounds::Dict{LLVM.Function, Dict{LLVM.Instruction, LLVM.Instruction}}
+    from_constants::Set{LLVM.Value}
 end
 StorageSummaries(
     direct::Bool = false; copies_only::Bool = false, rules::Int = RULES_FOLLOWED, headers::Bool = direct,
 ) = StorageSummaries(
     fieldtype(StorageSummaries, :known)(), direct, Set{LLVM.Function}(), Dict{Tuple{LLVM.Value, Int}, Int}(),
     copies_only, rules, Ref(false), headers, Ref(false), Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(),
-    Dict{LLVM.Function, Dict{LLVM.Instruction, LLVM.Instruction}}(),
+    Dict{LLVM.Function, Dict{LLVM.Instruction, LLVM.Instruction}}(), Set{LLVM.Value}(),
 )
 
 # Whether a read at `read_at` may miss what was stored at `written` (`StorageSummaries`).
@@ -609,9 +611,162 @@ end
 # Whether `val` may depend on a differentiated input. A summary has no activity analysis:
 # there everything may but a number written in the code. A literal address may lead to
 # anything.
-may_be_active(gutils::GradientUtils, @nospecialize(val::LLVM.Value))::Bool = !is_constant_value(gutils, val)
-may_be_active(::Nothing, @nospecialize(val::LLVM.Value))::Bool =
+#
+# libEnzyme also calls a value constant if nothing needs its derivative. That holds for a number
+# that is only stored in constant memory, but whether libEnzyme sees it depends on the order in
+# which it looks at the function. For an object without a shadow such a store is what this looks
+# for, so there it matters where the number comes from (`comes_from_active`).
+function may_be_active(gutils::GradientUtils, @nospecialize(val::LLVM.Value), summaries::StorageSummaries)::Bool
+    is_constant_value(gutils, val) || return true
+    summaries.direct || return false
+    seen = Set{LLVM.Value}()
+    comes_from_active(gutils, val, summaries, seen) && return true
+    union!(summaries.from_constants, seen)
+    return false
+end
+may_be_active(::Nothing, @nospecialize(val::LLVM.Value), ::StorageSummaries)::Bool =
     isa(val.value_type, LLVM.PointerType) || !from_constants(val, Set{LLVM.Value}())
+
+"""
+    comes_from_active(gutils, val, summaries, seen)::Bool
+
+Whether the number `val`, or what the pointer `val` leads to, is computed from a value that
+libEnzyme takes for active: through steps that compute numbers, loads, calls that get such a
+value, and memory that the function makes and fills (`filled_from_active`). An argument is
+what the caller says, and of anything else libEnzyme's answer stands. `seen` gets the values
+looked at.
+"""
+function comes_from_active(
+        gutils::GradientUtils, @nospecialize(val::LLVM.Value), summaries::StorageSummaries, seen::Set{LLVM.Value},
+    )::Bool
+    isa(val, LLVM.Constant) || holds_float(val.value_type) || holds_pointer(val.value_type) || return false
+    (val in seen || val in summaries.from_constants) && return false
+    push!(seen, val)
+    is_constant_value(gutils, val) || return true
+    (isa(val, LLVM.Instruction) && !has_no_derivative(val)) || return false
+    if isa(val, LLVM.AllocaInst) || is_fresh_object(val)
+        return filled_from_active(gutils, val, summaries, seen)
+    elseif isa(val, LLVM.CallInst)
+        for op in val.arguments
+            comes_from_active(gutils, op, summaries, seen) && return true
+        end
+        return holds_pointer(val.value_type) && filled_from_active(gutils, val, summaries, seen)
+    end
+    for op in val.operands
+        comes_from_active(gutils, op, summaries, seen) && return true
+    end
+    return false
+end
+
+# Intrinsics that round a number. The result has a zero derivative.
+const ROUNDING_INTRINSICS = (
+    "llvm.floor.", "llvm.ceil.", "llvm.trunc.", "llvm.rint.", "llvm.nearbyint.", "llvm.round.", "llvm.roundeven.",
+)
+
+# Whether `inst` gives a number that has no derivative, whatever it is computed from.
+function has_no_derivative(inst::LLVM.Instruction)::Bool
+    (haskey(inst.metadata, "enzyme_inactive") || haskey(inst.metadata, "enzyme_inactive_val")) && return true
+    isa(inst, LLVM.CallInst) || return false
+    haskey(inst.function_attributes, "enzyme_inactive") && return true
+    fn = inst.called_operand
+    isa(fn, LLVM.Function) || return false
+    return haskey(fn.function_attributes, "enzyme_inactive") || startswith_any(fn.name, ROUNDING_INTRINSICS)
+end
+
+function startswith_any(name::String, prefixes::Tuple)::Bool
+    for prefix in prefixes
+        startswith(name, prefix) && return true
+    end
+    return false
+end
+
+# Whether active data is put into the memory that `made`, a stack slot or an object that the
+# function makes, holds or leads to. A pointer loaded from there is followed only if no pointer
+# into other memory was put there: a view holds one into its parent.
+function filled_from_active(
+        gutils::GradientUtils, made::LLVM.Instruction, summaries::StorageSummaries, seen::Set{LLVM.Value},
+    )::Bool
+    loads = LLVM.Value[]
+    stored = LLVM.Value[]
+    filled_from_active!(loads, stored, gutils, made, summaries, seen) && return true
+    reached = Set{LLVM.Value}()
+    while !isempty(loads)
+        while !isempty(stored)
+            leads_to_own(pop!(stored)) || return false
+        end
+        ptr = pop!(loads)
+        ptr in reached && continue
+        push!(reached, ptr)
+        filled_from_active!(loads, stored, gutils, ptr, summaries, seen) && return true
+    end
+    return false
+end
+
+# Whether active data is put into the memory that `ptr` points into. `loads` gets the pointers
+# loaded from there, and `stored` those stored there.
+function filled_from_active!(
+        loads::Vector{LLVM.Value}, stored::Vector{LLVM.Value}, gutils::GradientUtils,
+        @nospecialize(ptr::LLVM.Value), summaries::StorageSummaries, seen::Set{LLVM.Value},
+    )::Bool
+    todo = LLVM.Value[ptr]
+    while !isempty(todo)
+        cur = pop!(todo)
+        for u in cur.uses
+            user = u.user
+            if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+                push!(todo, user)
+            elseif isa(user, LLVM.LoadInst)
+                isa(user.value_type, LLVM.PointerType) && push!(loads, user)
+            elseif isa(user, LLVM.StoreInst)
+                val = user.operands[1]
+                val == cur && continue
+                comes_from_active(gutils, val, summaries, seen) && return true
+                holds_pointer(val.value_type) && push!(stored, val)
+            elseif isa(user, LLVM.CallInst)
+                fills_from_active(gutils, user, cur, summaries, seen) && return true
+            end
+        end
+    end
+    return false
+end
+
+# Whether `call` writes something computed from active data through its operand `ptr`.
+function fills_from_active(
+        gutils::GradientUtils, call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), summaries::StorageSummaries,
+        seen::Set{LLVM.Value},
+    )::Bool
+    nm = called_function_name(call)
+    if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
+        return call.operands[1] == ptr && comes_from_active(gutils, call.operands[2], summaries, seen)
+    end
+    (differentiates_body(call.called_operand) && !has_no_derivative(call)) || return false
+    active = false
+    for op in call.arguments
+        op == ptr && continue
+        comes_from_active(gutils, op, summaries, seen) || continue
+        active = true
+        break
+    end
+    active || return false
+    called = call.called_operand::LLVM.Function
+    for (i, op) in enumerate(call.arguments)
+        (op == ptr && i <= length(called.parameters)) || continue
+        use = callee_storage_use(
+            called, Tuple{Int, StoragePath}[(i, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
+        )
+        (use === nothing || !isempty(use.stores) || !isempty(use.lost)) && return true
+    end
+    return false
+end
+
+# Whether the pointer `ptr` leads into memory that the function makes itself.
+function leads_to_own(@nospecialize(ptr::LLVM.Value))::Bool
+    while isa(ptr, LLVM.BitCastInst) || isa(ptr, LLVM.AddrSpaceCastInst) || isa(ptr, LLVM.GetElementPtrInst) ||
+            isa(ptr, LLVM.LoadInst)
+        ptr = ptr.operands[1]
+    end
+    return isa(ptr, LLVM.Constant) || isa(ptr, LLVM.AllocaInst) || isa(ptr, LLVM.CallInst)
+end
 
 # Whether `val` is a number written in the code or computed from such numbers and integers.
 function from_constants(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
@@ -627,10 +782,12 @@ end
 # Whether an operand of `call` other than those at `positions` may be active, so that
 # what the callee computes from its other operands and stores may depend on a
 # differentiated input.
-function has_other_active_operand(gutils::Union{Nothing, GradientUtils}, call::LLVM.CallInst, positions::Vector{Int})::Bool
+function has_other_active_operand(
+        gutils::Union{Nothing, GradientUtils}, call::LLVM.CallInst, positions::Vector{Int}, summaries::StorageSummaries,
+    )::Bool
     for (i, op) in enumerate(call.arguments)
         i in positions && continue
-        may_be_active(gutils, op) && return true
+        may_be_active(gutils, op, summaries) && return true
     end
     return false
 end
@@ -833,10 +990,10 @@ function storage_use(
                         end
                         # Decided once every pointer is known (`stored_back`).
                         push!(stored_pointers, (path, user))
-                    elseif holds_float(stored.value_type) && may_be_active(gutils, stored)
+                    elseif holds_float(stored.value_type) && may_be_active(gutils, stored, summaries)
                         record_access!(use.stores, path, user)
                     elseif summaries.headers && !summaries.direct && holds_pointer(stored.value_type) &&
-                            !isa(stored, LLVM.Constant) && may_be_active(gutils, stored)
+                            !isa(stored, LLVM.Constant) && may_be_active(gutils, stored, summaries)
                         # Decided once every pointer is known.
                         push!(placed_pointers, (path, user))
                     end
@@ -1854,7 +2011,7 @@ end
 # through a pointer from there.
 function brings_only_object(
         gutils::GradientUtils, @nospecialize(slot::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
-        dead::Set{LLVM.BasicBlock},
+        dead::Set{LLVM.BasicBlock}, summaries::StorageSummaries,
     )::Bool
     is_fresh_object(slot) || is_stack_slot(slot) || return false
     # The pointers into `slot`, and those loaded or made from them.
@@ -1886,7 +2043,7 @@ function brings_only_object(
         # Every other pointer is known: without another operand the array holds constant data,
         # and what is written into it counts.
         for call in makers
-            (call in from || !gets_only_object(gutils, call, within, from, paths)) && continue
+            (call in from || !gets_only_object(gutils, call, within, from, paths, summaries)) && continue
             push!(from, call)
             push!(todo, call)
         end
@@ -1902,16 +2059,16 @@ function brings_only_object(
                 into, _ = constant_field_pointer(user.operands[2])
                 (user.operands[2] in from || into in within) || return false
             else
-                is_constant_data(gutils, stored, paths) || return false
+                is_constant_data(gutils, stored, paths, summaries) || return false
             end
         elseif isa(user, LLVM.CallInst)
             is_storage_neutral_call(called_function_name(user)) && continue
             # What such a call returns may be the other operand if it may be this one.
-            gets_only_object(gutils, user, within, from, paths) ||
+            gets_only_object(gutils, user, within, from, paths, summaries) ||
                 (ptr in from && !(user in from) && only_reads(user, ptr)) || return false
         elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)
             for val in choices(user)
-                val in from || is_constant_data(gutils, val, paths) || return false
+                val in from || is_constant_data(gutils, val, paths, summaries) || return false
             end
         elseif isa(user, LLVM.PtrToIntInst)
             # With bounds checks on, Julia 1.11 and later compares addresses.
@@ -1928,18 +2085,21 @@ end
 # Whether every operand of `call` is one of the pointers `within` and `from` or constant.
 function gets_only_object(
         gutils::GradientUtils, call::LLVM.CallInst, within::Set{LLVM.Value}, from::Set{LLVM.Value},
-        paths::Dict{LLVM.Value, StoragePath},
+        paths::Dict{LLVM.Value, StoragePath}, summaries::StorageSummaries,
     )::Bool
     for op in call.arguments
-        op in within || op in from || is_constant_data(gutils, op, paths) || return false
+        op in within || op in from || is_constant_data(gutils, op, paths, summaries) || return false
     end
     return true
 end
 
 # Whether `val` is a constant, or a pointer into the object that was not loaded from memory
 # beside active data. There the object has a shadow, which may hold a derivative already.
-function is_constant_data(gutils::GradientUtils, @nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath})::Bool
-    (isa(val, LLVM.Constant) || !may_be_active(gutils, val)) && return true
+function is_constant_data(
+        gutils::GradientUtils, @nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        summaries::StorageSummaries,
+    )::Bool
+    (isa(val, LLVM.Constant) || !may_be_active(gutils, val, summaries)) && return true
     path = get(paths, val, nothing)
     return path !== nothing && path.copy == 0
 end
@@ -2383,10 +2543,10 @@ function body_call_use!(
     for (i, _) in direct
         push!(may_be_other(call.arguments[i], paths, slots, Set{LLVM.Value}()) ? mixed : positions, i)
     end
-    active = has_other_active_operand(gutils, call, positions)
+    active = has_other_active_operand(gutils, call, positions, summaries)
     handed = Int[]
     for (i, path) in (summaries.direct ? () : direct)
-        path.copy != 0 && may_be_active(gutils, call.arguments[i]) && push!(handed, path.copy)
+        path.copy != 0 && may_be_active(gutils, call.arguments[i], summaries) && push!(handed, path.copy)
     end
     forget_handed!(use, call)
     # In a summary, the caller knows whether what it hands over holds a derivative.
@@ -2397,12 +2557,12 @@ function body_call_use!(
             i in positions && continue
             known, only = get(summaries.constant_slots, base, (-1, false))
             if known != length(paths)
-                only = brings_only_object(gutils, base, paths, dead)
+                only = brings_only_object(gutils, base, paths, dead, summaries)
                 summaries.constant_slots[base] = (length(paths), only)
             end
             only && push!(positions, i)
         end
-        active = has_other_active_operand(gutils, call, positions)
+        active = has_other_active_operand(gutils, call, positions, summaries)
     end
     if !summary
         entries = 0
@@ -2427,7 +2587,7 @@ function body_call_use!(
                 for j in mixed
                     (i == j || chosen_together(call.arguments[i], call.arguments[j], paths)) && push!(same, j)
                 end
-                stores = (summary && !isempty(handed)) || has_other_active_operand(gutils, call, same)
+                stores = (summary && !isempty(handed)) || has_other_active_operand(gutils, call, same, summaries)
             end
             changed |= apply_callee_use!(
                 use, slots, paths, todo, call, fn, summary, stores, inner, path, asks_for_check(called.parameters[i]),
@@ -3019,7 +3179,7 @@ function call_storage_use!(
     direct = summaries.direct
     nm = called_function_name(user)
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
-        if user.operands[1] == cur && may_be_active(gutils, user.operands[2])
+        if user.operands[1] == cur && may_be_active(gutils, user.operands[2], summaries)
             record_access!(use.stores, whole_block(path), user)
         end
         if user.operands[2] == cur
@@ -3085,7 +3245,7 @@ function call_storage_use!(
         record_access!(use.reads, whole_block(path), user)
         record_access!(use.loads, whole_block(path), user)
     end
-    blas.writes && has_other_active_operand(gutils, user, positions) &&
+    blas.writes && has_other_active_operand(gutils, user, positions, summaries) &&
         record_access!(use.stores, whole_block(path), user)
     return nothing
 end
@@ -4037,17 +4197,17 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
     end
     held != data && isa(held, LLVM.Argument) && (roots = LLVM.Value[held])
     kind = storage_check_kind(orig)
+    rules = kind >= CHECK_STORE ? RULE_RESULTS : RULES_FOLLOWED
+    summaries = StorageSummaries(true; copies_only = kind != CHECK_ALL, rules)
     last = nothing
     if kind >= CHECK_STORE
         # What stores a constant takes no walk to see, and one error in a block is enough: a block
         # can have hundreds of such stores.
         checked = checked_store(orig)
-        isa(checked, LLVM.StoreInst) && !may_be_active(gutils, checked.operands[1]) && return nothing
+        isa(checked, LLVM.StoreInst) && !may_be_active(gutils, checked.operands[1], summaries) && return nothing
         last = B.insert_block.terminator
         last !== nothing && haskey(last.metadata, RAISES_FOR_STORE) && return nothing
     end
-    rules = kind >= CHECK_STORE ? RULE_RESULTS : RULES_FOLLOWED
-    summaries = StorageSummaries(true; copies_only = kind != CHECK_ALL, rules)
     use = storage_use(roots, orig.parent.parent, gutils, summaries)
     store = read = nothing
     if kind >= CHECK_STORE

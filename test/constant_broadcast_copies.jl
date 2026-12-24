@@ -213,6 +213,30 @@ function cbc_vec_loop!(out, W, a)
     end
     return nothing
 end
+# libEnzyme takes a number for constant that is only stored in the constant matrix, if it looks at
+# the store first. It still comes from `a`, also by way of a copy or of an array filled by a call.
+cbc_column_plain!(out, W, a) = (view(W, :, 1) .= 2 .* a; out .= W .* a[1]; nothing)
+cbc_column_reshaped!(out, W, a) = (view(W, :, 1) .= 2 .* a; out .= reshape(W, :, 1) .* a[1]; nothing)
+function cbc_column_looped!(out, W, a)
+    view(W, :, 1) .= 2 .* a
+    for i in eachindex(out)
+        out[i] = vec(W)[i] * a[1]
+    end
+    return nothing
+end
+cbc_column_copied!(out, W, a) = (c = copy(a); view(W, :, 1) .= 2 .* c; out .= W .* a[1]; nothing)
+function cbc_column_held!(out, W, a)
+    c = similar(a)
+    cbc_fill!(c, a)
+    for i in eachindex(c)
+        W[i] = c[i]
+    end
+    out .= W .* a[1]
+    return nothing
+end
+const CBC_COLUMN_SCRATCH = (
+    cbc_column_plain!, cbc_column_reshaped!, cbc_column_looped!, cbc_column_copied!, cbc_column_held!,
+)
 # The caller, or the next call with the same tuple, reads what a call wrote through `vec`.
 cbc_after(f!::F, x, W, a, out) where {F} = (cbc_fill!(a, x); cbc_unpack!(f!, (out, W, a)); sum(abs2, W))
 @noinline cbc_write_vec!(t) = (cbc_fill!(vec(t[2]), t[3]); nothing)
@@ -231,6 +255,7 @@ const CBC_VEC_SCRATCH = (cbc_vec_filled!, cbc_vec_assigned!, cbc_vec_loop!)
 const CBC_SCRATCH = [
     [(f!, loss) for f! in (cbc_view_filled!, cbc_view_assigned!) for loss in (cbc_apart, cbc_tuple, cbc_after)];
     [(f!, loss) for f! in CBC_VEC_SCRATCH for loss in (cbc_apart, cbc_after)];
+    [(f!, loss) for f! in CBC_COLUMN_SCRATCH for loss in (cbc_apart, cbc_tuple)];
     (identity, cbc_two_calls)
 ]
 
@@ -239,6 +264,24 @@ const CBC_SCRATCH = [
     x, a, out = sin.(1.0:n), zeros(n), zeros(n, 1)
     @test_throws CBCStorageError cbc_grad!(zero(x), zero(a), zero(out), loss, f!, x, cbc_matrix(n), a, out)
     @test_throws CBCStorageError cbc_forward(loss, f!, x, cbc_matrix(n), a, out)
+end
+
+# What is written holds no derivative, though `a` is active: rounded numbers, the length of `a`,
+# and numbers of the matrix itself.
+cbc_column_rounded!(out, W, a) = (view(W, :, 1) .= floor.(4 .* a); out .= W .* a[1]; nothing)
+cbc_column_counted!(out, W, a) = (view(W, :, 1) .= length(a) ./ (1:length(a)); out .= W .* a[1]; nothing)
+cbc_column_own!(out, W, a) = (view(W, :, 1) .= 2 .* view(W, :, 1); out .= W .* a[1]; nothing)
+
+@testset "Numbers without a derivative in a Const matrix: $f!" for f! in
+    (cbc_column_rounded!, cbc_column_counted!, cbc_column_own!)
+
+    n = 6
+    x, a, out = sin.(1.0:n), zeros(n), zeros(n, 1)
+    dx = zero(x)
+    cbc_grad!(dx, zero(a), zero(out), cbc_apart, f!, x, cbc_matrix(n), a, out)
+    right = cbc_differences(cbc_apart, f!, x, cbc_matrix(n))
+    @test dx ≈ right rtol = 1.0e-6
+    @test cbc_forward(cbc_apart, f!, x, cbc_matrix(n), zeros(n), zeros(n, 1)) ≈ sum(right) rtol = 1.0e-6
 end
 
 # The same call again, and the matrix twice in one tuple: right or an error, never wrong.
