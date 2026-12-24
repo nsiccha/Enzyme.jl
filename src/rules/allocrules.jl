@@ -67,7 +67,8 @@ function array_shadow_handler(
 
     isunboxed, elsz, al = Base.uniontype_layout(typ)
 
-    isunion = typ isa Union
+    # Only a union stored inline has a selector byte per element, not one of references.
+    isunion = isunboxed && typ isa Union
 
     if !isunboxed
         elsz = sizeof(Ptr{Cvoid})

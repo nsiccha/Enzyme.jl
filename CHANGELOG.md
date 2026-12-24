@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, a vector whose element type is an array without its number of dimensions, such as
+  `[matrix, vector]` with the type `Vector{Array{Float64}}`, no longer stops a derivative with
+  `EnzymeInternalError` ("Illegal TypeTree::orIn").
+- On Julia 1.10, Reverse no longer writes past the end of the shadow of a vector whose element type
+  is a union of references, such as `Union{Vector{Float64}, Nothing}[x, nothing]`. It cleared one
+  byte per element too many, which could crash Julia in a later garbage collection.
 - A function that puts a `Const` array into an object beside active data, such as
   `Ref((A, x))` or a mutable struct, now raises `EnzymeRuntimeActivityError` when it writes
   differentiated values into the array through that object and reads them directly or through
