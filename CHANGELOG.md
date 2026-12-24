@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A function that writes differentiated values into a `Const` array through a view of `vec` or
+  `reshape`, such as `view(vec(a), 1:2)`, and reads them back now raises
+  `EnzymeRuntimeActivityError`, as it does for a write through `vec(a)` or `view(a, :, 1)`.
+  Reverse and Forward lost the derivative without an error. The same goes for a value that the
+  function stores in a `Const` array or mutable struct and that a helper then moves to another
+  place in it, such as `shift!(v) = (v[2] = v[1]; nothing)`. An array that is only read or only
+  written this way keeps its gradient and is not copied. Pass such an array as `Duplicated`.
+  Check for `constant_view_storage` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, a vector whose element type is an array without its number of dimensions, such as
   `[matrix, vector]` with the type `Vector{Array{Float64}}`, no longer stops a derivative with
   `EnzymeInternalError` ("Illegal TypeTree::orIn").
