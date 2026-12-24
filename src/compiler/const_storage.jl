@@ -40,8 +40,9 @@ The object itself gets such a shadow, too, where a function puts it into memory 
 data: a zero-filled one for that memory alone. `copy` then says which memory it was reached
 through (`beside_active`), and `own` is -1, as every block belongs to the object.
 
-What a function with a custom rule returns gets its shadow from that rule, not from the object.
-`copy` is `RULE_COPY` for all of these: whether two calls return the same shadow is up to the rule.
+What a function with a custom rule returns gets its shadow from that rule, not from the object
+(`from_rule`). `copy` is `RULE_COPY` for all of these: whether two calls return the same shadow is
+up to the rule.
 
 A pointer to other memory that holds such a pointer has the path of the latter, and `via` has
 the offset where that memory holds it. With more offsets there is more memory on the way: an
@@ -340,9 +341,26 @@ function path_in_caller(
 end
 
 # `path`, where a pointer points that `call` hands back, with the shadow a custom rule gives it.
-function from_rule(call::LLVM.CallInst, path::StoragePath)::StoragePath
-    custom_rule_callee(call.called_operand) || return path
+# If an operand that leads to the object is active, the rule gets the shadow of that operand and
+# may return part of it, as the function does with the operand itself. Enzyme's own rule for
+# `reshape` does, and it makes a new shadow in each call if the array is constant.
+function from_rule(
+        call::LLVM.CallInst, path::StoragePath, slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+        paths::Dict{LLVM.Value, StoragePath}, gutils::Union{Nothing, GradientUtils},
+    )::StoragePath
+    called = call.called_operand
+    (custom_rule_callee(called) && !is_reshape(called)) || return path
+    for op in (gutils === nothing ? () : call.arguments)
+        base, _ = constant_field_pointer(op)
+        (haskey(paths, op) || haskey(slots, base)) && may_be_active(gutils, op) && return path
+    end
     return StoragePath(path.fields, path.offset, path.deep, RULE_COPY, -1, path.via)
+end
+
+# Whether `fn` is a method of `reshape`.
+function is_reshape(fn::LLVM.Function)::Bool
+    mi, _ = enzyme_custom_extract_mi(fn, false)
+    return mi !== nothing && mi.specTypes.parameters[1] === typeof(Base.reshape)
 end
 
 # `path`, a block of the object, in the copy of that block which `inst` makes.
@@ -2219,11 +2237,12 @@ function apply_callee_use!(
     end
     if inner.returned !== nothing && isa(call.value_type, LLVM.PointerType)
         back = extend_path(base, path_in_caller(summaries, call, inner.returned, passed))
-        reach!(paths, todo, call, from_rule(call, back))
+        reach!(paths, todo, call, from_rule(call, back, slots, paths, gutils))
     end
     changed = false
     for (at, rel) in inner.returned_held
-        back = from_rule(call, extend_path(base, path_in_caller(summaries, call, rel, passed)))
+        back = extend_path(base, path_in_caller(summaries, call, rel, passed))
+        back = from_rule(call, back, slots, paths, gutils)
         if isa(call.value_type, LLVM.PointerType)
             changed |= hold!(slots, call, at, back)
         else
@@ -2231,7 +2250,8 @@ function apply_callee_use!(
         end
     end
     for (position, at, rel, _) in inner.outputs
-        put = from_rule(call, extend_path(base, path_in_caller(summaries, call, rel, passed)))
+        put = extend_path(base, path_in_caller(summaries, call, rel, passed))
+        put = from_rule(call, put, slots, paths, gutils)
         changed |= put_pointer!(use, slots, paths, call, call.arguments[position], at, put, fn, gutils, summaries, summary)
     end
     return changed
