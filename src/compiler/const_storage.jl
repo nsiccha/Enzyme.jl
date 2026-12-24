@@ -673,7 +673,15 @@ function comes_from_active(
         gutils::GradientUtils, @nospecialize(val::LLVM.Value), summaries::StorageSummaries, origins::ActiveOrigins,
     )::Bool
     todo = LLVM.Value[val]
-    while !isempty(todo)
+    # Memory that the function makes. Walking it takes longest, so that comes last.
+    made = LLVM.Instruction[]
+    while !isempty(todo) || !isempty(made)
+        if isempty(todo)
+            memory = pop!(made)
+            filled_from_active(gutils, memory, summaries, origins) || continue
+            push!(origins.active, memory)
+            return true
+        end
         cur = pop!(todo)
         holds_pointer(cur.value_type) || (holds_float(cur.value_type) && !isa(cur, LLVM.Constant)) || continue
         cur in origins.active && return true
@@ -692,10 +700,7 @@ function comes_from_active(
         # A call that returns the pointer it got makes no memory.
         makes = isa(cur, LLVM.AllocaInst) ||
             (isa(cur, LLVM.CallInst) && holds_pointer(cur.value_type) && same_memory(cur) === nothing)
-        if makes && filled_from_active(gutils, cur, summaries, origins)
-            push!(origins.active, cur)
-            return true
-        end
+        makes && push!(made, cur)
     end
     return false
 end
@@ -754,10 +759,11 @@ const ROUNDING_INTRINSICS = (
 
 # Whether the result of `inst` has no derivative, whatever it is computed from: that is said of
 # it, of the function it calls or of the type of the result (`EnzymeRules.inactive`,
-# `EnzymeRules.inactive_type`), or it is a rounded number or one of several constants. A rule
-# can give the function that returns those a derivative.
+# `EnzymeRules.inactive_type`), or it is a rounded number, a sign or one of several constants. A
+# rule can give the function that returns those a derivative.
 function has_no_derivative(inst::LLVM.Instruction)::Bool
     (haskey(inst.metadata, "enzyme_inactive") || haskey(inst.metadata, "enzyme_inactive_val")) && return true
+    isa(inst, LLVM.SelectInst) && return chooses_sign(inst)
     isa(inst, LLVM.CallInst) || return false
     (is_inactive_call(inst) || haskey(inst.return_attributes, "enzyme_inactive")) && return true
     fn = inst.called_operand
@@ -773,6 +779,38 @@ function has_no_derivative(inst::LLVM.Instruction)::Bool
         from_constants(term.operands[1], Set{LLVM.Value}()) || return false
     end
     return true
+end
+
+# Whether `inst` chooses the sign of a number as Julia's `sign` does: one constant where the
+# number is less than zero, another where it is greater, and the number itself where it is
+# neither. LLVM writes a comparison as the set of its outcomes: 1 for equal, 2 for greater, 4 for
+# less and 8 for not a number.
+function chooses_sign(inst::LLVM.SelectInst)::Bool
+    left = 2 | 4
+    compared = LLVM.Value[]
+    cur = inst
+    while isa(cur, LLVM.SelectInst)
+        test, chosen, other = cur.operands
+        isa(test, LLVM.FCmpInst) || return false
+        number, zero = test.operands
+        outcomes = Int(test.predicate)
+        if isa(number, LLVM.Constant)
+            number, zero = zero, number
+            outcomes = (outcomes & (1 | 8)) | ((outcomes & 2) << 1) | ((outcomes & 4) >> 1)
+        end
+        (isa(zero, LLVM.Constant) && LLVM.isnull(zero)) || return false
+        if isa(chosen, LLVM.Constant)
+            left &= ~outcomes
+            cur = other
+        elseif isa(other, LLVM.Constant)
+            left &= outcomes
+            cur = chosen
+        else
+            return false
+        end
+        push!(compared, number)
+    end
+    return left == 0 && all(==(cur), compared)
 end
 
 function is_inactive_call(call::LLVM.CallInst)::Bool

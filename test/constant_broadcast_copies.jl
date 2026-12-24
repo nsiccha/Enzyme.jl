@@ -332,10 +332,11 @@ const CBC_SCRATCH = [
     @test_throws CBCStorageError cbc_forward(loss, f!, x, cbc_matrix(n), a, out)
 end
 
-# What is written holds no derivative, though `a` is active: rounded numbers, the length of `a`,
+# What is written holds no derivative, though `a` is active: rounded numbers, signs, the length of `a`,
 # numbers of the matrix itself, one of two constants, a value of an inactive type, and an array
 # of the function that holds constants, also if a copy of it gets active data.
 cbc_column_rounded!(out, W, a) = (view(W, :, 1) .= floor.(4 .* a); out .= W .* a[1]; nothing)
+cbc_column_signed!(out, W, a) = (view(W, :, 1) .= sign.(a); out .= W .* a[1]; nothing)
 function cbc_column_counted!(out, W, a)
     c = [length(a) / i for i in eachindex(a)]
     return cbc_column_through!(c, out, W, a)
@@ -378,8 +379,11 @@ function cbc_column_moved!(out, W, a)
     out[1] = cbc_first(W) * a[1]
     return nothing
 end
-const CBC_COLUMN_CONSTANT =
-    (cbc_column_rounded!, cbc_column_own!, cbc_column_phased!, cbc_column_phases!, cbc_column_moved!)
+const CBC_COLUMN_CONSTANT = (
+    cbc_column_rounded!, cbc_column_own!, cbc_column_phased!, cbc_column_phases!, cbc_column_moved!,
+    # Julia 1.10 refuses this.
+    (VERSION >= v"1.11-" ? (cbc_column_signed!,) : ())...,
+)
 
 @testset "Numbers without a derivative in a Const matrix: $f!" for f! in CBC_COLUMN_CONSTANT
     loss = cbc_apart
@@ -390,17 +394,6 @@ const CBC_COLUMN_CONSTANT =
     right = cbc_differences(loss, f!, x, cbc_matrix(n))
     @test dx ≈ right rtol = 1.0e-6
     @test cbc_forward(loss, f!, x, cbc_matrix(n), zeros(n), zeros(n, 1)) ≈ sum(right) rtol = 1.0e-6
-end
-
-# These are refused although nothing is lost: libEnzyme takes the numbers for active.
-@testset "Refused numbers without a derivative in a Const matrix: $f! $loss" for (f!, loss) in (
-        (cbc_column_counted!, cbc_apart), (cbc_column_sided!, cbc_apart), (cbc_column_constant!, cbc_apart),
-        (cbc_column_kept!, cbc_apart), (cbc_column_rounded!, cbc_tuple),
-    )
-    n = 6
-    x = sin.(1.0:n)
-    right = cbc_differences(loss, f!, x, cbc_matrix(n))
-    @test_broken cbc_forward(loss, f!, x, cbc_matrix(n), zeros(n), zeros(n, 1)) ≈ sum(right) rtol = 1.0e-6
 end
 
 # A rule can give a function a derivative that returns one of two constants.
@@ -452,8 +445,11 @@ end
     @test forward ≈ sum(differences) rtol = 1.0e-6
 end
 
-@testset "Written through vec, right or refused: $f! $loss" for (f!, loss) in (
+@testset "Written and read back, right or refused: $f! $loss" for (f!, loss) in (
         (cbc_vec_filled!, cbc_repeated), (identity, cbc_carried), (identity, cbc_beside),
+        # Refused, as libEnzyme takes these numbers for active.
+        (cbc_column_counted!, cbc_apart), (cbc_column_sided!, cbc_apart), (cbc_column_constant!, cbc_apart),
+        (cbc_column_kept!, cbc_apart), (cbc_column_rounded!, cbc_tuple),
     )
     found = try
         cbc_gradients(loss, f!)
