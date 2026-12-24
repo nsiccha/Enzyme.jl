@@ -2536,8 +2536,8 @@ end
 
 # Record in `use.handed` what the callee of `call` stores into an object without a shadow
 # though it gets nothing active: the numbers it moves may be what the caller stored there
-# before (`add_handed!`). If the call is `active`, these are only the stores of a call in the
-# callee that itself gets nothing active.
+# before (`add_handed!`). If the call is `active`, these are only the places it moves a number to,
+# and the stores of a call in the callee that itself gets nothing active.
 function hand_on!(
         use::StorageUse, call::LLVM.CallInst, active::Bool, inner::StorageUse, base::StoragePath,
         summaries::StorageSummaries, passed::Vector{Int},
@@ -2559,10 +2559,9 @@ function hand_on!(
         at = extend_path(base, path_in_caller(summaries, call, rel, passed))
         in_own_block(at) || push!(use.called_reread, (call, at))
     end
-    if !active
-        for (rel, _) in inner.stores
-            hand_on!(use, call, extend_path(base, path_in_caller(summaries, call, rel, passed)), moves)
-        end
+    for (rel, _) in inner.stores
+        at = extend_path(base, path_in_caller(summaries, call, rel, passed))
+        (active && isempty(moved_into(moves, at))) || hand_on!(use, call, at, moves)
     end
     for (_, _, rel, _) in inner.handed
         hand_on!(use, call, extend_path(base, path_in_caller(summaries, call, rel, passed)), moves)
