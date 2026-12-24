@@ -65,16 +65,19 @@ function cvs_rounds_viewed(a, x)
     return s
 end
 
-# Only the first of two rounds writes. LLVM unrolls this loop.
-function cvs_round_once(a, x)
+# LLVM unrolls this loop. Each round adds to what the round before left, through another header.
+function cvs_rounds_added(a, x)
     s = 0.0
     for k in 1:2
-        v = view(vec(a), 1:2)
-        k == 1 && cvs_fill!(v, x)
+        v = vec(a)
+        v[1] += x[k]
         s += cvs_sum(v, x)
     end
     return s
 end
+# Two headers made on one line, but not by one instruction in two rounds of a loop.
+cvs_same_line(a, x) = (v = vec(a); v[1] += x[1]; w = vec(a); w[1] += x[2]; cvs_sum(w, x))
+cvs_same_line_view(a, x) = (cvs_fill!(view(vec(a), 1:2), x); cvs_sum(view(vec(a), 1:2), x))
 
 # A helper that gets nothing but the object moves a number that was stored there.
 mutable struct CvsPair
@@ -192,7 +195,8 @@ cvs_batched_forward(f, make, x) =
             (cvs_vec, cvs_matrix), (cvs_reshape, cvs_matrix), (cvs_view_of_view, cvs_matrix),
             (cvs_column, cvs_matrix), (cvs_read_view, cvs_matrix), (cvs_in_helper, cvs_matrix),
             (cvs_loop, cvs_matrix), (cvs_rounds, cvs_matrix), (cvs_rounds_reshaped, cvs_matrix),
-            (cvs_rounds_viewed, cvs_matrix), (cvs_round_once, cvs_matrix),
+            (cvs_rounds_viewed, cvs_matrix), (cvs_rounds_added, cvs_matrix),
+            (cvs_same_line, cvs_matrix), (cvs_same_line_view, cvs_matrix),
             (cvs_moved, cvs_vector), (cvs_moved_inside, cvs_vector), (cvs_moved_beside, cvs_vector),
             (cvs_moved_field, cvs_pair), (cvs_moved_chain, cvs_counter), (cvs_moved_views, cvs_vector),
         )
