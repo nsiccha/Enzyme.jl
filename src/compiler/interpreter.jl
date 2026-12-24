@@ -1285,25 +1285,57 @@ end
         end
     end
 
-    @static if VERSION >= v"1.11-"
-        # With Memory-backed arrays, merging a Const input with its unaliascopy
-        # can allocate a shadow even on the disjoint path. Keep the loops separate.
+    # Base copies an operand that may overlap `dest` (`unaliascopy`). Merging a `Const` operand
+    # with its copy can give it an array-sized shadow on every call, also where nothing
+    # overlaps. So plain operands are never copied: the result goes through a fresh array
+    # where one of them overlaps, which also reads every operand before `dest` changes.
+    if dest isa Union{Array, SubArray} && broadcast_plain_operands(bc)
         if broadcast_can_skip_unalias(dest, bc)
             return broadcast_copyto_loop!(dest, bc, Val(false))
         end
+        # On Julia 1.10, a call here made Reverse allocate on every iteration of an outer loop.
+        @static if VERSION >= v"1.11-"
+            return @noinline broadcast_copyto_fresh!(dest, bc)
+        else
+            return @inline broadcast_copyto_fresh!(dest, bc)
+        end
+    end
+    # Let Base preprocess other broadcast arguments, including custom array types.
+    @static if VERSION >= v"1.11-"
         return @noinline broadcast_copyto_loop!(dest, bc, Val(true))
     else
         return broadcast_copyto_loop!(dest, bc, Val(true))
     end
 end
 
-@inline broadcast_can_skip_unalias(dest, bc::Base.Broadcast.Broadcasted) =
-    all(Base.Fix1(broadcast_can_skip_unalias, dest), bc.args)
+# Whether every operand is an array whose overlap with the destination Base's `mightalias`
+# decides, or a number. Decided by the types alone.
+@inline broadcast_plain_operands(bc::Base.Broadcast.Broadcasted) = broadcast_plain_operands(bc.args)
+@inline broadcast_plain_operands(::Tuple{}) = true
+@inline broadcast_plain_operands(args::Tuple) =
+    broadcast_plain_operand(first(args)) && broadcast_plain_operands(Base.tail(args))
+@inline broadcast_plain_operand(bc::Base.Broadcast.Broadcasted) = broadcast_plain_operands(bc)
+broadcast_plain_operand(::Union{Array, SubArray, Number}) = true
+broadcast_plain_operand(operand) = false
+
+# Whether no operand but `dest` itself may overlap `dest`. One field of the tuple at a time: a
+# loop over it would merge `Const` and active arrays.
+@inline broadcast_can_skip_unalias(dest, bc::Base.Broadcast.Broadcasted) = broadcast_can_skip_unalias(dest, bc.args)
+@inline broadcast_can_skip_unalias(dest, ::Tuple{}) = true
+@inline broadcast_can_skip_unalias(dest, args::Tuple) =
+    broadcast_can_skip_unalias(dest, first(args)) && broadcast_can_skip_unalias(dest, Base.tail(args))
 @inline broadcast_can_skip_unalias(dest, src::Union{Array, SubArray}) =
     dest === src || !Base.mightalias(dest, src)
-broadcast_can_skip_unalias(dest, src::Number) = true
-# Let Base preprocess other broadcast arguments, including custom array types.
-broadcast_can_skip_unalias(dest, src) = false
+@inline broadcast_can_skip_unalias(dest, src::Number) = true
+
+function broadcast_copyto_fresh!(dest, bc)
+    fresh = similar(dest)
+    broadcast_copyto_loop!(fresh, bc, Val(false))
+    @inbounds for I in Base.eachindex(dest, fresh)
+        dest[I] = fresh[I]
+    end
+    return dest
+end
 
 @inline function broadcast_copyto_loop!(dest, bc, ::Val{unalias}) where {unalias}
     src = Base.Broadcast.preprocess(unalias ? dest : nothing, bc)

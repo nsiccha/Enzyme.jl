@@ -153,3 +153,142 @@ cbc_written!(out, W, a) = (c = copy(W); cbc_fill!(c, a); out .= c .* a[1] .+ W; 
     cbc_grad!(dx, zero(a), zero(out), loss, cbc_written!, x, W, a, out)
     @test dx ≈ cbc_differences(loss, cbc_written!, x, W) rtol = 1.0e-6
 end
+
+# The matrix read through a view or as a vector. Enzyme's own broadcast code never copies an
+# operand that is an array or a view, so no copy meets the matrix (`override_bc_copyto!`), and
+# `vec` only makes another header for the same elements (`reshaped_array`).
+cbc_viewed!(out, W, a) = (out .= view(W, :, 1:1) .* a[1]; nothing)
+cbc_veced!(out, W, a) = (vec(out) .= vec(W) .* a; nothing)
+cbc_view_added!(out, W, a) = (out .+= view(W, :, 1:1) .* a[1] .+ W; nothing)
+cbc_vec_twice!(out, W, a) = (vec(out) .= vec(W) .* a .+ view(W, :, 1) .* a[1]; nothing)
+
+@testset "View or vec of a Const matrix in a dotted expression: $f! $loss" for
+    f! in (cbc_viewed!, cbc_veced!, cbc_view_added!, cbc_vec_twice!), loss in (cbc_apart, cbc_tuple)
+
+    bytes = map((6, 300)) do n
+        x, W, a, out = sin.(1.0:n), cbc_matrix(n), zeros(n), zeros(n, 1)
+        W0 = copy(W)
+        dx, da, dout = zero(x), zero(a), zero(out)
+        b = cbc_bytes(dx, da, dout, loss, f!, x, W, a, out)
+        @test W == W0
+        n == 6 && @test dx ≈ cbc_differences(loss, f!, x, W) rtol = 1.0e-6
+        b
+    end
+    # `vec` allocates its headers.
+    @test bytes[1] == bytes[2]
+end
+
+cbc_view_filled!(out, W, a) = (cbc_fill!(view(W, :, 1), a); out .= view(W, :, 1:1) .* a[1]; nothing)
+cbc_vec_filled!(out, W, a) = (cbc_fill!(vec(W), a); vec(out) .= vec(W) .* a; nothing)
+cbc_vec_assigned!(out, W, a) = (vec(W) .= 2 .* a; out .= W .* a[1]; nothing)
+cbc_view_assigned!(out, W, a) = (view(W, :, 1) .= 2 .* a; vec(out) .= vec(W) .* a[1]; nothing)
+function cbc_vec_loop!(out, W, a)
+    cbc_fill!(vec(W), a)
+    for i in eachindex(out)
+        out[i] = W[i] * a[1]
+    end
+    return nothing
+end
+# The caller, or the next call with the same tuple, reads what a call wrote through `vec`.
+cbc_after(f!::F, x, W, a, out) where {F} = (cbc_fill!(a, x); cbc_unpack!(f!, (out, W, a)); sum(abs2, W))
+@noinline cbc_write_vec!(t) = (cbc_fill!(vec(t[2]), t[3]); nothing)
+@noinline cbc_read_vec!(t) = (vec(t[1]) .= vec(t[2]) .* t[3]; nothing)
+cbc_two_calls(f!::F, x, W, a, out) where {F} = (
+    cbc_fill!(a, x); t = (out, W, a); cbc_write_vec!(t); cbc_read_vec!(t); sum(abs2, out)
+)
+
+function cbc_forward(loss::G, f!::F, x, W, a, out) where {G, F}
+    return only(autodiff(Forward, Const(loss), Const(f!), Duplicated(x, one.(x)), Const(W), Duplicated(a, zero(a)), Duplicated(out, zero(out))))
+end
+
+# A call that gets the matrix through one tuple, writes it through `vec` and reads it back uses
+# one shadow for both, so its gradient is right. Any other read misses what was written.
+const CBC_VEC_SCRATCH = (cbc_vec_filled!, cbc_vec_assigned!, cbc_vec_loop!)
+const CBC_SCRATCH = [
+    [(f!, loss) for f! in (cbc_view_filled!, cbc_view_assigned!) for loss in (cbc_apart, cbc_tuple, cbc_after)];
+    [(f!, loss) for f! in CBC_VEC_SCRATCH for loss in (cbc_apart, cbc_after)];
+    (identity, cbc_two_calls)
+]
+
+@testset "Temporary storage through a view or vec raises: $f! $loss" for (f!, loss) in CBC_SCRATCH
+    n = 6
+    x, a, out = sin.(1.0:n), zeros(n), zeros(n, 1)
+    @test_throws CBCStorageError cbc_grad!(zero(x), zero(a), zero(out), loss, f!, x, cbc_matrix(n), a, out)
+    @test_throws CBCStorageError cbc_forward(loss, f!, x, cbc_matrix(n), a, out)
+end
+
+# The same call again, and the matrix twice in one tuple: right or an error, never wrong.
+function cbc_repeated(f!::F, x, W, a, out) where {F}
+    cbc_fill!(a, x)
+    for _ in 1:3
+        cbc_unpack!(f!, (out, W, a))
+    end
+    return sum(abs2, out)
+end
+@noinline cbc_read_first!(t) = (s = sum(abs2, t[2]); cbc_fill!(vec(t[2]), t[3]); t[1][1] += s; nothing)
+function cbc_carried(f!::F, x, W, a, out) where {F}
+    cbc_fill!(a, x)
+    fill!(out, 0)
+    for _ in 1:3
+        cbc_read_first!((out, W, a))
+    end
+    return sum(abs2, out)
+end
+@noinline cbc_twice_held!(t) = (cbc_fill!(vec(t[2]), t[3]); vec(t[1]) .= vec(t[4]) .* t[3]; nothing)
+cbc_beside(f!::F, x, W, a, out) where {F} = (cbc_fill!(a, x); cbc_twice_held!((out, W, a, W)); sum(abs2, out))
+
+function cbc_gradients(loss::G, f!::F) where {G, F}
+    n = 6
+    x, dx = sin.(1.0:n), zeros(n)
+    cbc_grad!(dx, zeros(n), zeros(n, 1), loss, f!, x, cbc_matrix(n), zeros(n), zeros(n, 1))
+    return dx, cbc_forward(loss, f!, x, cbc_matrix(n), zeros(n), zeros(n, 1)), cbc_differences(loss, f!, x, cbc_matrix(n))
+end
+
+@testset "Written through vec and read back in one call: $f!" for f! in CBC_VEC_SCRATCH
+    reverse, forward, differences = cbc_gradients(cbc_tuple, f!)
+    @test reverse ≈ differences rtol = 1.0e-6
+    @test forward ≈ sum(differences) rtol = 1.0e-6
+end
+
+@testset "Written through vec, right or refused: $f! $loss" for (f!, loss) in (
+        (cbc_vec_filled!, cbc_repeated), (identity, cbc_carried), (identity, cbc_beside),
+    )
+    found = try
+        cbc_gradients(loss, f!)
+    catch err
+        err
+    end
+    @test found isa CBCStorageError ||
+        (isapprox(found[1], found[3]; rtol = 1.0e-6) && isapprox(found[2], sum(found[3]); rtol = 1.0e-6))
+end
+
+# A matrix that is only written through `vec` in a tuple loses no derivative.
+cbc_vec_written!(out, W, a) = (cbc_fill!(vec(W), a); vec(out) .= a .* a[1]; nothing)
+
+@testset "Const matrix only written through vec: $loss" for loss in (cbc_apart, cbc_tuple)
+    n = 6
+    x, a, out = sin.(1.0:n), zeros(n), zeros(n, 1)
+    dx = zero(x)
+    cbc_grad!(dx, zero(a), zero(out), loss, cbc_vec_written!, x, cbc_matrix(n), a, out)
+    differences = cbc_differences(loss, cbc_vec_written!, x, cbc_matrix(n))
+    @test dx ≈ differences rtol = 1.0e-6
+    @test cbc_forward(loss, cbc_vec_written!, x, cbc_matrix(n), a, out) ≈ sum(differences) rtol = 1.0e-6
+end
+
+# An operand that shares memory with the destination is read before the destination changes.
+cbc_reversed(x, w) = (a = 2 .* x; a .= view(a, length(a):-1:1) .* a .+ view(w, :, 1); sum(abs2, a))
+cbc_shifted(x, w) = (a = 2 .* x; view(a, 2:length(a)) .= view(a, 1:(length(a) - 1)) .* w[1]; sum(abs2, a))
+cbc_shared(x, w) = (a = reshape(2 .* x, :, 1); vec(a) .= view(a, length(a):-1:1) .+ w[2] .* vec(a); sum(abs2, a))
+
+@testset "Operand that overlaps the destination: $f" for f in (cbc_reversed, cbc_shifted, cbc_shared)
+    n, h = 6, 1.0e-5
+    x, w = sin.(1.0:n), cbc_matrix(n)
+    unit(i) = Float64[j == i for j in 1:n]
+    differences = [(f(x .+ h .* unit(i), w) - f(x .- h .* unit(i), w)) / 2h for i in 1:n]
+    dx = zero(x)
+    _, primal = autodiff(ReverseWithPrimal, f, Active, Duplicated(x, dx), Const(w))
+    @test primal == f(x, w)
+    @test dx ≈ differences rtol = 1.0e-6
+    @test [only(autodiff(Forward, f, Duplicated(x, unit(i)), Const(w))) for i in 1:n] ≈ differences rtol = 1.0e-6
+    @test w == cbc_matrix(n)
+end

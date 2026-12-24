@@ -2486,9 +2486,10 @@ function nested_codegen!(
         if haskey(mod.functions, fname)
             return mod.functions[fname]
         end
+        # `erase_functions_after!` may have erased the declaration in `mod`.
         for m in enzyme_ctx.modules_to_link
             if haskey(m.functions, fname)
-                return m.functions[fname]
+                return declare_nested!(mod, m.functions[fname])
             end
         end
         error("Cached function $fname not found in any module!")
@@ -2594,9 +2595,17 @@ function nested_codegen!(
     end
 
     lfn.linkage = LLVM.Linkage.External
-    FT = lfn.function_type
-    decl = LLVM.Function(mod, entry, FT)
-    @assert LLVM.name(decl) == entry
+    decl = declare_nested!(mod, lfn)
+    enzyme_ctx.nested_cache[cache_key] = decl.name
+    return decl
+end
+
+# Declare `lfn`, a function that `nested_codegen!` compiled into a module of its own, in `mod`.
+# The declaration is bound to it by name when the modules are linked.
+function declare_nested!(mod::LLVM.Module, lfn::LLVM.Function)::LLVM.Function
+    name = LLVM.name(lfn)
+    decl = LLVM.Function(mod, name, lfn.function_type)
+    @assert LLVM.name(decl) == name
 
     # Copy function, parameter and return attributes
     append!(decl.function_attributes, lfn.function_attributes)
@@ -2604,8 +2613,6 @@ function nested_codegen!(
         append!(decl.parameter_attributes[idx], lfn.parameter_attributes[idx])
     end
     append!(decl.return_attributes, lfn.return_attributes)
-
-    enzyme_ctx.nested_cache[cache_key] = decl.name
     return decl
 end
 

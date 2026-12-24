@@ -24,6 +24,9 @@
 # What is not shared is differentiated with its caller, as before:
 # - a callee whose body carries activity facts of its caller (`mark_constant_fields!`): the
 #   shared derivative knows nothing about the caller's data;
+# - a callee that writes derivatives into `Const` data, or puts it beside active data, where a
+#   caller may read what was written (`constant_storage_misuse`): whether that is an error
+#   depends on the caller;
 # - a callee that returns through memory (`sret`) or with GC roots: `fixup_callconv!`
 #   rewrites the signature of every derivative in a module, which callers by address cannot
 #   follow;
@@ -806,6 +809,7 @@ function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_c
     end
     ret_typeInfo = declared ? declared_typetree(LLVM.return_attributes(fn), ctx) : TypeTree()
     untyped = enzyme_ctx.shared_untyped
+    caller_checks = enzyme_ctx.shared_caller_checks
     args_known_values = API.IntList[API.IntList() for _ in 1:nparams]
     args_activity = key.constant_args
     width = 1
@@ -865,6 +869,8 @@ function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_c
     # caller's analysis may type it.
     enzyme_ctx.shared_untyped > untyped &&
         throw(SharedCalleeDeclined("the types of its code cannot all be deduced without its caller"))
+    enzyme_ctx.shared_caller_checks > caller_checks &&
+        throw(SharedCalleeDeclined("whether it uses constant data as temporary storage depends on its caller"))
     id = Threads.atomic_add!(SHARED_CALLEE_ID, 1)
     primal = LLVM.name(fn)
     gradient = shared_callee_name("diffe", primal, id)
@@ -988,6 +994,7 @@ function try_define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzy
     mod = LLVM.parent(fn)
     last = LLVM.API.LLVMGetLastFunction(mod)
     untyped = enzyme_ctx.shared_untyped
+    caller_checks = enzyme_ctx.shared_caller_checks
     push!(enzyme_ctx.shared_in_progress, key)
     return try
         try
@@ -995,6 +1002,7 @@ function try_define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzy
         catch err
             # What it could not type is erased with it, and counts for no derivative around it.
             enzyme_ctx.shared_untyped = untyped
+            enzyme_ctx.shared_caller_checks = caller_checks
             # What libEnzyme was making when a throw left it keeps its handles (`SharedCalleeUnwound`).
             err isa SharedCalleeUnwound || erase_functions_after!(mod, last, enzyme_ctx)
             err isa SelfTapeWithDeclaredTypes || rethrow()
@@ -1003,6 +1011,7 @@ function try_define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzy
             return define_shared_callee!(fn, key, enzyme_ctx, false)
         catch err
             enzyme_ctx.shared_untyped = untyped
+            enzyme_ctx.shared_caller_checks = caller_checks
             err isa SharedCalleeUnwound || erase_functions_after!(mod, last, enzyme_ctx)
             rethrow()
         end
