@@ -158,6 +158,7 @@ const UnswitchBeforeMathInlining = Ref(true)
 
 # `enzyme_ctx` is the compilation `mod` belongs to, `nothing` outside of one.
 function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enzyme_ctx::Union{EnzymeContext, Nothing}, tti = nothing)
+    inline_zero_fills!(mod)
     @dispose pb = PassBuilder() begin
         if tti !== nothing
             LLVM.target_transform_info!(pb, tti)

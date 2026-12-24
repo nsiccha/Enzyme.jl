@@ -1,0 +1,3 @@
+summary = "Reverse and Forward reuse the shadow of a tuple or struct value when one of its fields is read, instead of first rebuilding the type description of the whole value, so creating the derivative of a function that reads every field of a wide tuple no longer takes time that grows with the square of its width"
+libenzyme_build = "4970ee37fedfc67d0204db94e28bd0b504209868"
+tests = ["test/wide_tuple_fields.jl"]

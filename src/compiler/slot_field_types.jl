@@ -199,7 +199,8 @@ end
 # the phis and the slots being typed: a slot whose type would rest on its own reloads
 # stays untyped.
 function slot_reload_type(
-        ld::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, Nothing}, seen = Set{LLVM.Instruction}(),
+        ld::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, Nothing},
+        seen::Set{LLVM.Instruction} = Set{LLVM.Instruction}(),
     )
     is_tracked_pointer(ld.value_type) || return nothing
     mod = ld.parent.parent.parent

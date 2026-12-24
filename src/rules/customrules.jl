@@ -732,7 +732,7 @@ function enzyme_custom_setup_args(
             if roots_activep != activep && activep == API.DFT_CONSTANT && !any_active
                 if roots_activep != API.DFT_DUP_ARG
                     if B !== nothing
-                        bt = GPUCompiler.backtrace(orig)
+                        bt = instruction_backtrace(orig)
                         arg_idx = isKWCall ? (arg.arg_jl_i >= 3 ? arg.arg_jl_i - 2 : arg.arg_jl_i) : (arg.arg_jl_i >= 2 ? arg.arg_jl_i - 1 : arg.arg_jl_i)
                         msg_info = """
                         Custom rule for method argument $arg_idx of type $(arg.typ) has constant non-rooted types ($(tuple_non_rooted_types(arg.typ))) but active rooted types ($(tuple_rooted_types(arg.typ))).
@@ -753,7 +753,7 @@ function enzyme_custom_setup_args(
                     runtime_activity = API.EnzymeGradientUtilsGetRuntimeActivity(gutils) != 0
                     if !runtime_activity
                         if B !== nothing
-                            bt = GPUCompiler.backtrace(orig)
+                            bt = instruction_backtrace(orig)
                             arg_idx = isKWCall ? (arg.arg_jl_i >= 3 ? arg.arg_jl_i - 2 : arg.arg_jl_i) : (arg.arg_jl_i >= 2 ? arg.arg_jl_i - 1 : arg.arg_jl_i)
                             msg_info = """
                             Custom rule was passed an argument with mismatched activity between its rooted and non-rooted fields.
@@ -774,7 +774,7 @@ function enzyme_custom_setup_args(
                     end
                 else
                     if B !== nothing
-                        bt = GPUCompiler.backtrace(orig)
+                        bt = instruction_backtrace(orig)
                         arg_idx = isKWCall ? (arg.arg_jl_i >= 3 ? arg.arg_jl_i - 2 : arg.arg_jl_i) : (arg.arg_jl_i >= 2 ? arg.arg_jl_i - 1 : arg.arg_jl_i)
                         msg_info = """
                         Custom rule for method argument $arg_idx of type $(arg.typ) has mismatch between roots_activep ($roots_activep) and activep ($activep).
@@ -1420,7 +1420,7 @@ function enzyme_custom_setup_ret(
             end
             if roots_activep != activep
                 if B !== nothing
-                    bt = GPUCompiler.backtrace(orig)
+                    bt = instruction_backtrace(orig)
                     msg_info = "Custom rule for method return value of type $(RealRt) has mismatch between returned roots_activep ($roots_activep) and activep ($activep).\n"
                     if RealRt isa DataType
                         msg_info *= """
@@ -1457,7 +1457,7 @@ function enzyme_custom_setup_ret(
 
     elseif activep == API.DFT_OUT_DIFF || may_have_active_reg
         if active_reg(RealRt, world) == MixedState && B !== nothing
-            bt = GPUCompiler.backtrace(orig)
+            bt = instruction_backtrace(orig)
             msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
             mi, _ = enzyme_custom_extract_mi(orig)
             emit_error(
@@ -1789,7 +1789,7 @@ end
     if kwtup !== nothing && kwtup <: Duplicated
         mi, _ = enzyme_custom_extract_mi(orig)
 
-        bt = GPUCompiler.backtrace(orig)
+        bt = instruction_backtrace(orig)
         msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
         emit_error(B, orig, (msg2, mi, world), NonConstantKeywordArgException)
         return false
@@ -1820,7 +1820,7 @@ end
         # original call or of its shadow. In batch mode only the primal is a
         # single union: the shadows are an `NTuple`, which holds them boxed.
         if fwd_RT != RealRt || (width != 1 && !(RT <: Const))
-            bt = GPUCompiler.backtrace(orig)
+            bt = instruction_backtrace(orig)
             msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
             emit_error(B, orig, (msg2, fmi, world), ForwardRuleReturnError{C, RT, fwd_RT})
             return false
@@ -1854,7 +1854,7 @@ end
     end
 
     if length(args) != length(llvmf.parameters)
-        bt = GPUCompiler.backtrace(orig)
+        bt = instruction_backtrace(orig)
         msg2 = sprint() do io
             if startswith(llvmf.name, "japi3") || startswith(llvmf.name, "japi1") || startswith(llvmf.name, "jlcapi")
                 Base.println(io, "Function uses the japi/jlcapi convention, which is not supported yet: ", llvmf.name)
@@ -1919,7 +1919,7 @@ end
 
     ExpRT = EnzymeRules.forward_rule_return_type(C, RT)
     if ExpRT != fwd_RT
-        bt = GPUCompiler.backtrace(orig)
+        bt = instruction_backtrace(orig)
         msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
         emit_error(
             B,
@@ -2948,7 +2948,7 @@ function enzyme_custom_common_rev(
     aug_RT = aug_RT::Type
     if kwtup !== nothing && kwtup <: Duplicated
         mi, _ = enzyme_custom_extract_mi(orig)
-        bt = GPUCompiler.backtrace(orig)
+        bt = instruction_backtrace(orig)
         msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
         emit_error(B, orig, (msg2, mi, world), NonConstantKeywordArgException)
         # The reverse pass reads the cached arguments from the tape before it
@@ -3253,7 +3253,7 @@ function enzyme_custom_common_rev(
                 any_nz = any_nz === nothing ? nz : or!(B, any_nz, nz)
             end
             if any_nz !== nothing
-                bt = GPUCompiler.backtrace(orig)
+                bt = instruction_backtrace(orig)
                 msg2 = MIXED_RETURN_CHECK_MSG * "\n" * sprint(Base.Fix2(Base.show_backtrace, bt))
                 emit_error(B, orig, (msg2, final_mi, world), MixedReturnException{RealRt, true}, any_nz)
             end
@@ -3440,7 +3440,7 @@ function enzyme_custom_common_rev(
     end
 
     if length(args) != length(llvmf.parameters)
-        bt = GPUCompiler.backtrace(orig)
+        bt = instruction_backtrace(orig)
         msg2 = sprint() do io
             if startswith(llvmf.name, "japi3") || startswith(llvmf.name, "japi1") || startswith(llvmf.name, "jlcapi")
                 Base.println(io, "Function uses the japi/jlcapi convention, which is not supported yet: ", llvmf.name)
@@ -3547,7 +3547,7 @@ function enzyme_custom_common_rev(
                 }
             )
 
-            bt = GPUCompiler.backtrace(orig)
+            bt = instruction_backtrace(orig)
             msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
             emit_error(B, orig, (msg2, ami, world), AugmentedRuleReturnError{C, RT, aug_RT})
             return tapeV
@@ -3666,7 +3666,7 @@ function enzyme_custom_common_rev(
                 }
             )
 
-            bt = GPUCompiler.backtrace(orig)
+            bt = instruction_backtrace(orig)
             msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
             emit_error(B, orig, (msg2, ami, world), AugmentedRuleReturnError{C, RT, aug_RT})
             return tapeV
@@ -3908,7 +3908,7 @@ function enzyme_custom_common_rev(
         )
         ST = Tuple{Tys...}
         if rev_RT != ST
-            bt = GPUCompiler.backtrace(orig)
+            bt = instruction_backtrace(orig)
             msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
             emit_error(B, orig, (msg2, rmi, world), ReverseRuleReturnError{C, Tuple{activity[(2 + isKWCall):end]...}, rev_RT})
             return tapeV

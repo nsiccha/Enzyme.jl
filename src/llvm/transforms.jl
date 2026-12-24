@@ -2290,7 +2290,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 println(io, " lhs_skipload", lhs_skipload)
                 println(io, " rhs_skipload", rhs_skipload)
             end
-            bt = GPUCompiler.backtrace(st.inst)
+            bt = instruction_backtrace(st.inst)
             mi, _ = Compiler.enzyme_custom_extract_mi(st.f, false) #=error=#
             world = enzyme_world_if_active()
             if mi !== nothing && world !== nothing
@@ -2312,7 +2312,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         println(io, " offset: ", string(offset))
         println(io, " hasload: ", string(hasload))
     end
-    bt = GPUCompiler.backtrace(st.inst)
+    bt = instruction_backtrace(st.inst)
     mi, _ = Compiler.enzyme_custom_extract_mi(st.f, false) #=error=#
     world = enzyme_world_if_active()
     if mi !== nothing && world !== nothing
@@ -2539,8 +2539,19 @@ function fold_redundant_nodecayed_phis!(live::Set{LLVM.PHIInst})
     return
 end
 
+# Whether instruction `a` dominates instruction `b`, as `LLVM.dominates` answers it. That
+# method and the C wrapper under it are compiled once for every pair of instruction types they
+# are called with, and the passes here ask about instructions whose types are known only at run
+# time: for a large derivative Julia compiled this one question a few hundred times. This method
+# is compiled once.
+function instruction_dominates(domtree::LLVM.DomTree, @nospecialize(a::LLVM.Instruction), @nospecialize(b::LLVM.Instruction))::Bool
+    return LLVM.API.LLVMDominatorTreeInstructionDominates(
+        domtree, Base.unsafe_convert(LLVM.API.LLVMValueRef, a), Base.unsafe_convert(LLVM.API.LLVMValueRef, b)
+    ) != 0
+end
+
 nodecayed_dominates(domtree::LLVM.DomTree, @nospecialize(v::LLVM.Value), q::LLVM.PHIInst)::Bool =
-    !isa(v, LLVM.Instruction) || LLVM.dominates(domtree, v, q)
+    !isa(v, LLVM.Instruction) || instruction_dominates(domtree, v, q)
 
 function fold_redundant_nodecayed_phis!(domtree::LLVM.DomTree, live::Set{LLVM.PHIInst})
     changed = true
@@ -3505,7 +3516,7 @@ function fix_decayaddr!(mod::LLVM.Module)
                 #    end
                 # end
                 if !isa(st, LLVM.CallInst)
-                    bt = GPUCompiler.backtrace(st)
+                    bt = instruction_backtrace(st)
                     msg = sprint() do io::IO
                         println(io, string(f))
                         println(io, inst)
@@ -4968,6 +4979,7 @@ function removeDeadArgs!(
         register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
         sink_adjoints && register!(pb, SinkAdjointInitializersPass())
+        sink_adjoints && register!(pb, PromoteStackSlotsPass())
         add!(pb, ModulePassManager()) do mpm
             add!(mpm, FunctionPassManager()) do fpm
                 add!(fpm, InstCombinePass())
@@ -4976,6 +4988,7 @@ function removeDeadArgs!(
                 add!(fpm, AllocOptPass())
                 add!(fpm, RestoreAllocaType())
                 sink_adjoints && add!(fpm, SinkAdjointInitializersPass())
+                sink_adjoints && add!(fpm, PromoteStackSlotsPass())
                 add!(fpm, SROAPass())
                 add!(fpm, EarlyCSEPass())
             end

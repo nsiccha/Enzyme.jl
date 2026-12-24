@@ -4295,7 +4295,7 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
         store, read = first(use.misused)
     end
     last === nothing || (last.metadata[RAISES_FOR_STORE] = LLVM.MDNode(LLVM.Metadata[]))
-    message = constant_storage_message(data, store, read, GPUCompiler.backtrace(store))
+    message = constant_storage_message(data, store, read, instruction_backtrace(store))
     mi, world = mixed_activity_method(orig)
     if mi === nothing
         emit_error(B, nothing, message, EnzymeRuntimeActivityError{Cstring, Nothing, Nothing})
