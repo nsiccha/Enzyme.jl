@@ -146,6 +146,9 @@ end
 function EnzymeRules.inactive_noinl(::typeof(Base.mightalias), args...)
     return nothing
 end
+function EnzymeRules.inactive_noinl(::typeof(Compiler.Interpreter.broadcast_same_object), args...)
+    return nothing
+end
 function EnzymeRules.inactive_noinl(::typeof(Base._parentsmatch), args...)
     return nothing
 end

@@ -252,14 +252,59 @@ function cep_pick_apart(x, W, calls)
     return cep_square_sum(src)
 end
 cep_pick_copied(x, W, calls) = cep_square_sum(x === W && calls[] == 0 ? x : copy(W))
+# On Julia 1.10 this has the code of Base's `unalias(x, W)`, which means `W` where the two are equal.
+cep_pick_or_copy(x, W, calls) = cep_square_sum(x === W ? x : copy(W))
+@noinline cep_pick_from((x, W)::Tuple) = cep_square_sum(x === W ? x : copy(W))
+cep_pick_tuple(x, W, calls) = cep_pick_from((x, W))
+const CEP_PICKS = (cep_pick, cep_pick_counted, cep_pick_apart, cep_pick_copied, cep_pick_or_copy, cep_pick_tuple)
 
-@testset "One array as Const and Duplicated: $f" for f in (cep_pick, cep_pick_counted, cep_pick_apart, cep_pick_copied)
+@testset "One array as Const and Duplicated: $f" for f in CEP_PICKS
     x, W = cep_point(), cep_point() .+ 1
     # Separate arrays first: that derivative must not serve the call with the same array.
     for (other, slope) in ((W, 0), (x, 2), (W, 0))
         dx = zero(x)
         autodiff(Reverse, Const(f), Active, Duplicated(x, dx), Const(other), Const(Ref(0)))
         @test dx == slope .* x
+    end
+end
+
+# No derivative but the one `autodiff` checks its arguments for knows that the two are separate.
+function cep_split(f::F, x, dx, W) where {F}
+    forward, reverse = autodiff_thunk(
+        ReverseSplitNoPrimal, Const{F}, Active, Duplicated{typeof(x)}, Const{typeof(W)}, Const{Base.RefValue{Int}}
+    )
+    args = (Const(f), Duplicated(x, dx), Const(W), Const(Ref(0)))
+    tape, _, _ = forward(args...)
+    reverse(args..., 1.0, tape)
+    return nothing
+end
+function cep_deferred(f::F, x, dx, W) where {F}
+    autodiff_deferred(Reverse, Const(f), Active, Duplicated(x, dx), Const(W), Const(Ref(0)))
+    return nothing
+end
+
+@testset "One array as Const and Duplicated in $grad!: $f" for grad! in (cep_split, cep_deferred), f in CEP_PICKS
+    x = cep_point()
+    for (other, slope) in ((x .+ 1, 0), (x, 2))
+        dx = zero(x)
+        grad!(f, x, dx, other)
+        @test dx == slope .* x
+    end
+end
+
+# The `Const` array is the first argument, and the program copies the other one: there the merge has
+# to be taken from the differentiated array, in every derivative.
+cep_copy_active(W, x) = cep_square_sum(x === W ? x : copy(x))
+
+@testset "The differentiated array or its copy" begin
+    x = cep_point()
+    for other in (x .+ 1, x)
+        dx = zero(x)
+        autodiff(Reverse, Const(cep_copy_active), Active, Const(other), Duplicated(x, dx))
+        @test dx == 2 .* x
+        dx = zero(x)
+        autodiff_deferred(Reverse, Const(cep_copy_active), Active, Const(other), Duplicated(x, dx))
+        @test dx == 2 .* x
     end
 end
 
@@ -326,7 +371,8 @@ const LLVM = CEP.LLVM
 # with every type of pointer written as `ptr`. `disjoint`: the derivative is only for calls whose
 # `Const` arguments share no memory with the others. Then whether the rewrite relied on that, and
 # whether it fitted the code to what the caller holds constant, so that no other can share it.
-function cep_rewrite(ir::String, constant, disjoint::Bool)
+# `of`: another function to give the code of.
+function cep_rewrite(ir::String, constant, disjoint::Bool; of::String = "f")
     return LLVM.Context() do ctx
         LLVM.supports_typed_pointers(ctx) || (ir = replace(ir, r"double\*+" => "ptr"))
         mod = parse(LLVM.Module, ir)
@@ -335,12 +381,12 @@ function cep_rewrite(ir::String, constant, disjoint::Bool)
         f = mod.functions["f"]
         push!(f.function_attributes, LLVM.StringAttribute(CEP.SHARED_CALLEE_ATTR, "internal"))
         args = Set{LLVM.Value}(f.parameters[i] for i in constant)
-        CEP.restore_unaliased_operands!(mod)
+        CEP.restore_unaliased_operands!(mod, CEP.ConstantFields(f, args))
         CEP.restore_equal_pointers!(mod, CEP.ConstantFields(f, args))
         LLVM.verify(mod)
         relied = haskey(LLVM.flags(mod), "enzyme_const_origin_relied")
         fitted = !CEP.is_shared_callee(f)
-        replace(string(f), r"double\*+" => "ptr"), relied, fitted
+        replace(string(mod.functions[of]), r"double\*+" => "ptr"), relied, fitted
     end
 end
 cep_rewritten(ir::String, constant::Int) = first(cep_rewrite(ir, constant, true))
@@ -630,9 +676,9 @@ end
     @test relied && fitted
 end
 
-@testset "Only Base's own unalias is read as the constant array in every derivative" begin
+@testset "A merge that reads an array as Base's unalias does" begin
     copied = "declare double* @ijl_array_copy(double*)\n"
-    # `x === w ? w : copy(w)`, where LLVM has put `%x` in the place of `%w`.
+    # `x === w ? w : copy(w)`, where LLVM has put `%x` in the place of `%w`, or `x === w ? x : copy(w)`.
     ir = copied * """
         define double @f(double* %x, double* %w) {
         top:
@@ -647,8 +693,53 @@ end
           ret double %y
         }
         """
-    after, relied, _ = cep_rewrite(ir, 2, false)
-    @test occursin("phi ptr [ %w, %top ], [ %c, %other ]", after) && !relied
+    kept, taken = "phi ptr [ %x, %top ], [ %c, %other ]", "phi ptr [ %w, %top ], [ %c, %other ]"
+    # If `%w` is constant, the derivative of `%x` would be lost where the two are one array.
+    after, relied, fitted = cep_rewrite(ir, 2, false)
+    @test occursin(kept, after) && !relied && fitted
+    after, relied, fitted = cep_rewrite(ir, 2, true)
+    @test occursin(taken, after) && relied && fitted
+    # If `%x` is, none goes through that side, and one can be lost if it is left.
+    for disjoint in (false, true)
+        after, relied, _ = cep_rewrite(ir, 1, disjoint)
+        @test occursin(taken, after) && !relied
+    end
+
+    # A function that one call gives a constant array and another does not, directly or in a slot.
+    for (read, given) in (("%w", ("double* %w", "double* %v")), ("%s", ("double** %one", "double** %two")))
+        slot = read == "%s"
+        ir = copied * """
+            define internal double @g(double* %x, $(slot ? "double** %slot" : "double* %w")) {
+            top:
+              $(slot ? "%s = load double*, double** %slot" : "")
+              %same = icmp eq double* %x, $read
+              br i1 %same, label %done, label %other
+            other:
+              %c = call double* @ijl_array_copy(double* $read)
+              br label %done
+            done:
+              %p = phi double* [ %x, %top ], [ %c, %other ]
+              %y = load double, double* %p
+              ret double %y
+            }
+            define double @f(double* %x, double* %w, double* %v) {
+            top:
+              %one = alloca double*
+              %two = alloca double*
+              store double* %w, double** %one
+              store double* %v, double** %two
+              %a = call double @g(double* %x, $(given[1]))
+              %b = call double @g(double* %x, $(given[2]))
+              %y = fadd double %a, %b
+              ret double %y
+            }
+            """
+        for (constant, disjoint) in ((2, false), (2, true), ((), false))
+            after, relied, _ = cep_rewrite(ir, constant, disjoint; of = "g")
+            @test occursin(isempty(constant) || disjoint ? "phi ptr [ $read, %top ]" : "phi ptr [ %x, %top ]", after)
+            @test relied == disjoint
+        end
+    end
 
     # The program means `%x` in the rest. Behind a second condition:
     ir = copied * """

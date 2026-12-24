@@ -76,6 +76,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   that is given one empty array as both the `Const` and the differentiated argument, and then makes
   it longer and stores differentiated values in it, can now give a zero derivative instead of the
   error. Check for `constant_equal_pointers` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse no longer gives a zero gradient without an error for a function that picks
+  between two arrays with `x === W ? x : copy(W)` when one array is passed as both `x`
+  (`Duplicated`) and `W` (`Const`). Base's check of each array in a dotted expression compiles to
+  the same code and means the constant array there, and Enzyme read both that way. It now tells them
+  apart. A dotted expression still copies no `Const` array, through `autodiff_thunk` and
+  `autodiff_deferred` too. A function that makes such a pick itself now gets a zero-filled copy of
+  the constant array on every call through those two, which do not check whether the arguments
+  share memory. Check for `constant_or_copy_pick` with `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
   field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.

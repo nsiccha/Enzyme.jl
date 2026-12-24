@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, Reverse of x === W ? x : copy(W) keeps the derivative of x where one array is passed as both Duplicated x and Const W, also through autodiff_thunk and autodiff_deferred, and a dotted expression still gives a Const array no zero-filled copy per call"
+tests = ["test/constant_equal_pointers.jl", "test/constant_broadcast_copies.jl"]
