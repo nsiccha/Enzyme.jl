@@ -1293,7 +1293,12 @@ end
         if broadcast_can_skip_unalias(dest, bc)
             return broadcast_copyto_loop!(dest, bc, Val(false))
         end
-        return @noinline broadcast_copyto_fresh!(dest, bc)
+        # On Julia 1.10, a call here made Reverse allocate on every iteration of an outer loop.
+        @static if VERSION >= v"1.11-"
+            return @noinline broadcast_copyto_fresh!(dest, bc)
+        else
+            return @inline broadcast_copyto_fresh!(dest, bc)
+        end
     end
     # Let Base preprocess other broadcast arguments, including custom array types.
     @static if VERSION >= v"1.11-"

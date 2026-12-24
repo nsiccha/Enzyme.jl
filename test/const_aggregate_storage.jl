@@ -382,32 +382,40 @@ cgs_beside(t, x) = cgs_pair(AggregatePair(t[1], x[1])) + cgs_pair(AggregatePair(
 end
 
 # What a function with a custom rule returns has the shadow its rule gives it. Numbers stored
-# into it are lost only if they are read some other way.
+# into it are lost only if they are read some other way, or the other way around.
 struct AggregateCache
     a::Vector{Float64}
     b::Vector{Float64}
 end
 cgs_buffer(c::AggregateCache) = c.a
+# A copy, which nothing written into it changes the array through.
+cgs_copied(c::AggregateCache) = copy(c.a)
+# Writes constant numbers into the array itself.
+cgs_reset!(c::AggregateCache) = fill!(c.a, 1.0)
+const CgsRuled = Union{typeof(cgs_buffer), typeof(cgs_copied), typeof(cgs_reset!)}
 cgs_buffer_shadow(config, c) = Enzyme.EnzymeRules.width(config) == 1 ? zero(c.a) :
     ntuple(i -> zero(c.a), Val(Enzyme.EnzymeRules.width(config)))
 function Enzyme.EnzymeRules.forward(
-        config::Enzyme.EnzymeRules.FwdConfig, ::Const{typeof(cgs_buffer)}, ::Type{<:Annotation},
+        config::Enzyme.EnzymeRules.FwdConfig, f::Const{<:CgsRuled}, ::Type{<:Annotation},
         c::Const{AggregateCache},
     )
+    primal = f.val(c.val)
     shadow = cgs_buffer_shadow(config, c.val)
+    Enzyme.EnzymeRules.needs_shadow(config) || return Enzyme.EnzymeRules.needs_primal(config) ? primal : nothing
     Enzyme.EnzymeRules.needs_primal(config) || return shadow
-    return Enzyme.EnzymeRules.width(config) == 1 ? Duplicated(c.val.a, shadow) : BatchDuplicated(c.val.a, shadow)
+    return Enzyme.EnzymeRules.width(config) == 1 ? Duplicated(primal, shadow) : BatchDuplicated(primal, shadow)
 end
 function Enzyme.EnzymeRules.augmented_primal(
-        config::Enzyme.EnzymeRules.RevConfig, ::Const{typeof(cgs_buffer)}, ::Type{<:Annotation},
+        config::Enzyme.EnzymeRules.RevConfig, f::Const{<:CgsRuled}, ::Type{<:Annotation},
         c::Const{AggregateCache},
     )
-    primal = Enzyme.EnzymeRules.needs_primal(config) ? c.val.a : nothing
+    returned = f.val(c.val)
+    primal = Enzyme.EnzymeRules.needs_primal(config) ? returned : nothing
     shadow = Enzyme.EnzymeRules.needs_shadow(config) ? cgs_buffer_shadow(config, c.val) : nothing
     return Enzyme.EnzymeRules.AugmentedReturn(primal, shadow, nothing)
 end
 Enzyme.EnzymeRules.reverse(
-    ::Enzyme.EnzymeRules.RevConfig, ::Const{typeof(cgs_buffer)}, ::Type{<:Annotation}, tape,
+    ::Enzyme.EnzymeRules.RevConfig, ::Const{<:CgsRuled}, ::Type{<:Annotation}, tape,
     ::Const{AggregateCache},
 ) = (nothing,)
 
@@ -425,20 +433,29 @@ end
 cgs_rule_twice(c, x) = cgs_rule_step!(c, x) + 2 * cgs_rule_step!(c, x)
 # The assignment copies its source if that may be the destination.
 cgs_rule_assigned(c, x) = (y = zero(x); a = cgs_buffer(c); cgs_fill!(a, x); y .= a; sum(abs2, y))
+# The array beside a buffer that the function made itself, a copy that the rule or a helper made, and
+# an array that a rule only fills with constants.
+cgs_rule_chosen(c, x) = (a = length(x) == 3 ? cgs_buffer(c) : similar(x); cgs_fill!(a, x); cgs_sum(a) + sum(c.a))
+cgs_rule_copy(c, x) = (a = cgs_copied(c); cgs_fill!(a, x); cgs_sum(a) + sum(c.a))
+@noinline cgs_copy(a) = copy(a)
+cgs_rule_copy_after(c, x) = (a = cgs_copy(cgs_buffer(c)); cgs_fill!(a, x); cgs_sum(a) + sum(c.a))
+cgs_rule_reset(c, x) = (cgs_reset!(c); a = similar(x); cgs_fill!(a, x); cgs_sum(a) * (sum(c.a) / 2))
 cgs_rule_other(c, x) = (cgs_fill!(cgs_buffer(c), x); cgs_sum(c.a))
 cgs_rule_other_assigned(c, x) = (y = zero(x); cgs_fill!(cgs_buffer(c), x); y .= c.a; sum(abs2, y))
 @noinline cgs_rule_filled!(c, x) = (a = cgs_buffer(c); cgs_fill!(a, x); a)
 cgs_rule_helper(c, x) = (cgs_rule_filled!(c, x); cgs_sum(c.a))
+cgs_rule_both(c, x) = (cgs_fill!(cgs_buffer(c), x); s = cgs_sum(c.a); s * cgs_sum(cgs_buffer(c)))
 cgs_rule_before(c, x) = (cgs_fill!(c.a, x); cgs_sum(cgs_buffer(c)))
 
 @testset "Buffer from a function with a custom rule: $mode" for mode in CGS_MODES
     # The sum of the squares of `3x`, once or once and twice.
     for (f, times) in (
             (cgs_rule_same, 1), (cgs_rule_assigned, 1), (cgs_rule_loop, 3), (cgs_rule_twice, 3),
+            (cgs_rule_chosen, 1), (cgs_rule_copy, 1), (cgs_rule_copy_after, 1), (cgs_rule_reset, 1),
         )
         @test mode(f, AggregateCache(ones(2), ones(2))) ≈ 18 * times * CGS_X
     end
-    for f in (cgs_rule_other, cgs_rule_other_assigned, cgs_rule_helper, cgs_rule_before)
+    for f in (cgs_rule_other, cgs_rule_other_assigned, cgs_rule_both, cgs_rule_helper, cgs_rule_before)
         @test_throws AggregateStorageError mode(f, AggregateCache(ones(2), ones(2)))
     end
 end
