@@ -126,6 +126,37 @@ end
     @test mode(f, cgs_data()) ≈ cgs_difference(f, CGS_X) rtol = 1.0e-6
 end
 
+# An object that holds a number beside the array, given to a helper that returns a view of the
+# array, or of an array that the helper makes. From Julia 1.13 on, the helper gets a second block
+# of memory for what the view refers to.
+struct AggregateNumbered
+    s::Float64
+    data::Matrix{Float64}
+end
+struct AggregateJob
+    out::Matrix{Float64}
+    n::Int
+end
+cgs_numbered() = AggregateNumbered(1.0, [1.0 2.0; 3.0 4.0])
+@noinline cgs_column(b) = view(b.data, :, 1)
+@noinline cgs_column_or_own(b, x) = view(length(b.data) == length(x) ? b.data : x * x', :, 1)
+@noinline cgs_two_rows(a) = view(a, [1, 2], 1)
+@noinline cgs_put_job!(j, x) = (cgs_fill!(j.out, x); nothing)
+cgs_numbered_lost(b, x) = (cgs_fill!(cgs_column(b), x); cgs_sum(b.data))
+cgs_numbered_read(b, x) = cgs_sum(cgs_column(b)) * x[1]
+cgs_numbered_own(b, x) = (v = cgs_column_or_own(b, x); cgs_fill!(v, x); cgs_sum(v))
+cgs_index_lost(t, x) = (cgs_fill!(cgs_two_rows(t[2]), x); cgs_sum(t[2]))
+cgs_job_lost(t, x) = (cgs_put_job!(AggregateJob(t[2], 3), x); cgs_sum(t[2]))
+
+@testset "A helper returns a view of an array in an object: $mode" for mode in CGS_MODES
+    @test_throws AggregateStorageError mode(cgs_numbered_lost, cgs_numbered())
+    @test_throws AggregateStorageError mode(cgs_index_lost, cgs_data())
+    @test_throws AggregateStorageError mode(cgs_job_lost, cgs_data())
+    @test mode(cgs_numbered_read, cgs_numbered()) ≈ [1.0^2 + 3.0^2, 0.0] rtol = 1.0e-6
+    # The sum of the squares of `3 .* x`.
+    @test mode(cgs_numbered_own, cgs_numbered()) ≈ 18 .* CGS_X rtol = 1.0e-6
+end
+
 # Reverse compiles the derivative of a `@noinline` function once for all its callers. The write
 # is one call further down, and only one of the two callers reads the array. Either may come first.
 @noinline cgs_outer!(a, x) = (cgs_fill!(a, x); nothing)

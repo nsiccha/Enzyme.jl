@@ -77,6 +77,24 @@ cvs_counted(p, x) = (p.a = x[1]; cvs_step!(p); p.n * x[2])
 # Written and read through one header or one view, which has one shadow.
 cvs_one_header(a, x) = (v = vec(a); cvs_fill!(view(v, 1:2), x); cvs_sum(view(v, 1:3), x))
 cvs_one_view(a, x) = (v = view(vec(a), 1:3); cvs_fill!(v, x); cvs_sum(v, x))
+function cvs_round_header(a, x)
+    s = 0.0
+    for k in 1:2
+        v = view(vec(a), k:(k + 1))
+        cvs_fill!(v, x)
+        s += cvs_sum(v, x)
+    end
+    return s
+end
+function cvs_round_view(a, x)
+    s = 0.0
+    for k in 1:2
+        v = view(a, k:(k + 1))
+        cvs_fill!(v, x)
+        s += cvs_sum(v, x)
+    end
+    return s
+end
 cvs_header_itself(a, x) = (v = vec(a); cvs_fill!(view(v, 1:2), x); cvs_sum(v, x))
 cvs_header_or_other(a, x) = (v = length(a) == length(x) ? vec(a) : similar(x); cvs_fill!(v, x); cvs_sum(v, x))
 
@@ -139,7 +157,7 @@ cvs_batched_forward(f, make, x) =
             (cvs_moved_constant, cvs_vector), (cvs_moved_early, cvs_vector), (cvs_moved_unread, cvs_vector),
             (cvs_counted, cvs_counter),
             (cvs_one_header, cvs_matrix), (cvs_one_view, cvs_matrix), (cvs_header_itself, cvs_matrix),
-            (cvs_header_or_other, cvs_matrix),
+            (cvs_header_or_other, cvs_matrix), (cvs_round_header, cvs_matrix), (cvs_round_view, cvs_matrix),
         )
         expected = cvs_difference(f, make, x)
         @test cvs_reverse(f, make, x) ≈ expected rtol = 1.0e-6

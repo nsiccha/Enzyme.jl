@@ -319,9 +319,10 @@ function in_loop(inst::LLVM.Instruction)::Bool
 end
 
 # The number of the copy that `inst` makes or, if `inst` calls a function that makes copy
-# `inner`, of that copy as the caller sees it. In a loop, `inst` makes several.
-function copy_tag(summaries::StorageSummaries, inst::LLVM.Instruction, inner::Int = 0)::Int
-    (inner == ANY_COPY || in_loop(inst)) && return ANY_COPY
+# `inner`, of that copy as the caller sees it. In a loop, `inst` makes several, unless `rounds`
+# is false: then they count as one.
+function copy_tag(summaries::StorageSummaries, inst::LLVM.Instruction, inner::Int = 0; rounds::Bool = true)::Int
+    (inner == ANY_COPY || rounds && in_loop(inst)) && return ANY_COPY
     return get!(summaries.copies, (inst, inner), length(summaries.copies) + 1)
 end
 
@@ -357,7 +358,8 @@ function path_in_caller(
         summaries::StorageSummaries, call::LLVM.CallInst, path::StoragePath, passed::Vector{Int},
     )::StoragePath
     (path.copy == 0 || path.copy in passed) && return path
-    return StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, call, path.copy), path.own, path.via)
+    copy = copy_tag(summaries, call, path.copy; rounds = path.own != -1 || !one_shadow_per_loop(summaries))
+    return StoragePath(path.fields, path.offset, path.deep, copy, path.own, path.via)
 end
 
 # `path`, a block of the object, in the copy of that block which `inst` makes.
@@ -370,8 +372,16 @@ end
 
 # `path`, a place in the object itself, as reached through the memory beside active data that
 # `store` puts it into.
-beside_active(summaries::StorageSummaries, store::LLVM.Instruction, path::StoragePath)::StoragePath =
-    StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, store), -1, path.via)
+function beside_active(summaries::StorageSummaries, store::LLVM.Instruction, path::StoragePath)::StoragePath
+    copy = copy_tag(summaries, store; rounds = !one_shadow_per_loop(summaries))
+    return StoragePath(path.fields, path.offset, path.deep, copy, -1, path.via)
+end
+
+# Whether the shadows that an object without a shadow gets beside active data in the rounds of a
+# loop (`has_shadow_beside`) count as one. Most loops write and read a view of their own in each
+# round, as in `for k in 1:n; v = view(a, :, k); fill!(v, x); s += sum(v); end`, which loses
+# nothing. A number that one round leaves for a view of a later round is lost without an error.
+one_shadow_per_loop(summaries::StorageSummaries)::Bool = summaries.direct && !summaries.copies_only
 
 # The block of memory a pointer at `path` points into, at any offset.
 whole_block(path::StoragePath)::StoragePath = StoragePath(path, path.fields, ANY_OFFSET, path.deep)
@@ -1266,7 +1276,11 @@ function fills_only_with_object(
     given_memory = Tuple{LLVM.Value, Int, StoragePath}[]
     for (j, at, _) in reached
         j == i && continue
-        in_own_memory(call.arguments[j], paths, slots, summaries, seen) || return false
+        memory, _ = constant_field_pointer(call.arguments[j])
+        # What an argument of this function holds is up to its callers.
+        isa(memory, LLVM.Argument) ||
+            holds_object_apart(memory, paths) && stores_only_object(memory, paths, slots, summaries, seen) ||
+            return false
         push!(given_memory, (called.parameters[j], at, object_path()))
     end
     isempty(given) && isempty(given_memory) && return false
@@ -1282,12 +1296,17 @@ function fills_only_with_object(
     return only
 end
 
-# Whether no place of the memory `result`, which a function fills with the references in what it
-# returns, gets both a pointer in `paths` and another one: a view of an array can also refer to
-# a vector of indices, and that one is elsewhere.
-function holds_object_apart(result::LLVM.Argument, paths::Dict{LLVM.Value, StoragePath})::Bool
+# Whether no place of the memory `ptr` gets both a pointer in `paths` and another one. A view of
+# an array can also refer to a vector of indices, and an object can hold a number beside an
+# array: these are elsewhere.
+function holds_object_apart(
+        @nospecialize(ptr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        seen::Set{LLVM.Value} = Set{LLVM.Value}(),
+    )::Bool
+    ptr in seen && return true
+    push!(seen, ptr)
     places = Dict{Int, Bool}()
-    todo = LLVM.Value[result]
+    todo = LLVM.Value[ptr]
     while !isempty(todo)
         cur = pop!(todo)
         for u in cur.uses
@@ -1296,12 +1315,15 @@ function holds_object_apart(result::LLVM.Argument, paths::Dict{LLVM.Value, Stora
                 push!(todo, user)
             elseif isa(user, LLVM.StoreInst)
                 stored = user.operands[1]
-                (stored == cur || isa(stored, LLVM.Constant)) && continue
+                (stored == cur || isa(stored, LLVM.Constant) || !holds_pointer(stored.value_type)) && continue
                 base, at = constant_field_pointer(user.operands[2])
                 in_object = haskey(paths, stored)
-                (base == result && get!(places, at, in_object) == in_object) || return false
-            elseif isa(user, LLVM.CallInst) && startswith(called_function_name(user), "llvm.mem") && user.operands[1] == cur
-                return false
+                (base == ptr && get!(places, at, in_object) == in_object) || return false
+            elseif isa(user, LLVM.CallInst) && user.operands[1] == cur
+                nm = called_function_name(user)
+                (startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")) || continue
+                source, _ = constant_field_pointer(user.operands[2])
+                isa(source, LLVM.Argument) || is_stack_slot(source) && holds_object_apart(source, paths, seen) || return false
             end
         end
     end
