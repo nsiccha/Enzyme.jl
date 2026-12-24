@@ -269,7 +269,8 @@ const KnownStorageUses = Dict{
 # Where the values of a function come from (`comes_from_active`): `active` are values known to
 # come from active data, and `constant` those looked at without finding any, in that `order`.
 # While a question is open, the answer for the latter may rest on a value that is still looked
-# at. The other fields are for the walks of memory that the function makes.
+# at. The other fields are for the walks of memory that the function makes: `filled` says
+# whether active data may go into an object that a callee makes (`leads_to_active`).
 struct ActiveOrigins
     active::Set{LLVM.Value}
     constant::Set{LLVM.Value}
@@ -277,10 +278,11 @@ struct ActiveOrigins
     known::KnownStorageUses
     recursive::Set{LLVM.Function}
     copies::Dict{Tuple{LLVM.Value, Int}, Int}
+    filled::Dict{LLVM.Value, Bool}
 end
 ActiveOrigins() = ActiveOrigins(
     Set{LLVM.Value}(), Set{LLVM.Value}(), LLVM.Value[], KnownStorageUses(), Set{LLVM.Function}(),
-    Dict{Tuple{LLVM.Value, Int}, Int}(),
+    Dict{Tuple{LLVM.Value, Int}, Int}(), Dict{LLVM.Value, Bool}(),
 )
 
 """
@@ -714,6 +716,47 @@ function filled_from_active(
     return !isempty(use.stores)
 end
 
+# The runtime calls that make an array or its memory.
+const ARRAY_ALLOCATIONS = (
+    "jl_alloc_array_1d", "jl_alloc_array_2d", "jl_alloc_array_3d", "jl_alloc_genericmemory",
+    "jl_alloc_genericmemory_unchecked",
+)
+
+# Whether `ptr`, a value of a callee, may lead to active data. Not if it leads to an object that
+# the callee makes and puts no such data into, or to one that the code names: empty memory is
+# one. Without activity, all that the callee gets counts as active.
+function leads_to_active(
+        @nospecialize(ptr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath}, summaries::StorageSummaries,
+        origins::ActiveOrigins,
+    )::Bool
+    todo = LLVM.Value[ptr]
+    seen = Set{LLVM.Value}()
+    while !isempty(todo)
+        root, _ = memory_root(pop!(todo), paths)
+        (root in seen || isa(root, LLVM.Constant)) && continue
+        push!(seen, root)
+        if isa(root, LLVM.PHIInst)
+            for (incoming, _) in root.incoming
+                push!(todo, incoming)
+            end
+        elseif isa(root, LLVM.SelectInst)
+            push!(todo, root.operands[2], root.operands[3])
+        elseif isa(root, LLVM.CallInst) &&
+                (is_fresh_object(root) || public_runtime_name(called_function_name(root)) in ARRAY_ALLOCATIONS)
+            if !haskey(origins.filled, root)
+                # Until the walk is done, an object that leads back to itself counts as filled.
+                origins.filled[root] = true
+                use = storage_use(LLVM.Value[root], root.parent.parent, nothing, origin_summaries(summaries, origins))
+                origins.filled[root] = !isempty(use.stores)
+            end
+            origins.filled[root] && return true
+        else
+            return true
+        end
+    end
+    return false
+end
+
 # Steps from one address, an integer, to another.
 const AddressStep = Union{
     LLVM.AddInst, LLVM.SubInst, LLVM.AndInst, LLVM.OrInst, LLVM.PHIInst, LLVM.SelectInst, LLVM.FreezeInst,
@@ -1133,7 +1176,11 @@ function storage_use(
         if gutils === nothing
             # Without activity, only what the function gets may be active, not an array it makes. That
             # may hold active data, which counts for where numbers come from (`filled_from_active`).
-            summaries.origins !== nothing || isa(memory_root(store.operands[1], paths)[1], LLVM.Argument) || continue
+            if summaries.origins === nothing
+                isa(memory_root(store.operands[1], paths)[1], LLVM.Argument) || continue
+            else
+                leads_to_active(store.operands[1], paths, summaries, summaries.origins) || continue
+            end
             # Nor does it count to put that into an object the function makes, such as a view: the
             # derivative of this function checks that, with activity.
             into, _ = constant_field_pointer(store.operands[2])

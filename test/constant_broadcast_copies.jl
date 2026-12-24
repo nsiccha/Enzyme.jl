@@ -334,7 +334,7 @@ end
 
 # What is written holds no derivative, though `a` is active: rounded numbers, signs, the length of `a`,
 # numbers of the matrix itself, one of two constants, a value of an inactive type, and an array
-# of the function that holds constants, also if a copy of it gets active data.
+# of the function or of a helper that holds constants, also if a copy of it gets active data.
 cbc_column_rounded!(out, W, a) = (view(W, :, 1) .= floor.(4 .* a); out .= W .* a[1]; nothing)
 cbc_column_signed!(out, W, a) = (view(W, :, 1) .= sign.(a); out .= W .* a[1]; nothing)
 function cbc_column_counted!(out, W, a)
@@ -342,6 +342,15 @@ function cbc_column_counted!(out, W, a)
     return cbc_column_through!(c, out, W, a)
 end
 cbc_column_own!(out, W, a) = (view(W, :, 1) .= 2 .* view(W, :, 1); out .= W .* a[1]; nothing)
+@noinline cbc_buffers(a) = (zero(a), fill(2.0, length(a)))
+function cbc_column_buffered!(out, W, a)
+    c = cbc_buffers(a)[2]
+    for i in eachindex(c)
+        W[i] = c[i]
+    end
+    out .= W .* a[1]
+    return nothing
+end
 @noinline cbc_side(x) = x > 0 ? 1.0 : -1.0
 cbc_column_sided!(out, W, a) = (W[1] = cbc_side(a[1]); out .= W .* a[1]; nothing)
 struct CBCPhase
@@ -381,6 +390,7 @@ function cbc_column_moved!(out, W, a)
 end
 const CBC_COLUMN_CONSTANT = (
     cbc_column_rounded!, cbc_column_own!, cbc_column_phased!, cbc_column_phases!, cbc_column_moved!,
+    cbc_column_buffered!,
     # Julia 1.10 refuses this.
     (VERSION >= v"1.11-" ? (cbc_column_signed!,) : ())...,
 )
