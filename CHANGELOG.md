@@ -38,6 +38,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   differentiated with each of its callers and not once for all of them, which takes longer to
   compile. Check for `constant_object_storage` with
   `Enzyme.has_dogfood_repair`.
+- The check before a Reverse gradient that no `Const` argument shares memory with the others no
+  longer allocates on each call for a value stored inline in a struct whose type does not name
+  that value's type, such as `struct Counters; at::Ptr{Int}; n::Int; end` beside the arrays of a
+  `Duplicated` argument. It took 16 bytes for a pointer, more for a tuple that holds arrays, and
+  one allocation per element for an array of such structs. An array whose elements are a
+  `Union` of `nothing` and a pointer still allocates on Julia before 1.13. Check for
+  `const_walk_inline_values` with `Enzyme.has_dogfood_repair`.
 - An array in a `Const` tuple or callable object, such as `Const((buffer, 1))`, now raises
   `EnzymeRuntimeActivityError` when the function uses it as temporary storage for
   differentiated values, as an array passed on its own does. Reverse and Forward lost the
