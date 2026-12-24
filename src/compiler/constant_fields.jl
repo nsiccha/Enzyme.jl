@@ -1367,13 +1367,14 @@ function add_equal_pointers!(equal::EqualPointers, @nospecialize(cond::LLVM.Valu
 end
 
 # The pointers that are equal wherever control passes from `pred` to `succ`: a comparison of
-# the two decides that branch, or one that leads only there.
-function equal_on_edge(pred::LLVM.BasicBlock, succ::LLVM.BasicBlock)::EqualPointers
+# the two decides that branch, or one that leads only there. `alone`: with no other condition.
+function equal_on_edge(pred::LLVM.BasicBlock, succ::LLVM.BasicBlock, alone::Bool = false)::EqualPointers
     equal = EqualPointers()
     for _ in 1:MERGE_TAIL_MAX_DEPTH
         term = pred.terminator
         succs = term.successors
-        if isa(term, LLVM.BrInst) && length(succs) == 2 && succs[1] != succs[2]
+        if isa(term, LLVM.BrInst) && length(succs) == 2 && succs[1] != succs[2] &&
+                (!alone || isa(term.condition, LLVM.ICmpInst))
             add_equal_pointers!(equal, term.condition, succs[1] == succ)
         end
         preds = LLVM.predecessors(pred)
@@ -1416,14 +1417,12 @@ end
 @enum PointerMatch NoMatch OpenMatch FullMatch
 
 # A search through phis (`computed_alike`): the phis it has been to, each with the pointer it was
-# compared with and the array, those that also merge another pointer, and whether a copy of the
-# array was among what they merge.
-mutable struct PointerSearch
-    const visited::Vector{Tuple{LLVM.Value, LLVM.Value, LLVM.Value}}
-    const failed::Set{Tuple{LLVM.Value, LLVM.Value, LLVM.Value}}
-    copied::Bool
+# compared with and the array, and those that also merge another pointer.
+struct PointerSearch
+    visited::Vector{Tuple{LLVM.Value, LLVM.Value, LLVM.Value}}
+    failed::Set{Tuple{LLVM.Value, LLVM.Value, LLVM.Value}}
 end
-PointerSearch() = PointerSearch(Tuple{LLVM.Value, LLVM.Value, LLVM.Value}[], Set{Tuple{LLVM.Value, LLVM.Value, LLVM.Value}}(), false)
+PointerSearch() = PointerSearch(Tuple{LLVM.Value, LLVM.Value, LLVM.Value}[], Set{Tuple{LLVM.Value, LLVM.Value, LLVM.Value}}())
 
 # Whether the pointer `w` is computed from `b` as `v` is from `a`, casts aside. Where `v` is `a`
 # itself, `w` can also be a copy of `b` (`array_copy`), and `w` or what it is computed from can be
@@ -1450,10 +1449,7 @@ function computed_alike(
     if same_pointer(v, a)
         same_pointer(w, b) && return FullMatch
         from = copied_array(w)
-        from === nothing && return NoMatch
-        match = computed_alike(v, a, from, b, search)
-        search.copied |= match == FullMatch
-        return match
+        return from === nothing ? NoMatch : computed_alike(v, a, from, b, search)
     end
     ops = address_operands(v)
     (!isempty(ops) && typeof(v) == typeof(w) && address_operands(w) == ops && v.value_type == w.value_type) || return NoMatch
@@ -1535,15 +1531,55 @@ function recompute_pointer!(
     return clone
 end
 
+# Whether `val` is the array `src`, a copy of it, or a phi that merges only these and pointers
+# that are equal to `src` where they come from. `seen` collects what it leads to.
+function reads_unaliased(@nospecialize(val::LLVM.Value), @nospecialize(src::LLVM.Value), seen::Set{LLVM.Value})::Bool
+    (val == src || val in seen) && return true
+    length(seen) >= EQUAL_MERGE_LIMIT && return false
+    push!(seen, val)
+    from = copied_array(val)
+    from === nothing || return reads_unaliased(from, src, seen)
+    isa(val, LLVM.PHIInst) || return false
+    for (v, pred) in val.incoming
+        reads_unaliased(v, src, seen) ||
+            equal_pointers(equal_on_edge(pred, val.parent, true), uncast_pointer(v), uncast_pointer(src)) || return false
+    end
+    return true
+end
+
+# Whether `phi` reads the array `src` as Base's `dest === src ? src : unalias(dest, src)` does,
+# where LLVM can have put `dest` in the place of `src`.
+function merges_unaliased(phi::LLVM.PHIInst, @nospecialize(src::LLVM.Value))::Bool
+    seen = Set{LLVM.Value}()
+    reads_unaliased(phi, src, seen) || return false
+    for val in seen
+        copied_array(val) === nothing || return true
+    end
+    return false
+end
+
+# Marks a merge with a side `restore_equal_pointers!` chose by what the caller holds constant
+# (`CallerActivityKinds`).
+const EQUAL_POINTER_SIDE = "enzymejl_equal_pointer_side"
+
 # A side of the phi or select `merge`, its operands at `positions`, that `restore_equal_pointers!`
-# took from the constant pointer `constant` in place of `active`. `unaliased`: as Base's `unalias`
-# means it.
-struct ConstantSide
+# took from another pointer than `before`. `constant`: the constant pointer it took the place of
+# active data with, if it did. `unaliased`: as Base's `unalias` means it (`merges_unaliased`).
+struct EqualSide
     merge::LLVM.Instruction
     positions::Vector{Int}
-    active::LLVM.Value
-    constant::LLVM.Value
+    before::LLVM.Value
+    constant::Union{Nothing, LLVM.Value}
     unaliased::Bool
+end
+
+# The sides taken so far, and those that must not be taken from constant data. `disjoint`: whether
+# `autodiff` runs this derivative only where no other argument leads to memory of a `Const` one.
+struct EqualSides
+    cf::ConstantFields
+    taken::Vector{EqualSide}
+    refused::Set{Tuple{LLVM.Value, Int}}
+    disjoint::Bool
 end
 
 # Compute the operands of `merge` at `positions`, which it computes as `v` from `a`, from `b`
@@ -1552,19 +1588,20 @@ end
 # If `a` is constant data, no derivative goes through that side now, so none is lost. If only `b`
 # is, a call that passes one array as both `Const` and `Duplicated` would lose one: there the two
 # are equal, and `autodiff` supports that. So that is only done where Base's `unalias` means `b`,
-# and in a derivative that `autodiff` runs only where no other argument leads to memory of a
-# `Const` one. It is noted in `sides`, as it also depends on how `merge` is used.
+# or if no such call runs this derivative (`disjoint`).
 function take_equal_pointer!(
-        builder::LLVM.IRBuilder, cf::ConstantFields, sides::Vector{ConstantSide}, merge::LLVM.Instruction,
-        positions::Vector{Int}, @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value),
-        @nospecialize(b::LLVM.Value), at::LLVM.Instruction, unaliased::Bool
+        builder::LLVM.IRBuilder, sides::EqualSides, merge::LLVM.Instruction, positions::Vector{Int},
+        @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value),
+        at::LLVM.Instruction, unaliased::Bool
     )::Bool
-    if !constant_field_derived(cf, a)
-        constant_field_derived(cf, b) || return false
-        mod = LLVM.parent(LLVM.parent(merge.parent))
-        unaliased || haskey(LLVM.flags(mod), "enzyme_const_args_disjoint") || return false
-        push!(sides, ConstantSide(merge, positions, v, b, unaliased))
+    constant = nothing
+    if !constant_field_derived(sides.cf, a)
+        (merge, first(positions)) in sides.refused && return false
+        constant_field_derived(sides.cf, b) && (constant = b)
+        # `unalias` in a function that other calls give constant data still has to read as such.
+        unaliased || (sides.disjoint && constant !== nothing) || return false
     end
+    push!(sides.taken, EqualSide(merge, positions, v, constant, unaliased))
     set_operands!(merge, positions, recompute_pointer!(builder, v, a, b, at))
     return true
 end
@@ -1579,7 +1616,7 @@ end
 # Take the side of `phi` that comes from `pred` from the pointer its other sides are computed
 # from, if `pred` is only left for `phi` where the two are equal. Returns whether it did.
 function restore_equal_side!(
-        builder::LLVM.IRBuilder, cf::ConstantFields, sides::Vector{ConstantSide}, phi::LLVM.PHIInst,
+        builder::LLVM.IRBuilder, sides::EqualSides, phi::LLVM.PHIInst,
         @nospecialize(v::LLVM.Value), pred::LLVM.BasicBlock
     )::Bool
     for pair in equal_on_edge(pred, phi.parent), (a, b) in (pair, reverse(pair))
@@ -1592,21 +1629,19 @@ function restore_equal_side!(
         for (i, (_, from)) in enumerate(phi.incoming)
             from == pred && push!(positions, i)
         end
-        unaliased = search.copied && same_pointer(uncast_pointer(v), a)
-        take_equal_pointer!(builder, cf, sides, phi, positions, v, a, b, pred.terminator, unaliased) && return true
+        unaliased = uncast_pointer(v) == a && merges_unaliased(phi, b)
+        take_equal_pointer!(builder, sides, phi, positions, v, a, b, pred.terminator, unaliased) && return true
     end
     return false
 end
 
 # The same for the side of the select `sel` that it picks where its condition is `holds`.
-function restore_equal_side!(
-        builder::LLVM.IRBuilder, cf::ConstantFields, sides::Vector{ConstantSide}, sel::LLVM.SelectInst, holds::Bool
-    )::Bool
+function restore_equal_side!(builder::LLVM.IRBuilder, sides::EqualSides, sel::LLVM.SelectInst, holds::Bool)::Bool
     i, j = holds ? (2, 3) : (3, 2)
     v, w = sel.operands[i], sel.operands[j]
     for pair in equal_where(sel, holds), (a, b) in (pair, reverse(pair))
         (recomputable(v, a, b) && computed_alike(v, a, w, b, PointerSearch()) == FullMatch) || continue
-        take_equal_pointer!(builder, cf, sides, sel, Int[i], v, a, b, sel, false) && return true
+        take_equal_pointer!(builder, sides, sel, Int[i], v, a, b, sel, false) && return true
     end
     return false
 end
@@ -1632,17 +1667,17 @@ function merges_equal_pointers(merge::LLVM.Instruction)::Bool
     return !isempty(equal_where(merge, true)) || !isempty(equal_where(merge, false))
 end
 
-function restore_equal_sides!(cf::ConstantFields, sides::Vector{ConstantSide}, merge::LLVM.Instruction)::Bool
+function restore_equal_sides!(sides::EqualSides, merge::LLVM.Instruction)::Bool
     # A builder of its own, as in `split_constant_merges!`.
     builder = LLVM.IRBuilder()
     changed = false
     if isa(merge, LLVM.PHIInst)
         for (v, pred) in collect(merge.incoming)
-            changed |= restore_equal_side!(builder, cf, sides, merge, v, pred)
+            changed |= restore_equal_side!(builder, sides, merge, v, pred)
         end
     else
-        changed |= restore_equal_side!(builder, cf, sides, merge, true)
-        changed |= restore_equal_side!(builder, cf, sides, merge, false)
+        changed |= restore_equal_side!(builder, sides, merge, true)
+        changed |= restore_equal_side!(builder, sides, merge, false)
     end
     dispose(builder)
     return changed
@@ -1662,35 +1697,47 @@ function restore_equal_pointers!(mod::LLVM.Module, cf::ConstantFields)::Nothing
     isempty(merges) && return nothing
     record_constant_fields!(mod, cf, cf.enzyme_ctx)
     fields, copies = copy(cf.constant), copy(cf.constant_copies)
-    sides = ConstantSide[]
-    # One merge can lead to another, and through a field too.
-    for _ in 1:MERGE_TAIL_MAX_DEPTH
-        settle_stored_data!(cf, fields, copies)
-        changed = false
-        for merge in merges
-            changed |= restore_equal_sides!(cf, sides, merge)
+    sides = EqualSides(
+        cf, EqualSide[], Set{Tuple{LLVM.Value, Int}}(), haskey(LLVM.flags(mod), "enzyme_const_args_disjoint")
+    )
+    while true
+        # One merge can lead to another, and through a field too.
+        for _ in 1:MERGE_TAIL_MAX_DEPTH
+            settle_stored_data!(cf, fields, copies)
+            changed = false
+            for merge in merges
+                changed |= restore_equal_sides!(sides, merge)
+            end
+            changed || break
         end
-        changed || break
-    end
-    # A merge with a constant side has to be one the proof accepts as constant data, whatever the
-    # program does with it. Otherwise that side stays as it was, and so do those that rest on it.
-    changed = !isempty(sides)
-    while changed
-        changed = false
         settle_stored_data!(cf, fields, copies)
-        for (i, side) in enumerate(sides)
-            constant_field_derived(cf, side.constant) &&
-                constant_field_uses_safe(cf, side.merge, Set{LLVM.Value}(), true) && continue
-            set_operands!(side.merge, side.positions, side.active)
-            deleteat!(sides, i)
-            changed = true
-            break
-        end
+        refuse_equal_sides!(sides) || break
     end
-    for side in sides
-        side.unaliased || record_const_origin_reliance!(mod)
+    for side in sides.taken
+        side.unaliased && continue
+        side.merge.metadata[EQUAL_POINTER_SIDE] = MDNode(LLVM.Metadata[])
+        side.constant === nothing || record_const_origin_reliance!(mod)
     end
     return nothing
+end
+
+# A merge with a side taken from constant data has to be one the proof accepts as such, whatever
+# the program does with it. If one is not, refuse that side and put all of them back as they were,
+# since others can rest on it. Returns whether it did.
+function refuse_equal_sides!(sides::EqualSides)::Bool
+    known = length(sides.refused)
+    for side in sides.taken
+        side.constant === nothing && continue
+        constant_field_derived(sides.cf, side.constant) &&
+            constant_field_uses_safe(sides.cf, side.merge, Set{LLVM.Value}(), true) && continue
+        push!(sides.refused, (side.merge, first(side.positions)))
+    end
+    length(sides.refused) == known && return false
+    while !isempty(sides.taken)
+        side = pop!(sides.taken)
+        set_operands!(side.merge, side.positions, side.before)
+    end
+    return true
 end
 
 # Whether every use of `val`, a pointer read from a constant field (or derived

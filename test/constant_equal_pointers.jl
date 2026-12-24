@@ -232,8 +232,9 @@ function cep_pick_apart(x, W, calls)
     end
     return cep_square_sum(src)
 end
+cep_pick_copied(x, W, calls) = cep_square_sum(x === W && calls[] == 0 ? x : copy(W))
 
-@testset "One array as Const and Duplicated: $f" for f in (cep_pick, cep_pick_counted, cep_pick_apart)
+@testset "One array as Const and Duplicated: $f" for f in (cep_pick, cep_pick_counted, cep_pick_apart, cep_pick_copied)
     x, W = cep_point(), cep_point() .+ 1
     # Separate arrays first: that derivative must not serve the call with the same array.
     for (other, slope) in ((W, 0), (x, 2), (W, 0))
@@ -268,21 +269,23 @@ end
 const CEP = Enzyme.Compiler
 const LLVM = CEP.LLVM
 
-# The function `ir` after the rewrite, where parameter `constant` is a `Const` argument, with every
-# type of pointer written as `ptr`. `disjoint`: the derivative is only for calls whose `Const`
-# arguments share no memory with the others. Second, whether the rewrite relied on that.
-function cep_rewrite(ir::String, constant::Int, disjoint::Bool)
+# The function `ir` after the rewrite, where the parameters `constant` are `Const` arguments, with
+# every type of pointer written as `ptr`. `disjoint`: the derivative is only for calls whose `Const`
+# arguments share no memory with the others. Then whether the rewrite relied on that, and whether
+# the code now depends on what its caller holds constant.
+function cep_rewrite(ir::String, constant, disjoint::Bool)
     return LLVM.Context() do ctx
         LLVM.supports_typed_pointers(ctx) || (ir = replace(ir, r"double\*+" => "ptr"))
         mod = parse(LLVM.Module, ir)
         flag = LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
         disjoint && (LLVM.flags(mod)["enzyme_const_args_disjoint", LLVM.API.LLVMModuleFlagBehaviorWarning] = flag)
         f = only(mod.functions)
-        args = Set{LLVM.Value}((f.parameters[constant],))
+        args = Set{LLVM.Value}(f.parameters[i] for i in constant)
         CEP.restore_equal_pointers!(mod, CEP.ConstantFields(f, args))
         LLVM.verify(mod)
         relied = haskey(LLVM.flags(mod), "enzyme_const_origin_relied")
-        replace(string(f), r"double\*+" => "ptr"), relied
+        fitted = CEP.carries_caller_activity(f, CEP.CallerActivityKinds(mod), Set{LLVM.API.LLVMValueRef}())
+        replace(string(f), r"double\*+" => "ptr"), relied, fitted
     end
 end
 cep_rewritten(ir::String, constant::Int) = first(cep_rewrite(ir, constant, false))
@@ -522,17 +525,52 @@ end
     """
     kept, taken = "phi ptr [ %b, %equal ], [ %a, %other ]", "phi ptr [ %a, %equal ], [ %a, %other ]"
     # `%b` is constant: no derivative goes through that side.
-    after, relied = cep_rewrite(ir, 2, false)
-    @test occursin(taken, after) && !relied
+    after, relied, fitted = cep_rewrite(ir, 2, false)
+    @test occursin(taken, after) && !relied && fitted
     # `%a` is: only in a derivative for calls where the two cannot be equal, which must say so.
-    after, relied = cep_rewrite(ir, 1, false)
-    @test occursin(kept, after) && !relied
-    after, relied = cep_rewrite(ir, 1, true)
-    @test occursin(taken, after) && relied
+    after, relied, fitted = cep_rewrite(ir, 1, false)
+    @test occursin(kept, after) && !relied && !fitted
+    after, relied, fitted = cep_rewrite(ir, 1, true)
+    @test occursin(taken, after) && relied && fitted
+    # Neither or both: there is nothing to keep apart, or no derivative to lose.
+    after, relied, fitted = cep_rewrite(ir, (), true)
+    @test occursin(kept, after) && !relied && !fitted
     # Not where the program writes through the merge.
     written = replace(ir, "ret double %x" => "store double 1.0, double* %p\n  ret double %x")
-    after, relied = cep_rewrite(written, 1, true)
-    @test occursin(kept, after) && !relied
-    after, relied = cep_rewrite(written, 2, true)
-    @test occursin(taken, after) && !relied
+    after, relied, fitted = cep_rewrite(written, 1, true)
+    @test occursin(kept, after) && !relied && !fitted
+    after, relied, fitted = cep_rewrite(written, 2, true)
+    @test occursin(taken, after) && !relied && fitted
+
+    # `%q` is written to, so it stays a merge of both. Then `%p` can lose a derivative where it is
+    # taken from `%v`, and the derivative has to say so.
+    after, relied, fitted = cep_rewrite(
+        """
+        define double @f(double* %x, double* %w, double* %v) {
+        top:
+          %same = icmp eq double* %x, %w
+          br i1 %same, label %equal, label %other
+        equal:
+          br label %join
+        other:
+          br label %join
+        join:
+          %q = phi double* [ %x, %equal ], [ %w, %other ]
+          %also = icmp eq double* %q, %v
+          br i1 %also, label %left, label %right
+        left:
+          br label %done
+        right:
+          br label %done
+        done:
+          %p = phi double* [ %q, %left ], [ %v, %right ]
+          store double 1.0, double* %q
+          %y = load double, double* %p
+          ret double %y
+        }
+        """, (2, 3), true
+    )
+    @test occursin("phi ptr [ %x, %equal ], [ %w, %other ]", after)
+    @test occursin("phi ptr [ %v, %left ], [ %v, %right ]", after)
+    @test relied && fitted
 end
