@@ -1,0 +1,2 @@
+summary = "Static Forward and Reverse raise EnzymeRuntimeActivityError where a function stores differentiated values in a Const array through an object that also holds active data, which may be inside another object or a vector of arrays, and reads the array directly or through another object, instead of losing the derivative"
+tests = ["test/const_object_storage.jl"]

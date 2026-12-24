@@ -1,0 +1,2 @@
+summary = "Static Reverse gives a Const array that a dotted expression reads through view, vec or reshape beside active data no zero-filled copy per call; a Const array beside active data that is temporary storage through vec or reshape raises EnzymeRuntimeActivityError instead of losing the derivative"
+tests = ["test/constant_broadcast_copies.jl", "test/broadcast_unalias_allocations.jl"]

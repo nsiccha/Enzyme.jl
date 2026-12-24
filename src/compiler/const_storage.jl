@@ -35,6 +35,14 @@ what lies below that block belongs to the object. The shadow of a copy refers to
 arrays of its own (`zero_copied_references!`, `src/rules/llvmrules.jl`), so the derivative
 of a value stored through one copy is only lost if it is read some other way. `copy` is 0
 for the object itself and `ANY_COPY` for one of several copies.
+
+The object itself gets such a shadow, too, where a function puts it into memory beside active
+data: a zero-filled one for that memory alone. `copy` then says which memory it was reached
+through (`beside_active`), and `own` is -1, as every block belongs to the object.
+
+A pointer to other memory that holds such a pointer has the path of the latter, and `via` has
+the offset where that memory holds it. With more offsets there is more memory on the way: an
+object in an object, or the elements of an array.
 """
 struct StoragePath
     fields::Vector{Int}
@@ -42,8 +50,26 @@ struct StoragePath
     deep::Bool
     copy::Int
     own::Int
+    via::Vector{Int}
 end
+
+# The `via` of a pointer into the object. Never changed.
+const NO_MEMORY = Int[]
+
+# With more memory than this on the way, a pointer into the object is not followed.
+const MAX_MEMORY_DEPTH = 4
+
+StoragePath(fields::Vector{Int}, offset::Int, deep::Bool, copy::Int, own::Int) =
+    StoragePath(fields, offset, deep, copy, own, NO_MEMORY)
 StoragePath(fields::Vector{Int}, offset::Int, deep::Bool) = StoragePath(fields, offset, deep, 0, 0)
+
+# `path`, reached through the memory that `via` says.
+with_via(path::StoragePath, via::Vector{Int})::StoragePath =
+    path.via == via ? path : StoragePath(path.fields, path.offset, path.deep, path.copy, path.own, via)
+
+# `path`, reached through copy `copy`.
+with_copy(path::StoragePath, copy::Int)::StoragePath =
+    StoragePath(path.fields, path.offset, path.deep, copy, path.own, path.via)
 
 # Another place reached through the same copy as `path`.
 StoragePath(path::StoragePath, fields::Vector{Int}, offset::Int, deep::Bool) =
@@ -53,7 +79,8 @@ StoragePath(path::StoragePath, fields::Vector{Int}, offset::Int, deep::Bool) =
 const ANY_COPY = -1
 
 same_path(a::StoragePath, b::StoragePath)::Bool =
-    a.deep == b.deep && a.offset == b.offset && a.fields == b.fields && a.copy == b.copy && a.own == b.own
+    a.deep == b.deep && a.offset == b.offset && a.fields == b.fields && a.copy == b.copy && a.own == b.own &&
+    a.via == b.via
 
 # Whether `path` points into the block a copy has of its own.
 in_own_block(path::StoragePath)::Bool = path.copy != 0 && !path.deep && length(path.fields) <= path.own
@@ -61,13 +88,15 @@ in_own_block(path::StoragePath)::Bool = path.copy != 0 && !path.deep && length(p
 # Paths are part of the keys of `StorageSummaries`.
 Base.:(==)(a::StoragePath, b::StoragePath) = same_path(a, b)
 Base.hash(p::StoragePath, h::UInt) =
-    hash(p.fields, hash(p.offset, hash(p.deep, hash(p.copy, hash(p.own, hash(:StoragePath, h))))))
+    hash(p.fields, hash(p.offset, hash(p.deep, hash(p.copy, hash(p.own, hash(p.via, hash(:StoragePath, h)))))))
 
 # Where a pointer to the object itself points.
 object_path()::StoragePath = StoragePath(Int[], 0, false)
 
 offsets_overlap(a::Int, b::Int)::Bool = a == b || a == ANY_OFFSET || b == ANY_OFFSET
 add_offsets(a::Int, b::Int)::Int = (a == ANY_OFFSET || b == ANY_OFFSET) ? ANY_OFFSET : a + b
+# How far the byte `at` of some memory is behind its byte `from`, which is known.
+offset_from(at::Int, from::Int)::Int = at == ANY_OFFSET ? ANY_OFFSET : at - from
 
 # Whether the blocks `fields` leads to start with the blocks `prefix` leads to.
 function starts_with(fields::Vector{Int}, prefix::Vector{Int})::Bool
@@ -79,8 +108,10 @@ function starts_with(fields::Vector{Int}, prefix::Vector{Int})::Bool
 end
 
 # Whether an access at `a` and one at `b` may touch the same bytes through different shadows.
-function may_overlap(a::StoragePath, b::StoragePath)::Bool
-    a.copy > 0 && a.copy == b.copy && return false
+may_overlap(a::StoragePath, b::StoragePath)::Bool = !(a.copy > 0 && a.copy == b.copy) && same_place(a, b)
+
+# Whether an access at `a` and one at `b` may touch the same bytes.
+function same_place(a::StoragePath, b::StoragePath)::Bool
     if a.deep
         return starts_with(b.fields, a.fields) || (b.deep && starts_with(a.fields, b.fields))
     elseif b.deep
@@ -108,7 +139,8 @@ end
 
 # The path `rel`, which is relative to the block and offset `base` points to, in the same
 # copy unless it names another.
-function extend_path(base::StoragePath, rel::StoragePath)::StoragePath
+extend_path(base::StoragePath, rel::StoragePath)::StoragePath = with_via(extend_object_path(base, rel), rel.via)
+function extend_object_path(base::StoragePath, rel::StoragePath)::StoragePath
     same = rel.copy == 0 || (rel.copy > 0 && rel.copy == base.copy)
     copy = same ? base.copy : rel.copy
     base.deep && return same ? base : StoragePath(base.fields, base.offset, true, ANY_COPY, 0)
@@ -129,17 +161,24 @@ below(path::StoragePath)::StoragePath = StoragePath(path, path.fields, ANY_OFFSE
 
 Places in an object that a function accesses, each with an instruction that does so: one
 for each place or, with `per_block`, one for each place and basic block, the first in the
-block or the last (`latest`).
+block or the last (`latest`). `repeats` are the later ones in the block without a copy, if the
+first is kept: of two stores a check may be about the second (`all_accesses`).
 """
 struct StorageAccesses <: AbstractVector{Tuple{StoragePath, LLVM.Instruction}}
     found::Vector{Tuple{StoragePath, LLVM.Instruction}}
+    repeats::Vector{Tuple{StoragePath, LLVM.Instruction}}
+    known_repeats::Set{Tuple{StoragePath, LLVM.Instruction}}
     per_block::Bool
     latest::Bool
 end
-StorageAccesses(per_block::Bool, latest::Bool) =
-    StorageAccesses(Tuple{StoragePath, LLVM.Instruction}[], per_block, latest)
+StorageAccesses(per_block::Bool, latest::Bool) = StorageAccesses(
+    Tuple{StoragePath, LLVM.Instruction}[], Tuple{StoragePath, LLVM.Instruction}[],
+    Set{Tuple{StoragePath, LLVM.Instruction}}(), per_block, latest,
+)
 Base.size(accesses::StorageAccesses) = size(accesses.found)
 Base.getindex(accesses::StorageAccesses, i::Int) = accesses.found[i]
+all_accesses(accesses::StorageAccesses)::Vector{Tuple{StoragePath, LLVM.Instruction}} =
+    vcat(accesses.found, accesses.repeats)
 
 """
     StorageUse
@@ -159,6 +198,16 @@ shares the elements, each with its byte offset there and where it points.
 The last two are for `StorageSummaries.direct`. `lost` are the `reads` through a pointer the
 walk loses, which may happen at any later time. `misused` has a store and a read that may
 see what it stored, if there are any (`find_misuse!`).
+
+The next two are for `StorageSummaries.copies_only`. `writers` are the stores that can only go
+into the object itself, not into another one or a copy (`add_writers!`): each with 0, or with
+the position of the parameter through which the body it calls stores, and whether what it
+stores into, or that parameter, is the root itself and not a block reached from it. `late` are
+the stores that a read may see without a copy, each with whether the read is outside the call.
+
+`handed` are what calls store that get no active operand but the shadow of the object behind
+some memory (the numbers of its copies): they hand on what was stored there before, if they read
+it (`add_handed!`). `handed_reads` is what these calls read.
 """
 struct StorageUse
     stores::StorageAccesses
@@ -169,13 +218,26 @@ struct StorageUse
     returned_held::Vector{Tuple{Int, StoragePath}}
     lost::StorageAccesses
     misused::Vector{Tuple{LLVM.Instruction, LLVM.Instruction}}
+    writers::Vector{Tuple{LLVM.Instruction, Int, Bool}}
+    late::Dict{LLVM.Instruction, Bool}
+    handed::Vector{Tuple{LLVM.CallInst, Vector{Int}, StoragePath}}
+    handed_reads::Dict{LLVM.CallInst, Vector{StoragePath}}
 end
 
 StorageUse(direct::Bool = false) = StorageUse(
     StorageAccesses(direct, false), StorageAccesses(direct, true), StorageAccesses(direct, true),
     nothing, Tuple{Int, Int, StoragePath, LLVM.Instruction}[], Tuple{Int, StoragePath}[],
     StorageAccesses(false, false), Tuple{LLVM.Instruction, LLVM.Instruction}[],
+    Tuple{LLVM.Instruction, Int, Bool}[], Dict{LLVM.Instruction, Bool}(),
+    Tuple{LLVM.CallInst, Vector{Int}, StoragePath}[], Dict{LLVM.CallInst, Vector{StoragePath}}(),
 )
+
+# What a walk does with a call of a function with a custom rule (`StorageSummaries`): the same as
+# with any other call, nothing at all, or only follow the pointers that it returns or puts into
+# memory. A rule is not differentiated, so what the function itself stores and reads is no loss.
+const RULES_FOLLOWED = 0
+const RULES_SKIPPED = 1
+const RULE_RESULTS = 2
 
 """
     StorageSummaries
@@ -191,7 +253,21 @@ does: there the object gets a zero-filled copy as its shadow, and the check of t
 decides. Such an object loses a derivative only if a read may see what a store left
 (`find_misuse!`), so this walk also keeps the order of the accesses. `recursive` are the
 functions met again while they were summarized, and `copies` numbers the copies (`copy_tag`).
-With `copies_only`, only what goes through a copy of a block of the object counts as lost.
+With `copies_only`, only what goes through a copy of a block of the object is `misused`, and
+the other stores that a read may see are `late`. A custom rule decides which shadow a function
+returns for a constant argument, so numbers written there may be read back through it. `rules`
+says what a walk does with a call of such a function (`has_own_shadows`): `RULES_FOLLOWED`,
+`RULES_SKIPPED` or `RULE_RESULTS`. A walk that met one says so in `met_rule`; then two other
+walks look for the `late` stores (`add_rule_stores!`).
+
+`headers` says to follow the object also into other headers around its memory, as `vec` and
+`reshape` make them: the array the runtime returns on Julia 1.10, and an object that holds
+nothing else (`follows_holder`). `direct` walks do. Any other walk with `headers` also follows
+it into an object that holds active data (`beside_active`). One that meets such a header or
+object and does not follow it notes that in `met_header`, and counts it as a read. `one_slot` are
+the calls into a body in the walked function itself that get the object through one pointer
+in memory and no other way, so that whatever they do with it goes through one shadow.
+`constant_slots` keeps the answers of `brings_only_object` for the pointers known at the time.
 """
 struct StorageSummaries
     known::Dict{
@@ -202,10 +278,18 @@ struct StorageSummaries
     recursive::Set{LLVM.Function}
     copies::Dict{Tuple{LLVM.Value, Int}, Int}
     copies_only::Bool
+    rules::Int
+    met_rule::Base.RefValue{Bool}
+    headers::Bool
+    met_header::Base.RefValue{Bool}
+    one_slot::Set{LLVM.Instruction}
+    constant_slots::Dict{LLVM.Value, Tuple{Int, Bool}}
 end
-StorageSummaries(direct::Bool = false; copies_only::Bool = false) = StorageSummaries(
+StorageSummaries(
+    direct::Bool = false; copies_only::Bool = false, rules::Int = RULES_FOLLOWED, headers::Bool = direct,
+) = StorageSummaries(
     fieldtype(StorageSummaries, :known)(), direct, Set{LLVM.Function}(), Dict{Tuple{LLVM.Value, Int}, Int}(),
-    copies_only,
+    copies_only, rules, Ref(false), headers, Ref(false), Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(),
 )
 
 # Whether a read at `read_at` may miss what was stored at `written` (`StorageSummaries`).
@@ -238,9 +322,26 @@ end
 function makes_copy(summaries::StorageSummaries, inst::LLVM.Instruction, copy::Int)::Bool
     copy > 0 || return false
     for ((maker, _), tag) in summaries.copies
-        tag == copy && return maker == inst
+        tag == copy && maker == inst && return true
     end
     return false
+end
+
+# Give `store`, which puts the object into memory at a place where `known` says it already is,
+# the number of the stores that put it there, if at most one of all these runs. LLVM makes two
+# such stores of one: on Julia 1.10 `[a, b]` stores `a` in a branch for each way to find the
+# owner of the elements.
+function share_store_tag!(summaries::StorageSummaries, store::LLVM.StoreInst, known::StoragePath)::Nothing
+    (known.copy > 0 && !haskey(summaries.copies, (store, 0)) && !in_loop(store)) || return nothing
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    for ((maker, _), tag) in summaries.copies
+        tag == known.copy || continue
+        (isa(maker, LLVM.StoreInst) && maker.parent.parent == store.parent.parent) || return nothing
+        maker.operands[1] == store.operands[1] || return nothing
+        (may_follow(store, maker, after) || may_follow(maker, store, after)) && return nothing
+    end
+    summaries.copies[(store, 0)] = known.copy
+    return nothing
 end
 
 # `path`, found in the function that `call` calls, as the caller sees it. The copies in
@@ -249,7 +350,7 @@ function path_in_caller(
         summaries::StorageSummaries, call::LLVM.CallInst, path::StoragePath, passed::Vector{Int},
     )::StoragePath
     (path.copy == 0 || path.copy in passed) && return path
-    return StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, call, path.copy), path.own)
+    return StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, call, path.copy), path.own, path.via)
 end
 
 # `path`, a block of the object, in the copy of that block which `inst` makes.
@@ -260,40 +361,46 @@ function copied_block(summaries::StorageSummaries, inst::LLVM.Instruction, path:
     return StoragePath(path.fields, path.offset, path.deep, copy, path.deep ? 0 : length(path.fields))
 end
 
+# `path`, a place in the object itself, as reached through the memory beside active data that
+# `store` puts it into.
+beside_active(summaries::StorageSummaries, store::LLVM.Instruction, path::StoragePath)::StoragePath =
+    StoragePath(path.fields, path.offset, path.deep, copy_tag(summaries, store), -1, path.via)
+
 # The block of memory a pointer at `path` points into, at any offset.
 whole_block(path::StoragePath)::StoragePath = StoragePath(path, path.fields, ANY_OFFSET, path.deep)
 
-# More places than this are recorded as one: anywhere in the object.
+# With more places than this, any other is recorded as anywhere in the field of the object that
+# leads to it.
 const MAX_STORAGE_PLACES = 32
 
 function record_access!(accesses::StorageAccesses, path::StoragePath, inst::LLVM.Instruction)::Nothing
     in_own_block(path) && return nothing
     found = accesses.found
+    length(found) >= MAX_STORAGE_PLACES && (path = in_same_field(path))
     for (i, (known, other)) in enumerate(found)
         same_path(known, path) || continue
         accesses.per_block || return nothing
         other.parent == inst.parent || continue
-        if other != inst && comes_before(other, inst) == accesses.latest
+        other == inst && return nothing
+        if comes_before(other, inst) == accesses.latest
             found[i] = (path, inst)
+            inst = other
+        end
+        (accesses.latest || path.copy != 0) && return nothing
+        if !((path, inst) in accesses.known_repeats)
+            push!(accesses.known_repeats, (path, inst))
+            push!(accesses.repeats, (path, inst))
         end
         return nothing
     end
     push!(found, (path, inst))
-    length(found) > MAX_STORAGE_PLACES || return nothing
-    anywhere = StoragePath(Int[], ANY_OFFSET, true)
-    if !accesses.per_block
-        first_inst = found[1][2]
-        empty!(found)
-        push!(found, (anywhere, first_inst))
-    elseif !same_path(path, anywhere)
-        all = copy(found)
-        empty!(found)
-        for (_, other) in all
-            record_access!(accesses, anywhere, other)
-        end
-    end
     return nothing
 end
+
+# Any place in the field of the object that `path` goes through, or in the object's own block,
+# reached through the same copy as `path`.
+in_same_field(path::StoragePath)::StoragePath =
+    StoragePath(path.fields[1:min(1, end)], ANY_OFFSET, path.deep || !isempty(path.fields), path.copy, path.own)
 
 # Record that `inst` gives a pointer to `path` to code the walk does not follow.
 function record_lost!(use::StorageUse, path::StoragePath, inst::LLVM.Instruction)::Nothing
@@ -395,7 +502,18 @@ end
 # anything.
 may_be_active(gutils::GradientUtils, @nospecialize(val::LLVM.Value))::Bool = !is_constant_value(gutils, val)
 may_be_active(::Nothing, @nospecialize(val::LLVM.Value))::Bool =
-    !isa(val, LLVM.Constant) || isa(val.value_type, LLVM.PointerType)
+    isa(val.value_type, LLVM.PointerType) || !from_constants(val, Set{LLVM.Value}())
+
+# Whether `val` is a number written in the code or computed from such numbers and integers.
+function from_constants(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
+    (isa(val, LLVM.Constant) || isa(val, LLVM.SIToFPInst) || isa(val, LLVM.UIToFPInst) || val in seen) && return true
+    isa(val, FloatStep) || return false
+    push!(seen, val)
+    for op in val.operands
+        holds_float(op.value_type) && (from_constants(op, seen) || return false)
+    end
+    return true
+end
 
 # Whether an operand of `call` other than those at `positions` may be active, so that
 # what the callee computes from its other operands and stores may depend on a
@@ -441,8 +559,11 @@ with the byte offset of one such pointer and where it points.
   argument this way, by reference to a copy on the stack, and from Julia 1.12 it
   passes the objects such an argument refers to in a second array. Any other use
   of the slot counts as a read of each pointer it holds.
-- With `summaries.direct`, a stack slot or an object that `fn` allocates is followed only
-  if it holds nothing active (`follows_holder`).
+- With `summaries.headers`, an object that `fn` allocates and that holds nothing else but
+  numbers without a derivative is followed in the same way (`follows_holder`), also by the
+  caller if `fn` returns it (`returned_held`). With `summaries.direct`, that goes for a stack
+  slot too. In any other walk it goes for an object that holds active data as well, where the
+  object has a shadow of its own (`beside_active`).
 - In a summary (`summary`), a pointer stored into memory that a parameter points
   to is recorded in `outputs`, and one stored into memory that `fn` returns in
   `returned_held`, for the caller to follow (`hold_pointer!`, `apply_callee_use!`).
@@ -462,7 +583,8 @@ with the byte offset of one such pointer and where it points.
 Code on a path that ends in `unreachable` (a bounds error) is ignored. What any
 other call without a body writes is not seen, and neither is a store through a
 pointer this walk has lost (one read back from other memory). `paths` receives
-where each pointer the walk met points.
+where each pointer the walk met points, and `slots` the memory that holds pointers into the
+object, at a byte offset each (`follow_slots!`): stack slots of `fn`, and the `held_roots`.
 """
 function storage_use(
         roots::Vector{LLVM.Value},
@@ -470,12 +592,13 @@ function storage_use(
         gutils::Union{Nothing, GradientUtils},
         summaries::StorageSummaries,
         paths::Dict{LLVM.Value, StoragePath} = Dict{LLVM.Value, StoragePath}(),
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}} = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}(),
     )::StorageUse
     placed = Tuple{LLVM.Value, StoragePath}[]
     for root in roots
         push!(placed, (root, object_path()))
     end
-    return storage_use(placed, Tuple{LLVM.Value, Int, StoragePath}[], fn, gutils, summaries, paths, false)
+    return storage_use(placed, Tuple{LLVM.Value, Int, StoragePath}[], fn, gutils, summaries, paths, false, slots)
 end
 
 function storage_use(
@@ -486,8 +609,9 @@ function storage_use(
         summaries::StorageSummaries,
         paths::Dict{LLVM.Value, StoragePath},
         summary::Bool,
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}} = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}(),
     )::StorageUse
-    use = StorageUse(summaries.direct)
+    use = StorageUse(summaries.headers)
     returned = nothing
     dead = guaranteed_unreachable(fn)
     todo = LLVM.Value[]
@@ -498,11 +622,12 @@ function storage_use(
     # Pointers into the object that go into memory of `fn`, when `summaries.direct` or
     # reached through a copy.
     held_pointers = Tuple{StoragePath, LLVM.Instruction}[]
+    # The objects among that memory that hold active data too, unless `summaries.direct`.
+    mixed = Set{LLVM.Value}()
+    # Stores of a pointer that may be active into the object.
+    placed_pointers = Tuple{StoragePath, LLVM.StoreInst}[]
     # Loads of data from the object, when `summaries.direct`.
     data_loads = LLVM.LoadInst[]
-    # Memory holding pointers into the object, at a byte offset each
-    # (`follow_slots!`): stack slots of `fn`, and the `held_roots`.
-    slots = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
     # Calls into a body that receive a pointer into the object, summarized once the
     # walk settles (`body_call_use!`), together with any memory in `slots` they receive.
     calls = LLVM.CallInst[]
@@ -586,16 +711,25 @@ function storage_use(
                             hold_pointer!(use, slots, paths, user, user.operands[2], 0, path, fn, summary)
                             continue
                         end
-                        if (summaries.direct || path.copy != 0) && isa(cur.value_type, LLVM.PointerType) &&
-                                !haskey(paths, slot) && (is_stack_slot(slot) || is_fresh_object(slot))
-                            # Decided once every pointer is known (`follows_holder`).
-                            push!(held_pointers, (path, user))
-                            continue
+                        if isa(cur.value_type, LLVM.PointerType) && !haskey(paths, slot)
+                            fresh = is_fresh_object(slot)
+                            followed = fresh || (!summaries.direct && in_known_memory(user.operands[2], paths))
+                            if (followed && summaries.headers) ||
+                                    ((summaries.direct || path.copy != 0) && (fresh || is_stack_slot(slot)))
+                                # Decided once every pointer is known (`follows_holder`).
+                                push!(held_pointers, (path, user))
+                                continue
+                            end
+                            followed && (summaries.met_header[] = true)
                         end
                         # Decided once every pointer is known (`stored_back`).
                         push!(stored_pointers, (path, user))
                     elseif holds_float(stored.value_type) && may_be_active(gutils, stored)
                         record_access!(use.stores, path, user)
+                    elseif summaries.headers && !summaries.direct && holds_pointer(stored.value_type) &&
+                            !isa(stored, LLVM.Constant) && may_be_active(gutils, stored)
+                        # Decided once every pointer is known.
+                        push!(placed_pointers, (path, user))
                     end
                 elseif isa(user, LLVM.RetInst)
                     returned = returned === nothing ? path : merge_paths(returned, path)
@@ -617,11 +751,24 @@ function storage_use(
         end
         for (path, store) in held_pointers
             base, at = constant_field_pointer(store.operands[2])
-            # No zero-filled copy, whose check would decide, is made of what a copy refers to.
-            (path.copy != 0 || follows_holder(base, paths, gutils, summary)) && hold!(slots, base, at, path)
+            if path.copy == 0 && !(base in mixed)
+                follows_holder(base, paths, gutils, summaries, summary) && hold!(slots, base, at, path)
+            else
+                # No zero-filled copy, whose check would decide, is made of what a copy refers to.
+                put_pointer!(use, slots, paths, store, store.operands[2], 0, path, fn, gutils, summaries, summary)
+            end
         end
         follow_slots!(use, slots, calls, paths, todo, fn, gutils, summaries, dead, summary)
-        isempty(todo) && break
+        isempty(todo) || continue
+        # Every pointer is known, but for those in objects that hold active data too.
+        settled = true
+        for (path, store) in (summaries.direct ? () : held_pointers)
+            base, _ = constant_field_pointer(store.operands[2])
+            (path.copy != 0 || base in mixed || follows_holder(base, paths, gutils, summaries, summary)) && continue
+            push!(mixed, base)
+            settled = false
+        end
+        settled && break
     end
     relocating = Set{LLVM.Instruction}()
     for (at, move) in moves
@@ -638,14 +785,24 @@ function storage_use(
             record_lost!(use, below(at), store)
         end
     end
-    for val in (summaries.direct ? returned_values(fn) : ())
+    for (at, store) in placed_pointers
+        haskey(paths, store.operands[1]) && continue
+        if gutils === nothing
+            # Without activity, only what the function gets may be active, not an array it makes.
+            isa(memory_root(store.operands[1], paths)[1], LLVM.Argument) || continue
+            # Nor does it count to put that into an object the function makes, such as a view: the
+            # derivative of this function checks that, with activity.
+            into, _ = constant_field_pointer(store.operands[2])
+            (is_fresh_object(into) || is_stack_slot(into)) && continue
+        end
+        # What is read through the new pointer is not the object's, but its derivative is as lost.
+        record_access!(use.stores, at.deep ? at : StoragePath(at, vcat(at.fields, at.offset), ANY_OFFSET, true), store)
+    end
+    add_handed!(use)
+    for val in (summary && summaries.headers && !isempty(slots) ? returned_values(fn) : ())
         base, off = constant_field_pointer(val)
         for (at, path) in get(slots, base, ())
-            if summary && at >= off
-                push!(use.returned_held, (at - off, path))
-            elseif !summary
-                record_lost!(use, below(path), base::LLVM.Instruction)
-            end
+            (at == ANY_OFFSET || at >= off) && push!(use.returned_held, (offset_from(at, off), path))
         end
     end
     if summaries.direct
@@ -656,10 +813,55 @@ function storage_use(
             record_access!(use.loads, at, load)
         end
         find_misuse!(use, summary && fn in summaries.recursive, summaries)
+        summaries.copies_only && add_writers!(use, paths, slots, summaries)
     end
     return StorageUse(
         use.stores, use.reads, use.loads, returned, use.outputs, use.returned_held, use.lost, use.misused,
+        use.writers, use.late, use.handed, use.handed_reads,
     )
+end
+
+# Add the stores in `use.handed` whose call may read what another store left in the same shadow.
+function add_handed!(use::StorageUse)::Nothing
+    todo = copy(use.handed)
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    again = true
+    while again
+        again = false
+        for i in reverse(eachindex(todo))
+            (call, copies, at) = todo[i]
+            reads_stored(use, call, copies, after) || continue
+            record_access!(use.stores, at, call)
+            deleteat!(todo, i)
+            again = true
+        end
+    end
+    return nothing
+end
+
+# Whether `call` may read what a store before it left in one of the shadows `copies`.
+function reads_stored(
+        use::StorageUse, call::LLVM.CallInst, copies::Vector{Int},
+        after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}},
+    )::Bool
+    for (written, store) in use.stores
+        (store == call || written.copy == 0) && continue
+        (written.copy in copies || written.copy == ANY_COPY || ANY_COPY in copies) || continue
+        may_follow(call, store, after) || continue
+        for read_at in get(use.handed_reads, call, ())
+            same_place(written, read_at) && return true
+        end
+    end
+    return false
+end
+
+# Forget what an earlier visit of `call` found that it hands on.
+function forget_handed!(use::StorageUse, call::LLVM.CallInst)::Nothing
+    for i in reverse(eachindex(use.handed))
+        use.handed[i][1] == call && deleteat!(use.handed, i)
+    end
+    delete!(use.handed_reads, call)
+    return nothing
 end
 
 # Steps that compute floating-point data from their operands and nothing else.
@@ -708,24 +910,304 @@ end
     find_misuse!(use, any_order, summaries)
 
 Put a store and a read that may see what it stored into `use.misused`, unless one is there
-from a callee (`apply_callee_use!`). A read that always comes before the store sees the
+from a callee (`apply_callee_use!`), and with `summaries.copies_only` all stores that a read may
+see without a copy into `use.late`. A read that always comes before the store sees the
 data the caller passed, which is constant. With `any_order` nothing is known of the order.
 """
 function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummaries)::Nothing
-    isempty(use.misused) || return nothing
-    for (written, store) in use.stores, (read_at, read) in use.lost
-        may_miss(summaries, written, read_at) || continue
-        push!(use.misused, (store, read))
-        return nothing
-    end
+    stores = summaries.copies_only ? all_accesses(use.stores) : use.stores.found
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
-    for (written, store) in use.stores, (read_at, read) in use.reads
-        may_miss(summaries, written, read_at) || continue
-        (any_order || may_follow(read, store, after)) || continue
-        push!(use.misused, (store, read))
-        return nothing
+    for (reads, at_any_time) in ((use.lost, true), (use.reads, any_order))
+        for (written, store) in stores, (read_at, read) in reads
+            isempty(use.misused) || summaries.copies_only || return nothing
+            may_overlap(written, read_at) || continue
+            at_any_time || may_follow(read, store, after) || continue
+            if may_miss(summaries, written, read_at)
+                isempty(use.misused) && push!(use.misused, (store, read))
+            else
+                add_late!(use, store, true)
+            end
+        end
     end
     return nothing
+end
+
+function add_late!(use::StorageUse, store::LLVM.Instruction, outside::Bool)::Nothing
+    use.late[store] = outside || get(use.late, store, false)
+    return nothing
+end
+
+# Whether libEnzyme differentiates the body of `fn`: it has one, and no rule.
+differentiates_body(@nospecialize(fn::LLVM.Value))::Bool =
+    isa(fn, LLVM.Function) && !isempty(fn.blocks) && !haskey(fn.function_attributes, "enzyme_math")
+
+# Fill `use.writers`.
+function add_writers!(
+        use::StorageUse, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+    )::Nothing
+    known = Set{Tuple{LLVM.Instruction, Int, Bool}}(use.writers)
+    for (written, store) in all_accesses(use.stores)
+        written.copy == 0 || continue
+        in_body = isa(store, LLVM.CallInst) && differentiates_body(store.called_operand)
+        ops = isa(store, LLVM.CallInst) ? collect(store.arguments) : LLVM.Value[store.operands[2]]
+        certain = false
+        for (i, op) in enumerate(ops)
+            path = get(paths, op, nothing)
+            if in_body && path === nothing && writes_through(store, i, op, slots, summaries) &&
+                    in_own_memory(op, paths, slots, summaries, Set{LLVM.Value}())
+                # An array header or a view made here. In the callee it is no argument to check.
+                add_writer!(use, known, (store, 0, false))
+            end
+            (path !== nothing && path.copy == 0) || continue
+            certain = only_in_object(op, paths, slots, summaries, Set{LLVM.Value}())
+            if in_body && certain && (from_body(op) || summaries.rules == RULE_RESULTS && from_rule(op))
+                # libEnzyme may not take what a call returns for constant in the callee, where
+                # the argument it comes from is out of sight.
+                add_writer!(use, known, (store, 0, false))
+            elseif in_body
+                certain && i <= length(store.called_operand.parameters) &&
+                    add_writer!(use, known, (store, i, in_root(path)))
+            elseif !certain
+                break
+            end
+        end
+        certain && !in_body && add_writer!(use, known, (store, 0, in_root(written)))
+    end
+    return nothing
+end
+
+function add_writer!(
+        use::StorageUse, known::Set{Tuple{LLVM.Instruction, Int, Bool}}, writer::Tuple{LLVM.Instruction, Int, Bool},
+    )::Nothing
+    writer in known && return nothing
+    push!(known, writer)
+    push!(use.writers, writer)
+    return nothing
+end
+
+# Whether `val` points into what a call into a body returned.
+function from_body(@nospecialize(val::LLVM.Value))::Bool
+    base, _ = constant_field_pointer(val)
+    return isa(base, LLVM.CallInst) && differentiates_body(base.called_operand)
+end
+
+# Whether `val` was reached through what a function with a custom rule returned.
+function from_rule(@nospecialize(val::LLVM.Value))::Bool
+    base, _ = constant_field_pointer(val)
+    while isa(base, LLVM.LoadInst)
+        base, _ = constant_field_pointer(base.operands[1])
+    end
+    return isa(base, LLVM.CallInst) && isa(base.called_operand, LLVM.Function) && has_own_shadows(base.called_operand)
+end
+
+# Whether `path` is in the root of the walk itself: no pointer was loaded on the way.
+in_root(path::StoragePath)::Bool = isempty(path.fields) && !path.deep
+
+# Whether `val`, which may point into the object, cannot point anywhere else: a phi or a
+# select can also give another buffer. The check of mixed activity sees which one it is when
+# the derivative runs.
+function only_in_object(
+        @nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+        seen::Set{LLVM.Value},
+    )::Bool
+    val in seen && return true
+    push!(seen, val)
+    (isa(val, LLVM.PointerNull) || isa(val, LLVM.UndefValue)) && return true
+    haskey(paths, val) || return false
+    if isa(val, LLVM.PHIInst)
+        for (incoming, _) in val.incoming
+            only_in_object(incoming, paths, slots, summaries, seen) || return false
+        end
+        return true
+    elseif isa(val, LLVM.SelectInst)
+        return only_in_object(val.operands[2], paths, slots, summaries, seen) && only_in_object(val.operands[3], paths, slots, summaries, seen)
+    elseif isa(val, LLVM.CallInst)
+        isa(val.called_operand, LLVM.Function) || return false
+        isempty(val.called_operand.blocks) || return returns_only_object(val, paths, slots, summaries, seen)
+        # The other pointers it gets are a type and the size.
+        called_function_name(val) in ARRAY_RESHAPES &&
+            return only_in_object(val.arguments[2], paths, slots, summaries, seen)
+        for op in val.arguments
+            isa(op.value_type, LLVM.PointerType) && (only_in_object(op, paths, slots, summaries, seen) || return false)
+        end
+        return true
+    elseif isa(val, LLVM.LoadInst) || isa(val, LLVM.GetElementPtrInst) || isa(val, LLVM.BitCastInst) ||
+            isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.ExtractValueInst) || isa(val, LLVM.FreezeInst)
+        isa(val, LLVM.LoadInst) && in_own_memory(val.operands[1], paths, slots, summaries, seen) && return true
+        return only_in_object(val.operands[1], paths, slots, summaries, seen)
+    end
+    # An argument, or the stack slot such an argument was put into.
+    return isa(val, LLVM.Argument) || is_stack_slot(val)
+end
+
+# The parameters of the function that `call` calls which point into the object.
+function given_parameters(call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePath})::Vector{LLVM.Value}
+    given = LLVM.Value[]
+    for (param, op) in zip((call.called_operand::LLVM.Function).parameters, call.arguments)
+        haskey(paths, op) && push!(given, param)
+    end
+    return given
+end
+
+# Whether `call`, a call into a body, can only return a pointer into the object it gets, such as
+# the array that a helper returns after `vec` of it.
+function returns_only_object(
+        call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+        seen::Set{LLVM.Value},
+    )::Bool
+    called = call.called_operand::LLVM.Function
+    given = given_parameters(call, paths)
+    isempty(given) && return false
+    for op in call.arguments
+        haskey(paths, op) && !only_in_object(op, paths, slots, summaries, seen) && return false
+    end
+    inner = Dict{LLVM.Value, StoragePath}()
+    summaries = without_writers(summaries)
+    held = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
+    storage_use(given, called, nothing, summaries, inner, held)
+    values = returned_values(called)
+    for val in values
+        only_in_object(val, inner, held, summaries, seen) || return false
+    end
+    return !isempty(values)
+end
+
+# Whether `ptr` points to memory that this function or one it calls made, such as the array that
+# `reshape` returns or a view, and that holds a pointer into the object, and no other pointer or
+# number.
+function in_own_memory(
+        @nospecialize(ptr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+        seen::Set{LLVM.Value},
+    )::Bool
+    isa(ptr.value_type, LLVM.PointerType) || return false
+    base, _ = constant_field_pointer(ptr)
+    haskey(slots, base) || return false
+    (is_stack_slot(base) || is_own_object(base, paths, slots, summaries, 0, seen)) || return false
+    return holds_only_object(base, paths) && stores_only_object(base, paths, slots, summaries, seen)
+end
+
+# Whether `val` is an object made in this function, or in one that it calls and that returns it,
+# around the data of the object: the array that `reshape` returns, which has a rule from Julia
+# 1.11 on, is one.
+function is_own_object(
+        @nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+        depth::Int, seen::Set{LLVM.Value},
+    )::Bool
+    is_fresh_object(val) && return holds_only_object(val, paths)
+    reshaped = reshaped_array(val)
+    if reshaped !== nothing
+        source = reshaped.source
+        haskey(paths, source) && return only_in_object(source, paths, slots, summaries, seen)
+        return in_own_memory(source, paths, slots, summaries, seen)
+    end
+    (isa(val, LLVM.CallInst) && differentiates_body(val.called_operand) && depth < MAX_CALLER_DEPTH) || return false
+    called = val.called_operand::LLVM.Function
+    given = given_parameters(val, paths)
+    # A function that is asked about already, further up, returns what it gets from itself.
+    (isempty(given) || called in seen) && return false
+    push!(seen, called)
+    inner = Dict{LLVM.Value, StoragePath}()
+    summaries = without_writers(summaries)
+    held = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
+    storage_use(given, called, nothing, summaries, inner, held)
+    values = returned_values(called)
+    own = !isempty(values)
+    for returned in values
+        base, _ = constant_field_pointer(returned)
+        own = own && is_own_object(base, inner, held, summaries, depth + 1, seen)
+    end
+    delete!(seen, called)
+    return own
+end
+
+# For a walk that only asks where pointers lead: filling `writers` again would ask the same.
+without_writers(summaries::StorageSummaries)::StorageSummaries =
+    summaries.copies_only ? StorageSummaries(true; summaries.rules) : summaries
+
+# Whether `call` may store into the object through its operand `op`, number `i`, which points to
+# memory that holds pointers into it.
+function writes_through(
+        call::LLVM.CallInst, i::Int, @nospecialize(op::LLVM.Value),
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+    )::Bool
+    called = call.called_operand::LLVM.Function
+    i <= length(called.parameters) || return false
+    base, off = constant_field_pointer(op)
+    held = Tuple{Int, Int, StoragePath}[]
+    for (at, path) in get(slots, base, ())
+        (at == ANY_OFFSET || at >= off) && push!(held, (i, offset_from(at, off), path))
+    end
+    isempty(held) && return false
+    use = callee_storage_use(called, Tuple{Int, StoragePath}[], held, summaries)
+    return use === nothing || !isempty(use.stores)
+end
+
+# Whether `call` gets `ptr` as the memory for what the function returns (`sret`).
+function fills_result(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Bool
+    fn = call.called_operand
+    (isa(fn, LLVM.Function) && !isempty(call.arguments) && call.arguments[1] == ptr) || return false
+    return any(is_sret_like_attr, collect(fn.parameter_attributes[1]))
+end
+
+# Whether no pointer that the memory `ptr` holds or was made from may be to another buffer.
+function stores_only_object(
+        @nospecialize(ptr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+        seen::Set{LLVM.Value},
+    )::Bool
+    ptr in seen && return true
+    push!(seen, ptr)
+    if isa(ptr, LLVM.CallInst) && !is_fresh_object(ptr)
+        for op in ptr.arguments
+            haskey(paths, op) && !only_in_object(op, paths, slots, summaries, seen) && return false
+        end
+    end
+    for u in ptr.uses
+        user = u.user
+        if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+            stores_only_object(user, paths, slots, summaries, seen) || return false
+        elseif isa(user, LLVM.StoreInst)
+            stored = user.operands[1]
+            (stored != ptr && haskey(paths, stored)) || continue
+            only_in_object(stored, paths, slots, summaries, seen) || return false
+        elseif isa(user, LLVM.CallInst) && fills_result(user, ptr)
+            fills_only_with_object(user, paths, slots, summaries, seen) || return false
+        elseif isa(user, LLVM.CallInst) && startswith(called_function_name(user), "llvm.mem") && user.operands[1] == ptr
+            source, _ = constant_field_pointer(user.operands[2])
+            is_stack_slot(source) && !stores_only_object(source, paths, slots, summaries, seen) && return false
+        end
+    end
+    return true
+end
+
+# Whether every pointer that `call` puts into the memory for its result (`fills_result`) is one
+# into the object it gets, as in a function that returns a view of its argument.
+function fills_only_with_object(
+        call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+        seen::Set{LLVM.Value},
+    )::Bool
+    called = call.called_operand::LLVM.Function
+    (differentiates_body(called) && !(called in seen)) || return false
+    given = given_parameters(call, paths)
+    isempty(given) && return false
+    for op in call.arguments
+        haskey(paths, op) && !only_in_object(op, paths, slots, summaries, seen) && return false
+    end
+    push!(seen, called)
+    inner = Dict{LLVM.Value, StoragePath}()
+    summaries = without_writers(summaries)
+    held = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
+    storage_use(given, called, nothing, summaries, inner, held)
+    result = called.parameters[1]
+    only = holds_only_object(result, inner) && stores_only_object(result, inner, held, summaries, seen)
+    delete!(seen, called)
+    return only
 end
 
 # Whether `later` may run after `earlier` in the same call of their function. `after` keeps
@@ -752,17 +1234,21 @@ function may_follow(
     return later.parent in reached
 end
 
-# Whether a walk of an object without a shadow (`StorageSummaries.direct`) follows the
-# pointers into it that `fn` stores in its own memory `base`: a stack slot, or an object it
-# allocates, such as the second array that `reshape` builds around the same elements. If
-# `base` holds active data too, it has a shadow, and so does the object in there. A summary
-# has no activity analysis and asks whether `base` may hold anything but the object and
-# numbers that carry no derivative. Before there is one (`mark_constant_storage!`), all of
-# them are followed.
+# Whether a walk follows the pointers into the object that `fn` stores in memory `base` as
+# pointers to the object itself: a stack slot, or an object it allocates, such as the second
+# array that `reshape` builds around the same elements (from Julia 1.11 on it is a function
+# that does so). If `base` holds active data too, it has a shadow, and so does the object in
+# there: what is written and read through `base` keeps its derivative. A summary has no
+# activity analysis and asks whether `base` may hold anything but the object and numbers that
+# carry no derivative. For an object without a shadow (`StorageSummaries.direct`), all of them
+# are followed before there is an activity analysis (`mark_constant_storage!`). Any other walk
+# follows the rest, and objects that `fn` gets, as memory where the object has a shadow of its
+# own (`beside_active`).
 function follows_holder(
         @nospecialize(base::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
-        gutils::Union{Nothing, GradientUtils}, summary::Bool,
+        gutils::Union{Nothing, GradientUtils}, summaries::StorageSummaries, summary::Bool,
     )::Bool
+    summaries.direct || return is_fresh_object(base) && holds_only_object(base, paths)
     gutils === nothing || return is_constant_value(gutils, base)
     return !summary || holds_only_object(base, paths)
 end
@@ -811,8 +1297,8 @@ function hold!(
     )::Bool
     held = get!(Vector{Tuple{Int, StoragePath}}, slots, slot)
     for (i, (known_at, known)) in enumerate(held)
-        known_at == at || continue
-        merged = merge_paths(known, path)
+        (known_at == at && known.via == path.via) || continue
+        merged = with_via(merge_paths(known, path), path.via)
         same_path(merged, known) && return false
         held[i] = (at, merged)
         return true
@@ -843,7 +1329,7 @@ function hold_pointer!(
         summary::Bool,
     )::Bool
     base, at = constant_field_pointer(addr)
-    at += off
+    at = add_offsets(at, off)
     if haskey(paths, base)
         # Into the object itself.
         record_lost!(use, below(path), inst)
@@ -852,7 +1338,7 @@ function hold_pointer!(
     # What a copy of the object refers to is followed through any object `fn` gets from a
     # call, such as the array it was copied into, or from its caller.
     slot = is_stack_slot(base) || haskey(slots, base) ||
-        (path.copy != 0 && (isa(base, LLVM.CallInst) || isa(base, LLVM.Argument)))
+        (path.copy != 0 && (isa(base, LLVM.CallInst) || isa(base, LLVM.Argument) || is_choice(base)))
     changed = slot && hold!(slots, base, at, path)
     if summary && isa(base, LLVM.Argument)
         position = findfirst(==(base), collect(fn.parameters))
@@ -891,6 +1377,8 @@ function follow_slots!(
         summary::Bool,
     )::Nothing
     dl = fn.parent.datalayout
+    # What puts pointers from that memory, or its address, elsewhere (`follow_memory!`).
+    moved = summaries.headers && !summaries.direct ? Tuple{LLVM.Instruction, Int}[] : nothing
     # A callee can store pointers into another slot it receives, which then needs
     # following too.
     changed = true
@@ -899,8 +1387,15 @@ function follow_slots!(
         receiving = LLVM.CallInst[]
         for slot in collect(keys(slots))
             held = slots[slot]
-            unseen = slot_uses!(paths, todo, receiving, slot, 0, held, dl, dead, summaries.direct)
+            unseen = slot_uses!(paths, todo, receiving, moved, slot, 0, held, dl, dead, summary && summaries.headers)
+            for (inst, from) in something(moved, ())
+                changed |= follow_memory!(use, slots, paths, inst, from, held, fn, gutils, summaries, summary)
+            end
+            moved === nothing || empty!(moved)
             unseen === nothing && continue
+            # A second walk follows these (`follow_memory!`).
+            (isa(unseen, LLVM.StoreInst) || startswith(called_function_name(unseen), "llvm.mem")) &&
+                (summaries.met_header[] = true)
             for (_, path) in held
                 record_lost!(use, below(path), unseen)
             end
@@ -908,34 +1403,467 @@ function follow_slots!(
         append!(receiving, calls)
         empty!(calls)
         for call in unique(receiving)
-            changed |= body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, summary)
+            changed |= body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, dead, summary)
         end
     end
     return nothing
 end
 
+# Follow what `inst` does with some memory that holds the pointers `held` lists, each at a byte
+# offset, or with the pointer to its byte `from`: a load of a pointer to more such memory, a
+# store of the pointer, a copy out of the memory, as Julia makes an object of a tuple, or a
+# call that returns the pointer (`same_memory`).
+# Returns whether a slot holds a pointer it did not.
+function follow_memory!(
+        use::StorageUse,
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+        paths::Dict{LLVM.Value, StoragePath},
+        inst::LLVM.Instruction,
+        from::Int,
+        held::Vector{Tuple{Int, StoragePath}},
+        fn::LLVM.Function,
+        gutils::Union{Nothing, GradientUtils},
+        summaries::StorageSummaries,
+        summary::Bool,
+    )::Bool
+    changed = false
+    alias = isa(inst, LLVM.CallInst) && same_memory(inst) !== nothing
+    if isa(inst, LLVM.CallInst) && !alias
+        size = inst.arguments[3]
+        to = isa(size, LLVM.ConstantInt) ? from + convert(Int, size) : typemax(Int)
+    end
+    for (at, path) in collect(held)
+        if isa(inst, LLVM.LoadInst)
+            (offsets_overlap(at, from) && !isempty(path.via)) || continue
+            changed |= hold!(slots, inst, path.via[1], with_via(path, path.via[2:end]))
+        elseif isa(inst, LLVM.PHIInst) || isa(inst, LLVM.SelectInst)
+            (at == ANY_OFFSET || from <= at) || continue
+            here = offset_from(at, from)
+            changed |= hold!(slots, inst, here, with_copy(path, chosen_copy(summaries, slots, inst, here, path)))
+        elseif isa(inst, LLVM.StoreInst)
+            (at == ANY_OFFSET || 0 <= from <= at) || continue
+            inside = with_via(path, pushfirst!(copy(path.via), offset_from(at, from)))
+            changed |= put_pointer!(use, slots, paths, inst, inst.operands[2], 0, inside, fn, gutils, summaries, summary)
+        elseif alias
+            (at == ANY_OFFSET || from <= at) && (changed |= hold!(slots, inst, offset_from(at, from), path))
+        elseif at == ANY_OFFSET || from <= at < to
+            changed |= put_pointer!(
+                use, slots, paths, inst, inst.arguments[1], offset_from(at, from), path, fn, gutils, summaries, summary,
+            )
+        end
+    end
+    return changed
+end
+
+# The values that `inst`, a phi or a select, chooses from.
+function choices(inst::LLVM.Instruction)::Vector{LLVM.Value}
+    isa(inst, LLVM.SelectInst) && return LLVM.Value[inst.operands[2], inst.operands[3]]
+    return LLVM.Value[val for (val, _) in (inst::LLVM.PHIInst).incoming]
+end
+
+# Whether `val`, a pointer into the object, is one of several pointers of which another one does
+# not point into it. One that is loaded from memory in `slots` may only not be known yet.
+function may_be_other(
+        @nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, seen::Set{LLVM.Value},
+    )::Bool
+    (isa(val, LLVM.Constant) || val in seen) && return false
+    push!(seen, val)
+    if !haskey(paths, val)
+        base, _ = constant_field_pointer(val)
+        isa(base, LLVM.LoadInst) || return true
+        from, _ = constant_field_pointer(base.operands[1])
+        return !(haskey(slots, from) || gets_object(from, paths))
+    elseif isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)
+        for chosen in choices(val)
+            may_be_other(chosen, paths, slots, seen) && return true
+        end
+    elseif isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.GetElementPtrInst) ||
+            isa(val, LLVM.LoadInst)
+        from = val.operands[1]
+        return haskey(paths, from) && may_be_other(from, paths, slots, seen)
+    end
+    return false
+end
+
+# Whether a pointer in `paths` is stored in the memory `ptr`.
+function gets_object(@nospecialize(ptr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath})::Bool
+    for u in ptr.uses
+        user = u.user
+        if isa(user, LLVM.StoreInst)
+            user.operands[1] != ptr && haskey(paths, user.operands[1]) && return true
+        elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+            gets_object(user, paths) && return true
+        end
+    end
+    return false
+end
+
+# The choice that `val` is reached from, by casts, offsets and loads, or where these end.
+function choice_behind(@nospecialize(val::LLVM.Value))::LLVM.Value
+    while isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.GetElementPtrInst) ||
+            isa(val, LLVM.LoadInst)
+        val = val.operands[1]
+    end
+    return val
+end
+
+# Whether two pointers, each of which may point into the object or not (`may_be_other`), always
+# both do or both do not: they are reached from one choice, or from two made in one step.
+function chosen_together(
+        @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+    )::Bool
+    a, b = choice_behind(a), choice_behind(b)
+    a == b && return true
+    if isa(a, LLVM.SelectInst) && isa(b, LLVM.SelectInst)
+        a.operands[1] == b.operands[1] || return false
+    elseif !(isa(a, LLVM.PHIInst) && isa(b, LLVM.PHIInst) && a.parent == b.parent)
+        return false
+    end
+    if isa(a, LLVM.PHIInst)
+        for (from_a, block) in a.incoming, (from_b, other) in b.incoming
+            block == other && haskey(paths, from_a) != haskey(paths, from_b) && return false
+        end
+        return true
+    end
+    return haskey(paths, a.operands[2]) == haskey(paths, b.operands[2]) &&
+        haskey(paths, a.operands[3]) == haskey(paths, b.operands[3])
+end
+
+# The number of the copy behind the byte `at` of the object that `inst` chooses, which is `path`
+# in one of them. If the others hold no other one there, it is that one. Otherwise which one it
+# is, is only known when the function runs, so the place gets a number of its own.
+function chosen_copy(
+        summaries::StorageSummaries, slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+        inst::LLVM.Instruction, at::Int, path::StoragePath,
+    )::Int
+    path.copy > 0 || return path.copy
+    # In the order of the choices: two places of the object may hold the same copies, swapped.
+    copies = Int[]
+    for (i, val) in enumerate(choices(inst))
+        base, off = constant_field_pointer(val)
+        for (known_at, known) in get(slots, base, ())
+            (known.via == path.via && known_at != ANY_OFFSET && known_at - off == at) || continue
+            push!(copies, -1 - i, known.copy)
+        end
+    end
+    several = false
+    for copy in copies
+        copy < ANY_COPY && continue
+        (copy == ANY_COPY || copy == 0) && return ANY_COPY
+        several |= copy != path.copy
+    end
+    several || return path.copy
+    return copy_tag(summaries, inst, Int(hash(copies) >> 1))
+end
+
+# Whether nothing active can be reached through `slot`, an object or stack slot of the function,
+# although libEnzyme takes it for active, as it does in a loop where the fields of an object
+# change places: only constant data is stored there, and nothing that may be active is written
+# through a pointer from there.
+function brings_only_object(
+        gutils::GradientUtils, @nospecialize(slot::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        dead::Set{LLVM.BasicBlock},
+    )::Bool
+    is_fresh_object(slot) || is_stack_slot(slot) || return false
+    # The pointers into `slot`, and those loaded or made from them.
+    within = Set{LLVM.Value}((slot,))
+    from = Set{LLVM.Value}()
+    todo = LLVM.Value[slot]
+    # Calls that return an array of their own, which may hold what another operand brings.
+    makers = Set{LLVM.CallInst}()
+    while !isempty(todo)
+        ptr = pop!(todo)
+        for u in ptr.uses
+            user = u.user
+            isa(user, LLVM.Instruction) || return false
+            (user.parent in dead || !holds_pointer(user.value_type) || user in within || user in from) && continue
+            same = isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+            # One of several pointers: what happens to it may happen to this one.
+            chosen = ptr in from && (isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst))
+            (same || chosen || isa(user, LLVM.LoadInst) || isa(user, LLVM.CallInst)) || return false
+            if isa(user, LLVM.CallInst) && ptr in from && only_reads(user, ptr) && !may_return(user, ptr)
+                push!(makers, user)
+                continue
+            end
+            push!(same && ptr in within ? within : from, user)
+            push!(todo, user)
+        end
+        isempty(todo) || continue
+        # Every other pointer is known: without another operand the array holds constant data,
+        # and what is written into it counts.
+        for call in makers
+            (call in from || !gets_only_object(gutils, call, within, from, paths)) && continue
+            push!(from, call)
+            push!(todo, call)
+        end
+    end
+    for ptr in union(within, from), u in ptr.uses
+        user = u.user
+        user.parent in dead && continue
+        if isa(user, LLVM.StoreInst)
+            stored = user.operands[1]
+            # Its address elsewhere: what is written through that is not seen here.
+            stored in within && return false
+            if stored in from
+                into, _ = constant_field_pointer(user.operands[2])
+                (user.operands[2] in from || into in within) || return false
+            else
+                is_constant_data(gutils, stored, paths) || return false
+            end
+        elseif isa(user, LLVM.CallInst)
+            is_storage_neutral_call(called_function_name(user)) && continue
+            # What such a call returns may be the other operand if it may be this one.
+            gets_only_object(gutils, user, within, from, paths) ||
+                (ptr in from && !(user in from) && only_reads(user, ptr)) || return false
+        elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)
+            for val in choices(user)
+                val in from || is_constant_data(gutils, val, paths) || return false
+            end
+        elseif !(holds_pointer(user.value_type) || isa(user, LLVM.LoadInst) || isa(user, LLVM.ICmpInst))
+            return false
+        end
+    end
+    return true
+end
+
+# Whether every operand of `call` is one of the pointers `within` and `from` or constant.
+function gets_only_object(
+        gutils::GradientUtils, call::LLVM.CallInst, within::Set{LLVM.Value}, from::Set{LLVM.Value},
+        paths::Dict{LLVM.Value, StoragePath},
+    )::Bool
+    for op in call.arguments
+        op in within || op in from || is_constant_data(gutils, op, paths) || return false
+    end
+    return true
+end
+
+# Whether `val` is a constant, or a pointer into the object that was not loaded from memory
+# beside active data. There the object has a shadow, which may hold a derivative already.
+function is_constant_data(gutils::GradientUtils, @nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath})::Bool
+    (isa(val, LLVM.Constant) || !may_be_active(gutils, val)) && return true
+    path = get(paths, val, nothing)
+    return path !== nothing && path.copy == 0
+end
+
+# Whether `call` does nothing but read what `ptr`, one of its operands, points to or leads to.
+function only_reads(
+        call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value),
+        seen::Set{LLVM.Argument} = Set{LLVM.Argument}(),
+    )::Bool
+    called = call.called_operand
+    isa(called, LLVM.Function) || return false
+    for (i, op) in enumerate(call.arguments)
+        op == ptr || continue
+        i <= length(called.parameters) || return false
+        if isempty(called.blocks)
+            (is_readonly_parameter(call, called, i) && !holds_pointer(call.value_type)) || return false
+        elseif !(called.parameters[i] in seen)
+            push!(seen, called.parameters[i])
+            is_only_read(called.parameters[i], seen) || return false
+        end
+    end
+    return true
+end
+
+# Whether `call`, which only reads what `ptr` leads to (`only_reads`), may return `ptr` or a pointer
+# loaded from there.
+function may_return(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Bool
+    holds_pointer(call.value_type) || return false
+    called = call.called_operand::LLVM.Function
+    pointers = Set{LLVM.Value}()
+    for (param, op) in zip(called.parameters, call.arguments)
+        op == ptr && push!(pointers, param)
+    end
+    todo = collect(LLVM.Value, pointers)
+    while !isempty(todo)
+        for u in pop!(todo).uses
+            user = u.user
+            isa(user, LLVM.RetInst) && return true
+            (holds_pointer(user.value_type) && !(user in pointers)) || continue
+            push!(pointers, user)
+            push!(todo, user)
+        end
+    end
+    return false
+end
+
+function is_only_read(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
+    pointers = Set{LLVM.Value}((param,))
+    todo = LLVM.Value[param]
+    while !isempty(todo)
+        ptr = pop!(todo)
+        for u in ptr.uses
+            user = u.user
+            isa(user, LLVM.Instruction) || return false
+            (isa(user, LLVM.ICmpInst) || isa(user, LLVM.RetInst) || isa(user.parent.terminator, LLVM.UnreachableInst)) && continue
+            if isa(user, LLVM.CallInst)
+                is_storage_neutral_call(called_function_name(user)) && continue
+                same_memory(user) !== nothing || only_reads(user, ptr, seen) || return false
+            elseif !(
+                    isa(user, LLVM.LoadInst) || isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
+                        isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)
+                )
+                return false
+            end
+            (holds_pointer(user.value_type) && !(user in pointers)) || continue
+            push!(pointers, user)
+            push!(todo, user)
+        end
+    end
+    return true
+end
+
+# The pointer that `call` returns as it got it, or `nothing` if it does something else.
+function same_memory(call::LLVM.CallInst)::Union{Nothing, LLVM.Value}
+    nm = called_function_name(call)
+    nm == "julia.pointer_from_objref" && return call.arguments[1]
+    return nm == "julia.gc_loaded" ? call.arguments[2] : nothing
+end
+
 """
-    slot_uses!(paths, todo, calls, ptr, offset, held, dl, dead, direct)::Union{Nothing, LLVM.Instruction}
+    memory_root(addr, paths)::Tuple{LLVM.Value, Vector{Int}}
+
+The memory that `addr` is reached from, and the byte offsets on the way: the first in that
+memory, and each other one behind the pointer loaded there. The elements of an array are
+reached from the array this way, by a load of its data pointer. Pointers in `paths` are not
+followed further.
+"""
+function memory_root(
+        @nospecialize(addr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath}, depth::Int = 0,
+    )::Tuple{LLVM.Value, Vector{Int}}
+    base, off = constant_field_pointer(addr)
+    same = isa(base, LLVM.CallInst) ? same_memory(base) : nothing
+    if same !== nothing
+        root, offsets = memory_root(same, paths, depth)
+        offsets[end] = add_offsets(offsets[end], off)
+        return root, offsets
+    end
+    (haskey(paths, base) || depth >= MAX_MEMORY_DEPTH) && return base, Int[off]
+    if isa(base, LLVM.GetElementPtrInst)
+        # An element at a position only known when the function runs.
+        root, offsets = memory_root(base.operands[1], paths, depth + 1)
+        offsets[end] = ANY_OFFSET
+        return root, offsets
+    elseif isa(base, LLVM.LoadInst)
+        root, offsets = memory_root(base.operands[1], paths, depth + 1)
+        return root, push!(offsets, off)
+    elseif isa(base, LLVM.PHIInst)
+        # Julia 1.10 loads the data pointer once for each way to find the owner of the elements.
+        found = nothing
+        for (incoming, _) in base.incoming
+            reached = memory_root(incoming, paths, depth + 1)
+            found === nothing || found == reached || return base, Int[off]
+            found = reached
+        end
+        if found !== nothing
+            root, offsets = found
+            offsets[end] = add_offsets(offsets[end], off)
+            return root, offsets
+        end
+    end
+    return base, Int[off]
+end
+
+# Whether `addr` points into memory that a walk follows for an object with a shadow
+# (`put_pointer!`), other than a stack slot itself.
+function in_known_memory(@nospecialize(addr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath})::Bool
+    root, offsets = memory_root(addr, paths)
+    haskey(paths, root) && return false
+    return isa(root, LLVM.CallInst) || isa(root, LLVM.Argument) || is_choice(root) ||
+        (length(offsets) > 1 && is_stack_slot(root))
+end
+
+# Whether `val` chooses one of several values, once in each call of the function.
+is_choice(@nospecialize(val::LLVM.Value))::Bool = (isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)) && !in_loop(val)
+
+# Record that `inst` puts a pointer with `path` `off` bytes past `addr`, in memory that is
+# reached from elsewhere (`memory_root`). Where that may be active, the object has a shadow of
+# its own there. Returns whether a slot holds a pointer it did not.
+function put_pointer!(
+        use::StorageUse,
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+        paths::Dict{LLVM.Value, StoragePath},
+        inst::LLVM.Instruction,
+        @nospecialize(addr::LLVM.Value),
+        off::Int,
+        path::StoragePath,
+        fn::LLVM.Function,
+        gutils::Union{Nothing, GradientUtils},
+        summaries::StorageSummaries,
+        summary::Bool,
+    )::Bool
+    (summaries.headers && !summaries.direct) ||
+        return hold_pointer!(use, slots, paths, inst, addr, off, path, fn, summary)
+    root, offsets = memory_root(addr, paths)
+    offsets[end] = add_offsets(offsets[end], off)
+    via = vcat(offsets[2:end], path.via)
+    if length(via) > MAX_MEMORY_DEPTH
+        record_lost!(use, below(path), inst)
+        return false
+    end
+    path = with_via(path, via)
+    base, _ = constant_field_pointer(addr)
+    if path.copy == 0 && !is_stack_slot(base) && !haskey(paths, root)
+        gutils !== nothing && is_constant_value(gutils, base) && return hold!(slots, root, offsets[1], path)
+        if isa(inst, LLVM.StoreInst)
+            for (at, known) in get(slots, root, ())
+                at == offsets[1] && known.via == path.via && share_store_tag!(summaries, inst, known)
+            end
+        end
+        path = beside_active(summaries, inst, path)
+    end
+    changed = false
+    if path.copy != 0 && is_choice(root)
+        # Each of the objects may be the one that holds it now.
+        chosen = Tuple{LLVM.Value, Int}[(root, offsets[1])]
+        met = Dict{LLVM.Value, Int}(root => offsets[1])
+        while !isempty(chosen)
+            choice, at = pop!(chosen)
+            for val in choices(choice)
+                base, off = constant_field_pointer(val)
+                (haskey(paths, base) || isa(base, LLVM.Constant)) && continue
+                into = add_offsets(at, off)
+                known = get(met, base, nothing)
+                (known == into || known == ANY_OFFSET) && continue
+                # A second place in the same object: with a loop there may be any number of them.
+                known === nothing || (into = ANY_OFFSET)
+                met[base] = into
+                changed |= hold!(slots, base, into, path)
+                is_choice(base) && push!(chosen, (base, into))
+            end
+        end
+    end
+    return hold_pointer!(use, slots, paths, inst, root, offsets[1], path, fn, summary) || changed
+end
+
+"""
+    slot_uses!(paths, todo, calls, moved, ptr, offset, held, dl, dead, to_caller)::Union{Nothing, LLVM.Instruction}
 
 Follow the uses of `ptr`, which points `offset` bytes into memory that holds the
 pointers into the object `held` lists, each at a byte offset. A load of one such
 pointer gives it back (`reach!`). A load that reads one as a number that never
 becomes an address again (`never_pointer_again`), a store into the memory, a
 comparison, and a call that clears the memory or does not touch it read none of
-them; `calls` receives the calls into a body that receive the memory. Returns the
-first use that may read the pointers some other way, or `nothing`; the uses after
-it are followed all the same. Uses in the blocks `dead` are ignored.
+them; `calls` receives the calls into a body that receive the memory. Unless `moved` is
+`nothing`, it receives what loads a pointer to more such memory, stores the address of this
+one or copies some of it, with the offset (`follow_memory!`). Returns the first use that may
+read the pointers some other way, or `nothing`; the uses after it are followed all the same.
+Uses in the blocks `dead` are ignored. With a `stride` that is not 0, `ptr` points to `offset`
+plus any multiple of it, as a pointer into an element of an array does.
 """
 function slot_uses!(
         paths::Dict{LLVM.Value, StoragePath},
         todo::Vector{LLVM.Value},
         calls::Vector{LLVM.CallInst},
+        moved::Union{Nothing, Vector{Tuple{LLVM.Instruction, Int}}},
         @nospecialize(ptr::LLVM.Value),
         offset::Int,
         held::Vector{Tuple{Int, StoragePath}},
         dl::LLVM.DataLayout,
         dead::Set{LLVM.BasicBlock},
-        direct::Bool,
+        to_caller::Bool,
+        stride::Int = 0,
     )::Union{Nothing, LLVM.Instruction}
     unseen = nothing
     for u in ptr.uses
@@ -944,39 +1872,115 @@ function slot_uses!(
         user.parent in dead && continue
         found = nothing
         if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
-            found = slot_uses!(paths, todo, calls, user, offset, held, dl, dead, direct)
+            found = slot_uses!(paths, todo, calls, moved, user, offset, held, dl, dead, to_caller, stride)
         elseif isa(user, LLVM.GetElementPtrInst)
-            off = user.operands[1] == ptr ? constant_gep_offset(user) : nothing
-            found = off === nothing ? user : slot_uses!(paths, todo, calls, user, offset + off, held, dl, dead, direct)
+            off, step = user.operands[1] == ptr ? gep_position(user, dl) : (0, 1)
+            if step != 0 && (moved === nothing || user.operands[1] != ptr)
+                found = user
+            else
+                # An element at a position only known when the function runs may be any of them, but
+                # the field in it is known.
+                found = slot_uses!(
+                    paths, todo, calls, moved, user, offset + off, held, dl, dead, to_caller, gcd(stride, step),
+                )
+            end
+        elseif stride != 0 && !isa(user, LLVM.LoadInst)
+            # A store of a pointer to the place into it changes nothing here (`put_pointer!`).
+            (isa(user, LLVM.StoreInst) && user.operands[1] != ptr) || isa(user, LLVM.ICmpInst) ||
+                (isa(user, LLVM.CallInst) && is_storage_neutral_call(called_function_name(user))) || (found = user)
+        elseif moved !== nothing && (isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)) && !in_loop(user)
+            push!(moved, (user, offset))
         elseif isa(user, LLVM.LoadInst)
             ty = user.value_type
             len = Int(LLVM.storage_size(dl, ty))
             for (at, path) in held
-                (at < offset + len && offset < at + sizeof(Int)) || continue
-                if at == offset && isa(ty, LLVM.PointerType)
-                    reach!(paths, todo, user, path)
+                exact = at == ANY_OFFSET || (stride == 0 ? at == offset : mod(at - offset, stride) == 0)
+                exact || reaches_pointer(at, offset, stride, len) || continue
+                if exact && isa(ty, LLVM.PointerType)
+                    if isempty(path.via)
+                        reach!(paths, todo, user, path)
+                    elseif moved !== nothing
+                        push!(moved, (user, stride == 0 ? offset : ANY_OFFSET))
+                    end
                 elseif !(isa(ty, LLVM.IntegerType) && never_pointer_again(user, Set{LLVM.Value}()))
                     found = user
                 end
             end
         elseif isa(user, LLVM.StoreInst)
-            # Storing the address of the memory hands it to code this walk does not see.
-            user.operands[1] == ptr && (found = user)
+            if user.operands[1] == ptr
+                # Otherwise this hands the address to code the walk does not see.
+                moved === nothing ? (found = user) : push!(moved, (user, offset))
+            end
         elseif isa(user, LLVM.RetInst)
-            # The caller follows what the returned memory holds (`returned_held`).
-            direct || (found = user)
+            # With `to_caller`, the caller follows what the memory holds (`returned_held`).
+            to_caller || (found = user)
         elseif isa(user, LLVM.ICmpInst)
             # Comparing the address reads nothing.
         elseif isa(user, LLVM.PtrToIntInst)
             never_pointer_again(user, Set{LLVM.Value}()) || only_copied_from(user) || (found = user)
         elseif isa(user, LLVM.CallInst)
-            slot_call!(calls, user, ptr) || (found = user)
+            nm = called_function_name(user)
+            args = user.arguments
+            if moved === nothing
+                slot_call!(calls, user, ptr) || (found = user)
+            elseif same_memory(user) !== nothing
+                same_memory(user) == ptr && push!(moved, (user, offset))
+            elseif (startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")) &&
+                    args[2] == ptr && args[1] != ptr
+                push!(moved, (user, offset))
+            else
+                slot_call!(calls, user, ptr) || (found = user)
+            end
         else
             found = user
         end
         unseen === nothing && (unseen = found)
     end
     return unseen
+end
+
+# Whether a load of `len` bytes at `offset`, or at that plus any multiple of `stride`, gets some
+# of the pointer at `at`.
+function reaches_pointer(at::Int, offset::Int, stride::Int, len::Int)::Bool
+    stride == 0 && return at < offset + len && offset < at + sizeof(Int)
+    past = mod(at - offset, stride)
+    return past < len || stride - past < sizeof(Int)
+end
+
+# Where `gep` points, in bytes from its base: at the first number, or if the second one is not
+# 0 at that plus a multiple of it, which is only known when the function runs.
+function gep_position(gep::LLVM.GetElementPtrInst, dl::LLVM.DataLayout)::Tuple{Int, Int}
+    off = constant_gep_offset(gep)
+    off === nothing || return off, 0
+    ty = LLVM.LLVMType(LLVM.API.LLVMGetGEPSourceElementType(gep))
+    offset = stride = 0
+    for (i, idx) in enumerate(gep.operands[2:end])
+        if i > 1 && isa(ty, LLVM.StructType)
+            field = convert(Int, idx::LLVM.ConstantInt)
+            offset += Int(LLVM.offsetof(dl, ty, field + 1))
+            ty = ty.elements[field + 1]
+            continue
+        end
+        i > 1 && (ty = ty.element_type)
+        size = Int(LLVM.abi_size(dl, ty))
+        first, step = index_position(idx)
+        offset += size * first
+        stride = gcd(stride, size * step)
+    end
+    return offset, stride
+end
+
+# The number `idx` as a known number and what the rest of it is a multiple of (0: there is none).
+function index_position(@nospecialize(idx::LLVM.Value))::Tuple{Int, Int}
+    isa(idx, LLVM.ConstantInt) && return convert(Int, idx), 0
+    (isa(idx, LLVM.AddInst) || isa(idx, LLVM.MulInst) || isa(idx, LLVM.ShlInst)) || return 0, 1
+    by = idx.operands[2]
+    isa(by, LLVM.ConstantInt) || return 0, 1
+    first, step = index_position(idx.operands[1])
+    by = convert(Int, by)
+    isa(idx, LLVM.AddInst) && return first + by, step
+    isa(idx, LLVM.ShlInst) && (by = 1 << by)
+    return first * by, step * by
 end
 
 # Whether `call`, which receives `ptr`, a pointer into memory holding pointers into
@@ -1003,7 +2007,7 @@ function slot_call!(calls::Vector{LLVM.CallInst}, call::LLVM.CallInst, @nospecia
 end
 
 """
-    body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, summary)::Bool
+    body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, dead, summary)::Bool
 
 What `call`, a call into a body, does with the object, which it reaches through
 operands that point into it and through operands that point to memory in `slots`.
@@ -1012,9 +2016,10 @@ that every call of it shares the summary; with it, from all of them together
 (`callee_storage_use`): Julia 1.11 and 1.12 grow a vector in a closure that gets the
 vector and its data pointer in such memory, and only together do they show that the
 closure moves the elements (`relocates_block!`). Stores in the callee count when an
-operand that does not point into the object may be active, the memory included,
-since it may hold an active value beside the pointers. A copy that the call itself puts
-into such memory is not there yet when it runs (`makes_copy`). Returns whether a slot
+operand that does not point into the object may be active, the memory included
+unless nothing active is reached through it (`brings_only_object`). A copy that the call itself puts
+into such memory is not there yet when it runs (`makes_copy`). `summaries.rules` says
+what counts of a function with a custom rule (`has_own_shadows`). Returns whether a slot
 holds a pointer it did not.
 """
 function body_call_use!(
@@ -1026,9 +2031,16 @@ function body_call_use!(
         fn::LLVM.Function,
         gutils::Union{Nothing, GradientUtils},
         summaries::StorageSummaries,
+        dead::Set{LLVM.BasicBlock},
         summary::Bool,
     )::Bool
     called = call.called_operand::LLVM.Function
+    ruled = (summaries.copies_only || summaries.rules != RULES_FOLLOWED) && has_own_shadows(called)
+    if ruled
+        summaries.rules == RULES_SKIPPED && return false
+        summaries.met_rule[] = true
+        ruled = summaries.rules == RULE_RESULTS
+    end
     direct = Tuple{Int, StoragePath}[]
     held = Tuple{Int, Int, StoragePath}[]
     for (i, op) in enumerate(call.arguments)
@@ -1040,29 +2052,69 @@ function body_call_use!(
         inside = get(slots, base, nothing)
         inside === nothing && continue
         for (at, held_path) in inside
-            at >= off && !makes_copy(summaries, call, held_path.copy) && push!(held, (i, at - off, held_path))
+            (at == ANY_OFFSET || at >= off) && !makes_copy(summaries, call, held_path.copy) &&
+                push!(held, (i, offset_from(at, off), held_path))
         end
     end
     positions = Int[]
+    mixed = Int[]
     for (i, _) in direct
-        push!(positions, i)
+        push!(may_be_other(call.arguments[i], paths, slots, Set{LLVM.Value}()) ? mixed : positions, i)
     end
     active = has_other_active_operand(gutils, call, positions)
+    handed = Int[]
+    for (i, path) in (summaries.direct ? () : direct)
+        path.copy != 0 && may_be_active(gutils, call.arguments[i]) && push!(handed, path.copy)
+    end
+    isempty(use.handed) || forget_handed!(use, call)
+    # In a summary, the caller knows whether what it hands over holds a derivative.
+    summary && !isempty(handed) && (active = true)
+    if active && gutils !== nothing && !isempty(held)
+        for (i, _, _) in held
+            base, _ = constant_field_pointer(call.arguments[i])
+            i in positions && continue
+            known, only = get(summaries.constant_slots, base, (-1, false))
+            if known != length(paths)
+                only = brings_only_object(gutils, base, paths, dead)
+                summaries.constant_slots[base] = (length(paths), only)
+            end
+            only && push!(positions, i)
+        end
+        active = has_other_active_operand(gutils, call, positions)
+    end
+    if !summary
+        entries = 0
+        for (i, _, _) in held
+            gets_roots(called, i) || (entries += 1)
+        end
+        (isempty(direct) && entries == 1) ? push!(summaries.one_slot, call) : delete!(summaries.one_slot, call)
+    end
     changed = false
     if isempty(held)
-        inners = Tuple{StorageUse, StoragePath}[]
+        inners = Tuple{StorageUse, StoragePath, Bool}[]
         for (i, path) in direct
             # A callee that gets what a copy refers to uses the shadow of that copy.
             in_copy = path.copy > 0
             from = in_copy ? StoragePath(Int[], 0, false, path.copy, in_own_block(path) ? 0 : -1) : object_path()
             inner = callee_storage_use(called, Tuple{Int, StoragePath}[(i, from)], held, summaries)::StorageUse
+            ruled && (inner = only_results(inner))
+            stores = active
+            if active && i in mixed
+                # If this operand is not the object, what the call stores through it does not go there.
+                same = copy(positions)
+                for j in mixed
+                    (i == j || chosen_together(call.arguments[i], call.arguments[j], paths)) && push!(same, j)
+                end
+                stores = (summary && !isempty(handed)) || has_other_active_operand(gutils, call, same)
+            end
             changed |= apply_callee_use!(
-                use, slots, paths, todo, call, fn, summary, active, inner, path, asks_for_check(called.parameters[i]),
-                summaries, in_copy ? Int[path.copy] : Int[],
+                use, slots, paths, todo, call, fn, summary, stores, inner, path, asks_for_check(called.parameters[i]),
+                summaries, in_copy ? Int[path.copy] : Int[], gutils, handed,
             )
-            push!(inners, (inner, path))
+            push!(inners, (inner, path, stores))
         end
         summaries.direct && active && misused_together(inners, summaries) && push!(use.misused, (call, call))
+        summaries.copies_only && active && late_together(inners) && add_late!(use, call, true)
         return changed
     end
     inner = callee_storage_use(called, direct, held, summaries)
@@ -1076,6 +2128,7 @@ function body_call_use!(
         end
         return false
     end
+    ruled && (inner = only_results(inner))
     passed = Int[]
     for (_, path) in direct
         push!(passed, path.copy)
@@ -1084,16 +2137,38 @@ function body_call_use!(
         push!(passed, path.copy)
     end
     return apply_callee_use!(
-        use, slots, paths, todo, call, fn, summary, active, inner, object_path(), false, summaries, passed,
+        use, slots, paths, todo, call, fn, summary, active, inner, object_path(), false, summaries, passed, gutils, handed,
     )
 end
+
+# Whether a custom rule decides which shadow `fn` returns for a constant argument, so that the
+# numbers written there may be read back through it. Not `reshape`: Enzyme's own rule for it gives
+# a new shadow in each call.
+function has_own_shadows(fn::LLVM.Function)::Bool
+    custom_rule_callee(fn) || return false
+    mi, _ = enzyme_custom_extract_mi(fn, false)
+    return mi === nothing || Base.unwrap_unionall(mi.specTypes).parameters[1] !== typeof(Base.reshape)
+end
+
+# Of what a callee does with the object, only where it leaves pointers into it.
+only_results(use::StorageUse)::StorageUse = StorageUse(
+    StorageAccesses(false, false), StorageAccesses(false, true), StorageAccesses(false, true),
+    use.returned, use.outputs, use.returned_held, StorageAccesses(false, false),
+    Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, Int, Bool}[],
+    Dict{LLVM.Instruction, Bool}(), Tuple{LLVM.CallInst, Vector{Int}, StoragePath}[],
+    Dict{LLVM.CallInst, Vector{StoragePath}}(),
+)
+
+# Whether parameter `i` of `fn` is the second array that Julia passes from 1.12 on, with the
+# objects that the argument before it refers to.
+gets_roots(fn::LLVM.Function, i::Int)::Bool = haskey(fn.parameter_attributes[i], "enzymejl_rooted_typ")
 
 # Whether a callee stores through one of the pointers into the object it receives and reads
 # through another: `inners` has what it does with each, and where that points. The
 # summaries of single pointers do not give the order of such accesses.
-function misused_together(inners::Vector{Tuple{StorageUse, StoragePath}}, summaries::StorageSummaries)::Bool
-    for (i, (writer, to)) in enumerate(inners), (j, (reader, from)) in enumerate(inners)
-        i == j && continue
+function misused_together(inners::Vector{Tuple{StorageUse, StoragePath, Bool}}, summaries::StorageSummaries)::Bool
+    for (i, (writer, to, stores)) in enumerate(inners), (j, (reader, from, _)) in enumerate(inners)
+        (i == j || !stores) && continue
         for (written, _) in writer.stores, (read_at, _) in reader.reads
             may_miss(summaries, extend_path(to, written), extend_path(from, read_at)) && return true
         end
@@ -1101,11 +2176,31 @@ function misused_together(inners::Vector{Tuple{StorageUse, StoragePath}}, summar
     return false
 end
 
+# The same for what goes through no copy, with `StorageSummaries.copies_only`.
+function late_together(inners::Vector{Tuple{StorageUse, StoragePath, Bool}})::Bool
+    for (i, (writer, to, stores)) in enumerate(inners), (j, (reader, from, _)) in enumerate(inners)
+        (i == j || !stores) && continue
+        for (written, _) in writer.stores, (read_at, _) in reader.reads
+            may_overlap(extend_path(to, written), extend_path(from, read_at)) && return true
+        end
+    end
+    return false
+end
+
+# How `CONSTANT_STORAGE_CHECK` checks its argument: for any use as temporary storage, for one
+# that goes through a copy, or for the store that comes next (`late`). With the last one the
+# argument is a tuple or an object passed by value, or points to one.
+const CHECK_ALL = 0
+const CHECK_COPIES = 1
+const CHECK_STORE = 2
+const CHECK_STORE_BELOW = 3
+storage_check_kind(check::LLVM.CallInst)::Int = convert(Int, check.arguments[2]::LLVM.ConstantInt)
+
 # Whether the function of `param` asks for a check of it (`mark_constant_storage!`).
 function asks_for_check(@nospecialize(param::LLVM.Value))::Bool
     for u in param.uses
         user = u.user
-        called_function_name(user) == CONSTANT_STORAGE_CHECK && return true
+        called_function_name(user) == CONSTANT_STORAGE_CHECK && storage_check_kind(user) < CHECK_STORE && return true
         isa(user, LLVM.ExtractValueInst) && asks_for_check(user) && return true
     end
     return false
@@ -1123,7 +2218,8 @@ function first_pointer!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value))::LLVM
 end
 
 # Add what the callee of `call` does with the object (`inner`, relative to `base`) to
-# `use`, as done by `call`: its stores only if `active`. A read of what the callee itself
+# `use`, as done by `call`: its stores only if `active`, or if it gets the shadows `handed` and
+# one of them holds a derivative (`add_handed!`). A read of what the callee itself
 # stores is left to the callee if that is `checked` with its own activity analysis. Returns
 # whether a slot holds a pointer it did not.
 function apply_callee_use!(
@@ -1140,12 +2236,24 @@ function apply_callee_use!(
         checked::Bool,
         summaries::StorageSummaries,
         passed::Vector{Int},
+        gutils::Union{Nothing, GradientUtils},
+        handed::Vector{Int},
     )::Bool
+    if !active && !isempty(handed)
+        for (rel, _) in inner.stores
+            push!(use.handed, (call, handed, extend_path(base, path_in_caller(summaries, call, rel, passed))))
+        end
+        reads = get!(Vector{StoragePath}, use.handed_reads, call)
+        for (rel, _) in inner.reads
+            push!(reads, extend_path(base, path_in_caller(summaries, call, rel, passed)))
+        end
+    end
     if active
         for (rel, _) in inner.stores
             record_access!(use.stores, extend_path(base, path_in_caller(summaries, call, rel, passed)), call)
         end
         (checked || isempty(inner.misused)) || push!(use.misused, (call, call))
+        isempty(inner.late) || add_late!(use, call, false)
     end
     for (rel, _) in inner.lost
         record_access!(use.lost, extend_path(base, path_in_caller(summaries, call, rel, passed)), call)
@@ -1168,7 +2276,8 @@ function apply_callee_use!(
         end
     end
     for (position, at, rel, _) in inner.outputs
-        changed |= hold_pointer!(use, slots, paths, call, call.arguments[position], at, extend_path(base, path_in_caller(summaries, call, rel, passed)), fn, summary)
+        put = extend_path(base, path_in_caller(summaries, call, rel, passed))
+        changed |= put_pointer!(use, slots, paths, call, call.arguments[position], at, put, fn, gutils, summaries, summary)
     end
     return changed
 end
@@ -1534,10 +2643,14 @@ function call_storage_use!(
     if nm in ARRAY_RELOCATIONS && !isempty(user.arguments) && first(user.arguments) == cur
         return nothing
     end
-    # Julia 1.10 builds the second array of `reshape` in the runtime.
-    if direct && nm in ARRAY_RESHAPES && length(user.arguments) == 3 && user.arguments[2] == cur
-        reach!(paths, todo, user, path)
-        return nothing
+    # Julia 1.10 builds the second array of `reshape` in the runtime: its header has the element
+    # pointer and the sizes at the same places, so it stands for the array itself.
+    if nm in ARRAY_RESHAPES && length(user.arguments) == 3 && user.arguments[2] == cur
+        if summaries.headers
+            reach!(paths, todo, user, path)
+            return nothing
+        end
+        summaries.met_header[] = true
     end
     runtime_copy_use!(
         use, slots, paths, todo, user, cur, path, public_runtime_name(nm), user.parent.parent, summaries, summary,
@@ -1653,6 +2766,111 @@ end
 # How many functions up the chain of callers a read of the stored values is looked for.
 const MAX_CALLER_DEPTH = 4
 
+# Whether every block of `fn` ends. The derivative that libEnzyme is building of a caller
+# holds a copy of its calls, and some of its blocks do not end yet; the caller itself is there
+# too.
+function is_finished(fn::LLVM.Function)::Bool
+    for bb in fn.blocks
+        bb.terminator === nothing && return false
+    end
+    return true
+end
+
+# Whether `path` goes through memory beside active data that `call` put the object into.
+put_by(summaries::StorageSummaries, call::LLVM.CallInst, path::StoragePath)::Bool =
+    makes_copy(summaries, call, path.copy) || (path.copy == ANY_COPY && in_loop(call))
+
+# Whether `fn` puts the object that parameter number `position` points to into memory that its
+# caller sees, beside active data: an object it returns, or one it gets.
+function leaves_in_memory(fn::LLVM.Function, position::Int, summaries::StorageSummaries)::Bool
+    summaries.headers || return false
+    use = callee_storage_use(
+        fn, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
+    )
+    use === nothing && return false
+    for (_, path) in use.returned_held
+        path.copy != 0 && return true
+    end
+    for (_, _, path, _) in use.outputs
+        path.copy != 0 && return true
+    end
+    return false
+end
+
+# The operands of `call` that point into the object, each with where, and those that point to
+# memory that held pointers into it before the call, each with one such pointer
+# (`callee_storage_use`).
+function reaching_operands(
+        call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+    )::Tuple{Vector{Tuple{Int, StoragePath}}, Vector{Tuple{Int, Int, StoragePath}}}
+    direct = Tuple{Int, StoragePath}[]
+    held = Tuple{Int, Int, StoragePath}[]
+    for (i, op) in enumerate(call.arguments)
+        haskey(paths, op) && push!(direct, (i, paths[op]))
+        base, off = constant_field_pointer(op)
+        for (at, path) in (haskey(paths, base) ? () : get(slots, base, ()))
+            (at == ANY_OFFSET || at >= off) && !makes_copy(summaries, call, path.copy) &&
+                push!(held, (i, offset_from(at, off), path))
+        end
+    end
+    return direct, held
+end
+
+# Whether `call` gets the object through more than one operand.
+function gets_object_twice(
+        call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+    )::Bool
+    direct, held = reaching_operands(call, paths, slots, summaries)
+    positions = Set{Int}()
+    for (i, _) in direct
+        push!(positions, i)
+    end
+    for (i, _, _) in held
+        push!(positions, i)
+    end
+    return length(positions) > 1
+end
+
+# Whether one run of `call`, which gets the object in more than one way, may read something it
+# stored before through another shadow. A call in the function it calls that does both is asked
+# the same, up to `MAX_CALLER_DEPTH` functions down.
+function misses_inside(
+        call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries, depth::Int,
+    )::Bool
+    called = call.called_operand
+    (differentiates_body(called) && depth < MAX_CALLER_DEPTH) || return true
+    direct, held = reaching_operands(call, paths, slots, summaries)
+    roots = Tuple{LLVM.Value, StoragePath}[]
+    for (i, path) in direct
+        i <= length(called.parameters) || return true
+        push!(roots, (called.parameters[i], path))
+    end
+    held_roots = Tuple{LLVM.Value, Int, StoragePath}[]
+    for (i, at, path) in held
+        i <= length(called.parameters) || return true
+        push!(held_roots, (called.parameters[i], at, path))
+    end
+    inner = Dict{LLVM.Value, StoragePath}()
+    inner_slots = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
+    use = storage_use(roots, held_roots, called, nothing, summaries, inner, true, inner_slots)
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    asked = Set{LLVM.Instruction}()
+    for (written, store) in use.stores, (read_at, read) in use.loads
+        may_overlap(written, read_at) || continue
+        if read != store
+            may_follow(read, store, after) && return true
+        elseif !(store in asked)
+            push!(asked, store)
+            (!isa(store, LLVM.CallInst) || in_loop(store) || misses_inside(store, inner, inner_slots, summaries, depth + 1)) &&
+                return true
+        end
+    end
+    return false
+end
+
 """
     caller_read(fn, position, stores, summaries, seen, depth)
 
@@ -1662,7 +2880,9 @@ that `stores` write: `stores` are relative to the object that parameter number
 `loads`): a caller that hands the object to code without a body need not read
 what was stored. A caller that passes its own parameter on is followed to its
 callers, `MAX_CALLER_DEPTH` functions up. Returns such a store and such a read,
-or `nothing`.
+or `nothing`. With `summaries.headers`, what the call of `fn` itself reads is left to `fn`
+unless the call is in a loop, and so are reads that always come before it. The store may
+then also be in a caller, if `fn` leaves the object in memory that the caller sees.
 """
 function caller_read(
         fn::LLVM.Function,
@@ -1680,6 +2900,7 @@ function caller_read(
         operands = call.arguments
         position <= length(operands) || continue
         caller = call.parent.parent
+        is_finished(caller) || continue
         # The object the caller passes, and where in it the parameter points.
         operand, offset = get_base_and_offset(operands[position]; inst = call)
         passed = stores
@@ -1689,18 +2910,77 @@ function caller_read(
                 (extend_path(inside, written), store) for (written, store) in stores
             ]
         end
-        use = storage_use(storage_roots(operand), caller, nothing, summaries)
+        paths = Dict{LLVM.Value, StoragePath}()
+        slots = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
+        use = storage_use(storage_roots(operand), caller, nothing, summaries, paths, slots)
+        others = gets_object_twice(call, paths, slots, summaries)
+        passed = stores_seen_by_caller(passed, call, position, offset, summaries)
+        after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
         for (written, store) in passed, (read_at, read) in use.loads
-            may_overlap(written, read_at) && return (store, read)
+            may_overlap(written, read_at) || continue
+            (!summaries.headers || may_follow(read, call, after)) && return (store, read)
+        end
+        if summaries.headers
+            inside = nothing
+            # What this function does with memory that `call` put the object into.
+            for (written, store) in use.stores, (read_at, read) in use.loads
+                (put_by(summaries, call, written) || put_by(summaries, call, read_at)) || continue
+                may_overlap(written, read_at) || continue
+                # What one run of `call` does by itself is left to `fn`, which does not know that
+                # it gets the object through two parameters (`others`).
+                if read != store
+                    past = may_follow(read, store, after)
+                elseif store != call || in_loop(call) || !others
+                    past = store != call || in_loop(call)
+                else
+                    inside === nothing && (inside = misses_inside(call, paths, slots, summaries, 0))
+                    past = inside
+                end
+                past && return (store, read)
+            end
         end
         (isa(operand, LLVM.Argument) && depth < MAX_CALLER_DEPTH && !(operand in seen)) || continue
         push!(seen, operand)
         at = findfirst(==(operand), collect(caller.parameters))
-        at === nothing && continue
+        (at === nothing || (isempty(passed) && !leaves_in_memory(caller, at, summaries))) && continue
         found = caller_read(caller, at, passed, summaries, seen, depth + 1)
         found === nothing || return found
     end
     return nothing
+end
+
+# `stores`, what the function that `call` calls stores into the object `offset` bytes before
+# its parameter number `position`, with the copies as the caller sees them. The function may
+# return the memory it stored through, and what the caller reads there is not lost. A
+# preprocessed copy of the function numbers its copies anew, so those are looked up in the
+# function that `call` names.
+function stores_seen_by_caller(
+        stores::Vector{Tuple{StoragePath, LLVM.Instruction}}, call::LLVM.CallInst,
+        position::Int, offset::Int, summaries::StorageSummaries,
+    )::Vector{Tuple{StoragePath, LLVM.Instruction}}
+    seen = Tuple{StoragePath, LLVM.Instruction}[]
+    through_copy = nothing
+    for (written, store) in stores
+        written.copy == 0 ? push!(seen, (written, store)) : (through_copy = store)
+    end
+    through_copy === nothing && return seen
+    known = length(seen)
+    called = call.called_operand
+    if differentiates_body(called) && position <= length(called.parameters)
+        inner = callee_storage_use(
+            called, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
+        )
+        for (rel, _) in (inner === nothing ? () : inner.stores)
+            rel.copy == 0 && continue
+            at = extend_path(StoragePath(Int[], offset, false), path_in_caller(summaries, call, rel, Int[]))
+            push!(seen, (at, through_copy))
+        end
+    end
+    length(seen) == known || return seen
+    for (written, store) in stores
+        written.copy == 0 || push!(seen, (StoragePath(written.fields, written.offset, written.deep, ANY_COPY, written.own), store))
+    end
+    return seen
 end
 
 """
@@ -1716,23 +2996,69 @@ When that finds stores only and the object is reached from one of the parameters
 of `fn`, the read may go another way from that parameter: `fn` hands it to a
 function that fetches the object again, or a function that calls `fn` does
 (`caller_read`). There only a read that is certain counts.
+
+A program that stores through another header of the array, as `vec` makes one, or through an
+object that also holds active data loses the derivative only if the read does not go through
+the same shadow, and has a right one otherwise. So these are followed in a second walk, which
+counts a read only where it may miss the store (`reads_past`, `beside_active`). With `own_shadow` false the object is its own shadow, and
+every read after the store misses it.
 """
 function constant_storage_misuse(
         gutils::GradientUtils,
         @nospecialize(cur::LLVM.Value),
         fn::LLVM.Function,
+        own_shadow::Bool = true,
     )::Union{Nothing, Tuple{LLVM.Instruction, LLVM.Instruction}}
     summaries = StorageSummaries()
+    found = constant_storage_misuse(gutils, cur, fn, own_shadow, summaries)
+    (found === nothing && summaries.met_header[]) || return found
+    return constant_storage_misuse(gutils, cur, fn, own_shadow, StorageSummaries(; headers = true))
+end
+
+# Whether `read` may see what `store`, in the same function, wrote into the object, but not
+# through the shadow the store went into. Each pointer to the object that the function puts
+# into active memory gets a shadow of its own there, so one call that gets the object through
+# one such pointer (`one_slot`) reads back what it wrote, unless it runs again.
+function reads_past(
+        read::LLVM.Instruction, store::LLVM.Instruction, one_slot::Set{LLVM.Instruction},
+        after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}},
+    )::Bool
+    return may_follow(read, store, after) || (read == store && !(read in one_slot))
+end
+
+function constant_storage_misuse(
+        gutils::GradientUtils,
+        @nospecialize(cur::LLVM.Value),
+        fn::LLVM.Function,
+        own_shadow::Bool,
+        summaries::StorageSummaries,
+    )::Union{Nothing, Tuple{LLVM.Instruction, LLVM.Instruction}}
     roots = storage_roots(cur)
     use = storage_use(roots, fn, gutils, summaries)
+    # Later walks in `fn` may start from more than this object.
+    one_slot = own_shadow ? copy(summaries.one_slot) : Set{LLVM.Instruction}()
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     for (written, store) in use.stores, (read_at, read) in use.reads
-        may_overlap(written, read_at) && return (store, read)
+        may_overlap(written, read_at) || continue
+        (!summaries.headers || reads_past(read, store, one_slot, after)) && return (store, read)
     end
-    isempty(use.stores) && return nothing
+    if summaries.headers
+        # Code the walk does not see may read at any later time.
+        for (written, store) in use.stores, (read_at, read) in use.lost
+            may_overlap(written, read_at) || continue
+            (read != store || !(read in one_slot)) && return (store, read)
+        end
+    end
+    isempty(use.stores) && !summaries.headers && return nothing
     arg = constant_data_argument(cur)
     arg === nothing && return nothing
     position = findfirst(==(arg), collect(fn.parameters))
     position === nothing && return nothing
+    isempty(use.stores) && !leaves_in_memory(fn, position, summaries) && return nothing
+    # Another caller may read where this one does not, so the callers of `fn` cannot share its
+    # derivative (`define_shared_callee!`).
+    enzyme_ctx = enzyme_context()
+    isempty(enzyme_ctx.shared_in_progress) || (enzyme_ctx.shared_caller_checks += 1)
     # Where the object is, seen from the parameter it is reached from.
     paths = Dict{LLVM.Value, StoragePath}()
     held = storage_use(LLVM.Value[arg], fn, nothing, summaries, paths)
@@ -1747,7 +3073,8 @@ function constant_storage_misuse(
         (extend_path(place, written), store) for (written, store) in use.stores
     ]
     for (written, store) in stores, (read_at, read) in held.loads
-        may_overlap(written, read_at) && return (store, read)
+        may_overlap(written, read_at) || continue
+        (!summaries.headers || reads_past(read, store, one_slot, after)) && return (store, read)
     end
     seen = Set{LLVM.Argument}((arg,))
     return caller_read(fn, position, stores, summaries, seen, 1)
@@ -1770,8 +3097,8 @@ so the other stores are marked as needing no check.
 function constant_store_misused(gutils::GradientUtils, st::LLVM.StoreInst, @nospecialize(data::LLVM.Value))::Bool
     constant_store_checked(st) || return false
     fn = st.parent.parent
-    isempty(storage_use(storage_roots(data), fn, nothing, StorageSummaries()).stores) ||
-        return constant_storage_misuse(gutils, data, fn) !== nothing
+    isempty(storage_use(storage_roots(data), fn, nothing, StorageSummaries(; headers = true)).stores) ||
+        return constant_storage_misuse(gutils, data, fn, false) !== nothing
     for u in data.uses
         other = u.user
         isa(other, LLVM.StoreInst) && other.operands[1] == data && other.parent.parent == fn || continue
@@ -1887,12 +3214,12 @@ const CONSTANT_STORAGE_HEADLINE =
 
 The message of the `EnzymeRuntimeActivityError` raised for the constant object
 `cur`, into which `store` stores a value that depends on a differentiated input
-and which `read` reads.
+and which `read` reads, or something later if that is `nothing`.
 """
 function constant_storage_message(
         @nospecialize(cur::LLVM.Value),
         store::LLVM.Instruction,
-        read::LLVM.Instruction,
+        read::Union{Nothing, LLVM.Instruction},
         @nospecialize(bt),
     )::String
     io = IOBuffer()
@@ -1900,8 +3227,8 @@ function constant_storage_message(
     println(io)
     arg = constant_data_argument(cur)
     holder = arg === nothing ? "a global or literal object" : describe_constant_argument(arg)
-    reader = read.parent.parent == store.parent.parent ? "a read in this function" :
-        "a read in a caller"
+    reader = read === nothing ? "a later read, here or in a caller" :
+        read.parent.parent == store.parent.parent ? "a read in this function" : "a read in a caller"
     println(
         io, "This function may write values that depend on a differentiated input to ",
         holder, ". The same storage may supply ", reader,
@@ -1917,7 +3244,7 @@ function constant_storage_message(
     println(io)
     println(io, " LLVM view of the constant data: " * string(cur))
     println(io, " A store into it:                " * string(store))
-    println(io, " A read of it:                   " * string(read))
+    read === nothing || println(io, " A read of it:                   " * string(read))
     if bt !== nothing
         Base.show_backtrace(io, bt)
     end
@@ -1934,12 +3261,16 @@ Such an argument needs no shadow of its own, so nothing that libEnzyme reports l
 check of it, which needs the activity analysis of `primalf`. A call of
 `CONSTANT_STORAGE_CHECK` with the argument, or with a pointer in it if it is a tuple or an
 object passed by value (`first_pointer!`), gives its handler (`check_constant_storage!`)
-that analysis. In a tuple or an object only what goes through a copy is checked
-(`copies_only`): it may hold a buffer that the function replaces where it does not fit, and
-whether it did shows when the derivative runs. Only an argument of which `primalf` may read what it stored gets one
+that analysis. Only an argument of which `primalf` may read what it stored gets one
 (`find_misuse!`). A function that `primalf` hands the argument to and that may do the same
 on its own gets one too: only its own analysis says which of its inputs are constant. One
 with a rule is not differentiated, so its callers decide.
+
+A tuple or an object passed by value may hold a buffer that the function replaces where it
+does not fit, or only writes on some path, which shows when the derivative runs. So what goes
+through no copy is checked right before each store that a read may see, in the function that
+stores (`add_late_stores!`), and only if the store cannot go into another buffer. Where other
+calls of that function store what nothing reads, it gets a copy of its own (`copy_late_callees!`).
 `unmark_constant_storage!` removes what is left of the calls.
 """
 function mark_constant_storage!(
@@ -1947,23 +3278,38 @@ function mark_constant_storage!(
     )::Nothing
     summaries = StorageSummaries(true)
     by_value = StorageSummaries(true; copies_only = true)
+    past_rules = StorageSummaries(true; copies_only = true, rules = RULES_SKIPPED)
+    with_results = StorageSummaries(true; copies_only = true, rules = RULE_RESULTS)
     # Each argument to check, and whether only for what goes through a copy.
     marked = Dict{LLVM.Argument, Bool}()
+    late = LateStores()
+    seen = Set{Tuple{LLVM.Argument, Bool, Bool}}()
+    seen_past = Set{Tuple{LLVM.Argument, Bool, Bool}}()
+    seen_results = Set{Tuple{LLVM.Argument, Bool, Bool}}()
+    compared = Set{Tuple{LLVM.Argument, Bool}}()
     for (p, act) in zip(primalf.parameters, args_activity)
         (act == API.DFT_CONSTANT && holds_pointer(p.value_type)) || continue
         copies_only = !isa(p.value_type, LLVM.PointerType)
         use = storage_use(LLVM.Value[p], primalf, nothing, copies_only ? by_value : summaries)
         isempty(use.misused) || (marked[p] = copies_only)
+        copies_only || continue
+        if !by_value.met_rule[]
+            add_late_stores!(late, seen, p, use, false, true, by_value)
+            continue
+        end
+        past = storage_use(LLVM.Value[p], primalf, nothing, past_rules)
+        add_late_stores!(late, seen_past, p, past, false, true, past_rules)
+        through = storage_use(LLVM.Value[p], primalf, nothing, with_results)
+        add_rule_stores!(late, seen_past, seen_results, compared, p, past, through, true, past_rules, with_results)
     end
-    isempty(marked) && return nothing
+    isempty(marked) && isempty(late.stores) && return nothing
     # The full check decides for a function that both walks met.
     for walk in (by_value, summaries), ((fn, direct, held), use) in walk.known
         (isempty(use.misused) || !isempty(held) || length(direct) != 1) && continue
         (fn == primalf || haskey(fn.function_attributes, "enzyme_math")) && continue
         marked[fn.parameters[direct[1][1]]] = walk.copies_only
-        # A shared derivative may come from a caller that did not ask for the check.
-        withdraw_shared_callee!(fn, "a check of a constant argument needs the activity of its caller")
     end
+    copy_late_callees!(late, marked, primalf)
     # Variadic, so that it takes a pointer of any type. It may write memory no other
     # code sees, which keeps the call until libEnzyme meets it.
     check, fty = get_function!(
@@ -1971,16 +3317,46 @@ function mark_constant_storage!(
         LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), only_inaccessible_memory()],
     )
     builder = IRBuilder()
+    checked = Set{LLVM.Function}()
     # In the order of the module, so that the derivative is the same every time.
     for fn in mod.functions, p in fn.parameters
         haskey(marked, p) || continue
+        push!(checked, fn)
         position!(builder, LLVM.before(fn.entry.terminator))
         call!(
             builder, fty, check,
-            LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int1Type(), marked[p] ? 1 : 0)],
+            LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), marked[p] ? CHECK_COPIES : CHECK_ALL)],
         )
     end
+    for (store, p, held) in late.stores
+        position!(builder, LLVM.before(store))
+        kind = held ? CHECK_STORE_BELOW : CHECK_STORE
+        call!(builder, fty, check, LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), kind)])
+        push!(checked, store.parent.parent)
+    end
     dispose(builder)
+    withdraw_checked_callees!(checked, primalf)
+    return nothing
+end
+
+# Withdraw the functions `checked`, which hold a check of a constant argument, and all that
+# call them from being shared: a shared derivative of one may come from a caller that did not
+# ask for the check, or raise for what another caller did.
+function withdraw_checked_callees!(checked::Set{LLVM.Function}, primalf::LLVM.Function)::Nothing
+    todo = collect(checked)
+    calls = LLVM.CallInst[]
+    while !isempty(todo)
+        fn = pop!(todo)
+        fn == primalf ||
+            withdraw_shared_callee!(fn, "a check of a constant argument needs the activity of its caller")
+        direct_call_sites!(empty!(calls), fn, fn.parent)
+        for call in calls
+            caller = call.parent.parent
+            caller in checked && continue
+            push!(checked, caller)
+            push!(todo, caller)
+        end
+    end
     return nothing
 end
 
@@ -1988,6 +3364,236 @@ end
 only_inaccessible_memory()::LLVM.Attribute = LLVM.version().major <= 15 ?
     EnumAttribute(:inaccessiblememonly) :
     EnumAttribute(LLVM.MemoryEffects(inaccessiblemem = :readwrite))
+
+# The stores to check right before they happen, each with the parameter of its function that it
+# goes through and whether that holds the object (`add_late_stores!`), and the calls that lead to
+# such stores in another function.
+struct LateStores
+    stores::Vector{Tuple{LLVM.Instruction, LLVM.Argument, Bool}}
+    known::Set{Tuple{LLVM.Instruction, LLVM.Argument, Bool}}
+    calls::Set{LLVM.CallInst}
+end
+LateStores() = LateStores(
+    Tuple{LLVM.Instruction, LLVM.Argument, Bool}[], Set{Tuple{LLVM.Instruction, LLVM.Argument, Bool}}(),
+    Set{LLVM.CallInst}(),
+)
+
+function add_late_store!(late::LateStores, store::LLVM.Instruction, param::LLVM.Argument, held::Bool)::Nothing
+    (store, param, held) in late.known && return nothing
+    push!(late.known, (store, param, held))
+    push!(late.stores, (store, param, held))
+    return nothing
+end
+
+"""
+    copy_late_callees!(late, marked, primalf)
+
+Give the calls in `late.calls` a copy of the function they call where other calls reach it too: a
+helper may store what a read sees in one call, and what nothing reads in another. The check of a
+store in the helper would raise for both. The copy gets the checks (`late`, `marked`) and the
+other calls keep the function as it is. A function that can call itself is not copied, nor any
+once the copies would add too much code (`READONLY_COPY_FLOOR`): there the check raises for each
+call.
+"""
+function copy_late_callees!(late::LateStores, marked::Dict{LLVM.Argument, Bool}, primalf::LLVM.Function)::Nothing
+    isempty(late.calls) && return nothing
+    mod = primalf.parent
+    recursive = Dict{LLVM.Function, Bool}()
+    calls = LLVM.CallInst[]
+    budget = 0
+    for fn in mod.functions
+        budget += instruction_count(fn)
+    end
+    budget = max(budget, READONLY_COPY_FLOOR)
+    for fn in callers_first(primalf)
+        wanted = LLVM.CallInst[]
+        for call in late.calls
+            call.called_operand == fn && push!(wanted, call)
+        end
+        (fn == primalf || isempty(wanted)) && continue
+        direct_call_sites!(empty!(calls), fn, mod) && all(in(late.calls), calls) && continue
+        n = instruction_count(fn)
+        (n > budget || calls_itself(fn, recursive)) && continue
+        budget -= n
+        copy_late_callee!(late, marked, fn, wanted)
+    end
+    return nothing
+end
+
+# Make the calls `wanted` of `fn` call a copy of it, which gets the checks in `fn`.
+function copy_late_callee!(
+        late::LateStores, marked::Dict{LLVM.Argument, Bool}, fn::LLVM.Function, wanted::Vector{LLVM.CallInst},
+    )::Nothing
+    # Both functions stay in the module, so its debug information is copied too.
+    dup = LLVM.clone(fn; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
+    dup.linkage = LLVM.Linkage.Internal
+    withdraw_shared_callee!(dup, "a check of a constant argument needs the activity of its caller")
+    for call in wanted
+        call.called_function = dup
+    end
+    twins = Dict{LLVM.Value, LLVM.Value}()
+    for (param, twin) in zip(fn.parameters, dup.parameters)
+        twins[param] = twin
+        haskey(marked, param) && (marked[twin] = marked[param])
+    end
+    for (bb, twin_bb) in zip(fn.blocks, dup.blocks), (inst, twin) in zip(bb.instructions, twin_bb.instructions)
+        twins[inst] = twin
+    end
+    for (i, (store, param, held)) in enumerate(late.stores)
+        store.parent.parent == fn && (late.stores[i] = (twins[store], twins[param], held))
+    end
+    for call in collect(late.calls)
+        call.parent.parent == fn || continue
+        delete!(late.calls, call)
+        push!(late.calls, twins[call])
+    end
+    return nothing
+end
+
+# The functions with a body that `primalf` reaches through direct calls, each after all that call
+# it, unless they call each other.
+function callers_first(primalf::LLVM.Function)::Vector{LLVM.Function}
+    done = LLVM.Function[]
+    seen = Set{LLVM.Function}()
+    todo = Tuple{LLVM.Function, Bool}[(primalf, false)]
+    while !isempty(todo)
+        fn, visited = pop!(todo)
+        if visited
+            push!(done, fn)
+            continue
+        end
+        fn in seen && continue
+        push!(seen, fn)
+        push!(todo, (fn, true))
+        for bb in fn.blocks, inst in bb.instructions
+            isa(inst, LLVM.CallInst) || continue
+            called = inst.called_operand
+            differentiates_body(called) && !(called in seen) && push!(todo, (called, false))
+        end
+    end
+    return reverse!(done)
+end
+
+# Add the stores of `use`, what a function does with its parameter `param`, that a read may
+# see (`late`), or all of them if the read is in a caller (`all_stores`): each where it
+# happens, with the parameter of that function it goes through. With `held`, `param` is a tuple
+# or an object passed by value, or points to one. Such an object is immutable, and its memory
+# is a stack slot of a caller, which can also hold differentiated numbers beside its fields. So
+# a store into the slot itself is no store into the caller's data.
+function add_late_stores!(
+        late::LateStores, seen::Set{Tuple{LLVM.Argument, Bool, Bool}},
+        param::LLVM.Argument, use::StorageUse, all_stores::Bool, held::Bool, summaries::StorageSummaries,
+    )::Nothing
+    (param, all_stores, held) in seen && return nothing
+    push!(seen, (param, all_stores, held))
+    for (store, position, in_slot) in use.writers
+        in_slot = in_slot && held
+        in_slot && position == 0 && continue
+        (all_stores || haskey(use.late, store)) || continue
+        outside = all_stores || use.late[store]
+        if position == 0
+            add_late_store!(late, store, param, held)
+            continue
+        end
+        called = store.called_operand::LLVM.Function
+        inner = callee_storage_use(
+            called, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
+        )
+        inner === nothing && continue
+        push!(late.calls, store)
+        add_late_stores!(late, seen, called.parameters[position], inner, outside, in_slot, summaries)
+    end
+    return nothing
+end
+
+# The accesses in `accesses` that `others` does not have.
+function only_in(accesses::StorageAccesses, others::StorageAccesses)::Vector{Tuple{StoragePath, LLVM.Instruction}}
+    known = Set{LLVM.Instruction}()
+    for (_, inst) in all_accesses(others)
+        push!(known, inst)
+    end
+    found = Tuple{StoragePath, LLVM.Instruction}[]
+    for (at, inst) in all_accesses(accesses)
+        inst in known || push!(found, (at, inst))
+    end
+    return found
+end
+
+# Whether an access at `direct` is in the block that `ruled`, a place reached through the result
+# of a rule, is in. A rule that returns one of several arrays says nothing about a certain one.
+in_ruled_block(ruled::StoragePath, direct::StoragePath)::Bool =
+    !ruled.deep && (direct.deep ? starts_with(ruled.fields, direct.fields) : ruled.fields == direct.fields)
+
+"""
+    add_rule_stores!(late, seen_past, seen_results, compared, param, past, through, held, past_rules, with_results)
+
+Add the stores into the object of `param` whose derivative is lost because only the store or only
+the read goes through what a function with a custom rule returned: that has the shadow its rule
+gives it, and the constant object has none. `past` is what the function does with `param` past
+such calls, and `through` also what it does with their results, so an access that only `through`
+has goes through a rule. If both do, the rule decides, and if neither does, `add_late_stores!`
+has the store. The other arguments are as there, one set for each walk.
+"""
+function add_rule_stores!(
+        late::LateStores,
+        seen_past::Set{Tuple{LLVM.Argument, Bool, Bool}}, seen_results::Set{Tuple{LLVM.Argument, Bool, Bool}},
+        compared::Set{Tuple{LLVM.Argument, Bool}}, param::LLVM.Argument, past::StorageUse, through::StorageUse,
+        held::Bool, past_rules::StorageSummaries, with_results::StorageSummaries,
+    )::Nothing
+    (param, held) in compared && return nothing
+    push!(compared, (param, held))
+    # Each walk keeps only one read of a place in a block, so `through` may lack one of `past`.
+    add_seen_stores!(late, seen_results, param, through, only_in(through.stores, past.stores), past.reads, true, held, with_results)
+    add_seen_stores!(late, seen_past, param, past, all_accesses(past.stores), only_in(through.reads, past.reads), false, held, past_rules)
+    for (store, position, in_slot) in through.writers
+        position == 0 && continue
+        called = store.called_operand::LLVM.Function
+        direct = Tuple{Int, StoragePath}[(position, object_path())]
+        inner_past = callee_storage_use(called, direct, Tuple{Int, Int, StoragePath}[], past_rules)
+        inner_through = callee_storage_use(called, direct, Tuple{Int, Int, StoragePath}[], with_results)
+        (inner_past === nothing || inner_through === nothing) && continue
+        add_rule_stores!(
+            late, seen_past, seen_results, compared, called.parameters[position], inner_past, inner_through,
+            in_slot && held, past_rules, with_results,
+        )
+    end
+    return nothing
+end
+
+# Add the stores in `stores`, which are some of those of `use`, that one of `reads` may see: each
+# where it happens, as `add_late_stores!` does. The stores go through a rule (`ruled_stores`), or
+# the reads do.
+function add_seen_stores!(
+        late::LateStores, seen::Set{Tuple{LLVM.Argument, Bool, Bool}},
+        param::LLVM.Argument, use::StorageUse, stores::AbstractVector{Tuple{StoragePath, LLVM.Instruction}},
+        reads::AbstractVector{Tuple{StoragePath, LLVM.Instruction}}, ruled_stores::Bool, held::Bool,
+        summaries::StorageSummaries,
+    )::Nothing
+    lost = Set{LLVM.Instruction}()
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    for (written, store) in stores, (read_at, read) in reads
+        # What goes through a copy, the other walk checks (`StorageSummaries.copies_only`).
+        (written.copy == 0 && read_at.copy == 0 && may_overlap(written, read_at)) || continue
+        (ruled_stores ? in_ruled_block(written, read_at) : in_ruled_block(read_at, written)) || continue
+        may_follow(read, store, after) && push!(lost, store)
+    end
+    for (store, position, in_slot) in use.writers
+        store in lost || continue
+        in_slot = in_slot && held
+        if position == 0
+            in_slot || add_late_store!(late, store, param, held)
+            continue
+        end
+        called = store.called_operand::LLVM.Function
+        inner = callee_storage_use(
+            called, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
+        )
+        inner === nothing && continue
+        push!(late.calls, store)
+        add_late_stores!(late, seen, called.parameters[position], inner, true, in_slot, summaries)
+    end
+    return nothing
+end
 
 # Remove the calls of `mark_constant_storage!` from the derivative and from the primal.
 function unmark_constant_storage!(mod::LLVM.Module)::Nothing
@@ -1999,6 +3605,24 @@ function unmark_constant_storage!(mod::LLVM.Module)::Nothing
     LLVM.erase!(fn)
     return nothing
 end
+
+# The store that `mark_constant_storage!` put the call `check` before, or `nothing`.
+function checked_store(check::LLVM.CallInst)::Union{Nothing, LLVM.Instruction}
+    inst = LLVM.next(check)
+    while inst !== nothing
+        isa(inst, LLVM.StoreInst) && return inst
+        if isa(inst, LLVM.CallInst)
+            # Another check of the same store, or a note for the debugger.
+            name = called_function_name(inst)
+            (name == CONSTANT_STORAGE_CHECK || startswith(name, "llvm.dbg.")) || return inst
+        end
+        inst = LLVM.next(inst)
+    end
+    return nothing
+end
+
+# Marks the end of a block of the derivative that raises for a store.
+const RAISES_FOR_STORE = "enzymejl_raises_for_store"
 
 # Raise in the derivative if the argument of `orig`, a call of `CONSTANT_STORAGE_CHECK`,
 # is temporary storage for differentiated values.
@@ -2013,10 +3637,31 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
         held = held.operands[1]
     end
     held != data && isa(held, LLVM.Argument) && (roots = LLVM.Value[held])
-    copies_only = convert(Int, orig.arguments[2]::LLVM.ConstantInt) != 0
-    use = storage_use(roots, orig.parent.parent, gutils, StorageSummaries(true; copies_only))
-    isempty(use.misused) && return nothing
-    store, read = first(use.misused)
+    kind = storage_check_kind(orig)
+    last = nothing
+    if kind >= CHECK_STORE
+        # What stores a constant takes no walk to see, and one error in a block is enough: a block
+        # can have hundreds of such stores.
+        checked = checked_store(orig)
+        isa(checked, LLVM.StoreInst) && !may_be_active(gutils, checked.operands[1]) && return nothing
+        last = B.insert_block.terminator
+        last !== nothing && haskey(last.metadata, RAISES_FOR_STORE) && return nothing
+    end
+    rules = kind >= CHECK_STORE ? RULE_RESULTS : RULES_FOLLOWED
+    summaries = StorageSummaries(true; copies_only = kind != CHECK_ALL, rules)
+    use = storage_use(roots, orig.parent.parent, gutils, summaries)
+    store = read = nothing
+    if kind >= CHECK_STORE
+        for (writer, position, in_slot) in use.writers
+            (position == 0 && writer == checked) || continue
+            (in_slot && kind == CHECK_STORE_BELOW) || (store = writer)
+        end
+        store === nothing && return nothing
+    else
+        isempty(use.misused) && return nothing
+        store, read = first(use.misused)
+    end
+    last === nothing || (last.metadata[RAISES_FOR_STORE] = LLVM.MDNode(LLVM.Metadata[]))
     message = constant_storage_message(data, store, read, GPUCompiler.backtrace(store))
     mi, world = mixed_activity_method(orig)
     if mi === nothing

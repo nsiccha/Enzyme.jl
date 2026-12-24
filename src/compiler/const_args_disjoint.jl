@@ -476,6 +476,17 @@ end
 
 @inline walk!(w::DisjointWalk, x) = (w.unknown || walk_value!(w, x); nothing)
 
+# The same for a value stored inline in a field or an element, such as a pointer or a tuple.
+#
+# The walk of a value calls the walk of its fields. When the type of a field does not occur in
+# the type of the value, as for a pointer in a struct without parameters, inference takes that
+# for a recursion that may not end, and leaves the call to be dispatched at run time. Such a
+# call takes its argument on the heap, so the walk allocated for a value stored inline, on each
+# call and for each element of an array. Inference follows this function and those it calls
+# without that limit (`FOLLOWED_WALKS`), and still ends: a type cannot hold itself inline, and a
+# value that is on the heap already goes through `walk!`, which keeps the limit.
+@inline walk_inline!(w::DisjointWalk, x) = (w.unknown || walk_value!(w, x); nothing)
+
 # Values that hold no memory a derivative writes.
 walk_value!(w::DisjointWalk, ::Union{Symbol, String, Module, Type, Method, Core.MethodInstance, Core.MethodTable, Core.TypeName, Core.CodeInfo, Core.SimpleVector}) = nothing
 walk_value!(w::DisjointWalk, x::Ptr) = (x == C_NULL || (w.unknown = true); nothing)
@@ -510,7 +521,14 @@ end
         FT = fieldtype(T, i)
         (holds_refs(FT) || ismutabletype(FT) || !isconcretetype(FT)) || continue
         if isbitstype(FT)
-            push!(body.args, :(walk!(w, getfield(x, $i))))
+            push!(body.args, :(walk_inline!(w, getfield(x, $i))))
+        elseif Base.isbitsunion(FT)
+            # Inference limits a call that it splits over a union in any case.
+            for U in Base.uniontypes(FT)
+                holds_refs(U) && push!(body.args, :(getfield(x, $i) isa $U && walk_inline!(w, getfield(x, $i)::$U)))
+            end
+        elseif Base.allocatedinline(FT)
+            push!(body.args, :(isdefined(x, $i) && walk_inline!(w, getfield(x, $i))))
         else
             push!(body.args, :(isdefined(x, $i) && walk!(w, getfield(x, $i))))
         end
@@ -567,7 +585,13 @@ function walk_elements!(w::DisjointWalk, a)
         w.oversize = true
     elseif isbitstype(eltype(a))
         for x in a
-            walk!(w, x)
+            walk_inline!(w, x)
+            w.unknown && break
+        end
+    elseif Base.allocatedinline(eltype(a))
+        for i in eachindex(a)
+            isassigned(a, i) || continue
+            walk_inline!(w, @inbounds a[i])
             w.unknown && break
         end
     else
@@ -1457,6 +1481,17 @@ function walk_planned!(w::DisjointWalk, x::T, node::ConstReadNode) where {T}
     end
     w.depth -= 1
     return nothing
+end
+
+# The functions that take a value stored inline and may call themselves for a part of it (see
+# `walk_inline!`). `walk!`, `walk_planned!` and the functions for elements are not among them:
+# a chain of ever deeper types leads through one of those. This follows the last method of each.
+const FOLLOWED_WALKS = (
+    walk_inline!, walk_value!, walk_fields!, visit_planned_field_at!, walk_planned_all_fields!,
+    visit_bits_ref_at!, walk_bits_refs!,
+)
+for f in FOLLOWED_WALKS, m in methods(f)
+    m.recursion_relation = Returns(true)
 end
 
 # The premise above, that a differentiable pointer cannot reach memory of constant origin, holds

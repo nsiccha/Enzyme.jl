@@ -59,6 +59,11 @@
 # a parameter reaches every place its call sites pass, so those places are proved
 # constant together, and the struct's other fields keep their own proof.
 #
+# LLVM can also merge the addresses of fields: where it duplicates a branch, each side
+# computes the address of the same field, and a phi joins the two, and `c ? s.a : s.b` can
+# become one load through a select of two addresses. Such a phi or select is followed like a
+# parameter that receives each of the merged places (`constant_field_merge_base!`).
+#
 # A recursive function passes a slot on to itself, as the pairwise `mapreduce_impl`
 # does with the lazy broadcast that `sum` reduces. Passed on at the offset it was
 # received at, the slot adds no place, so the proof holds through the recursion.
@@ -143,6 +148,8 @@ const ConstantField = Tuple{LLVM.Value, Int}
 
 # A copy of the array `source`. From Julia 1.11 on the program allocates the `memory` of the
 # copy and fills it and the copy's header itself (`writes`); before, one call does it all.
+# Also another header around the elements of `source` (`reshaped_array`): the same has to hold
+# for it, that `source` is constant data and that nothing is written through the new header.
 struct ArrayCopy
     source::LLVM.Value
     memory::Union{Nothing, LLVM.Value}
@@ -152,11 +159,13 @@ end
 mutable struct ConstantFields
     primalf::LLVM.Function
     const_args::Set{LLVM.Value}
-    # Slot bases: allocas, fresh objects and pointer parameters of internal functions.
+    # Slot bases: allocas, fresh objects, pointer parameters of internal functions, and the
+    # phis and selects that merge addresses of these.
     # `param => [(base, delta), …]`: a call passes a pointer `delta` bytes into
     # `base` to `param`, so the field `q` bytes into `param` is the one `q + delta`
     # bytes into `base` at that call. A parameter can receive a struct nested inside
-    # a slot, and several places of one slot or of several slots.
+    # a slot, and several places of one slot or of several slots. A phi or select has an edge
+    # to each place it merges.
     edges::Dict{LLVM.Value, Vector{ConstantField}}
     escaped::Set{LLVM.Value}
     loads::Dict{LLVM.Value, Vector{Tuple{LLVM.LoadInst, Int}}}
@@ -181,10 +190,10 @@ mutable struct ConstantFields
     # reads `length` bytes `offset` bytes into `base` through that by-reference
     # argument (`custom_rule_reference_reads!`).
     rule_reads::Dict{LLVM.Value, Vector{Tuple{LLVM.CallInst, Int, Int, Int}}}
-    # Classes with a place in a heap object (`constant_field_root`), those that share a
-    # pointer with one, stored from either into the other, and those with a use that needs
-    # it: constant only while nothing is written through their pointers
-    # (`constant_field_uses_safe` with `reads_only`).
+    # Classes with a place in a heap object (`constant_field_root`) or in a slot whose
+    # addresses a phi or select merges, those that share a pointer with one, stored from
+    # either into the other, and those with a use that needs it: constant only while nothing
+    # is written through their pointers (`constant_field_uses_safe` with `reads_only`).
     guarded::Set{ConstantField}
     # Where the function of a custom rule leaves pointers it reads from the data a
     # parameter leads to (`hands_on_data`).
@@ -456,8 +465,9 @@ function add_constant_field_base!(cf::ConstantFields, @nospecialize(base::LLVM.V
     return true
 end
 
-# Register `base` (an alloca, a fresh object or a pointer parameter) and record its accesses. The
-# memory behind a parameter whose call sites this pass cannot all see escapes.
+# Register `base` (an alloca, a fresh object, a pointer parameter, or a merge that
+# `constant_field_merge_base!` gives its edges) and record its accesses. The memory behind a
+# parameter whose call sites this pass cannot all see escapes.
 function constant_field_base!(cf::ConstantFields, @nospecialize(base::LLVM.Value))
     add_constant_field_base!(cf, base) || return
     if isa(base, LLVM.Argument)
@@ -553,11 +563,65 @@ function walk_constant_field_base!(cf::ConstantFields, @nospecialize(base::LLVM.
             continue
         elseif isa(user, LLVM.CallInst)
             walk_constant_field_call!(cf, base, user, ptr, offset)
+        elseif isa(user, PointerMerge)
+            constant_field_merge_base!(cf, user) || push!(cf.escaped, base)
         else
             push!(cf.escaped, base)
         end
     end
     return
+end
+
+const PointerMerge = Union{LLVM.PHIInst, LLVM.SelectInst}
+
+# The pointers a phi or select merges.
+merged_values(phi::LLVM.PHIInst)::Vector{LLVM.Value} = LLVM.Value[v for (v, _) in phi.incoming]
+merged_values(sel::LLVM.SelectInst)::Vector{LLVM.Value} = LLVM.Value[sel.operands[2], sel.operands[3]]
+
+# How many merges `merged_constant_field_places` follows from one phi or select. A loop that
+# moves an address reaches the same phi at ever new offsets.
+const FIELD_MERGE_LIMIT = 64
+
+# The places `(base, offset)` whose addresses `merge`, a phi or select, merges, directly or
+# through other merges. `nothing` if it also merges a pointer to memory this pass does not
+# follow, or if there are too many merges.
+function merged_constant_field_places(cf::ConstantFields, merge::LLVM.Instruction)::Union{Nothing, Vector{ConstantField}}
+    found = ConstantField[]
+    seen = Set{ConstantField}(((merge, 0),))
+    todo = ConstantField[(merge, 0)]
+    while !isempty(todo)
+        from, delta = pop!(todo)
+        for val in merged_values(from)
+            base, offset = constant_field_pointer(val)
+            place = (base, offset + delta)
+            if isa(base, PointerMerge)
+                place in seen && continue
+                length(seen) < FIELD_MERGE_LIMIT || return nothing
+                push!(seen, place)
+                push!(todo, place)
+            elseif isa(base, LLVM.Argument) || constant_field_root(base, cf.enzyme_ctx)
+                place in found || push!(found, place)
+            else
+                return nothing
+            end
+        end
+    end
+    return found
+end
+
+# Register `merge`, a phi or select of addresses of slots, as a base with an edge to each
+# place it merges, and return true. If it can point to other memory, return false: every slot
+# it merges an address of escapes.
+function constant_field_merge_base!(cf::ConstantFields, merge::LLVM.Instruction)::Bool
+    is_constant_field_base(cf, merge) && return true
+    places = merged_constant_field_places(cf, merge)
+    places === nothing && return false
+    constant_field_base!(cf, merge)
+    for (base, offset) in places
+        constant_field_base!(cf, base)
+        add_constant_field_edge!(cf, base, merge, offset)
+    end
+    return true
 end
 
 function walk_constant_field_call!(cf::ConstantFields, @nospecialize(base::LLVM.Value), call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), offset::Int)
@@ -1268,6 +1332,30 @@ function array_copy(@nospecialize(val::LLVM.Value))::Union{Nothing, ArrayCopy}
     return open_coded_array_copy(val)
 end
 
+# `reshape` of an `Array`, which `vec` calls too.
+const ARRAY_RESHAPE_METHOD = which(reshape, Tuple{Matrix{Float64}, Tuple{Int}})
+
+# The array whose elements `val` shares in another shape, or `nothing`. Before Julia 1.11 `vec`
+# and `reshape` of an `Array` call `jl_reshape_array`; later the method, which Julia does not
+# inline, makes the header itself. No copy of the elements, so `array_copy` leaves it out:
+# `restore_unaliased_operands!` must not put `source` in its place.
+function reshaped_array(@nospecialize(val::LLVM.Value))::Union{Nothing, ArrayCopy}
+    isa(val, LLVM.CallInst) || return nothing
+    if public_runtime_name(called_function_name(val)) == "jl_reshape_array"
+        return ArrayCopy(val.arguments[2], nothing, LLVM.Instruction[])
+    end
+    @static if VERSION >= v"1.11-"
+        callee = val.called_operand
+        (isa(callee, LLVM.Function) && is_tracked_pointer(val.value_type)) || return nothing
+        mi, _ = enzyme_custom_extract_mi(callee, false)
+        (isa(mi, Core.MethodInstance) && mi.def === ARRAY_RESHAPE_METHOD) || return nothing
+        # The array, and the shape by reference.
+        (length(val.arguments) == 2 && is_tracked_pointer(val.arguments[1].value_type)) || return nothing
+        return ArrayCopy(val.arguments[1], nothing, LLVM.Instruction[])
+    end
+    return nothing
+end
+
 # The array that `val` is a copy of (`array_copy`), or `nothing`.
 function copied_array(@nospecialize(val::LLVM.Value))::Union{Nothing, LLVM.Value}
     copy = array_copy(val)
@@ -1295,9 +1383,9 @@ function constant_copy_holds(cf::ConstantFields, @nospecialize(copy::LLVM.Value)
     return memory === nothing || constant_field_uses_safe(cf, memory, Set{LLVM.Value}(), true)
 end
 
-# Whether the call `call` only reads `val` to copy it: the copy is still assumed to hold only
-# constant data, or the elements hold no references, so that no use of the copy reaches
-# memory of `val`.
+# Whether the call `call` only reads `val` to copy it or give it another shape: the result is
+# still assumed to hold only constant data, or it is a copy whose elements hold no references,
+# so that no use of the copy reaches memory of `val`.
 function copies_constant_array(cf::ConstantFields, call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
     haskey(cf.copies, call) || return get(cf.copy_parts, call, nothing) in cf.constant_copies
     call in cf.constant_copies && return true
@@ -2101,8 +2189,7 @@ constant_field_derived(cf::ConstantFields, @nospecialize(val::LLVM.Value))::Bool
 # `:constant` if every pointer a phi or select merges is constant data, `:mixed` if
 # only some are, `:active` if none is.
 function constant_field_merge(cf::ConstantFields, merge::LLVM.Instruction)::Symbol
-    vals = isa(merge, LLVM.PHIInst) ? LLVM.Value[v for (v, _) in merge.incoming] :
-        LLVM.Value[merge.operands[2], merge.operands[3]]
+    vals = merged_values(merge)
     nconst = 0
     for v in vals
         constant_field_derived(cf, v) && (nconst += 1)
@@ -2163,9 +2250,7 @@ function merge_wanted(cf::ConstantFields, merge::LLVM.Instruction)::Bool
     kind = constant_field_merge(cf, merge)
     kind === :mixed && return true
     kind === :active || return false
-    vals = isa(merge, LLVM.PHIInst) ? LLVM.Value[v for (v, _) in merge.incoming] :
-        LLVM.Value[merge.operands[2], merge.operands[3]]
-    for v in vals
+    for v in merged_values(merge)
         merge_local_data(cf, v, Set{LLVM.Value}()) && return true
     end
     return false
@@ -2812,8 +2897,9 @@ function note_mixed_callers!(cf::ConstantFields, @nospecialize(val::LLVM.Value),
         note_mixed_callers!(cf, val.operands[3], seen)
     elseif isa(val, LLVM.LoadInst)
         base, _ = constant_field_pointer(val.operands[1])
-        # A field this pass follows is noted where it loses its own proof.
-        is_constant_field_base(cf, base) || note_mixed_callers!(cf, base, seen)
+        # A field this pass follows is noted where it loses its own proof. One read through
+        # merged addresses may come from any of them, so each is noted here as well.
+        (is_constant_field_base(cf, base) && !isa(base, PointerMerge)) || note_mixed_callers!(cf, base, seen)
     end
     return
 end
@@ -3099,6 +3185,8 @@ function record_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ct
                     if isa(actual, LLVM.Argument) || constant_field_root(actual, enzyme_ctx)
                         constant_field_base!(cf, actual)
                         add_constant_field_edge!(cf, actual, p, off)
+                    elseif isa(actual, PointerMerge) && constant_field_merge_base!(cf, actual)
+                        add_constant_field_edge!(cf, actual, p, off)
                     else
                         push!(cf.escaped, p)
                     end
@@ -3107,7 +3195,7 @@ function record_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ct
         end
         for bb in f.blocks, inst in bb.instructions
             constant_field_root(inst, enzyme_ctx) && constant_field_base!(cf, inst)
-            copy = array_copy(inst)
+            copy = something(array_copy(inst), reshaped_array(inst), Some(nothing))
             (copy === nothing || in_unreachable(cf, inst)) && continue
             cf.copies[inst] = copy
             push!(cf.constant_copies, inst)
@@ -3201,8 +3289,17 @@ function record_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ct
             cf.constant[class] = false
         end
     end
+    # What a slot whose addresses are merged holds had a copy before, or an error where it is
+    # written, so it is held to the rules of a heap object as well.
+    merged = Set{LLVM.Value}()
+    for base in keys(cf.edges)
+        isa(base, PointerMerge) || continue
+        for (root, _) in constant_field_places(cf, base)
+            push!(merged, root)
+        end
+    end
     for field in keys(cf.field_parent)
-        is_fresh_object(field[1]) && push!(cf.guarded, constant_field_find(cf, field))
+        (is_fresh_object(field[1]) || field[1] in merged) && push!(cf.guarded, constant_field_find(cf, field))
     end
     if cf.repeated
         # Only what no earlier proof tagged is new.
