@@ -1,0 +1,2 @@
+summary = "The Reverse caches of Julia references whose size is known only at run time share one function that fills them and one that looks up their type, where each cache had its own copy of both; a derivative with many such caches is smaller and compiles faster"
+tests = ["test/shared_cache_helpers.jl"]
