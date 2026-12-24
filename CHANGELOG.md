@@ -31,6 +31,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   longer raises `EnzymeRuntimeActivityError` for a `Const` array when it only changes the array
   with constant numbers. Check for `recursive_returned_argument` with
   `Enzyme.has_dogfood_repair`.
+- A package image keeps the derivatives of a large function again. Compiling one can grow the
+  heap of the process that writes the image past 4 GiB. From there on, ordinary code and data
+  looked like an address in that heap, such as a stored `1` or the constant vector
+  `<0, 1, 2, 3>`. The derivative was left out, and each session compiled it again.
+  `Enzyme.Compiler.retained_derivative_stats().absent` gave the reason `the object holds the
+  address 0x000000012043c748, which is mapped in this process`. Below 2^44 Enzyme now asks the
+  LLVM module, which knows the 64-bit integers among those bytes. Code that holds a real address
+  is still left out. An image written before has to be written again. Check for
+  `retained_large_heap` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, a vector whose element type is an array without its number of dimensions, such as
   `[matrix, vector]` with the type `Vector{Array{Float64}}`, no longer stops a derivative with
   `EnzymeInternalError` ("Illegal TypeTree::orIn").
@@ -53,6 +62,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   differentiated with each of its callers and not once for all of them, which takes longer to
   compile. Check for `constant_object_storage` with
   `Enzyme.has_dogfood_repair`.
+- The check before a Reverse gradient that no `Const` argument shares memory with the others no
+  longer allocates on each call for a value stored inline in a struct whose type does not name
+  that value's type, such as `struct Counters; at::Ptr{Int}; n::Int; end` beside the arrays of a
+  `Duplicated` argument. It took 16 bytes for a pointer, more for a tuple that holds arrays, and
+  one allocation per element for an array of such structs. An array whose elements are a
+  `Union` of `nothing` and a pointer still allocates on Julia before 1.13. Check for
+  `const_walk_inline_values` with `Enzyme.has_dogfood_repair`.
 - An array in a `Const` tuple or callable object, such as `Const((buffer, 1))`, now raises
   `EnzymeRuntimeActivityError` when the function uses it as temporary storage for
   differentiated values, as an array passed on its own does. Reverse and Forward lost the
@@ -79,6 +95,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   array as `Duplicated`.
 
   Check for `constant_view_broadcasts` with `Enzyme.has_dogfood_repair`.
+- A derivative no longer stops with `(INTERNAL ERROR - IR Validity): Argument type mismatch in
+  Expr(:invoke)` on Julia 1.13 at a call marked `@noinline` where it is made, such as
+  `@noinline Base.materialize(bc)` or `@noinline vcat(a, b)`. Enzyme computes these calls with
+  functions of its own, and the compiled call still passed the original function to them. The
+  same error no longer stops a `foldl` over a long tuple of mixed types, which needs no
+  `@noinline`. A direct call of the internal `Base._mapreduce` on an array that can have one of
+  two types no longer runs the code for the wrong type, which could crash Julia; `sum`, `vcat`
+  and broadcasts were not affected. Check for `noinline_replaced_calls` with
+  `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
   field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.

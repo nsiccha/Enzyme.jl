@@ -915,6 +915,113 @@ walked_check(f, u, du, h, rows) =
     @test walked_check(f, u, du, many, rows)
 end
 
+# A value stored inline in a struct whose type does not name the value's type. Inference took the
+# walk of such a field for a recursion that may not end, and each call then put the value on the
+# heap. Which calls it gave up on depends on the types inferred before, so each test below has
+# types of its own.
+struct COWGrow{T}
+    x::T
+    next::Vector{COWGrow{Tuple{T}}}
+end
+struct COWCounters
+    at::Ptr{Int}
+    n::Int
+end
+struct COWRow
+    data::Tuple{Vector{Float64}, Int}
+    n::Int
+end
+struct COWRows
+    row::COWRow
+    pair::Pair{Symbol, Tuple{Vector{Float64}, Vector{Int}}}
+end
+struct COWMaybe
+    at::Union{Nothing, Tuple{Ptr{Int}, Int}}
+    row::Union{Nothing, Tuple{Vector{Float64}, Int}}
+end
+struct COWStore{B, K}
+    buffers::B
+    more::K
+end
+struct COWHeld{A <: COWStore}
+    store::A
+    before::Int
+end
+
+cow_get(a::COWHeld, i) = @inbounds a.store.buffers[1][a.before + i]
+cow_set!(a::COWHeld, v, i) = @inbounds a.store.buffers[1][a.before + i] = v
+
+# Reads `c` and writes afterwards, so its derivative relies on the check.
+function cow_held(q, c)
+    for i in 1:3
+        cow_set!(q, cow_get(q, i) * c[i], 3 + i)
+    end
+    cow_set!(q, cow_get(q, 4) + c[1] * cow_get(q, 2), 4)
+    return cow_get(q, 4)^2 + cow_get(q, 5)^2 + cow_get(q, 6)^2
+end
+# The same with the constants inside a struct, where the check follows the read plan.
+cow_held_row(q, r) = cow_held(q, r.row.data[1])
+
+cow_held_gradient(f::F, q, dq, c) where {F} =
+    autodiff(ReverseWithPrimal, Const(f), Active, Duplicated(q, dq), Const(c))[2]
+cow_walk_bytes(f, u, du, c) = @allocated Enzyme.Compiler.const_args_disjoint(f, Duplicated(u, du), Const(c))
+cow_gradient_bytes(f::F, q, dq, c) where {F} = @allocated cow_held_gradient(f, q, dq, c)
+
+@testset "The check does not allocate for values stored inline" begin
+    held(x, more) = COWHeld(COWStore((x,), more), 0)
+    row() = COWRow(([1.0, 2.0, 3.0], 1), 2)
+    rows() = COWRows(row(), :a => ([1.0], [1]))
+    numbers = zeros(Int, 8)
+    null = Ptr{Int}(C_NULL)
+    f = Const(cow_direct)
+    c = [1.0]
+    GC.@preserve numbers for (more, disjoint) in (
+            COWCounters(pointer(numbers), 2) => false, COWCounters(null, 2) => true, row() => true, rows() => true,
+            COWMaybe((null, 1), ([1.0], 1)) => true, COWMaybe((pointer(numbers), 1), nothing) => false,
+            [row() for _ in 1:10] => true, [COWCounters(null, i) for i in 1:10] => true, Any[row(), rows()] => true,
+        )
+        q, dq = held(zeros(6), more), held(zeros(6), more)
+        for (u, du, k) in ((q, dq, c), (c, zero(c), q))
+            @test Enzyme.Compiler.const_args_disjoint(f, Duplicated(u, du), Const(k)) == disjoint
+            @test cow_walk_bytes(f, u, du, k) == 0
+        end
+    end
+
+    x = [0.3, 0.1, 0.2, 0.0, 0.0, 0.0]
+    constants = [1.0, 2.0, 3.0]
+    # With `y = x[1:3] .* constants` and `y[1] += constants[1] * x[2]`, the derivative of `sum(abs2, y)`.
+    expected = [2 * 0.4, 2 * 0.4 + 2 * 0.2 * 2, 2 * 0.6 * 3, 0, 0, 0]
+    GC.@preserve numbers for (g, k, more) in (
+            (cow_held, constants, COWCounters(pointer(numbers), 2)), (cow_held, constants, rows()),
+            (cow_held_row, rows(), [rows()]),
+        )
+        k isa COWRows && copyto!(k.row.data[1], constants)
+        q, dq = held(copy(x), more), held(zeros(6), more)
+        cow_held_gradient(g, q, dq, k)
+        @test dq.store.buffers[1] ≈ expected
+        cow_gradient_bytes(g, q, dq, k)
+        @test cow_gradient_bytes(g, q, dq, k) == 0
+    end
+end
+
+@testset "Inference follows the walk into values stored inline, and ends" begin
+    # Set when Enzyme is compiled, and kept in its image.
+    for walk in Enzyme.Compiler.FOLLOWED_WALKS, m in methods(walk)
+        @test m.recursion_relation === Returns(true)
+    end
+    # The type of each `next` is deeper than the one before, without end. Later versions of Julia
+    # print that they overflowed the stack for such a type, whether or not the limit is lifted.
+    if VERSION < v"1.12"
+        x = COWGrow([1.0], [COWGrow(([2.0],), COWGrow{Tuple{Tuple{Vector{Float64}}}}[])])
+        c = [1.0]
+        for (more, disjoint) in (x => true, COWGrow(c, typeof(x.next)()) => false, COWGrow([1.0], [COWGrow((c,), typeof(x.next[1].next)())]) => false)
+            u = COWStore((zeros(6),), more)
+            @test Enzyme.Compiler.const_args_disjoint(Const(cow_direct), Duplicated(u, u), Const(c)) == disjoint
+            @test Enzyme.Compiler.const_args_disjoint(Const(cow_direct), Duplicated(c, c), Const(u)) == disjoint
+        end
+    end
+end
+
 # The table of derivatives that need no check survives collections while it grows. Julia
 # 1.10.12 lost the table when it was a `Set` in an `@atomic` field: the first addition after
 # a collection then segfaulted in `copy`, and writing a package image aborted in the GC.

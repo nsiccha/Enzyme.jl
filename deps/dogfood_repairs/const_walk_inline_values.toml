@@ -1,0 +1,2 @@
+summary = "The check that Const arguments share no memory with the others does not allocate for values stored inline"
+tests = ["test/const_origin_writes.jl"]

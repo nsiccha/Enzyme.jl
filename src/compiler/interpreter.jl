@@ -660,6 +660,45 @@ if VERSION >= v"1.12.0-DEV.1531"
         Core.Compiler.add_edges!(edges, info.info)
 end
 
+# Info of a call that Enzyme infers as a call of `callee` instead of the function that the
+# statement names (see `infer_replacement`). Inference cannot change the statement. The
+# inliner can, so it names `callee` there first (see `handle_call!` below).
+struct ReplacedCallInfo <: CallInfo
+    info::CallInfo # the call of `callee`
+    callee::Any
+    edge::Nothing # as in `NoInlineCallInfo`
+    ReplacedCallInfo(@nospecialize(info::CallInfo), @nospecialize(callee)) =
+        new(info, callee, nothing)
+end
+Core.Compiler.nsplit_impl(info::ReplacedCallInfo) = Core.Compiler.nsplit(info.info)
+Core.Compiler.getsplit_impl(info::ReplacedCallInfo, idx::Int) =
+    Core.Compiler.getsplit(info.info, idx)
+Core.Compiler.getresult_impl(info::ReplacedCallInfo, idx::Int) =
+    Core.Compiler.getresult(info.info, idx)
+if VERSION >= v"1.12.0-DEV.1531"
+    Core.Compiler.add_edges_impl(edges::Vector{Any}, info::ReplacedCallInfo) =
+        Core.Compiler.add_edges!(edges, info.info)
+end
+
+# Name the inferred callee in the statement before the inliner resolves the call. An inlined
+# body does not use the callee, but every other outcome does: an `:invoke` passes it as the
+# first argument, and Julia 1.13 refuses one of another type than the target's at run time
+# ("Argument type mismatch in Expr(:invoke)"). A union split tests its type to select the
+# branch. `state` is restricted to this interpreter so that the method does not invalidate
+# the inliner of Julia itself.
+function Core.Compiler.handle_call!(
+        todo::Vector{Pair{Int, Any}}, ir::Core.Compiler.IRCode, idx::Int, stmt::Expr,
+        info::ReplacedCallInfo, flag::typeof(Core.Compiler.IR_FLAG_NOINLINE),
+        sig::Core.Compiler.Signature, state::Core.Compiler.InliningState{<:EnzymeInterpreter},
+    )
+    callee = info.callee
+    stmt.args[1] = QuoteNode(callee)
+    argtypes = copy(sig.argtypes)
+    argtypes[1] = Core.Const(callee)
+    replaced = Core.Compiler.Signature(callee, Core.Const(callee), argtypes)
+    return Core.Compiler.handle_call!(todo, ir, idx, stmt, info.info, flag, replaced, state)
+end
+
 
 import .EnzymeRules: FwdConfig, RevConfig, Annotation
 using Core.Compiler: ArgInfo, StmtInfo, AbsIntState
@@ -736,6 +775,41 @@ end
         return Core.Compiler.abstract_call(interp, arginfo, si, vtypes, sv, max_methods)
     else
         return Core.Compiler.abstract_call(interp, arginfo, si, sv, max_methods)
+    end
+end
+
+# Records in the info of an inferred call which function replaced the callee.
+struct ReplacedCallee
+    callee::Any
+end
+
+function (replaced::ReplacedCallee)(ret::Core.Compiler.CallMeta, @nospecialize(interp::AbstractInterpreter), sv::AbsIntState)
+    ret.info isa Core.Compiler.NoCallInfo && return ret
+    info = ReplacedCallInfo(ret.info, replaced.callee)
+    @static if hasfield(Core.Compiler.CallMeta, :refinements)
+        return Core.Compiler.CallMeta(ret.rt, ret.exct, ret.effects, info, ret.refinements)
+    elseif VERSION >= v"1.11-"
+        return Core.Compiler.CallMeta(ret.rt, ret.exct, ret.effects, info)
+    else
+        return Core.Compiler.CallMeta(ret.rt, ret.effects, info)
+    end
+end
+
+# Infer the call `arginfo` as a call of the singleton `callee` with the same arguments.
+function infer_replacement(
+        interp::AbstractInterpreter, @nospecialize(callee), arginfo::ArgInfo, si::StmtInfo,
+        @nospecialize(vtypes), sv::AbsIntState, max_methods::Int
+    )
+    (; fargs, argtypes) = arginfo
+    arginfo2 = ArgInfo(
+        fargs === nothing ? nothing : Any[QuoteNode(callee), fargs[2:end]...],
+        Any[Core.Const(callee), argtypes[2:end]...],
+    )
+    ret = invoke_abstract_call_known(interp, callee, arginfo2, si, vtypes, sv, max_methods)
+    @static if isdefined(Core.Compiler, :Future) # if stackless inference
+        return Core.Compiler.Future{Core.Compiler.CallMeta}(ReplacedCallee(callee), ret, interp, sv)
+    else
+        return ReplacedCallee(callee)(ret, interp, sv)
     end
 end
 
@@ -1665,8 +1739,7 @@ end
     end
 end
 
-# The redirect in `abstract_call_known` is only valid once inlined, so this shim
-# must stay `@inline`. The body lives in a separate, not-inlined function so that
+# This shim stays `@inline` and its body lives in a separate, not-inlined function so that
 # callers such as `Base._mapreduce_dim`, which only pass `f` along, stay small
 # enough to inline. Otherwise they are compiled despecialized on `f::Function`
 # and called dynamically (e.g. under `sum(log, x)`).
@@ -1871,8 +1944,6 @@ else
     struct broadcast_rewriter
         ret::Core.Compiler.Future{CallMeta}
         ElType::Core.Compiler.Future{Type}
-        fargs::Vector{Any}
-        argtypes
         si::StmtInfo
         vtypes::Any
         max_methods::Int
@@ -1880,17 +1951,13 @@ else
         arginfo::ArgInfo
     end
     function (bcr::broadcast_rewriter)(interp, sv)
-        (; ret, ElType, fargs, argtypes, si, vtypes, max_methods, f, arginfo) = bcr
+        (; ret, ElType, si, vtypes, max_methods, f, arginfo) = bcr
         isready(ElType) || return false
         ElType = ElType[]
         local retFuture
         if ElType !== Union{} && Base.isconcretetype(ElType)
             fn2 = Enzyme.Compiler.Interpreter.OverrideBCMaterialize{ElType}()
-            arginfo2 = ArgInfo(
-                fargs isa Nothing ? nothing : [:(fn2), fargs[2:end]...],
-                [Core.Const(fn2), argtypes[2:end]...],
-            )
-            retFuture = invoke_abstract_call_known(interp, fn2, arginfo2, si, vtypes, sv, max_methods)
+            retFuture = infer_replacement(interp, fn2, arginfo, si, vtypes, sv, max_methods)
         else
             if interp.handler != nothing
                 return interp.handler(interp, f, arginfo, si, sv, max_methods)
@@ -2019,12 +2086,7 @@ function enzyme_abstract_call_known(
             if ft2 isa DataType && length(ft2.parameters) >= 2
                 Ret = ft2.parameters[1]
                 ArgsT = ft2.parameters[2]
-                arginfo2 = ArgInfo(
-                    fargs isa Nothing ? nothing :
-                        [:(FuncWrapperRewriter{Ret, ArgsT}), fargs[2:end]...],
-                    [Core.Const(FuncWrapperRewriter{Ret, ArgsT}()), argtypes[2:end]...],
-                )
-                return invoke_abstract_call_known(interp, FuncWrapperRewriter{Ret, ArgsT}(), arginfo2, si, vtypes, sv, max_methods)
+                return infer_replacement(interp, FuncWrapperRewriter{Ret, ArgsT}(), arginfo, si, vtypes, sv, max_methods)
             end
         end
     end
@@ -2047,19 +2109,7 @@ function enzyme_abstract_call_known(
             replacement = tuple_foldl_rewrite(interp, argtypes, sv)
         end
         if replacement !== nothing
-            arginfo2 = ArgInfo(
-                fargs isa Nothing ? nothing :
-                    [QuoteNode(replacement), fargs[2:end]...],
-                [Core.Const(replacement), argtypes[2:end]...],
-            )
-            return Base.@invoke abstract_call_known(
-                interp::AbstractInterpreter,
-                replacement::Any,
-                arginfo2::ArgInfo,
-                si::StmtInfo,
-                sv::AbsIntState,
-                max_methods::Int,
-            )
+            return infer_replacement(interp, replacement, arginfo, si, vtypes, sv, max_methods)
         end
         @static if isdefined(Base, :_broadcast_preserving_zero_d)
             # Since Julia 1.14, `+` and `-` of `Array`s call `map`. The iterator of `map` holds
@@ -2069,13 +2119,7 @@ function enzyme_abstract_call_known(
             if f === Base._broadcast_preserving_zero_d && length(argtypes) >= 4 &&
                     all_array_types(argtypes, 3)
 
-                arginfo2 = ArgInfo(
-                    fargs isa Nothing ? nothing :
-                        [:(Base.broadcast_preserving_zero_d), fargs[2:end]...],
-                    [Core.Const(Base.broadcast_preserving_zero_d), argtypes[2:end]...],
-                )
-
-                return invoke_abstract_call_known(interp, Base.broadcast_preserving_zero_d, arginfo2, si, vtypes, sv, max_methods)
+                return infer_replacement(interp, Base.broadcast_preserving_zero_d, arginfo, si, vtypes, sv, max_methods)
             end
         end
         if f === Base.copyto! && length(argtypes) == 3
@@ -2085,13 +2129,7 @@ function enzyme_abstract_call_known(
             if widenconst(argtypes[2]) <: Array &&
                     widenconst(argtypes[3]) <: Base.Broadcast.Broadcasted{Nothing}
 
-                arginfo2 = ArgInfo(
-                    fargs isa Nothing ? nothing :
-                        [:(Enzyme.Compiler.Interpreter.override_bc_copyto!), fargs[2:end]...],
-                    [Core.Const(Enzyme.Compiler.Interpreter.override_bc_copyto!), argtypes[2:end]...],
-                )
-
-                return invoke_abstract_call_known(interp, Enzyme.Compiler.Interpreter.override_bc_copyto!, arginfo2, si, vtypes, sv, max_methods)
+                return infer_replacement(interp, Enzyme.Compiler.Interpreter.override_bc_copyto!, arginfo, si, vtypes, sv, max_methods)
             end
         end
 
@@ -2100,26 +2138,14 @@ function enzyme_abstract_call_known(
                     widenconst(argtypes[5]) <: Integer &&
                     widenconst(argtypes[6]) <: Integer &&
                     widenconst(argtypes[7]) <: Int
-                arginfo2 = ArgInfo(
-                    fargs isa Nothing ? nothing :
-                        [:(Enzyme.Compiler.Interpreter.override_bc_mapreduceimpl), fargs[2:end]...],
-                    [Core.Const(Enzyme.Compiler.Interpreter.override_bc_mapreduceimpl), argtypes[2:end]...],
-                )
-
-                return invoke_abstract_call_known(interp, Enzyme.Compiler.Interpreter.override_bc_mapreduceimpl, arginfo2, si, vtypes, sv, max_methods)
+                return infer_replacement(interp, Enzyme.Compiler.Interpreter.override_bc_mapreduceimpl, arginfo, si, vtypes, sv, max_methods)
             end
         end
 
         if f === Base._mapreduce &&  length(argtypes) == 5
             if widenconst(argtypes[4]) <: Base.IndexLinear &&
                     widenconst(argtypes[5]) <: Array
-                arginfo2 = ArgInfo(
-                    fargs isa Nothing ? nothing :
-                        [:(Enzyme.Compiler.Interpreter.override_bc_mapreduce), fargs[2:end]...],
-                    [Core.Const(Enzyme.Compiler.Interpreter.override_bc_mapreduce), argtypes[2:end]...],
-                )
-
-                return invoke_abstract_call_known(interp, Enzyme.Compiler.Interpreter.override_bc_mapreduce, arginfo2, si, vtypes, sv, max_methods)
+                return infer_replacement(interp, Enzyme.Compiler.Interpreter.override_bc_mapreduce, arginfo, si, vtypes, sv, max_methods)
             end
         end
 
@@ -2132,13 +2158,7 @@ function enzyme_abstract_call_known(
                     bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle} && ndims(bcty) >= 2 &&
                     bc_or_array_or_number_ty(bcty, false) && has_array(bcty, false)
 
-                arginfo2 = ArgInfo(
-                    fargs isa Nothing ? nothing :
-                        [:(Enzyme.Compiler.Interpreter.override_bc_foldl), fargs[2:end]...],
-                    [Core.Const(Enzyme.Compiler.Interpreter.override_bc_foldl), argtypes[2:end]...],
-                )
-
-                return invoke_abstract_call_known(interp, Enzyme.Compiler.Interpreter.override_bc_foldl, arginfo2, si, vtypes, sv, max_methods)
+                return infer_replacement(interp, Enzyme.Compiler.Interpreter.override_bc_foldl, arginfo, si, vtypes, sv, max_methods)
             end
         end
     end
@@ -2150,12 +2170,7 @@ function enzyme_abstract_call_known(
                 widenconst(argtypes[3]) == widenconst(argtypes[2]) &&
                 Base.allocatedinline(eltype(widenconst(argtypes[2]))) && Base.isbitstype(eltype(widenconst(argtypes[2])))
 
-            arginfo2 = ArgInfo(
-                fargs isa Nothing ? nothing :
-                    [:(Enzyme.Compiler.Interpreter.myunsafe_copyto!), fargs[2:end]...],
-                [Core.Const(Enzyme.Compiler.Interpreter.myunsafe_copyto!), argtypes[2:end]...],
-            )
-            return invoke_abstract_call_known(interp, Enzyme.Compiler.Interpreter.myunsafe_copyto!, arginfo2, si, vtypes, sv, max_methods)
+            return infer_replacement(interp, Enzyme.Compiler.Interpreter.myunsafe_copyto!, arginfo, si, vtypes, sv, max_methods)
         end
     end
     if interp.broadcast_rewrite && f === Base.materialize && length(argtypes) == 2
@@ -2168,20 +2183,13 @@ function enzyme_abstract_call_known(
             if VERSION < v"1.12"
                 if ElType !== Union{} && Base.isconcretetype(ElType)
                     fn2 = Enzyme.Compiler.Interpreter.OverrideBCMaterialize{ElType}()
-                    arginfo2 = ArgInfo(
-                        fargs isa Nothing ? nothing : [:(fn2), fargs[2:end]...],
-                        [Core.Const(fn2), argtypes[2:end]...],
-                    )
-
-                    return invoke_abstract_call_known(interp, fn2, arginfo2, si, vtypes, sv, max_methods)
+                    return infer_replacement(interp, fn2, arginfo, si, vtypes, sv, max_methods)
                 end
             else
                 ret = Core.Compiler.Future{Core.Compiler.CallMeta}()
                 bcr = broadcast_rewriter(
                     ret,
                     ElType,
-                    fargs,
-                    argtypes,
                     si,
                     vtypes,
                     max_methods,
