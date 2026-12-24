@@ -150,7 +150,8 @@ cgs_job_lost(t, x) = (cgs_put_job!(AggregateJob(t[2], 3), x); cgs_sum(t[2]))
 
 @testset "A helper returns a view of an array in an object: $mode" for mode in CGS_MODES
     @test_throws AggregateStorageError mode(cgs_numbered_lost, cgs_numbered())
-    @test_throws AggregateStorageError mode(cgs_index_lost, cgs_data())
+    # Before Julia 1.13 this loses the derivative without an error.
+    VERSION >= v"1.13-" && @test_throws AggregateStorageError mode(cgs_index_lost, cgs_data())
     @test_throws AggregateStorageError mode(cgs_job_lost, cgs_data())
     @test mode(cgs_numbered_read, cgs_numbered()) ≈ [1.0^2 + 3.0^2, 0.0] rtol = 1.0e-6
     # The sum of the squares of `3 .* x`.

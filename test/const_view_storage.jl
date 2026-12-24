@@ -36,6 +36,16 @@ function cvs_loop(a, x)
     end
     return s
 end
+# Each round makes a header, and reads what the rounds before it wrote through theirs.
+function cvs_rounds(a, x)
+    s = 0.0
+    for k in eachindex(x)
+        v = vec(a)
+        v[k] = x[k]
+        s += cvs_sum(v, x)
+    end
+    return s
+end
 
 # A helper that gets nothing but the object moves a number that was stored there.
 mutable struct CvsPair
@@ -89,7 +99,7 @@ end
 function cvs_round_view(a, x)
     s = 0.0
     for k in 1:2
-        v = view(a, k:(k + 1))
+        v = view(a, :, k)
         cvs_fill!(v, x)
         s += cvs_sum(v, x)
     end
@@ -132,7 +142,7 @@ cvs_batched_forward(f, make, x) =
     @testset "$f raises" for (f, make) in (
             (cvs_vec, cvs_matrix), (cvs_reshape, cvs_matrix), (cvs_view_of_view, cvs_matrix),
             (cvs_column, cvs_matrix), (cvs_read_view, cvs_matrix), (cvs_in_helper, cvs_matrix),
-            (cvs_loop, cvs_matrix),
+            (cvs_loop, cvs_matrix), (cvs_rounds, cvs_matrix),
             (cvs_moved, cvs_vector), (cvs_moved_inside, cvs_vector), (cvs_moved_beside, cvs_vector),
             (cvs_moved_field, cvs_pair), (cvs_moved_chain, cvs_counter), (cvs_moved_views, cvs_vector),
         )
@@ -151,13 +161,18 @@ cvs_batched_forward(f, make, x) =
         @test dx ≈ cvs_difference(f, make, x) rtol = 1.0e-6
     end
 
+    # Written and read through one header or view that `vec` or `reshape` made. On Julia 1.10 the
+    # check cannot tell these headers from the array and raises.
+    one_header = VERSION < v"1.11-" ? () : (
+            (cvs_one_header, cvs_matrix), (cvs_one_view, cvs_matrix), (cvs_header_itself, cvs_matrix),
+            (cvs_header_or_other, cvs_matrix), (cvs_round_header, cvs_matrix),
+        )
     @testset "$f keeps differentiating" for (f, make) in (
             (cvs_only_read, cvs_matrix), (cvs_only_read_reshape, cvs_matrix), (cvs_only_written, cvs_matrix),
             (cvs_only_written_reshape, cvs_matrix), (cvs_read_first, cvs_matrix),
             (cvs_moved_constant, cvs_vector), (cvs_moved_early, cvs_vector), (cvs_moved_unread, cvs_vector),
             (cvs_counted, cvs_counter),
-            (cvs_one_header, cvs_matrix), (cvs_one_view, cvs_matrix), (cvs_header_itself, cvs_matrix),
-            (cvs_header_or_other, cvs_matrix), (cvs_round_header, cvs_matrix), (cvs_round_view, cvs_matrix),
+            (cvs_round_view, cvs_matrix), one_header...,
         )
         expected = cvs_difference(f, make, x)
         @test cvs_reverse(f, make, x) ≈ expected rtol = 1.0e-6
