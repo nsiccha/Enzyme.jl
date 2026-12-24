@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse gets the right gradient where a function that is not inlined and takes a `Ptr`, such as
+  `BLAS.axpy!`, overwrites an array that an earlier call read, as in
+  `s = dot(y, x); BLAS.axpy!(2.0, x, y); s + dot(y, x)`. Before Julia 1.12 a `Ptr` is an integer,
+  and libEnzyme took a call that gets only integers not to change any array. It kept no copy, and
+  the reverse of the first call used the new values, without an error. Julia 1.12 was not
+  affected. Check for `integer_address_overwrites` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.12, Enzyme no longer stops with `ArgumentError: Cannot index into non-aggregate type
   VectorType(<2 x double>)` where a struct holds a tuple of `Core.VecElement`, which Julia stores as
   one vector, next to an array or another reference. That happened in the forward half of
@@ -29,10 +35,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - On Julia 1.10, a function that calls `dot` on an array, changes the array and calls `dot` on it
   again gets the right value and derivative, as in
   `s = dot(x, x); x .= 2 .* x; s + dot(x, x)`. LLVM took the two calls to be the same and kept only
-  the first, in Reverse and Forward, without an error. Julia 1.12 was not affected. One case is
-  still wrong on Julia 1.10, in Reverse: when a function that is not inlined and takes a `Ptr`, such
-  as `BLAS.axpy!`, changes the array between the two calls. Check for `blas_call_pointers` with
-  `Enzyme.has_dogfood_repair`.
+  the first, in Reverse and Forward, without an error. Julia 1.12 was not affected. Check for
+  `blas_call_pointers` with `Enzyme.has_dogfood_repair`.
 - The first call of a large Reverse gradient spends less time turning stack slots into
   SSA values. For a slot that several blocks store to, LLVM 15, 18 and 20 walk every block
   that one of those blocks dominates, so the time grew with the number of slots times the
