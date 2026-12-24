@@ -25,6 +25,50 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `s = dot(x, x); x .= 2 .* x; s + dot(x, x)`. LLVM took the two calls to be the same and kept only
   the first, in Reverse and Forward, without an error. Julia 1.12 was not affected. Check for
   `blas_call_pointers` with `Enzyme.has_dogfood_repair`.
+- The first call of a large Reverse gradient spends less time turning stack slots into
+  SSA values. For a slot that several blocks store to, LLVM 15, 18 and 20 walk every block
+  that one of those blocks dominates, so the time grew with the number of slots times the
+  number of blocks, however few blocks use each slot. libEnzyme now promotes such slots
+  itself, with LLVM's `SSAUpdater`, at a cost per slot of the blocks in which the slot is
+  live. Enzyme asks for that in Reverse functions with at least 2,048 floating-point slots,
+  after it has moved the initial zeros of the adjoints. A function of 4,000 loops with one
+  slot each took LLVM 15 5.1 s to promote and takes 0.25 s. The promoted code is the same up
+  to the order of the PHI nodes in a block.
+  Check for `stack_slot_promotion` with `Enzyme.has_dogfood_repair`.
+- libEnzyme creates the Reverse derivative of a function over a wide tuple or struct
+  faster, and creates the same derivative. Three things changed. A field read reuses the
+  shadow its tuple or struct already has; before, each read first rebuilt the type
+  description of the whole value, so reading every field of a tuple of n arrays took time in
+  proportion to n squared. The values Reverse saves for its second pass are chosen by a
+  maximum-flow search on numbered values; the former search walked the whole graph once for
+  each saved value. And three scans that ran once per call, per load or per erased
+  instruction now run once per block or not at all. The first gradient of straight-line code
+  over a tuple of 900 buffers took 136 s and takes 68 s with these changes alone. With the
+  other changes listed here it takes 30 s, and the gradient is bit for bit the same.
+  Check for `aggregate_field_shadow_reuse`, `cache_cut_flow` and `cache_analysis_scans`
+  with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, the first derivative of a session no longer compiles most of Enzyme's own
+  compiler again after DataStructures (which Distributions loads) or CategoricalArrays was
+  loaded, before or after Enzyme. Those packages add methods to `merge`, `isequal`, `similar`,
+  `iterate` and `==`, and Julia then discarded the compiler's native code wherever it made
+  such a call with an argument of unknown type. With the public packages of a large model
+  loaded first, the first Reverse gradient of a three-argument function took 17.1 CPU s
+  and takes 3.6. Enzyme alone takes 2.1. Warm calls are unchanged.
+  The repair covers the methods of these two packages. Another package that adds generic
+  methods can still discard part of the compiler on Julia 1.10.
+  Julia 1.12 and 1.13 infer other calls, and there these two packages still discard part of
+  the compiler: a package with methods of their shapes, loaded after Enzyme, takes native code
+  from 392 of 996 compiler functions on Julia 1.12 and from 29 of 1,029 on Julia 1.13. On
+  Julia 1.10 it takes none from 991.
+  Check for `compiler_code_kept` with `Enzyme.has_dogfood_repair`.
+- Reverse derivatives with many caches are smaller. Where a derivative keeps Julia objects,
+  such as an array per iteration, in a cache whose size is known only at run time, it now calls
+  one function to fill the cache and one to look up its type. Before, it held a copy of both for
+  each cache. The derivative of a function with 40 loops that each keep an array per iteration
+  has 28% fewer LLVM instructions. A warm gradient of it executes as many instructions as before,
+  to within 0.15%, when each loop runs 20 times or more, and 0.7% to 2.5% more when each runs
+  fewer than ten times: where a cache grows, the derivative now calls the function that fills it.
+  Check for `shared_cache_helpers` with `Enzyme.has_dogfood_repair`.
 - A package image keeps the derivatives of a large function again. Compiling one can grow the
   heap of the process that writes the image past 4 GiB. From there on, ordinary code and data
   looked like an address in that heap, such as a stored `1` or the constant vector
@@ -402,12 +446,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   warm gradient of such a function runs about 2% more instructions.
   Check for `distant_value_slots` with `Enzyme.has_dogfood_repair`.
 
-- When compiling a large Reverse gradient with many separate loops, LLVM can
-  spend much of the first call walking the whole function once for each scalar
-  adjoint. Enzyme now moves the initial zero for each private scalar adjoint
-  closer to its uses when it can do so outside loops. This applies only to
-  derivatives with at least 4,096 basic blocks and 2,048 eligible slots.
-  Check for `adjoint_slots` with `Enzyme.has_dogfood_repair`.
+- When compiling a large Reverse gradient, LLVM can spend much of the first call
+  walking the whole function once for each scalar adjoint. Enzyme now moves the
+  initial zero for each private scalar adjoint closer to its uses. Outside loops
+  it moves the zero to a place that runs once before the first use. For an
+  adjoint that a single block reads and writes, and sets back to zero at the end,
+  it moves the zero to the top of that block, also inside a loop. Before that it
+  merges each chain of blocks that only follow one another, as the reverse pass
+  of bounds-checked code is, so that an adjoint written in one of them and read
+  in the next counts as used by one block. This applies to derivatives with at
+  least 2,048 such adjoints, however few basic blocks they have: one long block
+  with 8,000 adjoints took 4.2 s to promote and takes 0.4 s.
+  Check for `adjoint_slots` with `Enzyme.has_dogfood_repair`; `adjoint_block_chains`
+  says that the loop-block step, the merging of chains and the threshold without
+  a block count are present.
 
 - A derivative now takes an inline argument of 128 bytes or more by pointer to a copy on
   the caller's stack. `autodiff(Reverse, Const(c), Active, Active(x))` used to pass an

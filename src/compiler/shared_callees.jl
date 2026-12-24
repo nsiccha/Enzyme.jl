@@ -1233,7 +1233,7 @@ function compile_unshared(@nospecialize(job::CompilerJob))
     previous = get(storage, SHARE_CALLEES_KEY, true)
     storage[SHARE_CALLEES_KEY] = false
     try
-        return GPUCompiler.compile_unhooked(:llvm, job)
+        return Base.inferencebarrier(GPUCompiler.compile_unhooked)(:llvm, job)::Tuple{LLVM.Module, Any}
     finally
         storage[SHARE_CALLEES_KEY] = previous
     end

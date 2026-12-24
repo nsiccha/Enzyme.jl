@@ -925,6 +925,8 @@ member taken out of one (`extractvalue`); the value of each call of a function t
 (`tape_callers`), also through memory of the caller (`frame_loads`), and the argument of a
 function of the module that a call gives it. Only the
 cache itself, not a pointer into it, may be held in an aggregate, returned or passed (`whole`).
+The function that fills a cache (`zero_fill_function!`) is not followed: where a cache grows it
+takes a pointer into the new one, the start of the part to fill, and `check` knows the call.
 A value loaded from another cache that holds it is not followed: the derivative only reads its
 caches. Without `across`, what another function does with the cache is taken to be fine. With
 `path`, the cache is that member of `tape`.
@@ -969,7 +971,7 @@ function tape_uses(check, tape::LLVM.Value; across::Bool = true, path::Vector{Cu
                 for call in callers
                     push!(todo, (call, path, whole))
                 end
-            elseif user isa LLVM.CallInst && defined_callee(user) !== nothing
+            elseif user isa LLVM.CallInst && defined_callee(user) !== nothing && !only_writes_tape(user, val)
                 whole || return false
                 across || continue
                 params = collect(LLVM.parameters(defined_callee(user)))

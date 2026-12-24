@@ -1,0 +1,3 @@
+summary = "In large Reverse derivatives libEnzyme turns the stack slots that several blocks store to and several blocks use into SSA values itself, at a cost per slot of the blocks in which the slot is live, where LLVM walks every block that a storing block dominates"
+libenzyme_build = "4970ee37fedfc67d0204db94e28bd0b504209868"
+tests = ["test/stack_slot_promotion.jl"]
