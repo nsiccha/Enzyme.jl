@@ -747,7 +747,8 @@ function leads_to_active(
                 # Until the walk is done, an object that leads back to itself counts as filled.
                 origins.filled[root] = true
                 use = storage_use(LLVM.Value[root], root.parent.parent, nothing, origin_summaries(summaries, origins))
-                origins.filled[root] = !isempty(use.stores)
+                # Code that the walk does not see may write through a lost pointer.
+                origins.filled[root] = !isempty(use.stores) || !isempty(use.lost)
             end
             origins.filled[root] && return true
         else
@@ -1178,13 +1179,13 @@ function storage_use(
             # may hold active data, which counts for where numbers come from (`filled_from_active`).
             if summaries.origins === nothing
                 isa(memory_root(store.operands[1], paths)[1], LLVM.Argument) || continue
+                # Nor does it count to put that into an object the function makes, such as a view: the
+                # derivative of this function checks that, with activity.
+                into, _ = constant_field_pointer(store.operands[2])
+                (is_fresh_object(into) || is_stack_slot(into)) && continue
             else
                 leads_to_active(store.operands[1], paths, summaries, summaries.origins) || continue
             end
-            # Nor does it count to put that into an object the function makes, such as a view: the
-            # derivative of this function checks that, with activity.
-            into, _ = constant_field_pointer(store.operands[2])
-            (is_fresh_object(into) || is_stack_slot(into)) && continue
         end
         # What is read through the new pointer is not the object's, but its derivative is as lost.
         record_access!(use.stores, at.deep ? at : StoragePath(at, vcat(at.fields, at.offset), ANY_OFFSET, true), store)
@@ -3331,6 +3332,12 @@ function call_storage_use!(
             return nothing
         end
         summaries.met_header[] = true
+    end
+    if summaries.origins !== nothing && !direct && public_runtime_name(nm) in REFERENCE_COPIES &&
+            (cur == user.arguments[1] || cur == user.arguments[2]) &&
+            may_be_active(gutils, user.arguments[3], summaries)
+        # References to arrays that may hold active data go into the object.
+        record_access!(use.stores, whole_block(path), user)
     end
     runtime_copy_use!(
         use, slots, paths, todo, user, cur, path, public_runtime_name(nm), user.parent.parent, summaries, summary,

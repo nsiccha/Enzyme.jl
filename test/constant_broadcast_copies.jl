@@ -286,6 +286,24 @@ function cbc_column_shifted!(out, W, a)
     copyto!(c, 2, a, 2, length(a) - 1)
     return cbc_column_through!(c, out, W, a)
 end
+# Helpers that put active data into an array they return beside something else: a copy, through an
+# address, and as references to arrays.
+@noinline cbc_handed(a) = (copy(a), 1)
+cbc_column_handed!(out, W, a) = cbc_column_through!(cbc_handed(a)[1], out, W, a)
+@noinline function cbc_fill_address!(p, a)
+    for i in eachindex(a)
+        unsafe_store!(p, 2 * a[i], i)
+    end
+    return nothing
+end
+@noinline function cbc_addressed(a)
+    c = similar(a)
+    GC.@preserve c cbc_fill_address!(pointer(c), a)
+    return c, 1
+end
+cbc_column_addressed!(out, W, a) = cbc_column_through!(cbc_addressed(a)[1], out, W, a)
+@noinline cbc_boxed(xs) = (copyto!(similar(xs), xs), 1)
+cbc_column_boxed!(out, W, a) = (W[1] = cbc_boxed([a])[1][1][1]; out .= W .* a[1]; nothing)
 @noinline cbc_pair(a) = (2 .* a, 3 .* a)
 cbc_column_paired!(out, W, a) = cbc_column_through!(cbc_pair(a)[1], out, W, a)
 # The number is active, and a function that only reads the array gets it first.
@@ -301,7 +319,7 @@ end
 const CBC_COLUMN_SCRATCH = (
     cbc_column_plain!, cbc_column_reshaped!, cbc_column_looped!, cbc_column_copied!, cbc_column_held!,
     cbc_column_computed!, cbc_column_viewed!, cbc_column_chosen!, cbc_column_ruled!, cbc_column_paired!,
-    cbc_column_checked!, cbc_column_shifted!,
+    cbc_column_checked!, cbc_column_shifted!, cbc_column_handed!, cbc_column_addressed!, cbc_column_boxed!,
 )
 # The caller, or the next call with the same tuple, reads what a call wrote through `vec`.
 cbc_after(f!::F, x, W, a, out) where {F} = (cbc_fill!(a, x); cbc_unpack!(f!, (out, W, a)); sum(abs2, W))
@@ -343,14 +361,7 @@ function cbc_column_counted!(out, W, a)
 end
 cbc_column_own!(out, W, a) = (view(W, :, 1) .= 2 .* view(W, :, 1); out .= W .* a[1]; nothing)
 @noinline cbc_buffers(a) = (zero(a), fill(2.0, length(a)))
-function cbc_column_buffered!(out, W, a)
-    c = cbc_buffers(a)[2]
-    for i in eachindex(c)
-        W[i] = c[i]
-    end
-    out .= W .* a[1]
-    return nothing
-end
+cbc_column_buffered!(out, W, a) = cbc_column_through!(cbc_buffers(a)[2], out, W, a)
 @noinline cbc_side(x) = x > 0 ? 1.0 : -1.0
 cbc_column_sided!(out, W, a) = (W[1] = cbc_side(a[1]); out .= W .* a[1]; nothing)
 struct CBCPhase
