@@ -53,10 +53,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   SSA values. For a slot that several blocks store to, LLVM 15, 18 and 20 walk every block
   that one of those blocks dominates, so the time grew with the number of slots times the
   number of blocks, however few blocks use each slot. libEnzyme now promotes such slots
-  itself, at a cost per slot of the places that use it. Enzyme asks for that in Reverse functions with at least 2,048 floating-point slots,
-  after it has moved the initial zeros of the adjoints. A function of 4,000 loops with one
-  slot each took LLVM 15 5.1 s to promote and takes 0.25 s. The promoted code is the same up
-  to the order of the PHI nodes in a block.
+  itself, at a cost per slot of the places that use it. Enzyme asks for that in Reverse
+  functions with at least 2,048 floating-point slots, after it has moved the initial zeros of
+  the adjoints. A function of 4,000 loops with one slot each took LLVM 15 5.1 s to promote and
+  takes 0.25 s. The promoted code is the same up to the order of the PHI nodes in a block.
   Check for `stack_slot_promotion` with `Enzyme.has_dogfood_repair`.
 - libEnzyme creates the Reverse derivative of a function over a wide tuple or struct
   faster, and creates the same derivative. Three things changed. A field read reuses the
