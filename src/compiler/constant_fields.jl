@@ -1644,8 +1644,8 @@ end
 # instead, where the two are equal, with new instructions before `at`. Returns whether it did.
 #
 # Only where one of the two is constant data: if both are, the side is constant data either way. And
-# not where the other one is read from a global: that can be the constant array itself, and
-# `autodiff` compares only its arguments.
+# not where the other one can be read from a global (`read_from_global`): that can be the constant
+# array itself, and `autodiff` compares only its arguments.
 function take_equal_pointer!(
         builder::LLVM.IRBuilder, sides::EqualSides, merge::LLVM.Instruction, positions::Vector{Int},
         @nospecialize(v::LLVM.Value), @nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value),
@@ -1666,9 +1666,14 @@ end
 function read_from_global(cf::ConstantFields, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
     while true
         val = constant_data_source(val)
-        isa(val, LLVM.LoadInst) || isa(val, LLVM.ExtractValueInst) ||
-            called_function_name(val) == "julia.pointer_from_objref" || break
-        val = val.operands[1]
+        if isa(val, LLVM.LoadInst) || isa(val, LLVM.ExtractValueInst) ||
+                called_function_name(val) == "julia.pointer_from_objref"
+            val = val.operands[1]
+        elseif called_function_name(val) in ARRAY_RESHAPES
+            val = val.operands[2]
+        else
+            break
+        end
     end
     (val in seen || isa(val, LLVM.PointerNull) || isa(val, LLVM.UndefValue) || isa(val, LLVM.PoisonValue)) && return false
     isa(val, LLVM.Constant) && return holds_pointer(val.value_type)
@@ -1693,6 +1698,12 @@ function read_from_global(cf::ConstantFields, @nospecialize(val::LLVM.Value), se
         (nm in FRESH_STORAGE_ALLOCATORS || nm in GC_OBJECT_ALLOCATORS || haskey(cf.copies, val)) && return false
         f = val.called_operand
         (isa(f, LLVM.Function) && !isempty(f.blocks)) || return true
+        if !constant_field_callee(cf, f)
+            # The function can return a parameter, which leads no further there.
+            for arg in val.arguments
+                holds_pointer(arg.value_type) && read_from_global(cf, arg, seen) && return true
+            end
+        end
         for bb in f.blocks
             ret = bb.terminator
             isa(ret, LLVM.RetInst) && !isempty(ret.operands) &&

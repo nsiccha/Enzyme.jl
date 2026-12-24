@@ -15,8 +15,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   between the two itself, such as `dest = out === W ? W : out`, could also stop with
   `EnzymeRuntimeActivityError`, on Julia 1.12 too. This holds for `autodiff` where the `Const`
   arguments share no memory with the others; other calls can still do either. On Julia 1.12 a function
-  that writes to `out` only where `W === out` holds can still stop with that error. Check for
-  `constant_equal_pointers` with `Enzyme.has_dogfood_repair`.
+  that writes to `out` only where `W === out` holds can still stop with that error. A function
+  that is given one empty array as both the `Const` and the differentiated argument, and then makes
+  it longer and stores differentiated values in it, can now give a zero derivative instead of the
+  error. Check for `constant_equal_pointers` with `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
   field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.

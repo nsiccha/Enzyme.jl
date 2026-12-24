@@ -749,6 +749,10 @@ end
     @g = global double* null
     declare double* @unknown()
     declare double* @ijl_alloc_array_1d()
+    declare double* @ijl_reshape_array(double*, double*, double*)
+    define double* @visible(double* %p) {
+      ret double* %p
+    }
     define internal double* @from_global() {
       %p = load double*, double** @g
       ret double* %p
@@ -762,6 +766,7 @@ end
     }
     define double @f(double* %x, double* %w) {
     top:
+      %z = load double*, double** @g
       %a = call double* CALLEE
       %same = icmp eq double* %a, %w
       br i1 %same, label %equal, label %other
@@ -776,11 +781,12 @@ end
     }
     """
     # A global can hold the constant array, which `autodiff` does not see.
-    for callee in ("@from_global()", "@unknown()")
+    reshaped(array) = "@ijl_reshape_array(double* null, double* $array, double* null)"
+    for callee in ("@from_global()", "@unknown()", "@visible(double* %z)", reshaped("%z"))
         after, relied, _ = cep_rewrite(replace(ir, "CALLEE" => callee), 2, true)
         @test occursin("phi ptr [ %w, %equal ], [ %a, %other ]", after) && !relied
     end
-    for callee in ("@made()", "@ijl_alloc_array_1d()", "@given(double* %x)")
+    for callee in ("@made()", "@ijl_alloc_array_1d()", "@given(double* %x)", "@visible(double* %x)", reshaped("%x"))
         after, relied, _ = cep_rewrite(replace(ir, "CALLEE" => callee), 2, true)
         @test occursin("phi ptr [ %a, %equal ], [ %a, %other ]", after) && relied
     end
