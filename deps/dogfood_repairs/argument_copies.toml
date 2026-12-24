@@ -1,0 +1,2 @@
+summary = "Reverse allocates nothing for a non-inlined vararg method that passes a view among its operands to a call, such as copy(args[1]) on a branch, instead of 128 bytes per call"
+tests = ["test/argument_copies.jl"]
