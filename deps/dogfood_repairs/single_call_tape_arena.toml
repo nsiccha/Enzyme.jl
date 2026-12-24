@@ -1,0 +1,3 @@
+summary = "Lend the combined Reverse tape arena to calls outside a loop, so that a function called once passes it on to the calls in its own loops"
+libenzyme_build = "111de7239cdd9dda0de6c2831fa802520ec9f8f2"
+tests = ["test/tape_arena.jl"]
