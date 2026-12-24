@@ -167,11 +167,14 @@ first is kept: of two stores a check may be about the second (`all_accesses`).
 struct StorageAccesses <: AbstractVector{Tuple{StoragePath, LLVM.Instruction}}
     found::Vector{Tuple{StoragePath, LLVM.Instruction}}
     repeats::Vector{Tuple{StoragePath, LLVM.Instruction}}
+    known_repeats::Set{Tuple{StoragePath, LLVM.Instruction}}
     per_block::Bool
     latest::Bool
 end
-StorageAccesses(per_block::Bool, latest::Bool) =
-    StorageAccesses(Tuple{StoragePath, LLVM.Instruction}[], Tuple{StoragePath, LLVM.Instruction}[], per_block, latest)
+StorageAccesses(per_block::Bool, latest::Bool) = StorageAccesses(
+    Tuple{StoragePath, LLVM.Instruction}[], Tuple{StoragePath, LLVM.Instruction}[],
+    Set{Tuple{StoragePath, LLVM.Instruction}}(), per_block, latest,
+)
 Base.size(accesses::StorageAccesses) = size(accesses.found)
 Base.getindex(accesses::StorageAccesses, i::Int) = accesses.found[i]
 all_accesses(accesses::StorageAccesses)::Vector{Tuple{StoragePath, LLVM.Instruction}} =
@@ -216,7 +219,7 @@ struct StorageUse
     lost::StorageAccesses
     misused::Vector{Tuple{LLVM.Instruction, LLVM.Instruction}}
     writers::Vector{Tuple{LLVM.Instruction, Int, Bool}}
-    late::Vector{Tuple{LLVM.Instruction, Bool}}
+    late::Dict{LLVM.Instruction, Bool}
     handed::Vector{Tuple{LLVM.CallInst, Vector{Int}, StoragePath}}
     handed_reads::Dict{LLVM.CallInst, Vector{StoragePath}}
 end
@@ -225,7 +228,7 @@ StorageUse(direct::Bool = false) = StorageUse(
     StorageAccesses(direct, false), StorageAccesses(direct, true), StorageAccesses(direct, true),
     nothing, Tuple{Int, Int, StoragePath, LLVM.Instruction}[], Tuple{Int, StoragePath}[],
     StorageAccesses(false, false), Tuple{LLVM.Instruction, LLVM.Instruction}[],
-    Tuple{LLVM.Instruction, Int, Bool}[], Tuple{LLVM.Instruction, Bool}[],
+    Tuple{LLVM.Instruction, Int, Bool}[], Dict{LLVM.Instruction, Bool}(),
     Tuple{LLVM.CallInst, Vector{Int}, StoragePath}[], Dict{LLVM.CallInst, Vector{StoragePath}}(),
 )
 
@@ -384,10 +387,10 @@ function record_access!(accesses::StorageAccesses, path::StoragePath, inst::LLVM
             inst = other
         end
         (accesses.latest || path.copy != 0) && return nothing
-        for (again, repeated) in accesses.repeats
-            repeated == inst && same_path(again, path) && return nothing
+        if !((path, inst) in accesses.known_repeats)
+            push!(accesses.known_repeats, (path, inst))
+            push!(accesses.repeats, (path, inst))
         end
-        push!(accesses.repeats, (path, inst))
         return nothing
     end
     push!(found, (path, inst))
@@ -930,12 +933,7 @@ function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummar
 end
 
 function add_late!(use::StorageUse, store::LLVM.Instruction, outside::Bool)::Nothing
-    for (i, (known, was_outside)) in enumerate(use.late)
-        known == store || continue
-        use.late[i] = (store, outside || was_outside)
-        return nothing
-    end
-    push!(use.late, (store, outside))
+    use.late[store] = outside || get(use.late, store, false)
     return nothing
 end
 
@@ -948,6 +946,7 @@ function add_writers!(
         use::StorageUse, paths::Dict{LLVM.Value, StoragePath},
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
     )::Nothing
+    known = Set{Tuple{LLVM.Instruction, Int, Bool}}(use.writers)
     for (written, store) in all_accesses(use.stores)
         written.copy == 0 || continue
         in_body = isa(store, LLVM.CallInst) && differentiates_body(store.called_operand)
@@ -958,27 +957,32 @@ function add_writers!(
             if in_body && path === nothing && writes_through(store, i, op, slots, summaries) &&
                     in_own_memory(op, paths, slots, summaries, Set{LLVM.Value}())
                 # An array header or a view made here. In the callee it is no argument to check.
-                writer = (store, 0, false)
-                writer in use.writers || push!(use.writers, writer)
+                add_writer!(use, known, (store, 0, false))
             end
             (path !== nothing && path.copy == 0) || continue
             certain = only_in_object(op, paths, slots, summaries, Set{LLVM.Value}())
             if in_body && certain && (from_body(op) || summaries.rules == RULE_RESULTS && from_rule(op))
                 # libEnzyme may not take what a call returns for constant in the callee, where
                 # the argument it comes from is out of sight.
-                writer = (store, 0, false)
-                writer in use.writers || push!(use.writers, writer)
+                add_writer!(use, known, (store, 0, false))
             elseif in_body
-                writer = (store, i, in_root(path))
-                certain && i <= length(store.called_operand.parameters) && !(writer in use.writers) &&
-                    push!(use.writers, writer)
+                certain && i <= length(store.called_operand.parameters) &&
+                    add_writer!(use, known, (store, i, in_root(path)))
             elseif !certain
                 break
             end
         end
-        writer = (store, 0, in_root(written))
-        (certain && !in_body && !(writer in use.writers)) && push!(use.writers, writer)
+        certain && !in_body && add_writer!(use, known, (store, 0, in_root(written)))
     end
+    return nothing
+end
+
+function add_writer!(
+        use::StorageUse, known::Set{Tuple{LLVM.Instruction, Int, Bool}}, writer::Tuple{LLVM.Instruction, Int, Bool},
+    )::Nothing
+    writer in known && return nothing
+    push!(known, writer)
+    push!(use.writers, writer)
     return nothing
 end
 
@@ -2151,7 +2155,7 @@ only_results(use::StorageUse)::StorageUse = StorageUse(
     StorageAccesses(false, false), StorageAccesses(false, true), StorageAccesses(false, true),
     use.returned, use.outputs, use.returned_held, StorageAccesses(false, false),
     Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, Int, Bool}[],
-    Tuple{LLVM.Instruction, Bool}[], Tuple{LLVM.CallInst, Vector{Int}, StoragePath}[],
+    Dict{LLVM.Instruction, Bool}(), Tuple{LLVM.CallInst, Vector{Int}, StoragePath}[],
     Dict{LLVM.CallInst, Vector{StoragePath}}(),
 )
 
@@ -3278,7 +3282,7 @@ function mark_constant_storage!(
     with_results = StorageSummaries(true; copies_only = true, rules = RULE_RESULTS)
     # Each argument to check, and whether only for what goes through a copy.
     marked = Dict{LLVM.Argument, Bool}()
-    late = LateStores(Tuple{LLVM.Instruction, LLVM.Argument, Bool}[], Set{LLVM.CallInst}())
+    late = LateStores()
     seen = Set{Tuple{LLVM.Argument, Bool, Bool}}()
     seen_past = Set{Tuple{LLVM.Argument, Bool, Bool}}()
     seen_results = Set{Tuple{LLVM.Argument, Bool, Bool}}()
@@ -3366,7 +3370,19 @@ only_inaccessible_memory()::LLVM.Attribute = LLVM.version().major <= 15 ?
 # such stores in another function.
 struct LateStores
     stores::Vector{Tuple{LLVM.Instruction, LLVM.Argument, Bool}}
+    known::Set{Tuple{LLVM.Instruction, LLVM.Argument, Bool}}
     calls::Set{LLVM.CallInst}
+end
+LateStores() = LateStores(
+    Tuple{LLVM.Instruction, LLVM.Argument, Bool}[], Set{Tuple{LLVM.Instruction, LLVM.Argument, Bool}}(),
+    Set{LLVM.CallInst}(),
+)
+
+function add_late_store!(late::LateStores, store::LLVM.Instruction, param::LLVM.Argument, held::Bool)::Nothing
+    (store, param, held) in late.known && return nothing
+    push!(late.known, (store, param, held))
+    push!(late.stores, (store, param, held))
+    return nothing
 end
 
 """
@@ -3473,13 +3489,10 @@ function add_late_stores!(
     for (store, position, in_slot) in use.writers
         in_slot = in_slot && held
         in_slot && position == 0 && continue
-        wanted = outside = all_stores
-        for (known, read_outside) in use.late
-            known == store && (wanted = true; outside |= read_outside)
-        end
-        wanted || continue
+        (all_stores || haskey(use.late, store)) || continue
+        outside = all_stores || use.late[store]
         if position == 0
-            (store, param, held) in late.stores || push!(late.stores, (store, param, held))
+            add_late_store!(late, store, param, held)
             continue
         end
         called = store.called_operand::LLVM.Function
@@ -3568,8 +3581,7 @@ function add_seen_stores!(
         store in lost || continue
         in_slot = in_slot && held
         if position == 0
-            entry = (store, param, held)
-            in_slot || entry in late.stores || push!(late.stores, entry)
+            in_slot || add_late_store!(late, store, param, held)
             continue
         end
         called = store.called_operand::LLVM.Function
@@ -3596,20 +3608,21 @@ end
 
 # The store that `mark_constant_storage!` put the call `check` before, or `nothing`.
 function checked_store(check::LLVM.CallInst)::Union{Nothing, LLVM.Instruction}
-    found = false
-    for inst in check.parent.instructions
-        if !found
-            found = inst == check
-        elseif isa(inst, LLVM.StoreInst)
-            return inst
-        elseif isa(inst, LLVM.CallInst)
+    inst = LLVM.next(check)
+    while inst !== nothing
+        isa(inst, LLVM.StoreInst) && return inst
+        if isa(inst, LLVM.CallInst)
             # Another check of the same store, or a note for the debugger.
             name = called_function_name(inst)
             (name == CONSTANT_STORAGE_CHECK || startswith(name, "llvm.dbg.")) || return inst
         end
+        inst = LLVM.next(inst)
     end
     return nothing
 end
+
+# Marks the end of a block of the derivative that raises for a store.
+const RAISES_FOR_STORE = "enzymejl_raises_for_store"
 
 # Raise in the derivative if the argument of `orig`, a call of `CONSTANT_STORAGE_CHECK`,
 # is temporary storage for differentiated values.
@@ -3625,10 +3638,14 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
     end
     held != data && isa(held, LLVM.Argument) && (roots = LLVM.Value[held])
     kind = storage_check_kind(orig)
+    last = nothing
     if kind >= CHECK_STORE
-        # Most stores of a function may store constants, which takes no walk to see.
+        # What stores a constant takes no walk to see, and one error in a block is enough: a block
+        # can have hundreds of such stores.
         checked = checked_store(orig)
         isa(checked, LLVM.StoreInst) && !may_be_active(gutils, checked.operands[1]) && return nothing
+        last = B.insert_block.terminator
+        last !== nothing && haskey(last.metadata, RAISES_FOR_STORE) && return nothing
     end
     rules = kind >= CHECK_STORE ? RULE_RESULTS : RULES_FOLLOWED
     summaries = StorageSummaries(true; copies_only = kind != CHECK_ALL, rules)
@@ -3644,6 +3661,7 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
         isempty(use.misused) && return nothing
         store, read = first(use.misused)
     end
+    last === nothing || (last.metadata[RAISES_FOR_STORE] = LLVM.MDNode(LLVM.Metadata[]))
     message = constant_storage_message(data, store, read, GPUCompiler.backtrace(store))
     mi, world = mixed_activity_method(orig)
     if mi === nothing
