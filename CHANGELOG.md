@@ -11,7 +11,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the length of a broadcast over many arrays when the loop over it is in a function of its own.
   To rebuild the length, the reverse function rebuilt a step of the chain again for every later
   step, and tried a step again for both of its uses. The first gradient of such a loop took 41 s
-  with 30 arrays. The gradient is the same.
+  with 30 arrays and takes 3.4 s, with the same gradient and the same tape.
   Check for `merge_chain_rebuild` with `Enzyme.has_dogfood_repair`.
 - Creating and optimizing a large Reverse derivative takes less time in libEnzyme, with the same
   gradient. The promotion of stack slots, described below, also covers the slots that keep a
