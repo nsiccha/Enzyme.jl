@@ -221,7 +221,9 @@ it (`add_handed!`). `handed_reads` is what these calls read. With `StorageSummar
 are what calls store that get no active operand but the object itself, and `fed_back` tells from
 where to where numbers move that only go back into the same block (`only_fed_back`): a call that
 moves numbers within the object hands them on, too. The last entry of `handed` are the places
-whose numbers moved to where the call stores (`moved_into`).
+whose numbers moved to where the call stores (`moved_into`). `reread` are the places that
+the function or one it calls stores into and reads afterwards, and `called_reread` has them for
+each call: a number that such a call moves there is read before the call returns.
 """
 struct StorageUse
     stores::StorageAccesses
@@ -237,6 +239,8 @@ struct StorageUse
     handed::Vector{Tuple{LLVM.CallInst, Vector{Int}, StoragePath, Vector{StoragePath}}}
     handed_reads::Dict{LLVM.CallInst, Vector{StoragePath}}
     fed_back::Vector{Tuple{StoragePath, StoragePath}}
+    reread::Vector{StoragePath}
+    called_reread::Dict{LLVM.CallInst, Vector{StoragePath}}
 end
 
 StorageUse(direct::Bool = false) = StorageUse(
@@ -246,6 +250,7 @@ StorageUse(direct::Bool = false) = StorageUse(
     Tuple{LLVM.Instruction, Int, Bool}[], Dict{LLVM.Instruction, Bool}(),
     Tuple{LLVM.CallInst, Vector{Int}, StoragePath, Vector{StoragePath}}[],
     Dict{LLVM.CallInst, Vector{StoragePath}}(), Tuple{StoragePath, StoragePath}[],
+    StoragePath[], Dict{LLVM.CallInst, Vector{StoragePath}}(),
 )
 
 # What a walk does with a call of a function with a custom rule (`StorageSummaries`): the same as
@@ -838,7 +843,7 @@ function storage_use(
         # What is read through the new pointer is not the object's, but its derivative is as lost.
         record_access!(use.stores, at.deep ? at : StoragePath(at, vcat(at.fields, at.offset), ANY_OFFSET, true), store)
     end
-    add_handed!(use)
+    add_handed!(use, summaries)
     for val in (summary && summaries.headers && !isempty(slots) ? returned_values(fn) : ())
         base, off = constant_field_pointer(val)
         for (at, path) in get(slots, base, ())
@@ -859,17 +864,18 @@ function storage_use(
             record_access!(use.loads, at, load)
         end
         find_misuse!(use, summary && fn in summaries.recursive, summaries)
+        (summary && !summaries.copies_only) && add_reread!(use, fn in summaries.recursive, summaries)
         summaries.copies_only && add_writers!(use, paths, slots, summaries)
     end
     return StorageUse(
         use.stores, use.reads, use.loads, returned, use.outputs, use.returned_held, use.lost, use.misused,
-        use.writers, use.late, use.handed, use.handed_reads, use.fed_back,
+        use.writers, use.late, use.handed, use.handed_reads, use.fed_back, use.reread, use.called_reread,
     )
 end
 
 # Add the stores in `use.handed` whose call may read what another store left in the same shadow
 # or, for an object without one, in the object.
-function add_handed!(use::StorageUse)::Nothing
+function add_handed!(use::StorageUse, summaries::StorageSummaries)::Nothing
     todo = copy(use.handed)
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     again = true
@@ -879,6 +885,9 @@ function add_handed!(use::StorageUse)::Nothing
             (call, copies, at, moved) = todo[i]
             reads_stored(use, call, copies, moved, after) || continue
             record_access!(use.stores, at, call)
+            for read_at in get(use.called_reread, call, ())
+                isempty(use.misused) && may_miss(summaries, at, read_at) && push!(use.misused, (call, call))
+            end
             deleteat!(todo, i)
             again = true
         end
@@ -904,12 +913,47 @@ function reads_stored(
     return false
 end
 
+# Fill `use.reread`. With `any_order` nothing is known of the order.
+function add_reread!(use::StorageUse, any_order::Bool, summaries::StorageSummaries)::Nothing
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    for (written, store) in use.stores
+        reread_later(use, written, store, any_order, summaries, after) && add_place!(use.reread, written)
+    end
+    for (call, _, at, _) in use.handed
+        reread_later(use, at, call, any_order, summaries, after) && add_place!(use.reread, at)
+    end
+    for places in values(use.called_reread), at in places
+        add_place!(use.reread, at)
+    end
+    return nothing
+end
+
+# Whether what `store` leaves at `written` may be read afterwards, but not by `store` itself.
+function reread_later(
+        use::StorageUse, written::StoragePath, store::LLVM.Instruction, any_order::Bool,
+        summaries::StorageSummaries, after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}},
+    )::Bool
+    for (accesses, at_any_time) in ((use.lost, true), (use.reads, any_order)), (read_at, read) in accesses
+        may_miss(summaries, written, read_at) || continue
+        (at_any_time || may_follow(read, store, after)) && return true
+    end
+    return false
+end
+
+function add_place!(places::Vector{StoragePath}, at::StoragePath)::Nothing
+    in_own_block(at) && return nothing
+    length(places) >= MAX_STORAGE_PLACES && (at = in_same_field(at))
+    at in places || push!(places, at)
+    return nothing
+end
+
 # Forget what an earlier visit of `call` found that it hands on.
 function forget_handed!(use::StorageUse, call::LLVM.CallInst)::Nothing
     for i in reverse(eachindex(use.handed))
         use.handed[i][1] == call && deleteat!(use.handed, i)
     end
     delete!(use.handed_reads, call)
+    delete!(use.called_reread, call)
     return nothing
 end
 
@@ -2345,6 +2389,7 @@ only_results(use::StorageUse)::StorageUse = StorageUse(
     Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, Int, Bool}[],
     Dict{LLVM.Instruction, Bool}(), Tuple{LLVM.CallInst, Vector{Int}, StoragePath, Vector{StoragePath}}[],
     Dict{LLVM.CallInst, Vector{StoragePath}}(), Tuple{StoragePath, StoragePath}[],
+    StoragePath[], Dict{LLVM.CallInst, Vector{StoragePath}}(),
 )
 
 # Whether parameter `i` of `fn` is the second array that Julia passes from 1.12 on, with the
@@ -2500,6 +2545,12 @@ function hand_on!(
         record_move!(use.fed_back, from, to)
     end
     append!(get!(Vector{StoragePath}, use.handed_reads, call), reads)
+    if !isempty(inner.reread)
+        reread = get!(Vector{StoragePath}, use.called_reread, call)
+        for rel in inner.reread
+            add_place!(reread, extend_path(base, path_in_caller(summaries, call, rel, passed)))
+        end
+    end
     if !active
         for (rel, _) in inner.stores
             hand_on!(use, call, extend_path(base, path_in_caller(summaries, call, rel, passed)), moves)

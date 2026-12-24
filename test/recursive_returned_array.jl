@@ -41,6 +41,17 @@ end
 rra_used_after(a, x) = (rra_fill!(a, x); rra_sum(rra_used(a, 2), x))
 rra_moved_after(a, x) = (a[1] = x[1]; rra_moved(a, 2)[2] * x[2])
 
+# Moves a number and reads it before it returns. It returns another array.
+@noinline rra_second(a) = a[2]
+@noinline function rra_moved_read(a, n)
+    n == 0 && return zeros(3)
+    c = rra_moved_read(a, n - 1)
+    a[2] = a[1] + c[1]
+    c[1] += rra_second(a)
+    return c
+end
+rra_moved_inside(a, x) = (a[1] = x[1]; rra_moved_read(a, 2)[1] * x[2])
+
 rra_filled(g) = (a, x) -> (rra_fill!(g(a, 2), x); rra_sum(a, x))
 rra_read(g) = (a, x) -> rra_sum(g(a, 2), x)
 
@@ -92,7 +103,7 @@ rra_const(a, _) = Const(a)
     end
 
     # The function gets nothing differentiated itself: its caller stored the numbers before.
-    @testset "$f" for f in (rra_used_after, rra_moved_after)
+    @testset "$f" for f in (rra_used_after, rra_moved_after, rra_moved_inside)
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_reverse(f, rra_const, x)
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_forward(f, rra_const, x)
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError rra_batched(f, rra_const, x)
