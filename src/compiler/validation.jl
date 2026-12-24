@@ -344,25 +344,34 @@ function calls_through_casts(f::LLVM.Function)::Vector{LLVM.CallInst}
     return calls
 end
 
+# A new call before `call` that calls `called`, a function of type `ft` or a cast of one, with
+# `args`, and is like `call` otherwise. An argument of another type than before loses its attributes.
+function call_with!(
+        B::IRBuilder, call::LLVM.CallInst, ft::LLVM.FunctionType, called::LLVM.Value, args::Vector{LLVM.Value},
+    )::LLVM.CallInst
+    new = call!(B, ft, called, args, collect(call.operand_bundles))
+    append!(new.function_attributes, call.function_attributes)
+    before = call.arguments
+    for i in eachindex(args)
+        args[i].value_type == before[i].value_type || continue
+        append!(new.argument_attributes[i], call.argument_attributes[i])
+    end
+    API.EnzymeCopyMetadata(new, call)
+    new.callconv = call.callconv
+    return new
+end
+
 function pass_allocation_pointers!(B::IRBuilder, call::LLVM.CallInst, f::LLVM.Function, ptr8::LLVM.PointerType, param::Int)::Nothing
     ft = call.called_type
     nft = pointer_allocation_type(ft, ptr8, param)
     nft == ft && return nothing
     position!(B, LLVM.before(call))
     args = collect(LLVM.Value, call.arguments)
-    converted = 0 < param <= length(args) && args[param].value_type isa LLVM.IntegerType
-    if converted
+    if 0 < param <= length(args) && args[param].value_type isa LLVM.IntegerType
         args[param] = inttoptr!(B, args[param], ptr8)
     end
     called = f.function_type == nft ? f : const_pointercast(f, LLVM.PointerType(nft))
-    new = call!(B, nft, called, args, collect(call.operand_bundles))
-    append!(new.function_attributes, call.function_attributes)
-    for i in eachindex(args)
-        converted && i == param && continue
-        append!(new.argument_attributes[i], call.argument_attributes[i])
-    end
-    API.EnzymeCopyMetadata(new, call)
-    new.callconv = call.callconv
+    new = call_with!(B, call, nft, called, args)
     rt = ft.return_type
     if nft.return_type != rt
         replace_uses!(call, ptrtoint!(B, new, rt))
@@ -407,6 +416,53 @@ function pass_allocation_pointers!(mod::LLVM.Module)::Nothing
             if nft != ft
                 replace_uses!(f, const_pointercast(declared, f.value_type))
                 eraseInst(mod, f)
+            end
+        end
+    end
+    return nothing
+end
+
+function pass_declared_pointers!(B::IRBuilder, call::LLVM.CallInst, f::LLVM.Function)::Nothing
+    ft, declared = call.called_type, f.function_type
+    (ft != declared && ft.return_type == declared.return_type) || return nothing
+    (LLVM.isvararg(ft) || LLVM.isvararg(declared)) && return nothing
+    params = collect(LLVM.LLVMType, declared.parameters)
+    args = collect(LLVM.Value, call.arguments)
+    length(args) == length(params) || return nothing
+    for (arg, param) in zip(args, params)
+        arg.value_type == param && continue
+        (arg.value_type isa LLVM.IntegerType && param isa LLVM.PointerType) || return nothing
+    end
+    position!(B, LLVM.before(call))
+    for (i, param) in enumerate(params)
+        args[i].value_type == param || (args[i] = inttoptr!(B, args[i], param))
+    end
+    new = call_with!(B, call, declared, f, args)
+    if !(ft.return_type isa LLVM.VoidType)
+        append!(new.return_attributes, call.return_attributes)
+        replace_uses!(call, new)
+    end
+    erase!(call)
+    return nothing
+end
+
+"""
+    pass_declared_pointers!(mod)
+
+Make every call that passes an integer where the function it calls is declared with a pointer pass
+that pointer.
+
+Before Julia 1.12 a `Ptr` is an integer in a `ccall`. libEnzyme declares a BLAS routine it knows
+with pointers instead (`EnzymeAttributeKnownFunctions`) and says that the routine only accesses
+memory through them. LLVM takes a call that passes integers to access no memory then. It merged
+two calls of `dot` on an array that the function changes in between.
+"""
+function pass_declared_pointers!(mod::LLVM.Module)::Nothing
+    @dispose B = IRBuilder() begin
+        for f in collect(mod.functions)
+            isempty(f.blocks) || continue
+            for call in calls_through_casts(f)
+                pass_declared_pointers!(B, call, f)
             end
         end
     end
