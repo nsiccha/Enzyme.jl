@@ -5850,6 +5850,18 @@ function add_late_stores!(
     return nothing
 end
 
+# Where `ptr` points in the object of `param`, or `nothing` if there is more on the way to it than
+# known offsets and loads.
+function path_from(param::LLVM.Argument, @nospecialize(ptr::LLVM.Value))::Union{Nothing, StoragePath}
+    fields = Int[]
+    base, last_offset = constant_field_pointer(ptr)
+    while isa(base, LLVM.LoadInst)
+        base, offset = constant_field_pointer(base.operands[1])
+        pushfirst!(fields, offset)
+    end
+    return base == param ? StoragePath(fields, last_offset, false) : nothing
+end
+
 # Add the stores in `lost`, which are some of those of `use`: each where it happens, as `add_late_stores!`
 # does. `lost` has whether what is lost is written through a view (`in_view`), and at which places, or none if
 # that is not known. The function is `depth` calls down.
@@ -5873,15 +5885,16 @@ function add_lost_stores!(
         )
         inner === nothing && continue
         push!(late.calls, store)
-        base, offset = constant_field_pointer(store.arguments[position])
-        if base != param || offset != 0 || isempty(places) || depth >= MAX_CALLER_DEPTH
+        given = path_from(param, store.arguments[position])
+        if given === nothing || isempty(places) || depth >= MAX_CALLER_DEPTH
             add_late_stores!(late, seen, called.parameters[position], inner, true, viewed, in_slot, summaries)
             continue
         end
-        # It gets the same pointer, so the places are the same there.
         within = Dict{LLVM.Instruction, Tuple{Bool, Vector{StoragePath}}}()
         for (at, deeper) in all_accesses(inner.stores), place in places
-            same_place(at, place) && (within[deeper] = (viewed, places))
+            same_place(extend_path(given, at), place) || continue
+            _, found = get!(within, deeper, (viewed, StoragePath[]))
+            push!(found, at)
         end
         add_lost_stores!(late, seen, called.parameters[position], inner, within, in_slot, summaries, depth + 1)
     end
