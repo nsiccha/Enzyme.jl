@@ -666,6 +666,7 @@ include("compiler/known_math_inline.jl")
 include("compiler/private_stack_arguments.jl")
 include("compiler/invariant_branch_unswitching.jl")
 include("compiler/simd_loops.jl")
+include("compiler/object_comparisons.jl")
 include("compiler/loop_write_barriers.jl")
 
 const JuliaGlobalNameMap = Dict{String, Any}(
@@ -749,15 +750,16 @@ include("typeutils/lltypes.jl")
 include("compiler/const_args_disjoint.jl")
 using .DisjointCheck:
     ConstReadNode, ConstReadPlan, DISJOINT_CHECK_MAX_VISITS, DISJOINT_WALK_MAX_DEPTH,
-    DisjointTrial, DisjointWalk, FOLLOWED_WALKS, INLINE_READ_MAX_FIELDS, INLINE_READ_MAX_RANGES,
-    PLAIN_DISJOINT_INLINE_PAIRS, READ_PLAN_MAX_DEPTH, READ_PLAN_MAX_NODES,
-    READ_PLAN_MAX_STEPS, READ_PLAN_PTR_SIZE, READ_PLAN_UNKNOWN_OFFSET, WALK_DISJOINT,
-    WALK_SHARED, WALK_TOO_LARGE, clear_disjoint_checks!, const_args_disjoint,
+    DisjointTrial, DisjointWalk, DisjointWalks, FOLLOWED_WALKS, INLINE_READ_MAX_FIELDS,
+    INLINE_READ_MAX_RANGES, PLAIN_DISJOINT_INLINE_PAIRS, READ_PLAN_MAX_DEPTH,
+    READ_PLAN_MAX_NODES, READ_PLAN_MAX_STEPS, READ_PLAN_PTR_SIZE, READ_PLAN_UNKNOWN_OFFSET,
+    WALK_DISJOINT, WALK_SHARED, WALK_TOO_LARGE, WalkQuestion, clear_disjoint_checks!, const_args_disjoint,
     const_args_disjoint_candidate, count_visits!, disjoint_check, disjoint_checks,
     disjoint_derivative_applies, disjoint_walks, first_disjoint_trial!, has_bits_refs,
     holds_memory, inline_planned_disjoint, inline_read_layout, needs_disjoint_check,
     no_disjoint_check!, plain_annotations, record_const_read_plan!, record_disjoint_answer!,
-    reset!, try_disjoint_derivative, walk!, walk_args_disjointness, walk_value!
+    reset!, sort_ranges!, try_disjoint_derivative, walk!, walk_args_disjointness, walk_planned!,
+    walk_value!
 include("compiler/const_read_plan.jl")
 include("analyses/activity.jl")
 
@@ -3899,6 +3901,7 @@ const DumpPostWrap = Ref(false)
 
 include("compiler/narrow_tuple_fields.jl")
 include("compiler/fold_type_tests.jl")
+include("compiler/shared_union_boxes.jl")
 include("compiler/conditioned_selects.jl")
 include("compiler/union_payload_slots.jl")
 include("compiler/constant_fields.jl")
@@ -3909,6 +3912,10 @@ include("compiler/record_merges.jl")
 include("compiler/retained_shadows.jl")
 include("compiler/unwritten_references.jl")
 include("compiler/const_storage.jl")
+include("compiler/global_arrays.jl")
+include("compiler/arrays_behind_objects.jl")
+include("compiler/derived_values.jl")
+include("compiler/overwritten_reads.jl")
 include("compiler/slot_field_types.jl")
 include("compiler/forward_slot_fields.jl")
 include("compiler/memory_lengths.jl")
@@ -3960,6 +3967,8 @@ function enzyme!(
         mark_tracked_tape_pool!(mod, "enzyme_tracked_tape_pool")
     end
     fold_type_tests!(mod, enzyme_ctx)
+    # A variable that holds an array or a number has the layout of both (repair `shared_union_boxes`).
+    separate_union_boxes!(mod)
     simplify_conditioned_selects!(mod)
     # Each member of an unboxed union returned through a payload slot gets its own place in
     # it (repair `split_union_float_returns`).
@@ -4119,6 +4128,7 @@ function enzyme!(
         enzyme_ctx.const_read_plan = plan_const_args(primalf, TT, boxedArgs, enzyme_ctx)
     end
     runtimeActivity || mark_constant_storage!(mod, primalf, args_activity)
+    mark_overwritten_reads!(mod, primalf, args_activity)
 
     # The return of createprimal and gradient has this ABI
     #  It returns a struct containing the following values
@@ -8181,6 +8191,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if params.run_enzyme && primal_target isa GPUCompiler.NativeCompilerTarget
         fold_expnegexp!(mod, mode, custom)
     end
+    params.run_enzyme && record_literal_objects!(enzyme_ctx, mod)
     optimize!(mod, target_machine, enzyme_ctx, target_info)
 
     if process_module
@@ -8749,6 +8760,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             device_module && bake_julia_value_globals!(mod, enzyme_ctx.inserted_values)
         end
     end
+    params.run_enzyme && mark_optimized!(mod)
     # What is still symbolic leaves the compilation with the module.
     value_table = julia_value_table(enzyme_ctx, mod)
     # GPUCompiler 2.x hands every Julia value a derivative compiled on behalf of another job

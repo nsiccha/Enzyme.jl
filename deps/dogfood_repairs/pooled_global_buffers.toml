@@ -1,0 +1,2 @@
+summary = "A function that stores into a buffer from a global container, such as a pool of arrays or a Dict, and then reads it back raises EnzymeRuntimeActivityError instead of returning a gradient without that part"
+tests = ["test/pooled_global_buffers.jl"]
