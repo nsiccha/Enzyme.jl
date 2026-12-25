@@ -1649,8 +1649,11 @@ function reaches_array(name::NamedArray, @nospecialize(op::LLVM.Value))::Bool
     return false
 end
 
+# What tells whether a stored value may carry a derivative (`may_be_active`).
+const ActivitySource = Union{Nothing, GradientUtils, DerivedValues}
+
 function array_accesses(
-        fn::LLVM.Function, name::NamedArray, writes::Bool, gutils::Union{Nothing, GradientUtils},
+        fn::LLVM.Function, name::NamedArray, writes::Bool, activity::ActivitySource,
         walk::ArrayWalk,
     )::Vector{ArrayAccess}
     found = ArrayAccess[]
@@ -1671,7 +1674,7 @@ function array_accesses(
                 val, ptr = inst.operands[1], inst.operands[2]
                 (writes && reaches_elements(name, ptr)) || continue
                 # A constant leaves nothing to lose.
-                may_be_active(gutils, val) || continue
+                may_be_active(activity, val) || continue
                 push!(found, ArrayAccess(inst, ptr, Int(LLVM.abi_size(dl, val.value_type)), false))
             elseif isa(inst, LLVM.CallInst)
                 when = call_accesses(inst, name, writes, walk)
@@ -1807,50 +1810,50 @@ function blocks_for_one_array(fn::LLVM.Function, walk::ArrayWalk)::Set{LLVM.Basi
 end
 
 """
-    late_reads(fn, constant, shadowed, gutils, sizes_fixed)::LateReads
+    late_reads(fn, constant, shadowed, activity, sizes_fixed)::LateReads
 
 The same for what `fn` reads through `constant` and stores through `shadowed`, two arrays of its
 caller. What is not proved for arrays with the same data and sizes may be for one array object.
 """
 function late_reads(
-        fn::LLVM.Function, constant::ArgumentArray, shadowed::ArgumentArray, gutils::Union{Nothing, GradientUtils},
+        fn::LLVM.Function, constant::ArgumentArray, shadowed::ArgumentArray, activity::ActivitySource,
         sizes_fixed::Bool,
     )::LateReads
     catches = may_catch_errors(fn)
     reader, writer = ArrayRoots(constant), ArrayRoots(shadowed)
-    found = late_reads(fn, reader, writer, gutils, ArrayWalk(sizes_fixed, catches; from_globals = constant.reached !== nothing))
+    found = late_reads(fn, reader, writer, activity, ArrayWalk(sizes_fixed, catches; from_globals = constant.reached !== nothing))
     (found.kind == LATE_READ && constant.fixed && shadowed.fixed) || return found
     one, one_held = LLVM.Value[], Tuple{LLVM.Value, Int}[]
     for array in (constant, shadowed)
         param = fn.parameters[array.position]
         array.at == ARGUMENT_ITSELF ? push!(one, param) : push!(one_held, (param, array.at))
     end
-    in_one = late_reads(fn, reader, writer, gutils, ArrayWalk(sizes_fixed, catches, one, one_held))
+    in_one = late_reads(fn, reader, writer, activity, ArrayWalk(sizes_fixed, catches, one, one_held))
     in_one.kind == LATE_READ && return in_one
     return LateReads(READS_FIRST_IN_ONE, found.read, found.write)
 end
 
 """
-    late_reads(fn, reader, writer, gutils, walk)::LateReads
+    late_reads(fn, reader, writer, activity, walk)::LateReads
 
 Whether `fn` may read elements of an array through the parameters `reader` after it stored
 something with a derivative there through the parameters `writer`, if both are names of one
-array. `gutils` tells which stored values carry a derivative; without it, all but those
-computed from constants may.
+array. `activity` tells which stored values carry a derivative; without it, all but those
+computed from constants may. For an array without a derivative, these are the `DerivedValues`.
 """
 function late_reads(
-        fn::LLVM.Function, reader::ArrayRoots, writer::ArrayRoots, gutils::Union{Nothing, GradientUtils},
+        fn::LLVM.Function, reader::ArrayRoots, writer::ArrayRoots, activity::ActivitySource,
         walk::ArrayWalk, sizes::SizeRoots = SizeRoots(),
     )::LateReads
     in_reader = NamedArray(fn, reader, walk.summaries)
-    reads = array_accesses(fn, in_reader, false, gutils, walk)
+    reads = array_accesses(fn, in_reader, false, activity, walk)
     if has_the_one_array(fn, walk)
         run = blocks_for_one_array(fn, walk)
         filter!(Base.Fix1(is_run, run), reads)
     end
     isempty(reads) && return NO_LATE_READS
     in_writer = NamedArray(fn, writer, walk.summaries)
-    writes = array_accesses(fn, in_writer, true, gutils, walk)
+    writes = array_accesses(fn, in_writer, true, activity, walk)
     isempty(writes) && return NO_LATE_READS
     # A recursive call may do anything the function does, in any order.
     fn in walk.active && return LateReads(LATE_READ, first(reads).inst, first(writes).inst)
@@ -1996,20 +1999,20 @@ has_object(pair::LatePair)::Bool = is_behind_object(pair[1]) || is_behind_object
 # The pairs that the derivative has to compare. There can be many arrays, so all of them are taken
 # for one first, which finds more late reads.
 function late_pairs(
-        fn::LLVM.Function, constants::Vector{ArgumentArray}, shadoweds::Vector{ArgumentArray}, gutils::GradientUtils,
+        fn::LLVM.Function, constants::Vector{ArgumentArray}, shadoweds::Vector{ArgumentArray}, activity::ActivitySource,
     )::Vector{LatePair}
     pairs = LatePair[]
-    may_read_late(fn, constants, shadoweds, gutils) || return pairs
+    may_read_late(fn, constants, shadoweds, activity) || return pairs
     # Only a vector can change its size.
     resizes = may_resize_arrays(fn)
     for constant in constants
         writers = filter(Base.Fix1(same_numbers, constant), shadoweds)
-        may_read_late(fn, ArgumentArray[constant], writers, gutils) || continue
+        may_read_late(fn, ArgumentArray[constant], writers, activity) || continue
         for shadowed in writers
             sizes_fixed = !resizes || (
                 !is_behind_object(constant) && !is_behind_object(shadowed) && ndims(constant.T) > 1 && ndims(shadowed.T) > 1
             )
-            found = late_reads(fn, constant, shadowed, gutils, sizes_fixed)
+            found = late_reads(fn, constant, shadowed, activity, sizes_fixed)
             found.kind == NO_LATE_READ || push!(pairs, (constant, shadowed, found))
         end
     end
@@ -2019,11 +2022,11 @@ end
 # Whether `fn` may read elements of one of `constants` after it stored some of one of `shadoweds`.
 function may_read_late(
         fn::LLVM.Function, constants::Vector{ArgumentArray}, shadoweds::Vector{ArgumentArray},
-        gutils::Union{Nothing, GradientUtils} = nothing,
+        activity::ActivitySource = nothing,
     )::Bool
     (isempty(constants) || isempty(shadoweds)) && return false
     walk = ArrayWalk(false, may_catch_errors(fn); from_globals = first(constants).reached !== nothing)
-    return late_reads(fn, ArrayRoots(constants), ArrayRoots(shadoweds), gutils, walk).kind != NO_LATE_READ
+    return late_reads(fn, ArrayRoots(constants), ArrayRoots(shadoweds), activity, walk).kind != NO_LATE_READ
 end
 
 """
@@ -2515,9 +2518,12 @@ function check_overwritten_reads!(B::LLVM.IRBuilder, gutils::GradientUtils, orig
         append!(constant ? constants : shadoweds, argument_arrays(fn, findfirst(==(arg), params)::Int))
     end
     globals = arrays_from_globals(fn.parent, [constants; shadoweds])
-    append!(shadoweds, globals)
     pairs = late_pairs(fn, constants, shadoweds, gutils)
-    append!(pairs, late_pairs(fn, globals, globals, gutils))
+    if may_read_late(fn, constants, globals) || may_read_late(fn, globals, globals)
+        derived = DerivedValues(fn, gutils)
+        append!(pairs, late_pairs(fn, constants, globals, derived))
+        append!(pairs, late_pairs(fn, globals, globals, derived))
+    end
     raise_behind_objects!(B, gutils, orig, filter(has_object, pairs))
     filter!(!has_object, pairs)
     many = Dict{PairOrigin, Vector{LatePair}}()

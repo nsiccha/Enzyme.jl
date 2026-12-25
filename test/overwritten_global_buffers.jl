@@ -209,3 +209,90 @@ end
         @test grad === nothing || grad ≈ 8 .* x
     end
 end
+
+# What is stored in the global goes nowhere else, so for the activity analysis it is constant. Whether it finds that
+# depends on what else the function does, such as a copy into an array that nothing reads.
+@noinline ogb_squares_called(y) = ogb_squares(y)
+function ogb_copied_first(x)
+    y = zero(x)
+    copyto!(y, OGB_ARRAY)
+    OGB_ARRAY[1] = x[1]
+    return ogb_squares_called(OGB_ARRAY)
+end
+function ogb_copied_last(x)
+    y = zero(x)
+    OGB_ARRAY[1] = x[1]
+    s = ogb_squares_called(OGB_ARRAY)
+    copyto!(y, OGB_ARRAY)
+    return s
+end
+function ogb_through_array(x)
+    y = zero(x)
+    copyto!(y, OGB_ARRAY)
+    y[1] = 2 * x[1]
+    OGB_ARRAY[1] = y[1]
+    return ogb_squares_called(OGB_ARRAY)
+end
+function ogb_through_ref(x)
+    y = zero(x)
+    copyto!(y, OGB_ARRAY)
+    r = Ref(y)
+    r[][1] = x[1]
+    OGB_ARRAY[1] = y[1]
+    return ogb_squares_called(OGB_ARRAY)
+end
+@testset "$f raises after a copy ($mode)" for f in (ogb_copied_first, ogb_copied_last, ogb_through_array, ogb_through_ref), mode in OGB_MODES
+    ogb_reset!()
+    @test_throws OGBError ogb_gradient(Val(mode), f, ogb_x())
+end
+
+# The same for a global that is also the `Const` argument.
+ogb_from_const(w, x) = (y = zero(x); copyto!(y, w); OGB_ARRAY[1] = x[1]; ogb_squares_called(w))
+@testset "A Const array written through its global, after a copy" begin
+    x = ogb_x()
+    ogb_reset!()
+    @test_throws OGBError autodiff(Reverse, Const(ogb_from_const), Active, Const(OGB_ARRAY), Duplicated(x, zero(x)))
+    @test_throws OGBError autodiff(Forward, Const(ogb_from_const), Const(OGB_ARRAY), Duplicated(x, one.(x)))
+    # Not the global.
+    dx = zero(x)
+    autodiff(Reverse, Const(ogb_from_const), Active, Const([1.0, 2.0, 3.0]), Duplicated(x, dx))
+    @test iszero(dx)
+end
+
+# What is stored does not depend on the input, also if it comes from another array or from the size of the input.
+function ogb_scaled_table(c, x)
+    h = similar(c)
+    for i in eachindex(c)
+        h[i] = 2 * c[i]
+    end
+    for i in eachindex(h)
+        OGB_ARRAY[i] = h[i]
+    end
+    return dot(OGB_ARRAY, x)
+end
+function ogb_weights(c, x)
+    for i in eachindex(x)
+        OGB_ARRAY[i] = 1 / length(x)
+    end
+    return dot(OGB_ARRAY, x)
+end
+function ogb_copied_table(c, x)
+    y = zero(x)
+    copyto!(y, OGB_ARRAY)
+    OGB_ARRAY[1] = c[1]
+    return OGB_ARRAY[1] * x[1]
+end
+const OGB_FROM_CONSTANTS = (
+    (ogb_scaled_table, [2.0, 4.0, 6.0]), (ogb_weights, fill(1 / 3, 3)), (ogb_copied_table, [1.0, 0.0, 0.0]),
+)
+@testset "$f stores no derivative" for (f, expected) in OGB_FROM_CONSTANTS
+    c, x = [1.0, 2.0, 3.0], ogb_x()
+    ogb_reset!()
+    dx = zero(x)
+    autodiff(Reverse, Const(f), Active, Const(c), Duplicated(x, dx))
+    @test dx ≈ expected
+    for k in eachindex(x)
+        ogb_reset!()
+        @test only(autodiff(Forward, Const(f), Const(c), Duplicated(x, Float64.(eachindex(x) .== k)))) ≈ expected[k]
+    end
+end
