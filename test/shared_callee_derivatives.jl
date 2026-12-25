@@ -463,7 +463,48 @@ end
     @test plain == expected
 end
 
-# The same without a recursion. The copy goes through pointers to a union, and only the caller
+# The first derivative that needs one of a callee raises before its reverse pass: it writes an active
+# number into a constant array and reads it back. Nothing in its module read what the augmented
+# forward pass of the callee kept, so that pass kept `nothing` instead of the index list of the view,
+# and the next caller, which got the same shared derivative, read the size of the list from there
+# (repair `shared_callee_before_error`).
+@noinline function sc_fill_view!(v, x, ::Val)
+    for i in eachindex(v)
+        v[i] = 2 * x[i]
+    end
+    return nothing
+end
+@noinline sc_fill_listed!(a, x, tag::Val) = (sc_fill_view!(view(vec(a), [1, 2]), x, tag); nothing)
+# Two levels of such callees.
+@noinline sc_fill_twice!(a, x, tag::Val) = (sc_fill_listed!(a, x, tag); sc_fill_listed!(a, x, tag); nothing)
+sc_raises(fill!, a, b, x, tag) = (fill!(a, x, tag); b[1] = x[1]; b[1] * x[2])
+sc_goes_on(fill!, a, x, tag) = (fill!(a, x, tag); sum(abs2, x))
+sc_goes_on_too(fill!, a, x, tag) = (fill!(a, x, tag); 3 * sum(abs2, x))
+
+@testset "a caller that raises before its reverse pass: $fill!" for fill! in (sc_fill_listed!, sc_fill_twice!)
+    x = [1.0, 2.0, 3.0]
+    tag = Val((fill!, :raises))
+    @test_throws SC.EnzymeRuntimeActivityError autodiff(
+        Reverse, sc_raises, Active, Const(fill!), Const(ones(2, 2)), Const(ones(2)), Duplicated(x, zero(x)), Const(tag),
+    )
+    before = shared_stats()
+    a = ones(2, 2)
+    dx = zero(x)
+    autodiff(Reverse, sc_goes_on, Active, Const(fill!), Const(a), Duplicated(x, dx), Const(tag))
+    @test dx == 2 .* x
+    @test a == [2.0 1.0; 4.0 1.0]
+    # The other callers share what this one compiled.
+    if SHARED
+        between = shared_stats()
+        @test between.compiled > before.compiled
+        dx = zero(x)
+        autodiff(Reverse, sc_goes_on_too, Active, Const(fill!), Const(a), Duplicated(x, dx), Const(tag))
+        @test dx == 6 .* x
+        @test shared_stats().reused > between.reused
+    end
+end
+
+# A declined callee without a recursion. The copy goes through pointers to a union, and only the caller
 # knows which of its types the data has, so the shared derivative of this callee is declined once
 # libEnzyme has made it, and the callee is differentiated with its caller, which asks for the
 # derivative of `sc_square!` again. (A callee that takes a `Ptr{Cvoid}` is not shared at all.)

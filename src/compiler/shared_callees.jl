@@ -1109,12 +1109,35 @@ function take_defined_shared_callee!(gradient::String)::Union{Nothing, DefinedSh
     end
 end
 
+# Whether `mod` uses its function `f`, a shared derivative, in what it was made for: the functions
+# of `mod` that others enter and that are no shared derivatives themselves.
+function used_by_caller(f::LLVM.Function)::Bool
+    seen = Set{LLVM.API.LLVMValueRef}((f.ref,))
+    todo = LLVM.API.LLVMValueRef[f.ref]
+    while !isempty(todo)
+        for ref in functions_using(LLVM.Function(pop!(todo)))
+            ref in seen && continue
+            user = LLVM.Function(ref)
+            LLVM.linkage(user) == LLVM.API.LLVMExternalLinkage && !is_defined_shared_callee(user) && return true
+            push!(seen, ref)
+            push!(todo, ref)
+        end
+    end
+    return false
+end
+
 # Publish the derivative `defined`, whose functions the JIT just compiled with `mod`.
 function publish_defined_shared_callee!(mod::LLVM.Module, jd, defined::DefinedSharedCallee, world::UInt, validity::Union{Nothing, Core.CodeInstance}, edges::Vector{Any}, activity_deps::Vector{Any}, findings)::Nothing
     use = defined.use
     functions = LLVM.functions(mod)
     haskey(functions, use.gradient) && (use.augmented == "" || haskey(functions, use.augmented)) ||
         throw(SharedCalleeDeclined("optimization removed its derivative"))
+    # Where the caller always throws before its reverse pass, such as for constant data used as
+    # temporary storage, that reverse pass is gone. The tape of the augmented forward pass then goes
+    # nowhere in `mod`, and what the reverse pass here reads from it counts as unread
+    # (`reference_unread`): the tape holds `nothing` in its place.
+    use.augmented == "" || used_by_caller(functions[use.gradient]) ||
+        throw(SharedCalleeDeclined("the derivative that needed it throws before its reverse pass"))
     # `fixup_callconv!` gives a derivative that returns through memory another signature.
     if string(LLVM.function_type(functions[use.gradient])) != defined.gradient_type ||
             (use.augmented != "" && string(LLVM.function_type(functions[use.augmented])) != defined.augmented_type)

@@ -25,6 +25,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair`. Still lost without an error: a number that a round of a loop leaves
   for a later one, if each round goes to other places of the array or if the loop writes or reads
   it at an index instead of through a function.
+- A gradient that raises an error no longer breaks later ones. If a function calls a `@noinline`
+  function with a view and its derivative raises before the reverse pass, such as with
+  "Constant data is used as temporary storage", the derivative that it compiled of the callee lacked
+  data that the reverse pass of the callee reads. A later gradient of another function that calls the
+  same callee used that derivative and crashed (seen on Julia 1.13 with a view that has a vector of
+  indices). Check for `shared_callee_before_error` with `Enzyme.has_dogfood_repair`.
 - A function that only reads the arrays of a `Const` tuple or object, and writes its results into
   `Duplicated` buffers that sit beside it in one tuple of arguments, no longer raises
   `EnzymeRuntimeActivityError` ("Constant data is used as temporary storage"). A method with varargs
