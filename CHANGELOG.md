@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `stack` of a zero-dimensional array and a number, such as `stack((fill(x[1]), x[2]))`, and loops
+  over a tuple or `Vector{Any}` that holds arrays and numbers no longer raise
+  `IllegalTypeAnalysisException` where one variable is the array in one step and the number in
+  another. Julia tests which of the two it is and reads the same object as either, and Enzyme found
+  both layouts in it. Check for `shared_union_boxes` with `Enzyme.has_dogfood_repair`.
+- Julia no longer crashes in the garbage collector when a differentiated function makes an object
+  with an array field that no code reads, such as `h = Holder(x, 1); work!(h); h.n * x[1]`, and
+  the collector runs while the object is in use. LLVM deleted the store of the field, and the
+  collector followed whatever the memory held before. This happened in Reverse and Forward on Julia
+  1.10, and in Forward on Julia 1.12 for a field that is never set. Enzyme now keeps the first store
+  of every reference in a new object.
+  Check for `unwritten_references` with `Enzyme.has_dogfood_repair`.
 - C and C++ programs that use libEnzyme as a compiler plugin can register derivative rules for a
   function in more forms. Enzyme.jl does not register rules this way, so Julia code compiles as before.
   Check for `registered_rule_values`, `registered_rule_struct_arguments` and `registered_rule_forms` with
@@ -34,18 +46,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   pointer, struct or index that another function fills. LLVM took the value of the first step for
   all of them, and the gradient was wrong without an error. Check for `reused_local_variables` with
   `Enzyme.has_dogfood_repair`.
-- `stack` of a zero-dimensional array and a number, such as `stack((fill(x[1]), x[2]))`, and loops
-  over a tuple or `Vector{Any}` that holds arrays and numbers no longer raise
-  `IllegalTypeAnalysisException` where one variable is the array in one step and the number in
-  another. Julia tests which of the two it is and reads the same object as either, and Enzyme found
-  both layouts in it. Check for `shared_union_boxes` with `Enzyme.has_dogfood_repair`.
-- Julia no longer crashes in the garbage collector when a differentiated function makes an object
-  with an array field that no code reads, such as `h = Holder(x, 1); work!(h); h.n * x[1]`, and
-  the collector runs while the object is in use. LLVM deleted the store of the field, and the
-  collector followed whatever the memory held before. This happened in Reverse and Forward on Julia
-  1.10, and in Forward on Julia 1.12 for a field that is never set. Enzyme now keeps the first store
-  of every reference in a new object.
-  Check for `unwritten_references` with `Enzyme.has_dogfood_repair`.
 - A function that only reads the arrays of a `Const` tuple or object, and writes its results into
   `Duplicated` buffers that sit beside it in one tuple of arguments, no longer raises
   `EnzymeRuntimeActivityError` ("Constant data is used as temporary storage"). A method with varargs
