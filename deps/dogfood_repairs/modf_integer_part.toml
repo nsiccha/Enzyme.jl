@@ -1,0 +1,2 @@
+summary = "In C and C++, give the integer part that modf stores no derivative, and remove the one that the variable had before"
+libenzyme_build = "901fbc4f5ed3f02d725caa2120c9d7bfe6db4248"
