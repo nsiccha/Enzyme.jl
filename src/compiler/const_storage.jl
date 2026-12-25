@@ -1486,7 +1486,8 @@ function storage_use(
     end
     for (at, store) in stored_pointers
         (store in relocating || stored_back(store, at, paths)) && continue
-        put_beside_object(store, paths, fn.parent.datalayout) && continue
+        # It is followed from there. A walk that leaves out what a custom rule reads also counts it as lost.
+        summaries.rules == RULES_FOLLOWED && put_beside_object(store, paths, fn.parent.datalayout) && continue
         # What is reached through a pointer that the object holds to itself is followed: from Julia
         # 1.12 on, small memory of a constant length has its data pointer stored by the program.
         asks_for_origins(summaries) &&
