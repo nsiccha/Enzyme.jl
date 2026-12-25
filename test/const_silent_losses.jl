@@ -294,11 +294,33 @@ end
 # The helper gets that array itself, and makes the view.
 @noinline csl_fill_part!(a, x) = (csl_fill!(view(vec(a), 1:2), x); nothing)
 csl_part_filled(t, x) = (csl_fill_part!(reshape(t[2], 1, 9), x); csl_sum(vec(t[2]), x))
+# The same two helpers deep.
+@noinline csl_fill_inner!(v, x) = (csl_fill!(view(vec(parent(v)), 1:2), x); nothing)
+@noinline csl_fill_outer!(a, x) = (csl_fill_inner!(view(reshape(a, 3, 3), :, 1), x); nothing)
+csl_filled_two_deep(t, x) = (csl_fill_outer!(vec(t[2]), x); csl_sum(vec(t[2]), x))
+# The helper gets a view of such an array and the array of the tuple itself.
+@noinline csl_fill_and_read!(v, a, x) = (csl_fill!(v, x); csl_sum(a, x))
+csl_view_and_array(t, x) = csl_fill_and_read!(view(vec(t[2]), 1:2), t[2], x)
+# The helper gets the tuple and, behind it, one of its arrays again.
+@noinline csl_put_behind!(q, s) = (q[3][1] = 2 * q[1][2][1] * s; nothing)
+csl_array_behind(t, x) = (csl_put_behind!((t, 1, t[2]), x[1]); csl_sum(t[2], x))
+csl_array_behind_unread(t, x) = (csl_put_behind!((t, 1, t[2]), x[1]); csl_sum(t[1], x))
+# A number that moves within an array of the same round.
+function csl_moved_in_rounds(t, x)
+    s = 0.0
+    for k in 1:2
+        v = vec(t[2])
+        v[1] = x[k]
+        csl_shift!(view(v, 1:2))
+        s += v[2] * x[3]
+    end
+    return s
+end
 # What moves within one such array is lost for a read through another one, too.
 csl_vec_shifted(t, x) = (v = vec(t[2]); v[1] = x[1]; csl_shift!(v); vec(t[2])[2] * x[2])
 # Of what the helper writes, the caller reads only a constant.
 @noinline function csl_constant_beside_view(t, x)
-    t[1][1] = 0.5 * length(x)
+    t[1][1] = 2 * t[1][3]
     v = view(vec(t[2]), 1:2)
     csl_fill!(v, x)
     return csl_sum(v, x)
@@ -398,7 +420,8 @@ csl_batched_forward(f, make, x) =
             (csl_from_chosen_active, csl_matrix), (csl_from_copied_list_active, csl_matrix),
             (csl_tuple_shifted, csl_tuple), (csl_tuple_moved, csl_tuple), (csl_tuple_viewed, csl_tuple),
             (csl_two_vecs, csl_tuple), (csl_vec_left, csl_tuple),
-            (csl_part_filled, csl_tuple), (csl_vec_shifted, csl_tuple),
+            (csl_part_filled, csl_tuple), (csl_vec_shifted, csl_tuple), (csl_filled_two_deep, csl_tuple),
+            (csl_view_and_array, csl_tuple), (csl_array_behind, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
             (csl_turns, csl_vector), (csl_read_turns, csl_vector), (csl_turns_returned, csl_vector),
@@ -416,7 +439,8 @@ csl_batched_forward(f, make, x) =
             (csl_filled_each, csl_matrix),
             (csl_cleared_after, csl_matrix), (csl_cleared_whole, csl_matrix), (csl_apart, csl_matrix),
             (csl_same_view, csl_tuple), (csl_same_header, csl_tuple), (csl_view_twice, csl_tuple),
-            (csl_view_returned, csl_tuple), (csl_constant_beside, csl_tuple), (csl_from_copied_list, csl_matrix),
+            (csl_view_returned, csl_tuple), (csl_constant_beside, csl_tuple), (csl_moved_in_rounds, csl_tuple),
+            (csl_from_copied_list, csl_matrix),
         )
     @testset "$f keeps differentiating" for (f, make) in (
             (csl_scaled, csl_vector), (csl_scaled_other, csl_vector), (csl_summed_within, csl_vector),
@@ -426,7 +450,7 @@ csl_batched_forward(f, make, x) =
             (csl_listed_unread, csl_matrix), (csl_listed_constant, csl_matrix), rounds...,
             (csl_from_pushed, csl_matrix), (csl_from_inserted, csl_matrix), grown...,
             (csl_tuple_shift_unread, csl_tuple), (csl_tuple_shift_constant, csl_tuple), (csl_two_read, csl_two),
-            (csl_turns_unwritten, csl_vector),
+            (csl_turns_unwritten, csl_vector), (csl_array_behind_unread, csl_tuple),
             (csl_refreshed, csl_counted), (csl_masked, csl_mask), (csl_tuple_counted, csl_tuple),
         )
         expected = csl_difference(f, make, x)
