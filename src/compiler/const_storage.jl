@@ -42,10 +42,11 @@ through (`beside_active`), and `own` is `BESIDE_ACTIVE`, as every block belongs 
 It is `BESIDE_IN_ROUNDS` for a header that a call returns in each round of a loop, with one
 `copy` for all of them.
 
-`own` is `IN_RESHAPED`, with `copy` 0, for what is reached through an array that `reshape` or `vec`
-made of an array in a tuple or an object passed by value (`StorageSummaries.copies_only`). Each
-such array has a shadow of its own if active data is written through it. Which one it is, is not
-kept: what is written through one of them counts as lost only for a read that goes through none.
+`own` is `IN_RESHAPED` or less, with `copy` 0, for what is reached through an array that `reshape`
+or `vec` made of an array in a tuple or an object passed by value (`StorageSummaries.copies_only`).
+Each such array has a shadow of its own if active data is written through it, so `own` says which
+one it is (`reshaped_header`) and whether it was loaded from other memory, such as a view of it
+(`in_view`).
 
 A pointer to other memory that holds such a pointer has the path of the latter, and `via` has
 the offset where that memory holds it. With more offsets there is more memory on the way: an
@@ -98,11 +99,44 @@ same_path(a::StoragePath, b::StoragePath)::Bool =
 in_own_block(path::StoragePath)::Bool = path.copy != 0 && !path.deep && length(path.fields) <= path.own
 
 # Whether `path` goes through an array that `reshape` made.
-in_reshaped(path::StoragePath)::Bool = path.copy == 0 && path.own == IN_RESHAPED
+in_reshaped(path::StoragePath)::Bool = path.copy == 0 && path.own <= IN_RESHAPED
 
-# `path`, a place in the object itself, reached through such an array.
-through_reshaped(path::StoragePath)::StoragePath =
-    StoragePath(path.fields, path.offset, path.deep, 0, IN_RESHAPED, path.via)
+# The `own` of a path through array `header`, or through one of several if that is 0.
+reshaped_own(header::Int, viewed::Bool)::Int = IN_RESHAPED - 2 * header - viewed
+
+# The number of the array that `path` goes through (`copy_tag`), or 0 if that is not known.
+reshaped_header(path::StoragePath)::Int = (IN_RESHAPED - path.own) ÷ 2
+
+# Whether that array was loaded from other memory.
+in_view(path::StoragePath)::Bool = isodd(IN_RESHAPED - path.own)
+
+# `path` with another `own`.
+with_own(path::StoragePath, own::Int)::StoragePath =
+    path.own == own ? path : StoragePath(path.fields, path.offset, path.deep, path.copy, own, path.via)
+
+# `path`, a place in the object itself, reached through array `header`, which `reshape` makes. If it
+# makes that of another such array, both have one shadow.
+through_reshaped(path::StoragePath, header::Int)::StoragePath =
+    in_reshaped(path) ? path : with_own(path, reshaped_own(max(header, 0), false))
+
+# `path`, reached through an array that was loaded from other memory.
+through_view(path::StoragePath)::StoragePath =
+    in_reshaped(path) ? with_own(path, reshaped_own(reshaped_header(path), true)) : path
+
+# The `own` of a path that may be `a` or `b`, both through such arrays.
+function merge_reshaped(a::StoragePath, b::StoragePath)::Int
+    header = reshaped_header(a)
+    return reshaped_own(header == reshaped_header(b) ? header : 0, in_view(a) && in_view(b))
+end
+
+# Whether what is written at `written` without a copy is kept for a read at `read_at`, as both go
+# through one array that `reshape` made. With `several` calls of the function, each makes its own.
+# What a view of one array loses for a read through another one is lost without an error: that
+# cannot be told here from a view that the function fills anew before it reads it.
+kept_in_reshaped(written::StoragePath, read_at::StoragePath, several::Bool = false)::Bool =
+    in_reshaped(written) && in_reshaped(read_at) && (
+    in_view(written) || !several && reshaped_header(written) != 0 && reshaped_header(written) == reshaped_header(read_at)
+)
 
 # Paths are part of the keys of `StorageSummaries`.
 Base.:(==)(a::StoragePath, b::StoragePath) = same_path(a, b)
@@ -148,7 +182,8 @@ end
 function merge_paths(a::StoragePath, b::StoragePath)::StoragePath
     same_path(a, b) && return a
     copy = a.copy == b.copy ? a.copy : ANY_COPY
-    own = in_reshaped(a) == in_reshaped(b) ? min(a.own, b.own) : max(a.own, b.own)
+    own = in_reshaped(a) && in_reshaped(b) ? merge_reshaped(a, b) :
+        in_reshaped(a) == in_reshaped(b) ? min(a.own, b.own) : max(a.own, b.own)
     if !a.deep && !b.deep && length(a.fields) == length(b.fields)
         fields = Int[a.fields[i] == b.fields[i] ? a.fields[i] : ANY_OFFSET for i in eachindex(a.fields)]
         return StoragePath(fields, a.offset == b.offset ? a.offset : ANY_OFFSET, false, copy, own)
@@ -167,7 +202,12 @@ function extend_object_path(base::StoragePath, rel::StoragePath)::StoragePath
     same = rel.copy == 0 || (rel.copy > 0 && rel.copy == base.copy)
     copy = same ? base.copy : rel.copy
     base.deep && return same ? base : StoragePath(base.fields, base.offset, true, ANY_COPY, 0)
-    own = in_reshaped(rel) && base.copy == 0 ? IN_RESHAPED : same ? base.own : length(base.fields) + rel.own
+    own = if in_reshaped(rel) && base.copy == 0
+        # An array made of another such array has the shadow of that one.
+        in_reshaped(base) ? reshaped_own(reshaped_header(base), in_view(base) || in_view(rel)) : rel.own
+    else
+        same ? base.own : length(base.fields) + rel.own
+    end
     if isempty(rel.fields)
         rel.deep && return StoragePath(base.fields, ANY_OFFSET, true, copy, own)
         return StoragePath(base.fields, add_offsets(base.offset, rel.offset), false, copy, own)
@@ -623,11 +663,21 @@ function share_store_tag!(summaries::StorageSummaries, store::LLVM.StoreInst, kn
     return nothing
 end
 
+# What says that the copy, or the array made by `reshape`, that `path` goes through is the caller's
+# (`path_in_caller`).
+passed_number(path::StoragePath)::Int =
+    in_reshaped(path) ? reshaped_own(reshaped_header(path), false) : path.copy
+
 # `path`, found in the function that `call` calls, as the caller sees it. The copies in
 # `passed` are the caller's own.
 function path_in_caller(
         summaries::StorageSummaries, call::LLVM.CallInst, path::StoragePath, passed::Vector{Int},
     )::StoragePath
+    if in_reshaped(path)
+        header = reshaped_header(path)
+        (header == 0 || passed_number(path) in passed) && return path
+        return with_own(path, reshaped_own(max(copy_tag(summaries, call, header), 0), in_view(path)))
+    end
     (path.copy == 0 || path.copy in passed) && return path
     copy = copy_tag(summaries, call, path.copy; rounds = path.own != BESIDE_ACTIVE || !shares_rounds(summaries))
     return StoragePath(path.fields, path.offset, path.deep, copy, path.own, path.via)
@@ -2087,7 +2137,7 @@ function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummar
             at_any_time || may_follow(read, store, after) || continue
             if may_miss(summaries, written, read_at)
                 isempty(use.misused) && push!(use.misused, (store, read))
-            elseif !(in_reshaped(written) && in_reshaped(read_at))
+            elseif !kept_in_reshaped(written, read_at, any_order)
                 add_late!(use, store, true)
             end
         end
@@ -3125,7 +3175,7 @@ function follow_memory!(
     for (at, path) in collect(held)
         if isa(inst, LLVM.LoadInst)
             (offsets_overlap(at, from) && !isempty(path.via)) || continue
-            changed |= hold!(slots, inst, path.via[1], with_via(path, path.via[2:end]))
+            changed |= hold!(slots, inst, path.via[1], with_via(through_view(path), path.via[2:end]))
         elseif isa(inst, LLVM.PHIInst) || isa(inst, LLVM.SelectInst)
             (at == ANY_OFFSET || from <= at) || continue
             here = offset_from(at, from)
@@ -3855,10 +3905,10 @@ function body_call_use!(
     ruled && (inner = only_results(inner))
     passed = Int[]
     for (_, path) in direct
-        push!(passed, path.copy)
+        push!(passed, passed_number(path))
     end
     for (_, _, path) in held
-        push!(passed, path.copy)
+        push!(passed, passed_number(path))
     end
     return apply_callee_use!(
         use, slots, paths, todo, call, fn, summary, active, inner, object_path(), false, summaries, passed, gutils, handed, positions,
@@ -3928,7 +3978,7 @@ function late_together(inners::Vector{Tuple{StorageUse, StoragePath, Bool}})::Bo
         (i == j || !stores) && continue
         for (written, _) in writer.stores, (read_at, _) in reader.reads
             written, read_at = extend_path(to, written), extend_path(from, read_at)
-            may_overlap(written, read_at) && !(in_reshaped(written) && in_reshaped(read_at)) && return true
+            may_overlap(written, read_at) && !kept_in_reshaped(written, read_at) && return true
         end
     end
     return false
@@ -4038,7 +4088,7 @@ function apply_callee_use!(
                 # all that is reached through it shares that.
                 to = beside_active(summaries, call, to)
             elseif to.copy == 0 && summaries.copies_only && calls_reshape(call)
-                to = through_reshaped(to)
+                to = through_reshaped(to, copy_tag(summaries, call))
             end
             changed |= hold!(slots, call, at, to)
         else

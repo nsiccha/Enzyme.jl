@@ -280,6 +280,17 @@ csl_tuple_moved(t, x) = csl_shifted(t[1], x)
 csl_tuple_counted(t, x) = (t[1][1] = x[1]; csl_count!(t[1], length(x) - 1); t[1][2] * x[2])
 # Here what is written through a view is read through the same array.
 csl_same_view(t, x) = (v = view(vec(t[2]), 1:2); csl_fill!(v, x); csl_sum(v, x))
+# Each `vec` makes an array with a shadow of its own, so the second one does not see that of the first.
+csl_two_vecs(t, x) = (csl_fill!(vec(t[2]), x); csl_sum(vec(t[2]), x))
+function csl_vec_left(t, x)
+    s = 0.0
+    for _ in 1:2
+        v = vec(t[2])
+        s += csl_sum(v, x)
+        csl_fill!(v, x)
+    end
+    return s
+end
 csl_same_header(t, x) = (v = vec(t[2]); csl_fill!(view(v, 1:2), x); csl_sum(view(v, 1:3), x))
 @noinline csl_view_in(t, x) = (v = view(vec(t[2]), 1:2); csl_fill!(v, x); csl_sum(v, x))
 csl_view_twice(t, x) = csl_view_in(t, x) + 2 * csl_view_in(t, x)
@@ -373,6 +384,7 @@ csl_batched_forward(f, make, x) =
             (csl_from_pushed_active, csl_matrix), grown_active...,
             (csl_from_chosen_active, csl_matrix), (csl_from_copied_list_active, csl_matrix),
             (csl_tuple_shifted, csl_tuple), (csl_tuple_moved, csl_tuple), (csl_tuple_viewed, csl_tuple),
+            (csl_two_vecs, csl_tuple), (csl_vec_left, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
             (csl_turns, csl_vector), (csl_read_turns, csl_vector), (csl_turns_returned, csl_vector),
