@@ -1,0 +1,2 @@
+summary = "A function that stores into a global buffer through a Duplicated argument and reads it through the global, or the other way round, raises EnzymeRuntimeActivityError instead of returning a gradient without that part"
+tests = ["test/overwritten_const_arguments.jl"]

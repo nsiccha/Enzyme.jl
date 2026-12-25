@@ -1,0 +1,2 @@
+summary = "A function that stores into an array which it has from a global and then reads it through a Const argument raises EnzymeRuntimeActivityError instead of returning a zero gradient"
+tests = ["test/overwritten_global_reads.jl"]

@@ -126,7 +126,9 @@ const DISJOINT_CHECK_BYTES_PER_VISIT = 128
 # mutable object. With `against` set (the sorted ranges of the other side, see `sort_ranges!`)
 # a range is not kept but checked, and an overlap sets `unknown`, which ends the walk. So does
 # reaching more than `budget` objects, or nesting deeper than `DISJOINT_WALK_MAX_DEPTH`, which
-# also sets `oversize`.
+# also sets `oversize`. An overlap sets `overlap`, too. With `only_overlap`, memory that a walk cannot see
+# through does not end it: the question is then whether an overlap is found, not whether there is none. With
+# `only_written`, a walk along a read plan looks only at the memory that the code writes (`is_written`).
 # `seen` holds the addresses of the objects reached that may lead back to themselves (mutable
 # objects, arrays of references): a set by open addressing (0 marks a free slot; its length is a
 # power of two), whose slots in use are listed in `used`, so that `reset!` clears only those.
@@ -144,14 +146,23 @@ mutable struct DisjointWalk
     budget::Int
     unknown::Bool
     oversize::Bool
+    overlap::Bool
+    only_overlap::Bool
+    only_written::Bool
 end
 DisjointWalk() = DisjointWalk(
     Tuple{UInt, UInt}[], nothing, zeros(UInt, 64), Int[],
     zeros(UInt, 64), zeros(UInt32, 64), Int[],
-    0, 0, UInt(0), typemax(Int), false, false,
+    0, 0, UInt(0), typemax(Int), false, false, false, false, false,
 )
 
-function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt}}}, budget::Int)
+# The walk reached memory that it cannot see through.
+not_seen_through!(w::DisjointWalk)::Nothing = (w.only_overlap || (w.unknown = true); nothing)
+
+function reset!(
+        w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt}}}, budget::Int, only_overlap::Bool = false,
+        only_written::Bool = false,
+    )
     empty!(w.ranges)
     w.against = against
     seen = w.seen
@@ -170,6 +181,9 @@ function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt
     w.budget = budget
     w.unknown = false
     w.oversize = false
+    w.overlap = false
+    w.only_overlap = only_overlap
+    w.only_written = only_written
     return w
 end
 
@@ -197,6 +211,36 @@ function const_walk_answer(w::DisjointWalk)
     return answer
 end
 
+# What a derivative reads through one reference of a `Const` argument (see the read plan below).
+struct ConstReadNode
+    id::UInt32
+    all::Bool
+    has_non_zero_child::Bool
+    has_non_ptr_child::Bool
+    has_non_0_ptr_child::Bool
+    any_ptrint::Bool
+    ptrints::Vector{Int}
+    children::Vector{Pair{Int, ConstReadNode}}
+    elements::Union{Nothing, ConstReadNode}
+    merged::Union{Nothing, ConstReadNode}
+    written::Bool
+end
+
+# Whether the code may store something with a derivative in the memory that `node` describes.
+is_written(node::ConstReadNode)::Bool = node.all || node.written
+is_written(::Nothing)::Bool = false
+
+# What a derivative asks `overwrites_behind` or `overwrites_between`: the arguments of these that are not objects.
+# The answer replaces the first word of `known`.
+struct WalkQuestion
+    plan::Ptr{Int}
+    # Where `plan` is for what the function reads, this is for what it writes.
+    written::Ptr{Int}
+    writes::Bool
+    known::Ptr{UInt}
+    count::Int
+end
+
 # The two walks of a check and the scratch space of its sort, kept per task and reused: a check
 # allocates only when it reaches more memory than every earlier check of its task. `busy` is
 # set during a check; a check that starts while it is set (in a finalizer that runs during one)
@@ -206,8 +250,14 @@ mutable struct DisjointWalks
     consts::DisjointWalk
     scratch::Vector{Tuple{UInt, UInt}}
     busy::Bool
+    # The plans that `overwrites_behind` decoded, by the address of their words.
+    plans::Dict{UInt, ConstReadNode}
+    question::WalkQuestion
 end
-DisjointWalks() = DisjointWalks(DisjointWalk(), DisjointWalk(), Tuple{UInt, UInt}[], false)
+DisjointWalks() = DisjointWalks(
+    DisjointWalk(), DisjointWalk(), Tuple{UInt, UInt}[], false, Dict{UInt, ConstReadNode}(),
+    WalkQuestion(C_NULL, C_NULL, false, C_NULL, 0),
+)
 
 const DISJOINT_WALKS_KEY = :enzyme_const_args_disjoint_walks
 
@@ -313,10 +363,14 @@ function add_range!(w::DisjointWalk, start::UInt, stop::UInt)
         push!(w.ranges, (start, stop))
     else
         w.checked_bytes += stop - start
-        overlaps(against, start, stop) && (w.unknown = true)
+        overlaps(against, start, stop) && (w.unknown = w.overlap = true)
     end
     return nothing
 end
+
+# The same for memory that a walk along a read plan reached, which the code writes or does not.
+@inline add_planned_range!(w::DisjointWalk, start::UInt, stop::UInt, written::Bool) =
+    w.only_written && !written ? nothing : add_range!(w, start, stop)
 
 # Sorts ranges by start, then replaces each end by the largest end so far, so that one binary
 # search answers whether a range overlaps any of them (`overlaps`).
@@ -502,12 +556,12 @@ end
 
 # Values that hold no memory a derivative writes.
 walk_value!(w::DisjointWalk, ::Union{Symbol, String, Module, Type, Method, Core.MethodInstance, Core.MethodTable, Core.TypeName, Core.CodeInfo, Core.SimpleVector}) = nothing
-walk_value!(w::DisjointWalk, x::Ptr) = (x == C_NULL || (w.unknown = true); nothing)
-walk_value!(w::DisjointWalk, ::Task) = (w.unknown = true; nothing)
+walk_value!(w::DisjointWalk, x::Ptr) = (x == C_NULL || not_seen_through!(w); nothing)
+walk_value!(w::DisjointWalk, ::Task) = not_seen_through!(w)
 
 function walk_value!(w::DisjointWalk, x::T) where {T}
     if isprimitivetype(T)
-        holds_refs(T) && (w.unknown = true)
+        holds_refs(T) && not_seen_through!(w)
         return nothing
     end
     holds_refs(T) || ismutabletype(T) || return nothing
@@ -655,19 +709,6 @@ const READ_PLAN_UNKNOWN_OFFSET = typemin(Int)
 const READ_PLAN_MAX_DEPTH = 16
 const READ_PLAN_MAX_NODES = 2048
 const READ_PLAN_MAX_STEPS = 65536
-
-struct ConstReadNode
-    id::UInt32
-    all::Bool
-    has_non_zero_child::Bool
-    has_non_ptr_child::Bool
-    has_non_0_ptr_child::Bool
-    any_ptrint::Bool
-    ptrints::Vector{Int}
-    children::Vector{Pair{Int, ConstReadNode}}
-    elements::Union{Nothing, ConstReadNode}
-    merged::Union{Nothing, ConstReadNode}
-end
 
 # Per-annotation read plan for one derivative: `nodes[1]` is for `f`, `nodes[i + 1]` for
 # `args[i]`. `nothing` means the annotation is not `Const` or the compiled code reads no memory
@@ -1414,7 +1455,7 @@ end
 
 @inline walk_planned!(w::DisjointWalk, ::Union{Symbol, String, Module, Type, Method, Core.MethodInstance, Core.MethodTable, Core.TypeName, Core.CodeInfo, Core.SimpleVector}, ::ConstReadNode) = nothing
 @inline walk_planned!(w::DisjointWalk, x::Ptr, ::ConstReadNode) = (w.unknown || walk_value!(w, x); nothing)
-@inline walk_planned!(w::DisjointWalk, ::Task, ::ConstReadNode) = (w.unknown = true; nothing)
+@inline walk_planned!(w::DisjointWalk, ::Task, ::ConstReadNode) = not_seen_through!(w)
 
 @static if VERSION >= v"1.11"
     function walk_planned!(w::DisjointWalk, m::Memory{E}, node::ConstReadNode) where {E}
@@ -1430,10 +1471,10 @@ end
         n = length(m)
         n == 0 && return nothing
         d = UInt(pointer(m))
-        add_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)))
+        nd = child_at(node, READ_PLAN_PTR_SIZE)
+        add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), is_written(nd))
         w.unknown && return nothing
         holds_refs(E) || return nothing
-        nd = child_at(node, READ_PLAN_PTR_SIZE)
         nd === nothing && return nothing
         return walk_planned_array_elements!(w, m, nd)
     end
@@ -1455,7 +1496,8 @@ end
         n = length(m)
         n == 0 && return nothing
         d = UInt(pointer(m))
-        add_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)))
+        written = is_written(n_ptr) || is_written(n_mem_ptr)
+        add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), written)
         w.unknown && return nothing
         holds_refs(E) || return nothing
         if n_ptr !== nothing
@@ -1482,7 +1524,7 @@ end
             n = length(m)
             n == 0 && return nothing
             d = UInt(pointer(m))
-            add_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)))
+            add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), is_written(child))
             w.unknown && return nothing
             holds_refs(E) || return nothing
             return walk_planned_array_elements!(w, m, child)
@@ -1492,8 +1534,7 @@ end
     end
 
     function walk_planned_memref_at!(w::DisjointWalk, r::Core.GenericMemoryRef, ::Int, ::ConstReadNode)
-        w.unknown = true
-        return nothing
+        return not_seen_through!(w)
     end
 
     function walk_planned!(w::DisjointWalk, a::Array{E}, node::ConstReadNode) where {E}
@@ -1515,13 +1556,11 @@ end
     end
 
     function walk_planned!(w::DisjointWalk, ::Core.GenericMemory, ::ConstReadNode)
-        w.unknown = true
-        return nothing
+        return not_seen_through!(w)
     end
 
     function walk_planned!(w::DisjointWalk, ::Core.GenericMemoryRef, ::ConstReadNode)
-        w.unknown = true
-        return nothing
+        return not_seen_through!(w)
     end
 else
     function walk_planned!(w::DisjointWalk, a::Array{E}, node::ConstReadNode) where {E}
@@ -1537,10 +1576,10 @@ else
         n = length(a)
         n == 0 && return nothing
         d = UInt(pointer(a))
-        add_range!(w, d, d + UInt(max(data_bytes(E, n, n * Base.elsize(a)), 1)))
+        n0 = child_at(node, 0)
+        add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, n * Base.elsize(a)), 1)), is_written(n0))
         w.unknown && return nothing
         holds_refs(E) || return nothing
-        n0 = child_at(node, 0)
         n0 === nothing && return nothing
         return walk_planned_array_elements!(w, a, n0)
     end
@@ -1550,14 +1589,14 @@ function walk_planned!(w::DisjointWalk, x::T, node::ConstReadNode) where {T}
     w.unknown && return nothing
     node.all && return walk!(w, x)
     if isprimitivetype(T)
-        holds_refs(T) && (w.unknown = true)
+        holds_refs(T) && not_seen_through!(w)
         return nothing
     end
     holds_refs(T) || ismutabletype(T) || return nothing
     if ismutabletype(T)
         planned_seen!(w, x, node.id) && return nothing
         p = UInt(pointer_from_objref(x))
-        add_range!(w, p, p + UInt(max(sizeof(T), 1)))
+        add_planned_range!(w, p, p + UInt(max(sizeof(T), 1)), is_written(node))
         w.unknown && return nothing
     end
     visit!(w) || return nothing

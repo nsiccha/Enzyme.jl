@@ -1,0 +1,2 @@
+summary = "A function that stores into an array which a Duplicated argument reaches through another object, such as a vector of arrays or a nested model, and then reads it through a Const argument raises EnzymeRuntimeActivityError instead of returning a zero gradient"
+tests = ["test/overwritten_object_writes.jl"]

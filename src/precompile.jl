@@ -54,6 +54,10 @@ function precompile_handlers()
     precompile(C.enzyme_custom_common_rev, (Bool, IRBuilder, CallInst, GradientUtils, Out, Out, Value))
     precompile(C.enzyme_custom_rev, (IRBuilder, CallInst, GradientUtils, Value))
     precompile(C.enzyme_custom_diffuse, (CallInst, GradientUtils, Value, Bool, API.CDerivativeMode))
+    # The check for arrays that a function overwrites under one name and reads under another.
+    precompile(C.overwritten_read_fwd, (IRBuilder, CallInst, GradientUtils, Out, Out))
+    precompile(C.overwritten_read_augfwd, (IRBuilder, CallInst, GradientUtils, Out, Out, Out))
+    precompile(C.overwritten_read_rev, (IRBuilder, CallInst, GradientUtils, Any))
     precompile(C.jl_array_grow_end_augfwd, (IRBuilder, CallInst, GradientUtils, Out, Out, Out))
     precompile(C.jl_array_grow_end_rev, (IRBuilder, CallInst, GradientUtils, Any))
     precompile(C.arraycopy_common, (Bool, IRBuilder, CallInst, Any, GradientUtils, Any, EnzymeContext))
@@ -172,4 +176,16 @@ end
             Compiler.LLVM.API.LLVMTypeRef, Compiler.LLVM.API.LLVMValueRef,
         ),
     )
+end
+
+# The search for arrays that an argument reaches through another object: what it takes to compile the first
+# such derivative, and its walks at run time for a vector of vectors.
+@setup_workload begin
+    precompile(Compiler.raise_behind_objects!, (LLVM.IRBuilder, Compiler.GradientUtils, LLVM.CallInst, Vector{Compiler.LatePair}))
+    precompile(Compiler.plan_behind, (LLVM.Argument, Int, Bool, Compiler.EnzymeContext))
+    precompile(Compiler.answer_overwrites_behind, (Compiler.DisjointWalks, Vector{Vector{Float64}}))
+    precompile(Compiler.answer_overwrites_between, (Compiler.DisjointWalks, Vector{Vector{Float64}}, Vector{Vector{Float64}}))
+    precompile(Compiler.walks_to_ask, ())
+    precompile(Compiler.walk_planned!, (Compiler.DisjointWalk, Vector{Vector{Float64}}, Compiler.ConstReadNode))
+    precompile(Compiler.walk_planned!, (Compiler.DisjointWalk, Vector{Float64}, Compiler.ConstReadNode))
 end
