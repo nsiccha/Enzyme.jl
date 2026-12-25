@@ -8157,6 +8157,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if params.run_enzyme && primal_target isa GPUCompiler.NativeCompilerTarget
         fold_expnegexp!(mod, mode, custom)
     end
+    params.run_enzyme && record_literal_objects!(enzyme_ctx, mod)
     optimize!(mod, target_machine, enzyme_ctx, target_info)
 
     if process_module

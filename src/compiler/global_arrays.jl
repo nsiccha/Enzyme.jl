@@ -22,8 +22,8 @@ struct GlobalArray
     users::Set{LLVM.Function}
 end
 
-# A longer way than this is not followed.
-const MAX_GLOBAL_STEPS = 8
+# How many values the search for the way from a global to one object follows (`WaySearch`).
+const MAX_WAY_VALUES = 256
 
 # The address space of the address of an array's data.
 const ARRAY_DATA = 13
@@ -43,79 +43,532 @@ function referred_type(load::LLVM.LoadInst, @nospecialize(from::LLVM.Value), at:
     return legal && isa(T, DataType) && isconcretetype(T) ? T : nothing
 end
 
-# Whether the object at `from`, an address in the code, is an array or its memory. What a load reads there is then
-# a reference to the memory, or an element.
-function is_literal_array(@nospecialize(from::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
-    isa(from, LLVM.GlobalVariable) || return false
-    # The address of an object may be there instead.
-    julia_value_of_slot(from, enzyme_ctx) === nothing || return false
-    legal, T, _ = abs_typeof(from, enzyme_ctx)
-    return legal && isa(T, DataType) && (T <: Array || T.name.name === :GenericMemory)
+# Addresses below this one are tags of types that Julia keeps in a table.
+const FIRST_OBJECT_ADDRESS = UInt(4096)
+
+# The alias tags of loads and stores in an object (`tbaa`), not in the memory of an array or behind a `Ptr`.
+const OBJECT_TAGS = (
+    "jtbaa_mutab", "jtbaa_immut", "jtbaa_binding", "jtbaa_arrayptr", "jtbaa_arraysize", "jtbaa_arraylen",
+    "jtbaa_arrayflags", "jtbaa_arrayoffset", "jtbaa_arrayselbyte",
+)
+
+"""
+    record_literal_objects!(enzyme_ctx, mod)
+
+Record the addresses of the objects that the code of `mod` holds as numbers, before LLVM optimizes it
+(`literal_object_at`). Julia 1.12 and later give each object a name instead.
+"""
+function record_literal_objects!(enzyme_ctx::EnzymeContext, mod::LLVM.Module)::Nothing
+    VERSION < v"1.12-" || return nothing
+    found, seen = Set{UInt}(enzyme_ctx.literal_objects), Set{LLVM.Value}()
+    for fn in mod.functions, bb in fn.blocks, inst in bb.instructions, op in inst.operands
+        has_constants(op) || continue
+        add_object_addresses!(found, op, seen)
+        is_in_object(inst, op) || continue
+        address = number_under(op)
+        address === nothing || push!(found, address)
+    end
+    copy!(enzyme_ctx.literal_objects, sort!(collect(found)))
+    return nothing
 end
 
-"""
-    steps_from_global(load, enzyme_ctx, depth = 0)
+has_constants(@nospecialize(val::LLVM.Value))::Bool = isa(val, LLVM.ConstantExpr) || isa(val, LLVM.ConstantAggregate)
 
-The address in the code from which the reference `load` is reached, and the steps to the object it
-refers to (`GlobalArray`), or `nothing`. The last step has the type `Nothing` if the type of that object
-is not known. The elements of another array are no such way: whether it is long enough is only known
-where the function checks that.
-"""
-function steps_from_global(
-        load::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, Nothing}, depth::Int = 0,
-    )::Union{Nothing, Tuple{LLVM.Value, Vector{Tuple{Int, DataType}}}}
-    from, at = get_base_and_offset(load.operands[1]; inttoptr = true, inst = load)
-    if is_literal_address(from)
-        is_literal_array(from, enzyme_ctx) && return nothing
-        root, steps = from, Tuple{Int, DataType}[]
-    else
-        depth < MAX_GLOBAL_STEPS || return nothing
-        before = if isa(from, LLVM.LoadInst)
-            steps_from_global(from, enzyme_ctx, depth + 1)
-        elseif isa(from, LLVM.CallInst)
-            steps_to_returned(from, enzyme_ctx, depth + 1)
+# Add the numbers in the constant `val` that its type, or that of a part of it, says to be objects.
+function add_object_addresses!(found::Set{UInt}, val::LLVM.Constant, seen::Set{LLVM.Value})::Nothing
+    val in seen && return nothing
+    push!(seen, val)
+    ty = val.value_type
+    if isa(ty, LLVM.PointerType)
+        # Julia writes an object as `{}*` first and then makes it a tracked pointer.
+        is_object = LLVM.addrspace(ty) in (Tracked, Derived) || (!LLVM.isopaque(ty) && ty == LLVM.PointerType(LLVM.StructType(LLVMType[])))
+        address = is_object ? number_under(val) : nothing
+        address === nothing || push!(found, address)
+    end
+    for op in val.operands
+        has_constants(op) && add_object_addresses!(found, op, seen)
+    end
+    return nothing
+end
+
+# Whether `ptr` is the address at which `inst` loads or stores in an object.
+function is_in_object(inst::LLVM.Instruction, @nospecialize(ptr::LLVM.Value))::Bool
+    if isa(inst, LLVM.StoreInst)
+        inst.operands[2] == ptr || return false
+    elseif !isa(inst, LLVM.LoadInst)
+        (isa(inst, LLVM.CallInst) && is_memory_copy(inst)) || return false
+    end
+    haskey(inst.metadata, "tbaa") || return false
+    tag = inst.metadata["tbaa"].operands[1]
+    name = isa(tag, LLVM.MDNode) && !isempty(tag.operands) ? tag.operands[1] : nothing
+    return isa(name, LLVM.MDString) && convert(String, name) in OBJECT_TAGS
+end
+
+# The number to which the constant address `val` adds the offset of a field.
+function number_under(@nospecialize(val::LLVM.Value))::Union{Nothing, UInt}
+    while isa(val, LLVM.ConstantExpr) &&
+            val.opcode in (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.IntToPtr, LLVM.Opcode.GetElementPtr)
+        val = val.operands[1]
+    end
+    isa(val, LLVM.ConstantInt) || return nothing
+    address = convert(UInt, val)
+    return address < FIRST_OBJECT_ADDRESS ? nothing : address
+end
+
+# The address of the object in the code that has the byte at `address`, or `nothing` if there is none.
+function literal_object_at(enzyme_ctx::Union{EnzymeContext, Nothing}, address::UInt)::Union{Nothing, UInt}
+    enzyme_ctx === nothing && return nothing
+    i = searchsortedlast(enzyme_ctx.literal_objects, address)
+    i == 0 && return nothing
+    object = enzyme_ctx.literal_objects[i]
+    object == address && return object
+    T = type_of_object_at(object)
+    return isconcretetype(T) && !is_array_or_memory(T) && fieldcount(T) > 0 && address - object < sizeof(T) ? object : nothing
+end
+
+# Whether an address in the code is that of an object, or of a reference to one, for sure.
+is_known_address(root::LLVM.GlobalVariable, ::Union{EnzymeContext, Nothing})::Bool = true
+function is_known_address(root::LLVM.ConstantInt, enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
+    address = convert(UInt, root)
+    return literal_object_at(enzyme_ctx, address) === address
+end
+
+type_of_object_at(address::UInt)::DataType = Core.Typeof(Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, address)))
+
+# The type of the object at `root`, an address in the code, or `nothing` if the address of an object is there instead.
+function literal_object_type(@nospecialize(root::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::Union{Nothing, DataType}
+    isa(root, LLVM.ConstantInt) && return type_of_object_at(convert(UInt, root))
+    julia_value_of_slot(root::LLVM.GlobalVariable, enzyme_ctx) === nothing || return nothing
+    legal, T, _ = abs_typeof(root, enzyme_ctx)
+    return legal && isa(T, DataType) ? T : nothing
+end
+
+is_array_or_memory(T::DataType)::Bool = T <: Array || T.name.name === :GenericMemory
+
+# Whether a load may find a reference to an object at the byte `at` of `root`, an address in the code. The function
+# may choose between objects of different types, and read a field only where it has the right one.
+function may_refer_at(@nospecialize(root::LLVM.Value), at::Int, enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
+    isa(root, LLVM.GlobalVariable) && julia_value_of_slot(root, enzyme_ctx) !== nothing && return at == 0
+    T = literal_object_type(root, enzyme_ctx)
+    return T !== nothing && !is_array_or_memory(T) && has_reference_at(T, at)
+end
+
+# A way from an address in the code to an object (`GlobalArray`): the address and the steps.
+const GlobalWay = Tuple{LLVM.Value, Vector{Tuple{Int, DataType}}}
+
+# The search for the ways to one object. `active` are the values that are being followed, so that the next object of
+# a list ends the search in a loop, and `filled` the memory whose stores are being followed. It gives up after `left`
+# more values.
+struct WaySearch
+    enzyme_ctx::Union{EnzymeContext, Nothing}
+    active::Set{LLVM.Value}
+    filled::Set{LLVM.Value}
+    left::Base.RefValue{Int}
+end
+WaySearch(enzyme_ctx::Union{EnzymeContext, Nothing}) =
+    WaySearch(enzyme_ctx, Set{LLVM.Value}(), Set{LLVM.Value}(), Ref(MAX_WAY_VALUES))
+
+# The address `base` plus `bytes` plus each value in `terms` times its factor. `nodecayed_phis!` splits an address that
+# depends on a branch into a base and an offset that both do, so the offset can only be known with the base.
+struct WayAddress
+    base::LLVM.Value
+    bytes::Int
+    terms::Vector{Tuple{LLVM.Value, Int}}
+end
+
+function WayAddress(
+        @nospecialize(ptr::LLVM.Value), bytes::Int, terms::Vector{Tuple{LLVM.Value, Int}}, inst::LLVM.Instruction,
+        search::WaySearch,
+    )
+    while true
+        base, at = get_base_and_offset(ptr; inttoptr = true, inst)
+        if isa(base, LLVM.ConstantInt)
+            # The number may be the address of a field.
+            address = convert(UInt, base)
+            object = literal_object_at(search.enzyme_ctx, address)
+            object === nothing || return WayAddress(LLVM.ConstantInt(base.value_type, object), bytes + at + Int(address - object), terms)
         end
-        before === nothing && return nothing
-        root, steps = before
+        ptr = base
+        bytes += at
+        (isa(ptr, LLVM.GetElementPtrInst) && length(ptr.operands) == 2) || break
+        size = LLVM.abi_size(inst.parent.parent.parent.datalayout, ptr.source_element_type)
+        bytes += add_terms!(terms, ptr.operands[2], Int(size))
+        ptr = ptr.operands[1]
+    end
+    return WayAddress(ptr, bytes, terms)
+end
+
+# Add `val` times `factor` to the sum of `terms` and the number that this returns.
+function add_terms!(terms::Vector{Tuple{LLVM.Value, Int}}, @nospecialize(val::LLVM.Value), factor::Int)::Int
+    isa(val, LLVM.ConstantInt) && return convert(Int, val) * factor
+    op = isa(val, LLVM.Instruction) ? val.opcode : nothing
+    if op == LLVM.Opcode.Add || op == LLVM.Opcode.Sub || op == LLVM.Opcode.Mul || op == LLVM.Opcode.Shl
+        a, b = val.operands[1], val.operands[2]
+        op == LLVM.Opcode.Add && return add_terms!(terms, a, factor) + add_terms!(terms, b, factor)
+        op == LLVM.Opcode.Sub && return add_terms!(terms, a, factor) + add_terms!(terms, b, -factor)
+        if isa(b, LLVM.ConstantInt)
+            op == LLVM.Opcode.Mul && return add_terms!(terms, a, factor * convert(Int, b))
+            op == LLVM.Opcode.Shl && 0 <= convert(Int, b) < 63 && return add_terms!(terms, a, factor << convert(Int, b))
+        end
+    end
+    push!(terms, (val, factor))
+    return 0
+end
+
+chosen_values(phi::LLVM.PHIInst)::Vector{LLVM.Value} = LLVM.Value[first(incoming) for incoming in phi.incoming]
+chosen_values(select::LLVM.SelectInst)::Vector{LLVM.Value} = LLVM.Value[select.operands[2], select.operands[3]]
+
+# Whether the choice `val` is the one with the same number as the choice `base`.
+chosen_together(@nospecialize(val::LLVM.Value), base::LLVM.PHIInst)::Bool = isa(val, LLVM.PHIInst) && val.parent == base.parent
+chosen_together(@nospecialize(val::LLVM.Value), base::LLVM.SelectInst)::Bool =
+    isa(val, LLVM.SelectInst) && val.operands[1] == base.operands[1]
+
+# The address with the `i`th value that its base may be.
+function chosen_address(address::WayAddress, i::Int, inst::LLVM.Instruction, search::WaySearch)::WayAddress
+    base = address.base::Union{LLVM.PHIInst, LLVM.SelectInst}
+    bytes, terms = address.bytes, Tuple{LLVM.Value, Int}[]
+    for (val, factor) in address.terms
+        if chosen_together(val, base)
+            bytes += add_terms!(terms, chosen_value(val, base, i), factor)
+        else
+            push!(terms, (val, factor))
+        end
+    end
+    return WayAddress(chosen_values(base)[i], bytes, terms, inst, search)
+end
+
+chosen_value(select::LLVM.SelectInst, ::LLVM.SelectInst, i::Int)::LLVM.Value = select.operands[i + 1]
+function chosen_value(phi::LLVM.PHIInst, base::LLVM.PHIInst, i::Int)::LLVM.Value
+    _, from = base.incoming[i]
+    for (val, bb) in phi.incoming
+        bb == from && return val
+    end
+    error("a phi has no value for a predecessor of its block")
+end
+
+# The offsets that the address may have, or none if they are not known. Two terms may depend on each other, so each
+# must then have a single value.
+function possible_bytes(address::WayAddress)::Vector{Int}
+    sums = Int[address.bytes]
+    for (val, factor) in address.terms
+        found = Set{Int}()
+        add_constants!(found, val, Set{LLVM.Value}()) || return Int[]
+        length(found) == 1 || length(address.terms) == 1 || return Int[]
+        sums = Int[sum + factor * c for sum in sums for c in found]
+    end
+    return sort!(sums)
+end
+
+# Add the numbers that `val` may be. Returns `false` if it may be something else than a constant.
+function add_constants!(found::Set{Int}, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
+    terms = Tuple{LLVM.Value, Int}[]
+    bytes = add_terms!(terms, val, 1)
+    if isempty(terms)
+        push!(found, bytes)
+        return true
+    end
+    length(terms) == 1 || return false
+    choice, factor = only(terms)
+    (isa(choice, LLVM.PHIInst) || isa(choice, LLVM.SelectInst)) || return false
+    # What a loop adds to its own offset is not followed.
+    choice in seen && return bytes == 0 && factor == 1
+    push!(seen, choice)
+    inner = Set{Int}()
+    for v in chosen_values(choice)
+        add_constants!(inner, v, seen) || return false
+    end
+    for c in inner
+        push!(found, bytes + factor * c)
+    end
+    return true
+end
+
+# The declared type of the reference to another object that one of the type `T` has at the byte `at`, or `nothing` if
+# there is no reference.
+function reference_type_at(T::DataType, at::Int)::Union{Nothing, Some}
+    (isconcretetype(T) && T.layout != C_NULL) || return nothing
+    desc = Base.DataTypeFieldDesc(T)
+    for i in 1:fieldcount(T)
+        first_byte = Int(fieldoffset(T, i))
+        F = fieldtype(T, i)
+        if desc[i].isptr
+            first_byte == at && return Some{Any}(F)
+            continue
+        end
+        isa(F, DataType) && first_byte <= at < first_byte + sizeof(F) && return reference_type_at(F, at - first_byte)
+    end
+    return nothing
+end
+has_reference_at(T::DataType, at::Int)::Bool = reference_type_at(T, at) !== nothing
+
+# Where the memory at an address may be: at a byte of an object that a global leads to (`in_objects`), or in memory of
+# the function that holds a reference to an object. That is one that a global leads to (`held`), or the object
+# `references[i][1]`, which the instruction `references[i][2]` uses.
+struct WayEnds
+    in_objects::Vector{Tuple{GlobalWay, Int}}
+    held::Vector{GlobalWay}
+    references::Vector{Tuple{LLVM.Value, LLVM.Instruction}}
+end
+WayEnds() = WayEnds(Tuple{GlobalWay, Int}[], GlobalWay[], Tuple{LLVM.Value, LLVM.Instruction}[])
+
+"""
+    ways_from_global(load, search = WaySearch(enzyme_ctx))::Vector{GlobalWay}
+
+The ways on which the reference `load` may be reached from an address in the code. There can be several, as the
+function may choose between two objects, or get another one from each call. LLVM may also load a reference in each
+branch and use either later. The last step has the type `Nothing` if the type of the object that `load` refers to
+is not known. The elements of another array are no such way: whether it is long enough is only known where the
+function checks that.
+"""
+function ways_from_global(load::LLVM.LoadInst, search::WaySearch)::Vector{GlobalWay}
+    ends = WayEnds()
+    add_way_ends!(ends, load.operands[1], 0, load, search)
+    ways = ways_at_ends(ends, load, search)
+    for (object, inst) in unique(ends.references)
+        union!(ways, ways_to_object(object, inst, search))
+    end
+    return ways
+end
+
+# The ways on which `load` gets a reference from an object that a global leads to, at one of `ends`.
+function ways_at_ends(ends::WayEnds, load::LLVM.LoadInst, search::WaySearch)::Vector{GlobalWay}
+    ways = unique(ends.held)
+    for ((root, steps), at) in ends.in_objects
         if isempty(steps)
-            from = root
+            may_refer_at(root, at, search.enzyme_ctx) || continue
+            T = referred_type(load, root, at, search.enzyme_ctx)
         else
             _, S = last(steps)
-            (S === Nothing || S <: Array || S <: Ptr || S.name.name === :GenericMemory) && return nothing
+            (is_array_or_memory(S) || S <: Ptr || !has_reference_at(S, at)) && continue
+            T = referred_type(load, load.operands[1], at, search.enzyme_ctx)
         end
+        if T === nothing
+            load.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked) || continue
+            T = Nothing
+        end
+        way = (root, [steps; (at, T)])
+        way in ways || push!(ways, way)
     end
-    T = referred_type(load, from, at, enzyme_ctx)
-    if T === nothing
-        load.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked) || return nothing
-        T = Nothing
-    end
-    push!(steps, (at, T))
-    return root, steps
+    return ways
 end
 
-# The same for the object that `call` returns, if the function returns the same one everywhere. Without steps, the
-# object itself is at the address.
-function steps_to_returned(
-        call::LLVM.CallInst, enzyme_ctx::Union{EnzymeContext, Nothing}, depth::Int,
-    )::Union{Nothing, Tuple{LLVM.Value, Vector{Tuple{Int, DataType}}}}
-    has_body(call) || return nothing
-    way = nothing
-    for bb in (call.called_operand::LLVM.Function).blocks
-        ret = bb.terminator
-        (isa(ret, LLVM.RetInst) && !isempty(ret.operands)) || continue
-        from, at = get_base_and_offset(ret.operands[1]; inttoptr = true, inst = ret)
-        at == 0 || return nothing
-        this = if is_literal_address(from)
-            (from, Tuple{Int, DataType}[])
-        elseif isa(from, LLVM.LoadInst)
-            steps_from_global(from, enzyme_ctx, depth + 1)
-        elseif isa(from, LLVM.CallInst) && depth < MAX_GLOBAL_STEPS
-            steps_to_returned(from, enzyme_ctx, depth + 1)
+# Add where the memory `offset` bytes after `ptr`, which `inst` uses, may be.
+function add_way_ends!(
+        ends::WayEnds, @nospecialize(ptr::LLVM.Value), offset::Int, inst::LLVM.Instruction, search::WaySearch,
+    )::Nothing
+    add_way_ends!(ends, WayAddress(ptr, offset, Tuple{LLVM.Value, Int}[], inst, search), inst, search)
+    return nothing
+end
+
+function add_way_ends!(ends::WayEnds, address::WayAddress, inst::LLVM.Instruction, search::WaySearch)::Nothing
+    from = address.base
+    chosen = isa(from, LLVM.PHIInst) || isa(from, LLVM.SelectInst)
+    if !chosen && !isempty(address.terms)
+        for bytes in possible_bytes(address)
+            add_way_ends!(ends, WayAddress(from, bytes, Tuple{LLVM.Value, Int}[]), inst, search)
         end
-        (this === nothing || (way !== nothing && way != this)) && return nothing
-        way = this
+        return nothing
     end
-    return way
+    at = address.bytes
+    if is_literal_address(from)
+        is_known_address(from, search.enzyme_ctx) || return nothing
+        push!(ends.in_objects, ((from, Tuple{Int, DataType}[]), at))
+        return nothing
+    end
+    (from in search.active || search.left[] <= 0) && return nothing
+    push!(search.active, from)
+    search.left[] -= 1
+    if chosen
+        for i in 1:length(chosen_values(from))
+            add_way_ends!(ends, chosen_address(address, i, inst, search), inst, search)
+        end
+    elseif isa(from, LLVM.AllocaInst) || is_fresh_object(from)
+        add_held!(ends, from, at, search)
+    elseif isa(from, LLVM.LoadInst)
+        held = WayEnds()
+        add_way_ends!(held, from.operands[1], 0, from, search)
+        add_in_held!(ends, held, ways_at_ends(held, from, search), at, search)
+    elseif isa(from, LLVM.CallInst)
+        add_returned!(ends, from, at, search)
+    elseif isa(from, LLVM.ExtractValueInst)
+        held = WayEnds()
+        add_in_value!(held, from.operands[1], value_offset_of(from), from, search)
+        add_in_held!(ends, held, held.held, at, search)
+    elseif isa(from, LLVM.Argument)
+        add_given!(ends, from, at, search)
+    end
+    delete!(search.active, from)
+    return nothing
+end
+
+# Add the byte `at` of each object to which `held` has a reference. `ways` lead to those from a global.
+function add_in_held!(ends::WayEnds, held::WayEnds, ways::Vector{GlobalWay}, at::Int, search::WaySearch)::Nothing
+    for way in unique(ways)
+        push!(ends.in_objects, (way, at))
+    end
+    for (object, inst) in unique(held.references)
+        add_way_ends!(ends, object, at, inst, search)
+    end
+    return nothing
+end
+
+# The ways to the object `val`, which `inst` uses.
+function ways_to_object(@nospecialize(val::LLVM.Value), inst::LLVM.Instruction, search::WaySearch)::Vector{GlobalWay}
+    ends = WayEnds()
+    add_way_ends!(ends, val, 0, inst, search)
+    return unique!(GlobalWay[way for (way, at) in ends.in_objects if at == 0])
+end
+
+# The calls of the function that has the parameter `param`, with what they give for it.
+function given_values(param::LLVM.Argument)::Vector{Tuple{LLVM.CallInst, LLVM.Value}}
+    fn = param.parent
+    position = findfirst(==(param), collect(LLVM.Value, fn.parameters))::Int
+    found = Tuple{LLVM.CallInst, LLVM.Value}[]
+    for u in fn.uses
+        call = u.user
+        (isa(call, LLVM.CallInst) && call.called_operand == fn) || continue
+        push!(found, (call, call.arguments[position]))
+    end
+    return found
+end
+
+# Where the memory is that the calls of a function give it as `param`.
+function add_given!(ends::WayEnds, param::LLVM.Argument, offset::Int, search::WaySearch)::Nothing
+    for (call, given) in given_values(param)
+        add_way_ends!(ends, given, offset, call, search)
+    end
+    return nothing
+end
+
+# The byte at which `inst` takes a part out of a struct, or puts one in.
+function value_offset_of(inst::Union{LLVM.ExtractValueInst, LLVM.InsertValueInst})::Int
+    indices = Int[Int(unsafe_load(LLVM.API.LLVMGetIndices(inst), k)) for k in 1:LLVM.API.LLVMGetNumIndices(inst)]
+    off, _ = read_plan_aggregate_offset(inst.parent.parent.parent.datalayout, inst.operands[1].value_type, indices)
+    return off
+end
+
+# Add the object whose reference `val`, a struct that `inst` uses, has at the byte `at`.
+function add_in_value!(ends::WayEnds, @nospecialize(val::LLVM.Value), at::Int, inst::LLVM.Instruction, search::WaySearch)::Nothing
+    ty = val.value_type
+    if isa(ty, LLVM.PointerType)
+        at == 0 && LLVM.addrspace(ty) == Tracked && push!(ends.references, (val, inst))
+        return nothing
+    end
+    dl = inst.parent.parent.parent.datalayout
+    if isa(val, LLVM.ConstantAggregate)
+        for (k, part) in enumerate(val.operands)
+            off, _ = read_plan_aggregate_offset(dl, ty, Int[k - 1])
+            off <= at < off + Int(LLVM.abi_size(dl, part.value_type)) && add_in_value!(ends, part, at - off, inst, search)
+        end
+        return nothing
+    end
+    (isa(val, LLVM.Constant) || val in search.active || search.left[] <= 0) && return nothing
+    push!(search.active, val)
+    search.left[] -= 1
+    if isa(val, LLVM.InsertValueInst)
+        part, off = val.operands[2], value_offset_of(val)
+        if off <= at < off + Int(LLVM.abi_size(dl, part.value_type))
+            add_in_value!(ends, part, at - off, val, search)
+        else
+            add_in_value!(ends, val.operands[1], at, val, search)
+        end
+    elseif isa(val, LLVM.ExtractValueInst)
+        add_in_value!(ends, val.operands[1], at + value_offset_of(val), val, search)
+    elseif isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)
+        for choice in chosen_values(val)
+            add_in_value!(ends, choice, at, val, search)
+        end
+    elseif isa(val, LLVM.LoadInst)
+        add_from_place!(ends, val, at, search)
+    elseif isa(val, LLVM.CallInst) && has_body(val)
+        for ret in returns_of(val.called_operand::LLVM.Function)
+            add_in_value!(ends, ret.operands[1], at, ret, search)
+        end
+    elseif isa(val, LLVM.Argument)
+        for (call, given) in given_values(val)
+            add_in_value!(ends, given, at, call, search)
+        end
+    end
+    delete!(search.active, val)
+    return nothing
+end
+
+# Add the object whose reference is at the byte `at` of the struct that `load` loads.
+function add_from_place!(ends::WayEnds, load::LLVM.LoadInst, at::Int, search::WaySearch)::Nothing
+    place = WayEnds()
+    add_way_ends!(place, load.operands[1], at, load, search)
+    append!(ends.held, place.held)
+    append!(ends.references, place.references)
+    for ((root, steps), byte) in place.in_objects
+        S = isempty(steps) ? literal_object_type(root, search.enzyme_ctx) : last(last(steps))
+        (S === nothing || is_array_or_memory(S) || S <: Ptr) && continue
+        declared = reference_type_at(S, byte)
+        declared === nothing && continue
+        T = something(declared)
+        push!(ends.held, (root, [steps; (byte, isa(T, DataType) && isconcretetype(T) ? T : Nothing)]))
+    end
+    return nothing
+end
+
+# The references that are put at the byte `at` of `slot`: local memory, an object that the function allocates, or
+# the parameter for memory of the caller.
+function add_held!(ends::WayEnds, @nospecialize(slot::LLVM.Value), at::Int, search::WaySearch)::Nothing
+    slot in search.filled && return nothing
+    push!(search.filled, slot)
+    todo = Tuple{LLVM.Value, Int}[(slot, 0)]
+    while !isempty(todo)
+        cur, offset = pop!(todo)
+        for u in cur.uses
+            user = u.user
+            if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
+                push!(todo, (user, offset))
+            elseif isa(user, LLVM.GetElementPtrInst)
+                moved = constant_gep_offset(user)
+                moved === nothing || push!(todo, (user, offset + moved))
+            elseif isa(user, LLVM.StoreInst) && user.operands[2] == cur
+                val = user.operands[1]
+                size = Int(LLVM.abi_size(user.parent.parent.parent.datalayout, val.value_type))
+                offset <= at < offset + size && add_in_value!(ends, val, at - offset, user, search)
+            elseif isa(user, LLVM.CallInst) && is_memory_copy(user)
+                len = user.arguments[3]
+                user.arguments[1] == cur || continue
+                (at >= offset && (!isa(len, LLVM.ConstantInt) || at < offset + convert(Int, len))) || continue
+                add_way_ends!(ends, user.arguments[2], at - offset, user, search)
+            elseif isa(user, LLVM.CallInst) && at >= offset && has_body(user)
+                callee = user.called_operand::LLVM.Function
+                for (k, arg) in enumerate(user.arguments)
+                    # Such as the struct that the function returns.
+                    arg == cur && add_held!(ends, callee.parameters[k], at - offset, search)
+                end
+            end
+        end
+    end
+    delete!(search.filled, slot)
+    return nothing
+end
+
+function is_memory_copy(call::LLVM.CallInst)::Bool
+    called = call.called_operand
+    return isa(called, LLVM.Function) && (startswith(called.name, "llvm.memcpy") || startswith(called.name, "llvm.memmove"))
+end
+
+# The instructions with which `fn` returns a value.
+function returns_of(fn::LLVM.Function)::Vector{LLVM.RetInst}
+    found = LLVM.RetInst[]
+    for bb in fn.blocks
+        ret = bb.terminator
+        isa(ret, LLVM.RetInst) && !isempty(ret.operands) && push!(found, ret)
+    end
+    return found
+end
+
+# What is at byte `at` of the object that `call` returns.
+function add_returned!(ends::WayEnds, call::LLVM.CallInst, at::Int, search::WaySearch)::Nothing
+    has_body(call) || return nothing
+    for ret in returns_of(call.called_operand::LLVM.Function)
+        add_way_ends!(ends, ret.operands[1], at, ret, search)
+    end
+    return nothing
 end
 
 # The array types that the object at the end of `steps` may have. If its type is not known, as for a buffer that
@@ -135,8 +588,8 @@ function literal_array_type(
         # Only an array has the address of its data at its start.
         LLVM.addrspace(load.value_type) == ARRAY_DATA || return nothing
         base, _ = get_base_and_offset(ptr; inttoptr = true, inst = load)
-        isa(base, LLVM.ConstantInt) || return nothing
-        return Core.Typeof(Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, convert(UInt, base))))
+        isa(base, LLVM.ConstantInt) && is_known_address(base, enzyme_ctx) || return nothing
+        return literal_object_type(base, enzyme_ctx)
     end
     ty = LLVM.PointerType(LLVM.StructType(LLVMType[]), LLVM.addrspace(ptr.value_type))
     (LLVM.addrspace(ptr.value_type) in (Tracked, Derived) && ptr.value_type == ty) || return nothing
@@ -154,24 +607,34 @@ function global_arrays(
         mod::LLVM.Module, types::Vector{DataType}, enzyme_ctx::Union{EnzymeContext, Nothing},
     )::Vector{Tuple{DataType, GlobalArray}}
     found = Tuple{DataType, GlobalArray}[]
-    known = Dict{Tuple{LLVM.Value, Vector{Tuple{Int, DataType}}}, GlobalArray}()
+    known = Dict{GlobalWay, GlobalArray}()
     calls = Tuple{LLVM.Function, LLVM.CallInst}[]
     for fn in mod.functions, bb in fn.blocks, inst in bb.instructions
         if isa(inst, LLVM.LoadInst)
             isa(inst.value_type, LLVM.PointerType) || continue
-            from, at = get_base_and_offset(inst.operands[1]; inttoptr = true, inst)
-            (is_literal_address(from) || isa(from, LLVM.LoadInst) || isa(from, LLVM.CallInst)) || continue
-            way = steps_from_global(inst, enzyme_ctx)
-            if way !== nothing
-                root, steps = way
+            ways = ways_from_global(inst, WaySearch(enzyme_ctx))
+            for (root, steps) in ways
+                if isempty(steps)
+                    T = literal_object_type(root, enzyme_ctx)
+                    T !== nothing && is_number_array(T) && add_global_array!(found, known, T, (root, steps), fn, inst)
+                    continue
+                end
                 at, _ = last(steps)
                 for T in types_at_end(steps, types)
                     add_global_array!(found, known, T, (root, [steps[1:(end - 1)]; (at, T)]), fn, inst)
                 end
-            elseif is_literal_address(from) && at == 0
+            end
+            isempty(ways) || continue
+            from, at = get_base_and_offset(inst.operands[1]; inttoptr = true, inst)
+            if is_literal_address(from) && at == 0
                 T = literal_array_type(inst.operands[1], inst, enzyme_ctx)
                 T !== nothing && is_number_array(T) &&
                     add_global_array!(found, known, T, (from, Tuple{Int, DataType}[]), fn, inst.operands[1])
+            end
+        elseif isa(inst, LLVM.PHIInst) || isa(inst, LLVM.SelectInst)
+            isa(inst.value_type, LLVM.PointerType) || continue
+            for val in chosen_values(inst)
+                add_chosen_array!(found, known, fn, inst, val, WaySearch(enzyme_ctx))
             end
         elseif isa(inst, LLVM.CallInst)
             has_body(inst) && push!(calls, (fn, inst))
@@ -190,8 +653,8 @@ function global_arrays(
 end
 
 function add_global_array!(
-        found::Vector{Tuple{DataType, GlobalArray}}, known::Dict{Tuple{LLVM.Value, Vector{Tuple{Int, DataType}}}, GlobalArray},
-        T::DataType, way::Tuple{LLVM.Value, Vector{Tuple{Int, DataType}}}, fn::LLVM.Function, @nospecialize(object::LLVM.Value),
+        found::Vector{Tuple{DataType, GlobalArray}}, known::Dict{GlobalWay, GlobalArray},
+        T::DataType, way::GlobalWay, fn::LLVM.Function, @nospecialize(object::LLVM.Value),
     )::Nothing
     array = get(known, way, nothing)
     if array === nothing
@@ -207,7 +670,7 @@ end
 
 # Add the array object `ptr`, which `inst` passes on, if it is at an address in the code.
 function add_literal_array!(
-        found::Vector{Tuple{DataType, GlobalArray}}, known::Dict{Tuple{LLVM.Value, Vector{Tuple{Int, DataType}}}, GlobalArray},
+        found::Vector{Tuple{DataType, GlobalArray}}, known::Dict{GlobalWay, GlobalArray},
         fn::LLVM.Function, inst::LLVM.Instruction, @nospecialize(ptr::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing},
     )::Nothing
     (isa(ptr, LLVM.Constant) && isa(ptr.value_type, LLVM.PointerType)) || return nothing
@@ -216,6 +679,20 @@ function add_literal_array!(
     T = literal_array_type(ptr, nothing, enzyme_ctx)
     (T !== nothing && is_number_array(T)) || return nothing
     return add_global_array!(found, known, T, (from, Tuple{Int, DataType}[]), fn, ptr)
+end
+
+# Add the array object that `choice`, a phi or a select, may be, if `val` is one at an address in the code.
+function add_chosen_array!(
+        found::Vector{Tuple{DataType, GlobalArray}}, known::Dict{GlobalWay, GlobalArray},
+        fn::LLVM.Function, choice::LLVM.Instruction, @nospecialize(val::LLVM.Value), search::WaySearch,
+    )::Nothing
+    isa(val, LLVM.Constant) || return nothing
+    address = WayAddress(val, 0, Tuple{LLVM.Value, Int}[], choice, search)
+    from = address.base
+    (address.bytes == 0 && is_literal_address(from) && is_known_address(from, search.enzyme_ctx)) || return nothing
+    T = literal_object_type(from, search.enzyme_ctx)
+    (T !== nothing && is_number_array(T)) || return nothing
+    return add_global_array!(found, known, T, (from, Tuple{Int, DataType}[]), fn, choice)
 end
 
 # Whether `val` may be one of `objects`.
@@ -236,9 +713,8 @@ function may_be_object(@nospecialize(val::LLVM.Value), objects::Vector{LLVM.Valu
 end
 
 function may_return_object(fn::LLVM.Function, objects::Vector{LLVM.Value})::Bool
-    for bb in fn.blocks
-        ret = bb.terminator
-        isa(ret, LLVM.RetInst) && !isempty(ret.operands) && may_be_object(ret.operands[1], objects) && return true
+    for ret in returns_of(fn)
+        may_be_object(ret.operands[1], objects) && return true
     end
     return false
 end

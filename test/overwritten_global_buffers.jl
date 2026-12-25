@@ -57,7 +57,123 @@ ogb_given(x) = (ogb_fill_given!(OGB_REF[], x); ogb_squares(OGB_REF[]))
 ogb_matrix(x) = (ogb_fill!(view(OGB_MATRIX, :, 1), x); ogb_squares(OGB_MATRIX))
 ogb_mul(x) = (mul!(OGB_ARRAY, OGB_SQUARE, x); dot(OGB_ARRAY, OGB_ARRAY))
 ogb_one_element(x) = (OGB_ARRAY[2] = x[1]; OGB_ARRAY[2] * x[2])
+# The object that holds the array goes to a function, or the function chooses between two.
+struct OGBModel
+    cache::OGBCache
+    n::Int
+end
+const OGB_SECOND = OGBCache(2, zeros(3))
+const OGB_FIRST = Ref(true)
+@noinline ogb_store!(cache, x) = ogb_fill!(cache.work, x)
+@noinline ogb_read(cache) = ogb_squares(cache.work)
+@noinline ogb_store_in!(model, x) = ogb_fill!(model.cache.work, x)
+@noinline ogb_read_in(model) = ogb_squares(model.cache.work)
+@noinline ogb_choose() = OGB_FIRST[] ? OGB_CACHE : OGB_SECOND
+@noinline ogb_call(g, x) = g(x)
+ogb_given_object(x) = (ogb_store!(OGB_CACHE, x); ogb_squares(OGB_CACHE.work))
+ogb_given_objects(x) = (ogb_store!(OGB_CACHE, x); ogb_read(OGB_CACHE))
+ogb_given_nested(x) = (ogb_store_in!(OGB_NESTED, x); ogb_read_in(OGB_NESTED))
+ogb_in_struct(x) = (model = OGBModel(OGB_CACHE, length(x)); ogb_store_in!(model, x); ogb_read_in(model))
+ogb_in_closure(x) = (cache = OGB_CACHE; ogb_call(z -> ogb_store!(cache, z), x); ogb_call(z -> ogb_read(cache), x))
+ogb_chosen(x) = (cache = OGB_FIRST[] ? OGB_CACHE : OGB_SECOND; ogb_fill_given!(cache.work, x); ogb_squares(cache.work))
+ogb_chosen_call(x) = (cache = ogb_choose(); ogb_fill_given!(cache.work, x); ogb_squares(cache.work))
+ogb_each_of_two(x) = sum(cache -> (ogb_store!(cache, x); ogb_read(cache)), (OGB_CACHE, OGB_SECOND))
+# LLVM loads the global in both branches of the test whether `x` is empty, and joins the two (Julia 1.12).
+function ogb_joined(x)
+    y = zero(x)
+    ogb_fill_given!(OGB_CACHE.work, x)
+    s = ogb_squares(y) + OGB_CACHE.work[3]
+    OGB_CACHE.work[1] = x[2]
+    return s
+end
+# The choice is between two fields, or between objects that have the array in different places.
+mutable struct OGBPair
+    first::Vector{Float64}
+    second::Vector{Float64}
+end
+mutable struct OGBOther
+    work::Vector{Float64}
+    n::Int
+end
+const OGB_PAIR = OGBPair(zeros(3), zeros(3))
+const OGB_REVERSED = OGBOther(zeros(3), 5)
+function ogb_chosen_field(x)
+    ogb_fill_given!(OGB_FIRST[] ? OGB_PAIR.first : OGB_PAIR.second, x)
+    return ogb_squares(OGB_FIRST[] ? OGB_PAIR.first : OGB_PAIR.second)
+end
+function ogb_chosen_type(x)
+    cache = OGB_FIRST[] ? OGB_CACHE : OGB_REVERSED
+    ogb_fill_given!(cache.work, x)
+    return ogb_squares(cache.work)
+end
+function ogb_one_type(x)
+    cache = OGB_FIRST[] ? OGB_CACHE : OGB_REVERSED
+    cache isa OGBCache || return x[1]
+    ogb_fill_given!(cache.work, x)
+    return ogb_squares(cache.work)
+end
+# LLVM splits the address of the field into an object and an offset, and joins both after the copy.
+function ogb_joined_choice(x)
+    first = OGB_FIRST[]
+    y = zero(x)
+    copyto!(y, (first ? OGB_CACHE : OGB_NESTED.cache).work)
+    s = ogb_squares(y)
+    ogb_call(z -> ogb_store!(first ? OGB_CACHE : OGB_NESTED.cache, z), x)
+    return s + (first ? OGB_CACHE : OGB_NESTED.cache).work[2] * x[1]
+end
+# The object is in another one that a function makes, returns or fills, or in a struct that it returns.
+mutable struct OGBHolder
+    cache::OGBCache
+    n::Int
+end
+struct OGBOne
+    cache::OGBCache
+end
+struct OGBLarge
+    cache::OGBCache
+    a::Int
+    b::Float64
+    c::Int
+    last::OGBCache
+end
+@noinline ogb_new_holder() = OGBHolder(OGB_CACHE, 1)
+@noinline ogb_new_one() = OGBOne(OGB_CACHE)
+@noinline ogb_new_model() = OGBModel(OGB_CACHE, 1)
+@noinline ogb_new_large() = OGBLarge(OGB_SECOND, 1, 2.0, 3, OGB_CACHE)
+@noinline ogb_new_names() = (first = OGB_SECOND, then = OGB_CACHE, n = 1)
+@noinline ogb_put!(ref) = (ref[] = OGB_CACHE; nothing)
+ogb_in_ref(x) = (ref = Ref(OGB_CACHE); ogb_call(z -> ogb_store!(ref[], z), x); ogb_read(OGB_CACHE))
+ogb_in_refs(x) = (ref = Ref(Ref(OGB_CACHE)); ogb_call(z -> ogb_store!(ref[][], z), x); ogb_read(OGB_CACHE))
+@noinline ogb_new_ref(n) = (Ref(OGB_CACHE), n)
+ogb_returned_ref(x) = (ogb_store!(ogb_new_ref(length(x))[1][], x); ogb_read(OGB_CACHE))
+ogb_in_holder(x) = (holder = OGBHolder(OGB_CACHE, 1); ogb_store_in!(holder, x); ogb_read_in(holder))
+ogb_returned_holder(x) = (ogb_store_in!(ogb_new_holder(), x); ogb_read_in(ogb_new_holder()))
+ogb_returned_one(x) = (ogb_store_in!(ogb_new_one(), x); ogb_read_in(ogb_new_one()))
+ogb_returned_model(x) = (ogb_store_in!(ogb_new_model(), x); ogb_read_in(ogb_new_model()))
+ogb_returned_large(x) = (ogb_store!(ogb_new_large().last, x); ogb_read(ogb_new_large().last))
+ogb_returned_names(x) = (ogb_fill!(ogb_new_names().then.work, x); ogb_squares(ogb_new_names().then.work))
+function ogb_put_in_ref(x)
+    ref = Ref(OGB_SECOND)
+    ogb_put!(ref)
+    ogb_store!(ref[], x)
+    return ogb_read(OGB_CACHE)
+end
+# The choice is between two arrays, and the array is in a struct that is a field.
+struct OGBInline
+    n::Int
+    inner::OGBModel
+end
+const OGB_INLINE = Ref(OGBInline(1, OGBModel(OGBCache(1, zeros(3)), 2)))
+function ogb_chosen_array(x)
+    ogb_fill_given!(OGB_FIRST[] ? OGB_ARRAY : OGB_OTHER, x)
+    return ogb_squares(OGB_FIRST[] ? OGB_ARRAY : OGB_OTHER)
+end
+ogb_inline(x) = (ogb_fill_given!(OGB_INLINE[].inner.cache.work, x); ogb_squares(OGB_INLINE[].inner.cache.work))
 const OGB_LOST = (
+    ogb_chosen_field, ogb_chosen_type, ogb_one_type, ogb_joined_choice, ogb_given_object, ogb_given_objects,
+    ogb_given_nested, ogb_in_struct, ogb_in_closure, ogb_chosen, ogb_chosen_call, ogb_each_of_two, ogb_joined,
+    ogb_in_ref, ogb_in_refs, ogb_returned_ref, ogb_in_holder, ogb_returned_holder, ogb_returned_one, ogb_returned_model, ogb_returned_large,
+    ogb_returned_names, ogb_put_in_ref, ogb_chosen_array, ogb_inline,
     ogb_broadcast, ogb_ref, ogb_array, ogb_field, ogb_nested, ogb_called, ogb_read_called, ogb_both_called, ogb_given,
     ogb_matrix, ogb_mul,
 )
@@ -66,6 +182,7 @@ const OGB_LOST = (
 function ogb_reset!()
     fill!(OGB_ARRAY, 0)
     fill!(OGB_OTHER, 0)
+    fill!(OGB_SECOND.work, 0)
     empty!(OGB_LOG)
     return nothing
 end
@@ -176,7 +293,21 @@ function ogb_log(x)
     end
     return s
 end
+# The same functions, given other objects.
+ogb_two_objects(x) = (ogb_store!(OGB_CACHE, x); ogb_read(OGB_SECOND) + sum(x))
+ogb_own_object(x) = (cache = OGBCache(1, zeros(3)); ogb_store!(cache, x); ogb_read(cache) + ogb_read(OGB_CACHE))
+function ogb_chosen_read(x)
+    cache = OGB_FIRST[] ? OGB_CACHE : OGB_SECOND
+    s = 0.0
+    for i in eachindex(x)
+        s += (cache.n + i) * x[i] + 0 * cache.work[i]
+    end
+    return s
+end
+# Another field of the struct that a function returns.
+ogb_other_returned(x) = (ogb_store!(ogb_new_large().last, x); ogb_read(ogb_new_large().cache) + sum(x))
 const OGB_KEPT = (
+    (ogb_other_returned, x -> ones(3)), (ogb_two_objects, x -> ones(3)), (ogb_own_object, x -> 8 .* x), (ogb_chosen_read, x -> [2.0, 3.0, 4.0]),
     (ogb_table, x -> OGB_TABLE), (ogb_read_first, x -> [1.0, 0.0, 0.0]), (ogb_only_stored, x -> 2 .* x),
     (ogb_constants, x -> [1.0, 2.0, 3.0]), (ogb_total, x -> 2 .* x), (ogb_compared, x -> [3.0, 0.0, 0.0]), (ogb_log, x -> 2 .* x),
 )
