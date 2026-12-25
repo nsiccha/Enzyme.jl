@@ -303,7 +303,8 @@ rests_on_open(open::OpenSummaries)::Bool = !isempty(open.rests_on) && open.rests
 # whether active data may go into an object that a callee makes (`leads_to_active`). `walked` has the
 # pointers into the objects for which such a question is open: data that comes from one of them, or
 # goes there, is looked at in its own walk (`in_walked`). `met_walked` says that an answer rests on
-# that, so that it does not hold for another object.
+# that, so that it does not hold for another object. `leading` has the parameters that the result of a
+# callee may lead to (`leading_operands`).
 struct ActiveOrigins
     active::Set{LLVM.Value}
     constant::Set{LLVM.Value}
@@ -315,10 +316,12 @@ struct ActiveOrigins
     filled::Dict{LLVM.Value, Bool}
     walked::Vector{Dict{LLVM.Value, StoragePath}}
     met_walked::Base.RefValue{Bool}
+    leading::Dict{LLVM.Function, Vector{Int}}
 end
 ActiveOrigins() = ActiveOrigins(
     Set{LLVM.Value}(), Set{LLVM.Value}(), LLVM.Value[], KnownStorageUses(), OpenSummaries(), Set{LLVM.Function}(),
     Dict{Tuple{LLVM.Value, Int}, Int}(), Dict{LLVM.Value, Bool}(), Dict{LLVM.Value, StoragePath}[], Ref(false),
+    Dict{LLVM.Function, Vector{Int}}(),
 )
 
 # Whether `ptr` points into an object that is walked already to see where numbers come from.
@@ -927,12 +930,48 @@ function leads_to_active(
     return false
 end
 
-# The pointer that `ptr` is computed from in steps of casts and offsets.
+# The pointer that `ptr` comes from in steps of casts, offsets and loads.
 function behind_steps(@nospecialize(ptr::LLVM.Value))::LLVM.Value
-    while isa(ptr, LLVM.BitCastInst) || isa(ptr, LLVM.AddrSpaceCastInst) || isa(ptr, LLVM.GetElementPtrInst)
-        ptr = ptr.operands[1]
+    while true
+        if isa(ptr, LLVM.BitCastInst) || isa(ptr, LLVM.AddrSpaceCastInst) || isa(ptr, LLVM.GetElementPtrInst) ||
+                isa(ptr, LLVM.LoadInst)
+            ptr = ptr.operands[1]
+        else
+            same = isa(ptr, LLVM.CallInst) ? same_memory(ptr) : nothing
+            same === nothing && return ptr
+            ptr = same
+        end
     end
-    return ptr
+    return
+end
+
+# Whether `ptr`, a pointer into the object, may be one into something else: it comes from one of
+# several pointers, such as two arrays, of which another one does not lead to the object. Every
+# pointer into the object is known.
+function comes_from_other(
+        @nospecialize(ptr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+    )::Bool
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[behind_steps(ptr)]
+    while !isempty(todo)
+        cur = pop!(todo)
+        (isa(cur, LLVM.PHIInst) || isa(cur, LLVM.SelectInst)) && !(cur in seen) || continue
+        push!(seen, cur)
+        for chosen in choices(cur)
+            isa(chosen, LLVM.Constant) && continue
+            behind = behind_steps(chosen)
+            if isa(behind, LLVM.PHIInst) || isa(behind, LLVM.SelectInst)
+                push!(todo, behind)
+            elseif !(
+                    haskey(paths, chosen) || haskey(slots, constant_field_pointer(chosen)[1]) ||
+                        haskey(paths, behind) || haskey(slots, behind)
+                )
+                return true
+            end
+        end
+    end
+    return false
 end
 
 # Steps from one address, an integer, to another.
@@ -1371,21 +1410,22 @@ function storage_use(
     end
     for (at, copy, source) in copied_blocks
         # What moves within the object is there already.
-        (haskey(paths, source) || in_walked(summaries.origins, source)) &&
-            !may_be_other(source, paths, slots, Set{LLVM.Value}()) && continue
+        (haskey(paths, source) || in_walked(summaries.origins, source)) && !comes_from_other(source, paths, slots) &&
+            continue
         leads_to_active(source, paths, summaries, summaries.origins::ActiveOrigins) || continue
         record_access!(use.stores, whole_block(at), copy)
     end
     for (at, store) in placed_pointers
         put = store.operands[1]
-        haskey(paths, put) && !may_be_other(put, paths, slots, Set{LLVM.Value}()) && continue
+        haskey(paths, put) && !comes_from_other(put, paths, slots) && continue
         # What is read through the new pointer is not the object's, but its derivative is as lost.
         into = at.deep ? at : StoragePath(at, vcat(at.fields, at.offset), ANY_OFFSET, true)
         if gutils === nothing && summaries.direct
             # Without activity, only what the function gets may be active.
-            from = leading_parameters(put, fn, paths)
+            from = leading_parameters(put, fn, paths, summaries.origins::ActiveOrigins)
             isempty(from) && continue
-            if summary
+            # What goes through no copy is checked right before the store (`add_writers!`).
+            if summary && !summaries.copies_only
                 push!(use.placed, (into, store, from, false))
                 continue
             end
@@ -1410,7 +1450,7 @@ function storage_use(
             if only_fed_back(load, at, paths, dead, Set{LLVM.Value}(), into)
                 for (to, store) in into
                     # What goes back to where it was is in the object at that place already.
-                    moves_away = load.operands[1] != store.operands[2]
+                    moves_away = load.operands[1] != store.operands[2] || leaves_round(load, store)
                     (moves_away || !summaries.copies_only) && record_move!(use.fed_back, at, to)
                     moves_away && push!(carried, (load, at, store, to))
                 end
@@ -1429,7 +1469,7 @@ function storage_use(
         find_misuse!(use, summary && fn in summaries.recursive, summaries)
         has_shadow_beside(gutils, summaries) && isempty(use.misused) && add_left_rounds!(use, paths, slots, summaries)
         (summary && !summaries.copies_only) && add_reread!(use, moving, fn in summaries.recursive, summaries)
-        summary && note_placed_reads!(use, fn in summaries.recursive, summaries)
+        summary && note_placed_reads!(use, fn, summaries)
         summaries.copies_only && add_writers!(use, paths, slots, summaries)
     end
     return StorageUse(
@@ -1439,10 +1479,13 @@ function storage_use(
     )
 end
 
-# Note in `use.placed` which of these pointers the function may read afterwards.
-function note_placed_reads!(use::StorageUse, any_order::Bool, summaries::StorageSummaries)::Nothing
+# Note in `use.placed` which of these pointers the function `fn` may read afterwards.
+function note_placed_reads!(use::StorageUse, fn::LLVM.Function, summaries::StorageSummaries)::Nothing
+    any_order = fn in summaries.recursive
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     for (i, (at, store, from, read)) in enumerate(use.placed)
+        # A call of the function within itself may pass its arguments on in another order.
+        any_order && (from = collect(1:length(fn.parameters)))
         read = read || reread_later(use, at, store, any_order, summaries, after)
         use.placed[i] = (at, store, from, read)
     end
@@ -1470,7 +1513,7 @@ function add_placed!(
     for i in from
         i in own && continue
         if gutils === nothing
-            union!(leading, leading_parameters(call.arguments[i], fn, paths))
+            union!(leading, leading_parameters(call.arguments[i], fn, paths, summaries.origins::ActiveOrigins))
         else
             active |= may_be_active(gutils, call.arguments[i], summaries)
         end
@@ -1486,7 +1529,7 @@ function add_placed!(
 end
 
 """
-    leading_parameters(ptr, fn, paths)::Vector{Int}
+    leading_parameters(ptr, fn, paths, origins)::Vector{Int}
 
 The parameters of `fn` that `ptr` may lead to, or that give the numbers and pointers in the memory
 it points to: that of `c.a = 2 .* x` leads to `x`. The object that is walked (`paths`) is none of
@@ -1494,6 +1537,7 @@ them, and neither is what has no derivative, such as a length or a list of indic
 """
 function leading_parameters(
         @nospecialize(ptr::LLVM.Value), fn::LLVM.Function, paths::Dict{LLVM.Value, StoragePath},
+        origins::ActiveOrigins,
     )::Vector{Int}
     found = Int[]
     params = collect(LLVM.Value, fn.parameters)
@@ -1526,7 +1570,8 @@ function leading_parameters(
             continue
         end
         from_bits = isa(cur.value_type, LLVM.IntegerType) || isa(cur, LLVM.BitCastInst)
-        for op in (isa(cur, LLVM.CallInst) ? cur.arguments : isa(cur, BitStep) ? bit_operands(cur) : cur.operands)
+        ops = isa(cur, LLVM.CallInst) ? leading_operands(cur, origins) : isa(cur, BitStep) ? bit_operands(cur) : cur.operands
+        for op in ops
             (from_bits || holds_pointer(op.value_type) || holds_float(op.value_type)) && push!(todo, op)
         end
         made = isa(cur, LLVM.AllocaInst) ||
@@ -1537,6 +1582,25 @@ function leading_parameters(
         made && add_put_values!(todo, cur)
     end
     return found
+end
+
+# The operands of `call` that its result may lead to. That of a function that only asks for the
+# length of an array does not lead to the array.
+function leading_operands(call::LLVM.CallInst, origins::ActiveOrigins)::Vector{LLVM.Value}
+    args = collect(LLVM.Value, call.arguments)
+    called = call.called_operand
+    differentiates_body(called) || return args
+    positions = get(origins.leading, called, nothing)
+    if positions === nothing
+        # The answer for a call of the function within itself.
+        origins.leading[called] = collect(1:length(called.parameters))
+        positions = Int[]
+        for val in returned_values(called)
+            union!(positions, leading_parameters(val, called, Dict{LLVM.Value, StoragePath}(), origins))
+        end
+        origins.leading[called] = positions
+    end
+    return LLVM.Value[args[i] for i in positions if i <= length(args)]
 end
 
 # Add to `todo` the numbers and pointers that the function puts into `made`, memory that it makes or
@@ -1874,6 +1938,40 @@ function only_fed_back(
     return true
 end
 
+# Whether a number that `load` reads may go through a phi into what `store` stores, so that it may be
+# from an earlier round of a loop, in which the same address was another one.
+function leaves_round(load::LLVM.LoadInst, store::LLVM.StoreInst)::Bool
+    address = load.operands[1]
+    isa(address, LLVM.Instruction) || return false
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[store.operands[1]]
+    while !isempty(todo)
+        cur = pop!(todo)
+        (isa(cur, LLVM.Instruction) && !(cur in seen)) || continue
+        push!(seen, cur)
+        isa(cur, LLVM.PHIInst) && may_follow(address, cur, after) && computed_from(cur, load) && return true
+        (isa(cur, LLVM.LoadInst) || isa(cur, LLVM.CallInst) && !is_float_intrinsic(cur)) && continue
+        append!(todo, cur.operands)
+    end
+    return false
+end
+
+# Whether the number `val` is computed from what `load` reads.
+function computed_from(val::LLVM.Instruction, load::LLVM.LoadInst)::Bool
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[val]
+    while !isempty(todo)
+        cur = pop!(todo)
+        cur == load && return true
+        (isa(cur, LLVM.Instruction) && !(cur in seen)) || continue
+        push!(seen, cur)
+        (isa(cur, LLVM.LoadInst) || isa(cur, LLVM.CallInst) && !is_float_intrinsic(cur)) && continue
+        append!(todo, cur.operands)
+    end
+    return false
+end
+
 # Add to `moves` that numbers move from the place `from` to the place `to`.
 function record_move!(moves::Vector{Tuple{StoragePath, StoragePath}}, from::StoragePath, to::StoragePath)::Nothing
     (in_own_block(from) || in_own_block(to)) && return nothing
@@ -2016,7 +2114,9 @@ function ways_into(
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
     )::Vector{LLVM.Value}
     found = LLVM.Value[]
-    for op in (isa(inst, LLVM.CallInst) ? inst.arguments : inst.operands)
+    called = isa(inst, LLVM.CallInst) ? inst.called_operand : nothing
+    ops = collect(LLVM.Value, isa(inst, LLVM.CallInst) ? inst.arguments : inst.operands)
+    for (i, op) in enumerate(ops)
         isa(op.value_type, LLVM.PointerType) || continue
         base, _ = constant_field_pointer(op)
         path = get(paths, op, nothing)
@@ -2024,7 +2124,12 @@ function ways_into(
         for (_, held) in get(slots, base, ())
             leads |= held.copy == copy
         end
-        leads && push!(found, in_first_round(base, summaries))
+        leads || continue
+        push!(found, in_first_round(base, summaries))
+        if i > 1 && isa(called, LLVM.Function) && i <= length(called.parameters) && gets_roots(called, i)
+            # Each call has memory of its own for these pointers, but not for the view they belong to.
+            push!(found, in_first_round(constant_field_pointer(ops[i - 1])[1], summaries))
+        end
     end
     return found
 end
@@ -2053,14 +2158,39 @@ end
 # Whether one of `others` may run after `from` and before `to`, each time without the other one of
 # these two in between.
 function runs_between(from::LLVM.Instruction, to::LLVM.Instruction, others::Set{LLVM.Instruction})::Bool
-    nowhere = Set{LLVM.BasicBlock}()
     before = Set{LLVM.Instruction}((from,))
-    until = Set{LLVM.Instruction}((to,))
-    for other in others
-        (other == from || other == to) && continue
-        runs_after(from, other, until, nowhere) && runs_after(other, to, before, nowhere) && return true
+    for other in met_until(from, to, others)
+        runs_after(other, to, before, Set{LLVM.BasicBlock}()) && return true
     end
     return false
+end
+
+# Those of `others` that may run after `from` without `to` in between.
+function met_until(from::LLVM.Instruction, to::LLVM.Instruction, others::Set{LLVM.Instruction})::Vector{LLVM.Instruction}
+    found = LLVM.Instruction[]
+    started = false
+    for next in from.parent.instructions
+        started && next == to && return found
+        started && next in others && push!(found, next)
+        started |= next == from
+    end
+    seen = Set{LLVM.BasicBlock}()
+    todo = collect(LLVM.BasicBlock, from.parent.terminator.successors)
+    while !isempty(todo)
+        bb = pop!(todo)
+        bb in seen && continue
+        push!(seen, bb)
+        stopped = false
+        for next in bb.instructions
+            if next == to || next == from
+                stopped = true
+                break
+            end
+            next in others && !(next in found) && push!(found, next)
+        end
+        stopped || append!(todo, bb.terminator.successors)
+    end
+    return found
 end
 
 # The instructions of `fn` that make copy `copy`: the copies of one instruction that LLVM left in

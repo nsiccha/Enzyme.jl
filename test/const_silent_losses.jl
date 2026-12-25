@@ -90,6 +90,9 @@ end
 @noinline csl_load!(c, w, x) = (c.a = copy(w); c.n = length(x); nothing)
 @noinline csl_load_same!(c, w, x) = (c.a = w; c.n = length(x); nothing)
 @noinline csl_load_doubled!(c, w, x) = (c.a = 2 .* w; c.n = length(x); nothing)
+@noinline csl_prefix(w, x) = w[1:min(length(w), length(x))]
+@noinline csl_load_prefix!(c, w, x) = (c.a = csl_prefix(w, x); nothing)
+csl_loaded_prefix(c, w, x) = (csl_load_prefix!(c, w, x); csl_sum(c.a, x))
 @noinline csl_refresh!(c, x) = (c.a = 2 .* c.b; c.n = length(x); nothing)
 csl_loaded(c, w, x) = (csl_load!(c, w, x); csl_sum(c.a, x))
 csl_loaded_same(c, w, x) = (csl_load_same!(c, w, x); csl_sum(c.a, x))
@@ -288,6 +291,17 @@ csl_tuple_counted(t, x) = (t[1][1] = x[1]; csl_count!(t[1], length(x) - 1); t[1]
 csl_tuple_viewed(t, x) = (csl_fill!(view(vec(t[2]), 1:2), x); csl_sum(t[2], x))
 csl_two_returned(o, x) = (csl_fill!(csl_second(o), x); csl_sum(o.b, x) * o.s)
 csl_two_filled(o, x) = (csl_fill!(o.b, x); csl_sum(o.b, x) * o.s)
+# Each number goes to the next place, by way of a variable.
+@noinline csl_rotate!(v) = (
+    p = v[1]; for i in 2:length(v)
+        q = v[i]
+        v[i] = p
+        p = q
+    end; nothing
+)
+csl_rotated(v, x) = (v[2] = x[1]; csl_rotate!(v); v[3])
+csl_tuple_rotated(t, x) = (t[1][2] = x[1]; csl_rotate!(t[1]); t[1][3])
+csl_tuple_put(t, x) = (csl_put!(t[1], x); csl_sum(t[1].a, x))
 csl_tuple_shift_unread(t, x) = (t[1][1] = x[1]; csl_shift!(t[1]); x[2]^2)
 csl_tuple_shift_constant(t, x) = (csl_shift!(t[1]); t[1][2] * x[1])
 csl_two_read(o, x) = csl_sum(csl_second(o), x) * o.s
@@ -302,6 +316,7 @@ csl_read_turns(v, x) = csl_read_turn!(v, x, 3)
 csl_turns_returned(v, x) = (w = csl_one(v, 3); csl_fill!(w, x); csl_sum(v, x))
 csl_turns_unwritten(v, x) = csl_sum(csl_other(v, 3), x)
 
+csl_held_buffers() = (csl_buffers(),)
 csl_tuple() = ([0.5, 0.25, 0.125], csl_matrix())
 csl_two() = CslTwo([0.5, 0.25, 0.125], 1.5, [0.75, 0.375, 0.25])
 csl_vector() = [0.5, 0.25, 0.125]
@@ -345,6 +360,7 @@ csl_batched_forward(f, make, x) =
             (csl_from_pushed_active, csl_matrix), (csl_from_pushed_first_active, csl_matrix),
             (csl_from_chosen_active, csl_matrix),
             (csl_tuple_shifted, csl_tuple), (csl_tuple_moved, csl_tuple), (csl_tuple_viewed, csl_tuple),
+            (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
             (csl_turns, csl_vector), (csl_read_turns, csl_vector), (csl_turns_returned, csl_vector),
         )
@@ -381,7 +397,9 @@ csl_batched_forward(f, make, x) =
 
     # Of two constant arguments, one gives what is put into the other.
     w = [0.5, 0.25, 0.125]
-    @testset "$f keeps differentiating" for f in (csl_loaded, csl_loaded_same, csl_loaded_doubled)
+    @testset "$f keeps differentiating" for f in (
+            csl_loaded, csl_loaded_same, csl_loaded_doubled, csl_loaded_prefix,
+        )
         expected = csl_difference((c, x) -> f(c, w, x), csl_counted, x)
         dx = zero(x)
         autodiff(Reverse, f, Active, Const(csl_counted()), Const(w), Duplicated(copy(x), dx))
