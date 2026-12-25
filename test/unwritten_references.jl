@@ -2,8 +2,9 @@ using Enzyme, Test
 
 # An object with a reference that nothing reads back.
 #
-# LLVM's Attributor, which Enzyme runs before Julia 1.12, deleted the store of such a reference. The garbage
-# collector does read it: it followed whatever the memory held before, and Julia crashed.
+# LLVM deleted the store of such a reference: in the function itself on Julia 1.10, and in its
+# derivatives also on Julia 1.12. The garbage collector does read it. It followed whatever the memory
+# held before, and Julia crashed.
 
 mutable struct URHolder
     c::Vector{Float64}
