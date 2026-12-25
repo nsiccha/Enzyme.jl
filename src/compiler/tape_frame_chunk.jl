@@ -17,9 +17,20 @@
 # the memory of its arguments and memory the caller cannot see, and it links a large chunk
 # through the header of the current one.
 
+const TAPE_ARENA_STATE_BYTES = 24
 const TAPE_CHUNK_HEADER = 16
 const TAPE_FRAME_CHUNK_BYTES = 256
 const TAPE_FRAME_RELEASE = "__enzyme_caller_tape_frame_release"
+
+# Whether the call `taker` of `TAPE_ARENA_RESERVE` may find room in a chunk that its arena
+# started with. The first call for an arena that starts empty takes a chunk with `malloc`, which
+# makes the derivative borrow a workspace (`scoped_tape_takers`). A variable that holds only the
+# state of an arena has no room for a chunk.
+function may_reserve_in_frame(taker::LLVM.CallInst, layout::LLVM.DataLayout)::Bool
+    arena, _ = constant_field_pointer(first(LLVM.arguments(taker)))
+    arena isa LLVM.AllocaInst || return true
+    return Int(LLVM.storage_size(layout, LLVM.allocated_type(arena))) > TAPE_ARENA_STATE_BYTES
+end
 
 # How a function uses the state of an arena that may start with a chunk in its frame.
 struct TapeArenaUses
