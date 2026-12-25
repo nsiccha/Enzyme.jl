@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Julia 1.12: a function that picks one of two containers and reads an array's size from one of
+  their abstract fields, such as `W = c.a::Vector{Float64}; W[length(W)]` with `a::AbstractVector`,
+  no longer fails with `EnzymeNoDerivativeError` in Reverse and Forward. LLVM merges the two arrays
+  into one value without a Julia type; Enzyme now takes the type from the check (`::T` or `isa`)
+  that comes before the load.
+  Check for `tested_object_types` with `Enzyme.has_dogfood_repair`.
 - A function that writes differentiated values into a `Const` array through a view of `vec` or
   `reshape`, such as `view(vec(a), 1:2)`, and reads them back now raises
   `EnzymeRuntimeActivityError`, as it does for a write through `vec(a)` or `view(a, :, 1)`.
