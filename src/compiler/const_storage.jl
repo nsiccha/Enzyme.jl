@@ -3198,13 +3198,19 @@ function checks_through(
     return true
 end
 
-# Where a function that `use` is about may leave a number that is read at one of `places`: there, where it moves such a
-# number from, and what it does with the object out of sight, which may read it at any time.
-function lost_places(use::StorageUse, places::Vector{StoragePath})::Vector{StoragePath}
+# The places `places`, and those that the function `use` is about moves a number there from.
+function with_sources(use::StorageUse, places::Vector{StoragePath})::Vector{StoragePath}
     found = copy(places)
     for place in places, from in moved_into(use.fed_back, place)
         from in found || push!(found, from)
     end
+    return found
+end
+
+# Where a function that `use` is about may leave a number that is read at one of `places`: there, where it moves such a
+# number from, and what it does with the object out of sight, which may read it at any time.
+function lost_places(use::StorageUse, places::Vector{StoragePath})::Vector{StoragePath}
+    found = with_sources(use, places)
     for (at, _) in use.lost
         at in found || push!(found, at)
     end
@@ -4615,7 +4621,7 @@ function late_with_held!(
         use::StorageUse, call::LLVM.CallInst, direct::Vector{Tuple{Int, StoragePath}},
         held::Vector{Tuple{Int, Int, StoragePath}}, inner::StorageUse,
     )::Nothing
-    for (store, (_, viewed)) in inner.late, written in inner.late_at[store]
+    for (store, (_, viewed)) in inner.late, written in with_sources(inner, inner.late_at[store])
         for (i, path) in direct
             add_late_within!(use, call, i, store, object_path(), path, written, viewed)
         end
