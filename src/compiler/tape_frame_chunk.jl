@@ -207,6 +207,6 @@ function use_tape_frame_chunks!(mod::LLVM.Module)::Bool
             changed = true
         end
     end
-    isempty(LLVM.uses(release)) && LLVM.erase!(release)
+    changed && isempty(LLVM.uses(release)) && LLVM.erase!(release)
     return changed
 end
