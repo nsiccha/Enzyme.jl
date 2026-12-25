@@ -253,6 +253,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   array as `Duplicated`.
 
   Check for `constant_view_broadcasts` with `Enzyme.has_dogfood_repair`.
+- A function that compares two arrays and picks one, such as `W === x ? x : copy(W)`, no longer
+  gets a zero gradient without an error when one array is passed as both `x` (`Duplicated`) and `W`
+  (`Const`), or when a global constant holds the array passed as `x`. Where two arrays are equal,
+  LLVM may use either in place of the other, and Enzyme then took the derivative of the wrong one.
+  LLVM no longer sees such comparisons before differentiation. `W === x ? x : copy(W)` was wrong
+  on Julia 1.10 and 1.12, `x === W ? x : copy(W)` and the global constant on Julia 1.10. On Julia
+  1.10 such a function now allocates one or two more arrays of that size on every call through
+  `autodiff_deferred` or `autodiff_thunk`, which do not check whether the arguments share memory.
+  Check for `constant_or_copy_pick` with `Enzyme.has_dogfood_repair`.
 - A warm Reverse gradient no longer allocates the caches of a loop anew on every call because
   the loop is in a function that is not inlined and tests a condition its caller changes after
   the call. The gradient was right, but allocated memory for each iteration of the loop: 48 bytes

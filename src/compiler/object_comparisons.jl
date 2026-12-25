@@ -1,0 +1,135 @@
+# Repair `constant_or_copy_pick`.
+#
+# Where `x === W` holds, LLVM may read either object in place of the other. For the values a program
+# computes that is the same. For a derivative it is not: where one array is passed as both
+# `Duplicated` and `Const`, `W === x ? x : copy(W)` means the differentiated one, and the code that
+# LLVM makes of it can read the constant one, whose derivative is zero. Base's check of each array
+# in a dotted expression, `dest === src ? src : unalias(dest, src)`, means `src`, and LLVM makes the
+# same code of it as of a program that means `dest`.
+#
+# So the passes before differentiation see a call without a body in the place of such a comparison,
+# which tells LLVM nothing about the two. It is a comparison again before Enzyme reads the code.
+
+const OBJECT_COMPARISON = "enzymejl_same_object"
+
+object_comparison_name(T::LLVM.PointerType)::String = string(OBJECT_COMPARISON, '_', LLVM.addrspace(T))
+
+is_object_comparison(@nospecialize(inst::LLVM.Value))::Bool =
+    isa(inst, LLVM.CallInst) && startswith(called_function_name(inst), OBJECT_COMPARISON)
+
+function object_comparison!(mod::LLVM.Module, T::LLVM.PointerType)::LLVM.Function
+    name = object_comparison_name(T)
+    haskey(mod.functions, name) && return mod.functions[name]
+    f = LLVM.Function(mod, name, LLVM.FunctionType(LLVM.Int1Type(), LLVM.LLVMType[T, T]))
+    for attr in (:nounwind, :willreturn, :nofree, :nosync, :speculatable)
+        push!(f.function_attributes, EnumAttribute(attr))
+    end
+    f.memory_effects = LLVM.MemoryEffects(:none)
+    return f
+end
+
+# Whether `val` can be an object that holds data. A type, which a run-time type check compares, or
+# `nothing` cannot, and LLVM may use what such a comparison tells it.
+function may_hold_data(@nospecialize(val::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
+    known, obj = absint(val, enzyme_ctx)
+    known || return !isa(val, LLVM.Constant)
+    return ismutable(obj) && !(obj isa Union{Type, Symbol, String, Module, Core.TypeName, Method, Core.MethodInstance})
+end
+
+"""
+    hide_object_comparisons!(mod::LLVM.Module, enzyme_ctx)
+
+Replace each comparison of two objects that can hold data by a call LLVM cannot see through, until
+[`show_object_comparisons!`](@ref).
+"""
+function hide_object_comparisons!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing})::Nothing
+    T_jlvalue = LLVM.StructType(LLVMType[])
+    types = (LLVM.PointerType(T_jlvalue, Tracked), LLVM.PointerType(T_jlvalue, Derived))
+    found = LLVM.ICmpInst[]
+    for f in mod.functions, bb in f.blocks, inst in bb.instructions
+        isa(inst, LLVM.ICmpInst) && inst.predicate in (LLVM.API.LLVMIntEQ, LLVM.API.LLVMIntNE) || continue
+        a, b = inst.operands
+        a.value_type in types || continue
+        may_hold_data(a, enzyme_ctx) && may_hold_data(b, enzyme_ctx) && push!(found, inst)
+    end
+    isempty(found) && return nothing
+    @dispose builder = LLVM.IRBuilder() begin
+        for inst in found
+            a, b = inst.operands
+            fn = object_comparison!(mod, a.value_type)
+            position!(builder, LLVM.before(inst))
+            same = LLVM.call!(builder, LLVM.function_type(fn), fn, LLVM.Value[a, b])
+            inst.predicate == LLVM.API.LLVMIntNE && (same = LLVM.not!(builder, same))
+            LLVM.replace_uses!(inst, same)
+            LLVM.erase!(inst)
+        end
+    end
+    return nothing
+end
+
+# Whether `val` is a call that returns an object or an array it has just made.
+function makes_new_object(@nospecialize(val::LLVM.Value))::Bool
+    name = called_function_name(val)
+    return name in GC_OBJECT_ALLOCATORS || name in FRESH_STORAGE_ALLOCATORS || name in ("jl_array_copy", "ijl_array_copy")
+end
+
+# Whether the object `a` is made after the pointer `b` exists, so that the two are never equal.
+function made_after(@nospecialize(a::LLVM.Value), @nospecialize(b::LLVM.Value), tree::LLVM.DomTree)::Bool
+    makes_new_object(a) || return false
+    (isa(b, LLVM.Argument) || isa(b, LLVM.Constant) || makes_new_object(b)) && return true
+    return isa(b, LLVM.Instruction) && LLVM.dominates(tree, b, a)
+end
+
+"""
+    fold_object_comparisons!(fn::LLVM.Function)::Bool
+
+Decide the hidden comparisons (`hide_object_comparisons!`) of an object with itself, and of a new
+object with one that was there before, which LLVM decides itself where it sees them.
+"""
+function fold_object_comparisons!(fn::LLVM.Function)::Bool
+    found = LLVM.CallInst[]
+    for bb in fn.blocks, inst in bb.instructions
+        is_object_comparison(inst) && push!(found, inst)
+    end
+    isempty(found) && return false
+    changed = false
+    @dispose tree = LLVM.DomTree(fn) begin
+        for inst in found
+            a, b = uncast_pointer(inst.arguments[1]), uncast_pointer(inst.arguments[2])
+            same = a == b
+            same || made_after(a, b, tree) || made_after(b, a, tree) || continue
+            LLVM.replace_uses!(inst, LLVM.ConstantInt(inst.value_type, same))
+            LLVM.erase!(inst)
+            changed = true
+        end
+    end
+    return changed
+end
+
+FoldObjectComparisonsPass() = FunctionPass("enzyme_fold_object_comparisons", fold_object_comparisons!)
+
+"""
+    show_object_comparisons!(mod::LLVM.Module)
+
+Turn the calls of [`hide_object_comparisons!`](@ref) into comparisons again.
+"""
+function show_object_comparisons!(mod::LLVM.Module)::Nothing
+    hidden = LLVM.Function[]
+    for f in mod.functions
+        startswith(f.name, OBJECT_COMPARISON) && push!(hidden, f)
+    end
+    isempty(hidden) && return nothing
+    @dispose builder = LLVM.IRBuilder() begin
+        for f in hidden
+            for u in collect(f.uses)
+                inst = u.user::LLVM.CallInst
+                position!(builder, LLVM.before(inst))
+                same = LLVM.icmp!(builder, LLVM.IntPredicate.EQ, inst.arguments[1], inst.arguments[2])
+                LLVM.replace_uses!(inst, same)
+                LLVM.erase!(inst)
+            end
+            LLVM.erase!(f)
+        end
+    end
+    return nothing
+end
