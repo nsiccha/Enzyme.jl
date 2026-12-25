@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse now gives the augmented primal of a custom rule the shadow of an object or array that
+  the calling function makes for itself, such as `s = Slot(x)` before `rule!(out, s)` in a function
+  that is not inlined. It passed an undefined address, so a rule that kept `s.dval` in its tape and
+  used it in `reverse` returned a wrong gradient without an error. A rule that only uses the shadows
+  passed to `reverse` was right. The same holds for C and C++ rules registered with
+  `__enzyme_register_gradient`, also when they compare a shadow with its primal to see whether the
+  argument is constant. A C or C++ rule that is called through another function now also gets the
+  address of an argument that this function only writes through or ignores, so it can read its own
+  output in the reverse pass; the gradient was zero or `nan`. Check for `custom_rule_local_shadow`
+  with `Enzyme.has_dogfood_repair`.
 - `autodiff_deferred` inside a kernel that is compiled to SPIR-V differentiates `sin`, `exp`,
   `sqrt`, `muladd` and the other math functions that such a kernel calls as OpenCL built-ins. The
   `CPU` backend of KernelAbstractions 0.10 compiles kernels this way. libEnzyme did not know the
