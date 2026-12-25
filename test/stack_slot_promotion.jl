@@ -163,6 +163,97 @@ end
     end
 end
 
+# What a derivative has for a value of its forward part that its reverse part reads under the same
+# condition: one store that does not dominate the load. `%where` holds a pointer, which typed
+# pointers store through a cast of the slot's address. Nothing stores to `%never`.
+late_slots_value(n, x) = n <= 0 ? 2x : (n == 1 ? x^2 + 3x : x^2 + 3x + x^3)
+
+@testset "Slots with one store that does not dominate the load" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        ptr = typed ? "double*" : "ptr"
+        slot = typed ? "double**" : "ptr"
+        keep = typed ? """
+            %raw = bitcast double** %where to i8**
+            %cell8 = bitcast double* %cell to i8*
+            store i8* %cell8, i8** %raw, align 8""" : "store ptr %cell, ptr %where, align 8"
+        ir = """
+        define double @diffe_late(i64 %n, double %x) {
+        entry:
+          %kept = alloca double, align 8
+          %twice = alloca double, align 8
+          %never = alloca double, align 8
+          %cell = alloca double, align 8
+          %where = alloca $ptr, align 8
+          store double %x, $ptr %cell, align 8
+          %pos = icmp sgt i64 %n, 0
+          br i1 %pos, label %forward, label %middle
+
+        forward:
+          %sq = fmul double %x, %x
+          store double %sq, $ptr %kept, align 8
+        $keep
+          %unused = load double, $ptr %never, align 8
+          %big = icmp sgt i64 %n, 1
+          br i1 %big, label %again, label %middle
+
+        again:
+          %cube = fmul double %sq, %x
+          store double %cube, $ptr %twice, align 8
+          br label %middle
+
+        middle:
+          %base = fmul double %x, 2.0
+          br i1 %pos, label %reverse, label %exit
+
+        reverse:
+          %k = load double, $ptr %kept, align 8
+          %w = load $ptr, $slot %where, align 8
+          %c = load double, $ptr %w, align 8
+          %s0 = fadd double %k, %base
+          %s = fadd double %s0, %c
+          %unused2 = load double, $ptr %never, align 8
+          %big2 = icmp sgt i64 %n, 1
+          br i1 %big2, label %reverse2, label %exit
+
+        reverse2:
+          %t = load double, $ptr %twice, align 8
+          %u = fadd double %s, %t
+          br label %exit
+
+        exit:
+          %r = phi double [ %u, %reverse2 ], [ %s, %reverse ], [ %base, %middle ]
+          ret double %r
+        }
+        """
+        LLVM.@dispose m = parse(LLVM.Module, ir) begin
+            f = m.functions["diffe_late"]
+            before = string(m)
+            @test promote_stack_slots!(f, 3)
+            LLVM.verify(m)
+            text = string(f)
+            # `%cell` stays: its address is stored.
+            @test slot_count(f) == 1
+            @test occursin("%cell = alloca", text)
+            @test !occursin("bitcast double**", text)
+            promoted = string(m)
+            LLVM.@dispose control = parse(LLVM.Module, before) begin
+                LLVM.run!(LLVM.SROAPass(), control)
+                LLVM.verify(control)
+                reference = string(control)
+                @test count("= phi", promoted) == count("= phi", reference)
+                run_promoted = @eval (n, x) -> Base.llvmcall(($promoted, "diffe_late"), Float64, Tuple{Int64, Float64}, n, x)
+                run_reference = @eval (n, x) -> Base.llvmcall(($reference, "diffe_late"), Float64, Tuple{Int64, Float64}, n, x)
+                for n in (0, 1, 2, 5), x in (0.25, -2.0)
+                    got = Base.invokelatest(run_promoted, Int64(n), x)
+                    @test got == Base.invokelatest(run_reference, Int64(n), x)
+                    @test got == late_slots_value(n, x)
+                end
+            end
+        end
+    end
+end
+
 # Many separately allocated buffers handed over as one tuple, each array updated in its own
 # loop. The loop body takes one of two branches, so the reverse pass adds to an adjoint in
 # more than one block of the loop.

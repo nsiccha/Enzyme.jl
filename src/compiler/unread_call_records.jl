@@ -103,7 +103,7 @@ function hold_loaded!(check::ReferenceReads, load::LLVM.LoadInst)::Bool
     return true
 end
 
-function tape_use(check::ReferenceReads, user::LLVM.Value, val::LLVM.Value, whole::Bool)::Bool
+function tape_use(check::ReferenceReads, @nospecialize(user::LLVM.Value), @nospecialize(val::LLVM.Value), whole::Bool)::Bool
     # Whether `val` points into a cache. What is done to the cache, but for a load, reads nothing.
     cache = check.held !== nothing
     if user isa LLVM.LoadInst
@@ -238,7 +238,7 @@ end
 
 # Whether `call` only borrows the address `ptr` of a record: no copy of the address is left when it
 # returns, and with `references` it stores no reference there.
-function borrows_address(call::LLVM.CallInst, ptr::LLVM.Value, references::Bool, seen::Set{LLVM.Value})::Bool
+function borrows_address(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), references::Bool, seen::Set{LLVM.Value})::Bool
     call.called_operand != ptr && isempty(call.operand_bundles) || return false
     call.tailcall_kind == LLVM.TailCallKind.MustTail && return false
     fn = call.called_operand

@@ -701,7 +701,7 @@ function frame_accesses(slot::LLVM.Value; across::Bool = true)::Union{Nothing, V
 end
 
 # The byte offset and the type of the member at index path `path` of a value of type `T`.
-function member_offset(dl::LLVM.DataLayout, T::LLVM.LLVMType, path::Vector{Cuint})::Tuple{Int, LLVM.LLVMType}
+function member_offset(dl::LLVM.DataLayout, @nospecialize(T::LLVM.LLVMType), path::Vector{Cuint})::Tuple{Int, LLVM.LLVMType}
     offset = 0
     for index in path
         if T isa LLVM.StructType
@@ -931,7 +931,7 @@ A value loaded from another cache that holds it is not followed: the derivative 
 caches. Without `across`, what another function does with the cache is taken to be fine. With
 `path`, the cache is that member of `tape`.
 """
-function tape_uses(check, tape::LLVM.Value; across::Bool = true, path::Vector{Cuint} = Cuint[])::Bool
+function tape_uses(check, @nospecialize(tape::LLVM.Value); across::Bool = true, path::Vector{Cuint} = Cuint[])::Bool
     seen = Set{Tuple{LLVM.Value, Vector{Cuint}, Bool}}()
     # Each value with the index path of its member that is the cache, and whether it is the
     # whole cache.
@@ -1158,7 +1158,7 @@ struct LoadableStores
     copied::Vector{LLVM.Value}
 end
 
-function tape_use(check::LoadableStores, user::LLVM.Value, val::LLVM.Value, whole::Bool)::Bool
+function tape_use(check::LoadableStores, @nospecialize(user::LLVM.Value), @nospecialize(val::LLVM.Value), whole::Bool)::Bool
     (user isa LLVM.LoadInst || user isa LLVM.ICmpInst) && return true
     if user isa LLVM.StoreInst
         value, ptr = LLVM.operands(user)
@@ -1571,7 +1571,7 @@ struct PooledUses
     barriers::Union{Nothing, Vector{LLVM.StoreInst}}
 end
 
-function tape_use(check::PooledUses, user::LLVM.Value, val::LLVM.Value, whole::Bool)::Bool
+function tape_use(check::PooledUses, @nospecialize(user::LLVM.Value), @nospecialize(val::LLVM.Value), whole::Bool)::Bool
     (user isa LLVM.LoadInst || user isa LLVM.ICmpInst) && return true
     if user isa LLVM.StoreInst
         stored, ptr = LLVM.operands(user)

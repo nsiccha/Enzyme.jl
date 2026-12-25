@@ -325,7 +325,7 @@ function call_same_with_inverted_arg_if_active!(
         B::LLVM.IRBuilder,
         gutils::GradientUtils,
         orig::LLVM.CallInst,
-        args::Vector{<:LLVM.Value},
+        @nospecialize(args::Vector{<:LLVM.Value}),
         valTys::Vector{API.CValueType},
         lookup::Bool,
         name_key::String;
@@ -433,7 +433,7 @@ function batch_call_same_with_inverted_arg_if_active!(
         B::LLVM.IRBuilder,
         gutils::GradientUtils,
         orig::LLVM.CallInst,
-        args::Vector{<:LLVM.Value},
+        @nospecialize(args::Vector{<:LLVM.Value}),
         valTys::Vector{API.CValueType},
         lookup::Bool,
         name_key::String;

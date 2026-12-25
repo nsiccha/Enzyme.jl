@@ -282,15 +282,17 @@ end
 
 SinkAdjointInitializersPass() = FunctionPass("enzyme_sink_adjoint_initializers", sink_adjoint_initializers!)
 
-# What the steps above leave are slots that several blocks store to and several
-# blocks use: an adjoint that more than one block of a loop adds to, and the
-# record of which branch ran, which each branch writes and the reverse pass
-# reads much later. For each of them LLVM finds the blocks that need a PHI by
-# walking every block that a storing block dominates, which in the long chain
-# of a reverse pass is most of the function. libEnzyme promotes these slots
-# first, walking back from each read to the stores that reach it, so that a
-# slot costs the blocks in which it is live. The same functions qualify as for
-# the steps above, so that the code of every other function stays as it is.
+# What the steps above leave are slots that are used in several blocks and that no
+# single store dominates: an adjoint that more than one block of a loop adds to,
+# the record of which branch ran, and a value that the forward part stores under a
+# condition for the reverse part, which reads it much later under the same
+# condition. For each of them LLVM walks the blocks in which the slot is live, and
+# every block that a storing block dominates, which in the long chain of a reverse
+# pass is most of the function. libEnzyme promotes these slots first: it places
+# PHI nodes from dominance frontiers that it computes once per function and finds
+# the value of each read by a search among the blocks that store to the slot, so
+# that a slot costs its uses. The same functions qualify as for the steps above,
+# so that the code of every other function stays as it is.
 function promote_stack_slots!(f::LLVM.Function, min_slots::Int = ADJOINT_MIN_SLOTS)::Bool
     large_reverse_function(f, min_slots) || return false
     return API.EnzymePromoteStackSlots(f) > 0

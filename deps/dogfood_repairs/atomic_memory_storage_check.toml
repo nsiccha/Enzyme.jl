@@ -1,0 +1,2 @@
+summary = "On Julia 1.11 and later, autodiff with a Const argument no longer throws \"Type GenericMemory does not have a definite size\" when another argument holds an AtomicMemory: the check whether a Const argument shares storage with the others does not read such memory and answers that it may, so the call runs the derivative that assumes nothing about sharing"
+tests = ["test/inline_const_reads.jl"]

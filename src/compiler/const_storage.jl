@@ -3943,7 +3943,7 @@ function constant_storage_message(
     println(io, " A store into it:                " * string(store))
     read === nothing || println(io, " A read of it:                   " * string(read))
     if bt !== nothing
-        Base.show_backtrace(io, bt)
+        show_frames(io, bt)
     end
     return String(take!(io))
 end

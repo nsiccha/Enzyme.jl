@@ -708,7 +708,7 @@ end
 
 # Optionally takes a length if requested
 # If this is a memory, pass memoryptr=<underlying data>
-function arraycopy_common(fwd, B, orig, shadowsrc, gutils, shadowdst, enzyme_ctx::EnzymeContext; len = nothing, memoryptr = nothing)
+function arraycopy_common(fwd, B, orig, @nospecialize(shadowsrc), gutils, @nospecialize(shadowdst), enzyme_ctx::EnzymeContext; len = nothing, memoryptr = nothing)
     memory = memoryptr != nothing
     primalsrc = shadowsrc
     needsShadowP = Ref{UInt8}(0)
@@ -1154,9 +1154,9 @@ end
         shadowin = invert_pointer(gutils, origops[2], B)
 
         args = LLVM.Value[
-            new_from_original(gutils, origops[1])
-            shadowin
-            new_from_original(gutils, origops[3])
+            new_from_original(gutils, origops[1]),
+            shadowin,
+            new_from_original(gutils, origops[3]),
         ]
 
         shadowres = batch_call_same_with_inverted_arg_if_active!(
@@ -1692,8 +1692,8 @@ end
 
     shadowin = invert_pointer(gutils, orig.operands[1], B)
     args = LLVM.Value[
-        shadowin
-        new_from_original(gutils, orig.operands[2])
+        shadowin,
+        new_from_original(gutils, orig.operands[2]),
     ]
     batch_call_same_with_inverted_arg_if_active!(
         B,
@@ -1880,7 +1880,7 @@ end
     return false
 end
 
-@register_rev function jl_array_grow_end_rev(B, orig, gutils, tape)
+@register_rev function jl_array_grow_end_rev(B, orig, gutils, @nospecialize(tape))
     if !is_constant_value(gutils, orig.operands[1])
 
         width = get_width(gutils)
@@ -1907,8 +1907,8 @@ end
         restore = LLVM.Value[]
         for idx in 1:width
             args = LLVM.Value[
-                shadowin
-                offset
+                shadowin,
+                offset,
             ]
             if width > 1
                 args[1] = extract_value!(B, args[1], idx - 1)
@@ -2040,7 +2040,7 @@ end
                 bt = instruction_backtrace(orig)
                 btstr = sprint() do io
                     print(io, "\nCaused by:")
-                    Base.show_backtrace(io, bt)
+                    show_frames(io, bt)
                 end
                 @safe_warn "TODO reverse jl_array_del_end zero-set used memset rather than runtime type of $((found, arty)) in $(string(origops[1])) $btstr"
             end
@@ -2217,8 +2217,8 @@ end
     shadowin = invert_pointer(gutils, orig.operands[1], B)
     if width == 1
         args = LLVM.Value[
-            shadowin
-            new_from_original(gutils, orig.operands[2])
+            shadowin,
+            new_from_original(gutils, orig.operands[2]),
         ]
         call_samefunc_with_inverted_bundles!(
             B,
@@ -2233,8 +2233,8 @@ end
             UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
         for idx in 1:width
             args = LLVM.Value[
-                extract_value!(B, shadowin, idx - 1)
-                new_from_original(gutils, orig.operands[2])
+                extract_value!(B, shadowin, idx - 1),
+                new_from_original(gutils, orig.operands[2]),
             ]
             call_samefunc_with_inverted_bundles!(
                 B,

@@ -23,6 +23,7 @@ import Enzyme:
     enzyme_world,
     enzyme_world_if_active,
     instruction_backtrace,
+    show_frames,
     TypeTree,
     typetree,
     typetree_in_world,
@@ -746,6 +747,18 @@ include("typeutils/lltypes.jl")
 
 # The generated field walkers call `isghostty` from jltypes.jl at generation time.
 include("compiler/const_args_disjoint.jl")
+using .DisjointCheck:
+    ConstReadNode, ConstReadPlan, DISJOINT_CHECK_MAX_VISITS, DISJOINT_WALK_MAX_DEPTH,
+    DisjointTrial, DisjointWalk, FOLLOWED_WALKS, INLINE_READ_MAX_FIELDS, INLINE_READ_MAX_RANGES,
+    PLAIN_DISJOINT_INLINE_PAIRS, READ_PLAN_MAX_DEPTH, READ_PLAN_MAX_NODES,
+    READ_PLAN_MAX_STEPS, READ_PLAN_PTR_SIZE, READ_PLAN_UNKNOWN_OFFSET, WALK_DISJOINT,
+    WALK_SHARED, WALK_TOO_LARGE, clear_disjoint_checks!, const_args_disjoint,
+    const_args_disjoint_candidate, count_visits!, disjoint_check, disjoint_checks,
+    disjoint_derivative_applies, disjoint_walks, first_disjoint_trial!, has_bits_refs,
+    holds_memory, inline_planned_disjoint, inline_read_layout, needs_disjoint_check,
+    no_disjoint_check!, plain_annotations, record_const_read_plan!, record_disjoint_answer!,
+    reset!, try_disjoint_derivative, walk!, walk_args_disjointness, walk_value!
+include("compiler/const_read_plan.jl")
 include("analyses/activity.jl")
 
 # User facing interface
@@ -1135,7 +1148,9 @@ function materialized_box_value(ctx::EnzymeContext, gv::LLVM.GlobalVariable)::Un
     bytes = constant_bytes(fields[payload_idx + 1])
     bytes === nothing && return nothing
     length(bytes) == sizeof(T) || return nothing
-    return Some{Any}(reinterpret(T, bytes)[1])
+    # Not `reinterpret(T, bytes)[1]`: with `T` unknown that compiles generic array code, which
+    # another package's method of `lcm` discards together with the callers of this function.
+    return Some{Any}(GC.@preserve bytes ccall(:jl_new_bits, Any, (Any, Ptr{Cvoid}), T, pointer(bytes)))
 end
 
 """
@@ -2682,7 +2697,7 @@ function julia_sanitize(
         stringv = "Enzyme: Found nan while computing derivative of " * string(orig)
         if orig !== nothing && isa(orig, LLVM.Instruction)
             bt = instruction_backtrace(orig)
-            stringv *= sprint(Base.Fix2(Base.show_backtrace, bt))
+            stringv *= sprint(Base.Fix2(show_frames, bt))
         end
 
         fn, _ = get_function!(mod, "julia.sanitize." * string(ty), FT)
@@ -3609,7 +3624,7 @@ function emit_inacterror(B::LLVM.API.LLVMBuilderRef, V::LLVM.API.LLVMValueRef, o
     mod = fn.parent
 
     bt = instruction_backtrace(orig)
-    bts = sprint(Base.Fix2(Base.show_backtrace, bt))
+    bts = sprint(Base.Fix2(show_frames, bt))
     fmt = globalstring_ptr!(B, "%s:\nBacktrace\n" * bts)
 
     funcT = LLVM.FunctionType(
@@ -5485,7 +5500,9 @@ function move_sret_tofrom_roots!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMType,
             end
             continue
         end
-        if isa(ty, LLVM.VectorType)
+        # `insert_value!` and `extract_value!` cannot reach into a vector: one without references
+        # is a field like any other.
+        if isa(ty, LLVM.VectorType) && any_jltypes(ty)
             for i in reverse(1:ty.length)
                 npath = copy(path)
                 push!(npath, i - 1)
@@ -5823,7 +5840,7 @@ function extract_struct_into!(builder::LLVM.IRBuilder, dst::LLVM.Value, src::LLV
     return nothing
 end
 
-function copy_struct_into!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMType, dst::LLVM.Value, src::LLVM.Value, copy_jlvalues::Bool)
+function copy_struct_into!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMType, @nospecialize(dst::LLVM.Value), @nospecialize(src::LLVM.Value), copy_jlvalues::Bool)
     count = 0
     todo = Tuple{Vector{Cuint}, LLVM.LLVMType}[
         (
@@ -6098,7 +6115,7 @@ function lower_convention(
         T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
         RT = T_prjlvalue
     elseif sret !== nothing
-        RT = convert(LLVMType, eltype(sret))
+        RT = convert(LLVMType, eltype(sret))::LLVMType
     end
     sret = sret !== nothing
     returnRoots = returnRoots !== nothing
@@ -6117,7 +6134,7 @@ function lower_convention(
         if expected_RT === Any
             expected_RT = Float64
         end
-        RT = convert(LLVMType, expected_RT)
+        RT = convert(LLVMType, expected_RT)::LLVMType
     end
 
     # TODO removed implications
@@ -6216,7 +6233,7 @@ function lower_convention(
                 push!(wrapper_attrs, LLVM.Attribute[EnumAttribute(:noalias)])
             else
 
-                elty = convert(LLVMType, arg.typ)
+                elty = convert(LLVMType, arg.typ)::LLVMType
                 # An opaque closure's method gets the closure through a `{}` pointer.
                 if !LLVM.isopaque(typ) && !is_opaque_closure_self(mi, arg.arg_jl_i, arg.typ)
                     @assert elty == typ.element_type
@@ -6284,11 +6301,11 @@ function lower_convention(
                         # tracked slots a Julia 1.13.1+ data buffer omits.
                         nops[end] = recombine_value_ptr!(builder, convert(LLVMType, arg.rooted_typ), nops[end], parm)
                     elseif arg.rooted_arg_i in raisedArgs
-                        jltype = convert(LLVMType, arg.rooted_typ)
+                        jltype = convert(LLVMType, arg.rooted_typ)::LLVMType
                         tracked = CountTrackedPointers(jltype)
                         @assert tracked.count > 0
                         @assert !tracked.all
-                        root_ty = convert(LLVMType, AnyArray(Int(tracked.count)))
+                        root_ty = convert(LLVMType, AnyArray(Int(tracked.count)))::LLVMType
                         move_sret_tofrom_roots!(builder, jltype, nops[end], root_ty, parm, RootPointerToSRetPointer)
                     else
                         @assert false
@@ -6299,7 +6316,7 @@ function lower_convention(
                     if roots_follow(args, ai, removedRoots)
                         push!(nops, parm)
                     else
-                        elty = convert(LLVMType, arg.typ)
+                        elty = convert(LLVMType, arg.typ)::LLVMType
                         # Julia can erase the pointee type of large by-reference arguments.
                         if !LLVM.isopaque(parm.value_type) && parm.value_type.element_type != elty
                             parm = bitcast!(builder, parm, LLVM.PointerType(elty, parm.value_type.addrspace))
@@ -6409,7 +6426,7 @@ function lower_convention(
             parm = entry_f.parameters[arg.codegen.i]
             if arg.arg_i in removedRoots
                 wrapparm = wrapper_f.parameters[wrapper_idx - 1]
-                root_ty = convert(LLVMType, arg.typ)
+                root_ty = convert(LLVMType, arg.typ)::LLVMType
                 ptr = create_rooted_array(builder, root_ty, parm.name * ".innerparm")
                 if TT !== nothing && TT.parameters[arg.arg_jl_i] <: Const
                     ptr.metadata["enzyme_inactive"] = inactive_md(INACTIVE_FROM_ACTIVITY)
@@ -6426,7 +6443,7 @@ function lower_convention(
                 else
                     @assert (arg.arg_i - 1) in boxedArgs
                     @assert is_mixed(arg.arg_jl_i)
-                    jltype = convert(LLVMType, arg.rooted_typ)
+                    jltype = convert(LLVMType, arg.rooted_typ)::LLVMType
                     move_sret_tofrom_roots!(builder, jltype, wrapparm, root_ty, ptr, SRetPointerToRootPointer)
                 end
 
@@ -6447,7 +6464,7 @@ function lower_convention(
                     )
                 end
 
-                elty = convert(LLVMType, arg.typ)
+                elty = convert(LLVMType, arg.typ)::LLVMType
                 # An opaque closure's method gets the closure through a `{}` pointer;
                 # the bitcast below gives it that type.
                 if !LLVM.isopaque(ty) && !is_opaque_closure_self(mi, arg.arg_jl_i, arg.typ)
@@ -6599,7 +6616,7 @@ function lower_convention(
                         ret!(builder, fill_val)
                     else
                         nobj = if sretPtr !== nothing
-                            llty = convert(LLVMType, jlrettype)
+                            llty = convert(LLVMType, jlrettype)::LLVMType
                             nroots = UNION_INLINE_ROOTS ? datatype_npointers(jlrettype) : 0
                             ld = if nroots != 0
                                 # julia#55045: a member with GC pointers is split, its data in
@@ -9408,7 +9425,7 @@ const DumpLLVMCall = Ref(false)
                 submod, subname = val_inner(PT)
                 # TODO, consider optimization
                 # However, julia will optimize after this, so no need
-                submod = parse(LLVM.Module, String(submod))
+                submod = parse(LLVM.Module, String(submod)::String)
                 # Julia's llvmcall links this module as is into every caller, so any external
                 # definition in it (e.g. the `ccalllib_*` library handle cache that Julia's
                 # codegen emits for a `ccall`) would be defined once per caller, and the JIT
@@ -9566,8 +9583,49 @@ end
 const DumpPrePostOpt = Ref(false)
 const DumpPostOpt = Ref(false)
 
+# Julia compiles the functions of this module for the types of each model, and nearly all of them
+# run once per derivative. While a derivative is compiled, Julia therefore compiles them at
+# optimization level 1, as `Base.Experimental.@compiler_options optimize = 1` in this module would
+# have it do always. A derivative also calls functions of this module each time it runs, such as
+# `runtime_generic_fwd`. Julia compiles those at the level of the process, because they are first
+# called when the derivative runs. They get level 1 only if another thread compiles a derivative at
+# that moment; `DisjointCheck`, which runs before every call, has a level of its own for that
+# reason.
+const OPTLEVEL_LOCK = Threads.SpinLock()
+const OPTLEVEL_COMPILES = Ref(0) # compiles running now, on all threads
+
+function set_compiler_optlevel!(level::Int)::Nothing
+    ccall(:jl_set_module_optlevel, Cvoid, (Any, Cint), Compiler, level)
+    return nothing
+end
+
+function lower_compiler_optlevel!()::Nothing
+    lock(OPTLEVEL_LOCK)
+    OPTLEVEL_COMPILES[] += 1
+    OPTLEVEL_COMPILES[] == 1 && set_compiler_optlevel!(1)
+    unlock(OPTLEVEL_LOCK)
+    return nothing
+end
+
+function restore_compiler_optlevel!()::Nothing
+    lock(OPTLEVEL_LOCK)
+    OPTLEVEL_COMPILES[] -= 1
+    OPTLEVEL_COMPILES[] == 0 && set_compiler_optlevel!(-1) # no level of its own
+    unlock(OPTLEVEL_LOCK)
+    return nothing
+end
+
 # actual compilation
 function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Bool, Union{Nothing, ConstReadPlan}, Vector{Any}}
+    lower_compiler_optlevel!()
+    try
+        return thunk_module(job, postopt)
+    finally
+        restore_compiler_optlevel!()
+    end
+end
+
+function thunk_module(job, postopt::Bool)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Bool, Union{Nothing, ConstReadPlan}, Vector{Any}}
     config = CompilerConfig(job.config; optimize = false)
     job = CompilerJob(job.source, config, job.world)
     mod, meta = compile(:llvm, job)
