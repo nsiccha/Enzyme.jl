@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A function that only reads the arrays of a `Const` tuple or object, and writes its results into
+  `Duplicated` buffers that sit beside it in one tuple of arguments, no longer raises
+  `EnzymeRuntimeActivityError` ("Constant data is used as temporary storage"). A method with varargs
+  has its arguments in such a tuple, and Enzyme took all of it for the constant record. Programs
+  that use an array of the record as temporary storage raise as before. Check for
+  `constant_record_neighbours` with `Enzyme.has_dogfood_repair`.
 - Julia 1.12: a function that picks one of two containers and reads an array's size from one of
   their abstract fields, such as `W = c.a::Vector{Float64}; W[length(W)]` with `a::AbstractVector`,
   no longer fails with `EnzymeNoDerivativeError` in Reverse and Forward. LLVM merges the two arrays
