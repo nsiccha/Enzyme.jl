@@ -1116,6 +1116,7 @@ function storage_use(
                     # An address that only gives a byte offset or a comparison (Julia
                     # 1.12's bounds check of a `MemoryRef`) reads nothing.
                     (never_pointer_again(user, Set{LLVM.Value}()) || only_copied_from(user)) && continue
+                    only_wrapped!(paths, todo, user, path, summaries) && continue
                     record_lost!(use, below(path), user)
                     if summaries.origins !== nothing && !summaries.direct
                         # What is stored through it counts (`filled_from_active`).
@@ -3009,6 +3010,46 @@ end
 # Runtime functions that return an array with the elements of their second argument.
 const ARRAY_RESHAPES = ("jl_reshape_array", "ijl_reshape_array")
 
+# Runtime functions that return an array around the memory at the address in their second argument, as
+# `unsafe_wrap` does.
+const ARRAY_WRAPS = ("jl_ptr_to_array_1d", "jl_ptr_to_array")
+is_wrapped_by(call::LLVM.CallInst, @nospecialize(address::LLVM.Value))::Bool =
+    public_runtime_name(called_function_name(call)) in ARRAY_WRAPS && call.arguments[2] == address
+
+# The array that `call` puts around the block at `path`. It has a header of its own, and its shadow has zeros of its
+# own (`zero_array_for_constant_data`), like that of a copy. The numbers are those of the object.
+function wrapping_array(summaries::StorageSummaries, call::LLVM.CallInst, path::StoragePath)::StoragePath
+    copy = copy_tag(summaries, call)
+    # A function that calls itself with its array makes another one of the same number.
+    copy == path.copy && (copy = ANY_COPY)
+    (path.deep || isempty(path.fields)) && return StoragePath(path.fields, path.offset, true, copy, 0)
+    header = path.fields[1:(end - 1)]
+    # The first element of the array may not be that of the block.
+    path.offset == 0 || return StoragePath(header, ANY_OFFSET, true, copy, 0)
+    return StoragePath(header, last(path.fields), false, copy, length(header))
+end
+
+# Whether the address `val` of data at `path` is only used to put arrays around it, besides comparisons.
+# Julia 1.10 passes it as an integer. The arrays are added to `paths`.
+function only_wrapped!(
+        paths::Dict{LLVM.Value, StoragePath}, todo::Vector{LLVM.Value}, val::LLVM.PtrToIntInst, path::StoragePath,
+        summaries::StorageSummaries,
+    )::Bool
+    wraps = LLVM.CallInst[]
+    for u in val.uses
+        user = u.user
+        if isa(user, LLVM.CallInst) && is_wrapped_by(user, val)
+            push!(wraps, user)
+        elseif !isa(user, LLVM.ICmpInst)
+            return false
+        end
+    end
+    for call in wraps
+        reach!(paths, todo, call, wrapping_array(summaries, call, path))
+    end
+    return !isempty(wraps)
+end
+
 # Julia 1.10's runtime calls that grow or shrink a vector at its end, or move it to
 # memory of another size. They move the elements to the new memory at the same
 # index and read them for nothing else.
@@ -3342,6 +3383,10 @@ function call_storage_use!(
             may_be_active(gutils, user.arguments[3], summaries)
         # References to arrays that may hold active data go into the object.
         record_access!(use.stores, whole_block(path), user)
+    end
+    if is_wrapped_by(user, cur)
+        reach!(paths, todo, user, wrapping_array(summaries, user, path))
+        return nothing
     end
     runtime_copy_use!(
         use, slots, paths, todo, user, cur, path, public_runtime_name(nm), user.parent.parent, summaries, summary,
