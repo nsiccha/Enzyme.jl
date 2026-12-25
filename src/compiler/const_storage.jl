@@ -274,7 +274,8 @@ the position of the parameter through which the body it calls stores, and whethe
 stores into, or that parameter, is the root itself and not a block reached from it. A call that gets the
 object's pointers in a stack slot has that position and `IN_SLOT`, and one that may also store into something
 else through one of its operands has `UNCHECKED`. If nothing further down checks all that a call stores through
-such a slot, it has `UNCHECKED_BELOW`, and `unchecked` has the places of these stores. `late` are
+such a slot, it has `UNCHECKED_BELOW`, and `unchecked` has the places of these stores for each such parameter,
+also if there are none. `late` are
 the stores that a read may see without a copy, each with whether the read is outside the call, and
 whether it may see what the store writes through a view of an array that `reshape` made (`in_view`).
 `late_at` has the places where such a store leaves what is read.
@@ -306,7 +307,7 @@ struct StorageUse
     lost::StorageAccesses
     misused::Vector{Tuple{LLVM.Instruction, LLVM.Instruction}}
     writers::Vector{Tuple{LLVM.Instruction, Int, Bool}}
-    unchecked::Dict{LLVM.Instruction, Vector{StoragePath}}
+    unchecked::Dict{Tuple{LLVM.Instruction, Int}, Vector{StoragePath}}
     late::Dict{LLVM.Instruction, Tuple{Bool, Bool}}
     late_at::Dict{LLVM.Instruction, Vector{StoragePath}}
     late_within::Vector{Tuple{LLVM.CallInst, Int, LLVM.Instruction, StoragePath, Bool}}
@@ -324,7 +325,7 @@ StorageUse(direct::Bool = false) = StorageUse(
     StorageAccesses(direct, false), StorageAccesses(direct, true), StorageAccesses(direct, true),
     nothing, Tuple{Int, Int, StoragePath, LLVM.Instruction}[], Tuple{Int, StoragePath}[],
     StorageAccesses(false, false), Tuple{LLVM.Instruction, LLVM.Instruction}[],
-    Tuple{LLVM.Instruction, Int, Bool}[], Dict{LLVM.Instruction, Vector{StoragePath}}(),
+    Tuple{LLVM.Instruction, Int, Bool}[], Dict{Tuple{LLVM.Instruction, Int}, Vector{StoragePath}}(),
     Dict{LLVM.Instruction, Tuple{Bool, Bool}}(), Dict{LLVM.Instruction, Vector{StoragePath}}(), Tuple{LLVM.CallInst, Int, LLVM.Instruction, StoragePath, Bool}[],
     Tuple{LLVM.CallInst, Vector{Int}, StoragePath, Vector{StoragePath}}[],
     Dict{LLVM.CallInst, Vector{StoragePath}}(), Tuple{StoragePath, StoragePath}[],
@@ -2570,7 +2571,6 @@ function add_writers!(
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
     )::Nothing
     known = Set{Tuple{LLVM.Instruction, Int, Bool}}(use.writers)
-    asked = Set{Tuple{LLVM.Instruction, Int}}()
     for (written, store) in all_accesses(use.stores)
         written.copy == 0 || continue
         in_body = isa(store, LLVM.CallInst) && differentiates_body(store.called_operand)
@@ -2584,12 +2584,9 @@ function add_writers!(
                 elseif holds_given(op, paths, store.parent.parent.parent.datalayout)
                     add_writer!(use, known, (store, i, true))
                     add_writer!(use, known, (store, IN_SLOT, false))
-                    (store, i) in asked && continue
-                    push!(asked, (store, i))
-                    places = unchecked_below(store, i, op, slots, summaries)
-                    isempty(places) && continue
-                    append!(get!(Vector{StoragePath}, use.unchecked, store), places)
-                    add_writer!(use, known, (store, UNCHECKED_BELOW, false))
+                    haskey(use.unchecked, (store, i)) ||
+                        (use.unchecked[(store, i)] = unchecked_below(store, i, op, slots, summaries))
+                    isempty(use.unchecked[(store, i)]) || add_writer!(use, known, (store, UNCHECKED_BELOW, false))
                 else
                     # An array header or a view made here. In the callee it is no argument to check.
                     add_writer!(use, known, (store, holds_view(op, slots) ? THROUGH_VIEW : 0, false))
@@ -3175,7 +3172,9 @@ function checks_store(
     for (writer, position, _) in use.writers
         (writer == store && position != IN_SLOT) || continue
         position == UNCHECKED && return false
-        position <= 0 || checks_through(store, position, summaries, seen) || return false
+        # What goes through a stack slot is settled at the call (`UNCHECKED_BELOW`).
+        position <= 0 || haskey(use.unchecked, (store, position)) ||
+            checks_through(store, position, summaries, seen) || return false
         checked = true
     end
     return checked
@@ -3200,9 +3199,12 @@ function checks_through(
 end
 
 # Whether one of the places `lost` may be one that no function further down checks for `call`.
-function loses_unchecked(use::StorageUse, call::LLVM.Instruction, lost::Vector{StoragePath})::Bool
-    for place in use.unchecked[call], other in lost
-        same_place(place, other) && return true
+function loses_unchecked(use::StorageUse, call::LLVM.CallInst, lost::Vector{StoragePath})::Bool
+    for i in eachindex(call.arguments)
+        haskey(use.unchecked, (call, i)) || continue
+        for place in use.unchecked[(call, i)], other in lost
+            same_place(place, other) && return true
+        end
     end
     return false
 end
@@ -4511,7 +4513,7 @@ only_results(use::StorageUse)::StorageUse = StorageUse(
     StorageAccesses(false, false), StorageAccesses(false, true), StorageAccesses(false, true),
     use.returned, use.outputs, use.returned_held, StorageAccesses(false, false),
     Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, Int, Bool}[],
-    Dict{LLVM.Instruction, Vector{StoragePath}}(),
+    Dict{Tuple{LLVM.Instruction, Int}, Vector{StoragePath}}(),
     Dict{LLVM.Instruction, Tuple{Bool, Bool}}(), Dict{LLVM.Instruction, Vector{StoragePath}}(),
     Tuple{LLVM.CallInst, Int, LLVM.Instruction, StoragePath, Bool}[],
     Tuple{LLVM.CallInst, Vector{Int}, StoragePath, Vector{StoragePath}}[],
@@ -4572,8 +4574,11 @@ function late_together!(
         (writer.position == reader.position || !writer.stores) && continue
         for (rel_written, _) in writer.use.stores, (rel_read, _) in reader.use.reads
             written, read_at = extend_path(writer.base, rel_written), extend_path(reader.base, rel_read)
-            may_overlap(written, read_at) && !kept_in_reshaped(written, read_at) &&
-                add_late!(use, call, true, in_reshaped(written) && in_view(written), written)
+            (may_overlap(written, read_at) && !kept_in_reshaped(written, read_at)) || continue
+            viewed = in_reshaped(written) && in_view(written)
+            add_late!(use, call, true, viewed, written)
+            # The place in the object, if the pointer lies beside it.
+            isempty(writer.beside) || add_late!(use, call, true, viewed, through_beside(written, writer.beside))
         end
         isempty(writer.beside) && isempty(reader.beside) && continue
         for (rel_written, store) in all_accesses(writer.use.stores), (rel_read, read) in all_accesses(reader.use.reads)
@@ -6207,8 +6212,16 @@ function add_late_stores!(
         )
         inner === nothing && continue
         push!(late.calls, store)
-        add_late_stores!(late, seen, called.parameters[position], inner, outside, through_view, in_slot, summaries)
-        within = Dict{LLVM.Instruction, Tuple{Bool, Vector{StoragePath}}}()
+        # Where a read of this function may see what the call stores is known.
+        within = all_stores || !outside ? nothing : lost_within(
+                param, store.arguments[position], inner, through_view, use.late_at[store], store.parent.parent.parent.datalayout,
+            )
+        if within === nothing
+            add_late_stores!(late, seen, called.parameters[position], inner, outside, through_view, in_slot, summaries)
+            within = Dict{LLVM.Instruction, Tuple{Bool, Vector{StoragePath}}}()
+        else
+            add_late_stores!(late, seen, called.parameters[position], inner, false, false, in_slot, summaries)
+        end
         for (call, i, lost, at, lost_view) in use.late_within
             (call == store && i == position) || continue
             known_view, places = get(within, lost, (false, StoragePath[]))
@@ -6228,7 +6241,28 @@ function path_from(param::LLVM.Argument, @nospecialize(ptr::LLVM.Value))::Union{
         base, offset = constant_field_pointer(base.operands[1])
         pushfirst!(fields, offset)
     end
+    if isa(base, LLVM.ExtractValueInst)
+        from = pointer_in(param, base, 0, param.parent.parent.datalayout)
+        return from === nothing ? nothing : StoragePath(vcat(from.fields, fields), last_offset, false)
+    end
     return base == param ? StoragePath(fields, last_offset, false) : nothing
+end
+
+# Where the pointer at byte `offset` of `val` points in the object of `param`, or `nothing` if that is not known.
+# `val` is a tuple or an object passed by value, or part of one, and also the pointer itself.
+function pointer_in(
+        param::LLVM.Argument, @nospecialize(val::LLVM.Value), offset::Int, dl::LLVM.DataLayout,
+    )::Union{Nothing, StoragePath}
+    while isa(val, LLVM.ExtractValueInst)
+        whole = val.operands[1]
+        off, _ = read_plan_aggregate_offset(dl, whole.value_type, read_plan_extract_indices(val))
+        offset += off
+        val = whole
+    end
+    val == param && !isa(param.value_type, LLVM.PointerType) && return StoragePath(Int[offset], 0, false)
+    isa(val, LLVM.LoadInst) || return nothing
+    from = path_from(param, val.operands[1])
+    return from === nothing ? nothing : StoragePath(vcat(from.fields, from.offset + offset), 0, false)
 end
 
 # Where `at`, a place relative to the operand `ptr` of a call, is in the object of `param`, or `nothing` if that is not
@@ -6245,10 +6279,13 @@ function places_behind(
     found = StoragePath[]
     for (offset, _, val) in stored
         holds_pointer(val.value_type) || continue
-        from = isa(val.value_type, LLVM.PointerType) ? path_from(param, val) : nothing
+        whole = !isa(val.value_type, LLVM.PointerType)
+        whole && at.fields[1] == ANY_OFFSET && return nothing
+        inside = whole ? at.fields[1] + off - offset : 0
+        from = whole ? pointer_in(param, val, inside, dl) : path_from(param, val)
         from === nothing && return nothing
-        (at.fields[1] == ANY_OFFSET || at.fields[1] + off == offset) || continue
-        push!(found, extend_path(from, StoragePath(at, at.fields[2:end], at.offset, at.deep)))
+        here = whole ? 0 <= inside < Int(LLVM.abi_size(dl, val.value_type)) : at.fields[1] == ANY_OFFSET || at.fields[1] + off == offset
+        here && push!(found, extend_path(from, StoragePath(at, at.fields[2:end], at.offset, at.deep)))
     end
     return found
 end
@@ -6399,6 +6436,14 @@ function unmark_constant_storage!(mod::LLVM.Module)::Nothing
     return nothing
 end
 
+# Whether `use.writers` has `store` with `position`.
+function has_writer(use::StorageUse, store::Union{Nothing, LLVM.Instruction}, position::Int)::Bool
+    for (writer, at, _) in use.writers
+        writer == store && at == position && return true
+    end
+    return false
+end
+
 # The store that `mark_constant_storage!` put the call `check` before, or `nothing`.
 function checked_store(check::LLVM.CallInst)::Union{Nothing, LLVM.Instruction}
     inst = LLVM.next(check)
@@ -6444,18 +6489,25 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
     end
     use = storage_use(roots, orig.parent.parent, gutils, summaries)
     store = read = nothing
-    if kind >= CHECK_STORE
+    if kind == CHECK_CALL
+        # The walk that passes over the functions with a custom rule may have asked for this check, too.
+        if !has_writer(use, checked, UNCHECKED_BELOW)
+            summaries = StorageSummaries(true; copies_only = true, rules = RULES_SKIPPED)
+            use = storage_use(roots, orig.parent.parent, gutils, summaries)
+        end
+        has_writer(use, checked, UNCHECKED_BELOW) && (store = checked)
+    elseif kind >= CHECK_STORE
         for (writer, position, in_slot) in use.writers
-            (writer == checked && position != IN_SLOT && position != UNCHECKED) || continue
-            if kind == CHECK_CALL || position == UNCHECKED_BELOW
-                kind == CHECK_CALL && position == UNCHECKED_BELOW && (store = writer)
-            elseif position > 0
+            (writer == checked && !(position in (IN_SLOT, UNCHECKED, UNCHECKED_BELOW))) || continue
+            if position > 0
                 # The check in the callee needs a constant parameter.
                 in_slot && !is_constant_value(gutils, writer.arguments[position]) && (store = writer)
             else
                 (in_slot && kind == CHECK_STORE_BELOW) || (store = writer)
             end
         end
+    end
+    if kind >= CHECK_STORE
         store === nothing && return nothing
     else
         isempty(use.misused) && return nothing
