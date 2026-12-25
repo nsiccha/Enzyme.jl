@@ -2473,7 +2473,8 @@ function overwritten_read_message(found::LateReads, origin::PairOrigin, one_of_m
         )
         println(io)
         println(
-            io, "Pass the array to the function as `Duplicated`, or allocate it in the function.",
+            io, "Pass the array to the function as `Duplicated` and use it only through that argument, ",
+            "or allocate it in the function.",
         )
     elseif origin == ARGUMENT_AND_GLOBAL
         println(

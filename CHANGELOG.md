@@ -140,9 +140,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   checked. Check for `overwritten_global_reads` with `Enzyme.has_dogfood_repair`.
 - The same function now also raises if it reads the array back through the global, as in
   `BUFFER[] .= 2 .* x; sum(abs2, BUFFER[])`. The part of the gradient that goes through the buffer was
-  lost without an error. Pass the buffer as `Duplicated`, or allocate it in the function. Reading a
-  global array before anything with a derivative is stored there is fine, and so is an array that
-  the function only adds to, such as a log. A function that reads the buffer for something without
+  lost without an error. Pass the buffer as `Duplicated` and use it only through that argument, or
+  allocate it in the function: storing through one name and reading through the other still loses
+  the derivative. Reading a global array before anything with a derivative is stored there is fine,
+  and so is an array that the function only adds to, such as a log. A function that reads the buffer for something without
   a derivative, such as printing it, can raise although nothing is lost. Check for
   `overwritten_global_buffers` with `Enzyme.has_dogfood_repair`.
 - A derivative no longer stops with `(INTERNAL ERROR - IR Validity): Argument type mismatch in
