@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `stack` of a zero-dimensional array and a number, such as `stack((fill(x[1]), x[2]))`, and loops
+  over a tuple or `Vector{Any}` that holds arrays and numbers no longer raise
+  `IllegalTypeAnalysisException` where one variable is the array in one step and the number in
+  another. Julia tests which of the two it is and reads the same object as either, and Enzyme found
+  both layouts in it. Check for `shared_union_boxes` with `Enzyme.has_dogfood_repair`.
 - Julia no longer crashes in the garbage collector when a differentiated function makes an object
   with an array field that no code reads, such as `h = Holder(x, 1); work!(h); h.n * x[1]`, and
   the collector runs while the object is in use. LLVM deleted the store of the field, and the
