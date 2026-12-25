@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A function that only reads the arrays of a `Const` tuple or object, and writes its results into
+  `Duplicated` buffers that sit beside it in one tuple of arguments, no longer raises
+  `EnzymeRuntimeActivityError` ("Constant data is used as temporary storage"). A method with varargs
+  has its arguments in such a tuple, and Enzyme took all of it for the constant record. Programs
+  that use an array of the record as temporary storage raise as before. Check for
+  `constant_record_neighbours` with `Enzyme.has_dogfood_repair`.
 - A function that writes differentiated values into a `Const` array through a view of `vec` or
   `reshape`, such as `view(vec(a), 1:2)`, and reads them back now raises
   `EnzymeRuntimeActivityError`, as it does for a write through `vec(a)` or `view(a, :, 1)`.
