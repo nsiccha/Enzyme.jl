@@ -1807,10 +1807,15 @@ end
     end
 end
 
+# The types of a `Broadcasted`'s arguments. The result has a known type, because packages with arrays
+# of their own have methods of `any` and `all` that match an unknown one (see `compiler_code_kept`).
+broadcast_argument_types(@nospecialize(Ty::Type)) =
+    ((Ty.parameters::Core.SimpleVector)[4]::DataType).parameters::Core.SimpleVector
+
 @inline function bc_or_array_or_number_ty(@nospecialize(Ty::Type), midnothing::Bool = true)::Bool
     if (midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle, Nothing}) ||
             (!midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle})
-        return all(Base.Fix2(bc_or_array_or_number_ty, midnothing), Ty.parameters[4].parameters)
+        return all(Base.Fix2(bc_or_array_or_number_ty, midnothing), broadcast_argument_types(Ty))
     else
         return Ty <: AbstractArray || Ty <: Number || Ty <: Base.RefValue
     end
@@ -1819,7 +1824,7 @@ end
 @inline function has_array(@nospecialize(Ty::Type), midnothing::Bool = true)::Bool
     if (midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle, Nothing}) ||
             (!midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle})
-        return any(Base.Fix2(has_array, midnothing), Ty.parameters[4].parameters)
+        return any(Base.Fix2(has_array, midnothing), broadcast_argument_types(Ty))
     else
         return Ty <: AbstractArray
     end

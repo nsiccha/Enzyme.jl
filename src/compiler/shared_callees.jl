@@ -412,7 +412,7 @@ function mark_shared_callee!(state::HandlerState, llvmfn::LLVM.Function, mi::Cor
     # A shared derivative knows its arguments by their declared types only. Behind an opaque
     # pointer that leaves copies of words untyped, which libEnzyme takes for pointers and so
     # loses their derivative; the caller knows what it points to.
-    any(opaque_pointer, mi.specTypes.parameters) && return nothing
+    any(opaque_pointer, mi.specTypes.parameters::Core.SimpleVector) && return nothing
     LLVM.isvararg(LLVM.function_type(llvmfn)) && return nothing
     _, sret, returnRoots = get_return_info(rettype)
     (sret === nothing && returnRoots === nothing) || return nothing

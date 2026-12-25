@@ -895,8 +895,10 @@ end
 
 @static if OPAQUE_CLOSURES_DIFFERENTIATED
     function GPUCompiler.compile_method_instance(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
-        result = invoke(GPUCompiler.compile_method_instance, Tuple{CompilerJob}, job)
-        keep_referenced_jlcall_wrappers!(first(result)::LLVM.Module)
+        # A dynamic call: Julia discards this method with GPUCompiler's when a package has methods that
+        # match calls in there, as StaticArrays' for `cconvert` do.
+        result = Base.inferencebarrier(invoke)(GPUCompiler.compile_method_instance, Tuple{CompilerJob}, job)::Tuple
+        keep_referenced_jlcall_wrappers!(result[1]::LLVM.Module)
         return result
     end
 end
