@@ -685,7 +685,7 @@ function comes_from_active(
             return true
         end
         cur = pop!(todo)
-        holds_pointer(cur.value_type) || (holds_float(cur.value_type) && !isa(cur, LLVM.Constant)) || continue
+        holds_pointer(cur.value_type) || !isa(cur, LLVM.Constant) || continue
         cur in origins.active && return true
         cur in origins.constant && continue
         push!(origins.constant, cur)
@@ -698,7 +698,12 @@ function comes_from_active(
             op in origins.active && return true
             holds_pointer(op.value_type) && !is_constant_value(gutils, op) && return true
         end
-        append!(todo, operands)
+        # An integer matters for the bits that it gives a number (`holds_float_bits`).
+        from_bits = isa(cur.value_type, LLVM.IntegerType) && isa(cur, BitStep) ||
+            isa(cur, LLVM.BitCastInst) && is_float_data(cur.value_type)
+        for op in (from_bits && isa(cur, BitStep) ? bit_operands(cur) : operands)
+            (from_bits || holds_pointer(op.value_type) || holds_float(op.value_type)) && push!(todo, op)
+        end
         # A call that returns the pointer it got makes no memory.
         makes = isa(cur, LLVM.AllocaInst) ||
             (isa(cur, LLVM.CallInst) && holds_pointer(cur.value_type) && same_memory(cur) === nothing)
@@ -880,10 +885,11 @@ end
 # Whether `val` is a number written in the code or computed from such numbers and integers.
 function from_constants(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
     (isa(val, LLVM.Constant) || isa(val, LLVM.SIToFPInst) || isa(val, LLVM.UIToFPInst) || val in seen) && return true
-    isa(val, FloatStep) || return false
+    bits = isa(val.value_type, LLVM.IntegerType)
+    (bits ? isa(val, BitStep) || isa(val, LLVM.BitCastInst) : isa(val, FloatStep)) || return false
     push!(seen, val)
-    for op in val.operands
-        holds_float(op.value_type) && (from_constants(op, seen) || return false)
+    for op in (bits ? bit_operands(val) : val.operands)
+        (bits || holds_float(op.value_type)) && (from_constants(op, seen) || return false)
     end
     return true
 end
@@ -1055,10 +1061,11 @@ function storage_use(
                     elseif read_plan_is_aggregate(ty) && holds_pointer(ty)
                         reach!(paths, todo, user, at)
                     end
-                    if summaries.direct && isa(user, LLVM.LoadInst) && is_float_data(ty)
+                    bits = isa(ty, LLVM.IntegerType) && isa(user, LLVM.LoadInst) && taken_as_float(user)
+                    if summaries.direct && isa(user, LLVM.LoadInst) && (bits || is_float_data(ty))
                         # Decided once every pointer is known (`only_fed_back`).
                         push!(data_loads, user)
-                    elseif holds_float(ty)
+                    elseif bits || holds_float(ty)
                         record_access!(use.reads, at, user)
                         record_access!(use.loads, at, user)
                     end
@@ -1101,7 +1108,8 @@ function storage_use(
                         end
                         # Decided once every pointer is known (`stored_back`).
                         push!(stored_pointers, (path, user))
-                    elseif holds_float(stored.value_type) && may_be_active(gutils, stored, summaries)
+                    elseif (holds_float(stored.value_type) || holds_float_bits(stored)) &&
+                            may_be_active(gutils, stored, summaries)
                         record_access!(use.stores, path, user)
                     elseif summaries.headers && holds_pointer(stored.value_type) && !isa(stored, LLVM.Constant) &&
                             !(summaries.direct && in_made_memory(user.operands[2])) &&
@@ -1366,6 +1374,65 @@ const FloatStep = Union{
     LLVM.InsertElementInst, LLVM.ExtractElementInst, LLVM.ShuffleVectorInst,
 }
 
+# Steps that compute an integer from the bits of others.
+const BitStep = Union{
+    LLVM.XorInst, LLVM.AndInst, LLVM.OrInst, LLVM.ShlInst, LLVM.LShrInst, LLVM.TruncInst, LLVM.ZExtInst,
+    LLVM.PHIInst, LLVM.SelectInst, LLVM.FreezeInst,
+}
+
+# The operands of a `BitStep` whose bits go into its result.
+bit_operands(step::LLVM.Instruction)::Vector{LLVM.Value} =
+    isa(step, LLVM.SelectInst) ? LLVM.Value[step.operands[2], step.operands[3]] : collect(LLVM.Value, step.operands)
+
+# Whether `step` flips the bit that is the sign of a number of that size, as `flipsign` does.
+function flips_sign(step::LLVM.Instruction)::Bool
+    isa(step, LLVM.XorInst) || return false
+    width = LLVM.width(step.value_type)
+    width in (16, 32, 64) || return false
+    for op in step.operands
+        isa(op, LLVM.ConstantInt) || continue
+        bits = convert(UInt64, op) & (typemax(UInt64) >> (64 - width))
+        bits == UInt64(1) << (width - 1) && return true
+    end
+    return false
+end
+
+# Whether the integer `val` has the bits of a number: LLVM loads and stores a number as an integer
+# where only its bits are changed.
+function holds_float_bits(@nospecialize(val::LLVM.Value))::Bool
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[val]
+    while !isempty(todo)
+        cur = pop!(todo)
+        (isa(cur.value_type, LLVM.IntegerType) && isa(cur, LLVM.Instruction) && !(cur in seen)) || continue
+        push!(seen, cur)
+        isa(cur, LLVM.BitCastInst) && is_float_data(cur.operands[1].value_type) && return true
+        isa(cur, BitStep) || continue
+        flips_sign(cur) && return true
+        append!(todo, bit_operands(cur))
+    end
+    return false
+end
+
+# Whether the integer `val` is taken for the bits of a number (`holds_float_bits`).
+function taken_as_float(@nospecialize(val::LLVM.Value))::Bool
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[val]
+    while !isempty(todo)
+        cur = pop!(todo)
+        (isa(cur.value_type, LLVM.IntegerType) && !(cur in seen)) || continue
+        push!(seen, cur)
+        for u in cur.uses
+            user = u.user
+            isa(user, LLVM.BitCastInst) && is_float_data(user.value_type) && return true
+            isa(user, BitStep) || continue
+            flips_sign(user) && return true
+            push!(todo, user)
+        end
+    end
+    return false
+end
+
 # Whether `val`, computed from data loaded from the object at `at`, only goes back into the
 # block it came from, as in `a[i] += x`. Unless something else reads that block, no such
 # value leaves the object, and neither does a derivative. A comparison has no derivative.
@@ -1381,12 +1448,13 @@ function only_fed_back(
     for u in val.uses
         user = u.user
         isa(user, LLVM.Instruction) || return false
-        (user.parent in dead || isa(user, LLVM.FCmpInst)) && continue
+        (user.parent in dead || isa(user, LLVM.FCmpInst) || isa(user, LLVM.ICmpInst)) && continue
         if isa(user, LLVM.StoreInst)
             into = get(paths, user.operands[2], nothing)
             (into !== nothing && same_path(whole_block(into), whole_block(at))) || return false
             push!(stored, (into, user))
-        elseif isa(user, FloatStep) || is_float_intrinsic(user)
+        elseif isa(user, FloatStep) || isa(user, BitStep) || is_float_intrinsic(user) ||
+                (isa(user, LLVM.BitCastInst) && !holds_pointer(user.value_type))
             only_fed_back(user, at, paths, dead, seen, stored) || return false
         else
             return false
@@ -1885,7 +1953,7 @@ function holds_only_object(
                 made, _ = constant_field_pointer(stored)
                 haskey(slots, made) && (isa(made, LLVM.CallInst) || is_stack_slot(made)) && continue
             end
-            (holds_pointer(stored.value_type) || holds_float(stored.value_type)) && return false
+            (holds_pointer(stored.value_type) || holds_float(stored.value_type)) && !made_inactive(stored) && return false
         elseif isa(user, LLVM.CallInst)
             nm = called_function_name(user)
             (startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")) && user.operands[1] == ptr || continue
@@ -1893,6 +1961,17 @@ function holds_only_object(
             isa(source, LLVM.Argument) && carries_no_derivative(source) && continue
             (is_stack_slot(source) && holds_only_object(source, paths, seen, slots)) || return false
         end
+    end
+    return true
+end
+
+# Whether the pointer `val` leads only to what a call made that carries no derivative, such as the
+# list of indices of a view.
+function made_inactive(@nospecialize(val::LLVM.Value))::Bool
+    isa(val.value_type, LLVM.PointerType) || return false
+    for root in storage_roots(val)
+        (isa(root, LLVM.PHIInst) || isa(root, LLVM.SelectInst) || isa(root, LLVM.Constant)) && continue
+        (isa(root, LLVM.CallInst) && is_inactive_call(root)) || return false
     end
     return true
 end

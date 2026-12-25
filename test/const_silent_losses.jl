@@ -2,7 +2,8 @@ using Enzyme, Test
 
 # More ways in which a function puts numbers that depend on the active input into `Const` data and
 # reads them back, which lost their derivative without an error: it moves them within the array
-# itself, puts an active array into a field of an object, or writes them as bits.
+# itself, puts an active array into a field of an object, writes them as bits, or writes them through
+# a view with a list of indices.
 
 const SilentLossError = Enzyme.Compiler.EnzymeRuntimeActivityError
 
@@ -80,7 +81,33 @@ csl_put_unread(c, x) = (csl_put!(c, x); csl_sum(c.b, x))
 csl_put_constant(c, x) = (csl_put_zeros!(c, x); csl_sum(c.a, x))
 csl_put_length(c, x) = (csl_put!(c, x); length(c.a) * x[1])
 
+# `flipsign` changes the bits of a number, so LLVM loads and stores it as an integer.
+@noinline csl_flip!(W, x) = (view(W, :, 1) .= flipsign.(x, -1.0); nothing)
+@noinline csl_flip_into!(y, W) = (y .= flipsign.(view(W, :, 1), -1.0); nothing)
+@noinline csl_double!(W, x) = (view(W, :, 1) .= 2 .* x; nothing)
+csl_flipped(W, x) = (csl_flip!(W, x); csl_sum(W, x))
+csl_read_flipped(W, x) = (csl_double!(W, x); y = zero(x); csl_flip_into!(y, W); csl_sum(y, x))
+csl_flipped_unread(W, x) = (csl_flip!(W, x); sum(abs2, x))
+csl_flipped_constant(W, x) = (y = zero(x); csl_flip_into!(y, W); csl_sum(y, x))
+@noinline csl_flip_own!(W) = (W .= flipsign.(W, -1.0); nothing)
+csl_flipped_own(W, x) = (csl_flip_own!(W); csl_sum(W, x))
+
+# A view with a list of indices holds that list beside the array.
+@noinline csl_fill!(v, x) = (
+    for i in eachindex(v)
+        v[i] = 2 * x[mod1(i, length(x))]
+    end; nothing
+)
+@noinline csl_fill_listed!(a, x) = (csl_fill!(view(vec(a), [1, 2]), x); nothing)
+@noinline csl_fill_given!(a, x, list) = (csl_fill!(view(vec(a), list), x); nothing)
+csl_listed(a, x) = (csl_fill_listed!(a, x); csl_sum(a, x))
+csl_listed_given(a, x) = (csl_fill_given!(a, x, [1, 3]); csl_sum(a, x))
+csl_listed_unread(a, x) = (csl_fill_listed!(a, x); sum(abs2, x))
+@noinline csl_sum_listed(a, x) = csl_sum(view(vec(a), [1, 2]), x)
+csl_listed_constant(a, x) = csl_sum_listed(a, x)
+
 csl_vector() = [0.5, 0.25, 0.125]
+csl_matrix() = [sin(i + j) for i in 1:3, j in 1:3]
 csl_buffers() = CslBuffers(ones(3), ones(3))
 
 function csl_difference(f, make, x)
@@ -112,6 +139,8 @@ csl_batched_forward(f, make, x) =
             (csl_reversed, csl_vector), (csl_summed, csl_vector),
             (csl_put_read, csl_buffers), (csl_put_copy_read, csl_buffers), (csl_put_used, csl_buffers),
             (csl_put_own, csl_buffers),
+            (csl_flipped, csl_matrix), (csl_read_flipped, csl_matrix),
+            (csl_listed, csl_matrix), (csl_listed_given, csl_matrix),
         )
         @test_throws SilentLossError csl_reverse(f, make, x)
         @test_throws SilentLossError csl_forward(f, make, x)
@@ -123,6 +152,8 @@ csl_batched_forward(f, make, x) =
             (csl_scaled, csl_vector), (csl_scaled_other, csl_vector), (csl_moved_first, csl_vector),
             (csl_moved_unread, csl_vector),
             (csl_put_unread, csl_buffers), (csl_put_constant, csl_buffers), (csl_put_length, csl_buffers),
+            (csl_flipped_unread, csl_matrix), (csl_flipped_constant, csl_matrix), (csl_flipped_own, csl_matrix),
+            (csl_listed_unread, csl_matrix), (csl_listed_constant, csl_matrix),
         )
         expected = csl_difference(f, make, x)
         @test csl_reverse(f, make, x) ≈ expected rtol = 1.0e-6
