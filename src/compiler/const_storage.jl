@@ -209,11 +209,13 @@ The last two are for `StorageSummaries.direct`. `lost` are the `reads` through a
 walk loses, which may happen at any later time. `misused` has a store and a read that may
 see what it stored, if there are any (`find_misuse!`).
 
-The next two are for `StorageSummaries.copies_only`. `writers` are the stores that can only go
+The next three are for `StorageSummaries.copies_only`. `writers` are the stores that can only go
 into the object itself, not into another one or a copy (`add_writers!`): each with 0, or with
 the position of the parameter through which the body it calls stores, and whether what it
 stores into, or that parameter, is the root itself and not a block reached from it. `late` are
 the stores that a read may see without a copy, each with whether the read is outside the call.
+`moved` has the calls that move numbers within a block of the object, each from where to where: that
+reads what a store left if what it moves is read later (`add_moved_reads!`).
 
 `handed` are what calls store that get no active operand but the shadow of the object behind
 some memory (the numbers of its copies): they hand on what was stored there before, if they read
@@ -241,6 +243,7 @@ struct StorageUse
     fed_back::Vector{Tuple{StoragePath, StoragePath}}
     reread::Vector{StoragePath}
     called_reread::Vector{Tuple{LLVM.CallInst, StoragePath}}
+    moved::Vector{Tuple{LLVM.CallInst, StoragePath, StoragePath}}
 end
 
 StorageUse(direct::Bool = false) = StorageUse(
@@ -250,7 +253,7 @@ StorageUse(direct::Bool = false) = StorageUse(
     Tuple{LLVM.Instruction, Int, Bool}[], Dict{LLVM.Instruction, Bool}(),
     Tuple{LLVM.CallInst, Vector{Int}, StoragePath, Vector{StoragePath}}[],
     Dict{LLVM.CallInst, Vector{StoragePath}}(), Tuple{StoragePath, StoragePath}[],
-    StoragePath[], Tuple{LLVM.CallInst, StoragePath}[],
+    StoragePath[], Tuple{LLVM.CallInst, StoragePath}[], Tuple{LLVM.CallInst, StoragePath, StoragePath}[],
 )
 
 # What a walk does with a call of a function with a custom rule (`StorageSummaries`): the same as
@@ -260,11 +263,32 @@ const RULES_FOLLOWED = 0
 const RULES_SKIPPED = 1
 const RULE_RESULTS = 2
 
-# What callees do with an object, by callee and what it gets (`StorageSummaries`).
-const KnownStorageUses = Dict{
-    Tuple{LLVM.Function, Vector{Tuple{Int, StoragePath}}, Vector{Tuple{Int, Int, StoragePath}}},
-    StorageUse,
-}
+# A callee and what it gets of an object: parameters that point to it, and ones that point to memory
+# which holds such a pointer.
+const StorageUseKey =
+    Tuple{LLVM.Function, Vector{Tuple{Int, StoragePath}}, Vector{Tuple{Int, Int, StoragePath}}}
+
+# What callees do with an object (`StorageSummaries`).
+const KnownStorageUses = Dict{StorageUseKey, StorageUse}
+
+"""
+    OpenSummaries
+
+The callees that are being summarized (`callee_storage_use`), one called by the other. One that
+is called again before its summary is done counts as doing nothing there, which holds for itself, as
+its summary has the rest, but not for the callees between the two calls. `place` has the place of
+each open summary, and `rests_on` the first place whose missing summary each of them met.
+`provisional` are the summaries that are done and rest on an open one, with its place.
+"""
+struct OpenSummaries
+    place::Dict{StorageUseKey, Int}
+    rests_on::Vector{Int}
+    provisional::Dict{StorageUseKey, Int}
+end
+OpenSummaries() = OpenSummaries(Dict{StorageUseKey, Int}(), Int[], Dict{StorageUseKey, Int}())
+
+# Whether the summary that is being made met one that is not done.
+rests_on_open(open::OpenSummaries)::Bool = !isempty(open.rests_on) && open.rests_on[end] < length(open.rests_on)
 
 # Where the values of a function come from (`comes_from_active`): `active` are values known to
 # come from active data, and `constant` those looked at without finding any, in that `order`.
@@ -279,6 +303,7 @@ struct ActiveOrigins
     constant::Set{LLVM.Value}
     order::Vector{LLVM.Value}
     known::KnownStorageUses
+    open::OpenSummaries
     recursive::Set{LLVM.Function}
     copies::Dict{Tuple{LLVM.Value, Int}, Int}
     filled::Dict{LLVM.Value, Bool}
@@ -286,7 +311,7 @@ struct ActiveOrigins
     met_walked::Base.RefValue{Bool}
 end
 ActiveOrigins() = ActiveOrigins(
-    Set{LLVM.Value}(), Set{LLVM.Value}(), LLVM.Value[], KnownStorageUses(), Set{LLVM.Function}(),
+    Set{LLVM.Value}(), Set{LLVM.Value}(), LLVM.Value[], KnownStorageUses(), OpenSummaries(), Set{LLVM.Function}(),
     Dict{Tuple{LLVM.Value, Int}, Int}(), Dict{LLVM.Value, Bool}(), Dict{LLVM.Value, StoragePath}[], Ref(false),
 )
 
@@ -314,7 +339,7 @@ object into memory that holds nothing active (`follows_holder`). Memory that doe
 active has a shadow, in which the object gets a zero-filled copy: the walk that knows what is
 active follows it there as such a copy (`has_shadow_beside`), any other leaves it out. Such an
 object loses a derivative only if a read may see what a store left (`find_misuse!`), so this
-walk also keeps the order of the accesses. `recursive` are the
+walk also keeps the order of the accesses. `open` are the summaries not done yet, and `recursive` the
 functions met again while they were summarized, and `copies` numbers the copies (`copy_tag`).
 With `copies_only`, only what goes through a copy of a block of the object is `misused`, and
 the other stores that a read may see are `late`. A custom rule decides which shadow a function
@@ -338,6 +363,7 @@ does the walk that looks for what is put into memory the function makes (`filled
 """
 struct StorageSummaries
     known::KnownStorageUses
+    open::OpenSummaries
     direct::Bool
     recursive::Set{LLVM.Function}
     copies::Dict{Tuple{LLVM.Value, Int}, Int}
@@ -354,7 +380,7 @@ end
 StorageSummaries(
     direct::Bool = false; copies_only::Bool = false, rules::Int = RULES_FOLLOWED, headers::Bool = direct,
 ) = StorageSummaries(
-    KnownStorageUses(), direct, Set{LLVM.Function}(), Dict{Tuple{LLVM.Value, Int}, Int}(),
+    KnownStorageUses(), OpenSummaries(), direct, Set{LLVM.Function}(), Dict{Tuple{LLVM.Value, Int}, Int}(),
     copies_only, rules, Ref(false), headers, Ref(false), Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(),
     Dict{LLVM.Function, Dict{LLVM.Instruction, LLVM.Instruction}}(), direct ? ActiveOrigins() : nothing,
 )
@@ -362,7 +388,7 @@ StorageSummaries(
 # The summaries for a walk of memory that the function makes (`filled_from_active`). They share
 # what such walks found in callees.
 origin_summaries(summaries::StorageSummaries, origins::ActiveOrigins)::StorageSummaries = StorageSummaries(
-    origins.known, false, origins.recursive, origins.copies, false, RULES_FOLLOWED, Ref(false), true, Ref(false),
+    origins.known, origins.open, false, origins.recursive, origins.copies, false, RULES_FOLLOWED, Ref(false), true, Ref(false),
     Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(), summaries.rounds, origins,
 )
 
@@ -861,7 +887,9 @@ function leads_to_active(
                 pop!(origins.walked)
                 # Code that the walk does not see may write through a lost pointer.
                 filled = !isempty(use.stores) || !isempty(use.lost)
-                origins.met_walked[] ? delete!(origins.filled, root) : (origins.filled[root] = filled)
+                # Kept unless it rests on that object or on a summary that is not done.
+                kept = !origins.met_walked[] && !rests_on_open(origins.open)
+                kept ? (origins.filled[root] = filled) : delete!(origins.filled, root)
                 origins.met_walked[] |= met
                 filled && return true
                 continue
@@ -1354,8 +1382,12 @@ function storage_use(
             record_access!(use.reads, at, load)
             record_access!(use.loads, at, load)
         end
-        # A summary counts each store of a number that it loads.
-        gutils === nothing || add_carried!(use, carried)
+        if summaries.copies_only
+            add_moved_reads!(use, carried, summary && fn in summaries.recursive)
+        elseif gutils !== nothing
+            # A summary counts each store of a number that it loads.
+            add_carried!(use, carried)
+        end
         find_misuse!(use, summary && fn in summaries.recursive, summaries)
         has_shadow_beside(gutils, summaries) && isempty(use.misused) && add_left_rounds!(use, paths, slots, summaries)
         (summary && !summaries.copies_only) && add_reread!(use, moving, fn in summaries.recursive, summaries)
@@ -1363,7 +1395,7 @@ function storage_use(
     end
     return StorageUse(
         use.stores, use.reads, use.loads, returned, use.outputs, use.returned_held, use.lost, use.misused,
-        use.writers, use.late, use.handed, use.handed_reads, use.fed_back, use.reread, use.called_reread,
+        use.writers, use.late, use.handed, use.handed_reads, use.fed_back, use.reread, use.called_reread, use.moved,
     )
 end
 
@@ -1428,6 +1460,44 @@ function add_carried!(
         end
     end
     return nothing
+end
+
+# Count what moves a number within a block of the object as a read of the place it comes from, if
+# the place it goes to may be read later: the instructions in `carried` (`add_carried!`) and the calls
+# in `use.moved`. With `any_order` nothing is known of the order.
+function add_moved_reads!(
+        use::StorageUse, carried::Vector{Tuple{LLVM.LoadInst, StoragePath, LLVM.StoreInst, StoragePath}},
+        any_order::Bool,
+    )::Nothing
+    moves = Tuple{LLVM.Instruction, StoragePath, LLVM.Instruction, StoragePath}[]
+    append!(moves, carried)
+    for (call, from, to) in use.moved
+        push!(moves, (call, from, call, to))
+    end
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    again = true
+    while again
+        again = false
+        for i in reverse(eachindex(moves))
+            (reader, from, writer, to) = moves[i]
+            read_later(use, to, writer, any_order, after) || continue
+            record_access!(use.reads, from, reader)
+            deleteat!(moves, i)
+            again = true
+        end
+    end
+    return nothing
+end
+
+# Whether a read in `use` may see what `writer` puts into the place `at`.
+function read_later(
+        use::StorageUse, at::StoragePath, writer::LLVM.Instruction, any_order::Bool,
+        after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}},
+    )::Bool
+    for (read_at, read) in all_accesses(use.reads)
+        may_overlap(at, read_at) && (any_order || may_follow(read, writer, after)) && return true
+    end
+    return false
 end
 
 # Whether `load`, from the place `from` in the object, may get what a store in `use` left there.
@@ -1502,6 +1572,9 @@ function forget_handed!(use::StorageUse, call::LLVM.CallInst)::Nothing
         use.handed[i][1] == call && deleteat!(use.handed, i)
     end
     delete!(use.handed_reads, call)
+    for i in reverse(eachindex(use.moved))
+        use.moved[i][1] == call && deleteat!(use.moved, i)
+    end
     for i in reverse(eachindex(use.called_reread))
         use.called_reread[i][1] == call && deleteat!(use.called_reread, i)
     end
@@ -3166,7 +3239,7 @@ only_results(use::StorageUse)::StorageUse = StorageUse(
     Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, Int, Bool}[],
     Dict{LLVM.Instruction, Bool}(), Tuple{LLVM.CallInst, Vector{Int}, StoragePath, Vector{StoragePath}}[],
     Dict{LLVM.CallInst, Vector{StoragePath}}(), Tuple{StoragePath, StoragePath}[],
-    StoragePath[], Tuple{LLVM.CallInst, StoragePath}[],
+    StoragePath[], Tuple{LLVM.CallInst, StoragePath}[], Tuple{LLVM.CallInst, StoragePath, StoragePath}[],
 )
 
 # Whether parameter `i` of `fn` is the second array that Julia passes from 1.12 on, with the
@@ -3258,7 +3331,14 @@ function apply_callee_use!(
             push!(reads, extend_path(base, path_in_caller(summaries, call, rel, passed)))
         end
     end
-    if summaries.direct && !summaries.copies_only
+    if summaries.copies_only
+        for (from, to) in inner.fed_back
+            from = extend_path(base, path_in_caller(summaries, call, from, passed))
+            to = extend_path(base, path_in_caller(summaries, call, to, passed))
+            record_move!(use.fed_back, from, to)
+            push!(use.moved, (call, from, to))
+        end
+    elseif summaries.direct
         hand_on!(use, call, active, inner, base, summaries, passed)
     end
     if active
@@ -3372,10 +3452,13 @@ function callee_storage_use(
         summaries::StorageSummaries,
     )::Union{Nothing, StorageUse}
     key = (fn, direct, held)
+    open = summaries.open
     found = get(summaries.known, key, nothing)
     if found !== nothing
         (found === SUMMARY_IN_PROGRESS && !isempty(held)) && return nothing
         found === SUMMARY_IN_PROGRESS && push!(summaries.recursive, fn)
+        missing_at = found === SUMMARY_IN_PROGRESS ? get(open.place, key, 0) : get(open.provisional, key, 0)
+        missing_at == 0 || isempty(open.rests_on) || (open.rests_on[end] = min(open.rests_on[end], missing_at))
         return found
     end
     if !isempty(held)
@@ -3384,6 +3467,9 @@ function callee_storage_use(
         end
     end
     summaries.known[key] = SUMMARY_IN_PROGRESS
+    push!(open.rests_on, length(open.rests_on) + 1)
+    here = length(open.rests_on)
+    open.place[key] = here
     # The answer is kept for every caller, so it must not rest on the object that this one walks.
     origins = summaries.origins
     walked = origins === nothing ? nothing : splice!(origins.walked, eachindex(origins.walked))
@@ -3398,6 +3484,25 @@ function callee_storage_use(
     use = storage_use(roots, held_roots, fn, nothing, summaries, Dict{LLVM.Value, StoragePath}(), true)
     walked === nothing || append!(origins.walked, walked)
     summaries.known[key] = use
+    delete!(open.place, key)
+    first_missing = pop!(open.rests_on)
+    if first_missing < here
+        open.provisional[key] = first_missing
+        open.rests_on[end] = min(open.rests_on[end], first_missing)
+        return use
+    end
+    # With this summary, those that rest on it are made again.
+    again = StorageUseKey[]
+    for (other, place) in open.provisional
+        place >= here && push!(again, other)
+    end
+    for other in again
+        delete!(open.provisional, other)
+        delete!(summaries.known, other)
+    end
+    for (other, other_direct, other_held) in again
+        callee_storage_use(other, other_direct, other_held, summaries)
+    end
     return use
 end
 

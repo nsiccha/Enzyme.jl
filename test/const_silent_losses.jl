@@ -214,6 +214,35 @@ csl_from_copied_list(W, x) = csl_through(csl_copied_list, W, x)
 csl_from_pushed_active(W, x) = csl_through(csl_pushed_active, W, x)
 csl_from_pushed_first_active(W, x) = csl_through(csl_pushed_first_active, W, x)
 
+# An array in a tuple or struct that is passed by value.
+struct CslTwo
+    a::Vector{Float64}
+    s::Float64
+    b::Vector{Float64}
+end
+@noinline csl_shift!(v) = (v[2] = v[1]; nothing)
+@noinline csl_second(o) = o.b
+csl_tuple_shifted(t, x) = (t[1][1] = x[1]; csl_shift!(t[1]); t[1][2])
+csl_tuple_moved(t, x) = (v = t[1]; v[1] = x[1]; v[2] = v[1]; v[2])
+csl_tuple_viewed(t, x) = (csl_fill!(view(vec(t[2]), 1:2), x); csl_sum(t[2], x))
+csl_two_returned(o, x) = (csl_fill!(csl_second(o), x); csl_sum(o.b, x) * o.s)
+csl_two_filled(o, x) = (csl_fill!(o.b, x); csl_sum(o.b, x) * o.s)
+csl_tuple_shift_unread(t, x) = (t[1][1] = x[1]; csl_shift!(t[1]); x[2]^2)
+csl_tuple_shift_constant(t, x) = (csl_shift!(t[1]); t[1][2] * x[1])
+csl_two_read(o, x) = csl_sum(csl_second(o), x) * o.s
+
+# Two functions that call each other, one of which writes and the other reads.
+@noinline csl_write_turn!(v, x, n) = n == 0 ? 0.0 : (csl_fill!(v, x); csl_read_turn!(v, x, n - 1))
+@noinline csl_read_turn!(v, x, n) = n == 0 ? 0.0 : csl_sum(v, x) + csl_write_turn!(v, x, n - 1)
+csl_turns(v, x) = csl_write_turn!(v, x, 3)
+csl_read_turns(v, x) = csl_read_turn!(v, x, 3)
+@noinline csl_one(v, n) = n == 0 ? v : csl_other(v, n - 1)
+@noinline csl_other(v, n) = n == 0 ? v : csl_one(v, n - 1)
+csl_turns_returned(v, x) = (w = csl_one(v, 3); csl_fill!(w, x); csl_sum(v, x))
+csl_turns_unwritten(v, x) = csl_sum(csl_other(v, 3), x)
+
+csl_tuple() = ([0.5, 0.25, 0.125], csl_matrix())
+csl_two() = CslTwo([0.5, 0.25, 0.125], 1.5, [0.75, 0.375, 0.25])
 csl_vector() = [0.5, 0.25, 0.125]
 csl_matrix() = [sin(i + j) for i in 1:3, j in 1:3]
 csl_buffers() = CslBuffers(ones(3), ones(3))
@@ -251,6 +280,9 @@ csl_batched_forward(f, make, x) =
             (csl_listed, csl_matrix), (csl_listed_given, csl_matrix),
             (csl_first_round, csl_matrix), (csl_read_then_fill, csl_matrix), (csl_read_then_fill_many, csl_matrix),
             (csl_from_pushed_active, csl_matrix), (csl_from_pushed_first_active, csl_matrix),
+            (csl_tuple_shifted, csl_tuple), (csl_tuple_moved, csl_tuple), (csl_tuple_viewed, csl_tuple),
+            (csl_two_returned, csl_two), (csl_two_filled, csl_two),
+            (csl_turns, csl_vector), (csl_read_turns, csl_vector), (csl_turns_returned, csl_vector),
         )
         @test_throws SilentLossError csl_reverse(f, make, x)
         @test_throws SilentLossError csl_forward(f, make, x)
@@ -271,6 +303,8 @@ csl_batched_forward(f, make, x) =
             (csl_listed_unread, csl_matrix), (csl_listed_constant, csl_matrix), rounds...,
             (csl_from_pushed, csl_matrix), (csl_from_pushed_first, csl_matrix), (csl_from_inserted, csl_matrix),
             (csl_from_popped_first, csl_matrix), (csl_from_deleted, csl_matrix), (csl_from_copied_list, csl_matrix),
+            (csl_tuple_shift_unread, csl_tuple), (csl_tuple_shift_constant, csl_tuple), (csl_two_read, csl_two),
+            (csl_turns_unwritten, csl_vector),
         )
         expected = csl_difference(f, make, x)
         @test csl_reverse(f, make, x) ≈ expected rtol = 1.0e-6
