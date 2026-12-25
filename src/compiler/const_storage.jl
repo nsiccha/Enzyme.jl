@@ -777,7 +777,7 @@ end
 # which it looks at the function. For an object without a shadow such a store is what this looks
 # for, so there it matters where the number comes from (`comes_from_active`).
 function may_be_active(gutils::GradientUtils, @nospecialize(val::LLVM.Value), summaries::StorageSummaries)::Bool
-    is_constant_value(gutils, val) || return true
+    is_constant_value(gutils, val) || return !lacks_derivative(val)
     origins = summaries.origins
     origins === nothing && return false
     looked_at = length(origins.order)
@@ -791,6 +791,11 @@ function may_be_active(gutils::GradientUtils, @nospecialize(val::LLVM.Value), su
 end
 may_be_active(::Nothing, @nospecialize(val::LLVM.Value), ::StorageSummaries)::Bool =
     isa(val.value_type, LLVM.PointerType) || !from_constants(val, Set{LLVM.Value}())
+
+# Whether `val` is a number without a derivative though libEnzyme takes it for active: it does so
+# for the sign of an active number, depending on the order in which it looks at the function.
+lacks_derivative(@nospecialize(val::LLVM.Value))::Bool =
+    !holds_pointer(val.value_type) && from_constants(val, Set{LLVM.Value}())
 
 """
     comes_from_active(gutils, val, summaries, origins)::Bool
@@ -819,7 +824,10 @@ function comes_from_active(
         cur in origins.constant && continue
         push!(origins.constant, cur)
         push!(origins.order, cur)
-        is_constant_value(gutils, cur) || return true
+        if !is_constant_value(gutils, cur)
+            lacks_derivative(cur) || return true
+            continue
+        end
         (isa(cur, LLVM.Instruction) && !has_no_derivative(cur)) || continue
         operands = isa(cur, LLVM.CallInst) ? cur.arguments : isa(cur, LLVM.IntToPtrInst) ? addressed_by(cur) : cur.operands
         for op in operands
@@ -1021,9 +1029,11 @@ function stores_no_derivative(call::LLVM.CallInst, positions::Vector{Int})::Bool
     return !isempty(positions)
 end
 
-# Whether `val` is a number written in the code or computed from such numbers and integers.
+# Whether `val` is a number written in the code, the sign of a number, or computed from such numbers
+# and integers.
 function from_constants(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
     (isa(val, LLVM.Constant) || isa(val, LLVM.SIToFPInst) || isa(val, LLVM.UIToFPInst) || val in seen) && return true
+    isa(val, LLVM.SelectInst) && chooses_sign(val) && return true
     bits = isa(val.value_type, LLVM.IntegerType)
     (bits ? isa(val, BitStep) || isa(val, LLVM.BitCastInst) : isa(val, FloatStep)) || return false
     push!(seen, val)
