@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `stack` of a zero-dimensional array and a number, such as `stack((fill(x[1]), x[2]))`, and loops
+  over a tuple or `Vector{Any}` that holds arrays and numbers no longer raise
+  `IllegalTypeAnalysisException` where one variable is the array in one step and the number in
+  another. Julia tests which of the two it is and reads the same object as either, and Enzyme found
+  both layouts in it. Check for `shared_union_boxes` with `Enzyme.has_dogfood_repair`.
 - A function that only reads the arrays of a `Const` tuple or object, and writes its results into
   `Duplicated` buffers that sit beside it in one tuple of arguments, no longer raises
   `EnzymeRuntimeActivityError` ("Constant data is used as temporary storage"). A method with varargs
