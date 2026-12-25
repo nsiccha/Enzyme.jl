@@ -115,6 +115,19 @@ function plan_behind(param::LLVM.Argument, at::Int, writes::Bool, enzyme_ctx::Un
     return behind
 end
 
+# The same for what one can reach from an object that the functions have from a global.
+function plan_behind(array::GlobalArray, mod::LLVM.Module, writes::Bool, enzyme_ctx::Union{EnzymeContext, Nothing})::BuildReadNode
+    behind = BuildReadNode()
+    planner = ReadPlanner(mod, enzyme_ctx)
+    for objects in values(array.objects), object in objects
+        read_plan_follow!(planner, object, behind, 0, 0)
+    end
+    # Nothing tells from where these are.
+    isempty(array.behind) || read_plan_give_up!(behind)
+    writes && !writes_somewhere(behind) && read_plan_give_up!(behind)
+    return behind
+end
+
 # Whether the function may read references from the memory to which `copy`, a `memcpy`, copies.
 function reads_copied_references(copy::LLVM.CallInst, enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
     n = BuildReadNode()

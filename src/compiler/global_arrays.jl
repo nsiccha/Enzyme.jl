@@ -5,7 +5,7 @@
 # reads it afterwards. This file finds such arrays, for the check in `overwritten_reads.jl`.
 
 """
-    GlobalArray(root, steps, objects, users)
+    GlobalArray(root, steps, objects, users, behind, shadowed)
 
 An array of numbers that the code reaches from a global. `root` is an address in the code, and
 each of `steps` leads on: it has the byte at which a reference is, counted from the address or in
@@ -14,13 +14,24 @@ itself is at `root`.
 
 `objects` has the values that are the array, for each function, and `users` the functions that have
 such a value or call one of `users`.
+
+It may also stand for all arrays that one can reach from an object that holds some, such as a pool of buffers
+(`holds_arrays`). `behind` then has the references that each function gets from there through a call.
+
+Enzyme may give a reference that a call returns a derivative of its own. With `shadowed`, only that one value is
+the array (`split_returned`).
 """
 struct GlobalArray
     root::LLVM.Value
     steps::Vector{Tuple{Int, DataType}}
     objects::Dict{LLVM.Function, Vector{LLVM.Value}}
     users::Set{LLVM.Function}
+    behind::Dict{LLVM.Function, Vector{LLVM.Value}}
+    shadowed::Bool
 end
+GlobalArray((root, steps)::Tuple{LLVM.Value, Vector{Tuple{Int, DataType}}}) = GlobalArray(
+    root, steps, Dict{LLVM.Function, Vector{LLVM.Value}}(), Set{LLVM.Function}(), Dict{LLVM.Function, Vector{LLVM.Value}}(), false,
+)
 
 # How many values the search for the way from a global to one object follows (`WaySearch`).
 const MAX_WAY_VALUES = 256
@@ -597,11 +608,25 @@ function literal_array_type(
     return legal && isa(T, DataType) ? T : nothing
 end
 
+# Whether an object of type `T` holds arrays of numbers at places that the code may compute, as a pool of buffers does,
+# or the values of a `Dict`.
+function holds_arrays(T::DataType)::Bool
+    (isconcretetype(T) && !is_number_array(T) && leads_to_numbers(T)) || return false
+    is_array_or_memory(T) && return true
+    return T <: Tuple && fieldcount(T) > 1 && allequal(fieldtypes(T)) && !Base.allocatedinline(fieldtype(T, 1))
+end
+
+# The type under which `global_arrays` lists an object of type `T`: `Nothing` stands for all arrays behind it.
+function listed_type(T::Union{Nothing, DataType})::Union{Nothing, DataType}
+    T === nothing && return nothing
+    return is_number_array(T) ? T : holds_arrays(T) ? Nothing : nothing
+end
+
 """
     global_arrays(mod, types, enzyme_ctx)::Vector{Tuple{DataType, GlobalArray}}
 
-The arrays of numbers that the functions of `mod` reach from a global, with their types. `types` are those
-of the arrays that they are compared with.
+The arrays of numbers that the functions of `mod` reach from a global, with their types, and the objects that
+hold such arrays, with the type `Nothing`. `types` are those of the arrays that they are compared with.
 """
 function global_arrays(
         mod::LLVM.Module, types::Vector{DataType}, enzyme_ctx::Union{EnzymeContext, Nothing},
@@ -615,11 +640,12 @@ function global_arrays(
             ways = ways_from_global(inst, WaySearch(enzyme_ctx))
             for (root, steps) in ways
                 if isempty(steps)
-                    T = literal_object_type(root, enzyme_ctx)
-                    T !== nothing && is_number_array(T) && add_global_array!(found, known, T, (root, steps), fn, inst)
+                    T = listed_type(literal_object_type(root, enzyme_ctx))
+                    T === nothing || add_global_array!(found, known, T, (root, steps), fn, inst)
                     continue
                 end
-                at, _ = last(steps)
+                at, S = last(steps)
+                holds_arrays(S) && add_global_array!(found, known, Nothing, (root, steps), fn, inst)
                 for T in types_at_end(steps, types)
                     add_global_array!(found, known, T, (root, [steps[1:(end - 1)]; (at, T)]), fn, inst)
                 end
@@ -627,10 +653,10 @@ function global_arrays(
             isempty(ways) || continue
             from, at = get_base_and_offset(inst.operands[1]; inttoptr = true, inst)
             if is_literal_address(from) && at == 0
-                T = literal_array_type(inst.operands[1], inst, enzyme_ctx)
-                T !== nothing && is_number_array(T) &&
-                    add_global_array!(found, known, T, (from, Tuple{Int, DataType}[]), fn, inst.operands[1])
+                T = listed_type(literal_array_type(inst.operands[1], inst, enzyme_ctx))
+                T === nothing || add_global_array!(found, known, T, (from, Tuple{Int, DataType}[]), fn, inst.operands[1])
             end
+            add_literal_tuple!(found, known, fn, inst, WaySearch(enzyme_ctx))
         elseif isa(inst, LLVM.PHIInst) || isa(inst, LLVM.SelectInst)
             isa(inst.value_type, LLVM.PointerType) || continue
             for val in chosen_values(inst)
@@ -645,8 +671,9 @@ function global_arrays(
             add_literal_array!(found, known, fn, inst, inst.operands[1], enzyme_ctx)
         end
     end
-    for (_, array) in found
+    for (T, array) in found
         add_returned!(array.objects, calls)
+        T === Nothing && add_behind!(array, calls)
         add_callers!(array.users, calls)
     end
     return found
@@ -658,7 +685,7 @@ function add_global_array!(
     )::Nothing
     array = get(known, way, nothing)
     if array === nothing
-        array = GlobalArray(way..., Dict{LLVM.Function, Vector{LLVM.Value}}(), Set{LLVM.Function}())
+        array = GlobalArray(way)
         known[way] = array
         push!(found, (T, array))
     end
@@ -676,9 +703,26 @@ function add_literal_array!(
     (isa(ptr, LLVM.Constant) && isa(ptr.value_type, LLVM.PointerType)) || return nothing
     from, at = get_base_and_offset(ptr; inttoptr = true, inst)
     (at == 0 && is_literal_address(from)) || return nothing
-    T = literal_array_type(ptr, nothing, enzyme_ctx)
-    (T !== nothing && is_number_array(T)) || return nothing
+    T = listed_type(literal_array_type(ptr, nothing, enzyme_ctx))
+    T === nothing && return nothing
     return add_global_array!(found, known, T, (from, Tuple{Int, DataType}[]), fn, ptr)
+end
+
+# Add the tuple at an address in the code from which `load` gets one of the arrays, if the code computes which.
+function add_literal_tuple!(
+        found::Vector{Tuple{DataType, GlobalArray}}, known::Dict{GlobalWay, GlobalArray},
+        fn::LLVM.Function, load::LLVM.LoadInst, search::WaySearch,
+    )::Nothing
+    address = WayAddress(load.operands[1], 0, Tuple{LLVM.Value, Int}[], load, search)
+    from = address.base
+    (!isempty(address.terms) && is_literal_address(from) && is_known_address(from, search.enzyme_ctx)) || return nothing
+    T = literal_object_type(from, search.enzyme_ctx)
+    (T !== nothing && T <: Tuple && holds_arrays(T)) || return nothing
+    # What is loaded is all that the function has from the tuple here.
+    add_global_array!(found, known, Nothing, (from, Tuple{Int, DataType}[]), fn, from)
+    array = known[(from, Tuple{Int, DataType}[])]
+    add_value!(array.behind, fn, load)
+    return nothing
 end
 
 # Add the array object that `choice`, a phi or a select, may be, if `val` is one at an address in the code.
@@ -690,8 +734,8 @@ function add_chosen_array!(
     address = WayAddress(val, 0, Tuple{LLVM.Value, Int}[], choice, search)
     from = address.base
     (address.bytes == 0 && is_literal_address(from) && is_known_address(from, search.enzyme_ctx)) || return nothing
-    T = literal_object_type(from, search.enzyme_ctx)
-    (T !== nothing && is_number_array(T)) || return nothing
+    T = listed_type(literal_object_type(from, search.enzyme_ctx))
+    T === nothing && return nothing
     return add_global_array!(found, known, T, (from, Tuple{Int, DataType}[]), fn, choice)
 end
 
@@ -801,6 +845,79 @@ function add_returned!(objects::Dict{LLVM.Function, Vector{LLVM.Value}}, calls::
     return nothing
 end
 
+function add_value!(values::Dict{LLVM.Function, Vector{LLVM.Value}}, fn::LLVM.Function, @nospecialize(val::LLVM.Value))::Bool
+    here = get!(Vector{LLVM.Value}, values, fn)
+    val in here && return false
+    push!(here, val)
+    return true
+end
+
+# Instructions that give another pointer to the same place, or to one of several.
+const SamePlaceStep = Union{LLVM.BitCastInst, LLVM.AddrSpaceCastInst, LLVM.PHIInst, LLVM.SelectInst}
+
+# Whether the runtime function `name` returns one of the references in the table that it gets, as for an `IdDict`.
+is_table_lookup(name::AbstractString)::Bool = public_runtime_name(name) == "jl_eqtable_get"
+
+# Add the references that `fn` loads through `ptr`, which is an object, or points into it or to its elements, and
+# through these references. `looked_up` gets those that a call takes from there.
+function add_loaded_references!(
+        loaded::Dict{LLVM.Function, Vector{LLVM.Value}}, looked_up::Dict{LLVM.Function, Vector{LLVM.Value}},
+        fn::LLVM.Function, @nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Value},
+    )::Nothing
+    ptr in seen && return nothing
+    push!(seen, ptr)
+    for u in ptr.uses
+        user = u.user
+        if isa(user, LLVM.ConstantExpr)
+            add_loaded_references!(loaded, looked_up, fn, user, seen)
+            continue
+        end
+        # Other functions use the same address in the code.
+        (isa(user, LLVM.Instruction) && user.parent.parent == fn) || continue
+        if isa(user, LLVM.LoadInst) || isa(user, LLVM.ExtractValueInst)
+            holds_pointer(user.value_type) || continue
+            is_tracked_object(user) && add_value!(loaded, fn, user)
+        elseif isa(user, LLVM.CallInst)
+            nm = called_function_name(user)
+            if is_table_lookup(nm) && user.arguments[1] == ptr
+                add_value!(looked_up, fn, user)
+                continue
+            end
+            nm in ARRAY_POINTER_CALLS || continue
+        elseif !isa(user, SamePlaceStep) && !isa(user, LLVM.GetElementPtrInst)
+            continue
+        end
+        add_loaded_references!(loaded, looked_up, fn, user, seen)
+    end
+    return nothing
+end
+
+# Add the references that a function gets from the object `array` through the functions that it calls: one returns an
+# element of a pool, for example. The search for late reads follows all others from the object.
+function add_behind!(array::GlobalArray, calls::Vector{Tuple{LLVM.Function, LLVM.CallInst}})::Nothing
+    loaded = Dict{LLVM.Function, Vector{LLVM.Value}}()
+    more = true
+    while more
+        more = false
+        given = Dict{LLVM.Function, Vector{LLVM.Value}}()
+        for values in (array.objects, array.behind), (fn, objects) in values
+            seen = Set{LLVM.Value}()
+            for object in objects
+                add_loaded_references!(loaded, given, fn, object, seen)
+            end
+        end
+        for values in (loaded, array.behind), (fn, objects) in values
+            append!(get!(Vector{LLVM.Value}, given, fn), objects)
+        end
+        add_returned!(given, calls)
+        for (fn, objects) in given, object in objects
+            object in get(loaded, fn, ()) && continue
+            more |= add_value!(array.behind, fn, object)
+        end
+    end
+    return nothing
+end
+
 # Add the functions that call one of `users`, directly or not.
 function add_callers!(users::Set{LLVM.Function}, calls::Vector{Tuple{LLVM.Function, LLVM.CallInst}})::Nothing
     count = -1
@@ -813,6 +930,89 @@ function add_callers!(users::Set{LLVM.Function}, calls::Vector{Tuple{LLVM.Functi
     return nothing
 end
 
+# `array` in `fn` without its values `own`, or with nothing but `own` if that is one value.
+function without_values(array::GlobalArray, fn::LLVM.Function, own::Vector{LLVM.Value})::GlobalArray
+    objects, behind = copy(array.objects), copy(array.behind)
+    for values in (objects, behind)
+        haskey(values, fn) && (values[fn] = filter(!in(own), values[fn]))
+    end
+    return GlobalArray(array.root, array.steps, objects, array.users, behind, false)
+end
+function only_value(array::GlobalArray, fn::LLVM.Function, own::LLVM.Value)::GlobalArray
+    objects, behind = Dict{LLVM.Function, Vector{LLVM.Value}}(), Dict{LLVM.Function, Vector{LLVM.Value}}()
+    (own in get(array.objects, fn, ()) ? objects : behind)[fn] = LLVM.Value[own]
+    # In a loop, each step gets another derivative.
+    return GlobalArray(array.root, array.steps, objects, Set{LLVM.Function}((fn,)), behind, !in_loop(own))
+end
+
+"""
+    split_returned(array, fn, gutils)::Vector{GlobalArray}
+
+`array` once for each reference to it that `fn` gets from a call and that has a derivative, and once for all others.
+What `fn` stores through such a reference is only lost if it is read through another one.
+"""
+function split_returned(array::GlobalArray, fn::LLVM.Function, gutils::GradientUtils)::Vector{GlobalArray}
+    own = LLVM.Value[]
+    for values in (array.objects, array.behind), val in get(values, fn, ())
+        isa(val, LLVM.CallInst) && !is_constant_value(gutils, val) && !(val in own) && push!(own, val)
+    end
+    isempty(own) && return GlobalArray[array]
+    found = GlobalArray[without_values(array, fn, own)]
+    for val in own
+        push!(found, only_value(array, fn, val))
+    end
+    return found
+end
+
+# Where the object at `root`, an address in the code, is.
+function root_place(root::LLVM.Value)::LLVM.Value
+    i8 = LLVM.Int8Type()
+    isa(root, LLVM.ConstantInt) && return LLVM.const_inttoptr(root, LLVM.PointerType(i8))
+    return LLVM.const_pointercast(root, LLVM.PointerType(i8, LLVM.addrspace(root.value_type)))
+end
+
+# The object to which the reference at `place` refers, and whether that has the type `T`. If the reference is
+# missing, the object is `nothing`.
+function object_at!(B::LLVM.IRBuilder, @nospecialize(place::LLVM.Value), T::DataType)::Tuple{LLVM.Value, LLVM.Value}
+    T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+    typeof_fn, typeof_ty =
+        get_function!(B.insert_block.parent.parent, "jl_typeof", LLVM.FunctionType(T_prjlvalue, LLVM.LLVMType[T_prjlvalue]))
+    object = LLVM.load!(B, T_prjlvalue, LLVM.pointercast!(B, place, LLVM.PointerType(T_prjlvalue, LLVM.addrspace(place.value_type))))
+    missing_object = LLVM.icmp!(B, LLVM.API.LLVMIntEQ, object, LLVM.null(T_prjlvalue))
+    object = LLVM.select!(B, missing_object, unsafe_to_llvm(B, nothing), object)
+    type = call!(B, typeof_ty, typeof_fn, LLVM.Value[object])
+    return object, LLVM.icmp!(B, LLVM.API.LLVMIntEQ, type, unsafe_to_llvm(B, T))
+end
+
+# The place of the object to which `steps` lead from `root`. The first `bytes` of it can be read, and are zero if it
+# is not there.
+function reached_place!(
+        B::LLVM.IRBuilder, @nospecialize(root::LLVM.Value), steps::AbstractVector{Tuple{Int, DataType}}, bytes::Int,
+    )::LLVM.Value
+    place = root_place(root)
+    isempty(steps) && return place
+    i64, i8 = LLVM.Int64Type(), LLVM.Int8Type()
+    none = private_constant!(B.insert_block.parent.parent, LLVM.null(LLVM.ArrayType(i64, cld(bytes, sizeof(Int)))), "enzyme_no_object")
+    none = LLVM.const_pointercast(none, LLVM.PointerType(i8))
+    for (at, T) in steps
+        object, expected = object_at!(B, byte_after!(B, place, at), T)
+        reached = struct_ptr!(B, object, i8)
+        place = LLVM.select!(B, expected, reached, LLVM.addrspacecast!(B, none, reached.value_type))
+    end
+    return place
+end
+byte_after!(B::LLVM.IRBuilder, @nospecialize(place::LLVM.Value), at::Int)::LLVM.Value =
+    at == 0 ? place : LLVM.gep!(B, LLVM.Int8Type(), place, LLVM.Value[LLVM.ConstantInt(LLVM.Int64Type(), at)])
+
+# How many bytes of each object on the way of `array` its steps read.
+function step_bytes(array::GlobalArray)::Int
+    bytes = 0
+    for (at, _) in array.steps
+        bytes = max(bytes, at + sizeof(Int))
+    end
+    return bytes
+end
+
 """
     global_array_words!(B, array, bytes)
 
@@ -821,30 +1021,21 @@ a reference on the way is missing or refers to an object of another type than in
 function may only set it later, or not use it.
 """
 function global_array_words!(B::LLVM.IRBuilder, array::GlobalArray, bytes::Int)::LLVM.Value
-    i64, i8 = LLVM.Int64Type(), LLVM.Int8Type()
-    T_jlvalue = LLVM.StructType(LLVMType[])
-    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
-    root = array.root
-    place = isa(root, LLVM.ConstantInt) ? LLVM.const_inttoptr(root, LLVM.PointerType(i8)) :
-        LLVM.const_pointercast(root, LLVM.PointerType(i8, LLVM.addrspace(root.value_type)))
-    isempty(array.steps) && return LLVM.pointercast!(B, place, LLVM.PointerType(i64, LLVM.addrspace(place.value_type)))
-    for (at, _) in array.steps
-        bytes = max(bytes, at + sizeof(Int))
+    place = reached_place!(B, array.root, array.steps, max(bytes, step_bytes(array)))
+    return LLVM.pointercast!(B, place, LLVM.PointerType(LLVM.Int64Type(), LLVM.addrspace(place.value_type)))
+end
+
+# The same for an object that holds arrays, as a reference. That is to `nothing` instead of zeros.
+function global_object!(B::LLVM.IRBuilder, array::GlobalArray)::LLVM.Value
+    if isempty(array.steps)
+        place = root_place(array.root)
+        T_jlvalue = LLVM.StructType(LLVMType[])
+        place = LLVM.const_pointercast(place, LLVM.PointerType(T_jlvalue, LLVM.addrspace(place.value_type)))
+        LLVM.addrspace(place.value_type) == Tracked && return place
+        return LLVM.const_addrspacecast(place, LLVM.PointerType(T_jlvalue, Tracked))
     end
-    mod = B.insert_block.parent.parent
-    none = private_constant!(mod, LLVM.null(LLVM.ArrayType(i64, cld(bytes, sizeof(Int)))), "enzyme_no_object")
-    none = LLVM.const_pointercast(none, LLVM.PointerType(i8))
-    typeof_fn, typeof_ty = get_function!(mod, "jl_typeof", LLVM.FunctionType(T_prjlvalue, LLVM.LLVMType[T_prjlvalue]))
-    nothing_object = unsafe_to_llvm(B, nothing)
-    for (at, T) in array.steps
-        at == 0 || (place = LLVM.gep!(B, i8, place, LLVM.Value[LLVM.ConstantInt(i64, at)]))
-        object = LLVM.load!(B, T_prjlvalue, LLVM.pointercast!(B, place, LLVM.PointerType(T_prjlvalue, LLVM.addrspace(place.value_type))))
-        missing_object = LLVM.icmp!(B, LLVM.API.LLVMIntEQ, object, LLVM.null(T_prjlvalue))
-        object = LLVM.select!(B, missing_object, nothing_object, object)
-        type = call!(B, typeof_ty, typeof_fn, LLVM.Value[object])
-        expected = LLVM.icmp!(B, LLVM.API.LLVMIntEQ, type, unsafe_to_llvm(B, T))
-        reached = struct_ptr!(B, object, i8)
-        place = LLVM.select!(B, expected, reached, LLVM.addrspacecast!(B, none, reached.value_type))
-    end
-    return LLVM.pointercast!(B, place, LLVM.PointerType(i64, LLVM.addrspace(place.value_type)))
+    at, T = last(array.steps)
+    place = reached_place!(B, array.root, view(array.steps, 1:(length(array.steps) - 1)), step_bytes(array))
+    object, expected = object_at!(B, byte_after!(B, place, at), T)
+    return LLVM.select!(B, expected, object, unsafe_to_llvm(B, nothing))
 end

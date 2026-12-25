@@ -136,16 +136,30 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - A function that stores into an array which it has from a global, such as a buffer in a `const`
   `Ref`, now raises `EnzymeRuntimeActivityError` if it reads the array back through a `Const`
   argument. The gradient was zero without an error, because what is stored in a global has no
-  derivative. An array that the function picks out of another array, such as `BUFFERS[i]`, is not
-  checked. Check for `overwritten_global_reads` with `Enzyme.has_dogfood_repair`.
+  derivative. Check for `overwritten_global_reads` with `Enzyme.has_dogfood_repair`.
 - The same function now also raises if it reads the array back through the global, as in
   `BUFFER[] .= 2 .* x; sum(abs2, BUFFER[])`. The part of the gradient that goes through the buffer
   was lost without an error. Pass the buffer as `Duplicated` and use it only through that argument, or
-  allocate it in the function: storing through one name and reading through the other still loses
-  the derivative. Reading a global array before anything with a derivative is stored there is fine,
+  allocate it in the function. Reading a global array before anything with a derivative is stored there is fine,
   and so is an array that the function only adds to, such as a log. A function that reads the buffer
-  for something without a derivative, such as printing it, can raise although nothing is lost. Check
+  for something without a derivative, such as printing it, can raise although nothing is lost. So can
+  one that gets the buffer from another function in a loop, or in a function that it calls. A store or
+  read in a function that is called through run-time dispatch is not seen. Check
   for `overwritten_global_buffers` with `Enzyme.has_dogfood_repair`.
+- The same goes for a buffer that the function picks out of a global container, such as `POOL[i]`,
+  `TAB[:work]` in a `Dict` or `IdDict`, or `CACHES[i].work`. All arrays of one container count as one: a
+  function that stores into one buffer of a pool and reads another one raises although nothing is
+  lost. Containers that the function only reads never raise.
+  Check for `pooled_global_buffers` with `Enzyme.has_dogfood_repair`.
+- The same goes for a buffer in a global that is also passed as `Duplicated`, if the function stores
+  through the argument and reads through the global, or the other way round. A function that uses
+  only the argument gets the right gradient.
+  Check for `duplicated_global_buffers` with `Enzyme.has_dogfood_repair`.
+- A function that stores into a `Const` array and reads it back through another argument that is the
+  same array, as in `f(a, b, x) = (a .= 2 .* x; sum(abs2, b))` with `f(buf, buf, x)`, now raises
+  `EnzymeRuntimeActivityError`, whether the other argument is `Const` or `Duplicated`. The gradient was
+  zero without an error. Two different arrays work as before.
+  Check for `overwritten_const_arguments` with `Enzyme.has_dogfood_repair`.
 - A derivative no longer stops with `(INTERNAL ERROR - IR Validity): Argument type mismatch in
   Expr(:invoke)` on Julia 1.13 at a call marked `@noinline` where it is made, such as
   `@noinline Base.materialize(bc)` or `@noinline vcat(a, b)`. Enzyme computes these calls with

@@ -1248,8 +1248,12 @@ struct LateReads
 end
 const NO_LATE_READS = LateReads(NO_LATE_READ, nothing, nothing)
 
+# Where a function has an array from: an argument given as `Const` or as `Duplicated`, or a global. Only the
+# second has a derivative.
+@enum ArraySource FROM_CONST FROM_DUPLICATED FROM_GLOBAL
+
 """
-    ArgumentArray(position, at, T, fixed, view, reached = nothing)
+    ArgumentArray(source, position, at, T, fixed, view, reached = nothing)
 
 An array of numbers of type `T` that the caller of the differentiated function has given: its
 argument `position` (`ARGUMENT_ITSELF`), or one that this argument, a tuple or an object, refers
@@ -1261,6 +1265,7 @@ a global instead is `reached`, and has no position.
 (`arrays_behind_objects.jl`). The search for late reads takes that object for the array.
 """
 struct ArgumentArray
+    source::ArraySource
     position::Int
     at::Int
     T::DataType
@@ -1268,8 +1273,8 @@ struct ArgumentArray
     view::Union{Nothing, DataType}
     reached::Union{Nothing, GlobalArray}
 end
-ArgumentArray(position::Int, at::Int, T::DataType, fixed::Bool, view::Union{Nothing, DataType}) =
-    ArgumentArray(position, at, T, fixed, view, nothing)
+ArgumentArray(source::ArraySource, position::Int, at::Int, T::DataType, fixed::Bool, view::Union{Nothing, DataType}) =
+    ArgumentArray(source, position, at, T, fixed, view, nothing)
 const ARGUMENT_ITSELF = -1
 is_behind_object(array::ArgumentArray)::Bool = array.T === Nothing
 
@@ -1293,7 +1298,7 @@ ArrayRoots(globals::Vector{GlobalArray} = GlobalArray[], behind::Bool = false) =
 )
 function ArrayRoots(array::ArgumentArray)
     reached = array.reached
-    reached === nothing || return ArrayRoots(GlobalArray[reached])
+    reached === nothing || return ArrayRoots(GlobalArray[reached], is_behind_object(array))
     roots = ArrayRoots(GlobalArray[], is_behind_object(array))
     if array.at == ARGUMENT_ITSELF
         push!(roots.direct, (array.position, object_path()))
@@ -1404,8 +1409,14 @@ function NamedArray(fn::LLVM.Function, roots::ArrayRoots, summaries::StorageSumm
     for (i, at, path) in roots.held
         push!(held, (fn.parameters[i], at, path))
     end
-    for array in roots.globals, object in get(array.objects, fn, ())
-        push!(direct, (object, object_path()))
+    for array in roots.globals
+        for object in get(array.objects, fn, ())
+            push!(direct, (object, object_path()))
+        end
+        # Something in the object, at a place that is not known.
+        for object in get(array.behind, fn, ())
+            push!(direct, (object, StoragePath(Int[], ANY_OFFSET, true)))
+        end
     end
     paths = Dict{LLVM.Value, StoragePath}()
     slots = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
@@ -1598,6 +1609,7 @@ function call_accesses(call::LLVM.CallInst, name::NamedArray, writes::Bool, walk
     (is_zero_fill(nm) || public_runtime_name(nm) in OBJECT_ID_CALLS) && return NOT_ACCESSED
     # What is read from the element counts where that is read.
     public_runtime_name(nm) in ELEMENT_CALLS && return NOT_ACCESSED
+    is_table_lookup(nm) && haskey(name.paths, call) && return NOT_ACCESSED
     # Such a call only moves elements of the array, as when a function adds to a log.
     walk.from_globals && public_runtime_name(nm) in ARRAY_RESIZES && return NOT_ACCESSED
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
@@ -1680,7 +1692,7 @@ function array_accesses(
                 when = call_accesses(inst, name, writes, walk)
                 when == NOT_ACCESSED || push!(found, ArrayAccess(inst, when == ANY_LATER_TIME))
             elseif isa(inst, LLVM.PtrToIntInst) && reaches_numbers(name, inst.operands[1])
-                address_uses!(found, inst, Set{LLVM.Value}()) || push!(found, ArrayAccess(inst, true))
+                address_uses!(found, inst, name, Set{LLVM.Value}()) || push!(found, ArrayAccess(inst, true))
             end
         end
     end
@@ -1697,12 +1709,12 @@ end
 # Add the calls that get the address `val`, an integer: routines such as those of BLAS, which use
 # it during the call. An address that is only compared, as in a check whether two arrays
 # overlap, gives no access. `false` if the address may be used otherwise.
-function address_uses!(found::Vector{ArrayAccess}, val::LLVM.Instruction, seen::Set{LLVM.Value})::Bool
+function address_uses!(found::Vector{ArrayAccess}, val::LLVM.Instruction, name::NamedArray, seen::Set{LLVM.Value})::Bool
     val in seen && return true
     push!(seen, val)
     for u in val.uses
         user = u.user
-        isa(user, LLVM.ICmpInst) && continue
+        (isa(user, LLVM.ICmpInst) || is_distance(name, user)) && continue
         if isa(user, LLVM.CallInst)
             called = user.called_operand
             (isa(called, LLVM.Function) && isempty(called.blocks)) || return false
@@ -1713,13 +1725,19 @@ function address_uses!(found::Vector{ArrayAccess}, val::LLVM.Instruction, seen::
             push!(found, ArrayAccess(user))
         elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
                 isa(user, LLVM.Instruction) && user.opcode in (LLVM.Opcode.Add, LLVM.Opcode.Sub, LLVM.Opcode.And, LLVM.Opcode.LShr)
-            address_uses!(found, user, seen) || return false
+            address_uses!(found, user, name, seen) || return false
         else
             return false
         end
     end
     return true
 end
+
+# Whether `val` is how far apart two addresses in the array are, from which Julia 1.12 computes an index.
+is_distance(name::NamedArray, @nospecialize(val::LLVM.Value))::Bool =
+    isa(val, LLVM.Instruction) && val.opcode == LLVM.Opcode.Sub && all(Base.Fix1(is_address_in, name), val.operands)
+is_address_in(name::NamedArray, @nospecialize(val::LLVM.Value))::Bool =
+    isa(val, LLVM.PtrToIntInst) && reaches_numbers(name, val.operands[1])
 
 # The values in `fn` that are the array object itself, under either name.
 function array_objects(names::NamedArray...)::Vector{LLVM.Value}
@@ -1939,35 +1957,37 @@ is_tracked_object(@nospecialize(val::LLVM.Value))::Bool =
 
 # The arrays of numbers that parameter `i` is or refers to in one of its fields, at any depth of
 # tuples and objects stored inline, and all arrays behind another object to which it refers.
-function argument_arrays(fn::LLVM.Function, i::Int)::Vector{ArgumentArray}
+function argument_arrays(fn::LLVM.Function, i::Int, source::ArraySource)::Vector{ArgumentArray}
     found = ArgumentArray[]
     T, _ = enzyme_extract_parm_type(fn, i, false)
     if is_number_array(T)
-        push!(found, ArgumentArray(i, ARGUMENT_ITSELF, T, true, nothing))
+        push!(found, ArgumentArray(source, i, ARGUMENT_ITSELF, T, true, nothing))
     elseif isa(T, DataType) && isconcretetype(T)
         if T <: Array
-            leads_to_numbers(T) && push!(found, ArgumentArray(i, ARGUMENT_ITSELF, Nothing, true, nothing))
+            leads_to_numbers(T) && push!(found, ArgumentArray(source, i, ARGUMENT_ITSELF, Nothing, true, nothing))
         else
-            add_field_arrays!(found, i, T, 0, true)
+            add_field_arrays!(found, source, i, T, 0, true)
         end
     elseif leads_to_numbers(T) && is_tracked_object(fn.parameters[i])
-        push!(found, ArgumentArray(i, ARGUMENT_ITSELF, Nothing, true, nothing))
+        push!(found, ArgumentArray(source, i, ARGUMENT_ITSELF, Nothing, true, nothing))
     end
     return found
 end
 
-function add_field_arrays!(found::Vector{ArgumentArray}, i::Int, T::DataType, from::Int, fixed::Bool)::Nothing
+function add_field_arrays!(
+        found::Vector{ArgumentArray}, source::ArraySource, i::Int, T::DataType, from::Int, fixed::Bool,
+    )::Nothing
     for field in 1:fieldcount(T)
         S = typed_fieldtype(T, field)
         at = from + Int(fieldoffset(T, field))
         kept = fixed && (!ismutabletype(T) || isconst(T, field))
         if is_number_array(S)
             # The parent comes first in a view.
-            push!(found, ArgumentArray(i, at, S, kept, T <: SubArray ? T : nothing))
+            push!(found, ArgumentArray(source, i, at, S, kept, T <: SubArray ? T : nothing))
         elseif isa(S, DataType) && isconcretetype(S) && Base.allocatedinline(S)
-            add_field_arrays!(found, i, S, at, kept)
+            add_field_arrays!(found, source, i, S, at, kept)
         elseif !Base.allocatedinline(S) && leads_to_numbers(S)
-            push!(found, ArgumentArray(i, at, Nothing, kept, nothing))
+            push!(found, ArgumentArray(source, i, at, Nothing, kept, nothing))
         end
     end
     return nothing
@@ -1979,7 +1999,8 @@ function arrays_from_globals(mod::LLVM.Module, arguments::Vector{ArgumentArray})
     types = DataType[array.T for array in arguments if !is_behind_object(array)]
     found = ArgumentArray[]
     for (T, reached) in global_arrays(mod, unique!(push!(types, Vector{Float64})), enzyme_context())
-        may_hold_float(eltype(T)) && push!(found, ArgumentArray(0, ARGUMENT_ITSELF, T, false, nothing, reached))
+        (T === Nothing || may_hold_float(eltype(T))) &&
+            push!(found, ArgumentArray(FROM_GLOBAL, 0, ARGUMENT_ITSELF, T, false, nothing, reached))
     end
     return found
 end
@@ -1991,6 +2012,13 @@ function same_numbers(a::ArgumentArray, b::ArgumentArray)::Bool
 end
 holds_numbers(array::ArgumentArray)::Bool = is_behind_object(array) || may_hold_float(eltype(array.T))
 
+# Whether something with a derivative that is stored through `writer` could be lost to a read through `reader`. The
+# check of `Const` storage (`const_storage.jl`) looks at one `Const` name for both.
+may_lose(reader::ArgumentArray, writer::ArgumentArray)::Bool =
+    !(reader === writer && (reader.source == FROM_CONST || is_shadowed(reader.reached))) && same_numbers(reader, writer)
+is_shadowed(::Nothing)::Bool = false
+is_shadowed(array::GlobalArray)::Bool = array.shadowed
+
 # A pair of arrays of which the function may read elements through the first after it stored some
 # through the second, with what `late_reads` found.
 const LatePair = Tuple{ArgumentArray, ArgumentArray, LateReads}
@@ -1999,46 +2027,89 @@ has_object(pair::LatePair)::Bool = is_behind_object(pair[1]) || is_behind_object
 # The pairs that the derivative has to compare. There can be many arrays, so all of them are taken
 # for one first, which finds more late reads.
 function late_pairs(
-        fn::LLVM.Function, constants::Vector{ArgumentArray}, shadoweds::Vector{ArgumentArray}, activity::ActivitySource,
+        fn::LLVM.Function, readers::Vector{ArgumentArray}, writers::Vector{ArgumentArray}, activity::ActivitySource,
     )::Vector{LatePair}
     pairs = LatePair[]
-    may_read_late(fn, constants, shadoweds, activity) || return pairs
+    may_read_late(fn, readers, writers, activity) || return pairs
     # Only a vector can change its size.
     resizes = may_resize_arrays(fn)
-    for constant in constants
-        writers = filter(Base.Fix1(same_numbers, constant), shadoweds)
-        may_read_late(fn, ArgumentArray[constant], writers, activity) || continue
-        for shadowed in writers
+    for reader in readers
+        others = filter(Base.Fix1(may_lose, reader), writers)
+        may_read_late(fn, ArgumentArray[reader], others, activity) || continue
+        for writer in others
             sizes_fixed = !resizes || (
-                !is_behind_object(constant) && !is_behind_object(shadowed) && ndims(constant.T) > 1 && ndims(shadowed.T) > 1
+                !is_behind_object(reader) && !is_behind_object(writer) && ndims(reader.T) > 1 && ndims(writer.T) > 1
             )
-            found = late_reads(fn, constant, shadowed, activity, sizes_fixed)
-            found.kind == NO_LATE_READ || push!(pairs, (constant, shadowed, found))
+            found = late_reads(fn, reader, writer, activity, sizes_fixed)
+            # A number of a buffer from a pool that is read first is not read from another buffer of it later.
+            found.kind == NO_LATE_READ || (reader === writer && is_behind_object(reader) && found.kind != LATE_READ) ||
+                push!(pairs, (reader, writer, found))
         end
     end
     return pairs
 end
 
-# Whether `fn` may read elements of one of `constants` after it stored some of one of `shadoweds`.
+# Whether `fn` may read elements of one of `readers`, which have one source, after it stored some of one of `writers`.
 function may_read_late(
-        fn::LLVM.Function, constants::Vector{ArgumentArray}, shadoweds::Vector{ArgumentArray},
+        fn::LLVM.Function, readers::Vector{ArgumentArray}, writers::Vector{ArgumentArray},
         activity::ActivitySource = nothing,
     )::Bool
-    (isempty(constants) || isempty(shadoweds)) && return false
-    walk = ArrayWalk(false, may_catch_errors(fn); from_globals = first(constants).reached !== nothing)
-    return late_reads(fn, ArrayRoots(constants), ArrayRoots(shadoweds), activity, walk).kind != NO_LATE_READ
+    (isempty(readers) || isempty(writers)) && return false
+    walk = ArrayWalk(false, may_catch_errors(fn); from_globals = first(readers).source == FROM_GLOBAL)
+    return late_reads(fn, ArrayRoots(readers), ArrayRoots(writers), activity, walk).kind != NO_LATE_READ
+end
+
+# The arrays that a function has, by their source.
+struct ArraysBySource
+    constants::Vector{ArgumentArray}
+    shadoweds::Vector{ArgumentArray}
+    globals::Vector{ArgumentArray}
+end
+function ArraysBySource(mod::LLVM.Module, constants::Vector{ArgumentArray}, shadoweds::Vector{ArgumentArray})
+    return ArraysBySource(constants, shadoweds, arrays_from_globals(mod, [constants; shadoweds]))
+end
+without_derivative(arrays::ArraysBySource)::Vector{ArgumentArray} = [arrays.constants; arrays.globals]
+
+# Whether `fn` may store something with a derivative in an array without one and read elements of an array after it.
+function may_lose_without_derivative(fn::LLVM.Function, arrays::ArraysBySource)::Bool
+    writers = without_derivative(arrays)
+    return may_read_late(fn, arrays.constants, writers) || may_read_late(fn, arrays.shadoweds, writers) ||
+        may_read_late(fn, arrays.globals, writers)
+end
+function may_lose_derivative(fn::LLVM.Function, arrays::ArraysBySource)::Bool
+    return may_read_late(fn, arrays.constants, arrays.shadoweds) || may_read_late(fn, arrays.globals, arrays.shadoweds) ||
+        may_lose_without_derivative(fn, arrays)
+end
+
+# All pairs of them that lose a derivative if they share memory. A `Duplicated` array keeps what is stored and read
+# through such arguments. The activity analysis calls a value constant that is only stored in an array without a
+# derivative, so `DerivedValues` decides about those.
+function late_pairs(fn::LLVM.Function, arrays::ArraysBySource, gutils::GradientUtils)::Vector{LatePair}
+    globals = ArgumentArray[]
+    for array in arrays.globals, reached in split_returned(array.reached::GlobalArray, fn, gutils)
+        push!(globals, ArgumentArray(FROM_GLOBAL, 0, ARGUMENT_ITSELF, array.T, false, nothing, reached))
+    end
+    arrays = ArraysBySource(arrays.constants, arrays.shadoweds, globals)
+    pairs = late_pairs(fn, arrays.constants, arrays.shadoweds, gutils)
+    append!(pairs, late_pairs(fn, arrays.globals, arrays.shadoweds, gutils))
+    may_lose_without_derivative(fn, arrays) || return pairs
+    derived = DerivedValues(fn, gutils)
+    writers = without_derivative(arrays)
+    for readers in (arrays.constants, arrays.shadoweds, arrays.globals)
+        append!(pairs, late_pairs(fn, readers, writers, derived))
+    end
+    return pairs
 end
 
 """
     mark_overwritten_reads!(mod, primalf, args_activity)
 
-Ask for a check of the `Const` and `Duplicated` arguments of `primalf` if it may read elements of
-an array through one of the first after it stored something with a derivative there through one of
-the second (`late_reads`). If both are the same array, the derivative of what was stored is lost.
-Only the values of the arguments tell whether they are. The array may also be one that a tuple, a
-view, an object or a callable refers to (`argument_arrays`). What the function stores in an array that it
-has from a global has no derivative at all, so the same goes for these arrays (`arrays_from_globals`), also
-if the function reads them back from the global.
+Ask for a check of the arguments of `primalf` if it may read elements of an array through one of them
+after it stored something with a derivative there through another one (`late_reads`), and one of the two is
+`Const`. If both are the same array, the derivative of what was stored is lost. Only the values of the arguments
+tell whether they are. The array may also be one that a tuple, a view, an object or a callable refers to
+(`argument_arrays`). An array that the function has from a global has no derivative either, so the same goes for
+these (`arrays_from_globals`), also if the function reads them back from the global.
 
 A call of `OVERWRITTEN_READ_CHECK` at the start of `primalf`, with the number of `Const` arguments
 before all of them, gives its handler (`check_overwritten_reads!`) the activity analysis. So does
@@ -2053,14 +2124,12 @@ function mark_overwritten_reads!(
     for (i, activity) in enumerate(args_activity)
         shadowed = activity == API.DFT_DUP_ARG || activity == API.DFT_DUP_NONEED
         (shadowed || activity == API.DFT_CONSTANT) || continue
-        arrays = argument_arrays(primalf, i)
+        arrays = argument_arrays(primalf, i, shadowed ? FROM_DUPLICATED : FROM_CONST)
         isempty(arrays) && continue
         append!(shadowed ? shadoweds : constants, arrays)
         push!(shadowed ? writers : readers, primalf.parameters[i])
     end
-    globals = arrays_from_globals(mod, [constants; shadoweds])
-    append!(shadoweds, globals)
-    may_read_late(primalf, constants, shadoweds) || may_read_late(primalf, globals, globals) || return nothing
+    may_lose_derivative(primalf, ArraysBySource(mod, constants, shadoweds)) || return nothing
     check, fty = get_function!(
         mod, OVERWRITTEN_READ_CHECK, LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[]; vararg = true),
         LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), only_inaccessible_memory()],
@@ -2157,10 +2226,9 @@ function array_extent!(
     return start, LLVM.add!(B, start, bytes), sizes
 end
 
-# Where the arrays of a pair are from.
-@enum PairOrigin TWO_ARGUMENTS ARGUMENT_AND_GLOBAL TWO_GLOBALS
-pair_origin(reader::ArgumentArray, writer::ArgumentArray)::PairOrigin =
-    writer.reached === nothing ? TWO_ARGUMENTS : reader.reached === nothing ? ARGUMENT_AND_GLOBAL : TWO_GLOBALS
+# Where the arrays of a pair are from: the one that is read and the one that is written.
+const PairOrigin = Tuple{ArraySource, ArraySource}
+pair_origin(pair::LatePair)::PairOrigin = (pair[1].source, pair[2].source)
 
 # What `late_reads` allows for arrays of different types is nothing.
 overlap_kind(reader::ArgumentArray, writer::ArgumentArray, found::LateReads)::UInt8 =
@@ -2244,13 +2312,16 @@ function object_and_plan!(
         B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray, writes::Bool,
     )::Tuple{LLVM.Value, LLVM.Value}
     i64 = LLVM.Int64Type()
-    param = fn.parameters[array.position]
+    reached = array.reached
     words = Int[]
-    add_plan_words!(words, plan_behind(param, array.at, writes, enzyme_context()))
+    behind = reached === nothing ? plan_behind(fn.parameters[array.position], array.at, writes, enzyme_context()) :
+        plan_behind(reached, fn.parent, writes, enzyme_context())
+    add_plan_words!(words, behind)
     given = LLVM.ConstantArray(i64, [LLVM.ConstantInt(i64, word) for word in words])
     plan = private_constant!(B.insert_block.parent.parent, given, "enzyme_read_plan")
+    reached === nothing || return global_object!(B, reached), plan
     T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
-    object = argument_array!(B, new_from_original(gutils, param), array, fn.parent.datalayout)
+    object = argument_array!(B, new_from_original(gutils, fn.parameters[array.position]), array, fn.parent.datalayout)
     object = LLVM.pointercast!(B, object, T_prjlvalue)
     # A field may be without an object.
     missing_object = LLVM.icmp!(B, LLVM.API.LLVMIntEQ, object, LLVM.null(T_prjlvalue))
@@ -2466,32 +2537,44 @@ function overwritten_read_message(found::LateReads, origin::PairOrigin, one_of_m
     io = IOBuffer()
     println(io, OVERWRITTEN_READ_HEADLINE)
     println(io)
-    if origin == TWO_GLOBALS
+    reader, writer = origin
+    stores = "The function stores values that depend on a differentiated input "
+    if reader == FROM_GLOBAL && writer == FROM_GLOBAL
         println(
-            io, "The function stores values that depend on a differentiated input in an array that it has from a global, ",
-            "and may read them back from there. An array in a global has no derivative.",
+            io, stores, "in an array that it has from a global, and may read them back from there. ",
+            "An array in a global has no derivative.",
         )
         println(io)
         println(
             io, "Pass the array to the function as `Duplicated` and use it only through that argument, ",
             "or allocate it in the function.",
         )
-    elseif origin == ARGUMENT_AND_GLOBAL
+    elseif reader == FROM_GLOBAL || writer == FROM_GLOBAL
+        constant = FROM_CONST in origin
+        given = constant ? "`Const`" : "`Duplicated`"
         println(
-            io, "An argument given as `Const` shares memory with an array that the function has from a global. ",
-            "The function stores values that depend on a differentiated input in the array of the global ",
-            "and may read them through the argument. Neither has a derivative.",
+            io, "An argument given as ", given, " shares memory with an array that the function has from a global. ", stores,
+            writer == FROM_GLOBAL ? "in the array of the global and may read them through the argument. " :
+                "through the argument and may read them from the global. ",
+            constant ? "Neither has a derivative." : "The array in the global has no derivative.",
         )
         println(io)
         println(
-            io, "Pass the array as `Duplicated` and store into it through the argument, ",
-            "or pass a copy as the `Const` argument.",
+            io, constant ? "Pass the array as `Duplicated` and use it" : "Use the array", " only through the argument, ",
+            "or pass a copy as the ", given, " argument.",
         )
+    elseif reader == FROM_CONST && writer == FROM_CONST
+        println(
+            io, "Two arguments given as `Const` share memory. ", stores,
+            "through one and may read them through the other. Neither has a derivative.",
+        )
+        println(io)
+        println(io, "Pass the array as `Duplicated` with the same shadow in both places, or pass two different arrays.")
     else
         println(
-            io, "Two arguments share memory, one given as `Const` and one as `Duplicated`. ",
-            "The function stores values that depend on a differentiated input through the second ",
-            "and may read them through the first, which has no derivative.",
+            io, "Two arguments share memory, one given as `Const` and one as `Duplicated`. ", stores,
+            writer == FROM_CONST ? "through the first, which has no derivative, and may read them through the second." :
+                "through the second and may read them through the first, which has no derivative.",
         )
         println(io)
         println(
@@ -2516,22 +2599,17 @@ function check_overwritten_reads!(B::LLVM.IRBuilder, gutils::GradientUtils, orig
         arg = orig.arguments[k]
         constant = k <= count + 1
         is_constant_value(gutils, arg) == constant || continue
-        append!(constant ? constants : shadoweds, argument_arrays(fn, findfirst(==(arg), params)::Int))
+        source = constant ? FROM_CONST : FROM_DUPLICATED
+        append!(constant ? constants : shadoweds, argument_arrays(fn, findfirst(==(arg), params)::Int, source))
     end
-    globals = arrays_from_globals(fn.parent, [constants; shadoweds])
-    pairs = late_pairs(fn, constants, shadoweds, gutils)
-    if may_read_late(fn, constants, globals) || may_read_late(fn, globals, globals)
-        derived = DerivedValues(fn, gutils)
-        append!(pairs, late_pairs(fn, constants, globals, derived))
-        append!(pairs, late_pairs(fn, globals, globals, derived))
-    end
+    pairs = late_pairs(fn, ArraysBySource(fn.parent, constants, shadoweds), gutils)
     raise_behind_objects!(B, gutils, orig, filter(has_object, pairs))
     filter!(!has_object, pairs)
     many = Dict{PairOrigin, Vector{LatePair}}()
     for pair in pairs
         reader, writer, found = pair
         if length(pairs) > PAIRS_WITHOUT_TABLE && (reader.view === nothing || writer.view === nothing)
-            push!(get!(Vector{LatePair}, many, pair_origin(reader, writer)), pair)
+            push!(get!(Vector{LatePair}, many, pair_origin(pair)), pair)
             continue
         end
         given_a, given_b = given_argument(gutils, fn, reader), given_argument(gutils, fn, writer)
@@ -2539,10 +2617,10 @@ function check_overwritten_reads!(B::LLVM.IRBuilder, gutils::GradientUtils, orig
         b = argument_array!(B, given_b, writer, fn.parent.datalayout)
         overlap = arrays_overlap!(B, a, reader, b, writer, overlap_kind(reader, writer, found))
         overlap = views_overlap!(B, gutils, overlap, given_a, reader, given_b, writer)
-        raise_overwritten_read!(B, orig, overwritten_read_message(found, pair_origin(reader, writer)), overlap)
+        raise_overwritten_read!(B, orig, overwritten_read_message(found, pair_origin(pair)), overlap)
     end
-    for origin in instances(PairOrigin)
-        haskey(many, origin) && check_many_pairs!(B, gutils, orig, many[origin], origin)
+    for origin in sort!(collect(keys(many)))
+        check_many_pairs!(B, gutils, orig, many[origin], origin)
     end
     return nothing
 end
@@ -2550,16 +2628,17 @@ end
 # The same for pairs of which one array or both are behind another object.
 function raise_behind_objects!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, pairs::Vector{LatePair})::Nothing
     fn = orig.parent.parent
-    for (reader, writer, found) in pairs
+    for pair in pairs
+        reader, writer, found = pair
         is_behind_object(reader) && is_behind_object(writer) || continue
-        raise_overwritten_read!(B, orig, overwritten_read_message(found, TWO_ARGUMENTS), overwritten_between!(B, gutils, fn, reader, writer))
+        message = overwritten_read_message(found, pair_origin(pair))
+        raise_overwritten_read!(B, orig, message, overwritten_between!(B, gutils, fn, reader, writer))
     end
     # One walk for each object, along what the function reads there or what it writes.
     for side in (1, 2)
         single = LatePair[pair for pair in pairs if is_behind_object(pair[side]) && !is_behind_object(pair[3 - side])]
-        for array in unique!(ArgumentArray[pair[side] for pair in single]), origin in (TWO_ARGUMENTS, ARGUMENT_AND_GLOBAL)
-            beside = LatePair[pair for pair in single if pair[side] == array && pair_origin(pair[1], pair[2]) == origin]
-            isempty(beside) && continue
+        for (array, origin) in unique!([(pair[side], pair_origin(pair)) for pair in single])
+            beside = LatePair[pair for pair in single if pair[side] == array && pair_origin(pair) == origin]
             lost = overwritten_behind!(B, gutils, fn, array, side == 2, beside)
             message = overwritten_read_message(last(first(beside)), origin, length(beside) > 1)
             raise_overwritten_read!(B, orig, message, lost)
