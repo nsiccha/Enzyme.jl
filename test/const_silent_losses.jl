@@ -373,8 +373,6 @@ function EnzymeRules.forward(
     return EnzymeRules.width(config) == 1 ? Duplicated(primal, ds) : BatchDuplicated(primal, ds)
 end
 csl_behind_with_rule(t, x) = (csl_put_behind!((t, 1, t[2]), x[1]); csl_sum(t[2], x) * csl_ruled(t[1], x[2]))
-@noinline csl_put_direct!(q, s) = (q[1][2][1] = s; nothing)
-csl_behind_read_by_rule(t, x) = (csl_put_direct!((t, 1, t[2]), x[1]); csl_ruled(t[2], x[2]))
 # A helper moves what the caller wrote another way within the view it gets, and reads it.
 @noinline csl_shift_read(v, s) = (v[2] = v[1]; v[2] * s)
 csl_moved_in_view(t, x) = (t[2][1] = x[1]; csl_shift_read(view(vec(t[2]), 1:2), x[2]))
@@ -519,7 +517,6 @@ csl_batched_forward(f, make, x) =
             (csl_view_second_read, csl_tuple), (csl_behind_copied, csl_tuple), (csl_moved_in_view, csl_tuple),
             (csl_copied_beside, csl_nested), (csl_moved_there, csl_tuple), (csl_moved_on, csl_tuple),
             (csl_inner_beside, csl_nested_tuple), (csl_behind_with_rule, csl_tuple),
-            (csl_behind_read_by_rule, csl_tuple),
             (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),

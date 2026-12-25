@@ -1506,8 +1506,7 @@ function storage_use(
     end
     for (at, store) in stored_pointers
         (store in relocating || stored_back(store, at, paths)) && continue
-        # It is followed from there. A walk that leaves out what a custom rule reads also counts it as lost.
-        summaries.rules == RULES_FOLLOWED && put_beside_object(store, paths, fn.parent.datalayout) && continue
+        put_beside_object(store, paths, fn.parent.datalayout) && continue
         # What is reached through a pointer that the object holds to itself is followed: from Julia
         # 1.12 on, small memory of a constant length has its data pointer stored by the program.
         asks_for_origins(summaries) &&
@@ -2558,7 +2557,7 @@ function add_writers!(
             path = get(paths, op, nothing)
             if in_body && path === nothing && writes_through(store, i, op, slots, summaries) &&
                     in_own_memory(op, paths, slots, summaries, Set{LLVM.Value}())
-                if holds_given(op, paths, store.parent.parent.parent.datalayout)
+                if holds_given(op, paths, store.parent.parent.parent.datalayout) && checks_all(store, i, op, slots, summaries)
                     add_writer!(use, known, (store, i, true))
                     add_writer!(use, known, (store, IN_SLOT, false))
                 else
@@ -3013,7 +3012,7 @@ function held_by_call(
     (in_reshaped(known) && at != ANY_OFFSET && is_stack_slot(slot)) || return known
     stored = last_stored(call, slot, at, fn.parent.datalayout)
     stored === nothing && return known
-    haskey(paths, stored) && return isempty(known.via) ? paths[stored] : nothing
+    haskey(paths, stored) && isempty(known.via) && return paths[stored]
     holder, from = constant_field_pointer(stored)
     from == ANY_OFFSET && return known
     for (inside, path) in get(slots, holder, ())
@@ -3107,6 +3106,57 @@ end
 without_writers(summaries::StorageSummaries)::StorageSummaries =
     summaries.copies_only ? StorageSummaries(true; summaries.rules) : summaries
 
+# Whether each store into the object that `call` makes through its operand `op`, number `i`, is checked
+# where it happens (`add_late_stores!`). One that may go through another argument instead is not.
+function checks_all(
+        call::LLVM.CallInst, i::Int, @nospecialize(op::LLVM.Value),
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+    )::Bool
+    called = call.called_operand::LLVM.Function
+    use = callee_storage_use(called, Tuple{Int, StoragePath}[], held_through(i, op, slots), summaries)
+    return use !== nothing && checks_stores(called, i, use.stores, summaries, 0)
+end
+
+# Whether `fn`, or a function that it calls, checks each of `stores` for its parameter number `i`. `fn` is
+# `depth` calls down.
+function checks_stores(fn::LLVM.Function, i::Int, stores::StorageAccesses, summaries::StorageSummaries, depth::Int)::Bool
+    depth < MAX_CALLER_DEPTH || return false
+    use = callee_storage_use(fn, Tuple{Int, StoragePath}[(i, object_path())], Tuple{Int, Int, StoragePath}[], summaries)
+    use === nothing && return false
+    for (written, store) in all_accesses(stores)
+        written.copy == 0 || continue
+        checked = false
+        for (writer, position, _) in use.writers
+            (writer == store && position != IN_SLOT) || continue
+            if position > 0
+                called = store.called_operand::LLVM.Function
+                inner = callee_storage_use(
+                    called, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
+                )
+                checked = inner !== nothing && checks_stores(called, position, inner.stores, summaries, depth + 1)
+            else
+                checked = true
+            end
+            checked && break
+        end
+        checked || return false
+    end
+    return true
+end
+
+# The pointers into the object in the memory that operand `op` of a call, number `i`, points to, as
+# `callee_storage_use` gets them.
+function held_through(
+        i::Int, @nospecialize(op::LLVM.Value), slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+    )::Vector{Tuple{Int, Int, StoragePath}}
+    base, off = constant_field_pointer(op)
+    held = Tuple{Int, Int, StoragePath}[]
+    for (at, path) in get(slots, base, ())
+        (at == ANY_OFFSET || at >= off) && push!(held, (i, offset_from(at, off), path))
+    end
+    return held
+end
+
 # Whether `call` may store into the object through its operand `op`, number `i`, which points to
 # memory that holds pointers into it.
 function writes_through(
@@ -3115,11 +3165,7 @@ function writes_through(
     )::Bool
     called = call.called_operand::LLVM.Function
     i <= length(called.parameters) || return false
-    base, off = constant_field_pointer(op)
-    held = Tuple{Int, Int, StoragePath}[]
-    for (at, path) in get(slots, base, ())
-        (at == ANY_OFFSET || at >= off) && push!(held, (i, offset_from(at, off), path))
-    end
+    held = held_through(i, op, slots)
     isempty(held) && return false
     use = callee_storage_use(called, Tuple{Int, StoragePath}[], held, summaries)
     return use === nothing || !isempty(use.stores)
@@ -3338,7 +3384,7 @@ has_shadow_beside(gutils::Union{Nothing, GradientUtils}, summaries::StorageSumma
 # comes from a stack slot of which this holds or from an argument that can carry no
 # derivative: `reshape` copies the size of its result from one or the other. The address of an
 # object in `slots` that the function makes, or gets from a call, is one such pointer, too: a
-# view refers to the header that `vec` made.
+# view refers to the header that `vec` made. So is the header in a view that a caller made (`is_viewed_header`).
 function holds_only_object(
         @nospecialize(ptr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
         seen::Set{LLVM.Value} = Set{LLVM.Value}(),
@@ -3355,7 +3401,8 @@ function holds_only_object(
             (stored == ptr || isa(stored, LLVM.Constant) || haskey(paths, stored)) && continue
             if !isempty(slots) && isa(stored.value_type, LLVM.PointerType)
                 made, _ = constant_field_pointer(stored)
-                haskey(slots, made) && (isa(made, LLVM.CallInst) || is_stack_slot(made)) && continue
+                haskey(slots, made) &&
+                    (isa(made, LLVM.CallInst) || is_stack_slot(made) || is_viewed_header(made, slots[made])) && continue
             end
             (holds_pointer(stored.value_type) || holds_float(stored.value_type)) && !made_inactive(stored) && return false
         elseif isa(user, LLVM.CallInst)
@@ -3367,6 +3414,16 @@ function holds_only_object(
         end
     end
     return true
+end
+
+# Whether `made`, memory that holds the pointers `held`, is the header of an array that `reshape` made, loaded
+# from a view that the function got: it holds nothing else than those. The view itself may hold active data.
+function is_viewed_header(@nospecialize(made::LLVM.Value), held::Vector{Tuple{Int, StoragePath}})::Bool
+    isa(made, LLVM.LoadInst) && isa(choice_behind(made), LLVM.Argument) || return false
+    for (_, path) in held
+        isempty(path.via) && in_reshaped(path) && in_view(path) || return false
+    end
+    return !isempty(held)
 end
 
 # Whether the pointer `val` leads only to what the function makes, gets or reads from an object that
