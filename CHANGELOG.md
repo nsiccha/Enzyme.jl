@@ -142,15 +142,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   LoopVectorization loads), whose types add methods to `==`, `convert`, `lcm` and `+`. The
   first Reverse gradient of a small function took 12.1 CPU s with the former loaded and 23.3
   with the latter, and takes 4.3 and 4.5. Enzyme alone takes 3.0.
-  The same now holds on Julia 1.13. There, a package with methods shaped like those of all four
-  took native code from 224 of 1,102 compiler functions, and takes it from none. The first
-  Reverse gradient of a small function took 17 CPU s with CategoricalArrays loaded and 45 with
-  VectorizationBase, and takes 3.4 and 15. Enzyme alone takes 1.5.
+  The same now holds on Julia 1.13. There, VectorizationBase took native code from 230 of 1,165
+  compiler functions, and takes it from none. The first Reverse gradient of a small function
+  took 40 CPU s with it loaded and 18 with CategoricalArrays, and takes 14 and 2.7. Enzyme
+  alone takes 1.6.
   On Julia 1.12, DataStructures and CommonWorldInvalidations no longer discard any of the
-  compiler. The first gradient took 31 CPU s with the latter loaded, and takes 13. Enzyme alone
-  takes 2.3. CategoricalArrays and VectorizationBase still discard 413 of 1,074 compiler
+  compiler. The first gradient took 27 CPU s with the latter loaded, and takes 12. Enzyme alone
+  takes 2.0. CategoricalArrays and VectorizationBase still discard 441 of 1,138 compiler
   functions there, because their methods reach the code that writes the error messages of
   LLVM.jl (up to version 10.14), so the first gradient takes about as long as before.
+  The repair also covers StaticArrays, whose arrays add methods to `cconvert`, `convert`, `any`
+  and `all`, and packages with a `hash` method for functions of their own. With StaticArrays
+  loaded before Enzyme and such a package after it, the first Reverse gradient of a small
+  function with a custom rule took 6.3 CPU s on Julia 1.10, 21 on 1.12 and 15 on 1.13. It takes
+  1.5, 10 and 7.4, about as long as with Enzyme alone.
   On Julia 1.12 and 1.13 such packages also discard part of Julia's own inference, and with it
   the methods with which Enzyme extends it. The first derivative still compiles these again.
   Another package that adds generic methods can still discard part of the compiler.
