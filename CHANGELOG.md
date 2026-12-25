@@ -35,6 +35,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and then overwrites it with differentiated values through `vec(a)`, `reshape(a, 4)` or a view such
   as `view(a, 1:2)`. It did not keep what the array held before, and the gradient was wrong without
   an error. Check for `overwritten_const_reads` with `Enzyme.has_dogfood_repair`.
+- Julia no longer crashes in the garbage collector when a differentiated function makes an object
+  with an array field that no code reads, such as `h = Holder(x, 1); work!(h); h.n * x[1]`, and
+  the collector runs while the object is in use. LLVM deleted the store of the field, and the
+  collector followed whatever the memory held before. This happened in Reverse and Forward on Julia
+  1.10, and in Forward on Julia 1.12 for a field that is never set. Enzyme now keeps the first store
+  of every reference in a new object.
+  Check for `unwritten_references` with `Enzyme.has_dogfood_repair`.
 - A function that only reads the arrays of a `Const` tuple or object, and writes its results into
   `Duplicated` buffers that sit beside it in one tuple of arguments, no longer raises
   `EnzymeRuntimeActivityError` ("Constant data is used as temporary storage"). A method with varargs
@@ -214,6 +221,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   returned a wrong gradient without an error, because it took what the global held while the
   derivative was compiled for what it holds when the derivative runs. `set_runtime_activity(Reverse)`
   gives the right gradient. Check for `reused_global_buffer` with `Enzyme.has_dogfood_repair`.
+- `unsafe_wrap` around the data of a constant array no longer changes that array in Reverse, and no longer
+  gives a wrong derivative in Forward. The constant numbers served as derivative storage of the
+  wrapper, so Reverse added to them. The wrapper now has zeros of its own. A function that stores
+  differentiated values through a wrapper of a `Const` array and reads them through the array or
+  another wrapper raises `EnzymeRuntimeActivityError`. Several derivatives at once (`BatchDuplicated`)
+  now work with such wrappers, too. Check for `wrapped_constant_data` with
+  `Enzyme.has_dogfood_repair`.
 - A function that puts a `Const` array into an object beside active data, such as
   `Ref((A, x))` or a mutable struct, now raises `EnzymeRuntimeActivityError` when it writes
   differentiated values into the array through that object and reads them directly or through

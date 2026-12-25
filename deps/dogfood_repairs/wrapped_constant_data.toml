@@ -1,0 +1,2 @@
+summary = "unsafe_wrap around the data of a constant array gets derivative storage of its own, so Reverse no longer changes the constant array and Forward no longer takes its numbers for derivatives"
+tests = ["test/wrapped_constant_data.jl"]

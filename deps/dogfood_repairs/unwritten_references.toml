@@ -1,0 +1,2 @@
+summary = "The garbage collector no longer crashes Julia when it runs while a differentiated function uses an object with an array field that no code reads"
+tests = ["test/unwritten_references.jl"]

@@ -598,7 +598,7 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
     primal_name = meta.augmented_primalf === nothing ? nothing : meta.augmented_primalf.name
 
     run!(ReinsertGCMarkerPass(), mod)
-    fixup_callconv!(mod, JIT.get_tm())
+    fixup_callconv!(mod, JIT.get_tm(); values = meta.value_table)
 
     materialize_runtime_blas!(mod)
     symbols = RetainedSymbols(retained_prefix(job))
