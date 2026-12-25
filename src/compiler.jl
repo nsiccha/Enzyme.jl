@@ -753,7 +753,7 @@ using .DisjointCheck:
     DisjointTrial, DisjointWalk, DisjointWalks, FOLLOWED_WALKS, INLINE_READ_MAX_FIELDS,
     INLINE_READ_MAX_RANGES, PLAIN_DISJOINT_INLINE_PAIRS, READ_PLAN_MAX_DEPTH,
     READ_PLAN_MAX_NODES, READ_PLAN_MAX_STEPS, READ_PLAN_PTR_SIZE, READ_PLAN_UNKNOWN_OFFSET,
-    WALK_DISJOINT, WALK_SHARED, WALK_TOO_LARGE, clear_disjoint_checks!, const_args_disjoint,
+    WALK_DISJOINT, WALK_SHARED, WALK_TOO_LARGE, WalkQuestion, clear_disjoint_checks!, const_args_disjoint,
     const_args_disjoint_candidate, count_visits!, disjoint_check, disjoint_checks,
     disjoint_derivative_applies, disjoint_walks, first_disjoint_trial!, has_bits_refs,
     holds_memory, inline_planned_disjoint, inline_read_layout, needs_disjoint_check,

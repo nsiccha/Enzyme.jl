@@ -176,6 +176,26 @@ end
     @test iszero(dx)
 end
 
+# Looking for the array takes time in every gradient, but no memory.
+obr_vectors_late(p, x) = obr_late(p[1], x)
+obr_any_late(p, x) = obr_late(p.a::Vector{Float64}, x)
+obr_both_late(p, q) = obr_late(p[1], q[1])
+function obr_bytes(f::F, p::P, x::X, dx::X) where {F, P, X}
+    autodiff(Reverse, Const(f), Active, Const(p), Duplicated(x, dx))
+    best = typemax(Int)
+    for _ in 1:3
+        best = min(best, @allocated(autodiff(Reverse, Const(f), Active, Const(p), Duplicated(x, dx))))
+    end
+    return best
+end
+@testset "The search allocates nothing: $f" for (f, p, x) in (
+        (obr_vectors_late, [ones(4), ones(4)], ones(4)),
+        (obr_any_late, OBRAny(ones(4)), ones(4)),
+        (obr_both_late, [ones(4)], [ones(4)]),
+    )
+    @test obr_bytes(f, p, x, make_zero(x)) == 0
+end
+
 @testset "Part of the array" begin
     buffer = collect(1.0:6.0)
     x = view(buffer, 1:3)

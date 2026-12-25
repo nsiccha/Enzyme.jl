@@ -230,6 +230,17 @@ end
 is_written(node::ConstReadNode)::Bool = node.all || node.written
 is_written(::Nothing)::Bool = false
 
+# What a derivative asks `overwrites_behind` or `overwrites_between`: the arguments of these that are not objects.
+# The answer replaces the first word of `known`.
+struct WalkQuestion
+    plan::Ptr{Int}
+    # Where `plan` is for what the function reads, this is for what it writes.
+    written::Ptr{Int}
+    writes::Bool
+    known::Ptr{UInt}
+    count::Int
+end
+
 # The two walks of a check and the scratch space of its sort, kept per task and reused: a check
 # allocates only when it reaches more memory than every earlier check of its task. `busy` is
 # set during a check; a check that starts while it is set (in a finalizer that runs during one)
@@ -241,8 +252,12 @@ mutable struct DisjointWalks
     busy::Bool
     # The plans that `overwrites_behind` decoded, by the address of their words.
     plans::Dict{UInt, ConstReadNode}
+    question::WalkQuestion
 end
-DisjointWalks() = DisjointWalks(DisjointWalk(), DisjointWalk(), Tuple{UInt, UInt}[], false, Dict{UInt, ConstReadNode}())
+DisjointWalks() = DisjointWalks(
+    DisjointWalk(), DisjointWalk(), Tuple{UInt, UInt}[], false, Dict{UInt, ConstReadNode}(),
+    WalkQuestion(C_NULL, C_NULL, false, C_NULL, 0),
+)
 
 const DISJOINT_WALKS_KEY = :enzyme_const_args_disjoint_walks
 

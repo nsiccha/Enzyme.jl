@@ -179,11 +179,9 @@ end
 @setup_workload begin
     precompile(Compiler.raise_behind_objects!, (LLVM.IRBuilder, Compiler.GradientUtils, LLVM.CallInst, Vector{Compiler.LatePair}))
     precompile(Compiler.plan_behind, (LLVM.Argument, Int, Bool, Compiler.EnzymeContext))
-    precompile(Compiler.store_overwrites_behind, (Vector{Vector{Float64}}, Ptr{Int}, Bool, Ptr{UInt}, Int))
-    precompile(
-        Compiler.store_overwrites_between,
-        (Vector{Vector{Float64}}, Ptr{Int}, Vector{Vector{Float64}}, Ptr{Int}, Ptr{UInt}),
-    )
+    precompile(Compiler.answer_overwrites_behind, (Compiler.DisjointWalks, Vector{Vector{Float64}}))
+    precompile(Compiler.answer_overwrites_between, (Compiler.DisjointWalks, Vector{Vector{Float64}}, Vector{Vector{Float64}}))
+    precompile(Compiler.walks_to_ask, ())
     precompile(Compiler.walk_planned!, (Compiler.DisjointWalk, Vector{Vector{Float64}}, Compiler.ConstReadNode))
     precompile(Compiler.walk_planned!, (Compiler.DisjointWalk, Vector{Float64}, Compiler.ConstReadNode))
 end

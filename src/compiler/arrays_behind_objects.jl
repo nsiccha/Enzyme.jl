@@ -142,58 +142,49 @@ end
 const KNOWN_ARRAY_WORDS = 5
 
 """
-    overwrites_behind(object, plan, writes, known, count)::Bool
+    overwrites_behind(walks, object)::Bool
 
-Whether an array that one can reach from `object` along `plan` (`add_plan_words!`) shares memory with one of the
-`count` arrays that `known` describes, in a way that loses a derivative. The function writes the first and reads
-the others if `writes` is set, else the other way round.
+Whether an array that one can reach from `object` along the `plan` of the question in `walks`
+(`add_plan_words!`) shares memory with one of the `count` arrays that `known` describes, in a way that loses a
+derivative. The function writes the first and reads the others if `writes` is set, else the other way round.
 """
-overwrites_behind(@nospecialize(object), plan::Ptr{Int}, writes::Bool, known::Ptr{UInt}, count::Int)::Bool =
-    walk_overwrites(object, plan, writes, known, count)
-overwrites_behind(array::Array{T}, plan::Ptr{Int}, writes::Bool, known::Ptr{UInt}, count::Int) where {T} =
-    isbitstype(T) ? overwrites_array(array, known, count) : walk_overwrites(array, plan, writes, known, count)
+overwrites_behind(walks::DisjointWalks, @nospecialize(object))::Bool = walk_overwrites(walks, object)
+overwrites_behind(walks::DisjointWalks, array::Array{T}) where {T} =
+    isbitstype(T) ? overwrites_array(array, walks.question.known, walks.question.count) : walk_overwrites(walks, array)
 
-function walk_overwrites(@nospecialize(object), plan::Ptr{Int}, writes::Bool, known::Ptr{UInt}, count::Int)::Bool
-    walks = disjoint_walks()
+function walk_overwrites(walks::DisjointWalks, @nospecialize(object))::Bool
+    question = walks.question
     ranges = reset!(walks.others, nothing, typemax(Int)).ranges
     at = 1
-    for _ in 1:count
-        start, stop = unsafe_load(known, at), unsafe_load(known, at + 1)
+    for _ in 1:question.count
+        start, stop = unsafe_load(question.known, at), unsafe_load(question.known, at + 1)
         start == stop || push!(ranges, (start, stop))
-        at += KNOWN_ARRAY_WORDS + Int(unsafe_load(known, at + 4))
+        at += KNOWN_ARRAY_WORDS + Int(unsafe_load(question.known, at + 4))
     end
     isempty(ranges) && return false
-    walks.busy = true
     sort_ranges!(ranges, walks.scratch)
-    walk = reset!(walks.consts, ranges, typemax(Int), true, writes)
-    walk_planned!(walk, object, decoded_plan(walks, plan))
-    walks.busy = false
+    walk = reset!(walks.consts, ranges, typemax(Int), true, question.writes)
+    walk_planned!(walk, object, decoded_plan(walks, question.plan))
     # A walk that ends early, at objects nested too deep, may have missed an array.
     return walk.overlap || walk.oversize
 end
 
 """
-    overwrites_between(reader, reader_plan, writer, writer_plan)::Bool
+    overwrites_between(walks, reader, writer)::Bool
 
-Whether an array that the function reads from the object `reader` along `reader_plan` shares memory with one that
-it writes from the object `writer` along `writer_plan`.
+Whether an array that the function reads from the object `reader` along the `plan` of the question in `walks`
+shares memory with one that it writes from the object `writer` along `written`.
 """
-function overwrites_between(
-        @nospecialize(reader), reader_plan::Ptr{Int}, @nospecialize(writer), writer_plan::Ptr{Int},
-    )::Bool
-    walks = disjoint_walks()
-    walks.busy = true
+function overwrites_between(walks::DisjointWalks, @nospecialize(reader), @nospecialize(writer))::Bool
+    question = walks.question
     written = reset!(walks.others, nothing, typemax(Int), true, true)
-    walk_planned!(written, writer, decoded_plan(walks, writer_plan))
-    overlap = written.oversize
-    if !overlap && !isempty(written.ranges)
-        sort_ranges!(written.ranges, walks.scratch)
-        walk = reset!(walks.consts, written.ranges, typemax(Int), true)
-        walk_planned!(walk, reader, decoded_plan(walks, reader_plan))
-        overlap = walk.overlap || walk.oversize
-    end
-    walks.busy = false
-    return overlap
+    walk_planned!(written, writer, decoded_plan(walks, question.written))
+    written.oversize && return true
+    isempty(written.ranges) && return false
+    sort_ranges!(written.ranges, walks.scratch)
+    walk = reset!(walks.consts, written.ranges, typemax(Int), true)
+    walk_planned!(walk, reader, decoded_plan(walks, question.plan))
+    return walk.overlap || walk.oversize
 end
 
 # The plan at `words`, decoded once per task.
@@ -236,27 +227,55 @@ function has_sizes(array::Array, sizes::Ptr{UInt}, at::Int, dims::Int)::Bool
 end
 
 # What the derivative calls. The walk is compiled once, not into every derivative, so these calls go through
-# run-time dispatch. The answer replaces the first word of `known`, and that of `answer`: Julia 1.12 generates
-# invalid LLVM code for a check of the type that such a call returns.
+# run-time dispatch. Such a call allocates for each number that it gets, so the numbers go into the task's own
+# `DisjointWalks`. These functions take it as an object of any type: Julia 1.12 generates invalid LLVM code for a
+# check of the type that such a call returns.
 function call_overwrites_behind(object, plan::Ptr{Int}, writes::Bool, known::Ptr{UInt}, count::Int)::Bool
-    Base.inferencebarrier(store_overwrites_behind)(object, plan, writes, known, count)
+    walks = Base.inferencebarrier(walks_to_ask)()
+    GC.@preserve walks begin
+        ask!(walks, WalkQuestion(plan, plan, writes, known, count))
+        Base.inferencebarrier(answer_overwrites_behind)(walks, object)
+    end
     return unsafe_load(known) != 0
 end
-function store_overwrites_behind(object, plan::Ptr{Int}, writes::Bool, known::Ptr{UInt}, count::Int)::Nothing
-    unsafe_store!(known, UInt(overwrites_behind(object, plan, writes, known, count)))
+function answer_overwrites_behind(walks::DisjointWalks, object)::Nothing
+    answer!(walks, overwrites_behind(walks, object))
     return nothing
 end
 
 function call_overwrites_between(
         reader, reader_plan::Ptr{Int}, writer, writer_plan::Ptr{Int}, answer::Ptr{UInt},
     )::Bool
-    Base.inferencebarrier(store_overwrites_between)(reader, reader_plan, writer, writer_plan, answer)
+    walks = Base.inferencebarrier(walks_to_ask)()
+    GC.@preserve walks begin
+        ask!(walks, WalkQuestion(reader_plan, writer_plan, true, answer, 0))
+        Base.inferencebarrier(answer_overwrites_between)(walks, reader, writer)
+    end
     return unsafe_load(answer) != 0
 end
-function store_overwrites_between(
-        reader, reader_plan::Ptr{Int}, writer, writer_plan::Ptr{Int}, answer::Ptr{UInt},
-    )::Nothing
-    unsafe_store!(answer, UInt(overwrites_between(reader, reader_plan, writer, writer_plan)))
+function answer_overwrites_between(walks::DisjointWalks, @nospecialize(reader), @nospecialize(writer))::Nothing
+    answer!(walks, overwrites_between(walks, reader, writer))
+    return nothing
+end
+
+# The task's walks, for one question. Nothing else takes them until `answer!`.
+function walks_to_ask()::DisjointWalks
+    walks = disjoint_walks()
+    walks.busy = true
+    return walks
+end
+
+const QUESTION_OFFSET = fieldoffset(DisjointWalks, Base.fieldindex(DisjointWalks, :question))
+
+@inline function ask!(walks, question::WalkQuestion)::Nothing
+    address = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), walks)
+    unsafe_store!(Ptr{WalkQuestion}(address + QUESTION_OFFSET), question)
+    return nothing
+end
+
+function answer!(walks::DisjointWalks, answer::Bool)::Nothing
+    unsafe_store!(walks.question.known, UInt(answer))
+    walks.busy = false
     return nothing
 end
 

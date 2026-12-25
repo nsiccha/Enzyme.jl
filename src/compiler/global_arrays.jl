@@ -160,8 +160,19 @@ type_of_object_at(address::UInt)::DataType = Core.Typeof(Base.unsafe_pointer_to_
 function literal_object_type(@nospecialize(root::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::Union{Nothing, DataType}
     isa(root, LLVM.ConstantInt) && return type_of_object_at(convert(UInt, root))
     julia_value_of_slot(root::LLVM.GlobalVariable, enzyme_ctx) === nothing || return nothing
-    legal, T, _ = abs_typeof(root, enzyme_ctx)
-    return legal && isa(T, DataType) ? T : nothing
+    return type_unless_empty(root, enzyme_ctx)
+end
+
+# The type of the object with the address `val` in the code, or `nothing` if it is not known or a memory without
+# elements. Julia has one such memory for all empty arrays of a type, which can neither hold numbers nor grow.
+function type_unless_empty(@nospecialize(val::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::Union{Nothing, DataType}
+    legal, T, _ = abs_typeof(val, enzyme_ctx)
+    (legal && isa(T, DataType)) || return nothing
+    if T.name.name === :GenericMemory
+        found, memory = absint(val, enzyme_ctx, false, true)
+        found && iszero(length(memory)::Int) && return nothing
+    end
+    return T
 end
 
 is_array_or_memory(T::DataType)::Bool = T <: Array || T.name.name === :GenericMemory
@@ -614,8 +625,7 @@ function literal_array_type(
     end
     ty = LLVM.PointerType(LLVM.StructType(LLVMType[]), LLVM.addrspace(ptr.value_type))
     (LLVM.addrspace(ptr.value_type) in (Tracked, Derived) && ptr.value_type == ty) || return nothing
-    legal, T, _ = abs_typeof(ptr, enzyme_ctx)
-    return legal && isa(T, DataType) ? T : nothing
+    return type_unless_empty(ptr, enzyme_ctx)
 end
 
 # Whether an object of type `T` holds arrays of numbers at places that the code may compute, as a pool of buffers does,

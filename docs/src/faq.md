@@ -437,7 +437,11 @@ h(x) = (BUFFER[] .= 2 .* x; sum(abs2, BUFFER[]))
 Enzyme.autodiff(Reverse, Const(h), Active, Duplicated(x, zero(x)))  # raises
 ```
 
-Pass the buffer as a `Duplicated` argument and use it through that argument, or allocate it in the function. A function that only reads the global array, or reads it before it stores something with a derivative there, does not raise. Neither does one that only adds to the array, such as a log. The check does not see an array that the function picks out of another array, such as `BUFFERS[i]`, or one that a global only refers to after the call has started.
+Pass the buffer as a `Duplicated` argument and use it through that argument, or allocate it in the function. A function that only reads the global array, or reads it before it stores something with a derivative there, does not raise. Neither does one that only adds to the array, such as a log.
+
+The buffer can also come from a global container, such as `POOL[i]` in a vector of arrays or `TABLE[:work]` in a `Dict`. All arrays of one container count as one there, so a function that stores into one buffer of a pool and reads another one raises, too. If the global buffer is also passed as `Duplicated`, only what goes through the argument has a derivative.
+
+Two arguments that are both `Const` raise in the same way, if they are the same array and the function reads through one what it stored through the other. The check does not see what happens in a function that is called through run-time dispatch, or an array that a global only refers to after the call has started.
 
 ## Reused zero shadows of constant data
 
