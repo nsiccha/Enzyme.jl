@@ -1,0 +1,1905 @@
+# Whether a function reads each element of an array before it overwrites it.
+#
+# One array can be `Const` under one name and `Duplicated` under another. What the function
+# stores through the second name carries a derivative that a later read through the first
+# loses. A read that comes before the store of its element loses nothing. This file proves
+# that for loops: it writes the byte offset of an access as a polynomial in the steps of the
+# loops around it and the sizes of the array, and compares the two.
+
+# What stands in an offset: a loop's step, counted from 0, a size of the array, a value that is
+# the same in the whole call, or one that may differ in each step of a loop.
+const LOOP_STEP = 0x01
+const ARRAY_SIZE = 0x02
+const FIXED_VALUE = 0x03
+const STEP_VALUE = 0x04
+const OffsetSymbol = Tuple{UInt8, Int}
+
+# A sum of products of symbols, each product with its factor. It wraps like `i64`.
+const Offset = Dict{Vector{OffsetSymbol}, Int}
+
+struct CountedLoop
+    header::LLVM.BasicBlock
+    latch::LLVM.BasicBlock
+    blocks::Set{LLVM.BasicBlock}
+end
+
+# What a function reaches through one name of an array (`storage_use`): `paths` are the
+# pointers into it, and `slots` the memory that holds such pointers.
+struct NamedArray
+    use::StorageUse
+    paths::Dict{LLVM.Value, StoragePath}
+    slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}
+end
+
+# `a` and `b` are equal in every block that the function only reaches by going from `from` to `to`.
+struct EqualValues
+    a::LLVM.Value
+    b::LLVM.Value
+    from::LLVM.BasicBlock
+    to::LLVM.BasicBlock
+end
+
+"""
+    OffsetScope(fn, arrays, sizes_fixed)
+
+What the offsets in `fn` are relative to.
+
+- `arrays` are names of one array, some of which may stand for another array on some paths.
+- `sure` are arguments that are the array itself, and `sure_held` places in what other arguments
+  point to that hold it: a size read through any of these is the same number (`is_the_array`).
+- `either` and `either_held` are the same for arguments that are the array itself or an array that
+  shares nothing with it, such as a copy (`array_or_other`). `names` are what the function reaches
+  through each name of the array.
+- `sizes` are integer arguments that are a size of the array, given by the byte where the array
+  object has it, and `sizes_held` places in what other arguments point to that hold one.
+- `sizes_fixed` says that nothing resizes the array while `fn` runs (`may_resize_arrays`).
+- `equal` is what branches tell, used where all of `blocks` only run after them; `others` keeps
+  the blocks that `fn` reaches without such a branch.
+- `loops` are the loops of `fn`, outer ones first. `reducible` is `false` if `fn` has a cycle that
+  is no natural loop.
+- `unknowns` are the values that no rule describes.
+- `picked` maps a block to the way into it that offsets are asked for (`element_offsets`).
+"""
+struct OffsetScope
+    arrays::Vector{LLVM.Value}
+    loops::Vector{CountedLoop}
+    unknowns::Vector{LLVM.Value}
+    sizes_fixed::Bool
+    reducible::Bool
+    picked::Dict{LLVM.BasicBlock, Int}
+    sure::Set{LLVM.Value}
+    sure_held::Set{Tuple{LLVM.Value, Int}}
+    either::Set{LLVM.Value}
+    either_held::Set{Tuple{LLVM.Value, Int}}
+    names::Vector{NamedArray}
+    sizes::Dict{LLVM.Value, Int}
+    sizes_held::Dict{Tuple{LLVM.Value, Int}, Int}
+    equal::Vector{EqualValues}
+    blocks::Vector{LLVM.BasicBlock}
+    others::Dict{Tuple{LLVM.BasicBlock, LLVM.BasicBlock}, Set{LLVM.BasicBlock}}
+end
+
+function OffsetScope(fn::LLVM.Function, arrays::Vector{LLVM.Value}, sizes_fixed::Bool)
+    loops, reducible = counted_loops(fn)
+    return OffsetScope(
+        arrays, loops, LLVM.Value[], sizes_fixed, reducible, Dict{LLVM.BasicBlock, Int}(),
+        Set{LLVM.Value}(), Set{Tuple{LLVM.Value, Int}}(), Set{LLVM.Value}(), Set{Tuple{LLVM.Value, Int}}(),
+        NamedArray[], Dict{LLVM.Value, Int}(),
+        Dict{Tuple{LLVM.Value, Int}, Int}(), equal_values(fn), LLVM.BasicBlock[],
+        Dict{Tuple{LLVM.BasicBlock, LLVM.BasicBlock}, Set{LLVM.BasicBlock}}(),
+    )
+end
+
+# What the branches of `fn` tell about equal integers.
+function equal_values(fn::LLVM.Function)::Vector{EqualValues}
+    found = EqualValues[]
+    for bb in fn.blocks
+        term = bb.terminator
+        (isa(term, LLVM.BrInst) && LLVM.isconditional(term)) || continue
+        yes, no = term.successors[1], term.successors[2]
+        yes == no && continue
+        for (next, holds) in ((yes, true), (no, false))
+            for (a, b) in equal_operands!(Tuple{LLVM.Value, LLVM.Value}[], term.condition, holds)
+                push!(found, EqualValues(a, b, bb, next))
+            end
+        end
+    end
+    return found
+end
+
+# Add the pairs of integers that are equal if the condition `v` is `holds`.
+function equal_operands!(
+        pairs::Vector{Tuple{LLVM.Value, LLVM.Value}}, @nospecialize(v::LLVM.Value), holds::Bool, depth::Int = 0,
+    )::Vector{Tuple{LLVM.Value, LLVM.Value}}
+    (isa(v, LLVM.Instruction) && depth < 8) || return pairs
+    if isa(v, LLVM.ICmpInst)
+        a, b = v.operands[1], v.operands[2]
+        v.predicate == (holds ? LLVM.API.LLVMIntEQ : LLVM.API.LLVMIntNE) && a.value_type == LLVM.Int64Type() &&
+            push!(pairs, (a, b))
+        return pairs
+    end
+    op = v.opcode
+    if op == LLVM.Opcode.Freeze
+        equal_operands!(pairs, v.operands[1], holds, depth + 1)
+    elseif op == (holds ? LLVM.Opcode.And : LLVM.Opcode.Or)
+        equal_operands!(pairs, v.operands[1], holds, depth + 1)
+        equal_operands!(pairs, v.operands[2], holds, depth + 1)
+    elseif op == LLVM.Opcode.Select
+        # `a && b` is `select a, b, false`, and `a || b` is `select a, true, b`.
+        decided, other = holds ? (v.operands[3], v.operands[2]) : (v.operands[2], v.operands[3])
+        if isa(decided, LLVM.ConstantInt) && (convert(Int, decided) != 0) != holds
+            equal_operands!(pairs, v.operands[1], holds, depth + 1)
+            equal_operands!(pairs, other, holds, depth + 1)
+        end
+    end
+    return pairs
+end
+
+# The blocks that `fn` can reach without going from `from` to `to`.
+function blocks_without_edge(fn::LLVM.Function, from::LLVM.BasicBlock, to::LLVM.BasicBlock)::Set{LLVM.BasicBlock}
+    seen = Set{LLVM.BasicBlock}((fn.entry,))
+    todo = LLVM.BasicBlock[fn.entry]
+    while !isempty(todo)
+        bb = pop!(todo)
+        for next in bb.terminator.successors
+            ((bb == from && next == to) || next in seen) && continue
+            push!(seen, next)
+            push!(todo, next)
+        end
+    end
+    return seen
+end
+
+fewer_blocks(a::CountedLoop, b::CountedLoop)::Bool = length(a.blocks) < length(b.blocks)
+
+# The natural loops of `fn`, outer ones first, and whether they are all its cycles.
+function counted_loops(fn::LLVM.Function)::Tuple{Vector{CountedLoop}, Bool}
+    loops = CountedLoop[]
+    reducible = true
+    LLVM.@dispose tree = LLVM.DomTree(fn) begin
+        # Depth first. An edge to a block on the current path closes a cycle.
+        on_path = Dict{LLVM.BasicBlock, Bool}(fn.entry => true)
+        path = Tuple{LLVM.BasicBlock, Vector{LLVM.BasicBlock}}[(fn.entry, collect(LLVM.BasicBlock, fn.entry.terminator.successors))]
+        while !isempty(path)
+            bb, left = last(path)
+            if isempty(left)
+                on_path[bb] = false
+                pop!(path)
+                continue
+            end
+            next = pop!(left)
+            state = get(on_path, next, nothing)
+            if state === nothing
+                on_path[next] = true
+                push!(path, (next, collect(LLVM.BasicBlock, next.terminator.successors)))
+            elseif state
+                if LLVM.dominates(tree, next, bb)
+                    push!(loops, CountedLoop(next, bb, natural_loop(next, bb)))
+                else
+                    reducible = false
+                end
+            end
+        end
+    end
+    sort!(loops; lt = fewer_blocks, rev = true)
+    return loops, reducible
+end
+
+# Runtime functions that change the size of an array (Julia 1.10).
+const ARRAY_RESIZES = (
+    "jl_array_grow_beg", "jl_array_grow_end", "jl_array_grow_at", "jl_array_del_beg",
+    "jl_array_del_end", "jl_array_del_at", "jl_array_ptr_1d_push", "jl_array_ptr_1d_append",
+)
+# libEnzyme moves some stack slots to the heap and clears them there (`zero_allocation`).
+is_zero_fill(name::String)::Bool = startswith(name, "zeroType.")
+
+# Runtime functions that can run any Julia code.
+const DYNAMIC_CALLS = ("julia.call", "julia.call2", "jl_apply_generic", "jl_invoke", "jl_apply")
+
+"""
+    may_resize_arrays(fn)::Bool
+
+Whether `fn`, or a function that it calls, may change the size of an array that it did not
+allocate. From Julia 1.11 on that is a store into the array object, which looks like one into
+any other object. What only runs before an error does not count.
+"""
+function may_resize_arrays(fn::LLVM.Function, seen::Set{LLVM.Function} = Set{LLVM.Function}())::Bool
+    fn in seen && return false
+    push!(seen, fn)
+    is_zero_fill(fn.name) && return false
+    dead = guaranteed_unreachable(fn)
+    for bb in fn.blocks
+        bb in dead && continue
+        for inst in bb.instructions
+            if isa(inst, LLVM.StoreInst)
+                isa(inst.operands[1].value_type, LLVM.FloatingPointType) && continue
+                in_older_object(inst.operands[2]) && return true
+            elseif isa(inst, LLVM.CallInst)
+                callee = inst.called_operand
+                isa(callee, LLVM.InlineAsm) && continue
+                isa(callee, LLVM.Function) || return true
+                if !isempty(callee.blocks)
+                    may_resize_arrays(callee, seen) && return true
+                    continue
+                end
+                name = public_runtime_name(callee.name)
+                name in ARRAY_RESIZES && return true
+                name in DYNAMIC_CALLS && !is_nonwriting_runtime_call(inst) && return true
+                (startswith(name, "llvm.memcpy.") || startswith(name, "llvm.memmove.")) &&
+                    in_older_object(inst.arguments[1]) && return true
+            end
+        end
+    end
+    return false
+end
+
+"""
+    may_catch_errors(fn)::Bool
+
+Whether `fn`, or a function that it calls, may go on after an error. What only runs before an
+error that leaves `fn` does not count, as the code that puts together the error's message.
+"""
+function may_catch_errors(fn::LLVM.Function, seen::Set{LLVM.Function} = Set{LLVM.Function}())::Bool
+    fn in seen && return false
+    push!(seen, fn)
+    resumes_after_exception(fn) && return true
+    dead = guaranteed_unreachable(fn)
+    for bb in fn.blocks
+        bb in dead && continue
+        for inst in bb.instructions
+            isa(inst, LLVM.CallInst) || continue
+            callee = inst.called_operand
+            isa(callee, LLVM.Function) && !isempty(callee.blocks) || continue
+            may_catch_errors(callee, seen) && return true
+        end
+    end
+    return false
+end
+
+# Whether `ptr` points into an object itself, rather than the data of an array or the stack, and
+# the object is not one that the function allocates.
+function in_older_object(@nospecialize(ptr::LLVM.Value))::Bool
+    base = strip_casts(ptr)
+    while isa(base, LLVM.GetElementPtrInst)
+        base = strip_casts(base.operands[1])
+    end
+    return LLVM.addrspace(base.value_type) == Tracked && !makes_new_object(base)
+end
+
+## Arithmetic
+
+constant_offset(n::Int)::Offset = n == 0 ? Offset() : Offset(OffsetSymbol[] => n)
+symbol_offset(s::OffsetSymbol)::Offset = Offset(OffsetSymbol[s] => 1)
+
+function add_term!(to::Offset, product::Vector{OffsetSymbol}, factor::Int)::Offset
+    sum = get(to, product, 0) + factor
+    if sum == 0
+        delete!(to, product)
+    else
+        to[product] = sum
+    end
+    return to
+end
+
+function plus(a::Offset, b::Offset, factor::Int = 1)::Offset
+    sum = copy(a)
+    for (product, n) in b
+        add_term!(sum, product, factor * n)
+    end
+    return sum
+end
+
+function times(a::Offset, b::Offset)::Offset
+    result = Offset()
+    for (p, n) in a, (q, m) in b
+        add_term!(result, sort!(vcat(p, q)), n * m)
+    end
+    return result
+end
+
+times(n::Int, a::Offset)::Offset = plus(Offset(), a, n)
+
+function constant_part(a::Offset)::Union{Nothing, Int}
+    isempty(a) && return 0
+    length(a) == 1 || return nothing
+    return get(a, OffsetSymbol[], nothing)
+end
+
+# Whether `a` is the same number in the whole call.
+function is_fixed(a::Offset)::Bool
+    for product in keys(a), (kind, _) in product
+        (kind == LOOP_STEP || kind == STEP_VALUE) && return false
+    end
+    return true
+end
+
+# Whether `a >= 0` for all sizes of at least 1: an array without elements has no accesses.
+function is_nonnegative(a::Offset)::Bool
+    shifted = Offset()
+    for (product, n) in a
+        part = constant_offset(n)
+        for s in product
+            s[1] == ARRAY_SIZE || return false
+            part = times(part, Offset(OffsetSymbol[s] => 1, OffsetSymbol[] => 1))
+        end
+        shifted = plus(shifted, part)
+    end
+    for n in values(shifted)
+        n < 0 && return false
+    end
+    return true
+end
+
+is_below(a::Offset, b::Offset)::Bool = is_nonnegative(plus(plus(b, a, -1), constant_offset(-1)))
+
+# `a` as a sum over loop steps: the factor of each step, and the rest. `nothing` if two steps
+# are multiplied.
+function split_steps(a::Offset)::Union{Nothing, Tuple{Dict{Int, Offset}, Offset}}
+    factors = Dict{Int, Offset}()
+    rest = Offset()
+    for (product, n) in a
+        step = 0
+        others = OffsetSymbol[]
+        for s in product
+            if s[1] != LOOP_STEP
+                push!(others, s)
+            elseif step == 0
+                step = s[2]
+            else
+                return nothing
+            end
+        end
+        if step == 0
+            rest[product] = n
+        else
+            add_term!(get!(Offset, factors, step), others, n)
+        end
+    end
+    return factors, rest
+end
+
+## Offsets of values
+
+function innermost_loop(scope::OffsetScope, bb::LLVM.BasicBlock)::Int
+    for i in length(scope.loops):-1:1
+        bb in scope.loops[i].blocks && return i
+    end
+    return 0
+end
+
+function loop_with_header(scope::OffsetScope, bb::LLVM.BasicBlock)::Int
+    for (i, l) in enumerate(scope.loops)
+        l.header == bb && return i
+    end
+    return 0
+end
+
+function unknown_offset(scope::OffsetScope, @nospecialize(v::LLVM.Value))::Offset
+    i = findfirst(==(v), scope.unknowns)
+    if i === nothing
+        push!(scope.unknowns, v)
+        i = length(scope.unknowns)
+    end
+    varies = isa(v, LLVM.Instruction) && innermost_loop(scope, v.parent) != 0
+    return symbol_offset((varies ? STEP_VALUE : FIXED_VALUE, i))
+end
+
+function strip_casts(@nospecialize(v::LLVM.Value))::LLVM.Value
+    while isa(v, LLVM.BitCastInst) || isa(v, LLVM.AddrSpaceCastInst)
+        v = v.operands[1]
+    end
+    return v
+end
+
+# What `v` adds to the loop counter `phi`, if it is the same on every path to it.
+function counter_step(
+        scope::OffsetScope, @nospecialize(v::LLVM.Value), phi::LLVM.PHIInst, depth::Int = 0,
+    )::Union{Nothing, Int}
+    (isa(v, LLVM.Instruction) && depth < 6) || return nothing
+    if isa(v, LLVM.PHIInst)
+        loop_with_header(scope, v.parent) == 0 || return nothing
+        step = nothing
+        for (way, _) in v.incoming
+            n = counter_step(scope, way, phi, depth + 1)
+            (n === nothing || (step !== nothing && n != step)) && return nothing
+            step = n
+        end
+        return step
+    end
+    v.opcode == LLVM.Opcode.Add && v.operands[1] == phi && isa(v.operands[2], LLVM.ConstantInt) || return nothing
+    return convert(Int, v.operands[2])
+end
+
+# A loop counter in terms of the loop's step.
+function counter_offset(scope::OffsetScope, phi::LLVM.PHIInst, depth::Int)::Union{Nothing, Offset}
+    i = loop_with_header(scope, phi.parent)
+    i == 0 && return nothing
+    start = step = nothing
+    for (v, bb) in phi.incoming
+        if bb == scope.loops[i].latch
+            step = counter_step(scope, v, phi)
+            step === nothing && return nothing
+        else
+            start === nothing || return nothing
+            start = v
+        end
+    end
+    (start === nothing || step === nothing) && return nothing
+    return plus(value_offset(scope, start, depth + 1), symbol_offset((LOOP_STEP, i)), step)
+end
+
+# Broadcasting reads element 1 of an array of length 1 and element `i` of any other. In a loop
+# over that length both are element `i`.
+function broadcast_index(scope::OffsetScope, v::LLVM.SelectInst, depth::Int)::Union{Nothing, Offset}
+    cond = v.operands[1]
+    isa(cond, LLVM.ICmpInst) && cond.predicate in (LLVM.API.LLVMIntEQ, LLVM.API.LLVMIntNE) || return nothing
+    isa(cond.operands[2], LLVM.ConstantInt) && convert(Int, cond.operands[2]) == 1 || return nothing
+    one = value_offset(scope, v.operands[2], depth + 1)
+    many = value_offset(scope, v.operands[3], depth + 1)
+    if cond.predicate == LLVM.API.LLVMIntNE
+        one, many = many, one
+    end
+    split = split_steps(many)
+    (split === nothing || length(split[1]) != 1) && return nothing
+    # Other steps of the loop may have come another way.
+    picked = copy(scope.picked)
+    empty!(scope.picked)
+    n = iterations(scope, only(keys(split[1])))
+    Base.merge!(scope.picked, picked)
+    (n !== nothing && split[2] == one && n == value_offset(scope, cond.operands[1], depth + 1)) || return nothing
+    return many
+end
+
+"""
+    is_the_array(scope, v)::Bool
+
+Whether `v` is the array of `scope` whichever way the function came, and not another array that
+may have other sizes.
+"""
+function is_the_array(
+        scope::OffsetScope, @nospecialize(v::LLVM.Value), seen::Set{LLVM.Value} = Set{LLVM.Value}(),
+    )::Bool
+    v = strip_casts(v)
+    (v in scope.sure || v in seen) && return true
+    push!(seen, v)
+    if isa(v, LLVM.PHIInst)
+        way = get(scope.picked, v.parent, 0)
+        way == 0 || return is_the_array(scope, v.incoming[way][1], seen)
+        for (from, _) in v.incoming
+            is_the_array(scope, from, seen) || return false
+        end
+        return true
+    elseif isa(v, LLVM.SelectInst)
+        return is_the_array(scope, v.operands[2], seen) && is_the_array(scope, v.operands[3], seen)
+    elseif isa(v, LLVM.LoadInst)
+        return holds_the_array(scope, v.operands[1], 0, seen)
+    elseif isa(v, LLVM.CallInst) && called_function_name(v) == "julia.pointer_from_objref"
+        return is_the_array(scope, v.arguments[1], seen)
+    end
+    return false
+end
+
+# Whether `path` leads to a copy of the array that has the numbers in memory of its own.
+numbers_in_copy(path::StoragePath)::Bool = path.copy != 0 && !path.deep && path.own >= max(1, length(path.fields))
+
+# Whether the array object `v` is neither the array nor one that has the same numbers, as the
+# result of `reshape`. From Julia 1.11 that is a new object that holds the memory of the array.
+function is_other_array(name::NamedArray, @nospecialize(v::LLVM.Value))::Bool
+    for val in (v, strip_casts(v))
+        path = get(name.paths, val, nothing)
+        path === nothing || numbers_in_copy(path) || return false
+        for (_, held) in get(name.slots, val, ())
+            numbers_in_copy(held) || return false
+        end
+    end
+    return true
+end
+
+"""
+    array_or_other(scope, v)::Bool
+
+Whether `v` is the array of `scope` or an array that shares no memory with it, whichever way the
+function came. An array made by `reshape` is neither: it has the numbers of the array and other
+sizes.
+"""
+function array_or_other(
+        scope::OffsetScope, @nospecialize(v::LLVM.Value), seen::Set{LLVM.Value} = Set{LLVM.Value}(),
+    )::Bool
+    is_the_array(scope, v) && return true
+    v = strip_casts(v)
+    (v in scope.either || v in seen) && return true
+    push!(seen, v)
+    if isa(v, LLVM.PHIInst)
+        for (from, _) in v.incoming
+            array_or_other(scope, from, seen) || return false
+        end
+        return true
+    elseif isa(v, LLVM.SelectInst)
+        return array_or_other(scope, v.operands[2], seen) && array_or_other(scope, v.operands[3], seen)
+    elseif isa(v, LLVM.LoadInst) && holds_array_or_other(scope, v.operands[1], 0, seen)
+        return true
+    end
+    for name in scope.names
+        is_other_array(name, v) || return false
+    end
+    return true
+end
+
+# The same for what the memory at byte `at` of `ptr` holds.
+function holds_array_or_other(
+        scope::OffsetScope, @nospecialize(ptr::LLVM.Value), at::Int, seen::Set{LLVM.Value} = Set{LLVM.Value}(),
+    )::Bool
+    base, more = constant_place(scope, ptr)
+    more === nothing && return false
+    is_stack_slot(base) || return (base, at + more) in scope.either_held || (base, at + more) in scope.sure_held
+    return only_stores_array(scope, base, at + more, seen, true)
+end
+
+# The pointer that `ptr` is computed from, and its byte offset there if it is a constant.
+function constant_place(
+        scope::OffsetScope, @nospecialize(ptr::LLVM.Value),
+    )::Tuple{LLVM.Value, Union{Nothing, Int}}
+    base, offset = pointer_place(scope, ptr)
+    return base, offset === nothing ? nothing : constant_part(offset)
+end
+
+# An access through `array` only reaches the array of `scope` if `array` is that array. Take it to
+# be, with the sizes of the array, and give what to undo (`forget_array!`). A value in a loop may
+# be another array in the next step.
+function take_as_array!(scope::OffsetScope, array::LLVM.Value)::Vector{Tuple{LLVM.Value, Int}}
+    taken = Tuple{LLVM.Value, Int}[]
+    is_the_array(scope, array) && return taken
+    (isa(array, LLVM.Instruction) && innermost_loop(scope, array.parent) != 0) && return taken
+    array_or_other(scope, array) || return taken
+    push!(scope.sure, array)
+    push!(taken, (array, -1))
+    if isa(array, LLVM.LoadInst)
+        base, at = constant_place(scope, array.operands[1])
+        # Every load from there gives the same array.
+        if at !== nothing && (base, at) in scope.either_held
+            push!(scope.sure_held, (base, at))
+            push!(taken, (base, at))
+        end
+    end
+    return taken
+end
+
+function forget_array!(scope::OffsetScope, taken::Vector{Tuple{LLVM.Value, Int}})::Nothing
+    for (val, at) in taken
+        at < 0 ? delete!(scope.sure, val) : delete!(scope.sure_held, (val, at))
+    end
+    return nothing
+end
+
+# Whether the memory at byte `at` of `ptr` never holds anything but the array.
+function holds_the_array(
+        scope::OffsetScope, @nospecialize(ptr::LLVM.Value), at::Int, seen::Set{LLVM.Value} = Set{LLVM.Value}(),
+    )::Bool
+    base, more = constant_place(scope, ptr)
+    more === nothing && return false
+    is_stack_slot(base) || return (base, at + more) in scope.sure_held
+    return only_stores_array(scope, base, at + more, seen)
+end
+
+# Whether all that is written to the pointer at byte `at` of the stack slot `slot` is the array, or
+# with `other` the array or one that shares nothing with it. Julia 1.12 clears a slot before it is
+# set, and no array is read from a cleared one.
+function only_stores_array(
+        scope::OffsetScope, slot::LLVM.Instruction, at::Int, seen::Set{LLVM.Value}, other::Bool = false,
+    )::Bool
+    stores = slot_stores(slot)
+    stores === nothing && return false
+    dl = LLVM.parent(LLVM.parent(slot.parent)).datalayout
+    stored = false
+    for (off, val) in stores.values
+        (off < at + sizeof(Int) && at < off + Int(LLVM.abi_size(dl, val.value_type))) || continue
+        (off == at && isa(val.value_type, LLVM.PointerType)) || return false
+        (other ? array_or_other(scope, val, seen) : is_the_array(scope, val, seen)) || return false
+        stored = true
+    end
+    return stored
+end
+
+# What a function stores in a stack slot, with the byte where each value goes, and the bytes that it
+# clears.
+struct SlotStores
+    values::Vector{Tuple{Int, LLVM.Value}}
+    cleared::Vector{UnitRange{Int}}
+end
+
+# What the function stores in the stack slot `slot`, also by copying from another slot; `nothing` if
+# more may be written there. The reverse pass moves slots to the heap (`is_stack_slot`).
+function slot_stores(slot::LLVM.Instruction, depth::Int = 0)::Union{Nothing, SlotStores}
+    stores = SlotStores(Tuple{Int, LLVM.Value}[], UnitRange{Int}[])
+    todo = Tuple{LLVM.Value, Int}[(slot, 0)]
+    while !isempty(todo)
+        ptr, off = pop!(todo)
+        for u in ptr.uses
+            user = u.user
+            if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
+                push!(todo, (user, off))
+            elseif isa(user, LLVM.GetElementPtrInst)
+                more = constant_gep_offset(user)
+                more === nothing && return nothing
+                push!(todo, (user, off + more))
+            elseif isa(user, LLVM.StoreInst)
+                val = user.operands[1]
+                val == ptr && return nothing
+                if stores_zero_word(user) || no_tape(val)
+                    push!(stores.cleared, off:(off + sizeof(Int) - 1))
+                else
+                    push!(stores.values, (off, val))
+                end
+            elseif isa(user, LLVM.CallInst)
+                nm = called_function_name(user)
+                (is_storage_neutral_call(nm) || public_runtime_name(nm) in OBJECT_ID_CALLS) && continue
+                if (startswith(nm, "llvm.memset.") || is_zero_fill(nm)) && length(user.arguments) >= 3
+                    byte, len = user.arguments[2], user.arguments[3]
+                    (isa(byte, LLVM.ConstantInt) && isa(len, LLVM.ConstantInt) && convert(Int, byte) == 0) || return nothing
+                    push!(stores.cleared, off:(off + convert(Int, len) - 1))
+                    continue
+                elseif (startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")) && user.arguments[1] == ptr
+                    (depth < 3 && add_copied_stores!(stores, user, off, depth)) || return nothing
+                    continue
+                end
+                called = user.called_operand
+                isa(called, LLVM.Function) || return nothing
+                for (i, op) in enumerate(user.arguments)
+                    op == ptr || continue
+                    (i <= length(called.parameters) && is_readonly_parameter(user, called, i)) || return nothing
+                end
+            elseif !isa(user, LLVM.LoadInst)
+                return nothing
+            end
+        end
+    end
+    return stores
+end
+
+# Add what `copy`, a `memcpy` to byte `to` of a slot, takes from another slot. `false` if that is not
+# known.
+function add_copied_stores!(stores::SlotStores, copy::LLVM.CallInst, to::Int, depth::Int)::Bool
+    from, start = constant_field_pointer(copy.arguments[2])
+    len = copy.arguments[3]
+    (is_stack_slot(from) && isa(len, LLVM.ConstantInt)) || return false
+    copied = slot_stores(from, depth + 1)
+    copied === nothing && return false
+    range = start:(start + convert(Int, len) - 1)
+    for bytes in copied.cleared
+        both = intersect(bytes, range)
+        isempty(both) || push!(stores.cleared, both .+ (to - start))
+    end
+    dl = LLVM.parent(LLVM.parent(copy.parent)).datalayout
+    for (off, val) in copied.values
+        bytes = off:(off + Int(LLVM.abi_size(dl, val.value_type)) - 1)
+        isempty(intersect(bytes, range)) && continue
+        issubset(bytes, range) || return false
+        push!(stores.values, (to + off - start, val))
+    end
+    return true
+end
+
+# The byte at which the array object has the size that `v` is, or `nothing`.
+function size_byte(scope::OffsetScope, @nospecialize(v::LLVM.Value))::Union{Nothing, Int}
+    v.value_type == LLVM.Int64Type() || return nothing
+    offset = value_offset(scope, v)
+    length(offset) == 1 || return nothing
+    product, factor = first(offset)
+    return factor == 1 && length(product) == 1 && product[1][1] == ARRAY_SIZE ? product[1][2] : nothing
+end
+
+# What an earlier branch tells about `v`: that it is a size of the array.
+function equal_size(scope::OffsetScope, @nospecialize(v::LLVM.Value), depth::Int)::Union{Nothing, Offset}
+    # Another step of a loop may have another value, and no such branch.
+    (isa(v, LLVM.Instruction) && innermost_loop(scope, v.parent) != 0) && return nothing
+    isempty(scope.blocks) && return nothing
+    for fact in scope.equal
+        (v == fact.a || v == fact.b) || continue
+        at = known_size(scope, v == fact.a ? fact.b : fact.a, depth + 1)
+        at === nothing && continue
+        others = get(scope.others, (fact.from, fact.to), nothing)
+        if others === nothing
+            others = blocks_without_edge(fact.from.parent, fact.from, fact.to)
+            scope.others[(fact.from, fact.to)] = others
+        end
+        any(in(others), scope.blocks) || return symbol_offset((ARRAY_SIZE, at))
+    end
+    return nothing
+end
+
+# The byte at which the array object has the size that `v` reads from it or was given.
+function known_size(scope::OffsetScope, @nospecialize(v::LLVM.Value), depth::Int)::Union{Nothing, Int}
+    scope.sizes_fixed || return nothing
+    haskey(scope.sizes, v) && return scope.sizes[v]
+    (isa(v, LLVM.LoadInst) && depth <= 24) || return nothing
+    root, offset = pointer_place(scope, v.operands[1], depth + 1)
+    at = offset === nothing ? nothing : constant_part(offset)
+    at === nothing && return nothing
+    haskey(scope.sizes_held, (root, at)) && return scope.sizes_held[(root, at)]
+    return at >= FIRST_SIZE_BYTE && is_the_array(scope, root) ? at : nothing
+end
+
+# The first byte of an array object that holds a size; data and flags come before.
+const FIRST_SIZE_BYTE = VERSION < v"1.11-" ? 8 : 16
+
+function value_offset(scope::OffsetScope, @nospecialize(v::LLVM.Value), depth::Int = 0)::Offset
+    # Narrower integers wrap elsewhere.
+    v.value_type == LLVM.Int64Type() || return unknown_offset(scope, v)
+    isa(v, LLVM.ConstantInt) && return constant_offset(convert(Int, v))
+    at = known_size(scope, v, depth)
+    at === nothing || return symbol_offset((ARRAY_SIZE, at))
+    (isa(v, LLVM.Instruction) && depth <= 24) || return unknown_offset(scope, v)
+    found = nothing
+    if isa(v, LLVM.PHIInst)
+        way = get(scope.picked, v.parent, 0)
+        way == 0 || return value_offset(scope, v.incoming[way][1], depth + 1)
+        found = counter_offset(scope, v, depth)
+        if found === nothing && loop_with_header(scope, v.parent) == 0
+            for (i, (way, _)) in enumerate(v.incoming)
+                offset = value_offset(scope, way, depth + 8)
+                i == 1 && (found = offset)
+                offset == found && continue
+                found = nothing
+                break
+            end
+        end
+    elseif isa(v, LLVM.SelectInst)
+        found = broadcast_index(scope, v, depth)
+    else
+        op = v.opcode
+        if op == LLVM.Opcode.Freeze
+            return value_offset(scope, v.operands[1], depth + 1)
+        elseif op in (LLVM.Opcode.Add, LLVM.Opcode.Sub, LLVM.Opcode.Mul, LLVM.Opcode.Shl)
+            a = value_offset(scope, v.operands[1], depth + 1)
+            b = value_offset(scope, v.operands[2], depth + 1)
+            op == LLVM.Opcode.Add && return plus(a, b)
+            op == LLVM.Opcode.Sub && return plus(a, b, -1)
+            op == LLVM.Opcode.Mul && return times(a, b)
+            shift = constant_part(b)
+            shift !== nothing && 0 <= shift < 63 && return times(1 << shift, a)
+        end
+    end
+    found === nothing && (found = equal_size(scope, v, depth))
+    return found === nothing ? unknown_offset(scope, v) : found
+end
+
+# The pointer that `ptr` is computed from, and its byte offset there if it is known.
+function pointer_place(
+        scope::OffsetScope, @nospecialize(ptr::LLVM.Value), depth::Int = 0,
+    )::Tuple{LLVM.Value, Union{Nothing, Offset}}
+    ptr = strip_casts(ptr)
+    offset = Offset()
+    while true
+        if isa(ptr, LLVM.PHIInst) && haskey(scope.picked, ptr.parent)
+            ptr = strip_casts(ptr.incoming[scope.picked[ptr.parent]][1])
+            continue
+        end
+        isa(ptr, LLVM.GetElementPtrInst) || break
+        at = constant_gep_offset(ptr)
+        if at !== nothing
+            offset = plus(offset, constant_offset(at))
+        else
+            length(ptr.operands) == 2 || return ptr, nothing
+            element = LLVM.LLVMType(LLVM.API.LLVMGetGEPSourceElementType(ptr))
+            size = Int(LLVM.abi_size(LLVM.parent(LLVM.parent(ptr.parent)).datalayout, element))
+            offset = plus(offset, value_offset(scope, ptr.operands[2], depth + 1), size)
+        end
+        ptr = strip_casts(ptr.operands[1])
+    end
+    return ptr, offset
+end
+
+# Before Julia 1.11 these return an array with memory of its own. A later array object can wrap
+# memory that others hold.
+const NEW_ARRAY_CALLS = (
+    "jl_alloc_array_1d", "jl_alloc_array_2d", "jl_alloc_array_3d",
+    "ijl_alloc_array_1d", "ijl_alloc_array_2d", "ijl_alloc_array_3d",
+)
+
+"""
+    element_place(scope, ptr)
+
+The array whose data `ptr` points into, one of `scope.arrays` or one that the function
+allocates, and the byte offset in the data. `nothing` if either is unknown: such an access
+may reach any element.
+"""
+function element_place(
+        scope::OffsetScope, @nospecialize(ptr::LLVM.Value),
+    )::Union{Nothing, Tuple{LLVM.Value, Offset}}
+    base, offset = pointer_place(scope, ptr)
+    offset === nothing && return nothing
+    if isa(base, LLVM.CallInst) && called_function_name(base) == "julia.gc_loaded"
+        base, more = pointer_place(scope, base.arguments[2])
+        more === nothing && return nothing
+        offset = plus(offset, more)
+    end
+    isa(base, LLVM.LoadInst) || return nothing
+    array, at = pointer_place(scope, base.operands[1])
+    (at !== nothing && isempty(at)) || return nothing
+    known = array in scope.arrays || (isa(array, LLVM.CallInst) && called_function_name(array) in NEW_ARRAY_CALLS)
+    return known ? (array, offset) : nothing
+end
+
+# The choice between arrays, or between their data, that decides which array `ptr` points into.
+function array_choice(scope::OffsetScope, @nospecialize(ptr::LLVM.Value))::Union{Nothing, LLVM.PHIInst}
+    base, _ = pointer_place(scope, ptr)
+    if isa(base, LLVM.CallInst) && called_function_name(base) == "julia.gc_loaded"
+        base, _ = pointer_place(scope, base.arguments[2])
+    end
+    if isa(base, LLVM.LoadInst)
+        base, _ = pointer_place(scope, base.operands[1])
+    end
+    return isa(base, LLVM.PHIInst) && loop_with_header(scope, base.parent) == 0 ? base : nothing
+end
+
+# The offset `at` in the data of `array`, which holds if `array` is the array (`take_as_array!`).
+struct PlacedOffset
+    array::LLVM.Value
+    at::Offset
+end
+
+is_same_place(a::PlacedOffset, b::PlacedOffset)::Bool = a.array == b.array && a.at == b.at
+
+"""
+    element_offsets(scope, ptr, name)::Union{Nothing, Vector{PlacedOffset}}
+
+The byte offsets that `ptr` may have in the data of the array (`element_place`); `nothing` if one
+is unknown. Where the function picks the array, as broadcasting picks between it and a copy, it
+may pick the offset with it, so each way into that block gives an offset. A way on which it picks
+an array with other numbers than `name` reaches (`is_other_array`) gives none.
+
+An offset holds for every run of the access that came that way. Runs in other steps may have come
+another way, so how often a loop runs must not depend on the way (`broadcast_index`).
+"""
+function element_offsets(
+        scope::OffsetScope, @nospecialize(ptr::LLVM.Value), name::NamedArray, depth::Int = 0,
+    )::Union{Nothing, Vector{PlacedOffset}}
+    choice = depth < 8 ? array_choice(scope, ptr) : nothing
+    if choice === nothing
+        place = element_place(scope, ptr)
+        (place !== nothing && place[1] in scope.arrays) || return nothing
+        taken = take_as_array!(scope, place[1])
+        if !isempty(taken)
+            place = element_place(scope, ptr)::Tuple{LLVM.Value, Offset}
+            forget_array!(scope, taken)
+        end
+        return PlacedOffset[PlacedOffset(place...)]
+    end
+    found = PlacedOffset[]
+    for (i, (way, _)) in enumerate(choice.incoming)
+        is_other_array(name, way) && continue
+        scope.picked[choice.parent] = i
+        offsets = element_offsets(scope, ptr, name, depth + 1)
+        delete!(scope.picked, choice.parent)
+        (offsets === nothing || length(found) > 64) && return nothing
+        for offset in offsets
+            any(Base.Fix1(is_same_place, offset), found) || push!(found, offset)
+        end
+    end
+    return found
+end
+
+## Iterations
+
+# Whether `symbol` may change while loop `i` runs.
+function varies_in_loop(scope::OffsetScope, i::Int, symbol::OffsetSymbol)::Bool
+    kind, k = symbol
+    kind == LOOP_STEP && return scope.loops[k].header in scope.loops[i].blocks
+    return kind == STEP_VALUE && (scope.unknowns[k]::LLVM.Instruction).parent in scope.loops[i].blocks
+end
+
+# The iterations of loop `i` if it leaves when `counter` equals `bound`.
+function iterations_to(scope::OffsetScope, i::Int, bound::Offset, counter::Offset)::Union{Nothing, Offset}
+    left = plus(bound, counter, -1)
+    step = OffsetSymbol[(LOOP_STEP, i)]
+    factor = -get(left, step, 0)
+    abs(factor) == 1 || return nothing
+    delete!(left, step)
+    for product in keys(left), symbol in product
+        varies_in_loop(scope, i, symbol) && return nothing
+    end
+    return plus(constant_offset(1), left, factor)
+end
+
+# The values that the end of a range may have.
+function range_ends!(ends::Vector{LLVM.Value}, @nospecialize(v::LLVM.Value), depth::Int = 0)::Vector{LLVM.Value}
+    if depth <= 4
+        if isa(v, LLVM.SelectInst)
+            range_ends!(ends, v.operands[2], depth + 1)
+            return range_ends!(ends, v.operands[3], depth + 1)
+        elseif isa(v, LLVM.CallInst)
+            if called_function_name(v) in ("llvm.smax.i64", "llvm.smin.i64", "llvm.umax.i64", "llvm.umin.i64")
+                range_ends!(ends, v.arguments[1], depth + 1)
+                return range_ends!(ends, v.arguments[2], depth + 1)
+            end
+        elseif isa(v, LLVM.Instruction) && v.opcode == LLVM.Opcode.Freeze
+            return range_ends!(ends, v.operands[1], depth + 1)
+        end
+    end
+    return push!(ends, v)
+end
+
+# The iterations of loop `i`, which leaves at its latch where its counter reaches a bound.
+function iterations(scope::OffsetScope, i::Int)::Union{Nothing, Offset}
+    branch = scope.loops[i].latch.terminator
+    (isa(branch, LLVM.BrInst) && length(branch.successors) == 2) || return nothing
+    cond = branch.condition
+    isa(cond, LLVM.ICmpInst) && cond.predicate in (LLVM.API.LLVMIntEQ, LLVM.API.LLVMIntNE) || return nothing
+    # It goes on where the two differ.
+    branch.successors[cond.predicate == LLVM.API.LLVMIntEQ ? 2 : 1] == scope.loops[i].header || return nothing
+    for (counter, bound) in ((cond.operands[1], cond.operands[2]), (cond.operands[2], cond.operands[1]))
+        at = value_offset(scope, counter)
+        n = iterations_to(scope, i, value_offset(scope, bound), at)
+        n === nothing && continue
+        # Julia gives an empty range an end before its start. Where the loop runs, its range has
+        # elements, so that end is not the one.
+        found = nothing
+        for v in range_ends!(LLVM.Value[], bound)
+            m = iterations_to(scope, i, value_offset(scope, v), at)
+            m === nothing && return n
+            fixed = constant_part(m)
+            fixed !== nothing && fixed <= 0 && continue
+            found !== nothing && found != m && return n
+            found = m
+        end
+        return found === nothing ? n : found
+    end
+    return nothing
+end
+
+# A number of iterations that loop `i` never exceeds, the same in all steps of the loops around it.
+function most_iterations(scope::OffsetScope, i::Int, depth::Int = 0)::Union{Nothing, Offset}
+    n = iterations(scope, i)
+    (n === nothing || depth > 4) && return nothing
+    split = split_steps(n)
+    split === nothing && return nothing
+    factors, most = split
+    for (outer, factor) in factors
+        is_nonnegative(times(-1, factor)) && continue
+        is_nonnegative(factor) || return nothing
+        m = most_iterations(scope, outer, depth + 1)
+        m === nothing && return nothing
+        most = plus(most, times(factor, plus(m, constant_offset(-1))))
+    end
+    return is_fixed(most) ? most : nothing
+end
+
+# The smallest and the largest value of `rest` plus the steps with their factors, without those
+# in `skip`.
+function offset_range(
+        scope::OffsetScope, factors::Dict{Int, Offset}, rest::Offset, skip::Vector{Int} = Int[],
+    )::Union{Nothing, Tuple{Offset, Offset}}
+    low = high = rest
+    for (i, factor) in factors
+        i in skip && continue
+        n = most_iterations(scope, i)
+        n === nothing && return nothing
+        far = times(factor, plus(n, constant_offset(-1)))
+        if is_nonnegative(factor)
+            high = plus(high, far)
+        elseif is_nonnegative(times(-1, factor))
+            low = plus(low, far)
+        else
+            return nothing
+        end
+    end
+    return is_fixed(low) && is_fixed(high) ? (low, high) : nothing
+end
+
+## The proof
+
+function ranges_apart(a::Tuple{Offset, Offset}, b::Tuple{Offset, Offset}, bytes::Int)::Bool
+    last_byte = constant_offset(bytes - 1)
+    return is_below(plus(a[2], last_byte), b[1]) || is_below(plus(b[2], last_byte), a[1])
+end
+
+# The range of `offset` within a column of `size` elements, or `nothing` if it may leave the column.
+function range_in_column(
+        scope::OffsetScope, offset::Offset, size::OffsetSymbol, bytes::Int,
+    )::Union{Nothing, Tuple{Offset, Offset}}
+    within = Offset()
+    for (product, n) in offset
+        if !(size in product)
+            within[product] = n
+        elseif n % bytes != 0
+            return nothing
+        end
+    end
+    split = split_steps(within)
+    split === nothing && return nothing
+    range = offset_range(scope, split...)
+    range === nothing && return nothing
+    is_nonnegative(range[1]) || return nothing
+    is_below(plus(range[2], constant_offset(bytes - 1)), Offset(OffsetSymbol[size] => bytes)) || return nothing
+    return range
+end
+
+# Whether the two offsets are in different rows in all steps.
+function rows_apart(scope::OffsetScope, a::Offset, b::Offset, bytes::Int)::Bool
+    sizes = OffsetSymbol[]
+    for offset in (a, b), product in keys(offset), s in product
+        s[1] == ARRAY_SIZE && !(s in sizes) && push!(sizes, s)
+    end
+    for size in sizes
+        in_a = range_in_column(scope, a, size, bytes)
+        in_a === nothing && continue
+        in_b = range_in_column(scope, b, size, bytes)
+        in_b === nothing && continue
+        ranges_apart(in_a, in_b, bytes) && return true
+    end
+    return false
+end
+
+# `factor` without its sign if each step of the loop moves an access of `bytes` bytes to others.
+function moved_bytes(factor::Offset, bytes::Int)::Union{Nothing, Offset}
+    for moved in (factor, times(-1, factor))
+        is_nonnegative(plus(moved, constant_offset(-bytes))) && return moved
+    end
+    return nothing
+end
+
+# How many steps of each loop before a read its element was written, if `distance` is the
+# offset written less the one read in the same step. `nothing` if that is not unique.
+function steps_since_write(
+        distance::Offset, factors::Vector{Offset}, most::Vector{Union{Nothing, Offset}}, bytes::Int,
+    )::Union{Nothing, Vector{Int}}
+    # A loop that does not move the offsets reaches the same element in every step.
+    for factor in factors
+        (length(factor) == 1 && moved_bytes(factor, bytes) !== nothing) || return nothing
+    end
+    steps = zeros(Int, length(factors))
+    for (product, n) in distance
+        found = false
+        for (i, factor) in enumerate(factors)
+            by, m = only(factor)
+            (by == product && n % m == 0) || continue
+            steps[i] = n ÷ m
+            found = true
+            break
+        end
+        found || return nothing
+    end
+    # The steps of the smaller loops together stay below one step of the next.
+    order = sort_by_size(factors)
+    for k in 2:length(order)
+        small, large = order[k - 1], order[k]
+        (by, n), (over, m) = only(factors[small]), only(factors[large])
+        reach = times(Offset(by => abs(n)), plus(most[small], constant_offset(abs(steps[small]))))
+        is_nonnegative(plus(Offset(over => abs(m)), reach, -1)) || return nothing
+    end
+    return steps
+end
+
+function offset_size(a::Offset)::Tuple{Int, Int}
+    degree = total = 0
+    for (product, n) in a
+        degree = max(degree, length(product))
+        total += abs(n)
+    end
+    return degree, total
+end
+
+function sort_by_size(factors::Vector{Offset})::Vector{Int}
+    sizes = Tuple{Int, Int}[]
+    for factor in factors
+        push!(sizes, offset_size(factor))
+    end
+    return sortperm(sizes)
+end
+
+# Whether `write` never runs before `read` in one step of the loops around both, of which `inner` is
+# the innermost (0 if there is none).
+function runs_first(scope::OffsetScope, read::LLVM.Instruction, write::LLVM.Instruction, inner::Int)::Bool
+    read.parent == write.parent && return comes_before(read, write)
+    inner == 0 && return false
+    header = scope.loops[inner].header
+    seen = Set{LLVM.BasicBlock}()
+    todo = LLVM.BasicBlock[write.parent]
+    while !isempty(todo)
+        for bb in pop!(todo).terminator.successors
+            # The next step starts at the header.
+            (bb == header || bb in seen) && continue
+            bb == read.parent && return false
+            push!(seen, bb)
+            push!(todo, bb)
+        end
+    end
+    return true
+end
+
+"""
+    reads_before_write(scope, read, write, read_at, write_at, bytes)::Bool
+
+Whether no run of `read`, at the offset `read_at` of an array, sees what `write` stored at
+`write_at` in the same array. Both access at most `bytes` bytes. `false` means that it is not
+proved. The caller has checked that both offsets are in the same array
+(`element_place`) and that `read` may follow `write` at all (`may_follow`).
+"""
+function reads_before_write(
+        scope::OffsetScope, read::LLVM.Instruction, write::LLVM.Instruction,
+        read_at::Offset, write_at::Offset, bytes::Int,
+    )::Bool
+    scope.reducible || return false
+    reads, writes = split_steps(read_at), split_steps(write_at)
+    (reads === nothing || writes === nothing) && return false
+    all_read, all_written = offset_range(scope, reads...), offset_range(scope, writes...)
+    all_read !== nothing && all_written !== nothing && ranges_apart(all_read, all_written, bytes) && return true
+    rows_apart(scope, read_at, write_at, bytes) && return true
+
+    # The loops around both. Each moves both offsets by the same amount.
+    common = Int[]
+    factors = Offset[]
+    # `nothing` for a loop whose iterations are not known.
+    most = Union{Nothing, Offset}[]
+    for (i, l) in enumerate(scope.loops)
+        (read.parent in l.blocks && write.parent in l.blocks) || continue
+        factor = get(Offset, writes[1], i)
+        factor == get(Offset, reads[1], i) || return false
+        # The offsets have to move by the same amount in every step.
+        is_fixed(factor) || return false
+        push!(common, i)
+        push!(factors, factor)
+        push!(most, most_iterations(scope, i))
+    end
+    in_read = offset_range(scope, reads..., common)
+    in_written = offset_range(scope, writes..., common)
+    (in_read === nothing || in_written === nothing) && return false
+    # Written less read, in one step of the common loops.
+    low, high = plus(in_written[1], in_read[2], -1), plus(in_written[2], in_read[1], -1)
+    reads_first = runs_first(scope, read, write, isempty(common) ? 0 : last(common))
+    counted = !any(isnothing, most)
+    if low == high && !isempty(common) && counted
+        steps = steps_since_write(low, factors, most, bytes)
+        if steps !== nothing
+            for n in steps
+                n == 0 || return n < 0
+            end
+            return reads_first
+        end
+    end
+    last_byte = constant_offset(bytes - 1)
+    same = isempty(low) && isempty(high)
+    apart = is_below(last_byte, low) || is_below(high, times(-1, last_byte))
+    (apart || reads_first) || return false
+    isempty(common) && return true
+    for factor in factors
+        isempty(factor) && return false
+    end
+    if all(is_nonnegative, factors)
+        # What an earlier step wrote is behind everything that this one reads.
+        behind = true
+        reach = Offset()
+        for k in length(common):-1:1
+            behind &= is_below(plus(high, last_byte), plus(factors[k], reach, -1))
+            n = most[k]
+            if n === nothing
+                behind &= k == 1
+                break
+            end
+            reach = plus(reach, times(factors[k], plus(n, constant_offset(-1))))
+        end
+        behind && return true
+        # Further apart than all steps together can bridge.
+        bridged = plus(reach, last_byte)
+        counted && (is_below(bridged, low) || is_below(high, times(-1, bridged))) && return true
+    end
+    # The same element in no other step, whatever the order of the loops.
+    same || return false
+    moved = Offset[]
+    for factor in factors
+        by = moved_bytes(factor, bytes)
+        by === nothing && return false
+        push!(moved, by)
+    end
+    order = sort_by_size(moved)
+    for k in 2:length(order)
+        small, large = order[k - 1], order[k]
+        n = most[small]
+        n === nothing && return false
+        is_nonnegative(plus(moved[large], times(n, moved[small]), -1)) || return false
+    end
+    return true
+end
+
+## What a function does with an array under each of two names
+
+# No read through the `Const` name may follow a store through the other. All that may are proved
+# to read each element first, if both names have the same data and sizes, or if they are one array
+# object. Or some may see what was stored.
+const NO_LATE_READ = 0x00
+const READS_FIRST = 0x01
+const READS_FIRST_IN_ONE = 0x02
+const LATE_READ = 0x03
+
+struct LateReads
+    kind::UInt8
+    read::Union{Nothing, LLVM.Instruction}
+    write::Union{Nothing, LLVM.Instruction}
+end
+const NO_LATE_READS = LateReads(NO_LATE_READ, nothing, nothing)
+
+# The parameters of a function that point into an array, with where each points, and those that
+# point to memory holding such pointers (`callee_storage_use`). `sure` and `sure_held` are those of
+# them that are the array object itself on every path (`is_the_array`), `either` and `either_held`
+# those that may also be an array that shares nothing with it (`array_or_other`).
+struct ArrayRoots
+    direct::Vector{Tuple{Int, StoragePath}}
+    held::Vector{Tuple{Int, Int, StoragePath}}
+    sure::Vector{Int}
+    sure_held::Vector{Tuple{Int, Int}}
+    either::Vector{Int}
+    either_held::Vector{Tuple{Int, Int}}
+end
+ArrayRoots() =
+    ArrayRoots(Tuple{Int, StoragePath}[], Tuple{Int, Int, StoragePath}[], Int[], Tuple{Int, Int}[], Int[], Tuple{Int, Int}[])
+function ArrayRoots(position::Int)
+    roots = ArrayRoots()
+    push!(roots.direct, (position, object_path()))
+    push!(roots.sure, position)
+    return roots
+end
+
+# The parameters of a function that are sizes of the array, and those that point to memory holding
+# sizes, with the byte there and the byte at which the array object has the size.
+struct SizeRoots
+    direct::Vector{Tuple{Int, Int}}
+    held::Vector{Tuple{Int, Int, Int}}
+end
+SizeRoots() = SizeRoots(Tuple{Int, Int}[], Tuple{Int, Int, Int}[])
+
+# Whether only one store writes to the word at byte `at`, and nothing clears it: a size may be zero.
+function stored_once(dl::LLVM.DataLayout, stores::SlotStores, at::Int)::Bool
+    for bytes in stores.cleared
+        isempty(intersect(bytes, at:(at + sizeof(Int) - 1))) || return false
+    end
+    n = 0
+    for (off, val) in stores.values
+        n += off < at + sizeof(Int) && at < off + Int(LLVM.abi_size(dl, val.value_type))
+    end
+    return n == 1
+end
+
+# How the parameters of the callee of `call` give it sizes of the array.
+function callee_sizes(call::LLVM.CallInst, scope::OffsetScope)::SizeRoots
+    called = call.called_operand::LLVM.Function
+    dl = called.parent.datalayout
+    roots = SizeRoots()
+    for (i, op) in enumerate(call.arguments)
+        i <= length(called.parameters) || continue
+        if !isa(op.value_type, LLVM.PointerType)
+            at = size_byte(scope, op)
+            at === nothing || push!(roots.direct, (i, at))
+            continue
+        end
+        is_readonly_parameter(call, called, i) || continue
+        base, from = constant_field_pointer(op)
+        is_stack_slot(base) || continue
+        stores = slot_stores(base)
+        stores === nothing && continue
+        for (off, val) in stores.values
+            at = size_byte(scope, val)
+            (at !== nothing && stored_once(dl, stores, off)) && push!(roots.held, (i, off - from, at))
+        end
+    end
+    return roots
+end
+Base.isempty(roots::ArrayRoots)::Bool = isempty(roots.direct) && isempty(roots.held)
+
+"""
+    ArrayWalk(sizes_fixed, catches, one = LLVM.Value[])
+
+State of a search for late reads (`late_reads`). `sizes_fixed` says that nothing resizes the
+array and `catches` that code may go on after an exception. `one` are the arguments of the differentiated function taken to be one array object. `active` are the functions being searched further up, and `known` tells which callees
+read, or with `true` write, elements that they reach through some parameters, and when.
+"""
+struct ArrayWalk
+    summaries::StorageSummaries
+    sizes_fixed::Bool
+    catches::Bool
+    one::Vector{LLVM.Value}
+    active::Set{LLVM.Function}
+    known::Dict{Tuple{LLVM.Function, Vector{Tuple{Int, StoragePath}}, Vector{Tuple{Int, Int, StoragePath}}, Bool}, UInt8}
+end
+ArrayWalk(sizes_fixed::Bool, catches::Bool, one::Vector{LLVM.Value} = LLVM.Value[]) =
+    ArrayWalk(StorageSummaries(true), sizes_fixed, catches, one, Set{LLVM.Function}(), fieldtype(ArrayWalk, :known)())
+
+function NamedArray(fn::LLVM.Function, roots::ArrayRoots, summaries::StorageSummaries)
+    direct = Tuple{LLVM.Value, StoragePath}[]
+    for (i, path) in roots.direct
+        push!(direct, (fn.parameters[i], path))
+    end
+    held = Tuple{LLVM.Value, Int, StoragePath}[]
+    for (i, at, path) in roots.held
+        push!(held, (fn.parameters[i], at, path))
+    end
+    paths = Dict{LLVM.Value, StoragePath}()
+    slots = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
+    use = storage_use(direct, held, fn, nothing, summaries, paths, false, slots)
+    return NamedArray(use, paths, slots)
+end
+
+# Whether `ptr` may lead to the numbers of the array, not only to those of a copy.
+function reaches_numbers(name::NamedArray, @nospecialize(ptr::LLVM.Value))::Bool
+    path = get(name.paths, ptr, nothing)
+    return path !== nothing && !numbers_in_copy(path)
+end
+
+# The same for the elements only: a number at `ptr` is not a size of the array.
+function reaches_elements(name::NamedArray, @nospecialize(ptr::LLVM.Value))::Bool
+    path = get(name.paths, ptr, nothing)
+    return path !== nothing && in_elements(path) && !numbers_in_copy(path)
+end
+
+function has_body(call::LLVM.CallInst)::Bool
+    called = call.called_operand
+    return isa(called, LLVM.Function) && !isempty(called.blocks)
+end
+
+# Calls that compute a number from the address of an array object.
+const OBJECT_ID_CALLS = ("jl_object_id", "jl_object_id_")
+
+# Calls that only give another pointer to the array, which the walk follows.
+const ARRAY_POINTER_CALLS = ("julia.gc_loaded", "julia.pointer_from_objref", ARRAY_RESHAPES...)
+
+# How the parameters of the callee of `call` reach the array. Without `scope`, none is sure.
+function callee_roots(
+        call::LLVM.CallInst, name::NamedArray, scope::Union{Nothing, OffsetScope} = nothing,
+    )::ArrayRoots
+    called = call.called_operand::LLVM.Function
+    roots = ArrayRoots()
+    for (i, op) in enumerate(call.arguments)
+        i <= length(called.parameters) || continue
+        path = get(name.paths, op, nothing)
+        path === nothing || numbers_in_copy(path) || push!(roots.direct, (i, path))
+        base, off = constant_field_pointer(op)
+        haskey(name.paths, base) && continue
+        inside = get(name.slots, base, nothing)
+        inside === nothing && continue
+        for (at, held_path) in inside
+            numbers_in_copy(held_path) && continue
+            (at == ANY_OFFSET || at >= off) && push!(roots.held, (i, offset_from(at, off), held_path))
+        end
+    end
+    scope === nothing && return roots
+    for (i, _) in roots.direct
+        if is_the_array(scope, call.arguments[i])
+            push!(roots.sure, i)
+        elseif array_or_other(scope, call.arguments[i])
+            push!(roots.either, i)
+        end
+    end
+    for (i, at, _) in roots.held
+        at == ANY_OFFSET && continue
+        if holds_the_array(scope, call.arguments[i], at)
+            push!(roots.sure_held, (i, at))
+        elseif holds_array_or_other(scope, call.arguments[i], at)
+            push!(roots.either_held, (i, at))
+        end
+    end
+    return roots
+end
+
+# A load or store of elements at `ptr`, or a call that reads or writes some (`nothing`). With
+# `later`, it may happen at any time after `inst`.
+struct ArrayAccess
+    inst::LLVM.Instruction
+    ptr::Union{Nothing, LLVM.Value}
+    bytes::Int
+    later::Bool
+end
+ArrayAccess(inst::LLVM.Instruction, later::Bool = false) = ArrayAccess(inst, nothing, 0, later)
+
+# Whether only comparisons and conversions to integers use the number `val`, or what is
+# computed from it. They have no derivative.
+function only_compared(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value} = Set{LLVM.Value}())::Bool
+    val in seen && return true
+    push!(seen, val)
+    for u in val.uses
+        user = u.user
+        (isa(user, LLVM.FCmpInst) || isa(user, LLVM.FPToSIInst) || isa(user, LLVM.FPToUIInst)) && continue
+        (isa(user, FloatStep) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)) || return false
+        only_compared(user, seen) || return false
+    end
+    return true
+end
+
+# When a call reads or writes elements of an array: never, while it runs, or also at any later time.
+const NOT_ACCESSED = 0x00
+const DURING_CALL = 0x01
+const ANY_LATER_TIME = 0x02
+# While the callee is searched: a recursive call does what the rest of the callee does.
+const IN_SEARCH = 0x03
+
+# Whether only numbers are read from the object at `ptr`, as from the box of the number that a
+# call through run-time dispatch returns, or its type.
+function only_numbers_read(@nospecialize(ptr::LLVM.Value), depth::Int = 0)::Bool
+    for u in ptr.uses
+        user = u.user
+        if isa(user, LLVM.LoadInst)
+            holds_pointer(user.value_type) && return false
+        elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+            (depth < 6 && only_numbers_read(user, depth + 1)) || return false
+        elseif isa(user, LLVM.CallInst)
+            is_storage_neutral_call(called_function_name(user)) || return false
+        elseif !isa(user, LLVM.ICmpInst)
+            return false
+        end
+    end
+    return true
+end
+
+# Whether `call`, which gets the array and has no body, may return the array or something that
+# holds it, and the walk does not follow that.
+function may_return_array(call::LLVM.CallInst, name::NamedArray)::Bool
+    holds_pointer(call.value_type) || return false
+    (haskey(name.paths, call) || haskey(name.slots, call)) && return false
+    return !only_numbers_read(call)
+end
+
+# Whether `path` leads to elements of an array of numbers. The array object holds sizes and, from
+# Julia 1.11 on, a reference to a memory object, which has its length and the address of its data.
+function in_elements(path::StoragePath)::Bool
+    path.deep && return true
+    isempty(path.fields) && return false
+    return VERSION < v"1.11-" || path.fields != [sizeof(Int)]
+end
+
+# Whether what `copy` takes from the array object itself includes how to reach the elements.
+function copies_reference(copy::LLVM.CallInst, name::NamedArray)::Bool
+    path = get(name.paths, copy.arguments[2], nothing)
+    (path === nothing || numbers_in_copy(path) || in_elements(path)) && return false
+    isempty(path.fields) && 0 <= path.offset && path.offset >= FIRST_SIZE_BYTE && return false
+    into, _ = constant_field_pointer(copy.arguments[1])
+    return !haskey(name.slots, into)
+end
+
+# When `call` reads elements of the array through `name`, or with `writes` stores some that may
+# carry a derivative.
+function call_accesses(call::LLVM.CallInst, name::NamedArray, writes::Bool, walk::ArrayWalk)::UInt8
+    nm = called_function_name(call)
+    (is_storage_neutral_call(nm) || startswith(nm, "llvm.memset.") || nm in ARRAY_POINTER_CALLS) && return NOT_ACCESSED
+    (is_zero_fill(nm) || public_runtime_name(nm) in OBJECT_ID_CALLS) && return NOT_ACCESSED
+    if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
+        copies_reference(call, name) && return ANY_LATER_TIME
+        path = get(name.paths, call.arguments[writes ? 1 : 2], nothing)
+        return path !== nothing && in_elements(path) && !numbers_in_copy(path) ? DURING_CALL : NOT_ACCESSED
+    end
+    called = call.called_operand
+    if isa(called, LLVM.Function) && !isempty(called.blocks)
+        roots = callee_roots(call, name)
+        isempty(roots) && return NOT_ACCESSED
+        key = (called, roots.direct, roots.held, writes)
+        known = get(walk.known, key, nothing)
+        known === nothing || return known == IN_SEARCH ? DURING_CALL : known
+        walk.known[key] = IN_SEARCH
+        inside = array_accesses(called, NamedArray(called, roots, walk.summaries), writes, nothing, walk)
+        when = isempty(inside) ? NOT_ACCESSED : any(is_later, inside) ? ANY_LATER_TIME : DURING_CALL
+        # What was found for functions that call this one again relied on less.
+        when == ANY_LATER_TIME && filter!(stays_known, walk.known)
+        return walk.known[key] = when
+    end
+    given = reached = false
+    for (i, op) in enumerate(call.arguments)
+        reaches_array(name, op) || continue
+        reached = true
+        writes && isa(called, LLVM.Function) && i <= length(called.parameters) &&
+            is_readonly_parameter(call, called, i) && continue
+        given = true
+    end
+    reached && may_return_array(call, name) && return ANY_LATER_TIME
+    return given && !(writes && is_nonwriting_runtime_call(call)) ? DURING_CALL : NOT_ACCESSED
+end
+
+is_later(access::ArrayAccess)::Bool = access.later
+stays_known(entry::Pair)::Bool = last(entry) == IN_SEARCH || last(entry) == ANY_LATER_TIME
+
+# Whether `op` is a pointer to the array or its elements, or to memory that holds one.
+function reaches_array(name::NamedArray, @nospecialize(op::LLVM.Value))::Bool
+    reaches_numbers(name, op) && return true
+    base, _ = constant_field_pointer(op)
+    for (_, path) in get(name.slots, base, ())
+        numbers_in_copy(path) || return true
+    end
+    return false
+end
+
+function array_accesses(
+        fn::LLVM.Function, name::NamedArray, writes::Bool, gutils::Union{Nothing, GradientUtils},
+        walk::ArrayWalk,
+    )::Vector{ArrayAccess}
+    found = ArrayAccess[]
+    # What runs before an error loses nothing, unless the error is caught.
+    dead = walk.catches ? Set{LLVM.BasicBlock}() : guaranteed_unreachable(fn)
+    dl = fn.parent.datalayout
+    for bb in fn.blocks
+        bb in dead && continue
+        for inst in bb.instructions
+            if isa(inst, LLVM.LoadInst)
+                (!writes && reaches_elements(name, inst.operands[1])) || continue
+                only_compared(inst) && continue
+                push!(found, ArrayAccess(inst, inst.operands[1], Int(LLVM.abi_size(dl, inst.value_type)), false))
+            elseif isa(inst, LLVM.StoreInst)
+                val, ptr = inst.operands[1], inst.operands[2]
+                (writes && reaches_elements(name, ptr)) || continue
+                # A constant leaves nothing to lose.
+                may_be_active(gutils, val) || continue
+                push!(found, ArrayAccess(inst, ptr, Int(LLVM.abi_size(dl, val.value_type)), false))
+            elseif isa(inst, LLVM.CallInst)
+                when = call_accesses(inst, name, writes, walk)
+                when == NOT_ACCESSED || push!(found, ArrayAccess(inst, when == ANY_LATER_TIME))
+            elseif isa(inst, LLVM.PtrToIntInst) && reaches_numbers(name, inst.operands[1])
+                address_uses!(found, inst, Set{LLVM.Value}()) || push!(found, ArrayAccess(inst, true))
+            end
+        end
+    end
+    for (_, inst) in name.use.lost
+        # Every address and every call was looked at above.
+        (isa(inst, LLVM.PtrToIntInst) || inst.parent in dead) && continue
+        public_runtime_name(called_function_name(inst)) in OBJECT_ID_CALLS && continue
+        (isa(inst, LLVM.CallInst) && has_body(inst)) && continue
+        push!(found, ArrayAccess(inst, true))
+    end
+    return found
+end
+
+# Add the calls that get the address `val`, an integer: routines such as those of BLAS, which use
+# it during the call. An address that is only compared, as in a check whether two arrays
+# overlap, gives no access. `false` if the address may be used otherwise.
+function address_uses!(found::Vector{ArrayAccess}, val::LLVM.Instruction, seen::Set{LLVM.Value})::Bool
+    val in seen && return true
+    push!(seen, val)
+    for u in val.uses
+        user = u.user
+        isa(user, LLVM.ICmpInst) && continue
+        if isa(user, LLVM.CallInst)
+            called = user.called_operand
+            (isa(called, LLVM.Function) && isempty(called.blocks)) || return false
+            # An array that wraps the memory.
+            holds_pointer(user.value_type) && return false
+            push!(found, ArrayAccess(user))
+        elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
+                isa(user, LLVM.Instruction) && user.opcode in (LLVM.Opcode.Add, LLVM.Opcode.Sub, LLVM.Opcode.And, LLVM.Opcode.LShr)
+            address_uses!(found, user, seen) || return false
+        else
+            return false
+        end
+    end
+    return true
+end
+
+# The values in `fn` that are the array object itself, under either name.
+function array_objects(names::NamedArray...)::Vector{LLVM.Value}
+    objects = LLVM.Value[]
+    for name in names, (val, path) in name.paths
+        (path.deep || !isempty(path.fields) || path.offset != 0) && continue
+        # In a phi of the array and a copy, `copy` is that of the latter.
+        (numbers_in_copy(path) || path.own < 0) && continue
+        object = strip_casts(val)
+        (haskey(name.paths, object) && !(object in objects)) && push!(objects, object)
+    end
+    return objects
+end
+
+is_run(run::Set{LLVM.BasicBlock}, access::ArrayAccess)::Bool = access.inst.parent in run
+
+# What the condition `v` is if all arguments in `scope.sure` are one array object; `nothing` if that
+# does not tell.
+function known_condition(scope::OffsetScope, @nospecialize(v::LLVM.Value), depth::Int = 0)::Union{Nothing, Bool}
+    v.value_type == LLVM.Int1Type() || return nothing
+    isa(v, LLVM.ConstantInt) && return convert(Int, v) != 0
+    (isa(v, LLVM.Instruction) && depth < 8) || return nothing
+    if isa(v, LLVM.ICmpInst)
+        v.predicate in (LLVM.API.LLVMIntEQ, LLVM.API.LLVMIntNE) || return nothing
+        a, b = v.operands[1], v.operands[2]
+        same = if isa(a.value_type, LLVM.PointerType)
+            is_the_array(scope, a) && is_the_array(scope, b)
+        else
+            a.value_type == LLVM.Int64Type() && value_offset(scope, a) == value_offset(scope, b)
+        end
+        return same ? v.predicate == LLVM.API.LLVMIntEQ : nothing
+    end
+    op = v.opcode
+    op == LLVM.Opcode.Freeze && return known_condition(scope, v.operands[1], depth + 1)
+    if op == LLVM.Opcode.And || op == LLVM.Opcode.Or
+        # The value that decides the result alone.
+        decides = op == LLVM.Opcode.Or
+        a = known_condition(scope, v.operands[1], depth + 1)
+        b = known_condition(scope, v.operands[2], depth + 1)
+        (a === decides || b === decides) && return decides
+        return a === nothing || b === nothing ? nothing : !decides
+    elseif op == LLVM.Opcode.Select
+        cond = known_condition(scope, v.operands[1], depth + 1)
+        return cond === nothing ? nothing : known_condition(scope, v.operands[cond ? 2 : 3], depth + 1)
+    end
+    return nothing
+end
+
+# The blocks of `fn` that may run if the arguments `walk.one` are one array object. Broadcasting
+# copies an array that shares memory with the destination unless it is the destination.
+function blocks_for_one_array(fn::LLVM.Function, walk::ArrayWalk)::Set{LLVM.BasicBlock}
+    # Other names may stand for another array on some paths, which has sizes of its own.
+    scope = OffsetScope(fn, walk.one, walk.sizes_fixed)
+    for array in walk.one
+        push!(scope.sure, array)
+    end
+    run = Set{LLVM.BasicBlock}((fn.entry,))
+    todo = LLVM.BasicBlock[fn.entry]
+    while !isempty(todo)
+        term = pop!(todo).terminator
+        next = collect(LLVM.BasicBlock, term.successors)
+        if isa(term, LLVM.BrInst) && length(next) == 2 && scope.reducible
+            cond = known_condition(scope, term.condition)
+            cond === nothing || (next = next[cond ? (1:1) : (2:2)])
+        end
+        for bb in next
+            bb in run && continue
+            push!(run, bb)
+            push!(todo, bb)
+        end
+    end
+    return run
+end
+
+"""
+    late_reads(fn, i, j, gutils, sizes_fixed)::LateReads
+
+The same for what `fn` reads through its argument `i` and stores through its argument `j`, two
+arrays. What is not proved for arrays with the same data and sizes may be for one array object.
+"""
+function late_reads(
+        fn::LLVM.Function, i::Int, j::Int, gutils::Union{Nothing, GradientUtils}, sizes_fixed::Bool,
+    )::LateReads
+    catches = may_catch_errors(fn)
+    found = late_reads(fn, ArrayRoots(i), ArrayRoots(j), gutils, ArrayWalk(sizes_fixed, catches))
+    found.kind == LATE_READ || return found
+    one = LLVM.Value[fn.parameters[i], fn.parameters[j]]
+    in_one = late_reads(fn, ArrayRoots(i), ArrayRoots(j), gutils, ArrayWalk(sizes_fixed, catches, one))
+    in_one.kind == LATE_READ && return in_one
+    return LateReads(READS_FIRST_IN_ONE, found.read, found.write)
+end
+
+"""
+    late_reads(fn, reader, writer, gutils, walk)::LateReads
+
+Whether `fn` may read elements of an array through the parameters `reader` after it stored
+something with a derivative there through the parameters `writer`, if both are names of one
+array. `gutils` tells which stored values carry a derivative; without it, all but those
+computed from constants may.
+"""
+function late_reads(
+        fn::LLVM.Function, reader::ArrayRoots, writer::ArrayRoots, gutils::Union{Nothing, GradientUtils},
+        walk::ArrayWalk, sizes::SizeRoots = SizeRoots(),
+    )::LateReads
+    in_reader = NamedArray(fn, reader, walk.summaries)
+    reads = array_accesses(fn, in_reader, false, gutils, walk)
+    if !isempty(walk.one) && any(in(walk.one), fn.parameters)
+        run = blocks_for_one_array(fn, walk)
+        filter!(Base.Fix1(is_run, run), reads)
+    end
+    isempty(reads) && return NO_LATE_READS
+    in_writer = NamedArray(fn, writer, walk.summaries)
+    writes = array_accesses(fn, in_writer, true, gutils, walk)
+    isempty(writes) && return NO_LATE_READS
+    # A recursive call may do anything the function does, in any order.
+    fn in walk.active && return LateReads(LATE_READ, first(reads).inst, first(writes).inst)
+    push!(walk.active, fn)
+    scope = OffsetScope(fn, array_objects(in_reader, in_writer), walk.sizes_fixed)
+    push!(scope.names, in_reader, in_writer)
+    for roots in (reader, writer)
+        for i in roots.either
+            push!(scope.either, fn.parameters[i])
+        end
+        for (i, at) in roots.either_held
+            push!(scope.either_held, (fn.parameters[i], at))
+        end
+        for i in roots.sure
+            push!(scope.sure, fn.parameters[i])
+        end
+        for (i, at) in roots.sure_held
+            push!(scope.sure_held, (fn.parameters[i], at))
+        end
+    end
+    for (i, at) in sizes.direct
+        scope.sizes[fn.parameters[i]] = at
+    end
+    for (i, off, at) in sizes.held
+        scope.sizes_held[(fn.parameters[i], off)] = at
+    end
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    found = NO_LATE_READS
+    for w in writes, r in reads
+        kind = LATE_READ
+        empty!(scope.blocks)
+        push!(scope.blocks, r.inst.parent, w.inst.parent)
+        if r.later || w.later || walk.catches
+        elseif r.inst == w.inst
+            call = r.inst::LLVM.CallInst
+            kind = call_late_reads(call, in_reader, in_writer, walk, scope)
+        elseif !may_follow(r.inst, w.inst, after)
+            continue
+        elseif !walk.sizes_fixed
+            # Taking the first element off an array moves the others.
+        elseif r.ptr !== nothing && w.ptr !== nothing
+            read_at = element_offsets(scope, r.ptr, in_reader)
+            write_at = element_offsets(scope, w.ptr, in_writer)
+            if read_at !== nothing && write_at !== nothing
+                kind = READS_FIRST
+                for a in read_at, b in write_at
+                    taken = append!(take_as_array!(scope, a.array), take_as_array!(scope, b.array))
+                    reads_before_write(scope, r.inst, w.inst, a.at, b.at, max(r.bytes, w.bytes)) || (kind = LATE_READ)
+                    forget_array!(scope, taken)
+                end
+            end
+        end
+        kind > found.kind && (found = LateReads(kind, r.inst, w.inst))
+        kind == LATE_READ && break
+    end
+    delete!(walk.active, fn)
+    return found
+end
+
+# The same for one call that both reads and writes the array.
+function call_late_reads(
+        call::LLVM.CallInst, reader::NamedArray, writer::NamedArray, walk::ArrayWalk, scope::OffsetScope,
+    )::UInt8
+    # The next step of a loop reads what this one wrote.
+    in_loop(call) && return LATE_READ
+    nm = called_function_name(call)
+    # Copies the array to itself.
+    (startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")) && return NO_LATE_READ
+    called = call.called_operand
+    (isa(called, LLVM.Function) && !isempty(called.blocks)) || return LATE_READ
+    return late_reads(
+        called, callee_roots(call, reader, scope), callee_roots(call, writer, scope), nothing, walk, callee_sizes(call, scope),
+    ).kind
+end
+
+## The check in the derivative
+
+# The type of parameter `i` if it is an array of numbers.
+function number_array_type(fn::LLVM.Function, i::Int)::Union{Nothing, Type}
+    for attr in collect(fn.parameter_attributes[i])
+        (isa(attr, LLVM.StringAttribute) && attr.kind == "enzymejl_parmtype") || continue
+        T = Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, attr.value)))
+        (isa(T, DataType) && T <: Array && isbitstype(eltype(T)) && sizeof(eltype(T)) != 0) || return nothing
+        return T
+    end
+    return nothing
+end
+
+"""
+    mark_overwritten_reads!(mod, primalf, args_activity)
+
+Ask for a check of each pair of a `Const` and a `Duplicated` array argument of `primalf` of
+which it may read elements through the first after it stored something with a derivative there
+through the second (`late_reads`). If both are the same array, the derivative of what was
+stored is lost. Only the values of the arguments tell whether they are.
+
+A call of `OVERWRITTEN_READ_CHECK` at the start of `primalf` gives its handler
+(`check_overwritten_reads!`) the activity analysis. So does the derivative that `autodiff` runs for
+arguments that share no memory: it compares only what that derivative relies on being apart
+(`disjoint_derivative_applies`), often nothing.
+"""
+function mark_overwritten_reads!(
+        mod::LLVM.Module, primalf::LLVM.Function, args_activity::Vector{API.CDIFFE_TYPE},
+    )::Nothing
+    pairs = Tuple{Int, Int}[]
+    for (i, constant) in enumerate(args_activity), (j, shadowed) in enumerate(args_activity)
+        constant == API.DFT_CONSTANT || continue
+        (shadowed == API.DFT_DUP_ARG || shadowed == API.DFT_DUP_NONEED) || continue
+        (number_array_type(primalf, i) === nothing || number_array_type(primalf, j) === nothing) && continue
+        found = late_reads(primalf, i, j, nothing, false)
+        found.kind == NO_LATE_READ || push!(pairs, (i, j))
+    end
+    isempty(pairs) && return nothing
+    check, fty = get_function!(
+        mod, OVERWRITTEN_READ_CHECK, LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[]; vararg = true),
+        LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), only_inaccessible_memory()],
+    )
+    builder = IRBuilder()
+    for inst in primalf.entry.instructions
+        isa(inst, LLVM.AllocaInst) && continue
+        position!(builder, LLVM.before(inst))
+        break
+    end
+    for (i, j) in pairs
+        call!(builder, fty, check, LLVM.Value[primalf.parameters[i], primalf.parameters[j]])
+    end
+    LLVM.dispose(builder)
+    return nothing
+end
+
+# Where an array object keeps the size of dimension `d`.
+array_size_byte(d::Int, dims::Int)::Int =
+    VERSION < v"1.11-" ? (dims == 1 ? 8 : 24 + 8 * (d - 1)) : 16 + 8 * (d - 1)
+
+# The number at byte `at` of an array object: a size, or at 0 the address of its data. Julia does
+# not allow a pointer to the data to be converted.
+function load_array_word!(B::LLVM.IRBuilder, @nospecialize(array::LLVM.Value), at::Int)::LLVM.Value
+    i64 = LLVM.Int64Type()
+    words = struct_ptr!(B, array, i64)
+    at == 0 || (words = inbounds_gep!(B, i64, words, LLVM.Value[LLVM.ConstantInt(i64, at ÷ 8)]))
+    return LLVM.load!(B, i64, words)
+end
+
+# Whether the elements of the arrays `a` and `b` overlap in a way that `kind` (`LateReads`) does not
+# allow: with the same data and sizes, or as one array object, they may.
+function arrays_overlap!(
+        B::LLVM.IRBuilder, @nospecialize(a::LLVM.Value), @nospecialize(A::Type),
+        @nospecialize(b::LLVM.Value), @nospecialize(T::Type), kind::UInt8,
+    )::LLVM.Value
+    i64 = LLVM.Int64Type()
+    start_a = load_array_word!(B, a, 0)
+    start_b = load_array_word!(B, b, 0)
+    same = LLVM.icmp!(B, LLVM.API.LLVMIntEQ, start_a, start_b)
+    ends = LLVM.Value[]
+    sizes = Vector{LLVM.Value}[]
+    for (array, start, S) in ((a, start_a, A), (b, start_b, T))
+        bytes = LLVM.ConstantInt(i64, Base.elsize(S))
+        size = LLVM.Value[]
+        for d in 1:ndims(S)
+            push!(size, load_array_word!(B, array, array_size_byte(d, ndims(S))))
+            bytes = LLVM.mul!(B, bytes, last(size))
+        end
+        push!(ends, LLVM.add!(B, start, bytes))
+        push!(sizes, size)
+    end
+    overlap = LLVM.and!(
+        B, LLVM.icmp!(B, LLVM.API.LLVMIntULT, start_a, ends[2]), LLVM.icmp!(B, LLVM.API.LLVMIntULT, start_b, ends[1]),
+    )
+    (kind == LATE_READ || A !== T) && return overlap
+    kind == READS_FIRST_IN_ONE && return LLVM.and!(B, overlap, LLVM.icmp!(B, LLVM.API.LLVMIntNE, a, b))
+    for (m, n) in zip(sizes[1], sizes[2])
+        same = LLVM.and!(B, same, LLVM.icmp!(B, LLVM.API.LLVMIntEQ, m, n))
+    end
+    return LLVM.and!(B, overlap, LLVM.not!(B, same))
+end
+
+const OVERWRITTEN_READ_HEADLINE = "The derivative of values stored in an array would be lost."
+
+function overwritten_read_message(found::LateReads)::String
+    io = IOBuffer()
+    println(io, OVERWRITTEN_READ_HEADLINE)
+    println(io)
+    println(
+        io, "Two arguments share memory, one given as `Const` and one as `Duplicated`. ",
+        "The function stores values that depend on a differentiated input through the second ",
+        "and may read them through the first, which has no derivative.",
+    )
+    println(io)
+    println(
+        io, "Pass the array as `Duplicated` with the same shadow in both places, ",
+        "or pass a copy as the `Const` argument.",
+    )
+    println(io)
+    println(io, " The store: " * string(found.write))
+    println(io, " The read:  " * string(found.read))
+    return String(take!(io))
+end
+
+# Raise in the derivative if the arguments of `orig`, a call of `OVERWRITTEN_READ_CHECK`, share
+# memory in a way that loses a derivative.
+function check_overwritten_reads!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst)::Nothing
+    constant, shadowed = orig.arguments[1], orig.arguments[2]
+    (is_constant_value(gutils, constant) && !is_constant_value(gutils, shadowed)) || return nothing
+    fn = orig.parent.parent
+    i = findfirst(==(constant), collect(LLVM.Value, fn.parameters))::Int
+    j = findfirst(==(shadowed), collect(LLVM.Value, fn.parameters))::Int
+    A, T = number_array_type(fn, i), number_array_type(fn, j)
+    (A === nothing || T === nothing) && return nothing
+    # Only a vector can change its size.
+    sizes_fixed = (ndims(A) > 1 && ndims(T) > 1) || !may_resize_arrays(fn)
+    found = late_reads(fn, i, j, gutils, sizes_fixed)
+    found.kind == NO_LATE_READ && return nothing
+    overlap = arrays_overlap!(
+        B, new_from_original(gutils, constant), A, new_from_original(gutils, shadowed), T, found.kind,
+    )
+    message = overwritten_read_message(found)
+    mi, world = mixed_activity_method(orig)
+    if mi === nothing
+        emit_error(B, nothing, message, EnzymeRuntimeActivityError{Cstring, Nothing, Nothing}, overlap)
+    else
+        emit_error(B, nothing, (message, mi, world), EnzymeRuntimeActivityError{Cstring, Core.MethodInstance, UInt}, overlap)
+    end
+    return nothing
+end

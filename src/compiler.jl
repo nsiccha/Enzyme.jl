@@ -3910,6 +3910,7 @@ include("compiler/record_merges.jl")
 include("compiler/retained_shadows.jl")
 include("compiler/unwritten_references.jl")
 include("compiler/const_storage.jl")
+include("compiler/overwritten_reads.jl")
 include("compiler/slot_field_types.jl")
 include("compiler/forward_slot_fields.jl")
 include("compiler/memory_lengths.jl")
@@ -4120,6 +4121,7 @@ function enzyme!(
         enzyme_ctx.const_read_plan = plan_const_args(primalf, TT, boxedArgs, enzyme_ctx)
     end
     runtimeActivity || mark_constant_storage!(mod, primalf, args_activity)
+    mark_overwritten_reads!(mod, primalf, args_activity)
 
     # The return of createprimal and gradient has this ABI
     #  It returns a struct containing the following values

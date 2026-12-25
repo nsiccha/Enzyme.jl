@@ -547,6 +547,15 @@ in_same_field(path::StoragePath)::StoragePath =
 # Record that `inst` gives a pointer to `path` to code the walk does not follow.
 function record_lost!(use::StorageUse, path::StoragePath, inst::LLVM.Instruction)::Nothing
     record_access!(use.reads, path, inst)
+    # One instruction is kept for each place. A conversion to an address may be harmless
+    # (`address_uses!`), so any other comes before it.
+    if !isa(inst, LLVM.PtrToIntInst)
+        for (i, (known, other)) in enumerate(use.lost.found)
+            (isa(other, LLVM.PtrToIntInst) && same_path(known, path)) || continue
+            use.lost.found[i] = (path, inst)
+            return nothing
+        end
+    end
     record_access!(use.lost, path, inst)
     return nothing
 end
@@ -568,12 +577,16 @@ end
 # A call of this function asks for a check of a `Const` argument (`mark_constant_storage!`).
 const CONSTANT_STORAGE_CHECK = "julia.enzyme.constant_storage_check"
 
+# A call of this function asks for a check of a `Const` and a `Duplicated` argument that may be
+# one array (`mark_overwritten_reads!`).
+const OVERWRITTEN_READ_CHECK = "julia.enzyme.overwritten_read_check"
+
 # Calls that take a pointer without reading or writing what it points to.
 const STORAGE_NEUTRAL_CALLS = (
     "julia.write_barrier", "julia.write_barrier_binding", "julia.typeof",
     "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
     "julia.gc_preserve_begin", "julia.gc_preserve_end",
-    CONSTANT_STORAGE_CHECK,
+    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK,
 )
 
 # Whether a call of the function named `nm` neither reads nor writes the memory its
@@ -660,7 +673,11 @@ function may_be_active(gutils::GradientUtils, @nospecialize(val::LLVM.Value), su
     end
     return true
 end
-may_be_active(::Nothing, @nospecialize(val::LLVM.Value), ::StorageSummaries)::Bool =
+may_be_active(::Nothing, @nospecialize(val::LLVM.Value), ::StorageSummaries)::Bool = may_be_active(nothing, val)
+
+# The same without a walk: only what libEnzyme says, or what the number is computed from.
+may_be_active(gutils::GradientUtils, @nospecialize(val::LLVM.Value))::Bool = !is_constant_value(gutils, val)
+may_be_active(::Nothing, @nospecialize(val::LLVM.Value))::Bool =
     isa(val.value_type, LLVM.PointerType) || !from_constants(val, Set{LLVM.Value}())
 
 """
@@ -4444,14 +4461,16 @@ function add_seen_stores!(
     return nothing
 end
 
-# Remove the calls of `mark_constant_storage!` from the derivative and from the primal.
+# Remove the calls of `mark_constant_storage!` and `mark_overwritten_reads!` from the derivative and from the primal.
 function unmark_constant_storage!(mod::LLVM.Module)::Nothing
-    haskey(mod.functions, CONSTANT_STORAGE_CHECK) || return nothing
-    fn = mod.functions[CONSTANT_STORAGE_CHECK]
-    for u in collect(fn.uses)
-        LLVM.erase!(u.user)
+    for name in (CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK)
+        haskey(mod.functions, name) || continue
+        fn = mod.functions[name]
+        for u in collect(fn.uses)
+            LLVM.erase!(u.user)
+        end
+        LLVM.erase!(fn)
     end
-    LLVM.erase!(fn)
     return nothing
 end
 

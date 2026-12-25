@@ -1,0 +1,2 @@
+summary = "A function that writes an array passed as Duplicated and later reads the written elements through the same array passed as Const raises EnzymeRuntimeActivityError instead of losing part of the gradient; one that reads each element first keeps its right gradient"
+tests = ["test/overwritten_const_reads.jl"]
