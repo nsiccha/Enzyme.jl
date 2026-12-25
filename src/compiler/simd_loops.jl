@@ -204,7 +204,7 @@ function hoist_ivdep_loads!(header::LLVM.BasicBlock, blocks::Set{LLVM.BasicBlock
         LLVM.remove!(inst)
         @dispose builder = IRBuilder() begin
             LLVM.position!(builder, LLVM.before(preheader.terminator))
-            LLVM.API.LLVMInsertIntoBuilder(builder, inst)
+            LLVM.API.LLVMInsertIntoBuilder(builder, inst::LLVM.Instruction)
         end
         changed = true
     end

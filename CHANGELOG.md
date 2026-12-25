@@ -37,15 +37,56 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `s = dot(x, x); x .= 2 .* x; s + dot(x, x)`. LLVM took the two calls to be the same and kept only
   the first, in Reverse and Forward, without an error. Julia 1.12 was not affected. Check for
   `blas_call_pointers` with `Enzyme.has_dogfood_repair`.
+- libEnzyme creates the Reverse derivative of a function with a chain of merges faster, such as
+  the length of a broadcast over many arrays when the loop over it is in a function of its own.
+  To rebuild the length, the reverse function rebuilt a step of the chain again for every later
+  step, and tried a step again for both of its uses. The first gradient of such a loop took 41 s
+  with 30 arrays and takes 3.4 s, with the same gradient and the same tape.
+  Check for `merge_chain_rebuild` with `Enzyme.has_dogfood_repair`.
+- Creating and optimizing a large Reverse derivative takes less time in libEnzyme, with the same
+  gradient. The promotion of stack slots, described below, also covers the slots that keep a
+  value of the forward part for the reverse part. The Attributor run before differentiation, on
+  Julia 1.10, no longer derives the alignment of pointers, which took about half of its time on
+  a large function. Three steps of the analysis look up what they need where they copied or
+  listed it for every value: the trial types of merged values, the values Reverse needs, and the
+  numbers in messages about mismatched activity. The first gradient of a function that reads and
+  writes 200 buffers with bounds checks executes 369 billion instructions, where it executed 767
+  billion. For 900 buffers without bounds checks it is 104 billion, where it was 111 billion.
+  Check for `stack_slot_promotion_by_uses`, `attributor_without_alignment`, `type_trial_lookup`,
+  `settled_value_lookup` and `mismatch_message_numbering` with `Enzyme.has_dogfood_repair`.
+- The first derivative of a session that calls a function with a rule, or grows, copies or
+  sorts an array, compiles less of Enzyme's own compiler on Julia 1.10. Enzyme's package image
+  now holds the code that handles these, and that code is compiled once and not once for each
+  kind of LLVM value it is given. The first Reverse gradient of a function that pushes to a
+  vector and calls `hypot` took 9.3 CPU s and takes 5.9.
+  Check for `handlers_in_image` with `Enzyme.has_dogfood_repair`.
+- Linking a large derivative takes less time. Enzyme copies a compiled module into a context of
+  its own before Julia's JIT compiles it, and made that copy twice. For a module of 93 MB of
+  LLVM text, handing it over took 3.2 to 3.7 CPU s and takes 1.7 to 2.2.
+  Check for `jit_module_copied_once` with `Enzyme.has_dogfood_repair`.
+- Compiling the derivative of a large model takes less time. Julia compiles functions of Enzyme's
+  own compiler for the types of each model, and most of them run once. It now compiles them at
+  optimization level 1 while Enzyme compiles a derivative. The Reverse gradient of a model with 16
+  loops takes 62 CPU s to prepare on Julia 1.10, where it took 78. What a derivative calls each
+  time it runs is compiled later, when it first runs, at the level Julia was started with, so
+  warm calls take the same time as before. If another thread compiles a derivative at that
+  moment, such a function can stay at level 1.
+  Check for `compiler_code_level` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.11 and later, `autodiff` no longer throws `Type GenericMemory does not have a
+  definite size.` when the call has a `Const` argument and another argument holds an
+  `AtomicMemory`, in a field of that type or of type `Any`. Before the call, Enzyme checks
+  whether a `Const` argument shares storage with the others. That check does not read an
+  `AtomicMemory`, whose elements can carry a lock, and now answers that storage may be shared,
+  so the call runs the derivative that assumes nothing about sharing. Julia 1.10 has no
+  `AtomicMemory`. Check for `atomic_memory_storage_check` with `Enzyme.has_dogfood_repair`.
 - The first call of a large Reverse gradient spends less time turning stack slots into
   SSA values. For a slot that several blocks store to, LLVM 15, 18 and 20 walk every block
   that one of those blocks dominates, so the time grew with the number of slots times the
   number of blocks, however few blocks use each slot. libEnzyme now promotes such slots
-  itself, with LLVM's `SSAUpdater`, at a cost per slot of the blocks in which the slot is
-  live. Enzyme asks for that in Reverse functions with at least 2,048 floating-point slots,
-  after it has moved the initial zeros of the adjoints. A function of 4,000 loops with one
-  slot each took LLVM 15 5.1 s to promote and takes 0.25 s. The promoted code is the same up
-  to the order of the PHI nodes in a block.
+  itself, at a cost per slot of the places that use it. Enzyme asks for that in Reverse
+  functions with at least 2,048 floating-point slots, after it has moved the initial zeros of
+  the adjoints. A function of 4,000 loops with one slot each took LLVM 15 5.1 s to promote and
+  takes 0.25 s. The promoted code is the same up to the order of the PHI nodes in a block.
   Check for `stack_slot_promotion` with `Enzyme.has_dogfood_repair`.
 - libEnzyme creates the Reverse derivative of a function over a wide tuple or struct
   faster, and creates the same derivative. Three things changed. A field read reuses the
@@ -66,12 +107,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   such a call with an argument of unknown type. With the public packages of a large model
   loaded first, the first Reverse gradient of a three-argument function took 17.1 CPU s
   and takes 3.6. Enzyme alone takes 2.1. Warm calls are unchanged.
-  The repair covers the methods of these two packages. Another package that adds generic
-  methods can still discard part of the compiler on Julia 1.10.
-  Julia 1.12 and 1.13 infer other calls, and there these two packages still discard part of
-  the compiler: a package with methods of their shapes, loaded after Enzyme, takes native code
-  from 392 of 996 compiler functions on Julia 1.12 and from 29 of 1,029 on Julia 1.13. On
-  Julia 1.10 it takes none from 991.
+  The repair also covers CommonWorldInvalidations and VectorizationBase (which
+  LoopVectorization loads), whose types add methods to `==`, `convert`, `lcm` and `+`. The
+  first Reverse gradient of a small function took 12.1 CPU s with the former loaded and 23.3
+  with the latter, and takes 4.3 and 4.5. Enzyme alone takes 3.0.
+  Another package that adds generic methods can still discard part of the compiler on Julia
+  1.10.
+  Julia 1.12 and 1.13 infer other calls, and there such packages still discard part of the
+  compiler: a package with methods shaped like those of DataStructures and CategoricalArrays,
+  loaded after Enzyme, takes native code from 392 of 996 compiler functions on Julia 1.12 and
+  from 29 of 1,029 on Julia 1.13. On Julia 1.10 it takes none from 991.
   Check for `compiler_code_kept` with `Enzyme.has_dogfood_repair`.
 - Reverse derivatives with many caches are smaller. Where a derivative keeps Julia objects,
   such as an array per iteration, in a cache whose size is known only at run time, it now calls

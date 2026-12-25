@@ -106,3 +106,48 @@ end
     e = [1.0, 0.0, 0.0]
     @test isapprox(wide[1], (grad_call(x .+ h .* e) .- grad_call(x .- h .* e)) ./ (2h); rtol = 1.0e-7)
 end
+
+# Deriving the alignment of pointers was about half of the Attributor's time on a large
+# function: it asks at every load, store and pointer argument for a walk over the
+# instructions that must execute with it. libEnzyme leaves that kind out on LLVM 15 and 16,
+# the versions on which Enzyme runs the Attributor, and derives every other kind as before.
+function attributor_alignment_headers()
+    return Enzyme.LLVM.Context() do ctx
+        ptr = Enzyme.LLVM.supports_typed_pointers(ctx) ? "double*" : "ptr"
+        ir = """
+        define internal double @inner($ptr %p) {
+        entry:
+          %v = load double, $ptr %p, align 8
+          ret double %v
+        }
+
+        define double @outer($ptr %q) {
+        entry:
+          %r = call double @inner($ptr %q)
+          ret double %r
+        }
+        """
+        Enzyme.LLVM.@dispose m = parse(Enzyme.LLVM.Module, ir) begin
+            ccall((:RunAttributorOnModule, Enzyme.API.libEnzyme), Cvoid, (Enzyme.LLVM.API.LLVMModuleRef,), m)
+            Enzyme.LLVM.verify(m)
+            inner = string(m.functions["inner"])
+            outer = string(m.functions["outer"])
+            (
+                only(filter(startswith("define"), split(inner, '\n'))),
+                only(filter(startswith("define"), split(outer, '\n'))),
+                occursin("load double, $ptr %p, align 8", inner),
+            )
+        end
+    end
+end
+
+@testset "The Attributor does not derive pointer alignment" begin
+    if Base.libllvm_version.major <= 16
+        inner, outer, load_kept = attributor_alignment_headers()
+        @test occursin("readonly", inner)
+        @test occursin("readonly", outer)
+        @test !occursin("align", inner)
+        @test !occursin("align", outer)
+        @test load_kept
+    end
+end
