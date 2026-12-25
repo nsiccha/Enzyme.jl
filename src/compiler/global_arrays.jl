@@ -43,6 +43,16 @@ function referred_type(load::LLVM.LoadInst, @nospecialize(from::LLVM.Value), at:
     return legal && isa(T, DataType) && isconcretetype(T) ? T : nothing
 end
 
+# Whether the object at `from`, an address in the code, is an array or its memory. What a load reads there is then
+# a reference to the memory, or an element.
+function is_literal_array(@nospecialize(from::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
+    isa(from, LLVM.GlobalVariable) || return false
+    # The address of an object may be there instead.
+    julia_value_of_slot(from, enzyme_ctx) === nothing || return false
+    legal, T, _ = abs_typeof(from, enzyme_ctx)
+    return legal && isa(T, DataType) && (T <: Array || T.name.name === :GenericMemory)
+end
+
 """
     steps_from_global(load, enzyme_ctx, depth = 0)
 
@@ -56,6 +66,7 @@ function steps_from_global(
     )::Union{Nothing, Tuple{LLVM.Value, Vector{Tuple{Int, DataType}}}}
     from, at = get_base_and_offset(load.operands[1]; inttoptr = true, inst = load)
     if is_literal_address(from)
+        is_literal_array(from, enzyme_ctx) && return nothing
         root, steps = from, Tuple{Int, DataType}[]
     else
         depth < MAX_GLOBAL_STEPS || return nothing

@@ -666,7 +666,14 @@ function storage_use(
                 user = u.user
                 if isa(user, LLVM.ConstantExpr)
                     # A cast or an offset of a literal object.
-                    reach!(paths, todo, user, user.opcode == LLVM.Opcode.GetElementPtr ? below(path) : path)
+                    if user.opcode == LLVM.Opcode.GetElementPtr && !path.deep
+                        user.operands[1] == cur || continue
+                        off = something(LLVM.constant_offset(Int, user, fn.parent.datalayout), ANY_OFFSET)
+                        moved = StoragePath(path, path.fields, add_offsets(path.offset, off), false)
+                        reach!(paths, todo, user, moved)
+                    else
+                        reach!(paths, todo, user, path)
+                    end
                     continue
                 end
                 isa(user, LLVM.Instruction) || continue
