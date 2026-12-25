@@ -673,7 +673,11 @@ function may_be_active(gutils::GradientUtils, @nospecialize(val::LLVM.Value), su
     end
     return true
 end
-may_be_active(::Nothing, @nospecialize(val::LLVM.Value), ::StorageSummaries)::Bool =
+may_be_active(::Nothing, @nospecialize(val::LLVM.Value), ::StorageSummaries)::Bool = may_be_active(nothing, val)
+
+# The same without a walk: only what libEnzyme says, or what the number is computed from.
+may_be_active(gutils::GradientUtils, @nospecialize(val::LLVM.Value))::Bool = !is_constant_value(gutils, val)
+may_be_active(::Nothing, @nospecialize(val::LLVM.Value))::Bool =
     isa(val.value_type, LLVM.PointerType) || !from_constants(val, Set{LLVM.Value}())
 
 """
