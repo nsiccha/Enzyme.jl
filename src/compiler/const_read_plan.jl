@@ -56,11 +56,45 @@ function record_reshaped_constant!(call::LLVM.CallInst, gutils::GradientUtils)::
         # The other argument, the size, is no Julia object.
         (isa(ty, LLVM.PointerType) && ty.addrspace == Tracked && is_constant_value(gutils, source)) || continue
         fresh_reference_free_array(source, enzyme_ctx, Set{LLVM.Value}()) && continue
-        only_read(call, Set{LLVM.Value}(), MixedSiteWalk(mod, enzyme_ctx)) && continue
-        mark_mixed_activity!(mod)
-        break
+        walk = MixedSiteWalk(mod, enzyme_ctx)
+        if !only_read(call, Set{LLVM.Value}(), walk)
+            mark_mixed_activity!(mod)
+            break
+        end
+        # A caller in another module, which shares the derivative of this function, may write through it.
+        (walk.returned || walk.filled) && mark_reshaped_constant_left!(mod)
     end
     return nothing
+end
+
+# Note that a function in `mod` hands such an array to its callers, which only read it there.
+function mark_reshaped_constant_left!(mod::LLVM.Module)::Nothing
+    haskey(LLVM.flags(mod), "enzyme_reshaped_constant_left") && return nothing
+    LLVM.flags(mod)["enzyme_reshaped_constant_left", LLVM.API.LLVMModuleFlagBehaviorWarning] =
+        LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
+    return nothing
+end
+
+# Whether something writes through an array that `reshape` makes in `fn` or in a function it calls, of
+# whatever array.
+function writes_reshaped(fn::LLVM.Function, enzyme_ctx::EnzymeContext)::Bool
+    mod = LLVM.parent(fn)
+    seen = Set{LLVM.Function}((fn,))
+    todo = LLVM.Function[fn]
+    while !isempty(todo)
+        for bb in pop!(todo).blocks, inst in bb.instructions
+            isa(inst, LLVM.CallInst) || continue
+            called = inst.called_operand
+            isa(called, LLVM.Function) || continue
+            if calls_reshape(inst)
+                only_read(inst, Set{LLVM.Value}(), MixedSiteWalk(mod, enzyme_ctx)) || return true
+            elseif !isempty(called.blocks) && !(called in seen)
+                push!(seen, called)
+                push!(todo, called)
+            end
+        end
+    end
+    return false
 end
 
 # How many uses `only_read` and `slot_loads!` follow for one site before they answer that the
@@ -76,7 +110,13 @@ mutable struct MixedSiteWalk
     const mod::LLVM.Module
     const enzyme_ctx::Union{EnzymeContext, Nothing}
     const caught::Dict{LLVM.Function, Bool}
+    # Whether the walk went on in the callers of a function: with what it returns, or with memory for
+    # that which it got from them.
+    returned::Bool
+    filled::Bool
 end
+MixedSiteWalk(budget::Int, mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing}, caught::Dict{LLVM.Function, Bool}) =
+    MixedSiteWalk(budget, mod, enzyme_ctx, caught, false, false)
 MixedSiteWalk(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing} = nothing) =
     MixedSiteWalk(MIXED_SITE_USE_BUDGET, mod, enzyme_ctx, Dict{LLVM.Function, Bool}())
 
@@ -225,10 +265,11 @@ function exposes_written_memory(
     fresh_reference_free_array(data2, enzyme_ctx, Set{LLVM.Value}()) && return false
     seen = Set{LLVM.Value}()
     walk = MixedSiteWalk(LLVM.parent(LLVM.parent(LLVM.parent(val))), enzyme_ctx)
+    # What the function returns, a caller in another module may write through (`MixedSiteWalk.returned`).
     if isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)
-        return !only_read(val, seen, walk)
+        return !only_read(val, seen, walk) || walk.returned
     elseif isa(val, LLVM.StoreInst) && val.operands[1] == data2
-        return !slot_only_read(val.operands[2], seen, walk)
+        return !slot_only_read(val.operands[2], seen, walk) || walk.returned
     end
     return true
 end
@@ -295,10 +336,23 @@ function only_read(@nospecialize(v::LLVM.Value), seen::Set{LLVM.Value}, walk::Mi
             never_pointer_again(user, Set{LLVM.Value}())
         elseif isa(user, LLVM.CallInst)
             call_only_reads(user, v, seen, walk)
+        elseif isa(user, LLVM.RetInst)
+            result_only_read(LLVM.parent(LLVM.parent(user)), seen, walk)
         else
             false
         end
         ok || return false
+    end
+    return true
+end
+
+# Whether what `fn` returns is `only_read` by all that call it.
+function result_only_read(fn::LLVM.Function, seen::Set{LLVM.Value}, walk::MixedSiteWalk)::Bool
+    walk.returned = true
+    calls = LLVM.CallInst[]
+    direct_call_sites!(calls, fn, walk.mod) || return false
+    for call in calls
+        only_read(call, seen, walk) || return false
     end
     return true
 end
@@ -332,6 +386,8 @@ function call_only_reads(
     inactive_call_arguments(call, v) && return true
     blas_read_arguments(call, v) && return true
     ends_primal(call, walk) && return true
+    # An array of the same data. What its rule reads of `v` it does not write.
+    calls_reshape(call) && return only_read(call, seen, walk)
     # A runtime call that writes nothing its arguments refer to, such as `copy`'s
     # `jl_array_copy`. A copy of elements that hold no references shares no memory with
     # `v`; otherwise what it returns may point where `v` does, and is followed.
@@ -420,6 +476,7 @@ function slot_only_read_at(
             end
         end
         arg_idx == 0 && return false
+        walk.filled = true
         calls = LLVM.CallInst[]
         direct_call_sites!(calls, fn, walk.mod) || return false
         for call in calls

@@ -139,6 +139,13 @@ function cow_reshaped(u, X, y, z, consts)
     return cow_probe(cow_finish!(z, y))
 end
 
+# A helper returns that array.
+@noinline cow_as_matrix(consts) = reshape(consts[2], COW_N, COW_D)
+function cow_reshaped_returned(u, X, y, z, consts)
+    mul!(y, cow_as_matrix(consts), u)
+    return cow_probe(cow_finish!(z, y))
+end
+
 # Such an array of the other buffer, written with differentiable numbers.
 function cow_buffer_reshaped(u, X, y, z, consts)
     mul!(y, X, u)
@@ -198,7 +205,7 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
     reference, _ = cow_gradient(cow_fresh)
     @test any(!iszero, reference)
 
-    @testset "gradient: $f" for f in (cow_direct, cow_slots, cow_reshaped, cow_buffer_reshaped)
+    @testset "gradient: $f" for f in (cow_direct, cow_slots, cow_reshaped, cow_reshaped_returned, cow_buffer_reshaped)
         du, _ = cow_gradient(f)
         @test du ≈ reference rtol = 1.0e-12
     end
@@ -221,7 +228,7 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
     if COW_MALLINFO2[] != C_NULL
         matrix_bytes = COW_N * COW_D * sizeof(Float64)
         constant_writes = (cow_constantstore, cow_constantcall, cow_zerofill)
-        uncopied = (cow_direct, cow_slots, cow_activestore, cow_reshaped, cow_buffer_reshaped)
+        uncopied = (cow_direct, cow_slots, cow_activestore, cow_reshaped, cow_reshaped_returned, cow_buffer_reshaped)
         COW_POINTER_WRITES && (uncopied = (uncopied..., constant_writes...))
         @testset "matrix not copied: $f" for f in uncopied
             cow_gradient(f)

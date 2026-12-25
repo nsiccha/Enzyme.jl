@@ -91,6 +91,15 @@ end
     end
 end
 
+# The helper returns the array. The first gradient only reads it, the second one writes through it.
+@noinline oar_as_vector(a, ::Val) = vec(a)
+oar_vector_read(a, x) = oar_total(oar_as_vector(a, Val(1)), x)
+oar_vector_written(a, x) = (v = oar_as_vector(a, Val(1)); s = oar_total(a, x); oar_fill!(v, x); s)
+@testset "A Const array overwritten through what a helper with a shared derivative returns" begin
+    @test oar_reverse(oar_vector_read, oar_matrix()) ≈ OAR_GRADIENT rtol = 1.0e-12
+    @test oar_reverse(oar_vector_written, oar_matrix()) ≈ OAR_GRADIENT rtol = 1.0e-12
+end
+
 # The first gradient reads nothing before the write, and compiles the derivative of the helper. The
 # second one uses that derivative and has to keep a copy all the same.
 @testset "A Const array overwritten in a helper with a shared derivative" begin

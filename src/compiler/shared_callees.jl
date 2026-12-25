@@ -213,7 +213,9 @@ in carries `enzyme_const_origin_relied`: a caching decision there, perhaps in th
 relied on the check `autodiff` makes before a call, so every module that calls it needs that
 check as well (`import_shared_callee!`). `mixed` says the same of `enzyme_mixed_activity`: code there,
 perhaps in this derivative, may write active data into memory of a `Const` argument, so a module
-that calls it must not rely on that check either (`record_mixed_activity!`).
+that calls it must not rely on that check either (`record_mixed_activity!`). `reshaped_left` says
+that a function there hands an array that `reshape` made of a constant one to its callers, which only read it
+in that module.
 """
 struct SharedCalleeDerivative
     key::SharedCalleeKey
@@ -232,6 +234,7 @@ struct SharedCalleeDerivative
     findings::Any
     relied::Bool
     mixed::Bool
+    reshaped_left::Bool
 end
 
 """
@@ -742,7 +745,14 @@ function import_shared_callee!(fn::LLVM.Function, entry::SharedCalleeDerivative,
     # keeps the check `autodiff` makes before each call of this module's derivative.
     entry.relied && record_const_origin_reliance!(mod)
     # Nothing of the callee is differentiated here, so no handler marks what it writes.
-    entry.mixed && needs_mixed_activity_mark(mod) && mark_mixed_activity!(mod)
+    if (entry.mixed || entry.reshaped_left) && needs_mixed_activity_mark(mod)
+        if entry.mixed || writes_reshaped(fn, enzyme_ctx)
+            mark_mixed_activity!(mod)
+        else
+            # A derivative made here may hand the array on to another module.
+            mark_reshaped_constant_left!(mod)
+        end
+    end
     if !haskey(LLVM.flags(mod), SHARED_CALLEE_FLAG)
         LLVM.flags(mod)[SHARED_CALLEE_FLAG, LLVM.API.LLVMModuleFlagBehaviorWarning] =
             LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
@@ -1136,6 +1146,7 @@ function publish_defined_shared_callee!(mod::LLVM.Module, jd, defined::DefinedSh
         use.key, world, validity, "", use.augmented, use.gradient, declarations, use.returns,
         use.existed, use.uses_arena, edges, activity_deps, defined.enzyme_ctx.by_threads, findings,
         haskey(LLVM.flags(mod), "enzyme_const_origin_relied"), haskey(LLVM.flags(mod), "enzyme_mixed_activity"),
+        haskey(LLVM.flags(mod), "enzyme_reshaped_constant_left"),
     )
     lock(SHARED_CALLEE_LOCK)
     try
@@ -1230,7 +1241,7 @@ function declined_shared_callee(key::SharedCalleeKey, world::UInt, reason::Strin
     validity = track_validity(edges)
     return SharedCalleeDerivative(
         key, world, validity, reason, "", "", UInt8[], (0, 0, 0), (false, false, false),
-        false, edges, Any[], false, nothing, false, false,
+        false, edges, Any[], false, nothing, false, false, false,
     )
 end
 

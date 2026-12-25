@@ -305,6 +305,27 @@ csl_view_and_array(t, x) = csl_fill_and_read!(view(vec(t[2]), 1:2), t[2], x)
 @noinline csl_put_behind!(q, s) = (q[3][1] = 2 * q[1][2][1] * s; nothing)
 csl_array_behind(t, x) = (csl_put_behind!((t, 1, t[2]), x[1]); csl_sum(t[2], x))
 csl_array_behind_unread(t, x) = (csl_put_behind!((t, 1, t[2]), x[1]); csl_sum(t[1], x))
+# The helper itself reads there what it wrote into the array of the tuple, or the other way round.
+@noinline csl_put_read_behind!(q, x) = (q[1][2][1] = 2 * x[1]; csl_sum(q[3], x))
+csl_read_behind(t, x) = csl_put_read_behind!((t, 1, t[2]), x)
+# The same in a helper of the helper.
+@noinline csl_pass_behind!(q, x) = 1.0 * csl_put_read_behind!(q, x)
+csl_read_deeper(t, x) = csl_pass_behind!((t, 1, t[2]), x)
+@noinline csl_put_behind_read!(q, x) = (q[3][1] = 2 * x[1]; csl_sum(q[1][2], x))
+csl_read_beside(t, x) = csl_put_behind_read!((t, 1, t[2]), x)
+@noinline csl_put_apart!(q, t, s) = (t[2][1] = s; q[3][1])
+csl_read_apart(t, x) = csl_put_apart!((t, 1, t[2]), t, x[1]) * x[2]
+# A pair of the first array beside the tuple: the helper writes into the second one.
+@noinline csl_put_second!(q, t, s) = (t[2][1] = 2 * q[1][1] * s; nothing)
+csl_second_read(t, x) = (csl_put_second!((t[1], t[1]), t, x[1]); csl_sum(t[2], x))
+csl_first_read(t, x) = (csl_put_second!((t[1], t[1]), t, x[1]); csl_sum(t[1], x))
+# The pointer behind the tuple comes from a helper.
+@noinline csl_second_of(t) = t[2]
+@noinline csl_scale_behind(q, s) = q[3][1] * s
+csl_behind_returned(t, x) = (t[2][1] = x[1]; csl_scale_behind((t, 1, csl_second_of(t)), x[2]))
+# A number written through one array, moved within a second one and read there.
+csl_moved_in_vec(t, x) = (t[2][1] = x[1]; v = vec(t[2]); v[2] = v[1]; v[2] * x[2])
+csl_moved_in_second(t, x) = (a = vec(t[2]); a[1] = x[1]; b = vec(t[2]); b[2] = b[1]; b[2] * x[2])
 # A number that moves within an array of the same round.
 function csl_moved_in_rounds(t, x)
     s = 0.0
@@ -332,6 +353,9 @@ csl_view_twice(t, x) = csl_view_in(t, x) + 2 * csl_view_in(t, x)
 @noinline csl_header_of(t, x) = (v = vec(t[2]); csl_fill!(view(v, 1:2), x); v)
 csl_view_returned(t, x) = csl_sum(csl_header_of(t, x), x)
 csl_tuple_viewed(t, x) = (csl_fill!(view(vec(t[2]), 1:2), x); csl_sum(t[2], x))
+# The list of indices is in the same object. Julia may put a copy of it into the view.
+csl_own_list(p, x) = (csl_fill!(view(vec(p.a), p.list), x); csl_sum(p.a, x))
+csl_own_list_unread(p, x) = (csl_fill!(view(vec(p.a), p.list), x); sum(abs2, x))
 csl_two_returned(o, x) = (csl_fill!(csl_second(o), x); csl_sum(o.b, x) * o.s)
 csl_two_filled(o, x) = (csl_fill!(o.b, x); csl_sum(o.b, x) * o.s)
 # Each number goes to the next place, by way of a variable.
@@ -371,6 +395,7 @@ csl_turns_unwritten(v, x) = csl_sum(csl_other(v, 3), x)
 
 csl_held_buffers() = (csl_buffers(),)
 csl_tuple() = ([0.5, 0.25, 0.125], csl_matrix())
+csl_with_list() = (; a = csl_matrix(), list = [1, 2])
 csl_two() = CslTwo([0.5, 0.25, 0.125], 1.5, [0.75, 0.375, 0.25])
 csl_vector() = [0.5, 0.25, 0.125]
 csl_matrix() = [sin(i + j) for i in 1:3, j in 1:3]
@@ -419,9 +444,11 @@ csl_batched_forward(f, make, x) =
             (csl_from_pushed_active, csl_matrix), grown_active...,
             (csl_from_chosen_active, csl_matrix), (csl_from_copied_list_active, csl_matrix),
             (csl_tuple_shifted, csl_tuple), (csl_tuple_moved, csl_tuple), (csl_tuple_viewed, csl_tuple),
-            (csl_two_vecs, csl_tuple), (csl_vec_left, csl_tuple),
+            (csl_two_vecs, csl_tuple), (csl_vec_left, csl_tuple), (csl_own_list, csl_with_list),
             (csl_part_filled, csl_tuple), (csl_vec_shifted, csl_tuple), (csl_filled_two_deep, csl_tuple),
-            (csl_view_and_array, csl_tuple), (csl_array_behind, csl_tuple),
+            (csl_view_and_array, csl_tuple), (csl_array_behind, csl_tuple), (csl_read_behind, csl_tuple),
+            (csl_read_deeper, csl_tuple), (csl_read_beside, csl_tuple), (csl_read_apart, csl_tuple), (csl_second_read, csl_tuple),
+            (csl_behind_returned, csl_tuple), (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
             (csl_turns, csl_vector), (csl_read_turns, csl_vector), (csl_turns_returned, csl_vector),
@@ -451,6 +478,7 @@ csl_batched_forward(f, make, x) =
             (csl_from_pushed, csl_matrix), (csl_from_inserted, csl_matrix), grown...,
             (csl_tuple_shift_unread, csl_tuple), (csl_tuple_shift_constant, csl_tuple), (csl_two_read, csl_two),
             (csl_turns_unwritten, csl_vector), (csl_array_behind_unread, csl_tuple),
+            (csl_own_list_unread, csl_with_list), (csl_first_read, csl_tuple),
             (csl_refreshed, csl_counted), (csl_masked, csl_mask), (csl_tuple_counted, csl_tuple),
         )
         expected = csl_difference(f, make, x)

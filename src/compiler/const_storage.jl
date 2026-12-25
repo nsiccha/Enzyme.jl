@@ -1298,6 +1298,7 @@ function storage_use(
     # into them whose loads get other data stored there (`loads_other_data`).
     spilled = Dict{LLVM.Value, Vector{Tuple{Int, Int, LLVM.Value}}}()
     passed_over = Tuple{LLVM.LoadInst, LLVM.Value}[]
+    beside = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
     # Calls into a body that receive a pointer into the object, summarized once the
     # walk settles (`body_call_use!`), together with any memory in `slots` they receive.
     calls = LLVM.CallInst[]
@@ -1455,6 +1456,7 @@ function storage_use(
         end
         follow_slots!(use, slots, calls, paths, todo, fn, gutils, summaries, dead, summary)
         walk_passed_over!(todo, passed_over, spilled, paths, fn.parent.datalayout)
+        walk_beside_object!(todo, beside, spilled, paths)
         isempty(todo) || continue
         # Every pointer is known, but for those in objects that hold active data too.
         settled = true
@@ -1818,7 +1820,17 @@ function add_carried!(
     return nothing
 end
 
-moves_in_reshaped(move::Tuple{LLVM.Instruction, StoragePath, LLVM.Instruction, StoragePath})::Bool = in_reshaped(move[2])
+# Whether all that `use` stores where a move takes a number from, `from`, goes through the same array
+# that `reshape` made. What moves the number then also stores it in the shadow of that array, and
+# a read through another one shows that this is lost.
+function moves_in_reshaped(use::StorageUse, from::StoragePath)::Bool
+    in_reshaped(from) || return false
+    for (written, _) in all_accesses(use.stores)
+        may_overlap(written, from) || continue
+        in_reshaped(written) && reshaped_header(written) == reshaped_header(from) || return false
+    end
+    return true
+end
 
 # Count what moves a number within a block of the object as a read of the place it comes from, if
 # the place it goes to may be read later: the instructions in `carried` (`add_carried!`) and the calls
@@ -1832,9 +1844,9 @@ function add_moved_reads!(
     for (call, from, to) in use.moved
         push!(moves, (call, from, call, to))
     end
-    # Within an array that `reshape` made, what moves a number also stores it in the shadow of that
-    # array, and a read through another one shows that this is lost.
-    filter!(!moves_in_reshaped, moves)
+    for i in length(moves):-1:1
+        moves_in_reshaped(use, moves[i][2]) && deleteat!(moves, i)
+    end
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     again = true
     while again
@@ -2625,12 +2637,41 @@ function pointers_beside_object(
     for (at, _, val) in stored
         isa(val.value_type, LLVM.PointerType) || continue
         to = get(paths, val, nothing)
-        # A pointer at its own place is part of the object.
-        (to === nothing || to.copy != 0 || (!to.deep && to.offset == 0 && to.fields == [at])) && continue
+        (to === nothing || to.copy != 0) && continue
         i = findfirst(==(at) ∘ first, found)
         i === nothing ? push!(found, (at, to)) : (found[i] = (at, merge_paths(found[i][2], to)))
     end
+    # A pointer at its own place is part of the object.
+    for i in length(found):-1:1
+        at, to = found[i]
+        !to.deep && to.offset == 0 && to.fields == [at] && deleteat!(found, i)
+    end
     return found
+end
+
+# The same for the slot that `op`, an operand of a call, points to.
+function pointers_beside_object(
+        @nospecialize(op::LLVM.Value), paths::Dict{LLVM.Value, StoragePath}, dl::LLVM.DataLayout,
+    )::Vector{Tuple{Int, StoragePath}}
+    slot, _ = constant_field_pointer(op)
+    (is_stack_slot(slot) && haskey(paths, slot)) || return Tuple{Int, StoragePath}[]
+    return pointers_beside_object(stored_values(slot, dl), slot, paths)
+end
+
+# Walk the slots in `spilled` again beside whose object more is `known` now: a call that gets one was
+# summarized without that.
+function walk_beside_object!(
+        todo::Vector{LLVM.Value}, known::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+        spilled::Dict{LLVM.Value, Vector{Tuple{Int, Int, LLVM.Value}}}, paths::Dict{LLVM.Value, StoragePath},
+    )::Nothing
+    for (slot, stored) in spilled
+        beside = pointers_beside_object(stored, slot, paths)
+        beside == get(known, slot, ()) && continue
+        isempty(beside) && !haskey(known, slot) && continue
+        known[slot] = beside
+        slot in todo || push!(todo, slot)
+    end
+    return nothing
 end
 
 # Where the pointer that `ld` loads from a slot in `spilled` leads, if it is one of these.
@@ -2653,26 +2694,11 @@ loads_beside_object(
 # Whether `store` puts such a pointer into such a slot. Then its loads there are followed, and what a
 # call that gets the slot does with it is found in `through_beside`.
 function put_beside_object(store::LLVM.StoreInst, paths::Dict{LLVM.Value, StoragePath}, dl::LLVM.DataLayout)::Bool
-    slot, offset = constant_field_pointer(store.operands[2])
-    (is_stack_slot(slot) && haskey(paths, slot)) || return false
-    for (at, _) in pointers_beside_object(stored_values(slot, dl), slot, paths)
+    _, offset = constant_field_pointer(store.operands[2])
+    for (at, _) in pointers_beside_object(store.operands[2], paths, dl)
         at == offset && return true
     end
     return false
-end
-
-# The same for the slots that `call` gets.
-function pointers_beside_object(
-        call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePath}, dl::LLVM.DataLayout,
-    )::Vector{Tuple{Int, StoragePath}}
-    found = Tuple{Int, StoragePath}[]
-    for op in call.arguments
-        isa(op.value_type, LLVM.PointerType) || continue
-        slot, _ = constant_field_pointer(op)
-        (is_stack_slot(slot) && haskey(paths, slot)) || continue
-        append!(found, pointers_beside_object(stored_values(slot, dl), slot, paths))
-    end
-    return found
 end
 
 # The place `at`, which a callee reaches from the object, or from a pointer that lies `beside` it.
@@ -2903,6 +2929,8 @@ function stores_only_object(
         elseif isa(user, LLVM.StoreInst)
             stored = user.operands[1]
             (stored != ptr && haskey(paths, stored)) || continue
+            # No derivative is stored through a list of indices, wherever that is.
+            made_inactive(stored) && continue
             only_in_object(stored, paths, slots, summaries, seen) || return false
         elseif isa(user, LLVM.CallInst) && result_memory(user, ptr) != 0
             fills_only_with_object(user, result_memory(user, ptr), paths, slots, summaries, seen) || return false
@@ -3977,13 +4005,14 @@ function body_call_use!(
     end
     changed = false
     if isempty(held)
-        inners = Tuple{StorageUse, StoragePath, Bool}[]
+        inners = Tuple{StorageUse, StoragePath, Bool, Vector{Tuple{Int, StoragePath}}}[]
         for (i, path) in direct
             # A callee that gets what a copy refers to uses the shadow of that copy.
             in_copy = path.copy > 0
             from = in_copy ? StoragePath(Int[], 0, false, path.copy, in_own_block(path) ? 0 : BESIDE_ACTIVE) : object_path()
             inner = callee_storage_use(called, Tuple{Int, StoragePath}[(i, from)], held, summaries)::StorageUse
             ruled && (inner = only_results(inner))
+            beside = pointers_beside_object(call.arguments[i], paths, fn.parent.datalayout)
             stores = active
             if active && i in mixed
                 # If this operand is not the object, what the call stores through it does not go there.
@@ -3995,9 +4024,10 @@ function body_call_use!(
             end
             changed |= apply_callee_use!(
                 use, slots, paths, todo, call, fn, summary, stores, inner, path, asks_for_check(called.parameters[i]),
-                summaries, in_copy ? Int[path.copy] : Int[], gutils, handed, positions,
+                summaries, in_copy ? Int[path.copy] : Int[], gutils, handed, positions, beside,
             )
-            push!(inners, (inner, path, stores))
+            stores && !isempty(beside) && late_beside!(use, call, inner, path, beside, summaries)
+            push!(inners, (inner, path, stores, beside))
         end
         summaries.direct && active && misused_together(inners, summaries) && push!(use.misused, (call, call))
         summaries.copies_only && active && late_together!(use, call, inners)
@@ -4022,9 +4052,23 @@ function body_call_use!(
     for (_, _, path) in held
         push!(passed, passed_number(path))
     end
-    return apply_callee_use!(
+    beside = Tuple{Int, StoragePath}[]
+    for (i, _) in direct
+        append!(beside, pointers_beside_object(call.arguments[i], paths, fn.parent.datalayout))
+    end
+    if !isempty(beside) && length(direct) > 1
+        # Not known which operand a place in the summary was reached through.
+        for (_, to) in beside
+            record_lost!(use, below(to), call)
+        end
+        empty!(beside)
+    end
+    changed = apply_callee_use!(
         use, slots, paths, todo, call, fn, summary, active, inner, object_path(), false, summaries, passed, gutils, handed, positions,
+        beside,
     )
+    active && !isempty(beside) && late_beside!(use, call, inner, object_path(), beside, summaries)
+    return changed
 end
 
 # Whether a custom rule decides which shadow `fn` returns for a constant argument, so that the
@@ -4074,8 +4118,8 @@ end
 # Whether a callee stores through one of the pointers into the object it receives and reads
 # through another: `inners` has what it does with each, and where that points. The
 # summaries of single pointers do not give the order of such accesses.
-function misused_together(inners::Vector{Tuple{StorageUse, StoragePath, Bool}}, summaries::StorageSummaries)::Bool
-    for (i, (writer, to, stores)) in enumerate(inners), (j, (reader, from, _)) in enumerate(inners)
+function misused_together(inners::Vector{Tuple{StorageUse, StoragePath, Bool, Vector{Tuple{Int, StoragePath}}}}, summaries::StorageSummaries)::Bool
+    for (i, (writer, to, stores, _)) in enumerate(inners), (j, (reader, from, _, _)) in enumerate(inners)
         (i == j || !stores) && continue
         for (written, _) in writer.stores, (read_at, _) in reader.reads
             may_miss(summaries, extend_path(to, written), extend_path(from, read_at)) && return true
@@ -4085,13 +4129,41 @@ function misused_together(inners::Vector{Tuple{StorageUse, StoragePath, Bool}}, 
 end
 
 # The same for what goes through no copy, with `StorageSummaries.copies_only`: then `call` is late.
-function late_together!(use::StorageUse, call::LLVM.CallInst, inners::Vector{Tuple{StorageUse, StoragePath, Bool}})::Nothing
-    for (i, (writer, to, stores)) in enumerate(inners), (j, (reader, from, _)) in enumerate(inners)
+function late_together!(use::StorageUse, call::LLVM.CallInst, inners::Vector{Tuple{StorageUse, StoragePath, Bool, Vector{Tuple{Int, StoragePath}}}})::Nothing
+    for (i, (writer, to, stores, by_to)) in enumerate(inners), (j, (reader, from, _, by_from)) in enumerate(inners)
         (i == j || !stores) && continue
         for (written, _) in writer.stores, (read_at, _) in reader.reads
-            written, read_at = extend_path(to, written), extend_path(from, read_at)
+            written = through_beside(extend_path(to, written), by_to)
+            read_at = through_beside(extend_path(from, read_at), by_from)
             may_overlap(written, read_at) && !kept_in_reshaped(written, read_at) &&
                 add_late!(use, call, true, in_reshaped(written) && in_view(written))
+        end
+    end
+    return nothing
+end
+
+# Whether the callee of `call` stores into the object and reads that where only the caller can tell, as it
+# reaches one of the two places through a pointer that lies `beside` the object. Then `call` is late.
+function late_beside!(
+        use::StorageUse, call::LLVM.CallInst, inner::StorageUse, base::StoragePath, beside::Vector{Tuple{Int, StoragePath}},
+        summaries::StorageSummaries,
+    )::Nothing
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    for (rel_written, store) in all_accesses(inner.stores), (rel_read, read) in all_accesses(inner.reads)
+        may_overlap(rel_written, rel_read) && continue
+        direct = extend_path(base, rel_written)
+        written = through_beside(direct, beside)
+        read_at = through_beside(extend_path(base, rel_read), beside)
+        (may_overlap(written, read_at) && !kept_in_reshaped(written, read_at)) || continue
+        # A function that the callee calls may do both, and nothing here gives the order. What it stores
+        # through the object itself counts as read after that.
+        both = store == read && isa(store, LLVM.CallInst) && differentiates_body(store.called_operand) && same_path(written, direct)
+        (both || may_follow(read, store, after)) || continue
+        if summaries.copies_only
+            add_late!(use, call, true, in_reshaped(written) && in_view(written))
+        else
+            push!(use.misused, (call, call))
+            return nothing
         end
     end
     return nothing
@@ -4156,8 +4228,8 @@ function apply_callee_use!(
         gutils::Union{Nothing, GradientUtils},
         handed::Vector{Int},
         own::Vector{Int},
+        beside::Vector{Tuple{Int, StoragePath}},
     )::Bool
-    beside = pointers_beside_object(call, paths, fn.parent.datalayout)
     for (rel, _, from, read) in inner.placed
         at = place_in_caller(summaries, call, base, rel, passed, beside)
         add_placed!(use, call, at, from, read && !checked, own, paths, fn, gutils, summaries, summary)
