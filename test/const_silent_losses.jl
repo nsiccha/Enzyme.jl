@@ -393,7 +393,10 @@ csl_moved_beside(t, x) = csl_put_and_move!((t, 1, t[2]), x)
 @noinline csl_put_then_move!(q, s) = (q[1][2][1] = s; q[3][2] = q[3][1]; nothing)
 @noinline csl_put_then_read(q, x) = (csl_put_then_move!(q, x[1]); q[1][2][2] * x[2])
 csl_moved_below(t, x) = csl_put_then_read((t, 1, t[2]), x)
-# The same, if a branch picks the array that it writes into.
+# It moves numbers in another array than the one it writes into.
+@noinline csl_put_move_other!(q, s) = (q[3][1] = s; q[1][1][2] = q[1][1][1]; nothing)
+csl_moved_other(t, x) = (csl_put_move_other!((t, 1, t[2]), x[1]); t[2][1] * x[2])
+# The same as `csl_moved_beside`, if a branch picks the array that it writes into.
 @noinline csl_pick_and_move!(q, w, c, s) = ((c ? q[3] : w)[1] = s; q[2][2] = q[2][1]; nothing)
 @noinline csl_pick_then_read(q, w, c, x) = (csl_pick_and_move!((q[1][1], q[1][2], q[3]), w, c, x[1]); q[1][2][2] * x[2])
 csl_moved_picked(t, w, x) = csl_pick_then_read((t, 1, t[2]), w, x[2] > 0, x)
@@ -540,6 +543,7 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_inner_beside, csl_nested_tuple), (csl_behind_with_rule, csl_tuple),
             (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple), (csl_moved_by_helper, csl_tuple),
             (csl_moved_beside, csl_tuple), (csl_moved_below, csl_tuple), (csl_moved_in_two_rounds, csl_tuple),
+            (csl_moved_other, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
             (csl_turns, csl_vector), (csl_read_turns, csl_vector), (csl_turns_returned, csl_vector),

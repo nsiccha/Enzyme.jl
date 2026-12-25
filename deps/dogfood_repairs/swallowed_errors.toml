@@ -1,0 +1,2 @@
+summary = "An error of Enzyme that is thrown inside a try of the differentiated function reaches the caller of autodiff, instead of being caught there, which gave the value and derivative of the catch block"
+tests = ["test/swallowed_errors.jl"]
