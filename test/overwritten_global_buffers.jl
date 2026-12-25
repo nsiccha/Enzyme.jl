@@ -56,6 +56,16 @@ ogb_both_called(x) = (ogb_fill_global!(x); ogb_read_global())
 ogb_given(x) = (ogb_fill_given!(OGB_REF[], x); ogb_squares(OGB_REF[]))
 ogb_matrix(x) = (ogb_fill!(view(OGB_MATRIX, :, 1), x); ogb_squares(OGB_MATRIX))
 ogb_mul(x) = (mul!(OGB_ARRAY, OGB_SQUARE, x); dot(OGB_ARRAY, OGB_ARRAY))
+# Another product reads what the first one stored, at once or in the next step of a loop.
+ogb_mul_twice(x) = (y = zero(x); mul!(OGB_ARRAY, OGB_SQUARE, x); mul!(y, OGB_SQUARE, OGB_ARRAY); sum(y))
+function ogb_mul_loop(x)
+    y = zero(x)
+    for _ in 1:2
+        mul!(y, OGB_SQUARE, OGB_ARRAY)
+        mul!(OGB_ARRAY, OGB_SQUARE, x)
+    end
+    return sum(y)
+end
 ogb_one_element(x) = (OGB_ARRAY[2] = x[1]; OGB_ARRAY[2] * x[2])
 # The object that holds the array goes to a function, or the function chooses between two.
 struct OGBModel
@@ -196,7 +206,7 @@ const OGB_LOST = (
     ogb_in_ref, ogb_in_refs, ogb_returned_ref, ogb_in_holder, ogb_returned_holder, ogb_returned_one, ogb_returned_model, ogb_returned_large,
     ogb_returned_names, ogb_put_in_ref, ogb_chosen_array, ogb_inline,
     ogb_broadcast, ogb_ref, ogb_array, ogb_field, ogb_nested, ogb_called, ogb_read_called, ogb_both_called, ogb_given,
-    ogb_matrix, ogb_mul,
+    ogb_matrix, ogb_mul, ogb_mul_twice, ogb_mul_loop,
 )
 
 # Each call starts with the same numbers in the global arrays.
@@ -540,6 +550,8 @@ const OGB_KEEPING = (
     ("vector in a log of anything", x -> (y = 2 .* x; push!(OGB_HISTORY, y); sum(y)), x -> fill(2.0, 3)),
     ("number of calls", x -> (OGB_CALLS[:f] = get(OGB_CALLS, :f, 0) + 1; ogb_squares(x)), x -> 2 .* x),
     ("table filled once", x -> (haskey(OGB_WEIGHTS, 3) || (OGB_WEIGHTS[3] = [1.0, 2.0, 3.0]); sum(OGB_WEIGHTS[3] .* x)), x -> [1.0, 2.0, 3.0]),
+    ("product", x -> (mul!(OGB_ARRAY, OGB_SQUARE, x); ogb_squares(x)), x -> 2 .* x),
+    ("product added to a buffer", x -> (mul!(OGB_ARRAY, OGB_SQUARE, x, 2.0, 1.0); ogb_squares(x)), x -> 2 .* x),
     ("untyped buffer that is only filled", x -> (ogb_untyped_buffer .= 2 .* x; ogb_squares(x)), x -> 2 .* x),
     ("untyped buffer read before it is filled", x -> (s = sum(ogb_untyped_buffer); ogb_untyped_buffer .= 2 .* x; ogb_squares(x) + 0 * s), x -> 2 .* x),
 )

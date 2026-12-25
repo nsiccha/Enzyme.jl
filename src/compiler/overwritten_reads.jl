@@ -2100,6 +2100,8 @@ function call_late_reads(
     nm = called_function_name(call)
     # Copies the array to itself.
     (startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")) && return NO_LATE_READ
+    # A BLAS routine reads what an output array held before it stores its result there.
+    is_blas_call(call) && return NO_LATE_READ
     # The derivative of the function that Julia looks up checks that itself.
     dynamic_call_operands(call) === nothing || return NO_LATE_READ
     called = call.called_operand
