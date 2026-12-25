@@ -3923,6 +3923,7 @@ include("compiler/undefined_shadow_stores.jl")
 include("compiler/bitcode_wrappers.jl")
 include("compiler/property_calls.jl")
 include("compiler/opaque_closures.jl")
+include("compiler/swallowed_errors.jl")
 
 function enzyme!(
         job::CompilerJob,
@@ -8495,6 +8496,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     end
 
     if params.run_enzyme
+        # After the readonly check, which can copy functions and follows the reads of caught
+        # exceptions in the module.
+        raise_swallowed_errors!(mod)
         # Generate the adjoint
         erase_memcpy_from_undef!(mod)
         # Before Julia 1.12 an `sret` buffer holds its GC-tracked pointers inline, and a

@@ -536,6 +536,34 @@ dout, out = Enzyme.autodiff(Enzyme.set_runtime_activity(ForwardWithPrimal), g, C
     dout === out  # if true and pointer-like, the actual derivative is zero 
     ```
 
+## Enzyme's errors and `try`/`catch`
+
+Some of Enzyme's errors are raised while the derivative runs, at the instruction that cannot be differentiated. That instruction can sit inside a `try` of the function itself:
+
+```julia
+struct Model
+    w::Vector{Float64}
+end
+function (m::Model)(x)
+    try
+        m.w[1] = x           # `m` is not `Const`, so Enzyme raises here
+        return m.w[1] * x
+    catch
+        return -x
+    end
+end
+```
+
+`autodiff(Reverse, Model([1.7]), Active, Active(0.3))` raises `EnzymeMutabilityException`. It does not return the derivative of `-x`, because the `catch` is meant for the exceptions of the function, and the function without Enzyme never gets there.
+
+The `catch` block does run, up to its end. Enzyme then raises its error again, as `rethrow()` would. `finally` blocks run too, so locks are released and files are closed.
+
+If the `catch` block throws an exception of its own, that one reaches the caller, and Julia shows Enzyme's error as its cause.
+
+The function's own exceptions are caught as usual, and the derivative is that of the `catch` block.
+
+This also holds for a function that calls `autodiff` in a `try` and is itself differentiated: it cannot catch the errors of the inner call.
+
 ## Mixed activity
 
 Sometimes in Reverse mode (but not forward mode), you may see an error `Type T has mixed internal activity types` for some type. This error arises when a variable in a computation cannot be fully represented as either a Duplicated or Active variable.
