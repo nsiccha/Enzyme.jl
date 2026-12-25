@@ -2876,8 +2876,9 @@ end
 # The pointers beside the object in the slot that `op` points to, an operand of `call`, if what the callee
 # does through them can be told from its summary `inner`. If not, or if it calls itself, what they
 # point to counts as lost there. So it does if a function with a custom rule may read it and the walk leaves
-# that out, and if the callee moves numbers within the object: one that it stores through one of two pointers
-# to an array and moves on through the other is not compared with what it reads (`late_beside!`).
+# that out. It also does if the callee moves numbers within the object: what it stores through these pointers
+# is followed, but a number that it stores through one of two pointers to an array and moves on through the
+# other is not compared with what it reads (`late_beside!`).
 function followed_beside!(
         use::StorageUse, call::LLVM.CallInst, @nospecialize(op::LLVM.Value), inner::StorageUse,
         paths::Dict{LLVM.Value, StoragePath}, summaries::StorageSummaries, dl::LLVM.DataLayout,
@@ -2885,12 +2886,11 @@ function followed_beside!(
     beside = pointers_beside_object(op, paths, dl)
     isempty(beside) && return beside
     called = call.called_operand::LLVM.Function
-    if tells_beside(inner, beside) && isempty(inner.fed_back) && !(called in summaries.recursive) &&
-            (summaries.rules == RULES_FOLLOWED || !reaches_rule(called))
-        return beside
-    end
+    told = tells_beside(inner, beside) && !(called in summaries.recursive) &&
+        (summaries.rules == RULES_FOLLOWED || !reaches_rule(called))
+    told && isempty(inner.fed_back) && return beside
     lose_beside!(use, call, beside)
-    return Tuple{Int, StoragePath}[]
+    return told ? beside : Tuple{Int, StoragePath}[]
 end
 
 # Whether `fn` or a function that it calls calls one with a custom rule (`has_own_shadows`).
