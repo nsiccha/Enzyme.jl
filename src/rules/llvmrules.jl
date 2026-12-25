@@ -708,7 +708,7 @@ end
 
 # Optionally takes a length if requested
 # If this is a memory, pass memoryptr=<underlying data>
-function arraycopy_common(fwd, B, orig, shadowsrc, gutils, shadowdst, enzyme_ctx::EnzymeContext; len = nothing, memoryptr = nothing)
+function arraycopy_common(fwd, B, orig, @nospecialize(shadowsrc), gutils, @nospecialize(shadowdst), enzyme_ctx::EnzymeContext; len = nothing, memoryptr = nothing)
     memory = memoryptr != nothing
     primalsrc = shadowsrc
     needsShadowP = Ref{UInt8}(0)
@@ -1154,9 +1154,9 @@ end
         shadowin = invert_pointer(gutils, origops[2], B)
 
         args = LLVM.Value[
-            new_from_original(gutils, origops[1])
-            shadowin
-            new_from_original(gutils, origops[3])
+            new_from_original(gutils, origops[1]),
+            shadowin,
+            new_from_original(gutils, origops[3]),
         ]
 
         shadowres = batch_call_same_with_inverted_arg_if_active!(
@@ -1692,8 +1692,8 @@ end
 
     shadowin = invert_pointer(gutils, orig.operands[1], B)
     args = LLVM.Value[
-        shadowin
-        new_from_original(gutils, orig.operands[2])
+        shadowin,
+        new_from_original(gutils, orig.operands[2]),
     ]
     batch_call_same_with_inverted_arg_if_active!(
         B,
@@ -1880,7 +1880,7 @@ end
     return false
 end
 
-@register_rev function jl_array_grow_end_rev(B, orig, gutils, tape)
+@register_rev function jl_array_grow_end_rev(B, orig, gutils, @nospecialize(tape))
     if !is_constant_value(gutils, orig.operands[1])
 
         width = get_width(gutils)
@@ -1907,8 +1907,8 @@ end
         restore = LLVM.Value[]
         for idx in 1:width
             args = LLVM.Value[
-                shadowin
-                offset
+                shadowin,
+                offset,
             ]
             if width > 1
                 args[1] = extract_value!(B, args[1], idx - 1)
@@ -2037,10 +2037,10 @@ end
             length = LLVM.mul!(B, len, elSize)
 
             if !found && !(eltype(arty) <: Base.IEEEFloat)
-                bt = GPUCompiler.backtrace(orig)
+                bt = instruction_backtrace(orig)
                 btstr = sprint() do io
                     print(io, "\nCaused by:")
-                    Base.show_backtrace(io, bt)
+                    show_frames(io, bt)
                 end
                 @safe_warn "TODO reverse jl_array_del_end zero-set used memset rather than runtime type of $((found, arty)) in $(string(origops[1])) $btstr"
             end
@@ -2096,6 +2096,43 @@ end
     return nothing
 end
 
+"""
+    zero_array_for_constant_data(B, orig, gutils)::Union{Nothing, LLVM.Value}
+
+The derivative storage of the array that `orig`, a call of `jl_ptr_to_array`, puts around constant data, for
+each of the batch lanes: an array of zeros. With the constant data for its storage, the derivative
+would read the numbers there as derivatives, and the reverse pass would add to them.
+
+`nothing` if the array can hold no derivative, or with runtime activity, where storage equal to the
+primal marks the array as constant.
+"""
+function zero_array_for_constant_data(B::LLVM.IRBuilder, orig::LLVM.CallInst, gutils::GradientUtils)::Union{Nothing, LLVM.Value}
+    get_runtime_activity(gutils) && return nothing
+    legal, T = absint(orig.operands[1], enzyme_context())
+    (legal && isa(T, DataType) && T <: Array && isconcretetype(T)) || (T = Array)
+    guaranteed_const_nongen(T, enzyme_world()) && return nothing
+    args = LLVM.Value[new_from_original(gutils, orig.operands[i]) for i in 1:4]
+    # Julia frees the data together with the array of the function, not with this one.
+    args[4] = LLVM.null(args[4].value_type)
+    valTys = API.CValueType[API.VT_Primal, API.VT_Primal, API.VT_Primal, API.VT_Primal]
+    wrapped = call_samefunc_with_inverted_bundles!(B, gutils, orig, args, valTys, false) #=lookup=#
+    debug_from_orig!(gutils, wrapped, orig)
+    wrapped.callconv = orig.callconv
+    return emit_zero_shadows!(
+        B, get_mode(gutils), T, wrapped, nothing, orig.value_type, get_width(gutils), LLVM.Instruction[],
+    )
+end
+
+# The shadow of a value that is the same for each of `width` batch lanes.
+function same_in_every_lane(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), width::Integer)::LLVM.Value
+    width == 1 && return val
+    lanes = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, val.value_type)))
+    for idx in 1:width
+        lanes = insert_value!(B, lanes, val, idx - 1)
+    end
+    return lanes
+end
+
 @register_fwd function jl_ptr_to_array_fwd(B, orig, gutils, normalR, shadowR)
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return true
@@ -2103,7 +2140,12 @@ end
     if unsafe_load(shadowR) != C_NULL
         width = get_width(gutils)
         shadowin = if is_constant_value(gutils, orig.operands[2])
-            new_from_original(gutils, orig.operands[2])
+            zeroed = zero_array_for_constant_data(B, orig, gutils)
+            if zeroed !== nothing
+                unsafe_store!(shadowR, zeroed.ref)
+                return false
+            end
+            same_in_every_lane(B, new_from_original(gutils, orig.operands[2]), width)
         else
             invert_pointer(gutils, orig.operands[2], B)
         end
@@ -2217,8 +2259,8 @@ end
     shadowin = invert_pointer(gutils, orig.operands[1], B)
     if width == 1
         args = LLVM.Value[
-            shadowin
-            new_from_original(gutils, orig.operands[2])
+            shadowin,
+            new_from_original(gutils, orig.operands[2]),
         ]
         call_samefunc_with_inverted_bundles!(
             B,
@@ -2233,8 +2275,8 @@ end
             UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
         for idx in 1:width
             args = LLVM.Value[
-                extract_value!(B, shadowin, idx - 1)
-                new_from_original(gutils, orig.operands[2])
+                extract_value!(B, shadowin, idx - 1),
+                new_from_original(gutils, orig.operands[2]),
             ]
             call_samefunc_with_inverted_bundles!(
                 B,

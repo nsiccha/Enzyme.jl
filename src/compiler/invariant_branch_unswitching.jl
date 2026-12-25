@@ -52,7 +52,7 @@ are the conditions `SimpleLoopUnswitch` unswitches on, wholly or in part. `compo
 each block's position (`position`, keyed by `reference_key`) to its component.
 """
 function invariant_condition(
-        cond::LLVM.Value, component::Vector{Int}, c::Int, position::Dict{UInt, Int}, depth::Int,
+        @nospecialize(cond::LLVM.Value), component::Vector{Int}, c::Int, position::Dict{UInt, Int}, depth::Int,
     )::Bool
     cond isa LLVM.Argument && return true
     cond isa LLVM.Instruction || return false

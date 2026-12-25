@@ -413,8 +413,8 @@ EnzymeCloneFunctionWithoutReturnOrArgs(fn::LLVM.Function, keepret, args) = ccall
     args,
     length(args),
 )
-EnzymeGetShadowType(width, T) =
-    ccall((:EnzymeGetShadowType, libEnzyme), LLVMTypeRef, (UInt64, LLVMTypeRef), width, T)
+EnzymeGetShadowType(width, T::LLVM.LLVMType) =
+    ccall((:EnzymeGetShadowType, libEnzyme), LLVMTypeRef, (UInt64, LLVMTypeRef), width, T.ref::LLVMTypeRef)
 
 EnzymeGradientUtilsReplaceAWithB(gutils, a, b) = ccall(
     (:EnzymeGradientUtilsReplaceAWithB, libEnzyme),
@@ -584,7 +584,7 @@ EnzymeGradientUtilsTypeAnalyzer(gutils) = ccall(
     gutils,
 )
 
-EnzymeGradientUtilsAllocAndGetTypeTree(gutils, val) = ccall(
+EnzymeGradientUtilsAllocAndGetTypeTree(gutils, val::Union{LLVM.Value, LLVM.API.LLVMValueRef}) = ccall(
     (:EnzymeGradientUtilsAllocAndGetTypeTree, libEnzyme),
     CTypeTreeRef,
     (EnzymeGradientUtilsRef, LLVMValueRef),
@@ -1356,7 +1356,7 @@ end
     ET_NoAccumulate = 13,
 )
 
-function EnzymeTypeAnalyzerToString(typeanalyzer)
+function EnzymeTypeAnalyzerToString(typeanalyzer::EnzymeTypeAnalyzerRef)
     return ccall(
         (:EnzymeTypeAnalyzerToString, libEnzyme),
         Cstring,
@@ -1475,7 +1475,7 @@ function EnzymeCloneFunctionDISubprogramInto(i1, i2)
     )
 end
 
-function EnzymeCopyMetadata(i1, i2)
+function EnzymeCopyMetadata(i1::Union{LLVM.Value, LLVM.API.LLVMValueRef}, i2::Union{LLVM.Value, LLVM.API.LLVMValueRef})
     return ccall(
         (:EnzymeCopyMetadata, libEnzyme),
         Cvoid,
@@ -1521,11 +1521,22 @@ function EnzymeDetectReadonlyOrThrow(mod)
     )
 end
 
-function EnzymeDumpModuleRef(mod)
+# The number of stack slots of `f` that libEnzyme turned into SSA values: those that
+# are used in more than one block and that no single store dominates
+# (`promoteStackSlots` in its `SlotPromotion.cpp`). Zero as well if the loaded
+# libEnzyme has no such entry point, as the stock library does not; LLVM then
+# promotes these slots itself.
+function EnzymePromoteStackSlots(f::LLVM.Function)::Int
+    fn = optional_symbol(:EnzymePromoteStackSlots)
+    fn == C_NULL && return 0
+    return Int(ccall(fn, Cuint, (LLVM.API.LLVMValueRef,), f))
+end
+
+function EnzymeDumpModuleRef(mod::Union{LLVM.Module, LLVM.API.LLVMModuleRef})
     return ccall((:EnzymeDumpModuleRef, libEnzyme), Cvoid, (LLVM.API.LLVMModuleRef,), mod)
 end
 
-function EnzymeDumpValueRef(mod)
+function EnzymeDumpValueRef(mod::Union{LLVM.Value, LLVM.API.LLVMValueRef})
     return ccall((:EnzymeDumpValueRef, libEnzyme), Cvoid, (LLVM.API.LLVMValueRef,), mod)
 end
 

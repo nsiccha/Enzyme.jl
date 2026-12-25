@@ -1,0 +1,2 @@
+summary = "Before autodiff compiles the derivative that relies on the storage check of its Const arguments, it walks the other arguments once with one function for all types, saved in the package image, where it compiled a walk for each type they hold"
+tests = ["test/inline_const_reads.jl"]

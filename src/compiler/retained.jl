@@ -404,7 +404,7 @@ function finish_retained_module!(mod::LLVM.Module, symbols::RetainedSymbols, rel
     end
 
     GPUCompiler.emit_patchable_relocations!(mod, relocs)
-    return copy(relocs.records), new_entries
+    return copy(relocs.records)::Vector{RetainedRelocation}, new_entries
 end
 
 # From here on, eight bytes of code or data that match a mapped address are one. Below, they are
@@ -598,7 +598,7 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
     primal_name = meta.augmented_primalf === nothing ? nothing : meta.augmented_primalf.name
 
     run!(ReinsertGCMarkerPass(), mod)
-    fixup_callconv!(mod, JIT.get_tm())
+    fixup_callconv!(mod, JIT.get_tm(); values = meta.value_table)
 
     materialize_runtime_blas!(mod)
     symbols = RetainedSymbols(retained_prefix(job))
@@ -637,7 +637,7 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
 
     # A generated `thunk` holds an edge on the primal only, and leaves the callees to their
     # callers' edges. This code holds the callees too, so it depends on each directly.
-    edges = Any[e for e in meta.edges]
+    edges = Any[e for e in meta.edges::Vector{Any}]
     for mi in keys(meta.compiled)
         push!(edges, mi)
     end
@@ -648,13 +648,13 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
         object,
         new_entries[1],
         primal_name === nothing ? nothing : new_entries[2],
-        meta.TapeType,
+        meta.TapeType::Type,
         edges,
         flatten_activity_deps(meta.activity_deps),
         records,
         symbols.values,
         symbols.foreign,
-        meta.by_threads,
+        meta.by_threads::Bool,
         findings,
         findings_note,
     )

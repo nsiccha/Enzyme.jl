@@ -100,6 +100,20 @@ end
 inserted_values(enzyme_ctx::EnzymeContext) = enzyme_ctx.inserted_values
 inserted_values(::Nothing) = nothing
 
+"""
+    reads_changing_memory(load)::Bool
+
+Whether the reference that `load` reads can be another one when the code runs, as that in a field of a
+mutable object. What is there while the code is compiled says nothing about the reference then: a buffer
+that the first call allocates is still `nothing`. Julia marks such loads as atomic.
+"""
+function reads_changing_memory(load::LLVM.LoadInst)::Bool
+    LLVM.API.LLVMGetOrdering(load) == LLVM.API.LLVMAtomicOrderingNotAtomic && return false
+    haskey(load.metadata, "tbaa") || return true
+    operands = load.metadata["tbaa"].operands
+    return !(length(operands) >= 2 && md_node_name(operands[2]) in ("jtbaa_immut", "jtbaa_const"))
+end
+
 # The object `arg` stands for. `enzyme_ctx` is the compilation `arg` belongs to, which knows the
 # values it named (`nothing` outside of one); `phis` are the phis being resolved further up, see
 # `absint_phi`.
@@ -297,7 +311,7 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
             found = julia_global(ce.name)
             found === nothing || return (true, something(found))
         end
-        if isa(ce, LLVM.ConstantInt)
+        if isa(ce, LLVM.ConstantInt) && !reads_changing_memory(arg)
             ptr = unsafe_load(reinterpret(Ptr{Ptr{Cvoid}}, convert(UInt, ce)))
             if ptr == C_NULL
                 # bt = GPUCompiler.backtrace(arg)
@@ -568,7 +582,7 @@ indices) off a pointer of known type `Ptr{T}`, whose variable index always moves
 by whole elements of `T`, return `(true, Ptr{T}, BITS_VALUE, inner)`, where `inner`
 is the constant byte offset into the element. Otherwise `(false, nothing, nothing, 0)`.
 """
-function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis)
+function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis::Set{LLVM.Instruction})
     indices = arg.operands[2:end]
     (
         length(indices) >= 1 && indices[1].value_type isa LLVM.IntegerType &&
@@ -649,7 +663,7 @@ Only non-atomic memory is accepted. The elements of an `AtomicMemory` can carry 
 thus the size of `T` is not the distance between elements. A memory of an inline `Union`
 is not accepted either, since its selector bytes follow the elements.
 """
-function abs_typeof_memory_data(@nospecialize(mem::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis)
+function abs_typeof_memory_data(@nospecialize(mem::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis::Set{LLVM.Instruction})
     @static if VERSION < v"1.11-"
         return (false, nothing, nothing)
     else
@@ -717,7 +731,7 @@ end
 
 function abs_typeof(
         @nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing},
-        partial::Bool = false, seenphis = Set{LLVM.PHIInst}()
+        partial::Bool = false, seenphis::Set{LLVM.Instruction} = Set{LLVM.Instruction}()
     )::Union{Tuple{Bool, Type, GPUCompiler.ArgumentCC}, Tuple{Bool, Nothing, Nothing}}
     if (arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)) || (arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Derived))
         ce, _ = get_base_and_offset(arg; offsetAllowed = false, inttoptr = true)
@@ -1063,6 +1077,12 @@ function abs_typeof(
             legal, typ, byref, inner = abs_typeof_variable_gep(larg, enzyme_ctx, false, seenphis)
             if legal
                 offset += inner
+            end
+        end
+        if !legal && larg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+            tested = tested_type(larg, arg, enzyme_ctx)
+            if tested !== nothing
+                legal, typ, byref = true, tested, ismutabletype(tested) ? GPUCompiler.MUT_REF : GPUCompiler.BITS_REF
             end
         end
 

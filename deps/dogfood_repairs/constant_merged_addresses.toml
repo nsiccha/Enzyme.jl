@@ -1,0 +1,2 @@
+summary = "Reverse gives a Const array that sits beside active data in a struct no zero-filled copy per call where LLVM merges addresses of the struct's fields in a phi or select, as it does in code that checks several fields for overlap"
+tests = ["test/constant_merged_addresses.jl"]

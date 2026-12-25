@@ -156,6 +156,46 @@ function arena_nested_expm(p, scales, ::Val)
     end
     return total
 end
+# A function that fills an array row by row and returns it, called once: the caller sums the
+# array, so its forward pass runs on its own, and `arena_row_value`, called once per row,
+# overwrites the scratch vector it read, so each call caches one number per element.
+@noinline function arena_row_value(xi, scratch, scale, b)
+    t = xi * b[1]
+    @inbounds for j in eachindex(scratch)
+        v = scratch[j]
+        t = t * v + b[2]
+        scratch[j] = v * scale
+    end
+    return t
+end
+@noinline function arena_fill_rows!(out, x, scratch, scale, b)
+    @inbounds for i in eachindex(out, x)
+        out[i] = arena_row_value(x[i], scratch, scale, b)
+    end
+    return out
+end
+@noinline function arena_total(out)
+    s = 0.0
+    @inbounds for i in eachindex(out)
+        s += out[i]
+    end
+    return s
+end
+arena_rows_once(b, out, x, scratch, scale, ::Val) = 2 * arena_total(arena_fill_rows!(out, x, scratch, scale, b))
+function arena_rows_gradient(b, rows, tag)
+    db = zero(b); out = zeros(rows); x = [0.1 + 0.01 * mod(i, 13) for i in 1:rows]
+    scratch = [0.5 + 0.02 * mod(j, 17) for j in 1:8]
+    autodiff(
+        Reverse, arena_rows_once, Active, Duplicated(copy(b), db), Duplicated(out, zero(out)), Const(x),
+        Duplicated(scratch, zero(scratch)), Const(1.0), Const(tag)
+    )
+    return db
+end
+function arena_rows_value(b, rows)
+    x = [0.1 + 0.01 * mod(i, 13) for i in 1:rows]
+    return arena_rows_once(b, zeros(rows), x, [0.5 + 0.02 * mod(j, 17) for j in 1:8], 1.0, Val(:primal))
+end
+
 arena_expm_gradient(p, tag) = (dp = zero(p); autodiff(Reverse, arena_expm_once, Active, Duplicated(copy(p), dp), Const(tag)); dp)
 arena_expm_many_gradient(p, scales, tag) = (dp = zero(p); autodiff(Reverse, arena_expm_many, Active, Duplicated(copy(p), dp), Const(scales), Const(tag)); dp)
 arena_expm_many_gradient!(dp, p, scales, tag) = (fill!(dp, 0); autodiff(Reverse, arena_expm_many, Active, Duplicated(p, dp), Const(scales), Const(tag)); nothing)
@@ -322,9 +362,39 @@ if ARENA
         reserve = r"call[^\n]*@__enzyme_caller_tape_reserve\("
         baseline = maximum((count(alloc, m.captures[1]) for m in off); init = 0)
         @test baseline >= 9
-        # Peeling can emit a separate leaf for calls outside the loop. The
-        # leaf for the loop body must replace every bounded malloc with a
-        # reservation, regardless of which specialization is printed first.
-        @test any(m -> !occursin(alloc, m.captures[1]) && count(reserve, m.captures[1]) == baseline, on)
+        # Peeling can move calls ahead of the loop. Without the repair
+        # `single_call_tape_arena`, those calls get a leaf of their own that
+        # allocates its caches. The leaf for the loop body must replace every
+        # bounded malloc with a reservation, regardless of which is printed first.
+        reserves_all(m) = !occursin(alloc, m.captures[1]) && count(reserve, m.captures[1]) == baseline
+        @test any(reserves_all, on)
+        if Enzyme.has_dogfood_repair(:single_call_tape_arena)
+            @test all(reserves_all, on)
+        end
+    end
+
+    # The caller lends its arena to a call outside any loop too (repair `single_call_tape_arena`).
+    # Otherwise the calls such a callee makes in its own loop have no arena to borrow from, and
+    # allocate each of their caches on every pass.
+    if Enzyme.has_dogfood_repair(:single_call_tape_arena)
+        @testset "Tape arena through a function called once" begin
+            b = [0.7, 0.1]
+            for rows in (0, 1, 7, 300)
+                on = arena_rows_gradient(b, rows, Val(Symbol(:rows_, rows)))
+                off = with_arena(() -> arena_rows_gradient(b, rows, Val(Symbol(:rows_off_, rows))), false)
+                @test on ≈ off rtol = 1.0e-12 atol = 1.0e-12
+                @test on ≈ central(x -> arena_rows_value(x, rows), b, 1.0e-6) rtol = 1.0e-6 atol = 1.0e-7
+            end
+
+            types = Tuple{Duplicated{Vector{Float64}}, Duplicated{Vector{Float64}}, Const{Vector{Float64}}, Duplicated{Vector{Float64}}, Const{Float64}, Const{Val{:rows_sites}}}
+            leaf = r"^define [^\n]*@augmented_julia_arena_row_value_\d+[^\n]*\n(.*?)^}"ms
+            leaves(on) = with_arena(() -> [m.captures[1] for m in eachmatch(leaf, arena_derivative_ir(arena_rows_once, types))], on)
+            alloc = r"call[^\n]*@malloc\([^\n]*!enzyme_cache_alloc\b"
+            reserve = r"call[^\n]*@__enzyme_caller_tape_reserve\("
+            on, off = leaves(true), leaves(false)
+            @test !isempty(on) && !isempty(off)
+            @test all(body -> count(alloc, body) >= 1 && !occursin(reserve, body), off)
+            @test all(body -> !occursin(alloc, body) && count(reserve, body) >= 1, on)
+        end
     end
 end
