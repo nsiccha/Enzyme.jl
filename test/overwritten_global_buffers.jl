@@ -450,3 +450,100 @@ const OGB_FROM_CONSTANTS = (
         @test only(autodiff(Forward, Const(f), Const(c), Duplicated(x, Float64.(eachindex(x) .== k)))) ≈ expected[k]
     end
 end
+
+# Data whose type Julia only knows when the function runs, as in a script: each operation on it is a call for which
+# Julia looks up the method then. The check does not see what such a call does with the array. Most only read it, so
+# that does not count as a store. What the function itself stores before such a call is lost if the call reads it.
+ogb_untyped_vector = [2.0, 3.0, 4.0]
+ogb_untyped_matrix = [1.0 0.5 0.2; 0.0 1.0 0.3; 0.4 0.0 1.0]
+const OGB_SETTINGS = Dict{Symbol, Any}(:weights => [1.0, 2.0, 3.0], :scale => 2.0)
+const OGB_ANYTHING = Any[[1.0, 2.0, 3.0], 2.5]
+struct OGBUntyped
+    weights
+    scale
+end
+const OGB_UNTYPED = OGBUntyped([1.0, 2.0, 3.0], 2.0)
+ogb_dispatched(f, args...) = Base.inferencebarrier(f)(args...)
+
+const OGB_READ_ONLY = (
+    ("matrix", x -> sum(ogb_untyped_matrix * x), x -> [1.4, 1.5, 1.5]),
+    ("matrix, twice", x -> sum(ogb_untyped_matrix * (ogb_untyped_matrix * x)), x -> vec(sum(ogb_untyped_matrix^2; dims = 1))),
+    ("vector in dots", x -> sum(ogb_untyped_vector .* x .+ ogb_untyped_vector), x -> [2.0, 3.0, 4.0]),
+    ("vector, dispatched", x -> ogb_dispatched(dot, ogb_untyped_vector, x), x -> [2.0, 3.0, 4.0]),
+    ("Dict", x -> sum(OGB_SETTINGS[:weights] .* x) * OGB_SETTINGS[:scale], x -> [2.0, 4.0, 6.0]),
+    ("Dict, twice", x -> sum(OGB_SETTINGS[:weights] .* (OGB_SETTINGS[:weights] .* x)), x -> [1.0, 4.0, 9.0]),
+    ("vector of anything", x -> sum(OGB_ANYTHING[1] .* x) * OGB_ANYTHING[2], x -> [2.5, 5.0, 7.5]),
+    ("number in a vector of anything", x -> sin(x[1]) * (OGB_ANYTHING[2] + 1) + x[2], x -> [3.5 * cos(x[1]), 1.0, 0.0]),
+    ("struct", x -> sum(OGB_UNTYPED.weights .* x) * OGB_UNTYPED.scale, x -> [2.0, 4.0, 6.0]),
+)
+@testset "Reading an untyped $name ($mode)" for (name, f, expected) in OGB_READ_ONLY, mode in (:reverse, :forward)
+    x = ogb_x()
+    @test ogb_gradient(Val(mode), f, x) ≈ expected(ogb_x())
+end
+@testset "Stored here, read by a call that Julia looks up ($mode)" for mode in OGB_MODES
+    ogb_reset!()
+    @test_throws OGBError ogb_gradient(Val(mode), x -> (ogb_fill!(OGB_ARRAY, x); ogb_dispatched(ogb_squares, OGB_ARRAY)::Float64), ogb_x())
+end
+
+# One constant array under two names, in a function that Julia looks up at run time.
+ogb_both_names(t, x) = ogb_dispatched(dot, t[1], x) + ogb_dispatched(dot, t[2], x)
+@testset "One Const array twice, dispatched" begin
+    w, x = [1.0, 2.0, 3.0], ogb_x()
+    dx = zero(x)
+    autodiff(Reverse, Const(ogb_both_names), Active, Const((w, w)), Duplicated(x, dx))
+    @test dx ≈ 2 .* w
+    @test only(autodiff(Forward, Const(ogb_both_names), Const((w, w)), Duplicated(x, [1.0, 0.0, 0.0]))) ≈ 2.0
+end
+
+# A buffer in a global without `const`. Julia 1.12 gets such a global from a function of the runtime.
+ogb_untyped_buffer = zeros(3)
+global ogb_typed_buffer::Vector{Float64} = zeros(3)
+@noinline ogb_fill_untyped!(x) = ogb_fill!(ogb_untyped_buffer::Vector{Float64}, x)
+@noinline ogb_read_untyped() = ogb_squares(ogb_untyped_buffer::Vector{Float64})
+const OGB_UNTYPED_STORES = (
+    ("asserted type", x -> (b = ogb_untyped_buffer::Vector{Float64}; ogb_fill!(b, x); ogb_squares(ogb_untyped_buffer::Vector{Float64}))),
+    ("declared type", x -> (ogb_typed_buffer .= 2 .* x; sum(ogb_typed_buffer))),
+    ("two functions", x -> (ogb_fill_untyped!(x); ogb_read_untyped())),
+    ("dots", x -> (ogb_untyped_buffer .= 2 .* x; sum(ogb_untyped_buffer)::Float64)),
+    (
+        "loop", x -> (
+            for i in 1:3
+                ogb_untyped_buffer[i] = x[i]
+            end; ogb_dispatched(ogb_squares, ogb_untyped_buffer)::Float64
+        ),
+    ),
+    ("mul!", x -> (mul!(ogb_untyped_buffer, OGB_SQUARE, x); sum(ogb_untyped_buffer)::Float64)),
+    (
+        "untyped numbers", x -> (
+            y = x ./ ogb_untyped_vector; for i in 1:3
+                OGB_ARRAY[i] = y[i]
+            end; ogb_squares(OGB_ARRAY)
+        ),
+    ),
+)
+@testset "Untyped global buffer, $name ($mode)" for (name, f) in OGB_UNTYPED_STORES, mode in (:reverse, :forward)
+    ogb_reset!()
+    fill!(ogb_untyped_buffer, 0.0)
+    fill!(ogb_typed_buffer, 0.0)
+    @test_throws OGBError ogb_gradient(Val(mode), f, ogb_x())
+end
+
+# Programs that keep something in a global, and don't read it back.
+const OGB_LOSSES = Dict{Symbol, Float64}()
+const OGB_STATES = Dict{Int, Vector{Float64}}()
+const OGB_HISTORY = Any[]
+const OGB_CALLS = Dict{Symbol, Int}()
+const OGB_WEIGHTS = Dict{Int, Vector{Float64}}()
+const OGB_KEEPING = (
+    ("number in a Dict", x -> (s = ogb_squares(x); OGB_LOSSES[:loss] = s; s), x -> 2 .* x),
+    ("vector in a Dict", x -> (y = 2 .* x; OGB_STATES[1] = y; sum(y)), x -> fill(2.0, 3)),
+    ("vector in a log of anything", x -> (y = 2 .* x; push!(OGB_HISTORY, y); sum(y)), x -> fill(2.0, 3)),
+    ("number of calls", x -> (OGB_CALLS[:f] = get(OGB_CALLS, :f, 0) + 1; ogb_squares(x)), x -> 2 .* x),
+    ("table filled once", x -> (haskey(OGB_WEIGHTS, 3) || (OGB_WEIGHTS[3] = [1.0, 2.0, 3.0]); sum(OGB_WEIGHTS[3] .* x)), x -> [1.0, 2.0, 3.0]),
+    ("untyped buffer that is only filled", x -> (ogb_untyped_buffer .= 2 .* x; ogb_squares(x)), x -> 2 .* x),
+    ("untyped buffer read before it is filled", x -> (s = sum(ogb_untyped_buffer); ogb_untyped_buffer .= 2 .* x; ogb_squares(x) + 0 * s), x -> 2 .* x),
+)
+@testset "Kept in a global, $name ($mode)" for (name, f, expected) in OGB_KEEPING, mode in (:reverse, :forward)
+    x = ogb_x()
+    @test ogb_gradient(Val(mode), f, x) ≈ expected(ogb_x())
+end

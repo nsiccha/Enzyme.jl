@@ -8757,6 +8757,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             device_module && bake_julia_value_globals!(mod, enzyme_ctx.inserted_values)
         end
     end
+    params.run_enzyme && mark_optimized!(mod)
     # What is still symbolic leaves the compilation with the module.
     value_table = julia_value_table(enzyme_ctx, mod)
     # GPUCompiler 2.x hands every Julia value a derivative compiled on behalf of another job

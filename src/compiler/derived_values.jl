@@ -6,8 +6,9 @@
 
 """
     DerivedValues(fn::LLVM.Function, gutils::GradientUtils)
+    DerivedValues(fn::LLVM.Function, given::Vector{Bool})
 
-The values in `fn` that may depend on an argument with a derivative: the numbers in `numbers`, and the pointers to
+The values in `fn` that may depend on an argument with a derivative, or on one that `given` marks: the numbers in `numbers`, and the pointers to
 memory that may hold such a number. Pointers of which one may lead to the memory of the other are in one group
 (`pointer_group`), so what is stored through one of them counts for all. Of an address in the code, only what is
 read and stored there directly is followed.
@@ -18,7 +19,9 @@ struct DerivedValues
     memory::Set{LLVM.Value}
 end
 
-function DerivedValues(fn::LLVM.Function, gutils::GradientUtils)::DerivedValues
+DerivedValues(fn::LLVM.Function, gutils::GradientUtils)::DerivedValues =
+    DerivedValues(fn, Bool[!is_constant_value(gutils, param) for param in fn.parameters])
+function DerivedValues(fn::LLVM.Function, given::Vector{Bool})::DerivedValues
     derived = DerivedValues(Dict{LLVM.Value, LLVM.Value}(), Set{LLVM.Value}(), Set{LLVM.Value}())
     # The code that puts together an error's message may take any of the arrays.
     dead = may_catch_errors(fn) ? Set{LLVM.BasicBlock}() : guaranteed_unreachable(fn)
@@ -29,8 +32,8 @@ function DerivedValues(fn::LLVM.Function, gutils::GradientUtils)::DerivedValues
     for bb in blocks, inst in bb.instructions
         join_pointers!(derived, inst)
     end
-    for param in fn.parameters
-        is_constant_value(gutils, param) || mark_derived!(derived, param)
+    for (param, marked) in zip(fn.parameters, given)
+        marked && mark_derived!(derived, param)
     end
     again = true
     while again
@@ -48,6 +51,10 @@ function is_derived(derived::DerivedValues, @nospecialize(val::LLVM.Value))::Boo
     val in derived.numbers && return true
     return is_pointer_like(derived, val) && pointer_group(derived, val) in derived.memory
 end
+
+# Which arguments of `call` may depend on one with a derivative, or point to memory that does.
+derived_arguments(derived::DerivedValues, call::LLVM.CallInst)::Vector{Bool} =
+    Bool[is_derived(derived, stored_place(op)) for op in call.arguments]
 
 # Whether `val` holds a pointer or is an address as an integer.
 is_pointer_like(derived::DerivedValues, @nospecialize(val::LLVM.Value))::Bool =

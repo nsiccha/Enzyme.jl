@@ -10,7 +10,8 @@
 An array of numbers that the code reaches from a global. `root` is an address in the code, and
 each of `steps` leads on: it has the byte at which a reference is, counted from the address or in
 the object reached last, and the type of the object that it refers to. Without steps, the array
-itself is at `root`.
+itself is at `root`. A first step at `BINDING_VALUE` leads to what a global variable refers to, whose binding is at
+`root`.
 
 `objects` has the values that are the array, for each function, and `users` the functions that have
 such a value or call one of `users`.
@@ -32,6 +33,10 @@ end
 GlobalArray((root, steps)::Tuple{LLVM.Value, Vector{Tuple{Int, DataType}}}) = GlobalArray(
     root, steps, Dict{LLVM.Function, Vector{LLVM.Value}}(), Set{LLVM.Function}(), Dict{LLVM.Function, Vector{LLVM.Value}}(), false,
 )
+
+# Julia 1.12 and later get the value of a global variable without a declared type from a function
+# (`jl_get_binding_value_seqcst`), not from a byte of its binding.
+const BINDING_VALUE = -1
 
 # How many values the search for the way from a global to one object follows (`WaySearch`).
 const MAX_WAY_VALUES = 256
@@ -77,19 +82,35 @@ const OBJECT_TAGS = (
     record_literal_objects!(enzyme_ctx, mod)
 
 Record the addresses of the objects that the code of `mod` holds as numbers, before LLVM optimizes it
-(`literal_object_at`). Julia 1.12 and later give each object a name instead.
+(`literal_object_at`). Julia 1.12 and later give each object a name instead. The code of a derivative that `mod`
+contains is optimized already (`mark_optimized!`), so a number in it may also be the address of a field.
 """
 function record_literal_objects!(enzyme_ctx::EnzymeContext, mod::LLVM.Module)::Nothing
     VERSION < v"1.12-" || return nothing
     found, seen = Set{UInt}(enzyme_ctx.literal_objects), Set{LLVM.Value}()
-    for fn in mod.functions, bb in fn.blocks, inst in bb.instructions, op in inst.operands
-        has_constants(op) || continue
-        add_object_addresses!(found, op, seen)
-        is_in_object(inst, op) || continue
-        address = number_under(op)
-        address === nothing || push!(found, address)
+    for fn in mod.functions
+        haskey(fn.function_attributes, OPTIMIZED_ATTRIBUTE) && continue
+        for bb in fn.blocks, inst in bb.instructions, op in inst.operands
+            has_constants(op) || continue
+            add_object_addresses!(found, op, seen)
+            is_in_object(inst, op) || continue
+            address = number_under(op)
+            address === nothing || push!(found, address)
+        end
     end
     copy!(enzyme_ctx.literal_objects, sort!(collect(found)))
+    return nothing
+end
+
+const OPTIMIZED_ATTRIBUTE = "enzymejl_optimized"
+
+# Mark the functions of a derivative that LLVM has optimized, for a derivative of it.
+function mark_optimized!(mod::LLVM.Module)::Nothing
+    VERSION < v"1.12-" || return nothing
+    for fn in mod.functions
+        (isempty(fn.blocks) || haskey(fn.function_attributes, OPTIMIZED_ATTRIBUTE)) && continue
+        push!(fn.function_attributes, StringAttribute(OPTIMIZED_ATTRIBUTE))
+    end
     return nothing
 end
 
@@ -362,6 +383,28 @@ function ways_from_global(load::LLVM.LoadInst, search::WaySearch)::Vector{Global
     return ways
 end
 
+is_binding_read(call::LLVM.CallInst)::Bool =
+    isa(call.called_operand, LLVM.Function) && public_runtime_name(call.called_operand.name) == "jl_get_binding_value_seqcst"
+
+# The ways to the value of the global variable that `call` reads. Its type is that of what the variable refers to now.
+function ways_from_binding(call::LLVM.CallInst, search::WaySearch)::Vector{GlobalWay}
+    ways = GlobalWay[]
+    for (root, steps) in ways_to_object(call.arguments[1], call, search)
+        isa(root, LLVM.GlobalVariable) && length(steps) == 1 || continue
+        found = julia_value_of_slot(root, search.enzyme_ctx)
+        (found !== nothing && isa(something(found), Core.Binding)) || continue
+        push!(ways, (root, [(BINDING_VALUE, bound_type(something(found)))]))
+    end
+    return ways
+end
+
+# The type of the value of a global variable, or `Nothing` if it has none yet.
+function bound_type(binding::Core.Binding)::DataType
+    variable, world = binding.globalref, Base.get_world_counter()
+    Base.invoke_in_world(world, isdefined, variable.mod, variable.name)::Bool || return Nothing
+    return Core.Typeof(Base.invoke_in_world(world, getglobal, variable.mod, variable.name))
+end
+
 # The ways on which `load` gets a reference from an object that a global leads to, at one of `ends`.
 function ways_at_ends(ends::WayEnds, load::LLVM.LoadInst, search::WaySearch)::Vector{GlobalWay}
     ways = unique(ends.held)
@@ -596,6 +639,11 @@ end
 
 # What is at byte `at` of the object that `call` returns.
 function add_returned!(ends::WayEnds, call::LLVM.CallInst, at::Int, search::WaySearch)::Nothing
+    if is_binding_read(call)
+        for way in ways_from_binding(call, search)
+            push!(ends.in_objects, (way, at))
+        end
+    end
     has_body(call) || return nothing
     for ret in returns_of(call.called_operand::LLVM.Function)
         add_way_ends!(ends, ret.operands[1], at, ret, search)
@@ -625,6 +673,9 @@ function literal_array_type(
     end
     ty = LLVM.PointerType(LLVM.StructType(LLVMType[]), LLVM.addrspace(ptr.value_type))
     (LLVM.addrspace(ptr.value_type) in (Tracked, Derived) && ptr.value_type == ty) || return nothing
+    # The code also passes on the small tags that stand for some types (`small_typeof`).
+    base, _ = get_base_and_offset(ptr; offsetAllowed = false, inttoptr = true)
+    isa(base, LLVM.ConstantInt) && !is_known_address(base, enzyme_ctx) && return nothing
     return type_unless_empty(ptr, enzyme_ctx)
 end
 
@@ -658,18 +709,7 @@ function global_arrays(
         if isa(inst, LLVM.LoadInst)
             isa(inst.value_type, LLVM.PointerType) || continue
             ways = ways_from_global(inst, WaySearch(enzyme_ctx))
-            for (root, steps) in ways
-                if isempty(steps)
-                    T = listed_type(literal_object_type(root, enzyme_ctx))
-                    T === nothing || add_global_array!(found, known, T, (root, steps), fn, inst)
-                    continue
-                end
-                at, S = last(steps)
-                holds_arrays(S) && add_global_array!(found, known, Nothing, (root, steps), fn, inst)
-                for T in types_at_end(steps, types)
-                    add_global_array!(found, known, T, (root, [steps[1:(end - 1)]; (at, T)]), fn, inst)
-                end
-            end
+            add_at_ways!(found, known, ways, types, fn, inst, enzyme_ctx)
             isempty(ways) || continue
             from, at = get_base_and_offset(inst.operands[1]; inttoptr = true, inst)
             if is_literal_address(from) && at == 0
@@ -684,6 +724,8 @@ function global_arrays(
             end
         elseif isa(inst, LLVM.CallInst)
             has_body(inst) && push!(calls, (fn, inst))
+            is_binding_read(inst) &&
+                add_at_ways!(found, known, ways_from_binding(inst, WaySearch(enzyme_ctx)), types, fn, inst, enzyme_ctx)
             for arg in inst.arguments
                 add_literal_array!(found, known, fn, inst, arg, enzyme_ctx)
             end
@@ -697,6 +739,26 @@ function global_arrays(
         add_callers!(array.users, calls)
     end
     return found
+end
+
+# Add the arrays of numbers, and the objects that hold some, to which `ways` lead. `inst` gets the reference to them.
+function add_at_ways!(
+        found::Vector{Tuple{DataType, GlobalArray}}, known::Dict{GlobalWay, GlobalArray}, ways::Vector{GlobalWay},
+        types::Vector{DataType}, fn::LLVM.Function, inst::LLVM.Instruction, enzyme_ctx::Union{EnzymeContext, Nothing},
+    )::Nothing
+    for (root, steps) in ways
+        if isempty(steps)
+            T = listed_type(literal_object_type(root, enzyme_ctx))
+            T === nothing || add_global_array!(found, known, T, (root, steps), fn, inst)
+            continue
+        end
+        at, S = last(steps)
+        holds_arrays(S) && add_global_array!(found, known, Nothing, (root, steps), fn, inst)
+        for T in types_at_end(steps, types)
+            add_global_array!(found, known, T, (root, [steps[1:(end - 1)]; (at, T)]), fn, inst)
+        end
+    end
+    return nothing
 end
 
 function add_global_array!(
@@ -991,17 +1053,53 @@ function root_place(root::LLVM.Value)::LLVM.Value
     return LLVM.const_pointercast(root, LLVM.PointerType(i8, LLVM.addrspace(root.value_type)))
 end
 
-# The object to which the reference at `place` refers, and whether that has the type `T`. If the reference is
-# missing, the object is `nothing`.
-function object_at!(B::LLVM.IRBuilder, @nospecialize(place::LLVM.Value), T::DataType)::Tuple{LLVM.Value, LLVM.Value}
+# A new function in `mod` that returns the object to which the reference at a place refers, for `object_at!`. The
+# derivative of a derivative does not follow it: the object may be a constant that LLVM finds, and libEnzyme cannot
+# follow a constant that is chosen like this. LLVM adapts such a function to its calls, so no two places share one.
+# With `bound`, the reference is to the binding of a global variable, and the object is the value of that.
+function object_at_function!(mod::LLVM.Module, T::DataType, bound::Bool)::LLVM.Function
     T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
-    typeof_fn, typeof_ty =
-        get_function!(B.insert_block.parent.parent, "jl_typeof", LLVM.FunctionType(T_prjlvalue, LLVM.LLVMType[T_prjlvalue]))
-    object = LLVM.load!(B, T_prjlvalue, LLVM.pointercast!(B, place, LLVM.PointerType(T_prjlvalue, LLVM.addrspace(place.value_type))))
+    fn = LLVM.Function(mod, "enzymejl_object_at", LLVM.FunctionType(T_prjlvalue, LLVMType[LLVM.PointerType(T_prjlvalue, Derived)]))
+    fn.linkage = LLVM.API.LLVMInternalLinkage
+    for attribute in (
+            EnumAttribute(:nounwind), EnumAttribute(:willreturn), EnumAttribute(:noinline), StringAttribute("enzyme_inactive"),
+            StringAttribute("enzyme_no_escaping_allocation"),
+        )
+        push!(fn.function_attributes, attribute)
+    end
+    B = IRBuilder()
+    position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+    typeof_fn, typeof_ty = get_function!(mod, "jl_typeof", LLVM.FunctionType(T_prjlvalue, LLVMType[T_prjlvalue]))
+    none = unsafe_to_llvm(B, nothing)
+    if bound
+        T_pjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]))
+        value_fn, value_ty = get_function!(mod, "jl_get_binding_value_seqcst", LLVM.FunctionType(T_prjlvalue, LLVMType[T_pjlvalue]))
+        slot = LLVM.pointercast!(B, only(fn.parameters), LLVM.PointerType(T_pjlvalue, Derived))
+        object = call!(B, value_ty, value_fn, LLVM.Value[LLVM.load!(B, T_pjlvalue, slot)])
+    else
+        object = LLVM.load!(B, T_prjlvalue, only(fn.parameters))
+    end
     missing_object = LLVM.icmp!(B, LLVM.API.LLVMIntEQ, object, LLVM.null(T_prjlvalue))
-    object = LLVM.select!(B, missing_object, unsafe_to_llvm(B, nothing), object)
+    object = LLVM.select!(B, missing_object, none, object)
     type = call!(B, typeof_ty, typeof_fn, LLVM.Value[object])
-    return object, LLVM.icmp!(B, LLVM.API.LLVMIntEQ, type, unsafe_to_llvm(B, T))
+    expected = LLVM.icmp!(B, LLVM.API.LLVMIntEQ, type, unsafe_to_llvm(B, T))
+    LLVM.ret!(B, LLVM.select!(B, expected, object, none))
+    LLVM.dispose(B)
+    return fn
+end
+
+# The object to which the step `(at, T)` leads from `place`, and whether that has the type `T`. If not, or if the
+# reference is missing, the object is `nothing`.
+function object_at!(B::LLVM.IRBuilder, @nospecialize(place::LLVM.Value), (at, T)::Tuple{Int, DataType})::Tuple{LLVM.Value, LLVM.Value}
+    bound = at == BINDING_VALUE
+    fn = object_at_function!(B.insert_block.parent.parent, T, bound)
+    bound || at == 0 || (place = LLVM.gep!(B, LLVM.Int8Type(), place, LLVM.Value[LLVM.ConstantInt(LLVM.Int64Type(), at)]))
+    T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+    place = LLVM.pointercast!(B, place, LLVM.PointerType(T_prjlvalue, LLVM.addrspace(place.value_type)))
+    LLVM.addrspace(place.value_type) == Derived ||
+        (place = LLVM.addrspacecast!(B, place, LLVM.PointerType(T_prjlvalue, Derived)))
+    object = call!(B, fn.function_type, fn, LLVM.Value[place])
+    return object, LLVM.icmp!(B, LLVM.API.LLVMIntNE, object, unsafe_to_llvm(B, nothing))
 end
 
 # The place of the object to which `steps` lead from `root`. The first `bytes` of it can be read, and are zero if it
@@ -1014,15 +1112,13 @@ function reached_place!(
     i64, i8 = LLVM.Int64Type(), LLVM.Int8Type()
     none = private_constant!(B.insert_block.parent.parent, LLVM.null(LLVM.ArrayType(i64, cld(bytes, sizeof(Int)))), "enzyme_no_object")
     none = LLVM.const_pointercast(none, LLVM.PointerType(i8))
-    for (at, T) in steps
-        object, expected = object_at!(B, byte_after!(B, place, at), T)
+    for step in steps
+        object, expected = object_at!(B, place, step)
         reached = struct_ptr!(B, object, i8)
         place = LLVM.select!(B, expected, reached, LLVM.addrspacecast!(B, none, reached.value_type))
     end
     return place
 end
-byte_after!(B::LLVM.IRBuilder, @nospecialize(place::LLVM.Value), at::Int)::LLVM.Value =
-    at == 0 ? place : LLVM.gep!(B, LLVM.Int8Type(), place, LLVM.Value[LLVM.ConstantInt(LLVM.Int64Type(), at)])
 
 # How many bytes of each object on the way of `array` its steps read.
 function step_bytes(array::GlobalArray)::Int
@@ -1054,8 +1150,6 @@ function global_object!(B::LLVM.IRBuilder, array::GlobalArray)::LLVM.Value
         LLVM.addrspace(place.value_type) == Tracked && return place
         return LLVM.const_addrspacecast(place, LLVM.PointerType(T_jlvalue, Tracked))
     end
-    at, T = last(array.steps)
     place = reached_place!(B, array.root, view(array.steps, 1:(length(array.steps) - 1)), step_bytes(array))
-    object, expected = object_at!(B, byte_after!(B, place, at), T)
-    return LLVM.select!(B, expected, object, unsafe_to_llvm(B, nothing))
+    return first(object_at!(B, place, last(array.steps)))
 end

@@ -306,8 +306,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   allocate it in the function. Reading a global array before anything with a derivative is stored there is fine,
   and so is an array that the function only adds to, such as a log. A function that reads the buffer
   for something without a derivative, such as printing it, can raise although nothing is lost. So can
-  one that gets the buffer from another function in a loop, or in a function that it calls. A store or
-  read in a function that is called through run-time dispatch is not seen. Check
+  one that gets the buffer from another function in a loop, or in a function that it calls. Of a function
+  that Julia looks up at run time, as for data from a global that is not `const`, only the name counts:
+  one that ends in `!` stores into its arguments. A store that such a function makes elsewhere, or into a
+  buffer that such a function returns, is still lost without an error. Check
   for `overwritten_global_buffers` with `Enzyme.has_dogfood_repair`.
 - The same goes for a buffer that the function picks out of a global container, such as `POOL[i]`,
   `TAB[:work]` in a `Dict` or `IdDict`, or `CACHES[i].work`. All arrays of one container count as one: a

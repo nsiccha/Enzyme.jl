@@ -441,7 +441,15 @@ Pass the buffer as a `Duplicated` argument and use it through that argument, or 
 
 The buffer can also come from a global container, such as `POOL[i]` in a vector of arrays or `TABLE[:work]` in a `Dict`. All arrays of one container count as one there, so a function that stores into one buffer of a pool and reads another one raises, too. If the global buffer is also passed as `Duplicated`, only what goes through the argument has a derivative.
 
-Two arguments that are both `Const` raise in the same way, if they are the same array and the function reads through one what it stored through the other. The check does not see what happens in a function that is called through run-time dispatch, or an array that a global only refers to after the call has started.
+Two arguments that are both `Const` raise in the same way, if they are the same array and the function reads through one what it stored through the other.
+
+Some of these programs still give a wrong gradient without an error. Data from a global that is not declared `const` has no known type, so Julia looks up the functions that use it only when they are called. The check knows such a function by its name alone: it takes one that ends in `!` to store in its arguments, and any other one to only read them. It misses
+
+- a store that such a function makes in another array, or in an argument although its name has no `!`
+- a buffer that such a function returns, such as an entry of a `Dict` in a global that is not `const`
+- an array that a global only refers to after the call has started.
+
+The check follows the first two if the global is declared `const`, or has a type as in `global BUFFER::Vector{Float64} = zeros(3)`, so that Julia knows which function it calls.
 
 ## Reused zero shadows of constant data
 
