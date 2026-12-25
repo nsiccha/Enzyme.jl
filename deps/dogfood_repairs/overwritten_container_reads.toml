@@ -1,0 +1,2 @@
+summary = "An array passed as Duplicated that a Const tuple, struct, view, Ref or callable also holds, or the other way around, raises EnzymeRuntimeActivityError where the function writes it and reads it back through the Const argument, instead of losing that part of the gradient; views without an element in common never raise"
+tests = ["test/overwritten_container_reads.jl"]

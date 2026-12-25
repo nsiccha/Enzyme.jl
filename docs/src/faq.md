@@ -395,6 +395,50 @@ With `Const(b)`, the reused buffer has no derivative storage. When a branch choo
 
 This check cannot catch every misuse. If a call hides the write, the derivative can still be wrong. Turning on runtime activity can also silently lose the derivative. Pass the object that owns the buffer as `Duplicated`.
 
+## One array as both `Const` and `Duplicated`
+
+The same array can be passed twice, as `Const(x)` for `W` and as `Duplicated(x, dx)` for `x`. `Const` asks for no derivative of what `W` holds when the function is called. What the function itself stores through `x` has a derivative, but a read through `W` gives it none. If the function reads an element through `W` after it has stored something there through `x`, part of the gradient would be lost, so Enzyme raises `EnzymeRuntimeActivityError`:
+
+```julia
+function f(W, x)
+    x .= 2 .* x
+    return sum(abs2, W)  # reads what the line before stored
+end
+
+x = [1.0, 2.0]
+Enzyme.autodiff(Reverse, Const(f), Active, Const(x), Duplicated(x, zero(x)))  # raises
+```
+
+A function that reads each element before it overwrites it, such as `x .= W .* x`, keeps its right gradient. Enzyme proves that order when it compiles the derivative. Where it cannot, it raises although nothing would be lost. Two arrays that share no memory never raise.
+
+The array can also sit in a tuple, a struct, a view, a `Ref` or a callable, as in `Const((x, 1))` or `Const(view(x, 1:2))`. Two views of one array, such as two columns of a matrix, only count as sharing memory if they have an element in common.
+
+The `Const` argument can also hold the array behind another object: in a vector of arrays, a `Dict`, a `Ref` inside a tuple, or a field whose type does not name it, such as `a::Any`. Where such an array is, is only known when the function runs. If the function may read one after it stored something, the derivative looks through what the function reads from the `Const` argument on every call, which takes longer the more arrays a vector or `Dict` holds. There, a function that reads each element before it overwrites it raises, too.
+
+The `Duplicated` argument can hold the array in the same way, such as a work array in a nested model. Only arrays that the function writes there count, so the model can hold the constant data, too, as long as the function only reads it. If the function writes one array of a vector or `Dict`, all arrays in it count as written.
+
+The same goes for an array that the function has from a global instead of an argument, such as a preallocated buffer in a `const` `Ref`:
+
+```julia
+const BUFFER = Ref(zeros(2))
+
+function g(W, x)
+    BUFFER[] .= 2 .* x
+    return sum(abs2, W)  # reads the buffer if `W` is that array
+end
+
+Enzyme.autodiff(Reverse, Const(g), Active, Const(BUFFER[]), Duplicated(x, zero(x)))  # raises
+```
+
+What the function stores in a global has no derivative at all, so it raises as well if it reads the buffer back through the global:
+
+```julia
+h(x) = (BUFFER[] .= 2 .* x; sum(abs2, BUFFER[]))
+Enzyme.autodiff(Reverse, Const(h), Active, Duplicated(x, zero(x)))  # raises
+```
+
+Pass the buffer as a `Duplicated` argument and use it through that argument, or allocate it in the function. A function that only reads the global array, or reads it before it stores something with a derivative there, does not raise. Neither does one that only adds to the array, such as a log. The check does not see an array that the function picks out of another array, such as `BUFFERS[i]`, or one that a global only refers to after the call has started.
+
 ## Reused zero shadows of constant data
 
 A function can store constant data into a `Duplicated` argument, for example a view of a struct that holds a `Const` array beside active data, assigned to a `Duplicated` `Ref`. The stored struct then needs a shadow, and Enzyme gives the constant array a zero-filled copy as its part of that shadow. Derivatives written into that copy are discarded.

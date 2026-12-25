@@ -1,0 +1,2 @@
+summary = "A function that stores into a Duplicated array and then reads it through a Const argument that reaches it through another object, such as a vector of arrays or a Dict, raises EnzymeRuntimeActivityError instead of returning a zero gradient"
+tests = ["test/overwritten_object_reads.jl"]

@@ -1,0 +1,2 @@
+summary = "A function that compares two arrays and picks the differentiated one, as in W === x ? x : copy(W), keeps its derivative where one array is passed as both Duplicated and Const or is also held by a global constant; Reverse and Forward returned zero without an error"
+tests = ["test/constant_equal_pointers.jl", "test/constant_broadcast_copies.jl"]

@@ -173,3 +173,17 @@ end
         ),
     )
 end
+
+# The search for arrays that an argument reaches through another object: what it takes to compile the first
+# such derivative, and its walks at run time for a vector of vectors.
+@setup_workload begin
+    precompile(Compiler.raise_behind_objects!, (LLVM.IRBuilder, Compiler.GradientUtils, LLVM.CallInst, Vector{Compiler.LatePair}))
+    precompile(Compiler.plan_behind, (LLVM.Argument, Int, Bool, Compiler.EnzymeContext))
+    precompile(Compiler.store_overwrites_behind, (Vector{Vector{Float64}}, Ptr{Int}, Bool, Ptr{UInt}, Int))
+    precompile(
+        Compiler.store_overwrites_between,
+        (Vector{Vector{Float64}}, Ptr{Int}, Vector{Vector{Float64}}, Ptr{Int}, Ptr{UInt}),
+    )
+    precompile(Compiler.walk_planned!, (Compiler.DisjointWalk, Vector{Vector{Float64}}, Compiler.ConstReadNode))
+    precompile(Compiler.walk_planned!, (Compiler.DisjointWalk, Vector{Float64}, Compiler.ConstReadNode))
+end

@@ -536,6 +536,20 @@ end
     return nothing
 end
 
+@register_fwd function overwritten_read_fwd(B, orig, gutils, normalR, shadowR)
+    check_overwritten_reads!(B, gutils, orig)
+    return true
+end
+
+@register_aug function overwritten_read_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    check_overwritten_reads!(B, gutils, orig)
+    return true
+end
+
+@register_rev function overwritten_read_rev(B, orig, gutils, tape)
+    return nothing
+end
+
 @register_rev function duplicate_rev(B, orig, gutils, tape)
     origops = orig.arguments
     ops = [new_from_original(gutils, o) for o in origops]
@@ -2665,6 +2679,12 @@ end
         @augfunc(wait_augfwd),
         @revfunc(wait_rev),
         @fwdfunc(wait_fwd),
+    )
+    register_handler!(
+        (OVERWRITTEN_READ_CHECK,),
+        @augfunc(overwritten_read_augfwd),
+        @revfunc(overwritten_read_rev),
+        @fwdfunc(overwritten_read_fwd),
     )
     register_handler!(
         (CONSTANT_STORAGE_CHECK,),
