@@ -113,6 +113,20 @@ function field_sum_allocation(n)
     return @allocated field_gradient(field_sum, 3.0)
 end
 
+# The getter and the call that reads the field are both in the loop.
+function loop_field_sum(x)
+    s = zero(x)
+    for _ in 1:3
+        s += (x * sum(data.y))::Float64
+    end
+    return s
+end
+function loop_field_sum_allocation(n)
+    global data = (; y = fill(2.0, n), A = zeros(1, 1))
+    @test field_gradient(loop_field_sum, 3.0) == 6n
+    return @allocated field_gradient(loop_field_sum, 3.0)
+end
+
 @testset "Read-only dynamic field projections" begin
     small = field_loss_allocation(64)
     large = field_loss_allocation(512)
@@ -123,5 +137,9 @@ end
     small = field_sum_allocation(128)
     large = field_sum_allocation(8192)
     # A scalar gradient needs no vector. A shadow of the field would add 63 KiB.
+    @test large - small < 16 * 1024
+
+    small = loop_field_sum_allocation(128)
+    large = loop_field_sum_allocation(8192)
     @test large - small < 16 * 1024
 end

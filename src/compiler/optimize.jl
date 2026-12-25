@@ -158,6 +158,7 @@ const UnswitchBeforeMathInlining = Ref(true)
 
 # `enzyme_ctx` is the compilation `mod` belongs to, `nothing` outside of one.
 function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enzyme_ctx::Union{EnzymeContext, Nothing}, tti = nothing)
+    inline_zero_fills!(mod)
     hide_object_comparisons!(mod, enzyme_ctx)
     @dispose pb = PassBuilder() begin
         if tti !== nothing
@@ -241,6 +242,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             register!(pb, FoldObjectComparisonsPass())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
             register!(pb, MarkSimdLoopsPass())
+            register!(pb, MarkLoopRoundsPass())
             register!(pb, HoistIvdepLoadsPass())
             register!(pb, HoldWriteBarriersPass())
             register!(pb, ReleaseWriteBarriersPass())
@@ -303,6 +305,8 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     # unknown trip count gives it a strided body and a remainder loop,
                     # which the reverse pass inherits and the vectorizer after AD turns
                     # into gathers and scatters.
+                    # The storage check treats the copies of an instruction like the rounds of a loop.
+                    add!(fpm, MarkLoopRoundsPass())
                     add!(fpm, LoopUnrollPass(opt_level = 2, partial = false, runtime = false)) # what opt level?
                     add!(fpm, StashGCAllocTypes())
                     add!(fpm, AllocOptPass())
@@ -739,7 +743,8 @@ end
 const DumpPreCallConv = Ref(false)
 const DumpPostCallConv = Ref(false)
 
-function fixup_callconv!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, tti = nothing)
+# `values` holds the Julia values that `mod` refers to by name (`JuliaValueTable`), if it isn't linked yet.
+function fixup_callconv!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, tti = nothing; values = nothing)
     addr13NoAlias(mod)
 
     removeDeadArgs!(
@@ -827,6 +832,8 @@ function fixup_callconv!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
             end
         end
     end
+    # Before the first dead store elimination, here or in Julia's pipeline.
+    protect_references!(mod, values)
     verifier_msg = verification_error(mod)
     if verifier_msg !== nothing
         throw(

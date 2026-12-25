@@ -1,0 +1,2 @@
+summary = "make_zero of a value that holds many struct types compiles one method for all structs whose type is known only at run time, where it compiled one per type; shadows are the same, a method a package adds for its own type still takes over, and a call for known types is compiled for them as before"
+tests = ["test/make_zero.jl"]

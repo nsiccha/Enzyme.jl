@@ -2290,7 +2290,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 println(io, " lhs_skipload", lhs_skipload)
                 println(io, " rhs_skipload", rhs_skipload)
             end
-            bt = GPUCompiler.backtrace(st.inst)
+            bt = instruction_backtrace(st.inst)
             mi, _ = Compiler.enzyme_custom_extract_mi(st.f, false) #=error=#
             world = enzyme_world_if_active()
             if mi !== nothing && world !== nothing
@@ -2312,7 +2312,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         println(io, " offset: ", string(offset))
         println(io, " hasload: ", string(hasload))
     end
-    bt = GPUCompiler.backtrace(st.inst)
+    bt = instruction_backtrace(st.inst)
     mi, _ = Compiler.enzyme_custom_extract_mi(st.f, false) #=error=#
     world = enzyme_world_if_active()
     if mi !== nothing && world !== nothing
@@ -2333,7 +2333,7 @@ function nodecayed_runtime_message(err::EnzymeInternalError)::String
         print(io, err.msg)
         if err.bt !== nothing && !isempty(err.bt)
             println(io, "Location of the phi:")
-            Base.show_backtrace(io, err.bt)
+            show_frames(io, err.bt)
             println(io)
         end
         if VERBOSE_ERRORS[] && err.ir !== nothing
@@ -2539,8 +2539,19 @@ function fold_redundant_nodecayed_phis!(live::Set{LLVM.PHIInst})
     return
 end
 
+# Whether instruction `a` dominates instruction `b`, as `LLVM.dominates` answers it. That
+# method and the C wrapper under it are compiled once for every pair of instruction types they
+# are called with, and the passes here ask about instructions whose types are known only at run
+# time: for a large derivative Julia compiled this one question a few hundred times. This method
+# is compiled once.
+function instruction_dominates(domtree::LLVM.DomTree, @nospecialize(a::LLVM.Instruction), @nospecialize(b::LLVM.Instruction))::Bool
+    return LLVM.API.LLVMDominatorTreeInstructionDominates(
+        domtree, Base.unsafe_convert(LLVM.API.LLVMValueRef, a), Base.unsafe_convert(LLVM.API.LLVMValueRef, b)
+    ) != 0
+end
+
 nodecayed_dominates(domtree::LLVM.DomTree, @nospecialize(v::LLVM.Value), q::LLVM.PHIInst)::Bool =
-    !isa(v, LLVM.Instruction) || LLVM.dominates(domtree, v, q)
+    !isa(v, LLVM.Instruction) || instruction_dominates(domtree, v, q)
 
 function fold_redundant_nodecayed_phis!(domtree::LLVM.DomTree, live::Set{LLVM.PHIInst})
     changed = true
@@ -3505,7 +3516,7 @@ function fix_decayaddr!(mod::LLVM.Module)
                 #    end
                 # end
                 if !isa(st, LLVM.CallInst)
-                    bt = GPUCompiler.backtrace(st)
+                    bt = instruction_backtrace(st)
                     msg = sprint() do io::IO
                         println(io, string(f))
                         println(io, inst)
@@ -3513,7 +3524,7 @@ function fix_decayaddr!(mod::LLVM.Module)
                         print(io, "Illegal decay of nonnull\n")
                         if bt !== nothing
                             print(io, "\nCaused by:")
-                            Base.show_backtrace(io, bt)
+                            show_frames(io, bt)
                             println(io)
                         end
                     end
@@ -4045,6 +4056,55 @@ function needs_return_roots(fn::LLVM.Function, i::Integer)
     return any(attr -> attr.kind == sretkind, collect(fn.parameter_attributes[1]))
 end
 
+"""
+    returned_through_itself(fn)::Union{Nothing, Int}
+
+The parameter that `fn`, a function that calls itself, always returns, or `nothing`. LLVM gives
+a parameter the attribute `returned` only if every return names it. A function such as
+`f(a, n) = (n == 0 && return a; b = f(a, n - 1); b[1] *= 2; b)` returns it, too: the
+innermost call returns `a`, and each other one what the call inside it returned.
+"""
+function returned_through_itself(fn::LLVM.Function)::Union{Nothing, Int}
+    isa(fn.function_type.return_type, LLVM.PointerType) || return nothing
+    returned = LLVM.Value[]
+    for bb in fn.blocks
+        isa(bb.terminator, LLVM.RetInst) && push!(returned, bb.terminator.operands[1])
+    end
+    for (i, arg) in enumerate(fn.parameters)
+        arg.value_type == fn.function_type.return_type || continue
+        returns_parameter(fn, i, returned) && return i
+    end
+    return nothing
+end
+
+# Whether each value in `returned` is parameter `i` of `fn` if a call of `fn` returns what it gets
+# there, and one is the parameter itself.
+function returns_parameter(fn::LLVM.Function, i::Int, returned::Vector{LLVM.Value})::Bool
+    arg = fn.parameters[i]
+    todo = copy(returned)
+    seen = Set{LLVM.Value}()
+    direct = false
+    while !isempty(todo)
+        val = pop!(todo)
+        val in seen && continue
+        push!(seen, val)
+        if val == arg
+            direct = true
+        elseif isa(val, LLVM.PHIInst)
+            for (from, _) in val.incoming
+                push!(todo, from)
+            end
+        elseif isa(val, LLVM.SelectInst)
+            push!(todo, val.operands[2], val.operands[3])
+        elseif isa(val, LLVM.CallInst) && val.called_operand == fn && val.called_type == fn.function_type
+            push!(todo, val.arguments[i])
+        else
+            return false
+        end
+    end
+    return direct
+end
+
 function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
     globs = LLVM.GlobalVariable[]
     for g in mod.globals
@@ -4092,6 +4152,7 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
             toremove = Int64[]
             # Don't bother with functions we're about to delete anyways
             if has_user
+                argn = returned_through_itself(fn)
                 for (i, arg) in enumerate(fn.parameters)
                     if any(
                             attr.kind == RETURNED_ATTR_KIND for
@@ -4373,6 +4434,9 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
                         changed = true
                         push!(next, un.parent.parent.name)
                         LLVM.replace_uses!(un, un.operands[argn])
+                        # In `fn` itself, the argument may now have the uses the result had, which
+                        # the check above has not seen. The next round decides about it.
+                        un.parent.parent == fn && filter!(!=(argn - 1), toremove)
                     end
                 else
                     for u in un.users
@@ -4915,6 +4979,7 @@ function removeDeadArgs!(
         register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
         sink_adjoints && register!(pb, SinkAdjointInitializersPass())
+        sink_adjoints && register!(pb, PromoteStackSlotsPass())
         add!(pb, ModulePassManager()) do mpm
             add!(mpm, FunctionPassManager()) do fpm
                 add!(fpm, InstCombinePass())
@@ -4923,6 +4988,7 @@ function removeDeadArgs!(
                 add!(fpm, AllocOptPass())
                 add!(fpm, RestoreAllocaType())
                 sink_adjoints && add!(fpm, SinkAdjointInitializersPass())
+                sink_adjoints && add!(fpm, PromoteStackSlotsPass())
                 add!(fpm, SROAPass())
                 add!(fpm, EarlyCSEPass())
             end

@@ -99,10 +99,13 @@ DerivativeFinding(kind, callee, in_function, sweep, frames, in_loop, throw_only,
 
 # Call sites are shared between findings and sites, so a comparison visits each pair of
 # vectors once: its cost stays linear in what they hold, however often they are shared.
-function same_call_sites(a::Vector{DerivativeCallSite}, b::Vector{DerivativeCallSite}, seen::IdDict{Any, Base.IdSet{Any}})::Bool
+# `seen` holds an `IdSet{Any}` per vector. Its type does not say so: storing into an
+# `IdDict{Any, IdSet{Any}}` converts from any `AbstractSet`, which a package that adds a set
+# type (DataStructures) invalidates.
+function same_call_sites(a::Vector{DerivativeCallSite}, b::Vector{DerivativeCallSite}, seen::IdDict{Any, Any})::Bool
     a === b && return true
     length(a) == length(b) || return false
-    compared = get!(Base.IdSet{Any}, seen, a)
+    compared = get!(Base.IdSet{Any}, seen, a)::Base.IdSet{Any}
     b in compared && return true
     push!(compared, b)
     for (x, y) in zip(a, b)
@@ -111,13 +114,13 @@ function same_call_sites(a::Vector{DerivativeCallSite}, b::Vector{DerivativeCall
     return true
 end
 
-function same_call_site(a::DerivativeCallSite, b::DerivativeCallSite, seen::IdDict{Any, Base.IdSet{Any}})::Bool
+function same_call_site(a::DerivativeCallSite, b::DerivativeCallSite, seen::IdDict{Any, Any})::Bool
     return a.in_function == b.in_function && a.sweep === b.sweep && a.frames == b.frames &&
         a.in_loop == b.in_loop && a.throw_only == b.throw_only && a.count == b.count &&
         same_call_sites(a.call_sites, b.call_sites, seen)
 end
 
-Base.:(==)(a::DerivativeCallSite, b::DerivativeCallSite) = same_call_site(a, b, IdDict{Any, Base.IdSet{Any}}())
+Base.:(==)(a::DerivativeCallSite, b::DerivativeCallSite) = same_call_site(a, b, IdDict{Any, Any}())
 
 # The hash leaves out the call sites above: equal sites hash equal, and hashing stays linear.
 function Base.hash(a::DerivativeCallSite, h::UInt)
@@ -128,7 +131,7 @@ function Base.:(==)(a::DerivativeFinding, b::DerivativeFinding)
     return a.kind === b.kind && a.callee == b.callee && a.in_function == b.in_function &&
         a.sweep === b.sweep && a.frames == b.frames && a.in_loop == b.in_loop &&
         a.throw_only == b.throw_only && a.bytes == b.bytes && a.count == b.count &&
-        same_call_sites(a.call_sites, b.call_sites, IdDict{Any, Base.IdSet{Any}}())
+        same_call_sites(a.call_sites, b.call_sites, IdDict{Any, Any}())
 end
 
 function Base.hash(a::DerivativeFinding, h::UInt)

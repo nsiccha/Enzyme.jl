@@ -100,9 +100,10 @@ end
     x, dx = copy(x0), zero(x0)
     _, primal = autodiff(ReverseWithPrimal, Const(f), Active, Duplicated(x, dx))
     @test primal ≈ value
-    # `axpy!` hands the addresses to a function that is not inlined, as integers. libEnzyme takes
-    # that function not to change `y`, and Reverse uses the new values of `y` for the first `dot`.
-    @test dx ≈ grad rtol = 1.0e-6 broken = (f === brr_axpy && VERSION < v"1.12-")
+    # `axpy!` hands the addresses to a function that is not inlined, as integers before Julia 1.12.
+    # libEnzyme must still see that it changes `y`, or Reverse uses the new values of `y` for the
+    # first `dot`.
+    @test dx ≈ grad rtol = 1.0e-6
 
     x, dx = copy(x0), zero(x0)
     dx[2] = 1.0

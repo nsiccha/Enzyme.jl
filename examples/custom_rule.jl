@@ -214,6 +214,8 @@ end
 #   The attribute also covers data that an argument only refers to: for a struct, a tuple or a view that holds an array,
 #   it reports a possible write to that array.
 # * We return a shadow of `nothing` since the return value is [`Active`](@ref) and hence does not need a shadow.
+# * We leave the numbers in `y.dval` unchanged. They can already hold a derivative at this point, for example the seed that was passed to `autodiff`,
+#   and only our `reverse` rule may use and then clear them. A rule that clears them here loses that derivative, and no error is raised.
 
 # Now, we write a method for [`EnzymeRules.reverse`](@ref):
 

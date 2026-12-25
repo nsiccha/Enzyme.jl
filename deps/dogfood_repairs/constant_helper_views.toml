@@ -1,0 +1,2 @@
+summary = "Do not refuse a function on Julia 1.13 that writes and reads a view which a helper returned, when nothing is lost"
+tests = ["test/const_aggregate_storage.jl"]

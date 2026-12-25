@@ -1,0 +1,2 @@
+summary = "Julia compiles Enzyme's own compiler at optimization level 1 while it compiles a derivative, which takes less time; what a derivative calls each time it runs is optimized as before"
+tests = ["test/compiler_optlevel.jl"]
