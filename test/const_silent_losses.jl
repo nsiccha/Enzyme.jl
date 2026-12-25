@@ -346,19 +346,46 @@ csl_constant_deeper(t, x) = csl_put_both_read!((t, 1, t[2]), x)
 # It stores through a copy of the list that the tuple holds, and reads through the pointer.
 @noinline csl_put_copied!(q, x) = (c = copy(q[1][2]); c[1][1] = x[1]; q[3][1][1] * x[2])
 csl_copied_beside(t, x) = csl_put_copied!((t, 1, t[2]), x)
+# The helper hands on the inner array itself, or a function with a rule gets the other one.
+@noinline csl_put_in!(p, x) = (p[1][1] = x[1]; nothing)
+@noinline csl_put_in_read!(q, x) = (csl_put_in!(q[1][2], x); q[3][1] * x[2])
+csl_inner_beside(t, x) = csl_put_in_read!((t, 1, t[2][1]), x)
+csl_ruled(a, s) = a[1] * s
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{typeof(csl_ruled)}, ::Type, a::Annotation, s::Annotation,
+    )
+    primal = EnzymeRules.needs_primal(config) ? csl_ruled(a.val, s.val) : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, a.val[1])
+end
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, ::Const{typeof(csl_ruled)}, dret, tape, a::Annotation, s::Annotation,
+    )
+    width = EnzymeRules.width(config)
+    ds = width == 1 ? tape * dret.val : map(Base.Fix1(*, tape), dret.val)
+    return (nothing, ds)
+end
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{typeof(csl_ruled)}, ::Type, a::Annotation, s::Annotation,
+    )
+    ds = EnzymeRules.width(config) == 1 ? a.val[1] * s.dval : map(Base.Fix1(*, a.val[1]), s.dval)
+    EnzymeRules.needs_primal(config) || return ds
+    primal = csl_ruled(a.val, s.val)
+    return EnzymeRules.width(config) == 1 ? Duplicated(primal, ds) : BatchDuplicated(primal, ds)
+end
+csl_behind_with_rule(t, x) = (csl_put_behind!((t, 1, t[2]), x[1]); csl_sum(t[2], x) * csl_ruled(t[1], x[2]))
 # A helper moves what the caller wrote another way within the view it gets, and reads it.
 @noinline csl_shift_read(v, s) = (v[2] = v[1]; v[2] * s)
 csl_moved_in_view(t, x) = (t[2][1] = x[1]; csl_shift_read(view(vec(t[2]), 1:2), x[2]))
-# The caller wrote it through the same array, in each round of a loop.
-function csl_moved_in_same(t, x)
-    s = 0.0
-    for k in eachindex(x)
-        v = vec(t[2])
-        v[1] = x[k]
-        s += csl_shift_read(view(v, 1:2), x[k])
-    end
-    return s
-end
+@noinline csl_shift_there(v, s) = (csl_shift!(v); v[2] * s)
+csl_moved_there(t, x) = (t[2][1] = x[1]; csl_shift_there(view(vec(t[2]), 1:2), x[2]))
+# Two helpers move it on, one after the other.
+@noinline csl_shift_on!(v) = (v[3] = v[2]; nothing)
+csl_moved_on(t, x) = (t[2][1] = x[1]; v = view(vec(t[2]), 1:3); csl_shift!(v); csl_shift_on!(v); v[3] * x[2])
+# What it moves on is not read, or is written through the same array.
+@noinline csl_take!(v) = (v[2] = v[3]; nothing)
+@noinline csl_shift_take!(v, s) = (csl_shift!(v); r = v[2] * s; csl_take!(v); r)
+csl_moved_unread_there(t, x) = (t[2][3] = x[1]; csl_shift_take!(view(vec(t[2]), 1:3), x[2]))
+csl_moved_in_same(t, x) = (v = vec(t[2]); v[1] = x[1]; csl_shift_there(view(v, 1:2), x[2]))
 # A number written through one array, moved within a second one and read there.
 csl_moved_in_vec(t, x) = (t[2][1] = x[1]; v = vec(t[2]); v[2] = v[1]; v[2] * x[2])
 csl_moved_in_second(t, x) = (a = vec(t[2]); a[1] = x[1]; b = vec(t[2]); b[2] = b[1]; b[2] * x[2])
@@ -431,6 +458,7 @@ csl_turns_unwritten(v, x) = csl_sum(csl_other(v, 3), x)
 
 csl_held_buffers() = (csl_buffers(),)
 csl_tuple() = ([0.5, 0.25, 0.125], csl_matrix())
+csl_nested_tuple() = ([0.5, 0.25, 0.125], ([0.5, 0.25], [0.125, 1.0]))
 csl_nested() = ([0.5, 0.25, 0.125], [[0.5, 0.25], [0.125, 1.0]])
 csl_with_list() = (; a = csl_matrix(), list = [1, 2])
 csl_two() = CslTwo([0.5, 0.25, 0.125], 1.5, [0.75, 0.375, 0.25])
@@ -487,7 +515,8 @@ csl_batched_forward(f, make, x) =
             (csl_read_deeper, csl_tuple), (csl_read_beside, csl_tuple), (csl_read_apart, csl_tuple), (csl_second_read, csl_tuple),
             (csl_behind_returned, csl_tuple), (csl_behind_later, csl_tuple), (csl_read_recursive, csl_tuple),
             (csl_view_second_read, csl_tuple), (csl_behind_copied, csl_tuple), (csl_moved_in_view, csl_tuple),
-            (csl_copied_beside, csl_nested),
+            (csl_copied_beside, csl_nested), (csl_moved_there, csl_tuple), (csl_moved_on, csl_tuple),
+            (csl_inner_beside, csl_nested_tuple), (csl_behind_with_rule, csl_tuple),
             (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
@@ -507,7 +536,7 @@ csl_batched_forward(f, make, x) =
             (csl_cleared_after, csl_matrix), (csl_cleared_whole, csl_matrix), (csl_apart, csl_matrix),
             (csl_same_view, csl_tuple), (csl_same_header, csl_tuple), (csl_view_twice, csl_tuple),
             (csl_view_returned, csl_tuple), (csl_constant_beside, csl_tuple), (csl_moved_in_rounds, csl_tuple),
-            (csl_moved_in_same, csl_tuple),
+            (csl_moved_in_same, csl_tuple), (csl_moved_unread_there, csl_tuple),
             (csl_from_copied_list, csl_matrix),
         )
     @testset "$f keeps differentiating" for (f, make) in (
