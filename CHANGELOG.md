@@ -27,6 +27,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   is zero, but Enzyme kept the one of the number that was in the variable before. The result was wrong
   without an error. Julia's own `modf` does not call the C function and was right.
   Check for `modf_integer_part` with `Enzyme.has_dogfood_repair`.
+- C and C++: static Enzyme no longer stops the compiler for a registered rule when a static struct
+  holds the address of a constant string or of another global, such as a table of names beside
+  numbers. Check for `static_struct_addresses` with `Enzyme.has_dogfood_repair`.
+- C and C++ with LLVM 17 or older: Reverse is right after `-O2` when a loop reuses a local number,
+  pointer, struct or index that another function fills. LLVM took the value of the first step for
+  all of them, and the gradient was wrong without an error. Check for `reused_local_variables` with
+  `Enzyme.has_dogfood_repair`.
+- A function that only reads the arrays of a `Const` tuple or object, and writes its results into
+  `Duplicated` buffers that sit beside it in one tuple of arguments, no longer raises
+  `EnzymeRuntimeActivityError` ("Constant data is used as temporary storage"). A method with varargs
+  has its arguments in such a tuple, and Enzyme took all of it for the constant record. Programs
+  that use an array of the record as temporary storage raise as before. Check for
+  `constant_record_neighbours` with `Enzyme.has_dogfood_repair`.
+- Julia 1.12: a function that picks one of two containers and reads an array's size from one of
+  their abstract fields, such as `W = c.a::Vector{Float64}; W[length(W)]` with `a::AbstractVector`,
+  no longer fails with `EnzymeNoDerivativeError` in Reverse and Forward. LLVM merges the two arrays
+  into one value without a Julia type; Enzyme now takes the type from the check (`::T` or `isa`)
+  that comes before the load.
+  Check for `tested_object_types` with `Enzyme.has_dogfood_repair`.
 - A function that writes differentiated values into a `Const` array through a view of `vec` or
   `reshape`, such as `view(vec(a), 1:2)`, and reads them back now raises
   `EnzymeRuntimeActivityError`, as it does for a write through `vec(a)` or `view(a, :, 1)`.
@@ -198,6 +217,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   returned a wrong gradient without an error, because it took what the global held while the
   derivative was compiled for what it holds when the derivative runs. `set_runtime_activity(Reverse)`
   gives the right gradient. Check for `reused_global_buffer` with `Enzyme.has_dogfood_repair`.
+- `unsafe_wrap` around the data of a constant array no longer changes that array in Reverse, and no longer
+  gives a wrong derivative in Forward. The constant numbers served as derivative storage of the
+  wrapper, so Reverse added to them. The wrapper now has zeros of its own. A function that stores
+  differentiated values through a wrapper of a `Const` array and reads them through the array or
+  another wrapper raises `EnzymeRuntimeActivityError`. Several derivatives at once (`BatchDuplicated`)
+  now work with such wrappers, too. Check for `wrapped_constant_data` with
+  `Enzyme.has_dogfood_repair`.
 - A function that puts a `Const` array into an object beside active data, such as
   `Ref((A, x))` or a mutable struct, now raises `EnzymeRuntimeActivityError` when it writes
   differentiated values into the array through that object and reads them directly or through
