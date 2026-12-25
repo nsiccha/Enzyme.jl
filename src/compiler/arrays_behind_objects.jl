@@ -1,10 +1,11 @@
-# Arrays that a `Const` argument reaches through another object, such as those in a vector of
-# arrays, a `Dict` or a `Ref` in a tuple.
+# Arrays that an argument reaches through another object, such as those in a vector of arrays, a `Dict` or a
+# `Ref` in a tuple.
 #
 # The type of the argument does not tell where such an array is. So `overwritten_reads.jl` takes all that
 # one can reach from the reference to the other object for one array, and the derivative walks there to
-# see whether one of the arrays shares memory with one that the function writes. This file has that walk.
-# It only follows the references that the function reads (`ConstReadNode`).
+# see whether an array that the function reads through a `Const` argument shares memory with one that it
+# writes through a `Duplicated` one. This file has that walk. It only follows the references that the function
+# reads (`ConstReadNode`), and from a `Duplicated` argument it only compares what the function writes.
 
 # Types without arrays of numbers, although some of them hold references.
 const TYPES_WITHOUT_NUMBERS = Union{
@@ -46,13 +47,13 @@ end
 const PLAN_READS_ALL = 1
 const PLAN_ANY_ADDRESS = 2
 const PLAN_HAS_ELEMENTS = 4
+const PLAN_IS_WRITTEN = 8
 
 function add_plan_words!(words::Vector{Int}, n::BuildReadNode)::Nothing
     n.all && (push!(words, PLAN_READS_ALL); return nothing)
-    push!(
-        words, (n.any_ptrint ? PLAN_ANY_ADDRESS : 0) | (n.elements === nothing ? 0 : PLAN_HAS_ELEMENTS),
-        length(n.ptrints), length(n.children),
-    )
+    flags = (n.any_ptrint ? PLAN_ANY_ADDRESS : 0) | (n.elements === nothing ? 0 : PLAN_HAS_ELEMENTS) |
+        (n.written ? PLAN_IS_WRITTEN : 0)
+    push!(words, flags, length(n.ptrints), length(n.children))
     append!(words, sort!(collect(Int, n.ptrints)))
     for at in sort!(collect(Int, keys(n.children)))
         push!(words, at)
@@ -70,6 +71,7 @@ function read_plan_words(words::Ptr{Int}, at::Int)::Tuple{BuildReadNode, Int}
     flags = unsafe_load(words, at)
     flags & PLAN_READS_ALL == 0 || (n.all = true; return n, at + 1)
     n.any_ptrint = flags & PLAN_ANY_ADDRESS != 0
+    n.written = flags & PLAN_IS_WRITTEN != 0
     addresses, children = unsafe_load(words, at + 1), unsafe_load(words, at + 2)
     at += 3
     for _ in 1:addresses
@@ -86,22 +88,30 @@ function read_plan_words(words::Ptr{Int}, at::Int)::Tuple{BuildReadNode, Int}
     return n, at
 end
 
+# Whether the plan has a place that the code writes.
+writes_somewhere(n::BuildReadNode)::Bool = n.all || n.written || any(writes_somewhere, values(n.children)) ||
+    (n.elements !== nothing && writes_somewhere(n.elements))
+
 """
-    plan_behind(param, at, enzyme_ctx)::BuildReadNode
+    plan_behind(param, at, writes, enzyme_ctx)::BuildReadNode
 
 What the function reads through the reference at byte `at` of its parameter `param`, or with a negative `at`
-through `param`.
+through `param`. With `writes`, it writes there, and the plan says where.
 """
-function plan_behind(param::LLVM.Argument, at::Int, enzyme_ctx::Union{EnzymeContext, Nothing})::BuildReadNode
+function plan_behind(param::LLVM.Argument, at::Int, writes::Bool, enzyme_ctx::Union{EnzymeContext, Nothing})::BuildReadNode
     root = BuildReadNode()
     read_plan_follow!(ReadPlanner(param.parent.parent, enzyme_ctx), param, root, 0, 0)
-    at < 0 && return root
-    behind = BuildReadNode()
-    child = get(root.children, at, nothing)
-    child === nothing || read_plan_merge_build!(behind, child, 0)
-    root.elements === nothing || read_plan_merge_build!(behind, root.elements, 0)
-    # The search for late reads found some, so the plan has lost them.
-    (root.all || (child === nothing && root.elements === nothing)) && read_plan_give_up!(behind)
+    behind = root
+    if at >= 0
+        behind = BuildReadNode()
+        child = get(root.children, at, nothing)
+        child === nothing || read_plan_merge_build!(behind, child, 0)
+        root.elements === nothing || read_plan_merge_build!(behind, root.elements, 0)
+        # The search for late reads found some, so the plan has lost them.
+        (root.all || (child === nothing && root.elements === nothing)) && read_plan_give_up!(behind)
+    end
+    # The same for the stores.
+    writes && !writes_somewhere(behind) && read_plan_give_up!(behind)
     return behind
 end
 
@@ -114,62 +124,92 @@ end
 
 ## The walk
 
-# The words that `overwrites_behind` gets for each array that the function writes, before its sizes: where the
-# elements begin and end, the address of the array object, what `late_reads` found, and how many sizes follow.
-const WRITTEN_ARRAY_WORDS = 5
+# The words that `overwrites_behind` gets for each array, before its sizes: where the elements begin and end, the
+# address of the array object, what `late_reads` found, and how many sizes follow.
+const KNOWN_ARRAY_WORDS = 5
 
 """
-    overwrites_behind(object, plan, written, count)::Bool
+    overwrites_behind(object, plan, writes, known, count)::Bool
 
 Whether an array that one can reach from `object` along `plan` (`add_plan_words!`) shares memory with one of the
-`count` arrays that `written` describes, in a way that loses a derivative.
+`count` arrays that `known` describes, in a way that loses a derivative. The function writes the first and reads
+the others if `writes` is set, else the other way round.
 """
-overwrites_behind(@nospecialize(object), plan::Ptr{Int}, written::Ptr{UInt}, count::Int)::Bool =
-    walk_overwrites(object, plan, written, count)
-overwrites_behind(array::Array{T}, plan::Ptr{Int}, written::Ptr{UInt}, count::Int) where {T} =
-    isbitstype(T) ? overwrites_array(array, written, count) : walk_overwrites(array, plan, written, count)
+overwrites_behind(@nospecialize(object), plan::Ptr{Int}, writes::Bool, known::Ptr{UInt}, count::Int)::Bool =
+    walk_overwrites(object, plan, writes, known, count)
+overwrites_behind(array::Array{T}, plan::Ptr{Int}, writes::Bool, known::Ptr{UInt}, count::Int) where {T} =
+    isbitstype(T) ? overwrites_array(array, known, count) : walk_overwrites(array, plan, writes, known, count)
 
-function walk_overwrites(@nospecialize(object), plan::Ptr{Int}, written::Ptr{UInt}, count::Int)::Bool
+function walk_overwrites(@nospecialize(object), plan::Ptr{Int}, writes::Bool, known::Ptr{UInt}, count::Int)::Bool
     walks = disjoint_walks()
     ranges = reset!(walks.others, nothing, typemax(Int)).ranges
     at = 1
     for _ in 1:count
-        start, stop = unsafe_load(written, at), unsafe_load(written, at + 1)
+        start, stop = unsafe_load(known, at), unsafe_load(known, at + 1)
         start == stop || push!(ranges, (start, stop))
-        at += WRITTEN_ARRAY_WORDS + Int(unsafe_load(written, at + 4))
+        at += KNOWN_ARRAY_WORDS + Int(unsafe_load(known, at + 4))
     end
     isempty(ranges) && return false
     walks.busy = true
-    node = get(walks.plans, UInt(plan), nothing)
-    if node === nothing
-        node = compile_read_node(first(read_plan_words(plan, 1)), Ref(UInt32(0)))
-        walks.plans[UInt(plan)] = node
-    end
     sort_ranges!(ranges, walks.scratch)
-    walk = reset!(walks.consts, ranges, typemax(Int), true)
-    walk_planned!(walk, object, node)
+    walk = reset!(walks.consts, ranges, typemax(Int), true, writes)
+    walk_planned!(walk, object, decoded_plan(walks, plan))
     walks.busy = false
-    return walk.overlap
+    # A walk that ends early, at objects nested too deep, may have missed an array.
+    return walk.overlap || walk.oversize
+end
+
+"""
+    overwrites_between(reader, reader_plan, writer, writer_plan)::Bool
+
+Whether an array that the function reads from the object `reader` along `reader_plan` shares memory with one that
+it writes from the object `writer` along `writer_plan`.
+"""
+function overwrites_between(
+        @nospecialize(reader), reader_plan::Ptr{Int}, @nospecialize(writer), writer_plan::Ptr{Int},
+    )::Bool
+    walks = disjoint_walks()
+    walks.busy = true
+    written = reset!(walks.others, nothing, typemax(Int), true, true)
+    walk_planned!(written, writer, decoded_plan(walks, writer_plan))
+    overlap = written.oversize
+    if !overlap && !isempty(written.ranges)
+        sort_ranges!(written.ranges, walks.scratch)
+        walk = reset!(walks.consts, written.ranges, typemax(Int), true)
+        walk_planned!(walk, reader, decoded_plan(walks, reader_plan))
+        overlap = walk.overlap || walk.oversize
+    end
+    walks.busy = false
+    return overlap
+end
+
+# The plan at `words`, decoded once per task.
+function decoded_plan(walks::DisjointWalks, words::Ptr{Int})::ConstReadNode
+    node = get(walks.plans, UInt(words), nothing)
+    node === nothing || return node
+    node = compile_read_node(first(read_plan_words(words, 1)), Ref(UInt32(0)))
+    walks.plans[UInt(words)] = node
+    return node
 end
 
 # The same if the object is the array itself, as in a field of type `Any`. Then the order of the reads and
 # writes counts, as for an array whose place the type tells (`arrays_overlap!`).
-function overwrites_array(array::Array, written::Ptr{UInt}, count::Int)::Bool
+function overwrites_array(array::Array, known::Ptr{UInt}, count::Int)::Bool
     start = UInt(pointer(array))
     stop = start + UInt(sizeof(array))
     at = 1
     for _ in 1:count
-        other, other_stop, object = unsafe_load(written, at), unsafe_load(written, at + 1), unsafe_load(written, at + 2)
-        kind, dims = unsafe_load(written, at + 3), Int(unsafe_load(written, at + 4))
+        other, other_stop, object = unsafe_load(known, at), unsafe_load(known, at + 1), unsafe_load(known, at + 2)
+        kind, dims = unsafe_load(known, at + 3), Int(unsafe_load(known, at + 4))
         if start < other_stop && other < stop
             same = if kind == READS_FIRST_IN_ONE
                 object == UInt(pointer_from_objref(array))
             else
-                kind == READS_FIRST && start == other && stop == other_stop && has_sizes(array, written, at + WRITTEN_ARRAY_WORDS, dims)
+                kind == READS_FIRST && start == other && stop == other_stop && has_sizes(array, known, at + KNOWN_ARRAY_WORDS, dims)
             end
             same || return true
         end
-        at += WRITTEN_ARRAY_WORDS + dims
+        at += KNOWN_ARRAY_WORDS + dims
     end
     return false
 end
@@ -182,18 +222,31 @@ function has_sizes(array::Array, sizes::Ptr{UInt}, at::Int, dims::Int)::Bool
     return true
 end
 
-# What the derivative calls. The walk is compiled once, not into every derivative, so this call goes through
-# run-time dispatch. The answer replaces the first word of `written`: Julia 1.12 generates invalid LLVM code
-# for a check of the type that such a call returns.
-function call_overwrites_behind(object, plan::Ptr{Int}, written::Ptr{UInt}, count::Int)::Bool
-    Base.inferencebarrier(store_overwrites_behind)(object, plan, written, count)
-    return unsafe_load(written) != 0
+# What the derivative calls. The walk is compiled once, not into every derivative, so these calls go through
+# run-time dispatch. The answer replaces the first word of `known`, and that of `answer`: Julia 1.12 generates
+# invalid LLVM code for a check of the type that such a call returns.
+function call_overwrites_behind(object, plan::Ptr{Int}, writes::Bool, known::Ptr{UInt}, count::Int)::Bool
+    Base.inferencebarrier(store_overwrites_behind)(object, plan, writes, known, count)
+    return unsafe_load(known) != 0
 end
-
-function store_overwrites_behind(object, plan::Ptr{Int}, written::Ptr{UInt}, count::Int)::Nothing
-    unsafe_store!(written, UInt(overwrites_behind(object, plan, written, count)))
+function store_overwrites_behind(object, plan::Ptr{Int}, writes::Bool, known::Ptr{UInt}, count::Int)::Nothing
+    unsafe_store!(known, UInt(overwrites_behind(object, plan, writes, known, count)))
     return nothing
 end
 
-# A derivative of the derivative that makes this call.
+function call_overwrites_between(
+        reader, reader_plan::Ptr{Int}, writer, writer_plan::Ptr{Int}, answer::Ptr{UInt},
+    )::Bool
+    Base.inferencebarrier(store_overwrites_between)(reader, reader_plan, writer, writer_plan, answer)
+    return unsafe_load(answer) != 0
+end
+function store_overwrites_between(
+        reader, reader_plan::Ptr{Int}, writer, writer_plan::Ptr{Int}, answer::Ptr{UInt},
+    )::Nothing
+    unsafe_store!(answer, UInt(overwrites_between(reader, reader_plan, writer, writer_plan)))
+    return nothing
+end
+
+# A derivative of the derivative that makes these calls.
 EnzymeRules.inactive(::typeof(call_overwrites_behind), args...) = true
+EnzymeRules.inactive(::typeof(call_overwrites_between), args...) = true

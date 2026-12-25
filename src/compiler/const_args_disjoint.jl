@@ -115,7 +115,8 @@ const DISJOINT_CHECK_BYTES_PER_VISIT = 128
 # a range is not kept but checked, and an overlap sets `unknown`, which ends the walk. So does
 # reaching more than `budget` objects, or nesting deeper than `DISJOINT_WALK_MAX_DEPTH`, which
 # also sets `oversize`. An overlap sets `overlap`, too. With `only_overlap`, memory that a walk cannot see
-# through does not end it: the question is then whether an overlap is found, not whether there is none.
+# through does not end it: the question is then whether an overlap is found, not whether there is none. With
+# `only_written`, a walk along a read plan looks only at the memory that the code writes (`is_written`).
 # `seen` holds the addresses of the objects reached that may lead back to themselves (mutable
 # objects, arrays of references): a set by open addressing (0 marks a free slot; its length is a
 # power of two), whose slots in use are listed in `used`, so that `reset!` clears only those.
@@ -135,11 +136,12 @@ mutable struct DisjointWalk
     oversize::Bool
     overlap::Bool
     only_overlap::Bool
+    only_written::Bool
 end
 DisjointWalk() = DisjointWalk(
     Tuple{UInt, UInt}[], nothing, zeros(UInt, 64), Int[],
     zeros(UInt, 64), zeros(UInt32, 64), Int[],
-    0, 0, UInt(0), typemax(Int), false, false, false, false,
+    0, 0, UInt(0), typemax(Int), false, false, false, false, false,
 )
 
 # The walk reached memory that it cannot see through.
@@ -147,6 +149,7 @@ not_seen_through!(w::DisjointWalk)::Nothing = (w.only_overlap || (w.unknown = tr
 
 function reset!(
         w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt}}}, budget::Int, only_overlap::Bool = false,
+        only_written::Bool = false,
     )
     empty!(w.ranges)
     w.against = against
@@ -168,6 +171,7 @@ function reset!(
     w.oversize = false
     w.overlap = false
     w.only_overlap = only_overlap
+    w.only_written = only_written
     return w
 end
 
@@ -207,7 +211,12 @@ struct ConstReadNode
     children::Vector{Pair{Int, ConstReadNode}}
     elements::Union{Nothing, ConstReadNode}
     merged::Union{Nothing, ConstReadNode}
+    written::Bool
 end
+
+# Whether the code may store something with a derivative in the memory that `node` describes.
+is_written(node::ConstReadNode)::Bool = node.all || node.written
+is_written(::Nothing)::Bool = false
 
 # The two walks of a check and the scratch space of its sort, kept per task and reused: a check
 # allocates only when it reaches more memory than every earlier check of its task. `busy` is
@@ -331,6 +340,10 @@ function add_range!(w::DisjointWalk, start::UInt, stop::UInt)
     end
     return nothing
 end
+
+# The same for memory that a walk along a read plan reached, which the code writes or does not.
+@inline add_planned_range!(w::DisjointWalk, start::UInt, stop::UInt, written::Bool) =
+    w.only_written && !written ? nothing : add_range!(w, start, stop)
 
 # Sorts ranges by start, then replaces each end by the largest end so far, so that one binary
 # search answers whether a range overlaps any of them (`overlaps`).
@@ -1338,10 +1351,10 @@ end
         n = length(m)
         n == 0 && return nothing
         d = UInt(pointer(m))
-        add_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)))
+        nd = child_at(node, READ_PLAN_PTR_SIZE)
+        add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), is_written(nd))
         w.unknown && return nothing
         holds_refs(E) || return nothing
-        nd = child_at(node, READ_PLAN_PTR_SIZE)
         nd === nothing && return nothing
         return walk_planned_array_elements!(w, m, nd)
     end
@@ -1363,7 +1376,8 @@ end
         n = length(m)
         n == 0 && return nothing
         d = UInt(pointer(m))
-        add_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)))
+        written = is_written(n_ptr) || is_written(n_mem_ptr)
+        add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), written)
         w.unknown && return nothing
         holds_refs(E) || return nothing
         if n_ptr !== nothing
@@ -1390,7 +1404,7 @@ end
             n = length(m)
             n == 0 && return nothing
             d = UInt(pointer(m))
-            add_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)))
+            add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), is_written(child))
             w.unknown && return nothing
             holds_refs(E) || return nothing
             return walk_planned_array_elements!(w, m, child)
@@ -1442,10 +1456,10 @@ else
         n = length(a)
         n == 0 && return nothing
         d = UInt(pointer(a))
-        add_range!(w, d, d + UInt(max(data_bytes(E, n, n * Base.elsize(a)), 1)))
+        n0 = child_at(node, 0)
+        add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, n * Base.elsize(a)), 1)), is_written(n0))
         w.unknown && return nothing
         holds_refs(E) || return nothing
-        n0 = child_at(node, 0)
         n0 === nothing && return nothing
         return walk_planned_array_elements!(w, a, n0)
     end
@@ -1462,7 +1476,7 @@ function walk_planned!(w::DisjointWalk, x::T, node::ConstReadNode) where {T}
     if ismutabletype(T)
         planned_seen!(w, x, node.id) && return nothing
         p = UInt(pointer_from_objref(x))
-        add_range!(w, p, p + UInt(max(sizeof(T), 1)))
+        add_planned_range!(w, p, p + UInt(max(sizeof(T), 1)), is_written(node))
         w.unknown && return nothing
     end
     visit!(w) || return nothing
@@ -2049,8 +2063,9 @@ mutable struct BuildReadNode
     ptrints::Set{Int}
     children::Dict{Int, BuildReadNode}
     elements::Union{Nothing, BuildReadNode}
+    written::Bool
 end
-BuildReadNode() = BuildReadNode(false, false, false, Set{Int}(), Dict{Int, BuildReadNode}(), nothing)
+BuildReadNode() = BuildReadNode(false, false, false, Set{Int}(), Dict{Int, BuildReadNode}(), nothing, false)
 
 mutable struct ReadPlanner
     const dl::LLVM.DataLayout
@@ -2071,6 +2086,14 @@ ReadPlanner(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing}) = ReadP
 
 @inline read_plan_shift(off::Int, k::Int) =
     off == READ_PLAN_UNKNOWN_OFFSET ? READ_PLAN_UNKNOWN_OFFSET : off + k
+
+# Whether a store of `val` may store something with a derivative: a number or a reference to numbers. Any
+# integer may be a number, too: a function can store its bits, also after it computed with them.
+function may_store_derivative(@nospecialize(val::LLVM.Value))::Bool
+    isa(val, LLVM.Constant) && return false
+    ty = val.value_type
+    return !(holds_float(ty) || holds_pointer(ty)) || may_be_active(nothing, val)
+end
 
 function read_plan_give_up!(n::BuildReadNode)
     n.all = true
@@ -2169,6 +2192,7 @@ end
 function read_plan_merge_node!(p::ReadPlanner, a::BuildReadNode, b::BuildReadNode, depth::Int)
     a === b && return nothing
     a.used |= b.used
+    a.written |= b.written
     if b.all || depth > READ_PLAN_MAX_DEPTH
         return read_plan_give_up!(a)
     end
@@ -2192,6 +2216,7 @@ end
 
 function read_plan_merge_summary!(p::ReadPlanner, n::BuildReadNode, off::Int, s::BuildReadNode, depth::Int)
     n.used |= s.used
+    n.written |= s.written
     s.all && return read_plan_give_up!(n)
     if s.any_ptrint
         n.any_ptrint = true
@@ -2296,6 +2321,7 @@ function read_plan_follow!(p::ReadPlanner, @nospecialize(v::LLVM.Value), n::Buil
                 read_plan_stored!(p, user, n, off, depth)
             else
                 n.used = true
+                n.written |= may_store_derivative(LLVM.operands(user)[1])
             end
         elseif isa(user, LLVM.ICmpInst)
             nothing
@@ -2389,7 +2415,7 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
     if intr == LLVM.Intrinsic("llvm.memcpy").id || intr == LLVM.Intrinsic("llvm.memmove").id
         args = LLVM.arguments(call)
         args[3] == v && return read_plan_give_up!(n)
-        args[2] == v || (n.used = true; return nothing)
+        args[2] == v || (n.used = n.written = true; return nothing)
         n.used = true
         if p.walk.enzyme_ctx !== nothing && is_pointerfree_copy(call, p.walk.enzyme_ctx)
             return nothing
@@ -2469,6 +2495,7 @@ function build_merged_node(n::BuildReadNode)::Union{Nothing, BuildReadNode}
     u = BuildReadNode()
     for c in values(n.children)
         u.used |= c.used
+        u.written |= c.written
         if c.all
             u.all = true
             break
@@ -2483,6 +2510,7 @@ end
 
 function read_plan_merge_build!(a::BuildReadNode, b::BuildReadNode, depth::Int)
     a.used |= b.used
+    a.written |= b.written
     if b.all || depth > READ_PLAN_MAX_DEPTH
         a.all = true
         return nothing
@@ -2512,7 +2540,7 @@ end
 function const_read_all(counter::Base.RefValue{UInt32})::ConstReadNode
     return ConstReadNode(
         next_read_node_id!(counter), true, false, false, false, false,
-        Int[], Pair{Int, ConstReadNode}[], nothing, nothing,
+        Int[], Pair{Int, ConstReadNode}[], nothing, nothing, true,
     )
 end
 
@@ -2528,7 +2556,7 @@ function compile_read_node(n::BuildReadNode, counter::Base.RefValue{UInt32})::Co
     mbuild = build_merged_node(n)
     merged = mbuild === nothing ? nothing : compile_read_node(mbuild, counter)
     pts = sort!(collect(n.ptrints))
-    return ConstReadNode(id, false, has_non_zero, has_non_ptr, has_non_0_ptr, n.any_ptrint, pts, ch, el, merged)
+    return ConstReadNode(id, false, has_non_zero, has_non_ptr, has_non_0_ptr, n.any_ptrint, pts, ch, el, merged, n.written)
 end
 
 function param_layout_matches(

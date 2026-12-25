@@ -125,8 +125,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   references that the function reads, but only if the function may read such an array after it stored
   something. The search visits every element of a vector or `Dict` that the function reads from. A
   function that reads each element before it overwrites it raises too if the array is behind another
-  object, although nothing would be lost. An array that the `Duplicated` argument holds behind another
-  object is not checked. Check for `overwritten_object_reads` with `Enzyme.has_dogfood_repair`.
+  object, although nothing would be lost. Check for `overwritten_object_reads` with
+  `Enzyme.has_dogfood_repair`.
+- The same goes for an array that the `Duplicated` argument reaches through another object, such as a
+  work array in a nested model, while the `Const` argument is that array or reaches it, too. The
+  gradient was zero without an error. Only arrays that the function writes through the `Duplicated`
+  argument count: data that is also in the model, where the function only reads it, never raises.
+  If the function writes one element of a vector or `Dict` of arrays, all of them count as written.
+  Check for `overwritten_object_writes` with `Enzyme.has_dogfood_repair`.
 - A function that stores into an array which it has from a global, such as a buffer in a `const`
   `Ref`, now raises `EnzymeRuntimeActivityError` if it reads the array back through a `Const`
   argument. The gradient was zero without an error, because what is stored in a global has no
