@@ -514,8 +514,9 @@ end
     gradient(goes_on, Const(fill!), Const(a), Const(ones(2)), Duplicated(x, dx), Const(tag))
     @test dx == expected
     @test a == [3.0 1.0; 4.0 1.0]
-    # It calls the derivative of `fill!` that the caller which raised compiled.
-    SHARED && @test shared_stats().reused > before.reused
+    # It calls the derivative of `fill!` that the caller which raised compiled. A thunk of
+    # `autodiff_thunk` shares none.
+    SHARED && name !== :split && @test shared_stats().reused > before.reused
 end
 
 # A declined callee without a recursion. The copy goes through pointers to a union, and only the caller
