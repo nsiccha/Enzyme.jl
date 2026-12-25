@@ -386,10 +386,26 @@ csl_moved_in_same(t, x) = (v = vec(t[2]); v[1] = x[1]; csl_shift_there(view(v, 1
 # A number written through one array, moved within a second one and read there.
 csl_moved_in_vec(t, x) = (t[2][1] = x[1]; v = vec(t[2]); v[2] = v[1]; v[2] * x[2])
 csl_moved_in_second(t, x) = (a = vec(t[2]); a[1] = x[1]; b = vec(t[2]); b[2] = b[1]; b[2] * x[2])
-# A number that moves within an array of the same round.
-function csl_moved_in_rounds(t, x)
+# It writes through one of two pointers to an array and moves the number on through the other, itself or in
+# one more helper.
+@noinline csl_put_and_move!(q, x) = (q[1][2][1] = x[1]; q[3][2] = q[3][1]; q[1][2][2] * x[2])
+csl_moved_beside(t, x) = csl_put_and_move!((t, 1, t[2]), x)
+@noinline csl_put_then_move!(q, s) = (q[1][2][1] = s; q[3][2] = q[3][1]; nothing)
+@noinline csl_put_then_read(q, x) = (csl_put_then_move!(q, x[1]); q[1][2][2] * x[2])
+csl_moved_below(t, x) = csl_put_then_read((t, 1, t[2]), x)
+# The same, if a branch picks the array that it writes into.
+@noinline csl_pick_and_move!(q, w, c, s) = ((c ? q[3] : w)[1] = s; q[2][2] = q[2][1]; nothing)
+@noinline csl_pick_then_read(q, w, c, x) = (csl_pick_and_move!((q[1][1], q[1][2], q[3]), w, c, x[1]); q[1][2][2] * x[2])
+csl_moved_picked(t, w, x) = csl_pick_then_read((t, 1, t[2]), w, x[2] > 0, x)
+# A number that moves within an array of the same round. If the number of rounds is fixed, LLVM may write
+# them out one after the other, and the check does not see that each writes its own array first.
+csl_moved_in_two_rounds(t, x) = csl_moved_in_rounds(t, x, Val(2))
+csl_moved_in_rounds(t, x) = csl_moved_in_rounds(t, x, length(x) - 1)
+csl_rounds(n::Int) = n
+csl_rounds(::Val{N}) where {N} = N
+@inline function csl_moved_in_rounds(t, x, n)
     s = 0.0
-    for k in 1:2
+    for k in 1:csl_rounds(n)
         v = vec(t[2])
         v[1] = x[k]
         csl_shift!(view(v, 1:2))
@@ -523,6 +539,7 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_copied_beside, csl_nested), (csl_moved_there, csl_tuple), (csl_moved_on, csl_tuple),
             (csl_inner_beside, csl_nested_tuple), (csl_behind_with_rule, csl_tuple),
             (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple), (csl_moved_by_helper, csl_tuple),
+            (csl_moved_beside, csl_tuple), (csl_moved_below, csl_tuple), (csl_moved_in_two_rounds, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
             (csl_turns, csl_vector), (csl_read_turns, csl_vector), (csl_turns_returned, csl_vector),
@@ -584,10 +601,12 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
         Forward, csl_loaded_active, Const(csl_counted()), Const(w), Duplicated(copy(x), ones(3)),
     )
 
-    @test_throws SilentLossError autodiff(
-        Reverse, csl_either, Active, Const(csl_tuple()), Const(w), Duplicated(copy(x), zero(x)),
-    )
-    @test_throws SilentLossError autodiff(
-        Forward, csl_either, Const(csl_tuple()), Const(w), Duplicated(copy(x), ones(3)),
-    )
+    for (f, other) in ((csl_either, w), (csl_moved_picked, csl_matrix()))
+        @test_throws SilentLossError autodiff(
+            Reverse, f, Active, Const(csl_tuple()), Const(other), Duplicated(copy(x), zero(x)),
+        )
+        @test_throws SilentLossError autodiff(
+            Forward, f, Const(csl_tuple()), Const(other), Duplicated(copy(x), ones(3)),
+        )
+    end
 end
