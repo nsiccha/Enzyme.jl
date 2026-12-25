@@ -28,9 +28,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - A gradient that raises an error no longer breaks later ones. If a function calls a `@noinline`
   function with a view and its derivative raises, such as with "Constant data is used as temporary
   storage", the derivative that it compiled of the callee lacked data that the reverse pass of the
-  callee reads. A later gradient of another function that calls the
-  same callee used that derivative and crashed (seen on Julia 1.13 with a view that has a vector of
-  indices). Check for `shared_callee_before_error` with `Enzyme.has_dogfood_repair`.
+  callee reads. A later gradient of another function that calls the same callee used that
+  derivative and crashed. That was only seen on Julia 1.13, with a view that has a vector of
+  indices and one of the new errors above. Check for `shared_callee_before_error` with
+  `Enzyme.has_dogfood_repair`.
 - Julia 1.11 and later: Reverse returns the right gradient for a function that reads a `Const` array
   and then overwrites it with differentiated values through `vec(a)`, `reshape(a, 4)` or a view such
   as `view(a, 1:2)`. It did not keep what the array held before, and the gradient was wrong without

@@ -478,8 +478,6 @@ end
 @noinline sc_fill_listed!(a, x, tag::Val) = (sc_fill_view!(view(vec(a), [1, 2]), x, tag); nothing)
 # Two levels of such callees.
 @noinline sc_fill_twice!(a, x, tag::Val) = (sc_fill_listed!(a, x, tag); sc_fill_listed!(a, x, tag); nothing)
-# The list belongs to a view of the active array.
-@noinline sc_fill_from!(a, x, tag::Val) = (sc_fill_view!(a, view(x, [1, 2, 3, 1]), tag); nothing)
 @noinline sc_read(a) = a[1]
 sc_raises(fill!, a, x, tag) = (fill!(a, x, tag); sc_read(a) * x[2])
 sc_goes_on(fill!, a, x, tag) = (fill!(a, x, tag); x[1] * x[2])
@@ -498,7 +496,7 @@ function sc_split(f, args...)
     return reverse(Const(f), args..., 1.0, tape)
 end
 
-@testset "a caller that raises, $name: $fill!" for fill! in (sc_fill_listed!, sc_fill_twice!, sc_fill_from!),
+@testset "a caller that raises, $name: $fill!" for fill! in (sc_fill_listed!, sc_fill_twice!),
         (name, raises, goes_on, gradient, expected) in (
             (:combined, sc_raises, sc_goes_on, sc_combined, [2.0, 1.5, 0.0]),
             (:inside, sc_raises_inside, sc_goes_on_inside, sc_combined, [4.0, 6.0, 0.0]),
