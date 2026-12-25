@@ -1,0 +1,2 @@
+summary = "Reverse and Forward raise EnzymeRuntimeActivityError where a function moves differentiated values within a Const array itself, puts an active array into a Const object, writes them with flipsign or through a view with a vector of indices, or leaves them for a later round of a loop, and reads them back; constants from an array that a helper builds with push! or insert! do not raise"
+tests = ["test/const_silent_losses.jl"]

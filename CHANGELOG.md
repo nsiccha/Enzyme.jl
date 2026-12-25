@@ -7,6 +7,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- More functions that write differentiated values into `Const` data and read them back now raise
+  `EnzymeRuntimeActivityError`. Reverse and Forward lost the derivative without an error where
+  - the function itself moves such a number to another place of the array, as in
+    `for i in length(v):-1:2; v[i] = v[i - 1]; end`, or a helper does so in an array of a `Const`
+    tuple or struct;
+  - an active array is put into a field of a `Const` object and read from there;
+  - the number is written with `flipsign`, which changes its bits;
+  - a helper writes through a view with a vector of indices, such as `view(vec(a), [1, 3])`;
+  - a round of a loop leaves the number for a later round, which reads it through a view or
+    `vec(a)` of its own;
+  - two functions that call each other write and read it.
+
+  On the other hand, constants from an array that a helper builds with `push!`, `pushfirst!`,
+  `insert!`, `popfirst!` or `deleteat!` may be written into a `Const` array and read back. That
+  raised, though no derivative is lost. Check for `constant_storage_losses` with
+  `Enzyme.has_dogfood_repair`. Still lost without an error: a number that a round of a loop leaves
+  for a later one, if each round goes to other places of the array or if the loop writes or reads
+  it at an index instead of through a function.
 - A function that writes differentiated values into a `Const` array through a view of `vec` or
   `reshape`, such as `view(vec(a), 1:2)`, and reads them back now raises
   `EnzymeRuntimeActivityError`, as it does for a write through `vec(a)` or `view(a, :, 1)`.
@@ -17,11 +35,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Whether Enzyme found such a write also depended on the order in which it looked at the code:
   `view(W, :, 1) .= 2 .* a; out .= W .* a[1]` with a `Const` matrix `W` lost the derivative
   without an error on Julia 1.12, in Reverse and Forward, and now raises, too.
-  Check for `constant_view_storage` with `Enzyme.has_dogfood_repair`. Still lost without an error:
-  a number that one round of a loop writes through a view of `vec` or `reshape` and a later
-  round reads through another one (written through `vec(a)` itself, it raises), one that the
-  function itself moves within the array in a loop, and one written in a helper through a view
-  with a vector of indices.
+  Check for `constant_view_storage` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.13, a function that takes a `Const` tuple or object no longer raises
   `EnzymeRuntimeActivityError` for writing into a view that a helper returned when nothing is
   lost, for example because the view is of an array that the helper made. Check for
