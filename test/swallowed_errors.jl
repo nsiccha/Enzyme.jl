@@ -281,7 +281,7 @@ function se_caught(errs...)
     try
         se_throw_all(errs...)
     catch
-        Enzyme.Compiler.raise_swallowed_error(state)
+        Enzyme.Compiler.raise_swallowed_error(Int(state))
         return true
     end
 end

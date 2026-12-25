@@ -34,13 +34,13 @@ function is_enzyme_error(@nospecialize(err))::Bool
 end
 
 """
-    raise_swallowed_error(state::UInt)::Nothing
+    raise_swallowed_error(state::Int)::Nothing
 
 Raise the error of Enzyme, if there is one, among the exceptions that a `catch` block is about
 to drop: those above `state`, which `jl_excstack_state` returned before its `try`. Enzyme's
 error may lie below the latest exception, where a `catch` threw another one.
 """
-function raise_swallowed_error(state::UInt)::Nothing
+function raise_swallowed_error(state::Int)::Nothing
     task = current_task()
     caught = exception_stack(task)
     isempty(caught) && return nothing
@@ -49,9 +49,9 @@ function raise_swallowed_error(state::UInt)::Nothing
     has_enzyme_error(caught) || return nothing
     # What stays belongs to a `catch` or `finally` around this one, which goes on with it.
     @static if VERSION < v"1.11-"
-        ccall(:jl_restore_excstack, Cvoid, (Csize_t,), state)
+        ccall(:jl_restore_excstack, Cvoid, (Csize_t,), state % Csize_t)
     else
-        ccall(:jl_restore_excstack, Cvoid, (Any, Csize_t), task, state)
+        ccall(:jl_restore_excstack, Cvoid, (Any, Csize_t), task, state % Csize_t)
     end
     for i in 2:(length(caught) - length(exception_stack(task)))
         is_enzyme_error(caught[i]) && throw(caught[i])
@@ -59,13 +59,33 @@ function raise_swallowed_error(state::UInt)::Nothing
     return nothing
 end
 
+# A function in `mod` that calls `raise_swallowed_error` through the runtime. Enzyme's image has
+# that compiled, so a derivative with a `catch` does not compile it again. The call costs little
+# beside the exception before it.
+function swallowed_error_check!(mod::LLVM.Module)::LLVM.Function
+    FT = LLVM.FunctionType(LLVM.VoidType(), [LLVM.Int64Type()])
+    check = LLVM.Function(mod, "enzymejl_raise_swallowed_error", FT)
+    check.linkage = LLVM.Linkage.Internal
+    push!(check.function_attributes, EnumAttribute(:noinline))
+    push!(check.function_attributes, EnumAttribute(:nofree))
+    push!(check.function_attributes, StringAttribute("enzyme_inactive"))
+    push!(check.function_attributes, StringAttribute(SWALLOWED_ERROR_CHECK))
+    B = LLVM.IRBuilder()
+    position!(B, LLVM.at_end(BasicBlock(check, "entry")))
+    reinsert_gcmarker!(check, B)
+    state = emit_box_int64!(B, only(check.parameters))
+    emit_apply_generic!(B, LLVM.Value[unsafe_to_llvm(B, raise_swallowed_error), state])
+    ret!(B)
+    return check
+end
+
 """
-    raise_swallowed_errors!(mod::LLVM.Module, mode::API.CDerivativeMode)::Nothing
+    raise_swallowed_errors!(mod::LLVM.Module)::Nothing
 
 Call `raise_swallowed_error` at the end of each `catch` block in `mod`. The derivative keeps
 these calls, so they also find what is thrown only by code that Enzyme adds later.
 """
-function raise_swallowed_errors!(mod::LLVM.Module, mode::API.CDerivativeMode)::Nothing
+function raise_swallowed_errors!(mod::LLVM.Module)::Nothing
     ends = LLVM.CallInst[]
     fns = mod.functions
     for nm in DROPS_CAUGHT_EXCEPTIONS
@@ -78,17 +98,12 @@ function raise_swallowed_errors!(mod::LLVM.Module, mode::API.CDerivativeMode)::N
         end
     end
     isempty(ends) && return nothing
-    check = nested_codegen!(mode, mod, raise_swallowed_error, Tuple{UInt})
-    push!(check.function_attributes, EnumAttribute(:noinline))
-    push!(check.function_attributes, EnumAttribute(:nofree))
-    push!(check.function_attributes, StringAttribute("enzyme_inactive"))
-    push!(check.function_attributes, StringAttribute(SWALLOWED_ERROR_CHECK))
+    check = swallowed_error_check!(mod)
     for call in ends
         B = LLVM.IRBuilder()
         position!(B, LLVM.before(call))
         raise = call!(B, check.function_type, check, LLVM.Value[last(call.arguments)])
         raise.debug_location = call.debug_location
-        raise.callconv = check.callconv
         # Julia may have proven that nothing leaves the function by an exception.
         clear_nounwind!(call.parent.parent)
     end

@@ -558,6 +558,8 @@ end
 
 The `catch` block does run, up to its end. Enzyme then raises its error again, as `rethrow()` would. `finally` blocks run too, so locks are released and files are closed.
 
+If the `catch` block throws an exception of its own, that one reaches the caller, and Julia shows Enzyme's error as its cause.
+
 The function's own exceptions are caught as usual, and the derivative is that of the `catch` block.
 
 This also holds for a function that calls `autodiff` in a `try` and is itself differentiated: it cannot catch the errors of the inner call.

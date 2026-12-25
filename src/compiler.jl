@@ -8498,7 +8498,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if params.run_enzyme
         # After the readonly check, which can copy functions and follows the reads of caught
         # exceptions in the module.
-        raise_swallowed_errors!(mod, mode)
+        raise_swallowed_errors!(mod)
         # Generate the adjoint
         erase_memcpy_from_undef!(mod)
         # Before Julia 1.12 an `sret` buffer holds its GC-tracked pointers inline, and a
