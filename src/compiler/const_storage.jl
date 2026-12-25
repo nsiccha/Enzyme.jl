@@ -4519,11 +4519,25 @@ function body_call_use!(
     for (i, _) in direct
         lose_beside!(use, call, pointers_beside_object(call.arguments[i], paths, fn.parent.datalayout))
     end
+    # A callee may store through one of two pointers to an array, and a function with a custom rule read through
+    # the other. No walk compares the two, so such an array counts as lost there.
+    summaries.rules == RULES_SKIPPED && reaches_rule(called) && lose_twice_held!(use, call, held)
     summaries.copies_only && active && late_with_held!(use, call, direct, held, inner)
     return apply_callee_use!(
         use, slots, paths, todo, call, fn, summary, active, inner, object_path(), false, summaries, passed, gutils, handed, positions,
         Tuple{Int, StoragePath}[],
     )
+end
+
+# Count as lost what one operand of `call` holds two pointers to (`held` as in `body_call_use!`).
+function lose_twice_held!(
+        use::StorageUse, call::LLVM.CallInst, held::Vector{Tuple{Int, Int, StoragePath}},
+    )::Nothing
+    for (k, (i, at, path)) in enumerate(held), l in 1:(k - 1)
+        j, other_at, other = held[l]
+        i == j && at != other_at && same_path(path, other) && record_lost!(use, below(path), call)
+    end
+    return nothing
 end
 
 # Whether a custom rule decides which shadow `fn` returns for a constant argument, so that the
@@ -4551,8 +4565,9 @@ part_beside_rule(use::StorageUse, rules::Int)::StorageUse = rules == RULE_BODIES
 # Of what a callee does with the object, all but where it leaves pointers into it, and what only
 # counts for the derivative of its body.
 without_results(use::StorageUse)::StorageUse = StorageUse(
-    use.stores, reads_of_callers(use), use.loads,
-    nothing, Tuple{Int, Int, StoragePath, LLVM.Instruction}[], Tuple{Int, StoragePath}[], use.lost,
+    use.stores, beside_scratch(use.reads, use.stores), use.loads,
+    nothing, Tuple{Int, Int, StoragePath, LLVM.Instruction}[], Tuple{Int, StoragePath}[],
+    beside_scratch(use.lost, use.stores),
     Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, Int, Bool}[],
     Dict{Tuple{LLVM.Instruction, Int}, Vector{StoragePath}}(),
     Dict{LLVM.Instruction, Tuple{Bool, Bool}}(), Dict{LLVM.Instruction, Vector{StoragePath}}(),
@@ -4562,21 +4577,22 @@ without_results(use::StorageUse)::StorageUse = StorageUse(
     use.reread_moves, Tuple{StoragePath, LLVM.Instruction, Vector{Int}, Bool}[],
 )
 
-# The reads of a callee with a custom rule that may see what its caller stored. Such a function may
-# use an array as scratch memory of its own, for which its rule accounts: a read of an array that the
-# function also stores to does not count, whichever comes first, but where both are at known places.
-function reads_of_callers(use::StorageUse)::StorageAccesses
-    reads = StorageAccesses(use.reads.per_block, use.reads.latest)
-    stores = all_accesses(use.stores)
-    for (at, read) in all_accesses(use.reads)
+# The accesses in `accesses`, the reads of a function with a custom rule or where it hands pointers to unknown
+# code, that may see what its caller stored. Such a function may use an array as scratch memory of its own, for
+# which its rule accounts: an access of an array that the function also stores to (`stores`) does not count,
+# whichever comes first, unless both are at known places that differ.
+function beside_scratch(accesses::StorageAccesses, stores::StorageAccesses)::StorageAccesses
+    found = StorageAccesses(accesses.per_block, accesses.latest)
+    written = all_accesses(stores)
+    for (at, inst) in all_accesses(accesses)
         own = false
-        for (written, _) in stores
-            own = own || written.copy == at.copy && written.fields == at.fields &&
-                (at.deep || written.deep || written.offset == ANY_OFFSET || at.offset == ANY_OFFSET || written.offset == at.offset)
+        for (to, _) in written
+            own = own || to.copy == at.copy && to.fields == at.fields &&
+                (at.deep || to.deep || to.offset == ANY_OFFSET || at.offset == ANY_OFFSET || to.offset == at.offset)
         end
-        own || push!(reads.found, (at, read))
+        own || push!(found.found, (at, inst))
     end
-    return reads
+    return found
 end
 
 # Of what a callee does with the object, only where it leaves pointers into it.
