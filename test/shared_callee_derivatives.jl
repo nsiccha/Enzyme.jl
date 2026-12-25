@@ -478,12 +478,16 @@ end
 @noinline sc_fill_listed!(a, x, tag::Val) = (sc_fill_view!(view(vec(a), [1, 2]), x, tag); nothing)
 # Two levels of such callees.
 @noinline sc_fill_twice!(a, x, tag::Val) = (sc_fill_listed!(a, x, tag); sc_fill_listed!(a, x, tag); nothing)
-sc_raises(fill!, a, b, x, tag) = (fill!(a, x, tag); b[1] = x[1]; b[1] * x[2])
+@noinline sc_read(b) = b[1]
+sc_raises(fill!, a, b, x, tag) = (fill!(a, x, tag); b[1] = x[1]; sc_read(b) * x[2])
+# As the caller after it writes the same data, it asks for the same derivative of the callee.
+sc_goes_on(fill!, a, b, x, tag) = (fill!(a, x, tag); b[1] = x[1]; x[1] * x[2])
 # The error is in a helper with a forward and a reverse pass of its own. Its forward pass never
 # returns, while the reverse pass of the caller still calls that of the helper.
-@noinline sc_raises_there(fill!, a, b, x, tag) = (fill!(a, x, tag); b[1] = x[1]; b[1] * x[2])
+@noinline sc_raises_there(fill!, a, b, x, tag) = (fill!(a, x, tag); b[1] = x[1]; sc_read(b) * x[2])
+@noinline sc_goes_on_there(fill!, a, b, x, tag) = (fill!(a, x, tag); b[1] = x[1]; x[1] * x[2])
 sc_raises_inside(fill!, a, b, x, tag) = (s = sc_raises_there(fill!, a, b, x, tag); x[1] = s; s * x[2])
-sc_goes_on(fill!, a, x, tag) = (fill!(a, x, tag); sum(abs2, x))
+sc_goes_on_inside(fill!, a, b, x, tag) = (s = sc_goes_on_there(fill!, a, b, x, tag); x[1] = s; s * x[2])
 
 sc_combined(f, args...) = autodiff(Reverse, f, Active, args...)
 # Forward and reverse pass are functions of their own.
@@ -493,21 +497,24 @@ function sc_split(f, args...)
     return reverse(Const(f), args..., 1.0, tape)
 end
 
-@testset "a caller that raises, $name: $fill!" for fill! in (sc_fill_listed!, sc_fill_twice!), (name, f, gradient) in (
-            (:combined, sc_raises, sc_combined), (:inside, sc_raises_inside, sc_combined), (:split, sc_raises, sc_split),
+@testset "a caller that raises, $name: $fill!" for fill! in (sc_fill_listed!, sc_fill_twice!),
+        (name, raises, goes_on, gradient, expected) in (
+            (:combined, sc_raises, sc_goes_on, sc_combined, [2.0, 1.5, 0.0]),
+            (:inside, sc_raises_inside, sc_goes_on_inside, sc_combined, [4.0, 6.0, 0.0]),
+            (:split, sc_raises, sc_goes_on, sc_split, [2.0, 1.5, 0.0]),
         )
-    x = [1.0, 2.0, 3.0]
     tag = Val((nameof(fill!), name))
+    a = ones(2, 2)
+    x = [1.5, 2.0, 3.0]
+    dx = zero(x)
     @test_throws SC.EnzymeRuntimeActivityError gradient(
-        f, Const(fill!), Const(ones(2, 2)), Const(ones(2)), Duplicated(copy(x), zero(x)), Const(tag),
+        raises, Const(fill!), Const(a), Const(ones(2)), Duplicated(copy(x), copy(dx)), Const(tag),
     )
     before = shared_stats()
-    a = ones(2, 2)
-    dx = zero(x)
-    autodiff(Reverse, sc_goes_on, Active, Const(fill!), Const(a), Duplicated(x, dx), Const(tag))
-    @test dx == 2 .* x
-    @test a == [2.0 1.0; 4.0 1.0]
-    # It calls what the caller that raised compiled.
+    gradient(goes_on, Const(fill!), Const(a), Const(ones(2)), Duplicated(x, dx), Const(tag))
+    @test dx == expected
+    @test a == [3.0 1.0; 4.0 1.0]
+    # It calls the derivative of `fill!` that the caller which raised compiled.
     SHARED && @test shared_stats().reused > before.reused
 end
 

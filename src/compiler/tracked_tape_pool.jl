@@ -973,10 +973,11 @@ function tape_uses(check, @nospecialize(tape::LLVM.Value); across::Bool = true, 
                 for call in callers
                     push!(todo, (call, path, whole))
                 end
-                reader = shared_tape_reader(f)
-                if reader !== nothing
-                    at, param = reader
-                    starts_with_path(path, at) && push!(todo, (param, path[(length(at) + 1):end], whole))
+                if is_defined_shared_callee(f)
+                    # What it returns beside its tape goes to callers in other modules.
+                    reader = shared_tape_reader(f)
+                    reader !== nothing && starts_with_path(path, reader[1]) || return false
+                    push!(todo, (reader[2], path[(length(reader[1]) + 1):end], whole))
                 end
             elseif user isa LLVM.CallInst && defined_callee(user) !== nothing && !only_writes_tape(user, val)
                 whole || return false
