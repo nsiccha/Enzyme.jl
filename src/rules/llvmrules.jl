@@ -536,6 +536,20 @@ end
     return nothing
 end
 
+@register_fwd function overwritten_read_fwd(B, orig, gutils, normalR, shadowR)
+    check_overwritten_reads!(B, gutils, orig)
+    return true
+end
+
+@register_aug function overwritten_read_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    check_overwritten_reads!(B, gutils, orig)
+    return true
+end
+
+@register_rev function overwritten_read_rev(B, orig, gutils, tape)
+    return nothing
+end
+
 @register_rev function duplicate_rev(B, orig, gutils, tape)
     origops = orig.arguments
     ops = [new_from_original(gutils, o) for o in origops]
@@ -2096,6 +2110,43 @@ end
     return nothing
 end
 
+"""
+    zero_array_for_constant_data(B, orig, gutils)::Union{Nothing, LLVM.Value}
+
+The derivative storage of the array that `orig`, a call of `jl_ptr_to_array`, puts around constant data, for
+each of the batch lanes: an array of zeros. With the constant data for its storage, the derivative
+would read the numbers there as derivatives, and the reverse pass would add to them.
+
+`nothing` if the array can hold no derivative, or with runtime activity, where storage equal to the
+primal marks the array as constant.
+"""
+function zero_array_for_constant_data(B::LLVM.IRBuilder, orig::LLVM.CallInst, gutils::GradientUtils)::Union{Nothing, LLVM.Value}
+    get_runtime_activity(gutils) && return nothing
+    legal, T = absint(orig.operands[1], enzyme_context())
+    (legal && isa(T, DataType) && T <: Array && isconcretetype(T)) || (T = Array)
+    guaranteed_const_nongen(T, enzyme_world()) && return nothing
+    args = LLVM.Value[new_from_original(gutils, orig.operands[i]) for i in 1:4]
+    # Julia frees the data together with the array of the function, not with this one.
+    args[4] = LLVM.null(args[4].value_type)
+    valTys = API.CValueType[API.VT_Primal, API.VT_Primal, API.VT_Primal, API.VT_Primal]
+    wrapped = call_samefunc_with_inverted_bundles!(B, gutils, orig, args, valTys, false) #=lookup=#
+    debug_from_orig!(gutils, wrapped, orig)
+    wrapped.callconv = orig.callconv
+    return emit_zero_shadows!(
+        B, get_mode(gutils), T, wrapped, nothing, orig.value_type, get_width(gutils), LLVM.Instruction[],
+    )
+end
+
+# The shadow of a value that is the same for each of `width` batch lanes.
+function same_in_every_lane(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), width::Integer)::LLVM.Value
+    width == 1 && return val
+    lanes = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, val.value_type)))
+    for idx in 1:width
+        lanes = insert_value!(B, lanes, val, idx - 1)
+    end
+    return lanes
+end
+
 @register_fwd function jl_ptr_to_array_fwd(B, orig, gutils, normalR, shadowR)
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return true
@@ -2103,7 +2154,12 @@ end
     if unsafe_load(shadowR) != C_NULL
         width = get_width(gutils)
         shadowin = if is_constant_value(gutils, orig.operands[2])
-            new_from_original(gutils, orig.operands[2])
+            zeroed = zero_array_for_constant_data(B, orig, gutils)
+            if zeroed !== nothing
+                unsafe_store!(shadowR, zeroed.ref)
+                return false
+            end
+            same_in_every_lane(B, new_from_original(gutils, orig.operands[2]), width)
         else
             invert_pointer(gutils, orig.operands[2], B)
         end
@@ -2665,6 +2721,12 @@ end
         @augfunc(wait_augfwd),
         @revfunc(wait_rev),
         @fwdfunc(wait_fwd),
+    )
+    register_handler!(
+        (OVERWRITTEN_READ_CHECK,),
+        @augfunc(overwritten_read_augfwd),
+        @revfunc(overwritten_read_rev),
+        @fwdfunc(overwritten_read_fwd),
     )
     register_handler!(
         (CONSTANT_STORAGE_CHECK,),

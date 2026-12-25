@@ -553,8 +553,9 @@ mutable struct BuildReadNode
     ptrints::Set{Int}
     children::Dict{Int, BuildReadNode}
     elements::Union{Nothing, BuildReadNode}
+    written::Bool
 end
-BuildReadNode() = BuildReadNode(false, false, false, Set{Int}(), Dict{Int, BuildReadNode}(), nothing)
+BuildReadNode() = BuildReadNode(false, false, false, Set{Int}(), Dict{Int, BuildReadNode}(), nothing, false)
 
 mutable struct ReadPlanner
     const dl::LLVM.DataLayout
@@ -566,8 +567,23 @@ mutable struct ReadPlanner
     nodes::Int
 end
 
+# A planner for one question.
+ReadPlanner(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing}) = ReadPlanner(
+    mod.datalayout, MixedSiteWalk(READ_PLAN_MAX_STEPS, mod, enzyme_ctx, Dict{LLVM.Function, Bool}()),
+    Dict{Tuple{LLVM.Function, Int}, BuildReadNode}(), Set{Tuple{LLVM.Function, Int}}(),
+    Set{Tuple{LLVM.Value, BuildReadNode, Int}}(), READ_PLAN_MAX_STEPS, 1,
+)
+
 @inline read_plan_shift(off::Int, k::Int) =
     off == READ_PLAN_UNKNOWN_OFFSET ? READ_PLAN_UNKNOWN_OFFSET : off + k
+
+# Whether a store of `val` may store something with a derivative: a number or a reference to numbers. Any
+# integer may be a number, too: a function can store its bits, also after it computed with them.
+function may_store_derivative(@nospecialize(val::LLVM.Value))::Bool
+    isa(val, LLVM.Constant) && return false
+    ty = val.value_type
+    return !(holds_float(ty) || holds_pointer(ty)) || may_be_active(nothing, val)
+end
 
 function read_plan_give_up!(n::BuildReadNode)
     n.all = true
@@ -666,6 +682,7 @@ end
 function read_plan_merge_node!(p::ReadPlanner, a::BuildReadNode, b::BuildReadNode, depth::Int)
     a === b && return nothing
     a.used |= b.used
+    a.written |= b.written
     if b.all || depth > READ_PLAN_MAX_DEPTH
         return read_plan_give_up!(a)
     end
@@ -689,6 +706,7 @@ end
 
 function read_plan_merge_summary!(p::ReadPlanner, n::BuildReadNode, off::Int, s::BuildReadNode, depth::Int)
     n.used |= s.used
+    n.written |= s.written
     s.all && return read_plan_give_up!(n)
     if s.any_ptrint
         n.any_ptrint = true
@@ -793,6 +811,7 @@ function read_plan_follow!(p::ReadPlanner, @nospecialize(v::LLVM.Value), n::Buil
                 read_plan_stored!(p, user, n, off, depth)
             else
                 n.used = true
+                n.written |= may_store_derivative(LLVM.operands(user)[1])
             end
         elseif isa(user, LLVM.ICmpInst)
             nothing
@@ -864,6 +883,10 @@ function read_plan_stored!(p::ReadPlanner, st::LLVM.StoreInst, n::BuildReadNode,
     return read_plan_follow_slot_range!(p, base, field, READ_PLAN_PTR_SIZE, n, off, depth, false)
 end
 
+# The runtime functions that return an element of an array, or of its memory from Julia 1.11 on, where Enzyme cannot
+# tell how the elements are stored.
+const ELEMENT_CALLS = VERSION < v"1.11-" ? ("jl_arrayref",) : ("jl_genericmemoryref",)
+
 function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::LLVM.Value), n::BuildReadNode, off::Int, depth::Int)
     callee = LLVM.called_operand(call)
     isa(callee, LLVM.Function) || return read_plan_give_up!(n)
@@ -882,7 +905,7 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
     if intr == LLVM.Intrinsic("llvm.memcpy").id || intr == LLVM.Intrinsic("llvm.memmove").id
         args = LLVM.arguments(call)
         args[3] == v && return read_plan_give_up!(n)
-        args[2] == v || (n.used = true; return nothing)
+        args[2] == v || (n.used = n.written = true; return nothing)
         n.used = true
         if p.walk.enzyme_ctx !== nothing && is_pointerfree_copy(call, p.walk.enzyme_ctx)
             return nothing
@@ -899,6 +922,7 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
     end
     nm = LLVM.name(callee)
     (nm == "llvm.enzyme.lifetime_start" || nm == "llvm.enzyme.lifetime_end") && return nothing
+    nm in (CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK) && return nothing
     (nm == "julia.write_barrier" || nm == "llvm.julia.gc_preserve_begin" || nm == "llvm.julia.gc_preserve_end") && return nothing
     nm in OBJECT_ID_FUNCTIONS && return nothing
     if nm == "julia.pointer_from_objref"
@@ -922,6 +946,13 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
             end
         end
         return read_plan_follow!(p, call, n, READ_PLAN_UNKNOWN_OFFSET, depth)
+    end
+    if public_runtime_name(nm) in ELEMENT_CALLS && first(LLVM.arguments(call)) == v
+        n.used = true
+        data = read_plan_target!(p, n, read_plan_shift(off, ELEMENT_POINTER_OFFSET))
+        element = data === nothing ? nothing : read_plan_elements!(p, data)
+        element === nothing || read_plan_follow!(p, call, element, 0, depth + 2)
+        return nothing
     end
     if blas_read_arguments(call, v)
         n.used = true
@@ -954,6 +985,7 @@ function build_merged_node(n::BuildReadNode)::Union{Nothing, BuildReadNode}
     u = BuildReadNode()
     for c in values(n.children)
         u.used |= c.used
+        u.written |= c.written
         if c.all
             u.all = true
             break
@@ -968,6 +1000,7 @@ end
 
 function read_plan_merge_build!(a::BuildReadNode, b::BuildReadNode, depth::Int)
     a.used |= b.used
+    a.written |= b.written
     if b.all || depth > READ_PLAN_MAX_DEPTH
         a.all = true
         return nothing
@@ -997,7 +1030,7 @@ end
 function const_read_all(counter::Base.RefValue{UInt32})::ConstReadNode
     return ConstReadNode(
         next_read_node_id!(counter), true, false, false, false, false,
-        Int[], Pair{Int, ConstReadNode}[], nothing, nothing,
+        Int[], Pair{Int, ConstReadNode}[], nothing, nothing, true,
     )
 end
 
@@ -1013,7 +1046,7 @@ function compile_read_node(n::BuildReadNode, counter::Base.RefValue{UInt32})::Co
     mbuild = build_merged_node(n)
     merged = mbuild === nothing ? nothing : compile_read_node(mbuild, counter)
     pts = sort!(collect(n.ptrints))
-    return ConstReadNode(id, false, has_non_zero, has_non_ptr, has_non_0_ptr, n.any_ptrint, pts, ch, el, merged)
+    return ConstReadNode(id, false, has_non_zero, has_non_ptr, has_non_0_ptr, n.any_ptrint, pts, ch, el, merged, n.written)
 end
 
 function param_layout_matches(

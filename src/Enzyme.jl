@@ -242,6 +242,9 @@ mutable struct EnzymeContext
     # The `deps` of the activity results the compilation used, one vector per result; see
     # `Compiler.active_reg` and `Compiler.activity_deps`.
     activity_deps::Base.IdSet{Any}
+    # The addresses of the objects in the code before LLVM optimizes it, in order. Before Julia 1.12 they are
+    # numbers, and LLVM adds the offset of a field to them; see `Compiler.literal_object_at`.
+    literal_objects::Vector{UInt}
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -269,6 +272,7 @@ mutable struct EnzymeContext
         nothing,
         IdDict{Any, Any}(),
         Base.IdSet{Any}(),
+        UInt[],
     )
 end
 

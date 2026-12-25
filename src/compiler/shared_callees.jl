@@ -484,6 +484,24 @@ function withdraw_shared_callee!(f::LLVM.Function, reason::String)::Nothing
     return nothing
 end
 
+# The same for `f` and every function that calls it: their derivatives contain the one of `f`.
+function withdraw_shared_callers!(f::LLVM.Function, reason::String)::Nothing
+    seen = Set{LLVM.Function}((f,))
+    todo = LLVM.Function[f]
+    while !isempty(todo)
+        g = pop!(todo)
+        withdraw_shared_callee!(g, reason)
+        for u in g.uses
+            isa(u.user, LLVM.Instruction) || continue
+            caller = LLVM.parent(LLVM.parent(u.user))
+            caller in seen && continue
+            push!(seen, caller)
+            push!(todo, caller)
+        end
+    end
+    return nothing
+end
+
 # The marks mean nothing once the module is differentiated, and must not ask for shared
 # derivatives where a later compilation imports its code. Nor may the primals
 # `restore_shared_callee_linkage!` kept change what follows (`removeDeadArgs!`), wherever
