@@ -1,0 +1,2 @@
+summary = "Static Reverse and Forward do not raise EnzymeRuntimeActivityError for buffers with a shadow that LLVM puts into one stack slot behind the fields of a Const tuple or object, as in a method with varargs"
+tests = ["test/const_aggregate_storage.jl"]
