@@ -114,7 +114,8 @@ const DISJOINT_CHECK_BYTES_PER_VISIT = 128
 # mutable object. With `against` set (the sorted ranges of the other side, see `sort_ranges!`)
 # a range is not kept but checked, and an overlap sets `unknown`, which ends the walk. So does
 # reaching more than `budget` objects, or nesting deeper than `DISJOINT_WALK_MAX_DEPTH`, which
-# also sets `oversize`.
+# also sets `oversize`. An overlap sets `overlap`, too. With `only_overlap`, memory that a walk cannot see
+# through does not end it: the question is then whether an overlap is found, not whether there is none.
 # `seen` holds the addresses of the objects reached that may lead back to themselves (mutable
 # objects, arrays of references): a set by open addressing (0 marks a free slot; its length is a
 # power of two), whose slots in use are listed in `used`, so that `reset!` clears only those.
@@ -132,14 +133,21 @@ mutable struct DisjointWalk
     budget::Int
     unknown::Bool
     oversize::Bool
+    overlap::Bool
+    only_overlap::Bool
 end
 DisjointWalk() = DisjointWalk(
     Tuple{UInt, UInt}[], nothing, zeros(UInt, 64), Int[],
     zeros(UInt, 64), zeros(UInt32, 64), Int[],
-    0, 0, UInt(0), typemax(Int), false, false,
+    0, 0, UInt(0), typemax(Int), false, false, false, false,
 )
 
-function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt}}}, budget::Int)
+# The walk reached memory that it cannot see through.
+not_seen_through!(w::DisjointWalk)::Nothing = (w.only_overlap || (w.unknown = true); nothing)
+
+function reset!(
+        w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt}}}, budget::Int, only_overlap::Bool = false,
+    )
     empty!(w.ranges)
     w.against = against
     seen = w.seen
@@ -158,6 +166,8 @@ function reset!(w::DisjointWalk, against::Union{Nothing, Vector{Tuple{UInt, UInt
     w.budget = budget
     w.unknown = false
     w.oversize = false
+    w.overlap = false
+    w.only_overlap = only_overlap
     return w
 end
 
@@ -185,6 +195,20 @@ function const_walk_answer(w::DisjointWalk)
     return answer
 end
 
+# What a derivative reads through one reference of a `Const` argument (see the read plan below).
+struct ConstReadNode
+    id::UInt32
+    all::Bool
+    has_non_zero_child::Bool
+    has_non_ptr_child::Bool
+    has_non_0_ptr_child::Bool
+    any_ptrint::Bool
+    ptrints::Vector{Int}
+    children::Vector{Pair{Int, ConstReadNode}}
+    elements::Union{Nothing, ConstReadNode}
+    merged::Union{Nothing, ConstReadNode}
+end
+
 # The two walks of a check and the scratch space of its sort, kept per task and reused: a check
 # allocates only when it reaches more memory than every earlier check of its task. `busy` is
 # set during a check; a check that starts while it is set (in a finalizer that runs during one)
@@ -194,8 +218,10 @@ mutable struct DisjointWalks
     consts::DisjointWalk
     scratch::Vector{Tuple{UInt, UInt}}
     busy::Bool
+    # The plans that `overwrites_behind` decoded, by the address of their words.
+    plans::Dict{UInt, ConstReadNode}
 end
-DisjointWalks() = DisjointWalks(DisjointWalk(), DisjointWalk(), Tuple{UInt, UInt}[], false)
+DisjointWalks() = DisjointWalks(DisjointWalk(), DisjointWalk(), Tuple{UInt, UInt}[], false, Dict{UInt, ConstReadNode}())
 
 const DISJOINT_WALKS_KEY = :enzyme_const_args_disjoint_walks
 
@@ -301,7 +327,7 @@ function add_range!(w::DisjointWalk, start::UInt, stop::UInt)
         push!(w.ranges, (start, stop))
     else
         w.checked_bytes += stop - start
-        overlaps(against, start, stop) && (w.unknown = true)
+        overlaps(against, start, stop) && (w.unknown = w.overlap = true)
     end
     return nothing
 end
@@ -489,12 +515,12 @@ end
 
 # Values that hold no memory a derivative writes.
 walk_value!(w::DisjointWalk, ::Union{Symbol, String, Module, Type, Method, Core.MethodInstance, Core.MethodTable, Core.TypeName, Core.CodeInfo, Core.SimpleVector}) = nothing
-walk_value!(w::DisjointWalk, x::Ptr) = (x == C_NULL || (w.unknown = true); nothing)
-walk_value!(w::DisjointWalk, ::Task) = (w.unknown = true; nothing)
+walk_value!(w::DisjointWalk, x::Ptr) = (x == C_NULL || not_seen_through!(w); nothing)
+walk_value!(w::DisjointWalk, ::Task) = not_seen_through!(w)
 
 function walk_value!(w::DisjointWalk, x::T) where {T}
     if isprimitivetype(T)
-        holds_refs(T) && (w.unknown = true)
+        holds_refs(T) && not_seen_through!(w)
         return nothing
     end
     holds_refs(T) || ismutabletype(T) || return nothing
@@ -636,19 +662,6 @@ const READ_PLAN_UNKNOWN_OFFSET = typemin(Int)
 const READ_PLAN_MAX_DEPTH = 16
 const READ_PLAN_MAX_NODES = 2048
 const READ_PLAN_MAX_STEPS = 65536
-
-struct ConstReadNode
-    id::UInt32
-    all::Bool
-    has_non_zero_child::Bool
-    has_non_ptr_child::Bool
-    has_non_0_ptr_child::Bool
-    any_ptrint::Bool
-    ptrints::Vector{Int}
-    children::Vector{Pair{Int, ConstReadNode}}
-    elements::Union{Nothing, ConstReadNode}
-    merged::Union{Nothing, ConstReadNode}
-end
 
 # Per-annotation read plan for one derivative: `nodes[1]` is for `f`, `nodes[i + 1]` for
 # `args[i]`. `nothing` means the annotation is not `Const` or the compiled code reads no memory
@@ -1309,7 +1322,7 @@ end
 
 @inline walk_planned!(w::DisjointWalk, ::Union{Symbol, String, Module, Type, Method, Core.MethodInstance, Core.MethodTable, Core.TypeName, Core.CodeInfo, Core.SimpleVector}, ::ConstReadNode) = nothing
 @inline walk_planned!(w::DisjointWalk, x::Ptr, ::ConstReadNode) = (w.unknown || walk_value!(w, x); nothing)
-@inline walk_planned!(w::DisjointWalk, ::Task, ::ConstReadNode) = (w.unknown = true; nothing)
+@inline walk_planned!(w::DisjointWalk, ::Task, ::ConstReadNode) = not_seen_through!(w)
 
 @static if VERSION >= v"1.11"
     function walk_planned!(w::DisjointWalk, m::Memory{E}, node::ConstReadNode) where {E}
@@ -1387,8 +1400,7 @@ end
     end
 
     function walk_planned_memref_at!(w::DisjointWalk, r::Core.GenericMemoryRef, ::Int, ::ConstReadNode)
-        w.unknown = true
-        return nothing
+        return not_seen_through!(w)
     end
 
     function walk_planned!(w::DisjointWalk, a::Array{E}, node::ConstReadNode) where {E}
@@ -1410,13 +1422,11 @@ end
     end
 
     function walk_planned!(w::DisjointWalk, ::Core.GenericMemory, ::ConstReadNode)
-        w.unknown = true
-        return nothing
+        return not_seen_through!(w)
     end
 
     function walk_planned!(w::DisjointWalk, ::Core.GenericMemoryRef, ::ConstReadNode)
-        w.unknown = true
-        return nothing
+        return not_seen_through!(w)
     end
 else
     function walk_planned!(w::DisjointWalk, a::Array{E}, node::ConstReadNode) where {E}
@@ -1445,7 +1455,7 @@ function walk_planned!(w::DisjointWalk, x::T, node::ConstReadNode) where {T}
     w.unknown && return nothing
     node.all && return walk!(w, x)
     if isprimitivetype(T)
-        holds_refs(T) && (w.unknown = true)
+        holds_refs(T) && not_seen_through!(w)
         return nothing
     end
     holds_refs(T) || ismutabletype(T) || return nothing
@@ -2052,6 +2062,13 @@ mutable struct ReadPlanner
     nodes::Int
 end
 
+# A planner for one question.
+ReadPlanner(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing}) = ReadPlanner(
+    mod.datalayout, MixedSiteWalk(READ_PLAN_MAX_STEPS, mod, enzyme_ctx, Dict{LLVM.Function, Bool}()),
+    Dict{Tuple{LLVM.Function, Int}, BuildReadNode}(), Set{Tuple{LLVM.Function, Int}}(),
+    Set{Tuple{LLVM.Value, BuildReadNode, Int}}(), READ_PLAN_MAX_STEPS, 1,
+)
+
 @inline read_plan_shift(off::Int, k::Int) =
     off == READ_PLAN_UNKNOWN_OFFSET ? READ_PLAN_UNKNOWN_OFFSET : off + k
 
@@ -2350,6 +2367,10 @@ function read_plan_stored!(p::ReadPlanner, st::LLVM.StoreInst, n::BuildReadNode,
     return read_plan_follow_slot_range!(p, base, field, READ_PLAN_PTR_SIZE, n, off, depth, false)
 end
 
+# The runtime functions that return an element of an array, or of its memory from Julia 1.11 on, where Enzyme cannot
+# tell how the elements are stored.
+const ELEMENT_CALLS = VERSION < v"1.11-" ? ("jl_arrayref",) : ("jl_genericmemoryref",)
+
 function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::LLVM.Value), n::BuildReadNode, off::Int, depth::Int)
     callee = LLVM.called_operand(call)
     isa(callee, LLVM.Function) || return read_plan_give_up!(n)
@@ -2385,6 +2406,7 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
     end
     nm = LLVM.name(callee)
     (nm == "llvm.enzyme.lifetime_start" || nm == "llvm.enzyme.lifetime_end") && return nothing
+    nm in (CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK) && return nothing
     (nm == "julia.write_barrier" || nm == "llvm.julia.gc_preserve_begin" || nm == "llvm.julia.gc_preserve_end") && return nothing
     nm in OBJECT_ID_FUNCTIONS && return nothing
     if nm == "julia.pointer_from_objref"
@@ -2408,6 +2430,13 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
             end
         end
         return read_plan_follow!(p, call, n, READ_PLAN_UNKNOWN_OFFSET, depth)
+    end
+    if public_runtime_name(nm) in ELEMENT_CALLS && first(LLVM.arguments(call)) == v
+        n.used = true
+        data = read_plan_target!(p, n, read_plan_shift(off, ELEMENT_POINTER_OFFSET))
+        element = data === nothing ? nothing : read_plan_elements!(p, data)
+        element === nothing || read_plan_follow!(p, call, element, 0, depth + 2)
+        return nothing
     end
     if blas_read_arguments(call, v)
         n.used = true

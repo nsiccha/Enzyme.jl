@@ -120,3 +120,13 @@ end
         ),
     )
 end
+
+# The search for arrays that a `Const` argument reaches through another object: what it takes to compile the
+# first such derivative, and its walk at run time for a vector of vectors.
+@setup_workload begin
+    precompile(Compiler.raise_behind_objects!, (LLVM.IRBuilder, Compiler.GradientUtils, LLVM.CallInst, Vector{Compiler.LatePair}))
+    precompile(Compiler.plan_behind, (LLVM.Argument, Int, Compiler.EnzymeContext))
+    precompile(Compiler.store_overwrites_behind, (Vector{Vector{Float64}}, Ptr{Int}, Ptr{UInt}, Int))
+    precompile(Compiler.walk_planned!, (Compiler.DisjointWalk, Vector{Vector{Float64}}, Compiler.ConstReadNode))
+    precompile(Compiler.walk_planned!, (Compiler.DisjointWalk, Vector{Float64}, Compiler.ConstReadNode))
+end

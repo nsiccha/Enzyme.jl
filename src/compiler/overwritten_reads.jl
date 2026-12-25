@@ -25,12 +25,14 @@ end
 
 # What a function reaches through one name of an array (`storage_use`): `paths` are the
 # pointers into it, and `slots` the memory that holds such pointers. The function also reaches it
-# through `globals`, as may those that it calls.
+# through `globals`, as may those that it calls. With `behind`, the array stands for all that one can
+# reach from an object (`ArgumentArray`).
 struct NamedArray
     use::StorageUse
     paths::Dict{LLVM.Value, StoragePath}
     slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}
     globals::Vector{GlobalArray}
+    behind::Bool
 end
 
 # `a` and `b` are equal in every block that the function only reaches by going from `from` to `to`.
@@ -1254,6 +1256,9 @@ argument `position` (`ARGUMENT_ITSELF`), or one that this argument, a tuple or a
 to at byte `at`. `fixed` says that nothing can put another array in that place. `view` is the type
 of the view that is there, if the array is the parent of one. An array that the function has from
 a global instead is `reached`, and has no position.
+
+`T` is `Nothing` for all arrays that one can reach from another object that is in that place
+(`arrays_behind_objects.jl`). The search for late reads takes that object for the array.
 """
 struct ArgumentArray
     position::Int
@@ -1266,12 +1271,13 @@ end
 ArgumentArray(position::Int, at::Int, T::DataType, fixed::Bool, view::Union{Nothing, DataType}) =
     ArgumentArray(position, at, T, fixed, view, nothing)
 const ARGUMENT_ITSELF = -1
+is_behind_object(array::ArgumentArray)::Bool = array.T === Nothing
 
 # The parameters of a function that point into an array, with where each points, and those that
 # point to memory holding such pointers (`callee_storage_use`). `sure` and `sure_held` are those of
 # them that are the array object itself on every path (`is_the_array`), `either` and `either_held`
 # those that may also be an array that shares nothing with it (`array_or_other`). The function may also
-# reach the array through `globals`.
+# reach the array through `globals`. `behind` is as in `NamedArray`.
 struct ArrayRoots
     direct::Vector{Tuple{Int, StoragePath}}
     held::Vector{Tuple{Int, Int, StoragePath}}
@@ -1280,14 +1286,15 @@ struct ArrayRoots
     either::Vector{Int}
     either_held::Vector{Tuple{Int, Int}}
     globals::Vector{GlobalArray}
+    behind::Bool
 end
-ArrayRoots(globals::Vector{GlobalArray} = GlobalArray[]) = ArrayRoots(
-    Tuple{Int, StoragePath}[], Tuple{Int, Int, StoragePath}[], Int[], Tuple{Int, Int}[], Int[], Tuple{Int, Int}[], globals,
+ArrayRoots(globals::Vector{GlobalArray} = GlobalArray[], behind::Bool = false) = ArrayRoots(
+    Tuple{Int, StoragePath}[], Tuple{Int, Int, StoragePath}[], Int[], Tuple{Int, Int}[], Int[], Tuple{Int, Int}[], globals, behind,
 )
 function ArrayRoots(array::ArgumentArray)
     reached = array.reached
     reached === nothing || return ArrayRoots(GlobalArray[reached])
-    roots = ArrayRoots()
+    roots = ArrayRoots(GlobalArray[], is_behind_object(array))
     if array.at == ARGUMENT_ITSELF
         push!(roots.direct, (array.position, object_path()))
         push!(roots.sure, array.position)
@@ -1300,7 +1307,7 @@ end
 
 # Any of `arrays`, none of them for sure.
 function ArrayRoots(arrays::Vector{ArgumentArray})
-    roots = ArrayRoots()
+    roots = ArrayRoots(GlobalArray[], any(is_behind_object, arrays))
     for array in arrays
         one = ArrayRoots(array)
         append!(roots.direct, one.direct)
@@ -1377,7 +1384,7 @@ struct ArrayWalk
     one::Vector{LLVM.Value}
     one_held::Vector{Tuple{LLVM.Value, Int}}
     active::Set{LLVM.Function}
-    known::Dict{Tuple{LLVM.Function, Vector{Tuple{Int, StoragePath}}, Vector{Tuple{Int, Int, StoragePath}}, Vector{GlobalArray}, Bool}, UInt8}
+    known::Dict{Tuple{LLVM.Function, Vector{Tuple{Int, StoragePath}}, Vector{Tuple{Int, Int, StoragePath}}, Vector{GlobalArray}, Bool, Bool}, UInt8}
 end
 ArrayWalk(
     sizes_fixed::Bool, catches::Bool, one::Vector{LLVM.Value} = LLVM.Value[],
@@ -1402,7 +1409,7 @@ function NamedArray(fn::LLVM.Function, roots::ArrayRoots, summaries::StorageSumm
     paths = Dict{LLVM.Value, StoragePath}()
     slots = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
     use = storage_use(direct, held, fn, nothing, summaries, paths, false, slots)
-    return NamedArray(use, paths, slots, roots.globals)
+    return NamedArray(use, paths, slots, roots.globals, roots.behind)
 end
 
 # Whether `ptr` may lead to the numbers of the array, not only to those of a copy.
@@ -1414,7 +1421,7 @@ end
 # The same for the elements only: a number at `ptr` is not a size of the array.
 function reaches_elements(name::NamedArray, @nospecialize(ptr::LLVM.Value))::Bool
     path = get(name.paths, ptr, nothing)
-    return path !== nothing && in_elements(path) && !numbers_in_copy(path)
+    return path !== nothing && in_elements(name, path) && !numbers_in_copy(path)
 end
 
 function has_body(call::LLVM.CallInst)::Bool
@@ -1428,23 +1435,31 @@ const OBJECT_ID_CALLS = ("jl_object_id", "jl_object_id_")
 # Calls that only give another pointer to the array, which the walk follows.
 const ARRAY_POINTER_CALLS = ("julia.gc_loaded", "julia.pointer_from_objref", ARRAY_RESHAPES...)
 
+# A function that calls itself with the next object of a list would reach ever longer paths. No array of
+# numbers has a path of this length.
+const MAX_CALLEE_PATH = 8
+
+# `path`, or all that lies below its first blocks if it is longer than `MAX_CALLEE_PATH`.
+bounded_path(path::StoragePath)::StoragePath = length(path.fields) <= MAX_CALLEE_PATH ? path :
+    StoragePath(path, path.fields[1:MAX_CALLEE_PATH], ANY_OFFSET, true)
+
 # How the parameters of the callee of `call` reach the array. Without `scope`, none is sure.
 function callee_roots(
         call::LLVM.CallInst, name::NamedArray, scope::Union{Nothing, OffsetScope} = nothing,
     )::ArrayRoots
     called = call.called_operand::LLVM.Function
-    roots = ArrayRoots(name.globals)
+    roots = ArrayRoots(name.globals, name.behind)
     for (i, op) in enumerate(call.arguments)
         i <= length(called.parameters) || continue
         path = get(name.paths, op, nothing)
-        path === nothing || numbers_in_copy(path) || push!(roots.direct, (i, path))
+        path === nothing || numbers_in_copy(path) || push!(roots.direct, (i, bounded_path(path)))
         base, off = constant_field_pointer(op)
         haskey(name.paths, base) && continue
         inside = get(name.slots, base, nothing)
         inside === nothing && continue
         for (at, held_path) in inside
             numbers_in_copy(held_path) && continue
-            (at == ANY_OFFSET || at >= off) && push!(roots.held, (i, offset_from(at, off), held_path))
+            (at == ANY_OFFSET || at >= off) && push!(roots.held, (i, offset_from(at, off), bounded_path(held_path)))
         end
     end
     scope === nothing && return roots
@@ -1531,6 +1546,35 @@ function in_elements(path::StoragePath)::Bool
     return VERSION < v"1.11-" || path.fields != [sizeof(Int)]
 end
 
+# The same through `name`. If that stands for all that one can reach from an object, only the numbers
+# in the object itself are no elements of an array.
+in_elements(name::NamedArray, path::StoragePath)::Bool =
+    name.behind ? path.deep || !isempty(path.fields) : in_elements(path)
+
+# Whether `load` may read a number with a derivative from what one can reach from an object, not a
+# reference or a size: LLVM may load a number as an integer to store it elsewhere.
+function may_load_number(load::LLVM.LoadInst)::Bool
+    ty = load.value_type
+    holds_float(ty) && return true
+    holds_pointer(ty) && return false
+    for u in load.uses
+        user = u.user
+        isa(user, LLVM.StoreInst) && user.operands[1] == load && return true
+        isa(user, LLVM.BitCastInst) && holds_float(user.value_type) && return true
+    end
+    return false
+end
+
+# Whether `copy` may take references from what one can reach from an object to a place that the walk
+# does not follow.
+function copies_references(copy::LLVM.CallInst, name::NamedArray)::Bool
+    path = get(name.paths, copy.arguments[2], nothing)
+    (path === nothing || numbers_in_copy(path)) && return false
+    into, _ = constant_field_pointer(copy.arguments[1])
+    (haskey(name.slots, into) || haskey(name.paths, into)) && return false
+    return reads_copied_references(copy, enzyme_context())
+end
+
 # Whether what `copy` takes from the array object itself includes how to reach the elements.
 function copies_reference(copy::LLVM.CallInst, name::NamedArray)::Bool
     path = get(name.paths, copy.arguments[2], nothing)
@@ -1546,16 +1590,18 @@ function call_accesses(call::LLVM.CallInst, name::NamedArray, writes::Bool, walk
     nm = called_function_name(call)
     (is_storage_neutral_call(nm) || startswith(nm, "llvm.memset.") || nm in ARRAY_POINTER_CALLS) && return NOT_ACCESSED
     (is_zero_fill(nm) || public_runtime_name(nm) in OBJECT_ID_CALLS) && return NOT_ACCESSED
+    # What is read from the element counts where that is read.
+    public_runtime_name(nm) in ELEMENT_CALLS && return NOT_ACCESSED
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
-        copies_reference(call, name) && return ANY_LATER_TIME
+        (name.behind ? copies_references(call, name) : copies_reference(call, name)) && return ANY_LATER_TIME
         path = get(name.paths, call.arguments[writes ? 1 : 2], nothing)
-        return path !== nothing && in_elements(path) && !numbers_in_copy(path) ? DURING_CALL : NOT_ACCESSED
+        return path !== nothing && in_elements(name, path) && !numbers_in_copy(path) ? DURING_CALL : NOT_ACCESSED
     end
     called = call.called_operand
     if isa(called, LLVM.Function) && !isempty(called.blocks)
         roots = callee_roots(call, name)
         reaches_nothing(called, roots) && return NOT_ACCESSED
-        key = (called, roots.direct, roots.held, roots.globals, writes)
+        key = (called, roots.direct, roots.held, roots.globals, roots.behind, writes)
         known = get(walk.known, key, nothing)
         known === nothing || return known == IN_SEARCH ? DURING_CALL : known
         walk.known[key] = IN_SEARCH
@@ -1603,7 +1649,7 @@ function array_accesses(
         for inst in bb.instructions
             if isa(inst, LLVM.LoadInst)
                 (!writes && reaches_elements(name, inst.operands[1])) || continue
-                only_compared(inst) && continue
+                (only_compared(inst) || (name.behind && !may_load_number(inst))) && continue
                 push!(found, ArrayAccess(inst, inst.operands[1], Int(LLVM.abi_size(dl, inst.value_type)), false))
             elseif isa(inst, LLVM.StoreInst)
                 val, ptr = inst.operands[1], inst.operands[2]
@@ -1641,6 +1687,8 @@ function address_uses!(found::Vector{ArrayAccess}, val::LLVM.Instruction, seen::
         if isa(user, LLVM.CallInst)
             called = user.called_operand
             (isa(called, LLVM.Function) && isempty(called.blocks)) || return false
+            # The index of an element, computed from its address.
+            public_runtime_name(called.name) in ELEMENT_CALLS && continue
             # An array that wraps the memory.
             holds_pointer(user.value_type) && return false
             push!(found, ArrayAccess(user))
@@ -1867,20 +1915,29 @@ end
 is_number_array(@nospecialize(T))::Bool =
     isa(T, DataType) && T <: Array && isbitstype(eltype(T)) && sizeof(eltype(T)) != 0
 
+is_tracked_object(@nospecialize(val::LLVM.Value))::Bool =
+    isa(val.value_type, LLVM.PointerType) && LLVM.addrspace(val.value_type) == Tracked
+
 # The arrays of numbers that parameter `i` is or refers to in one of its fields, at any depth of
-# tuples and objects stored inline.
-function argument_arrays(fn::LLVM.Function, i::Int)::Vector{ArgumentArray}
+# tuples and objects stored inline. With `behind`, also those behind another object to which it refers.
+function argument_arrays(fn::LLVM.Function, i::Int, behind::Bool)::Vector{ArgumentArray}
     found = ArgumentArray[]
     T, _ = enzyme_extract_parm_type(fn, i, false)
     if is_number_array(T)
         push!(found, ArgumentArray(i, ARGUMENT_ITSELF, T, true, nothing))
     elseif isa(T, DataType) && isconcretetype(T)
-        add_field_arrays!(found, i, T, 0, true)
+        if T <: Array
+            behind && leads_to_numbers(T) && push!(found, ArgumentArray(i, ARGUMENT_ITSELF, Nothing, true, nothing))
+        else
+            add_field_arrays!(found, i, T, 0, true, behind)
+        end
+    elseif behind && leads_to_numbers(T) && is_tracked_object(fn.parameters[i])
+        push!(found, ArgumentArray(i, ARGUMENT_ITSELF, Nothing, true, nothing))
     end
     return found
 end
 
-function add_field_arrays!(found::Vector{ArgumentArray}, i::Int, T::DataType, from::Int, fixed::Bool)::Nothing
+function add_field_arrays!(found::Vector{ArgumentArray}, i::Int, T::DataType, from::Int, fixed::Bool, behind::Bool)::Nothing
     for field in 1:fieldcount(T)
         S = typed_fieldtype(T, field)
         at = from + Int(fieldoffset(T, field))
@@ -1889,7 +1946,9 @@ function add_field_arrays!(found::Vector{ArgumentArray}, i::Int, T::DataType, fr
             # The parent comes first in a view.
             push!(found, ArgumentArray(i, at, S, kept, T <: SubArray ? T : nothing))
         elseif isa(S, DataType) && isconcretetype(S) && Base.allocatedinline(S)
-            add_field_arrays!(found, i, S, at, kept)
+            add_field_arrays!(found, i, S, at, kept, behind)
+        elseif behind && !Base.allocatedinline(S) && leads_to_numbers(S)
+            push!(found, ArgumentArray(i, at, Nothing, kept, nothing))
         end
     end
     return nothing
@@ -1899,7 +1958,7 @@ end
 function arrays_from_globals(mod::LLVM.Module, constants::Vector{ArgumentArray})::Vector{ArgumentArray}
     found = ArgumentArray[]
     isempty(constants) && return found
-    types = unique!(DataType[array.T for array in constants])
+    types = unique!(DataType[array.T for array in constants if !is_behind_object(array)])
     for (T, reached) in global_arrays(mod, types, enzyme_context())
         push!(found, ArgumentArray(0, ARGUMENT_ITSELF, T, false, nothing, reached))
     end
@@ -1908,11 +1967,12 @@ end
 
 # Whether arrays of these types can share memory.
 same_numbers(a::ArgumentArray, b::ArgumentArray)::Bool =
-    eltype(a.T) === eltype(b.T) || (a.at == ARGUMENT_ITSELF && b.at == ARGUMENT_ITSELF)
+    is_behind_object(a) || eltype(a.T) === eltype(b.T) || (a.at == ARGUMENT_ITSELF && b.at == ARGUMENT_ITSELF)
 
 # A pair of arrays of which the function may read elements through the first after it stored some
 # through the second, with what `late_reads` found.
 const LatePair = Tuple{ArgumentArray, ArgumentArray, LateReads}
+reads_behind_object(pair::LatePair)::Bool = is_behind_object(first(pair))
 
 # The pairs that the derivative has to compare. There can be many arrays, so all of them are taken
 # for one first, which finds more late reads.
@@ -1927,7 +1987,7 @@ function late_pairs(
         writers = filter(Base.Fix1(same_numbers, constant), shadoweds)
         may_read_late(fn, ArgumentArray[constant], writers, gutils) || continue
         for shadowed in writers
-            sizes_fixed = !resizes || (ndims(constant.T) > 1 && ndims(shadowed.T) > 1)
+            sizes_fixed = !resizes || (!is_behind_object(constant) && ndims(constant.T) > 1 && ndims(shadowed.T) > 1)
             found = late_reads(fn, constant, shadowed, gutils, sizes_fixed)
             found.kind == NO_LATE_READ || push!(pairs, (constant, shadowed, found))
         end
@@ -1968,7 +2028,7 @@ function mark_overwritten_reads!(
     for (i, activity) in enumerate(args_activity)
         shadowed = activity == API.DFT_DUP_ARG || activity == API.DFT_DUP_NONEED
         (shadowed || activity == API.DFT_CONSTANT) || continue
-        arrays = argument_arrays(primalf, i)
+        arrays = argument_arrays(primalf, i, !shadowed)
         isempty(arrays) && continue
         append!(shadowed ? shadoweds : constants, arrays)
         push!(shadowed ? writers : readers, primalf.parameters[i])
@@ -2073,7 +2133,7 @@ end
 
 # What `late_reads` allows for arrays of different types is nothing.
 overlap_kind(reader::ArgumentArray, writer::ArgumentArray, found::LateReads)::UInt8 =
-    reader.T === writer.T ? found.kind : LATE_READ
+    is_behind_object(reader) || reader.T === writer.T ? found.kind : LATE_READ
 
 # Whether the elements of the arrays `a` and `b` overlap in a way that `kind` (`LateReads`) does not
 # allow: with the same data and sizes, or as one array object, they may.
@@ -2140,6 +2200,51 @@ EnzymeRules.inactive(::typeof(first_overwritten), args...) = true
 # seconds.
 const PAIRS_WITHOUT_TABLE = 4
 
+# Where the elements of an array begin and end, the address of the array object, and its sizes.
+function array_row!(B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray)::Vector{LLVM.Value}
+    val = argument_array!(B, given_argument(gutils, fn, array), array, fn.parent.datalayout)
+    start, stop, sizes = array_extent!(B, val, array)
+    object = emit_pointerfromobjref!(B, struct_ptr!(B, val, LLVM.StructType(LLVMType[])))
+    return LLVM.Value[start, stop, LLVM.ptrtoint!(B, object, LLVM.Int64Type()), sizes...]
+end
+
+# Whether an array that one can reach from the object of `reader` shares memory with one that `pairs` has
+# beside it (`overwrites_behind`).
+function overwritten_behind!(
+        B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, reader::ArgumentArray, pairs::Vector{LatePair},
+    )::LLVM.Value
+    i64 = LLVM.Int64Type()
+    words = LLVM.Value[]
+    for (_, writer, found) in pairs
+        row = array_row!(B, gutils, fn, writer)
+        kind = overlap_kind(reader, writer, found)
+        append!(words, row[1:3])
+        push!(words, LLVM.ConstantInt(i64, Int(kind)), LLVM.ConstantInt(i64, length(row) - 3))
+        append!(words, row[4:end])
+    end
+    zero = LLVM.ConstantInt(i64, 0)
+    ty = LLVM.ArrayType(i64, length(words))
+    written = entry_alloca!(B, ty)
+    for (k, word) in enumerate(words)
+        LLVM.store!(B, word, inbounds_gep!(B, ty, written, LLVM.Value[zero, LLVM.ConstantInt(i64, k - 1)]))
+    end
+    param = fn.parameters[reader.position]
+    plan = Int[]
+    add_plan_words!(plan, plan_behind(param, reader.at, enzyme_context()))
+    mod = B.insert_block.parent.parent
+    given = private_constant!(mod, LLVM.ConstantArray(i64, [LLVM.ConstantInt(i64, word) for word in plan]), "enzyme_read_plan")
+    object = argument_array!(B, new_from_original(gutils, param), reader, fn.parent.datalayout)
+    T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+    object = LLVM.pointercast!(B, object, T_prjlvalue)
+    # A field may be without an object.
+    missing_object = LLVM.icmp!(B, LLVM.API.LLVMIntEQ, object, LLVM.null(T_prjlvalue))
+    object = LLVM.select!(B, missing_object, unsafe_to_llvm(B, nothing), object)
+    callee = nested_codegen!(get_mode(gutils), mod, call_overwrites_behind, Tuple{Any, Ptr{Int}, Ptr{UInt}, Int})
+    push!(callee.function_attributes, StringAttribute("enzyme_inactive"))
+    call = call_with_addresses!(B, callee, LLVM.Value[object, given, written, LLVM.ConstantInt(i64, length(pairs))])
+    return LLVM.icmp!(B, LLVM.API.LLVMIntNE, call, LLVM.null(call.value_type))
+end
+
 # The number of the array in `readers` that shares memory with one that `pairs` has beside it, or 0.
 function first_overwritten!(
         B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, pairs::Vector{LatePair}, readers::Vector{ArgumentArray},
@@ -2160,11 +2265,7 @@ function first_overwritten!(
     ty = LLVM.ArrayType(i64, columns * length(rows))
     table = entry_alloca!(B, ty)
     for (row, array) in enumerate(rows)
-        val = argument_array!(B, given_argument(gutils, fn, array), array, fn.parent.datalayout)
-        start, stop, sizes = array_extent!(B, val, array)
-        object = LLVM.ptrtoint!(B, emit_pointerfromobjref!(B, struct_ptr!(B, val, LLVM.StructType(LLVMType[]))), i64)
-        words = LLVM.Value[start, stop, object]
-        append!(words, sizes)
+        words = array_row!(B, gutils, fn, array)
         for column in 1:columns
             place = inbounds_gep!(B, ty, table, LLVM.Value[zero, LLVM.ConstantInt(i64, length(rows) * (column - 1) + row - 1)])
             LLVM.store!(B, column <= length(words) ? words[column] : zero, place)
@@ -2349,10 +2450,13 @@ function check_overwritten_reads!(B::LLVM.IRBuilder, gutils::GradientUtils, orig
         arg = orig.arguments[k]
         constant = k <= count + 1
         is_constant_value(gutils, arg) == constant || continue
-        append!(constant ? constants : shadoweds, argument_arrays(fn, findfirst(==(arg), params)::Int))
+        append!(constant ? constants : shadoweds, argument_arrays(fn, findfirst(==(arg), params)::Int, constant))
     end
     append!(shadoweds, arrays_from_globals(fn.parent, constants))
     pairs = late_pairs(fn, constants, shadoweds, gutils)
+    behind = filter(reads_behind_object, pairs)
+    raise_behind_objects!(B, gutils, orig, behind)
+    filter!(!reads_behind_object, pairs)
     many = (LatePair[], LatePair[])
     for pair in pairs
         reader, writer, found = pair
@@ -2370,6 +2474,19 @@ function check_overwritten_reads!(B::LLVM.IRBuilder, gutils::GradientUtils, orig
     end
     for (from_global, of_kind) in enumerate(many)
         isempty(of_kind) || check_many_pairs!(B, gutils, orig, of_kind, from_global == 2)
+    end
+    return nothing
+end
+
+# The same for arrays that the function reads behind another object.
+function raise_behind_objects!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, pairs::Vector{LatePair})::Nothing
+    readers = unique!(ArgumentArray[pair[1] for pair in pairs])
+    for reader in readers, from_global in (false, true)
+        written = LatePair[pair for pair in pairs if pair[1] == reader && (pair[2].reached !== nothing) == from_global]
+        isempty(written) && continue
+        lost = overwritten_behind!(B, gutils, orig.parent.parent, reader, written)
+        message = overwritten_read_message(last(first(written)), from_global, length(written) > 1)
+        raise_overwritten_read!(B, orig, message, lost)
     end
     return nothing
 end

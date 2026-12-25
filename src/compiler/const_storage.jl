@@ -2688,6 +2688,11 @@ function runtime_copy_use!(
     return true
 end
 
+# Where the element points that a call of `ELEMENT_CALLS` returns for the array or memory at `path`. For
+# elements stored inline it returns a copy in a box, and what is read from that counts as a read of the element.
+element_path(path::StoragePath)::StoragePath = path.deep ? path :
+    StoragePath(path, [path.fields; add_offsets(path.offset, ELEMENT_POINTER_OFFSET); ANY_OFFSET], 0, false)
+
 # What the call `user` does with the object through its operand `cur`, which
 # points to `path` (see `storage_use`). A call into a body goes to `calls`, to be
 # summarized once the walk settles (`body_call_use!`).
@@ -2746,6 +2751,10 @@ function call_storage_use!(
     ) && return nothing
     if nm == "julia.gc_loaded" || nm == "julia.pointer_from_objref"
         reach!(paths, todo, user, path)
+        return nothing
+    end
+    if summaries.choices && public_runtime_name(nm) in ELEMENT_CALLS
+        first(user.arguments) == cur && reach!(paths, todo, user, element_path(path))
         return nothing
     end
     called = user.called_operand

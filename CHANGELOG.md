@@ -118,9 +118,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Where one of the two arrays is reached through a view that does share elements, a function that
   reads each element before it overwrites it in the same loop raises too, although nothing would be
   lost, and so does one that picks one of two containers when it runs and reads it after the write,
-  whichever it picks. An array behind another object is not checked yet: one in a vector of arrays,
-  a `Dict`, a `Ref` inside a tuple, or a field whose type does not name it. Check for
-  `overwritten_container_reads` with `Enzyme.has_dogfood_repair`.
+  whichever it picks. Check for `overwritten_container_reads` with `Enzyme.has_dogfood_repair`.
+- The same call now raises if the `Const` argument reaches the array through another object: one in a
+  vector of arrays, a `Dict`, a `Ref` inside a tuple, or a field whose type does not name it. The
+  gradient was zero without an error. The derivative looks for the array when it runs, along the
+  references that the function reads, but only if the function may read such an array after it stored
+  something. The search visits every element of a vector or `Dict` that the function reads from. A
+  function that reads each element before it overwrites it raises too if the array is behind another
+  object, although nothing would be lost. An array that the `Duplicated` argument holds behind another
+  object is not checked. Check for `overwritten_object_reads` with `Enzyme.has_dogfood_repair`.
 - A function that stores into an array which it has from a global, such as a buffer in a `const`
   `Ref`, now raises `EnzymeRuntimeActivityError` if it reads the array back through a `Const`
   argument. The gradient was zero without an error, because what is stored in a global has no

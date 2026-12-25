@@ -411,7 +411,9 @@ Enzyme.autodiff(Reverse, Const(f), Active, Const(x), Duplicated(x, zero(x)))  # 
 
 A function that reads each element before it overwrites it, such as `x .= W .* x`, keeps its right gradient. Enzyme proves that order when it compiles the derivative. Where it cannot, it raises although nothing would be lost. Two arrays that share no memory never raise.
 
-The array can also sit in a tuple, a struct, a view, a `Ref` or a callable, as in `Const((x, 1))` or `Const(view(x, 1:2))`. Two views of one array, such as two columns of a matrix, only count as sharing memory if they have an element in common. The check does not see an array behind another object: one in a vector of arrays, a `Dict`, a `Ref` inside a tuple, or a field whose type does not name it, such as `a::Any`.
+The array can also sit in a tuple, a struct, a view, a `Ref` or a callable, as in `Const((x, 1))` or `Const(view(x, 1:2))`. Two views of one array, such as two columns of a matrix, only count as sharing memory if they have an element in common.
+
+The `Const` argument can also hold the array behind another object: in a vector of arrays, a `Dict`, a `Ref` inside a tuple, or a field whose type does not name it, such as `a::Any`. Where such an array is, is only known when the function runs. If the function may read one after it stored something, the derivative looks through what the function reads from the `Const` argument on every call, which takes longer the more arrays a vector or `Dict` holds. There, a function that reads each element before it overwrites it raises, too. The check does not see an array that the `Duplicated` argument holds behind another object.
 
 The same goes for an array that the function has from a global instead of an argument, such as a preallocated buffer in a `const` `Ref`:
 
