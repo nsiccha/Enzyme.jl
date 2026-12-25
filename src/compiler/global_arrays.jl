@@ -51,7 +51,17 @@ function referred_type(load::LLVM.LoadInst, @nospecialize(from::LLVM.Value), at:
     end
     load.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked) || return nothing
     legal, T, _ = abs_typeof(load, enzyme_ctx)
-    return legal && isa(T, DataType) && isconcretetype(T) ? T : nothing
+    legal && isa(T, DataType) && isconcretetype(T) && return T
+    # The code may store another object there later, so `abs_typeof` does not say what is there now
+    # (`reads_changing_memory`). What the check finds with this type is compared again when the code runs.
+    isa(from, LLVM.ConstantInt) && is_known_address(from, enzyme_ctx) || return nothing
+    object = convert(UInt, from)
+    field = reference_type_at(type_of_object_at(object), at)
+    field === nothing && return nothing
+    T = something(field)
+    isa(T, DataType) && isconcretetype(T) && return T
+    held = unsafe_load(reinterpret(Ptr{Ptr{Cvoid}}, object + at))
+    return held == C_NULL ? nothing : type_of_object_at(reinterpret(UInt, held))
 end
 
 # Addresses below this one are tags of types that Julia keeps in a table.
