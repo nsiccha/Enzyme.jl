@@ -1103,8 +1103,9 @@ function storage_use(
                         push!(stored_pointers, (path, user))
                     elseif holds_float(stored.value_type) && may_be_active(gutils, stored, summaries)
                         record_access!(use.stores, path, user)
-                    elseif summaries.headers && !summaries.direct && holds_pointer(stored.value_type) &&
-                            !isa(stored, LLVM.Constant) && may_be_active(gutils, stored, summaries)
+                    elseif summaries.headers && holds_pointer(stored.value_type) && !isa(stored, LLVM.Constant) &&
+                            !(summaries.direct && in_made_memory(user.operands[2])) &&
+                            may_be_active(gutils, stored, summaries)
                         # Decided once every pointer is known.
                         push!(placed_pointers, (path, user))
                     end
@@ -1185,8 +1186,7 @@ function storage_use(
                 isa(memory_root(store.operands[1], paths)[1], LLVM.Argument) || continue
                 # Nor does it count to put that into an object the function makes, such as a view: the
                 # derivative of this function checks that, with activity.
-                into, _ = constant_field_pointer(store.operands[2])
-                (is_fresh_object(into) || is_stack_slot(into)) && continue
+                in_made_memory(store.operands[2]) && continue
             else
                 leads_to_active(store.operands[1], paths, summaries, summaries.origins) || continue
             end
@@ -1203,12 +1203,15 @@ function storage_use(
     end
     if summaries.direct
         moving = Tuple{StoragePath, LLVM.StoreInst}[]
+        carried = Tuple{LLVM.LoadInst, StoragePath, LLVM.StoreInst, StoragePath}[]
         for load in unique(data_loads)
             at = paths[load.operands[1]]
             into = Tuple{StoragePath, LLVM.StoreInst}[]
             if only_fed_back(load, at, paths, dead, Set{LLVM.Value}(), into)
-                for (to, _) in into
+                for (to, store) in into
                     record_move!(use.fed_back, at, to)
+                    # What goes back to where it was is in the object at that place already.
+                    load.operands[1] == store.operands[2] || push!(carried, (load, at, store, to))
                 end
                 append!(moving, into)
                 continue
@@ -1216,6 +1219,8 @@ function storage_use(
             record_access!(use.reads, at, load)
             record_access!(use.loads, at, load)
         end
+        # A summary counts each store of a number that it loads.
+        gutils === nothing || add_carried!(use, carried)
         find_misuse!(use, summary && fn in summaries.recursive, summaries)
         (summary && !summaries.copies_only) && add_reread!(use, moving, fn in summaries.recursive, summaries)
         summaries.copies_only && add_writers!(use, paths, slots, summaries)
@@ -1224,6 +1229,13 @@ function storage_use(
         use.stores, use.reads, use.loads, returned, use.outputs, use.returned_held, use.lost, use.misused,
         use.writers, use.late, use.handed, use.handed_reads, use.fed_back, use.reread, use.called_reread,
     )
+end
+
+# Whether `ptr` points into a stack slot or an object that its function makes. A walk may take that
+# for the object itself, such as a view of it or a tuple with its fields.
+function in_made_memory(@nospecialize(ptr::LLVM.Value))::Bool
+    base, _ = constant_field_pointer(ptr)
+    return is_fresh_object(base) || is_stack_slot(base)
 end
 
 # Add the stores in `use.handed` whose call may read what another store left in the same shadow
@@ -1247,6 +1259,36 @@ function add_handed!(use::StorageUse, summaries::StorageSummaries)::Nothing
         end
     end
     return nothing
+end
+
+# Add the stores in `carried` that may put a number at another place of the object which a store in
+# `use` left there. `carried` has the load of the number, from where, the store, and to where.
+function add_carried!(
+        use::StorageUse, carried::Vector{Tuple{LLVM.LoadInst, StoragePath, LLVM.StoreInst, StoragePath}},
+    )::Nothing
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    again = true
+    while again
+        again = false
+        for i in reverse(eachindex(carried))
+            (load, from, store, to) = carried[i]
+            loads_stored(use, load, from, after) || continue
+            record_access!(use.stores, to, store)
+            deleteat!(carried, i)
+            again = true
+        end
+    end
+    return nothing
+end
+
+# Whether `load`, from the place `from` in the object, may get what a store in `use` left there.
+function loads_stored(
+        use::StorageUse, load::LLVM.LoadInst, from::StoragePath, after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}},
+    )::Bool
+    for (written, store) in all_accesses(use.stores)
+        may_overlap(written, from) && may_follow(load, store, after) && return true
+    end
+    return false
 end
 
 # Whether `call` may read what a store before it left in one of the shadows `copies`, or in the
