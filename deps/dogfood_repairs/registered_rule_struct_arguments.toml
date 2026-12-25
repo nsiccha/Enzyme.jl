@@ -1,0 +1,2 @@
+summary = "In C and C++, give a registered rule the struct of more than 16 bytes that its function takes by value, instead of other memory where LLVM does not inline the rule"
+libenzyme_build = "b9e57cc50ac29ed11f508e22b578a447c9a24f73"

@@ -7,6 +7,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- C and C++ programs that use libEnzyme as a compiler plugin can register derivative rules for a
+  function in more forms. Enzyme.jl does not register rules this way, so Julia code compiles as before.
+  Check for `registered_rule_values`, `registered_rule_struct_arguments` and `registered_rule_forms` with
+  `Enzyme.has_dogfood_repair`. Reverse works where the caller uses the value of a function that
+  has a rule; the compiler stopped. A rule for a function that takes a struct of more than 16 bytes by
+  value gets that struct; unless LLVM inlined the rule, it read other memory, which gave a wrong value
+  and gradient without an error. A Forward rule may return two `float`s, which x86-64 passes in one
+  register; the compiler stopped. And a function with a Reverse rule may be called through a pointer,
+  with any type of tape; the compiler stopped, or the gradient was wrong for some tapes.
+- Split Forward mode in C and C++ (`__enzyme_augmentfwd` and `__enzyme_fwdsplit`) works for functions
+  with a local variable, an allocation or a loop whose values are kept. The compiler stopped for
+  them unless `enzyme_nofree` was given, and then some loops gave a wrong derivative without an
+  error. The second pass now also frees that memory. Memory that the program itself does not free, and a
+  local variable of a block that need not run or runs more than once, are not freed. Check for
+  `split_forward_memory` with `Enzyme.has_dogfood_repair`.
 - Reverse gets the right gradient where a function that is not inlined and takes a `Ptr`, such as
   `BLAS.axpy!`, overwrites an array that an earlier call read, as in
   `s = dot(y, x); BLAS.axpy!(2.0, x, y); s + dot(y, x)`. Before Julia 1.12 a `Ptr` is an integer,
