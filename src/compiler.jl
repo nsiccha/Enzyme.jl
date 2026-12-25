@@ -741,6 +741,7 @@ const JuliaGlobalNameMap = Dict{String, Any}(
 
 include("llvm/attrkinds.jl")
 include("llvm/attributes.jl")
+include("llvm/opencl_builtins.jl")
 
 include("typeutils/conversion.jl")
 include("typeutils/jltypes.jl")
@@ -8172,6 +8173,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     # annotate
     replace_builtin_fptr!(mod, enzyme_ctx)
+    is_opencl_target(primal_target) && mark_opencl_builtins!(mod)
     annotate!(mod)
     pass_declared_pointers!(mod)
     annotate_tuple_splats!(mod, enzyme_ctx)
@@ -8565,6 +8567,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                                 nm = cf.name
                                 if nm == "gpu_signal_exception" ||
                                         nm == "gpu_report_exception" ||
+                                        nm == "gpu_exception_site" ||
                                         nm == "ijl_throw" ||
                                         nm == "jl_throw"
                                     shouldemit = false
@@ -8615,6 +8618,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     if !(primal_target isa GPUCompiler.NativeCompilerTarget)
         mark_gpu_intrinsics!(primal_target, mod)
+        is_opencl_target(primal_target) && call_opencl_builtins!(mod)
+        report_at_exception_sites!(primal_job, mod)
     end
 
     # An imported, already-lowered math function is skipped by set_module_types!,

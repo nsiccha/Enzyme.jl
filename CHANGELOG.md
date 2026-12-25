@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `autodiff_deferred` inside a kernel that is compiled to SPIR-V differentiates `sin`, `exp`,
+  `sqrt`, `muladd` and the other math functions that such a kernel calls as OpenCL built-ins. The
+  `CPU` backend of KernelAbstractions 0.10 compiles kernels this way. libEnzyme did not know the
+  names of these built-ins, such as `_Z3sind`, and compilation stopped with an `InvalidIRError`.
+  No gradient was wrong. Check for `opencl_builtins` with `Enzyme.has_dogfood_repair`.
+- An error that Enzyme raises inside such a kernel, such as a missing derivative, reaches the user
+  as a `KernelException` with Enzyme's own message. Enzyme called `gpu_report_exception`, which a
+  backend that uses GPUCompiler's exception sites does not define, so an `InvalidIRError` about
+  that function hid the message. Check for `exception_site_errors` with
+  `Enzyme.has_dogfood_repair`.
 - An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
   `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
   value and derivative of the `catch` block without an error. This happened to a callable that is not
