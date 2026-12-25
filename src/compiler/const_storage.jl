@@ -428,7 +428,8 @@ the other stores that a read may see are `late`. A custom rule decides which sha
 returns for a constant argument, so numbers written there may be read back through it. `rules`
 says what a walk does with a call of such a function (`has_own_shadows`): `RULES_FOLLOWED`,
 `RULES_SKIPPED` or `RULE_RESULTS`. A walk that met one says so in `met_rule`; then two other
-walks look for the `late` stores (`add_rule_stores!`).
+walks look for the `late` stores (`add_rule_stores!`). `bodies` are the summaries for what such a
+function does with `RULES_SKIPPED`: no derivative is made of its body, so every call there counts.
 
 `headers` says to follow the object also into other headers around its memory, as `vec` and
 `reshape` make them: the array the runtime returns on Julia 1.10, and an object that holds
@@ -464,6 +465,7 @@ struct StorageSummaries
     rounds::Dict{LLVM.Function, Dict{LLVM.Instruction, LLVM.Instruction}}
     origins::Union{Nothing, ActiveOrigins}
     choices::Bool
+    bodies::Union{Nothing, StorageSummaries}
 end
 StorageSummaries(
     direct::Bool = false; copies_only::Bool = false, rules::Int = RULES_FOLLOWED, headers::Bool = direct,
@@ -472,13 +474,14 @@ StorageSummaries(
     KnownStorageUses(), OpenSummaries(), direct, Set{LLVM.Function}(), copies,
     copies_only, rules, Ref(false), headers, Ref(false), Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(),
     Dict{LLVM.Function, Dict{LLVM.Instruction, LLVM.Instruction}}(), direct ? ActiveOrigins() : nothing, choices,
+    rules == RULES_SKIPPED ? StorageSummaries(direct; copies_only, headers, copies, choices) : nothing,
 )
 
 # The summaries for a walk of memory that the function makes (`filled_from_active`). They share
 # what such walks found in callees.
 origin_summaries(summaries::StorageSummaries, origins::ActiveOrigins)::StorageSummaries = StorageSummaries(
     origins.known, origins.open, false, origins.recursive, origins.copies, false, RULES_FOLLOWED, Ref(false), true, Ref(false),
-    Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(), summaries.rounds, origins, false,
+    Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(), summaries.rounds, origins, false, nothing,
 )
 
 # Whether a read at `read_at` may miss what was stored at `written` (`StorageSummaries`).
@@ -2594,7 +2597,7 @@ function add_writers!(
                 end
             end
             # The derivative is not made from the body of a function with a rule, so its call is checked.
-            path === nothing && calls_ruled(store) && writes_through(store, i, op, slots, summaries) &&
+            path === nothing && calls_ruled(store) && writes_through(store, i, op, slots, body_summaries(summaries)) &&
                 in_own_memory(op, paths, slots, summaries, Set{LLVM.Value}()) &&
                 add_writer!(use, known, (store, 0, false))
             (path !== nothing && path.copy == 0) || continue
@@ -2881,7 +2884,7 @@ end
 # The pointers beside the object in the slot that `op` points to, an operand of `call`, if what the callee
 # does through them can be told from its summary `inner`. If not, or if it calls itself, what they
 # point to counts as lost there. So it does if a function with a custom rule may read it and the walk leaves
-# that out.
+# that out (`RULE_RESULTS`).
 function followed_beside!(
         use::StorageUse, call::LLVM.CallInst, @nospecialize(op::LLVM.Value), inner::StorageUse,
         paths::Dict{LLVM.Value, StoragePath}, summaries::StorageSummaries, dl::LLVM.DataLayout,
@@ -2889,8 +2892,8 @@ function followed_beside!(
     beside = pointers_beside_object(op, paths, dl)
     isempty(beside) && return beside
     called = call.called_operand::LLVM.Function
-    if tells_beside(inner, beside) && !(called in summaries.recursive) &&
-            (summaries.rules == RULES_FOLLOWED || !reaches_rule(called))
+    if tells_beside(inner, beside) && !(called in summaries.recursive) && !(called in body_summaries(summaries).recursive) &&
+            (summaries.rules != RULE_RESULTS || !reaches_rule(called))
         return beside
     end
     lose_beside!(use, call, beside)
@@ -4400,6 +4403,7 @@ function body_call_use!(
     called = call.called_operand::LLVM.Function
     ruled = (summaries.copies_only || summaries.rules != RULES_FOLLOWED) && has_own_shadows(called)
     ruled && (summaries.met_rule[] = true)
+    within = ruled ? body_summaries(summaries) : summaries
     direct = Tuple{Int, StoragePath}[]
     held = Tuple{Int, Int, StoragePath}[]
     for (i, op) in enumerate(call.arguments)
@@ -4456,7 +4460,7 @@ function body_call_use!(
             # A callee that gets what a copy refers to uses the shadow of that copy.
             in_copy = path.copy > 0
             from = in_copy ? StoragePath(Int[], 0, false, path.copy, in_own_block(path) ? 0 : BESIDE_ACTIVE) : object_path()
-            inner = callee_storage_use(called, Tuple{Int, StoragePath}[(i, from)], held, summaries)::StorageUse
+            inner = callee_storage_use(called, Tuple{Int, StoragePath}[(i, from)], held, within)::StorageUse
             ruled && (inner = part_beside_rule(inner, summaries.rules))
             beside = followed_beside!(use, call, call.arguments[i], inner, paths, summaries, fn.parent.datalayout)
             stores = active
@@ -4480,7 +4484,7 @@ function body_call_use!(
         summaries.copies_only && active && late_together!(use, call, inners, summaries)
         return changed
     end
-    inner = callee_storage_use(called, direct, held, summaries)
+    inner = callee_storage_use(called, direct, held, within)
     if inner === nothing
         # The callee is being summarized with such memory already, further up.
         for (i, _) in direct
@@ -4518,6 +4522,10 @@ end
 # a new shadow in each call.
 has_own_shadows(fn::LLVM.Function)::Bool = custom_rule_callee(fn) && !is_reshape(fn)
 
+# Whether `inst` calls such a function, or one that calls it.
+calls_to_rule(inst::Union{Nothing, LLVM.Instruction})::Bool =
+    isa(inst, LLVM.CallInst) && isa(inst.called_operand, LLVM.Function) && reaches_rule(inst.called_operand)
+
 # Whether `inst` calls such a function.
 calls_ruled(inst::Union{Nothing, LLVM.Instruction})::Bool =
     isa(inst, LLVM.CallInst) && isa(inst.called_operand, LLVM.Function) && has_own_shadows(inst.called_operand)
@@ -4532,6 +4540,10 @@ end
 calls_reshape(call::LLVM.CallInst)::Bool =
     isa(call.called_operand, LLVM.Function) && custom_rule_callee(call.called_operand) && is_reshape(call.called_operand)
 
+# The summaries of what a function with a custom rule does, for a walk with `summaries`.
+body_summaries(summaries::StorageSummaries)::StorageSummaries =
+    summaries.bodies === nothing ? summaries : summaries.bodies
+
 # Of what a callee with a custom rule does with the object (`use`), what a walk with `rules` counts.
 part_beside_rule(use::StorageUse, rules::Int)::StorageUse =
     rules == RULES_SKIPPED ? without_results(use) : rules == RULE_RESULTS ? only_results(use) : use
@@ -4539,7 +4551,7 @@ part_beside_rule(use::StorageUse, rules::Int)::StorageUse =
 # Of what a callee does with the object, all but where it leaves pointers into it, and what only
 # counts for the derivative of its body.
 without_results(use::StorageUse)::StorageUse = StorageUse(
-    use.stores, use.reads, use.loads,
+    use.stores, reads_of_callers(use), use.loads,
     nothing, Tuple{Int, Int, StoragePath, LLVM.Instruction}[], Tuple{Int, StoragePath}[], use.lost,
     Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, Int, Bool}[],
     Dict{Tuple{LLVM.Instruction, Int}, Vector{StoragePath}}(),
@@ -4549,6 +4561,27 @@ without_results(use::StorageUse)::StorageUse = StorageUse(
     Dict{LLVM.CallInst, Vector{StoragePath}}(), use.fed_back, use.reread, use.called_reread, use.moved,
     use.reread_moves, Tuple{StoragePath, LLVM.Instruction, Vector{Int}, Bool}[],
 )
+
+# The reads of a callee with a custom rule that may see what its caller stored. Such a function may
+# use an array as scratch memory of its own, for which its rule accounts: a read of a place that the
+# function also stores to does not count, whichever comes first.
+function reads_of_callers(use::StorageUse)::StorageAccesses
+    reads = StorageAccesses(use.reads.per_block, use.reads.latest)
+    stores = all_accesses(use.stores)
+    for (at, read) in all_accesses(use.reads)
+        own = false
+        for (written, _) in stores
+            own = own || covers(written, at)
+        end
+        own || push!(reads.found, (at, read))
+    end
+    return reads
+end
+
+# Whether a store at `written` may be at every place that a read at `at` may be at.
+covers(written::StoragePath, at::StoragePath)::Bool =
+    !written.deep && !at.deep && written.copy == at.copy && written.fields == at.fields &&
+    (written.offset == ANY_OFFSET || written.offset == at.offset)
 
 # Of what a callee does with the object, only where it leaves pointers into it.
 only_results(use::StorageUse)::StorageUse = StorageUse(
@@ -6355,17 +6388,29 @@ function add_lost_stores!(
     return nothing
 end
 
-# The accesses in `accesses` that `others` does not have, or with `shared` those that it has, too.
-function only_in(
-        accesses::StorageAccesses, others::StorageAccesses, shared::Bool = false,
-    )::Vector{Tuple{StoragePath, LLVM.Instruction}}
+# The accesses in `accesses` that `others` does not have.
+function only_in(accesses::StorageAccesses, others::StorageAccesses)::Vector{Tuple{StoragePath, LLVM.Instruction}}
     known = Set{LLVM.Instruction}()
     for (_, inst) in all_accesses(others)
         push!(known, inst)
     end
     found = Tuple{StoragePath, LLVM.Instruction}[]
     for (at, inst) in all_accesses(accesses)
-        (inst in known) == shared && push!(found, (at, inst))
+        inst in known || push!(found, (at, inst))
+    end
+    return found
+end
+
+# The stores of `past` that a function with a custom rule does not make itself, as far as `through`
+# tells, which leaves those out (`add_rule_stores!`).
+function stores_beside_rules(past::StorageUse, through::StorageUse)::Vector{Tuple{StoragePath, LLVM.Instruction}}
+    of_rules = Set{LLVM.Instruction}()
+    for (_, store) in only_in(past.stores, through.stores)
+        calls_to_rule(store) && push!(of_rules, store)
+    end
+    found = Tuple{StoragePath, LLVM.Instruction}[]
+    for (at, store) in all_accesses(past.stores)
+        store in of_rules || push!(found, (at, store))
     end
     return found
 end
@@ -6396,8 +6441,8 @@ function add_rule_stores!(
     push!(compared, (param, held))
     # Each walk keeps only one read of a place in a block, so `through` may lack one of `past`.
     add_seen_stores!(late, seen_results, param, through, only_in(through.stores, past.stores), past.reads, true, held, with_results)
-    direct = only_in(past.stores, through.stores, true)
-    add_seen_stores!(late, seen_past, param, past, direct, only_in(through.reads, past.reads), false, held, past_rules)
+    direct_stores = stores_beside_rules(past, through)
+    add_seen_stores!(late, seen_past, param, past, direct_stores, only_in(through.reads, past.reads), false, held, past_rules)
     for (store, position, in_slot) in through.writers
         position <= 0 && continue
         called = store.called_operand::LLVM.Function
@@ -6503,7 +6548,7 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
     use = storage_use(roots, orig.parent.parent, gutils, summaries)
     store = read = nothing
     asked = kind == CHECK_CALL ? UNCHECKED_BELOW : 0
-    if (kind == CHECK_CALL || kind >= CHECK_STORE && calls_ruled(checked)) && !has_writer(use, checked, asked)
+    if (kind == CHECK_CALL || kind >= CHECK_STORE && calls_to_rule(checked)) && !has_writer(use, checked, asked)
         # The walk past the functions with a custom rule may have asked for this check, too. Only that
         # one counts what they store themselves.
         summaries = StorageSummaries(true; copies_only = true, rules = RULES_SKIPPED)
