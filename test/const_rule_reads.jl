@@ -148,6 +148,15 @@ crr_through_view(t, x) = (r = crr_put_read!(view(vec(crr_third(t)), 1:2), t.o, x
 crr_beside(t, x) = crr_put_beside((t, 1, t.b), x[1], x[2])
 @noinline crr_read_second(q, z) = crr_second(q[1])[1] * z + length(q[3])
 crr_second_filled(t, x) = (t.o .= x; crr_read_second((t, 1, t.b), x[2]))
+crr_second_twice(t, x) = (t.o .= x; crr_read_second((t, 1, t.o), x[2]))
+@noinline crr_copy_second(q, z) = (y = zeros(2); copyto!(y, crr_second(q[1])); y[1] * z + length(q[3]))
+crr_second_copied(t, x) = (t.o .= x; crr_copy_second((t, 1, t.o), x[2]))
+@noinline crr_times_second(q, z) = crr_times(q[1].o, z) + length(q[3])
+crr_second_given(t, x) = (crr_second(t)[1] = x[1]; crr_times_second((t, 1, t.o), x[2]))
+@noinline crr_two_ways(v, t, s) = v[1] * s + crr_third(t)[1] * s
+crr_vec_and_rule(t, x) = (v = vec(t.W); v .= x[1]; crr_two_ways(v, t, x[2]))
+@noinline crr_put_vec(q, s, z) = (q[1].W[1] = s; crr_same(q[3])[1] * z)
+crr_vec_beside(t, x) = crr_put_vec((t, 1, vec(t.W)), x[1], x[2])
 
 # Nothing is lost: another array is read, a constant is stored, or it is scratch memory of the function with a rule.
 crr_read_other(t, x) = (t.b[1] = x[1]; crr_times(t.o, x[2]) + x[1] * x[2])
@@ -203,6 +212,7 @@ crr_batched_directional(f, x) =
             crr_read, crr_read_tuple, crr_read_nested, crr_stored, crr_stored_view, crr_stored_returned,
             crr_stored_vec, crr_stored_third,
             crr_copied, crr_copied_looked, crr_second_read, crr_second_stored, crr_through_view, crr_beside, crr_second_filled,
+            crr_second_twice, crr_second_copied, crr_second_given, crr_vec_and_rule, crr_vec_beside,
         )
         @test_throws RuleReadError crr_reverse(f, x)
         @test_throws RuleReadError crr_directional(f, x)

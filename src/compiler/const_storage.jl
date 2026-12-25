@@ -4532,15 +4532,23 @@ function body_call_use!(
     )
 end
 
-# Count as lost what one operand of `call` holds two pointers to (`held` as in `body_call_use!`), if the callee,
-# which does `inner` with it, stores there.
+# One operand of `call` may hold two pointers to one array (`held` as in `body_call_use!`), such as the array and
+# its `vec`, or an object and an array in it. If the callee, which does `inner` with them, stores there, count the
+# array as lost. If not, it may still read there what was stored before the call.
 function lose_twice_held!(
         use::StorageUse, call::LLVM.CallInst, held::Vector{Tuple{Int, Int, StoragePath}}, inner::StorageUse,
     )::Nothing
     for (k, (i, at, path)) in enumerate(held), l in 1:(k - 1)
         j, other_at, other = held[l]
-        i == j && at != other_at && same_path(path, other) && stores_to(inner, below(path)) &&
-            record_lost!(use, below(path), call)
+        (i == j && at != other_at && path.copy == other.copy && same_place(below(path), below(other))) || continue
+        place = below(length(path.fields) < length(other.fields) ? other : path)
+        # Not certainly through the array that `vec` made (`kept_in_reshaped`).
+        path.own == other.own || (place = with_own(place, 0))
+        if stores_to(inner, place)
+            record_lost!(use, place, call)
+        else
+            record_access!(use.reads, place, call)
+        end
     end
     return nothing
 end
