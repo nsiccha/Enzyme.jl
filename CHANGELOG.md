@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Julia no longer crashes in the garbage collector when a differentiated function makes an object
+  with an array field that no code reads, such as `h = Holder(x, 1); work!(h); h.n * x[1]`, and
+  the collector runs while the object is in use. LLVM deleted the store of the field, and the
+  collector followed whatever the memory held before. This happened in Reverse and Forward on Julia
+  1.10, and in Forward on Julia 1.12 for a field that is never set. Enzyme now keeps the first store
+  of every reference in a new object.
+  Check for `unwritten_references` with `Enzyme.has_dogfood_repair`.
 - Julia 1.12: a function that picks one of two containers and reads an array's size from one of
   their abstract fields, such as `W = c.a::Vector{Float64}; W[length(W)]` with `a::AbstractVector`,
   no longer fails with `EnzymeNoDerivativeError` in Reverse and Forward. LLVM merges the two arrays
