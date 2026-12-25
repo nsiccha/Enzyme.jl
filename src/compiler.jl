@@ -3908,6 +3908,7 @@ include("compiler/shared_callees.jl")
 include("compiler/empty_array_types.jl")
 include("compiler/record_merges.jl")
 include("compiler/retained_shadows.jl")
+include("compiler/unwritten_references.jl")
 include("compiler/const_storage.jl")
 include("compiler/slot_field_types.jl")
 include("compiler/forward_slot_fields.jl")
@@ -9658,7 +9659,7 @@ function thunk_module(job, postopt::Bool)::Tuple{LLVM.Module, Vector{Any}, Strin
     prepost = if postopt
         # InlineABI is lowered by Julia in its caller, which needs the same valid
         # sret/returnRoots convention as code compiled by our JIT.
-        fixup_callconv!(mod, JIT.get_tm())
+        fixup_callconv!(mod, JIT.get_tm(); values = value_table)
         mstr = if job.config.params.ABI <: InlineABI
             ""
         else
