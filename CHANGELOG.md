@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
+  `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
+  value and derivative of the `catch` block without an error. This happened to a callable that is not
+  `Const` and may write its data inside a `try` (`EnzymeMutabilityException`), and to every other
+  error that a derivative can raise, such as `EnzymeRuntimeActivityError`. The `catch` and `finally`
+  blocks still run first, and the function's own exceptions are caught as before. A function that
+  calls `autodiff` in a `try` and is itself differentiated can no longer catch an error of that inner
+  call. Check for `swallowed_errors` with `Enzyme.has_dogfood_repair`.
 - `stack` of a zero-dimensional array and a number, such as `stack((fill(x[1]), x[2]))`, and loops
   over a tuple or `Vector{Any}` that holds arrays and numbers no longer raise
   `IllegalTypeAnalysisException` where one variable is the array in one step and the number in
