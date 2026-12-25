@@ -169,8 +169,13 @@ function type_tag_to_llvm(B::LLVM.IRBuilder, @nospecialize(T::DataType))::LLVM.V
     return LLVM.const_addrspacecast(LLVM.const_inttoptr(LLVM.ConstantInt(T_size_t, header), T_pjlvalue), T_prjlvalue)
 end
 
+# With the attributes that Julia's codegen gives it. Julia also puts them on each call, and LLVM rejects a
+# `speculatable` call if the module has a declaration without that.
 declare_pointerfromobjref!(mod::LLVM.Module) = begin
-    attrs = LLVM.Attribute[LLVM.EnumAttribute(:nounwind), LLVM.EnumAttribute(:willreturn)]
+    attrs = LLVM.Attribute[
+        LLVM.EnumAttribute(:nounwind), LLVM.EnumAttribute(:willreturn), LLVM.EnumAttribute(:speculatable),
+        LLVM.EnumAttribute(:norecurse), LLVM.EnumAttribute(:nosync),
+    ]
     F, fty = get_function!(mod, "julia.pointer_from_objref", attrs; memory_effects = LLVM.MemoryEffects(:none)) do
         T_jlvalue = LLVM.StructType(LLVMType[])
         T_prjlvalue = LLVM.PointerType(T_jlvalue, Derived)
