@@ -96,33 +96,44 @@ end
 # held only for the bookkeeping below.
 const SigCacheLock = Threads.SpinLock()
 const InterpreterLock = Threads.SpinLock()
-const SigCache = Dict{Tuple, Dict{UInt, Base.IdSet{Type}}}()
-function get_rule_signatures(f, TT, world)
-    subdict = lock(SigCacheLock) do
-        if haskey(SigCache, (f, TT))
-            SigCache[(f, TT)]
-        else
-            tmp = Dict{UInt, Base.IdSet{Type}}()
-            SigCache[(f, TT)] = tmp
-            tmp
-        end
+# The signatures of a function's methods that match an argument type, by function, argument type
+# and world. The first two are looked up by identity: a `Dict` would hash a function of unknown
+# type, and a package with a method of `hash` for functions of its own then made Julia discard
+# all code that builds an interpreter. An equal argument type written at another place in the code can
+# get an entry of its own.
+const RuleSignatures = Dict{UInt, Base.IdSet{Type}}
+const SigCache = IdDict{Any, IdDict{Any, RuleSignatures}}()
+
+function get_rule_signatures(@nospecialize(f), @nospecialize(TT::Type), world::UInt)
+    lock(SigCacheLock)
+    try
+        return cached_rule_signatures!(f, TT, world)
+    finally
+        unlock(SigCacheLock)
     end
+end
 
-    return lock(SigCacheLock) do
-        if haskey(subdict, world)
-            return subdict[world]
-        end
-
-        fwdrules_meths = Base._methods(f, TT, -1, world)::Vector
-        sigs = Type[]
-        for rule in fwdrules_meths
-            push!(sigs, (rule::Core.MethodMatch).method.sig)
-        end
-        result = Base.IdSet{Type}(sigs)
-
-        subdict[world] = result
-        return result
+# With `SigCacheLock` held.
+function cached_rule_signatures!(@nospecialize(f), @nospecialize(TT::Type), world::UInt)
+    by_type = get(SigCache, f, nothing)
+    if by_type === nothing
+        by_type = IdDict{Any, RuleSignatures}()
+        SigCache[f] = by_type
     end
+    by_world = get(by_type, TT, nothing)
+    if by_world === nothing
+        by_world = RuleSignatures()
+        by_type[TT] = by_world
+    end
+    known = get(by_world, world, nothing)
+    known === nothing || return known
+
+    signatures = Base.IdSet{Type}()
+    for rule in Base._methods(f, TT, -1, world)::Vector
+        push!(signatures, (rule::Core.MethodMatch).method.sig)
+    end
+    by_world[world] = signatures
+    return signatures
 end
 
 # Whether the rules an interpreter uses (`nothing`: it uses none of this kind) are other than

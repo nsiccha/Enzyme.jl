@@ -630,10 +630,11 @@ end
 # VectorizationBase add to Base: each matches a call that Enzyme's compiler once made, or
 # GPUCompiler's makes, with an argument it could not infer. Loading such a package then
 # discarded the compiler's native code, in either load order, and the first derivative compiled
-# it again. StaticArrays' `cconvert` and `convert` are not among them: their extension runs the
-# compiler workload instead. GPUCompiler's own methods may be discarded: Enzyme calls those
-# dynamically (`emit_unresolved_llvm`, `instruction_backtrace`), so that its methods, which are
-# what counts here, stay.
+# it again. StaticArrays' extension of Enzyme runs the compiler workload once more, but a package
+# loaded later can discard that copy, so Enzyme's own must not depend on StaticArrays' methods.
+# GPUCompiler's own methods may be discarded: Enzyme calls those dynamically
+# (`emit_unresolved_llvm`, `instruction_backtrace`), so that its methods, which are what counts
+# here, stay.
 const GENERIC_METHODS = """
 module EnzymeGenericMethods
 # As DataStructures: a sorted set, a dictionary that merges with anything, and tokens compared as tuples.
@@ -679,6 +680,15 @@ Base.in(i::IndexLike, ::AbstractUnitRange) = i
 struct StaticLike <: Integer end
 Base.:(:)(::Integer, b::StaticLike) = b
 Base.:(:)(a::StaticLike, ::Integer) = a
+# As StaticArrays: arrays that a C function can be given, and that convert to an `Array`.
+struct FieldsLike{T, N} <: AbstractArray{T, N} end
+Base.cconvert(::Type{<:Ptr}, a::FieldsLike) = a
+Base.convert(::Type{Array{T, N}}, ::FieldsLike{T, N}) where {T, N} = Array{T, N}(undef, ntuple(Returns(0), Val(N)))
+Base.any(f::Function, ::FieldsLike; dims = :) = false
+Base.all(f::Function, ::FieldsLike; dims = :) = true
+# As a package with functions of its own that it compares by value.
+struct FunctionLike <: Function end
+Base.hash(::FunctionLike, h::UInt) = h
 end
 """
 
