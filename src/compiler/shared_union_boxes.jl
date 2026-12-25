@@ -93,6 +93,14 @@ function takes_object(call::LLVM.CallInst, @nospecialize(object::LLVM.Value))::B
     return false
 end
 
+# `path` followed by `inst`. Not `vcat`, which reaches generic array code that other packages' methods of
+# `similar` discard together with its callers.
+function add_step(path::Vector{LLVM.Instruction}, @nospecialize(inst::LLVM.Instruction))::Vector{LLVM.Instruction}
+    longer = copy(path)
+    push!(longer, inst)
+    return longer
+end
+
 function box_reads(@nospecialize(box::LLVM.Value))::Vector{BoxRead}
     reads = BoxRead[]
     todo = Tuple{LLVM.Value, Vector{LLVM.Instruction}}[(box, LLVM.Instruction[])]
@@ -103,13 +111,13 @@ function box_reads(@nospecialize(box::LLVM.Value))::Vector{BoxRead}
             user = u.user
             if user isa LLVM.BitCastInst || user isa LLVM.AddrSpaceCastInst ||
                     user isa LLVM.GetElementPtrInst && user.operands[1] == value
-                push!(todo, (user, vcat(path, user)))
+                push!(todo, (user, add_step(path, user)))
             elseif user isa LLVM.LoadInst
                 push!(reads, BoxRead(user, path, atstart && !(user.value_type isa LLVM.PointerType)))
             elseif user isa LLVM.CallInst
                 name = called_function_name(user)
                 if name == "julia.pointer_from_objref"
-                    push!(todo, (user, vcat(path, user)))
+                    push!(todo, (user, add_step(path, user)))
                     continue
                 end
                 if startswith(name, "llvm.memcpy") || startswith(name, "llvm.memmove")
