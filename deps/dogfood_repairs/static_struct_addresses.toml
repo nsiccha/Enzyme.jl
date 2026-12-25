@@ -1,0 +1,2 @@
+summary = "In C and C++, give a static struct that holds addresses a derivative of its own, so that a registered rule can take it, instead of stopping the compiler"
+libenzyme_build = "901fbc4f5ed3f02d725caa2120c9d7bfe6db4248"

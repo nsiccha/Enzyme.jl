@@ -1737,9 +1737,14 @@ function only_moves(call::LLVM.CallInst)::Bool
     public_runtime_name(fn.name) == "jl_idtable_rehash" && return true
     mi, _ = enzyme_custom_extract_mi(fn, false)
     (isa(mi, Core.MethodInstance) && isa(mi.def, Method) && parentmodule(mi.def) === Base) || return false
-    # Some of them do the work in a closure, such as `#_growend!##0`.
-    parts = split(String((mi.def::Method).name), '#'; keepempty = false)
-    return !isempty(parts) && first(parts) in MOVES_CONTENTS
+    # Some of them do the work in a closure, such as `#_growend!##0`. Without `split`: a package that adds
+    # methods to `similar` or `==` makes Julia compile that again, and with it all of Enzyme's compiler.
+    name = lstrip(String((mi.def::Method).name), '#')
+    for moves in MOVES_CONTENTS
+        n = ncodeunits(moves)
+        startswith(name, moves) && (ncodeunits(name) == n || codeunit(name, n + 1) == UInt8('#')) && return true
+    end
+    return false
 end
 
 is_later(access::ArrayAccess)::Bool = access.later

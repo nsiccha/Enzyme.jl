@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
+  `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
+  value and derivative of the `catch` block without an error. This happened to a callable that is not
+  `Const` and may write its data inside a `try` (`EnzymeMutabilityException`), and to every other
+  error that a derivative can raise, such as `EnzymeRuntimeActivityError`. The `catch` and `finally`
+  blocks still run first, and the function's own exceptions are caught as before. A function that
+  calls `autodiff` in a `try` and is itself differentiated can no longer catch an error of that inner
+  call. Check for `swallowed_errors` with `Enzyme.has_dogfood_repair`.
 - `stack` of a zero-dimensional array and a number, such as `stack((fill(x[1]), x[2]))`, and loops
   over a tuple or `Vector{Any}` that holds arrays and numbers no longer raise
   `IllegalTypeAnalysisException` where one variable is the array in one step and the number in
@@ -19,6 +27,33 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   1.10, and in Forward on Julia 1.12 for a field that is never set. Enzyme now keeps the first store
   of every reference in a new object.
   Check for `unwritten_references` with `Enzyme.has_dogfood_repair`.
+- C and C++ programs that use libEnzyme as a compiler plugin can register derivative rules for a
+  function in more forms. Enzyme.jl does not register rules this way, so Julia code compiles as before.
+  Check for `registered_rule_values`, `registered_rule_struct_arguments` and `registered_rule_forms` with
+  `Enzyme.has_dogfood_repair`. Reverse works where the caller uses the value of a function that
+  has a rule; the compiler stopped. A rule for a function that takes a struct of more than 16 bytes by
+  value gets that struct; unless LLVM inlined the rule, it read other memory, which gave a wrong value
+  and gradient without an error. A Forward rule may return two `float`s, which x86-64 passes in one
+  register; the compiler stopped. And a function with a Reverse rule may be called through a pointer,
+  with any type of tape; the compiler stopped, or the gradient was wrong for some tapes.
+- Split Forward mode in C and C++ (`__enzyme_augmentfwd` and `__enzyme_fwdsplit`) works for functions
+  with a local variable, an allocation or a loop whose values are kept. The compiler stopped for
+  them unless `enzyme_nofree` was given, and then some loops gave a wrong derivative without an
+  error. The second pass now also frees that memory. Memory that the program itself does not free, and a
+  local variable of a block that need not run or runs more than once, are not freed. Check for
+  `split_forward_memory` with `Enzyme.has_dogfood_repair`.
+- C and C++ code that uses the integer part from `modf`, as in `f = modf(x, &n); return f * n;`, gets the
+  right derivative in Reverse and Forward. The integer part jumps between whole numbers, so its derivative
+  is zero, but Enzyme kept the one of the number that was in the variable before. The result was wrong
+  without an error. Julia's own `modf` does not call the C function and was right.
+  Check for `modf_integer_part` with `Enzyme.has_dogfood_repair`.
+- C and C++: static Enzyme no longer stops the compiler for a registered rule when a static struct
+  holds the address of a constant string or of another global, such as a table of names beside
+  numbers. Check for `static_struct_addresses` with `Enzyme.has_dogfood_repair`.
+- C and C++ with LLVM 17 or older: Reverse is right after `-O2` when a loop reuses a local number,
+  pointer, struct or index that another function fills. LLVM took the value of the first step for
+  all of them, and the gradient was wrong without an error. Check for `reused_local_variables` with
+  `Enzyme.has_dogfood_repair`.
 - A function that only reads the arrays of a `Const` tuple or object, and writes its results into
   `Duplicated` buffers that sit beside it in one tuple of arguments, no longer raises
   `EnzymeRuntimeActivityError` ("Constant data is used as temporary storage"). A method with varargs
