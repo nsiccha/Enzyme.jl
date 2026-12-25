@@ -2806,6 +2806,23 @@ function check_overwritten_reads!(B::LLVM.IRBuilder, gutils::GradientUtils, orig
     return nothing
 end
 
+# The pairs whose reader (`side` 1) or writer (2) is behind another object, and the other array is not. Those with the
+# same object and origin stand together.
+function pairs_of_objects(pairs::Vector{LatePair}, side::Int)::Vector{Vector{LatePair}}
+    found = Vector{LatePair}[]
+    for pair in pairs
+        is_behind_object(pair[side]) && !is_behind_object(pair[3 - side]) || continue
+        k = 1
+        while k <= length(found)
+            other = first(found[k])
+            other[side] == pair[side] && pair_origin(other) == pair_origin(pair) && break
+            k += 1
+        end
+        k <= length(found) ? push!(found[k], pair) : push!(found, LatePair[pair])
+    end
+    return found
+end
+
 # The same for pairs of which one array or both are behind another object.
 function raise_behind_objects!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, pairs::Vector{LatePair})::Nothing
     fn = orig.parent.parent
@@ -2817,9 +2834,8 @@ function raise_behind_objects!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::L
     end
     # One walk for each object, along what the function reads there or what it writes.
     for side in (1, 2)
-        single = LatePair[pair for pair in pairs if is_behind_object(pair[side]) && !is_behind_object(pair[3 - side])]
-        for (array, origin) in unique!([(pair[side], pair_origin(pair)) for pair in single])
-            beside = LatePair[pair for pair in single if pair[side] == array && pair_origin(pair) == origin]
+        for beside in pairs_of_objects(pairs, side)
+            array, origin = first(beside)[side], pair_origin(first(beside))
             lost = overwritten_behind!(B, gutils, fn, array, side == 2, beside)
             message = overwritten_read_message(last(first(beside)), origin, length(beside) > 1)
             raise_overwritten_read!(B, orig, message, lost)
