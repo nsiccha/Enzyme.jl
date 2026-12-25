@@ -743,7 +743,8 @@ end
 const DumpPreCallConv = Ref(false)
 const DumpPostCallConv = Ref(false)
 
-function fixup_callconv!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, tti = nothing)
+# `values` holds the Julia values that `mod` refers to by name (`JuliaValueTable`), if it isn't linked yet.
+function fixup_callconv!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, tti = nothing; values = nothing)
     addr13NoAlias(mod)
 
     removeDeadArgs!(
@@ -831,6 +832,8 @@ function fixup_callconv!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
             end
         end
     end
+    # Before the first dead store elimination, here or in Julia's pipeline.
+    protect_references!(mod, values)
     verifier_msg = verification_error(mod)
     if verifier_msg !== nothing
         throw(
