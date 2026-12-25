@@ -2959,14 +2959,14 @@ function holds_only_object(
     return true
 end
 
-# Whether the pointer `val` leads only to what the function makes or gets that carries no
-# derivative, such as the list of indices of a view.
+# Whether the pointer `val` leads only to what the function makes, gets or reads from an object that
+# carries no derivative, such as the list of indices of a view.
 function made_inactive(@nospecialize(val::LLVM.Value))::Bool
     isa(val.value_type, LLVM.PointerType) || return false
     for root in storage_roots(val)
         (isa(root, LLVM.PHIInst) || isa(root, LLVM.SelectInst) || isa(root, LLVM.Constant)) && continue
         isa(root, LLVM.Argument) && carries_no_derivative(root) && continue
-        (isa(root, LLVM.CallInst) && has_no_derivative(root)) || return false
+        (isa(root, LLVM.Instruction) && has_no_derivative(root)) || return false
     end
     return true
 end
