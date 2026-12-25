@@ -6403,18 +6403,22 @@ function add_lost_stores!(
     return nothing
 end
 
-# The accesses in `accesses` that `others` does not have.
+# The accesses in `accesses` that `others` does not have. One call may access several places, so a place
+# counts with the instruction, whichever way the pointer to it took.
 function only_in(accesses::StorageAccesses, others::StorageAccesses)::Vector{Tuple{StoragePath, LLVM.Instruction}}
-    known = Set{LLVM.Instruction}()
-    for (_, inst) in all_accesses(others)
-        push!(known, inst)
+    known = Set{Tuple{StoragePath, LLVM.Instruction}}()
+    for (at, inst) in all_accesses(others)
+        push!(known, (only_place(at), inst))
     end
     found = Tuple{StoragePath, LLVM.Instruction}[]
     for (at, inst) in all_accesses(accesses)
-        inst in known || push!(found, (at, inst))
+        (only_place(at), inst) in known || push!(found, (at, inst))
     end
     return found
 end
+
+# `path` without how a pointer got there.
+only_place(path::StoragePath)::StoragePath = StoragePath(path.fields, path.offset, path.deep, path.copy, 0)
 
 # Whether an access at `direct` is in the block that `ruled`, a place reached through the result
 # of a rule, is in. A rule that returns one of several arrays says nothing about a certain one.

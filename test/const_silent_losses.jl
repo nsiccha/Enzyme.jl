@@ -373,6 +373,30 @@ function EnzymeRules.forward(
     return EnzymeRules.width(config) == 1 ? Duplicated(primal, ds) : BatchDuplicated(primal, ds)
 end
 csl_behind_with_rule(t, x) = (csl_put_behind!((t, 1, t[2]), x[1]); csl_sum(t[2], x) * csl_ruled(t[1], x[2]))
+# A function with a rule returns the array that the caller filled, with a shadow of its own. The helper that
+# calls it also gets two pointers to the other array.
+csl_ruled_first(t) = t[1]
+csl_ruled_shadow(config, a) =
+    EnzymeRules.width(config) == 1 ? zero(a) : map(zero, ntuple(Returns(a), Val(EnzymeRules.width(config))))
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{typeof(csl_ruled_first)}, ::Type, t::Annotation,
+    )
+    a = csl_ruled_first(t.val)
+    shadow = EnzymeRules.needs_shadow(config) ? csl_ruled_shadow(config, a) : nothing
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? a : nothing, shadow, nothing)
+end
+EnzymeRules.reverse(::EnzymeRules.RevConfig, ::Const{typeof(csl_ruled_first)}, ::Type, tape, ::Annotation) = (nothing,)
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{typeof(csl_ruled_first)}, ::Type, t::Annotation,
+    )
+    a = csl_ruled_first(t.val)
+    EnzymeRules.needs_shadow(config) || return EnzymeRules.needs_primal(config) ? a : nothing
+    shadow = csl_ruled_shadow(config, a)
+    EnzymeRules.needs_primal(config) || return shadow
+    return EnzymeRules.width(config) == 1 ? Duplicated(a, shadow) : BatchDuplicated(a, shadow)
+end
+@noinline csl_read_ruled(q, s) = csl_ruled_first(q[1])[1] * s + length(q[3])
+csl_ruled_beside(t, x) = (t[1] .= x; csl_read_ruled((t, 1, t[2]), x[2]))
 # A helper moves what the caller wrote another way within the view it gets, and reads it.
 @noinline csl_shift_read(v, s) = (v[2] = v[1]; v[2] * s)
 csl_moved_in_view(t, x) = (t[2][1] = x[1]; csl_shift_read(view(vec(t[2]), 1:2), x[2]))
@@ -541,6 +565,7 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_view_second_read, csl_tuple), (csl_behind_copied, csl_tuple), (csl_moved_in_view, csl_tuple),
             (csl_copied_beside, csl_nested), (csl_moved_there, csl_tuple), (csl_moved_on, csl_tuple),
             (csl_inner_beside, csl_nested_tuple), (csl_behind_with_rule, csl_tuple),
+            (csl_ruled_beside, csl_tuple),
             (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple), (csl_moved_by_helper, csl_tuple),
             (csl_moved_beside, csl_tuple), (csl_moved_below, csl_tuple), (csl_moved_in_two_rounds, csl_tuple),
             (csl_moved_other, csl_tuple),
