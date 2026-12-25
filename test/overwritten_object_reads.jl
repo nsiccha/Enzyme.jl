@@ -196,6 +196,28 @@ end
     @test obr_bytes(f, p, x, make_zero(x)) == 0
 end
 
+# The derivative that looks for the array is differentiated itself. Its gradient is `8 .* W .^ 2 .* x`.
+function obr_weighted(W, x)
+    for i in eachindex(x)
+        x[i] = 2 * x[i]
+    end
+    s = 0.0
+    for i in eachindex(W)
+        s += W[i]^2 * x[i]^2
+    end
+    return s
+end
+obr_weighted_vectors(p, x) = obr_weighted(p[1], x)
+function obr_gradient_sum(p, x)
+    dx = zero(x)
+    autodiff_deferred(Reverse, Const(obr_weighted_vectors), Active, Const(p), Duplicated(x, dx))
+    return sum(abs2, dx)
+end
+@testset "A derivative of the derivative ($name)" for (name, mode) in (("plain", Forward), ("runtime activity", set_runtime_activity(Forward)))
+    d = autodiff(mode, Const(obr_gradient_sum), Const([[1.0, 2.0], [0.5, 1.5]]), Duplicated([1.0, 3.0], [1.0, 0.0]))
+    @test only(d) ≈ 128.0
+end
+
 @testset "Part of the array" begin
     buffer = collect(1.0:6.0)
     x = view(buffer, 1:3)

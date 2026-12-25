@@ -2352,12 +2352,7 @@ function overwritten_behind!(
         push!(words, LLVM.ConstantInt(i64, Int(kind)), LLVM.ConstantInt(i64, length(row) - 3))
         append!(words, row[4:end])
     end
-    zero = LLVM.ConstantInt(i64, 0)
-    ty = LLVM.ArrayType(i64, length(words))
-    known = entry_alloca!(B, ty)
-    for (k, word) in enumerate(words)
-        LLVM.store!(B, word, inbounds_gep!(B, ty, known, LLVM.Value[zero, LLVM.ConstantInt(i64, k - 1)]))
-    end
+    known = word_table!(B, words)
     object, plan = object_and_plan!(B, gutils, fn, array, writes)
     args = LLVM.Value[object, plan, LLVM.ConstantInt(LLVM.Int8Type(), Int(writes)), known, LLVM.ConstantInt(i64, length(pairs))]
     return call_object_walk!(B, gutils, call_overwrites_behind, Tuple{Any, Ptr{Int}, Bool, Ptr{UInt}, Int}, args)
@@ -2388,16 +2383,11 @@ function first_overwritten!(
         at = length(writers) * (findfirst(==(reader), readers)::Int - 1) + findfirst(==(writer), writers)::Int
         kinds[at] = overlap_kind(reader, writer, found)
     end
-    zero = LLVM.ConstantInt(i64, 0)
-    ty = LLVM.ArrayType(i64, columns * length(rows))
-    table = entry_alloca!(B, ty)
-    for (row, array) in enumerate(rows)
-        words = array_row!(B, gutils, fn, array)
-        for column in 1:columns
-            place = inbounds_gep!(B, ty, table, LLVM.Value[zero, LLVM.ConstantInt(i64, length(rows) * (column - 1) + row - 1)])
-            LLVM.store!(B, column <= length(words) ? words[column] : zero, place)
-        end
+    words = fill!(Vector{LLVM.Value}(undef, columns * length(rows)), LLVM.ConstantInt(i64, 0))
+    for (row, array) in enumerate(rows), (column, word) in enumerate(array_row!(B, gutils, fn, array))
+        words[length(rows) * (column - 1) + row] = word
     end
+    table = word_table!(B, words)
     mod = B.insert_block.parent.parent
     given = private_constant!(mod, LLVM.ConstantArray(i8, [LLVM.ConstantInt(i8, kind) for kind in kinds]), "enzyme_late_reads")
     callee = nested_codegen!(get_mode(gutils), mod, first_overwritten, Tuple{Ptr{UInt}, Int, Ptr{UInt8}, Int, Int})
@@ -2423,6 +2413,24 @@ function entry_alloca!(B::LLVM.IRBuilder, ty::LLVM.LLVMType)::LLVM.Value
     slot = LLVM.alloca!(builder, ty)
     LLVM.dispose(builder)
     return slot
+end
+
+# A table on the stack of the integers `words`, some of which are addresses. Its type says that a word can be
+# either, or a derivative of this derivative would find that a table of integers holds pointers.
+function word_table!(B::LLVM.IRBuilder, words::Vector{LLVM.Value})::LLVM.Value
+    i64 = LLVM.Int64Type()
+    ty = LLVM.ArrayType(i64, length(words))
+    table = entry_alloca!(B, ty)
+    ctx = LLVM.context(ty)
+    types, either = TypeTree(API.DT_Pointer, ctx), TypeTree(API.DT_Anything, ctx)
+    only!(either, -1)
+    merge!(types, either)
+    only!(types, -1)
+    table.metadata["enzyme_type"] = to_md(types, ctx)
+    for (k, word) in enumerate(words)
+        LLVM.store!(B, word, inbounds_gep!(B, ty, table, LLVM.Value[LLVM.ConstantInt(i64, 0), LLVM.ConstantInt(i64, k - 1)]))
+    end
+    return table
 end
 
 # Call the compiled Julia function `callee`, which takes a `Ptr` as a pointer or as an integer.
