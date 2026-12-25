@@ -139,13 +139,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   derivative. An array that the function picks out of another array, such as `BUFFERS[i]`, is not
   checked. Check for `overwritten_global_reads` with `Enzyme.has_dogfood_repair`.
 - The same function now also raises if it reads the array back through the global, as in
-  `BUFFER[] .= 2 .* x; sum(abs2, BUFFER[])`. The part of the gradient that goes through the buffer was
-  lost without an error. Pass the buffer as `Duplicated` and use it only through that argument, or
+  `BUFFER[] .= 2 .* x; sum(abs2, BUFFER[])`. The part of the gradient that goes through the buffer
+  was lost without an error. Pass the buffer as `Duplicated` and use it only through that argument, or
   allocate it in the function: storing through one name and reading through the other still loses
   the derivative. Reading a global array before anything with a derivative is stored there is fine,
-  and so is an array that the function only adds to, such as a log. A function that reads the buffer for something without
-  a derivative, such as printing it, can raise although nothing is lost. Check for
-  `overwritten_global_buffers` with `Enzyme.has_dogfood_repair`.
+  and so is an array that the function only adds to, such as a log. A function that reads the buffer
+  for something without a derivative, such as printing it, can raise although nothing is lost. Check
+  for `overwritten_global_buffers` with `Enzyme.has_dogfood_repair`.
 - A derivative no longer stops with `(INTERNAL ERROR - IR Validity): Argument type mismatch in
   Expr(:invoke)` on Julia 1.13 at a call marked `@noinline` where it is made, such as
   `@noinline Base.materialize(bc)` or `@noinline vcat(a, b)`. Enzyme computes these calls with
