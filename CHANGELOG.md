@@ -172,6 +172,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - On Julia 1.10, Reverse no longer writes past the end of the shadow of a vector whose element type
   is a union of references, such as `Union{Vector{Float64}, Nothing}[x, nothing]`. It cleared one
   byte per element too many, which could crash Julia in a later garbage collection.
+- On Julia 1.10, a function that keeps a buffer in a global, such as a
+  `Ref{Union{Nothing, Vector{Float64}}}`, and allocates it in its first call now raises
+  `EnzymeRuntimeActivityError` from the second call on, as on later versions of Julia. Reverse
+  returned a wrong gradient without an error, because it took what the global held while the
+  derivative was compiled for what it holds when the derivative runs. `set_runtime_activity(Reverse)`
+  gives the right gradient. Check for `reused_global_buffer` with `Enzyme.has_dogfood_repair`.
 - A function that puts a `Const` array into an object beside active data, such as
   `Ref((A, x))` or a mutable struct, now raises `EnzymeRuntimeActivityError` when it writes
   differentiated values into the array through that object and reads them directly or through
