@@ -666,6 +666,7 @@ include("compiler/known_math_inline.jl")
 include("compiler/private_stack_arguments.jl")
 include("compiler/invariant_branch_unswitching.jl")
 include("compiler/simd_loops.jl")
+include("compiler/doubled_products.jl")
 include("compiler/object_comparisons.jl")
 include("compiler/loop_write_barriers.jl")
 

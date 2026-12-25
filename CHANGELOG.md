@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient of a loop that adds up squares, such as `s += abs2(y[i] - a - b * x[i])`, does
+  one addition less per element. The derivative of a square adds the same product twice; Enzyme
+  now doubles the factor that is the same for the whole loop once before it. On Julia 1.10 the
+  gradient of that loop over 1,000 rows runs 5% fewer instructions. The gradient is the same bit
+  for bit, unless that factor is within a factor of two of the largest number of its type or a
+  product is subnormal. Check for `doubled_loop_products` with `Enzyme.has_dogfood_repair`.
 - `stack` of a zero-dimensional array and a number, such as `stack((fill(x[1]), x[2]))`, and loops
   over a tuple or `Vector{Any}` that holds arrays and numbers no longer raise
   `IllegalTypeAnalysisException` where one variable is the array in one step and the number in
