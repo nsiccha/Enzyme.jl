@@ -1,0 +1,2 @@
+summary = "autodiff_thunk, a function's result and the tape of a custom rule can hold a tuple of Core.VecElement next to a reference on Julia 1.12, where Enzyme stopped with \"Cannot index into non-aggregate type VectorType\""
+tests = ["test/vector_tape_fields.jl"]

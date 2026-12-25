@@ -138,7 +138,7 @@ function array_slot_value(slot::LLVM.AllocaInst, off::Int, user::LLVM.Instructio
         st = use.user
         st isa LLVM.StoreInst && !st.volatile && !LLVM.isatomic(st) || continue
         st.operands[1] == val && constant_field_pointer(st.operands[2]) == (slot, off) || continue
-        LLVM.dominates(tree, st, user) && return val
+        instruction_dominates(tree, st, user) && return val
     end
     return nothing
 end

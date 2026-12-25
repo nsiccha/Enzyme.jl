@@ -111,7 +111,7 @@ function narrow_tuple_fields!(mod::LLVM.Module, enzyme_ctx::EnzymeContext, seen:
                     anchor = inst
                     break
                 end
-                LLVM.dominates(tree, source, anchor) || continue
+                instruction_dominates(tree, source, anchor) || continue
                 builder = IRBuilder()
                 position!(builder, LLVM.before(anchor))
                 clone = LLVM.Value(LLVM.API.LLVMInstructionClone(source))
@@ -121,7 +121,7 @@ function narrow_tuple_fields!(mod::LLVM.Module, enzyme_ctx::EnzymeContext, seen:
                 for user in users
                     # PHI operands are used on incoming edges, not in their block.
                     user isa LLVM.Instruction && !(user isa LLVM.PHIInst) || continue
-                    LLVM.dominates(tree, clone, user) || continue
+                    instruction_dominates(tree, clone, user) || continue
                     for i in 1:length(user.operands)
                         if user.operands[i] == source
                             LLVM.API.LLVMSetOperand(user, i - 1, clone)

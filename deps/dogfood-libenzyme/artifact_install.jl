@@ -4,6 +4,8 @@ using Pkg, Preferences, SHA, TOML
 using Pkg.Artifacts
 using Base.BinaryPlatforms: HostPlatform, arch, os, libc
 
+include("enzymecore_source.jl")
+
 const SOURCE = normpath(joinpath(@__DIR__, "..", ".."))
 const ENZYME = Base.UUID("7da242da-08ed-463a-9acd-ee780be4f1d9")
 const CORE = Base.UUID("f151be2c-9106-41f4-ab19-57ee4f262869")
@@ -50,17 +52,26 @@ function provision(spec; artifacts_toml = joinpath(@__DIR__, "Artifacts.toml"))
     return verify_libraries(directory, spec)
 end
 
+function dependency_source(uuid)
+    info = get(Pkg.dependencies(), uuid, nothing)
+    info === nothing && return nothing
+    return info.source !== nothing && isdir(info.source) ? info.source : nothing
+end
+
+describe_source(directory) = directory === nothing ? "no installed copy" : directory
+
 function check_checkout(source)
-    dependencies = Pkg.dependencies()
-    for (uuid, name, path) in (
-            (ENZYME, "Enzyme", source),
-            (CORE, "EnzymeCore", joinpath(source, "lib", "EnzymeCore")),
-        )
-        info = get(dependencies, uuid, nothing)
-        info !== nothing && info.source !== nothing && isdir(info.source) &&
-            realpath(info.source) == realpath(path) ||
-            error("Develop $name from $path in the target environment before installing libEnzyme")
-    end
+    enzyme = dependency_source(ENZYME)
+    enzyme !== nothing && realpath(enzyme) == realpath(source) || error(
+        "Develop Enzyme from $source in the target environment before installing libEnzyme, ",
+        "or run the installer of the Enzyme it uses. The environment has $(describe_source(enzyme))",
+    )
+    core = dependency_source(CORE)
+    core !== nothing && is_matching_enzymecore(core, source) || error(
+        "Develop EnzymeCore from $(joinpath(source, "lib", "EnzymeCore")) in the target environment ",
+        "before installing libEnzyme, or add it by URL at the commit of Enzyme with ",
+        "subdir=\"lib/EnzymeCore\". The environment has $(describe_source(core))",
+    )
     return nothing
 end
 

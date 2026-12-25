@@ -1,0 +1,2 @@
+summary = "Enzyme's package image holds the native code of the handlers for calls with a rule and for arrays that grow or are copied, and of the passes over a derivative's caches, so the first derivative that needs them does not compile them"
+tests = ["test/precompile.jl"]

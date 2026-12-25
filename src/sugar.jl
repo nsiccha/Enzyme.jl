@@ -45,7 +45,7 @@ end
         job = GPUCompiler.CompilerJob(mi, GPUCompiler.CompilerConfig(target, params; kernel = false, libraries = true, toplevel = true, optimize = false, cleanup = false, only_entry = false, validate = false))
 
         GPUCompiler.prepare_job!(job)
-        mod, meta = GPUCompiler.emit_llvm(job)
+        mod, meta = Base.inferencebarrier(GPUCompiler.emit_llvm)(job)::Tuple{LLVM.Module, Any}
         # the module is ours: only its IR is used
         LLVM.@dispose mod = mod begin
             copysetfn = meta.entry

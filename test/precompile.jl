@@ -591,6 +591,119 @@ const PRECOMPILED_COMPILER = PRECOMPILED_SPECIALIZATIONS * """
     end
 end
 
+@testset "Enzyme's image holds the handlers of rules and growing vectors" begin
+    # `precompile_handlers` names the handlers of calls with a rule and of arrays that grow or
+    # are copied, which no derivative in Enzyme's own image can reach. They do not specialize
+    # on the kind of LLVM value they are given, so one signature each serves every function.
+    precompile_test_harness() do load_path
+        code = PRECOMPILED_SPECIALIZATIONS * """
+            using Enzyme
+            const C = Enzyme.Compiler
+            handlers = (C.enzyme_custom_common_rev, C.enzyme_custom_augfwd, C.jl_array_grow_end_augfwd, C.jl_array_grow_end_rev, C.arraycopy_common, C.sink_adjoint_initializers!)
+            specializations(f) = sum(m -> Base.count(mi -> mi isa Core.MethodInstance, Base.specializations(m)), methods(f))
+            native = map(precompiled_specializations, handlers)
+            before = map(specializations, handlers)
+            function grown(x, scale)
+                y = Float64[]
+                for v in x
+                    push!(y, hypot(v, scale))
+                end
+                return sum(abs2, y)
+            end
+            x = [1.0, 2.0]
+            dx = zero(x)
+            Enzyme.autodiff(Reverse, grown, Active, Duplicated(x, dx), Const(3.0))
+            print(minimum(native), " ", sum(map(specializations, handlers)) - sum(before), " ", join(dx, " "))
+            """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        if ok
+            @test parse(Int, fields[1]) > 0
+            # Nothing of them was compiled again for this function.
+            @test parse(Int, fields[2]) == 0
+            @test parse.(Float64, fields[3:4]) ≈ [2.0, 4.0]
+        end
+    end
+end
+
+# Methods like those DataStructures, CategoricalArrays, CommonWorldInvalidations and
+# VectorizationBase add to Base: each matches a call that Enzyme's compiler once made, or
+# GPUCompiler's makes, with an argument it could not infer. Loading such a package then
+# discarded the compiler's native code, in either load order, and the first derivative compiled
+# it again. StaticArrays' `cconvert` and `convert` are not among them: their extension runs the
+# compiler workload instead. GPUCompiler's own methods may be discarded: Enzyme calls those
+# dynamically (`emit_unresolved_llvm`, `instruction_backtrace`), so that its methods, which are
+# what counts here, stay.
+const GENERIC_METHODS = """
+module EnzymeGenericMethods
+# As DataStructures: a sorted set, a dictionary that merges with anything, and tokens compared as tuples.
+struct SortedLike{T} <: AbstractSet{T} end
+Base.IteratorSize(::Type{T} where {T <: SortedLike}) = Base.HasLength()
+struct DictLike end
+Base.merge(d::DictLike, others...) = d
+struct SwissLike{K, V} <: AbstractDict{K, V} end
+Base.iterate(::Union{Base.KeySet{<:Any, <:SwissLike}, Base.ValueIterator{<:SwissLike}}, state = 1) = nothing
+struct Token end
+Base.:(==)(::Tuple{DictLike, Token}, ::Tuple{DictLike, Token}) = true
+# As CategoricalArrays: a value equal to strings and characters, and arrays of it.
+struct ValueLike{T} end
+const Plain = Union{AbstractString, AbstractChar, Number}
+Base.isequal(::ValueLike, ::Plain) = false
+Base.isequal(::Plain, ::ValueLike) = false
+struct ArrayLike{T, N} <: AbstractArray{T, N} end
+Base.similar(::Vector, ::Type{ValueLike{T}}, dims::NTuple{N, Int} = (0,)) where {T, N} = ArrayLike{ValueLike{T}, N}()
+Base.similar(::Type{T}, dims::Dims{N}) where {N, U, T <: Array{ValueLike{U}}} = ArrayLike{eltype(T), N}()
+# As CommonWorldInvalidations: numbers whose comparisons do not return a `Bool`.
+struct NumberLike <: Real end
+Base.:(!)(::NumberLike) = NumberLike()
+for op in (:(==), :(!=), :(<), :(<=), :(>), :(>=), :(&), :(|))
+    @eval Base.\$op(::NumberLike, ::NumberLike) = NumberLike()
+end
+Base.:(==)(::Nothing, ::NumberLike) = NumberLike()
+Base.convert(::Type{T}, ::NumberLike) where {T <: Real} = one(T)
+# As VectorizationBase: vectors of numbers that are numbers themselves.
+abstract type VectorLike{W, T <: Real} <: Real end
+Base.lcm(a::VectorLike, ::Real) = a
+Base.lcm(::Real, b::VectorLike) = b
+struct IndexLike end
+Base.:(+)(a, ::IndexLike) = a
+end
+"""
+
+const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
+    C = Enzyme.Compiler
+    for f in (C.enzyme!, C.compile_unhooked_impl, C.check_ir!, C.thunk_generator, C.handle_compiled)
+        print(precompiled_specializations(f), " ")
+    end
+    ours(mi) = mi.def isa Method && Base.moduleroot(mi.def.module) === Enzyme
+    refused = Set(invalidations[i - 1] for i in 2:length(invalidations) if invalidations[i] == "verify_methods" && ours(invalidations[i - 1]))
+    print(length(refused))
+    """
+
+@testset "packages with generic methods leave Enzyme's compiler precompiled" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymeGenericMethods.jl"), GENERIC_METHODS)
+        for packages in ("EnzymeGenericMethods, Enzyme", "Enzyme, EnzymeGenericMethods")
+            load = """
+            invalidations = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+            using $packages
+            ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+            """
+            ok, fields = run_child(load_path, load * COMPILER_AFTER_LOADING)
+            @test ok
+            @test length(fields) == 6
+            if VERSION < v"1.11"
+                @test all(n -> parse(Int, n) > 0, fields[1:5])
+                @test parse(Int, fields[6]) == 0
+            else
+                # Not yet on Julia 1.12 and 1.13: there the same methods reach the compiler through
+                # other calls, and in either load order some of the five lose their code.
+                @test_broken all(n -> parse(Int, n) > 0, fields[1:5])
+            end
+        end
+    end
+end
+
 const RETAINED = """
 module EnzymeRetained
 using Enzyme, LinearAlgebra
@@ -1255,17 +1368,25 @@ end
 
         @testset "the package does invalidate the compiler" begin
             # `enzyme!` differentiates every function, and the package invalidates it on Julia
-            # 1.10, 1.12 and 1.13 with GPUCompiler 2.29 and 2.30. `compile_and_publish`, which calls
+            # 1.12 and 1.13 with GPUCompiler 2.29 and 2.30. `compile_and_publish`, which calls
             # GPUCompiler, does not count: since GPUCompiler 2.30 runs its compiler through
             # `invoke_in_world`, its callers no longer depend on what it calls, so on 1.10 and 1.13
             # the package leaves them valid.
+            #
+            # On Julia 1.10 the `cconvert` method reached `enzyme!` until the compiler's calls
+            # named their types (repair `compiler_code_kept`). It no longer does, so there the
+            # sessions below show that the package changes nothing.
             check = PRECOMPILED_SPECIALIZATIONS * "print(precompiled_specializations(Enzyme.Compiler.enzyme!))"
             ok, fields = run_child(load_path, "using Enzyme\n" * check)
             @test ok
             @test parse(Int, only(fields)) > 0
             ok, fields = run_child(load_path, "using Enzyme\n$load\n" * check)
             @test ok
-            @test parse(Int, only(fields)) == 0
+            if VERSION < v"1.11"
+                @test parse(Int, only(fields)) > 0
+            else
+                @test parse(Int, only(fields)) == 0
+            end
         end
 
         @testset "loaded before the image" begin

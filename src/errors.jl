@@ -2275,7 +2275,7 @@ function mixed_activity_message(
         println(io, " LLVM view of erring value:   " * string(illegalVal))
     end
     if bt !== nothing
-        Base.show_backtrace(io, bt)
+        show_frames(io, bt)
     end
     return String(take!(io))
 end
@@ -2397,13 +2397,13 @@ function julia_error(
                 dbgval === nothing && break
             end
             if dbgval !== nothing
-                bt = GPUCompiler.backtrace(dbgval)
+                bt = instruction_backtrace(dbgval)
             end
         end
         if isa(val, LLVM.ConstantExpr)
             for u in val.users
                 if isa(u, LLVM.Instruction)
-                    bt = GPUCompiler.backtrace(u)
+                    bt = instruction_backtrace(u)
                     break
                 end
             end
@@ -2439,7 +2439,7 @@ function julia_error(
                 end
                 print(io, '\n', msg, '\n')
                 if bt !== nothing
-                    Base.show_backtrace(io, bt)
+                    show_frames(io, bt)
                     println(io)
                 end
             end
@@ -2502,7 +2502,7 @@ function julia_error(
             end
             if !isa(val, LLVM.Argument) && !isa(val, LLVM.GlobalVariable)
                 print(io, "\n Inverted pointers: \n")
-                ip = API.EnzymeGradientUtilsInvertedPointersToString(gutils)
+                ip = API.EnzymeGradientUtilsInvertedPointersToString(gutils::GradientUtils)
                 sval = Base.unsafe_string(ip)
                 write(io, sval)
                 API.EnzymeStringFree(ip)
@@ -2510,15 +2510,14 @@ function julia_error(
             print(io, '\n', msg, '\n')
             if bt !== nothing
                 print(io, "\nCaused by:")
-                Base.show_backtrace(io, bt)
+                show_frames(io, bt)
                 println(io)
             end
         end
         emit_error(IRBuilder(B), nothing, msgN, EnzymeNoShadowError)
         return LLVM.null(get_shadow_type(gutils, val.value_type)).ref
     elseif errtype == API.ET_IllegalTypeAnalysis
-        data = API.EnzymeTypeAnalyzerRef(data)
-        ip = API.EnzymeTypeAnalyzerToString(data)
+        ip = API.EnzymeTypeAnalyzerToString(API.EnzymeTypeAnalyzerRef(data))
         sval = Base.unsafe_string(ip)
         API.EnzymeStringFree(ip)
 
@@ -2554,8 +2553,7 @@ function julia_error(
         end
         B = IRBuilder(B)
 
-        data = API.EnzymeTypeAnalyzerRef(data)
-        ip = API.EnzymeTypeAnalyzerToString(data)
+        ip = API.EnzymeTypeAnalyzerToString(API.EnzymeTypeAnalyzerRef(data))
         sval = Base.unsafe_string(ip)
         API.EnzymeStringFree(ip)
 
@@ -2572,7 +2570,7 @@ function julia_error(
             print(io, '\n', msg, '\n')
             if bt !== nothing
                 print(io, "\nCaused by:")
-                Base.show_backtrace(io, bt)
+                show_frames(io, bt)
                 println(io)
             end
             pscope = parent_scope(val)::LLVM.Function
@@ -2683,8 +2681,7 @@ function julia_error(
             println(io, "val = ", string(val))
             println(io, "arg = ", string(data2::LLVM.Argument))
             if data !== C_NULL
-                data = LLVM.Value(LLVM.API.LLVMValueRef(data))
-                println(io, "cur = ", string(data))
+                println(io, "cur = ", string(LLVM.Value(LLVM.API.LLVMValueRef(data))))
             end
         end
         @safe_warn msgN
@@ -2703,7 +2700,7 @@ function julia_error(
             API.EnzymeStringFree(st)
 
             if bt !== nothing
-                Base.show_backtrace(io, bt)
+                show_frames(io, bt)
             end
         end
         @safe_warn msg2
@@ -3361,7 +3358,7 @@ function julia_error(
             print(io, msg, '\n')
             if bt !== nothing
                 print(io, "\nCaused by:")
-                Base.show_backtrace(io, bt)
+                show_frames(io, bt)
                 println(io)
             end
         end
