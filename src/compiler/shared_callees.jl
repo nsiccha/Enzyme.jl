@@ -57,6 +57,9 @@ const SHARED_CALLEE_DECL_ATTR = "enzymejl_shared_callee"
 # The functions of a shared derivative in the module that defines them, and that module.
 const SHARED_CALLEE_DEFINED_ATTR = "enzymejl_shared_callee_defined"
 const SHARED_CALLEE_DEFINED_FLAG = "enzymejl_shared_callees_defined"
+# On the augmented forward pass of one, there: the index of its tape in what it returns, or -1 if it
+# returns nothing else, and the name of its reverse pass (`shared_tape_reader`).
+const SHARED_CALLEE_TAPE_ATTR = "enzymejl_shared_callee_tape"
 # A module that calls shared derivatives. Another derivative cannot differentiate it again.
 const SHARED_CALLEE_FLAG = "enzymejl_shared_callees"
 
@@ -880,6 +883,7 @@ function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_c
     if augmented_primalf !== nothing
         augmented_name = shared_callee_name("augmented_", primal, id)
         augmented_type = export_shared_callee!(augmented_primalf, augmented_name, "augmented")
+        existed[1] && push!(augmented_primalf.function_attributes, StringAttribute(SHARED_CALLEE_TAPE_ATTR, string(returns[1], ' ', gradient)))
     end
     if !haskey(LLVM.flags(mod), SHARED_CALLEE_DEFINED_FLAG)
         LLVM.flags(mod)[SHARED_CALLEE_DEFINED_FLAG, LLVM.API.LLVMModuleFlagBehaviorWarning] =
@@ -1109,35 +1113,12 @@ function take_defined_shared_callee!(gradient::String)::Union{Nothing, DefinedSh
     end
 end
 
-# Whether `mod` uses its function `f`, a shared derivative, in what it was made for: the functions
-# of `mod` that others enter and that are no shared derivatives themselves.
-function used_by_caller(f::LLVM.Function)::Bool
-    seen = Set{LLVM.API.LLVMValueRef}((f.ref,))
-    todo = LLVM.API.LLVMValueRef[f.ref]
-    while !isempty(todo)
-        for ref in functions_using(LLVM.Function(pop!(todo)))
-            ref in seen && continue
-            user = LLVM.Function(ref)
-            LLVM.linkage(user) == LLVM.API.LLVMExternalLinkage && !is_defined_shared_callee(user) && return true
-            push!(seen, ref)
-            push!(todo, ref)
-        end
-    end
-    return false
-end
-
 # Publish the derivative `defined`, whose functions the JIT just compiled with `mod`.
 function publish_defined_shared_callee!(mod::LLVM.Module, jd, defined::DefinedSharedCallee, world::UInt, validity::Union{Nothing, Core.CodeInstance}, edges::Vector{Any}, activity_deps::Vector{Any}, findings)::Nothing
     use = defined.use
     functions = LLVM.functions(mod)
     haskey(functions, use.gradient) && (use.augmented == "" || haskey(functions, use.augmented)) ||
         throw(SharedCalleeDeclined("optimization removed its derivative"))
-    # Where the caller always throws before its reverse pass, such as for constant data used as
-    # temporary storage, that reverse pass is gone. The tape of the augmented forward pass then goes
-    # nowhere in `mod`, and what the reverse pass here reads from it counts as unread
-    # (`reference_unread`): the tape holds `nothing` in its place.
-    use.augmented == "" || used_by_caller(functions[use.gradient]) ||
-        throw(SharedCalleeDeclined("the derivative that needed it throws before its reverse pass"))
     # `fixup_callconv!` gives a derivative that returns through memory another signature.
     if string(LLVM.function_type(functions[use.gradient])) != defined.gradient_type ||
             (use.augmented != "" && string(LLVM.function_type(functions[use.augmented])) != defined.augmented_type)
@@ -1213,6 +1194,29 @@ function publish_defined_shared_callees!(mod::LLVM.Module, jd, world::UInt)::Not
 end
 
 is_defined_shared_callee(f::LLVM.Function)::Bool = haskey(f.function_attributes, SHARED_CALLEE_DEFINED_ATTR)
+
+"""
+    shared_tape_reader(f)::Union{Nothing, Tuple{Vector{Cuint}, LLVM.Argument}}
+
+Where the tape of `f` goes if `f` is the augmented forward pass of a shared derivative that this
+module defines: the index path of the tape in what `f` returns, and the parameter of its reverse
+pass that takes it. Other modules call the two by address, so what the reverse pass does with the
+tape counts also where no caller in this module gets that far. One that throws after the forward
+pass, such as for constant data used as temporary storage, has no call of the reverse pass, or one
+that no tape of `f` reaches.
+"""
+function shared_tape_reader(f::LLVM.Function)::Union{Nothing, Tuple{Vector{Cuint}, LLVM.Argument}}
+    for attr in collect(f.function_attributes)
+        (attr isa LLVM.StringAttribute && attr.kind == SHARED_CALLEE_TAPE_ATTR) || continue
+        index, gradient = split(attr.value, ' '; limit = 2)
+        functions = LLVM.functions(LLVM.parent(f))
+        haskey(functions, String(gradient)) || return nothing
+        # libEnzyme appends the tape to the other parameters.
+        tape = last(collect(LLVM.parameters(functions[String(gradient)])))
+        return (index == "-1" ? Cuint[] : Cuint[parse(Cuint, index)], tape)
+    end
+    return nothing
+end
 
 # Why there is no shared derivative of `key`, kept until the callee or a rule changes.
 function declined_shared_callee(key::SharedCalleeKey, world::UInt, reason::String)::SharedCalleeDerivative
