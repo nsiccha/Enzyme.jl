@@ -127,9 +127,14 @@ end
 @testset "Reverse of a sum of squares" begin
     for T in (Float64, Float32)
         types = Tuple{Duplicated{Vector{T}}, Const{Vector{T}}, Const{Vector{T}}}
-        ir = sprint(io -> Enzyme.Compiler.enzyme_code_llvm(io, dp_residuals, Active, types))
-        @test occursin("vector.body", ir)
-        @test !occursin(DP_VECTOR_SELF_ADD, ir)
+        # Plain shadow accumulation, as with one thread, since atomic updates do not vectorize.
+        # Julia 1.12 and later start with two threads. Forced bounds checks also keep the loop
+        # from vectorizing.
+        if Base.JLOptions().check_bounds != 1
+            ir = sprint(io -> Enzyme.Compiler.enzyme_code_llvm(io, dp_residuals, Active, types; AtomicAdd = false))
+            @test occursin("vector.body", ir)
+            @test !occursin(DP_VECTOR_SELF_ADD, ir)
+        end
         for n in (0, 1, 7, 8, 33, 100, 1000)
             # Small whole numbers, for which all the arithmetic is exact.
             q = T[2, -3]
