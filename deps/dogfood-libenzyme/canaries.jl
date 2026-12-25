@@ -1,6 +1,8 @@
 # Run in the consumer environment, in a new Julia process after install.jl.
 using Enzyme, EnzymeCore, SHA, TOML, Test
 
+include("enzymecore_source.jl")
+
 quadratic(v) = sum(abs2, v)
 
 function summed_running_max(x)
@@ -20,7 +22,7 @@ const JLL = Enzyme.Compiler.Enzyme_jll
 
 @testset "public libEnzyme provenance and derivatives" begin
     @test realpath(pkgdir(Enzyme)) == realpath(SOURCE)
-    @test realpath(pkgdir(EnzymeCore)) == realpath(joinpath(SOURCE, "lib", "EnzymeCore"))
+    @test is_matching_enzymecore(pkgdir(EnzymeCore), SOURCE)
     @test Enzyme.dogfood_libenzyme().matches
     @test Enzyme.dogfood_libenzyme().declared == SPEC["commit"]
     for path in (JLL.libEnzyme_path, JLL.libEnzymeBCLoad_path)

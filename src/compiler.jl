@@ -5500,7 +5500,9 @@ function move_sret_tofrom_roots!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMType,
             end
             continue
         end
-        if isa(ty, LLVM.VectorType)
+        # `insert_value!` and `extract_value!` cannot reach into a vector: one without references
+        # is a field like any other.
+        if isa(ty, LLVM.VectorType) && any_jltypes(ty)
             for i in reverse(1:ty.length)
                 npath = copy(path)
                 push!(npath, i - 1)
