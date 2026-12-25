@@ -2599,8 +2599,9 @@ function add_writers!(
                 end
             end
             # The derivative is not made from the body of a function with a rule, so its call is checked.
-            path === nothing && summaries.bodies !== nothing && calls_ruled(store) &&
-                writes_through(store, i, op, slots, summaries.bodies) &&
+            bodies = summaries.bodies
+            path === nothing && bodies !== nothing && calls_ruled(store) &&
+                writes_through(store, i, op, slots, bodies) &&
                 in_own_memory(op, paths, slots, summaries, Set{LLVM.Value}()) && add_writer!(use, known, (store, 0, false))
             (path !== nothing && path.copy == 0) || continue
             certain = only_in_object(op, paths, slots, summaries, Set{LLVM.Value}())
@@ -2896,8 +2897,9 @@ function followed_beside!(
     beside = pointers_beside_object(op, paths, dl)
     isempty(beside) && return beside
     called = call.called_operand::LLVM.Function
+    bodies = summaries.bodies
     told = tells_beside(inner, beside) && !(called in summaries.recursive) &&
-        !(summaries.bodies !== nothing && called in summaries.bodies.recursive) &&
+        !(bodies !== nothing && called in bodies.recursive) &&
         (summaries.rules in (RULES_FOLLOWED, RULE_BODIES) || !reaches_rule(called))
     told && isempty(inner.fed_back) && return beside
     lose_beside!(use, call, beside)
@@ -4411,7 +4413,8 @@ function body_call_use!(
         summaries.rules == RULES_SKIPPED && return false
         summaries.met_rule[] = true
         ruled = summaries.rules != RULES_FOLLOWED
-        summaries.bodies === nothing || (within = summaries.bodies)
+        bodies = summaries.bodies
+        bodies === nothing || (within = bodies)
     end
     direct = Tuple{Int, StoragePath}[]
     held = Tuple{Int, Int, StoragePath}[]
@@ -4520,8 +4523,8 @@ function body_call_use!(
         lose_beside!(use, call, pointers_beside_object(call.arguments[i], paths, fn.parent.datalayout))
     end
     # A callee may store through one of two pointers to an array, and a function with a custom rule read through
-    # the other. No walk compares the two, so such an array counts as lost there.
-    summaries.rules == RULES_SKIPPED && reaches_rule(called) && lose_twice_held!(use, call, held)
+    # the other. No walk compares the two, so an array that the callee stores to counts as lost there.
+    summaries.rules == RULES_SKIPPED && reaches_rule(called) && lose_twice_held!(use, call, held, inner)
     summaries.copies_only && active && late_with_held!(use, call, direct, held, inner)
     return apply_callee_use!(
         use, slots, paths, todo, call, fn, summary, active, inner, object_path(), false, summaries, passed, gutils, handed, positions,
@@ -4529,15 +4532,25 @@ function body_call_use!(
     )
 end
 
-# Count as lost what one operand of `call` holds two pointers to (`held` as in `body_call_use!`).
+# Count as lost what one operand of `call` holds two pointers to (`held` as in `body_call_use!`), if the callee,
+# which does `inner` with it, stores there.
 function lose_twice_held!(
-        use::StorageUse, call::LLVM.CallInst, held::Vector{Tuple{Int, Int, StoragePath}},
+        use::StorageUse, call::LLVM.CallInst, held::Vector{Tuple{Int, Int, StoragePath}}, inner::StorageUse,
     )::Nothing
     for (k, (i, at, path)) in enumerate(held), l in 1:(k - 1)
         j, other_at, other = held[l]
-        i == j && at != other_at && same_path(path, other) && record_lost!(use, below(path), call)
+        i == j && at != other_at && same_path(path, other) && stores_to(inner, below(path)) &&
+            record_lost!(use, below(path), call)
     end
     return nothing
+end
+
+# Whether a function that does `use` with the object stores at `place`.
+function stores_to(use::StorageUse, place::StoragePath)::Bool
+    for (at, _) in all_accesses(use.stores)
+        same_place(at, place) && return true
+    end
+    return false
 end
 
 # Whether a custom rule decides which shadow `fn` returns for a constant argument, so that the

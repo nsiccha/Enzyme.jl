@@ -146,9 +146,13 @@ crr_second_stored(t, x) = (crr_put_both!(t, x[1]); t.o[1] * x[2])
 crr_through_view(t, x) = (r = crr_put_read!(view(vec(crr_third(t)), 1:2), t.o, x[1]); r + t.W[1] * x[2])
 @noinline crr_put_beside(q, s, z) = (q[1].b[1] = s; crr_same(q[3])[1] * z)
 crr_beside(t, x) = crr_put_beside((t, 1, t.b), x[1], x[2])
+@noinline crr_read_second(q, z) = crr_second(q[1])[1] * z + length(q[3])
+crr_second_filled(t, x) = (t.o .= x; crr_read_second((t, 1, t.b), x[2]))
 
 # Nothing is lost: another array is read, a constant is stored, or it is scratch memory of the function with a rule.
 crr_read_other(t, x) = (t.b[1] = x[1]; crr_times(t.o, x[2]) + x[1] * x[2])
+@noinline crr_read_two(q, s) = crr_times(q[1], s) + crr_times(q[2], s)
+crr_read_then_filled(t, x) = (r = crr_read_two((t.o, t.o), x[1]); t.o .= x; r + x[2])
 crr_stored_constant(t, x) = (crr_put!(t.b, 0.5); t.b[1] * x[2] + x[1])
 crr_quad_twice(t, x) = crr_scratch_quad(t, x[1]) + crr_scratch_quad(t, x[2])
 function crr_quad_rounds(t, x)
@@ -198,17 +202,20 @@ crr_batched_directional(f, x) =
             crr_product_stored, crr_dense_stored, crr_solve_stored, crr_product_solved, crr_helpers, crr_deeper,
             crr_read, crr_read_tuple, crr_read_nested, crr_stored, crr_stored_view, crr_stored_returned,
             crr_stored_vec, crr_stored_third,
-            crr_copied, crr_copied_looked, crr_second_read, crr_second_stored, crr_through_view, crr_beside,
+            crr_copied, crr_copied_looked, crr_second_read, crr_second_stored, crr_through_view, crr_beside, crr_second_filled,
         )
         @test_throws RuleReadError crr_reverse(f, x)
         @test_throws RuleReadError crr_directional(f, x)
         @test_throws RuleReadError crr_batched(f, x)
         @test_throws RuleReadError crr_batched_directional(f, x)
     end
+    # On Julia 1.10 and 1.11 the helper gets the two arrays through one pointer. What a function with a rule
+    # does with them is not compared with the store after it there, and that raises.
+    later_filled = VERSION < v"1.12-" ? () : (crr_read_then_filled,)
     @testset "$f keeps differentiating" for f in (
             crr_only_filled, crr_only_result, crr_only_stored, crr_overwritten, crr_overwritten_dense, crr_overwritten_rounds,
             crr_read_other, crr_stored_constant, crr_quad_twice, crr_quad_rounds, crr_quad_helper,
-            crr_solve_twice, crr_sum_twice, crr_dot_twice,
+            crr_solve_twice, crr_sum_twice, crr_dot_twice, later_filled...,
         )
         expected = crr_difference(f, x)
         @test crr_reverse(f, x) ≈ expected rtol = 1.0e-6
