@@ -1,0 +1,2 @@
+summary = "Reverse and Forward raise EnzymeRuntimeActivityError where a function stores differentiated values in a Const array and a function with a custom rule, such as \\, ldiv!, mul! or dot, reads them there, or stores them there for the function to read"
+tests = ["test/const_rule_reads.jl"]

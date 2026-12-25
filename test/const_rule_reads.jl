@@ -1,0 +1,219 @@
+using Enzyme, LinearAlgebra, SparseArrays, Test
+
+# A function stores numbers that depend on the active input in an array of `Const` data, and a
+# function with a custom rule reads them there, such as `\` or `mul!`. The rule gets the array without
+# a shadow, so the derivative was lost without an error.
+
+const RuleReadError = Enzyme.Compiler.EnzymeRuntimeActivityError
+
+crr_matrix() = [4.0 1.0; 1.0 3.0]
+crr_buffers() = (;
+    A = crr_matrix(), b = zeros(2), o = zeros(2), W = zeros(2, 2),
+    S = sparse(crr_matrix()), F = lu(crr_matrix()), C = cholesky(crr_matrix()),
+)
+
+# Solves and products read what the function itself stored.
+crr_solve(t, x) = (t.b .= 2 .* x; y = t.A \ t.b; y[1] * y[2])
+crr_solve_inplace(t, x) = (t.b .= 2 .* x; ldiv!(t.F, t.b); t.b[1] * t.b[2])
+crr_solve_into(t, x) = (t.b .= 2 .* x; y = similar(x); ldiv!(y, t.F, t.b); y[1] * y[2])
+crr_solve_cholesky(t, x) = (t.b .= 2 .* x; y = t.C \ t.b; y[1] * y[2])
+crr_sparse_product(t, x) = (t.b .= 2 .* x; y = similar(x); mul!(y, t.S, t.b); y[1] * y[2])
+crr_dense_product(t, x) = (t.b .= 2 .* x; y = similar(x); mul!(y, t.A, t.b); y[1] * y[2])
+crr_dot(t, x) = (t.b .= 2 .* x; dot(t.b, t.b))
+crr_matrix_filled(t, x) = (t.W .= [2 * x[1] 0.0; 0.0 3 * x[2]]; y = t.W \ x; y[1] + y[2] * x[1])
+crr_factorized(t, x) = (t.W .= [2 + x[1] 0.0; 0.0 3 + x[2]]; logdet(cholesky(Symmetric(t.W))))
+
+# The function with a rule stores them.
+crr_product_stored(t, x) = (mul!(t.b, t.S, x); t.b[1] * t.b[2])
+crr_dense_stored(t, x) = (mul!(t.b, t.A, x); t.b[1] * t.b[2])
+crr_solve_stored(t, x) = (ldiv!(t.b, t.F, x); t.b[1] * t.b[2])
+crr_product_solved(t, x) = (mul!(t.b, t.S, x); y = t.A \ t.b; y[1] * y[2])
+
+# Helpers do both.
+@noinline crr_fill!(t, x) = (t.b .= 2 .* x; nothing)
+@noinline crr_solve_there(t) = t.A \ t.b
+crr_helpers(t, x) = (crr_fill!(t, x); y = crr_solve_there(t); y[1] * y[2])
+crr_deeper(t, x) = crr_helpers((; w = t, k = 1).w, x)
+
+# Nothing is lost.
+crr_only_filled(t, x) = (t.b .= 2 .* x; y = t.A \ t.o; x[1] * x[2] + y[1])
+crr_only_result(t, x) = (y = t.A \ x; t.b .= y; y[1] * y[2])
+crr_only_stored(t, x) = (mul!(t.b, t.S, x); x[1] * x[2])
+crr_overwritten(t, x) = (t.b .= 2 .* x; mul!(t.b, t.S, t.o); x[1] * x[2])
+crr_overwritten_dense(t, x) = (t.b .= 2 .* x; mul!(t.b, t.A, t.o); x[1] * x[2])
+function crr_overwritten_rounds(t, x)
+    s = 0.0
+    for k in 1:2
+        mul!(t.b, t.S, t.o)
+        s += (1 + t.b[1]) * x[k]
+    end
+    return s
+end
+
+# Functions with a rule of their own: `a[1] * s`, with the array itself or from the tuple.
+crr_array(a::Vector) = a
+crr_array(t) = t.b
+crr_times(a, s) = crr_array(a)[1] * s
+crr_same(a) = a
+crr_times_same(a, s) = crr_same(a)[1] * s
+const CrrTimes = Union{typeof(crr_times), typeof(crr_times_same)}
+
+const CrrSingle = Union{EnzymeRules.FwdConfigWidth{1}, EnzymeRules.RevConfigWidth{1}}
+crr_tangent(::CrrSingle, k, ds) = k * ds
+crr_tangent(config, k, ds) = map(Base.Fix1(*, k), ds)
+crr_seed(dret::Active) = dret.val
+crr_seed(dret::Tuple) = map(crr_seed, dret)
+crr_seed(dret::Float64) = dret
+function crr_forward(config, p, ds)
+    EnzymeRules.needs_primal(config) || return ds
+    return EnzymeRules.width(config) == 1 ? Duplicated(p, ds) : BatchDuplicated(p, ds)
+end
+crr_augmented(config, p, tape) = EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? p : nothing, nothing, tape)
+crr_no_tangent(::CrrSingle) = 0.0
+crr_no_tangent(config) = ntuple(Returns(0.0), Val(EnzymeRules.width(config)))
+
+EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig, f::Const{<:CrrTimes}, ::Type, a::Annotation, s::Annotation) =
+    crr_augmented(config, f.val(a.val, s.val), crr_array(a.val)[1])
+EnzymeRules.reverse(config::EnzymeRules.RevConfig, ::Const{<:CrrTimes}, dret, k, ::Annotation, ::Annotation) =
+    (nothing, crr_tangent(config, k, crr_seed(dret)))
+EnzymeRules.forward(config::EnzymeRules.FwdConfig, f::Const{<:CrrTimes}, ::Type, a::Annotation, s::Annotation) =
+    crr_forward(config, f.val(a.val, s.val), crr_tangent(config, crr_array(a.val)[1], s.dval))
+
+# One that stores.
+crr_put!(a, s) = (a[1] = s; nothing)
+EnzymeRules.augmented_primal(::EnzymeRules.RevConfig, f::Const{typeof(crr_put!)}, ::Type, a::Annotation, s::Annotation) =
+    (f.val(a.val, s.val); EnzymeRules.AugmentedReturn(nothing, nothing, nothing))
+EnzymeRules.reverse(config::EnzymeRules.RevConfig, ::Const{typeof(crr_put!)}, dret, tape, ::Annotation, s::Annotation) =
+    (nothing, isa(s, Const) ? nothing : crr_no_tangent(config))
+EnzymeRules.forward(::EnzymeRules.FwdConfig, f::Const{typeof(crr_put!)}, ::Type, a::Annotation, s::Annotation) = (f.val(a.val, s.val); nothing)
+
+# Ones that return an array of the data with a shadow of its own.
+crr_first(t) = t.b
+crr_second(t) = t.o
+crr_third(t) = t.W
+const CrrHands = Union{typeof(crr_first), typeof(crr_second), typeof(crr_third), typeof(crr_same)}
+crr_shadow(::CrrSingle, a) = zero(a)
+crr_shadow(config, a) = map(zero, ntuple(Returns(a), Val(EnzymeRules.width(config))))
+function EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig, f::Const{<:CrrHands}, ::Type, c::Annotation)
+    p = f.val(c.val)
+    shadow = EnzymeRules.needs_shadow(config) ? crr_shadow(config, p) : nothing
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? p : nothing, shadow, nothing)
+end
+EnzymeRules.reverse(::EnzymeRules.RevConfig, ::Const{<:CrrHands}, ::Type, tape, ::Annotation) = (nothing,)
+function EnzymeRules.forward(config::EnzymeRules.FwdConfig, f::Const{<:CrrHands}, ::Type, c::Annotation)
+    p = f.val(c.val)
+    EnzymeRules.needs_shadow(config) || return EnzymeRules.needs_primal(config) ? p : nothing
+    return crr_forward(config, p, crr_shadow(config, p))
+end
+
+# Ones that use an array of the data as scratch memory of their own: each is `s` times a number, or its square.
+crr_scratch_quad(t, s) = (t.b[1] = s; t.b[2] = 2 * s; t.b[1] * t.b[2])
+crr_scratch_solve(t, s) = (t.b .= s .* (1.0, 2.0); y = t.A \ t.b; y[1] + y[2])
+crr_scratch_sum(t, s) = (t.b[1] = s; t.b[2] = 2 * s; sum(t.b))
+crr_scratch_dot(t, s) = (t.b .= s .* (1.0, 2.0); c = [1.0, 3.0]; dot(t.b, c))
+const CrrScratch = Union{typeof(crr_scratch_quad), typeof(crr_scratch_solve), typeof(crr_scratch_sum), typeof(crr_scratch_dot)}
+crr_slope(f, t, s) = f(t, 1.0)
+crr_slope(::typeof(crr_scratch_quad), t, s) = 4 * s
+EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig, f::Const{<:CrrScratch}, ::Type, t::Annotation, s::Annotation) =
+    (k = crr_slope(f.val, t.val, s.val); crr_augmented(config, f.val(t.val, s.val), k))
+EnzymeRules.reverse(config::EnzymeRules.RevConfig, ::Const{<:CrrScratch}, dret, k, ::Annotation, ::Annotation) =
+    (nothing, crr_tangent(config, k, crr_seed(dret)))
+EnzymeRules.forward(config::EnzymeRules.FwdConfig, f::Const{<:CrrScratch}, ::Type, t::Annotation, s::Annotation) =
+    (k = crr_slope(f.val, t.val, s.val); crr_forward(config, f.val(t.val, s.val), crr_tangent(config, k, s.dval)))
+
+crr_read(t, x) = (t.b[1] = x[1]; crr_times(t.b, x[2]))
+crr_read_tuple(t, x) = (t.b[1] = x[1]; crr_times(t, x[2]))
+crr_read_nested(t, x) = (t.b[1] = x[1]; crr_times_same(t.b, x[2]))
+crr_stored(t, x) = (crr_put!(t.b, x[1]); t.b[1] * x[2])
+crr_stored_view(t, x) = (crr_put!(view(t.b, 1:2), x[1]); t.b[1] * x[2])
+@noinline crr_vector(t) = t.b
+@noinline crr_put_there!(a, s) = (crr_put!(a, s); nothing)
+crr_stored_returned(t, x) = (crr_put_there!(crr_vector(t), x[1]); t.b[1] * x[2])
+crr_stored_vec(t, x) = (crr_put_there!(vec(t.W), x[1]); t.W[1] * x[2])
+@noinline crr_put_third!(q, s) = (crr_put!(q[3], s); nothing)
+crr_stored_third(t, x) = (crr_put_third!((t, 1, t.b), x[1]); t.b[1] * x[2])
+
+# The array comes from a function with a rule.
+@noinline crr_copy!(o, a) = (o .= a; nothing)
+crr_copied(t, x) = (a = crr_first(t); a .= x; crr_copy!(t.o, a); s = crr_second(t); s[1] * s[2])
+@noinline crr_copy_look!(o, a) = (o .= a; crr_same(a)[1] > 1.0e9 && error("large"); nothing)
+crr_copied_looked(t, x) = (a = crr_first(t); a .= x; crr_copy_look!(t.o, a); s = crr_second(t); s[1] * s[2])
+@noinline crr_read_both(t, s) = (a = crr_second(t); crr_times(t.b, s) + a[1] * a[2])
+crr_second_read(t, x) = (t.o .= 2 .* x; crr_read_both(t, x[2]))
+@noinline crr_put_both!(t, s) = (a = crr_second(t); a[1] = s; crr_put!(t.b, s); nothing)
+crr_second_stored(t, x) = (crr_put_both!(t, x[1]); t.o[1] * x[2])
+@noinline crr_put_read!(v, w, s) = (v[1] = s; crr_times(w, s))
+crr_through_view(t, x) = (r = crr_put_read!(view(vec(crr_third(t)), 1:2), t.o, x[1]); r + t.W[1] * x[2])
+@noinline crr_put_beside(q, s, z) = (q[1].b[1] = s; crr_same(q[3])[1] * z)
+crr_beside(t, x) = crr_put_beside((t, 1, t.b), x[1], x[2])
+
+# Nothing is lost: another array is read, a constant is stored, or it is scratch memory of the function with a rule.
+crr_read_other(t, x) = (t.b[1] = x[1]; crr_times(t.o, x[2]) + x[1] * x[2])
+crr_stored_constant(t, x) = (crr_put!(t.b, 0.5); t.b[1] * x[2] + x[1])
+crr_quad_twice(t, x) = crr_scratch_quad(t, x[1]) + crr_scratch_quad(t, x[2])
+function crr_quad_rounds(t, x)
+    s = 0.0
+    for k in 1:2
+        s += crr_scratch_quad(t, x[k])
+    end
+    return s
+end
+@noinline crr_quad_there(t, s) = crr_scratch_quad(t, s)
+crr_quad_helper(t, x) = crr_quad_there(t, x[1]) + crr_quad_there(t, x[2])
+crr_solve_twice(t, x) = crr_scratch_solve(t, x[1]) + crr_scratch_solve(t, x[2])
+crr_sum_twice(t, x) = crr_scratch_sum(t, x[1]) + crr_scratch_sum(t, x[2])
+crr_dot_twice(t, x) = crr_scratch_dot(t, x[1]) + crr_scratch_dot(t, x[2])
+
+function crr_difference(f, x)
+    dx = zero(x)
+    h = 1.0e-6
+    for i in eachindex(x)
+        up = copy(x)
+        down = copy(x)
+        up[i] += h
+        down[i] -= h
+        dx[i] = (f(crr_buffers(), up) - f(crr_buffers(), down)) / 2h
+    end
+    return dx
+end
+function crr_reverse(f, x)
+    dx = zero(x)
+    autodiff(Reverse, f, Active, Const(crr_buffers()), Duplicated(copy(x), dx))
+    return dx
+end
+crr_directional(f, x) = only(autodiff(Forward, f, Const(crr_buffers()), Duplicated(copy(x), ones(2))))
+function crr_batched(f, x)
+    dx = (zero(x), zero(x))
+    autodiff(Reverse, f, Active, Const(crr_buffers()), BatchDuplicated(copy(x), dx))
+    return dx
+end
+crr_batched_directional(f, x) =
+    collect(only(autodiff(Forward, f, Const(crr_buffers()), BatchDuplicated(copy(x), ([1.0, 0.0], [0.0, 1.0])))))
+
+@testset "functions with a rule that read Const data" begin
+    x = [0.3, 0.7]
+    @testset "$f raises" for f in (
+            crr_solve, crr_solve_inplace, crr_solve_into, crr_solve_cholesky, crr_sparse_product, crr_dense_product,
+            crr_dot, crr_matrix_filled, crr_factorized,
+            crr_product_stored, crr_dense_stored, crr_solve_stored, crr_product_solved, crr_helpers, crr_deeper,
+            crr_read, crr_read_tuple, crr_read_nested, crr_stored, crr_stored_view, crr_stored_returned,
+            crr_stored_vec, crr_stored_third,
+            crr_copied, crr_copied_looked, crr_second_read, crr_second_stored, crr_through_view, crr_beside,
+        )
+        @test_throws RuleReadError crr_reverse(f, x)
+        @test_throws RuleReadError crr_directional(f, x)
+        @test_throws RuleReadError crr_batched(f, x)
+        @test_throws RuleReadError crr_batched_directional(f, x)
+    end
+    @testset "$f keeps differentiating" for f in (
+            crr_only_filled, crr_only_result, crr_only_stored, crr_overwritten, crr_overwritten_dense, crr_overwritten_rounds,
+            crr_read_other, crr_stored_constant, crr_quad_twice, crr_quad_rounds, crr_quad_helper,
+            crr_solve_twice, crr_sum_twice, crr_dot_twice,
+        )
+        expected = crr_difference(f, x)
+        @test crr_reverse(f, x) ≈ expected rtol = 1.0e-6
+        @test crr_directional(f, x) ≈ sum(expected) rtol = 1.0e-6
+        @test all(≈(expected; rtol = 1.0e-6), crr_batched(f, x))
+        @test crr_batched_directional(f, x) ≈ expected rtol = 1.0e-6
+    end
+end

@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A function that stores differentiated values in a `Const` array and then solves or multiplies with
+  that array, as in `t.b .= 2 .* x; y = t.A \ t.b`, now raises `EnzymeRuntimeActivityError` in
+  Reverse and Forward. The derivative was zero without an error: `\`, `ldiv!`, `mul!` and `dot` have
+  rules of their own, which get the array without a shadow. The same holds for `mul!(t.b, t.A, x)`
+  where `t.b` is read afterwards, and for every function with a custom rule. Pass such data
+  `Duplicated`. A function with a rule that only uses the array as scratch memory of its own keeps
+  working, as does data that is only read or only written. Check for `const_read_by_rule` with
+  `Enzyme.has_dogfood_repair`.
 - More functions that write differentiated values into `Const` data and read them back now raise
   `EnzymeRuntimeActivityError`. Reverse and Forward lost the derivative without an error where
   - the function itself moves such a number to another place of the array, as in
