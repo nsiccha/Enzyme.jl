@@ -491,7 +491,8 @@ end
 function ways_to_object(@nospecialize(val::LLVM.Value), inst::LLVM.Instruction, search::WaySearch)::Vector{GlobalWay}
     ends = WayEnds()
     add_way_ends!(ends, val, 0, inst, search)
-    return unique!(GlobalWay[way for (way, at) in ends.in_objects if at == 0])
+    # `unique!` would be compiled again, and with it all of Enzyme's compiler, when a package adds methods to `iterate`.
+    return unique(GlobalWay[way for (way, at) in ends.in_objects if at == 0])
 end
 
 # The calls of the function that has the parameter `param`, with what they give for it.
