@@ -285,8 +285,7 @@ and the same about a view.
 `moved` has the calls that move numbers within a block of the object, each from where to where, and
 whether the callee reads what it moved: that
 reads what a store left if what it moves is read later (`add_moved_reads!`). `reread_moves` are the moves
-of the function whose numbers it reads, which it leaves to the caller. `moved_on` has the places to which
-the function moves the number of a store after that (`note_moved_on!`).
+of the function whose numbers it reads, which it leaves to the caller.
 
 `handed` are what calls store that get no active operand but the shadow of the object behind
 some memory (the numbers of its copies): they hand on what was stored there before, if they read
@@ -319,7 +318,6 @@ struct StorageUse
     called_reread::Vector{Tuple{LLVM.CallInst, StoragePath}}
     moved::Vector{Tuple{LLVM.CallInst, StoragePath, StoragePath, Bool}}
     reread_moves::Vector{Tuple{StoragePath, StoragePath}}
-    moved_on::Dict{LLVM.Instruction, Vector{StoragePath}}
     placed::Vector{Tuple{StoragePath, LLVM.Instruction, Vector{Int}, Bool}}
 end
 
@@ -332,7 +330,7 @@ StorageUse(direct::Bool = false) = StorageUse(
     Tuple{LLVM.CallInst, Vector{Int}, StoragePath, Vector{StoragePath}}[],
     Dict{LLVM.CallInst, Vector{StoragePath}}(), Tuple{StoragePath, StoragePath}[],
     StoragePath[], Tuple{LLVM.CallInst, StoragePath}[], Tuple{LLVM.CallInst, StoragePath, StoragePath, Bool}[],
-    Tuple{StoragePath, StoragePath}[], Dict{LLVM.Instruction, Vector{StoragePath}}(),
+    Tuple{StoragePath, StoragePath}[],
     Tuple{StoragePath, LLVM.Instruction, Vector{Int}, Bool}[],
 )
 
@@ -1623,7 +1621,7 @@ function storage_use(
     return StorageUse(
         use.stores, use.reads, use.loads, returned, use.outputs, use.returned_held, use.lost, use.misused,
         use.writers, use.unchecked, use.late, use.late_at, use.late_within, use.handed, use.handed_reads, use.fed_back, use.reread,
-        use.called_reread, use.moved, use.reread_moves, use.moved_on,
+        use.called_reread, use.moved, use.reread_moves,
         use.placed,
     )
 end
@@ -1899,7 +1897,6 @@ function add_moved_reads!(
     for (call, from, to, read) in use.moved
         push!(moves, (call, from, call, to, read))
     end
-    note_moved_on!(use, moves, any_order)
     within = Bool[moves_in_reshaped(use, move[2]) for move in moves]
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     reads = all_accesses(use.reads)
@@ -1918,32 +1915,6 @@ function add_moved_reads!(
             deleteat!(moves, i)
             deleteat!(within, i)
             again = true
-        end
-    end
-    return nothing
-end
-
-# Fill `use.moved_on` from `moves`, which `add_moved_reads!` describes.
-function note_moved_on!(
-        use::StorageUse, moves::Vector{Tuple{LLVM.Instruction, StoragePath, LLVM.Instruction, StoragePath, Bool}},
-        any_order::Bool,
-    )::Nothing
-    isempty(moves) && return nothing
-    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
-    for (written, store) in all_accesses(use.stores)
-        written.copy == 0 || continue
-        used = falses(length(moves))
-        todo = Tuple{StoragePath, LLVM.Instruction}[(written, store)]
-        while !isempty(todo)
-            at, writer = pop!(todo)
-            for (i, (reader, from, next, to, _)) in enumerate(moves)
-                (used[i] || !same_place(at, from)) && continue
-                any_order || may_follow(reader, writer, after) || continue
-                used[i] = true
-                push!(todo, (to, next))
-                places = get!(Vector{StoragePath}, use.moved_on, store)
-                to in places || push!(places, to)
-            end
         end
     end
     return nothing
@@ -3187,9 +3158,7 @@ function unchecked_below(
         written.copy == 0 || continue
         haskey(checked, store) ||
             (checked[store] = checks_store(given, store, summaries, Set{Tuple{LLVM.Function, Int}}()))
-        checked[store] && continue
-        written in places || push!(places, written)
-        haskey(use.moved_on, store) && union!(places, use.moved_on[store])
+        checked[store] || written in places || push!(places, written)
     end
     return places
 end
@@ -3229,10 +3198,13 @@ function checks_through(
     return true
 end
 
-# The places `places`, which are read, and those that the function that `use` is about uses out of sight, where it may
-# read at any time.
+# Where a function that `use` is about may leave a number that is read at one of `places`: there, where it moves such a
+# number from, and what it does with the object out of sight, which may read it at any time.
 function lost_places(use::StorageUse, places::Vector{StoragePath})::Vector{StoragePath}
     found = copy(places)
+    for place in places, from in moved_into(use.fed_back, place)
+        from in found || push!(found, from)
+    end
     for (at, _) in use.lost
         at in found || push!(found, at)
     end
@@ -4560,7 +4532,7 @@ only_results(use::StorageUse)::StorageUse = StorageUse(
     Tuple{LLVM.CallInst, Vector{Int}, StoragePath, Vector{StoragePath}}[],
     Dict{LLVM.CallInst, Vector{StoragePath}}(), Tuple{StoragePath, StoragePath}[],
     StoragePath[], Tuple{LLVM.CallInst, StoragePath}[], Tuple{LLVM.CallInst, StoragePath, StoragePath, Bool}[],
-    Tuple{StoragePath, StoragePath}[], Dict{LLVM.Instruction, Vector{StoragePath}}(),
+    Tuple{StoragePath, StoragePath}[],
     Tuple{StoragePath, LLVM.Instruction, Vector{Int}, Bool}[],
 )
 
@@ -4615,11 +4587,8 @@ function late_together!(
         (writer.position == reader.position || !writer.stores) && continue
         for (rel_written, _) in writer.use.stores, (rel_read, _) in reader.use.reads
             written, read_at = extend_path(writer.base, rel_written), extend_path(reader.base, rel_read)
-            (may_overlap(written, read_at) && !kept_in_reshaped(written, read_at)) || continue
-            viewed = in_reshaped(written) && in_view(written)
-            add_late!(use, call, true, viewed, written)
-            # The place in the object, if the pointer lies beside it.
-            isempty(writer.beside) || add_late!(use, call, true, viewed, through_beside(written, writer.beside))
+            may_overlap(written, read_at) && !kept_in_reshaped(written, read_at) &&
+                add_late!(use, call, true, in_reshaped(written) && in_view(written), written)
         end
         isempty(writer.beside) && isempty(reader.beside) && continue
         for (rel_written, store) in all_accesses(writer.use.stores), (rel_read, read) in all_accesses(reader.use.reads)
@@ -6254,16 +6223,8 @@ function add_late_stores!(
         )
         inner === nothing && continue
         push!(late.calls, store)
-        dl = store.parent.parent.parent.datalayout
-        # If the callee gets parts of the object some other way, only what this function may read counts.
-        within = all_stores || !outside || late_through_object(param, use, store, summaries, dl) ? nothing :
-            lost_within(param, store.arguments[position], inner, through_view, lost_places(use, use.late_at[store]), dl)
-        if within === nothing
-            add_late_stores!(late, seen, called.parameters[position], inner, outside, through_view, in_slot, summaries)
-            within = Dict{LLVM.Instruction, Tuple{Bool, Vector{StoragePath}}}()
-        else
-            add_late_stores!(late, seen, called.parameters[position], inner, false, false, in_slot, summaries)
-        end
+        add_late_stores!(late, seen, called.parameters[position], inner, outside, through_view, in_slot, summaries)
+        within = Dict{LLVM.Instruction, Tuple{Bool, Vector{StoragePath}}}()
         for (call, i, lost, at, lost_view) in use.late_within
             (call == store && i == position) || continue
             known_view, places = get(within, lost, (false, StoragePath[]))
@@ -6283,112 +6244,46 @@ function path_from(param::LLVM.Argument, @nospecialize(ptr::LLVM.Value))::Union{
         base, offset = constant_field_pointer(base.operands[1])
         pushfirst!(fields, offset)
     end
-    if isa(base, LLVM.ExtractValueInst)
-        from = pointer_in(param, base, 0, param.parent.parent.datalayout)
-        return from === nothing ? nothing : StoragePath(vcat(from.fields, fields), last_offset, false)
-    end
     return base == param ? StoragePath(fields, last_offset, false) : nothing
 end
 
-# Where the pointer at byte `offset` of `val` points in the object of `param`, or `nothing` if that is not known.
-# `val` is a tuple or an object passed by value, or part of one, and also the pointer itself.
-function pointer_in(
-        param::LLVM.Argument, @nospecialize(val::LLVM.Value), offset::Int, dl::LLVM.DataLayout,
-    )::Union{Nothing, StoragePath}
-    while isa(val, LLVM.ExtractValueInst)
-        whole = val.operands[1]
-        off, _ = read_plan_aggregate_offset(dl, whole.value_type, read_plan_extract_indices(val))
-        offset += off
-        val = whole
-    end
-    val == param && !isa(param.value_type, LLVM.PointerType) && return StoragePath(Int[offset], 0, false)
-    isa(val, LLVM.LoadInst) || return nothing
-    from = path_from(param, val.operands[1])
-    return from === nothing ? nothing : StoragePath(vcat(from.fields, from.offset + offset), 0, false)
-end
-
 # Where `at`, a place relative to the operand `ptr` of a call, is in the object of `param`, or `nothing` if that is not
-# known. `ptr` may be a stack slot that the pointers to parts of the object were stored in. Each place comes with whether
-# `ptr` is the object there: it points into it, or the slot has the pointer where the object has it.
+# known. `ptr` may be a stack slot that the pointers to parts of the object were stored in.
 function places_behind(
         param::LLVM.Argument, @nospecialize(ptr::LLVM.Value), at::StoragePath, dl::LLVM.DataLayout,
-    )::Union{Nothing, Vector{Tuple{StoragePath, Bool}}}
+    )::Union{Nothing, Vector{StoragePath}}
     given = path_from(param, ptr)
-    given === nothing || return Tuple{StoragePath, Bool}[(extend_path(given, at), true)]
+    given === nothing || return StoragePath[extend_path(given, at)]
     slot, off = constant_field_pointer(ptr)
     (is_stack_slot(slot) && off != ANY_OFFSET && !isempty(at.fields)) || return nothing
     stored = stored_values(slot, dl)
     isempty(stored) && return nothing
-    found = Tuple{StoragePath, Bool}[]
-    anywhere = at.fields[1] == ANY_OFFSET
-    in_slot = anywhere ? ANY_OFFSET : at.fields[1] + off
+    found = StoragePath[]
     for (offset, _, val) in stored
         holds_pointer(val.value_type) || continue
-        whole = !isa(val.value_type, LLVM.PointerType)
-        whole && anywhere && return nothing
-        from = whole ? pointer_in(param, val, in_slot - offset, dl) : path_from(param, val)
+        from = isa(val.value_type, LLVM.PointerType) ? path_from(param, val) : nothing
         from === nothing && return nothing
-        here = whole ? 0 <= in_slot - offset < Int(LLVM.abi_size(dl, val.value_type)) : anywhere || in_slot == offset
-        here || continue
-        own = anywhere || !isempty(from.fields) && from.offset == 0 && from.fields[end] == in_slot
-        push!(found, (extend_path(from, StoragePath(at, at.fields[2:end], at.offset, at.deep)), own))
+        (at.fields[1] == ANY_OFFSET || at.fields[1] + off == offset) || continue
+        push!(found, extend_path(from, StoragePath(at, at.fields[2:end], at.offset, at.deep)))
     end
     return found
 end
 
-# Whether what a callee leaves at `at`, relative to the operand `ptr`, is at one of `places` in the object of `param`,
-# or `nothing` if that is not known. With `own`, only through the object itself (`places_behind`).
-function meets_places(
-        param::LLVM.Argument, @nospecialize(ptr::LLVM.Value), at::StoragePath, places::Vector{StoragePath}, own::Bool,
-        dl::LLVM.DataLayout,
-    )::Union{Nothing, Bool}
-    behind = places_behind(param, ptr, at, dl)
-    behind === nothing && return nothing
-    for (here, itself) in behind, place in places
-        (itself || !own) && same_place(here, place) && return true
-    end
-    return false
-end
-
-# Whether `call` stores into the object of `param` itself what is lost, or it is not known how. Then every store of the
-# callee is checked: the object may hold the same array twice, which nothing here shows.
-function late_through_object(
-        param::LLVM.Argument, use::StorageUse, call::LLVM.CallInst, summaries::StorageSummaries, dl::LLVM.DataLayout,
-    )::Bool
-    called = call.called_operand::LLVM.Function
-    for (writer, position, _) in use.writers
-        writer == call && position == UNCHECKED && return true
-        (writer == call && position > 0) || continue
-        inner = callee_storage_use(
-            called, Tuple{Int, StoragePath}[(position, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
-        )
-        inner === nothing && return true
-        for (at, _) in all_accesses(inner.stores)
-            meets_places(param, call.arguments[position], at, use.late_at[call], true, dl) === false || return true
-        end
-    end
-    return false
-end
-
 # The stores of `inner`, what a function does with the operand `ptr` that it gets, which leave a number at one of
-# `places` in the object of `param`, there or where the function moves it later: as `lost` of `add_lost_stores!`, or
-# `nothing` if that is not known.
+# `places` in the object of `param`: as `lost` of `add_lost_stores!`, or `nothing` if that is not known.
 function lost_within(
         param::LLVM.Argument, @nospecialize(ptr::LLVM.Value), inner::StorageUse, viewed::Bool,
         places::Vector{StoragePath}, dl::LLVM.DataLayout,
     )::Union{Nothing, Dict{LLVM.Instruction, Tuple{Bool, Vector{StoragePath}}}}
     within = Dict{LLVM.Instruction, Tuple{Bool, Vector{StoragePath}}}()
     for (at, store) in all_accesses(inner.stores)
-        lost = meets_places(param, ptr, at, places, false, dl)
-        lost === nothing && return nothing
-        for to in get(Vector{StoragePath}, inner.moved_on, store)
-            lost === true && break
-            lost = meets_places(param, ptr, to, places, false, dl)
-            lost === nothing && return nothing
+        behind = places_behind(param, ptr, at, dl)
+        behind === nothing && return nothing
+        for here in behind, place in places
+            same_place(here, place) || continue
+            _, found = get!(within, store, (viewed, StoragePath[]))
+            at in found || push!(found, at)
         end
-        lost === true || continue
-        _, found = get!(within, store, (viewed, StoragePath[]))
-        at in found || push!(found, at)
     end
     return within
 end
