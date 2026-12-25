@@ -4187,6 +4187,7 @@ function body_call_use!(
     for (i, _) in direct
         lose_beside!(use, call, pointers_beside_object(call.arguments[i], paths, fn.parent.datalayout))
     end
+    summaries.copies_only && active && late_with_held!(use, call, direct, inner)
     return apply_callee_use!(
         use, slots, paths, todo, call, fn, summary, active, inner, object_path(), false, summaries, passed, gutils, handed, positions,
         Tuple{Int, StoragePath}[],
@@ -4289,6 +4290,20 @@ function late_beside!(use::StorageUse, call::LLVM.CallInst, inner::CalleeUse, su
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     for (rel_written, store) in all_accesses(inner.use.stores), (rel_read, read) in all_accesses(inner.use.reads)
         late_through_beside!(use, call, inner, rel_written, store, inner, rel_read, read, summaries, after)
+    end
+    return nothing
+end
+
+# Hand on the stores that `inner` has as late, the summary of the callee of `call` with memory that holds
+# pointers into the object: what that does through one of its parameters `direct` alone does not show that a
+# read through such a pointer may see them.
+function late_with_held!(
+        use::StorageUse, call::LLVM.CallInst, direct::Vector{Tuple{Int, StoragePath}}, inner::StorageUse,
+    )::Nothing
+    for (store, (_, viewed)) in inner.late, (i, _) in direct
+        # Not known relative to that parameter.
+        entry = (call, i, store, below(object_path()), viewed)
+        entry in use.late_within || push!(use.late_within, entry)
     end
     return nothing
 end
