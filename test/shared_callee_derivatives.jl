@@ -463,12 +463,12 @@ end
     @test plain == expected
 end
 
-# The first derivative that needs one of a callee raises: the function writes an active number into a
-# constant array and reads it back. No caller in its module then hands the tape of the callee's
-# augmented forward pass to the callee's reverse pass. What that reads from the tape counted as
+# The first derivative that needs one of a callee raises before it calls it: the callee writes active
+# numbers into a constant array, which the caller reads. So no caller in its module hands the tape of the
+# callee's augmented forward pass to the callee's reverse pass. What that reads from the tape counted as
 # unread, so the forward pass kept `nothing` instead of the index list of the view, and the next
-# caller, which got the same shared derivative, read the size of the list from there (repair
-# `shared_callee_before_error`).
+# caller, which got the same shared derivative, read the size of the list from there and crashed
+# (repair `shared_callee_before_error`).
 @noinline function sc_fill_view!(v, x, ::Val)
     for i in eachindex(v)
         v[i] = 2 * x[i]
@@ -478,16 +478,17 @@ end
 @noinline sc_fill_listed!(a, x, tag::Val) = (sc_fill_view!(view(vec(a), [1, 2]), x, tag); nothing)
 # Two levels of such callees.
 @noinline sc_fill_twice!(a, x, tag::Val) = (sc_fill_listed!(a, x, tag); sc_fill_listed!(a, x, tag); nothing)
-@noinline sc_read(b) = b[1]
-sc_raises(fill!, a, b, x, tag) = (fill!(a, x, tag); b[1] = x[1]; sc_read(b) * x[2])
-# As the caller after it writes the same data, it asks for the same derivative of the callee.
-sc_goes_on(fill!, a, b, x, tag) = (fill!(a, x, tag); b[1] = x[1]; x[1] * x[2])
+# The list belongs to a view of the active array.
+@noinline sc_fill_from!(a, x, tag::Val) = (sc_fill_view!(a, view(x, [1, 2, 3, 1]), tag); nothing)
+@noinline sc_read(a) = a[1]
+sc_raises(fill!, a, x, tag) = (fill!(a, x, tag); sc_read(a) * x[2])
+sc_goes_on(fill!, a, x, tag) = (fill!(a, x, tag); x[1] * x[2])
 # The error is in a helper with a forward and a reverse pass of its own. Its forward pass never
 # returns, while the reverse pass of the caller still calls that of the helper.
-@noinline sc_raises_there(fill!, a, b, x, tag) = (fill!(a, x, tag); b[1] = x[1]; sc_read(b) * x[2])
-@noinline sc_goes_on_there(fill!, a, b, x, tag) = (fill!(a, x, tag); b[1] = x[1]; x[1] * x[2])
-sc_raises_inside(fill!, a, b, x, tag) = (s = sc_raises_there(fill!, a, b, x, tag); x[1] = s; s * x[2])
-sc_goes_on_inside(fill!, a, b, x, tag) = (s = sc_goes_on_there(fill!, a, b, x, tag); x[1] = s; s * x[2])
+@noinline sc_raises_there(fill!, a, x, tag) = (fill!(a, x, tag); sc_read(a) * x[2])
+@noinline sc_goes_on_there(fill!, a, x, tag) = (fill!(a, x, tag); x[1] * x[2])
+sc_raises_inside(fill!, a, x, tag) = (s = sc_raises_there(fill!, a, x, tag); x[1] = s; s * x[2])
+sc_goes_on_inside(fill!, a, x, tag) = (s = sc_goes_on_there(fill!, a, x, tag); x[1] = s; s * x[2])
 
 sc_combined(f, args...) = autodiff(Reverse, f, Active, args...)
 # Forward and reverse pass are functions of their own.
@@ -497,7 +498,7 @@ function sc_split(f, args...)
     return reverse(Const(f), args..., 1.0, tape)
 end
 
-@testset "a caller that raises, $name: $fill!" for fill! in (sc_fill_listed!, sc_fill_twice!),
+@testset "a caller that raises, $name: $fill!" for fill! in (sc_fill_listed!, sc_fill_twice!, sc_fill_from!),
         (name, raises, goes_on, gradient, expected) in (
             (:combined, sc_raises, sc_goes_on, sc_combined, [2.0, 1.5, 0.0]),
             (:inside, sc_raises_inside, sc_goes_on_inside, sc_combined, [4.0, 6.0, 0.0]),
@@ -507,13 +508,15 @@ end
     a = ones(2, 2)
     x = [1.5, 2.0, 3.0]
     dx = zero(x)
+    filled = copy(a)
+    fill!(filled, x, tag)
     @test_throws SC.EnzymeRuntimeActivityError gradient(
-        raises, Const(fill!), Const(a), Const(ones(2)), Duplicated(copy(x), copy(dx)), Const(tag),
+        raises, Const(fill!), Const(copy(a)), Duplicated(copy(x), copy(dx)), Const(tag),
     )
     before = shared_stats()
-    gradient(goes_on, Const(fill!), Const(a), Const(ones(2)), Duplicated(x, dx), Const(tag))
+    gradient(goes_on, Const(fill!), Const(a), Duplicated(x, dx), Const(tag))
     @test dx == expected
-    @test a == [3.0 1.0; 4.0 1.0]
+    @test a == filled
     # It calls the derivative of `fill!` that the caller which raised compiled. A thunk of
     # `autodiff_thunk` shares none.
     SHARED && name !== :split && @test shared_stats().reused > before.reused
