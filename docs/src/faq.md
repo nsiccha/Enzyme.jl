@@ -430,7 +430,14 @@ end
 Enzyme.autodiff(Reverse, Const(g), Active, Const(BUFFER[]), Duplicated(x, zero(x)))  # raises
 ```
 
-What the function stores in a global has no derivative at all, so this check only helps where a `Const` argument is that array. If the function reads the buffer back through the global itself, the derivative is zero without an error. Pass the buffer as a `Duplicated` argument and use it through that argument. The check does not see an array that the function picks out of another array, such as `BUFFERS[i]`, or one that a global only refers to after the call has started.
+What the function stores in a global has no derivative at all, so it raises as well if it reads the buffer back through the global:
+
+```julia
+h(x) = (BUFFER[] .= 2 .* x; sum(abs2, BUFFER[]))
+Enzyme.autodiff(Reverse, Const(h), Active, Duplicated(x, zero(x)))  # raises
+```
+
+Pass the buffer as a `Duplicated` argument and use it through that argument, or allocate it in the function. A function that only reads the global array, or reads it before it stores something with a derivative there, does not raise. Neither does one that only adds to the array, such as a log. The check does not see an array that the function picks out of another array, such as `BUFFERS[i]`, or one that a global only refers to after the call has started.
 
 ## Reused zero shadows of constant data
 
