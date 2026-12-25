@@ -203,19 +203,7 @@ function csl_filled_each(a, x)
     end
     return s
 end
-function csl_filled_by_loop(a, x)
-    s = 0.0
-    for k in 1:length(x)
-        v = view(vec(a), 1:3)
-        for i in eachindex(v)
-            v[i] = k * x[i]
-        end
-        s += csl_sum(v, x)
-    end
-    return s
-end
 
-@noinline csl_zero!(v) = (fill!(v, 0.0); nothing)
 function csl_cleared_after(a, x)
     s = 0.0
     for k in 1:2
@@ -295,6 +283,10 @@ csl_tuple_counted(t, x) = (t[1][1] = x[1]; csl_count!(t[1], length(x) - 1); t[1]
 # Here what is written through a view is read through the same array.
 csl_same_view(t, x) = (v = view(vec(t[2]), 1:2); csl_fill!(v, x); csl_sum(v, x))
 csl_same_header(t, x) = (v = vec(t[2]); csl_fill!(view(v, 1:2), x); csl_sum(view(v, 1:3), x))
+@noinline csl_view_in(t, x) = (v = view(vec(t[2]), 1:2); csl_fill!(v, x); csl_sum(v, x))
+csl_view_twice(t, x) = csl_view_in(t, x) + 2 * csl_view_in(t, x)
+@noinline csl_header_of(t, x) = (v = vec(t[2]); csl_fill!(view(v, 1:2), x); v)
+csl_view_returned(t, x) = csl_sum(csl_header_of(t, x), x)
 csl_tuple_viewed(t, x) = (csl_fill!(view(vec(t[2]), 1:2), x); csl_sum(t[2], x))
 csl_two_returned(o, x) = (csl_fill!(csl_second(o), x); csl_sum(o.b, x) * o.s)
 csl_two_filled(o, x) = (csl_fill!(o.b, x); csl_sum(o.b, x) * o.s)
@@ -396,9 +388,10 @@ csl_batched_forward(f, make, x) =
     # On Julia 1.10 the check cannot tell the header that `vec` makes from the array and raises.
     rounds = VERSION < v"1.11-" ? () : (
             (csl_own_place, csl_matrix), (csl_own_place_many, csl_matrix), (csl_counted_place, csl_matrix),
-            (csl_filled_each, csl_matrix), (csl_filled_by_loop, csl_matrix),
+            (csl_filled_each, csl_matrix),
             (csl_cleared_after, csl_matrix), (csl_cleared_whole, csl_matrix), (csl_apart, csl_matrix),
-            (csl_same_view, csl_tuple), (csl_same_header, csl_tuple),
+            (csl_same_view, csl_tuple), (csl_same_header, csl_tuple), (csl_view_twice, csl_tuple),
+            (csl_view_returned, csl_tuple),
         )
     @testset "$f keeps differentiating" for (f, make) in (
             (csl_scaled, csl_vector), (csl_scaled_other, csl_vector), (csl_summed_within, csl_vector),

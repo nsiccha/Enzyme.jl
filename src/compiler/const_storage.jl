@@ -1450,6 +1450,12 @@ function storage_use(
                 push!(use.placed, (into, store, from, false))
                 continue
             end
+        elseif gutils === nothing && summaries.origins === nothing
+            # Only what the function gets may be active, not an array it makes.
+            isa(memory_root(put, paths)[1], LLVM.Argument) || continue
+            # Nor does it count to put that into an object the function makes, such as a view: the
+            # derivative of this function checks that, with activity.
+            in_made_memory(store.operands[2]) && continue
         elseif gutils === nothing
             leads_to_active(put, paths, summaries, summaries.origins::ActiveOrigins) || continue
         end
