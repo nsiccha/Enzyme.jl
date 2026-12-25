@@ -124,3 +124,59 @@ function fold_type_tests!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Not
     end
     return changed
 end
+
+# The concrete type that a tag is compared with, if it comes from a global of the module.
+function tested_with(@nospecialize(v::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::Union{Nothing, DataType}
+    while v isa LLVM.ConstantExpr && v.opcode in (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.PtrToInt)
+        v = v.operands[1]
+    end
+    found = v isa LLVM.GlobalVariable ? named_global(v, inserted_values(enzyme_ctx)) :
+        v isa LLVM.LoadInst && v.operands[1] isa LLVM.GlobalVariable ? julia_value_of_slot(v.operands[1], enzyme_ctx) : nothing
+    found === nothing && return nothing
+    T = something(found)
+    return T isa DataType && isconcretetype(T) ? T : nothing
+end
+
+# The type that `object` has where `inst` runs, as a test of its type (`julia.typeof`) before it has succeeded.
+# LLVM may merge objects of which the code has only an abstract type, such as those of an abstract field, and
+# the test is then all that tells the type.
+function tested_type(@nospecialize(object::LLVM.Value), inst::LLVM.Instruction, enzyme_ctx::Union{EnzymeContext, Nothing})::Union{Nothing, DataType}
+    todo = LLVM.Value[]
+    for u in object.uses
+        call = u.user
+        call isa LLVM.CallInst && call.called_operand isa LLVM.Function && call.called_operand.name == "julia.typeof" && push!(todo, call)
+    end
+    while !isempty(todo)
+        tag = pop!(todo)
+        for u in tag.uses
+            user = u.user
+            if user isa LLVM.ICmpInst
+                pred = LLVM.API.LLVMGetICmpPredicate(user)
+                pred in (LLVM.IntPredicate.EQ, LLVM.IntPredicate.NE) || continue
+                lhs, rhs = user.operands
+                T = tested_with(lhs == tag ? rhs : lhs, enzyme_ctx)
+                T === nothing || !runs_after_test(user, pred == LLVM.IntPredicate.EQ, inst) || return T
+            elseif type_test_operand(user) == type_test_operand(tag)
+                push!(todo, user)
+            end
+        end
+    end
+    return nothing
+end
+
+# Whether `inst` only runs after a branch in which the condition `test` was `answer`.
+function runs_after_test(test::LLVM.ICmpInst, answer::Bool, inst::LLVM.Instruction)::Bool
+    for u in test.uses
+        branch = u.user
+        branch isa LLVM.BrInst && LLVM.isconditional(branch) || continue
+        taken, other = answer ? branch.successors : reverse(collect(branch.successors))
+        # Otherwise one can also reach that block without the test.
+        taken != other && count(Returns(true), Iterators.take(taken.predecessors, 2)) == 1 || continue
+        taken == inst.parent && return true
+        after = @dispose tree = LLVM.DomTree(inst.parent.parent) begin
+            LLVM.dominates(tree, taken, inst.parent)
+        end
+        after && return true
+    end
+    return false
+end

@@ -1079,6 +1079,12 @@ function abs_typeof(
                 offset += inner
             end
         end
+        if !legal && larg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+            tested = tested_type(larg, arg, enzyme_ctx)
+            if tested !== nothing
+                legal, typ, byref = true, tested, ismutabletype(tested) ? GPUCompiler.MUT_REF : GPUCompiler.BITS_REF
+            end
+        end
 
         dl = arg.parent.parent.parent.datalayout
 

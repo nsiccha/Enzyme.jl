@@ -25,6 +25,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Enzyme.has_dogfood_repair`. Still lost without an error: a number that a round of a loop leaves
   for a later one, if each round goes to other places of the array or if the loop writes or reads
   it at an index instead of through a function.
+- A function that only reads the arrays of a `Const` tuple or object, and writes its results into
+  `Duplicated` buffers that sit beside it in one tuple of arguments, no longer raises
+  `EnzymeRuntimeActivityError` ("Constant data is used as temporary storage"). A method with varargs
+  has its arguments in such a tuple, and Enzyme took all of it for the constant record. Programs
+  that use an array of the record as temporary storage raise as before. Check for
+  `constant_record_neighbours` with `Enzyme.has_dogfood_repair`.
+- Julia 1.12: a function that picks one of two containers and reads an array's size from one of
+  their abstract fields, such as `W = c.a::Vector{Float64}; W[length(W)]` with `a::AbstractVector`,
+  no longer fails with `EnzymeNoDerivativeError` in Reverse and Forward. LLVM merges the two arrays
+  into one value without a Julia type; Enzyme now takes the type from the check (`::T` or `isa`)
+  that comes before the load.
+  Check for `tested_object_types` with `Enzyme.has_dogfood_repair`.
 - A function that writes differentiated values into a `Const` array through a view of `vec` or
   `reshape`, such as `view(vec(a), 1:2)`, and reads them back now raises
   `EnzymeRuntimeActivityError`, as it does for a write through `vec(a)` or `view(a, :, 1)`.

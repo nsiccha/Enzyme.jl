@@ -522,3 +522,107 @@ cgs_rule_dynamic(c, x) = (cgs_fill!(cgs_buffer(c), x); Base.inferencebarrier(cgs
         @test_throws AggregateStorageError mode(f, AggregateCache(ones(2), ones(2)))
     end
 end
+
+# A method with varargs has its arguments in one tuple. LLVM puts the fields of a Const record
+# there one by one, at the offsets they have in the record, and the buffers follow them. They are
+# not part of the record: writing into them loses no derivative.
+@noinline cgs_weigh(w, v) = sum(w[1] .* v[1]) + sum(w[2] .* v[2])
+@inline cgs_scaled!(a, v, s) = (
+    for i in eachindex(a, v)
+        a[i] = v[i] * s
+    end; a
+)
+function cgs_beside(x, rest::Vararg{Any, 3})
+    data, buffers, weights = rest
+    a = cgs_scaled!(buffers[1][], data.a, x[1])
+    b = cgs_scaled!(buffers[2][], data.b, x[2])
+    return cgs_weigh(weights, (a, b))
+end
+# The second array of the record is the buffer.
+function cgs_beside_lost(x, rest::Vararg{Any, 3})
+    data, buffers, weights = rest
+    a = cgs_scaled!(buffers[1][], data.a, x[1])
+    b = cgs_scaled!(data.b, data.b, x[2])
+    return cgs_weigh(weights, (a, b))
+end
+# The array of the record is taken from a tuple with a buffer at a position that is only known when
+# the function runs. It is the buffer, and read directly.
+@noinline cgs_taken(q, i) = q[i]
+@noinline cgs_scale_into!(a, v, s) = (cgs_scaled!(a, v, s); nothing)
+function cgs_beside_taken(x, rest::Vararg{Any, 3})
+    data, buffers, weights = rest
+    a = cgs_taken((data.a, buffers[1][]), length(x) - 1)
+    cgs_scale_into!(a, weights[1], x[1])
+    return sum(abs2, data.a)
+end
+# Everything in the tuple is constant, and an array of the record is the buffer.
+function cgs_beside_constants(x, rest::Vararg{Any, 2})
+    data, weights = rest
+    a = data.a
+    x1 = x[1]
+    b = cgs_scaled!(data.b, data.b, x[2])
+    return x1 * cgs_weigh(weights, (a, b))
+end
+# A helper that is not inlined gets the record in the tuple by reference.
+@noinline cgs_fill_second!(d, s) = (fill!(d[2], 2 * s); nothing)
+function cgs_beside_helper(x, rest::Vararg{Any, 2})
+    data, weights = rest
+    cgs_fill_second!(data, x[2])
+    return x[1] * cgs_weigh(weights, data)
+end
+# The buffer is an array of the record at a position that is only known when the function runs,
+# without other data beside the record, and with it.
+@noinline cgs_fill_first!(p, s) = (p[1][1] = 2 * s; nothing)
+@noinline cgs_firsts(p) = p[1][1] + p[2][1]
+cgs_chosen_pair(x, d, k) = (cgs_fill_first!(d[k[]], x[1]); cgs_firsts(d[k[]]) * x[2])
+@noinline cgs_set_chosen!(d, k, s) = (a = d[k]; a[1] = 2 * s; nothing)
+@noinline cgs_get_chosen(d, k) = (d[k])[1]
+function cgs_beside_chosen(x, rest::Vararg{Any, 2})
+    data, k = rest
+    cgs_set_chosen!(data[1], k[], x[1])
+    return cgs_get_chosen(data[1], k[]) * x[2]
+end
+cgs_ones() = (ones(2), ones(2))
+cgs_lost_programs() = (
+    (cgs_beside_constants, (; a = [1.0, 2.0], b = [3.0, 4.0]), cgs_ones()),
+    (cgs_beside_helper, ([1.0, 2.0], [3.0, 4.0]), cgs_ones()),
+    (cgs_chosen_pair, (([1.0, 2.0], [3.0, 4.0]), ([5.0, 6.0], [7.0, 8.0])), Ref(2)),
+    (cgs_beside_chosen, (([1.0, 2.0], [3.0, 4.0]), [1.0]), Ref(2)),
+)
+cgs_constants_reverse(f, args...) =
+    autodiff(Reverse, f, Active, Duplicated(copy(CGS_X), zero(CGS_X)), map(Const, args)...)
+cgs_constants_forward(f, args...) =
+    autodiff(Forward, f, Duplicated(copy(CGS_X), cgs_direction(1)), map(Const, args)...)
+struct AggregateBeside
+    a::Vector{Float64}
+    flag::Bool
+    b::Vector{Float64}
+end
+cgs_two_buffers() = (Ref(zeros(3)), Ref(zeros(2)))
+cgs_beside_arguments(data) =
+    (Const(data), Duplicated(cgs_two_buffers(), cgs_two_buffers()), Const((ones(3), ones(2))))
+cgs_beside_reverse(f, data) = (
+    dx = zero(CGS_X);
+    autodiff(Reverse, f, Active, Duplicated(copy(CGS_X), dx), cgs_beside_arguments(data)...);
+    dx
+)
+cgs_beside_forward(f, data) = [
+    only(autodiff(Forward, f, Duplicated(copy(CGS_X), cgs_direction(i)), cgs_beside_arguments(data)...)) for i in 1:2
+]
+
+@testset "Buffers beside a Const record in one tuple: $mode" for mode in (cgs_beside_reverse, cgs_beside_forward)
+    for record in (
+            (a, b) -> (; a, b), (a, b) -> (; a, b, n = 2), (a, b) -> (; a, h = 0.5, b),
+            (a, b) -> AggregateBeside(a, true, b),
+        )
+        @test mode(cgs_beside, record([0.0, 1.0, 2.0], [0.5, -1.0])) ≈ [3.0, -0.5]
+        @test_throws AggregateStorageError mode(cgs_beside_lost, record([0.0, 1.0, 2.0], [0.5, -1.0]))
+        @test_throws AggregateStorageError mode(cgs_beside_taken, record([0.0, 1.0, 2.0], [0.5, -1.0]))
+    end
+end
+
+@testset "The buffer is an array of a Const record: $mode, $f" for mode in (cgs_constants_reverse, cgs_constants_forward),
+        (f, args...) in cgs_lost_programs()
+
+    @test_throws AggregateStorageError mode(f, args...)
+end

@@ -1,0 +1,2 @@
+summary = "Where LLVM merges objects that the code only has as an abstract type, Enzyme takes their type from the check before a load, so that reading an array's size there no longer fails on Julia 1.12"
+tests = ["test/tested_object_types.jl"]
