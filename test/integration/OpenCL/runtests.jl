@@ -110,7 +110,8 @@ end
 @testset "errors reach the user" begin
     msg = message(no_derivative)
     @test occursin("EnzymeNoDerivativeError", msg)
-    @test occursin("No reverse pass found for _Z5tanpid", msg)
+    # Which pass Enzyme names depends on whether it splits the reverse pass, so on the optimization level.
+    @test occursin(r"No (reverse|augmented forward) pass found for _Z5tanpid", msg)
     # An error of the function itself stays what it is.
     msg = message(out_of_bounds)
     @test occursin("BoundsError", msg)
