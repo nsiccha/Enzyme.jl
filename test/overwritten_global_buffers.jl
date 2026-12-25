@@ -169,7 +169,28 @@ function ogb_chosen_array(x)
     return ogb_squares(OGB_FIRST[] ? OGB_ARRAY : OGB_OTHER)
 end
 ogb_inline(x) = (ogb_fill_given!(OGB_INLINE[].inner.cache.work, x); ogb_squares(OGB_INLINE[].inner.cache.work))
+# Arrays that `unsafe_wrap` puts around the buffer. Each has derivative storage of its own.
+@inline ogb_wrap(y) = unsafe_wrap(Array, pointer(y), length(y))
+ogb_two_wrappers(x) = (ogb_fill!(ogb_wrap(OGB_ARRAY), x); ogb_squares(ogb_wrap(OGB_ARRAY)))
+ogb_wrapper_stored(x) = (ogb_fill!(ogb_wrap(OGB_ARRAY), x); ogb_squares(OGB_ARRAY))
+ogb_wrapper_read(x) = (ogb_fill!(OGB_REF[], x); ogb_squares(ogb_wrap(OGB_REF[])))
+ogb_wrapper_shifted(x) = (unsafe_wrap(Array, pointer(OGB_ARRAY, 2), 2)[1] = x[1]; OGB_ARRAY[2] * x[2])
+@noinline ogb_read_both(w) = ogb_squares(w) + ogb_squares(OGB_ARRAY)
+ogb_wrapper_and_global(x) = (w = ogb_wrap(OGB_ARRAY); ogb_fill!(w, x); ogb_read_both(w))
+function ogb_wrapper_or_global(x)
+    w = OGB_FIRST[] ? ogb_wrap(OGB_ARRAY) : OGB_ARRAY
+    ogb_fill!(w, x)
+    return ogb_squares(OGB_ARRAY)
+end
+# These lose nothing.
+@noinline ogb_read_given(w) = ogb_squares(w)
+ogb_one_wrapper(x) = (w = ogb_wrap(OGB_ARRAY); ogb_fill!(w, x); ogb_squares(w))
+ogb_wrapper_given(x) = (w = ogb_wrap(OGB_ARRAY); ogb_fill_given!(w, x); ogb_read_given(w))
+ogb_wrapper_only_read(x) = dot(ogb_wrap(OGB_TABLE), x)
+ogb_wrapper_only_stored(x) = (ogb_fill!(ogb_wrap(OGB_ARRAY), x); sum(abs2, x))
+
 const OGB_LOST = (
+    ogb_two_wrappers, ogb_wrapper_stored, ogb_wrapper_read, ogb_wrapper_shifted, ogb_wrapper_and_global, ogb_wrapper_or_global,
     ogb_chosen_field, ogb_chosen_type, ogb_one_type, ogb_joined_choice, ogb_given_object, ogb_given_objects,
     ogb_given_nested, ogb_in_struct, ogb_in_closure, ogb_chosen, ogb_chosen_call, ogb_each_of_two, ogb_joined,
     ogb_in_ref, ogb_in_refs, ogb_returned_ref, ogb_in_holder, ogb_returned_holder, ogb_returned_one, ogb_returned_model, ogb_returned_large,
@@ -307,6 +328,8 @@ end
 # Another field of the struct that a function returns.
 ogb_other_returned(x) = (ogb_store!(ogb_new_large().last, x); ogb_read(ogb_new_large().cache) + sum(x))
 const OGB_KEPT = (
+    (ogb_one_wrapper, x -> 8 .* x), (ogb_wrapper_given, x -> 8 .* x), (ogb_wrapper_only_read, x -> OGB_TABLE),
+    (ogb_wrapper_only_stored, x -> 2 .* x),
     (ogb_other_returned, x -> ones(3)), (ogb_two_objects, x -> ones(3)), (ogb_own_object, x -> 8 .* x), (ogb_chosen_read, x -> [2.0, 3.0, 4.0]),
     (ogb_table, x -> OGB_TABLE), (ogb_read_first, x -> [1.0, 0.0, 0.0]), (ogb_only_stored, x -> 2 .* x),
     (ogb_constants, x -> [1.0, 2.0, 3.0]), (ogb_total, x -> 2 .* x), (ogb_compared, x -> [3.0, 0.0, 0.0]), (ogb_log, x -> 2 .* x),

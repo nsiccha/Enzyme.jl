@@ -1610,6 +1610,8 @@ function call_accesses(call::LLVM.CallInst, name::NamedArray, writes::Bool, walk
     # What is read from the element counts where that is read.
     public_runtime_name(nm) in ELEMENT_CALLS && return NOT_ACCESSED
     is_table_lookup(nm) && haskey(name.paths, call) && return NOT_ACCESSED
+    # What is read or written through the new array counts where that happens.
+    public_runtime_name(nm) in ARRAY_WRAPS && haskey(name.paths, call) && return NOT_ACCESSED
     # Such a call only moves elements of the array, as when a function adds to a log.
     walk.from_globals && public_runtime_name(nm) in ARRAY_RESIZES && return NOT_ACCESSED
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
@@ -1649,6 +1651,50 @@ function call_accesses(call::LLVM.CallInst, name::NamedArray, writes::Bool, walk
 end
 
 is_later(access::ArrayAccess)::Bool = access.later
+
+# The number of the array through which `path` leads if a call in `fn`, which runs once, put that array around the
+# memory (`wrapping_array`); 0 otherwise.
+function wrapper_number(path::StoragePath, fn::LLVM.Function, summaries::StorageSummaries)::Int
+    # A pointer to the object or a wrapper, or to one of several wrappers, has `ANY_COPY`.
+    (path.copy > 0 && path.own >= 0) || return 0
+    for ((maker, _), number) in summaries.copies
+        number == path.copy && isa(maker, LLVM.CallInst) && maker.parent.parent == fn &&
+            public_runtime_name(called_function_name(maker)) in ARRAY_WRAPS && return number
+    end
+    return 0
+end
+
+# The same for all elements that `access` in `fn` reads or writes through `name`.
+function wrapper_number(access::ArrayAccess, name::NamedArray, fn::LLVM.Function, summaries::StorageSummaries)::Int
+    access.later && return 0
+    access.ptr === nothing || return wrapper_number(name.paths[access.ptr], fn, summaries)
+    call = access.inst
+    isa(call, LLVM.CallInst) || return 0
+    called = call.called_operand
+    # The callee may have the array from a global, too.
+    (isa(called, LLVM.Function) && reaches_nothing(called, ArrayRoots(name.globals, name.behind))) || return 0
+    number = 0
+    for op in call.arguments
+        reaches_array(name, op) || continue
+        # Memory that holds the wrapper may hold the array itself, too.
+        path = get(name.paths, op, nothing)
+        path === nothing && return 0
+        one = wrapper_number(path, fn, summaries)
+        (one == 0 || (number != 0 && number != one)) && return 0
+        number = one
+    end
+    return number
+end
+
+# Whether what `write` stores and `read` reads goes through one array that the function put around the memory. That
+# has derivative storage of its own, so nothing is lost.
+function in_one_wrapper(
+        read::ArrayAccess, reader::NamedArray, write::ArrayAccess, writer::NamedArray, fn::LLVM.Function,
+        summaries::StorageSummaries,
+    )::Bool
+    number = wrapper_number(write, writer, fn, summaries)
+    return number != 0 && number == wrapper_number(read, reader, fn, summaries)
+end
 is_as_late(when::UInt8, entry::Pair)::Bool = last(entry) >= when
 
 # Whether `op` is a pointer to the array or its elements, or to memory that holds one.
@@ -1721,6 +1767,7 @@ function address_uses!(found::Vector{ArrayAccess}, val::LLVM.Instruction, name::
             # The index of an element, computed from its address.
             public_runtime_name(called.name) in ELEMENT_CALLS && continue
             # An array that wraps the memory.
+            is_wrapped_by(user, val) && haskey(name.paths, user) && continue
             holds_pointer(user.value_type) && return false
             push!(found, ArrayAccess(user))
         elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
@@ -1904,6 +1951,7 @@ function late_reads(
         kind = LATE_READ
         empty!(scope.blocks)
         push!(scope.blocks, r.inst.parent, w.inst.parent)
+        in_one_wrapper(r, in_reader, w, in_writer, fn, walk.summaries) && continue
         if r.later || w.later || walk.catches
         elseif r.inst == w.inst
             call = r.inst::LLVM.CallInst
