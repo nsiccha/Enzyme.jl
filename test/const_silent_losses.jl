@@ -81,6 +81,30 @@ csl_put_unread(c, x) = (csl_put!(c, x); csl_sum(c.b, x))
 csl_put_constant(c, x) = (csl_put_zeros!(c, x); csl_sum(c.a, x))
 csl_put_length(c, x) = (csl_put!(c, x); length(c.a) * x[1])
 
+# A helper that gets something active puts a constant array into the object.
+mutable struct CslCounted
+    a::Vector{Float64}
+    b::Vector{Float64}
+    n::Int
+end
+@noinline csl_load!(c, w, x) = (c.a = copy(w); c.n = length(x); nothing)
+@noinline csl_load_same!(c, w, x) = (c.a = w; c.n = length(x); nothing)
+@noinline csl_load_doubled!(c, w, x) = (c.a = 2 .* w; c.n = length(x); nothing)
+@noinline csl_refresh!(c, x) = (c.a = 2 .* c.b; c.n = length(x); nothing)
+csl_loaded(c, w, x) = (csl_load!(c, w, x); csl_sum(c.a, x))
+csl_loaded_same(c, w, x) = (csl_load_same!(c, w, x); csl_sum(c.a, x))
+csl_loaded_doubled(c, w, x) = (csl_load_doubled!(c, w, x); csl_sum(c.a, x))
+csl_loaded_active(c, w, x) = (csl_load_doubled!(c, x, w); csl_sum(c.a, x))
+csl_refreshed(c, x) = (csl_refresh!(c, x); csl_sum(c.a, x))
+
+# The sign of a number is stored as a `Bool`.
+@noinline csl_mask!(m, x) = (
+    for i in eachindex(m)
+        m[i] = signbit(x[i] - 0.5)
+    end; nothing
+)
+csl_masked(m, x) = (csl_mask!(m, x); sum(abs2, x) * count(copy(m)))
+
 # `flipsign` changes the bits of a number, so LLVM loads and stores it as an integer.
 @noinline csl_flip!(W, x) = (view(W, :, 1) .= flipsign.(x, -1.0); nothing)
 @noinline csl_flip_into!(y, W) = (y .= flipsign.(view(W, :, 1), -1.0); nothing)
@@ -188,6 +212,38 @@ function csl_filled_by_loop(a, x)
     return s
 end
 
+@noinline csl_zero!(v) = (fill!(v, 0.0); nothing)
+function csl_cleared_after(a, x)
+    s = 0.0
+    for k in 1:2
+        v = view(vec(a), 1:2)
+        s += csl_sum(v, x)
+        csl_fill!(v, x)
+        s += csl_sum(v, x)
+        csl_zero!(v)
+    end
+    return s
+end
+function csl_cleared_whole(a, x)
+    s = 0.0
+    for k in 1:2
+        v = view(vec(a), 1:2)
+        fill!(a, 0.0)
+        s += csl_sum(v, x)
+        csl_fill!(v, x)
+    end
+    return s
+end
+function csl_apart(a, x)
+    s = 0.0
+    for k in 1:3
+        v = vec(a)
+        s += csl_sum(view(v, 2:3), x)
+        csl_fill!(view(v, 1:1), x)
+    end
+    return s
+end
+
 # A helper that makes an array of constants, and moves them within it or to new memory.
 @noinline csl_pushed(x) = (c = Float64[]; push!(c, 0.5); push!(c, 0.25); (c, length(x)))
 @noinline csl_pushed_first(x) = (c = [0.5, 0.25]; pushfirst!(c, 2.0); (c, length(x)))
@@ -198,6 +254,8 @@ end
 # This helper puts an active number there.
 @noinline csl_pushed_active(x) = (c = Float64[]; push!(c, 0.5); push!(c, 2 * x[1]); (c, length(x)))
 @noinline csl_pushed_first_active(x) = (c = [0.5, 2 * x[1]]; pushfirst!(c, 2.0); (c, length(x)))
+@noinline csl_chosen(x, own) = (c = fill(0.5, length(x)); copyto!(c, own ? c : x); (c, length(x)))
+csl_chosen_active(x) = csl_chosen(x, length(x) > 5)
 function csl_through(make, W, x)
     c = make(x)[1]
     for i in eachindex(c)
@@ -211,6 +269,7 @@ csl_from_inserted(W, x) = csl_through(csl_inserted, W, x)
 csl_from_popped_first(W, x) = csl_through(csl_popped_first, W, x)
 csl_from_deleted(W, x) = csl_through(csl_deleted, W, x)
 csl_from_copied_list(W, x) = csl_through(csl_copied_list, W, x)
+csl_from_chosen_active(W, x) = csl_through(csl_chosen_active, W, x)
 csl_from_pushed_active(W, x) = csl_through(csl_pushed_active, W, x)
 csl_from_pushed_first_active(W, x) = csl_through(csl_pushed_first_active, W, x)
 
@@ -223,7 +282,9 @@ end
 @noinline csl_shift!(v) = (v[2] = v[1]; nothing)
 @noinline csl_second(o) = o.b
 csl_tuple_shifted(t, x) = (t[1][1] = x[1]; csl_shift!(t[1]); t[1][2])
-csl_tuple_moved(t, x) = (v = t[1]; v[1] = x[1]; v[2] = v[1]; v[2])
+csl_tuple_moved(t, x) = csl_shifted(t[1], x)
+@noinline csl_count!(n, k) = (n[k] += 1.0; nothing)
+csl_tuple_counted(t, x) = (t[1][1] = x[1]; csl_count!(t[1], length(x) - 1); t[1][2] * x[2])
 csl_tuple_viewed(t, x) = (csl_fill!(view(vec(t[2]), 1:2), x); csl_sum(t[2], x))
 csl_two_returned(o, x) = (csl_fill!(csl_second(o), x); csl_sum(o.b, x) * o.s)
 csl_two_filled(o, x) = (csl_fill!(o.b, x); csl_sum(o.b, x) * o.s)
@@ -246,6 +307,8 @@ csl_two() = CslTwo([0.5, 0.25, 0.125], 1.5, [0.75, 0.375, 0.25])
 csl_vector() = [0.5, 0.25, 0.125]
 csl_matrix() = [sin(i + j) for i in 1:3, j in 1:3]
 csl_buffers() = CslBuffers(ones(3), ones(3))
+csl_counted() = CslCounted(ones(3), [0.5, 0.25, 0.125], 0)
+csl_mask() = fill(false, 3)
 
 function csl_difference(f, make, x)
     h = 1.0e-6
@@ -280,6 +343,7 @@ csl_batched_forward(f, make, x) =
             (csl_listed, csl_matrix), (csl_listed_given, csl_matrix),
             (csl_first_round, csl_matrix), (csl_read_then_fill, csl_matrix), (csl_read_then_fill_many, csl_matrix),
             (csl_from_pushed_active, csl_matrix), (csl_from_pushed_first_active, csl_matrix),
+            (csl_from_chosen_active, csl_matrix),
             (csl_tuple_shifted, csl_tuple), (csl_tuple_moved, csl_tuple), (csl_tuple_viewed, csl_tuple),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
             (csl_turns, csl_vector), (csl_read_turns, csl_vector), (csl_turns_returned, csl_vector),
@@ -294,6 +358,7 @@ csl_batched_forward(f, make, x) =
     rounds = VERSION < v"1.11-" ? () : (
             (csl_own_place, csl_matrix), (csl_own_place_many, csl_matrix), (csl_counted_place, csl_matrix),
             (csl_filled_each, csl_matrix), (csl_filled_by_loop, csl_matrix),
+            (csl_cleared_after, csl_matrix), (csl_cleared_whole, csl_matrix), (csl_apart, csl_matrix),
         )
     @testset "$f keeps differentiating" for (f, make) in (
             (csl_scaled, csl_vector), (csl_scaled_other, csl_vector), (csl_moved_first, csl_vector),
@@ -305,6 +370,7 @@ csl_batched_forward(f, make, x) =
             (csl_from_popped_first, csl_matrix), (csl_from_deleted, csl_matrix), (csl_from_copied_list, csl_matrix),
             (csl_tuple_shift_unread, csl_tuple), (csl_tuple_shift_constant, csl_tuple), (csl_two_read, csl_two),
             (csl_turns_unwritten, csl_vector),
+            (csl_refreshed, csl_counted), (csl_masked, csl_mask), (csl_tuple_counted, csl_tuple),
         )
         expected = csl_difference(f, make, x)
         @test csl_reverse(f, make, x) ≈ expected rtol = 1.0e-6
@@ -312,4 +378,21 @@ csl_batched_forward(f, make, x) =
         @test all(≈(expected; rtol = 1.0e-6), csl_batched(f, make, x))
         @test all(≈(sum(expected); rtol = 1.0e-6), csl_batched_forward(f, make, x))
     end
+
+    # Of two constant arguments, one gives what is put into the other.
+    w = [0.5, 0.25, 0.125]
+    @testset "$f keeps differentiating" for f in (csl_loaded, csl_loaded_same, csl_loaded_doubled)
+        expected = csl_difference((c, x) -> f(c, w, x), csl_counted, x)
+        dx = zero(x)
+        autodiff(Reverse, f, Active, Const(csl_counted()), Const(w), Duplicated(copy(x), dx))
+        @test dx ≈ expected rtol = 1.0e-6
+        d = only(autodiff(Forward, f, Const(csl_counted()), Const(w), Duplicated(copy(x), ones(3))))
+        @test d ≈ sum(expected) rtol = 1.0e-6
+    end
+    @test_throws SilentLossError autodiff(
+        Reverse, csl_loaded_active, Active, Const(csl_counted()), Const(w), Duplicated(copy(x), zero(x)),
+    )
+    @test_throws SilentLossError autodiff(
+        Forward, csl_loaded_active, Const(csl_counted()), Const(w), Duplicated(copy(x), ones(3)),
+    )
 end
