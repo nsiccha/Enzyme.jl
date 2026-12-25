@@ -413,6 +413,21 @@ A function that reads each element before it overwrites it, such as `x .= W .* x
 
 The array can also sit in a tuple, a struct, a view, a `Ref` or a callable, as in `Const((x, 1))` or `Const(view(x, 1:2))`. Two views of one array, such as two columns of a matrix, only count as sharing memory if they have an element in common. The check does not see an array behind another object: one in a vector of arrays, a `Dict`, a `Ref` inside a tuple, or a field whose type does not name it, such as `a::Any`.
 
+The same goes for an array that the function has from a global instead of an argument, such as a preallocated buffer in a `const` `Ref`:
+
+```julia
+const BUFFER = Ref(zeros(2))
+
+function g(W, x)
+    BUFFER[] .= 2 .* x
+    return sum(abs2, W)  # reads the buffer if `W` is that array
+end
+
+Enzyme.autodiff(Reverse, Const(g), Active, Const(BUFFER[]), Duplicated(x, zero(x)))  # raises
+```
+
+What the function stores in a global has no derivative at all, so this check only helps where a `Const` argument is that array. If the function reads the buffer back through the global itself, the derivative is zero without an error. Pass the buffer as a `Duplicated` argument and use it through that argument. The check does not see an array that the function picks out of another array, such as `BUFFERS[i]`, or one that a global only refers to after the call has started.
+
 ## Reused zero shadows of constant data
 
 A function can store constant data into a `Duplicated` argument, for example a view of a struct that holds a `Const` array beside active data, assigned to a `Duplicated` `Ref`. The stored struct then needs a shadow, and Enzyme gives the constant array a zero-filled copy as its part of that shadow. Derivatives written into that copy are discarded.

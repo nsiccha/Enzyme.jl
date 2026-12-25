@@ -121,6 +121,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   whichever it picks. An array behind another object is not checked yet: one in a vector of arrays,
   a `Dict`, a `Ref` inside a tuple, or a field whose type does not name it. Check for
   `overwritten_container_reads` with `Enzyme.has_dogfood_repair`.
+- A function that stores into an array which it has from a global, such as a buffer in a `const`
+  `Ref`, now raises `EnzymeRuntimeActivityError` if it reads the array back through a `Const`
+  argument. The gradient was zero without an error, because what is stored in a global has no
+  derivative. Reading the buffer back through the global itself still gives zero without an error.
+  An array that the function picks out of another array, such as `BUFFERS[i]`, is not checked. Check
+  for `overwritten_global_reads` with `Enzyme.has_dogfood_repair`.
 - A derivative no longer stops with `(INTERNAL ERROR - IR Validity): Argument type mismatch in
   Expr(:invoke)` on Julia 1.13 at a call marked `@noinline` where it is made, such as
   `@noinline Base.materialize(bc)` or `@noinline vcat(a, b)`. Enzyme computes these calls with
