@@ -35,7 +35,10 @@ function new_object_type(object::LLVM.CallInst, values::Union{Nothing, JuliaValu
     tag, at = get_base_and_offset(object.operands[3]; inttoptr = true)
     at == 0 || return nothing
     if tag isa LLVM.ConstantInt
-        return Base.unsafe_pointer_to_objref(Ptr{Cvoid}(convert(UInt, tag)))
+        address = convert(UInt, tag)
+        found = small_typeof(address)
+        found === nothing || return something(found)
+        return Base.unsafe_pointer_to_objref(Ptr{Cvoid}(address))
     elseif tag isa LLVM.GlobalVariable
         found = julia_global(tag.name)
         found === nothing || return something(found)
@@ -48,18 +51,17 @@ function new_object_type(object::LLVM.CallInst, values::Union{Nothing, JuliaValu
     return nothing
 end
 
-# The offsets at which the `size` bytes of an object of type `T` hold references: every word where
-# the type isn't known.
-function references_of_new_object(@nospecialize(T), size::Int)::Vector{Int}
-    if T isa DataType && isconcretetype(T)
-        @static if VERSION >= v"1.11-"
-            # Its elements are cleared with a `memset` through a raw address, which LLVM keeps.
-            T <: GenericMemory && return Int[]
-        end
-        offsets = reference_offsets!(Int[], T)
-        length(offsets) == datatype_npointers(T) && return offsets
+# The offsets of the references in a new object of type `T`. None where the type isn't known. That
+# is a cache of Reverse, a tuple whose length is only known at run time, whose references
+# `zero_fill_function!` sets with stores that LLVM keeps; or the box of a value of a `Union`, whose
+# types hold no references.
+function references_of_new_object(@nospecialize(T))::Vector{Int}
+    T isa DataType && isconcretetype(T) || return Int[]
+    @static if VERSION >= v"1.11-"
+        # Its elements are cleared with a `memset` through a raw address, which LLVM keeps.
+        T <: GenericMemory && return Int[]
     end
-    return collect(0:sizeof(Ptr{Cvoid}):(size - sizeof(Ptr{Cvoid})))
+    return reference_offsets!(Int[], T)
 end
 
 # Remove the offsets in `size` bytes from `at` on. Returns whether there were any.
@@ -120,8 +122,8 @@ end
     protect_references!(mod::LLVM.Module, values::Union{Nothing, JuliaValueTable})::Bool
 
 Make sure that each reference in an object allocated in `mod` holds a reference or null when the
-garbage collector scans the object, whatever LLVM deletes later. `values` holds the Julia values that `mod` refers to by name, if it
-isn't linked yet. Returns whether `mod` changed.
+garbage collector scans the object, whatever LLVM deletes later. `values` holds the Julia values
+that `mod` refers to by name, if it isn't linked yet. Returns whether `mod` changed.
 """
 function protect_references!(mod::LLVM.Module, values::Union{Nothing, JuliaValueTable})::Bool
     haskey(mod.functions, "julia.gc_alloc_obj") && !is_device_triple(mod.triple) || return false
@@ -136,9 +138,7 @@ function protect_references!(mod::LLVM.Module, values::Union{Nothing, JuliaValue
     T_reference = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Tracked)
     changed = false
     for object in objects
-        size = object.operands[2]
-        size isa LLVM.ConstantInt || continue
-        offsets = references_of_new_object(new_object_type(object, values), convert(Int, size))
+        offsets = references_of_new_object(new_object_type(object, values))
         isempty(offsets) && continue
         changed = true
         keep_first_stores!(offsets, object, dl)
