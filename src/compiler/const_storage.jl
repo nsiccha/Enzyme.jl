@@ -377,7 +377,8 @@ const LOOP_ROUND = "enzymejl_loop_round"
 
 Give each call and each store of a pointer in a loop of `fn` a metadata node of its own. When
 LLVM unrolls the loop, the copies of an instruction share the node (`loop_rounds`). Without it,
-the storage check could not tell the rounds of an unrolled loop from separate statements.
+the storage check could not tell the rounds of an unrolled loop from separate statements. The node
+of a call that gets the same places in each round has an operand (`same_places`).
 """
 function mark_loop_rounds!(fn::LLVM.Function)::Bool
     changed = false
@@ -389,7 +390,9 @@ function mark_loop_rounds!(fn::LLVM.Function)::Bool
                 isa(inst, LLVM.CallInst) || (isa(inst, LLVM.StoreInst) && holds_pointer(inst.operands[1].value_type)) || continue
                 # A copy that an inner loop left has the node already.
                 haskey(inst.metadata, LOOP_ROUND) && continue
-                inst.metadata[LOOP_ROUND] = LLVM.MDNode(LLVM.Metadata[]; distinct = true)
+                fixed = isa(inst, LLVM.CallInst) && !gets_varying_place(inst)
+                said = fixed ? LLVM.Metadata[LLVM.MDString("same places")] : LLVM.Metadata[]
+                inst.metadata[LOOP_ROUND] = LLVM.MDNode(said; distinct = true)
                 changed = true
             end
         end
@@ -398,6 +401,90 @@ function mark_loop_rounds!(fn::LLVM.Function)::Bool
 end
 
 MarkLoopRoundsPass() = FunctionPass("enzyme_mark_loop_rounds", mark_loop_rounds!)
+
+# Whether an address or an integer that `call` gets may be another one in the next round of a loop,
+# as the range of `view(v, k:(k + 1))` is. Memory that the function makes counts with what it puts
+# there, and any other but the header of an array of numbers counts as varying.
+function gets_varying_place(call::LLVM.CallInst)::Bool
+    seen = Set{LLVM.Value}((call,))
+    todo = collect(LLVM.Value, call.arguments)
+    while !isempty(todo)
+        val = pop!(todo)
+        (val in seen || is_float_data(val.value_type)) && continue
+        push!(seen, val)
+        if isa(val, LLVM.GlobalVariable)
+            LLVM.API.LLVMIsGlobalConstant(val) == 0 && return true
+        elseif isa(val, LLVM.Constant)
+            isa(val, LLVM.ConstantExpr) && append!(todo, val.operands)
+        elseif isa(val, LLVM.Argument)
+            isa(val.value_type, LLVM.PointerType) && !points_to_numbers(val) && return true
+        elseif isa(val, LLVM.AllocaInst) || is_fresh_object(val)
+            add_stored_values!(todo, val, seen) || return true
+        elseif isa(val, LLVM.CallInst)
+            # A function that computes an integer may use a counter or random numbers.
+            nm = called_function_name(val)
+            (holds_pointer(val.value_type) || startswith(nm, "llvm.") || startswith(nm, "julia.")) || return true
+            append!(todo, val.arguments)
+        elseif isa(val, LLVM.PHIInst) || isa(val, LLVM.FPToSIInst) || isa(val, LLVM.FPToUIInst) ||
+                !isa(val, LLVM.Instruction) || isa(val, LLVM.AtomicRMWInst) || isa(val, LLVM.AtomicCmpXchgInst)
+            return true
+        else
+            append!(todo, val.operands)
+        end
+    end
+    return false
+end
+
+# Whether `param` is an array of numbers.
+function points_to_numbers(param::LLVM.Argument)::Bool
+    fn = param.parent
+    ty, _ = enzyme_extract_parm_type(fn, findfirst(==(param), collect(fn.parameters))::Int, false)
+    return ty isa Type && ty <: Array{<:Union{AbstractFloat, Complex{<:AbstractFloat}}}
+end
+
+# Add to `todo` what the function puts into the memory `made`. Returns whether all of that is known.
+function add_stored_values!(todo::Vector{LLVM.Value}, made::LLVM.Instruction, seen::Set{LLVM.Value})::Bool
+    pointers = LLVM.Value[made]
+    met = Set{LLVM.Value}(pointers)
+    while !isempty(pointers)
+        ptr = pop!(pointers)
+        for u in ptr.uses
+            user = u.user
+            if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+                user in met && continue
+                push!(met, user)
+                push!(pointers, user)
+                isa(user, LLVM.GetElementPtrInst) && append!(todo, collect(LLVM.Value, user.operands)[2:end])
+            elseif isa(user, LLVM.StoreInst)
+                push!(todo, user.operands[1])
+            elseif isa(user, LLVM.CallInst)
+                user in seen && continue
+                nm = called_function_name(user)
+                (is_storage_neutral_call(nm) || startswith(nm, "llvm.memset.")) && continue
+                called = user.called_operand
+                isa(called, LLVM.Function) || return false
+                if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
+                    user.operands[1] in met && push!(todo, user.operands[2])
+                    continue
+                end
+                for (i, op) in enumerate(user.arguments)
+                    op in met || continue
+                    (i <= length(called.parameters) && is_readonly_parameter(user, called, i)) || return false
+                end
+            elseif !(isa(user, LLVM.LoadInst) || isa(user, LLVM.ICmpInst))
+                return false
+            end
+        end
+    end
+    return true
+end
+
+# Whether `inst`, which accesses the object at `path`, touches the same places of it in each round
+# of a loop.
+function same_places(inst::LLVM.Instruction, path::StoragePath)::Bool
+    isa(inst, LLVM.CallInst) || return !path.deep && path.offset != ANY_OFFSET && !(ANY_OFFSET in path.fields)
+    return haskey(inst.metadata, LOOP_ROUND) && !isempty(collect(LLVM.operands(inst.metadata[LOOP_ROUND]::LLVM.MDNode)))
+end
 
 # The instructions of `fn` that LLVM repeated when it unrolled a loop, each with the first of its
 # copies. Inlining a function twice repeats its instructions as well, but gives each copy a
@@ -498,9 +585,9 @@ end
 # `path` as reached through a view of the header that a round of a loop gets. Most loops write
 # and read a view of their own in each round, as in
 # `for k in 1:n; v = view(vec(a), k:(k + 1)); fill!(v, x); s += sum(v); end`, which loses nothing.
-# So the views of all rounds count as one (`shares_rounds`): a number that one round leaves for a
-# later one, written through a view and read through a view or header made there, is lost
-# without an error.
+# So the views of all rounds count as one (`shares_rounds`). What one round leaves for a later one,
+# to be read through a view or header made there, is found where each round goes to the same places
+# (`add_left_rounds!`), and is lost without an error elsewhere.
 leave_round(path::StoragePath)::StoragePath = path.own == BESIDE_IN_ROUNDS ?
     StoragePath(path.fields, path.offset, path.deep, path.copy, BESIDE_ACTIVE, path.via) : path
 
@@ -1230,6 +1317,7 @@ function storage_use(
         # A summary counts each store of a number that it loads.
         gutils === nothing || add_carried!(use, carried)
         find_misuse!(use, summary && fn in summaries.recursive, summaries)
+        has_shadow_beside(gutils, summaries) && isempty(use.misused) && add_left_rounds!(use, paths, slots, summaries)
         (summary && !summaries.copies_only) && add_reread!(use, moving, fn in summaries.recursive, summaries)
         summaries.copies_only && add_writers!(use, paths, slots, summaries)
     end
@@ -1522,6 +1610,145 @@ function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummar
                 add_late!(use, store, true)
             end
         end
+    end
+    return nothing
+end
+
+# Put a store in a round of a loop and a read in a later one into `use.misused`, if both go through
+# views of the object made in their rounds, and the later round may write nothing through its view
+# before that read, as in `for k in 1:2; v = vec(a); s += sum(v); fill!(view(v, 1:2), x[k]); end`.
+# Only if both touch the same places in each round: `for k in 1:2; s += sum(view(vec(a), k:k)); …`
+# may read what no other round writes.
+function add_left_rounds!(
+        use::StorageUse, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+    )::Nothing
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    written_through = Dict{Int, Set{LLVM.Instruction}}()
+    for (written, store) in all_accesses(use.stores), (read_at, read) in all_accesses(use.reads)
+        (written.copy > 0 && written.copy == read_at.copy && read != store && same_place(written, read_at)) || continue
+        (same_places(store, written) && same_places(read, read_at)) || continue
+        writers = get(written_through, written.copy, nothing)
+        if writers === nothing
+            writers = writers_through(written.copy, paths, slots)
+            written_through[written.copy] = writers
+        end
+        read in writers && continue
+        for maker in round_makers(summaries, store.parent.parent, written.copy)
+            (may_follow(maker, store, after) && reaches_unwritten(maker, read, writers)) || continue
+            push!(use.misused, (store, read))
+            return nothing
+        end
+    end
+    return nothing
+end
+
+# The instructions of `fn` that make copy `copy`: the copies of one instruction that LLVM left in
+# the rounds of an unrolled loop, or one instruction in a loop.
+function round_makers(summaries::StorageSummaries, fn::LLVM.Function, copy::Int)::Vector{LLVM.Instruction}
+    makers = LLVM.Instruction[]
+    for ((maker, _), tag) in summaries.copies
+        (tag == copy && isa(maker, LLVM.Instruction) && maker.parent.parent == fn) || continue
+        maker in makers || push!(makers, maker)
+        maker_round = first_round(summaries, maker)
+        for (other, original) in loop_rounds(summaries, fn)
+            (original == maker_round && !(other in makers)) && push!(makers, other)
+        end
+    end
+    return makers
+end
+
+# The instructions that may write into the object through copy `copy` of it.
+function writers_through(
+        copy::Int, paths::Dict{LLVM.Value, StoragePath}, slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+    )::Set{LLVM.Instruction}
+    writers = Set{LLVM.Instruction}()
+    todo = LLVM.Value[]
+    for (slot, held) in slots, (_, path) in held
+        path.copy == copy && push!(todo, slot)
+    end
+    # Memory that holds a pointer into the object, such as a view.
+    holders = Set{LLVM.Value}(todo)
+    for (ptr, path) in paths
+        path.copy == copy && push!(todo, ptr)
+    end
+    seen = Set{LLVM.Value}(todo)
+    while !isempty(todo)
+        ptr = pop!(todo)
+        holder = ptr in holders
+        for u in ptr.uses
+            user = u.user
+            if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+                holder && push!(holders, user)
+                user in seen || push!(todo, user)
+                push!(seen, user)
+            elseif isa(user, LLVM.StoreInst)
+                (holder || holds_pointer(user.operands[1].value_type)) || push!(writers, user)
+            elseif isa(user, LLVM.CallInst)
+                holder && startswith(called_function_name(user), "llvm.mem") && continue
+                is_storage_neutral_call(called_function_name(user)) || only_reads(user, ptr) || push!(writers, user)
+            end
+        end
+    end
+    return writers
+end
+
+# Whether `read` may run after `maker` without any of `writers` in between. A loop that writes
+# counts as run: the test before it may only ask whether it has any rounds.
+function reaches_unwritten(maker::LLVM.Instruction, read::LLVM.Instruction, writers::Set{LLVM.Instruction})::Bool
+    fn = maker.parent.parent
+    closed = Set{LLVM.BasicBlock}()
+    @dispose tree = LLVM.DomTree(fn) begin
+        for latch in fn.blocks, header in latch.terminator.successors
+            LLVM.dominates(tree, header, latch) || continue
+            blocks = natural_loop(header, latch)
+            maker.parent in blocks && continue
+            any_in(writers, blocks) || continue
+            guard = loop_guard(header, blocks)
+            guard === nothing && return false
+            push!(closed, guard)
+        end
+    end
+    seen = Set{LLVM.BasicBlock}()
+    todo = LLVM.BasicBlock[]
+    started = false
+    for inst in maker.parent.instructions
+        started && (inst == read) && return true
+        started && (inst in writers) && return false
+        started |= inst == maker
+    end
+    maker.parent in closed || append!(todo, maker.parent.terminator.successors)
+    while !isempty(todo)
+        bb = pop!(todo)
+        bb in seen && continue
+        push!(seen, bb)
+        stopped = bb in closed
+        for inst in bb.instructions
+            inst == read && return true
+            if inst in writers || inst == maker
+                stopped = true
+                break
+            end
+        end
+        stopped || append!(todo, bb.terminator.successors)
+    end
+    return false
+end
+
+function any_in(insts::Set{LLVM.Instruction}, blocks::Set{LLVM.BasicBlock})::Bool
+    for inst in insts
+        inst.parent in blocks && return true
+    end
+    return false
+end
+
+# The last block with a choice before the loop `blocks`, if there is one way to the loop.
+function loop_guard(header::LLVM.BasicBlock, blocks::Set{LLVM.BasicBlock})::Union{Nothing, LLVM.BasicBlock}
+    outside = LLVM.BasicBlock[bb for bb in LLVM.predecessors(header) if !(bb in blocks)]
+    while length(outside) == 1
+        bb = only(outside)
+        length(bb.terminator.successors) > 1 && return bb
+        outside = collect(LLVM.BasicBlock, LLVM.predecessors(bb))
     end
     return nothing
 end

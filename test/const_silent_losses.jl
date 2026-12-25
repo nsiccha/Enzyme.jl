@@ -106,6 +106,88 @@ csl_listed_unread(a, x) = (csl_fill_listed!(a, x); sum(abs2, x))
 @noinline csl_sum_listed(a, x) = csl_sum(view(vec(a), [1, 2]), x)
 csl_listed_constant(a, x) = csl_sum_listed(a, x)
 
+# A round of a loop leaves numbers for a later one, which reads them through a view of its own.
+function csl_first_round(a, x)
+    s = 0.0
+    for k in 1:2
+        v = view(vec(a), 1:2)
+        k == 1 && csl_fill!(v, x)
+        s += csl_sum(v, x)
+    end
+    return s
+end
+function csl_read_then_fill(a, x)
+    s = 0.0
+    for k in 1:2
+        v = vec(a)
+        s += csl_sum(v, x)
+        csl_fill!(view(v, 1:2), x)
+    end
+    return s
+end
+function csl_read_then_fill_many(a, x)
+    s = 0.0
+    for k in 1:length(a)
+        v = view(vec(a), 1:2)
+        s += csl_sum(v, x)
+        csl_fill!(v, x)
+    end
+    return s
+end
+
+# Each round reads what no other one wrote, or what it wrote itself.
+function csl_own_place(a, x)
+    s = 0.0
+    for k in 1:3
+        v = view(vec(a), k:k)
+        s += csl_sum(v, x)
+        csl_fill!(v, x)
+    end
+    return s
+end
+function csl_own_place_many(a, x)
+    s = 0.0
+    for k in 1:length(a)
+        v = view(vec(a), k:k)
+        s += csl_sum(v, x)
+        csl_fill!(v, x)
+    end
+    return s
+end
+@noinline csl_next!(n) = (n[] += 1; nothing)
+function csl_counted_place(a, x)
+    s = 0.0
+    n = Ref(0)
+    for k in 1:length(a)
+        csl_next!(n)
+        v = view(vec(a), n[]:n[])
+        s += csl_sum(v, x)
+        csl_fill!(v, x)
+    end
+    return s
+end
+@noinline csl_zero!(v) = (fill!(v, 0.0); nothing)
+function csl_filled_each(a, x)
+    s = 0.0
+    for k in 1:3
+        v = view(vec(a), 1:3)
+        isodd(k) ? csl_fill!(v, x) : csl_zero!(v)
+        s += csl_sum(v, x)
+    end
+    return s
+end
+function csl_filled_by_loop(a, x)
+    s = 0.0
+    for k in 1:length(x)
+        v = view(vec(a), 1:3)
+        for i in eachindex(v)
+            v[i] = k * x[i]
+        end
+        s += csl_sum(v, x)
+    end
+    return s
+end
+
 csl_vector() = [0.5, 0.25, 0.125]
 csl_matrix() = [sin(i + j) for i in 1:3, j in 1:3]
 csl_buffers() = CslBuffers(ones(3), ones(3))
@@ -141,6 +223,7 @@ csl_batched_forward(f, make, x) =
             (csl_put_own, csl_buffers),
             (csl_flipped, csl_matrix), (csl_read_flipped, csl_matrix),
             (csl_listed, csl_matrix), (csl_listed_given, csl_matrix),
+            (csl_first_round, csl_matrix), (csl_read_then_fill, csl_matrix), (csl_read_then_fill_many, csl_matrix),
         )
         @test_throws SilentLossError csl_reverse(f, make, x)
         @test_throws SilentLossError csl_forward(f, make, x)
@@ -148,12 +231,17 @@ csl_batched_forward(f, make, x) =
         @test_throws SilentLossError csl_batched_forward(f, make, x)
     end
 
+    # On Julia 1.10 the check cannot tell the header that `vec` makes from the array and raises.
+    rounds = VERSION < v"1.11-" ? () : (
+            (csl_own_place, csl_matrix), (csl_own_place_many, csl_matrix), (csl_counted_place, csl_matrix),
+            (csl_filled_each, csl_matrix), (csl_filled_by_loop, csl_matrix),
+        )
     @testset "$f keeps differentiating" for (f, make) in (
             (csl_scaled, csl_vector), (csl_scaled_other, csl_vector), (csl_moved_first, csl_vector),
             (csl_moved_unread, csl_vector),
             (csl_put_unread, csl_buffers), (csl_put_constant, csl_buffers), (csl_put_length, csl_buffers),
             (csl_flipped_unread, csl_matrix), (csl_flipped_constant, csl_matrix), (csl_flipped_own, csl_matrix),
-            (csl_listed_unread, csl_matrix), (csl_listed_constant, csl_matrix),
+            (csl_listed_unread, csl_matrix), (csl_listed_constant, csl_matrix), rounds...,
         )
         expected = csl_difference(f, make, x)
         @test csl_reverse(f, make, x) ≈ expected rtol = 1.0e-6
