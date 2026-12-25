@@ -241,6 +241,16 @@ end
     return RT(0)
 end
 
+# The shadow of `x`, a field or an element of a value. `x` is the only argument that has its
+# type, so that inference splits the call over the types a field can have. Code that does not
+# know the type looks up the method at run time; the commonest values skip that.
+@inline function make_zero_part(seen::IdDict, @nospecialize(x), copy_if_inactive::Val)
+    x isa Union{Nothing, Symbol, Int, Bool} && return x
+    x isa Float64 && return zero(x)
+    x isa Vector{Float64} && return EnzymeCore.make_zero(Vector{Float64}, seen, x, copy_if_inactive)
+    return EnzymeCore.make_zero(Core.Typeof(x), seen, x, copy_if_inactive)
+end
+
 @inline function EnzymeCore.make_zero(
         ::Type{Complex{RT}},
         seen::IdDict,
@@ -266,10 +276,7 @@ end
     make_zero_seen!(seen, newa, prev)
     for I in eachindex(prev)
         if isassigned(prev, I)
-            pv = prev[I]
-            innerty = Core.Typeof(pv)
-            @inbounds newa[I] =
-                EnzymeCore.make_zero(innerty, seen, pv, Val(copy_if_inactive))
+            @inbounds newa[I] = make_zero_part(seen, prev[I], Val(copy_if_inactive))
         end
     end
     return newa
@@ -293,10 +300,7 @@ else
         make_zero_seen!(seen, newa, prev)
         for I in eachindex(prev)
             if isassigned(prev, I)
-                pv = prev[I]
-                innerty = Core.Typeof(pv)
-                @inbounds newa[I] =
-                    EnzymeCore.make_zero(innerty, seen, pv, Val(copy_if_inactive))
+                @inbounds newa[I] = make_zero_part(seen, prev[I], Val(copy_if_inactive))
             end
         end
         return newa
@@ -471,7 +475,8 @@ end
 
 # Write `v` into field `i` of the mutable struct `x`: a `const` field through the
 # runtime, an `@atomic` field with an atomic store, any other with `setfield!`.
-@inline function make_zero_setfield!(x::T, i::Int, @nospecialize(v)) where {T}
+@inline function make_zero_setfield!(@nospecialize(x), i::Int, @nospecialize(v))
+    T = typeof(x)
     if is_const_field(T, i)
         ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), x, i - 1, v)
     elseif is_atomic_field(T, i)
@@ -482,18 +487,34 @@ end
     return nothing
 end
 
+# Any other struct. The arguments are not specialized, so all calls dispatched at run time,
+# one for each struct type an object graph holds, share one compiled method. A call of known
+# types is still inferred for them and inlined.
 @inline function EnzymeCore.make_zero(
-        ::Type{RT},
+        @nospecialize(RT::Type),
         seen::IdDict,
-        prev::RT,
+        @nospecialize(prev),
         ::Val{copy_if_inactive} = Val(false),
-    )::RT where {copy_if_inactive, RT}
+    ) where {copy_if_inactive}
+    prev isa RT || throw(MethodError(EnzymeCore.make_zero, (RT, seen, prev, Val(copy_if_inactive))))
+    # The only value of its type is its own shadow. This saves the lookup of `guaranteed_const`
+    # at run time for most values without derivatives.
+    Base.issingletontype(RT) && return prev::RT
+    # For the same reason a mutable struct is first looked up in `seen`, where it is found by its
+    # address. An immutable one is hashed by its contents, so there the type goes first.
+    seen_first = Base.ismutabletype(RT)
+    seen_first && haskey(seen, prev) && return seen[prev]::RT
     if guaranteed_const(RT)
-        return copy_if_inactive ? Base.deepcopy_internal(prev, seen) : prev
+        return (copy_if_inactive ? Base.deepcopy_internal(prev, seen) : prev)::RT
     end
-    if haskey(seen, prev)
-        return make_zero_seen(seen, prev)
-    end
+    seen_first || !haskey(seen, prev) || return seen[prev]::RT
+    return make_zero_struct(RT, seen, prev, Val(copy_if_inactive))
+end
+
+# The shadow of `prev`, a struct of type `RT` that may hold derivatives and is not in `seen`.
+@inline function make_zero_struct(
+        @nospecialize(RT::Type), seen::IdDict, @nospecialize(prev), copy_if_inactive::Val,
+    )
     @assert !Base.isabstracttype(RT)
     @assert Base.isconcretetype(RT)
     nf = fieldcount(RT)
@@ -502,31 +523,44 @@ end
         make_zero_seen!(seen, y, prev)
         for i in 1:nf
             if isdefined(prev, i)
-                xi = getfield(prev, i)
-                T = Core.Typeof(xi)
-                xi = EnzymeCore.make_zero(T, seen, xi, Val(copy_if_inactive))
-                make_zero_setfield!(y, i, xi)
+                make_zero_setfield!(y, i, make_zero_field(RT, seen, getfield(prev, i), copy_if_inactive))
             end
         end
         return y
     end
     if nf == 0
-        return prev
+        return prev::RT
     end
     flds = Vector{Any}(undef, nf)
     for i in 1:nf
         if isdefined(prev, i)
-            xi = getfield(prev, i)
-            xi = EnzymeCore.make_zero(Core.Typeof(xi), seen, xi, Val(copy_if_inactive))
-            flds[i] = xi
+            flds[i] = make_zero_field(RT, seen, getfield(prev, i), copy_if_inactive)
         else
             nf = i - 1 # rest of tail must be undefined values
             break
         end
     end
-    y = ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), RT, flds, nf)
+    y = ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), RT, flds, nf)::RT
     make_zero_seen!(seen, y, prev)
     return y
+end
+
+# The same, compiled once for all types.
+Base.@nospecializeinfer @noinline function make_zero_struct_shared(
+        @nospecialize(RT::Type), seen::IdDict, @nospecialize(prev), copy_if_inactive::Val,
+    )
+    haskey(seen, prev) && return seen[prev]::RT
+    return make_zero_struct(RT, seen, prev, copy_if_inactive)
+end
+
+# The shadow of `x`, a field of a struct of type `RT`. A field of the struct's own type takes
+# the same `make_zero` with the same answer of `guaranteed_const`, so it goes on to
+# `make_zero_struct`; inference then meets no recursion for it, and inlines the struct.
+@inline function make_zero_field(
+        @nospecialize(RT::Type), seen::IdDict, @nospecialize(x), copy_if_inactive::Val,
+    )
+    Core.Typeof(x) === RT && return make_zero_struct_shared(RT, seen, x, copy_if_inactive)::RT
+    return make_zero_part(seen, x, copy_if_inactive)
 end
 
 function make_zero_immutable!(prev::T, seen::S)::T where {T <: AbstractFloat, S}

@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, a function that allocates a buffer in a global in its first call raises EnzymeRuntimeActivityError in later calls instead of returning a wrong Reverse gradient"
+tests = ["test/reused_global_buffer.jl"]

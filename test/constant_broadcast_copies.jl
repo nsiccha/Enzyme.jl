@@ -80,6 +80,30 @@ cbc_matrix(n) = reshape(cos.(1.0:n), n, 1)
     end
 end
 
+# A small function that gets the arrays in a tuple or a struct. It has to stay small enough for
+# Julia to inline it, or its caller makes the tuple on the heap. Julia 1.10 and forced bounds
+# checks make it too large.
+cbc_step!(t) = (t[1] .= t[2] .* t[3][1]; nothing)
+cbc_step_tuple!(out, W, a) = (cbc_step!((out, W, a)); nothing)
+struct CBCHolder{O, M, A}
+    out::O
+    W::M
+    a::A
+end
+cbc_step!(h::CBCHolder) = (h.out .= h.W .* h.a[1]; nothing)
+cbc_step_struct!(out, W, a) = (cbc_step!(CBCHolder(out, W, a)); nothing)
+
+@testset "Const matrix in a small function: $f! $loss" for f! in (cbc_step_tuple!, cbc_step_struct!), loss in (cbc_apart, cbc_tuple)
+    n = 6
+    x, W, a, out = sin.(1.0:n), cbc_matrix(n), zeros(n), zeros(n, 1)
+    dx, da, dout = zero(x), zero(a), zero(out)
+    bytes = cbc_bytes(dx, da, dout, loss, f!, x, W, a, out)
+    @test dx ≈ cbc_differences(loss, f!, x, W) rtol = 1.0e-6
+    if VERSION >= v"1.11-" && Base.JLOptions().check_bounds != 1
+        @test bytes == 0
+    end
+end
+
 # `autodiff_thunk` and `autodiff_deferred` do not check that the `Const` arrays share no memory with
 # the others. So `restore_unaliased_operands!` leaves a merge of the destination and a constant array
 # as it is there. Base's check must leave none, whatever type the destination has
@@ -227,6 +251,124 @@ function cbc_vec_loop!(out, W, a)
     end
     return nothing
 end
+# libEnzyme takes a number for constant that is only stored in the constant matrix, if it looks at
+# the store first. It still comes from `a`, also by way of a copy or of an array filled by a call.
+cbc_column_plain!(out, W, a) = (view(W, :, 1) .= 2 .* a; out .= W .* a[1]; nothing)
+cbc_column_reshaped!(out, W, a) = (view(W, :, 1) .= 2 .* a; out .= reshape(W, :, 1) .* a[1]; nothing)
+function cbc_column_looped!(out, W, a)
+    view(W, :, 1) .= 2 .* a
+    for i in eachindex(out)
+        out[i] = vec(W)[i] * a[1]
+    end
+    return nothing
+end
+cbc_column_copied!(out, W, a) = (c = copy(a); view(W, :, 1) .= 2 .* c; out .= W .* a[1]; nothing)
+function cbc_column_held!(out, W, a)
+    c = similar(a)
+    cbc_fill!(c, a)
+    for i in eachindex(c)
+        W[i] = c[i]
+    end
+    out .= W .* a[1]
+    return nothing
+end
+# The array of the function that the numbers go through, filled in several ways: by a loop,
+# through a view, as one of two arrays, by a function with a rule, and by one that returns it.
+@inline function cbc_column_through!(c, out, W, a)
+    for i in eachindex(c)
+        W[i] = c[i]
+    end
+    out .= W .* a[1]
+    return nothing
+end
+function cbc_column_computed!(out, W, a)
+    c = similar(a)
+    for i in eachindex(c, a)
+        c[i] = 2 * a[i]
+    end
+    return cbc_column_through!(c, out, W, a)
+end
+cbc_column_viewed!(out, W, a) = (c = similar(a); cbc_fill!(view(c, :), a); cbc_column_through!(c, out, W, a))
+function cbc_column_chosen!(out, W, a)
+    c = W[1] > 0 ? zeros(length(a)) : ones(length(a))
+    cbc_fill!(c, a)
+    return cbc_column_through!(c, out, W, a)
+end
+@noinline cbc_ruled_fill!(c, a) = (copyto!(c, a); nothing)
+function EnzymeRules.augmented_primal(
+        ::EnzymeRules.RevConfigWidth{1}, f::Const{typeof(cbc_ruled_fill!)}, ::Type{<:Const}, c, a,
+    )
+    f.val(c.val, a.val)
+    return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfigWidth{1}, ::Const{typeof(cbc_ruled_fill!)}, ::Type{<:Const}, tape, c, a,
+    )
+    if !(c isa Const)
+        a isa Const || (a.dval .+= c.dval)
+        fill!(c.dval, 0)
+    end
+    return (nothing, nothing)
+end
+function EnzymeRules.forward(
+        ::EnzymeRules.FwdConfigWidth{1}, f::Const{typeof(cbc_ruled_fill!)}, ::Type{<:Const}, c, a,
+    )
+    f.val(c.val, a.val)
+    c isa Const || (a isa Const ? fill!(c.dval, 0) : copyto!(c.dval, a.dval))
+    return nothing
+end
+cbc_column_ruled!(out, W, a) = (c = similar(a); cbc_ruled_fill!(c, a); cbc_column_through!(c, out, W, a))
+# On Julia 1.10 the address of the first number copied is computed as an integer.
+function cbc_column_shifted!(out, W, a)
+    c = zeros(length(a))
+    copyto!(c, 2, a, 2, length(a) - 1)
+    return cbc_column_through!(c, out, W, a)
+end
+# Helpers that put active data into an array they return beside something else: a copy, through an
+# address, and as references to arrays.
+@noinline cbc_handed(a) = (copy(a), 1)
+cbc_column_handed!(out, W, a) = cbc_column_through!(cbc_handed(a)[1], out, W, a)
+@noinline function cbc_fill_address!(p, a)
+    for i in eachindex(a)
+        unsafe_store!(p, 2 * a[i], i)
+    end
+    return nothing
+end
+@noinline function cbc_addressed(a)
+    c = similar(a)
+    GC.@preserve c cbc_fill_address!(pointer(c), a)
+    return c, 1
+end
+cbc_column_addressed!(out, W, a) = cbc_column_through!(cbc_addressed(a)[1], out, W, a)
+@noinline cbc_boxed(xs) = (copyto!(similar(xs), xs), 1)
+cbc_column_boxed!(out, W, a) = (W[1] = cbc_boxed([a])[1][1][1]; out .= W .* a[1]; nothing)
+# Here a function that is only known when the program runs puts it there.
+cbc_append!(c, a) = (append!(c, 2 .* a); nothing)
+const CBC_APPEND = Ref{Any}(cbc_append!)
+@noinline cbc_grown(a) = (c = Float64[]; CBC_APPEND[](c, a); (c, length(a)))
+cbc_column_grown!(out, W, a) = cbc_column_through!(cbc_grown(a)[1], out, W, a)
+cbc_put!(xs, a) = (push!(xs, 2 .* a); nothing)
+const CBC_PUT = Ref{Any}(cbc_put!)
+@noinline cbc_listed(a) = (xs = Vector{Float64}[]; CBC_PUT[](xs, a); (copyto!(similar(xs), xs), length(a)))
+cbc_column_listed!(out, W, a) = (W[1] = cbc_listed(a)[1][1][1]; out .= W .* a[1]; nothing)
+@noinline cbc_pair(a) = (2 .* a, 3 .* a)
+cbc_column_paired!(out, W, a) = cbc_column_through!(cbc_pair(a)[1], out, W, a)
+# The number is active, and a function that only reads the array gets it first.
+@noinline cbc_check(c, y) = ((isfinite(c[1]) && y < 1.0e10) || error("too large"); nothing)
+function cbc_column_checked!(out, W, a)
+    c = fill(0.5, length(a))
+    y = 2 * a[1]
+    cbc_check(c, y)
+    W[1] = c[1] - y
+    out .= W .* a[1]
+    return nothing
+end
+const CBC_COLUMN_SCRATCH = (
+    cbc_column_plain!, cbc_column_reshaped!, cbc_column_looped!, cbc_column_copied!, cbc_column_held!,
+    cbc_column_computed!, cbc_column_viewed!, cbc_column_chosen!, cbc_column_ruled!, cbc_column_paired!,
+    cbc_column_checked!, cbc_column_shifted!, cbc_column_handed!, cbc_column_addressed!, cbc_column_boxed!,
+    cbc_column_grown!, cbc_column_listed!,
+)
 # The caller, or the next call with the same tuple, reads what a call wrote through `vec`.
 cbc_after(f!::F, x, W, a, out) where {F} = (cbc_fill!(a, x); cbc_unpack!(f!, (out, W, a)); sum(abs2, W))
 @noinline cbc_write_vec!(t) = (cbc_fill!(vec(t[2]), t[3]); nothing)
@@ -245,6 +387,7 @@ const CBC_VEC_SCRATCH = (cbc_vec_filled!, cbc_vec_assigned!, cbc_vec_loop!)
 const CBC_SCRATCH = [
     [(f!, loss) for f! in (cbc_view_filled!, cbc_view_assigned!) for loss in (cbc_apart, cbc_tuple, cbc_after)];
     [(f!, loss) for f! in CBC_VEC_SCRATCH for loss in (cbc_apart, cbc_after)];
+    [(f!, loss) for f! in CBC_COLUMN_SCRATCH for loss in (cbc_apart, cbc_tuple)];
     (identity, cbc_two_calls)
 ]
 
@@ -253,6 +396,96 @@ const CBC_SCRATCH = [
     x, a, out = sin.(1.0:n), zeros(n), zeros(n, 1)
     @test_throws CBCStorageError cbc_grad!(zero(x), zero(a), zero(out), loss, f!, x, cbc_matrix(n), a, out)
     @test_throws CBCStorageError cbc_forward(loss, f!, x, cbc_matrix(n), a, out)
+end
+
+# What is written holds no derivative, though `a` is active: rounded numbers, signs, the length of `a`,
+# numbers of the matrix itself, one of two constants, a value of an inactive type, and an array
+# of the function or of a helper that holds constants, also if a copy of it gets active data.
+cbc_column_rounded!(out, W, a) = (view(W, :, 1) .= floor.(4 .* a); out .= W .* a[1]; nothing)
+cbc_column_signed!(out, W, a) = (view(W, :, 1) .= sign.(a); out .= W .* a[1]; nothing)
+function cbc_column_counted!(out, W, a)
+    c = [length(a) / i for i in eachindex(a)]
+    return cbc_column_through!(c, out, W, a)
+end
+cbc_column_own!(out, W, a) = (view(W, :, 1) .= 2 .* view(W, :, 1); out .= W .* a[1]; nothing)
+@noinline cbc_buffers(a) = (zero(a), fill(2.0, length(a)))
+cbc_column_buffered!(out, W, a) = cbc_column_through!(cbc_buffers(a)[2], out, W, a)
+@noinline function cbc_weights(a)
+    w = Vector{Float64}(undef, 2)
+    w[1] = 0.5
+    w[2] = 0.25
+    return w, length(a)
+end
+cbc_column_weighted!(out, W, a) = cbc_column_through!(cbc_weights(a)[1], out, W, a)
+@noinline cbc_side(x) = x > 0 ? 1.0 : -1.0
+cbc_column_sided!(out, W, a) = (W[1] = cbc_side(a[1]); out .= W .* a[1]; nothing)
+struct CBCPhase
+    v::Float64
+end
+EnzymeRules.inactive_type(::Type{CBCPhase}) = true
+@noinline cbc_phase(x) = CBCPhase(x[1] > 0 ? round(x[2]) : x[2] - x[2])
+cbc_column_phased!(out, W, a) = (W[1] = cbc_phase(a).v; out .= W .* a[1]; nothing)
+function cbc_column_constant!(out, W, a)
+    c = similar(a)
+    cbc_fill!(c, view(W, :, 1))
+    return cbc_column_through!(c, out, W, a)
+end
+function cbc_column_kept!(out, W, a)
+    c = similar(a)
+    cbc_fill!(c, view(W, :, 1))
+    d = copy(c)
+    cbc_fill!(d, a)
+    cbc_column_through!(c, out, W, a)
+    out[1] += d[2]
+    return nothing
+end
+struct CBCPhases
+    v::NTuple{4, Float64}
+end
+EnzymeRules.inactive_type(::Type{CBCPhases}) = true
+@noinline cbc_phases(x) = CBCPhases((round(x[1]), x[2] - x[2], round(x[3]), 1.0))
+cbc_column_phases!(out, W, a) = (p = cbc_phases(a); W[1] = p.v[1] + p.v[4]; out .= W .* a[1]; nothing)
+# The active number goes where nothing reads it.
+@noinline cbc_first(W) = W[1]
+function cbc_column_moved!(out, W, a)
+    y = W[2]
+    W[3] = 2 * a[1]
+    W[1] = y
+    out[1] = cbc_first(W) * a[1]
+    return nothing
+end
+const CBC_COLUMN_CONSTANT = (
+    cbc_column_rounded!, cbc_column_own!, cbc_column_phased!, cbc_column_phases!, cbc_column_moved!,
+    cbc_column_buffered!, cbc_column_weighted!,
+    # Julia 1.10 refuses this.
+    (VERSION >= v"1.11-" ? (cbc_column_signed!,) : ())...,
+)
+
+@testset "Numbers without a derivative in a Const matrix: $f!" for f! in CBC_COLUMN_CONSTANT
+    loss = cbc_apart
+    n = 6
+    x, a, out = sin.(1.0:n), zeros(n), zeros(n, 1)
+    dx = zero(x)
+    cbc_grad!(dx, zero(a), zero(out), loss, f!, x, cbc_matrix(n), a, out)
+    right = cbc_differences(loss, f!, x, cbc_matrix(n))
+    @test dx ≈ right rtol = 1.0e-6
+    @test cbc_forward(loss, f!, x, cbc_matrix(n), zeros(n), zeros(n, 1)) ≈ sum(right) rtol = 1.0e-6
+end
+
+# A rule can give a function a derivative that returns one of two constants.
+@noinline cbc_step(x) = x > 0 ? 1.0 : 0.0
+function EnzymeRules.forward(config::EnzymeRules.FwdConfigWidth{1}, ::Const{typeof(cbc_step)}, ::Type, x)
+    y, dy = cbc_step(x.val), x isa Const ? 0.0 : x.dval
+    EnzymeRules.needs_shadow(config) || return EnzymeRules.needs_primal(config) ? y : nothing
+    return EnzymeRules.needs_primal(config) ? Duplicated(y, dy) : dy
+end
+cbc_column_stepped!(out, W, a) = (W[1] = cbc_step(a[1]); out .= W .* a[1]; nothing)
+
+@testset "Derivative from a rule in a Const matrix" begin
+    n = 6
+    @test_throws CBCStorageError cbc_forward(
+        cbc_apart, cbc_column_stepped!, sin.(1.0:n), cbc_matrix(n), zeros(n), zeros(n, 1),
+    )
 end
 
 # The same call again, and the matrix twice in one tuple: right or an error, never wrong.
@@ -288,8 +521,11 @@ end
     @test forward ≈ sum(differences) rtol = 1.0e-6
 end
 
-@testset "Written through vec, right or refused: $f! $loss" for (f!, loss) in (
+@testset "Written and read back, right or refused: $f! $loss" for (f!, loss) in (
         (cbc_vec_filled!, cbc_repeated), (identity, cbc_carried), (identity, cbc_beside),
+        # Refused, as libEnzyme takes these numbers for active.
+        (cbc_column_counted!, cbc_apart), (cbc_column_sided!, cbc_apart), (cbc_column_constant!, cbc_apart),
+        (cbc_column_kept!, cbc_apart), (cbc_column_rounded!, cbc_tuple),
     )
     found = try
         cbc_gradients(loss, f!)

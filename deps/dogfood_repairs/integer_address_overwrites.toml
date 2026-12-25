@@ -1,0 +1,3 @@
+summary = "Before Julia 1.12, keep what an earlier call read where a later one overwrites it through an address passed as an integer, as BLAS.axpy! does, instead of using the new values in Reverse"
+libenzyme_build = "92befd7dc3d77f4517a1a32d5ea6f08a58f40322"
+tests = ["test/blas_repeated_reads.jl"]

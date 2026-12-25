@@ -1,0 +1,1 @@
+summary = "Enzyme copies a compiled module once instead of twice when it hands it to Julia's JIT, which takes about half the time for a large derivative"

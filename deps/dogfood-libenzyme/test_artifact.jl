@@ -4,6 +4,92 @@ using Base.BinaryPlatforms: Platform
 include("artifact_install.jl")
 using .DogfoodArtifact
 
+# An environment whose manifest names these two package directories, without resolving
+# Enzyme's dependencies.
+function write_environment(directory, enzyme, core)
+    mkpath(directory)
+    write(
+        joinpath(directory, "Project.toml"),
+        "[deps]\nEnzyme = \"$(DogfoodArtifact.ENZYME)\"\nEnzymeCore = \"$(DogfoodArtifact.CORE)\"\n",
+    )
+    entry(uuid, path) = Any[Dict{String, Any}("uuid" => string(uuid), "version" => "0.0.1", "path" => path)]
+    manifest = Dict{String, Any}(
+        "julia_version" => string(VERSION), "manifest_format" => "2.0",
+        "deps" => Dict{String, Any}(
+            "Enzyme" => entry(DogfoodArtifact.ENZYME, enzyme),
+            "EnzymeCore" => entry(DogfoodArtifact.CORE, core),
+        ),
+    )
+    open(io -> TOML.print(io, manifest), joinpath(directory, "Manifest.toml"), "w")
+    return directory
+end
+
+function check_environment(directory, source)
+    project = Base.active_project()
+    Pkg.activate(directory; io = devnull)
+    return try
+        DogfoodArtifact.check_checkout(source)
+    finally
+        Pkg.activate(dirname(project); io = devnull)
+    end
+end
+
+@testset "source checks of the target environment" begin
+    mktempdir() do root
+        checkout_core = joinpath(DogfoodArtifact.SOURCE, "lib", "EnzymeCore")
+        source = joinpath(root, "Enzyme")
+        core = joinpath(source, "lib", "EnzymeCore")
+        mkpath(dirname(core))
+        cp(checkout_core, core)
+        # Pkg installs a package added by URL in a directory of its own.
+        separate = joinpath(root, "EnzymeCore")
+        cp(checkout_core, separate)
+        chmod(separate, 0o755; recursive = true)
+        environment = joinpath(root, "environment")
+        @test check_environment(write_environment(environment, source, core), source) === nothing
+        @test check_environment(write_environment(environment, source, separate), source) === nothing
+        @test_throws "Develop Enzyme from" check_environment(write_environment(environment, separate, core), source)
+        extra = joinpath(separate, "src", "extra.jl")
+        write(extra, "")
+        @test_throws "Develop EnzymeCore from" check_environment(write_environment(environment, source, separate), source)
+        rm(extra)
+        open(io -> write(io, "\n"), joinpath(separate, "src", "EnzymeCore.jl"), "a")
+        @test_throws "Develop EnzymeCore from" check_environment(write_environment(environment, source, separate), source)
+        @test_throws "no installed copy" check_environment(write_environment(environment, source, joinpath(root, "absent")), source)
+    end
+end
+
+@testset "the installer writes nothing beside itself" begin
+    mktempdir() do root
+        deps = joinpath(root, "Enzyme", "deps")
+        installer = joinpath(deps, "dogfood-libenzyme")
+        mkpath(installer)
+        cp(joinpath(@__DIR__, "..", "dogfood_libenzyme.toml"), joinpath(deps, "dogfood_libenzyme.toml"))
+        for name in ("Artifacts.toml", "Project.toml", "install.jl", "artifact_install.jl", "enzymecore_source.jl", "bundle.toml", "bundle-llvm20.toml")
+            cp(joinpath(@__DIR__, name), joinpath(installer, name))
+        end
+        before = sort!(readdir(installer))
+        environment = joinpath(root, "environment")
+        mkpath(environment)
+        write(joinpath(environment, "Project.toml"), "[deps]\n")
+        # Once in a writable directory, where a write leaves a file, and once in a read-only
+        # one, where it fails. Without Enzyme in the environment the installer stops at its
+        # source check, after the step that used to write here.
+        for mode in (0o755, 0o555)
+            chmod(installer, mode)
+            try
+                command = `$(Base.julia_cmd()) --startup-file=no $(joinpath(installer, "install.jl")) $environment`
+                log = joinpath(root, "install.log")
+                @test !success(pipeline(command; stdout = log, stderr = log))
+                @test occursin("Develop Enzyme from", read(log, String))
+                @test sort!(readdir(installer)) == before
+            finally
+                chmod(installer, 0o755)
+            end
+        end
+    end
+end
+
 @testset "public artifact selection and integrity" begin
     spec = DogfoodArtifact.select_bundle()
     llvm15 = DogfoodArtifact.select_bundle(; julia_version = v"1.10.13", llvm_version = v"15.0.7")

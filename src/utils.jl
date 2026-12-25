@@ -717,6 +717,29 @@ function enzyme_sret_type(fn::LLVM.Function, idx::Int, value::String)::LLVM.LLVM
     return ety
 end
 
+"""
+    instruction_backtrace(inst)
+
+`GPUCompiler.backtrace(inst)`, called dynamically: the Julia frames the instruction comes from.
+DataStructures invalidates `backtrace` (through `iterate` on a `Set`), and with static calls it
+would discard the native code of the passes and rules here that report a location as well.
+"""
+function instruction_backtrace(@nospecialize(inst))::Vector{Base.StackTraces.StackFrame}
+    return Base.inferencebarrier(GPUCompiler.backtrace)(inst)::Vector{Base.StackTraces.StackFrame}
+end
+
+"""
+    show_frames(io, bt)
+
+`Base.show_backtrace(io, bt)`, called dynamically for the same reason: StaticArrays invalidates
+`show_backtrace` (through `convert` to a `Vector`), and with static calls it would discard the
+native code of what reports a location here as well.
+"""
+function show_frames(io::IO, @nospecialize(bt))::Nothing
+    Base.inferencebarrier(Base.show_backtrace)(io, bt)
+    return nothing
+end
+
 # returns the inner type of an sret/enzyme_sret/enzyme_sret_v
 function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruction} = nothing, throw_error = true)::Union{Nothing, LLVM.LLVMType}
 
@@ -732,7 +755,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
         ekind = attr.kind
 
         if ekind == sretkind
-            res = attr.value
+            res = attr.value::LLVM.LLVMType
             if !LLVM.isopaque(vt)
                 @assert vt.element_type == res
             end
@@ -784,7 +807,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
     end
 
     if enzymejl_parmtype_ref == GPUCompiler.BITS_REF && enzymejl_parmtype !== nothing
-        res = convert(LLVM.LLVMType, enzymejl_parmtype)
+        res = convert(LLVM.LLVMType, enzymejl_parmtype)::LLVM.LLVMType
         if !LLVM.isopaque(vt)
             @assert vt.element_type == res
         end
@@ -806,7 +829,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
     ir = string(fn)
     bt = nothing
     if btval !== nothing
-        bt = GPUCompiler.backtrace(btval)
+        bt = instruction_backtrace(btval)
     end
     if mi !== nothing && world !== nothing
         throw(Compiler.EnzymeInternalError{Core.MethodInstance, UInt}(msg, ir, bt, mi, world))

@@ -7,13 +7,175 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Julia no longer crashes in the garbage collector when a differentiated function makes an object
+  with an array field that no code reads, such as `h = Holder(x, 1); work!(h); h.n * x[1]`, and
+  the collector runs while the object is in use. LLVM deleted the store of the field, and the
+  collector followed whatever the memory held before. This happened in Reverse and Forward on Julia
+  1.10, and in Forward on Julia 1.12 for a field that is never set. Enzyme now keeps the first store
+  of every reference in a new object.
+  Check for `unwritten_references` with `Enzyme.has_dogfood_repair`.
+- A function that only reads the arrays of a `Const` tuple or object, and writes its results into
+  `Duplicated` buffers that sit beside it in one tuple of arguments, no longer raises
+  `EnzymeRuntimeActivityError` ("Constant data is used as temporary storage"). A method with varargs
+  has its arguments in such a tuple, and Enzyme took all of it for the constant record. Programs
+  that use an array of the record as temporary storage raise as before. Check for
+  `constant_record_neighbours` with `Enzyme.has_dogfood_repair`.
+- Julia 1.12: a function that picks one of two containers and reads an array's size from one of
+  their abstract fields, such as `W = c.a::Vector{Float64}; W[length(W)]` with `a::AbstractVector`,
+  no longer fails with `EnzymeNoDerivativeError` in Reverse and Forward. LLVM merges the two arrays
+  into one value without a Julia type; Enzyme now takes the type from the check (`::T` or `isa`)
+  that comes before the load.
+  Check for `tested_object_types` with `Enzyme.has_dogfood_repair`.
+- A function that writes differentiated values into a `Const` array through a view of `vec` or
+  `reshape`, such as `view(vec(a), 1:2)`, and reads them back now raises
+  `EnzymeRuntimeActivityError`, as it does for a write through `vec(a)` or `view(a, :, 1)`.
+  Reverse and Forward lost the derivative without an error. The same goes for a value that the
+  function stores in a `Const` array or mutable struct and that a helper then moves to another
+  place in it, such as `shift!(v) = (v[2] = v[1]; nothing)`. An array that is only read or only
+  written this way keeps its gradient and is not copied. Pass such an array as `Duplicated`.
+  Whether Enzyme found such a write also depended on the order in which it looked at the code:
+  `view(W, :, 1) .= 2 .* a; out .= W .* a[1]` with a `Const` matrix `W` lost the derivative
+  without an error on Julia 1.12, in Reverse and Forward, and now raises, too.
+  Check for `constant_view_storage` with `Enzyme.has_dogfood_repair`. Still lost without an error:
+  a number that one round of a loop writes through a view of `vec` or `reshape` and a later
+  round reads through another one (written through `vec(a)` itself, it raises), one that the
+  function itself moves within the array in a loop, and one written in a helper through a view
+  with a vector of indices.
+- On Julia 1.13, a function that takes a `Const` tuple or object no longer raises
+  `EnzymeRuntimeActivityError` for writing into a view that a helper returned when nothing is
+  lost, for example because the view is of an array that the helper made. Check for
+  `constant_helper_views` with `Enzyme.has_dogfood_repair`. The same goes for Julia 1.11 and later
+  with `--check-bounds=yes` when a mutable struct made in the function holds the arrays of a
+  `Const` tuple and exchanges them.
+- On Julia 1.11 and later with `--check-bounds=yes`, the default of `Pkg.test`, Reverse no longer
+  allocates 16 or 32 bytes on every call for a dotted expression such as `out .= W .* a[1]`,
+  where `W` is a `Const` array and a plain argument of the function. A small function that gets
+  the arrays in a tuple or a struct can still allocate 32 bytes there.
+- A derivative of a function that calls itself and returns its own array argument, such as
+  `again(a, n) = n == 0 ? a : again(a, n - 1)`, no longer stops with `AssertionError`
+  ("Deleting argument with an unknown dependency"). On Julia 1.11 and later, such a function no
+  longer raises `EnzymeRuntimeActivityError` for a `Const` array when it only changes the array
+  with constant numbers. Check for `recursive_returned_argument` with
+  `Enzyme.has_dogfood_repair`.
+- Reverse gets the right gradient where a function that is not inlined and takes a `Ptr`, such as
+  `BLAS.axpy!`, overwrites an array that an earlier call read, as in
+  `s = dot(y, x); BLAS.axpy!(2.0, x, y); s + dot(y, x)`. Before Julia 1.12 a `Ptr` is an integer,
+  and libEnzyme took a call that gets only integers not to change any array. It kept no copy, and
+  the reverse of the first call used the new values, without an error. Julia 1.12 was not
+  affected. Check for `integer_address_overwrites` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.12, Enzyme no longer stops with `ArgumentError: Cannot index into non-aggregate type
+  VectorType(<2 x double>)` where a struct holds a tuple of `Core.VecElement`, which Julia stores as
+  one vector, next to an array or another reference. That happened in the forward half of
+  `autodiff_thunk` when it kept such a vector for the reverse half or the function returned one,
+  and with a custom rule whose tape holds one. No gradient was wrong. Check for
+  `vector_tape_fields` with `Enzyme.has_dogfood_repair`.
+- `deps/dogfood-libenzyme/install.jl` also runs from the copy of Enzyme that Pkg installs in a
+  Julia depot, so environments can add Enzyme and EnzymeCore by URL and commit and share their
+  compiled packages. The installer wrote a `Manifest.toml` beside itself, which fails in a
+  read-only folder, and it refused an EnzymeCore outside Enzyme's own directory. It now writes
+  only the target environment's files and accepts an EnzymeCore whose files are the same as in
+  `lib/EnzymeCore`.
+- Reverse of a function that is called once, is not inlined and calls another such function
+  in a loop no longer makes one `malloc` and one `free` per cache in every iteration.
+  A combined Reverse derivative lent its tape arena only to calls in its own loops, so a
+  function called outside a loop had no arena to pass on. On Julia 1.10, a gradient that
+  fills an array this way, row by row, took about twice as long as with the function
+  inlined, and now takes the same time. Check for `single_call_tape_arena` with
+  `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, a function that calls `dot` on an array, changes the array and calls `dot` on it
   again gets the right value and derivative, as in
   `s = dot(x, x); x .= 2 .* x; s + dot(x, x)`. LLVM took the two calls to be the same and kept only
-  the first, in Reverse and Forward, without an error. Julia 1.12 was not affected. One case is
-  still wrong on Julia 1.10, in Reverse: when a function that is not inlined and takes a `Ptr`, such
-  as `BLAS.axpy!`, changes the array between the two calls. Check for `blas_call_pointers` with
-  `Enzyme.has_dogfood_repair`.
+  the first, in Reverse and Forward, without an error. Julia 1.12 was not affected. Check for
+  `blas_call_pointers` with `Enzyme.has_dogfood_repair`.
+- libEnzyme creates the Reverse derivative of a function with a chain of merges faster, such as
+  the length of a broadcast over many arrays when the loop over it is in a function of its own.
+  To rebuild the length, the reverse function rebuilt a step of the chain again for every later
+  step, and tried a step again for both of its uses. The first gradient of such a loop took 41 s
+  with 30 arrays and takes 3.4 s, with the same gradient and the same tape.
+  Check for `merge_chain_rebuild` with `Enzyme.has_dogfood_repair`.
+- Creating and optimizing a large Reverse derivative takes less time in libEnzyme, with the same
+  gradient. The promotion of stack slots, described below, also covers the slots that keep a
+  value of the forward part for the reverse part. The Attributor run before differentiation, on
+  Julia 1.10, no longer derives the alignment of pointers, which took about half of its time on
+  a large function. Three steps of the analysis look up what they need where they copied or
+  listed it for every value: the trial types of merged values, the values Reverse needs, and the
+  numbers in messages about mismatched activity. The first gradient of a function that reads and
+  writes 200 buffers with bounds checks executes 369 billion instructions, where it executed 767
+  billion. For 900 buffers without bounds checks it is 104 billion, where it was 111 billion.
+  Check for `stack_slot_promotion_by_uses`, `attributor_without_alignment`, `type_trial_lookup`,
+  `settled_value_lookup` and `mismatch_message_numbering` with `Enzyme.has_dogfood_repair`.
+- The first derivative of a session that calls a function with a rule, or grows, copies or
+  sorts an array, compiles less of Enzyme's own compiler on Julia 1.10. Enzyme's package image
+  now holds the code that handles these, and that code is compiled once and not once for each
+  kind of LLVM value it is given. The first Reverse gradient of a function that pushes to a
+  vector and calls `hypot` took 9.3 CPU s and takes 5.9.
+  Check for `handlers_in_image` with `Enzyme.has_dogfood_repair`.
+- Linking a large derivative takes less time. Enzyme copies a compiled module into a context of
+  its own before Julia's JIT compiles it, and made that copy twice. For a module of 93 MB of
+  LLVM text, handing it over took 3.2 to 3.7 CPU s and takes 1.7 to 2.2.
+  Check for `jit_module_copied_once` with `Enzyme.has_dogfood_repair`.
+- Compiling the derivative of a large model takes less time. Julia compiles functions of Enzyme's
+  own compiler for the types of each model, and most of them run once. It now compiles them at
+  optimization level 1 while Enzyme compiles a derivative. The Reverse gradient of a model with 16
+  loops takes 62 CPU s to prepare on Julia 1.10, where it took 78. What a derivative calls each
+  time it runs is compiled later, when it first runs, at the level Julia was started with, so
+  warm calls take the same time as before. If another thread compiles a derivative at that
+  moment, such a function can stay at level 1.
+  Check for `compiler_code_level` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.11 and later, `autodiff` no longer throws `Type GenericMemory does not have a
+  definite size.` when the call has a `Const` argument and another argument holds an
+  `AtomicMemory`, in a field of that type or of type `Any`. Before the call, Enzyme checks
+  whether a `Const` argument shares storage with the others. That check does not read an
+  `AtomicMemory`, whose elements can carry a lock, and now answers that storage may be shared,
+  so the call runs the derivative that assumes nothing about sharing. Julia 1.10 has no
+  `AtomicMemory`. Check for `atomic_memory_storage_check` with `Enzyme.has_dogfood_repair`.
+- The first call of a large Reverse gradient spends less time turning stack slots into
+  SSA values. For a slot that several blocks store to, LLVM 15, 18 and 20 walk every block
+  that one of those blocks dominates, so the time grew with the number of slots times the
+  number of blocks, however few blocks use each slot. libEnzyme now promotes such slots
+  itself, at a cost per slot of the places that use it. Enzyme asks for that in Reverse
+  functions with at least 2,048 floating-point slots, after it has moved the initial zeros of
+  the adjoints. A function of 4,000 loops with one slot each took LLVM 15 5.1 s to promote and
+  takes 0.25 s. The promoted code is the same up to the order of the PHI nodes in a block.
+  Check for `stack_slot_promotion` with `Enzyme.has_dogfood_repair`.
+- libEnzyme creates the Reverse derivative of a function over a wide tuple or struct
+  faster, and creates the same derivative. Three things changed. A field read reuses the
+  shadow its tuple or struct already has; before, each read first rebuilt the type
+  description of the whole value, so reading every field of a tuple of n arrays took time in
+  proportion to n squared. The values Reverse saves for its second pass are chosen by a
+  maximum-flow search on numbered values; the former search walked the whole graph once for
+  each saved value. And three scans that ran once per call, per load or per erased
+  instruction now run once per block or not at all. The first gradient of straight-line code
+  over a tuple of 900 buffers took 136 s and takes 68 s with these changes alone. With the
+  other changes listed here it takes 30 s, and the gradient is bit for bit the same.
+  Check for `aggregate_field_shadow_reuse`, `cache_cut_flow` and `cache_analysis_scans`
+  with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, the first derivative of a session no longer compiles most of Enzyme's own
+  compiler again after DataStructures (which Distributions loads) or CategoricalArrays was
+  loaded, before or after Enzyme. Those packages add methods to `merge`, `isequal`, `similar`,
+  `iterate` and `==`, and Julia then discarded the compiler's native code wherever it made
+  such a call with an argument of unknown type. With the public packages of a large model
+  loaded first, the first Reverse gradient of a three-argument function took 17.1 CPU s
+  and takes 3.6. Enzyme alone takes 2.1. Warm calls are unchanged.
+  The repair also covers CommonWorldInvalidations and VectorizationBase (which
+  LoopVectorization loads), whose types add methods to `==`, `convert`, `lcm` and `+`. The
+  first Reverse gradient of a small function took 12.1 CPU s with the former loaded and 23.3
+  with the latter, and takes 4.3 and 4.5. Enzyme alone takes 3.0.
+  Another package that adds generic methods can still discard part of the compiler on Julia
+  1.10.
+  Julia 1.12 and 1.13 infer other calls, and there such packages still discard part of the
+  compiler: a package with methods shaped like those of DataStructures and CategoricalArrays,
+  loaded after Enzyme, takes native code from 392 of 996 compiler functions on Julia 1.12 and
+  from 29 of 1,029 on Julia 1.13. On Julia 1.10 it takes none from 991.
+  Check for `compiler_code_kept` with `Enzyme.has_dogfood_repair`.
+- Reverse derivatives with many caches are smaller. Where a derivative keeps Julia objects,
+  such as an array per iteration, in a cache whose size is known only at run time, it now calls
+  one function to fill the cache and one to look up its type. Before, it held a copy of both for
+  each cache. The derivative of a function with 40 loops that each keep an array per iteration
+  has 28% fewer LLVM instructions. A warm gradient of it executes as many instructions as before,
+  to within 0.15%, when each loop runs 20 times or more, and 0.7% to 2.5% more when each runs
+  fewer than ten times: where a cache grows, the derivative now calls the function that fills it.
+  Check for `shared_cache_helpers` with `Enzyme.has_dogfood_repair`.
 - A package image keeps the derivatives of a large function again. Compiling one can grow the
   heap of the process that writes the image past 4 GiB. From there on, ordinary code and data
   looked like an address in that heap, such as a stored `1` or the constant vector
@@ -29,6 +191,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - On Julia 1.10, Reverse no longer writes past the end of the shadow of a vector whose element type
   is a union of references, such as `Union{Vector{Float64}, Nothing}[x, nothing]`. It cleared one
   byte per element too many, which could crash Julia in a later garbage collection.
+- On Julia 1.10, a function that keeps a buffer in a global, such as a
+  `Ref{Union{Nothing, Vector{Float64}}}`, and allocates it in its first call now raises
+  `EnzymeRuntimeActivityError` from the second call on, as on later versions of Julia. Reverse
+  returned a wrong gradient without an error, because it took what the global held while the
+  derivative was compiled for what it holds when the derivative runs. `set_runtime_activity(Reverse)`
+  gives the right gradient. Check for `reused_global_buffer` with `Enzyme.has_dogfood_repair`.
+- `unsafe_wrap` around the data of a constant array no longer changes that array in Reverse, and no longer
+  gives a wrong derivative in Forward. The constant numbers served as derivative storage of the
+  wrapper, so Reverse added to them. The wrapper now has zeros of its own. A function that stores
+  differentiated values through a wrapper of a `Const` array and reads them through the array or
+  another wrapper raises `EnzymeRuntimeActivityError`. Several derivatives at once (`BatchDuplicated`)
+  now work with such wrappers, too. Check for `wrapped_constant_data` with
+  `Enzyme.has_dogfood_repair`.
 - A function that puts a `Const` array into an object beside active data, such as
   `Ref((A, x))` or a mutable struct, now raises `EnzymeRuntimeActivityError` when it writes
   differentiated values into the array through that object and reads them directly or through
@@ -78,18 +253,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   array as `Duplicated`.
 
   Check for `constant_view_broadcasts` with `Enzyme.has_dogfood_repair`.
-- Reverse no longer copies a `Const` array on every call because the program compares it with
-  the array it writes to, as in `out === W`. Base's `copyto!` from a lazy broadcast asks this for
-  every array of the expression. Where the two are equal the compiler may use either in place
-  of the other, and Enzyme then took the constant array for data that needs a derivative: on
-  Julia 1.10 a constant array of 1,024 numbers cost 8 kB per gradient. A function that picks
-  between the two itself, such as `dest = out === W ? W : out`, could also stop with
-  `EnzymeRuntimeActivityError`, on Julia 1.12 too. This holds for `autodiff` where the `Const`
-  arguments share no memory with the others; other calls can still do either. On Julia 1.12 a function
-  that writes to `out` only where `W === out` holds can still stop with that error. A function
-  that is given one empty array as both the `Const` and the differentiated argument, and then makes
-  it longer and stores differentiated values in it, can now give a zero derivative instead of the
-  error. Check for `constant_equal_pointers` with `Enzyme.has_dogfood_repair`.
 - A function that compares two arrays and picks one, such as `W === x ? x : copy(W)`, no longer
   gets a zero gradient without an error when one array is passed as both `x` (`Duplicated`) and `W`
   (`Const`), or when a global constant holds the array passed as `x`. Where two arrays are equal,
@@ -112,6 +275,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   needed from `W` first. Only arrays of numbers that are arguments themselves are
   checked, not those in a view, a struct, a tuple or a closure. Check for
   `overwritten_const_reads` with `Enzyme.has_dogfood_repair`.
+- A warm Reverse gradient no longer allocates the caches of a loop anew on every call because
+  the loop is in a function that is not inlined and tests a condition its caller changes after
+  the call. The gradient was right, but allocated memory for each iteration of the loop: 48 bytes
+  with 4 rows and 336 with 40 in the test, now none. Check for `frozen_tapes` with
+  `Enzyme.has_dogfood_repair`.
 - A derivative no longer stops with `(INTERNAL ERROR - IR Validity): Argument type mismatch in
   Expr(:invoke)` on Julia 1.13 at a call marked `@noinline` where it is made, such as
   `@noinline Base.materialize(bc)` or `@noinline vcat(a, b)`. Enzyme computes these calls with
@@ -129,6 +297,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   too. A `Const` array used as temporary storage for differentiated values still raises
   `EnzymeRuntimeActivityError` where it did. Check for `constant_merged_addresses` with
   `Enzyme.has_dogfood_repair`.
+- Reverse no longer copies a `Const` array on every call because the program compares it with
+  the array it writes to, as in `out === W`. Base's `copyto!` from a lazy broadcast asks this for
+  every array of the expression. Where the two are equal the compiler may use either in place
+  of the other, and Enzyme then took the constant array for data that needs a derivative: on
+  Julia 1.10 a constant array of 1,024 numbers cost 8 kB per gradient. A function that picks
+  between the two itself, such as `dest = out === W ? W : out`, could also stop with
+  `EnzymeRuntimeActivityError`, on Julia 1.12 too. This holds for `autodiff` where the `Const`
+  arguments share no memory with the others; other calls can still do either. On Julia 1.12 a function
+  that writes to `out` only where `W === out` holds can still stop with that error. A function
+  that is given one empty array as both the `Const` and the differentiated argument, and then makes
+  it longer and stores differentiated values in it, can now give a zero derivative instead of the
+  error. Check for `constant_equal_pointers` with `Enzyme.has_dogfood_repair`.
 - `autodiff` with `ReverseHolomorphic` no longer stops with `setfield!: const field ... cannot
   be changed` when a `Duplicated` argument is a mutable struct that declares a differentiated
   field `const`. Check for `holomorphic_const_fields` with `Enzyme.has_dogfood_repair`.
@@ -420,12 +600,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   warm gradient of such a function runs about 2% more instructions.
   Check for `distant_value_slots` with `Enzyme.has_dogfood_repair`.
 
-- When compiling a large Reverse gradient with many separate loops, LLVM can
-  spend much of the first call walking the whole function once for each scalar
-  adjoint. Enzyme now moves the initial zero for each private scalar adjoint
-  closer to its uses when it can do so outside loops. This applies only to
-  derivatives with at least 4,096 basic blocks and 2,048 eligible slots.
-  Check for `adjoint_slots` with `Enzyme.has_dogfood_repair`.
+- When compiling a large Reverse gradient, LLVM can spend much of the first call
+  walking the whole function once for each scalar adjoint. Enzyme now moves the
+  initial zero for each private scalar adjoint closer to its uses. Outside loops
+  it moves the zero to a place that runs once before the first use. For an
+  adjoint that a single block reads and writes, and sets back to zero at the end,
+  it moves the zero to the top of that block, also inside a loop. Before that it
+  merges each chain of blocks that only follow one another, as the reverse pass
+  of bounds-checked code is, so that an adjoint written in one of them and read
+  in the next counts as used by one block. This applies to derivatives with at
+  least 2,048 such adjoints, however few basic blocks they have: one long block
+  with 8,000 adjoints took 4.2 s to promote and takes 0.4 s.
+  Check for `adjoint_slots` with `Enzyme.has_dogfood_repair`; `adjoint_block_chains`
+  says that the loop-block step, the merging of chains and the threshold without
+  a block count are present.
 
 - A derivative now takes an inline argument of 128 bytes or more by pointer to a copy on
   the caller's stack. `autodiff(Reverse, Const(c), Active, Active(x))` used to pass an
