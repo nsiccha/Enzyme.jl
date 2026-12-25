@@ -486,6 +486,9 @@ end
 csl_batched_forward(f, make, x) =
     only(autodiff(Forward, f, Const(make()), BatchDuplicated(copy(x), (ones(length(x)), ones(length(x))))))
 
+# A helper moves the number it stored within the array, and also stores a constant into the other one.
+@noinline csl_put_moved!(q, s) = (q[1][1] = s; q[2][1] = 2 * q[2][2]; q[1][2] = q[1][1]; nothing)
+csl_moved_by_helper(t, x) = (csl_put_moved!(t, x[1]); t[1][2] * x[2])
 # The helper stores into an array of the tuple, or into another one, whichever a branch picks.
 @noinline csl_copy_scaled!(a, b, s) = (b[1] = a[1] * s; nothing)
 @noinline csl_put_either!(q, w, c, s) = (csl_copy_scaled!(q[1], c ? q[2] : w, s); nothing)
@@ -519,7 +522,7 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_view_second_read, csl_tuple), (csl_behind_copied, csl_tuple), (csl_moved_in_view, csl_tuple),
             (csl_copied_beside, csl_nested), (csl_moved_there, csl_tuple), (csl_moved_on, csl_tuple),
             (csl_inner_beside, csl_nested_tuple), (csl_behind_with_rule, csl_tuple),
-            (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple),
+            (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple), (csl_moved_by_helper, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
             (csl_turns, csl_vector), (csl_read_turns, csl_vector), (csl_turns_returned, csl_vector),

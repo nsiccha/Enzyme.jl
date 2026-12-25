@@ -3198,6 +3198,19 @@ function checks_through(
     return true
 end
 
+# Where a function that `use` is about may leave a number that is read at one of `places`: there, where it moves such a
+# number from, and what it does with the object out of sight, which may read it at any time.
+function lost_places(use::StorageUse, places::Vector{StoragePath})::Vector{StoragePath}
+    found = copy(places)
+    for place in places, from in moved_into(use.fed_back, place)
+        from in found || push!(found, from)
+    end
+    for (at, _) in use.lost
+        at in found || push!(found, at)
+    end
+    return found
+end
+
 # Whether one of the places `lost` may be one that no function further down checks for `call`.
 function loses_unchecked(use::StorageUse, call::LLVM.CallInst, lost::Vector{StoragePath})::Bool
     for i in eachindex(call.arguments)
@@ -6200,7 +6213,8 @@ function add_late_stores!(
         through_view |= all_stores && viewed
         position == THROUGH_VIEW && !through_view && continue
         if position == UNCHECKED_BELOW
-            (all_stores || loses_unchecked(use, store, use.late_at[store])) && add_late_store!(late, store, param, CHECK_CALL)
+            (all_stores || loses_unchecked(use, store, lost_places(use, use.late_at[store]))) &&
+                add_late_store!(late, store, param, CHECK_CALL)
             continue
         elseif position <= 0
             add_late_store!(late, store, param, held ? CHECK_STORE_BELOW : CHECK_STORE)
@@ -6214,7 +6228,8 @@ function add_late_stores!(
         push!(late.calls, store)
         # Where a read of this function may see what the call stores is known.
         within = all_stores || !outside ? nothing : lost_within(
-                param, store.arguments[position], inner, through_view, use.late_at[store], store.parent.parent.parent.datalayout,
+                param, store.arguments[position], inner, through_view, lost_places(use, use.late_at[store]),
+                store.parent.parent.parent.datalayout,
             )
         if within === nothing
             add_late_stores!(late, seen, called.parameters[position], inner, outside, through_view, in_slot, summaries)
@@ -6320,6 +6335,7 @@ function add_lost_stores!(
     for (store, position, in_slot) in use.writers
         (haskey(lost, store) && position != UNCHECKED) || continue
         viewed, places = lost[store]
+        isempty(places) || (places = lost_places(use, places))
         position == THROUGH_VIEW && !viewed && continue
         in_slot = in_slot && held
         if position == UNCHECKED_BELOW
