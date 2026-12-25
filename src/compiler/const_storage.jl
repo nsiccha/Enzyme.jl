@@ -2728,12 +2728,21 @@ function same_place_loads(ld::LLVM.LoadInst)::Vector{LLVM.Value}
     return loads
 end
 
+# Whether `v` is a literal Julia object without bytes, such as `nothing`.
+function is_empty_object(@nospecialize(v::LLVM.Value))::Bool
+    enzyme_ctx = enzyme_context()
+    literal_julia_object(v, enzyme_ctx) || return false
+    return isghostty(typeof(absint(v, enzyme_ctx)[2]))
+end
+
 """
     storage_roots(cur::LLVM.Value)::Vector{LLVM.Value}
 
 The values that may point to the object the tracked pointer `cur` points to: `cur`
 without its casts, what a phi or select it is merges, and for a load every load of
-the same place.
+the same place. An object without bytes, such as `nothing`, is none of them: no value is
+ever stored into it, and each other phi of the function that merges it points to an object
+of its own (repair `empty_object_storage`).
 """
 function storage_roots(@nospecialize(cur::LLVM.Value))::Vector{LLVM.Value}
     roots = LLVM.Value[]
@@ -2754,6 +2763,8 @@ function storage_roots(@nospecialize(cur::LLVM.Value))::Vector{LLVM.Value}
         elseif isa(v, LLVM.SelectInst)
             push!(roots, v)
             push!(todo, v.operands[2], v.operands[3])
+        elseif is_empty_object(v)
+            continue
         elseif isa(v, LLVM.LoadInst)
             append!(roots, same_place_loads(v))
         else

@@ -1,0 +1,2 @@
+summary = "Forward over Reverse through products with the Q of an LQ or Hessenberg factorization, on Julia 1.10, and other code that merges constant data with nothing, no longer raises that constant data is used as temporary storage because of what is stored through another value merged with nothing"
+tests = ["test/empty_object_storage.jl", "test/rules/internal_rules/householder_multiply.jl"]

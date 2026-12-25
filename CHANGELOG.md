@@ -305,6 +305,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and reread it after the write. The check now covers everything the rule can reach.
   Check for `rule_const_reads` with `Enzyme.has_dogfood_repair`.
 
+- Static Forward over Reverse through a product with the Q of an LQ or Hessenberg factorization
+  held `Const`, such as `Q * x`, no longer raises `EnzymeRuntimeActivityError` on Julia 1.10
+  with the message that constant data is used as temporary storage. Nothing was stored into Q.
+  The check followed `nothing`, which the derivative merges with a field of Q on one branch and
+  with other objects elsewhere, and took a store through one of those for a store into Q. It
+  now leaves out objects without bytes, such as `nothing`. Check for `empty_object_storage`
+  with `Enzyme.has_dogfood_repair`.
+
 - On Julia 1.10, a Reverse gradient no longer allocates on each call of a `@noinline` method
   that collects its operands with `args::Vararg` and passes a `view` among them to another
   function, even on a branch that is not taken, such as
