@@ -22,7 +22,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   On the other hand, constants from an array that a helper builds with `push!`, `pushfirst!`,
   `insert!`, `popfirst!` or `deleteat!` may be written into a `Const` array and read back. That
   raised, though no derivative is lost. Check for `constant_storage_losses` with
-  `Enzyme.has_dogfood_repair`. Still lost without an error: a number that a round of a loop leaves
+  `Enzyme.has_dogfood_repair`. Some functions that lose nothing now raise, too, mostly on Julia 1.10 and
+  1.11: there, for example, a helper that gets an array twice in one tuple, as in `f((t, t.b))`, and moves
+  numbers within one of the arrays. Still lost without an error: a number that a round of a loop leaves
   for a later one, if each round goes to other places of the array or if the loop writes or reads
   it at an index instead of through a function.
 - A gradient that raises an error no longer breaks later ones. If a function calls a `@noinline`
