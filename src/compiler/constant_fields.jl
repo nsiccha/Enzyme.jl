@@ -1831,14 +1831,17 @@ end
 # Whether the pointer `val` can come from a global or a literal object, or be read from one: through
 # merges, the parameters and results of functions, and records. Not through memory it was stored in,
 # where destinations often pass. A call without a body can return any object, unless it makes one.
+# An array in another shape (`reshaped_array`) has the elements of its source, so it comes from
+# where the source does. `cf.copies` lists it too, beside the copies that have elements of their own.
 function read_from_global(cf::ConstantFields, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
     while true
         val = constant_data_source(val)
-        if isa(val, LLVM.LoadInst) || isa(val, LLVM.ExtractValueInst) ||
+        reshaped = reshaped_array(val)
+        if reshaped !== nothing
+            val = reshaped.source
+        elseif isa(val, LLVM.LoadInst) || isa(val, LLVM.ExtractValueInst) ||
                 called_function_name(val) == "julia.pointer_from_objref"
             val = val.operands[1]
-        elseif called_function_name(val) in ARRAY_RESHAPES
-            val = val.operands[2]
         else
             break
         end
