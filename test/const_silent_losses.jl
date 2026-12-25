@@ -323,6 +323,26 @@ csl_first_read(t, x) = (csl_put_second!((t[1], t[1]), t, x[1]); csl_sum(t[1], x)
 @noinline csl_second_of(t) = t[2]
 @noinline csl_scale_behind(q, s) = q[3][1] * s
 csl_behind_returned(t, x) = (t[2][1] = x[1]; csl_scale_behind((t, 1, csl_second_of(t)), x[2]))
+@noinline csl_first_of(t) = t[1]
+csl_behind_later(t, x) =
+    (t[2][1] = x[1]; csl_scale_behind((t, 1, csl_first_of((csl_second_of(t), t[1]))), x[2]))
+# The helper calls itself, or gets a view beside the pair.
+@noinline csl_count_down!(q, s, n) = n == 0 ? 0.0 : (r = q[3][1]; q[1][2][1] = s; r + csl_count_down!(q, s, n - 1))
+csl_read_recursive(t, x) = csl_count_down!((t, 1, t[2]), x[1], 2) * x[2]
+@noinline csl_put_view!(q, v, s) = (v[1] = 2 * q[1][1] * s; nothing)
+csl_view_second_read(t, x) = (csl_put_view!((t[1], t[1]), view(t[2], :, 1), x[1]); csl_sum(t[2], x))
+csl_view_first_read(t, x) = (csl_put_view!((t[1], t[1]), view(t[2], :, 1), x[1]); csl_sum(t[1], x))
+# It copies what the pointer leads to.
+@noinline csl_scale_copied(q, s) = copy(q[3])[1] * s
+csl_behind_copied(t, x) = (t[2][1] = x[1]; csl_scale_copied((t, 1, t[2]), x[2]))
+# It reads first, or what it stores through the pointer is constant.
+@noinline csl_read_put!(q, t, s) = (r = t[2][1]; q[3][1] = s; r)
+csl_read_before(t, x) = csl_read_put!((t, 1, t[2]), t, x[1]) * x[2]
+@noinline csl_put_constant!(q, x) = (q[3][1] = 2 * q[3][2]; s = csl_sum(q[1][2], x); q[1][1][1] = x[1]; s)
+csl_constant_behind(t, x) = csl_put_constant!((t, 1, t[2]), x)
+# A helper moves what the caller wrote another way within the view it gets, and reads it.
+@noinline csl_shift_read(v, s) = (v[2] = v[1]; v[2] * s)
+csl_moved_in_view(t, x) = (t[2][1] = x[1]; csl_shift_read(view(vec(t[2]), 1:2), x[2]))
 # A number written through one array, moved within a second one and read there.
 csl_moved_in_vec(t, x) = (t[2][1] = x[1]; v = vec(t[2]); v[2] = v[1]; v[2] * x[2])
 csl_moved_in_second(t, x) = (a = vec(t[2]); a[1] = x[1]; b = vec(t[2]); b[2] = b[1]; b[2] * x[2])
@@ -448,7 +468,9 @@ csl_batched_forward(f, make, x) =
             (csl_part_filled, csl_tuple), (csl_vec_shifted, csl_tuple), (csl_filled_two_deep, csl_tuple),
             (csl_view_and_array, csl_tuple), (csl_array_behind, csl_tuple), (csl_read_behind, csl_tuple),
             (csl_read_deeper, csl_tuple), (csl_read_beside, csl_tuple), (csl_read_apart, csl_tuple), (csl_second_read, csl_tuple),
-            (csl_behind_returned, csl_tuple), (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple),
+            (csl_behind_returned, csl_tuple), (csl_behind_later, csl_tuple), (csl_read_recursive, csl_tuple),
+            (csl_view_second_read, csl_tuple), (csl_behind_copied, csl_tuple), (csl_moved_in_view, csl_tuple),
+            (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
             (csl_turns, csl_vector), (csl_read_turns, csl_vector), (csl_turns_returned, csl_vector),
@@ -479,6 +501,7 @@ csl_batched_forward(f, make, x) =
             (csl_tuple_shift_unread, csl_tuple), (csl_tuple_shift_constant, csl_tuple), (csl_two_read, csl_two),
             (csl_turns_unwritten, csl_vector), (csl_array_behind_unread, csl_tuple),
             (csl_own_list_unread, csl_with_list), (csl_first_read, csl_tuple),
+            (csl_view_first_read, csl_tuple), (csl_read_before, csl_tuple), (csl_constant_behind, csl_tuple),
             (csl_refreshed, csl_counted), (csl_masked, csl_mask), (csl_tuple_counted, csl_tuple),
         )
         expected = csl_difference(f, make, x)
