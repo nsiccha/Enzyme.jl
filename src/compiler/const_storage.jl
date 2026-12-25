@@ -6347,13 +6347,23 @@ function only_in(accesses::StorageAccesses, others::StorageAccesses)::Vector{Tup
     return found
 end
 
-# `path` without how a pointer got there.
-only_place(path::StoragePath)::StoragePath = StoragePath(path.fields, path.offset, path.deep, path.copy, 0)
+# `path` without the memory that a pointer to it went through.
+only_place(path::StoragePath)::StoragePath = with_via(path, NO_MEMORY)
 
 # Whether an access at `direct` is in the block that `ruled`, a place reached through the result
-# of a rule, is in. A rule that returns one of several arrays says nothing about a certain one.
-in_ruled_block(ruled::StoragePath, direct::StoragePath)::Bool =
-    !ruled.deep && (direct.deep ? starts_with(ruled.fields, direct.fields) : ruled.fields == direct.fields)
+# of a rule, is in. A rule that returns one of several arrays says nothing about a certain one, so
+# the fields that lead to the array must be the same. The last one leads to its numbers, and may be
+# either of two from Julia 1.11 on: an array has a pointer to its data and one to its memory.
+function in_ruled_block(ruled::StoragePath, direct::StoragePath)::Bool
+    ruled.deep && return false
+    direct.deep && return starts_with(ruled.fields, direct.fields)
+    n = length(ruled.fields)
+    length(direct.fields) == n && starts_with(ruled.fields, direct.fields) || return false
+    for i in 1:(n - 1)
+        ruled.fields[i] == direct.fields[i] || return false
+    end
+    return true
+end
 
 """
     add_rule_stores!(late, seen_past, seen_results, compared, param, past, through, held, past_rules, with_results)
