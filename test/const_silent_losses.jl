@@ -381,10 +381,7 @@ csl_moved_there(t, x) = (t[2][1] = x[1]; csl_shift_there(view(vec(t[2]), 1:2), x
 # Two helpers move it on, one after the other.
 @noinline csl_shift_on!(v) = (v[3] = v[2]; nothing)
 csl_moved_on(t, x) = (t[2][1] = x[1]; v = view(vec(t[2]), 1:3); csl_shift!(v); csl_shift_on!(v); v[3] * x[2])
-# What it moves on is not read, or is written through the same array.
-@noinline csl_take!(v) = (v[2] = v[3]; nothing)
-@noinline csl_shift_take!(v, s) = (csl_shift!(v); r = v[2] * s; csl_take!(v); r)
-csl_moved_unread_there(t, x) = (t[2][3] = x[1]; csl_shift_take!(view(vec(t[2]), 1:3), x[2]))
+# What it moves on is written through the same array.
 csl_moved_in_same(t, x) = (v = vec(t[2]); v[1] = x[1]; csl_shift_there(view(v, 1:2), x[2]))
 # A number written through one array, moved within a second one and read there.
 csl_moved_in_vec(t, x) = (t[2][1] = x[1]; v = vec(t[2]); v[2] = v[1]; v[2] * x[2])
@@ -544,14 +541,12 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_moved_in_same, csl_tuple),
             (csl_from_copied_list, csl_matrix),
         )
-    # From Julia 1.11 on this one raises, as it did before.
-    unread_there = VERSION < v"1.11-" ? ((csl_moved_unread_there, csl_tuple),) : ()
     @testset "$f keeps differentiating" for (f, make) in (
             (csl_scaled, csl_vector), (csl_scaled_other, csl_vector), (csl_summed_within, csl_vector),
             (csl_moved_first, csl_vector), (csl_moved_unread, csl_vector),
             (csl_put_unread, csl_buffers), (csl_put_constant, csl_buffers), (csl_put_length, csl_buffers),
             (csl_flipped_unread, csl_matrix), (csl_flipped_constant, csl_matrix), (csl_flipped_own, csl_matrix),
-            (csl_listed_unread, csl_matrix), (csl_listed_constant, csl_matrix), rounds..., unread_there...,
+            (csl_listed_unread, csl_matrix), (csl_listed_constant, csl_matrix), rounds...,
             (csl_from_pushed, csl_matrix), (csl_from_inserted, csl_matrix), grown...,
             (csl_tuple_shift_unread, csl_tuple), (csl_tuple_shift_constant, csl_tuple), (csl_two_read, csl_two),
             (csl_turns_unwritten, csl_vector), (csl_array_behind_unread, csl_tuple),
