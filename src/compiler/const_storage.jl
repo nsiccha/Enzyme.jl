@@ -2793,15 +2793,21 @@ end
 # follows the rest, and objects that `fn` gets, as memory where the object has a shadow of its
 # own (`beside_active`).
 # Without a shadow, `gutils` tells whether the object goes into memory with one: then this holds
-# (`has_shadow_beside`), and the walk follows it there in the same way.
+# (`has_shadow_beside`), and the walk follows it there in the same way. With `copies_only` a walk
+# has to find the stores again that are checked right before they happen. `slots` is given for the
+# address of a header, which libEnzyme takes for active if `reshape` made it, and so the view or the
+# list of pointers that it is put into.
 function follows_holder(
         @nospecialize(base::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
         gutils::Union{Nothing, GradientUtils}, summaries::StorageSummaries, summary::Bool,
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}} = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}(),
     )::Bool
     summaries.direct || return is_fresh_object(base) && holds_only_object(base, paths)
-    gutils === nothing || return is_constant_value(gutils, base)
-    return !summary || holds_only_object(base, paths, Set{LLVM.Value}(), slots)
+    if gutils !== nothing
+        is_constant_value(gutils, base) && return true
+        summaries.copies_only && !isempty(slots) || return false
+    end
+    return (gutils === nothing && !summary) || holds_only_object(base, paths, Set{LLVM.Value}(), slots)
 end
 
 # Whether a walk for an object without a shadow follows it also into active memory that the
