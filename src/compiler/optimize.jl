@@ -239,6 +239,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             register!(pb, StripNonPointerLoadInvariantGroups())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
             register!(pb, MarkSimdLoopsPass())
+            register!(pb, MarkLoopRoundsPass())
             register!(pb, HoistIvdepLoadsPass())
             register!(pb, HoldWriteBarriersPass())
             register!(pb, ReleaseWriteBarriersPass())
@@ -300,6 +301,8 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     # unknown trip count gives it a strided body and a remainder loop,
                     # which the reverse pass inherits and the vectorizer after AD turns
                     # into gathers and scatters.
+                    # The storage check treats the copies of an instruction like the rounds of a loop.
+                    add!(fpm, MarkLoopRoundsPass())
                     add!(fpm, LoopUnrollPass(opt_level = 2, partial = false, runtime = false)) # what opt level?
                     add!(fpm, StashGCAllocTypes())
                     add!(fpm, AllocOptPass())

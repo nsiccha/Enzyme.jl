@@ -1,0 +1,2 @@
+summary = "Keep an argument that a function calling itself returns, when the result of that call is used"
+tests = ["test/recursive_returned_array.jl"]

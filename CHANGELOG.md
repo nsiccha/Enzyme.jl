@@ -7,6 +7,37 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A function that writes differentiated values into a `Const` array through a view of `vec` or
+  `reshape`, such as `view(vec(a), 1:2)`, and reads them back now raises
+  `EnzymeRuntimeActivityError`, as it does for a write through `vec(a)` or `view(a, :, 1)`.
+  Reverse and Forward lost the derivative without an error. The same goes for a value that the
+  function stores in a `Const` array or mutable struct and that a helper then moves to another
+  place in it, such as `shift!(v) = (v[2] = v[1]; nothing)`. An array that is only read or only
+  written this way keeps its gradient and is not copied. Pass such an array as `Duplicated`.
+  Whether Enzyme found such a write also depended on the order in which it looked at the code:
+  `view(W, :, 1) .= 2 .* a; out .= W .* a[1]` with a `Const` matrix `W` lost the derivative
+  without an error on Julia 1.12, in Reverse and Forward, and now raises, too.
+  Check for `constant_view_storage` with `Enzyme.has_dogfood_repair`. Still lost without an error:
+  a number that one round of a loop writes through a view of `vec` or `reshape` and a later
+  round reads through another one (written through `vec(a)` itself, it raises), one that the
+  function itself moves within the array in a loop, and one written in a helper through a view
+  with a vector of indices.
+- On Julia 1.13, a function that takes a `Const` tuple or object no longer raises
+  `EnzymeRuntimeActivityError` for writing into a view that a helper returned when nothing is
+  lost, for example because the view is of an array that the helper made. Check for
+  `constant_helper_views` with `Enzyme.has_dogfood_repair`. The same goes for Julia 1.11 and later
+  with `--check-bounds=yes` when a mutable struct made in the function holds the arrays of a
+  `Const` tuple and exchanges them.
+- On Julia 1.11 and later with `--check-bounds=yes`, the default of `Pkg.test`, Reverse no longer
+  allocates 16 or 32 bytes on every call for a dotted expression such as `out .= W .* a[1]`,
+  where `W` is a `Const` array and a plain argument of the function. A small function that gets
+  the arrays in a tuple or a struct can still allocate 32 bytes there.
+- A derivative of a function that calls itself and returns its own array argument, such as
+  `again(a, n) = n == 0 ? a : again(a, n - 1)`, no longer stops with `AssertionError`
+  ("Deleting argument with an unknown dependency"). On Julia 1.11 and later, such a function no
+  longer raises `EnzymeRuntimeActivityError` for a `Const` array when it only changes the array
+  with constant numbers. Check for `recursive_returned_argument` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse gets the right gradient where a function that is not inlined and takes a `Ptr`, such as
   `BLAS.axpy!`, overwrites an array that an earlier call read, as in
   `s = dot(y, x); BLAS.axpy!(2.0, x, y); s + dot(y, x)`. Before Julia 1.12 a `Ptr` is an integer,
@@ -147,6 +178,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - On Julia 1.10, Reverse no longer writes past the end of the shadow of a vector whose element type
   is a union of references, such as `Union{Vector{Float64}, Nothing}[x, nothing]`. It cleared one
   byte per element too many, which could crash Julia in a later garbage collection.
+- On Julia 1.10, a function that keeps a buffer in a global, such as a
+  `Ref{Union{Nothing, Vector{Float64}}}`, and allocates it in its first call now raises
+  `EnzymeRuntimeActivityError` from the second call on, as on later versions of Julia. Reverse
+  returned a wrong gradient without an error, because it took what the global held while the
+  derivative was compiled for what it holds when the derivative runs. `set_runtime_activity(Reverse)`
+  gives the right gradient. Check for `reused_global_buffer` with `Enzyme.has_dogfood_repair`.
 - A function that puts a `Const` array into an object beside active data, such as
   `Ref((A, x))` or a mutable struct, now raises `EnzymeRuntimeActivityError` when it writes
   differentiated values into the array through that object and reads them directly or through

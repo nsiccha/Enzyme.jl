@@ -100,6 +100,20 @@ end
 inserted_values(enzyme_ctx::EnzymeContext) = enzyme_ctx.inserted_values
 inserted_values(::Nothing) = nothing
 
+"""
+    reads_changing_memory(load)::Bool
+
+Whether the reference that `load` reads can be another one when the code runs, as that in a field of a
+mutable object. What is there while the code is compiled says nothing about the reference then: a buffer
+that the first call allocates is still `nothing`. Julia marks such loads as atomic.
+"""
+function reads_changing_memory(load::LLVM.LoadInst)::Bool
+    LLVM.API.LLVMGetOrdering(load) == LLVM.API.LLVMAtomicOrderingNotAtomic && return false
+    haskey(load.metadata, "tbaa") || return true
+    operands = load.metadata["tbaa"].operands
+    return !(length(operands) >= 2 && md_node_name(operands[2]) in ("jtbaa_immut", "jtbaa_const"))
+end
+
 # The object `arg` stands for. `enzyme_ctx` is the compilation `arg` belongs to, which knows the
 # values it named (`nothing` outside of one); `phis` are the phis being resolved further up, see
 # `absint_phi`.
@@ -297,7 +311,7 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
             found = julia_global(ce.name)
             found === nothing || return (true, something(found))
         end
-        if isa(ce, LLVM.ConstantInt)
+        if isa(ce, LLVM.ConstantInt) && !reads_changing_memory(arg)
             ptr = unsafe_load(reinterpret(Ptr{Ptr{Cvoid}}, convert(UInt, ce)))
             if ptr == C_NULL
                 # bt = GPUCompiler.backtrace(arg)
