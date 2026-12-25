@@ -3985,6 +3985,7 @@ end
             !has_rule(orig, gutils)
         return true
     end
+    calls_reshape(orig) && record_reshaped_constant!(orig, gutils)
     tape = enzyme_custom_common_rev(true, B, orig, gutils, normalR, shadowR, nothing) #=tape=#
     if tape != C_NULL
         unsafe_store!(tapeR, tape)

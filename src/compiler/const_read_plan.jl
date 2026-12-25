@@ -20,17 +20,46 @@
 # - a merge whose result is only read, such as `cond ? computed : h.b` summed in a loop, or a store
 #   of the inactive value into a stack slot whose every load is only read, as `copyto!(dest, src)`
 #   builds the `SubArray` it passes to `copyto_unaliased!`: nothing at all is written through it.
+#
+# Enzyme's own rule for `reshape` on Julia 1.11+ breaks the premise as well: it gives the array it
+# makes of a constant one a shadow of its own, so what is written through that array counts as
+# differentiable and lands in the memory of the constant one (`record_reshaped_constant!`).
 function record_mixed_activity!(
         B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), @nospecialize(data2::LLVM.Value),
         enzyme_ctx::Union{EnzymeContext, Nothing},
     )
     mod = LLVM.parent(LLVM.parent(LLVM.insert_block(B)))
-    flags = LLVM.flags(mod)
-    haskey(flags, "enzyme_const_args_disjoint") || return nothing
-    haskey(flags, "enzyme_mixed_activity") && return nothing
-    exposes_written_memory(val, data2, enzyme_ctx) || return nothing
-    flags["enzyme_mixed_activity", LLVM.API.LLVMModuleFlagBehaviorWarning] =
+    needs_mixed_activity_mark(mod) || return nothing
+    exposes_written_memory(val, data2, enzyme_ctx) && mark_mixed_activity!(mod)
+    return nothing
+end
+
+needs_mixed_activity_mark(mod::LLVM.Module)::Bool =
+    haskey(LLVM.flags(mod), "enzyme_const_args_disjoint") && !haskey(LLVM.flags(mod), "enzyme_mixed_activity")
+
+function mark_mixed_activity!(mod::LLVM.Module)::Nothing
+    LLVM.flags(mod)["enzyme_mixed_activity", LLVM.API.LLVMModuleFlagBehaviorWarning] =
         LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
+    return nothing
+end
+
+# Mark the module (`record_mixed_activity!`) if `call`, a call of `reshape` that Enzyme's own rule
+# differentiates, makes an active array of a constant one that existed when the function was called, and
+# something writes through it.
+function record_reshaped_constant!(call::LLVM.CallInst, gutils::GradientUtils)::Nothing
+    mod = LLVM.parent(LLVM.parent(LLVM.parent(call)))
+    needs_mixed_activity_mark(mod) || return nothing
+    is_constant_value(gutils, call) && return nothing
+    enzyme_ctx = enzyme_context()
+    for source in call.arguments
+        ty = source.value_type
+        # The other argument, the size, is no Julia object.
+        (isa(ty, LLVM.PointerType) && ty.addrspace == Tracked && is_constant_value(gutils, source)) || continue
+        fresh_reference_free_array(source, enzyme_ctx, Set{LLVM.Value}()) && continue
+        only_read(call, Set{LLVM.Value}(), MixedSiteWalk(mod, enzyme_ctx)) && continue
+        mark_mixed_activity!(mod)
+        break
+    end
     return nothing
 end
 

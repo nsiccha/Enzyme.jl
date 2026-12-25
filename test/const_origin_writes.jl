@@ -133,6 +133,18 @@ function cow_zerofill(u, X, y, z, consts)
     return cow_probe(sum(abs2, y) + z[1])
 end
 
+# The matrix is an array that `reshape` makes of a vector, and nothing is written through it.
+function cow_reshaped(u, X, y, z, consts)
+    mul!(y, reshape(consts[2], COW_N, COW_D), u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+# Such an array of the other buffer, written with differentiable numbers.
+function cow_buffer_reshaped(u, X, y, z, consts)
+    mul!(y, X, u)
+    return cow_probe(cow_finish!(reshape(z, COW_N ÷ 2, 2), y))
+end
+
 # A constant stored into the matrix itself, through a vector sharing its
 # memory: legal for Const memory, and the reverse pass must read the matrix as
 # the product saw it.
@@ -186,7 +198,7 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
     reference, _ = cow_gradient(cow_fresh)
     @test any(!iszero, reference)
 
-    @testset "gradient: $f" for f in (cow_direct, cow_slots)
+    @testset "gradient: $f" for f in (cow_direct, cow_slots, cow_reshaped, cow_buffer_reshaped)
         du, _ = cow_gradient(f)
         @test du ≈ reference rtol = 1.0e-12
     end
@@ -209,7 +221,7 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
     if COW_MALLINFO2[] != C_NULL
         matrix_bytes = COW_N * COW_D * sizeof(Float64)
         constant_writes = (cow_constantstore, cow_constantcall, cow_zerofill)
-        uncopied = (cow_direct, cow_slots, cow_activestore)
+        uncopied = (cow_direct, cow_slots, cow_activestore, cow_reshaped, cow_buffer_reshaped)
         COW_POINTER_WRITES && (uncopied = (uncopied..., constant_writes...))
         @testset "matrix not copied: $f" for f in uncopied
             cow_gradient(f)

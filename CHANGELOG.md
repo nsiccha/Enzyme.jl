@@ -31,6 +31,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   callee reads. A later gradient of another function that calls the
   same callee used that derivative and crashed (seen on Julia 1.13 with a view that has a vector of
   indices). Check for `shared_callee_before_error` with `Enzyme.has_dogfood_repair`.
+- Julia 1.11 and later: Reverse returns the right gradient for a function that reads a `Const` array
+  and then overwrites it with differentiated values through `vec(a)`, `reshape(a, 4)` or a view such
+  as `view(a, 1:2)`. It did not keep what the array held before, and the gradient was wrong without
+  an error. Check for `overwritten_const_reads` with `Enzyme.has_dogfood_repair`.
 - A function that only reads the arrays of a `Const` tuple or object, and writes its results into
   `Duplicated` buffers that sit beside it in one tuple of arguments, no longer raises
   `EnzymeRuntimeActivityError` ("Constant data is used as temporary storage"). A method with varargs
