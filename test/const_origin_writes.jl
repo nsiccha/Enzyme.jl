@@ -1,4 +1,4 @@
-using Enzyme, LinearAlgebra, Libdl, Test
+using Enzyme, InteractiveUtils, LinearAlgebra, Libdl, Test
 using Enzyme: EnzymeRules
 import LLVM
 
@@ -880,6 +880,37 @@ plain_check(f, u, du, X, cs) =
     @test Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const((X, view(X, :, 1)))))
     @test !Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const(Ref(1.0))))
     @test !Enzyme.Compiler.plain_annotations(f, (Duplicated(u, du), Const([u])))
+end
+
+# A few comparisons take less time than finding the recorded answer, so they come first, and the
+# caller holds no reference to the table of answers.
+applies_plain(ptr, f, u, du, c) =
+    Enzyme.Compiler.disjoint_derivative_applies(ptr, f, (Duplicated(u, du), Const(c)))
+
+@testset "A few arrays of plain values are compared before the recorded answer" begin
+    C = Enzyme.Compiler
+    u, c = collect(1.0:4.0), collect(5.0:8.0)
+    du = zero(u)
+    f = Const(cow_direct)
+    # Low addresses, where no derivative's code can be, and none the testsets below record.
+    unrecorded, any_arguments = Ptr{Cvoid}(UInt(72)), Ptr{Cvoid}(UInt(88))
+    C.no_disjoint_check!(any_arguments)
+    for (other, apart) in ((c, true), (u, false), (view(u, 2:3), false), (Float64[], true), ((c, u), false))
+        @test applies_plain(unrecorded, f, u, du, other) == apart
+        @test applies_plain(any_arguments, f, u, du, other)
+    end
+    @test C.needs_disjoint_check(unrecorded)
+    @test (@allocated applies_plain(unrecorded, f, u, du, c)) == 0
+
+    types = Tuple{Ptr{Cvoid}, typeof(f), typeof(u), typeof(du), typeof(c)}
+    code = sprint(io -> code_llvm(io, applies_plain, types; debuginfo = :none))
+    @test occursin("recorded_disjoint_answer", code)
+    @test !occursin("gcframe", code) && !occursin("ht_keyindex", code)
+    # With more arrays the recorded answer comes first, as one lookup saves all comparisons.
+    many = ntuple(i -> [Float64(i)], C.DisjointCheck.PLAIN_DISJOINT_FIRST_PAIRS)
+    @test applies_plain(unrecorded, f, u, du, many)
+    @test !applies_plain(unrecorded, f, u, du, (many..., u))
+    @test applies_plain(any_arguments, f, u, du, (many..., u))
 end
 
 # Other arguments are walked. The walk keeps its state per task, so a check that reaches no
