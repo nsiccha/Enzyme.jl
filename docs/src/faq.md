@@ -395,6 +395,24 @@ With `Const(b)`, the reused buffer has no derivative storage. When a branch choo
 
 This check cannot catch every misuse. If a call hides the write, the derivative can still be wrong. Turning on runtime activity can also silently lose the derivative. Pass the object that owns the buffer as `Duplicated`.
 
+## One array as both `Const` and `Duplicated`
+
+The same array can be passed twice, as `Const(x)` for `W` and as `Duplicated(x, dx)` for `x`. `Const` asks for no derivative of what `W` holds when the function is called. What the function itself stores through `x` has a derivative, but a read through `W` gives it none. If the function reads an element through `W` after it has stored something there through `x`, part of the gradient would be lost, so Enzyme raises `EnzymeRuntimeActivityError`:
+
+```julia
+function f(W, x)
+    x .= 2 .* x
+    return sum(abs2, W)  # reads what the line before stored
+end
+
+x = [1.0, 2.0]
+Enzyme.autodiff(Reverse, Const(f), Active, Const(x), Duplicated(x, zero(x)))  # raises
+```
+
+A function that reads each element before it overwrites it, such as `x .= W .* x`, keeps its right gradient. Enzyme proves that order when it compiles the derivative. Where it cannot, it raises although nothing would be lost. Two arrays that share no memory never raise.
+
+This check only covers arrays of numbers that are arguments themselves. It does not see one array that is also held by a view, a struct, a tuple or a closure.
+
 ## Reused zero shadows of constant data
 
 A function can store constant data into a `Duplicated` argument, for example a view of a struct that holds a `Const` array beside active data, assigned to a `Duplicated` `Ref`. The stored struct then needs a shadow, and Enzyme gives the constant array a zero-filled copy as its part of that shadow. Derivatives written into that copy are discarded.

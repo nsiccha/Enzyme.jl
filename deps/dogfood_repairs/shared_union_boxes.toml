@@ -1,0 +1,2 @@
+summary = "Differentiate code that reads a variable holding an array or a number after a test of its type index, as `stack` of a zero-dimensional array and a number does, instead of raising `IllegalTypeAnalysisException`"
+tests = ["test/shared_union_boxes.jl", "test/concatenation.jl"]

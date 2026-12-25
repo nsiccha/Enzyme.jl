@@ -35,7 +35,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - Julia 1.11 and later: Reverse returns the right gradient for a function that reads a `Const` array
   and then overwrites it with differentiated values through `vec(a)`, `reshape(a, 4)` or a view such
   as `view(a, 1:2)`. It did not keep what the array held before, and the gradient was wrong without
-  an error. Check for `overwritten_const_reads` with `Enzyme.has_dogfood_repair`.
+  an error. Check for `const_overwritten_after_read` with `Enzyme.has_dogfood_repair`.
+- `stack` of a zero-dimensional array and a number, such as `stack((fill(x[1]), x[2]))`, and loops
+  over a tuple or `Vector{Any}` that holds arrays and numbers no longer raise
+  `IllegalTypeAnalysisException` where one variable is the array in one step and the number in
+  another. Julia tests which of the two it is and reads the same object as either, and Enzyme found
+  both layouts in it. Check for `shared_union_boxes` with `Enzyme.has_dogfood_repair`.
 - Julia no longer crashes in the garbage collector when a differentiated function makes an object
   with an array field that no code reads, such as `h = Holder(x, 1); work!(h); h.n * x[1]`, and
   the collector runs while the object is in use. LLVM deleted the store of the field, and the
@@ -278,6 +283,28 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   array as `Duplicated`.
 
   Check for `constant_view_broadcasts` with `Enzyme.has_dogfood_repair`.
+- A function that compares two arrays and picks one, such as `W === x ? x : copy(W)`, no longer
+  gets a zero gradient without an error when one array is passed as both `x` (`Duplicated`) and `W`
+  (`Const`), or when a global constant holds the array passed as `x`. Where two arrays are equal,
+  LLVM may use either in place of the other, and Enzyme then took the derivative of the wrong one.
+  LLVM no longer sees such comparisons before differentiation. `W === x ? x : copy(W)` was wrong
+  on Julia 1.10 and 1.12, `x === W ? x : copy(W)` and the global constant on Julia 1.10. On Julia
+  1.10 such a function now allocates one or two more arrays of that size on every call through
+  `autodiff_deferred` or `autodiff_thunk`, which do not check whether the arguments share memory.
+  Check for `constant_or_copy_pick` with `Enzyme.has_dogfood_repair`.
+- One array passed as both `Const(W)` and `Duplicated(x, dx)` no longer loses part of the gradient
+  without an error. That happened when the function wrote the array through `x` and then read the
+  written elements through `W`. Such a call now raises `EnzymeRuntimeActivityError`, in Reverse and
+  Forward, and names the store and the read. A function that reads each element before it
+  overwrites it, such as `x .= W .* x` or `x[i] = W[i + 1] * x[i]`, keeps its right gradient.
+  Enzyme has to prove that order when it compiles the derivative. Where it cannot, the call raises
+  although nothing would be lost. That happens for some loops that pick between `W` and another
+  array of other sizes, for loops whose stride is only known at run time, and for functions that
+  resize an array, catch an error, or get `W` back from a call that Enzyme cannot look into. Two
+  arrays that share no memory never raise. Pass the array as `Duplicated` only, or read what is
+  needed from `W` first. Only arrays of numbers that are arguments themselves are
+  checked, not those in a view, a struct, a tuple or a closure. Check for
+  `overwritten_const_reads` with `Enzyme.has_dogfood_repair`.
 - A warm Reverse gradient no longer allocates the caches of a loop anew on every call because
   the loop is in a function that is not inlined and tests a condition its caller changes after
   the call. The gradient was right, but allocated memory for each iteration of the loop: 48 bytes

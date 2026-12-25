@@ -4,7 +4,7 @@ using Enzyme, Test
 # reads. The reverse pass needs what the array held before, so the forward pass keeps a copy. From
 # Julia 1.11 on, Enzyme's own rule for `reshape` gives the array that `vec`, `reshape` and most views
 # make of a constant one a shadow, and `autodiff` took what is written through that for a write into
-# other memory. It kept no copy, and the gradient was wrong (repair `overwritten_const_reads`).
+# other memory. It kept no copy, and the gradient was wrong (repair `const_overwritten_after_read`).
 
 @noinline function oar_total(a, x)
     s = 0.0

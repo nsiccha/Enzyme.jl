@@ -132,10 +132,11 @@
 # copy of it. The proof rejected the merge of the two, since a copy is new memory that can
 # hold derivatives, and the constant array got a zero-filled copy on every call. A copy of
 # constant data holds only constant data while nothing is written through it, so it is proved
-# together with the fields (`copies`). Where `dest === src` holds, LLVM also puts `dest` in
-# the place of `src`, which merges active data into it. `restore_unaliased_operands!` undoes
-# that first, and `restore_equal_pointers!` the same for other merges of two pointers the program
-# has compared.
+# together with the fields (`copies`). LLVM does not see what the program compares
+# (`hide_object_comparisons!`), so `src` stays `src` where `dest === src` holds. A program can pick
+# between the two itself. `restore_unaliased_operands!` and `restore_equal_pointers!` take such a
+# merge from one array on every side, in the derivative for calls whose `Const` arguments share no
+# memory with the others.
 #
 # The tags hold only for the activities of the current compilation;
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
@@ -1479,20 +1480,99 @@ function unaliased_operand(phi::LLVM.PHIInst)::Union{Nothing, Tuple{LLVM.Value, 
     return src, replaced
 end
 
+# Whether the pointer `val` can come from constant data: a `Const` argument or a global, through
+# merges, loads, the parameters and results of functions, and what is stored in a slot. Unlike
+# `constant_field_derived`, one source or one caller that gives constant data is enough.
+function can_be_constant(cf::ConstantFields, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value} = Set{LLVM.Value}())::Bool
+    val = constant_data_source(val)
+    while isa(val, LLVM.ExtractValueInst) || called_function_name(val) == "julia.pointer_from_objref"
+        val = constant_data_source(val.operands[1])
+    end
+    (val in seen || isa(val, LLVM.PointerNull) || isa(val, LLVM.UndefValue) || isa(val, LLVM.PoisonValue)) && return false
+    isa(val, LLVM.Constant) && return holds_pointer(val.value_type)
+    # Past the limit, assume that it can.
+    (length(seen) >= UNALIASED_MERGE_LIMIT || constant_field_derived(cf, val)) && return true
+    push!(seen, val)
+    # The copy of an array that is not constant.
+    copied_array(val) === nothing || return false
+    if isa(val, LLVM.PHIInst)
+        for (v, _) in val.incoming
+            can_be_constant(cf, v, seen) && return true
+        end
+    elseif isa(val, LLVM.SelectInst)
+        return can_be_constant(cf, val.operands[2], seen) || can_be_constant(cf, val.operands[3], seen)
+    elseif isa(val, LLVM.InsertValueInst)
+        return can_be_constant(cf, val.operands[1], seen) || can_be_constant(cf, val.operands[2], seen)
+    elseif isa(val, LLVM.Argument)
+        f = LLVM.Function(LLVM.API.LLVMGetParamParent(val))
+        f == cf.primalf && return false
+        # Code this proof does not see can pass anything.
+        constant_field_callee(cf, f) || return true
+        idx = findfirst(==(val), collect(f.parameters))::Int
+        for u in f.uses
+            can_be_constant(cf, (u.user::LLVM.CallInst).arguments[idx], seen) && return true
+        end
+    elseif isa(val, LLVM.LoadInst)
+        return loads_constant(cf, val, seen)
+    elseif isa(val, LLVM.CallInst)
+        nm = called_function_name(val)
+        (nm in FRESH_STORAGE_ALLOCATORS || nm in GC_OBJECT_ALLOCATORS) && return false
+        nm in ARRAY_RESHAPES && return can_be_constant(cf, val.operands[2], seen)
+        return true
+    end
+    return false
+end
+
+# `can_be_constant` for what `ld` loads: from a slot whose stores the proof has recorded, any
+# value stored there; from other memory, what that memory comes from.
+function loads_constant(cf::ConstantFields, ld::LLVM.LoadInst, seen::Set{LLVM.Value})::Bool
+    base, offset = constant_field_pointer(ld.operands[1])
+    is_constant_field_base(cf, base) || return can_be_constant(cf, base, seen)
+    constant_field_base_escaped(cf, base) && return true
+    key = constant_field_key(cf, base, offset)
+    (key === nothing || key in cf.escaped_fields) && return true
+    for (other, stores) in cf.stores, (st, off) in stores
+        constant_field_key(cf, other, off) == key || continue
+        can_be_constant(cf, st.operands[1], seen) && return true
+    end
+    return false
+end
+
 # Make every phi that reads an array as Base's `unalias` does (`unaliased_operand`) merge only
-# that array and its copy, as the program says. The array replaces an equal pointer, so no
-# value changes, only which argument it is taken from.
-function restore_unaliased_operands!(mod::LLVM.Module)::Nothing
+# that array and its copy. The array replaces an equal pointer, so no value changes, only which
+# argument it is taken from. `cf` is a new one for `mod`, which this fills where there is such a phi.
+#
+# `x === W ? x : copy(W)` compiles to the same code, and there the program means `x`. Where one array
+# is passed as both `Const` and `Duplicated`, taking that side from the constant one loses its
+# derivative. So where the array can be constant and the pointer in its place is not known to be,
+# only a derivative that relies on the check `autodiff` makes before each call takes the array, as in
+# `restore_equal_pointers!`, and not an array read from a global, which that check does not compare.
+# In any other, the merge stays, and the constant array gets a zero-filled copy on every call.
+function restore_unaliased_operands!(mod::LLVM.Module, cf::ConstantFields)::Nothing
+    disjoint = haskey(LLVM.flags(mod), "enzyme_const_args_disjoint")
+    found = Tuple{LLVM.PHIInst, LLVM.Value, Vector{Int}}[]
     for f in mod.functions, bb in f.blocks
         for phi in bb.instructions
             isa(phi, LLVM.PHIInst) || break
             isa(phi.value_type, LLVM.PointerType) || continue
-            found = unaliased_operand(phi)
-            found === nothing && continue
-            src, replaced = found
-            for i in replaced
-                LLVM.API.LLVMSetOperand(phi, i - 1, src)
+            operand = unaliased_operand(phi)
+            (operand === nothing || isempty(operand[2])) && continue
+            push!(found, (phi, operand...))
+        end
+    end
+    isempty(found) && return nothing
+    record_constant_fields!(mod, cf, cf.enzyme_ctx)
+    settle_stored_data!(cf, copy(cf.constant), copy(cf.constant_copies))
+    for (phi, src, replaced) in found
+        source = can_be_constant(cf, src)
+        for i in replaced
+            if source && !constant_field_derived(cf, phi.operands[i])
+                # Whether it does depends on what the caller holds constant.
+                withdraw_shared_callers!(LLVM.parent(phi.parent), "its code depends on which data of its caller is constant")
+                (disjoint && !read_from_global(cf, src, Set{LLVM.Value}())) || continue
+                record_const_origin_reliance!(mod)
             end
+            LLVM.API.LLVMSetOperand(phi, i - 1, src)
         end
     end
     return nothing
@@ -3157,7 +3237,7 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
         split_constant_merges!(mod, cf)
         return 0
     end
-    restore_unaliased_operands!(mod)
+    restore_unaliased_operands!(mod, ConstantFields(primalf, const_args, enzyme_ctx))
     restore_equal_pointers!(mod, ConstantFields(primalf, const_args, enzyme_ctx))
     marked = tag_constant_fields!(mod, cf, enzyme_ctx)
     copies = ConstantCallerCopies()

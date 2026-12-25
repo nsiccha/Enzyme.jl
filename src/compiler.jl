@@ -666,6 +666,7 @@ include("compiler/known_math_inline.jl")
 include("compiler/private_stack_arguments.jl")
 include("compiler/invariant_branch_unswitching.jl")
 include("compiler/simd_loops.jl")
+include("compiler/object_comparisons.jl")
 include("compiler/loop_write_barriers.jl")
 
 const JuliaGlobalNameMap = Dict{String, Any}(
@@ -3899,6 +3900,7 @@ const DumpPostWrap = Ref(false)
 
 include("compiler/narrow_tuple_fields.jl")
 include("compiler/fold_type_tests.jl")
+include("compiler/shared_union_boxes.jl")
 include("compiler/conditioned_selects.jl")
 include("compiler/union_payload_slots.jl")
 include("compiler/constant_fields.jl")
@@ -3909,6 +3911,7 @@ include("compiler/record_merges.jl")
 include("compiler/retained_shadows.jl")
 include("compiler/unwritten_references.jl")
 include("compiler/const_storage.jl")
+include("compiler/overwritten_reads.jl")
 include("compiler/slot_field_types.jl")
 include("compiler/forward_slot_fields.jl")
 include("compiler/memory_lengths.jl")
@@ -3960,6 +3963,8 @@ function enzyme!(
         mark_tracked_tape_pool!(mod, "enzyme_tracked_tape_pool")
     end
     fold_type_tests!(mod, enzyme_ctx)
+    # A variable that holds an array or a number has the layout of both (repair `shared_union_boxes`).
+    separate_union_boxes!(mod)
     simplify_conditioned_selects!(mod)
     # Each member of an unboxed union returned through a payload slot gets its own place in
     # it (repair `split_union_float_returns`).
@@ -4119,6 +4124,7 @@ function enzyme!(
         enzyme_ctx.const_read_plan = plan_const_args(primalf, TT, boxedArgs, enzyme_ctx)
     end
     runtimeActivity || mark_constant_storage!(mod, primalf, args_activity)
+    mark_overwritten_reads!(mod, primalf, args_activity)
 
     # The return of createprimal and gradient has this ABI
     #  It returns a struct containing the following values

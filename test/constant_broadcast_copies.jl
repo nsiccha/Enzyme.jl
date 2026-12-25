@@ -104,6 +104,44 @@ cbc_step_struct!(out, W, a) = (cbc_step!(CBCHolder(out, W, a)); nothing)
     end
 end
 
+# `autodiff_thunk` and `autodiff_deferred` do not check that the `Const` arrays share no memory with
+# the others. So `restore_unaliased_operands!` leaves a merge of the destination and a constant array
+# as it is there. Base's check must leave none, whatever type the destination has
+# (`hide_object_comparisons!`).
+function cbc_split!(pair::P, args::Vararg{Any, N}) where {P, N}
+    tape, _, _ = pair[1](args...)
+    pair[2](args..., 1.0, tape)
+    return nothing
+end
+cbc_deferred!(::Nothing, f, args::Vararg{Any, N}) where {N} = (autodiff_deferred(Reverse, f, Active, args...); nothing)
+function cbc_least_bytes(grad!::G, pair::P, args::Vararg{Any, N}) where {G, P, N}
+    grad!(pair, args...)
+    best = typemax(Int)
+    for _ in 1:3
+        best = min(best, @allocated(grad!(pair, args...)))
+    end
+    return best
+end
+cbc_range!(out, W, a) = (out .= W .* a[1] .+ (1:length(a)); nothing)
+cbc_adjoint!(out, W, a) = (out' .= W' .* a[1] .+ W'; nothing)
+
+@testset "Const matrix in a dotted expression, $grad!: $f! $loss" for grad! in (cbc_split!, cbc_deferred!),
+        f! in (cbc_scaled!, cbc_column!, cbc_added!, cbc_twice!, cbc_range!, cbc_adjoint!), loss in (cbc_apart, cbc_tuple)
+
+    bytes = map((6, 300)) do n
+        x, W, a, out = sin.(1.0:n), cbc_matrix(n), zeros(n), zeros(n, 1)
+        dx = zero(x)
+        args = (Const(loss), Const(f!), Duplicated(x, dx), Const(W), Duplicated(a, zero(a)), Duplicated(out, zero(out)))
+        pair = grad! === cbc_split! ?
+            autodiff_thunk(ReverseSplitNoPrimal, typeof(args[1]), Active, map(typeof, Base.tail(args))...) : nothing
+        grad!(pair, args...)
+        n == 6 && @test dx ≈ cbc_differences(loss, f!, x, W) rtol = 1.0e-6
+        cbc_least_bytes(grad!, pair, args...)
+    end
+    # Julia 1.10 allocates the returned tuple of `autodiff_deferred`.
+    @test bytes[1] == bytes[2] < 8 * 6
+end
+
 # Several constant matrices in one expression, and an array whose elements are arrays, of
 # which Base's copy holds the same elements. Each costs what the element loop over the same
 # arguments costs: Julia 1.10 allocates the tuple of matrices itself for the call.
