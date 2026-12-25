@@ -190,6 +190,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   returned a wrong gradient without an error, because it took what the global held while the
   derivative was compiled for what it holds when the derivative runs. `set_runtime_activity(Reverse)`
   gives the right gradient. Check for `reused_global_buffer` with `Enzyme.has_dogfood_repair`.
+- `unsafe_wrap` around the data of a constant array no longer changes that array in Reverse, and no longer
+  gives a wrong derivative in Forward. The constant numbers served as derivative storage of the
+  wrapper, so Reverse added to them. The wrapper now has zeros of its own. A function that stores
+  differentiated values through a wrapper of a `Const` array and reads them through the array or
+  another wrapper raises `EnzymeRuntimeActivityError`. Several derivatives at once (`BatchDuplicated`)
+  now work with such wrappers, too. Check for `wrapped_constant_data` with
+  `Enzyme.has_dogfood_repair`.
 - A function that puts a `Const` array into an object beside active data, such as
   `Ref((A, x))` or a mutable struct, now raises `EnzymeRuntimeActivityError` when it writes
   differentiated values into the array through that object and reads them directly or through
