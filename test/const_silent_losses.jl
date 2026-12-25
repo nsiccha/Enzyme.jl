@@ -291,6 +291,19 @@ function csl_vec_left(t, x)
     end
     return s
 end
+# The helper gets that array itself, and makes the view.
+@noinline csl_fill_part!(a, x) = (csl_fill!(view(vec(a), 1:2), x); nothing)
+csl_part_filled(t, x) = (csl_fill_part!(reshape(t[2], 1, 9), x); csl_sum(vec(t[2]), x))
+# What moves within one such array is lost for a read through another one, too.
+csl_vec_shifted(t, x) = (v = vec(t[2]); v[1] = x[1]; csl_shift!(v); vec(t[2])[2] * x[2])
+# Of what the helper writes, the caller reads only a constant.
+@noinline function csl_constant_beside_view(t, x)
+    t[1][1] = 0.5 * length(x)
+    v = view(vec(t[2]), 1:2)
+    csl_fill!(v, x)
+    return csl_sum(v, x)
+end
+csl_constant_beside(t, x) = csl_constant_beside_view(t, x) * t[1][1]
 csl_same_header(t, x) = (v = vec(t[2]); csl_fill!(view(v, 1:2), x); csl_sum(view(v, 1:3), x))
 @noinline csl_view_in(t, x) = (v = view(vec(t[2]), 1:2); csl_fill!(v, x); csl_sum(v, x))
 csl_view_twice(t, x) = csl_view_in(t, x) + 2 * csl_view_in(t, x)
@@ -385,6 +398,7 @@ csl_batched_forward(f, make, x) =
             (csl_from_chosen_active, csl_matrix), (csl_from_copied_list_active, csl_matrix),
             (csl_tuple_shifted, csl_tuple), (csl_tuple_moved, csl_tuple), (csl_tuple_viewed, csl_tuple),
             (csl_two_vecs, csl_tuple), (csl_vec_left, csl_tuple),
+            (csl_part_filled, csl_tuple), (csl_vec_shifted, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
             (csl_turns, csl_vector), (csl_read_turns, csl_vector), (csl_turns_returned, csl_vector),
@@ -402,7 +416,7 @@ csl_batched_forward(f, make, x) =
             (csl_filled_each, csl_matrix),
             (csl_cleared_after, csl_matrix), (csl_cleared_whole, csl_matrix), (csl_apart, csl_matrix),
             (csl_same_view, csl_tuple), (csl_same_header, csl_tuple), (csl_view_twice, csl_tuple),
-            (csl_view_returned, csl_tuple), (csl_from_copied_list, csl_matrix),
+            (csl_view_returned, csl_tuple), (csl_constant_beside, csl_tuple), (csl_from_copied_list, csl_matrix),
         )
     @testset "$f keeps differentiating" for (f, make) in (
             (csl_scaled, csl_vector), (csl_scaled_other, csl_vector), (csl_summed_within, csl_vector),
