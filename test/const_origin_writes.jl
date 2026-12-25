@@ -228,7 +228,9 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
     if COW_MALLINFO2[] != C_NULL
         matrix_bytes = COW_N * COW_D * sizeof(Float64)
         constant_writes = (cow_constantstore, cow_constantcall, cow_zerofill)
-        uncopied = (cow_direct, cow_slots, cow_activestore, cow_reshaped, cow_reshaped_returned, cow_buffer_reshaped)
+        uncopied = (cow_direct, cow_slots, cow_activestore, cow_reshaped, cow_buffer_reshaped)
+        # On Julia 1.10 the matrix that a helper returns is copied.
+        VERSION >= v"1.11-" && (uncopied = (uncopied..., cow_reshaped_returned))
         COW_POINTER_WRITES && (uncopied = (uncopied..., constant_writes...))
         @testset "matrix not copied: $f" for f in uncopied
             cow_gradient(f)
