@@ -209,8 +209,8 @@ The last two are for `StorageSummaries.direct`. `lost` are the `reads` through a
 walk loses, which may happen at any later time. `misused` has a store and a read that may
 see what it stored, if there are any (`find_misuse!`).
 
-`placed` are the pointers that a summary finds stored into the object which lead to parameters of
-the function: where they go, the instruction, these parameters, and whether the function or one it
+`placed` are the pointers and blocks that a summary finds stored into the object which lead to
+parameters of the function: where they go, the instruction, these parameters, and whether the function or one it
 calls reads that afterwards. The caller knows whether one of them is active (`add_placed!`).
 
 The next three are for `StorageSummaries.copies_only`. `writers` are the stores that can only go
@@ -1413,6 +1413,14 @@ function storage_use(
         (haskey(paths, source) || in_walked(summaries.origins, source)) && !comes_from_other(source, paths, slots) &&
             continue
         leads_to_active(source, paths, summaries, summaries.origins::ActiveOrigins) || continue
+        if summary
+            # The caller knows what the function gets to copy from.
+            from = leading_parameters(source, fn, paths, summaries.origins::ActiveOrigins)
+            if !isempty(from)
+                push!(use.placed, (whole_block(at), copy, from, false))
+                continue
+            end
+        end
         record_access!(use.stores, whole_block(at), copy)
     end
     for (at, store) in placed_pointers
@@ -1434,6 +1442,8 @@ function storage_use(
         end
         record_access!(use.stores, into, store)
     end
+    # A call of the function within itself may pass its arguments on in another order.
+    summary && fn in summaries.recursive && lead_to_all!(use, fn)
     add_handed!(use, summaries)
     for val in (summary && summaries.headers && !isempty(slots) ? returned_values(fn) : ())
         base, off = constant_field_pointer(val)
@@ -1469,7 +1479,7 @@ function storage_use(
         find_misuse!(use, summary && fn in summaries.recursive, summaries)
         has_shadow_beside(gutils, summaries) && isempty(use.misused) && add_left_rounds!(use, paths, slots, summaries)
         (summary && !summaries.copies_only) && add_reread!(use, moving, fn in summaries.recursive, summaries)
-        summary && note_placed_reads!(use, fn, summaries)
+        summary && note_placed_reads!(use, fn in summaries.recursive, summaries)
         summaries.copies_only && add_writers!(use, paths, slots, summaries)
     end
     return StorageUse(
@@ -1479,13 +1489,18 @@ function storage_use(
     )
 end
 
-# Note in `use.placed` which of these pointers the function `fn` may read afterwards.
-function note_placed_reads!(use::StorageUse, fn::LLVM.Function, summaries::StorageSummaries)::Nothing
-    any_order = fn in summaries.recursive
+# Let the pointers in `use.placed` lead to every parameter of `fn`.
+function lead_to_all!(use::StorageUse, fn::LLVM.Function)::Nothing
+    for (i, (at, store, _, read)) in enumerate(use.placed)
+        use.placed[i] = (at, store, collect(1:length(fn.parameters)), read)
+    end
+    return nothing
+end
+
+# Note in `use.placed` which of these pointers the function may read afterwards.
+function note_placed_reads!(use::StorageUse, any_order::Bool, summaries::StorageSummaries)::Nothing
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     for (i, (at, store, from, read)) in enumerate(use.placed)
-        # A call of the function within itself may pass its arguments on in another order.
-        any_order && (from = collect(1:length(fn.parameters)))
         read = read || reread_later(use, at, store, any_order, summaries, after)
         use.placed[i] = (at, store, from, read)
     end
@@ -1501,7 +1516,8 @@ may_misuse(use::StorageUse)::Bool = !isempty(use.misused) || any(last, use.place
 The callee of `call` stores a pointer into the object, at the place `at`, which leads to its
 parameters `from`, and reads it afterwards if `read`. Count that as a store of `call` if one of the
 operands for them may be active, or leave it to the caller of `fn` in a summary. `own` are the
-positions of the operands that are the object itself.
+positions of the operands that are the object itself. A walk that asks where numbers come from
+(`asks_for_origins`) also looks at what `fn` makes and hands over (`leads_to_active`).
 """
 function add_placed!(
         use::StorageUse, call::LLVM.CallInst, at::StoragePath, from::Vector{Int}, read::Bool, own::Vector{Int},
@@ -1513,13 +1529,16 @@ function add_placed!(
     for i in from
         i in own && continue
         if gutils === nothing
+            asks_for_origins(summaries) &&
+                !leads_to_active(call.arguments[i], paths, summaries, summaries.origins::ActiveOrigins) && continue
+            active |= asks_for_origins(summaries)
             union!(leading, leading_parameters(call.arguments[i], fn, paths, summaries.origins::ActiveOrigins))
         else
             active |= may_be_active(gutils, call.arguments[i], summaries)
         end
     end
-    if summary
-        isempty(leading) || push!(use.placed, (at, call, leading, read))
+    if summary && !isempty(leading)
+        push!(use.placed, (at, call, leading, read))
         return nothing
     end
     (active || !isempty(leading)) || return nothing

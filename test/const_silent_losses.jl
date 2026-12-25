@@ -254,7 +254,9 @@ end
 @noinline csl_popped_first(x) = (c = [0.5, 0.25, 2.0]; popfirst!(c); (c, length(x)))
 @noinline csl_deleted(x) = (c = [0.5, 0.25, 2.0]; deleteat!(c, 2); (c, length(x)))
 @noinline csl_copied_list(x) = (c = [[0.5, 0.25]]; (copyto!(similar(c), c)[1], length(x)))
-# This helper puts an active number there.
+@noinline csl_two_lists(x) = (c = [[0.5, 0.25]]; d = [[x[1], 2.0]]; (copyto!(similar(c), c)[1], copyto!(similar(d), d)))
+# These helpers put an active number there.
+@noinline csl_copied_list_active(x) = (c = [[0.5, 2 * x[1]]]; (copyto!(similar(c), c)[1], length(x)))
 @noinline csl_pushed_active(x) = (c = Float64[]; push!(c, 0.5); push!(c, 2 * x[1]); (c, length(x)))
 @noinline csl_pushed_first_active(x) = (c = [0.5, 2 * x[1]]; pushfirst!(c, 2.0); (c, length(x)))
 @noinline csl_chosen(x, own) = (c = fill(0.5, length(x)); copyto!(c, own ? c : x); (c, length(x)))
@@ -273,6 +275,8 @@ csl_from_popped_first(W, x) = csl_through(csl_popped_first, W, x)
 csl_from_deleted(W, x) = csl_through(csl_deleted, W, x)
 csl_from_copied_list(W, x) = csl_through(csl_copied_list, W, x)
 csl_from_chosen_active(W, x) = csl_through(csl_chosen_active, W, x)
+csl_from_copied_list_active(W, x) = csl_through(csl_copied_list_active, W, x)
+csl_from_two_lists(W, x) = csl_through(csl_two_lists, W, x)
 csl_from_pushed_active(W, x) = csl_through(csl_pushed_active, W, x)
 csl_from_pushed_first_active(W, x) = csl_through(csl_pushed_first_active, W, x)
 
@@ -349,6 +353,12 @@ csl_batched_forward(f, make, x) =
 @testset "Const data that keeps active numbers" begin
     x = [0.3, 0.7, 1.1]
 
+    # Enzyme has no derivative for these functions of the array library on Julia 1.10.
+    grown_active = VERSION < v"1.11-" ? () : ((csl_from_pushed_first_active, csl_matrix),)
+    grown = VERSION < v"1.11-" ? () : (
+            (csl_from_pushed_first, csl_matrix), (csl_from_popped_first, csl_matrix), (csl_from_deleted, csl_matrix),
+        )
+
     @testset "$f raises" for (f, make) in (
             (csl_shifted, csl_vector), (csl_shifted_twice, csl_vector), (csl_copied, csl_vector),
             (csl_reversed, csl_vector), (csl_summed, csl_vector),
@@ -357,8 +367,8 @@ csl_batched_forward(f, make, x) =
             (csl_flipped, csl_matrix), (csl_read_flipped, csl_matrix),
             (csl_listed, csl_matrix), (csl_listed_given, csl_matrix),
             (csl_first_round, csl_matrix), (csl_read_then_fill, csl_matrix), (csl_read_then_fill_many, csl_matrix),
-            (csl_from_pushed_active, csl_matrix), (csl_from_pushed_first_active, csl_matrix),
-            (csl_from_chosen_active, csl_matrix),
+            (csl_from_pushed_active, csl_matrix), grown_active...,
+            (csl_from_chosen_active, csl_matrix), (csl_from_copied_list_active, csl_matrix),
             (csl_tuple_shifted, csl_tuple), (csl_tuple_moved, csl_tuple), (csl_tuple_viewed, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
@@ -382,8 +392,8 @@ csl_batched_forward(f, make, x) =
             (csl_put_unread, csl_buffers), (csl_put_constant, csl_buffers), (csl_put_length, csl_buffers),
             (csl_flipped_unread, csl_matrix), (csl_flipped_constant, csl_matrix), (csl_flipped_own, csl_matrix),
             (csl_listed_unread, csl_matrix), (csl_listed_constant, csl_matrix), rounds...,
-            (csl_from_pushed, csl_matrix), (csl_from_pushed_first, csl_matrix), (csl_from_inserted, csl_matrix),
-            (csl_from_popped_first, csl_matrix), (csl_from_deleted, csl_matrix), (csl_from_copied_list, csl_matrix),
+            (csl_from_pushed, csl_matrix), (csl_from_inserted, csl_matrix), grown...,
+            (csl_from_copied_list, csl_matrix), (csl_from_two_lists, csl_matrix),
             (csl_tuple_shift_unread, csl_tuple), (csl_tuple_shift_constant, csl_tuple), (csl_two_read, csl_two),
             (csl_turns_unwritten, csl_vector),
             (csl_refreshed, csl_counted), (csl_masked, csl_mask), (csl_tuple_counted, csl_tuple),
