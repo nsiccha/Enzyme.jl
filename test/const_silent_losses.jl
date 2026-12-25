@@ -292,6 +292,9 @@ csl_tuple_shifted(t, x) = (t[1][1] = x[1]; csl_shift!(t[1]); t[1][2])
 csl_tuple_moved(t, x) = csl_shifted(t[1], x)
 @noinline csl_count!(n, k) = (n[k] += 1.0; nothing)
 csl_tuple_counted(t, x) = (t[1][1] = x[1]; csl_count!(t[1], length(x) - 1); t[1][2] * x[2])
+# Here what is written through a view is read through the same array.
+csl_same_view(t, x) = (v = view(vec(t[2]), 1:2); csl_fill!(v, x); csl_sum(v, x))
+csl_same_header(t, x) = (v = vec(t[2]); csl_fill!(view(v, 1:2), x); csl_sum(view(v, 1:3), x))
 csl_tuple_viewed(t, x) = (csl_fill!(view(vec(t[2]), 1:2), x); csl_sum(t[2], x))
 csl_two_returned(o, x) = (csl_fill!(csl_second(o), x); csl_sum(o.b, x) * o.s)
 csl_two_filled(o, x) = (csl_fill!(o.b, x); csl_sum(o.b, x) * o.s)
@@ -302,6 +305,16 @@ csl_two_filled(o, x) = (csl_fill!(o.b, x); csl_sum(o.b, x) * o.s)
         v[i] = p
         p = q
     end; nothing
+)
+# The sum in the inner loop is a number of the same round, not one from another place.
+csl_summed_within(v, x) = (
+    v[1] = x[1]; for j in eachindex(v)
+        s = v[j]
+        for k in eachindex(x)
+            s += 0.5 * k
+        end
+        v[j] = s
+    end; v[2] * x[2]
 )
 csl_rotated(v, x) = (v[2] = x[1]; csl_rotate!(v); v[3])
 csl_tuple_rotated(t, x) = (t[1][2] = x[1]; csl_rotate!(t[1]); t[1][3])
@@ -385,10 +398,11 @@ csl_batched_forward(f, make, x) =
             (csl_own_place, csl_matrix), (csl_own_place_many, csl_matrix), (csl_counted_place, csl_matrix),
             (csl_filled_each, csl_matrix), (csl_filled_by_loop, csl_matrix),
             (csl_cleared_after, csl_matrix), (csl_cleared_whole, csl_matrix), (csl_apart, csl_matrix),
+            (csl_same_view, csl_tuple), (csl_same_header, csl_tuple),
         )
     @testset "$f keeps differentiating" for (f, make) in (
-            (csl_scaled, csl_vector), (csl_scaled_other, csl_vector), (csl_moved_first, csl_vector),
-            (csl_moved_unread, csl_vector),
+            (csl_scaled, csl_vector), (csl_scaled_other, csl_vector), (csl_summed_within, csl_vector),
+            (csl_moved_first, csl_vector), (csl_moved_unread, csl_vector),
             (csl_put_unread, csl_buffers), (csl_put_constant, csl_buffers), (csl_put_length, csl_buffers),
             (csl_flipped_unread, csl_matrix), (csl_flipped_constant, csl_matrix), (csl_flipped_own, csl_matrix),
             (csl_listed_unread, csl_matrix), (csl_listed_constant, csl_matrix), rounds...,

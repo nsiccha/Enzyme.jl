@@ -1476,7 +1476,7 @@ function storage_use(
             # A summary counts each store of a number that it loads.
             add_carried!(use, carried)
         end
-        find_misuse!(use, summary && fn in summaries.recursive, summaries)
+        find_misuse!(use, summary && fn in summaries.recursive, summaries, paths, slots)
         has_shadow_beside(gutils, summaries) && isempty(use.misused) && add_left_rounds!(use, paths, slots, summaries)
         (summary && !summaries.copies_only) && add_reread!(use, moving, fn in summaries.recursive, summaries)
         summary && note_placed_reads!(use, fn in summaries.recursive, summaries)
@@ -1958,7 +1958,9 @@ function only_fed_back(
 end
 
 # Whether a number that `load` reads may go through a phi into what `store` stores, so that it may be
-# from an earlier round of a loop, in which the same address was another one.
+# from an earlier round of a loop, in which the same address was another one. Such a phi is at the
+# start of a loop that computes the address again. The phi of an inner loop, as in `s = v[j]; for k in
+# 1:n; s += w[k]; end; v[j] = s`, comes after the address and has a number of the same round.
 function leaves_round(load::LLVM.LoadInst, store::LLVM.StoreInst)::Bool
     address = load.operands[1]
     isa(address, LLVM.Instruction) || return false
@@ -1969,11 +1971,20 @@ function leaves_round(load::LLVM.LoadInst, store::LLVM.StoreInst)::Bool
         cur = pop!(todo)
         (isa(cur, LLVM.Instruction) && !(cur in seen)) || continue
         push!(seen, cur)
-        isa(cur, LLVM.PHIInst) && may_follow(address, cur, after) && computed_from(cur, load) && return true
+        isa(cur, LLVM.PHIInst) && may_follow(address, cur, after) && !comes_after_block(cur, address) &&
+            computed_from(cur, load) && return true
         (isa(cur, LLVM.LoadInst) || isa(cur, LLVM.CallInst) && !is_float_intrinsic(cur)) && continue
         append!(todo, cur.operands)
     end
     return false
+end
+
+# Whether every way to the block of `later` goes through the block of `earlier`, another one.
+function comes_after_block(later::LLVM.Instruction, earlier::LLVM.Instruction)::Bool
+    later.parent == earlier.parent && return false
+    @dispose tree = LLVM.DomTree(later.parent.parent) begin
+        return LLVM.dominates(tree, earlier.parent, later.parent)
+    end
 end
 
 # Whether the number `val` is computed from what `load` reads.
@@ -2029,14 +2040,24 @@ function is_float_intrinsic(inst::LLVM.Instruction)::Bool
 end
 
 """
-    find_misuse!(use, any_order, summaries)
+    find_misuse!(use, any_order, summaries, paths, slots)
 
 Put a store and a read that may see what it stored into `use.misused`, unless one is there
 from a callee (`apply_callee_use!`), and with `summaries.copies_only` all stores that a read may
 see without a copy into `use.late`. A read that always comes before the store sees the
-data the caller passed, which is constant. With `any_order` nothing is known of the order.
+data the caller passed, which is constant. With `any_order` nothing is known of the order. What is
+written through a view of an array that `vec` made here is not lost for a read through the same
+array (`held_header`).
 """
-function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummaries)::Nothing
+function find_misuse!(
+        use::StorageUse, any_order::Bool, summaries::StorageSummaries, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+    )::Nothing
+    if summaries.copies_only
+        for call in collect(keys(use.late))
+            last(held_header(call, paths, slots)) && delete!(use.late, call)
+        end
+    end
     stores = summaries.copies_only ? all_accesses(use.stores) : use.stores.found
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     for (reads, at_any_time) in ((use.lost, true), (use.reads, any_order))
@@ -2046,12 +2067,92 @@ function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummar
             at_any_time || may_follow(read, store, after) || continue
             if may_miss(summaries, written, read_at)
                 isempty(use.misused) && push!(use.misused, (store, read))
-            else
+            elseif !share_held_header(store, read, paths, slots)
                 add_late!(use, store, true)
             end
         end
     end
     return nothing
+end
+
+# Whether `store` goes through a view, or other memory, that holds an array header made here, and
+# `read` through the same header.
+function share_held_header(
+        store::LLVM.Instruction, read::LLVM.Instruction, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+    )::Bool
+    header, held = held_header(store, paths, slots)
+    return held && first(held_header(read, paths, slots)) == header
+end
+
+# The one array header made by a call here, such as the result of `reshape`, through which all
+# pointers into the object that `inst` gets go, or `nothing`, and whether each of them goes through
+# memory that holds the header, such as a view.
+function held_header(
+        inst::LLVM.Instruction, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+    )::Tuple{Union{Nothing, LLVM.Value}, Bool}
+    ops = isa(inst, LLVM.CallInst) ? collect(LLVM.Value, inst.arguments) :
+        isa(inst, LLVM.StoreInst) ? LLVM.Value[inst.operands[2]] :
+        isa(inst, LLVM.LoadInst) ? LLVM.Value[inst.operands[1]] : LLVM.Value[]
+    header = nothing
+    all_held = true
+    for op in ops
+        haskey(paths, op) || haskey(slots, first(constant_field_pointer(op))) || continue
+        found, held = held_header_of(op, paths, slots)
+        (found === nothing || (header !== nothing && header != found)) && return nothing, false
+        header = found
+        all_held &= held
+    end
+    return header, header !== nothing && all_held
+end
+
+function held_header_of(
+        @nospecialize(ptr::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+    )::Tuple{Union{Nothing, LLVM.Value}, Bool}
+    header = nothing
+    held = false
+    todo = LLVM.Value[ptr]
+    met = Set{LLVM.Value}()
+    while !isempty(todo)
+        cur, _ = constant_field_pointer(pop!(todo))
+        cur in met && continue
+        push!(met, cur)
+        if isa(cur, LLVM.GetElementPtrInst) || isa(cur, LLVM.LoadInst)
+            # A pointer loaded from memory goes through what that memory holds.
+            push!(todo, cur.operands[1])
+        elseif isa(cur, LLVM.CallInst) && called_function_name(cur) == "julia.gc_loaded"
+            append!(todo, cur.arguments)
+        elseif haskey(slots, cur) && !haskey(paths, cur)
+            inner = LLVM.Value[]
+            add_held_memory!(inner, Set{LLVM.Value}(), cur, paths, slots)
+            if isempty(inner)
+                isa(cur, LLVM.CallInst) && (header === nothing || header == cur) || return nothing, false
+                header = cur
+            else
+                holds_pointer_in(cur, paths) && return nothing, false
+                held = true
+                append!(todo, inner)
+            end
+        else
+            return nothing, false
+        end
+    end
+    return header, header !== nothing && held
+end
+
+# Whether a pointer in `paths` is stored in the memory `holder`.
+function holds_pointer_in(@nospecialize(holder::LLVM.Value), paths::Dict{LLVM.Value, StoragePath})::Bool
+    for u in holder.uses
+        user = u.user
+        if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+            holds_pointer_in(user, paths) && return true
+        elseif isa(user, LLVM.StoreInst)
+            user.operands[2] == holder && haskey(paths, user.operands[1]) && return true
+        end
+    end
+    return false
 end
 
 # Put a store in a round of a loop and a read in a later one into `use.misused`, if both go through
