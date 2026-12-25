@@ -17,6 +17,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   backend that uses GPUCompiler's exception sites does not define, so an `InvalidIRError` about
   that function hid the message. Check for `exception_site_errors` with
   `Enzyme.has_dogfood_repair`.
+- Reverse mode in such a kernel saves the values that its reverse pass needs, as for a loop that
+  writes its results into an array. An OpenCL kernel cannot allocate memory, and compilation stopped
+  with an `InvalidIRError` at a call to `malloc`. Each differentiated call now has 16384 bytes for
+  these values on the stack of its work-item, and the preference `opencl_tape_bytes` of Enzyme sets
+  this size. If the values do not fit, the kernel stops with an error that names the preference. The
+  more stack a kernel uses, the fewer work-items the backend allows per group, in the tests 384. A
+  split reverse pass (`autodiff_deferred_thunk`) still cannot save values in such a kernel, and now
+  says so. Check for `opencl_tape` with `Enzyme.has_dogfood_repair`.
+- Reverse mode in such a kernel no longer fails with "unsupported atomic operation in address space 0"
+  when a function that is not inlined reads a number from a struct that it gets by reference. Enzyme
+  added the derivative atomically into the shadow of the struct, which is on the stack of the
+  work-item. That addition is now a plain one. Additions into arrays stay atomic. Check for
+  `opencl_private_additions` with `Enzyme.has_dogfood_repair`.
+- A `Const` array beside an active one in an immutable struct inside a GPU or OpenCL kernel no
+  longer raises `EnzymeRuntimeActivityError`. Enzyme already proved on the host that such a field
+  holds only constant data. The proof followed Julia arrays only, not the arrays of a kernel.
+  Check for `device_constant_fields` with `Enzyme.has_dogfood_repair`.
 - An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
   `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
   value and derivative of the `catch` block without an error. This happened to a callable that is not

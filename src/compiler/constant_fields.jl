@@ -138,6 +138,12 @@
 # merge from one array on every side, in the derivative for calls whose `Const` arguments share no
 # memory with the others.
 #
+# In a kernel, a record holds the address of a device array's elements where it holds a Julia
+# object on the host (`is_array_field_pointer`). There is no copy to fall back on there: without
+# this proof, a `Const` array beside an active one ends in `EnzymeRuntimeActivityError`.
+# `split_record_copies!` copies such a record field by field for it. A `memcpy` that is left
+# copies other bytes and leaves the proof of the pointers as it is (`copies_part`).
+#
 # The tags hold only for the activities of the current compilation;
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
 const CONSTANT_FIELD_STORE = "enzymejl_constant_field"
@@ -173,6 +179,9 @@ mutable struct ConstantFields
     stores::Dict{LLVM.Value, Vector{Tuple{LLVM.StoreInst, Int}}}
     # (offset, length) of each zero `memset`, a store of null to the fields it covers.
     zeroed::Dict{LLVM.Value, Vector{Tuple{Int, Int}}}
+    # (offset, length) of each `memcpy` from or to part of the memory (`copies_part`). The fields
+    # in these bytes escape. `record_constant_fields!` moves them all to the roots.
+    copied::Dict{LLVM.Value, Vector{Tuple{Int, Int}}}
     reachable::Set{LLVM.Function}
     unreachable::Dict{LLVM.Function, Set{LLVM.BasicBlock}}
     callee::Dict{LLVM.Function, Bool}
@@ -183,7 +192,7 @@ mutable struct ConstantFields
     # every place of that base, so those places form one class: a store writes any of
     # them and a load reads any of them.
     field_parent::Dict{ConstantField, ConstantField}
-    # Classes with a place in a root whose memory escapes.
+    # Classes with a place in a root whose memory escapes, or in bytes that a `memcpy` covers.
     escaped_fields::Set{ConstantField}
     # class => whether the field is still assumed constant or unobserved.
     constant::Dict{ConstantField, Bool}
@@ -219,6 +228,7 @@ function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value}, enz
         primalf, const_args, Dict{LLVM.Value, Vector{ConstantField}}(), Set{LLVM.Value}(),
         Dict{LLVM.Value, Vector{Tuple{LLVM.LoadInst, Int}}}(),
         Dict{LLVM.Value, Vector{Tuple{LLVM.StoreInst, Int}}}(),
+        Dict{LLVM.Value, Vector{Tuple{Int, Int}}}(),
         Dict{LLVM.Value, Vector{Tuple{Int, Int}}}(), reachable_functions(primalf),
         Dict{LLVM.Function, Set{LLVM.BasicBlock}}(), Dict{LLVM.Function, Bool}(),
         Dict{LLVM.Value, Vector{ConstantField}}(), Dict{ConstantField, ConstantField}(),
@@ -257,6 +267,11 @@ end
 
 is_tracked_pointer(@nospecialize(ty::LLVM.LLVMType)) =
     isa(ty, LLVM.PointerType) && ty.addrspace == Tracked
+
+# Whether `ty` is the pointer through which a record holds an array: a Julia object, or in a
+# kernel the address of the array's elements.
+is_array_field_pointer(@nospecialize(ty::LLVM.LLVMType)) =
+    is_tracked_pointer(ty) || isa(ty, LLVM.PointerType) && any_device_pointers(ty)
 
 # Whether `val` is memory this pass can follow from where it is made: a stack slot, or
 # an object the function allocates that is not an array. An `Array` or `Memory` header
@@ -463,6 +478,7 @@ function add_constant_field_base!(cf::ConstantFields, @nospecialize(base::LLVM.V
     cf.loads[base] = Tuple{LLVM.LoadInst, Int}[]
     cf.stores[base] = Tuple{LLVM.StoreInst, Int}[]
     cf.zeroed[base] = Tuple{Int, Int}[]
+    cf.copied[base] = Tuple{Int, Int}[]
     return true
 end
 
@@ -625,6 +641,12 @@ function constant_field_merge_base!(cf::ConstantFields, merge::LLVM.Instruction)
     return true
 end
 
+# Whether `call` copies a number of bytes known now, in a kernel. Such a `memcpy` of some bytes of a
+# record says nothing about the others. On the host the record escapes instead: the array of a field
+# without a proof is copied there, while in a kernel it is an error.
+copies_part(cf::ConstantFields, call::LLVM.CallInst)::Bool =
+    is_device_triple(cf.primalf.parent.triple) && copied_bytes(call) !== nothing
+
 function walk_constant_field_call!(cf::ConstantFields, @nospecialize(base::LLVM.Value), call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), offset::Int)
     callee = call.called_operand
     if isa(callee, LLVM.Function)
@@ -641,6 +663,10 @@ function walk_constant_field_call!(cf::ConstantFields, @nospecialize(base::LLVM.
                 push!(cf.zeroed[base], (offset, convert(Int, ops[3])))
                 return
             end
+        end
+        if copies_part(cf, call)
+            push!(cf.copied[base], (offset, copied_bytes(call)::Int))
+            return
         end
         # `objectid` only hashes the slot (`OBJECT_ID_FUNCTIONS`), and no shadow call
         # reads a field's shadow.
@@ -2921,6 +2947,9 @@ end
 # every other value stored into them is constant data. A zero `memset` stores null.
 function constant_rule_region(cf::ConstantFields, @nospecialize(root::LLVM.Value), lo::Int, hi::Int, accesses::FieldAccesses, dl::LLVM.DataLayout, seen::Set{LLVM.LoadInst})::Bool
     root in cf.escaped && return false
+    for (off, len) in get(cf.copied, root, Tuple{Int, Int}[])
+        off < hi && lo < off + len && return false
+    end
     acc = get(accesses, root, nothing)
     acc === nothing && return true
     for (inst, off) in acc
@@ -2928,7 +2957,7 @@ function constant_rule_region(cf::ConstantFields, @nospecialize(root::LLVM.Value
         val = inst.operands[1]
         ty = val.value_type
         (off < hi && lo < off + Int(LLVM.storage_size(dl, ty))) || continue
-        if is_tracked_pointer(ty)
+        if is_array_field_pointer(ty)
             get(cf.constant, constant_field_find(cf, (root, off)), false) || return false
         else
             constant_rule_value(cf, val, accesses, dl, seen) || return false
@@ -3321,20 +3350,33 @@ function record_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ct
             push!(get!(zeroed, root, Tuple{Int, Int}[]), (off + delta, len))
         end
     end
+    copied = Dict{LLVM.Value, Vector{Tuple{Int, Int}}}()
+    for (base, ranges) in cf.copied, (off, len) in ranges, (root, delta) in constant_field_places(cf, base)
+        push!(get!(copied, root, Tuple{Int, Int}[]), (off + delta, len))
+    end
+    cf.copied = copied
     for field in collect(keys(cf.field_parent))
         field[1] in cf.escaped && push!(cf.escaped_fields, constant_field_find(cf, field))
     end
+    dl = mod.datalayout
+    # A `memcpy` can store anything into the bytes it covers, and can carry them anywhere.
+    for (root, ranges) in copied, (inst, off) in get(accesses, root, Tuple{LLVM.Instruction, Int}[])
+        ty = isa(inst, LLVM.LoadInst) ? inst.value_type : (inst.operands[1]).value_type
+        for (start, len) in ranges
+            start < off + Int(LLVM.storage_size(dl, ty)) && off < start + len || continue
+            push!(cf.escaped_fields, constant_field_find(cf, (root, off)))
+        end
+    end
 
-    # Candidate places: pointer-sized tracked-pointer accesses at one offset of a root
+    # Candidate places: accesses of array pointers (`is_array_field_pointer`) at one offset of a root
     # that does not escape, with no other access overlapping it.
     candidates = Set{ConstantField}()
-    dl = mod.datalayout
     for (root, acc) in accesses
         root in cf.escaped && continue
         fields = Dict{Int, Bool}()
         for (inst, off) in acc
             ty = isa(inst, LLVM.LoadInst) ? inst.value_type : (inst.operands[1]).value_type
-            if is_tracked_pointer(ty)
+            if is_array_field_pointer(ty)
                 get!(fields, off, true)
             end
         end
@@ -3344,7 +3386,7 @@ function record_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ct
             for (foff, ok) in fields
                 ok || continue
                 overlaps = off < foff + sizeof(Int) && foff < off + sz
-                if overlaps && !(off == foff && is_tracked_pointer(ty))
+                if overlaps && !(off == foff && is_array_field_pointer(ty))
                     fields[foff] = false
                 end
             end

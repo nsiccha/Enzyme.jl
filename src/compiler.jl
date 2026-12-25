@@ -742,6 +742,7 @@ const JuliaGlobalNameMap = Dict{String, Any}(
 include("llvm/attrkinds.jl")
 include("llvm/attributes.jl")
 include("llvm/opencl_builtins.jl")
+include("llvm/opencl_memory.jl")
 
 include("typeutils/conversion.jl")
 include("typeutils/jltypes.jl")
@@ -8513,6 +8514,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         # returns a `Const` `NamedTuple` of arrays otherwise gave the caller the arrays
         # themselves as their shadows, and Reverse added derivatives into them.
         memcpy_sret_split!(mod; all_tracked = true)
+        split_record_copies!(mod, job.world, enzyme_ctx)
         memcpy_alloca_to_loadstore(mod, job.world, enzyme_ctx)
         force_recompute!(mod)
         API.EnzymeDetectReadonlyOrThrow(mod)
@@ -8618,7 +8620,13 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     if !(primal_target isa GPUCompiler.NativeCompilerTarget)
         mark_gpu_intrinsics!(primal_target, mod)
-        is_opencl_target(primal_target) && call_opencl_builtins!(mod)
+        if is_opencl_target(primal_target)
+            call_opencl_builtins!(mod)
+            # What a split reverse pass saves would have to outlive the function that saves it.
+            augmented_primalf === nothing && save_on_stack!(mod, adjointf)
+            refuse_allocations!(mod)
+            add_plainly_to_private_memory!(mod)
+        end
         report_at_exception_sites!(primal_job, mod)
     end
 

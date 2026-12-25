@@ -128,3 +128,162 @@ end
         @test !occursin("gpu_signal_exception", ir)
     end
 end
+
+# `save` allocates in a function of its own, `f` frees, allocates again and lets a block grow.
+const TYPED_POINTERS = LLVM.version() < v"17"
+const BYTES = TYPED_POINTERS ? "i8*" : "ptr"
+const NUMBER = TYPED_POINTERS ? "i64*" : "ptr"
+as_number(name, block) = TYPED_POINTERS ? "$name = bitcast i8* $block to i64*" : "$name = getelementptr i8, ptr $block, i64 0"
+const ALLOCATING_IR = """
+target triple = "spirv64-unknown-unknown"
+target datalayout = "$SPIRV_LAYOUT"
+declare $BYTES @malloc(i64)
+declare $BYTES @realloc($BYTES, i64)
+declare void @free($BYTES)
+define internal $BYTES @save(i64 %x, i64 %bytes) noinline {
+  %block = call noalias nonnull $BYTES @malloc(i64 %bytes)
+  $(as_number("%number", "%block"))
+  store i64 %x, $NUMBER %number
+  ret $BYTES %block
+}
+define i64 @f(i64 %x, i64 %bytes) {
+  %a = call $BYTES @save(i64 %x, i64 %bytes)
+  %b = call $BYTES @save(i64 7, i64 24)
+  call void @free($BYTES %b)
+  %c = call $BYTES @save(i64 5, i64 8)
+  %d = call $BYTES @realloc($BYTES %a, i64 64)
+  %e = call $BYTES @realloc($BYTES null, i64 8)
+  call void @free($BYTES null)
+  $(as_number("%cn", "%c"))
+  $(as_number("%dn", "%d"))
+  %cv = load i64, $NUMBER %cn
+  %dv = load i64, $NUMBER %dn
+  %reused = icmp eq $BYTES %b, %c
+  %thousand = select i1 %reused, i64 1000, i64 0
+  %sum = add i64 %cv, %dv
+  %result = add i64 %sum, %thousand
+  ret i64 %result
+}
+"""
+
+@testset "saved values are on the stack of the work-item" begin
+    ir = transform_ir(ALLOCATING_IR) do mod
+        Enzyme.Compiler.save_on_stack!(mod, mod.functions["f"])
+    end
+    @test !occursin(r"call [^\n]*@(malloc|realloc|free)\(", ir)
+    @test occursin("do not fit into $(Enzyme.Compiler.opencl_tape_bytes) bytes", ir)
+
+    # Run it on the host, where an error does nothing and `f` then returns -1.
+    # The functions are not `internal`: LLVM leaves out an internal function that nothing calls, and
+    # Julia 1.10 crashes when a function of an `llvmcall` is missing.
+    ir = replace(
+        ir, r"target (triple|datalayout) = [^\n]*" => "", r"declare void @gpu_(\w+)\(([^)]*)\)[^\n]*" => s"define void @gpu_\1(\2) { ret void }",
+        r"call void @llvm\.trap\(\)[^\n]*\n\s*unreachable" => "ret i64 -1",
+    )
+    run_f = @eval (x, bytes) -> Base.llvmcall(($ir, "f"), Int64, Tuple{Int64, Int64}, x, bytes)
+    limit = Enzyme.Compiler.opencl_tape_bytes
+    # `realloc` keeps the 11, and the 5 goes where `free` made room.
+    @test all(bytes -> Base.invokelatest(run_f, 11, bytes) == 1016, (8, 16, limit - 200))
+    # Too large alone, too large with what follows, and sizes with which a sum wraps around.
+    @test all(bytes -> Base.invokelatest(run_f, 11, bytes) == -1, (limit + 1, limit - 16, -8, typemin(Int64), typemax(Int64)))
+end
+
+@testset "an allocation that has to outlive its function is an error" begin
+    ir = transform_ir(Enzyme.Compiler.refuse_allocations!, ALLOCATING_IR)
+    @test !occursin(r"@(malloc|realloc|free)\(", ir)
+    @test occursin("a split reverse pass has to keep values", ir)
+end
+
+# `f` puts a `Const` array and an active one into a record, copies the record and passes the copy by
+# reference, as a kernel does that calls a function which is not inlined. The address of the copy goes
+# through a `getelementptr`, as that of a tuple's first element. The function copies the second array
+# alone, and the sizes alone.
+const ARRAY = TYPED_POINTERS ? "double addrspace(1)*" : "ptr addrspace(1)"
+const RECORD = "{ $ARRAY, $ARRAY, [2 x i64] }"
+const FIELD = TYPED_POINTERS ? "$ARRAY*" : "ptr"
+const MEMCPY = TYPED_POINTERS ? "@llvm.memcpy.p0i8.p0i8.i64" : "@llvm.memcpy.p0.p0.i64"
+pointer_to(type) = TYPED_POINTERS ? "$type*" : "ptr"
+as_bytes(name, type, slot) = TYPED_POINTERS ? "$name = bitcast $type* $slot to i8*" : "$name = getelementptr i8, ptr $slot, i64 0"
+const RECORD_IR = """
+target triple = "spirv64-unknown-unknown"
+target datalayout = "$SPIRV_LAYOUT"
+declare void $MEMCPY($BYTES nocapture writeonly, $BYTES nocapture readonly, i64, i1 immarg)
+define internal double @product($(pointer_to(RECORD)) nocapture readonly %record) noinline {
+  %local = alloca [1 x $ARRAY], align 8
+  %sizes = alloca [2 x i64], align 8
+  $(as_bytes("%from", RECORD, "%record"))
+  $(as_bytes("%to", "[1 x $ARRAY]", "%local"))
+  $(as_bytes("%to_sizes", "[2 x i64]", "%sizes"))
+  %from_second = getelementptr i8, $BYTES %from, i64 8
+  %from_sizes = getelementptr i8, $BYTES %from, i64 16
+  call void $MEMCPY($BYTES align 8 %to, $BYTES align 8 %from_second, i64 8, i1 false)
+  call void $MEMCPY($BYTES align 8 %to_sizes, $BYTES align 8 %from_sizes, i64 16, i1 false)
+  %first = getelementptr $RECORD, $(pointer_to(RECORD)) %record, i64 0, i32 0
+  %weights = load $ARRAY, $FIELD %first
+  %place = getelementptr [1 x $ARRAY], $(pointer_to("[1 x $ARRAY]")) %local, i64 0, i64 0
+  %entries = load $ARRAY, $FIELD %place
+  %w = load double, $ARRAY %weights
+  %e = load double, $ARRAY %entries
+  %p = fmul double %w, %e
+  ret double %p
+}
+define double @f($ARRAY %weights, $ARRAY %entries) {
+  %record = alloca $RECORD, align 8
+  %copy = alloca [1 x $RECORD], align 8
+  %first = getelementptr $RECORD, $(pointer_to(RECORD)) %record, i64 0, i32 0
+  %second = getelementptr $RECORD, $(pointer_to(RECORD)) %record, i64 0, i32 1
+  store $ARRAY %weights, $FIELD %first
+  store $ARRAY %entries, $FIELD %second
+  $(as_bytes("%from", RECORD, "%record"))
+  $(as_bytes("%to", "[1 x $RECORD]", "%copy"))
+  call void $MEMCPY($BYTES align 8 %to, $BYTES align 8 %from, i64 32, i1 false)
+  %element = getelementptr [1 x $RECORD], $(pointer_to("[1 x $RECORD]")) %copy, i64 0, i64 0
+  %p = call double @product($(pointer_to(RECORD)) %element)
+  ret double %p
+}
+"""
+
+@testset "a constant array of a kernel in a record beside an active one" begin
+    world = Base.get_world_counter()
+    for (weights, constant) in ((Enzyme.API.DFT_CONSTANT, true), (Enzyme.API.DFT_DUP_ARG, false))
+        ir = transform_ir(RECORD_IR) do mod
+            Enzyme.Compiler.split_record_copies!(mod, world, Enzyme.Compiler.EnzymeContext(world))
+            activities = Enzyme.API.CDIFFE_TYPE[weights, Enzyme.API.DFT_DUP_ARG]
+            Enzyme.Compiler.mark_constant_fields!(mod, mod.functions["f"], activities)
+        end
+        # The copy of the sizes stays as it is.
+        @test count("call void @llvm.memcpy", ir) == 1
+        @test occursin(r"call void @llvm\.memcpy.*%to_sizes", ir)
+        lines = split(ir, '\n')
+        line(text) = only(filter(contains(text), lines))
+        @test occursin("enzyme_inactive", line("%weights = load")) == constant
+        @test occursin("enzymejl_constant_field", line("store $ARRAY %weights")) == constant
+        # The other field can hold a derivative.
+        @test !occursin("enzyme_inactive", line("%entries = load"))
+        @test !occursin("enzymejl_constant_field", line("store $ARRAY %entries"))
+        # The pointers are copied one by one, both in `f` and the second in `product`. Only the
+        # constant one gets a tag.
+        copies = filter(l -> occursin("load $ARRAY", l) && !occursin("%weights =", l) && !occursin("%entries =", l), lines)
+        @test length(copies) == 3
+        @test count(contains("enzyme_inactive"), copies) == constant
+    end
+end
+
+@testset "derivatives are added atomically into global memory only" begin
+    ir = transform_ir(
+        Enzyme.Compiler.add_plainly_to_private_memory!, """
+        target triple = "spirv64-unknown-unknown"
+        target datalayout = "$SPIRV_LAYOUT"
+        define void @f($(TYPED_POINTERS ? "double*" : "ptr") %slot, $(TYPED_POINTERS ? "double addrspace(11)*" : "ptr addrspace(11)") %reference, $ARRAY %array, double %x) {
+          %a = atomicrmw fadd $(TYPED_POINTERS ? "double*" : "ptr") %slot, double %x monotonic, align 8
+          %b = atomicrmw fadd $(TYPED_POINTERS ? "double addrspace(11)*" : "ptr addrspace(11)") %reference, double %x monotonic, align 8
+          %c = atomicrmw fadd $ARRAY %array, double %x monotonic, align 8
+          ret void
+        }
+        """
+    )
+    @test count("atomicrmw", ir) == 1
+    @test occursin("atomicrmw fadd $ARRAY %array", ir)
+    @test count("= fadd double", ir) == 2
+    @test count("store double", ir) == 2
+end

@@ -88,6 +88,15 @@ any_jltypes(::LLVM.IntegerType) = false
 any_jltypes(::LLVM.FloatingPointType) = false
 any_jltypes(::LLVM.VoidType) = false
 
+# The address space of the arrays that a GPU or OpenCL kernel gets.
+const DEVICE_GLOBAL_MEMORY = 1
+
+# Whether a value of type `T` holds the address of a device array.
+any_device_pointers(T::LLVM.PointerType) = T.addrspace == DEVICE_GLOBAL_MEMORY
+any_device_pointers(T::LLVM.StructType) = any(any_device_pointers, T.elements)
+any_device_pointers(T::LLVM.ArrayType) = any_device_pointers(T.element_type)
+any_device_pointers(::LLVM.LLVMType) = false
+
 nfields(Type::LLVM.StructType) = length(Type.elements)
 nfields(Type::LLVM.VectorType) = Type.length
 nfields(Type::LLVM.ArrayType) = Type.length
