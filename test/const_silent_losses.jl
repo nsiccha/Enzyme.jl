@@ -188,6 +188,32 @@ function csl_filled_by_loop(a, x)
     return s
 end
 
+# A helper that makes an array of constants, and moves them within it or to new memory.
+@noinline csl_pushed(x) = (c = Float64[]; push!(c, 0.5); push!(c, 0.25); (c, length(x)))
+@noinline csl_pushed_first(x) = (c = [0.5, 0.25]; pushfirst!(c, 2.0); (c, length(x)))
+@noinline csl_inserted(x) = (c = [0.5, 0.25]; insert!(c, 2, 2.0); (c, length(x)))
+@noinline csl_popped_first(x) = (c = [0.5, 0.25, 2.0]; popfirst!(c); (c, length(x)))
+@noinline csl_deleted(x) = (c = [0.5, 0.25, 2.0]; deleteat!(c, 2); (c, length(x)))
+@noinline csl_copied_list(x) = (c = [[0.5, 0.25]]; (copyto!(similar(c), c)[1], length(x)))
+# This helper puts an active number there.
+@noinline csl_pushed_active(x) = (c = Float64[]; push!(c, 0.5); push!(c, 2 * x[1]); (c, length(x)))
+@noinline csl_pushed_first_active(x) = (c = [0.5, 2 * x[1]]; pushfirst!(c, 2.0); (c, length(x)))
+function csl_through(make, W, x)
+    c = make(x)[1]
+    for i in eachindex(c)
+        W[i] = c[i]
+    end
+    return csl_sum(W, x)
+end
+csl_from_pushed(W, x) = csl_through(csl_pushed, W, x)
+csl_from_pushed_first(W, x) = csl_through(csl_pushed_first, W, x)
+csl_from_inserted(W, x) = csl_through(csl_inserted, W, x)
+csl_from_popped_first(W, x) = csl_through(csl_popped_first, W, x)
+csl_from_deleted(W, x) = csl_through(csl_deleted, W, x)
+csl_from_copied_list(W, x) = csl_through(csl_copied_list, W, x)
+csl_from_pushed_active(W, x) = csl_through(csl_pushed_active, W, x)
+csl_from_pushed_first_active(W, x) = csl_through(csl_pushed_first_active, W, x)
+
 csl_vector() = [0.5, 0.25, 0.125]
 csl_matrix() = [sin(i + j) for i in 1:3, j in 1:3]
 csl_buffers() = CslBuffers(ones(3), ones(3))
@@ -224,6 +250,7 @@ csl_batched_forward(f, make, x) =
             (csl_flipped, csl_matrix), (csl_read_flipped, csl_matrix),
             (csl_listed, csl_matrix), (csl_listed_given, csl_matrix),
             (csl_first_round, csl_matrix), (csl_read_then_fill, csl_matrix), (csl_read_then_fill_many, csl_matrix),
+            (csl_from_pushed_active, csl_matrix), (csl_from_pushed_first_active, csl_matrix),
         )
         @test_throws SilentLossError csl_reverse(f, make, x)
         @test_throws SilentLossError csl_forward(f, make, x)
@@ -242,6 +269,8 @@ csl_batched_forward(f, make, x) =
             (csl_put_unread, csl_buffers), (csl_put_constant, csl_buffers), (csl_put_length, csl_buffers),
             (csl_flipped_unread, csl_matrix), (csl_flipped_constant, csl_matrix), (csl_flipped_own, csl_matrix),
             (csl_listed_unread, csl_matrix), (csl_listed_constant, csl_matrix), rounds...,
+            (csl_from_pushed, csl_matrix), (csl_from_pushed_first, csl_matrix), (csl_from_inserted, csl_matrix),
+            (csl_from_popped_first, csl_matrix), (csl_from_deleted, csl_matrix), (csl_from_copied_list, csl_matrix),
         )
         expected = csl_difference(f, make, x)
         @test csl_reverse(f, make, x) ≈ expected rtol = 1.0e-6

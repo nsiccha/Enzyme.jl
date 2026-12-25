@@ -270,7 +270,10 @@ const KnownStorageUses = Dict{
 # come from active data, and `constant` those looked at without finding any, in that `order`.
 # While a question is open, the answer for the latter may rest on a value that is still looked
 # at. The other fields are for the walks of memory that the function makes: `filled` says
-# whether active data may go into an object that a callee makes (`leads_to_active`).
+# whether active data may go into an object that a callee makes (`leads_to_active`). `walked` has the
+# pointers into the objects for which such a question is open: data that comes from one of them, or
+# goes there, is looked at in its own walk (`in_walked`). `met_walked` says that an answer rests on
+# that, so that it does not hold for another object.
 struct ActiveOrigins
     active::Set{LLVM.Value}
     constant::Set{LLVM.Value}
@@ -279,11 +282,24 @@ struct ActiveOrigins
     recursive::Set{LLVM.Function}
     copies::Dict{Tuple{LLVM.Value, Int}, Int}
     filled::Dict{LLVM.Value, Bool}
+    walked::Vector{Dict{LLVM.Value, StoragePath}}
+    met_walked::Base.RefValue{Bool}
 end
 ActiveOrigins() = ActiveOrigins(
     Set{LLVM.Value}(), Set{LLVM.Value}(), LLVM.Value[], KnownStorageUses(), Set{LLVM.Function}(),
-    Dict{Tuple{LLVM.Value, Int}, Int}(), Dict{LLVM.Value, Bool}(),
+    Dict{Tuple{LLVM.Value, Int}, Int}(), Dict{LLVM.Value, Bool}(), Dict{LLVM.Value, StoragePath}[], Ref(false),
 )
+
+# Whether `ptr` points into an object that is walked already to see where numbers come from.
+function in_walked(origins::Union{Nothing, ActiveOrigins}, @nospecialize(ptr::LLVM.Value))::Bool
+    origins === nothing && return false
+    for paths in origins.walked
+        haskey(paths, ptr) || continue
+        origins.met_walked[] = true
+        return true
+    end
+    return false
+end
 
 """
     StorageSummaries
@@ -838,9 +854,17 @@ function leads_to_active(
             if !haskey(origins.filled, root)
                 # Until the walk is done, an object that leads back to itself counts as filled.
                 origins.filled[root] = true
+                met = origins.met_walked[]
+                origins.met_walked[] = false
+                push!(origins.walked, paths)
                 use = storage_use(LLVM.Value[root], root.parent.parent, nothing, origin_summaries(summaries, origins))
+                pop!(origins.walked)
                 # Code that the walk does not see may write through a lost pointer.
-                origins.filled[root] = !isempty(use.stores) || !isempty(use.lost)
+                filled = !isempty(use.stores) || !isempty(use.lost)
+                origins.met_walked[] ? delete!(origins.filled, root) : (origins.filled[root] = filled)
+                origins.met_walked[] |= met
+                filled && return true
+                continue
             end
             origins.filled[root] && return true
         else
@@ -1096,6 +1120,9 @@ function storage_use(
     mixed = Set{LLVM.Value}()
     # Stores of a pointer that may be active into the object.
     placed_pointers = Tuple{StoragePath, LLVM.StoreInst}[]
+    # In a walk that asks where numbers come from, the copies into the object, each with its place
+    # and what it copies from. Decided once every pointer is known.
+    copied_blocks = Tuple{StoragePath, LLVM.CallInst, LLVM.Value}[]
     # Loads of data from the object, when `summaries.direct`.
     data_loads = LLVM.LoadInst[]
     # Calls into a body that receive a pointer into the object, summarized once the
@@ -1222,6 +1249,10 @@ function storage_use(
                 elseif isa(user, LLVM.InsertValueInst) && aggregate_only_used_in(dead, user)
                     # Packed for the error of a bounds check, which is not differentiated.
                 elseif isa(user, LLVM.CallInst)
+                    if gutils === nothing && asks_for_origins(summaries)
+                        source = copied_into(user, cur)
+                        source === nothing || push!(copied_blocks, (path, user, source))
+                    end
                     call_storage_use!(use, moves, calls, slots, paths, todo, user, cur, path, gutils, dead, summaries, summary)
                 else
                     record_lost!(use, below(path), user)
@@ -1263,14 +1294,23 @@ function storage_use(
         (store in relocating || stored_back(store, at, paths)) && continue
         # What is reached through a pointer that the object holds to itself is followed: from Julia
         # 1.12 on, small memory of a constant length has its data pointer stored by the program.
-        summaries.origins !== nothing && !summaries.direct &&
-            haskey(paths, constant_field_pointer(store.operands[2])[1]) && continue
+        asks_for_origins(summaries) &&
+            (
+            haskey(paths, constant_field_pointer(store.operands[2])[1]) ||
+                in_walked(summaries.origins, constant_field_pointer(store.operands[2])[1])
+        ) && continue
         if isa(store.operands[1].value_type, LLVM.PointerType)
             hold_pointer!(use, slots, paths, store, store.operands[2], 0, at, fn, summary)
         else
             # An aggregate that holds pointers into the object.
             record_lost!(use, below(at), store)
         end
+    end
+    for (at, copy, source) in copied_blocks
+        # What moves within the object is there already.
+        (haskey(paths, source) || in_walked(summaries.origins, source)) && continue
+        leads_to_active(source, paths, summaries, summaries.origins::ActiveOrigins) || continue
+        record_access!(use.stores, whole_block(at), copy)
     end
     for (at, store) in placed_pointers
         haskey(paths, store.operands[1]) && continue
@@ -1325,6 +1365,19 @@ function storage_use(
         use.stores, use.reads, use.loads, returned, use.outputs, use.returned_held, use.lost, use.misused,
         use.writers, use.late, use.handed, use.handed_reads, use.fed_back, use.reread, use.called_reread,
     )
+end
+
+# Whether the walk only asks where the numbers in memory that the function makes come from.
+asks_for_origins(summaries::StorageSummaries)::Bool = summaries.origins !== nothing && !summaries.direct
+
+# What `call` copies from, if it copies a block of memory or references to where `ptr` points.
+function copied_into(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Union{Nothing, LLVM.Value}
+    nm = called_function_name(call)
+    if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
+        return call.arguments[1] == ptr ? call.arguments[2] : nothing
+    end
+    public_runtime_name(nm) in REFERENCE_COPIES || return nothing
+    return (call.arguments[1] == ptr || call.arguments[2] == ptr) ? call.arguments[3] : nothing
 end
 
 # Whether `ptr` points into a stack slot or an object that its function makes. A walk may take that
@@ -3331,6 +3384,9 @@ function callee_storage_use(
         end
     end
     summaries.known[key] = SUMMARY_IN_PROGRESS
+    # The answer is kept for every caller, so it must not rest on the object that this one walks.
+    origins = summaries.origins
+    walked = origins === nothing ? nothing : splice!(origins.walked, eachindex(origins.walked))
     roots = Tuple{LLVM.Value, StoragePath}[]
     for (i, path) in direct
         push!(roots, (fn.parameters[i], path))
@@ -3340,6 +3396,7 @@ function callee_storage_use(
         push!(held_roots, (fn.parameters[i], at, path))
     end
     use = storage_use(roots, held_roots, fn, nothing, summaries, Dict{LLVM.Value, StoragePath}(), true)
+    walked === nothing || append!(origins.walked, walked)
     summaries.known[key] = use
     return use
 end
@@ -3363,6 +3420,12 @@ const ARRAY_RESHAPES = ("jl_reshape_array", "ijl_reshape_array")
 const ARRAY_RELOCATIONS = (
     "jl_array_grow_end", "ijl_array_grow_end", "jl_array_del_end", "ijl_array_del_end",
     "jl_array_sizehint", "ijl_array_sizehint",
+)
+
+# Other calls of Julia 1.10's runtime that get an array and put nothing new into it: those that make
+# room at its start or in its midst, or close it, and the one that asks for an element.
+const ARRAY_MOVES = (
+    "jl_array_grow_beg", "jl_array_del_beg", "jl_array_grow_at", "jl_array_del_at", "jl_array_isassigned",
 )
 
 # `val` and the casts of the value it is a cast of.
@@ -3653,7 +3716,8 @@ function call_storage_use!(
     direct = summaries.direct
     nm = called_function_name(user)
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
-        if user.operands[1] == cur && may_be_active(gutils, user.operands[2], summaries)
+        if user.operands[1] == cur && !(gutils === nothing && asks_for_origins(summaries)) &&
+                may_be_active(gutils, user.operands[2], summaries)
             record_access!(use.stores, whole_block(path), user)
         end
         if user.operands[2] == cur
@@ -3685,7 +3749,7 @@ function call_storage_use!(
         end
         summaries.met_header[] = true
     end
-    if summaries.origins !== nothing && !direct && public_runtime_name(nm) in REFERENCE_COPIES &&
+    if gutils !== nothing && asks_for_origins(summaries) && public_runtime_name(nm) in REFERENCE_COPIES &&
             (cur == user.arguments[1] || cur == user.arguments[2]) &&
             may_be_active(gutils, user.arguments[3], summaries)
         # References to arrays that may hold active data go into the object.
@@ -3717,7 +3781,7 @@ function call_storage_use!(
         # Code without a body may read what the pointer reaches. For where numbers come from, it
         # counts that such code, a dynamic call for example, may write there, too.
         if summaries.origins === nothing || direct || is_inactive_call(user) || is_nonwriting_runtime_call(user) ||
-                public_runtime_name(nm) in REFERENCE_COPIES
+                public_runtime_name(nm) in REFERENCE_COPIES || public_runtime_name(nm) in ARRAY_MOVES
             record_access!(use.reads, below(path), user)
         else
             record_lost!(use, below(path), user)
