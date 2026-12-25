@@ -1,0 +1,2 @@
+summary = "A function that stores into a Const array and then reads it through another argument that is the same array raises EnzymeRuntimeActivityError instead of returning a zero gradient"
+tests = ["test/overwritten_const_arguments.jl"]
