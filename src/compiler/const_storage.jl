@@ -1295,7 +1295,7 @@ function storage_use(
                         # the spill through a callee's parameter.
                         if isa(cur, LLVM.ExtractValueInst) && isa(cur.value_type, LLVM.PointerType) &&
                                 !path.deep && !isempty(path.fields) && is_stack_slot(slot) &&
-                                off == last(path.fields)
+                                off == last(path.fields) && !holds_roots(slot)
                             reach!(paths, todo, slot, StoragePath(path, path.fields[1:(end - 1)], 0, false))
                             continue
                         end
@@ -2388,7 +2388,7 @@ function only_in_object(
         seen::Set{LLVM.Value},
     )::Bool
     val in seen && return true
-    # Only `fills_only_with_object` puts such an argument into `seen`.
+    # Only `given_object` finds such an argument for `seen`.
     isa(val, LLVM.Argument) && !haskey(paths, val) && return false
     push!(seen, val)
     (isa(val, LLVM.PointerNull) || isa(val, LLVM.UndefValue)) && return true
@@ -2429,27 +2429,32 @@ function given_parameters(call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePa
 end
 
 # Whether `call`, a call into a body, can only return a pointer into the object it gets, such as
-# the array that a helper returns after `vec` of it.
+# the array that a helper returns after `vec` of it, or the one that it takes from a tuple.
 function returns_only_object(
         call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePath},
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
         seen::Set{LLVM.Value},
     )::Bool
     called = call.called_operand::LLVM.Function
-    given = given_parameters(call, paths)
-    isempty(given) && return false
-    for op in call.arguments
-        haskey(paths, op) && !only_in_object(op, paths, slots, summaries, seen) && return false
-    end
+    gets = given_object(call, 0, paths, slots, summaries, seen)
+    gets === nothing && return false
+    given, given_memory, known = gets
+    # A call of the function within itself returns what the other ways to return give.
+    called in seen && return true
+    push!(seen, called)
+    union!(seen, known)
     inner = Dict{LLVM.Value, StoragePath}()
     summaries = without_writers(summaries)
     held = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
-    storage_use(given, called, nothing, summaries, inner, held)
+    storage_use(given, given_memory, called, nothing, summaries, inner, false, held)
     values = returned_values(called)
+    only = !isempty(values)
     for val in values
-        only_in_object(val, inner, held, summaries, seen) || return false
+        only = only && only_in_object(val, inner, held, summaries, seen)
     end
-    return !isempty(values)
+    delete!(seen, called)
+    setdiff!(seen, known)
+    return only
 end
 
 # Whether `ptr` points to memory that this function or one it calls made, such as the array that
@@ -2463,10 +2468,40 @@ function in_own_memory(
     isa(ptr.value_type, LLVM.PointerType) || return false
     base, _ = constant_field_pointer(ptr)
     haskey(slots, base) || return false
-    # Memory that the function gets, which `fills_only_with_object` has looked at.
-    isa(base, LLVM.Argument) && base in seen && return true
-    (is_stack_slot(base) || is_own_object(base, paths, slots, summaries, 0, seen)) || return false
-    return holds_only_object(base, paths) && stores_only_object(base, paths, slots, summaries, seen)
+    todo = LLVM.Value[base]
+    met = Set{LLVM.Value}(todo)
+    while !isempty(todo)
+        memory = pop!(todo)
+        # Memory that the function gets, which `given_object` has looked at.
+        isa(memory, LLVM.Argument) && memory in seen && continue
+        (is_stack_slot(memory) || is_own_object(memory, paths, slots, summaries, 0, seen)) || return false
+        holds_only_object(memory, paths, Set{LLVM.Value}(), slots) || return false
+        stores_only_object(memory, paths, slots, summaries, seen) || return false
+        # A view holds the array that `vec` made.
+        add_held_memory!(todo, met, memory, paths, slots)
+    end
+    return true
+end
+
+# Add to `todo` the memory in `slots` whose address is stored in the memory `holder`.
+function add_held_memory!(
+        todo::Vector{LLVM.Value}, met::Set{LLVM.Value}, @nospecialize(holder::LLVM.Value),
+        paths::Dict{LLVM.Value, StoragePath}, slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+    )::Nothing
+    for u in holder.uses
+        user = u.user
+        if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+            add_held_memory!(todo, met, user, paths, slots)
+        elseif isa(user, LLVM.StoreInst) && user.operands[2] == holder
+            stored = user.operands[1]
+            (isa(stored.value_type, LLVM.PointerType) && !haskey(paths, stored)) || continue
+            held, _ = constant_field_pointer(stored)
+            (haskey(slots, held) && !(held in met)) || continue
+            push!(met, held)
+            push!(todo, held)
+        end
+    end
+    return nothing
 end
 
 # Whether `val` is an object made in this function, or in one that it calls and that returns it,
@@ -2585,31 +2620,9 @@ function fills_only_with_object(
     )::Bool
     called = call.called_operand::LLVM.Function
     (differentiates_body(called) && !(called in seen)) || return false
-    direct, reached = reaching_operands(call, paths, slots, summaries)
-    given = Tuple{LLVM.Value, StoragePath}[]
-    for (j, _) in direct
-        only_in_object(call.arguments[j], paths, slots, summaries, seen) || return false
-        push!(given, (called.parameters[j], object_path()))
-    end
-    # A tuple or an object that holds the array is passed as memory. If that may hold another
-    # array in the same place, what `call` takes from there may be either.
-    given_memory = Tuple{LLVM.Value, Int, StoragePath}[]
-    known = LLVM.Value[]
-    looked_at = Set{Int}()
-    inside = call.parent.parent in seen
-    for (j, at, _) in reached
-        j == i && continue
-        push!(given_memory, (called.parameters[j], at, object_path()))
-        j in looked_at && continue
-        push!(looked_at, j)
-        memory, _ = constant_field_pointer(call.arguments[j])
-        # What an argument of this function holds is up to its callers. One of them asks if this
-        # is `inside` another such walk.
-        clean = isa(memory, LLVM.Argument) ? !inside || memory in seen :
-            holds_object_apart(memory, paths) && stores_only_object(memory, paths, slots, summaries, seen)
-        clean && push!(known, called.parameters[j])
-    end
-    isempty(given) && isempty(given_memory) && return false
+    gets = given_object(call, i, paths, slots, summaries, seen)
+    gets === nothing && return false
+    given, given_memory, known = gets
     push!(seen, called)
     union!(seen, known)
     inner = Dict{LLVM.Value, StoragePath}()
@@ -2622,6 +2635,44 @@ function fills_only_with_object(
     delete!(seen, called)
     setdiff!(seen, known)
     return only
+end
+
+# The parameters of the function that `call` calls which point into the object and those that point
+# to memory which holds such a pointer, but for number `skip`, and of the latter those whose memory
+# holds no other pointer in the same place. `nothing` if there are none, or if one of the first may
+# point elsewhere.
+function given_object(
+        call::LLVM.CallInst, skip::Int, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, summaries::StorageSummaries,
+        seen::Set{LLVM.Value},
+    )::Union{Nothing, Tuple{Vector{Tuple{LLVM.Value, StoragePath}}, Vector{Tuple{LLVM.Value, Int, StoragePath}}, Vector{LLVM.Value}}}
+    called = call.called_operand::LLVM.Function
+    direct, reached = reaching_operands(call, paths, slots, summaries)
+    given = Tuple{LLVM.Value, StoragePath}[]
+    for (j, _) in direct
+        only_in_object(call.arguments[j], paths, slots, summaries, seen) || return nothing
+        push!(given, (called.parameters[j], object_path()))
+    end
+    # A tuple or an object that holds the array is passed as memory. If that may hold another
+    # array in the same place, what `call` takes from there may be either.
+    given_memory = Tuple{LLVM.Value, Int, StoragePath}[]
+    known = LLVM.Value[]
+    looked_at = Set{Int}()
+    inside = call.parent.parent in seen
+    for (j, at, _) in reached
+        j == skip && continue
+        push!(given_memory, (called.parameters[j], at, object_path()))
+        j in looked_at && continue
+        push!(looked_at, j)
+        memory, _ = constant_field_pointer(call.arguments[j])
+        # What an argument of this function holds is up to its callers. One of them asks if this
+        # is `inside` another such walk.
+        clean = isa(memory, LLVM.Argument) ? !inside || memory in seen :
+            holds_object_apart(memory, paths) && stores_only_object(memory, paths, slots, summaries, seen)
+        clean && push!(known, called.parameters[j])
+    end
+    isempty(given) && isempty(given_memory) && return nothing
+    return given, given_memory, known
 end
 
 # Whether no place of the memory `ptr` gets both a pointer in `paths` and another one. A view of
@@ -3675,6 +3726,20 @@ only_results(use::StorageUse)::StorageUse = StorageUse(
 # Whether parameter `i` of `fn` is the second array that Julia passes from 1.12 on, with the
 # objects that the argument before it refers to.
 gets_roots(fn::LLVM.Function, i::Int)::Bool = haskey(fn.parameter_attributes[i], "enzymejl_rooted_typ")
+
+# Whether the stack slot `slot` is such an array. It has the pointers of a tuple or an object one
+# after the other, not at their places in it.
+function holds_roots(@nospecialize(slot::LLVM.Value))::Bool
+    for u in slot.uses
+        call = u.user
+        (isa(call, LLVM.CallInst) && isa(call.called_operand, LLVM.Function)) || continue
+        called = call.called_operand::LLVM.Function
+        for (i, op) in enumerate(call.arguments)
+            op == slot && i <= length(called.parameters) && gets_roots(called, i) && return true
+        end
+    end
+    return false
+end
 
 # Whether a callee stores through one of the pointers into the object it receives and reads
 # through another: `inners` has what it does with each, and where that points. The
