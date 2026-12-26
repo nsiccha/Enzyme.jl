@@ -5540,10 +5540,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - Reverse through a function that is not inlined and reads an element of a tuple, or a field of
   another object, whose type is known only at run time, as in `getindex(t::Tuple, i::Int)`, no
   longer raises `BoundsError: attempt to access Nothing`. Enzyme took the call for inactive, as it
-  only reads memory, and passed its reverse `nothing` instead of the shadow of the object. Whether
-  Julia compiled such a function could depend on what had been differentiated before it, so on
-  Julia 1.10 a gradient could work alone and fail later in the same session. Check for
-  `field_readers` with `Enzyme.has_dogfood_repair`.
+  only reads memory, and passed its reverse `nothing` instead of the shadow of the object, unless
+  the reverse ran together with the call. On Julia 1.10, whether Julia calls such a function could
+  depend on what had been differentiated before, so a gradient could work alone and fail later in
+  the same session. Check for `field_readers` with `Enzyme.has_dogfood_repair`.
 
 ## 0.13.228
 
