@@ -145,6 +145,12 @@ cgs_numbered() = AggregateNumbered(1.0, [1.0 2.0; 3.0 4.0])
 cgs_numbered_lost(b, x) = (cgs_fill!(cgs_column(b), x); cgs_sum(b.data))
 cgs_numbered_read(b, x) = cgs_sum(cgs_column(b)) * x[1]
 cgs_numbered_own(b, x) = (v = cgs_column_or_own(b, x); cgs_fill!(v, x); cgs_sum(v))
+# Reading the original matrix instead of the view used to give a silent zero
+# when the helper selected that matrix. A new matrix leaves the original alone.
+cgs_view_then_data(b, x) = (v = cgs_column_or_own(b, x); cgs_fill!(v, x); cgs_sum(b.data))
+cgs_view_then_matrix(t, x) = (v = cgs_own_view(t, x); cgs_fill!(v, x); cgs_sum(t[2]))
+@noinline cgs_fill_column!(b, x) = (cgs_fill!(cgs_column_or_own(b, x), x); nothing)
+cgs_view_in_helper(b, x) = (cgs_fill_column!(b, x); cgs_sum(b.data))
 cgs_index_lost(t, x) = (cgs_fill!(cgs_two_rows(t[2]), x); cgs_sum(t[2]))
 cgs_job_lost(t, x) = (cgs_put_job!(AggregateJob(t[2], 3), x); cgs_sum(t[2]))
 
@@ -159,6 +165,12 @@ cgs_job_lost(t, x) = (cgs_put_job!(AggregateJob(t[2], 3), x); cgs_sum(t[2]))
     # With a matching size, the same helpers return a view of the constant matrix.
     @test_throws AggregateStorageError mode(cgs_numbered_own, AggregateNumbered(1.0, ones(2, 1)))
     @test_throws AggregateStorageError mode(cgs_other_own_view, (ones(2), ones(2, 1), 1))
+    @test_throws AggregateStorageError mode(cgs_view_then_data, AggregateNumbered(1.0, ones(2, 1)))
+    @test_throws AggregateStorageError mode(cgs_view_then_matrix, (ones(2), ones(2, 1), 1))
+    @test_throws AggregateStorageError mode(cgs_view_in_helper, AggregateNumbered(1.0, ones(2, 1)))
+    @test mode(cgs_view_then_data, cgs_numbered()) == zero(CGS_X)
+    @test mode(cgs_view_then_matrix, cgs_data()) == zero(CGS_X)
+    @test mode(cgs_view_in_helper, cgs_numbered()) == zero(CGS_X)
 end
 
 # Reverse compiles the derivative of a `@noinline` function once for all its callers. The write

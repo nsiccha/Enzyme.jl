@@ -4883,6 +4883,10 @@ const CHECK_CALL = 4
 # A custom rule may have returned either of two buffers. The marker before the read
 # carries the number stored and the comparison of the two addresses.
 const CHECK_SELECTED = 5
+# The marker before a helper call carries the overlap of the selected array
+# (or the parent of the selected view) with an array in the constant argument.
+const CHECK_BUFFER = 6
+const CHECK_VIEW_PARENT = 7
 storage_check_kind(check::LLVM.CallInst)::Int = convert(Int, check.arguments[2]::LLVM.ConstantInt)
 
 # Whether the function of `param` asks for a check of it (`mark_constant_storage!`).
@@ -6314,15 +6318,17 @@ function mark_constant_storage!(
     end
     # A helper writes through the selected array. Guard the check with the overlap
     # of its data and the field read directly, including distinct headers on one buffer.
-    for (store, p, i, offset, written, read) in late.buffers
+    for (store, p, i, offset, written, read, view) in late.buffers
         position!(builder, LLVM.before(store))
-        writer = ArgumentArray(FROM_CONST, i, ARGUMENT_ITSELF, written, true, nothing)
+        writer = ArgumentArray(FROM_CONST, i, view ? 0 : ARGUMENT_ITSELF, written, true, nothing)
         reader = ArgumentArray(FROM_CONST, 0, offset, read, true, nothing)
         field = argument_array!(builder, p, reader, mod.datalayout)
-        overlap = arrays_overlap!(builder, field, reader, store.arguments[i], writer, LATE_READ)
+        selected = argument_array!(builder, store.arguments[i], writer, mod.datalayout)
+        overlap = arrays_overlap!(builder, field, reader, selected, writer, LATE_READ)
+        kind = view ? CHECK_VIEW_PARENT : CHECK_BUFFER
         call!(
             builder, fty, check,
-            LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), CHECK_STORE_BELOW), overlap],
+            LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), kind), overlap],
         )
         push!(checked, store.parent.parent)
     end
@@ -6380,13 +6386,14 @@ struct LateStores
     calls::Set{LLVM.CallInst}
     selected::Vector{Tuple{LLVM.StoreInst, LLVM.LoadInst, LLVM.Argument}}
     # Call, constant argument, array operand number, byte offset of the field read,
-    # and the Julia types of the selected array and that field.
-    buffers::Vector{Tuple{LLVM.CallInst, LLVM.Argument, Int, Int, DataType, DataType}}
+    # the Julia types of the selected array and that field, and whether the
+    # operand holds the parent of a view.
+    buffers::Vector{Tuple{LLVM.CallInst, LLVM.Argument, Int, Int, DataType, DataType, Bool}}
 end
 LateStores() = LateStores(
     Tuple{LLVM.Instruction, LLVM.Argument, Int}[], Set{Tuple{LLVM.Instruction, LLVM.Argument, Int}}(),
     Set{LLVM.CallInst}(), Tuple{LLVM.StoreInst, LLVM.LoadInst, LLVM.Argument}[],
-    Tuple{LLVM.CallInst, LLVM.Argument, Int, Int, DataType, DataType}[],
+    Tuple{LLVM.CallInst, LLVM.Argument, Int, Int, DataType, DataType, Bool}[],
 )
 
 function add_late_store!(late::LateStores, store::LLVM.Instruction, param::LLVM.Argument, kind::Int)::Nothing
@@ -6456,8 +6463,8 @@ function copy_late_callee!(
     for (i, (store, read, param)) in enumerate(late.selected)
         store.parent.parent == fn && (late.selected[i] = (twins[store], twins[read], twins[param]))
     end
-    for (j, (store, param, i, offset, written, read)) in enumerate(late.buffers)
-        store.parent.parent == fn && (late.buffers[j] = (twins[store], twins[param], i, offset, written, read))
+    for (j, (store, param, i, offset, written, read, view)) in enumerate(late.buffers)
+        store.parent.parent == fn && (late.buffers[j] = (twins[store], twins[param], i, offset, written, read, view))
     end
     for call in collect(late.calls)
         call.parent.parent == fn || continue
@@ -6506,8 +6513,12 @@ function add_late_stores!(
     push!(seen, (param, all_stores, viewed, held))
     for (store, position, in_slot) in use.writers
         in_slot = in_slot && held
-        (position == UNCHECKED || in_slot && position <= 0) && continue
+        in_slot && position <= 0 && continue
         (all_stores || haskey(use.late, store)) || continue
+        if position == UNCHECKED
+            check_returned_view!(late, param, store, use, all_stores ? nothing : use.late_at[store], summaries)
+            continue
+        end
         outside, through_view = get(use.late, store, (false, false))
         outside |= all_stores
         through_view |= all_stores && viewed
@@ -6600,9 +6611,13 @@ function add_lost_stores!(
         summaries::StorageSummaries, depth::Int = 0,
     )::Nothing
     for (store, position, in_slot) in use.writers
-        (haskey(lost, store) && position != UNCHECKED) || continue
+        haskey(lost, store) || continue
         viewed, places = lost[store]
         isempty(places) || (places = lost_places(use, places))
+        if position == UNCHECKED
+            check_returned_view!(late, param, store, use, isempty(places) ? nothing : places, summaries)
+            continue
+        end
         position == THROUGH_VIEW && !viewed && continue
         in_slot = in_slot && held
         if position == UNCHECKED_BELOW
@@ -6737,6 +6752,79 @@ function check_selected!(
     return true
 end
 
+# A callable can pass its immutable cache on by reference. Its fields then
+# have the same offsets as in the by-value argument, unless the references
+# have been split off into a separate argument. That argument has its own
+# compact tuple type with the offsets of the references in it.
+function buffer_field_type(param::LLVM.Argument, offset::Int)::Union{Nothing, DataType}
+    fn = param.parent
+    n = findfirst(==(param), collect(fn.parameters))::Int
+    if isa(param.value_type, LLVM.PointerType)
+        T, cc = enzyme_extract_parm_type(fn, n, false)
+        (
+            cc == GPUCompiler.BITS_REF && T isa DataType && isconcretetype(T) &&
+                !ismutabletype(T) && inline_roots_type(T) == 0
+        ) || return nothing
+    end
+    for field in argument_arrays(fn, n, FROM_CONST)
+        field.at == offset && field.fixed && is_number_array(field.T) && return field.T
+    end
+    return nothing
+end
+
+# A helper can return a view of a constant matrix or of a new matrix.
+# Julia passes the parent in the view itself or, with separate roots, copies
+# it from the helper's return roots into the roots passed to the writer.
+function returned_parent(store::LLVM.CallInst, i::Int)::Bool
+    slot, off = constant_field_pointer(store.arguments[i])
+    (is_stack_slot(slot) && off == 0) || return false
+    if gets_roots(store.called_operand, i)
+        val = last_stored(store, slot, 0, store.parent.parent.parent.datalayout)
+        (isa(val, LLVM.LoadInst) && is_tracked_object(val)) || return false
+        slot, off = constant_field_pointer(val.operands[1])
+        (is_stack_slot(slot) && off == 0) || return false
+    end
+    for u in slot.uses
+        call = u.user
+        isa(call, LLVM.CallInst) && result_memory(call, slot) != 0 && return true
+    end
+    return false
+end
+
+# Only guard a view that can be written through. Comparing its actual parent
+# with the original field lets the same derivative run on the fresh branch.
+# A caller may see a write even if the writer never reads the buffer locally.
+function check_returned_view!(
+        late::LateStores, param::LLVM.Argument, store::LLVM.CallInst,
+        use::StorageUse, places::Union{Nothing, Vector{StoragePath}}, summaries::StorageSummaries,
+    )::Nothing
+    called = store.called_operand::LLVM.Function
+    for j in 1:length(called.parameters)
+        T, cc = enzyme_extract_parm_type(called, j, false)
+        (cc == GPUCompiler.BITS_REF && T isa DataType && T <: SubArray && isconcretetype(T)) || continue
+        parent = fieldtype(T, 1)
+        is_number_array(parent) || continue
+        i = j
+        if inline_roots_type(T) != 0
+            i += 1
+            i <= length(called.parameters) && gets_roots(called, i) || continue
+        end
+        returned_parent(store, i) || continue
+        inner = callee_storage_use(called, Tuple{Int, StoragePath}[], [(i, 0, object_path())], summaries)
+        (inner === nothing || isempty(inner.stores)) && continue
+        places === nothing && (places = StoragePath[p for (p, inst) in all_accesses(use.stores) if inst == store])
+        for at in places
+            (at.copy == 0 && !isempty(at.fields) && at.fields[1] != ANY_OFFSET) || continue
+            offset = at.fields[1]
+            field = buffer_field_type(param, offset)
+            field === nothing && continue
+            check = (store, param, i, offset, parent, field, true)
+            check in late.buffers || push!(late.buffers, check)
+        end
+    end
+    return nothing
+end
+
 # The same choice when the writer is a helper. Only one of its arguments may
 # be written through. Compare whole arrays, since the individual stores are in
 # another function. An unknown field, changing size or another possible writer
@@ -6745,12 +6833,11 @@ function check_selected_buffer!(
         late::LateStores, param::LLVM.Argument, store::LLVM.CallInst, written::StoragePath,
         read_at::StoragePath, summaries::StorageSummaries,
     )::Bool
-    isa(param.value_type, LLVM.PointerType) && return false
     length(written.fields) == length(read_at.fields) == 2 || return false
     offset = read_at.fields[1]
     written.fields[1] == ANY_OFFSET && offset != ANY_OFFSET || return false
-    for (call, arg, _, at, _, _) in late.buffers
-        (call == store && arg == param && at == offset) && return true
+    for (call, arg, _, at, _, _, view) in late.buffers
+        (!view && call == store && arg == param && at == offset) && return true
     end
     length(late.buffers) < MAX_ROUND_PAIRS || return false
     called = store.called_operand
@@ -6764,15 +6851,10 @@ function check_selected_buffer!(
     0 < pos <= length(called.parameters) || return false
     T, _ = enzyme_extract_parm_type(called, pos, false)
     is_number_array(T) || return false
-    fn = param.parent
-    n = findfirst(==(param), collect(fn.parameters))::Int
-    for field in argument_arrays(fn, n, FROM_CONST)
-        field.at == offset && field.fixed && is_number_array(field.T) || continue
-        may_resize_arrays(fn) && return false
-        push!(late.buffers, (store, param, pos, offset, T, field.T))
-        return true
-    end
-    return false
+    field = buffer_field_type(param, offset)
+    (field === nothing || may_resize_arrays(param.parent)) && return false
+    push!(late.buffers, (store, param, pos, offset, T, field, false))
+    return true
 end
 
 # Add the stores in `stores`, which are some of those of `use`, that one of `reads` may see: each
@@ -6836,11 +6918,13 @@ function raising_store(
         use::StorageUse, checked::Union{Nothing, LLVM.Instruction}, kind::Int, gutils::GradientUtils,
     )::Union{Nothing, LLVM.Instruction}
     for (writer, position, in_slot) in use.writers
-        (writer == checked && !(position in (IN_SLOT, UNCHECKED, UNCHECKED_BELOW))) || continue
+        writer == checked || continue
+        position == UNCHECKED && kind == CHECK_VIEW_PARENT && return writer
+        position in (IN_SLOT, UNCHECKED, UNCHECKED_BELOW) && continue
         if position > 0
             # The check in the callee needs a constant parameter.
             in_slot && !is_constant_value(gutils, writer.arguments[position]) && return writer
-        elseif !(in_slot && kind == CHECK_STORE_BELOW)
+        elseif !(in_slot && kind in (CHECK_STORE_BELOW, CHECK_BUFFER, CHECK_VIEW_PARENT))
             return writer
         end
     end
@@ -6927,7 +7011,7 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
         store, read = first(use.misused)
     end
     message = constant_storage_message(data, store, read, instruction_backtrace(store))
-    if kind == CHECK_STORE_BELOW && length(orig.arguments) == 3
+    if kind in (CHECK_BUFFER, CHECK_VIEW_PARENT)
         raise_overwritten_read!(B, orig, message, new_from_original(gutils, orig.arguments[3]))
         return nothing
     end
