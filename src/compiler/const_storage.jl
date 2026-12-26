@@ -2637,11 +2637,18 @@ function from_body(@nospecialize(val::LLVM.Value))::Bool
     return isa(base, LLVM.CallInst) && differentiates_body(base.called_operand)
 end
 
-# Whether `val` was reached through what a function with a custom rule returned.
+# Whether `val` was reached through what a function with a custom rule returned. The array that `vec`
+# makes of it on Julia 1.10 (`ARRAY_RESHAPES`) has the same shadow.
 function from_rule(@nospecialize(val::LLVM.Value))::Bool
     base, _ = constant_field_pointer(val)
-    while isa(base, LLVM.LoadInst)
-        base, _ = constant_field_pointer(base.operands[1])
+    while true
+        if isa(base, LLVM.LoadInst)
+            base, _ = constant_field_pointer(base.operands[1])
+        elseif isa(base, LLVM.CallInst) && called_function_name(base) in ARRAY_RESHAPES && length(base.arguments) == 3
+            base, _ = constant_field_pointer(base.arguments[2])
+        else
+            break
+        end
     end
     return isa(base, LLVM.CallInst) && isa(base.called_operand, LLVM.Function) && has_own_shadows(base.called_operand)
 end
@@ -3457,7 +3464,8 @@ end
 # (`has_shadow_beside`), and the walk follows it there in the same way. With `copies_only` a walk
 # has to find the stores again that are checked right before they happen. `slots` is given for the
 # address of a header, which libEnzyme takes for active if `reshape` made it, and so the view or the
-# list of pointers that it is put into.
+# list of pointers that it is put into. The same holds for what a function with a custom rule returns,
+# which a walk with `RULE_RESULTS` follows.
 function follows_holder(
         @nospecialize(base::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
         gutils::Union{Nothing, GradientUtils}, summaries::StorageSummaries, summary::Bool,
@@ -3466,7 +3474,7 @@ function follows_holder(
     summaries.direct || return is_fresh_object(base) && holds_only_object(base, paths)
     if gutils !== nothing
         is_constant_value(gutils, base) && return true
-        summaries.copies_only && !isempty(slots) || return false
+        summaries.copies_only && (!isempty(slots) || summaries.rules == RULE_RESULTS) || return false
     end
     return (gutils === nothing && !summary) || holds_only_object(base, paths, Set{LLVM.Value}(), slots)
 end
