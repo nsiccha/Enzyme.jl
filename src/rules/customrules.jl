@@ -508,6 +508,40 @@ write anything. Enzyme declares it beside its own rules (`internal_rules/linalg.
 """
 rule_primal_writes(@nospecialize(specTypes::Type)) = nothing
 
+# The first argument is the only output declared by rule_primal_writes, the
+# function returns that array and its rule accounts for reads within the call.
+# The declaration of writes alone does not guarantee any of these properties.
+rule_returns_destination(@nospecialize(specTypes::Type)) = false
+
+# The same rule and tape as augmented_primal, with a check for an active
+# result written to a constant destination. The rule sees the actual shadows
+# of all its inputs, including choices made in the caller of this function.
+function augmented_primal_with_read end
+
+function rule_destination(inst::LLVM.Instruction)
+    inst isa LLVM.CallInst && custom_rule_callee(inst.called_operand) || return nothing
+    attrs = inst.called_operand.function_attributes
+    haskey(attrs, "enzymejl_rule_writes") || return nothing
+    mi, _ = enzyme_custom_extract_mi(inst, false)
+    mi !== nothing && rule_returns_destination(mi.specTypes) || return nothing
+    index = tryparse(Int, attrs["enzymejl_rule_writes"].value)
+    index !== nothing && 0 <= index < length(inst.arguments) || return nothing
+    return inst.arguments[index + 1]
+end
+
+# A call used for its effect alone gets no result shadow. Under runtime activity
+# a later read of its destination still needs derivative storage. The walk starts
+# from all the roots of the destination so it also finds reads via the original
+# array when the call writes through a select or phi.
+function reads_rule_destination(orig::LLVM.CallInst, gutils::GradientUtils)::Bool
+    dest = rule_destination(orig)
+    dest === nothing && return false
+    return constant_storage_misuse(
+        gutils, dest, orig.parent.parent, false, StorageSummaries(; headers = true);
+        internal_read = orig, only_rule = true,
+    ) !== nothing
+end
+
 # The value of `enzymejl_rule_writes` for `llvmfn`, a method with a custom rule: the LLVM
 # parameter indices (from 0) of the arguments `rule_primal_writes` declares, or `nothing`.
 # Only an `Array` of plain values passed as a pointer to the object qualifies: its element
@@ -2248,7 +2282,12 @@ end
         insert!(augprimal_tt, 3, TypeEgal{RT})
 
         augprimal_TT = Tuple{augprimal_tt...}
-        typeof(EnzymeRules.augmented_primal)
+        if B !== nothing && !needsShadowJL && get_runtime_activity(gutils) &&
+                !all_const_from(activity, 3) && reads_rule_destination(orig, gutils)
+            typeof(augmented_primal_with_read)
+        else
+            typeof(EnzymeRules.augmented_primal)
+        end
     end
 
     ami = rule_methodinstance(Reverse, functy, augprimal_TT, world)

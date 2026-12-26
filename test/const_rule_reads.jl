@@ -30,6 +30,42 @@ function crr_product_selected(t, d, x, use_constant)
     y = mul!(use_constant ? t.b : d, t.S, x)
     return y[1] * y[2]
 end
+function crr_product_destination(t, d, x, use_constant)
+    y = use_constant ? t.b : d
+    mul!(y, t.S, x)
+    return y[1] * y[2]
+end
+function crr_product_field(t, d, x, use_constant)
+    mul!(use_constant ? t.b : d, t.S, x)
+    return t.b[1] * t.b[2]
+end
+function crr_product_unread(t, d, x, use_constant)
+    mul!(use_constant ? t.b : d, t.S, x)
+    return x[1] * x[2]
+end
+@noinline function crr_product_in_helper(y, S, x)
+    mul!(y, S, x)
+    return y[1] * y[2]
+end
+crr_product_passed(t, d, x, use_constant) = crr_product_in_helper(use_constant ? t.b : d, t.S, x)
+@noinline function crr_product_write!(a, b, S, x, choose_first)
+    mul!(choose_first ? a : b, S, x)
+    return nothing
+end
+function crr_product_first(t, d, x, use_constant)
+    crr_product_write!(t.b, d, t.S, x, use_constant)
+    return t.b[1] * t.b[2]
+end
+function crr_product_second(t, d, x, use_constant)
+    crr_product_write!(d, t.b, t.S, x, !use_constant)
+    return t.b[1] * t.b[2]
+end
+function crr_product_both(t, d, x, use_constant)
+    y = use_constant ? t.b : d
+    z = use_constant ? t.o : x
+    mul!(y, t.S, z)
+    return y[1] * y[2] + x[1] * x[2]
+end
 crr_dense_stored(t, x) = (mul!(t.b, t.A, x); t.b[1] * t.b[2])
 crr_solve_stored(t, x) = (ldiv!(t.b, t.F, x); t.b[1] * t.b[2])
 crr_product_solved(t, x) = (mul!(t.b, t.S, x); y = t.A \ t.b; y[1] * y[2])
@@ -276,24 +312,53 @@ end
         @test all(≈(expected; rtol = 1.0e-6), batch)
     end
     @testset "Sparse product with a destination chosen at run time" begin
-        mode = Enzyme.set_runtime_activity(Reverse)
         expected = crr_difference(crr_product_returned, x)
-        for n in (1, 2), use_constant in (true, false)
+        @testset "$f, width $n, constant $use_constant, $mode" for
+            f in (
+                    crr_product_selected, crr_product_destination, crr_product_field, crr_product_unread,
+                    crr_product_passed, crr_product_first, crr_product_second,
+                ),
+                n in (1, 2), use_constant in (true, false), mode in (Reverse, Enzyme.set_runtime_activity(Reverse))
             t = crr_buffers()
             d = zero(x)
             dx = (zero(x), zero(x))
             dest = n == 1 ? Duplicated(d, zero(d)) : BatchDuplicated(d, (zero(d), zero(d)))
             input = n == 1 ? Duplicated(copy(x), dx[1]) : BatchDuplicated(copy(x), dx)
-            if use_constant
-                @test_throws RuleReadError autodiff(mode, crr_product_selected, Active, Const(t), dest, input, Const(use_constant))
+            if use_constant && f !== crr_product_unread
+                @test_throws RuleReadError autodiff(mode, f, Active, Const(t), dest, input, Const(use_constant))
             else
-                autodiff(mode, crr_product_selected, Active, Const(t), dest, input, Const(use_constant))
-                @test d ≈ t.S * x
+                autodiff(mode, f, Active, Const(t), dest, input, Const(use_constant))
+                @test (use_constant ? t.b : d) ≈ t.S * x
+                want = if f in (crr_product_field, crr_product_first, crr_product_second)
+                    zero(x)
+                elseif f === crr_product_unread
+                    reverse(x)
+                else
+                    expected
+                end
                 for i in 1:n
-                    @test dx[i] ≈ expected rtol = 1.0e-6
+                    @test dx[i] ≈ want rtol = 1.0e-6
                 end
             end
         end
+        mode = Enzyme.set_runtime_activity(Reverse)
+        # If both choices are constant, only the last term needs a derivative.
+        @testset "Both selected, width $n, constant $use_constant" for n in (1, 2), use_constant in (true, false)
+            t = crr_buffers()
+            t.o .= [1.0, 2.0]
+            d = zero(x)
+            dx = (zero(x), zero(x))
+            dest = n == 1 ? Duplicated(d, zero(d)) : BatchDuplicated(d, (zero(d), zero(d)))
+            input = n == 1 ? Duplicated(copy(x), dx[1]) : BatchDuplicated(copy(x), dx)
+            autodiff(mode, crr_product_both, Active, Const(t), dest, input, Const(use_constant))
+            @test (use_constant ? t.b : d) ≈ t.S * (use_constant ? t.o : x)
+            want = use_constant ? reverse(x) : expected + reverse(x)
+            for i in 1:n
+                @test dx[i] ≈ want rtol = 1.0e-6
+            end
+        end
+        @test_throws RuleReadError autodiff(mode, crr_product_stored, Active, Const(crr_buffers()), Duplicated(copy(x), zero(x)))
+        @test_throws RuleReadError autodiff(mode, crr_product_stored, Active, Const(crr_buffers()), BatchDuplicated(copy(x), (zero(x), zero(x))))
     end
     # Enzyme cannot always tell that these lose nothing. On Julia 1.10 it does not see that the second solve
     # fills the array again before it reads it, and on 1.12 it does not look at what the helper stores through

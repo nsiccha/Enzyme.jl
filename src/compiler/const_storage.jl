@@ -5890,6 +5890,12 @@ function constant_storage_misuse(
     )::Union{Nothing, Tuple{LLVM.Instruction, LLVM.Instruction}}
     summaries = StorageSummaries()
     found = constant_storage_misuse(gutils, cur, fn, own_shadow, summaries)
+    # A rule may read its destination while computing it. The first walk keeps
+    # only one read per place. Look again with ordering so that a later read
+    # in this function, the next loop iteration or a caller still counts.
+    if own_shadow && found !== nothing && found[1] == found[2] && rule_destination(found[1]) !== nothing
+        return constant_storage_misuse(gutils, cur, fn, own_shadow, StorageSummaries(; headers = true); internal_read = found[1])
+    end
     (found === nothing && summaries.met_header[]) || return found
     return constant_storage_misuse(gutils, cur, fn, own_shadow, StorageSummaries(; headers = true))
 end
@@ -5910,30 +5916,61 @@ function constant_storage_misuse(
         @nospecialize(cur::LLVM.Value),
         fn::LLVM.Function,
         own_shadow::Bool,
-        summaries::StorageSummaries,
+        summaries::StorageSummaries;
+        internal_read::Union{Nothing, LLVM.CallInst} = nothing,
+        only_rule::Bool = false,
     )::Union{Nothing, Tuple{LLVM.Instruction, LLVM.Instruction}}
     roots = storage_roots(cur)
     use = storage_use(roots, fn, gutils, summaries)
+    written_here = use.stores.found
+    if only_rule
+        written_here = Tuple{StoragePath, LLVM.Instruction}[
+            (place, store) for (place, store) in all_accesses(use.stores) if store == internal_read
+        ]
+        isempty(written_here) && return nothing
+    end
     # Later walks in `fn` may start from more than this object.
     one_slot = own_shadow ? copy(summaries.one_slot) : Set{LLVM.Instruction}()
+    internal_read === nothing || push!(one_slot, internal_read)
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
-    for (written, store) in use.stores, (read_at, read) in use.reads
+    for (written, store) in written_here, (read_at, read) in use.reads
         may_overlap(written, read_at) || continue
         (!summaries.headers || reads_past(read, store, one_slot, after)) && return (store, read)
     end
     if summaries.headers
         # Code the walk does not see may read at any later time.
-        for (written, store) in use.stores, (read_at, read) in use.lost
+        for (written, store) in written_here, (read_at, read) in use.lost
             may_overlap(written, read_at) || continue
             (read != store || !(read in one_slot)) && return (store, read)
         end
     end
     isempty(use.stores) && !summaries.headers && return nothing
+    # A rule may write through a select or phi and the caller may read one
+    # of its inputs directly. Follow each distinct argument back to the caller.
+    if only_rule && length(roots) > 1
+        checked = Set{LLVM.Argument}()
+        for root in roots
+            arg = constant_data_argument(root)
+            (arg === nothing || arg in checked) && continue
+            push!(checked, arg)
+            found = argument_storage_misuse(fn, arg, roots, written_here, summaries, one_slot, after)
+            found === nothing || return found
+        end
+        return nothing
+    end
     arg = constant_data_argument(cur)
     arg === nothing && return nothing
+    return argument_storage_misuse(fn, arg, roots, written_here, summaries, one_slot, after)
+end
+
+function argument_storage_misuse(
+        fn::LLVM.Function, arg::LLVM.Argument, roots::Vector{LLVM.Value},
+        written_here::Vector{Tuple{StoragePath, LLVM.Instruction}}, summaries::StorageSummaries,
+        one_slot::Set{LLVM.Instruction}, after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}},
+    )::Union{Nothing, Tuple{LLVM.Instruction, LLVM.Instruction}}
     position = findfirst(==(arg), collect(fn.parameters))
     position === nothing && return nothing
-    isempty(use.stores) && !leaves_in_memory(fn, position, summaries) && return nothing
+    isempty(written_here) && !leaves_in_memory(fn, position, summaries) && return nothing
     # Another caller may read where this one does not, so the callers of `fn` cannot share its
     # derivative (`define_shared_callee!`).
     enzyme_ctx = enzyme_context()
@@ -5949,7 +5986,7 @@ function constant_storage_misuse(
     end
     place === nothing && return nothing
     stores = Tuple{StoragePath, LLVM.Instruction}[
-        (extend_path(place, written), store) for (written, store) in use.stores
+        (extend_path(place, written), store) for (written, store) in written_here
     ]
     for (written, store) in stores, (read_at, read) in held.loads
         may_overlap(written, read_at) || continue

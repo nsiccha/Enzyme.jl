@@ -1269,27 +1269,35 @@ end
 
 # SparseArrays' `mul!(C, A, B, α, β)` for a sparse `A` writes only the elements of `C`, so a
 # later call of it does not make this rule copy a `Const` `A` (`rule_primal_writes`).
-Compiler.rule_primal_writes(
-    ::Type{
-        <:Tuple{
-            typeof(LinearAlgebra.mul!), Array, SparseArrays.SparseMatrixCSCUnion, StridedVecOrMat,
-            Number, Number,
-        },
-    },
-) = (2,)
+const SparseMulSignature = Tuple{
+    typeof(LinearAlgebra.mul!), Array, SparseArrays.SparseMatrixCSCUnion, StridedVecOrMat,
+    Number, Number,
+}
+Compiler.rule_primal_writes(::Type{<:SparseMulSignature}) = (2,)
+Compiler.rule_returns_destination(::Type{<:SparseMulSignature}) = true
 
 # With runtime activity, the primal itself in place of a shadow marks a constant
 # in that direction. Returning it is safe only when the product is constant too.
-function _sparse_mul_missing_shadow(config, C, A, B, α, β)
-    C isa Const && return true
-    EnzymeRules.runtime_activity(config) || return false
+function _check_sparse_mul_shadow(config, C, A, B, α, β)
+    missing_return = C isa Const && EnzymeRules.needs_shadow(config)
     for i in 1:EnzymeRules.width(config)
         _active_shadow(config, C, i) === nothing || continue
-        if !(α isa Const && β isa Const) || _active_shadow(config, A, i) !== nothing || _active_shadow(config, B, i) !== nothing
-            return true
-        end
+        constant_product = α isa Const && β isa Const &&
+            _active_shadow(config, A, i) === nothing && _active_shadow(config, B, i) === nothing
+        constant_product && !missing_return && continue
+        msg = Compiler.CONSTANT_STORAGE_HEADLINE * "\n\n" *
+            "The product of `mul!(C, A, B, α, β)` needs a derivative in a direction where the destination `C` is constant. " *
+            "Pass the argument holding `C` as `Duplicated(x, make_zero(x))` or allocate `C` inside the differentiated call."
+        throw(Compiler.EnzymeRuntimeActivityError(msg, nothing, nothing))
     end
-    return false
+    return nothing
+end
+
+function Compiler.augmented_primal_with_read(
+        config::EnzymeRules.RevConfig, func::Const{typeof(LinearAlgebra.mul!)}, ::Type{RT}, C, A, B, α, β,
+    ) where {RT}
+    _check_sparse_mul_shadow(config, C, A, B, α, β)
+    return EnzymeRules.augmented_primal(config, func, RT, C, A, B, α, β)
 end
 
 function EnzymeRules.augmented_primal(
@@ -1305,12 +1313,7 @@ function EnzymeRules.augmented_primal(
 
     # mul! returns C itself. When the result carries a derivative it must share
     # C's shadow. A separate zero shadow would discard it in the reverse pass.
-    if EnzymeRules.needs_shadow(config) && _sparse_mul_missing_shadow(config, C, A, B, α, β)
-        msg = Compiler.CONSTANT_STORAGE_HEADLINE * "\n\n" *
-            "The result of `mul!(C, A, B, α, β)` needs a derivative in a direction where the destination `C` is constant. " *
-            "Pass the argument holding `C` as `Duplicated(x, make_zero(x))` or allocate `C` inside the differentiated call."
-        throw(Compiler.EnzymeRuntimeActivityError(msg, nothing, nothing))
-    end
+    EnzymeRules.needs_shadow(config) && _check_sparse_mul_shadow(config, C, A, B, α, β)
 
     cache_C = !(isa(β, Const)) ? copy(C.val) : nothing
     # Always need to do forward pass otherwise primal may not be correct
