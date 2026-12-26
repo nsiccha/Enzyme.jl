@@ -1306,19 +1306,18 @@ function EnzymeRules.augmented_primal(
     end
 
 
-    # Unlike a check of the argument pointer alone, rule_argument_overwritten
-    # covers writes through A.nzval and the storage of B (#3725, #3955).
+    # A holds its nzval array by reference. rule_argument_overwritten checks
+    # writes through those references, so a disjoint Const matrix can be reused.
     cache_A = (
             EnzymeRules.overwritten(config)[3]
             && !(typeof(B) <: Const)
             && !(typeof(C) <: Const)
         ) ? copy(A.val) : nothing
 
-    cache_B = (
-            EnzymeRules.overwritten(config)[4]
-            && !(typeof(A) <: Const)
-            && !(typeof(C) <: Const)
-        ) ? copy(B.val) : nothing
+    # A dense array's elements count as its own storage. Its overwritten flag
+    # can miss writes to that storage after mul!, including reuse in a loop.
+    # Save the values needed for dA at each call (#3725, #3955).
+    cache_B = !(A isa Const) && !(C isa Const) ? copy(B.val) : nothing
 
     if !isa(α, Const)
         cache_α = A.val * B.val

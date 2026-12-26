@@ -5477,6 +5477,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - Pair with EnzymeCore 0.8.32. The Enzyme_jll dependency advances to 0.0.320.
   The declared native build stays unchanged. GPUArrays 13 and ObjectFile 0.6
   are now supported by the dependency bounds.
+- Reverse through sparse `mul!` saves the dense input for the matrix gradient
+  even when a later write reuses its buffer (#3725). A disjoint `Const` sparse
+  matrix can still avoid a copy.
 
 ## 0.13.228
 
