@@ -1,5 +1,25 @@
 using Enzyme, LinearAlgebra, Test
 using Enzyme.EnzymeRules
+using Enzyme.Compiler: LLVM
+
+@testset "Only the temporary declaration is removed after the Attributor" begin
+    LLVM.Context() do ctx
+        mod = parse(
+            LLVM.Module, """
+            declare double @julia.enzyme.returned_argument(double)
+            define double @rule(double %x) "enzyme_math"="enzyme_custom" {
+                %y = call double @julia.enzyme.returned_argument(double %x)
+                ret double %y
+            }
+            """
+        )
+        original = string(mod)
+        Enzyme.Compiler.hide_returned_arguments!(mod)
+        @test length(collect(mod.functions)) == 3
+        Enzyme.Compiler.show_returned_arguments!(mod)
+        @test string(mod) == original
+    end
+end
 
 # Functions that return their argument unchanged. `propagate_returned!` put the argument in place of
 # the result of the call before Enzyme differentiated it, and with the call went the rule.

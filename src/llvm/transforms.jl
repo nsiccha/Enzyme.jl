@@ -3729,16 +3729,19 @@ function hide_returned_arguments!(mod::LLVM.Module)::Nothing
             same || continue
         end
         fty = LLVM.FunctionType(ty, LLVM.LLVMType[ty])
-        # LLVM numbers the names, as the types differ.
+        # LLVM can rename the declaration when its name is taken. Identify it by its
+        # attribute so that we never rewrite a call to an existing function.
         hide = LLVM.Function(mod, RETURNED_ARGUMENT, fty)
+        push!(hide.function_attributes, StringAttribute(RETURNED_ARGUMENT))
         for attr in (:nounwind, :willreturn, :nofree, :nosync)
             push!(hide.function_attributes, EnumAttribute(attr))
         end
         hide.memory_effects = LLVM.MemoryEffects(:none)
-        for ret in rets
-            B = IRBuilder()
-            position!(B, LLVM.before(ret))
-            ret.operands[1] = call!(B, fty, hide, LLVM.Value[ret.operands[1]])
+        LLVM.@dispose B = IRBuilder() begin
+            for ret in rets
+                position!(B, LLVM.before(ret))
+                ret.operands[1] = call!(B, fty, hide, LLVM.Value[ret.operands[1]])
+            end
         end
     end
     return nothing
@@ -3747,7 +3750,7 @@ end
 # Undo `hide_returned_arguments!`.
 function show_returned_arguments!(mod::LLVM.Module)::Nothing
     for fn in collect(mod.functions)
-        startswith(fn.name, RETURNED_ARGUMENT) || continue
+        haskey(fn.function_attributes, RETURNED_ARGUMENT) || continue
         for u in collect(fn.uses)
             inst = u.user::LLVM.CallInst
             replace_uses!(inst, inst.arguments[1])
