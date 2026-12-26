@@ -1490,7 +1490,7 @@ function register_shared_callees!()::Nothing
     SHARED_CALLEES_KEY_IGNORED_PRIMALS[] = API.ignored_primals_supported()
     SHARED_CALLEES_KEY_IGNORED_PRIMALS[] && API.EnzymeSetExternalKeysIgnoredPrimals(true)
     API.EnzymeSetExternalDerivativeProviders(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             external_augmented,
             UInt8,
             (
@@ -1499,7 +1499,7 @@ function register_shared_callees!()::Nothing
                 UInt8, Ptr{API.CExternalAugmentedReturn},
             )
         ),
-        @cfunction(
+        Enzyme.@callback_cfunction(
             external_gradient,
             LLVM.API.LLVMValueRef,
             (

@@ -2513,7 +2513,6 @@ function julia_error(
             print(io, '\n', msg, '\n')
             if bt !== nothing
                 print(io, "\nCaused by:")
-                show_frames(io, bt)
                 print(io, _safe_show_backtrace(err_world, bt))
                 println(io)
             end
@@ -2574,7 +2573,6 @@ function julia_error(
             print(io, '\n', msg, '\n')
             if bt !== nothing
                 print(io, "\nCaused by:")
-                show_frames(io, bt)
                 print(io, _safe_show_backtrace(err_world, bt))
                 println(io)
             end
