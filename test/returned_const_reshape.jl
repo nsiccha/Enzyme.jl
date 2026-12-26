@@ -7,6 +7,21 @@ function returned_reshape_marks(kind)
     ptr = Base.libllvm_version.major < 16 ? "double*" : "ptr"
     linkage = kind == :external ? "" : "internal"
     source = kind == :mixed ? "%active" : "%constant"
+    read_only = kind in (:read, :field)
+    if kind == :field
+        storage = ptr == "ptr" ? "ptr" : "$ptr*"
+        base = ptr == "ptr" ? "%in" : "%tuple"
+        convert_base = ptr == "ptr" ? "" : "%tuple = bitcast $ptr %in to $storage"
+        field = """
+            $convert_base
+            %slot = getelementptr inbounds $ptr, $storage $base, i64 1
+            %array = load atomic $ptr, $storage %slot unordered, align 8
+        """
+        array = "%array"
+    else
+        field = ""
+        array = "%in"
+    end
     record = "{ $ptr, i64 }"
     via = ptr == "ptr" ? "ptr %b" : "$record* %address"
     cast = ptr == "ptr" ? "" : "%address = bitcast $ptr %b to $record*"
@@ -32,10 +47,12 @@ function returned_reshape_marks(kind)
             ret $ptr %out
         """ : "ret $ptr %shape"
     ir = """
+    target datalayout = "e-p:64:64"
     declare $ptr @ijl_reshape_array($ptr, $ptr, $ptr)
     declare void @write($ptr nocapture) "enzyme_inactive"
     define $linkage $ptr @helper($ptr %in, $ptr %out, i1 %c) {
-      %shape = call $ptr @ijl_reshape_array($ptr null, $ptr %in, $ptr null)
+      $field
+      %shape = call $ptr @ijl_reshape_array($ptr null, $ptr $array, $ptr null)
       store double 1.0, $ptr %out
       $result
     }
@@ -56,18 +73,32 @@ function returned_reshape_marks(kind)
             f = mod.functions["f"]
             act = Enzyme.API.CDIFFE_TYPE[Enzyme.API.DFT_CONSTANT, Enzyme.API.DFT_DUP_ARG, Enzyme.API.DFT_CONSTANT]
             Enzyme.Compiler.mark_constant_fields!(mod, f, act)
-            shape = first(first(mod.functions["helper"].blocks).instructions)
+            shape = only(mod.functions["ijl_reshape_array"].uses).user
             calls = [u.user for u in mod.functions["helper"].uses]
             @test length(calls) == 2
-            @test haskey(shape.metadata, "enzyme_inactive") == (kind == :read)
+            @test haskey(shape.metadata, "enzyme_inactive") == read_only
+            tag = Enzyme.Compiler.RESHAPE_SOURCE
+            @test haskey(shape.metadata, tag) == read_only
+            if read_only
+                @test [convert(String, s) for s in shape.metadata[tag].operands] == ["2", "3"]
+            end
             kinds = Enzyme.Compiler.CallerActivityKinds(mod)
-            for call in calls
+            for (i, call) in enumerate(calls)
                 @test !haskey(call.metadata, "enzyme_inactive")
-                @test haskey(call.metadata, "enzyme_inactive_val") == (kind == :read)
-                @test Enzyme.Compiler.has_caller_activity(call.ref, kinds) == (kind == :read)
+                @test haskey(call.metadata, "enzyme_inactive_val") == read_only
+                @test haskey(call.metadata, tag) == read_only
+                if read_only
+                    expected = kind == :field ? ["1", "3", "8"] : ["1", "3"]
+                    @test [convert(String, s) for s in call.metadata[tag].operands] == expected
+                    # Either mark by itself prevents sharing. Leave one of each to strip.
+                    delete!(call.metadata, i == 1 ? "enzyme_inactive_val" : tag)
+                end
+                @test Enzyme.Compiler.has_caller_activity(call.ref, kinds) == read_only
             end
             Enzyme.Compiler.strip_activity_inactive_md!(mod)
+            @test !haskey(shape.metadata, tag)
             for call in calls
+                @test !haskey(call.metadata, tag)
                 @test !haskey(call.metadata, "enzyme_inactive_val")
                 @test !Enzyme.Compiler.has_caller_activity(call.ref, kinds)
             end
@@ -89,7 +120,7 @@ function rcr_product(data, out, x)
 end
 
 @testset "A helper returns a reshaped constant array" begin
-    for kind in (:read, :mixed, :write, :other, :external, :aggregate, :inactive)
+    for kind in (:read, :field, :mixed, :write, :other, :external, :aggregate, :inactive)
         @testset "$kind" begin
             returned_reshape_marks(kind)
         end

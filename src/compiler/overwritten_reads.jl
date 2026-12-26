@@ -1432,7 +1432,7 @@ struct ArrayWalk
     one::Vector{LLVM.Value}
     one_held::Vector{Tuple{LLVM.Value, Int}}
     active::Set{LLVM.Function}
-    known::Dict{Tuple{LLVM.Function, Vector{Tuple{Int, StoragePath}}, Vector{Tuple{Int, Int, StoragePath}}, Vector{GlobalArray}, Bool, Bool, Vector{Bool}}, UInt8}
+    known::Dict{Tuple{LLVM.Function, Vector{Tuple{Int, StoragePath}}, Vector{Tuple{Int, Int, StoragePath}}, Vector{GlobalArray}, Bool, Bool, Vector{Bool}, Bool}, UInt8}
     derived::Dict{Tuple{LLVM.Function, Vector{Bool}}, DerivedValues}
     from_globals::Bool
     escapes::Bool
@@ -1446,7 +1446,7 @@ ArrayWalk(
     fieldtype(ArrayWalk, :known)(), fieldtype(ArrayWalk, :derived)(), from_globals, escapes,
 )
 
-function NamedArray(fn::LLVM.Function, roots::ArrayRoots, summaries::StorageSummaries)
+function NamedArray(fn::LLVM.Function, roots::ArrayRoots, summaries::StorageSummaries, follows_return::Bool = false)
     direct = Tuple{LLVM.Value, StoragePath}[]
     for (i, path) in roots.direct
         push!(direct, (fn.parameters[i], path))
@@ -1466,7 +1466,7 @@ function NamedArray(fn::LLVM.Function, roots::ArrayRoots, summaries::StorageSumm
     end
     paths = Dict{LLVM.Value, StoragePath}()
     slots = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
-    use = storage_use(direct, held, fn, nothing, summaries, paths, false, slots)
+    use = storage_use(direct, held, fn, nothing, summaries, paths, false, slots, follows_return)
     return NamedArray(use, paths, slots, roots.globals, roots.behind)
 end
 
@@ -1682,7 +1682,11 @@ function call_accesses(
     if isa(called, LLVM.Function) && !isempty(called.blocks)
         roots = callee_roots(call, name)
         reaches_nothing(called, roots) && return NOT_ACCESSED
-        key = (called, roots.direct, roots.held, roots.globals, roots.behind, writes, given)
+        # Returning a read-only reshape does not let the callee read its elements later
+        # when this walk follows the header in the caller. Count the actual uses there.
+        # Calls of the same function can differ in which results the caller follows.
+        follows_return = haskey(name.slots, call) && haskey(call.metadata, RESHAPE_SOURCE)
+        key = (called, roots.direct, roots.held, roots.globals, roots.behind, writes, given, follows_return)
         known = get(walk.known, key, nothing)
         if known !== nothing
             known < IN_SEARCH && return known
@@ -1691,7 +1695,8 @@ function call_accesses(
             return NOT_ACCESSED
         end
         walk.known[key] = IN_SEARCH
-        inside = array_accesses(called, NamedArray(called, roots, walk.summaries), writes, callee_activity(activity, called, given, walk), walk)
+        inner = NamedArray(called, roots, walk.summaries, follows_return)
+        inside = array_accesses(called, inner, writes, callee_activity(activity, called, given, walk), walk)
         when = isempty(inside) ? NOT_ACCESSED : any(is_later, inside) ? ANY_LATER_TIME : DURING_CALL
         # What was found for functions that call this one again relied on less.
         walk.known[key] == MET_IN_SEARCH && filter!(Base.Fix1(is_as_late, when), walk.known)

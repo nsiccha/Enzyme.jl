@@ -1244,7 +1244,7 @@ end
 
 """
     storage_use(roots, fn, gutils, summaries[, paths])::StorageUse
-    storage_use(roots, held_roots, fn, gutils, summaries, paths, summary)::StorageUse
+    storage_use(roots, held_roots, fn, gutils, summaries, paths, summary, slots, follows_return)::StorageUse
 
 Follow the pointers `roots` to one object through the function `fn`. Casts,
 `getelementptr`s, phis and selects point into the same block of memory, and a
@@ -1283,6 +1283,8 @@ with the byte offset of one such pointer and where it points.
 - In a summary (`summary`), a pointer stored into memory that a parameter points
   to is recorded in `outputs`, and one stored into memory that `fn` returns in
   `returned_held`, for the caller to follow (`hold_pointer!`, `apply_callee_use!`).
+  When checking a callee for late reads, `follows_return` says the caller already
+  follows the returned header. Other ways the pointer can escape still count.
 - A call without a body counts as a read, unless it is a BLAS or LAPACK routine
   libEnzyme knows (`blas_operands`): that reads its inputs, and stores into an
   output when another operand is active.
@@ -1326,6 +1328,7 @@ function storage_use(
         paths::Dict{LLVM.Value, StoragePath},
         summary::Bool,
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}} = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}(),
+        follows_return::Bool = false,
     )::StorageUse
     use = StorageUse(summaries.headers)
     returned = nothing
@@ -1517,7 +1520,7 @@ function storage_use(
                 put_pointer!(use, slots, paths, store, store.operands[2], 0, path, fn, gutils, summaries, summary)
             end
         end
-        follow_slots!(use, slots, calls, paths, todo, fn, gutils, summaries, dead, summary)
+        follow_slots!(use, slots, calls, paths, todo, fn, gutils, summaries, dead, summary, follows_return)
         walk_passed_over!(todo, passed_over, spilled, paths, fn.parent.datalayout)
         walk_beside_object!(todo, beside, spilled, paths)
         isempty(todo) || continue
@@ -3743,7 +3746,7 @@ function has_other_names(@nospecialize(base::LLVM.Value))::Bool
 end
 
 """
-    follow_slots!(use, slots, calls, paths, todo, fn, gutils, summaries, dead, summary)
+    follow_slots!(use, slots, calls, paths, todo, fn, gutils, summaries, dead, summary, follows_return)
 
 Follow the pointers into the object that the memory in `slots` holds
 (`slot_uses!`): a load of one gives it back, and a callee with a body that receives
@@ -3762,6 +3765,7 @@ function follow_slots!(
         summaries::StorageSummaries,
         dead::Set{LLVM.BasicBlock},
         summary::Bool,
+        follows_return::Bool,
     )::Nothing
     dl = fn.parent.datalayout
     # What puts pointers from that memory, or its address, elsewhere (`follow_memory!`).
@@ -3776,7 +3780,7 @@ function follow_slots!(
         for slot in collect(keys(slots))
             held = slots[slot]
             unseen = slot_uses!(
-                paths, todo, receiving, moved, chosen, slot, 0, held, dl, dead, summary && summaries.headers,
+                paths, todo, receiving, moved, chosen, slot, 0, held, dl, dead, follows_return || (summary && summaries.headers),
             )
             for (inst, from) in something(chosen, ())
                 changed |= hold_chosen!(slots, inst, from, held, dl)

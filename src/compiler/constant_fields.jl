@@ -142,6 +142,7 @@
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
 const CONSTANT_FIELD_STORE = "enzymejl_constant_field"
 const CONSTANT_RULE_ARGS = "enzymejl_constant_rule_args"
+const RESHAPE_SOURCE = "enzymejl_reshape_source"
 # The operand of `CONSTANT_FIELD_STORE` on a store that `mark_constant_fields!` tags.
 const CONSTANT_CHECKED_STORE = "checked"
 
@@ -1418,6 +1419,36 @@ function reshape_callers_only_read(cf::ConstantFields, call::LLVM.CallInst, visi
         constant_field_uses_safe(cf, caller, visited, true) || return false
     end
     return true
+end
+
+# Give CacheAnalysis::isConstantOrigin the path back from a read-only header
+# to its data. It still has to check the actual argument at that call. Include
+# the arity so a change of signature invalidates the argument number.
+function tag_reshape_source!(call::LLVM.CallInst, index::Int, offset::Union{Nothing, Int} = nothing)::Nothing
+    fields = LLVM.Metadata[MDString(string(index)), MDString(string(length(call.arguments)))]
+    offset === nothing || push!(fields, MDString(string(offset)))
+    call.metadata[RESHAPE_SOURCE] = MDNode(fields)
+    return nothing
+end
+
+# A helper can take the array itself or load it from a tuple. For the latter
+# the caller may pass a stack slot, so identify the exact pointer it reads.
+function tag_returned_reshape_source!(callers::Vector{LLVM.CallInst}, @nospecialize(source::LLVM.Value))::Nothing
+    arg = uncast_pointer(source)
+    offset = nothing
+    if isa(arg, LLVM.LoadInst)
+        Bool(LLVM.API.LLVMGetVolatile(arg)) && return nothing
+        LLVM.API.LLVMGetOrdering(arg) in (LLVM.API.LLVMAtomicOrderingNotAtomic, LLVM.API.LLVMAtomicOrderingUnordered) || return nothing
+        arg, offset = constant_field_pointer(arg.operands[1])
+        offset < 0 && return nothing
+    end
+    isa(arg, LLVM.Argument) || return nothing
+    fn = LLVM.Function(LLVM.API.LLVMGetParamParent(arg))
+    index = findfirst(==(arg), collect(fn.parameters))::Int
+    for caller in callers
+        tag_reshape_source!(caller, index, offset)
+    end
+    return nothing
 end
 
 # Whether the call `call` only reads `val` to copy it or give it another shape: the result is
@@ -3532,14 +3563,20 @@ function tag_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ctx::
         end
     end
     # libEnzyme takes new memory for active where the program fills it itself.
-    for copy in cf.constant_copies, alloc in (copy, cf.copies[copy].memory)
-        alloc === nothing && continue
-        md = (alloc::LLVM.CallInst).metadata
-        haskey(md, "enzyme_inactive") || (md["enzyme_inactive"] = inactive_md(INACTIVE_CONSTANT_FIELD))
+    for copy in cf.constant_copies
+        for alloc in (copy, cf.copies[copy].memory)
+            alloc === nothing && continue
+            md = (alloc::LLVM.CallInst).metadata
+            haskey(md, "enzyme_inactive") || (md["enzyme_inactive"] = inactive_md(INACTIVE_CONSTANT_FIELD))
+        end
+        if reshaped_array(copy) !== nothing
+            tag_reshape_source!(copy, public_runtime_name(called_function_name(copy)) == "jl_reshape_array" ? 2 : 1)
+        end
     end
     # Only the result is constant. The helper itself may also update active data.
     for (copy, callers) in cf.reshape_results
         copy in cf.constant_copies || continue
+        tag_returned_reshape_source!(callers, cf.copies[copy].source)
         for caller in callers
             md = caller.metadata
             haskey(md, "enzyme_inactive_val") || (md["enzyme_inactive_val"] = inactive_md(INACTIVE_CONSTANT_FIELD))

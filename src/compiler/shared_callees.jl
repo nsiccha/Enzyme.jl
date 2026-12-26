@@ -536,6 +536,7 @@ struct CallerActivityKinds
     inactive_val::Cuint
     constant_field_store::Cuint
     constant_rule_args::Cuint
+    reshape_source::Cuint
 end
 
 function CallerActivityKinds(mod::LLVM.Module)
@@ -547,12 +548,14 @@ function CallerActivityKinds(mod::LLVM.Module)
         LLVM.API.LLVMGetMDKindIDInContext(ctx, inactive_val, length(inactive_val)),
         LLVM.API.LLVMGetMDKindIDInContext(ctx, CONSTANT_FIELD_STORE, length(CONSTANT_FIELD_STORE)),
         LLVM.API.LLVMGetMDKindIDInContext(ctx, CONSTANT_RULE_ARGS, length(CONSTANT_RULE_ARGS)),
+        LLVM.API.LLVMGetMDKindIDInContext(ctx, RESHAPE_SOURCE, length(RESHAPE_SOURCE)),
     )
 end
 
 function has_caller_activity(inst::LLVM.API.LLVMValueRef, kinds::CallerActivityKinds)::Bool
     LLVM.API.LLVMGetMetadata(inst, kinds.constant_field_store) != C_NULL && return true
     LLVM.API.LLVMGetMetadata(inst, kinds.constant_rule_args) != C_NULL && return true
+    LLVM.API.LLVMGetMetadata(inst, kinds.reshape_source) != C_NULL && return true
     if LLVM.API.LLVMGetMetadata(inst, kinds.inactive_val) != C_NULL
         inactive_reason(LLVM.Instruction(inst).metadata["enzyme_inactive_val"]) == INACTIVE_CONSTANT_FIELD && return true
     end
