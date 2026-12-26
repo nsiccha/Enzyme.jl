@@ -277,7 +277,8 @@ into the object itself, not into another one or a copy (`add_writers!`): each wi
 the position of the parameter through which the body it calls stores, and whether what it
 stores into, or that parameter, is the root itself and not a block reached from it. A call that gets the
 object's pointers in a stack slot has that position and `IN_SLOT`, and one that may also store into something
-else through one of its operands has `UNCHECKED`. If nothing further down checks all that a call stores through
+else through one of its operands has `UNCHECKED`, or `RETURNED_VIEW` if that operand can be checked
+by comparing the parent of a view. If nothing further down checks all that a call stores through
 such a slot, it has `UNCHECKED_BELOW`, and `unchecked` has the places of these stores for each such parameter,
 also if there are none. `late` are
 the stores that a read may see without a copy, each with whether the read is outside the call, and
@@ -2601,6 +2602,9 @@ const UNCHECKED = -3
 # There, for a call that gets the object's pointers in a stack slot, if nothing in the callee checks some of what it
 # stores through them (`StorageUse.unchecked`). The call is checked if one of these stores is lost.
 const UNCHECKED_BELOW = -4
+# A possible write through the parent of a returned view. Keep this separate
+# from UNCHECKED since another operand of the same call may still need a check.
+const RETURNED_VIEW = -5
 
 # Whether the stack slot that `op` points to holds nothing but pointers that the function got in its
 # arguments or loaded from there.
@@ -2662,7 +2666,17 @@ function add_writers!(
             path = get(paths, op, nothing)
             if in_body && path === nothing && writes_through(store, i, op, slots, summaries)
                 if !in_own_memory(op, paths, slots, summaries, Set{LLVM.Value}())
-                    add_writer!(use, known, (store, UNCHECKED, false))
+                    position = UNCHECKED
+                    if returned_parent_type(store, i, summaries) !== nothing
+                        held = held_through(i, op, slots)
+                        # The comparison covers the parent, not e.g. an array of indices.
+                        all_parent = true
+                        for (_, offset, _) in held
+                            offset == 0 || (all_parent = false)
+                        end
+                        all_parent && (position = RETURNED_VIEW)
+                    end
+                    add_writer!(use, known, (store, position, false))
                 elseif holds_given(op, paths, store.parent.parent.parent.datalayout)
                     add_writer!(use, known, (store, i, true))
                     add_writer!(use, known, (store, IN_SLOT, false))
@@ -3263,7 +3277,7 @@ function unchecked_below(
     for (written, store) in all_accesses(use.stores)
         written.copy == 0 || continue
         haskey(checked, store) ||
-            (checked[store] = checks_store(given, store, summaries, Set{Tuple{LLVM.Function, Int}}()))
+            (checked[store] = checks_store(called.parameters[i], given, store, summaries, Set{Tuple{LLVM.Function, Int}}()))
         checked[store] || written in places || push!(places, written)
     end
     return places
@@ -3272,12 +3286,23 @@ end
 # Whether `store`, which a function does with the parameter that `use` is about, is checked there or in a
 # function that it calls. `seen` are the parameters asked about on the way: a no for one is a no for `store`.
 function checks_store(
-        use::StorageUse, store::LLVM.Instruction, summaries::StorageSummaries, seen::Set{Tuple{LLVM.Function, Int}},
+        param::LLVM.Argument, use::StorageUse, store::LLVM.Instruction, summaries::StorageSummaries, seen::Set{Tuple{LLVM.Function, Int}},
     )::Bool
     checked = false
     for (writer, position, _) in use.writers
         (writer == store && position != IN_SLOT) || continue
         position == UNCHECKED && return false
+        if position == RETURNED_VIEW
+            # A caller that packs the references in a stack slot can leave
+            # this write to the callee only if it can check every field.
+            found = false
+            for (at, inst) in all_accesses(use.stores)
+                (inst == store && at.copy == 0) || continue
+                view_buffer_field(param, at) === nothing && return false
+                found = true
+            end
+            found || return false
+        end
         # What goes through a stack slot is settled at the call (`UNCHECKED_BELOW`).
         position <= 0 || haskey(use.unchecked, (store, position)) ||
             checks_through(store, position, summaries, seen) || return false
@@ -3299,7 +3324,7 @@ function checks_through(
     for (written, store) in all_accesses(use.stores)
         (written.copy == 0 && !(store in asked)) || continue
         push!(asked, store)
-        checks_store(use, store, summaries, seen) || return false
+        checks_store(called.parameters[i], use, store, summaries, seen) || return false
     end
     return true
 end
@@ -6515,7 +6540,7 @@ function add_late_stores!(
         in_slot = in_slot && held
         in_slot && position <= 0 && continue
         (all_stores || haskey(use.late, store)) || continue
-        if position == UNCHECKED
+        if position in (UNCHECKED, RETURNED_VIEW)
             check_returned_view!(late, param, store, use, all_stores ? nothing : use.late_at[store], summaries)
             continue
         end
@@ -6614,7 +6639,7 @@ function add_lost_stores!(
         haskey(lost, store) || continue
         viewed, places = lost[store]
         isempty(places) || (places = lost_places(use, places))
-        if position == UNCHECKED
+        if position in (UNCHECKED, RETURNED_VIEW)
             check_returned_view!(late, param, store, use, isempty(places) ? nothing : places, summaries)
             continue
         end
@@ -6791,6 +6816,27 @@ function returned_parent(store::LLVM.CallInst, i::Int)::Bool
     return false
 end
 
+# The type of the parent at offset zero of operand i if this call can write
+# through it. With split roots, the view type belongs to the preceding operand.
+function returned_parent_type(store::LLVM.CallInst, i::Int, summaries::StorageSummaries)::Union{Nothing, DataType}
+    called = store.called_operand::LLVM.Function
+    split = gets_roots(called, i)
+    j = split ? i - 1 : i
+    j > 0 || return nothing
+    T, cc = enzyme_extract_parm_type(called, j, false)
+    (cc == GPUCompiler.BITS_REF && T isa DataType && T <: SubArray && isconcretetype(T)) || return nothing
+    (inline_roots_type(T) != 0) == split || return nothing
+    parent = fieldtype(T, 1)
+    (is_number_array(parent) && returned_parent(store, i)) || return nothing
+    inner = callee_storage_use(called, Tuple{Int, StoragePath}[], [(i, 0, object_path())], summaries)
+    return inner === nothing || isempty(inner.stores) ? nothing : parent
+end
+
+function view_buffer_field(param::LLVM.Argument, at::StoragePath)::Union{Nothing, DataType}
+    (at.copy == 0 && !isempty(at.fields) && at.fields[1] != ANY_OFFSET) || return nothing
+    return buffer_field_type(param, at.fields[1])
+end
+
 # Only guard a view that can be written through. Comparing its actual parent
 # with the original field lets the same derivative run on the fresh branch.
 # A caller may see a write even if the writer never reads the buffer locally.
@@ -6799,26 +6845,14 @@ function check_returned_view!(
         use::StorageUse, places::Union{Nothing, Vector{StoragePath}}, summaries::StorageSummaries,
     )::Nothing
     called = store.called_operand::LLVM.Function
-    for j in 1:length(called.parameters)
-        T, cc = enzyme_extract_parm_type(called, j, false)
-        (cc == GPUCompiler.BITS_REF && T isa DataType && T <: SubArray && isconcretetype(T)) || continue
-        parent = fieldtype(T, 1)
-        is_number_array(parent) || continue
-        i = j
-        if inline_roots_type(T) != 0
-            i += 1
-            i <= length(called.parameters) && gets_roots(called, i) || continue
-        end
-        returned_parent(store, i) || continue
-        inner = callee_storage_use(called, Tuple{Int, StoragePath}[], [(i, 0, object_path())], summaries)
-        (inner === nothing || isempty(inner.stores)) && continue
+    for i in 1:length(called.parameters)
+        parent = returned_parent_type(store, i, summaries)
+        parent === nothing && continue
         places === nothing && (places = StoragePath[p for (p, inst) in all_accesses(use.stores) if inst == store])
         for at in places
-            (at.copy == 0 && !isempty(at.fields) && at.fields[1] != ANY_OFFSET) || continue
-            offset = at.fields[1]
-            field = buffer_field_type(param, offset)
+            field = view_buffer_field(param, at)
             field === nothing && continue
-            check = (store, param, i, offset, parent, field, true)
+            check = (store, param, i, at.fields[1], parent, field, true)
             check in late.buffers || push!(late.buffers, check)
         end
     end
@@ -6919,8 +6953,8 @@ function raising_store(
     )::Union{Nothing, LLVM.Instruction}
     for (writer, position, in_slot) in use.writers
         writer == checked || continue
-        position == UNCHECKED && kind == CHECK_VIEW_PARENT && return writer
-        position in (IN_SLOT, UNCHECKED, UNCHECKED_BELOW) && continue
+        position in (UNCHECKED, RETURNED_VIEW) && kind == CHECK_VIEW_PARENT && return writer
+        position in (IN_SLOT, UNCHECKED, UNCHECKED_BELOW, RETURNED_VIEW) && continue
         if position > 0
             # The check in the callee needs a constant parameter.
             in_slot && !is_constant_value(gutils, writer.arguments[position]) && return writer

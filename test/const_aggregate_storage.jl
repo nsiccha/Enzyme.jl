@@ -151,6 +151,13 @@ cgs_view_then_data(b, x) = (v = cgs_column_or_own(b, x); cgs_fill!(v, x); cgs_su
 cgs_view_then_matrix(t, x) = (v = cgs_own_view(t, x); cgs_fill!(v, x); cgs_sum(t[2]))
 @noinline cgs_fill_column!(b, x) = (cgs_fill!(cgs_column_or_own(b, x), x); nothing)
 cgs_view_in_helper(b, x) = (cgs_fill_column!(b, x); cgs_sum(b.data))
+cgs_column_unread(b, x) = (cgs_fill_column!(b, x); sum(abs2, x))
+# Even with a fresh view, the same writer can reach the original matrix
+# through a different argument.
+@noinline cgs_other_matrix(b, x) = length(b.data) == length(x) ? x * x' : b.data
+@noinline cgs_fill_pair!(v, a, x) = (cgs_fill!(v, x); cgs_fill!(a, x); nothing)
+@noinline cgs_fill_both!(b, x) = cgs_fill_pair!(cgs_column_or_own(b, x), cgs_other_matrix(b, x), x)
+cgs_other_writer(b, x) = (cgs_fill_both!(b, x); cgs_sum(b.data))
 cgs_index_lost(t, x) = (cgs_fill!(cgs_two_rows(t[2]), x); cgs_sum(t[2]))
 cgs_job_lost(t, x) = (cgs_put_job!(AggregateJob(t[2], 3), x); cgs_sum(t[2]))
 
@@ -171,6 +178,8 @@ cgs_job_lost(t, x) = (cgs_put_job!(AggregateJob(t[2], 3), x); cgs_sum(t[2]))
     @test mode(cgs_view_then_data, cgs_numbered()) == zero(CGS_X)
     @test mode(cgs_view_then_matrix, cgs_data()) == zero(CGS_X)
     @test mode(cgs_view_in_helper, cgs_numbered()) == zero(CGS_X)
+    @test mode(cgs_column_unread, AggregateNumbered(1.0, ones(2, 1))) ≈ 2 .* CGS_X
+    @test_throws AggregateStorageError mode(cgs_other_writer, cgs_numbered())
 end
 
 # Reverse compiles the derivative of a `@noinline` function once for all its callers. The write
