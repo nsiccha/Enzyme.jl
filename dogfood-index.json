@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "546cfd571fd5a6141f18708d5d5b9b1bbf2a4d5b"
+    "sha": "8d60e0b0aa34eba26dde602553115134af9a5e0f"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "b261dbceb5d94209958b3b1e1d6076b1b4abc634"
   },
-  "prepared_at": "2026-12-26T10:13:49Z",
+  "prepared_at": "2026-12-26T13:39:14Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -21263,8 +21263,8 @@
     {
       "id": "compiler-code-kept",
       "role": "fix",
-      "title": "Adding generic Base methods can invalidate compiled Enzyme code on Julia 1.10",
-      "summary": "On Julia 1.10, DataStructures, CategoricalArrays, CommonWorldInvalidations and VectorizationBase, which add generic methods to Base functions, no longer make Julia discard the native code of Enzyme's compiler when they are loaded before or after Enzyme, so the first derivative of a session does not compile it again; other packages with such methods can still discard part of it, and on Julia 1.12 and 1.13 such packages still do",
+      "title": "Adding generic Base methods can invalidate compiled Enzyme code",
+      "summary": "DataStructures, CategoricalArrays, CommonWorldInvalidations, VectorizationBase and StaticArrays, which add generic methods to Base functions, and packages with a `hash` method for functions of their own no longer make Julia 1.10, 1.12 and 1.13 discard the native code of Enzyme's compiler when they are loaded before or after Enzyme, so the first derivative of a session does not compile it again; on Julia 1.12 CategoricalArrays and VectorizationBase still discard about 40% of it through the error messages of LLVM.jl up to 10.14, on 1.12 and 1.13 they also discard parts of Julia's own inference and the methods with which Enzyme extends it, and other packages with such methods can still discard part of the compiler",
       "repairs": [
         {
           "id": "compiler_code_kept",
@@ -21283,10 +21283,15 @@
           "202c509cd1c2e73ca2ea987564067f3ea1fe119f",
           "d02d666450c0cd6cedbe27fad12c89aa3b859746",
           "0a2646d47a132769f2f49dabdab9b91fa15d2fe5",
-          "c14868f0af9527890324e6d47203a1c784e3cada"
+          "c14868f0af9527890324e6d47203a1c784e3cada",
+          "1eac279ed2b50a0cbfef9dd4b595c74fe35807b9",
+          "15f7c0b3bd38dd6b1eaf5dbe3dacc4b7fba2554c",
+          "76179396f239b2999d211f47a02fba2f4c16c6dd",
+          "cfd7ea6c8e5b1acc698bc9f06179904a5e13eaf1",
+          "a97204e8c473e857f30efc7ff321cb8b80bda93b"
         ],
         "commits": [],
-        "why_together": "These commits trace the implementation, its registration and related follow-ups on the fork. They have not been isolated on upstream."
+        "why_together": "The first six commits cover Julia 1.10. The next five extend the same repair to Julia 1.12 and 1.13, StaticArrays and the checks for overwritten arrays. The first-parent diff of 8d60e0b0 includes the integration changes for the newer compiler passes. These commits have not been isolated on upstream."
       },
       "depends_on": [],
       "requires": [],
@@ -21298,6 +21303,14 @@
           ],
           "result": "not-run",
           "detail": "No separate validation of this change for this catalogue update."
+        },
+        {
+          "base": "8d60e0b0aa34eba26dde602553115134af9a5e0f",
+          "tests": [
+            "test/precompile.jl"
+          ],
+          "result": "not-run",
+          "detail": "The package-loading checks have not been run separately for this catalogue update. The version-specific limits are from the registration at this revision."
         }
       ]
     },
