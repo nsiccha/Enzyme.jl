@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia versions before 1.13, compiling a Reverse gradient with atomic accumulation
+  could crash when a custom rule returned a shadow whose only use was an atomic addition.
+  The compiler now keeps storage for the field being updated (`atomic_shadow_fields`).
+
 - A function that stores differentiated values in a `Const` array and then solves or multiplies with
   that array, as in `t.b .= 2 .* x; y = t.A \ t.b`, now raises `EnzymeRuntimeActivityError` in
   Reverse and Forward. The derivative was zero without an error: `\`, `ldiv!`, `mul!` and `dot` have

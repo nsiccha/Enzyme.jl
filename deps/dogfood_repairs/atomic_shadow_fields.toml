@@ -1,0 +1,2 @@
+summary = "Reverse keeps storage for locally allocated shadow fields read only by atomic updates"
+tests = ["test/atomic_shadow_fields.jl"]
