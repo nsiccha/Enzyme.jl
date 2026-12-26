@@ -789,7 +789,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
         ekind = attr.kind
 
         if ekind == "enzymejl_sret_union_bytes"
-            nbytes = parse(Int, attr.value)
+            nbytes = parse(Int, (attr::LLVM.StringAttribute).value)
             i8 = LLVM.IntType(8)
 
             res = LLVM.ArrayType(i8, nbytes)
@@ -800,7 +800,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
         end
 
         if ekind == "enzymejl_returnRoots"
-            nroots = parse(Int, attr.value)
+            nroots = parse(Int, (attr::LLVM.StringAttribute).value)
 
             T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
             T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
@@ -813,7 +813,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
         end
 
         if ekind == "enzyme_sret"
-            ety = enzyme_sret_type(fn, idx, attr.value)
+            ety = enzyme_sret_type(fn, idx, (attr::LLVM.StringAttribute).value)
             if !LLVM.isopaque(vt)
                 @assert ety == vt.element_type "Mismatched sret type $(string(fn))\nidx=$idx\nety ($(string(ety))) != eltype(vt) (vt = $(string(vt)))"
             end
@@ -822,12 +822,12 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
         end
 
         if ekind == "enzymejl_parmtype_ref"
-            enzymejl_parmtype_ref = GPUCompiler.ArgumentCC(parse(UInt, attr.value))
+            enzymejl_parmtype_ref = GPUCompiler.ArgumentCC(parse(UInt, (attr::LLVM.StringAttribute).value))
             continue
         end
 
         if ekind == "enzymejl_parmtype"
-            ptr = reinterpret(Ptr{Cvoid}, parse(UInt, attr.value))
+            ptr = reinterpret(Ptr{Cvoid}, parse(UInt, (attr::LLVM.StringAttribute).value))
             enzymejl_parmtype = Base.unsafe_pointer_to_objref(ptr)::Type
         end
     end
@@ -852,7 +852,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
     world = enzyme_world_if_active()
 
     msg = "Function requesting sret type was not an sret\n\nidx=$idx\nenzymejl_parmtype=$(_safe_string(world, enzymejl_parmtype)) enzymejl_parmtype_ref=$enzymejl_parmtype_ref\n"
-    ir = string(fn)
+    ir = string(fn)::String
     bt = nothing
     if btval !== nothing
         bt = instruction_backtrace(btval)

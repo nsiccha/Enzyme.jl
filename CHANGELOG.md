@@ -7,6 +7,38 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Gradients of functions that read and write many arrays inside other objects, such as a
+  tuple of vectors of vectors, take less work to compile and run. Enzyme plans where to
+  look once per argument and checks the arrays together. It still checks only the pairs
+  where a read might follow a store. Check for `batched_object_walks` with
+  `Enzyme.has_dogfood_repair`.
+- `autodiff_deferred` inside a kernel that is compiled to SPIR-V differentiates `sin`, `exp`,
+  `sqrt`, `muladd` and the other math functions that such a kernel calls as OpenCL built-ins. The
+  `CPU` backend of KernelAbstractions 0.10 compiles kernels this way. libEnzyme did not know the
+  names of these built-ins, such as `_Z3sind`, and compilation stopped with an `InvalidIRError`.
+  No gradient was wrong. Check for `opencl_builtins` with `Enzyme.has_dogfood_repair`.
+- An error that Enzyme raises inside such a kernel, such as a missing derivative, reaches the user
+  as a `KernelException` with Enzyme's own message. Enzyme called `gpu_report_exception`, which a
+  backend that uses GPUCompiler's exception sites does not define, so an `InvalidIRError` about
+  that function hid the message. Check for `exception_site_errors` with
+  `Enzyme.has_dogfood_repair`.
+- Reverse mode in such a kernel saves the values that its reverse pass needs, as for a loop that
+  writes its results into an array. An OpenCL kernel cannot allocate memory, and compilation stopped
+  with an `InvalidIRError` at a call to `malloc`. Each differentiated call now has 16384 bytes for
+  these values on the stack of its work-item, and the preference `opencl_tape_bytes` of Enzyme sets
+  this size. If the values do not fit, the kernel stops with an error that names the preference. The
+  more stack a kernel uses, the fewer work-items the backend allows per group, in the tests 384. A
+  split reverse pass (`autodiff_deferred_thunk`) still cannot save values in such a kernel, and now
+  says so. Check for `opencl_tape` with `Enzyme.has_dogfood_repair`.
+- Reverse mode in such a kernel no longer fails with "unsupported atomic operation in address space 0"
+  when a function that is not inlined reads a number from a struct that it gets by reference. Enzyme
+  added the derivative atomically into the shadow of the struct, which is on the stack of the
+  work-item. That addition is now a plain one. Additions into arrays stay atomic. Check for
+  `opencl_private_additions` with `Enzyme.has_dogfood_repair`.
+- A `Const` array beside an active one in an immutable struct inside a GPU or OpenCL kernel no
+  longer raises `EnzymeRuntimeActivityError`. Enzyme already proved on the host that such a field
+  holds only constant data. The proof followed Julia arrays only, not the arrays of a kernel.
+  Check for `device_constant_fields` with `Enzyme.has_dogfood_repair`.
 - A Reverse gradient of a loop that adds up squares, such as `s += abs2(y[i] - a - b * x[i])`, does
   one addition less per element. The derivative of a square adds the same product twice; Enzyme
   now doubles the factor that is the same for the whole loop once before it. On Julia 1.10 the
@@ -231,12 +263,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   LoopVectorization loads), whose types add methods to `==`, `convert`, `lcm` and `+`. The
   first Reverse gradient of a small function took 12.1 CPU s with the former loaded and 23.3
   with the latter, and takes 4.3 and 4.5. Enzyme alone takes 3.0.
-  Another package that adds generic methods can still discard part of the compiler on Julia
-  1.10.
-  Julia 1.12 and 1.13 infer other calls, and there such packages still discard part of the
-  compiler: a package with methods shaped like those of DataStructures and CategoricalArrays,
-  loaded after Enzyme, takes native code from 392 of 996 compiler functions on Julia 1.12 and
-  from 29 of 1,029 on Julia 1.13. On Julia 1.10 it takes none from 991.
+  The same now holds on Julia 1.13. There, VectorizationBase took native code from 230 of 1,165
+  compiler functions, and takes it from none. The first Reverse gradient of a small function
+  took 40 CPU s with it loaded and 18 with CategoricalArrays, and takes 14 and 2.7. Enzyme
+  alone takes 1.6.
+  On Julia 1.12, DataStructures and CommonWorldInvalidations no longer discard any of the
+  compiler. The first gradient took 27 CPU s with the latter loaded, and takes 12. Enzyme alone
+  takes 2.0. CategoricalArrays and VectorizationBase still discard 441 of 1,138 compiler
+  functions there, because their methods reach the code that writes the error messages of
+  LLVM.jl (up to version 10.14), so the first gradient takes about as long as before.
+  The repair also covers StaticArrays, whose arrays add methods to `cconvert`, `convert`, `any`
+  and `all`, and packages with a `hash` method for functions of their own. With StaticArrays
+  loaded before Enzyme and such a package after it, the first Reverse gradient of a small
+  function with a custom rule took 6.3 CPU s on Julia 1.10, 21 on 1.12 and 15 on 1.13. It takes
+  1.5, 10 and 7.4, about as long as with Enzyme alone.
+  On Julia 1.12 and 1.13 such packages also discard part of Julia's own inference, and with it
+  the methods with which Enzyme extends it. The first derivative still compiles these again.
+  Another package that adds generic methods can still discard part of the compiler.
   Check for `compiler_code_kept` with `Enzyme.has_dogfood_repair`.
 - Reverse derivatives with many caches are smaller. Where a derivative keeps Julia objects,
   such as an array per iteration, in a cache whose size is known only at run time, it now calls

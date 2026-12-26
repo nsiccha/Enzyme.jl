@@ -680,7 +680,7 @@ function EnzymeGradientUtilsGetConstantOriginArgs(gutils, orig::LLVM.CallInst)
     return found == 1 ? data : nothing
 end
 
-EnzymeGradientUtilsGetDiffeType(gutils, op, isforeign) = ccall(
+EnzymeGradientUtilsGetDiffeType(gutils, op::Union{LLVM.Value, LLVM.API.LLVMValueRef}, isforeign::Bool) = ccall(
     (:EnzymeGradientUtilsGetDiffeType, libEnzyme),
     CDIFFE_TYPE,
     (EnzymeGradientUtilsRef, LLVMValueRef, UInt8),
@@ -880,13 +880,13 @@ function sub_transfer(
         if secretty === nothing
             secretty = Base.unsafe_convert(LLVMTypeRef, C_NULL)
         else
-            secretty = Base.unsafe_convert(LLVMTypeRef, secretty)
+            secretty = Base.unsafe_convert(LLVMTypeRef, secretty)::LLVMTypeRef
         end
 
         if origdst === nothing
             origdst = Base.unsafe_convert(LLVMValueRef, C_NULL)
         else
-            origdst = Base.unsafe_convert(LLVMValueRef, origdst)
+            origdst = Base.unsafe_convert(LLVMValueRef, origdst)::LLVMValueRef
         end
 
         EnzymeGradientUtilsSubTransferHelper(

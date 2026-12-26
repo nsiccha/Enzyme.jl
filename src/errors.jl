@@ -1273,7 +1273,7 @@ else
                 end
             end
         end
-        return (stored...,), memories
+        return (stored...,)::Tuple{Bool, Vararg{Bool}}, memories
     end
 
     # Whether `val`'s block holds an active sibling PHI/select merging `base_mem`, which then
@@ -2235,7 +2235,9 @@ function mixed_activity_value_description(
         world::Union{UInt, Nothing},
     )::String
     legal || return "Unknown object of type " * _safe_string(world, TT)
-    sv = _safe_string(world, obj) * " of type " * _safe_string(world, TT)
+    # Printing in the requested world also gives a plain String for annotated strings.
+    text = Enzyme._call_in_world(Enzyme._resolve_world(world), sprint, print, obj)::String
+    sv = text * " of type " * _safe_string(world, TT)
     if obj0 isa Core.Binding
         sv = sv * " bound at " * _safe_string(world, obj0)
     end
@@ -2388,7 +2390,8 @@ function julia_error(
         B::LLVM.API.LLVMBuilderRef,
         enzyme_ctx::Union{EnzymeContext, Nothing},
     )::LLVM.API.LLVMValueRef
-    bt = nothing
+    # The closures below capture `bt`, so without its type every use of it has an unknown one.
+    bt::Union{Nothing, Vector{Base.StackTraces.StackFrame}} = nothing
     ir = nothing
     err_world = enzyme_ctx === nothing ? nothing : enzyme_ctx.world
     if val != C_NULL
@@ -2422,7 +2425,7 @@ function julia_error(
     # since when the error is printed the module might have been destroyed --
     # but only on the paths below that actually report it: printing a whole
     # function is expensive, and most calls here are recoverable warnings.
-    irstr() = ir === nothing ? nothing : string(ir)
+    irstr() = ir === nothing ? nothing : string(ir)::String
 
     if errtype == API.ET_NoDerivative
         if occursin("No create nofree of empty function", msg) ||
@@ -2542,7 +2545,7 @@ function julia_error(
             ) #=error=#
             world = enzyme_world()
         end
-        throw(IllegalTypeAnalysisException(msg, mi, world, sval, irstr(), bt))
+        throw(IllegalTypeAnalysisException(msg, mi, world, sval::String, irstr(), bt))
     elseif errtype == API.ET_NoType
         @assert B != C_NULL
         # A derivative made for every caller of a callee to share is analyzed without what any
@@ -3236,7 +3239,7 @@ function julia_error(
             # An integer, or a pointer to memory holding only integers such as a
             # reverse pass's cache of a loop's indices, carries no derivative. A load
             # of one is settled here: the walk below would judge the memory it reads.
-            tt = TypeTree(API.EnzymeGradientUtilsAllocAndGetTypeTree(gutils, cur))
+            tt = TypeTree(API.EnzymeGradientUtilsAllocAndGetTypeTree(gutils::GradientUtils, cur))
             st = API.EnzymeTypeTreeToString(tt)
             st2 = Base.unsafe_string(st)
             API.EnzymeStringFree(st)
@@ -3341,7 +3344,7 @@ function julia_error(
             # A select, like a phi, can choose the active buffer. In that case
             # the call has derivative storage and must still run.
             test, yes, no = val.operands
-            if (yes == data2) != (no == data2) && test.value_type == LLVM.Int1Type()
+            if (yes == data2)::Bool != (no == data2)::Bool && test.value_type == LLVM.Int1Type()
                 selected = new_from_original(gutils, test)
                 cond = yes == data2 ? selected : not!(b, selected)
             end

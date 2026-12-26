@@ -47,7 +47,7 @@ function double_loop_factors!(fn::LLVM.Function, am)::Bool
         doubled_product(inst) === nothing || push!(sums, inst)
     end
     isempty(sums) && return false
-    loops = am[LLVM.LoopInfo]
+    loops = loop_info(am)
     changed = false
     @dispose builder = IRBuilder() begin
         for sum in sums

@@ -90,13 +90,22 @@ function exception_may_be_caught(fn::LLVM.Function, mod::LLVM.Module)::Bool
     return false
 end
 
+# Whether `v` is one of `values`. `any` over an `AbstractVector` is a reduction, which a package
+# that adds numbers (CommonWorldInvalidations) invalidates.
+function is_among(@nospecialize(v::LLVM.Value), values)::Bool
+    for value in values
+        value == v && return true
+    end
+    return false
+end
+
 # Push onto `todo` the functions that call `f`, directly or through a cast of it; false if `f`
 # is used otherwise.
 function push_callers!(todo::Vector{LLVM.Function}, @nospecialize(f::LLVM.Value))::Bool
     for u in LLVM.uses(f)
         user = LLVM.user(u)
         if isa(user, LLVM.CallInst) && LLVM.called_operand(user) == f
-            any(Base.Fix1(==, f), LLVM.arguments(user)) && return false
+            is_among(f, LLVM.arguments(user)) && return false
             push!(todo, LLVM.parent(LLVM.parent(user)))
         elseif isa(user, LLVM.ConstantExpr) &&
                 LLVM.API.LLVMGetConstOpcode(user) in (LLVM.API.LLVMBitCast, LLVM.API.LLVMAddrSpaceCast)
@@ -559,8 +568,10 @@ mutable struct ReadPlanner
 end
 
 # A planner for one question.
-ReadPlanner(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing}) = ReadPlanner(
-    mod.datalayout, MixedSiteWalk(READ_PLAN_MAX_STEPS, mod, enzyme_ctx, Dict{LLVM.Function, Bool}()),
+ReadPlanner(
+    mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing}, caught::Dict{LLVM.Function, Bool} = Dict{LLVM.Function, Bool}(),
+) = ReadPlanner(
+    mod.datalayout, MixedSiteWalk(READ_PLAN_MAX_STEPS, mod, enzyme_ctx, caught),
     Dict{Tuple{LLVM.Function, Int}, BuildReadNode}(), Set{Tuple{LLVM.Function, Int}}(),
     Set{Tuple{LLVM.Value, BuildReadNode, Int}}(), READ_PLAN_MAX_STEPS, 1,
 )
@@ -1071,7 +1082,7 @@ function plan_const_args(
     params = collect(LLVM.parameters(primalf))
     param_idx = has_swiftself(primalf) ? 1 : 0
     seen_roots = 0
-    nodes = Union{Nothing, ConstReadNode}[nothing for _ in 1:length(TT.parameters)]
+    nodes = Union{Nothing, ConstReadNode}[nothing for _ in 1:length(TT.parameters::Core.SimpleVector)]
     counter = Ref(UInt32(0))
     walk = MixedSiteWalk(READ_PLAN_MAX_STEPS, mod, enzyme_ctx, Dict{LLVM.Function, Bool}())
     summaries = Dict{Tuple{LLVM.Function, Int}, BuildReadNode}()

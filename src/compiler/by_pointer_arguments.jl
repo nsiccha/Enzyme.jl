@@ -157,7 +157,7 @@ function push_references!(builder::LLVM.IRBuilder, references::Vector{LLVM.Value
     if T isa LLVM.PointerType
         push!(references, value)
     else
-        for i in 1:nfields(T)
+        for i in 1:(nfields(T)::Int)
             any_jltypes(field_type(T, i)) || continue
             push_references!(builder, references, extract_value!(builder, value, i - 1))
         end
@@ -261,7 +261,7 @@ function push_reference_types!(types::Vector{LLVMType}, @nospecialize(T::LLVMTyp
     if T isa LLVM.PointerType
         push!(types, T)
     else
-        for i in 1:nfields(T)
+        for i in 1:(nfields(T)::Int)
             push_reference_types!(types, field_type(T, i))
         end
     end
@@ -302,7 +302,7 @@ function load_from_slot!(
     end
     T isa LLVM.PointerType && return popfirst!(references)
     value = LLVM.UndefValue(T)
-    for i in 1:nfields(T)
+    for i in 1:(nfields(T)::Int)
         F = field_type(T, i)
         at = T isa LLVM.StructType ? LLVM.offsetof(dl, T, i) : (i - 1) * LLVM.abi_size(dl, F)
         field = inbounds_gep!(

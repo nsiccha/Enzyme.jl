@@ -197,7 +197,7 @@ function equivalent_rooted_type(@nospecialize(typ::DataType))
 
     @assert length(inners) == tracked.count
 
-    res = NamedTuple{Enzyme.ntuple_val(Symbol, Val(Int(tracked.count))), Tuple{inners...}}
+    res = NamedTuple{index_names(Int(tracked.count)), Tuple{inners...}}
     res2 = AnyArray(Int(tracked.count))
 
     @assert convert(LLVMType, res2) == convert(LLVMType, res)
@@ -457,7 +457,7 @@ function classify_arguments(
         end
     end
 
-    if codegen_i != length(codegen_types) + 1
+    if codegen_i::Int != length(codegen_types) + 1
         ft_str = string(codegen_ft)
         expect_len = codegen_i - 1
         msg = lazy"""expectLen != length(parameters(f))
@@ -653,7 +653,7 @@ function is_sret(@nospecialize(jlrettype::Type))
         # jl_is_structtype(jlrettype) && jl_is_datatype_singleton((jl_datatype_t*)jlrettype)
         return false
     elseif jlrettype isa Union # jl_is_uniontype(jlrettype)
-        if union_alloca_type(jlrettype) > 0
+        if union_alloca_type(jlrettype)::Int > 0
             # sret, also a regular return here
             return true
         end
@@ -676,7 +676,7 @@ function is_sret_union(@nospecialize(jlrettype::Type))
         # jl_is_structtype(jlrettype) && jl_is_datatype_singleton((jl_datatype_t*)jlrettype)
         return false
     elseif jlrettype isa Union # jl_is_uniontype(jlrettype)
-        if union_alloca_type(jlrettype) > 0
+        if union_alloca_type(jlrettype)::Int > 0
             # sret, also a regular return here
             return true
         end
@@ -712,7 +712,7 @@ function get_return_info(
             isa(jlrettype, DataType)
         rt = Nothing
     elseif jlrettype isa Union
-        nbytes, _, roots, allunbox = union_alloca_info(jlrettype)
+        nbytes, _, roots, allunbox = union_alloca_info(jlrettype)::Tuple{Int, Int, Int, Bool}
         if nbytes != 0
             rt = NamedTuple{(Symbol("1"), Symbol("2")), Tuple{Any, UInt8}}
             # Pointer to?, Ptr{NTuple{UInt8, allunbox}
@@ -727,7 +727,7 @@ function get_return_info(
         else
             rt = Any
         end
-    elseif jlrettype <: Tuple && (!isa(jlrettype, DataType) || in(Any, jlrettype.parameters))
+    elseif jlrettype <: Tuple && (!isa(jlrettype, DataType) || in(Any, jlrettype.parameters::Core.SimpleVector))
         # A tuple that is not fully concrete (a UnionAll such as
         # `Tuple{Vararg{Any, N}} where N`, or one with an `Any` element) is
         # returned boxed.

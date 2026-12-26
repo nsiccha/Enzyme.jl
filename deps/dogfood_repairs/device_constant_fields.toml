@@ -1,0 +1,2 @@
+summary = "A Const array beside an active one in an immutable struct inside a GPU or OpenCL kernel no longer raises EnzymeRuntimeActivityError"
+tests = ["test/opencl_builtins.jl"]

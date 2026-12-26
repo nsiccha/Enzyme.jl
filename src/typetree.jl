@@ -595,7 +595,7 @@ else
         kind, T, addrspace = MT.parameters
         (kind === :not_atomic && addrspace === Core.CPU) || return tt
         (T isa Type && allocatedinline(T) && !Base.isbitsunion(T)) || return tt
-        elsize = Base.elsize(MT)
+        elsize = Base.elsize(MT)::Int
         (elsize > 0 && nbytes > INLINE_MEMORY_DATA_OFFSET) || return tt
         elt = typetree_in_world(world, T, ctx, dl, seen)
         for i in 0:(div(nbytes - INLINE_MEMORY_DATA_OFFSET, elsize) - 1)

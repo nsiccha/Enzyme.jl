@@ -42,7 +42,7 @@ function local_array_result(call::LLVM.CallInst)
     attrs = f.function_attributes
     haskey(attrs, "enzyme_LocalReadOnlyOrThrow") || return false
     haskey(attrs, "enzyme_fresh_pointer") || return false
-    attrs["enzyme_fresh_pointer"].value == "0" || return false
+    (attrs["enzyme_fresh_pointer"]::LLVM.StringAttribute).value == "0" || return false
     length(call.arguments) == length(f.parameters) || return false
     for i in 1:length(call.arguments)
         any(is_sret_like_attr, call_argument_attributes(call, i)) && return false

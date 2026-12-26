@@ -144,7 +144,7 @@ function specsig(mi::Core.MethodInstance, @nospecialize(RT::Type); gcstack_arg::
     rt, sret, returnRoots = get_return_info(RT)
     if sret !== nothing
         if is_sret_union(RT)
-            push!(params, LLVM.PointerType(LLVM.ArrayType(T_int8, union_alloca_type(RT))))
+            push!(params, LLVM.PointerType(LLVM.ArrayType(T_int8, union_alloca_type(RT)::Int)))
             push!(param_attrs, LLVM.Attribute[StringAttribute("enzymejl_sret_union_bytes", string(union_alloca_type(RT)))])
             if returnRoots !== nothing
                 # julia#55045: the roots of a member with GC pointers follow the buffer.
@@ -345,10 +345,15 @@ function check_specsig(llvmf::LLVM.Function, mi::Core.MethodInstance, @nospecial
             for attr in attrs
                 val = sret_attr_type(attr)
                 if val !== nothing
-                    ok &= any(actual) do a
+                    found = false
+                    for a in actual
                         av = sret_attr_type(a)
-                        av !== nothing && av == val
+                        if av !== nothing && av == val
+                            found = true
+                            break
+                        end
                     end
+                    ok &= found
                 elseif is_swiftself_attr(attr)
                     ok &= any(is_swiftself_attr, actual)
                 end
@@ -420,8 +425,8 @@ function _codeinst_impl(mi::Core.MethodInstance, world::UInt)::Union{Nothing, Co
     @static if VERSION >= v"1.12-"
         CC = Core.Compiler
         interp = CC.NativeInterpreter(world)
-        ci = CC.typeinf_ext(interp, mi, CC.SOURCE_MODE_ABI)
-        ci = CC.add_codeinsts_to_jit!(interp, ci, CC.SOURCE_MODE_ABI)
+        ci = Base.inferencebarrier(CC.typeinf_ext)(interp, mi, CC.SOURCE_MODE_ABI)
+        ci = Base.inferencebarrier(CC.add_codeinsts_to_jit!)(interp, ci, CC.SOURCE_MODE_ABI)
         return ci isa Core.CodeInstance ? ci : nothing
     else
         # The runtime's own compilation entry: infer with the native
@@ -634,7 +639,7 @@ function invoke_codegen!(
     end
     ci, specptr = native
 
-    name = "ejl_enzyme_" * GPUCompiler.safe_name(string(funcspec.def.name)) * "_" * string(convert(UInt, pointer_from_objref(funcspec)))
+    name = "ejl_enzyme_" * GPUCompiler.safe_name(string(funcspec.def.name)::String)::String * "_" * string(convert(UInt, pointer_from_objref(funcspec)))
     fn = declare_native!(mod, funcspec, ci.rettype, specptr, name, world)
 
     # The native code stays valid as long as its CodeInstance does.

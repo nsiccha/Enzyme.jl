@@ -1599,13 +1599,23 @@ end
 import GPUCompiler:
     DYNAMIC_CALL, DELAYED_BINDING, RUNTIME_FUNCTION, UNKNOWN_FUNCTION, POINTER_FUNCTION
 import GPUCompiler: isintrinsic
+
+# Whether the operands are all the same value. A loop, as in `is_among`.
+function all_equal(operands)::Bool
+    v = first(operands)
+    for operand in operands
+        operand == v || return false
+    end
+    return true
+end
+
 function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRError}, imported::Set{String}, inst::LLVM.CallInst, calls::Vector{LLVM.CallInst}, mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     world = job.world
     method_table = Core.Compiler.method_table(interp)
     bt = instruction_backtrace(inst)
     dest = inst.called_operand
 
-    if isa(dest, LLVM.PHIInst) && !isempty(dest.operands) && all(Base.Fix1(==, dest.operands[1]), dest.operands)
+    if isa(dest, LLVM.PHIInst) && !isempty(dest.operands) && all_equal(dest.operands)
         dest = dest.operands[1]
         inst.called_operand = dest
     end
@@ -2027,7 +2037,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
             end
 
             if isa(dest, LLVM.Function) && in(dest.name, keys(generic_method_offsets))
-                gmo_offset, gmo_start = generic_method_offsets[dest.name]
+                gmo_offset, gmo_start = generic_method_offsets[dest.name]::Tuple{Int, Int}
                 # Add 1 to account for function being first arg
                 legal, flibty, byref = abs_typeof(inst.operands[gmo_offset + 1], enzyme_ctx)
                 if legal
@@ -2154,7 +2164,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
         end
         dest = dest.operands[1]
         if isa(dest, LLVM.Function) && in(dest.name, keys(generic_method_offsets))
-            gmo_offset, gmo_start = generic_method_offsets[dest.name]
+            gmo_offset, gmo_start = generic_method_offsets[dest.name]::Tuple{Int, Int}
 
             legal, flibty, byref = abs_typeof(inst.operands[gmo_offset], enzyme_ctx)
             if legal
@@ -2283,7 +2293,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
             for ind in cur.indices
                 noff = (noff..., convert(Int, ind))
             end
-            push!(todo, (cur.operands[1], noff))
+            push!(todo, (cur.operands[1]::LLVM.Value, noff::AggregatePath))
             continue
         end
 

@@ -385,7 +385,7 @@ function call_same_with_inverted_arg_if_active!(
         @assert valTys[cmpidx] == API.VT_Shadow
         valTys[cmpidx] = API.VT_Both
     end
-    args = collect(LLVM.Value, args)
+    args = collect(LLVM.Value, args)::Vector{LLVM.Value}
     forward_tys = LLVM.LLVMType[a.value_type for a in args]
     insert!(args, 1, new_from_original(gutils, origops[cmpidx]))
     newval = nothing

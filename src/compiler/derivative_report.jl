@@ -262,10 +262,10 @@ function address_callee_name(addr::UInt)::String
     ptr = Ptr{Cvoid}(addr)
     known = get(FFI.ptr_map, ptr, nothing)
     known === nothing || return known
-    frames = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ptr, 0)
+    frames = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ptr, 0)::Core.SimpleVector
     length(frames) >= 1 || return ""
     fn, file, _, _, fromC, _ = last(frames)
-    name = string(fn)
+    name = string(fn)::String
     isempty(name) && return ""
     # A name for a C address is the nearest symbol, which may belong to another address.
     if fromC && resolve_symbol_name(name, string(file), ptr) === :mismatch
