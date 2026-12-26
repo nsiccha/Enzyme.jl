@@ -801,6 +801,103 @@ end
     @test f.v == [1.0, 2.0]
 end
 
+# Julia keeps a variable that a `catch` block reads in a stack slot (`%phic`), and
+# stores null into the slot's references before the `try`. Once the walk reached the
+# slot through the held data stored in it, the check used to report those stores as
+# writes to the argument (Enzyme 0.13.233).
+@noinline ro_first_times(v, x) = (x > 100 && throw(DomainError(x)); v[1] * x)
+
+# The slot holds the arguments of a function called only for the error it may raise.
+@noinline function ro_guarded(f::F, g::G, args::Vararg{Any, N}) where {F, G, N}
+    try
+        f(args...)
+    catch
+        g(args...)
+        rethrow()
+    end
+    return nothing
+end
+struct ROCatchSlotGuard{V}
+    v::V
+end
+function (c::ROCatchSlotGuard)(x)
+    ro_guarded(ro_first_times, ro_first_times, c.v, x)
+    return ro_first_times(c.v, x)
+end
+
+# The slot holds an array.
+struct ROCatchSlotArray{V}
+    v::V
+end
+function (c::ROCatchSlotArray)(x)
+    v = c.v
+    s = 0.0
+    try
+        s = ro_first_times(v, x)
+        v = c.v
+        s += ro_first_times(v, x)
+    catch
+        s = v[2] * x
+    end
+    return s
+end
+
+# The slot holds a tuple of an array and numbers.
+struct ROCatchSlotTuple{V}
+    v::V
+end
+function (c::ROCatchSlotTuple)(x)
+    t = (c.v, 1, x)
+    s = 0.0
+    try
+        s = ro_first_times(t[1], x)
+        t = (c.v, 2, 2x)
+        s += ro_first_times(t[1], t[3])
+    catch
+        s = t[1][t[2]] * t[3]
+    end
+    return s
+end
+
+# A write to the held array through the variable the slot holds still raises.
+struct ROCatchSlotWrite{V}
+    v::V
+end
+function (c::ROCatchSlotWrite)(x)
+    v = c.v
+    s = 0.0
+    try
+        s = ro_first_times(v, x)
+        v = c.v
+        s += ro_first_times(v, x)
+    catch
+        v[1] = x
+        s = v[1] * x
+    end
+    return s
+end
+
+@testset "Readonly check: variables a catch block reads" begin
+    # The callable, an argument, the value and the derivative. The larger argument
+    # makes the `try` throw.
+    for (T, x, value, slope) in (
+            (ROCatchSlotGuard, 0.5, 1.0, 2.0),
+            (ROCatchSlotArray, 0.5, 2.0, 4.0), (ROCatchSlotArray, 200.0, 600.0, 3.0),
+            (ROCatchSlotTuple, 0.5, 3.0, 6.0), (ROCatchSlotTuple, 200.0, 400.0, 2.0),
+        )
+        f = T([2.0, 3.0])
+        @test f(x) == value
+        @test autodiff(ReverseWithPrimal, f, Active, Active(x)) == ((slope,), value)
+        @test autodiff(ForwardWithPrimal, f, Duplicated(x, 1.0)) == (slope, value)
+        @test f.v == [2.0, 3.0]
+    end
+    f = ROCatchSlotGuard([2.0, 3.0])
+    @test_throws DomainError autodiff(Reverse, f, Active, Active(200.0))
+    f = ROCatchSlotWrite([2.0, 3.0])
+    @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(Reverse, f, Active, Active(200.0))
+    @test f.v == [2.0, 3.0]
+end
+
 # Nested differentiation through a dynamic call. The inner call's rules pass
 # `readonly_args` to `thunk`, and the outer differentiation of a rule's body can
 # use the inner thunk's code only where the thunk it calls is a constant: it must
