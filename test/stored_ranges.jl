@@ -268,7 +268,7 @@ end
     ir = sprint() do io
         Enzyme.Compiler.enzyme_code_llvm(
             io, sr_exp!, A, Tuple{Duplicated{V}, Const{V}, Duplicated{Vector{Float64}}};
-            mode, optimize = true, run_enzyme = true, debuginfo = :none,
+            mode, optimize = true, run_enzyme = true, debuginfo = :none, dump_module = true,
         )
     end
     functions = split(ir, "\ndefine ")

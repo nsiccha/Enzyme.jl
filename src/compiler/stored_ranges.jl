@@ -1351,9 +1351,13 @@ function writes_stack_only(inst::LLVM.Instruction)::Bool
         return isa(first(get_base_and_offset(inst.operands[2])), LLVM.AllocaInst)
     end
     isa(inst, LLVM.CallInst) || return false
+    callee = inst.called_operand
+    isa(callee, LLVM.Function) && haskey(callee.function_attributes, COMPARES_VIEWS) && return true
     name = called_function_name(inst)
     startswith(name, "llvm.memset.") && return isa(first(get_base_and_offset(inst.arguments[1])), LLVM.AllocaInst)
-    return name in (CLEAR_RANGE_NOTES, "llvm.assume") || startswith(name, "llvm.lifetime.") || startswith(name, "llvm.dbg.")
+    # The two checks have done their work where the derivative was made. `unmark_constant_storage!` removes them next.
+    name in (CLEAR_RANGE_NOTES, OVERWRITTEN_READ_CHECK, CONSTANT_STORAGE_CHECK, "llvm.assume") && return true
+    return startswith(name, "llvm.lifetime.") || startswith(name, "llvm.dbg.")
 end
 
 # Move the stack slots of fixed size after `inst` in the first block of the function to before it: anywhere else, a slot

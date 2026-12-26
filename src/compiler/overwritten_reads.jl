@@ -2872,6 +2872,9 @@ function view_address!(B::LLVM.IRBuilder, @nospecialize(arg::LLVM.Value), array:
     return isempty(at) ? bytes : LLVM.inbounds_gep!(B, i8, bytes, at)
 end
 
+# On `views_overlap`, which only reads what it gets: a function may call it twice (`may_run_twice`).
+const COMPARES_VIEWS = "enzymejl_compares_views"
+
 # `overlap`, unless both arrays are parents of views that have no element in common.
 function views_overlap!(
         B::LLVM.IRBuilder, gutils::GradientUtils, @nospecialize(overlap::LLVM.Value),
@@ -2882,6 +2885,7 @@ function views_overlap!(
     mod = B.insert_block.parent.parent
     callee = nested_codegen!(get_mode(gutils), mod, views_overlap, Tuple{Bool, Ptr{reader.view}, Ptr{writer.view}})
     push!(callee.function_attributes, StringAttribute("enzyme_inactive"))
+    push!(callee.function_attributes, StringAttribute(COMPARES_VIEWS))
     args = LLVM.Value[
         zext!(B, overlap, LLVM.Int8Type()), view_address!(B, constant, reader), view_address!(B, shadowed, writer),
     ]
