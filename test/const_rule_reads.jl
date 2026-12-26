@@ -26,6 +26,10 @@ crr_factorized(t, x) = (t.W .= [2 + x[1] 0.0; 0.0 3 + x[2]]; logdet(cholesky(Sym
 # The function with a rule stores them.
 crr_product_stored(t, x) = (mul!(t.b, t.S, x); t.b[1] * t.b[2])
 crr_product_returned(t, x) = (y = mul!(t.b, t.S, x); y[1] * y[2])
+function crr_product_selected(t, d, x, use_constant)
+    y = mul!(use_constant ? t.b : d, t.S, x)
+    return y[1] * y[2]
+end
 crr_dense_stored(t, x) = (mul!(t.b, t.A, x); t.b[1] * t.b[2])
 crr_solve_stored(t, x) = (ldiv!(t.b, t.F, x); t.b[1] * t.b[2])
 crr_product_solved(t, x) = (mul!(t.b, t.S, x); y = t.A \ t.b; y[1] * y[2])
@@ -270,6 +274,26 @@ end
         dt = (Enzyme.make_zero(t), Enzyme.make_zero(t))
         autodiff(Reverse, crr_product_returned, Active, BatchDuplicated(t, dt), BatchDuplicated(copy(x), batch))
         @test all(≈(expected; rtol = 1.0e-6), batch)
+    end
+    @testset "Sparse product with a destination chosen at run time" begin
+        mode = Enzyme.set_runtime_activity(Reverse)
+        expected = crr_difference(crr_product_returned, x)
+        for n in (1, 2), use_constant in (true, false)
+            t = crr_buffers()
+            d = zero(x)
+            dx = (zero(x), zero(x))
+            dest = n == 1 ? Duplicated(d, zero(d)) : BatchDuplicated(d, (zero(d), zero(d)))
+            input = n == 1 ? Duplicated(copy(x), dx[1]) : BatchDuplicated(copy(x), dx)
+            if use_constant
+                @test_throws RuleReadError autodiff(mode, crr_product_selected, Active, Const(t), dest, input, Const(use_constant))
+            else
+                autodiff(mode, crr_product_selected, Active, Const(t), dest, input, Const(use_constant))
+                @test d ≈ t.S * x
+                for i in 1:n
+                    @test dx[i] ≈ expected rtol = 1.0e-6
+                end
+            end
+        end
     end
     # Enzyme cannot always tell that these lose nothing. On Julia 1.10 it does not see that the second solve
     # fills the array again before it reads it, and on 1.12 it does not look at what the helper stores through

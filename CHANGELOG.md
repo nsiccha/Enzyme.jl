@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- With runtime activity enabled, Reverse could silently return a zero gradient when
+  `mul!(C, A, B)` with sparse `A` returned a constant destination selected at run time.
+  Batched Reverse could also modify the original arrays. The rule now checks each
+  direction separately and raises `EnzymeRuntimeActivityError` when the returned
+  product needs a derivative that `C` cannot hold (`sparse_mul_constant_storage`).
+
 - On Julia versions before 1.13, compiling a Reverse gradient with atomic accumulation
   could crash when a custom rule returned a shadow whose only use was an atomic addition.
   The compiler now keeps storage for the field being updated (`atomic_shadow_fields`).

@@ -1,0 +1,2 @@
+summary = "Reverse of sparse mul! checks each direction separately, preserves constant arrays and raises EnzymeRuntimeActivityError when a returned product needs derivative storage in a constant destination"
+tests = ["test/const_rule_reads.jl", "test/rules/internal_rules/sparsearrays_rules.jl"]
