@@ -1,4 +1,4 @@
-using Enzyme, Test
+using Enzyme, LinearAlgebra, Test
 using Enzyme.EnzymeRules
 
 # Functions that return their argument unchanged. `propagate_returned!` put the argument in place of
@@ -85,9 +85,13 @@ rar_const_same(t, x) = (t.b .= x; y = rar_double_noinline(t.b); y[1] * x[2])
 rar_const_same_elements(t, x) = (t.b .= 2 .* x; y = rar_double_noinline(t.b); y[1] * x[2])
 rar_const_sorted(t, x) = (t.b .= x; y = sort!(t.b); y[1] * x[2])
 rar_const_sorted_elements(t, x) = (t.b .= 2 .* x; y = sort!(t.b); y[1] * x[2])
+rar_const_copied(t, x) = (t.b .= x; y = copy(rar_double_noinline(t.b)); y[1] * x[2])
+rar_const_copied_elements(t, x) = (t.b .= 2 .* x; y = copy(sort!(t.b)); y[1] * x[2])
+rar_const_dot(t, x) = (t.b .= x; y = rar_double_noinline(t.b); dot(y, y) * x[2])
 # Only the number of elements is read, or the numbers are constant.
 rar_const_length(t, x) = (t.b .= x; y = rar_double_noinline(t.b); length(y) * x[2])
 rar_const_numbers(t, x) = (t.b .= 2.0; y = sort!(t.b); y[1] * x[2])
+rar_const_other(t, x) = (t.o .= x; y = copy(rar_double_noinline(t.b)); (y[1] + 2) * x[2])
 
 rar_reverse(f, x) = (dx = zero(x); autodiff(Reverse, f, Active, Duplicated(copy(x), dx)); dx)
 rar_forward(f, x) = [only(autodiff(Forward, f, Duplicated(copy(x), d))) for d in ([1.0, 0.0], [0.0, 1.0])]
@@ -109,15 +113,18 @@ rar_batched_forward(f, x) = collect(only(autodiff(Forward, f, BatchDuplicated(co
         @test rar_batched_forward(f, x) ≈ expected
     end
 
-    buffer() = Const((; b = zeros(2)))
-    @testset "$f raises" for f in (rar_const_same, rar_const_same_elements, rar_const_sorted, rar_const_sorted_elements)
+    buffer() = Const((; b = zeros(2), o = zeros(2)))
+    @testset "$f raises" for f in (
+            rar_const_same, rar_const_same_elements, rar_const_sorted, rar_const_sorted_elements,
+            rar_const_copied, rar_const_copied_elements, rar_const_dot,
+        )
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Reverse, f, Active, buffer(), Duplicated(copy(x), zero(x)))
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Forward, f, buffer(), Duplicated(copy(x), [1.0, 0.0]))
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(
             Reverse, f, Active, buffer(), BatchDuplicated(copy(x), (zero(x), zero(x))),
         )
     end
-    @testset "$f keeps differentiating" for f in (rar_const_length, rar_const_numbers)
+    @testset "$f keeps differentiating" for f in (rar_const_length, rar_const_numbers, rar_const_other)
         dx = zero(x)
         autodiff(Reverse, f, Active, buffer(), Duplicated(copy(x), dx))
         @test dx ≈ [0.0, 2.0]
