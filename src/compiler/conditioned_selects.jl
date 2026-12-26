@@ -414,9 +414,44 @@ function conditioned_arm_edges!(edges, pred::LLVM.BasicBlock, merge::LLVM.BasicB
     return edges
 end
 
+# Julia can carry an object and its type test through a loop as two PHIs.
+# For example, a vector on entry and a row view on the backedge go to different
+# methods, one as an object and the other through a cast. The Boolean PHI says
+# which input arrived on this iteration, even though no earlier branch chose it.
+function record_tagged_references!(phis, merge::LLVM.BasicBlock)
+    branch = merge.terminator
+    branch isa LLVM.BrInst && LLVM.isconditional(branch) || return
+    tag = branch.condition
+    tag isa LLVM.PHIInst && tag.parent == merge || return
+    length(tag.incoming) == 2 || return
+    (a, first), (b, second) = tag.incoming
+    a isa LLVM.ConstantInt && b isa LLVM.ConstantInt && a != b && first != second || return
+    left, right = branch.successors
+    left != right || return
+    for phi in merge.instructions
+        phi isa LLVM.PHIInst || break
+        ty = phi.value_type
+        ty isa LLVM.PointerType && ty.addrspace == Tracked || continue
+        cast_left = cast_right = call_left = call_right = false
+        for use in phi.uses
+            user = use.user
+            if user isa LLVM.AddrSpaceCastInst || user isa LLVM.BitCastInst
+                cast_left |= user.parent == left
+                cast_right |= user.parent == right
+            elseif user isa LLVM.CallInst
+                call_left |= user.parent == left
+                call_right |= user.parent == right
+            end
+        end
+        if (cast_left && call_right) || (cast_right && call_left)
+            phis[phi] = (tag, [first, second], Bool[convert(Bool, a), convert(Bool, b)], true)
+        end
+    end
+    return
+end
+
 # Recognize a merge whose PHIs have the same selection condition as a select,
-# even when calls or stores prevent LLVM from folding the branch itself. No
-# loop-carried or unrelated edge is admitted.
+# even when calls or stores prevent LLVM from folding the branch itself.
 #
 # Every PHI of a closed diamond is recorded. For the union layouts above,
 # also accept a merge where every predecessor lies behind one edge of the
@@ -447,6 +482,7 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
         return
     end
     2 <= length(preds) <= length(edges) || return
+    length(preds) == 2 && record_tagged_references!(phis, merge)
     payloads = false
     for phi in merge.instructions
         phi isa LLVM.PHIInst || break
@@ -615,6 +651,11 @@ function specialize_conditioned_select!(builder, @nospecialize(value), @nospecia
         condition, blocks, sides, payload = phis[value]
         selected = known_condition_at_use(condition, user, local_condition, local_taken, tree, tests, domains, proofs)
         selected === nothing && return value
+        # A backedge can carry the previous iteration's result of an instruction
+        # that also dominates the use in this iteration. Keep the PHI in that case.
+        if condition isa LLVM.PHIInst && condition.parent == value.parent
+            return conditioned_edge_phi!(edge_phis, value, blocks, sides, selected)
+        end
         input = conditioned_edge_value(value, blocks, sides, selected)
         if input !== nothing
             replacement = available_conditioned_value!(builder, input, user, tree, depth - 1)

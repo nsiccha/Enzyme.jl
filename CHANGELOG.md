@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse now differentiates a loop that calls `dot(previous, row)` for each
+  row of a matrix, where `previous` starts as a vector and becomes the previous row view.
+  Enzyme used to assign both layouts to one reference and raise `IllegalTypeAnalysisException`.
+  Check for `loop_carried_references` with `Enzyme.has_dogfood_repair`.
 - Where Enzyme looks for an overwritten array behind another object, as in a vector of arrays, the
   derivative now calls that search directly. Before, `Enzyme.derivative_report` listed two calls of
   `jl_apply_generic` for each search, so a tool that refuses run-time dispatch in a derivative
