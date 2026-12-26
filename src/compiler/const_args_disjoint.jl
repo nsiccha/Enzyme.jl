@@ -231,7 +231,6 @@ is_written(node::ConstReadNode)::Bool = node.all || node.written
 is_written(::Nothing)::Bool = false
 
 # What a derivative asks `overwrites_behind` or `overwrites_between`: the arguments of these that are not objects.
-# The answer replaces the first word of `known`.
 struct WalkQuestion
     plan::Ptr{Int}
     # Where `plan` is for what the function reads, this is for what it writes.
@@ -474,26 +473,43 @@ end
 const PLAIN_DISJOINT_MAX_PAIRS = 4096
 # Up to this many comparisons, the comparison is inlined into its caller.
 const PLAIN_DISJOINT_INLINE_PAIRS = 256
+# Up to this many comparisons, they take less time than finding the recorded answer in
+# `DISJOINT_CHECKS`, and run before it (see `disjoint_derivative_applies`).
+const PLAIN_DISJOINT_FIRST_PAIRS = 8
 
-@generated function plain_annotations(f::Annotation, args::Tuple)
+# How many comparisons `plain_args_disjoint` makes for arguments of these types, or `nothing` if
+# they reach other memory than arrays of plain values.
+function plain_comparison_count(@nospecialize(f), @nospecialize(args))::Union{Nothing, Int}
     types = (f, args.parameters...)
-    all(A -> plain_memory(eltype(A)), types) || return false
+    all(A -> plain_memory(eltype(A)), types) || return nothing
     values = (:f, (:(getfield(args, $i)) for i in eachindex(args.parameters))...)
     consts, others = plain_annotation_leaves(values, types)
-    return length(consts) * length(others) <= PLAIN_DISJOINT_MAX_PAIRS
+    return length(consts) * length(others)
+end
+
+@generated function plain_annotations(f::Annotation, args::Tuple)
+    pairs = plain_comparison_count(f, args)
+    return pairs !== nothing && pairs <= PLAIN_DISJOINT_MAX_PAIRS
+end
+
+@generated function few_plain_annotations(f::Annotation, args::Tuple)
+    pairs = plain_comparison_count(f, args)
+    return pairs !== nothing && pairs <= PLAIN_DISJOINT_FIRST_PAIRS
 end
 
 @static if VERSION >= v"1.11"
     @inline function plain_range(m::Memory)
         d = UInt(pointer(m))
-        return isempty(m) ? (d, d) : (d, d + UInt(sizeof(m)))
+        # The size is never negative, so the conversion needs no check.
+        return (d, d + sizeof(m) % UInt)
     end
     # The whole memory the array uses, not only the part its elements span.
     @inline plain_range(a::Array) = plain_range(a.ref.mem)
 else
     @inline function plain_range(a::Array)
         d = UInt(pointer(a))
-        return isempty(a) ? (d, d) : (d, d + UInt(length(a) * Base.elsize(a)))
+        # The size is never negative, so the conversion needs no check.
+        return (d, d + (length(a) * Base.elsize(a)) % UInt)
     end
 end
 
@@ -783,6 +799,14 @@ nests deeper than `DISJOINT_WALK_MAX_DEPTH`, or visits too many objects for the 
 the derivative run the ordinary derivative, which is right for any arguments, without a check.
 """
 @inline function disjoint_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}})
+    # Finding the recorded answer hashes the address and keeps the table alive in a GC frame of
+    # the caller. On a warm call that takes longer than a few comparisons, and longer than the
+    # derivative of a small function. The checked derivative is right for any arguments that share
+    # no memory, and only a walk, which plain arguments never take, records `false`, so an
+    # overlap alone needs the answer.
+    if few_plain_annotations(f, args)
+        return plain_args_disjoint(f, args) || recorded_disjoint_answer(ptr)
+    end
     plan = disjoint_check(ptr)
     plan isa Bool && return plan
     plain_annotations(f, args) && return plain_args_disjoint(f, args)
@@ -793,6 +817,10 @@ the derivative run the ordinary derivative, which is right for any arguments, wi
     end
     return walked_derivative_applies(ptr, f, args, plan)
 end
+
+# Whether the derivative at `ptr` is recorded as right for any arguments. Out of line, so that a
+# caller that does not get here needs no GC frame for the table.
+@noinline recorded_disjoint_answer(ptr::Ptr{Cvoid})::Bool = disjoint_check(ptr) === true
 
 @noinline function walked_derivative_applies(ptr::Ptr{Cvoid}, f::Annotation, args::Tuple{Vararg{Annotation}}, plan)
     answer = if plan === nothing

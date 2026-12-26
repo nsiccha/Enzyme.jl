@@ -570,6 +570,9 @@ function addOptimizationPasses!(mpm::LLVM.PassManager, machine::Bool)
         add!(fpm, InstCombinePass())
         add!(fpm, JLInstSimplifyPass())
 
+        # The loops have their final preheaders, and the vectorizer weighs what is left in them.
+        add!(fpm, DoubleLoopFactorsPass())
+
         # Vectorization, following Julia's `buildVectorPipeline`.
         add!(fpm, InjectTLIMappings())
         add!(fpm, LoopVectorizePass())
@@ -980,6 +983,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, PrivateStackArgumentsPass())
         register!(pb, FoldGuardedComparisonsPass())
         register!(pb, FullIndexLoopsPass())
+        register!(pb, DoubleLoopFactorsPass())
         register!(pb, DemoteDistantValuesPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())

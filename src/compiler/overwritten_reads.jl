@@ -2507,14 +2507,24 @@ function object_and_plan!(
     return LLVM.select!(B, missing_object, unsafe_to_llvm(B, nothing), object), plan
 end
 
-# A call from the derivative to `fn`, which walks objects and says whether it found shared memory.
-function call_object_walk!(
-        B::LLVM.IRBuilder, gutils::GradientUtils, @nospecialize(fn), @nospecialize(TT::Type), args::Vector{LLVM.Value},
-    )::LLVM.Value
-    callee = nested_codegen!(get_mode(gutils), B.insert_block.parent.parent, fn, TT)
-    push!(callee.function_attributes, StringAttribute("enzyme_inactive"))
-    call = call_with_addresses!(B, callee, args)
-    return LLVM.icmp!(B, LLVM.API.LLVMIntNE, call, LLVM.null(call.value_type))
+# A call from the derivative to `name`, an entry point that walks objects and says whether it found shared memory.
+function call_object_walk!(B::LLVM.IRBuilder, name::String, args::Vector{LLVM.Value})::LLVM.Value
+    i64 = LLVM.Int64Type()
+    T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+    given = LLVM.Value[]
+    for arg in args
+        ty = arg.value_type
+        if isa(ty, LLVM.PointerType)
+            arg = LLVM.pointercast!(B, arg, LLVM.addrspace(ty) == Tracked ? T_prjlvalue : LLVM.PointerType(i64))
+        end
+        push!(given, arg)
+    end
+    callee, callee_ty = get_function!(
+        B.insert_block.parent.parent, name, LLVM.FunctionType(i64, LLVMType[arg.value_type for arg in given]),
+        LLVM.Attribute[StringAttribute("enzyme_inactive"), StringAttribute("enzyme_no_escaping_allocation")],
+    )
+    call = call!(B, callee_ty, callee, given)
+    return LLVM.icmp!(B, LLVM.API.LLVMIntNE, call, LLVM.ConstantInt(i64, 0))
 end
 
 # Whether an array behind the object of `array` shares memory with one that `pairs` has beside it, which the
@@ -2533,17 +2543,16 @@ function overwritten_behind!(
     end
     known = word_table!(B, words)
     object, plan = object_and_plan!(B, gutils, fn, array, writes)
-    args = LLVM.Value[object, plan, LLVM.ConstantInt(LLVM.Int8Type(), Int(writes)), known, LLVM.ConstantInt(i64, length(pairs))]
-    return call_object_walk!(B, gutils, call_overwrites_behind, Tuple{Any, Ptr{Int}, Bool, Ptr{UInt}, Int}, args)
+    args = LLVM.Value[object, plan, LLVM.ConstantInt(i64, Int(writes)), known, LLVM.ConstantInt(i64, length(pairs))]
+    return call_object_walk!(B, OVERWRITES_BEHIND, args)
 end
 
 # The same if both arrays are behind an object (`overwrites_between`).
 function overwritten_between!(
         B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, reader::ArgumentArray, writer::ArgumentArray,
     )::LLVM.Value
-    answer = entry_alloca!(B, LLVM.Int64Type())
-    args = LLVM.Value[object_and_plan!(B, gutils, fn, reader, false)..., object_and_plan!(B, gutils, fn, writer, true)..., answer]
-    return call_object_walk!(B, gutils, call_overwrites_between, Tuple{Any, Ptr{Int}, Any, Ptr{Int}, Ptr{UInt}}, args)
+    args = LLVM.Value[object_and_plan!(B, gutils, fn, reader, false)..., object_and_plan!(B, gutils, fn, writer, true)...]
+    return call_object_walk!(B, OVERWRITES_BETWEEN, args)
 end
 
 # The number of the array in `readers` that shares memory with one that `pairs` has beside it, or 0.

@@ -538,10 +538,14 @@ include("compiler/utils.jl")
 # Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
 include("compiler/tape_pool.jl")
 include("compiler/tape_workspace.jl")
+include("compiler/tape_frame_chunk.jl")
 include("compiler/unread_tapes.jl")
 include("compiler/zero_fills.jl")
 include("compiler/tracked_tape_pool.jl")
 include("compiler/unread_call_records.jl")
+# The JIT's `__init__` takes these too. `compiler/arrays_behind_objects.jl` defines them.
+function enter_overwrites_behind end
+function enter_overwrites_between end
 include("compiler/orcv2.jl")
 
 include("gradientutils.jl")
@@ -666,6 +670,7 @@ include("compiler/known_math_inline.jl")
 include("compiler/private_stack_arguments.jl")
 include("compiler/invariant_branch_unswitching.jl")
 include("compiler/simd_loops.jl")
+include("compiler/doubled_products.jl")
 include("compiler/object_comparisons.jl")
 include("compiler/loop_write_barriers.jl")
 
@@ -2423,7 +2428,17 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                     # Ptr{RT} can reuse an equivalent cached type whose parameter
                     # represents a union of tuples as a tuple of unions. The sret
                     # buffer follows the original return convention, so retain RT.
-                    rest = copy(typetree_in_world(world, RT, ctx, dl, seen))
+                    # A zero-size member such as Base._InitialValue contributes only
+                    # a tag. If just one isbits payload remains, even integer copies
+                    # of the buffer have that member's layout.
+                    buffer_type = RT
+                    if RT isa Union
+                        payload = union_load_payload_type(RT)
+                        if isbitstype(payload)
+                            buffer_type = payload
+                        end
+                    end
+                    rest = copy(typetree_in_world(world, buffer_type, ctx, dl, seen))
                     sret_size = @dispose layout = LLVM.DataLayout(dl) begin
                         LLVM.storage_size(layout, sret_ty(f, 1))
                     end
@@ -3936,6 +3951,7 @@ include("compiler/arrays_behind_objects.jl")
 include("compiler/derived_values.jl")
 include("compiler/overwritten_reads.jl")
 include("compiler/slot_field_types.jl")
+include("compiler/argument_copies.jl")
 include("compiler/forward_slot_fields.jl")
 include("compiler/memory_lengths.jl")
 include("compiler/undefined_shadow_stores.jl")
@@ -3999,6 +4015,7 @@ function enzyme!(
     if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
         split_record_merges!(mod)
         split_record_loads!(mod)
+        read_argument_copies!(mod)
         forward_slot_fields!(mod)
     end
     if DumpPreEnzyme[]
@@ -9726,6 +9743,8 @@ function thunk_module(job, postopt::Bool)::Tuple{LLVM.Module, Vector{Any}, Strin
             # The caches it takes come from the workspace its task borrows for this call
             # (repair `tape_workspaces`).
             mark_tape_scope!(adjointf, augmented_primalf)
+            # Its small caches start in its own frame (repair `tape_frame_chunk`).
+            use_tape_frame_chunks!(mod)
             # It also inlines the Julia bodies of known math functions, which the bitcode
             # kept above keeps as calls for an outer derivative (repair `known_math_inlined`).
             inline_known_math!(mod)

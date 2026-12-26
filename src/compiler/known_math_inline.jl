@@ -146,11 +146,64 @@ function (pass::BudgetMathLoops)(::LLVM.Function, am)
     return true
 end
 
+# Merge the calls of `f`, a math body that accesses no memory, that take the same arguments, where
+# one runs before the other, and return whether there were any. The reverse part calls a function
+# again for a value the forward part has, as `exp` for the derivative of `exp`. The optimizer
+# merges such calls only while they are calls: of two inlined bodies, the branches remain twice.
+function merge_known_math_calls!(f::LLVM.Function)::Bool
+    # Per function, the calls by their arguments.
+    callers = Dict{LLVM.Function, Dict{Vector{LLVM.Value}, Vector{LLVM.CallInst}}}()
+    for call in f.users
+        call isa LLVM.CallInst && call.called_operand == f || continue
+        groups = get!(Dict{Vector{LLVM.Value}, Vector{LLVM.CallInst}}, callers, call.parent.parent)
+        push!(get!(Vector{LLVM.CallInst}, groups, collect(LLVM.Value, call.arguments)), call)
+    end
+    merged = false
+    for (caller, groups) in callers
+        length(groups) < sum(length, values(groups)) || continue
+        # Merging calls leaves the control flow, and so the tree, as it is.
+        @dispose tree = LLVM.DomTree(caller) begin
+            for calls in values(groups)
+                merged |= merge_equal_calls!(tree, calls)
+            end
+        end
+    end
+    return merged
+end
+
+# Of `calls`, which all return the same value, keep those that no other one precedes.
+function merge_equal_calls!(tree::LLVM.DomTree, calls::Vector{LLVM.CallInst})::Bool
+    before = length(calls)
+    i = 1
+    while i <= length(calls)
+        kept = earlier_call(tree, calls, calls[i])
+        if kept === nothing
+            i += 1
+            continue
+        end
+        # What the remaining call may assume, both could.
+        kept.fast_math = map(&, NamedTuple(kept.fast_math), NamedTuple(calls[i].fast_math))
+        LLVM.replace_uses!(calls[i], kept)
+        LLVM.erase!(calls[i])
+        deleteat!(calls, i)
+    end
+    return length(calls) < before
+end
+
+# One of `calls` that runs before `call` whenever `call` runs, or `nothing`.
+function earlier_call(tree::LLVM.DomTree, calls::Vector{LLVM.CallInst}, call::LLVM.CallInst)::Union{Nothing, LLVM.CallInst}
+    for other in calls
+        other != call && instruction_dominates(tree, other, call) && return other
+    end
+    return nothing
+end
+
 """
     inline_known_math!(mod::LLVM.Module)
 
 Remove the entry safepoint from each Julia math body in `mod` (see [`is_known_math_body`](@ref))
-and mark it `alwaysinline` for `post_optimize!`. Respect explicit call-site attributes.
+and mark it `alwaysinline` for `post_optimize!`. Respect explicit call-site attributes. Merge
+equal calls first (see [`merge_known_math_calls!`](@ref)).
 If the estimated growth from the remaining direct calls exceeds `KNOWN_MATH_INLINE_BUDGET`,
 spend that budget on whole loop depths that fit, deepest first. Leave calls outside loops
 and at depths that do not fit as calls.
@@ -159,12 +212,23 @@ Call it only on code that runs, after keeping any copy an outer derivative impor
 function inline_known_math!(mod::LLVM.Module)
     InlineKnownMath[] || return nothing
     sites = Dict{LLVM.Function, Vector{Tuple{LLVM.CallBase, Int}}}()
+    bodies = LLVM.Function[]
     for f in mod.functions
         is_known_math_body(f) || continue
         remove_entry_safepoint!(f)
         delete!(f.function_attributes, :noinline)
         push!(f.function_attributes, EnumAttribute(:alwaysinline))
-
+        push!(bodies, f)
+    end
+    # Merging two calls can make the arguments of others equal.
+    merged = true
+    while merged
+        merged = false
+        for f in bodies
+            is_readnone(f) && (merged |= merge_known_math_calls!(f))
+        end
+    end
+    for f in bodies
         # A copy replaces the call and loses its return. Count the body just once.
         cost = instruction_count(f) - 2
         cost > 0 || continue

@@ -7,6 +7,36 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient of a loop that adds up squares, such as `s += abs2(y[i] - a - b * x[i])`, does
+  one addition less per element. The derivative of a square adds the same product twice; Enzyme
+  now doubles the factor that is the same for the whole loop once before it. On Julia 1.10 the
+  gradient of that loop over 1,000 rows runs 5% fewer instructions. The gradient is the same bit
+  for bit, unless that factor is within a factor of two of the largest number of its type or a
+  product is subnormal. Check for `doubled_loop_products` with `Enzyme.has_dogfood_repair`.
+- Reverse on Julia 1.10 now differentiates filtered nested sums such as
+  `sum(x * y^2 for x in q for y in q if x > y)`. The inner sum can return a number or an
+  empty marker. Enzyme used to mistake the number's bits for a pointer and abort Julia
+  during compilation. Check for `single_union_payload` with `Enzyme.has_dogfood_repair`.
+- A Reverse gradient of a small function takes less time per call. The check that a `Const` array
+  shares no memory with the other arguments compares a few arrays directly instead of first
+  looking up an earlier answer (`plain_check_first`), the caches of a short loop are in the
+  derivative's own frame instead of memory taken for each call (`tape_frame_chunk`, Linux and
+  macOS), and `exp` and similar functions are not computed again for their own derivative
+  (`merged_math_calls`). On Julia 1.10, a gradient through a loop of one round that keeps a running
+  sum runs 370 instructions instead of 893. A function with `ifelse` in its loop still takes longer
+  than with the registered Enzyme, as its derivative guards the branch not taken against `NaN`.
+  Check for these names with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse now differentiates a loop that calls `dot(previous, row)` for each
+  row of a matrix, where `previous` starts as a vector and becomes the previous row view.
+  Enzyme used to assign both layouts to one reference and raise `IllegalTypeAnalysisException`.
+  Check for `loop_carried_references` with `Enzyme.has_dogfood_repair`.
+- Where Enzyme looks for an overwritten array behind another object, as in a vector of arrays, the
+  derivative now calls that search directly. Before, `Enzyme.derivative_report` listed two calls of
+  `jl_apply_generic` for each search, so a tool that refuses run-time dispatch in a derivative
+  refused the gradient of a type-stable function. The search is still compiled only once, and results
+  are the same. On Julia 1.12 and later, the first derivative that runs after a new method is defined
+  allocates 112 bytes for each search. Check for `direct_object_search` with
+  `Enzyme.has_dogfood_repair`.
 - An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
   `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
   value and derivative of the `catch` block without an error. This happened to a callable that is not
@@ -614,6 +644,24 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   only what the primal code reads, so the rule was told that nothing overwrites the data
   and reread it after the write. The check now covers everything the rule can reach.
   Check for `rule_const_reads` with `Enzyme.has_dogfood_repair`.
+
+- Static Forward over Reverse through a product with the Q of an LQ or Hessenberg factorization
+  held `Const`, such as `Q * x`, no longer raises `EnzymeRuntimeActivityError` on Julia 1.10
+  with the message that constant data is used as temporary storage. Nothing was stored into Q.
+  The check followed `nothing`, which the derivative merges with a field of Q on one branch and
+  with other objects elsewhere, and took a store through one of those for a store into Q. It
+  now leaves out objects without bytes, such as `nothing`. Check for `empty_object_storage`
+  with `Enzyme.has_dogfood_repair`.
+
+- On Julia 1.10, a Reverse gradient no longer allocates on each call of a `@noinline` method
+  that collects its operands with `args::Vararg` and passes a `view` among them to another
+  function, even on a branch that is not taken, such as
+  `fits(c, args[1]) ? copyto!(c, args[1]) : copy(args[1])`. The method copies the view into
+  the tuple `args` on the stack. The reverse pass needs what that call was given, so the copy
+  and its shadow were made Julia objects: 128 bytes per call for two columns of a matrix. The
+  method now reads the view it was passed, as a method that takes it as an argument of its own
+  already did. Julia 1.12 and 1.13 did not allocate here. Check for `argument_copies` with
+  `Enzyme.has_dogfood_repair`.
 
 - On Julia 1.10, a Reverse gradient no longer allocates on each call of a `@noinline`
   method that collects its operands with `args::Vararg`, only to keep a number that is

@@ -654,8 +654,9 @@ end
 
 # Pass the frame to direct allocations as usual. To find the helpers that need a separate
 # entry, walk only paths on which the derivative has yet to borrow. Stop at the first
-# possible borrower on each path. This visits each block once, even when different calls
-# in different branches precede the same helper.
+# possible borrower on each path, but not at a small cache that may fit in the frame
+# (`may_reserve_in_frame`): the derivative borrows nothing for that. This visits each block
+# once, even when different calls in different branches precede the same helper.
 function scoped_tape_takers(mod::LLVM.Module, f::LLVM.Function, taking::Set{LLVM.Function})
     takers = LLVM.CallInst[]
     helpers = LLVM.CallBase[]
@@ -668,10 +669,12 @@ function scoped_tape_takers(mod::LLVM.Module, f::LLVM.Function, taking::Set{LLVM
     # A block with a borrower ends the search. Record nothing if the first borrower
     # can enter by itself, otherwise record the call that needs the entry.
     stops = Dict{LLVM.BasicBlock, Union{Nothing, LLVM.CallBase}}()
+    layout = LLVM.datalayout(mod)
     for bb in LLVM.blocks(f), inst in LLVM.instructions(bb)
         inst isa LLVM.CallBase || continue
         if inst isa LLVM.CallInst && alloc !== nothing && takes_scoped_tape(inst, alloc, reserve)
             push!(takers, inst)
+            LLVM.called_operand(inst) != alloc && may_reserve_in_frame(inst, layout) && continue
             get!(stops, bb, nothing)
         elseif !haskey(stops, bb) && may_take_tape(inst, taking)
             stops[bb] = inst
