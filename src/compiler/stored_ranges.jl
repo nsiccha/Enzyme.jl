@@ -777,8 +777,9 @@ function place_notes!(
         dead = guaranteed_unreachable(fn)
         # Outer loops come first.
         for loop in loops
-            inside = Int[i for (i, site) in enumerate(sites) if site.inst.parent in loop.blocks]
-            (isempty(inside) || !all(view(left, inside)) || any(in(loop.blocks), calls)) && continue
+            # An outer loop has placed the notes of all sites in it or of none.
+            inside = Int[i for (i, site) in enumerate(sites) if left[i] && site.inst.parent in loop.blocks]
+            (isempty(inside) || any(in(loop.blocks), calls)) && continue
             before = loop_preheader(loop.header, loop.blocks)
             before === nothing && continue
             nested = CountedLoop[inner for inner in loops if inner.header in loop.blocks]
