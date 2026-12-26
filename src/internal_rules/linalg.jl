@@ -1289,6 +1289,15 @@ function EnzymeRules.augmented_primal(
         β::Annotation{<:Number}
     ) where {RT}
 
+    # mul! returns C itself. When the result carries a derivative it must share
+    # C's shadow. A separate zero shadow would discard it in the reverse pass.
+    if C isa Const && EnzymeRules.needs_shadow(config)
+        msg = Compiler.CONSTANT_STORAGE_HEADLINE * "\n\n" *
+            "The result of `mul!(C, A, B, α, β)` needs a derivative, but the destination `C` is `Const`. " *
+            "Pass the argument holding `C` as `Duplicated(x, make_zero(x))` or allocate `C` inside the differentiated call."
+        throw(Compiler.EnzymeRuntimeActivityError(msg, nothing, nothing))
+    end
+
     cache_C = !(isa(β, Const)) ? copy(C.val) : nothing
     # Always need to do forward pass otherwise primal may not be correct
     func.val(C.val, A.val, B.val, α.val, β.val)

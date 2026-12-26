@@ -25,6 +25,7 @@ crr_factorized(t, x) = (t.W .= [2 + x[1] 0.0; 0.0 3 + x[2]]; logdet(cholesky(Sym
 
 # The function with a rule stores them.
 crr_product_stored(t, x) = (mul!(t.b, t.S, x); t.b[1] * t.b[2])
+crr_product_returned(t, x) = (y = mul!(t.b, t.S, x); y[1] * y[2])
 crr_dense_stored(t, x) = (mul!(t.b, t.A, x); t.b[1] * t.b[2])
 crr_solve_stored(t, x) = (ldiv!(t.b, t.F, x); t.b[1] * t.b[2])
 crr_product_solved(t, x) = (mul!(t.b, t.S, x); y = t.A \ t.b; y[1] * y[2])
@@ -39,6 +40,7 @@ crr_deeper(t, x) = crr_helpers((; w = t, k = 1).w, x)
 crr_only_filled(t, x) = (t.b .= 2 .* x; y = t.A \ t.o; x[1] * x[2] + y[1])
 crr_only_result(t, x) = (y = t.A \ x; t.b .= y; y[1] * y[2])
 crr_only_stored(t, x) = (mul!(t.b, t.S, x); x[1] * x[2])
+crr_constant_product(t, x) = (t.o[1] = 1.0; y = mul!(t.b, t.S, t.o); y[1] * x[1])
 crr_overwritten(t, x) = (t.b .= 2 .* x; mul!(t.b, t.S, t.o); x[1] * x[2])
 crr_overwritten_dense(t, x) = (t.b .= 2 .* x; mul!(t.b, t.A, t.o); x[1] * x[2])
 function crr_overwritten_rounds(t, x)
@@ -230,7 +232,7 @@ end
     @testset "$f raises" for f in (
             crr_solve, crr_solve_inplace, crr_solve_into, crr_solve_cholesky, crr_sparse_product, crr_dense_product,
             crr_dot, crr_matrix_filled, crr_factorized,
-            crr_product_stored, crr_dense_stored, crr_solve_stored, crr_product_solved, crr_helpers, crr_deeper,
+            crr_product_stored, crr_product_returned, crr_dense_stored, crr_solve_stored, crr_product_solved, crr_helpers, crr_deeper,
             crr_read, crr_read_tuple, crr_read_nested, crr_stored, crr_stored_view, crr_stored_returned,
             crr_read_before_replace,
             crr_stored_vec, crr_stored_third,
@@ -247,7 +249,7 @@ end
     # does with them is not compared with the store after it there, and that raises.
     later_filled = VERSION < v"1.12-" ? () : (crr_read_then_filled,)
     @testset "$f keeps differentiating" for f in (
-            crr_only_filled, crr_only_result, crr_only_stored, crr_overwritten, crr_overwritten_dense, crr_overwritten_rounds,
+            crr_only_filled, crr_only_result, crr_only_stored, crr_constant_product, crr_overwritten, crr_overwritten_dense, crr_overwritten_rounds,
             crr_read_other, crr_copied_other, crr_view_unread, crr_stored_constant, crr_quad_twice, crr_quad_rounds, crr_quad_helper,
             crr_replace_constant,
             crr_sum_twice, crr_dot_twice, later_filled...,
@@ -257,6 +259,17 @@ end
         @test crr_directional(f, x) ≈ sum(expected) rtol = 1.0e-6
         @test all(≈(expected; rtol = 1.0e-6), crr_batched(f, x))
         @test crr_batched_directional(f, x) ≈ expected rtol = 1.0e-6
+    end
+    @testset "The returned sparse product shares the destination's shadow" begin
+        t = (; b = zeros(2), S = sparse(crr_matrix()))
+        expected = crr_difference(crr_product_returned, x)
+        dx = zero(x)
+        autodiff(Reverse, crr_product_returned, Active, Duplicated(t, Enzyme.make_zero(t)), Duplicated(copy(x), dx))
+        @test dx ≈ expected rtol = 1.0e-6
+        batch = (zero(x), zero(x))
+        dt = (Enzyme.make_zero(t), Enzyme.make_zero(t))
+        autodiff(Reverse, crr_product_returned, Active, BatchDuplicated(t, dt), BatchDuplicated(copy(x), batch))
+        @test all(≈(expected; rtol = 1.0e-6), batch)
     end
     # Enzyme cannot always tell that these lose nothing. On Julia 1.10 it does not see that the second solve
     # fills the array again before it reads it, and on 1.12 it does not look at what the helper stores through
