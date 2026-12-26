@@ -2308,7 +2308,7 @@ end
 # for one first, which finds more late reads.
 function late_pairs(
         fn::LLVM.Function, readers::Vector{ArgumentArray}, writers::Vector{ArgumentArray}, activity::ActivitySource,
-        facts::Dict{LLVM.Function, OffsetFacts},
+        facts::Dict{LLVM.Function, OffsetFacts} = Dict{LLVM.Function, OffsetFacts}(),
     )::Vector{LatePair}
     pairs = LatePair[]
     (isempty(readers) || isempty(writers)) && return pairs

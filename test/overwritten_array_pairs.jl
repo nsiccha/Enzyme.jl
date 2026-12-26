@@ -39,6 +39,9 @@ const OAP = Enzyme.Compiler
             facts = cache.walk.facts[fn]
             @test OAP.one_array_blocks!(fn, facts, true, r, b) === facts.branches[true].run
             @test length(OAP.one_array_blocks!(fn, facts, true, r, a)) == 2
+            # A caller checking one batch need not supply its own cache.
+            pairs = OAP.late_pairs(fn, [r], [a, b], nothing)
+            @test pairs == [(r, w, OAP.late_reads(cache, fn, r, w, nothing)) for w in (a, b)]
         end
     end
 end
