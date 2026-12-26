@@ -231,7 +231,6 @@ is_written(node::ConstReadNode)::Bool = node.all || node.written
 is_written(::Nothing)::Bool = false
 
 # What a derivative asks `overwrites_behind` or `overwrites_between`: the arguments of these that are not objects.
-# The answer replaces the first word of `known`.
 struct WalkQuestion
     plan::Ptr{Int}
     # Where `plan` is for what the function reads, this is for what it writes.

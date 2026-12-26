@@ -226,59 +226,38 @@ function has_sizes(array::Array, sizes::Ptr{UInt}, at::Int, dims::Int)::Bool
     return true
 end
 
-# What the derivative calls. The walk is compiled once, not into every derivative, so these calls go through
-# run-time dispatch. Such a call allocates for each number that it gets, so the numbers go into the task's own
-# `DisjointWalks`. These functions take it as an object of any type: Julia 1.12 generates invalid LLVM code for a
-# check of the type that such a call returns.
-function call_overwrites_behind(object, plan::Ptr{Int}, writes::Bool, known::Ptr{UInt}, count::Int)::Bool
-    walks = Base.inferencebarrier(walks_to_ask)()
-    GC.@preserve walks begin
-        ask!(walks, WalkQuestion(plan, plan, writes, known, count))
-        Base.inferencebarrier(answer_overwrites_behind)(walks, object)
-    end
-    return unsafe_load(known) != 0
-end
-function answer_overwrites_behind(walks::DisjointWalks, object)::Nothing
-    answer!(walks, overwrites_behind(walks, object))
-    return nothing
+## The entry points of the walk
+
+# A derivative calls the two walks by these names, which are defined in Enzyme's JIT when Enzyme loads
+# (`JIT.__init__`). So a walk is compiled once, not into every derivative, and a derivative that is type stable
+# looks up no method when it runs. Its code holds no address: a derivative in a package image finds the walk in a
+# later session. The numbers go into the task's own `DisjointWalks`, as the walk looks up the method for the type of
+# each object, and such a call allocates for each number that it gets.
+const OVERWRITES_BEHIND = "enzyme_overwrites_behind"
+const OVERWRITES_BETWEEN = "enzyme_overwrites_between"
+
+function enter_overwrites_behind(
+        @nospecialize(object), plan::Ptr{Int}, writes::Int, known::Ptr{UInt}, count::Int,
+    )::Int
+    walks = ask!(WalkQuestion(plan, plan, writes != 0, known, count))
+    lost = overwrites_behind(walks, object)
+    walks.busy = false
+    return Int(lost)
 end
 
-function call_overwrites_between(
-        reader, reader_plan::Ptr{Int}, writer, writer_plan::Ptr{Int}, answer::Ptr{UInt},
-    )::Bool
-    walks = Base.inferencebarrier(walks_to_ask)()
-    GC.@preserve walks begin
-        ask!(walks, WalkQuestion(reader_plan, writer_plan, true, answer, 0))
-        Base.inferencebarrier(answer_overwrites_between)(walks, reader, writer)
-    end
-    return unsafe_load(answer) != 0
-end
-function answer_overwrites_between(walks::DisjointWalks, @nospecialize(reader), @nospecialize(writer))::Nothing
-    answer!(walks, overwrites_between(walks, reader, writer))
-    return nothing
+function enter_overwrites_between(
+        @nospecialize(reader), reader_plan::Ptr{Int}, @nospecialize(writer), writer_plan::Ptr{Int},
+    )::Int
+    walks = ask!(WalkQuestion(reader_plan, writer_plan, true, Ptr{UInt}(C_NULL), 0))
+    lost = overwrites_between(walks, reader, writer)
+    walks.busy = false
+    return Int(lost)
 end
 
-# The task's walks, for one question. Nothing else takes them until `answer!`.
-function walks_to_ask()::DisjointWalks
+# The task's walks, for one question. Nothing else takes them while `busy` is set.
+function ask!(question::WalkQuestion)::DisjointWalks
     walks = disjoint_walks()
     walks.busy = true
+    walks.question = question
     return walks
 end
-
-const QUESTION_OFFSET = fieldoffset(DisjointWalks, Base.fieldindex(DisjointWalks, :question))
-
-@inline function ask!(walks, question::WalkQuestion)::Nothing
-    address = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), walks)
-    unsafe_store!(Ptr{WalkQuestion}(address + QUESTION_OFFSET), question)
-    return nothing
-end
-
-function answer!(walks::DisjointWalks, answer::Bool)::Nothing
-    unsafe_store!(walks.question.known, UInt(answer))
-    walks.busy = false
-    return nothing
-end
-
-# A derivative of the derivative that makes these calls.
-EnzymeRules.inactive(::typeof(call_overwrites_behind), args...) = true
-EnzymeRules.inactive(::typeof(call_overwrites_between), args...) = true
