@@ -474,10 +474,10 @@ function single_argument_root(f::LLVM.Function, idx::Int)
     attrs = f.parameter_attributes[idx]
     haskey(attrs, "enzymejl_rooted_typ") || return nothing
     haskey(f.function_attributes, :null_pointer_is_valid) && return nothing
-    haskey(attrs, "enzyme_pointee_size") && attrs["enzyme_pointee_size"].value == string(sizeof(Int)) || return nothing
+    haskey(attrs, "enzyme_pointee_size") && (attrs["enzyme_pointee_size"]::LLVM.StringAttribute).value == string(sizeof(Int)) || return nothing
     haskey(attrs, :readonly) && any(is_nocapture_attr, attrs) || return nothing
-    haskey(attrs, :align) && attrs[:align].value > sizeof(Int) && return nothing
-    haskey(attrs, :dereferenceable) && attrs[:dereferenceable].value > sizeof(Int) && return nothing
+    haskey(attrs, :align) && (attrs[:align]::LLVM.EnumAttribute).value > sizeof(Int) && return nothing
+    haskey(attrs, :dereferenceable) && (attrs[:dereferenceable]::LLVM.EnumAttribute).value > sizeof(Int) && return nothing
     (haskey(attrs, :noalias) || haskey(attrs, "enzyme_inactive")) && return nothing
 
     tracked = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Tracked)
@@ -1711,7 +1711,7 @@ function memcpy_sret_split!(mod::LLVM.Module; all_tracked::Bool = false)
         sty = nothing
         for attr in collect(f.parameter_attributes[1])
             if attr.kind == sretkind
-                sty = attr.value
+                sty = (attr::LLVM.TypeAttribute).value
                 break
             end
         end
@@ -2341,7 +2341,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 v2, o2 = @dispose b2 = IRBuilder() begin
                     position!(b2, LLVM.before(bb.terminator))
                     v2, o2, hl2 = nodecayed_getparent(st, b2, vt, offset, hasload)
-                    if v2.value_type != sPT
+                    if v2.value_type::LLVM.LLVMType != sPT
                         if haskey(bbcache, bb)
                             v2 = bbcache[bb]
                         else
@@ -2372,9 +2372,9 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             nodecayed_getparent(st, b, v.operands[2], offset, hasload)
         rhs_v, rhs_offset, rhs_skipload =
             nodecayed_getparent(st, b, v.operands[3], offset, hasload)
-        if lhs_v.value_type != rhs_v.value_type ||
-                lhs_offset.value_type != rhs_offset.value_type ||
-                lhs_skipload != rhs_skipload
+        if lhs_v.value_type::LLVM.LLVMType != rhs_v.value_type::LLVM.LLVMType ||
+                lhs_offset.value_type::LLVM.LLVMType != rhs_offset.value_type::LLVM.LLVMType ||
+                lhs_skipload::Bool != rhs_skipload::Bool
             msg = sprint() do io
                 println(
                     io,
@@ -2395,9 +2395,9 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             mi, _ = Compiler.enzyme_custom_extract_mi(st.f, false) #=error=#
             world = enzyme_world_if_active()
             if mi !== nothing && world !== nothing
-                throw(EnzymeInternalError{Core.MethodInstance, UInt}(msg, string(st.f), bt, mi, world))
+                throw(EnzymeInternalError{Core.MethodInstance, UInt}(msg, string(st.f)::String, bt, mi, world))
             else
-                throw(EnzymeInternalError{Nothing, Nothing}(msg, string(st.f), bt, mi, nothing))
+                throw(EnzymeInternalError{Nothing, Nothing}(msg, string(st.f)::String, bt, mi, nothing))
             end
         end
         return select!(b, v.operands[1], lhs_v, rhs_v),
@@ -2417,9 +2417,9 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
     mi, _ = Compiler.enzyme_custom_extract_mi(st.f, false) #=error=#
     world = enzyme_world_if_active()
     if mi !== nothing && world !== nothing
-        throw(EnzymeInternalError{Core.MethodInstance, UInt}(msg, string(st.f), bt, mi, world))
+        throw(EnzymeInternalError{Core.MethodInstance, UInt}(msg, string(st.f)::String, bt, mi, world))
     else
-        throw(EnzymeInternalError{Nothing, Nothing}(msg, string(st.f), bt, mi, nothing))
+        throw(EnzymeInternalError{Nothing, Nothing}(msg, string(st.f)::String, bt, mi, nothing))
     end
 end
 
@@ -4136,10 +4136,10 @@ function remove_readonly_unused_calls!(fn::LLVM.Function, next::Set{String})
 
     for c in calls
         parentf = c.parent.parent
-        push!(next, parentf.name)
+        push!(next, parentf.name::String)
         erase!(c)
     end
-    push!(next, fn.name)
+    push!(next, fn.name::String)
     return true
 end
 
@@ -4225,7 +4225,7 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
             tc, tn = prop_global!(g)
             changed |= tc
             for f in tn
-                push!(next, f)
+                push!(next, f::String)
             end
         end
         tofinalize = Tuple{LLVM.Function, Bool, Vector{Int64}}[]
@@ -4456,7 +4456,7 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
                                 if isa(u, LLVM.CallInst)
                                     f2 = u.called_operand
                                     if isa(f2, LLVM.Function)
-                                        push!(next, f2.name)
+                                        push!(next, f2.name::String)
                                     end
                                 end
                                 changed = true
@@ -4533,7 +4533,7 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
                     end
                     if hasUse
                         changed = true
-                        push!(next, un.parent.parent.name)
+                        push!(next, un.parent.parent.name::String)
                         LLVM.replace_uses!(un, un.operands[argn])
                         # In `fn` itself, the argument may now have the uses the result had, which
                         # the check above has not seen. The next round decides about it.
@@ -4569,7 +4569,7 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
             todo = LLVM.CallInst[]
             for u in fn.uses
                 un = u.user
-                push!(next, un.parent.parent.name)
+                push!(next, un.parent.parent.name::String)
             end
             delete_writes_into_removed_args(fn, toremove, keepret)
             nm = fn.name
@@ -4982,7 +4982,7 @@ function removeDeadArgs!(
                 if length(collect(fn.parameters)) >= idx && any(
                         (
 
-                            (attr.kind == sretkind && any_jltypes(attr.value)) ||
+                            (attr.kind == sretkind && any_jltypes((attr::LLVM.TypeAttribute).value)) ||
                                 attr.kind == "enzymejl_returnRoots"
                         ) for attr in collect(fn.parameter_attributes[idx])
                     )
@@ -5374,7 +5374,7 @@ function remove_alwaysinline_roots!(mod::LLVM.Module)
 
             append!(newinst.function_attributes, inst.function_attributes)
             append!(newinst.return_attributes, inst.return_attributes)
-            for i in 1:(length(inst.arguments))
+            for i in 1:(length(inst.arguments)::Int)
                 append!(newinst.argument_attributes[i], inst.argument_attributes[i])
             end
             API.EnzymeCopyMetadata(newinst, inst)

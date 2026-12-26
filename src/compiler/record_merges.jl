@@ -2,7 +2,13 @@
 # accumulates on that edge in reverse. A PHI or select of the whole record
 # makes libEnzyme try to use one differentiation rule for both.
 record_has_float(ty::LLVM.LLVMType) = ty isa LLVM.FloatingPointType
-record_has_float(ty::LLVM.StructType) = any(record_has_float, ty.elements)
+# A loop, as in `is_among`.
+function record_has_float(ty::LLVM.StructType)::Bool
+    for element in ty.elements
+        record_has_float(element)::Bool && return true
+    end
+    return false
+end
 record_has_float(ty::Union{LLVM.ArrayType, LLVM.VectorType}) = record_has_float(ty.element_type)
 
 function record_merge_fields!(fields, path::Vector{Cuint}, @nospecialize(ty::LLVM.LLVMType))

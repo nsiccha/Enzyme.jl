@@ -60,7 +60,7 @@ function union_slot_members(fn::LLVM.Function)
     RT = nothing
     for attr in collect(fn.function_attributes)
         attr isa LLVM.StringAttribute && attr.kind == "enzymejl_rt" || continue
-        RT = Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, attr.value)))
+        RT = Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, (attr::LLVM.StringAttribute).value)))
     end
     RT isa Union || return nothing
     members = UnionSlotMembers(Any[], Union{Nothing, LLVM.LLVMType}[], true, false)

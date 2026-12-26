@@ -630,10 +630,11 @@ end
 # VectorizationBase add to Base: each matches a call that Enzyme's compiler once made, or
 # GPUCompiler's makes, with an argument it could not infer. Loading such a package then
 # discarded the compiler's native code, in either load order, and the first derivative compiled
-# it again. StaticArrays' `cconvert` and `convert` are not among them: their extension runs the
-# compiler workload instead. GPUCompiler's own methods may be discarded: Enzyme calls those
-# dynamically (`emit_unresolved_llvm`, `instruction_backtrace`), so that its methods, which are
-# what counts here, stay.
+# it again. StaticArrays' extension of Enzyme runs the compiler workload once more, but a package
+# loaded later can discard that copy, so Enzyme's own must not depend on StaticArrays' methods.
+# GPUCompiler's own methods may be discarded: Enzyme calls those dynamically
+# (`emit_unresolved_llvm`, `instruction_backtrace`), so that its methods, which are what counts
+# here, stay.
 const GENERIC_METHODS = """
 module EnzymeGenericMethods
 # As DataStructures: a sorted set, a dictionary that merges with anything, and tokens compared as tuples.
@@ -650,7 +651,9 @@ struct ValueLike{T} end
 const Plain = Union{AbstractString, AbstractChar, Number}
 Base.isequal(::ValueLike, ::Plain) = false
 Base.isequal(::Plain, ::ValueLike) = false
+Base.convert(::Type{T}, ::ValueLike) where {T <: Plain} = one(T)
 struct ArrayLike{T, N} <: AbstractArray{T, N} end
+Base.insert!(a::ArrayLike{<:Any, 1}, ::Integer, ::Any) = a
 Base.similar(::Vector, ::Type{ValueLike{T}}, dims::NTuple{N, Int} = (0,)) where {T, N} = ArrayLike{ValueLike{T}, N}()
 Base.similar(::Type{T}, dims::Dims{N}) where {N, U, T <: Array{ValueLike{U}}} = ArrayLike{eltype(T), N}()
 # As CommonWorldInvalidations: numbers whose comparisons do not return a `Bool`.
@@ -665,8 +668,27 @@ Base.convert(::Type{T}, ::NumberLike) where {T <: Real} = one(T)
 abstract type VectorLike{W, T <: Real} <: Real end
 Base.lcm(a::VectorLike, ::Real) = a
 Base.lcm(::Real, b::VectorLike) = b
+const Machine = Union{Bool, Int64, UInt64, Float64}
+for op in (:(==), :(!=), :(<), :(<=), :(>), :(>=))
+    @eval Base.\$op(a::VectorLike, ::Machine) = a
+    @eval Base.\$op(::Machine, b::VectorLike) = b
+end
 struct IndexLike end
 Base.:(+)(a, ::IndexLike) = a
+Base.in(i::IndexLike, ::AbstractUnitRange) = i
+# As Static, which VectorizationBase loads: an integer known by its type, and the ranges of it.
+struct StaticLike <: Integer end
+Base.:(:)(::Integer, b::StaticLike) = b
+Base.:(:)(a::StaticLike, ::Integer) = a
+# As StaticArrays: arrays that a C function can be given, and that convert to an `Array`.
+struct FieldsLike{T, N} <: AbstractArray{T, N} end
+Base.cconvert(::Type{<:Ptr}, a::FieldsLike) = a
+Base.convert(::Type{Array{T, N}}, ::FieldsLike{T, N}) where {T, N} = Array{T, N}(undef, ntuple(Returns(0), Val(N)))
+Base.any(f::Function, ::FieldsLike; dims = :) = false
+Base.all(f::Function, ::FieldsLike; dims = :) = true
+# As a package with functions of its own that it compares by value.
+struct FunctionLike <: Function end
+Base.hash(::FunctionLike, h::UInt) = h
 end
 """
 
@@ -677,7 +699,7 @@ const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
     end
     ours(mi) = mi.def isa Method && Base.moduleroot(mi.def.module) === Enzyme
     refused = Set(invalidations[i - 1] for i in 2:length(invalidations) if invalidations[i] == "verify_methods" && ours(invalidations[i - 1]))
-    print(length(refused))
+    print(length(refused), " ", precompiled_specializations(Enzyme.LLVM.property_error))
     """
 
 @testset "packages with generic methods leave Enzyme's compiler precompiled" begin
@@ -691,15 +713,16 @@ const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
             """
             ok, fields = run_child(load_path, load * COMPILER_AFTER_LOADING)
             @test ok
-            @test length(fields) == 6
-            if VERSION < v"1.11"
-                @test all(n -> parse(Int, n) > 0, fields[1:5])
-                @test parse(Int, fields[6]) == 0
-            else
-                # Not yet on Julia 1.12 and 1.13: there the same methods reach the compiler through
-                # other calls, and in either load order some of the five lose their code.
-                @test_broken all(n -> parse(Int, n) > 0, fields[1:5])
-            end
+            @test length(fields) == 7
+            # On Julia 1.12, LLVM.jl up to 10.14 writes its error for an unknown property with calls
+            # that these methods match. Most functions of the compiler read a property of an LLVM
+            # value, so Julia discards them with that code, whatever Enzyme does.
+            llvm_kept = parse(Int, fields[7]) > 0
+            llvm_kept || @test v"1.12" <= VERSION < v"1.13-"
+            @test all(n -> parse(Int, n) > 0, fields[1:5]) broken = !llvm_kept
+            # On later versions Julia's own inference is discarded, and the methods with which
+            # Enzyme's interpreter extends it.
+            VERSION < v"1.11" && @test parse(Int, fields[6]) == 0
         end
     end
 end
@@ -1348,10 +1371,13 @@ end
 # the `cconvert` method does on 1.10, as StaticArrays' does.
 const RETAINED_INVALIDATOR = """
 module EnzymeRetainedInvalidator
+using Enzyme
 struct Unrelated{T} <: Real end
 Base.convert(::Type{S}, ::Unrelated) where {S <: Number} = zero(S)
 Base.convert(::Type{Unrelated{T}}, x::Unrelated{T}) where {T} = x
 Base.cconvert(::Type{Ptr{T}}, ::Unrelated) where {T} = C_NULL
+# `enzyme!` calls this function of the compiler for any LLVM type, so this method discards it.
+Enzyme.Compiler.tape_type(::Enzyme.LLVM.LabelType) = Nothing
 end
 """
 
@@ -1367,26 +1393,16 @@ end
         load = "using EnzymeRetainedInvalidator"
 
         @testset "the package does invalidate the compiler" begin
-            # `enzyme!` differentiates every function, and the package invalidates it on Julia
-            # 1.12 and 1.13 with GPUCompiler 2.29 and 2.30. `compile_and_publish`, which calls
-            # GPUCompiler, does not count: since GPUCompiler 2.30 runs its compiler through
-            # `invoke_in_world`, its callers no longer depend on what it calls, so on 1.10 and 1.13
-            # the package leaves them valid.
-            #
-            # On Julia 1.10 the `cconvert` method reached `enzyme!` until the compiler's calls
-            # named their types (repair `compiler_code_kept`). It no longer does, so there the
-            # sessions below show that the package changes nothing.
+            # `enzyme!` differentiates every function. The package's methods for `convert` and
+            # `cconvert` used to discard it, until the compiler's calls named their types (repair
+            # `compiler_code_kept`). Its method for `tape_type` does so on every version.
             check = PRECOMPILED_SPECIALIZATIONS * "print(precompiled_specializations(Enzyme.Compiler.enzyme!))"
             ok, fields = run_child(load_path, "using Enzyme\n" * check)
             @test ok
             @test parse(Int, only(fields)) > 0
             ok, fields = run_child(load_path, "using Enzyme\n$load\n" * check)
             @test ok
-            if VERSION < v"1.11"
-                @test parse(Int, only(fields)) > 0
-            else
-                @test parse(Int, only(fields)) == 0
-            end
+            @test parse(Int, only(fields)) == 0
         end
 
         @testset "loaded before the image" begin

@@ -44,7 +44,7 @@ function hold_write_barriers!(f::LLVM.Function, am)::Bool
     any(Base.Fix1(haskey, declared), OBJECT_WRITE_BARRIERS) || return false
     changed = false
     barriers = LLVM.CallBase[]
-    for loop in am[LLVM.LoopInfo]
+    for loop in loop_info(am)
         empty!(barriers)
         collects = false
         for bb in loop.blocks, inst in bb.instructions

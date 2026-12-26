@@ -567,19 +567,24 @@ function rule_argument_overwritten(
         constant_origin::Union{Nothing, Vector{UInt8}}, constant_arg::Bool, mod::LLVM.Module,
     )::Bool
     if arg.cc == GPUCompiler.MUT_REF
-        uncacheable[arg.codegen.i] != 0 && return true
-        split_roots && uncacheable[arg.codegen.i + 1] != 0 && return true
+        uncacheable[arg.codegen.i::Int] != 0 && return true
+        split_roots && uncacheable[arg.codegen.i::Int + 1] != 0 && return true
     end
     later_writes_may_reach(writes.all, arg.typ) || return false
     constant_origin === nothing && return true
     if !constant_arg
-        constant_origin[arg.codegen.i] != 0 || return true
-        split_roots && constant_origin[arg.codegen.i + 1] == 0 && return true
+        constant_origin[arg.codegen.i::Int] != 0 || return true
+        split_roots && constant_origin[arg.codegen.i::Int + 1] == 0 && return true
     end
     later_writes_may_reach(writes.nondifferentiable, arg.typ) && return true
     record_const_origin_reliance!(mod)
     return false
 end
+
+# The position of a rule's argument among the method's own, without the function and, for a call
+# with keywords, without `Core.kwcall` and the keywords.
+method_argument_index(arg_jl_i::Int, isKWCall::Bool)::Int =
+    isKWCall ? (arg_jl_i >= 3 ? arg_jl_i - 2 : arg_jl_i) : (arg_jl_i >= 2 ? arg_jl_i - 1 : arg_jl_i)
 
 function enzyme_custom_setup_args(
         @nospecialize(B::Union{Nothing, LLVM.IRBuilder}),
@@ -733,7 +738,7 @@ function enzyme_custom_setup_args(
                 if roots_activep != API.DFT_DUP_ARG
                     if B !== nothing
                         bt = instruction_backtrace(orig)
-                        arg_idx = isKWCall ? (arg.arg_jl_i >= 3 ? arg.arg_jl_i - 2 : arg.arg_jl_i) : (arg.arg_jl_i >= 2 ? arg.arg_jl_i - 1 : arg.arg_jl_i)
+                        arg_idx = method_argument_index(arg.arg_jl_i::Int, isKWCall)
                         msg_info = """
                         Custom rule for method argument $arg_idx of type $(arg.typ) has constant non-rooted types ($(tuple_non_rooted_types(arg.typ))) but active rooted types ($(tuple_rooted_types(arg.typ))).
                         """
@@ -754,7 +759,7 @@ function enzyme_custom_setup_args(
                     if !runtime_activity
                         if B !== nothing
                             bt = instruction_backtrace(orig)
-                            arg_idx = isKWCall ? (arg.arg_jl_i >= 3 ? arg.arg_jl_i - 2 : arg.arg_jl_i) : (arg.arg_jl_i >= 2 ? arg.arg_jl_i - 1 : arg.arg_jl_i)
+                            arg_idx = method_argument_index(arg.arg_jl_i::Int, isKWCall)
                             msg_info = """
                             Custom rule was passed an argument with mismatched activity between its rooted and non-rooted fields.
                             Argument $arg_idx of type $(arg.typ):
@@ -775,7 +780,7 @@ function enzyme_custom_setup_args(
                 else
                     if B !== nothing
                         bt = instruction_backtrace(orig)
-                        arg_idx = isKWCall ? (arg.arg_jl_i >= 3 ? arg.arg_jl_i - 2 : arg.arg_jl_i) : (arg.arg_jl_i >= 2 ? arg.arg_jl_i - 1 : arg.arg_jl_i)
+                        arg_idx = method_argument_index(arg.arg_jl_i::Int, isKWCall)
                         msg_info = """
                         Custom rule for method argument $arg_idx of type $(arg.typ) has mismatch between roots_activep ($roots_activep) and activep ($activep).
                           - Non-rooted types: $(tuple_non_rooted_types(arg.typ))
@@ -824,7 +829,7 @@ function enzyme_custom_setup_args(
         if arg.cc == GPUCompiler.BITS_REF
             @assert val.value_type == LLVM.PointerType(arty, Derived)
 
-            if uncacheable[arg.codegen.i] != 0
+            if uncacheable[arg.codegen.i::Int] != 0
                 # If is overwritten
                 if !reverse
                     if B !== nothing
@@ -836,7 +841,7 @@ function enzyme_custom_setup_args(
                         # However, as an optimization, if the roots aren't overwritten we don't need to actually
                         # recombine, we can get away with filling with any valid gc pointer
                         if roots_op != nothing
-                            if uncacheable[arg.codegen.i + 1] != 0
+                            if uncacheable[arg.codegen.i::Int + 1] != 0
                                 # Roots are overwritten, recombine with root
                                 val = recombine_value!(B, val, roots_val; must_cache = true)
                             else
@@ -856,7 +861,7 @@ function enzyme_custom_setup_args(
                         push!(byval_tapes, val)
 
                         if roots_val !== nothing
-                            if uncacheable[arg.codegen.i + 1] != 0
+                            if uncacheable[arg.codegen.i::Int + 1] != 0
                                 # The roots were overwritten, so the forward pass recombined
                                 # them into the cached value. Rebuild the roots array from
                                 # that cached value rather than reading the live roots
@@ -881,7 +886,7 @@ function enzyme_custom_setup_args(
                 #
                 # Let's also check if we need to cache the rooting, storing it if so.
                 if roots_op !== nothing
-                    if uncacheable[arg.codegen.i + 1] != 0
+                    if uncacheable[arg.codegen.i::Int + 1] != 0
                         # Roots are is overwritten
 
                         if !reverse
@@ -1037,9 +1042,9 @@ function enzyme_custom_setup_args(
                 end
                 @assert ival !== nothing
 
-                uncache_arg = uncacheable[arg.codegen.i] != 0
+                uncache_arg = uncacheable[arg.codegen.i::Int] != 0
                 if roots_op !== nothing
-                    uncache_arg |= uncacheable[arg.codegen.i + 1] != 0
+                    uncache_arg |= uncacheable[arg.codegen.i::Int + 1] != 0
                 end
                 if uncache_arg
                     # TODO we will are not restoring the bits_ref data of the
@@ -1063,7 +1068,7 @@ function enzyme_custom_setup_args(
                         end
                     else
                         roots_ival0 = invert_pointer(gutils, roots_op, B)
-                        if uncacheable[arg.codegen.i + 1] != 0
+                        if uncacheable[arg.codegen.i::Int + 1] != 0
                             # The shadow roots live in memory that is overwritten after
                             # this call (e.g. a stack slot reused by every loop
                             # iteration), so cache their contents in the forward pass
@@ -1167,7 +1172,7 @@ function enzyme_custom_setup_args(
                                     ld0 = load!(B, iarty, ev, "rules_shadow_load")
                                     ld0.metadata["enzyme_mustcache"] = MDNode(LLVM.Metadata[])
                                     if roots_op != nothing
-                                        if uncacheable[arg.codegen.i + 1] != 0
+                                        if uncacheable[arg.codegen.i::Int + 1] != 0
                                             ld0 = recombine_value!(B, ld0, local_shadow_root; must_cache = true)
                                         else
                                             ld0 = nullify_rooted_values!(B, ld0)
@@ -1188,7 +1193,7 @@ function enzyme_custom_setup_args(
                                 # As above, the shadow by-ref memory has no valid
                                 # inline-rooted pointer fields.
                                 if roots_op != nothing
-                                    if uncacheable[arg.codegen.i + 1] != 0
+                                    if uncacheable[arg.codegen.i::Int + 1] != 0
                                         ld0 = recombine_value!(B, ld0, local_shadow_root)
                                     else
                                         ld0 = nullify_rooted_values!(B, ld0)
@@ -1501,7 +1506,7 @@ batch lane, as a value of the shadow type of the pointer.
 """
 function union_return_operand(gutils::GradientUtils, orig::LLVM.CallInst, B::LLVM.IRBuilder, alloctx::LLVM.IRBuilder, i::Int, primal::Bool)
     _, RealRt = enzyme_custom_extract_mi(orig)
-    nbytes, align, roots, _ = union_alloca_info(RealRt)
+    nbytes, align, roots, _ = union_alloca_info(RealRt)::Tuple{Int, Int, Int, Bool}
     i == 2 && roots == 0 && return nothing
     op = orig.operands[i + has_swiftself(orig.called_operand)]
     primal && return new_from_original(gutils, op)
@@ -1700,7 +1705,7 @@ function unboxed_union_value!(B::LLVM.IRBuilder, uty::LLVM.LLVMType, boxed::LLVM
     T_int64 = LLVM.Int64Type()
     return union_member_dispatch!(B, "enzyme.unboxed_union_return", uty, LLVM.Value[boxed, buffer], UT) do B2, k, T, params
         obj, bufp = params
-        if sizeof(T) != 0
+        if sizeof(T)::Int != 0
             memcpy!(B2, bufp, 0, obj, 0, LLVM.ConstantInt(T_int64, sizeof(T)))
         end
         v = insert_value!(B2, LLVM.UndefValue(uty), LLVM.null(LLVM.elements(uty)[1]), 0)
@@ -1853,7 +1858,7 @@ end
         sret = nothing
     end
 
-    if length(args) != length(llvmf.parameters)
+    if length(args) != length(llvmf.parameters)::Int
         bt = instruction_backtrace(orig)
         msg2 = sprint() do io
             if startswith(llvmf.name, "japi3") || startswith(llvmf.name, "japi1") || startswith(llvmf.name, "jlcapi")
@@ -3180,7 +3185,7 @@ function enzyme_custom_common_rev(
 
             innerTy = llvmf.parameters[trueidx].value_type
             tape_al = nothing
-            if innerTy != tape.value_type
+            if innerTy::LLVMType != tape.value_type::LLVMType
                 if isabstracttype(TapeT) ||
                         TapeT isa UnionAll ||
                         TapeT == Tuple ||
@@ -3412,7 +3417,7 @@ function enzyme_custom_common_rev(
 
     if sret !== nothing
         sret_lty, esret = if sret_union
-            LLVM.ArrayType(LLVM.Int8Type(), union_alloca_type(miRT)), miRT
+            LLVM.ArrayType(LLVM.Int8Type(), union_alloca_type(miRT)::Int), miRT
         else
             convert(LLVMType, eltype(sret)), eltype(sret)
         end
@@ -3439,7 +3444,7 @@ function enzyme_custom_common_rev(
         sret = nothing
     end
 
-    if length(args) != length(llvmf.parameters)
+    if length(args) != length(llvmf.parameters)::Int
         bt = instruction_backtrace(orig)
         msg2 = sprint() do io
             if startswith(llvmf.name, "japi3") || startswith(llvmf.name, "japi1") || startswith(llvmf.name, "jlcapi")

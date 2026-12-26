@@ -96,33 +96,44 @@ end
 # held only for the bookkeeping below.
 const SigCacheLock = Threads.SpinLock()
 const InterpreterLock = Threads.SpinLock()
-const SigCache = Dict{Tuple, Dict{UInt, Base.IdSet{Type}}}()
-function get_rule_signatures(f, TT, world)
-    subdict = lock(SigCacheLock) do
-        if haskey(SigCache, (f, TT))
-            SigCache[(f, TT)]
-        else
-            tmp = Dict{UInt, Base.IdSet{Type}}()
-            SigCache[(f, TT)] = tmp
-            tmp
-        end
+# The signatures of a function's methods that match an argument type, by function, argument type
+# and world. The first two are looked up by identity: a `Dict` would hash a function of unknown
+# type, and a package with a method of `hash` for functions of its own then made Julia discard
+# all code that builds an interpreter. An equal argument type written at another place in the code can
+# get an entry of its own.
+const RuleSignatures = Dict{UInt, Base.IdSet{Type}}
+const SigCache = IdDict{Any, IdDict{Any, RuleSignatures}}()
+
+function get_rule_signatures(@nospecialize(f), @nospecialize(TT::Type), world::UInt)
+    lock(SigCacheLock)
+    try
+        return cached_rule_signatures!(f, TT, world)
+    finally
+        unlock(SigCacheLock)
     end
+end
 
-    return lock(SigCacheLock) do
-        if haskey(subdict, world)
-            return subdict[world]
-        end
-
-        fwdrules_meths = Base._methods(f, TT, -1, world)::Vector
-        sigs = Type[]
-        for rule in fwdrules_meths
-            push!(sigs, (rule::Core.MethodMatch).method.sig)
-        end
-        result = Base.IdSet{Type}(sigs)
-
-        subdict[world] = result
-        return result
+# With `SigCacheLock` held.
+function cached_rule_signatures!(@nospecialize(f), @nospecialize(TT::Type), world::UInt)
+    by_type = get(SigCache, f, nothing)
+    if by_type === nothing
+        by_type = IdDict{Any, RuleSignatures}()
+        SigCache[f] = by_type
     end
+    by_world = get(by_type, TT, nothing)
+    if by_world === nothing
+        by_world = RuleSignatures()
+        by_type[TT] = by_world
+    end
+    known = get(by_world, world, nothing)
+    known === nothing || return known
+
+    signatures = Base.IdSet{Type}()
+    for rule in Base._methods(f, TT, -1, world)::Vector
+        push!(signatures, (rule::Core.MethodMatch).method.sig)
+    end
+    by_world[world] = signatures
+    return signatures
 end
 
 # Whether the rules an interpreter uses (`nothing`: it uses none of this kind) are other than
@@ -391,8 +402,8 @@ function Core.Compiler.edge_matches_sv(
         # nested promote_op queries for an outer cell and its inner step.
         # Compare nominal types in fixed slots only: there are finitely many
         # in a world, even when type parameters or vararg lengths grow.
-        args = Base.unwrap_unionall(sig).parameters
-        prev = Base.unwrap_unionall(previous).parameters
+        args = Base.unwrap_unionall(sig).parameters::Core.SimpleVector
+        prev = Base.unwrap_unionall(previous).parameters::Core.SimpleVector
         nfixed = min(method.nargs - method.isva, length(args), length(prev))
         for i in 2:nfixed
             a, b = args[i], prev[i]
@@ -530,7 +541,7 @@ import Core.Compiler: CallInfo
 # signature for isbits arguments, which carry no GC roots.
 function can_reuse_inferred_invoke(mi::MethodInstance, @nospecialize(info::CallInfo))
     mi.def isa Method && Base.isdispatchtuple(mi.specTypes) || return false
-    if mi.def.nospecialize != 0
+    if (mi.def::Method).nospecialize != 0
         info isa NoInlineCallInfo && info.kind === :rrule && isbitstype(mi.specTypes) || return false
     end
     return Core.Compiler.validate_sparams(mi.sparam_vals)
@@ -1801,10 +1812,15 @@ end
     end
 end
 
+# The types of a `Broadcasted`'s arguments. The result has a known type, because packages with arrays
+# of their own have methods of `any` and `all` that match an unknown one (see `compiler_code_kept`).
+broadcast_argument_types(@nospecialize(Ty::Type)) =
+    ((Ty.parameters::Core.SimpleVector)[4]::DataType).parameters::Core.SimpleVector
+
 @inline function bc_or_array_or_number_ty(@nospecialize(Ty::Type), midnothing::Bool = true)::Bool
     if (midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle, Nothing}) ||
             (!midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle})
-        return all(Base.Fix2(bc_or_array_or_number_ty, midnothing), Ty.parameters[4].parameters)
+        return all(Base.Fix2(bc_or_array_or_number_ty, midnothing), broadcast_argument_types(Ty))
     else
         return Ty <: AbstractArray || Ty <: Number || Ty <: Base.RefValue
     end
@@ -1813,7 +1829,7 @@ end
 @inline function has_array(@nospecialize(Ty::Type), midnothing::Bool = true)::Bool
     if (midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle, Nothing}) ||
             (!midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle})
-        return any(Base.Fix2(has_array, midnothing), Ty.parameters[4].parameters)
+        return any(Base.Fix2(has_array, midnothing), broadcast_argument_types(Ty))
     else
         return Ty <: AbstractArray
     end
@@ -2160,7 +2176,7 @@ function enzyme_abstract_call_known(
 
 
             if widenconst(argtypes[3]) <: Base._InitialValue &&
-                    bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle} && ndims(bcty) >= 2 &&
+                    bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle} && ndims(bcty)::Int >= 2 &&
                     bc_or_array_or_number_ty(bcty, false) && has_array(bcty, false)
 
                 return infer_replacement(interp, Enzyme.Compiler.Interpreter.override_bc_foldl, arginfo, si, vtypes, sv, max_methods)

@@ -108,8 +108,14 @@ struct BudgetMathLoops
     sites::Vector{Tuple{LLVM.CallBase, Int}}
 end
 
+# The loops of the function that a pass runs on. LLVM.jl asks for an analysis through calls of
+# unknown types, which the methods of other packages match (StaticArrays' for `cconvert`). The
+# dynamic call keeps such a package from discarding the pass with that code.
+loop_info(am::LLVM.FunctionAnalysisManager) =
+    Base.inferencebarrier(getindex)(am, LLVM.LoopInfo)::LLVM.LoopInfo
+
 function (pass::BudgetMathLoops)(::LLVM.Function, am)
-    loops = am[LLVM.LoopInfo]
+    loops = loop_info(am)
     # Number each loop once, without walking up the nest for each call.
     depth = Dict{LLVM.Loop, Int}()
     work = collect(loops)

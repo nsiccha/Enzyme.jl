@@ -79,7 +79,8 @@ end
 # analysis manager for SCCP in every other function in the same module.
 function post_sccp!(f::LLVM.Function, am::LLVM.FunctionAnalysisManager)
     has_wide_insertvalue(f) && return false
-    return run!(SCCPPass(), f, am)
+    # A dynamic call, for the reason given at `loop_info`.
+    return Base.inferencebarrier(run!)(SCCPPass(), f, am)
 end
 
 PostSCCPPass() = FunctionPass("enzyme_post_sccp", post_sccp!; analyses = true)

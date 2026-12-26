@@ -111,6 +111,10 @@ end
     $(Expr(:meta, :generated, Compiler.lazy_validity_generator))
 end
 
+# The only method of `lazy_validity`, which `track_validity` needs for every derivative. Looked up
+# here because `which` is code that other packages' methods discard, for its error message.
+@eval Compiler const LAZY_VALIDITY_METHOD = only(methods(lazy_validity))
+
 @eval @inline function Compiler.deferred_id_codegen(
         fa::Type{FA},
         a::Type{A},

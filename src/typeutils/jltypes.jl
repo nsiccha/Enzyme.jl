@@ -197,7 +197,7 @@ function equivalent_rooted_type(@nospecialize(typ::DataType))
 
     @assert length(inners) == tracked.count
 
-    res = NamedTuple{ntuple(Symbol, Val(Int(tracked.count))), Tuple{inners...}}
+    res = NamedTuple{index_names(Int(tracked.count)), Tuple{inners...}}
     res2 = AnyArray(Int(tracked.count))
 
     @assert convert(LLVMType, res2) == convert(LLVMType, res)
@@ -443,7 +443,7 @@ function classify_arguments(
         end
     end
 
-    if codegen_i != length(codegen_types) + 1
+    if codegen_i::Int != length(codegen_types) + 1
         msg = sprint() do io::IO
             println(io, "expectLen != length(parameters(f))")
             println(io, string(codegen_ft))
@@ -600,7 +600,7 @@ function union_alloca_info(@nospecialize(UT::Type))::Tuple{Int, Int, Int, Bool}
     members, allunbox = uniontype_small_members(UT)
     for jlrettype in members
         if !(Base.issingletontype(jlrettype) && isa(jlrettype, DataType))
-            nb1 = sizeof(jlrettype)
+            nb1 = sizeof(jlrettype)::Int
             n_roots = UNION_INLINE_ROOTS ? datatype_npointers(jlrettype) : 0
             if nb1 != n_roots * sizeof(Ptr{Cvoid})
                 nbytes = max(nbytes, nb1)
@@ -634,7 +634,7 @@ function is_sret(@nospecialize(jlrettype::Type))
         # jl_is_structtype(jlrettype) && jl_is_datatype_singleton((jl_datatype_t*)jlrettype)
         return false
     elseif jlrettype isa Union # jl_is_uniontype(jlrettype)
-        if union_alloca_type(jlrettype) > 0
+        if union_alloca_type(jlrettype)::Int > 0
             # sret, also a regular return here
             return true
         end
@@ -657,7 +657,7 @@ function is_sret_union(@nospecialize(jlrettype::Type))
         # jl_is_structtype(jlrettype) && jl_is_datatype_singleton((jl_datatype_t*)jlrettype)
         return false
     elseif jlrettype isa Union # jl_is_uniontype(jlrettype)
-        if union_alloca_type(jlrettype) > 0
+        if union_alloca_type(jlrettype)::Int > 0
             # sret, also a regular return here
             return true
         end
@@ -693,7 +693,7 @@ function get_return_info(
             isa(jlrettype, DataType)
         rt = Nothing
     elseif jlrettype isa Union
-        nbytes, _, roots, allunbox = union_alloca_info(jlrettype)
+        nbytes, _, roots, allunbox = union_alloca_info(jlrettype)::Tuple{Int, Int, Int, Bool}
         if nbytes != 0
             rt = NamedTuple{(Symbol("1"), Symbol("2")), Tuple{Any, UInt8}}
             # Pointer to?, Ptr{NTuple{UInt8, allunbox}
@@ -708,7 +708,7 @@ function get_return_info(
         else
             rt = Any
         end
-    elseif jlrettype <: Tuple && (!isa(jlrettype, DataType) || in(Any, jlrettype.parameters))
+    elseif jlrettype <: Tuple && (!isa(jlrettype, DataType) || in(Any, jlrettype.parameters::Core.SimpleVector))
         # A tuple that is not fully concrete (a UnionAll such as
         # `Tuple{Vararg{Any, N}} where N`, or one with an `Any` element) is
         # returned boxed.

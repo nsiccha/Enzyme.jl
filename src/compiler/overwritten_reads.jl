@@ -1749,7 +1749,7 @@ function only_moves(call::LLVM.CallInst)::Bool
     (isa(mi, Core.MethodInstance) && isa(mi.def, Method) && parentmodule(mi.def) === Base) || return false
     # Some of them do the work in a closure, such as `#_growend!##0`. Without `split`: a package that adds
     # methods to `similar` or `==` makes Julia compile that again, and with it all of Enzyme's compiler.
-    name = lstrip(String(mi.def.name), '#')
+    name = lstrip(String((mi.def::Method).name), '#')
     for moves in MOVES_CONTENTS
         n = ncodeunits(moves)
         startswith(name, moves) && (ncodeunits(name) == n || codeunit(name, n + 1) == UInt8('#')) && return true
@@ -2140,7 +2140,7 @@ end
 ## The check in the derivative
 
 is_number_array(@nospecialize(T))::Bool =
-    isa(T, DataType) && T <: Array && isbitstype(eltype(T)) && sizeof(eltype(T)) != 0
+    isa(T, DataType) && T <: Array && isbitstype(eltype(T)) && sizeof(eltype(T))::Int != 0
 
 is_tracked_object(@nospecialize(val::LLVM.Value))::Bool =
     isa(val.value_type, LLVM.PointerType) && LLVM.addrspace(val.value_type) == Tracked
@@ -2278,7 +2278,7 @@ function late_pairs(
         may_read_late(fn, ArgumentArray[reader], others, activity) || continue
         for writer in others
             sizes_fixed = !resizes || (
-                !is_behind_object(reader) && !is_behind_object(writer) && ndims(reader.T) > 1 && ndims(writer.T) > 1
+                !is_behind_object(reader) && !is_behind_object(writer) && ndims(reader.T)::Int > 1 && ndims(writer.T)::Int > 1
             )
             if reader !== writer && is_behind_object(reader) && is_behind_object(writer)
                 if cache === nothing
@@ -2473,8 +2473,9 @@ function array_extent!(
     start = load_array_word!(B, words, 0)
     bytes = LLVM.ConstantInt(LLVM.Int64Type(), Base.elsize(array.T))
     sizes = LLVM.Value[]
-    for d in 1:ndims(array.T)
-        push!(sizes, load_array_word!(B, words, array_size_byte(d, ndims(array.T))))
+    dims = ndims(array.T)::Int
+    for d in 1:dims
+        push!(sizes, load_array_word!(B, words, array_size_byte(d, dims)))
         bytes = LLVM.mul!(B, bytes, last(sizes))
     end
     return start, LLVM.add!(B, start, bytes), sizes
@@ -3063,7 +3064,8 @@ function raise_many_pairs!(
         push!(messages, globalstring_ptr!(B, overwritten_read_message(found, origin, true), "enz_exception"))
     end
     pushfirst!(messages, first(messages))
-    all_messages = LLVM.ConstantArray(first(messages).value_type, messages)
+    # A dynamic call, for the reason given in `julia_undef_value_for_type`.
+    all_messages = Base.inferencebarrier(LLVM.ConstantArray)(first(messages).value_type, messages)::LLVM.Constant
     table = private_constant!(B.insert_block.parent.parent, all_messages, "enzyme_late_read_messages")
     place = inbounds_gep!(B, all_messages.value_type, table, LLVM.Value[LLVM.ConstantInt(LLVM.Int64Type(), 0), lost])
     message = LLVM.load!(B, first(messages).value_type, place)

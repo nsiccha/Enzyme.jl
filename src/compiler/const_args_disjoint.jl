@@ -1215,11 +1215,12 @@ end
 end
 
 function ConstReadPlan(nodes::Vector{Union{Nothing, ConstReadNode}}, @nospecialize(TT::Type))
-    layout = inline_read_layout(TT.parameters, false)
+    params = TT.parameters::Core.SimpleVector
+    layout = inline_read_layout(params, false)
     layout === nothing && return ConstReadPlan(nodes)
-    mask = inline_read_mask(TT.parameters, nodes, layout)
+    mask = inline_read_mask(params, nodes, layout)
     mask === nothing && return ConstReadPlan(nodes)
-    signature = Tuple{TT.parameters[1], Tuple{TT.parameters[2:end]...}}
+    signature = Tuple{params[1], Tuple{params[2:end]...}}
     return ConstReadPlan(nodes, signature, mask)
 end
 
