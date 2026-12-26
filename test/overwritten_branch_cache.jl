@@ -124,10 +124,16 @@ end
     if OVERWRITE_REPAIRED
         @test early.tagged == 0
     end
-    # Where each iteration stores one index the group holds and stays.
+    # Where each iteration stores one index the group holds and stays. Before
+    # LLVM 18, libEnzyme sets none (repair `reused_local_variables`).
     late = branch_cache_stores(late_arms)
     @test late.total >= 3
-    @test late.tagged > 0
+    if Base.libllvm_version < v"18" &&
+            Enzyme.has_dogfood_repair(:reused_local_variables)
+        @test late.tagged == 0
+    else
+        @test late.tagged > 0
+    end
 end
 
 # A plain-Julia program that this fold made wrong on a host that does not unroll
