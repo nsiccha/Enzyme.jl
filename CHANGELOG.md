@@ -10,8 +10,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - With `--check-bounds=yes`, Enzyme could refuse a correct gradient when
   a loop read an array before overwriting it or only read a global array.
   The check for reads after a write now recognizes when Julia uses the array
-  address only to compute loop limits and report an uncaught bounds error
-  (`overwritten_array_bounds`).
+  address only to compute loop limits and report an uncaught bounds error.
+  In a matrix broadcast such as `x .= W .* x` with `W` and `x` the same
+  matrix, it also recognizes when a size check keeps the remaining loop
+  from reading the first row again (`overwritten_array_bounds`).
 
 - With runtime activity enabled, Reverse could silently return a zero gradient when
   `mul!(C, A, B)` with sparse `A` returned a constant destination selected at run time.

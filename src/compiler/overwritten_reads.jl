@@ -44,7 +44,7 @@ struct EqualValues
 end
 
 """
-    OffsetScope(fn, arrays, sizes_fixed)
+    OffsetScope(fn, arrays, sizes_fixed, dims = 0)
 
 What the offsets in `fn` are relative to.
 
@@ -57,6 +57,7 @@ What the offsets in `fn` are relative to.
 - `sizes` are integer arguments that are a size of the array, given by the byte where the array
   object has it, and `sizes_held` places in what other arguments point to that hold one.
 - `sizes_fixed` says that nothing resizes the array while `fn` runs (`may_resize_arrays`).
+- `dims` is the number of dimensions that both arrays are known to have, or 0 if unknown.
 - `equal` is what branches tell, used where all of `blocks` only run after them; `others` keeps
   the blocks that `fn` reaches without such a branch.
 - `loops` are the loops of `fn`, outer ones first. `reducible` is `false` if `fn` has a cycle that
@@ -69,6 +70,7 @@ struct OffsetScope
     loops::Vector{CountedLoop}
     unknowns::Vector{LLVM.Value}
     sizes_fixed::Bool
+    dims::Int
     reducible::Bool
     picked::Dict{LLVM.BasicBlock, Int}
     sure::Set{LLVM.Value}
@@ -83,10 +85,10 @@ struct OffsetScope
     others::Dict{Tuple{LLVM.BasicBlock, LLVM.BasicBlock}, Set{LLVM.BasicBlock}}
 end
 
-function OffsetScope(fn::LLVM.Function, arrays::Vector{LLVM.Value}, sizes_fixed::Bool)
+function OffsetScope(fn::LLVM.Function, arrays::Vector{LLVM.Value}, sizes_fixed::Bool, dims::Int = 0)
     loops, reducible = counted_loops(fn)
     return OffsetScope(
-        arrays, loops, LLVM.Value[], sizes_fixed, reducible, Dict{LLVM.BasicBlock, Int}(),
+        arrays, loops, LLVM.Value[], sizes_fixed, dims, reducible, Dict{LLVM.BasicBlock, Int}(),
         Set{LLVM.Value}(), Set{Tuple{LLVM.Value, Int}}(), Set{LLVM.Value}(), Set{Tuple{LLVM.Value, Int}}(),
         NamedArray[], Dict{LLVM.Value, Int}(),
         Dict{Tuple{LLVM.Value, Int}, Int}(), equal_values(fn), LLVM.BasicBlock[],
@@ -152,6 +154,15 @@ function blocks_without_edge(fn::LLVM.Function, from::LLVM.BasicBlock, to::LLVM.
         end
     end
     return seen
+end
+
+function blocks_without_edge(scope::OffsetScope, from::LLVM.BasicBlock, to::LLVM.BasicBlock)::Set{LLVM.BasicBlock}
+    others = get(scope.others, (from, to), nothing)
+    if others === nothing
+        others = blocks_without_edge(from.parent, from, to)
+        scope.others[(from, to)] = others
+    end
+    return others
 end
 
 fewer_blocks(a::CountedLoop, b::CountedLoop)::Bool = length(a.blocks) < length(b.blocks)
@@ -447,6 +458,27 @@ function counter_offset(scope::OffsetScope, phi::LLVM.PHIInst, depth::Int)::Unio
     return plus(value_offset(scope, start, depth + 1), symbol_offset((LOOP_STEP, i)), step)
 end
 
+# LLVM can take the first iteration out of a broadcast loop. The remaining loop starts at
+# element 2 and runs only if the dimension is not 1. Both names of the array have the same size.
+function excludes_singleton(scope::OffsetScope, v::LLVM.SelectInst, @nospecialize(size::LLVM.Value))::Bool
+    scope.dims > 0 && size.value_type == LLVM.Int64Type() || return false
+    at = known_size(scope, size, 0; direct = true)
+    at === nothing && return false
+    # On Julia 1.10 the word that holds a matrix's column count holds a vector's capacity.
+    at in array_size_byte(1, scope.dims):sizeof(Int):array_size_byte(scope.dims, scope.dims) || return false
+    for fact in scope.equal
+        isa(fact.b, LLVM.ConstantInt) && convert(Int, fact.b) == 1 || continue
+        branch = fact.from.terminator
+        # The opposite edge of a compound condition need not imply inequality.
+        isa(branch.condition, LLVM.ICmpInst) || continue
+        known_size(scope, fact.a, 0; direct = true) == at || continue
+        yes, no = branch.successors[1], branch.successors[2]
+        other = fact.to == yes ? no : yes
+        v.parent in blocks_without_edge(scope, fact.from, other) || return true
+    end
+    return false
+end
+
 # Broadcasting reads element 1 of an array of length 1 and element `i` of any other. In a loop
 # over that length both are element `i`.
 function broadcast_index(scope::OffsetScope, v::LLVM.SelectInst, depth::Int)::Union{Nothing, Offset}
@@ -465,8 +497,10 @@ function broadcast_index(scope::OffsetScope, v::LLVM.SelectInst, depth::Int)::Un
     empty!(scope.picked)
     n = iterations(scope, only(keys(split[1])))
     Base.merge!(scope.picked, picked)
-    (n !== nothing && split[2] == one && n == value_offset(scope, cond.operands[1], depth + 1)) || return nothing
-    return many
+    if n !== nothing && split[2] == one && n == value_offset(scope, cond.operands[1], depth + 1)
+        return many
+    end
+    return excludes_singleton(scope, v, cond.operands[1]) ? many : nothing
 end
 
 """
@@ -727,26 +761,27 @@ function equal_size(scope::OffsetScope, @nospecialize(v::LLVM.Value), depth::Int
         (v == fact.a || v == fact.b) || continue
         at = known_size(scope, v == fact.a ? fact.b : fact.a, depth + 1)
         at === nothing && continue
-        others = get(scope.others, (fact.from, fact.to), nothing)
-        if others === nothing
-            others = blocks_without_edge(fact.from.parent, fact.from, fact.to)
-            scope.others[(fact.from, fact.to)] = others
-        end
+        others = blocks_without_edge(scope, fact.from, fact.to)
         any(in(others), scope.blocks) || return symbol_offset((ARRAY_SIZE, at))
     end
     return nothing
 end
 
 # The byte at which the array object has the size that `v` reads from it or was given.
-function known_size(scope::OffsetScope, @nospecialize(v::LLVM.Value), depth::Int)::Union{Nothing, Int}
+# A guard outside a loop must hold independently of the path picked for an access in the loop.
+function known_size(scope::OffsetScope, @nospecialize(v::LLVM.Value), depth::Int; direct::Bool = false)::Union{Nothing, Int}
     scope.sizes_fixed || return nothing
     haskey(scope.sizes, v) && return scope.sizes[v]
     (isa(v, LLVM.LoadInst) && depth <= 24) || return nothing
-    root, offset = pointer_place(scope, v.operands[1], depth + 1)
-    at = offset === nothing ? nothing : constant_part(offset)
-    at === nothing && return nothing
+    if direct
+        root, at = constant_field_pointer(v.operands[1])
+    else
+        root, offset = pointer_place(scope, v.operands[1], depth + 1)
+        at = offset === nothing ? nothing : constant_part(offset)
+        at === nothing && return nothing
+    end
     haskey(scope.sizes_held, (root, at)) && return scope.sizes_held[(root, at)]
-    return at >= FIRST_SIZE_BYTE && is_the_array(scope, root) ? at : nothing
+    return at >= FIRST_SIZE_BYTE && (direct ? root in scope.sure : is_the_array(scope, root)) ? at : nothing
 end
 
 # The first byte of an array object that holds a size; data and flags come before.
@@ -1392,6 +1427,7 @@ the callees that may depend on an argument with a derivative.
 struct ArrayWalk
     summaries::StorageSummaries
     sizes_fixed::Bool
+    dims::Int
     catches::Bool
     one::Vector{LLVM.Value}
     one_held::Vector{Tuple{LLVM.Value, Int}}
@@ -1404,9 +1440,9 @@ end
 ArrayWalk(
     sizes_fixed::Bool, catches::Bool, one::Vector{LLVM.Value} = LLVM.Value[],
     one_held::Vector{Tuple{LLVM.Value, Int}} = Tuple{LLVM.Value, Int}[];
-    from_globals::Bool = false, escapes::Bool = true,
+    from_globals::Bool = false, escapes::Bool = true, dims::Int = 0,
 ) = ArrayWalk(
-    StorageSummaries(true; choices = true), sizes_fixed, catches, one, one_held, Set{LLVM.Function}(),
+    StorageSummaries(true; choices = true), sizes_fixed, dims, catches, one, one_held, Set{LLVM.Function}(),
     fieldtype(ArrayWalk, :known)(), fieldtype(ArrayWalk, :derived)(), from_globals, escapes,
 )
 
@@ -1985,7 +2021,7 @@ end
 # copies an array that shares memory with the destination unless it is the destination.
 function blocks_for_one_array(fn::LLVM.Function, walk::ArrayWalk)::Set{LLVM.BasicBlock}
     # Other names may stand for another array on some paths, which has sizes of its own.
-    scope = OffsetScope(fn, walk.one, walk.sizes_fixed)
+    scope = OffsetScope(fn, walk.one, walk.sizes_fixed, walk.dims)
     for array in walk.one
         push!(scope.sure, array)
     end
@@ -2023,7 +2059,8 @@ function late_reads(
     catches = may_catch_errors(fn)
     reader, writer = ArrayRoots(constant), ArrayRoots(shadowed)
     escapes = escape_counts(shadowed)
-    walk = ArrayWalk(sizes_fixed, catches; from_globals = constant.reached !== nothing, escapes)
+    dims = constant.T === shadowed.T && !is_behind_object(constant) ? ndims(constant.T) : 0
+    walk = ArrayWalk(sizes_fixed, catches; from_globals = constant.reached !== nothing, escapes, dims)
     found = late_reads(fn, reader, writer, activity, walk)
     (found.kind == LATE_READ && constant.fixed && shadowed.fixed) || return found
     one, one_held = LLVM.Value[], Tuple{LLVM.Value, Int}[]
@@ -2031,7 +2068,7 @@ function late_reads(
         param = fn.parameters[array.position]
         array.at == ARGUMENT_ITSELF ? push!(one, param) : push!(one_held, (param, array.at))
     end
-    in_one = late_reads(fn, reader, writer, activity, ArrayWalk(sizes_fixed, catches, one, one_held; escapes))
+    in_one = late_reads(fn, reader, writer, activity, ArrayWalk(sizes_fixed, catches, one, one_held; escapes, dims))
     in_one.kind == LATE_READ && return in_one
     return LateReads(READS_FIRST_IN_ONE, found.read, found.write)
 end
@@ -2063,7 +2100,7 @@ function late_reads(
     # A recursive call may do anything the function does, in any order.
     fn in walk.active && return LateReads(LATE_READ, first(reads).inst, first(writes).inst)
     push!(walk.active, fn)
-    scope = OffsetScope(fn, array_objects(in_reader, in_writer), walk.sizes_fixed)
+    scope = OffsetScope(fn, array_objects(in_reader, in_writer), walk.sizes_fixed, walk.dims)
     push!(scope.names, in_reader, in_writer)
     for roots in (reader, writer)
         for i in roots.either
