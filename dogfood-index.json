@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "4aef7e639c041c94915ad02afae2c018d1a656d5"
+    "sha": "546cfd571fd5a6141f18708d5d5b9b1bbf2a4d5b"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "b261dbceb5d94209958b3b1e1d6076b1b4abc634"
   },
-  "prepared_at": "2026-12-26T07:56:48Z",
+  "prepared_at": "2026-12-26T10:13:49Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -18093,6 +18093,28 @@
           "result": "not-run",
           "detail": "Landed after the last catalogue run; no result applies yet.",
           "base": "25655fe15ccd45146a004ec98741ad09fa4f3d0c"
+        },
+        {
+          "base": "4aef7e639c041c94915ad02afae2c018d1a656d5",
+          "native_build": "901fbc4f5ed3f02d725caa2120c9d7bfe6db4248",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "tests": [
+            "Sparse mul! with a Const matrix and a later differentiable write (isolated example)"
+          ],
+          "result": "passed",
+          "detail": "The warmed gradient with a disjoint buffer allocated 0 bytes. The target is zero. Both gradients matched their references, including the case where the later write overwrites the matrix values. Only the sparse example from test/const_origin_rule_args.jl at 4aef7e63 ran here. The harness recorded the byte count in place of its allocation assertion."
+        },
+        {
+          "base": "3824fd69cb82126a5195441e3c4c36fd5fa97a08",
+          "native_build": "Enzyme_jll 0.0.320+0 (artifact 61475b51727a41c5dc1f625c34dcde82775608a7)",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "tests": [
+            "Sparse mul! with a Const matrix and a later differentiable write (isolated example)"
+          ],
+          "result": "failed",
+          "detail": "The warmed gradient with a disjoint buffer allocated 5,264 bytes. The target is zero. Both gradients matched their references, including the case where the later write overwrites the matrix values. Only the sparse example from test/const_origin_rule_args.jl at 4aef7e63 ran here. The harness recorded the byte count in place of its allocation assertion."
         }
       ]
     },
@@ -26075,6 +26097,44 @@
           "base": "4aef7e639c041c94915ad02afae2c018d1a656d5",
           "tests": [
             "test/wrapped_constant_data.jl"
+          ],
+          "result": "not-run",
+          "detail": "No separate validation of this change for this catalogue update."
+        }
+      ]
+    },
+    {
+      "id": "batched-object-walks",
+      "role": "fix",
+      "title": "When many arguments hold arrays inside other objects, Enzyme shares the plans for finding them and checks groups of possible overwrites together on each gradient call",
+      "summary": "When many arguments hold arrays inside other objects, Enzyme shares the plans for finding them and checks groups of possible overwrites together on each gradient call",
+      "repairs": [
+        {
+          "id": "batched_object_walks",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "d72192a175ca4d94edd5eb9275d090a270e62571"
+        ],
+        "commits": [],
+        "why_together": "The shared search plans and their checks for overlapping object pairs are in the same commit."
+      },
+      "depends_on": [
+        "direct-object-search"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "546cfd571fd5a6141f18708d5d5b9b1bbf2a4d5b",
+          "tests": [
+            "test/overwritten_object_pairs.jl"
           ],
           "result": "not-run",
           "detail": "No separate validation of this change for this catalogue update."
