@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient of a loop that adds up squares, such as `s += abs2(y[i] - a - b * x[i])`, does
+  one addition less per element. The derivative of a square adds the same product twice; Enzyme
+  now doubles the factor that is the same for the whole loop once before it. On Julia 1.10 the
+  gradient of that loop over 1,000 rows runs 5% fewer instructions. The gradient is the same bit
+  for bit, unless that factor is within a factor of two of the largest number of its type or a
+  product is subnormal. Check for `doubled_loop_products` with `Enzyme.has_dogfood_repair`.
 - Reverse on Julia 1.10 now differentiates filtered nested sums such as
   `sum(x * y^2 for x in q for y in q if x > y)`. The inner sum can return a number or an
   empty marker. Enzyme used to mistake the number's bits for a pointer and abort Julia
