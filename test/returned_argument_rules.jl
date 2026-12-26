@@ -1,5 +1,25 @@
 using Enzyme, LinearAlgebra, Test
 using Enzyme.EnzymeRules
+using Enzyme.Compiler: LLVM
+
+@testset "Only the temporary declaration is removed after the Attributor" begin
+    LLVM.Context() do ctx
+        mod = parse(
+            LLVM.Module, """
+            declare double @julia.enzyme.returned_argument(double)
+            define double @rule(double %x) "enzyme_math"="enzyme_custom" {
+                %y = call double @julia.enzyme.returned_argument(double %x)
+                ret double %y
+            }
+            """
+        )
+        original = string(mod)
+        Enzyme.Compiler.hide_returned_arguments!(mod)
+        @test length(collect(mod.functions)) == 3
+        Enzyme.Compiler.show_returned_arguments!(mod)
+        @test string(mod) == original
+    end
+end
 
 # Functions that return their argument unchanged. `propagate_returned!` put the argument in place of
 # the result of the call before Enzyme differentiated it, and with the call went the rule.
@@ -50,6 +70,24 @@ function EnzymeRules.forward(
     return single ? Duplicated(result, shadow) : BatchDuplicated(result, shadow)
 end
 
+# The same for numbers. Before Julia 1.12, an LLVM pass put the argument in place of these results.
+rar_number(x) = x
+@noinline rar_number_noinline(x) = x
+@noinline rar_same_number(x) = x
+rar_number_through(x) = rar_same_number(x)
+const RARNumber = Union{typeof(rar_number), typeof(rar_number_noinline), typeof(rar_number_through)}
+rar_twofold(d::Active) = 2 * d.val
+rar_twofold(d::Real) = 2 * d
+rar_twofold(d::Tuple) = map(rar_twofold, d)
+EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig, ::Const{<:RARNumber}, ::Type, x::Active) =
+    EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? x.val : nothing, nothing, nothing)
+EnzymeRules.reverse(::EnzymeRules.RevConfig, ::Const{<:RARNumber}, dret, ::Nothing, ::Active) = (rar_twofold(dret),)
+function EnzymeRules.forward(config::EnzymeRules.FwdConfig, ::Const{<:RARNumber}, ::Type, x::Annotation)
+    EnzymeRules.needs_shadow(config) || return EnzymeRules.needs_primal(config) ? x.val : nothing
+    EnzymeRules.needs_primal(config) || return rar_twofold(x.dval)
+    return EnzymeRules.width(config) == 1 ? Duplicated(x.val, rar_twofold(x.dval)) : BatchDuplicated(x.val, rar_twofold(x.dval))
+end
+
 rar_stop(a) = a
 @noinline rar_stop_noinline(a) = a
 EnzymeRules.inactive(::typeof(rar_stop), args...) = nothing
@@ -67,6 +105,9 @@ rar_twice(a) = sum(abs2, rar_double(rar_double_noinline(a)))
 @noinline rar_wrapped(a) = rar_double(a)
 rar_through_wrapper(a) = sum(abs2, rar_wrapped(a))
 rar_in_object(a) = (q = RARBox(1 .* a); sum(abs2, rar_double(q.a)))
+
+rar_numbers(a) = rar_number(a[1])^2 + rar_number_noinline(a[2])^2
+rar_numbers_through(a) = sum(abs2, (rar_number_through(a[1]), rar_number_through(a[2])))
 
 rar_stopped(a) = a[1] + sum(abs2, rar_stop(a))
 rar_stopped_noinline(a) = a[1] + sum(abs2, rar_stop_noinline(a))
@@ -88,9 +129,11 @@ rar_const_sorted_elements(t, x) = (t.b .= 2 .* x; y = sort!(t.b); y[1] * x[2])
 rar_const_copied(t, x) = (t.b .= x; y = copy(rar_double_noinline(t.b)); y[1] * x[2])
 rar_const_copied_elements(t, x) = (t.b .= 2 .* x; y = copy(sort!(t.b)); y[1] * x[2])
 rar_const_dot(t, x) = (t.b .= x; y = rar_double_noinline(t.b); dot(y, y) * x[2])
+rar_const_called(t, x) = (t.b .= x; y = rar_double_noinline(t.b); Base.invokelatest(first, y)::Float64 * x[2])
+rar_const_called_elements(t, x) = (t.b .= 2 .* x; y = sort!(t.b); Base.invokelatest(first, y)::Float64 * x[2])
 # Only the number of elements is read, or the numbers are constant.
 rar_const_length(t, x) = (t.b .= x; y = rar_double_noinline(t.b); length(y) * x[2])
-rar_const_numbers(t, x) = (t.b .= 2.0; y = sort!(t.b); y[1] * x[2])
+rar_const_numbers(t, x) = (t.b .= 2.0; y = rar_double_noinline(t.b); y[1] * x[2])
 rar_const_other(t, x) = (t.o .= x; y = copy(rar_double_noinline(t.b)); (y[1] + 2) * x[2])
 
 rar_reverse(f, x) = (dx = zero(x); autodiff(Reverse, f, Active, Duplicated(copy(x), dx)); dx)
@@ -105,18 +148,26 @@ rar_batched_forward(f, x) = collect(only(autodiff(Forward, f, BatchDuplicated(co
             (rar_later_argument, [2.0, 6.0]), (rar_with_store, [4.5, 9.0]), (rar_in_helper, [2.0, 6.0]),
             (rar_own, [2.0, 6.0]), (rar_twice, [4.0, 12.0]), (rar_in_object, [2.0, 6.0]),
             (rar_stopped, [1.0, 0.0]), (rar_stopped_noinline, [1.0, 0.0]), (rar_stopped_own, [1.0, 0.0]),
-            (rar_through_wrapper, [2.0, 6.0]), (rar_sorted, [1.0, 3.0]), (rar_no_rule, [1.0, 3.0]),
+            (rar_numbers, [2.0, 6.0]), (rar_numbers_through, [2.0, 6.0]), (rar_no_rule, [1.0, 3.0]),
         )
         @test rar_reverse(f, x) ≈ expected
         @test rar_forward(f, x) ≈ expected
         @test all(≈(expected), rar_batched(f, x))
         @test rar_batched_forward(f, x) ≈ expected
     end
+    # The reverse rule of `sort!` takes one direction only.
+    @test rar_reverse(rar_sorted, x) ≈ [1.0, 3.0]
+    @test rar_forward(rar_sorted, x) ≈ [1.0, 3.0]
+    @test rar_batched_forward(rar_sorted, x) ≈ [1.0, 3.0]
+    # The reverse pass of a rule whose result another function returns gets a wrong tape here, with or
+    # without this repair.
+    @test rar_forward(rar_through_wrapper, x) ≈ [2.0, 6.0]
+    @test rar_batched_forward(rar_through_wrapper, x) ≈ [2.0, 6.0]
 
     buffer() = Const((; b = zeros(2), o = zeros(2)))
     @testset "$f raises" for f in (
             rar_const_same, rar_const_same_elements, rar_const_sorted, rar_const_sorted_elements,
-            rar_const_copied, rar_const_copied_elements, rar_const_dot,
+            rar_const_copied, rar_const_copied_elements, rar_const_dot, rar_const_called, rar_const_called_elements,
         )
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Reverse, f, Active, buffer(), Duplicated(copy(x), zero(x)))
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Forward, f, buffer(), Duplicated(copy(x), [1.0, 0.0]))

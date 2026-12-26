@@ -6454,11 +6454,17 @@ only_place(path::StoragePath)::StoragePath = with_via(path, NO_MEMORY)
 # the fields that lead to the array must be the same. From Julia 1.11 on, the last one may differ:
 # an array has a pointer to its data and one to its memory. If there is no field before it, that is
 # so only if the object is an array itself (`of_array`), and not a tuple of two `Ref`s, say. A copy of
-# the numbers of an array is `deep`, and in the block that it copies. Where `ruled` is anything below
-# another place, it may be in some other block.
+# the numbers of an array is `deep`, and in the block that it copies. A function that Enzyme cannot
+# look into may read anything below the array that it gets, so also its numbers, which are behind the
+# first or the second field. Else, where `ruled` is anything below another place, it may be in some
+# other block.
 function in_ruled_block(ruled::StoragePath, direct::StoragePath, of_array::Bool)::Bool
     direct.deep && !ruled.deep && return starts_with(ruled.fields, direct.fields)
     n = length(ruled.fields)
+    if ruled.deep && length(direct.fields) == n + 1 && (n > 0 || of_array)
+        return direct.fields[end] in (VERSION >= v"1.11-" ? (0, sizeof(Int)) : (0,)) &&
+            direct.fields[1:n] == ruled.fields
+    end
     length(direct.fields) == n && starts_with(ruled.fields, direct.fields) || return false
     for i in 1:(VERSION >= v"1.11-" && (n > 1 || of_array) ? n - 1 : n)
         ruled.fields[i] == direct.fields[i] || return false
