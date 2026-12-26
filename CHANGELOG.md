@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse keeps a `Float64` derivative through local `Float32` arithmetic when reversing
+  a conversion to `Float64`. For example, the derivative of `(x / 1.0f-30) * 1.0e-60`
+  at `x = 2.0f0` is now `1.0f-30`. It used to round to zero before the division.
+  The original calculation and gradient buffer types stay the same. Mixed-precision
+  gradients can round differently. Check for `mixed_precision_adjoints` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse can now vectorize the sum for each entry of the gradient of `q` in
   `mul!(r, X, q)` when `X` is a `Matrix{Float32}` and `r` and `q` are `Vector{Float64}`.
   Enzyme lets the compiler regroup these additions when it recognizes the row loop
