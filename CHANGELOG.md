@@ -20,6 +20,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Pkg does not read, so a cleanup deleted it and Enzyme then stopped with
   `could not load library`. `Pkg.rm`, `Pkg.up`, `Pkg.pin` and `Pkg.free` start a cleanup about
   once a week. Run the installer again in an environment that an older installer set up.
+- `sort!` on floating-point arrays now supports batched Reverse and constant
+  inputs. Each direction sends its derivatives back to the original positions.
+  A constant input is still sorted in place, even when the caller ignores the
+  return value. With runtime activity, a shadow that shares the input array no
+  longer causes a second permutation. Check for `sort_batched_and_const` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse keeps a `Float64` derivative through local `Float32` arithmetic when reversing
   a conversion to `Float64`. For example, the derivative of `(x / 1.0f-30) * 1.0e-60`
   at `x = 2.0f0` is now `1.0f-30`. It used to round to zero before the division.
