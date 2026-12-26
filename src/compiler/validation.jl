@@ -472,12 +472,13 @@ end
 function check_ir(interp, @nospecialize(job::CompilerJob), mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     errors = check_ir!(interp, job, IRError[], mod, enzyme_ctx)
     pass_allocation_pointers!(mod)
-    return if !isempty(errors)
+    if !isempty(errors)
         # Comparing errors compares values of any type, which a package that adds `isequal`
         # (CategoricalArrays) invalidates. Only a failing compilation needs the call.
         Base.inferencebarrier(unique!)(errors)
         throw(InvalidIRError(job, errors))
     end
+    return
 end
 
 """
@@ -1392,6 +1393,18 @@ function materialize_runtime_blas!(mod::LLVM.Module)
     return nothing
 end
 
+@noinline function _resolve_flib_path(@nospecialize(flib))::Union{String, Nothing}
+    try
+        return Libdl.dlpath(flib)
+    catch
+        try
+            return Libdl.dlpath(Libdl.dlopen(flib))
+        catch
+            return nothing
+        end
+    end
+end
+
 function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, imported::Set{String})::Tuple{Bool, Union{Nothing, LLVM.Function}}
     found = false
     inmod = nothing
@@ -1422,9 +1435,9 @@ function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, import
                 if DebugLTO[]
                     ccall(:jl_, Cvoid, (Any,), e2)
                 end
-                cmd = `$(LLVMDowngrader_jll.llvm_as()::Cmd) --bitcode-version=7.0 -o -`
                 # TODO MethodError: no method matching redir_out(::Cmd, ::ObjectFile.ELF.ELFSectionRef{ObjectFile.ELF.ELFHandle{IOStream}})
                 @static if false
+                    cmd = `$(LLVMDowngrader_jll.llvm_as()) --bitcode-version=7.0 -o -`
                     data2 = open(flib, "r") do io
                         lib = only(readmeta(io))
                         sections = Sections(lib)
@@ -1829,15 +1842,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
             flib_path = if isa(flib, String)
                 flib
             else
-                try
-                    Libdl.dlpath(flib)
-                catch err
-                    try
-                        Libdl.dlpath(Libdl.dlopen(flib))
-                    catch err2
-                        nothing
-                    end
-                end
+                Base.inferencebarrier(_resolve_flib_path)(flib)::Union{String, Nothing}
             end
 
             found, replaceWith = if isa(flib_path, String)
@@ -2325,7 +2330,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
                 @assert legal
                 if !guaranteed_nonactive(Ty, world)
                     NTy = Base.RefValue{Ty}
-                    @assert sizeof(Ty) == sizeof(NTy)
+                    @assert Core.sizeof(Ty) == Core.sizeof(NTy)
                     cur.operands[3] = unsafe_to_llvm(LLVM.IRBuilder(cur), NTy)
                 end
                 continue
@@ -2376,15 +2381,11 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
                         continue
                     end
 
-                    msg = sprint() do io::IO
-                        println(io, "Enzyme Internal Error (rewrite_union_returns_as_ref[1])")
-                        println(io, string(enzymefn))
-                        println(io, "BAD")
-                        println(io, "acur=", acur)
-                        println(io, "aoff=", aoff)
-                        println(io, "prev=", prev)
-                    end
-                    throw(AssertionError(msg))
+                    throw(
+                        AssertionError(
+                            lazy"Enzyme Internal Error (rewrite_union_returns_as_ref[1])\n$(string(enzymefn))\nBAD\nacur=$(string(acur))\naoff=$aoff\nprev=$(string(prev))",
+                        ),
+                    )
                 end
                 continue
             elseif isa(al, LLVM.GlobalVariable)
@@ -2427,14 +2428,11 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
             end
         end
 
-        # Capturing the reassigned cur in a closure boxes it. The resulting
-        # Tuple{Any, AggregatePath} conversions in push! invalidate the compiler
-        # when packages add conversion methods on Julia 1.13.
-        msg = string(
-            "Enzyme Internal Error (rewrite_union_returns_as_ref[2])\n",
-            string(enzymefn), "\ncur=", string(cur), "\noff=", off, "\n",
+        throw(
+            AssertionError(
+                lazy"Enzyme Internal Error (rewrite_union_returns_as_ref[2])\n$(string(enzymefn))\ncur=$(string(cur))\noff=$off",
+            ),
         )
-        throw(AssertionError(msg))
     end
     return
 end

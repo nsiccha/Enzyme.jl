@@ -5514,7 +5514,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## 0.13.234
 
-- Merge upstream through `3824fd69`. CPU compilation and reflection use GPUCompiler's
+- Merge upstream through `f52fcc15`. CPU compilation and reflection use GPUCompiler's
   frozen world when available. Julia callbacks from libEnzyme restore the compiler's
   world while rule lookup still uses the world of the differentiated code.
 - Pair with EnzymeCore 0.8.32. The Enzyme_jll dependency advances to 0.0.320.

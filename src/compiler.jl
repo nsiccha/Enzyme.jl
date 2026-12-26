@@ -1215,7 +1215,7 @@ function materialized_box_value(ctx::EnzymeContext, gv::LLVM.GlobalVariable)::Un
     isa(payload, LLVM.Constant) || return nothing
     bytes = constant_bytes(payload)
     bytes === nothing && return nothing
-    length(bytes) == sizeof(T) || return nothing
+    length(bytes) == Core.sizeof(T) || return nothing
     # Not `reinterpret(T, bytes)[1]`: with `T` unknown that compiles generic array code, which
     # another package's method of `lcm` discards together with the callers of this function.
     return Some{Any}(GC.@preserve bytes ccall(:jl_new_bits, Any, (Any, Ptr{Cvoid}), T, pointer(bytes)))
@@ -1529,7 +1529,10 @@ end
 function refers_to(@nospecialize(c::LLVM.Value), g::LLVM.GlobalVariable)::Bool
     c == g && return true
     isa(c, LLVM.ConstantExpr) || return false
-    return any(Base.Fix2(refers_to, g), c.operands)
+    for op in c.operands
+        refers_to(op, g) && return true
+    end
+    return false
 end
 
 # Rebuild the constant `c` as instructions emitted by `B`, with `val` in place of `g`.
@@ -2476,7 +2479,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                                 split_value_size(layout, convert(LLVMType, arg.typ))
                             end
                         else
-                            sizeof(arg.typ)
+                            Core.sizeof(arg.typ)
                         end
                         shift!(rest, dl, 0, sz, 0)
                         if byref == GPUCompiler.BITS_REF
@@ -3602,23 +3605,22 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
         T_pint8 = LLVM.PointerType(T_int8)
         T_ppint8 = LLVM.PointerType(T_pint8)
 
-        esizeof(@nospecialize(X::DataType))::Int = X === Any ? sizeof(Int) : sizeof(X)::Int
-
         TT = Compiler.tape_type(LLVMType)
         aligned_size = convert(Int, AlignedSize::LLVM.ConstantInt)
-        if esizeof(TT) != aligned_size
+        tape_size = TT === Any ? Core.sizeof(Int) : Core.sizeof(TT)::Int
+        if tape_size != aligned_size
             @safe_error "Enzyme aligned size and Julia size disagree" AlignedSize =
-                aligned_size esizeof(TT) fieldtypes(TT) LLVMType = strip(string(LLVMType))
+                aligned_size tape_size fieldtypes(TT) LLVMType = strip(string(LLVMType))
             emit_error(B, nothing, "Enzyme: Tape allocation failed.") # TODO: Pick appropriate orig
             return LLVM.API.LLVMValueRef(LLVM.UndefValue(LLVMType).ref)
         end
-        @assert esizeof(TT) == aligned_size
+        @assert tape_size == aligned_size
         if Count isa LLVM.ConstantInt
             N = convert(Int, Count)
 
             ETT = (N == 1 ? TT : NTuple{N, TT})::DataType
-            if sizeof(ETT)::Int != N * aligned_size
-                @safe_error "Size of Enzyme tape is incorrect. Please report this issue" ETT sizeof(
+            if Core.sizeof(ETT)::Int != N * aligned_size
+                @safe_error "Size of Enzyme tape is incorrect. Please report this issue" ETT Core.sizeof(
                     ETT,
                 ) TargetSize = N * aligned_size LLVMType
                 emit_error(B, nothing, "Enzyme: Tape allocation failed.") # TODO: Pick appropriate orig
@@ -7947,7 +7949,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     config = job.config
 
-    params = config.params
+    params = config.params::EnzymeCompilerParams
 
     enzyme_ctx = enzyme_context()
     # Known before anything is compiled on this job's behalf (see `ForSeveralThreads`).
@@ -7975,7 +7977,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     end
 
     primal_target = (job.config.target::EnzymeTarget).target
-    primal_params = (job.config.params::EnzymeCompilerParams).params
+    primal_params = params.params
     if primal_target isa GPUCompiler.NativeCompilerTarget
         if !(primal_params isa PrimalCompilerParams)
             # XXX: This means mode is not propagated and rules are not applied for GPU code.
