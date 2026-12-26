@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Where Enzyme looks for an overwritten array behind another object, as in a vector of arrays, the
+  derivative now calls that search directly. Before, `Enzyme.derivative_report` listed two calls of
+  `jl_apply_generic` for each search, so a tool that refuses run-time dispatch in a derivative
+  refused the gradient of a type-stable function. The search is still compiled only once, and results
+  are the same. On Julia 1.12 and later, the first derivative that runs after a new method is defined
+  allocates 112 bytes for each search. Check for `direct_object_search` with
+  `Enzyme.has_dogfood_repair`.
 - An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
   `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
   value and derivative of the `catch` block without an error. This happened to a callable that is not

@@ -1514,6 +1514,53 @@ Enzyme.Compiler.RetainDerivatives[] = true
 end
 """
 
+# The derivative looks for an array behind another object when it runs, by a search that Enzyme's JIT knows by name
+# (repair `direct_object_search`).
+const RETAINED_SEARCH = """
+module EnzymeRetainedSearch
+using Enzyme
+function late(W, x)
+    for i in eachindex(x)
+        x[i] = 2 * x[i]
+    end
+    return sum(abs2, W)
+end
+behind(p, x) = late(p[1], x)
+between(p, q) = late(p[1], q[1])
+function raises(f, p, x)
+    try
+        Enzyme.autodiff(Reverse, Const(f), Active, Const(p), Duplicated(x, Enzyme.make_zero(x)))
+    catch err
+        err isa Enzyme.Compiler.EnzymeRuntimeActivityError || rethrow()
+        return true
+    end
+    return false
+end
+function searches()
+    x = [1.0, 2.0]
+    return (raises(behind, [[3.0]], x), raises(behind, [x], x), raises(between, [[3.0]], [x]), raises(between, [x], [x]))
+end
+const WORKLOAD = searches()
+end
+"""
+
+@testset "a derivative linked from an image looks for arrays behind objects" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymeRetainedSearch.jl"), RETAINED_SEARCH)
+        code = """
+        using Enzyme, EnzymeRetainedSearch
+        found = EnzymeRetainedSearch.searches()
+        stats = Enzyme.Compiler.retained_derivative_stats()
+        print(stats.compiled, " ", stats.materialized, " ", join(EnzymeRetainedSearch.WORKLOAD, " "), " ", join(found, " "))
+        """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        ok && @test fields[3:end] == repeat(["false", "true"], 4)
+        # Both functions have a derivative for arguments that share no memory, and one for those that do.
+        ok && Enzyme.Compiler.retention_supported() && @test fields[1:2] == ["0", "4"]
+    end
+end
+
 # findfirst on an ASCII character calls memchr, which on glibc resolves to an
 # unnamed implementation selected for this CPU. Its exported name still resolves
 # to that address, even though dladdr cannot recover the name from the address.
