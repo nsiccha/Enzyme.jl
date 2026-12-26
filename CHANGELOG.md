@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse now differentiates a loop that calls `dot(previous, row)` for each
+  row of a matrix, where `previous` starts as a vector and becomes the previous row view.
+  Enzyme used to assign both layouts to one reference and raise `IllegalTypeAnalysisException`.
+  Check for `loop_carried_references` with `Enzyme.has_dogfood_repair`.
 - An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
   `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
   value and derivative of the `catch` block without an error. This happened to a callable that is not
