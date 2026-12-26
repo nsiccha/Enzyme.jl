@@ -5962,6 +5962,9 @@ function strip_activity_inactive_md!(mod::LLVM.Module)
         md = inst.metadata
         haskey(md, CONSTANT_FIELD_STORE) && delete!(md, CONSTANT_FIELD_STORE)
         haskey(md, CONSTANT_RULE_ARGS) && delete!(md, CONSTANT_RULE_ARGS)
+        if haskey(md, "enzyme_inactive_val") && inactive_reason(md["enzyme_inactive_val"]) == INACTIVE_CONSTANT_FIELD
+            delete!(md, "enzyme_inactive_val")
+        end
         haskey(md, "enzyme_inactive") || continue
         if inactive_reason(md["enzyme_inactive"]) in (INACTIVE_FROM_ACTIVITY, INACTIVE_CONSTANT_FIELD)
             delete!(md, "enzyme_inactive")

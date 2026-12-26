@@ -211,6 +211,8 @@ mutable struct ConstantFields
     constant_copies::Set{LLVM.Value}
     # The memory of a copy and the instructions that fill the copy => the copy.
     copy_parts::Dict{LLVM.Value, LLVM.Value}
+    # A reshape returned on every path of an internal helper, and all its callers.
+    reshape_results::Dict{LLVM.CallInst, Vector{LLVM.CallInst}}
     enzyme_ctx::Union{EnzymeContext, Nothing}
 end
 
@@ -226,7 +228,7 @@ function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value}, enz
         Dict{LLVM.Value, Vector{Tuple{LLVM.CallInst, Int, Int, Int}}}(),
         Set{ConstantField}(), Dict{Tuple{LLVM.Function, Int}, Symbol}(), repeated,
         Dict{LLVM.Function, Dict{Int, Set{LLVM.CallInst}}}(), Dict{LLVM.Value, ArrayCopy}(),
-        Set{LLVM.Value}(), Dict{LLVM.Value, LLVM.Value}(), enzyme_ctx,
+        Set{LLVM.Value}(), Dict{LLVM.Value, LLVM.Value}(), Dict{LLVM.CallInst, Vector{LLVM.CallInst}}(), enzyme_ctx,
     )
 end
 
@@ -1384,6 +1386,40 @@ function constant_copy_holds(cf::ConstantFields, @nospecialize(copy::LLVM.Value)
     return memory === nothing || constant_field_uses_safe(cf, memory, Set{LLVM.Value}(), true)
 end
 
+# If an internal helper returns just the new header on every path, the reads of
+# each call's result are reads of that header. Do not follow a choice between
+# this array and another one, or the result of a function with a rule of its own.
+function record_returned_reshape!(cf::ConstantFields, fn::LLVM.Function)::Nothing
+    result = nothing
+    for bb in fn.blocks
+        ret = bb.terminator
+        isa(ret, LLVM.RetInst) || continue
+        length(ret.operands) == 1 || return nothing
+        value = ret.operands[1]
+        (isa(value, LLVM.CallInst) && (result === nothing || result == value)) || return nothing
+        result = value
+    end
+    (result !== nothing && haskey(cf.copies, result) && reshaped_array(result) !== nothing) || return nothing
+    constant_field_callee(cf, fn) || return nothing
+    callers = LLVM.CallInst[]
+    for u in fn.uses
+        caller = u.user::LLVM.CallInst
+        in_unreachable(cf, caller) || push!(callers, caller)
+    end
+    isempty(callers) || (cf.reshape_results[result] = callers)
+    return nothing
+end
+
+function reshape_callers_only_read(cf::ConstantFields, call::LLVM.CallInst, visited::Set{LLVM.Value})::Bool
+    call in cf.constant_copies || return false
+    callers = get(cf.reshape_results, call, nothing)
+    callers === nothing && return false
+    for caller in callers
+        constant_field_uses_safe(cf, caller, visited, true) || return false
+    end
+    return true
+end
+
 # Whether the call `call` only reads `val` to copy it or give it another shape: the result is
 # still assumed to hold only constant data, or it is a copy whose elements hold no references,
 # so that no use of the copy reaches memory of `val`.
@@ -2072,8 +2108,12 @@ function constant_field_uses_safe(cf::ConstantFields, @nospecialize(val::LLVM.Va
                 isa(user, LLVM.GetElementPtrInst)
             constant_field_uses_safe(cf, user, visited, reads_only)
         elseif isa(user, LLVM.LoadInst)
-            # A pointer read from constant memory is constant data too.
-            !isa(user.value_type, LLVM.PointerType) || constant_field_uses_safe(cf, user, visited, reads_only)
+            # A pointer read from constant memory is constant data too. A write
+            # may also go through a pointer loaded as part of a larger value.
+            pointer = reads_only ? holds_pointer(user.value_type) : isa(user.value_type, LLVM.PointerType)
+            !pointer || constant_field_uses_safe(cf, user, visited, reads_only)
+        elseif reads_only && isa(user, LLVM.ExtractValueInst)
+            !holds_pointer(user.value_type) || constant_field_uses_safe(cf, user, visited, true)
         elseif isa(user, LLVM.StoreInst)
             if user.operands[1] != val
                 !reads_only
@@ -2106,6 +2146,8 @@ function constant_field_uses_safe(cf::ConstantFields, @nospecialize(val::LLVM.Va
             aggregate_only_used_in(cf.unreachable[user.parent.parent], user)
         elseif isa(user, LLVM.CallInst)
             constant_field_call_safe(cf, user, val, visited, reads_only)
+        elseif isa(user, LLVM.RetInst)
+            reads_only && isa(val, LLVM.CallInst) && reshape_callers_only_read(cf, val, visited)
         else
             false
         end
@@ -2282,7 +2324,7 @@ function constant_field_call_safe(cf::ConstantFields, call::LLVM.CallInst, @nosp
     # the active ones beside them.
     nm == "llvm.julia.gc_preserve_begin" && return true
     nm in OBJECT_ID_FUNCTIONS && return true
-    inactive_call_arguments(call, val) && return true
+    inactive_call_arguments(call, val, reads_only) && return true
     blas_read_arguments(call, val) &&
         return reads_only || something(enzyme_math_name(callee), nm) == nm
     custom_rule_pointer_arguments(cf, call, val, visited, reads_only) && return true
@@ -3307,9 +3349,12 @@ function record_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ct
                 end
             end
         end
+        has_reshape = false
         for bb in f.blocks, inst in bb.instructions
             constant_field_root(inst, enzyme_ctx) && constant_field_base!(cf, inst)
-            copy = something(array_copy(inst), reshaped_array(inst), Some(nothing))
+            reshape = reshaped_array(inst)
+            has_reshape |= reshape !== nothing
+            copy = something(array_copy(inst), reshape, Some(nothing))
             (copy === nothing || in_unreachable(cf, inst)) && continue
             cf.copies[inst] = copy
             push!(cf.constant_copies, inst)
@@ -3318,6 +3363,7 @@ function record_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ct
                 cf.copy_parts[write] = inst
             end
         end
+        has_reshape && record_returned_reshape!(cf, f)
     end
     for base in collect(keys(cf.edges))
         constant_field_places(cf, base)
@@ -3490,6 +3536,14 @@ function tag_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ctx::
         alloc === nothing && continue
         md = (alloc::LLVM.CallInst).metadata
         haskey(md, "enzyme_inactive") || (md["enzyme_inactive"] = inactive_md(INACTIVE_CONSTANT_FIELD))
+    end
+    # Only the result is constant. The helper itself may also update active data.
+    for (copy, callers) in cf.reshape_results
+        copy in cf.constant_copies || continue
+        for caller in callers
+            md = caller.metadata
+            haskey(md, "enzyme_inactive_val") || (md["enzyme_inactive_val"] = inactive_md(INACTIVE_CONSTANT_FIELD))
+        end
     end
     # The custom-rule arguments whose bytes hold only constant data: the rule receives
     # them as `Const` (`constant_rule_argument`).
