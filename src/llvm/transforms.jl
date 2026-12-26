@@ -3701,11 +3701,12 @@ const RETURNED_ARGUMENT = "julia.enzyme.returned_argument"
 """
     hide_returned_arguments!(mod)
 
-Hide from the Attributor that a function which Enzyme handles itself (`enzyme_math_name`) returns one
-of its arguments: put a call of a function without a body around what it returns, until
-`show_returned_arguments!`. The Attributor would replace the result of each call of the function by that
-argument, and the custom rule, or that the function is inactive, would be lost with it, as in
-`returned_through_itself`.
+Hide from the Attributor what a function that Enzyme handles itself (`enzyme_math_name`) returns: put a
+call of a function without a body around it, until `show_returned_arguments!`. The Attributor would
+replace the result of each call of the function by the argument that it returns, also if it gets that
+from another function, or by a constant. The custom rule, or that the function is inactive, would be
+lost with it, as in `returned_through_itself`. Of functions that return a pointer, this is done only for
+those that return an argument, so that what the Attributor infers about new objects stays.
 """
 function hide_returned_arguments!(mod::LLVM.Module)::Nothing
     for fn in collect(mod.functions)
@@ -3719,11 +3720,14 @@ function hide_returned_arguments!(mod::LLVM.Module)::Nothing
             push!(rets, bb.terminator)
             push!(returned, bb.terminator.operands[1])
         end
-        always = false
-        for (i, arg) in enumerate(fn.parameters)
-            always = always || arg.value_type == ty && returns_parameter(fn, i, returned)
+        isempty(rets) && continue
+        if isa(ty, LLVM.PointerType)
+            same = false
+            for (i, arg) in enumerate(fn.parameters)
+                same = same || arg.value_type == ty && returns_parameter(fn, i, returned)
+            end
+            same || continue
         end
-        always || continue
         fty = LLVM.FunctionType(ty, LLVM.LLVMType[ty])
         # LLVM numbers the names, as the types differ.
         hide = LLVM.Function(mod, RETURNED_ARGUMENT, fty)

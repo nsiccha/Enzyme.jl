@@ -53,7 +53,9 @@ end
 # The same for numbers. Before Julia 1.12, an LLVM pass put the argument in place of these results.
 rar_number(x) = x
 @noinline rar_number_noinline(x) = x
-const RARNumber = Union{typeof(rar_number), typeof(rar_number_noinline)}
+@noinline rar_same_number(x) = x
+rar_number_through(x) = rar_same_number(x)
+const RARNumber = Union{typeof(rar_number), typeof(rar_number_noinline), typeof(rar_number_through)}
 rar_twofold(d::Active) = 2 * d.val
 rar_twofold(d::Real) = 2 * d
 rar_twofold(d::Tuple) = map(rar_twofold, d)
@@ -85,6 +87,7 @@ rar_through_wrapper(a) = sum(abs2, rar_wrapped(a))
 rar_in_object(a) = (q = RARBox(1 .* a); sum(abs2, rar_double(q.a)))
 
 rar_numbers(a) = rar_number(a[1])^2 + rar_number_noinline(a[2])^2
+rar_numbers_through(a) = sum(abs2, (rar_number_through(a[1]), rar_number_through(a[2])))
 
 rar_stopped(a) = a[1] + sum(abs2, rar_stop(a))
 rar_stopped_noinline(a) = a[1] + sum(abs2, rar_stop_noinline(a))
@@ -106,6 +109,8 @@ rar_const_sorted_elements(t, x) = (t.b .= 2 .* x; y = sort!(t.b); y[1] * x[2])
 rar_const_copied(t, x) = (t.b .= x; y = copy(rar_double_noinline(t.b)); y[1] * x[2])
 rar_const_copied_elements(t, x) = (t.b .= 2 .* x; y = copy(sort!(t.b)); y[1] * x[2])
 rar_const_dot(t, x) = (t.b .= x; y = rar_double_noinline(t.b); dot(y, y) * x[2])
+rar_const_called(t, x) = (t.b .= x; y = rar_double_noinline(t.b); Base.invokelatest(first, y)::Float64 * x[2])
+rar_const_called_elements(t, x) = (t.b .= 2 .* x; y = sort!(t.b); Base.invokelatest(first, y)::Float64 * x[2])
 # Only the number of elements is read, or the numbers are constant.
 rar_const_length(t, x) = (t.b .= x; y = rar_double_noinline(t.b); length(y) * x[2])
 rar_const_numbers(t, x) = (t.b .= 2.0; y = sort!(t.b); y[1] * x[2])
@@ -123,7 +128,8 @@ rar_batched_forward(f, x) = collect(only(autodiff(Forward, f, BatchDuplicated(co
             (rar_later_argument, [2.0, 6.0]), (rar_with_store, [4.5, 9.0]), (rar_in_helper, [2.0, 6.0]),
             (rar_own, [2.0, 6.0]), (rar_twice, [4.0, 12.0]), (rar_in_object, [2.0, 6.0]),
             (rar_stopped, [1.0, 0.0]), (rar_stopped_noinline, [1.0, 0.0]), (rar_stopped_own, [1.0, 0.0]),
-            (rar_through_wrapper, [2.0, 6.0]), (rar_numbers, [2.0, 6.0]), (rar_sorted, [1.0, 3.0]), (rar_no_rule, [1.0, 3.0]),
+            (rar_through_wrapper, [2.0, 6.0]), (rar_numbers, [2.0, 6.0]),
+            (rar_numbers_through, [2.0, 6.0]), (rar_sorted, [1.0, 3.0]), (rar_no_rule, [1.0, 3.0]),
         )
         @test rar_reverse(f, x) ≈ expected
         @test rar_forward(f, x) ≈ expected
@@ -134,7 +140,7 @@ rar_batched_forward(f, x) = collect(only(autodiff(Forward, f, BatchDuplicated(co
     buffer() = Const((; b = zeros(2), o = zeros(2)))
     @testset "$f raises" for f in (
             rar_const_same, rar_const_same_elements, rar_const_sorted, rar_const_sorted_elements,
-            rar_const_copied, rar_const_copied_elements, rar_const_dot,
+            rar_const_copied, rar_const_copied_elements, rar_const_dot, rar_const_called, rar_const_called_elements,
         )
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Reverse, f, Active, buffer(), Duplicated(copy(x), zero(x)))
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Forward, f, buffer(), Duplicated(copy(x), [1.0, 0.0]))
