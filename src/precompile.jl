@@ -24,6 +24,9 @@ macro compiler_workload()
                 $PrecompileTools.@compile_workload begin
                     $Enzyme.autodiff($Enzyme.Reverse, precompile_module.f, $Enzyme.Active(2.0))
                     $Enzyme.autodiff($Enzyme.Reverse, precompile_module.g, $Enzyme.Active(2.0))
+                    # Reflection enters the compiler world dynamically.
+                    $Enzyme.Compiler.enzyme_code_llvm(devnull, precompile_module.f, $Enzyme.Active, Tuple{$Enzyme.Active{Float64}})
+                    $Enzyme.Compiler.enzyme_code_native(devnull, precompile_module.f, $Enzyme.Active, Tuple{$Enzyme.Active{Float64}})
                     $Enzyme.precompile_handlers()
                 end
                 $Enzyme.Compiler.RetainDerivatives[] = true
@@ -45,6 +48,73 @@ end
 # specializes on the kind of LLVM value it is given, so each needs one signature.
 function precompile_handlers()
     C = Compiler
+    # `@callback_cfunction` C -> Julia callbacks sit behind dynamic world-age
+    # boundaries (`invoke_callback`), so precompile their hot entry points explicitly.
+    precompile(
+        C.julia_sanitize,
+        (
+            LLVM.API.LLVMValueRef,
+            LLVM.API.LLVMValueRef,
+            LLVM.API.LLVMBuilderRef,
+            LLVM.API.LLVMValueRef,
+        ),
+    )
+    precompile(
+        C.zero_allocation,
+        (LLVM.API.LLVMBuilderRef, LLVM.API.LLVMTypeRef, LLVM.API.LLVMValueRef, UInt8),
+    )
+    precompile(
+        C.julia_allocator,
+        (
+            LLVM.API.LLVMBuilderRef,
+            LLVM.API.LLVMTypeRef,
+            LLVM.API.LLVMValueRef,
+            LLVM.API.LLVMValueRef,
+            UInt8,
+            Ptr{LLVM.API.LLVMValueRef},
+        ),
+    )
+    precompile(
+        C.julia_deallocator,
+        (LLVM.API.LLVMBuilderRef, LLVM.API.LLVMValueRef),
+    )
+    precompile(
+        C.julia_default_tape_type,
+        (LLVM.API.LLVMContextRef,),
+    )
+    precompile(
+        C.julia_post_cache_store,
+        (LLVM.API.LLVMValueRef, LLVM.API.LLVMBuilderRef, Ptr{UInt64}),
+    )
+    precompile(
+        C.fixup_return,
+        (LLVM.API.LLVMBuilderRef, LLVM.API.LLVMValueRef),
+    )
+    precompile(
+        C.julia_undef_value_for_type,
+        (LLVM.API.LLVMModuleRef, LLVM.API.LLVMTypeRef, UInt8),
+    )
+    precompile(
+        C.shadow_alloc_rewrite,
+        (
+            LLVM.API.LLVMValueRef,
+            API.EnzymeGradientUtilsRef,
+            LLVM.API.LLVMValueRef,
+            UInt64,
+            LLVM.API.LLVMValueRef,
+            UInt8,
+        ),
+    )
+    precompile(
+        C.array_shadow_handler,
+        (
+            LLVM.API.LLVMBuilderRef,
+            LLVM.API.LLVMValueRef,
+            Csize_t,
+            Ptr{LLVM.API.LLVMValueRef},
+            API.EnzymeGradientUtilsRef,
+        ),
+    )
     Value = C.LLVM.Value
     IRBuilder = C.LLVM.IRBuilder
     CallInst = C.LLVM.CallInst

@@ -2232,11 +2232,12 @@ function mixed_activity_value_description(
         @nospecialize(obj),
         @nospecialize(obj0),
         @nospecialize(TT),
+        world::Union{UInt, Nothing},
     )::String
-    legal || return "Unknown object of type" * " " * string(TT)
-    sv = string(obj) * " of type" * " " * string(TT)
+    legal || return "Unknown object of type " * _safe_string(world, TT)
+    sv = _safe_string(world, obj) * " of type " * _safe_string(world, TT)
     if obj0 isa Core.Binding
-        sv = sv * " binded at " * string(obj0)
+        sv = sv * " bound at " * _safe_string(world, obj0)
     end
     return sv
 end
@@ -2389,6 +2390,7 @@ function julia_error(
     )::LLVM.API.LLVMValueRef
     bt = nothing
     ir = nothing
+    err_world = enzyme_ctx === nothing ? nothing : enzyme_ctx.world
     if val != C_NULL
         val = LLVM.Value(val)
         if isa(val, LLVM.Instruction)
@@ -2440,7 +2442,7 @@ function julia_error(
                 end
                 print(io, '\n', msg, '\n')
                 if bt !== nothing
-                    show_frames(io, bt)
+                    print(io, _safe_show_backtrace(err_world, bt))
                     println(io)
                 end
             end
@@ -2494,10 +2496,10 @@ function julia_error(
             if legal
                 obj0 = obj
                 obj = unbind(obj)
-                println(io, "\nValue of type: ", Core.Typeof(obj))
-                println(io, " of value    : ", obj)
+                println(io, "\nValue of type: ", _safe_string(err_world, Core.Typeof(obj)))
+                println(io, " of value    : ", _safe_string(err_world, obj))
                 if obj0 isa Core.Binding
-                    println(io, " binding     : ", obj0)
+                    println(io, " binding     : ", _safe_string(err_world, obj0))
                 end
                 println(io)
             end
@@ -2512,6 +2514,7 @@ function julia_error(
             if bt !== nothing
                 print(io, "\nCaused by:")
                 show_frames(io, bt)
+                print(io, _safe_show_backtrace(err_world, bt))
                 println(io)
             end
         end
@@ -2572,12 +2575,13 @@ function julia_error(
             if bt !== nothing
                 print(io, "\nCaused by:")
                 show_frames(io, bt)
+                print(io, _safe_show_backtrace(err_world, bt))
                 println(io)
             end
             pscope = parent_scope(val)::LLVM.Function
             mi, rt = enzyme_custom_extract_mi(pscope, false) #=error=#
             if mi !== nothing
-                println(io, "within ", mi)
+                println(io, "within ", _safe_string(err_world, mi))
             end
         end
 
@@ -3000,7 +3004,7 @@ function julia_error(
                     else
                         rttext = mixed_activity_message(
                             msg,
-                            mixed_activity_value_description(legal2, obj, obj0, TT),
+                            mixed_activity_value_description(legal2, obj, obj0, TT, err_world),
                             cur,
                             val,
                             gutils,
@@ -3038,7 +3042,7 @@ function julia_error(
                 end
 
                 if !constant_element
-                    badval = mixed_activity_value_description(legal2, obj, obj0, TT)
+                    badval = mixed_activity_value_description(legal2, obj, obj0, TT, err_world)
                     @assert !illegal
                     illegalVal = cur
                     illegal = true

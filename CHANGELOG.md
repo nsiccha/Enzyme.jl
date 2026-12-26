@@ -5469,6 +5469,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the shadow the callee's derivative gave it, a tape member no reverse pass
   reads needs none, and a merge of `true` and `false` is known to be a `Bool`.
 
+## 0.13.234
+
+- Merge upstream through `3824fd69`. CPU compilation and reflection use GPUCompiler's
+  frozen world when available. Julia callbacks from libEnzyme restore the compiler's
+  world while rule lookup still uses the world of the differentiated code.
+- Pair with EnzymeCore 0.8.32. The Enzyme_jll dependency advances to 0.0.320.
+  The declared native build stays unchanged. GPUArrays 13 and ObjectFile 0.6
+  are now supported by the dependency bounds.
+
 ## 0.13.228
 
 - Merge upstream through `b261dbce`, Enzyme 0.13.226 and EnzymeCore 0.8.30. The upstream

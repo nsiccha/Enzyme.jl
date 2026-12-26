@@ -296,6 +296,17 @@ function to_fullmd(world::UInt, @nospecialize(ET::Type), offset::Int, lim::Int, 
     return fullmd_entries_to_md(fullmd_entries(world, ET, offset, lim, sz_et))
 end
 
+const OffsetEntry = Tuple{API.CConcreteType, Int}
+const OffsetCollection = Union{Tuple{}, Tuple{OffsetEntry}, Vector{OffsetEntry}}
+
+function _get_offsets_typed(@nospecialize(T::Type))::OffsetCollection
+    offs = get_offsets(T)
+    if offs isa OffsetCollection
+        return offs
+    end
+    return OffsetEntry[(sT::API.CConcreteType, Int(sO)) for (sT, sO) in offs]
+end
+
 """
     fullmd_entries(world, T, offset, lim)
     fullmd_entries(world, ET, offset, lim, sz_et)
@@ -304,8 +315,8 @@ The `(type, offset)` entries of the corresponding [`to_fullmd`](@ref) method, wi
 offsets relative to `offset`.
 """
 function fullmd_entries(world::UInt, @nospecialize(T::Type), offset::Int, lim::Int)
-    entries = Tuple{API.CConcreteType, Int}[]
-    offs = Core._call_in_world_total(world, get_offsets, T)
+    entries = OffsetEntry[]
+    offs = Core._call_in_world_total(world, _get_offsets_typed, T)::OffsetCollection
 
     minoff = -1
     for (sT, sO) in offs
@@ -331,8 +342,8 @@ function fullmd_entries(world::UInt, @nospecialize(T::Type), offset::Int, lim::I
 end
 
 function fullmd_entries(world::UInt, @nospecialize(ET::Type), offset::Int, lim::Int, sz_et::Int)
-    entries = Tuple{API.CConcreteType, Int}[]
-    offs = Core._call_in_world_total(world, get_offsets, ET)
+    entries = OffsetEntry[]
+    offs = Core._call_in_world_total(world, _get_offsets_typed, ET)::OffsetCollection
     isempty(offs) && return entries
 
     end_off = offset + lim
@@ -611,12 +622,12 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
         return TypeTree()
     end
 
-    if is_concrete_tuple(T) && any(T2 isa Core.TypeofVararg for T2 in T.parameters)
+    if is_concrete_tuple(T) && any(T2 isa Core.TypeofVararg for T2 in (T.parameters::Core.SimpleVector))
         return TypeTree()
     end
 
     if T <: AbstractFloat && !Base.issingletontype(T)
-        throw(AssertionError("Unknown floating point type $T"))
+        throw(AssertionError(lazy"Unknown floating point type $T"))
     end
 
     try

@@ -1306,7 +1306,8 @@ function EnzymeRules.augmented_primal(
     end
 
 
-    # Check if A is overwritten and B is active (and thus required)
+    # Unlike a check of the argument pointer alone, rule_argument_overwritten
+    # covers writes through A.nzval and the storage of B (#3725, #3955).
     cache_A = (
             EnzymeRules.overwritten(config)[3]
             && !(typeof(B) <: Const)
