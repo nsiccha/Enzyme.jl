@@ -112,9 +112,12 @@ crr_scratch_quad(t, s) = (t.b[1] = s; t.b[2] = 2 * s; t.b[1] * t.b[2])
 crr_scratch_solve(t, s) = (t.b .= s .* (1.0, 2.0); y = t.A \ t.b; y[1] + y[2])
 crr_scratch_sum(t, s) = (t.b[1] = s; t.b[2] = 2 * s; sum(t.b))
 crr_scratch_dot(t, s) = (t.b .= s .* (1.0, 2.0); c = [1.0, 3.0]; dot(t.b, c))
-const CrrScratch = Union{typeof(crr_scratch_quad), typeof(crr_scratch_solve), typeof(crr_scratch_sum), typeof(crr_scratch_dot)}
+# This one also reads the caller's number before overwriting it.
+crr_replace(t, s) = (old = t.b[1]; t.b[1] = s; old * s)
+const CrrScratch = Union{typeof(crr_scratch_quad), typeof(crr_scratch_solve), typeof(crr_scratch_sum), typeof(crr_scratch_dot), typeof(crr_replace)}
 crr_slope(f, t, s) = f(t, 1.0)
 crr_slope(::typeof(crr_scratch_quad), t, s) = 4 * s
+crr_slope(::typeof(crr_replace), t, s) = t.b[1]
 EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig, f::Const{<:CrrScratch}, ::Type, t::Annotation, s::Annotation) =
     (k = crr_slope(f.val, t.val, s.val); crr_augmented(config, f.val(t.val, s.val), k))
 EnzymeRules.reverse(config::EnzymeRules.RevConfig, ::Const{<:CrrScratch}, dret, k, ::Annotation, ::Annotation) =
@@ -124,6 +127,8 @@ EnzymeRules.forward(config::EnzymeRules.FwdConfig, f::Const{<:CrrScratch}, ::Typ
 
 crr_read(t, x) = (t.b[1] = x[1]; crr_times(t.b, x[2]))
 crr_read_tuple(t, x) = (t.b[1] = x[1]; crr_times(t, x[2]))
+crr_read_before_replace(t, x) = (t.b[1] = x[1]; crr_replace(t, x[2]))
+crr_replace_constant(t, x) = (t.b[1] = 0.25; crr_replace(t, x[2]))
 crr_read_nested(t, x) = (t.b[1] = x[1]; crr_times_same(t.b, x[2]))
 crr_stored(t, x) = (crr_put!(t.b, x[1]); t.b[1] * x[2])
 crr_stored_view(t, x) = (crr_put!(view(t.b, 1:2), x[1]); t.b[1] * x[2])
@@ -227,6 +232,7 @@ end
             crr_dot, crr_matrix_filled, crr_factorized,
             crr_product_stored, crr_dense_stored, crr_solve_stored, crr_product_solved, crr_helpers, crr_deeper,
             crr_read, crr_read_tuple, crr_read_nested, crr_stored, crr_stored_view, crr_stored_returned,
+            crr_read_before_replace,
             crr_stored_vec, crr_stored_third,
             crr_copied, crr_copied_looked, crr_second_read, crr_second_stored, crr_through_view, crr_given_view,
             crr_given_vec, crr_beside, crr_second_filled,
@@ -243,6 +249,7 @@ end
     @testset "$f keeps differentiating" for f in (
             crr_only_filled, crr_only_result, crr_only_stored, crr_overwritten, crr_overwritten_dense, crr_overwritten_rounds,
             crr_read_other, crr_copied_other, crr_view_unread, crr_stored_constant, crr_quad_twice, crr_quad_rounds, crr_quad_helper,
+            crr_replace_constant,
             crr_sum_twice, crr_dot_twice, later_filled...,
         )
         expected = crr_difference(f, x)

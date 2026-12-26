@@ -131,12 +131,15 @@ end
 
 # Whether what is written at `written` without a copy is kept for a read at `read_at`, as both go
 # through one array that `reshape` made. With `several` calls of the function, each makes its own.
-# What the function stores through a view of one array is lost for a read through another one without
-# an error: that cannot be told here from a view that it fills anew before it reads it.
-kept_in_reshaped(written::StoragePath, read_at::StoragePath, several::Bool = false)::Bool =
-    in_reshaped(written) && in_reshaped(read_at) && (
-    in_view(written) || !several && reshaped_header(written) != 0 && reshaped_header(written) == reshaped_header(read_at)
-)
+# A view uses its parent's shadow. Two different known parents have different shadows,
+# even if the arrays refer to the same memory. Where the parent is unknown, the write
+# through a view may be a fresh fill on every call.
+function kept_in_reshaped(written::StoragePath, read_at::StoragePath, several::Bool = false)::Bool
+    in_reshaped(written) && in_reshaped(read_at) || return false
+    a, b = reshaped_header(written), reshaped_header(read_at)
+    in_view(written) && return a == 0 || b == 0 || a == b
+    return !several && a != 0 && a == b
+end
 
 # Paths are part of the keys of `StorageSummaries`.
 Base.:(==)(a::StoragePath, b::StoragePath) = same_path(a, b)
@@ -4610,16 +4613,20 @@ without_results(use::StorageUse)::StorageUse = StorageUse(
 
 # The accesses in `accesses`, the reads of a function with a custom rule or where it hands pointers to unknown
 # code, that may see what its caller stored. Such a function may use an array as scratch memory of its own, for
-# which its rule accounts: an access of an array that the function also stores to (`stores`) does not count,
-# whichever comes first, unless both are at known places that differ.
+# which its rule accounts. A load that can only happen before a store sees the caller's
+# value, even when the function reuses the very same location for its own result.
 function beside_scratch(accesses::StorageAccesses, stores::StorageAccesses)::StorageAccesses
     found = StorageAccesses(accesses.per_block, accesses.latest)
     written = all_accesses(stores)
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     for (at, inst) in all_accesses(accesses)
         own = false
-        for (to, _) in written
-            own = own || to.copy == at.copy && to.fields == at.fields &&
-                (at.deep || to.deep || to.offset == ANY_OFFSET || at.offset == ANY_OFFSET || to.offset == at.offset)
+        for (to, write) in written
+            to.copy == at.copy && to.fields == at.fields && (at.deep || to.deep || offsets_overlap(to.offset, at.offset)) || continue
+            inst isa LLVM.LoadInst && write isa LLVM.StoreInst && inst.parent.parent == write.parent.parent &&
+                !may_follow(inst, write, after) && continue
+            own = true
+            break
         end
         own || push!(found.found, (at, inst))
     end
@@ -4793,6 +4800,9 @@ const CHECK_COPIES = 1
 const CHECK_STORE = 2
 const CHECK_STORE_BELOW = 3
 const CHECK_CALL = 4
+# A custom rule may have returned either of two buffers. The marker before the read
+# carries the number stored and the comparison of the two addresses.
+const CHECK_SELECTED = 5
 storage_check_kind(check::LLVM.CallInst)::Int = convert(Int, check.arguments[2]::LLVM.ConstantInt)
 
 # Whether the function of `param` asks for a check of it (`mark_constant_storage!`).
@@ -6062,7 +6072,12 @@ function constant_storage_message(
     println(io, "See https://enzyme.mit.edu/julia/stable/faq/#Activity-of-temporary-storage")
     println(io)
     println(io, " LLVM view of the constant data: " * string(cur))
-    println(io, " A store into it:                " * string(store))
+    if called_function_name(store) == CONSTANT_STORAGE_CHECK
+        println(io, " Value stored before the read:   " * string(store.arguments[3]))
+        println(io, " Same address:                   " * string(store.arguments[4]))
+    else
+        println(io, " A store into it:                " * string(store))
+    end
     read === nothing || println(io, " A read of it:                   " * string(read))
     if bt !== nothing
         show_frames(io, bt)
@@ -6125,7 +6140,7 @@ function mark_constant_storage!(
         add_rule_stores!(late, seen_past, seen_results, compared, p, past, through, true, past_rules, with_results)
         add_late_stores!(late, seen_in_rules, p, storage_use(LLVM.Value[p], primalf, nothing, in_rules), false, false, true, in_rules)
     end
-    isempty(marked) && isempty(late.stores) && return nothing
+    isempty(marked) && isempty(late.stores) && isempty(late.selected) && return nothing
     # The full check decides for a function that both walks met.
     for walk in (by_value, summaries), ((fn, direct, held), use) in walk.known
         (!may_misuse(use) || !isempty(held) || length(direct) != 1) && continue
@@ -6155,6 +6170,15 @@ function mark_constant_storage!(
         position!(builder, LLVM.before(store))
         call!(builder, fty, check, LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), kind)])
         push!(checked, store.parent.parent)
+    end
+    for (store, read, p) in late.selected
+        position!(builder, LLVM.before(read))
+        same = LLVM.icmp!(builder, LLVM.API.LLVMIntEQ, store.operands[2], read.operands[1])
+        call!(
+            builder, fty, check,
+            LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), CHECK_SELECTED), store.operands[1], same],
+        )
+        push!(checked, read.parent.parent)
     end
     dispose(builder)
     withdraw_checked_callees!(checked, primalf)
@@ -6194,10 +6218,11 @@ struct LateStores
     stores::Vector{Tuple{LLVM.Instruction, LLVM.Argument, Int}}
     known::Set{Tuple{LLVM.Instruction, LLVM.Argument, Int}}
     calls::Set{LLVM.CallInst}
+    selected::Vector{Tuple{LLVM.StoreInst, LLVM.LoadInst, LLVM.Argument}}
 end
 LateStores() = LateStores(
-    Tuple{LLVM.Instruction, LLVM.Argument, Bool}[], Set{Tuple{LLVM.Instruction, LLVM.Argument, Bool}}(),
-    Set{LLVM.CallInst}(),
+    Tuple{LLVM.Instruction, LLVM.Argument, Int}[], Set{Tuple{LLVM.Instruction, LLVM.Argument, Int}}(),
+    Set{LLVM.CallInst}(), Tuple{LLVM.StoreInst, LLVM.LoadInst, LLVM.Argument}[],
 )
 
 function add_late_store!(late::LateStores, store::LLVM.Instruction, param::LLVM.Argument, kind::Int)::Nothing
@@ -6263,6 +6288,9 @@ function copy_late_callee!(
     end
     for (i, (store, param, kind)) in enumerate(late.stores)
         store.parent.parent == fn && (late.stores[i] = (twins[store], twins[param], kind))
+    end
+    for (i, (store, read, param)) in enumerate(late.selected)
+        store.parent.parent == fn && (late.selected[i] = (twins[store], twins[read], twins[param]))
     end
     for call in collect(late.calls)
         call.parent.parent == fn || continue
@@ -6519,6 +6547,29 @@ function add_rule_stores!(
     return nothing
 end
 
+# A wildcard for a field can mean that the rule chose between two arrays or two Refs.
+# The gradient is lost only when the rule and the direct access use the same one.
+# Compare the addresses at the load if a dominating store outside a loop and a load access
+# equally sized aligned numbers. Otherwise keep the check at the store. Bound the
+# number of comparisons even in a function with many loads and stores.
+function check_selected!(
+        late::LateStores, param::LLVM.Argument, store::LLVM.Instruction, read::LLVM.Instruction,
+        after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}},
+    )::Bool
+    (store isa LLVM.StoreInst && read isa LLVM.LoadInst) || return false
+    pair = (store, read, param)
+    pair in late.selected && return true
+    length(late.selected) < MAX_ROUND_PAIRS || return false
+    ty = read.value_type
+    ty isa LLVM.FloatingPointType && ty == store.operands[1].value_type || return false
+    store.operands[2].value_type == read.operands[1].value_type || return false
+    min(store.alignment, read.alignment) >= LLVM.storage_size(param.parent.parent.datalayout, ty) || return false
+    may_follow(store, store, after) && return false
+    (store.parent == read.parent ? comes_before(store, read) : comes_after_block(read, store)) || return false
+    push!(late.selected, pair)
+    return true
+end
+
 # Add the stores in `stores`, which are some of those of `use`, that one of `reads` may see: each
 # where it happens, as `add_late_stores!` does. The stores go through a rule (`ruled_stores`), or
 # the reads do.
@@ -6528,15 +6579,24 @@ function add_seen_stores!(
         reads::AbstractVector{Tuple{StoragePath, LLVM.Instruction}}, ruled_stores::Bool, held::Bool,
         summaries::StorageSummaries,
     )::Nothing
+    (isempty(stores) || isempty(reads)) && return nothing
     lost = Dict{LLVM.Instruction, Tuple{Bool, Vector{StoragePath}}}()
+    # As in add_lost_stores!, only check a direct store known to be into this object.
+    direct = Set{LLVM.Instruction}()
+    for (writer, position, in_slot) in use.writers
+        position == 0 && !(in_slot && held) && push!(direct, writer)
+    end
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     of_array = may_be_array(param)
     for (written, store) in stores, (read_at, read) in reads
         # What goes through a copy, the other walk checks (`StorageSummaries.copies_only`).
         (written.copy == 0 && read_at.copy == 0 && may_overlap(written, read_at)) || continue
-        (ruled_stores ? in_ruled_block(written, read_at, of_array) : in_ruled_block(read_at, written, of_array)) || continue
         kept_in_reshaped(written, read_at) && continue
         may_follow(read, store, after) || continue
+        if !(ruled_stores ? in_ruled_block(written, read_at, of_array) : in_ruled_block(read_at, written, of_array))
+            (written.deep || read_at.deep) && continue
+            store in direct && check_selected!(late, param, store, read, after) && continue
+        end
         viewed = first(get(lost, store, (false, StoragePath[]))) || in_reshaped(written) && in_view(written)
         lost[store] = (viewed, StoragePath[])
     end
@@ -6612,6 +6672,13 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
     end
     held != data && isa(held, LLVM.Argument) && (roots = LLVM.Value[held])
     kind = storage_check_kind(orig)
+    if kind == CHECK_SELECTED
+        may_be_active(gutils, orig.arguments[3], StorageSummaries(true; copies_only = true)) || return nothing
+        same = new_from_original(gutils, orig.arguments[4])
+        message = constant_storage_message(data, orig, nothing, instruction_backtrace(orig))
+        raise_overwritten_read!(B, orig, message, same)
+        return nothing
+    end
     rules = kind >= CHECK_STORE ? RULE_RESULTS : RULES_FOLLOWED
     summaries = StorageSummaries(true; copies_only = kind != CHECK_ALL, rules)
     last = nothing

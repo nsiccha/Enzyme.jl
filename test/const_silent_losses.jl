@@ -282,6 +282,8 @@ csl_tuple_counted(t, x) = (t[1][1] = x[1]; csl_count!(t[1], length(x) - 1); t[1]
 csl_same_view(t, x) = (v = view(vec(t[2]), 1:2); csl_fill!(v, x); csl_sum(v, x))
 # Each `vec` makes an array with a shadow of its own, so the second one does not see that of the first.
 csl_two_vecs(t, x) = (csl_fill!(vec(t[2]), x); csl_sum(vec(t[2]), x))
+csl_view_then_vec(t, x) = (csl_fill!(view(vec(t[2]), 1:2), x); csl_sum(vec(t[2]), x))
+csl_two_views(t, x) = (csl_fill!(view(vec(t[2]), 1:2), x); csl_sum(view(vec(t[2]), 1:2), x))
 function csl_vec_left(t, x)
     s = 0.0
     for _ in 1:2
@@ -407,9 +409,14 @@ csl_ruled_beside(t, x) = (t[1] .= x; csl_read_ruled((t, 1, t[2]), x[2]))
 csl_ruled_alone(t, x) = (t[1] .= x; csl_read_ruled_alone(t, x[2]))
 @noinline csl_fill_ruled(a, x) = (a .= x; csl_ruled_same(a)[1] * x[2])
 csl_ruled_array(t, x) = csl_fill_ruled(t[1], x)
-# The function with a rule returns the other one of two, and that is constant.
+# The same compiled function can return either field. The derivative is lost only
+# when the rule chooses the field that the caller wrote.
 csl_two_refs() = (Ref(0.5), Ref(0.25), [0.0])
-csl_ruled_other(t, x) = (t[1][] = x[1]; csl_ruled_chosen(t)[] * x[2])
+csl_written_ref() = (Ref(0.5), Ref(0.25), [2.0])
+csl_two_arrays() = ([0.5], [0.25], [0.0])
+csl_written_array() = ([0.5], [0.25], [2.0])
+csl_ruled_ref(t, x) = (t[1][] = x[1]; csl_ruled_chosen(t)[] * x[2])
+csl_ruled_vector(t, x) = (t[1][1] = x[1]; csl_ruled_chosen(t)[1] * x[2])
 # A helper moves what the caller wrote another way within the view it gets, and reads it.
 @noinline csl_shift_read(v, s) = (v[2] = v[1]; v[2] * s)
 csl_moved_in_view(t, x) = (t[2][1] = x[1]; csl_shift_read(view(vec(t[2]), 1:2), x[2]))
@@ -571,6 +578,7 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_from_chosen_active, csl_matrix), (csl_from_copied_list_active, csl_matrix),
             (csl_tuple_shifted, csl_tuple), (csl_tuple_moved, csl_tuple), (csl_tuple_viewed, csl_tuple),
             (csl_two_vecs, csl_tuple), (csl_vec_left, csl_tuple), (csl_own_list, csl_with_list),
+            (csl_view_then_vec, csl_tuple), (csl_two_views, csl_tuple),
             (csl_part_filled, csl_tuple), (csl_vec_shifted, csl_tuple), (csl_filled_two_deep, csl_tuple),
             (csl_view_and_array, csl_tuple), (csl_array_behind, csl_tuple), (csl_read_behind, csl_tuple),
             (csl_read_deeper, csl_tuple), (csl_read_beside, csl_tuple), (csl_read_apart, csl_tuple), (csl_second_read, csl_tuple),
@@ -579,6 +587,7 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_copied_beside, csl_nested), (csl_moved_there, csl_tuple), (csl_moved_on, csl_tuple),
             (csl_inner_beside, csl_nested_tuple), (csl_behind_with_rule, csl_tuple),
             (csl_ruled_beside, csl_tuple), (csl_ruled_alone, csl_tuple), (csl_ruled_array, csl_tuple),
+            (csl_ruled_ref, csl_written_ref), (csl_ruled_vector, csl_written_array),
             (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple), (csl_moved_by_helper, csl_tuple),
             (csl_moved_beside, csl_tuple), (csl_moved_below, csl_tuple),
             (csl_moved_other, csl_tuple),
@@ -618,7 +627,7 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_own_list_unread, csl_with_list), (csl_first_read, csl_tuple),
             (csl_view_first_read, csl_tuple), (csl_read_before, csl_tuple), told_apart...,
             (csl_refreshed, csl_counted), (csl_masked, csl_mask), (csl_tuple_counted, csl_tuple),
-            (csl_ruled_other, csl_two_refs),
+            (csl_ruled_ref, csl_two_refs), (csl_ruled_vector, csl_two_arrays),
         )
         expected = csl_difference(f, make, x)
         @test csl_reverse(f, make, x) ≈ expected rtol = 1.0e-6
