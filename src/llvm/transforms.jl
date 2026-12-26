@@ -3797,8 +3797,74 @@ function fix_decayaddr!(mod::LLVM.Module)
     return nothing
 end
 
+const RETURNED_ARGUMENT = "julia.enzyme.returned_argument"
+
+"""
+    hide_returned_arguments!(mod)
+
+Hide from the Attributor what a function that Enzyme handles itself (`enzyme_math_name`) returns: put a
+call of a function without a body around it, until `show_returned_arguments!`. The Attributor would
+replace the result of each call of the function by the argument that it returns, also if it gets that
+from another function, or by a constant. The custom rule, or that the function is inactive, would be
+lost with it, as in `returned_through_itself`. Of functions that return a pointer, this is done only for
+those that return an argument, so that what the Attributor infers about new objects stays.
+"""
+function hide_returned_arguments!(mod::LLVM.Module)::Nothing
+    for fn in collect(mod.functions)
+        (isempty(fn.blocks) || enzyme_math_name(fn) === nothing) && continue
+        ty = fn.function_type.return_type
+        ty == LLVM.VoidType() && continue
+        rets = LLVM.Instruction[]
+        returned = LLVM.Value[]
+        for bb in fn.blocks
+            isa(bb.terminator, LLVM.RetInst) || continue
+            push!(rets, bb.terminator)
+            push!(returned, bb.terminator.operands[1])
+        end
+        isempty(rets) && continue
+        if isa(ty, LLVM.PointerType)
+            same = false
+            for (i, arg) in enumerate(fn.parameters)
+                same = same || arg.value_type == ty && returns_parameter(fn, i, returned)
+            end
+            same || continue
+        end
+        fty = LLVM.FunctionType(ty, LLVM.LLVMType[ty])
+        # LLVM can rename the declaration when its name is taken. Identify it by its
+        # attribute so that we never rewrite a call to an existing function.
+        hide = LLVM.Function(mod, RETURNED_ARGUMENT, fty)
+        push!(hide.function_attributes, StringAttribute(RETURNED_ARGUMENT))
+        for attr in (:nounwind, :willreturn, :nofree, :nosync)
+            push!(hide.function_attributes, EnumAttribute(attr))
+        end
+        hide.memory_effects = LLVM.MemoryEffects(:none)
+        LLVM.@dispose B = IRBuilder() begin
+            for ret in rets
+                position!(B, LLVM.before(ret))
+                ret.operands[1] = call!(B, fty, hide, LLVM.Value[ret.operands[1]])
+            end
+        end
+    end
+    return nothing
+end
+
+# Undo `hide_returned_arguments!`.
+function show_returned_arguments!(mod::LLVM.Module)::Nothing
+    for fn in collect(mod.functions)
+        haskey(fn.function_attributes, RETURNED_ARGUMENT) || continue
+        for u in collect(fn.uses)
+            inst = u.user::LLVM.CallInst
+            replace_uses!(inst, inst.arguments[1])
+            erase!(inst)
+        end
+        erase!(fn)
+    end
+    return nothing
+end
+
 function pre_attr!(mod::LLVM.Module, run_attr)
     if run_attr
+        hide_returned_arguments!(mod)
         for fn in mod.functions
             if isempty(fn.blocks)
                 continue
@@ -3862,6 +3928,7 @@ end
 
 function post_attr!(mod::LLVM.Module, run_attr)
     if run_attr
+        show_returned_arguments!(mod)
         for fn in mod.functions
             if haskey(fn.function_attributes, "restorelinkage_internal")
                 delete!(fn.function_attributes, "restorelinkage_internal")
@@ -4164,9 +4231,14 @@ The parameter that `fn`, a function that calls itself, always returns, or `nothi
 a parameter the attribute `returned` only if every return names it. A function such as
 `f(a, n) = (n == 0 && return a; b = f(a, n - 1); b[1] *= 2; b)` returns it, too: the
 innermost call returns `a`, and each other one what the call inside it returned.
+
+A function that Enzyme handles itself (`enzyme_math_name`) is not looked at, even if all it does is
+to return its argument: a custom rule gives its result another derivative than the argument has, and
+an inactive function gives it none.
 """
 function returned_through_itself(fn::LLVM.Function)::Union{Nothing, Int}
     isa(fn.function_type.return_type, LLVM.PointerType) || return nothing
+    enzyme_math_name(fn) === nothing || return nothing
     returned = LLVM.Value[]
     for bb in fn.blocks
         isa(bb.terminator, LLVM.RetInst) && push!(returned, bb.terminator.operands[1])
@@ -4206,6 +4278,26 @@ function returns_parameter(fn::LLVM.Function, i::Int, returned::Vector{LLVM.Valu
     return direct
 end
 
+# An existing `returned` on either the function or a call lets us or InstCombine
+# replace the result before the Attributor runs. The primal equality says nothing
+# about the derivative supplied by a rule.
+function drop_rule_returned!(fn::LLVM.Function)::Nothing
+    haskey(fn.function_attributes, "enzyme_math") || return nothing
+    fn.function_type.return_type == LLVM.VoidType() && return nothing
+    for i in 1:length(fn.parameters)
+        attrs = fn.parameter_attributes[i]
+        haskey(attrs, :returned) && delete!(attrs, EnumAttribute(:returned))
+    end
+    for call in fn.users
+        isa(call, LLVM.CallBase) && call.called_operand == fn || continue
+        for i in 1:length(call.arguments)
+            attrs = call.argument_attributes[i]
+            haskey(attrs, :returned) && delete!(attrs, EnumAttribute(:returned))
+        end
+    end
+    return nothing
+end
+
 function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
     globs = LLVM.GlobalVariable[]
     for g in mod.globals
@@ -4218,6 +4310,9 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
         end
     end
     todo = collect(mod.functions)
+    for fn in todo
+        drop_rule_returned!(fn)
+    end
     while true
         next = Set{String}()
         changed = false
