@@ -377,7 +377,8 @@ csl_behind_with_rule(t, x) = (csl_put_behind!((t, 1, t[2]), x[1]); csl_sum(t[2],
 # calls it also gets two pointers to the other array.
 csl_ruled_first(t) = t[1]
 csl_ruled_chosen(t) = t[3][1] > 1 ? t[1] : t[2]
-csl_ruled_same(a) = a
+# Not just `a`: a call of a function that always returns its argument is replaced by the argument.
+csl_ruled_same(a) = isempty(a) ? zero(a) : a
 const CslRuledPart = Union{typeof(csl_ruled_first), typeof(csl_ruled_chosen), typeof(csl_ruled_same)}
 csl_ruled_zero(a::Array) = zero(a)
 csl_ruled_zero(a::Base.RefValue) = Ref(zero(a[]))
