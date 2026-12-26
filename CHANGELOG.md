@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Gradients of functions that read and write many arrays inside other objects, such as a
+  tuple of vectors of vectors, take less work to compile and run. Enzyme plans where to
+  look once per argument and checks the arrays together. It still checks only the pairs
+  where a read might follow a store. Check for `batched_object_walks` with
+  `Enzyme.has_dogfood_repair`.
 - A Reverse gradient of a loop that adds up squares, such as `s += abs2(y[i] - a - b * x[i])`, does
   one addition less per element. The derivative of a square adds the same product twice; Enzyme
   now doubles the factor that is the same for the whole loop once before it. On Julia 1.10 the

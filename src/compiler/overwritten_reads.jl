@@ -83,13 +83,23 @@ struct OffsetScope
     others::Dict{Tuple{LLVM.BasicBlock, LLVM.BasicBlock}, Set{LLVM.BasicBlock}}
 end
 
-function OffsetScope(fn::LLVM.Function, arrays::Vector{LLVM.Value}, sizes_fixed::Bool)
+# These facts are independent of the two names being compared.
+struct OffsetFacts
+    loops::Vector{CountedLoop}
+    reducible::Bool
+    equal::Vector{EqualValues}
+end
+function OffsetFacts(fn::LLVM.Function)
     loops, reducible = counted_loops(fn)
+    return OffsetFacts(loops, reducible, equal_values(fn))
+end
+
+function OffsetScope(fn::LLVM.Function, arrays::Vector{LLVM.Value}, sizes_fixed::Bool, facts::OffsetFacts = OffsetFacts(fn))
     return OffsetScope(
-        arrays, loops, LLVM.Value[], sizes_fixed, reducible, Dict{LLVM.BasicBlock, Int}(),
+        arrays, facts.loops, LLVM.Value[], sizes_fixed, facts.reducible, Dict{LLVM.BasicBlock, Int}(),
         Set{LLVM.Value}(), Set{Tuple{LLVM.Value, Int}}(), Set{LLVM.Value}(), Set{Tuple{LLVM.Value, Int}}(),
         NamedArray[], Dict{LLVM.Value, Int}(),
-        Dict{Tuple{LLVM.Value, Int}, Int}(), equal_values(fn), LLVM.BasicBlock[],
+        Dict{Tuple{LLVM.Value, Int}, Int}(), facts.equal, LLVM.BasicBlock[],
         Dict{Tuple{LLVM.BasicBlock, LLVM.BasicBlock}, Set{LLVM.BasicBlock}}(),
     )
 end
@@ -1975,16 +1985,15 @@ function blocks_for_one_array(fn::LLVM.Function, walk::ArrayWalk)::Set{LLVM.Basi
 end
 
 """
-    late_reads(fn, constant, shadowed, activity, sizes_fixed)::LateReads
+    late_reads(fn, constant, shadowed, activity, sizes_fixed, catches)::LateReads
 
 The same for what `fn` reads through `constant` and stores through `shadowed`, two arrays of its
 caller. What is not proved for arrays with the same data and sizes may be for one array object.
 """
 function late_reads(
         fn::LLVM.Function, constant::ArgumentArray, shadowed::ArgumentArray, activity::ActivitySource,
-        sizes_fixed::Bool,
+        sizes_fixed::Bool, catches::Bool,
     )::LateReads
-    catches = may_catch_errors(fn)
     reader, writer = ArrayRoots(constant), ArrayRoots(shadowed)
     escapes = escape_counts(shadowed)
     walk = ArrayWalk(sizes_fixed, catches; from_globals = constant.reached !== nothing, escapes)
@@ -2026,8 +2035,19 @@ function late_reads(
     isempty(writes) && return NO_LATE_READS
     # A recursive call may do anything the function does, in any order.
     fn in walk.active && return LateReads(LATE_READ, first(reads).inst, first(writes).inst)
+    return compare_accesses(
+        fn, reader, writer, activity, walk, sizes, in_reader, in_writer, reads, writes,
+        OffsetFacts(fn), Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}(),
+    )
+end
+
+function compare_accesses(
+        fn::LLVM.Function, reader::ArrayRoots, writer::ArrayRoots, activity::ActivitySource, walk::ArrayWalk,
+        sizes::SizeRoots, in_reader::NamedArray, in_writer::NamedArray, reads::Vector{ArrayAccess}, writes::Vector{ArrayAccess},
+        facts::OffsetFacts, after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}},
+    )::LateReads
     push!(walk.active, fn)
-    scope = OffsetScope(fn, array_objects(in_reader, in_writer), walk.sizes_fixed)
+    scope = OffsetScope(fn, array_objects(in_reader, in_writer), walk.sizes_fixed, facts)
     push!(scope.names, in_reader, in_writer)
     for roots in (reader, writer)
         for i in roots.either
@@ -2049,7 +2069,6 @@ function late_reads(
     for (i, off, at) in sizes.held
         scope.sizes_held[(fn.parameters[i], off)] = at
     end
-    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
     found = NO_LATE_READS
     for w in writes, r in reads
         kind = LATE_READ
@@ -2199,6 +2218,50 @@ is_shadowed(array::GlobalArray)::Bool = array.shadowed
 const LatePair = Tuple{ArgumentArray, ArgumentArray, LateReads}
 has_object(pair::LatePair)::Bool = is_behind_object(pair[1]) || is_behind_object(pair[2])
 
+# For pairs of objects the escape policy and size assumptions are always the same. Find the
+# accesses through each name once, with a common numbering of copies and wrappers. Only their
+# relative order and the proofs about offsets depend on both names.
+struct ObjectAccesses
+    roots::ArrayRoots
+    name::NamedArray
+    accesses::Vector{ArrayAccess}
+end
+struct ObjectAccessCache
+    walk::ArrayWalk
+    reads::Dict{ArgumentArray, ObjectAccesses}
+    writes::Dict{ArgumentArray, ObjectAccesses}
+    facts::OffsetFacts
+    after::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}
+end
+
+function object_accesses!(
+        cache::ObjectAccessCache, fn::LLVM.Function, array::ArgumentArray, writes::Bool, activity::ActivitySource,
+    )::ObjectAccesses
+    saved = writes ? cache.writes : cache.reads
+    prior = get(saved, array, nothing)
+    prior === nothing || return prior
+    roots = ArrayRoots(array)
+    name = NamedArray(fn, roots, cache.walk.summaries)
+    accesses = array_accesses(fn, name, writes, activity, cache.walk)
+    writes && filter!(!is_only_returned, accesses)
+    return saved[array] = ObjectAccesses(roots, name, accesses)
+end
+
+function object_late_reads(
+        cache::ObjectAccessCache, fn::LLVM.Function, reader::ArgumentArray, writer::ArgumentArray, activity::ActivitySource,
+    )::LateReads
+    a = object_accesses!(cache, fn, reader, false, activity)
+    isempty(a.accesses) && return NO_LATE_READS
+    b = object_accesses!(cache, fn, writer, true, activity)
+    isempty(b.accesses) && return NO_LATE_READS
+    # Two distinct objects can hold the same array. The check compares all three kinds
+    # of late reads alike here, so there is no second search assuming one object.
+    return compare_accesses(
+        fn, a.roots, b.roots, activity, cache.walk, SizeRoots(), a.name, b.name, a.accesses, b.accesses,
+        cache.facts, cache.after,
+    )
+end
+
 # The pairs that the derivative has to compare. There can be many arrays, so all of them are taken
 # for one first, which finds more late reads.
 function late_pairs(
@@ -2208,6 +2271,8 @@ function late_pairs(
     may_read_late(fn, readers, writers, activity) || return pairs
     # Only a vector can change its size.
     resizes = may_resize_arrays(fn)
+    catches = may_catch_errors(fn)
+    cache = nothing
     for reader in readers
         others = filter(Base.Fix1(may_lose, reader), writers)
         may_read_late(fn, ArgumentArray[reader], others, activity) || continue
@@ -2215,7 +2280,18 @@ function late_pairs(
             sizes_fixed = !resizes || (
                 !is_behind_object(reader) && !is_behind_object(writer) && ndims(reader.T) > 1 && ndims(writer.T) > 1
             )
-            found = late_reads(fn, reader, writer, activity, sizes_fixed)
+            if reader !== writer && is_behind_object(reader) && is_behind_object(writer)
+                if cache === nothing
+                    walk = ArrayWalk(sizes_fixed, catches; from_globals = reader.source == FROM_GLOBAL, escapes = false)
+                    cache = ObjectAccessCache(
+                        walk, Dict{ArgumentArray, ObjectAccesses}(), Dict{ArgumentArray, ObjectAccesses}(),
+                        OffsetFacts(fn), Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}(),
+                    )
+                end
+                found = object_late_reads(cache, fn, reader, writer, activity)
+            else
+                found = late_reads(fn, reader, writer, activity, sizes_fixed, catches)
+            end
             # A number of a buffer from a pool that is read first is not read from another buffer of it later.
             found.kind == NO_LATE_READ || (reader === writer && is_behind_object(reader) && found.kind != LATE_READ) ||
                 push!(pairs, (reader, writer, found))
@@ -2485,25 +2561,55 @@ function array_row!(B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function,
     return LLVM.Value[start, stop, LLVM.ptrtoint!(B, object, LLVM.Int64Type()), sizes...]
 end
 
+# One check in one function. Different fields of a tuple start from the same parameter, and
+# the answer to whether a throw can be caught depends only on the function that throws.
+# Keep the planner's search budget and visited nodes local to each root.
+struct ObjectPlans
+    caught::Dict{LLVM.Function, Bool}
+    roots::Dict{Union{Int, GlobalArray}, BuildReadNode}
+    emitted::Dict{Tuple{ArgumentArray, Bool}, Tuple{LLVM.Value, LLVM.Value}}
+end
+ObjectPlans() = ObjectPlans(fieldtype(ObjectPlans, 1)(), fieldtype(ObjectPlans, 2)(), fieldtype(ObjectPlans, 3)())
+
+function object_plan!(plans::ObjectPlans, fn::LLVM.Function, array::ArgumentArray)::BuildReadNode
+    reached = array.reached
+    key = reached === nothing ? array.position : reached
+    root = get(plans.roots, key, nothing)
+    root === nothing || return root
+    planner = ReadPlanner(fn.parent, enzyme_context(), plans.caught)
+    if reached === nothing
+        root = BuildReadNode()
+        read_plan_follow!(planner, fn.parameters[array.position], root, 0, 0)
+    else
+        root = object_plan(reached, planner)
+    end
+    return plans.roots[key] = root
+end
+
 # The object of `array`, which stands for the arrays behind it, and the plan of the walk to them (`plan_behind`).
 function object_and_plan!(
-        B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray, writes::Bool,
+        B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray, writes::Bool, plans::ObjectPlans,
     )::Tuple{LLVM.Value, LLVM.Value}
+    pair = get(plans.emitted, (array, writes), nothing)
+    pair === nothing || return pair
     i64 = LLVM.Int64Type()
-    reached = array.reached
     words = Int[]
-    behind = reached === nothing ? plan_behind(fn.parameters[array.position], array.at, writes, enzyme_context()) :
-        plan_behind(reached, fn.parent, writes, enzyme_context())
+    behind = plan_behind(object_plan!(plans, fn, array), array.at, writes)
     add_plan_words!(words, behind)
     given = LLVM.ConstantArray(i64, [LLVM.ConstantInt(i64, word) for word in words])
     plan = private_constant!(B.insert_block.parent.parent, given, "enzyme_read_plan")
-    reached === nothing || return global_object!(B, reached), plan
+    return plans.emitted[(array, writes)] = (array_holder!(B, gutils, fn, array), plan)
+end
+
+function array_holder!(B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray)::LLVM.Value
+    reached = array.reached
+    reached === nothing || return global_object!(B, reached)
     T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
     object = argument_array!(B, new_from_original(gutils, fn.parameters[array.position]), array, fn.parent.datalayout)
     object = LLVM.pointercast!(B, object, T_prjlvalue)
     # A field may be without an object.
     missing_object = LLVM.icmp!(B, LLVM.API.LLVMIntEQ, object, LLVM.null(T_prjlvalue))
-    return LLVM.select!(B, missing_object, unsafe_to_llvm(B, nothing), object), plan
+    return LLVM.select!(B, missing_object, unsafe_to_llvm(B, nothing), object)
 end
 
 # A call from the derivative to `name`, an entry point that walks objects and says whether it found shared memory.
@@ -2530,6 +2636,7 @@ end
 # function reads if `writes` is set, and else writes (`overwrites_behind`).
 function overwritten_behind!(
         B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray, writes::Bool, pairs::Vector{LatePair},
+        plans::ObjectPlans,
     )::LLVM.Value
     i64 = LLVM.Int64Type()
     words = LLVM.Value[]
@@ -2541,16 +2648,16 @@ function overwritten_behind!(
         append!(words, row[4:end])
     end
     known = word_table!(B, words)
-    object, plan = object_and_plan!(B, gutils, fn, array, writes)
+    object, plan = object_and_plan!(B, gutils, fn, array, writes, plans)
     args = LLVM.Value[object, plan, LLVM.ConstantInt(i64, Int(writes)), known, LLVM.ConstantInt(i64, length(pairs))]
     return call_object_walk!(B, OVERWRITES_BEHIND, args)
 end
 
 # The same if both arrays are behind an object (`overwrites_between`).
 function overwritten_between!(
-        B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, reader::ArgumentArray, writer::ArgumentArray,
+        B::LLVM.IRBuilder, reader::Tuple{LLVM.Value, LLVM.Value}, writer::Tuple{LLVM.Value, LLVM.Value},
     )::LLVM.Value
-    args = LLVM.Value[object_and_plan!(B, gutils, fn, reader, false)..., object_and_plan!(B, gutils, fn, writer, true)...]
+    args = LLVM.Value[reader..., writer...]
     return call_object_walk!(B, OVERWRITES_BETWEEN, args)
 end
 
@@ -2837,20 +2944,99 @@ function pairs_of_objects(pairs::Vector{LatePair}, side::Int)::Vector{Vector{Lat
     return found
 end
 
+# The pairs of one origin are in reader order. Store runs of writer indices, inclusive,
+# for each reader. In particular, if the function alternates stores with reads, the
+# growing prefix of writers for each reader takes two words. Never add a pair for a
+# read that can only happen before its store.
+function object_pair_words(pairs::Vector{LatePair}, readers::Vector{ArgumentArray}, writers::Vector{ArgumentArray})::Vector{Int}
+    numbers = Dict{ArgumentArray, Int}()
+    for (j, writer) in enumerate(writers)
+        numbers[writer] = j
+    end
+    words = Vector{Int}(undef, 3 + length(readers))
+    words[1], words[2] = -length(readers), length(writers)
+    k = 1
+    for (i, reader) in enumerate(readers)
+        words[2 + i] = length(words) + 1
+        while k <= length(pairs) && pairs[k][1] == reader
+            j = numbers[pairs[k][2]]
+            if length(words) >= words[2 + i] && last(words) + 1 == j
+                words[end] = j
+            else
+                push!(words, j, j)
+            end
+            k += 1
+        end
+    end
+    @assert k > length(pairs)
+    words[3 + length(readers)] = length(words) + 1
+    return words
+end
+
+# The first object on either side is passed directly, just as for one pair. For
+# more pairs, the first pointer gives the constant list of pairs. The other gives
+# a stack table of (object, plan) rows, writers first. Its unused first word gets
+# the index of the first reader to report. Keep every object live across the call.
+function object_tables!(
+        B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, plans::ObjectPlans, pairs::Vector{LatePair},
+        readers::Vector{ArgumentArray},
+    )::LLVM.Value
+    writers = unique!(ArgumentArray[pair[2] for pair in pairs])
+    i64 = LLVM.Int64Type()
+    words = object_pair_words(pairs, readers, writers)
+    given = LLVM.ConstantArray(i64, [LLVM.ConstantInt(i64, word) for word in words])
+    lists = private_constant!(B.insert_block.parent.parent, given, "enzyme_object_pairs")
+    roots, rows = LLVM.Value[], LLVM.Value[]
+    for writes in (true, false)
+        for (i, array) in enumerate(writes ? writers : readers)
+            object, plan = object_and_plan!(B, gutils, orig.parent.parent, array, writes, plans)
+            push!(roots, object)
+            address = if i == 1
+                LLVM.ConstantInt(i64, 0)
+            else
+                ptr = emit_pointerfromobjref!(B, struct_ptr!(B, object, LLVM.StructType(LLVMType[])))
+                LLVM.ptrtoint!(B, ptr, i64)
+            end
+            push!(rows, address, LLVM.ptrtoint!(B, plan, i64))
+        end
+    end
+    table = word_table!(B, rows)
+    token = emit_gc_preserve_begin(B, roots)
+    overwritten_between!(B, (roots[length(writers) + 1], lists), (first(roots), table))
+    emit_gc_preserve_end(B, token)
+    return LLVM.load!(B, i64, LLVM.pointercast!(B, table, LLVM.PointerType(i64)))
+end
+
 # The same for pairs of which one array or both are behind another object.
 function raise_behind_objects!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, pairs::Vector{LatePair})::Nothing
+    isempty(pairs) && return nothing
     fn = orig.parent.parent
+    plans = ObjectPlans()
+    groups = Dict{PairOrigin, Vector{LatePair}}()
     for pair in pairs
-        reader, writer, found = pair
+        reader, writer, _ = pair
         is_behind_object(reader) && is_behind_object(writer) || continue
-        message = overwritten_read_message(found, pair_origin(pair))
-        raise_overwritten_read!(B, orig, message, overwritten_between!(B, gutils, fn, reader, writer))
+        push!(get!(Vector{LatePair}, groups, pair_origin(pair)), pair)
+    end
+    for origin in sort!(collect(keys(groups)))
+        group = groups[origin]
+        if length(group) > 1
+            readers = unique!(ArgumentArray[pair[1] for pair in group])
+            lost = object_tables!(B, gutils, orig, plans, group, readers)
+            raise_many_pairs!(B, orig, group, origin, lost)
+            continue
+        end
+        reader, writer, found = only(group)
+        message = overwritten_read_message(found, origin)
+        a = object_and_plan!(B, gutils, fn, reader, false, plans)
+        b = object_and_plan!(B, gutils, fn, writer, true, plans)
+        raise_overwritten_read!(B, orig, message, overwritten_between!(B, a, b))
     end
     # One walk for each object, along what the function reads there or what it writes.
     for side in (1, 2)
         for beside in pairs_of_objects(pairs, side)
             array, origin = first(beside)[side], pair_origin(first(beside))
-            lost = overwritten_behind!(B, gutils, fn, array, side == 2, beside)
+            lost = overwritten_behind!(B, gutils, fn, array, side == 2, beside, plans)
             message = overwritten_read_message(last(first(beside)), origin, length(beside) > 1)
             raise_overwritten_read!(B, orig, message, lost)
         end
@@ -2864,6 +3050,12 @@ function check_many_pairs!(
     )::Nothing
     readers = unique!(ArgumentArray[pair[1] for pair in many])
     lost = first_overwritten!(B, gutils, orig.parent.parent, many, readers)
+    return raise_many_pairs!(B, orig, many, origin, lost)
+end
+
+function raise_many_pairs!(
+        B::LLVM.IRBuilder, orig::LLVM.CallInst, many::Vector{LatePair}, origin::PairOrigin, @nospecialize(lost::LLVM.Value),
+    )::Nothing
     # The first is never raised. The pairs of one reader stand together.
     messages = LLVM.Constant[]
     for (k, (reader, _, found)) in enumerate(many)
