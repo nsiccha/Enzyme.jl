@@ -568,11 +568,27 @@ ogb_append_any(x) = (y = 2 .* x; push!(OGB_ANY_LOG, y); sum(y))
 ogb_append_typed(x) = (y = 2 .* x; push!(OGB_TYPED_LOG, y); sum(y))
 ogb_read_any(x) = (push!(OGB_ANY_LOG, 2 .* x); sum(OGB_ANY_LOG[end]::Vector{Float64}))
 ogb_read_typed(x) = (push!(OGB_TYPED_LOG, 2 .* x); sum(OGB_TYPED_LOG[end]))
+ogb_read_any(x, i) = (push!(OGB_ANY_LOG, 2 .* x); sum(OGB_ANY_LOG[i]::Vector{Float64}))
+ogb_read_typed(x, i) = (push!(OGB_TYPED_LOG, 2 .* x); sum(OGB_TYPED_LOG[i]))
 function ogb_replace_existing(x)
     isempty(OGB_TYPED_LOG) && return sum(x)
     OGB_TYPED_LOG[1] = 2 .* x
     return sum(OGB_TYPED_LOG[1])
 end
+
+function ogb_log_derivative(mode, f, args...)
+    x = ogb_x()
+    if mode == :forward
+        return only(autodiff(Forward, Const(f), Duplicated(x, ones(3)), args...))
+    end
+    dx = zero(x)
+    autodiff(Reverse, Const(f), Active, Duplicated(x, dx), args...)
+    return dx
+end
+
+# On Julia 1.10 the compiler can replace history[end] with the vector just stored.
+# Pass the index at run time to make sure that the derivative really reads the list.
+ogb_log_index(history) = VERSION < v"1.11-" ? (Const(length(history) + 1),) : ()
 
 @testset "Append to a global list of $T ($mode)" for (T, history, keep, read_back) in (
             (Any, OGB_ANY_LOG, ogb_append_any, ogb_read_any),
@@ -585,14 +601,11 @@ end
     end
     # Check the first call alone. An error on the second direction could hide a
     # lost derivative on the first, when the list had no elements yet.
-    if mode == :forward
-        @test_throws OGBError autodiff(Forward, Const(read_back), Duplicated(ogb_x(), ones(3)))
-    else
-        @test_throws OGBError ogb_gradient(Val(mode), read_back, ogb_x())
-    end
+    @test_throws OGBError ogb_log_derivative(mode, read_back, ogb_log_index(history)...)
+    @test isempty(history)
     @test ogb_gradient(Val(mode), keep, ogb_x()) ≈ fill(2.0, 3)
     @test last(history) == 2 .* ogb_x()
-    @test_throws OGBError ogb_gradient(Val(mode), read_back, ogb_x())
+    @test_throws OGBError ogb_log_derivative(mode, read_back, ogb_log_index(history)...)
 
     # Make the next append grow the backing memory even if an earlier call left spare space.
     if VERSION >= v"1.11-"
@@ -611,6 +624,20 @@ end
     end
     empty!(history)
     sizehint!(history, 0)
-    @test_throws OGBError ogb_gradient(Val(mode), read_back, ogb_x())
+    @test_throws OGBError ogb_log_derivative(mode, read_back, ogb_log_index(history)...)
     @test isempty(history)
+
+    if VERSION < v"1.11-"
+        # Also check the literal history[end]. If the load disappears the sum must
+        # still receive the full derivative, even on the first call.
+        for _ in 1:2
+            result = try
+                ogb_log_derivative(mode, read_back)
+            catch err
+                err isa OGBError || rethrow()
+                nothing
+            end
+            @test result === nothing || result ≈ (mode == :forward ? 6.0 : fill(2.0, 3))
+        end
+    end
 end

@@ -10,8 +10,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - On Julia 1.13, `push!(history, y)` could make Enzyme refuse a correct
   gradient when `history` was a global list and the function used `y`
   directly. Enzyme now recognizes the copy that makes room in the list.
-  Reading the new vector through `history[end]` still requires a derivative
-  for the list, even when it started empty (`global_vector_push`).
+  If the compiled function loads the new vector through the list, Enzyme
+  now detects the lost derivative even when the list started empty
+  (`global_vector_push`).
 
 - With `--check-bounds=yes`, Enzyme could refuse a correct gradient when
   a loop read an array before overwriting it or only read a global array.
