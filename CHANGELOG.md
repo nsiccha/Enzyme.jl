@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `autodiff_deferred` inside a kernel differentiates a math function itself, such as `Const(sin)`. The
+  function got the method of the processor, where every function that it calls gets the one of the
+  kernel. With the `CPU` backend of KernelAbstractions 0.10, compilation stopped with an
+  `InvalidIRError` about 128-bit integers. Check for `deferred_kernel_methods` with
+  `Enzyme.has_dogfood_repair`.
+- Two calls of one function can hold a `Const` array in different fields of a struct, as in
+  `f(S(c, x)) + f(S(x, c))`. In a kernel, Reverse raised `EnzymeRuntimeActivityError` for it, and
+  on the processor each call copied the array. No gradient was wrong. Check for
+  `constant_fields_by_call` with `Enzyme.has_dogfood_repair`.
 - Gradients of functions that read and write many arrays inside other objects, such as a
   tuple of vectors of vectors, take less work to compile and run. Enzyme plans where to
   look once per argument and checks the arrays together. It still checks only the pairs

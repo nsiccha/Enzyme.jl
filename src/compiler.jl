@@ -3871,6 +3871,20 @@ GPUCompiler.method_table(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:Enzyme
 GPUCompiler.method_table_view(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:EnzymeCompilerParams})) =
     GPUCompiler.method_table_view(unwrap_enzyme_job(job))
 
+# `deferred_id_generator` looks up the function to differentiate on the host, where the methods
+# that a kernel uses in place of the host's are not known. For a derivative that is linked into a
+# kernel, take the kernel's method, as for every function that this one calls. The return type in
+# the job is the kernel's already (see `deferred_return_type`).
+function with_kernel_method(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:EnzymeCompilerParams}))
+    job.config.target.target isa GPUCompiler.NativeCompilerTarget && return job
+    sig = job.source.specTypes
+    sig isa DataType || return job
+    interp = GPUCompiler.get_interpreter(unwrap_enzyme_job(job))
+    mi = my_methodinstance(interp, sig.parameters[1], Tuple{sig.parameters[2:end]...})
+    (mi === nothing || mi === job.source) && return job
+    return CompilerJob(mi, job.config, job.world)
+end
+
 struct UnknownTapeType end
 
 
@@ -7192,6 +7206,7 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     if isassigned(ENZYME_CONTEXT) && ENZYME_CONTEXT[].world > job.world
         job = CompilerJob(job.source, job.config, ENZYME_CONTEXT[].world)
     end
+    job = with_kernel_method(job)
     enzyme_ctx = EnzymeContext(job.world)
     enzyme_ctx.without_tape_arena = isassigned(ENZYME_CONTEXT) || WITHOUT_TAPE_ARENA[]
     enzyme_ctx.job = job
