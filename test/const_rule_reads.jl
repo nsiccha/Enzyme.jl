@@ -54,7 +54,8 @@ end
 crr_array(a::Vector) = a
 crr_array(t) = t.b
 crr_times(a, s) = crr_array(a)[1] * s
-crr_same(a) = a
+# Not just `a`: a call of a function that always returns its argument is replaced by the argument.
+crr_same(a) = isempty(a) ? zero(a) : a
 crr_times_same(a, s) = crr_same(a)[1] * s
 const CrrTimes = Union{typeof(crr_times), typeof(crr_times_same)}
 
