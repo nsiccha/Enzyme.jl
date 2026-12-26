@@ -1,11 +1,15 @@
 # Sort the values and all their shadows by the same permutation.
-function sort_with_shadows!(xs, shadows; kwargs...)
+function sort_with_shadows!(config, xs, shadows; kwargs...)
     inds = sortperm(xs; kwargs...)
     xs .= xs[inds]
-    for dx in shadows
+    # An inactive lane can be the primal itself. Remember this before
+    # shadow_at_call wraps each array in a new header for the reverse pass.
+    inactive = EnzymeRules.runtime_activity(config) ? map(Base.Fix2(===, xs), shadows) : nothing
+    for (i, dx) in enumerate(shadows)
+        inactive !== nothing && inactive[i] && continue
         dx .= dx[inds]
     end
-    return inds
+    return inds, inactive
 end
 
 function EnzymeRules.forward(
@@ -15,7 +19,7 @@ function EnzymeRules.forward(
         xs::Union{Duplicated{T}, BatchDuplicated{T}};
         kwargs...,
     ) where {T <: AbstractArray{<:AbstractFloat}}
-    sort_with_shadows!(xs.val, array_storage_shadows(xs); kwargs...)
+    sort_with_shadows!(config, xs.val, array_storage_shadows(xs); kwargs...)
     if EnzymeRules.needs_primal(config) && EnzymeRules.needs_shadow(config)
         return xs
     elseif EnzymeRules.needs_shadow(config)
@@ -56,10 +60,10 @@ function EnzymeRules.augmented_primal(
         kwargs...,
     ) where {T <: AbstractArray{<:AbstractFloat}}
     shadows = array_storage_shadows(xs)
-    inds = sort_with_shadows!(xs.val, shadows; kwargs...)
+    inds, inactive = sort_with_shadows!(config, xs.val, shadows; kwargs...)
     primal = EnzymeRules.needs_primal(config) ? xs.val : nothing
     shadow = EnzymeRules.needs_shadow(config) ? xs.dval : nothing
-    return EnzymeRules.AugmentedReturn(primal, shadow, (inds, map(shadow_at_call, shadows)))
+    return EnzymeRules.AugmentedReturn(primal, shadow, (inds, map(shadow_at_call, shadows), inactive))
 end
 
 function EnzymeRules.reverse(
@@ -70,8 +74,9 @@ function EnzymeRules.reverse(
         xs::Union{Duplicated{T}, BatchDuplicated{T}};
         kwargs...,
     ) where {T <: AbstractArray{<:AbstractFloat}}
-    inds, shadows = tape
-    for dx in shadows
+    inds, shadows, inactive = tape
+    for (i, dx) in enumerate(shadows)
+        inactive !== nothing && inactive[i] && continue
         # Send the adjoint of each sorted element back to its original position.
         dx[inds] = copy(dx)
     end

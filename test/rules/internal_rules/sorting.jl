@@ -116,6 +116,27 @@ sort_constant(a, x) = (sort!(a); a[1] * x[2])
     @test xs.dval[2] == [9.0, 7.0, 8.0][eachindex(xs.dval[2])]
 end
 
+@testset "sort! skips a shadow that is the primal under runtime activity" begin
+    data = [3.0, 1.0, 2.0]
+    xs = BatchDuplicated(data, (data, [30.0, 10.0, 20.0]))
+    fwd = EnzymeRules.FwdConfig{true, true, 2, true, false}()
+    @test (@inferred EnzymeRules.forward(fwd, Const(sort!), typeof(xs), xs)) === xs
+    @test data == [1.0, 2.0, 3.0]
+    @test xs.dval[2] == [10.0, 20.0, 30.0]
+
+    data .= (3.0, 1.0, 2.0)
+    xs.dval[2] .= (30.0, 10.0, 20.0)
+    rev = EnzymeRules.RevConfig{true, true, 2, (false, true), true, false}()
+    aug = @inferred EnzymeRules.augmented_primal(rev, Const(sort!), typeof(xs), xs)
+    @test aug.primal === aug.shadow[1] === data
+    @test data == [1.0, 2.0, 3.0]
+    @test aug.shadow[2] == [10.0, 20.0, 30.0]
+    aug.shadow[2] .= (4.0, 5.0, 6.0)
+    EnzymeRules.reverse(rev, Const(sort!), typeof(xs), aug.tape, xs)
+    @test data == [1.0, 2.0, 3.0]
+    @test xs.dval[2] == [6.0, 4.0, 5.0]
+end
+
 function sort_unique(x)
     l = copy(x)
     push!(l, x[1])
