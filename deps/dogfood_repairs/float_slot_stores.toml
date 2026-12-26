@@ -1,0 +1,2 @@
+summary = "A store of a float into a matching field of a stack tuple keeps its type even when a vararg method receives zero, avoiding the Cannot deduce type of store warning in Reverse"
+tests = ["test/truetype_loadstore.jl"]

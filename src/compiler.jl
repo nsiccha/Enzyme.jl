@@ -7270,9 +7270,10 @@ end
     loadstore_entries(world, inst, dl, enzyme_ctx)
 
 The `(type, offset)` entries for the bytes read by the load or written by the store
-`inst`, or `nothing` if its LLVM type already says what they are (a float or a
-pointer), if its pointer cannot be traced back to a Julia object of known concrete
-type, or if the Julia layout has no float or pointer there.
+`inst`, or `nothing` if no layout is known or needed. A floating-point store to
+a matching field of a stack slot gets the field's type. In a vararg tuple such
+as `(0.0, view(x, r))`, the slot has no single element type and libEnzyme treats
+the zero as compatible with any type, even when passed through an argument.
 
 Type analysis otherwise takes the type of those bytes from that of the memory behind
 the base pointer, which it only keeps up to `maxtypeoffset`. An integer load or store
@@ -7283,7 +7284,15 @@ function loadstore_entries(world::UInt, inst::Union{LLVM.LoadInst, LLVM.StoreIns
     ops = LLVM.operands(inst)
     ty = inst isa LLVM.LoadInst ? LLVM.value_type(inst) : LLVM.value_type(ops[1])
     ptr = inst isa LLVM.LoadInst ? ops[1] : ops[2]
-    if ty isa LLVM.FloatingPointType || ty isa LLVM.PointerType
+    if ty isa LLVM.FloatingPointType
+        inst isa LLVM.StoreInst && ptr isa LLVM.GetElementPtrInst || return nothing
+        slot = ptr.operands[1]
+        slot isa LLVM.AllocaInst || return nothing
+        field = slot_field_layout(ptr, slot, dl)
+        field !== nothing && first(field) == ty || return nothing
+        concrete = floating_point_concrete_type(ty)
+        return concrete === nothing ? nothing : [(concrete, 0)]
+    elseif ty isa LLVM.PointerType
         return nothing
     end
     size = Int(LLVM.storage_size(dl, ty))
@@ -8483,7 +8492,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             end
         end
 
-        # Give integer loads and stores the type of the Julia memory they access.
+        # Give loads and stores the type of the Julia memory they access.
         if isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)
             found = loadstore_entries(job.world, inst, DL, enzyme_ctx)
             if found !== nothing

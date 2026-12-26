@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can infer the type of a floating-point store when a vararg method
+  packs a zero and a view into a tuple. Compiling calls such as `typed_vcat`
+  on Julia 1.10 could warn `Cannot deduce type of store` even though the
+  assumed type was correct. Check for `float_slot_stores` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse can now vectorize the sum for each entry of the gradient of `q` in
   `mul!(r, X, q)` when `X` is a `Matrix{Float32}` and `r` and `q` are `Vector{Float64}`.
   Enzyme lets the compiler regroup these additions when it recognizes the row loop
