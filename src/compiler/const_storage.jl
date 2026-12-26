@@ -228,8 +228,9 @@ below(path::StoragePath)::StoragePath = StoragePath(path, path.fields, ANY_OFFSE
 
 Places in an object that a function accesses, each with an instruction that does so: one
 for each place or, with `per_block`, one for each place and basic block, the first in the
-block or the last (`latest`). `repeats` are the later ones in the block without a copy, if the
-first is kept: of two stores a check may be about the second (`all_accesses`).
+block or the last (`latest`). For stores without a copy, `repeats` keeps later stores in the
+block: a check may be about the second (`all_accesses`). For a view of a reshape, it also
+keeps earlier reads: a fill may come between two reads (`note_refilled_view!`).
 """
 struct StorageAccesses <: AbstractVector{Tuple{StoragePath, LLVM.Instruction}}
     found::Vector{Tuple{StoragePath, LLVM.Instruction}}
@@ -443,6 +444,7 @@ it into an object that holds active data (`beside_active`). One that meets such 
 object and does not follow it notes that in `met_header`, and counts it as a read. `one_slot` are
 the calls into a body in the walked function itself that get the object through one pointer
 in memory and no other way, so that whatever they do with it goes through one shadow.
+`refilled` maps each header that a call fills before reading its view to the header in the callee.
 `constant_slots` keeps the answers of `brings_only_object` for the pointers known at the time,
 and `rounds` which instructions LLVM repeated when it unrolled a loop (`loop_rounds`).
 
@@ -460,6 +462,7 @@ struct StorageSummaries
     direct::Bool
     recursive::Set{LLVM.Function}
     copies::Dict{Tuple{LLVM.Value, Int}, Int}
+    refilled::Dict{Int, Int}
     copies_only::Bool
     rules::Int
     met_rule::Base.RefValue{Bool}
@@ -476,7 +479,7 @@ StorageSummaries(
     direct::Bool = false; copies_only::Bool = false, rules::Int = RULES_FOLLOWED, headers::Bool = direct,
     copies::Dict{Tuple{LLVM.Value, Int}, Int} = Dict{Tuple{LLVM.Value, Int}, Int}(), choices::Bool = false,
 ) = StorageSummaries(
-    KnownStorageUses(), OpenSummaries(), direct, Set{LLVM.Function}(), copies,
+    KnownStorageUses(), OpenSummaries(), direct, Set{LLVM.Function}(), copies, Dict{Int, Int}(),
     copies_only, rules, Ref(false), headers, Ref(false), Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(),
     Dict{LLVM.Function, Dict{LLVM.Instruction, LLVM.Instruction}}(), direct ? ActiveOrigins() : nothing, choices,
     rules == RULE_BODIES ? StorageSummaries(direct; copies_only, headers, copies, choices) : nothing,
@@ -485,7 +488,7 @@ StorageSummaries(
 # The summaries for a walk of memory that the function makes (`filled_from_active`). They share
 # what such walks found in callees.
 origin_summaries(summaries::StorageSummaries, origins::ActiveOrigins)::StorageSummaries = StorageSummaries(
-    origins.known, origins.open, false, origins.recursive, origins.copies, false, RULES_FOLLOWED, Ref(false), true, Ref(false),
+    origins.known, origins.open, false, origins.recursive, origins.copies, Dict{Int, Int}(), false, RULES_FOLLOWED, Ref(false), true, Ref(false),
     Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(), summaries.rounds, origins, false, nothing,
 )
 
@@ -769,7 +772,8 @@ function record_access!(accesses::StorageAccesses, path::StoragePath, inst::LLVM
             found[i] = (path, inst)
             inst = other
         end
-        (accesses.latest || path.copy != 0) && return nothing
+        path.copy != 0 && return nothing
+        accesses.latest && !(in_reshaped(path) && in_view(path)) && return nothing
         if !((path, inst) in accesses.known_repeats)
             push!(accesses.known_repeats, (path, inst))
             push!(accesses.repeats, (path, inst))
@@ -2231,11 +2235,28 @@ function find_misuse!(use::StorageUse, any_order::Bool, summaries::StorageSummar
             if may_miss(summaries, written, read_at)
                 isempty(use.misused) && push!(use.misused, (store, read))
             elseif !kept_in_reshaped(written, read_at, any_order)
+                !at_any_time && refills_view(summaries, written, store, read_at, read) && continue
                 add_late!(use, store, true, in_reshaped(written) && in_view(written), written)
             end
         end
     end
     return nothing
+end
+
+# Two calls can each make a view of a fresh reshape, fill it and read it. The
+# second call then reads its own numbers. Match the same local header and
+# arguments, so a call with a different range cannot hide a lost derivative.
+function refills_view(
+        summaries::StorageSummaries, written::StoragePath, store::LLVM.Instruction,
+        read_at::StoragePath, read::LLVM.Instruction,
+    )::Bool
+    (in_reshaped(written) && in_view(written) && in_reshaped(read_at) && in_view(read_at)) || return false
+    (store isa LLVM.CallInst && read isa LLVM.CallInst && store != read) || return false
+    header = reshaped_header(read_at)
+    inner = get(summaries.refilled, header, 0)
+    inner > 0 && get(summaries.copies, (read, inner), 0) == header || return false
+    get(summaries.copies, (store, inner), 0) == reshaped_header(written) || return false
+    return store.called_operand == read.called_operand && store.arguments == read.arguments
 end
 
 # Put a store in a round of a loop and a read in a later one into `use.misused`, if both go through
@@ -4894,8 +4915,12 @@ function apply_callee_use!(
     for (rel, _) in inner.lost
         record_access!(use.lost, place_in_caller(summaries, call, base, rel, passed, beside), call)
     end
-    for (rel, _) in inner.reads
-        record_access!(use.reads, place_in_caller(summaries, call, base, rel, passed, beside), call)
+    for (rel, read) in inner.reads
+        at = place_in_caller(summaries, call, base, rel, passed, beside)
+        record_access!(use.reads, at, call)
+        if active && summaries.copies_only && in_reshaped(rel) && in_view(rel) && in_reshaped(at)
+            note_refilled_view!(summaries, call, inner, rel, read, reshaped_header(at))
+        end
     end
     for (rel, _) in inner.loads
         record_access!(use.loads, place_in_caller(summaries, call, base, rel, passed, beside), call)
@@ -4926,6 +4951,31 @@ function apply_callee_use!(
         changed |= put_pointer!(use, slots, paths, call, call.arguments[position], at, put, fn, gutils, summaries, summary)
     end
     return changed
+end
+
+# Only a view of an array made here, with a write before the read in the
+# same block. Any read that can see the previous call's numbers rules it out.
+function note_refilled_view!(
+        summaries::StorageSummaries, call::LLVM.CallInst, inner::StorageUse,
+        rel::StoragePath, read::LLVM.Instruction, header::Int,
+    )::Nothing
+    local_header = reshaped_header(rel)
+    (header > 0 && local_header > 0 && get(summaries.copies, (call, local_header), 0) == header) || return nothing
+    get(summaries.refilled, header, local_header) == local_header || return nothing
+    for (written, store) in inner.stores
+        (written.own == rel.own && same_place(written, rel)) || continue
+        (store.parent == read.parent && comes_before(store, read)) || continue
+        for (path, earlier) in inner.reads.repeats
+            if same_path(path, rel) && earlier.parent == store.parent && !comes_before(store, earlier)
+                summaries.refilled[header] = 0
+                return nothing
+            end
+        end
+        summaries.refilled[header] = local_header
+        return nothing
+    end
+    summaries.refilled[header] = 0
+    return nothing
 end
 
 # Make `call` late for each store that its callee (`inner`) has as late.

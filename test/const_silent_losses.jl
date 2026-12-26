@@ -473,6 +473,15 @@ csl_constant_beside(t, x) = csl_constant_beside_view(t, x) * t[1][1]
 csl_same_header(t, x) = (v = vec(t[2]); csl_fill!(view(v, 1:2), x); csl_sum(view(v, 1:3), x))
 @noinline csl_view_in(t, x) = (v = view(vec(t[2]), 1:2); csl_fill!(v, x); csl_sum(v, x))
 csl_view_twice(t, x) = csl_view_in(t, x) + 2 * csl_view_in(t, x)
+@noinline csl_view_prior(t, x) = (v = view(vec(t[2]), 1:2); s = csl_sum(v, x); csl_fill!(v, x); s)
+csl_view_prior_twice(t, x) = csl_view_prior(t, x) + 2 * csl_view_prior(t, x)
+@noinline function csl_view_both(t, x)
+    v = view(vec(t[2]), 1:2)
+    s = csl_sum(v, x)
+    csl_fill!(v, x)
+    return s + csl_sum(v, x)
+end
+csl_view_both_twice(t, x) = csl_view_both(t, x) + 2 * csl_view_both(t, x)
 @noinline csl_header_of(t, x) = (v = vec(t[2]); csl_fill!(view(v, 1:2), x); v)
 csl_view_returned(t, x) = csl_sum(csl_header_of(t, x), x)
 csl_tuple_viewed(t, x) = (csl_fill!(view(vec(t[2]), 1:2), x); csl_sum(t[2], x))
@@ -579,6 +588,7 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_tuple_shifted, csl_tuple), (csl_tuple_moved, csl_tuple), (csl_tuple_viewed, csl_tuple),
             (csl_two_vecs, csl_tuple), (csl_vec_left, csl_tuple), (csl_own_list, csl_with_list),
             (csl_view_then_vec, csl_tuple), (csl_two_views, csl_tuple),
+            (csl_view_prior_twice, csl_tuple), (csl_view_both_twice, csl_tuple),
             (csl_part_filled, csl_tuple), (csl_vec_shifted, csl_tuple), (csl_filled_two_deep, csl_tuple),
             (csl_view_and_array, csl_tuple), (csl_array_behind, csl_tuple), (csl_read_behind, csl_tuple),
             (csl_read_deeper, csl_tuple), (csl_read_beside, csl_tuple), (csl_read_apart, csl_tuple), (csl_second_read, csl_tuple),
