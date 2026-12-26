@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse on Julia 1.10 now differentiates filtered nested sums such as
+  `sum(x * y^2 for x in q for y in q if x > y)`. The inner sum can return a number or an
+  empty marker. Enzyme used to mistake the number's bits for a pointer and abort Julia
+  during compilation. Check for `single_union_payload` with `Enzyme.has_dogfood_repair`.
 - A Reverse gradient of a small function takes less time per call. The check that a `Const` array
   shares no memory with the other arguments compares a few arrays directly instead of first
   looking up an earlier answer (`plain_check_first`), the caches of a short loop are in the
