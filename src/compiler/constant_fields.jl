@@ -2142,6 +2142,23 @@ function address_integer(@nospecialize(v::LLVM.Value), path::Vector{LLVM.Value} 
     return result
 end
 
+# LLVM computes loop limits from array addresses. Only follow intrinsics
+# known to take the minimum or maximum without retaining their arguments.
+function integer_minmax(call::LLVM.CallInst)::Bool
+    isa(call.called_operand, LLVM.Function) && isempty(call.operand_bundles) || return false
+    return LLVM.API.LLVMGetIntrinsicID(call.called_operand) in (
+        LLVM.Intrinsic("llvm.umin").id, LLVM.Intrinsic("llvm.umax").id,
+        LLVM.Intrinsic("llvm.smin").id, LLVM.Intrinsic("llvm.smax").id,
+    )
+end
+
+# The caller must also establish that no handler can recover the index.
+function bounds_error_index(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
+    return public_runtime_name(called_function_name(call)) == "jl_bounds_error_int" &&
+        length(call.arguments) == 2 && call.arguments[2] == val &&
+        isempty(call.operand_bundles) && isa(call.parent.terminator, LLVM.UnreachableInst)
+end
+
 # Whether an integer, and everything computed from it, stays an integer. The
 # difference of two addresses is a byte offset, which holds no address: Julia 1.12
 # computes a `MemoryRef`'s offset from its data pointer that way, and the reverse
@@ -2168,21 +2185,13 @@ function never_pointer_again(
             if context isa MixedSiteWalk
                 isa(user, LLVM.AtomicRMWInst) && return false
                 if isa(user, LLVM.CallBase)
-                    isa(user, LLVM.CallInst) && isa(user.called_operand, LLVM.Function) &&
-                        isempty(user.operand_bundles) || return false
-                    LLVM.API.LLVMGetIntrinsicID(user.called_operand) in (
-                        LLVM.Intrinsic("llvm.umin").id, LLVM.Intrinsic("llvm.umax").id,
-                        LLVM.Intrinsic("llvm.smin").id, LLVM.Intrinsic("llvm.smax").id,
-                    ) || return false
+                    isa(user, LLVM.CallInst) && integer_minmax(user) || return false
                 end
             end
             never_pointer_again(context, user, seen) || return false
         elseif context isa MixedSiteWalk && isa(user, LLVM.CallInst)
             # A catch block could use the index preserved in the exception.
-            public_runtime_name(called_function_name(user)) == "jl_bounds_error_int" &&
-                length(user.arguments) == 2 && user.arguments[2] == val &&
-                isa(user.parent.terminator, LLVM.UnreachableInst) &&
-                uncaught_exception(user.parent.parent, context) || return false
+            bounds_error_index(user, val) && uncaught_exception(user.parent.parent, context) || return false
         elseif isa(user, LLVM.GetElementPtrInst)
             # An index: the GEP's activity is its pointer operand's (the byte offsets
             # `nodecayed_phis!` computes on Julia 1.12).

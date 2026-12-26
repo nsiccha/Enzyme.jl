@@ -1833,7 +1833,7 @@ function array_accesses(
                 when == NOT_ACCESSED || push!(found, ArrayAccess(inst, when == ANY_LATER_TIME))
             elseif isa(inst, LLVM.PtrToIntInst) && reaches_numbers(name, inst.operands[1])
                 # An address may also be the key of a table.
-                address_uses!(found, inst, name, Set{LLVM.Value}()) || (writes && !walk.escapes) ||
+                address_uses!(found, inst, name, Set{LLVM.Value}(), walk.catches) || (writes && !walk.escapes) ||
                     push!(found, ArrayAccess(inst, true))
             end
         end
@@ -1849,17 +1849,53 @@ function array_accesses(
     return found
 end
 
+# With bounds checks, LLVM can turn the address of an element into a loop limit
+# using integer min/max, and use it to reconstruct the index where the loop would
+# throw. Neither accesses the array. Check every use before disregarding the
+# address: the same integer could still reach a store, a call or another pointer.
+function only_loop_bounds(val::LLVM.Instruction, catches::Bool, seen::Set{LLVM.Value})::Bool
+    val in seen && return true
+    push!(seen, val)
+    for u in val.uses
+        user = u.user
+        user isa LLVM.ICmpInst && continue
+        if user isa LLVM.CallInst
+            !catches && bounds_error_index(user, val) && continue
+            integer_minmax(user) || return false
+        elseif !(
+                user isa Union{
+                    LLVM.PHIInst, LLVM.SelectInst, LLVM.FreezeInst, LLVM.AddInst, LLVM.SubInst,
+                    LLVM.LShrInst, LLVM.AndInst, LLVM.XorInst,
+                }
+            )
+            return false
+        end
+        user.value_type isa LLVM.IntegerType || return false
+        only_loop_bounds(user, catches, seen) || return false
+    end
+    return true
+end
+
 # Add the calls that get the address `val`, an integer: routines such as those of BLAS, which use
 # it during the call. An address that is only compared, as in a check whether two arrays
 # overlap, gives no access. `false` if the address may be used otherwise.
-function address_uses!(found::Vector{ArrayAccess}, val::LLVM.Instruction, name::NamedArray, seen::Set{LLVM.Value})::Bool
+function address_uses!(
+        found::Vector{ArrayAccess}, val::LLVM.Instruction, name::NamedArray, seen::Set{LLVM.Value}, catches::Bool,
+    )::Bool
     val in seen && return true
     push!(seen, val)
     known = true
     for u in val.uses
         user = u.user
         (isa(user, LLVM.ICmpInst) || is_distance(name, user)) && continue
-        if isa(user, LLVM.CallInst)
+        if user isa LLVM.CallInst && integer_minmax(user)
+            # A minimum or maximum can itself be the address of a later
+            # load. Its use need not coincide with this instruction.
+            only_loop_bounds(user, catches, Set{LLVM.Value}()) || push!(found, ArrayAccess(user, true))
+        elseif user isa LLVM.XorInst || user isa LLVM.FreezeInst
+            known &= only_loop_bounds(user, catches, Set{LLVM.Value}())
+        elseif isa(user, LLVM.CallInst)
+            !catches && bounds_error_index(user, val) && continue
             called = user.called_operand
             if !(isa(called, LLVM.Function) && isempty(called.blocks))
                 known = false
@@ -1872,7 +1908,7 @@ function address_uses!(found::Vector{ArrayAccess}, val::LLVM.Instruction, name::
             holds_pointer(user.value_type) ? (known = false) : push!(found, ArrayAccess(user))
         elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
                 isa(user, LLVM.Instruction) && user.opcode in (LLVM.Opcode.Add, LLVM.Opcode.Sub, LLVM.Opcode.And, LLVM.Opcode.LShr)
-            known &= address_uses!(found, user, name, seen)
+            known &= address_uses!(found, user, name, seen, catches)
         else
             known = false
         end

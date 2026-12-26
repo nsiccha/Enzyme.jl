@@ -1,0 +1,10 @@
+summary = "The check for reads after a write no longer treats an array address used only for loop bounds and an uncaught bounds error as a read or a write"
+tests = [
+    "test/const_overwritten_after_read.jl",
+    "test/overwritten_const_reads.jl",
+    "test/overwritten_container_reads.jl",
+    "test/overwritten_global_buffers.jl",
+    "test/overwritten_global_reads.jl",
+    "test/overwritten_object_reads.jl",
+    "test/overwritten_object_writes.jl",
+]

@@ -114,11 +114,17 @@ end
     LLVM.Context() do ctx
         ptr = LLVM.supports_typed_pointers(ctx) ? "i8*" : "ptr"
         slot = LLVM.supports_typed_pointers(ctx) ? "i64*" : "ptr"
+        name = Enzyme.Compiler.NamedArray(
+            Enzyme.Compiler.StorageUse(), Dict(), Dict(), Enzyme.Compiler.GlobalArray[], false,
+        )
         for (handler, extra, safe) in (
                 ("", "", true),
                 ("call void @ijl_enter_handler()", "", false),
                 ("", "call void @escape(i64 %index)", false),
                 ("", "%status = call i64 @save_index(i64 %index)", false),
+                ("", "store i64 %index, $slot %out", false),
+                ("", "%pointer = inttoptr i64 %index to $ptr", false),
+                ("", "call void @escape(i64 %addr)", false),
                 ("", "%old = atomicrmw xchg $slot %out, i64 %index monotonic, align 8", false),
             )
             mod = parse(
@@ -128,10 +134,23 @@ end
                 declare void @escape(i64)
                 declare i64 @save_index(i64)
                 declare i64 @llvm.umin.i64(i64, i64)
+                declare i64 @llvm.umax.i64(i64, i64)
                 define void @check($ptr %array, $ptr %data, $slot %out) {
+                entry:
                     %addr = ptrtoint $ptr %data to i64
-                    %limit = lshr i64 %addr, 3
-                    %index = call i64 @llvm.umin.i64(i64 %limit, i64 123)
+                    %inverted = xor i64 %addr, -1
+                    %end = call i64 @llvm.umax.i64(i64 %addr, i64 64)
+                    %bytes = add i64 %end, %inverted
+                    %limit = lshr i64 %bytes, 3
+                    %last = call i64 @llvm.umin.i64(i64 %limit, i64 123)
+                    %fixed = freeze i64 %last
+                    %first = icmp eq i64 %fixed, 0
+                    br i1 %first, label %error, label %later
+                later:
+                    %next = add i64 %last, 1
+                    br label %error
+                error:
+                    %index = phi i64 [ 1, %entry ], [ %next, %later ]
                     $extra
                     call void @ijl_bounds_error_int($ptr %array, i64 %index)
                     unreachable
@@ -147,6 +166,30 @@ end
             addr = first(LLVM.entry(mod.functions["check"]).instructions)
             walk = Enzyme.Compiler.MixedSiteWalk(mod)
             @test Enzyme.Compiler.never_pointer_again(walk, addr, Set{LLVM.Value}()) == safe
+            accesses = Enzyme.Compiler.ArrayAccess[]
+            known = Enzyme.Compiler.address_uses!(accesses, addr, name, Set{LLVM.Value}(), !isempty(handler))
+            @test (known && isempty(accesses)) == safe
         end
+
+        # A minimum that selects an address can point to an element read
+        # after a store, even though the minimum itself came before the store.
+        mod = parse(
+            LLVM.Module, """
+            declare i64 @llvm.umin.i64(i64, i64)
+            define i64 @read_later($slot %data, $slot %out, i64 %other) {
+                %addr = ptrtoint $slot %data to i64
+                %chosen = call i64 @llvm.umin.i64(i64 %addr, i64 %other)
+                store i64 1, $slot %out
+                %ptr = inttoptr i64 %chosen to $slot
+                %value = load i64, $slot %ptr
+                ret i64 %value
+            }
+            """,
+        )
+        @test LLVM.verify(mod) === nothing
+        addr = first(LLVM.entry(mod.functions["read_later"]).instructions)
+        accesses = Enzyme.Compiler.ArrayAccess[]
+        @test Enzyme.Compiler.address_uses!(accesses, addr, name, Set{LLVM.Value}(), false)
+        @test only(accesses).later
     end
 end
