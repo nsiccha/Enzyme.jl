@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse keeps a `Float64` derivative through local `Float32` arithmetic when reversing
+  a conversion to `Float64`. For example, the derivative of `(x / 1.0f-30) * 1.0e-60`
+  at `x = 2.0f0` is now `1.0f-30`. It used to round to zero before the division.
+  The original calculation and gradient buffer types stay the same. Mixed-precision
+  gradients can round differently. Check for `mixed_precision_adjoints` with
+  `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse now accepts a reused cache of records that keep references
   to read-only rows of a `Const` argument. Replacing the records no longer counts
   as writing the rows. Check for `read_only_record_rows` with
