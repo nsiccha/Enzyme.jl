@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.13 and later, Forward and Reverse now differentiate the real
+  scaling factor in `lmul!(s, X)` and `rmul!(X, s)` at `s == 1` for floating-point
+  arrays and their views. This fixes gradients of normalizations when the
+  entries already sum to one. Check for `scalar_array_scaling` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse keeps a `Float64` derivative through local `Float32` arithmetic when reversing
   a conversion to `Float64`. For example, the derivative of `(x / 1.0f-30) * 1.0e-60`
   at `x = 2.0f0` is now `1.0f-30`. It used to round to zero before the division.
