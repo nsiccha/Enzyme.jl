@@ -543,9 +543,11 @@ include("compiler/unread_tapes.jl")
 include("compiler/zero_fills.jl")
 include("compiler/tracked_tape_pool.jl")
 include("compiler/unread_call_records.jl")
-# The JIT's `__init__` takes these too. `compiler/arrays_behind_objects.jl` defines them.
+# The JIT's `__init__` takes these too. `compiler/arrays_behind_objects.jl` and `compiler/swallowed_errors.jl`
+# define them.
 function enter_overwrites_behind end
 function enter_overwrites_between end
+function swallowed_error end
 include("compiler/orcv2.jl")
 
 include("gradientutils.jl")

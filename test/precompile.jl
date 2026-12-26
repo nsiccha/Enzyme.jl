@@ -1560,6 +1560,60 @@ const WORKLOAD = searches()
 end
 """
 
+# The derivative looks for an error of Enzyme that a `catch` took, by a search that Enzyme's JIT knows by name
+# (repair `direct_error_search`).
+const RETAINED_CATCH = """
+module EnzymeRetainedCatch
+using Enzyme
+struct Writes
+    w::Vector{Float64}
+end
+function (h::Writes)(x)
+    return try
+        h.w[1] = x
+        h.w[1] * x
+    catch
+        -x
+    end
+end
+recovers(x) = try
+    x > 1 ? throw(ArgumentError("x")) : x^2
+catch
+    3 * x
+end
+function raises(h, x)
+    try
+        Enzyme.autodiff(Reverse, h, Active, Active(x))
+    catch err
+        err isa Enzyme.Compiler.EnzymeMutabilityException || rethrow()
+        return true
+    end
+    return false
+end
+derivatives() = (
+    Enzyme.autodiff(Reverse, Const(recovers), Active, Active(0.5))[1][1],
+    Enzyme.autodiff(Reverse, Const(recovers), Active, Active(2.0))[1][1], raises(Writes([1.0]), 2.0),
+)
+const WORKLOAD = derivatives()
+end
+"""
+
+@testset "a derivative linked from an image raises the error that a catch took" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymeRetainedCatch.jl"), RETAINED_CATCH)
+        code = """
+        using Enzyme, EnzymeRetainedCatch
+        found = EnzymeRetainedCatch.derivatives()
+        stats = Enzyme.Compiler.retained_derivative_stats()
+        print(stats.compiled, " ", stats.materialized, " ", join(EnzymeRetainedCatch.WORKLOAD, " "), " ", join(found, " "))
+        """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        ok && @test fields[3:end] == repeat(["1.0", "3.0", "true"], 2)
+        ok && Enzyme.Compiler.retention_supported() && @test fields[1:2] == ["0", "2"]
+    end
+end
+
 @testset "a derivative linked from an image looks for arrays behind objects" begin
     precompile_test_harness() do load_path
         write(joinpath(load_path, "EnzymeRetainedSearch.jl"), RETAINED_SEARCH)

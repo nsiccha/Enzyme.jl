@@ -69,6 +69,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   are the same. On Julia 1.12 and later, the first derivative that runs after a new method is defined
   allocates 112 bytes for each search. Check for `direct_object_search` with
   `Enzyme.has_dogfood_repair`.
+- The derivative of a function with a `catch` no longer looks up a method where the `catch` ends.
+  Since the repair `swallowed_errors`, `Enzyme.derivative_report` listed a call of `jl_apply_generic`
+  and one of `jl_box_int64` for each `catch`, so a tool that refuses run-time dispatch in a
+  derivative refused the gradient of a type-stable function. Results are the same. Check for
+  `direct_error_search` with `Enzyme.has_dogfood_repair`.
 - An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
   `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
   value and derivative of the `catch` block without an error. This happened to a callable that is not
