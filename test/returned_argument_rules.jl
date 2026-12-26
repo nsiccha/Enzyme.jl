@@ -21,6 +21,39 @@ using Enzyme.Compiler: LLVM
     end
 end
 
+@testset "An existing returned attribute does not bypass a rule" begin
+    LLVM.Context() do ctx
+        for (rule, parameter, argument) in (
+                (true, "returned", ""), (true, "", "returned"),
+                (true, "returned", "returned"), (false, "returned", ""),
+            )
+            marker = rule ? "\"enzyme_math\"=\"enzyme_custom\"" : ""
+            mod = parse(
+                LLVM.Module, """
+                define double @identity(double $parameter %x) $marker {
+                    ret double %x
+                }
+                define double @caller(double %x) {
+                    %y = call double @identity(double $argument %x)
+                    ret double %y
+                }
+                """
+            )
+            Enzyme.Compiler.propagate_returned!(mod)
+            caller = mod.functions["caller"]
+            result = first(caller.blocks).terminator.operands[1]
+            if rule
+                @test result isa LLVM.CallInst
+                @test !haskey(mod.functions["identity"].parameter_attributes[1], :returned)
+                @test !haskey(result.argument_attributes[1], :returned)
+            else
+                @test result == caller.parameters[1]
+            end
+            @test LLVM.verify(mod) === nothing
+        end
+    end
+end
+
 # Functions that return their argument unchanged. `propagate_returned!` put the argument in place of
 # the result of the call before Enzyme differentiated it, and with the call went the rule.
 

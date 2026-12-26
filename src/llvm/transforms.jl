@@ -4202,6 +4202,26 @@ function returns_parameter(fn::LLVM.Function, i::Int, returned::Vector{LLVM.Valu
     return direct
 end
 
+# An existing `returned` on either the function or a call lets us or InstCombine
+# replace the result before the Attributor runs. The primal equality says nothing
+# about the derivative supplied by a rule.
+function drop_rule_returned!(fn::LLVM.Function)::Nothing
+    haskey(fn.function_attributes, "enzyme_math") || return nothing
+    fn.function_type.return_type == LLVM.VoidType() && return nothing
+    for i in 1:length(fn.parameters)
+        attrs = fn.parameter_attributes[i]
+        haskey(attrs, :returned) && delete!(attrs, EnumAttribute(:returned))
+    end
+    for call in fn.users
+        isa(call, LLVM.CallBase) && call.called_operand == fn || continue
+        for i in 1:length(call.arguments)
+            attrs = call.argument_attributes[i]
+            haskey(attrs, :returned) && delete!(attrs, EnumAttribute(:returned))
+        end
+    end
+    return nothing
+end
+
 function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
     globs = LLVM.GlobalVariable[]
     for g in mod.globals
@@ -4214,6 +4234,9 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
         end
     end
     todo = collect(mod.functions)
+    for fn in todo
+        drop_rule_returned!(fn)
+    end
     while true
         next = Set{String}()
         changed = false
