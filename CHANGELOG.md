@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `autodiff_deferred` inside a kernel differentiates a math function itself, such as `Const(sin)`. The
+  function got the method of the processor, where every function that it calls gets the one of the
+  kernel. With the `CPU` backend of KernelAbstractions 0.10, compilation stopped with an
+  `InvalidIRError` about 128-bit integers. Check for `deferred_kernel_methods` with
+  `Enzyme.has_dogfood_repair`.
+- Two calls of one function can hold a `Const` array in different fields of a struct, as in
+  `f(S(c, x)) + f(S(x, c))`. In a kernel, Reverse raised `EnzymeRuntimeActivityError` for it, and
+  on the processor each call copied the array. No gradient was wrong. Check for
+  `constant_fields_by_call` with `Enzyme.has_dogfood_repair`.
 - Gradients of functions that read and write many arrays inside other objects, such as a
   tuple of vectors of vectors, take less work to compile and run. Enzyme plans where to
   look once per argument and checks the arrays together. It still checks only the pairs
@@ -69,6 +78,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   are the same. On Julia 1.12 and later, the first derivative that runs after a new method is defined
   allocates 112 bytes for each search. Check for `direct_object_search` with
   `Enzyme.has_dogfood_repair`.
+- The derivative of a function with a `catch` no longer looks up a method where the `catch` ends.
+  Since the repair `swallowed_errors`, `Enzyme.derivative_report` listed a call of `jl_apply_generic`
+  and one of `jl_box_int64` for each `catch`, so a tool that refuses run-time dispatch in a
+  derivative refused the gradient of a type-stable function. Results are the same. Check for
+  `direct_error_search` with `Enzyme.has_dogfood_repair`.
 - An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
   `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
   value and derivative of the `catch` block without an error. This happened to a callable that is not
@@ -89,6 +103,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   1.10, and in Forward on Julia 1.12 for a field that is never set. Enzyme now keeps the first store
   of every reference in a new object.
   Check for `unwritten_references` with `Enzyme.has_dogfood_repair`.
+- One buffer passed as both `Const` and `Duplicated`, with constants in one part and what the
+  function computes in another, no longer raises `EnzymeRuntimeActivityError`, in Reverse and
+  Forward. Enzyme compared whole arrays before the function ran. If the arrays share memory, the
+  derivative now notes which elements the function stores through one argument and which it reads
+  through the other, and raises only if they overlap. That error now comes at the end of the
+  function instead of before it. Elements are told apart in loops, broadcasts, copies, functions
+  that the function calls, and the common products and vector routines of BLAS. In functions that
+  call themselves, in calls that Julia only resolves at run time, for arrays that change their size,
+  and in a derivative that is itself differentiated, all elements still count. For a loop that skips
+  elements, such as `x[3i] = …`, all from the first to the last one count, so constants that lie
+  between the results still raise. When no memory is shared, nothing is noted. Check for
+  `stored_ranges` with `Enzyme.has_dogfood_repair`.
 - C and C++ programs that use libEnzyme as a compiler plugin can register derivative rules for a
   function in more forms. Enzyme.jl does not register rules this way, so Julia code compiles as before.
   Check for `registered_rule_values`, `registered_rule_struct_arguments` and `registered_rule_forms` with
@@ -5511,6 +5537,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `EnzymeRuntimeActivityError`. A member of an active call's result now takes
   the shadow the callee's derivative gave it, a tape member no reverse pass
   reads needs none, and a merge of `true` and `false` is known to be a `Bool`.
+- Reverse through a function that is not inlined and reads an element of a tuple, or a field of
+  another object, whose type is known only at run time, as in `getindex(t::Tuple, i::Int)`, no
+  longer raises `BoundsError: attempt to access Nothing`. Enzyme took the call for inactive, as it
+  only reads memory, and passed its reverse `nothing` instead of the shadow of the object, unless
+  the reverse ran together with the call. On Julia 1.10, whether Julia calls such a function could
+  depend on what had been differentiated before, so a gradient could work alone and fail later in
+  the same session. Check for `field_readers` with `Enzyme.has_dogfood_repair`.
 
 ## 0.13.228
 

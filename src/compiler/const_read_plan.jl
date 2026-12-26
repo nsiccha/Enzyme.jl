@@ -924,7 +924,7 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
     end
     nm = LLVM.name(callee)
     (nm == "llvm.enzyme.lifetime_start" || nm == "llvm.enzyme.lifetime_end") && return nothing
-    nm in (CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK) && return nothing
+    (nm in (CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK) || nm in RANGE_NOTE_CALLS) && return nothing
     (nm == "julia.write_barrier" || nm == "llvm.julia.gc_preserve_begin" || nm == "llvm.julia.gc_preserve_end") && return nothing
     nm in OBJECT_ID_FUNCTIONS && return nothing
     if nm == "julia.pointer_from_objref"

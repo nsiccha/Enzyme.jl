@@ -1,0 +1,2 @@
+summary = "Keep a Const array uncopied, and differentiable in a kernel, where two calls of one function hold it in different fields of a struct"
+tests = ["test/shared_constant_fields.jl", "test/integration/OpenCL/runtests.jl"]

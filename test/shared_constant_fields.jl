@@ -75,6 +75,60 @@ end
     @test bytes[1] == bytes[2]
 end
 
+# Two calls of one compiled function hold the constant array in different fields of a struct, so
+# neither field is constant in both. Each call gets its own copy of the function.
+struct SCFWeighted{W, E}
+    weights::W
+    entries::E
+    scale::Float64
+end
+@noinline function scf_weighted(r::SCFWeighted)
+    s = 0.0
+    @inbounds for i in 1:length(r.entries)
+        s += r.weights[i] * abs2(r.entries[i])
+    end
+    return s * r.scale
+end
+scf_swapped(c, u) = scf_weighted(SCFWeighted(c, u, 1.5)) + scf_weighted(SCFWeighted(u, c, 0.5))
+# A third call has the constant array in both fields, and a fourth in neither.
+scf_all_fields(c, u) =
+    scf_swapped(c, u) + scf_weighted(SCFWeighted(c, c, 2.0)) * sum(u) + scf_weighted(SCFWeighted(u, u, 0.25))
+# Through a function in between
+@noinline scf_passed_on(r::SCFWeighted) = 2 * scf_weighted(r)
+scf_swapped_twice(c, u) = scf_passed_on(SCFWeighted(c, u, 1.5)) + scf_passed_on(SCFWeighted(u, c, 0.5))
+
+scf_swapped_grad(c, u) = @. 3 * c * u + 0.5 * c^2
+scf_all_fields_grad(c, u) = scf_swapped_grad(c, u) .+ 2 * sum(c .^ 3) .+ 0.75 .* u .^ 2
+scf_swapped_twice_grad(c, u) = 2 * scf_swapped_grad(c, u)
+
+function scf_struct_grad!(du, f, c, u)
+    fill!(du, 0)
+    autodiff(Reverse, Const(f), Active, Const(c), Duplicated(u, du))
+    return nothing
+end
+function scf_struct_bytes(args...)
+    scf_struct_grad!(args...)
+    return minimum(@allocated(scf_struct_grad!(args...)) for _ in 1:3)
+end
+
+@testset "Const array in another field in each call: $f" for (f, grad) in (
+        (scf_swapped, scf_swapped_grad), (scf_all_fields, scf_all_fields_grad),
+        (scf_swapped_twice, scf_swapped_twice_grad),
+    )
+    bytes = Int[]
+    for n in (10, 1000)
+        c, u = [sin(3.0i) for i in 1:n], [cos(2.0i) for i in 1:n]
+        c0, u0, du = copy(c), copy(u), zero(u)
+        scf_struct_grad!(du, f, c, u)
+        @test du ≈ grad(c, u)
+        @test autodiff(Forward, Const(f), Const(c), Duplicated(u, fill(1.0, n)))[1] ≈ sum(grad(c, u))
+        @test c == c0 && u == u0
+        push!(bytes, scf_struct_bytes(du, f, c, u))
+    end
+    # No copy of `c`
+    @test bytes[1] == bytes[2]
+end
+
 # The first operand is temporary storage: written with differentiated values, then read by a
 # product. The fallback of `scf_step!` keeps the tuple, whose field the copies prove.
 @noinline function scf_fill!(a, b)

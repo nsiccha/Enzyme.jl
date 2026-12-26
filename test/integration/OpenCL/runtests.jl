@@ -10,8 +10,7 @@ using KernelAbstractions
     @inbounds fwd[i] = autodiff_deferred(Forward, Const(f), Duplicated, Duplicated(x[i], one(x[i])))[1]
 end
 
-# Calls the function `F`. A kernel uses the OpenCL built-in for a function that the differentiated
-# function calls. For the differentiated function itself, Enzyme takes the method of the host.
+# Calls the function `F`.
 struct Calls{F} end
 (::Calls{F})(x) where {F} = F.instance(x)
 
@@ -47,6 +46,13 @@ const others = (
     expected = [autodiff(Reverse, calls, Active, Active(xi))[1][1] for xi in x]
     @test rev ≈ expected
     @test fwd ≈ expected
+    # The function itself, which the kernel also has as an OpenCL built-in
+    if f in unary
+        both_slopes!(CPU())(rev, fwd, x, f; ndrange = length(x))
+        KernelAbstractions.synchronize(CPU())
+        @test rev ≈ expected
+        @test fwd ≈ expected
+    end
 end
 
 @kernel function slopes!(out, f, x, dx)
@@ -199,9 +205,10 @@ end
     end
     return s * r.scale
 end
-# The scales differ in type, so each call has a compiled `weighted` of its own. One that gets the
-# constant array in the first field from one call and in the second from another is not supported.
+# The scales differ in type, so each call has a compiled `weighted` of its own.
 weighted_twice(c, u) = weighted(Weighted(c, u, 1.5)) + weighted(Weighted(u, c, 0.5f0))
+# Both calls use the same compiled `weighted`, with the constant array in another field.
+weighted_both(c, u) = weighted(Weighted(c, u, 1.5)) + weighted(Weighted(u, c, 0.5))
 
 # The second record goes into a tuple, so it is copied.
 @noinline paired(r, rs...) = weighted(r) * weighted(rs[1])
@@ -213,7 +220,7 @@ weighted_paired(c, u) = (r = Weighted(c, u, 1.5); paired(r, r))
     @inbounds out[i] = autodiff_deferred(ReverseWithPrimal, Const(f), Active, Const(v), Duplicated(u, du, false))[2]
 end
 
-@testset "a constant array in a record beside an active one, $f" for f in (weighted_twice, weighted_paired)
+@testset "a constant array in a record beside an active one, $f" for f in (weighted_twice, weighted_both, weighted_paired)
     c, x = [1.0 2.0; 3.0 4.0], [0.3 0.4; 0.5 0.6]
     out, dx = zeros(2), zero(x)
     weighted_slopes!(CPU())(out, f, c, x, dx; ndrange = 2)

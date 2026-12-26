@@ -163,6 +163,11 @@ struct ArrayCopy
     writes::Vector{LLVM.Instruction}
 end
 
+# A parameter by its position, and the class of a field of the slots that calls pass for it
+# (`nothing` for the parameter's own data). Two calls can pass the constant data in different
+# fields, so each field is noted by itself.
+const MixedParameter = Tuple{Int, Union{Nothing, ConstantField}}
+
 mutable struct ConstantFields
     primalf::LLVM.Function
     const_args::Set{LLVM.Value}
@@ -210,9 +215,10 @@ mutable struct ConstantFields
     handed_on::Dict{Tuple{LLVM.Function, Int}, Symbol}
     # Whether an earlier proof already tagged this module (`copy_for_constant_callers!`).
     repeated::Bool
-    # `f => (i => calls)`: the calls that pass constant data for parameter `i` of `f`,
-    # where another call does not (`note_mixed_callers!`).
-    mixed::Dict{LLVM.Function, Dict{Int, Set{LLVM.CallInst}}}
+    # `f => ((i, field) => calls)`: the calls that pass constant data for parameter `i` of `f`,
+    # where another call does not (`note_mixed_callers!`), or a slot that holds such data in
+    # the class `field` (`note_mixed_places!`).
+    mixed::Dict{LLVM.Function, Dict{MixedParameter, Set{LLVM.CallInst}}}
     # The copies of arrays the module makes (`array_copy`).
     copies::Dict{LLVM.Value, ArrayCopy}
     # The ones still assumed to hold only constant data: the array is constant data and the
@@ -235,7 +241,7 @@ function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value}, enz
         Set{ConstantField}(), Dict{ConstantField, Bool}(),
         Dict{LLVM.Value, Vector{Tuple{LLVM.CallInst, Int, Int, Int}}}(),
         Set{ConstantField}(), Dict{Tuple{LLVM.Function, Int}, Symbol}(), repeated,
-        Dict{LLVM.Function, Dict{Int, Set{LLVM.CallInst}}}(), Dict{LLVM.Value, ArrayCopy}(),
+        Dict{LLVM.Function, Dict{MixedParameter, Set{LLVM.CallInst}}}(), Dict{LLVM.Value, ArrayCopy}(),
         Set{LLVM.Value}(), Dict{LLVM.Value, LLVM.Value}(), enzyme_ctx,
     )
 end
@@ -2994,8 +3000,8 @@ function note_mixed_callers!(cf::ConstantFields, @nospecialize(val::LLVM.Value),
             end
         end
         if !isempty(constant) && !isempty(others)
-            params = get!(Dict{Int, Set{LLVM.CallInst}}, cf.mixed, f)
-            union!(get!(Set{LLVM.CallInst}, params, idx), constant)
+            params = get!(Dict{MixedParameter, Set{LLVM.CallInst}}, cf.mixed, f)
+            union!(get!(Set{LLVM.CallInst}, params, (idx, nothing)), constant)
         end
         for arg in others
             note_mixed_callers!(cf, arg, seen)
@@ -3076,8 +3082,8 @@ function note_mixed_places!(cf::ConstantFields, key::ConstantField, shared::Shar
             holds ? push!(passed, call) : (others = true)
         end
         if others && !isempty(passed)
-            params = get!(Dict{Int, Set{LLVM.CallInst}}, cf.mixed, f)
-            union!(get!(Set{LLVM.CallInst}, params, idx), passed)
+            params = get!(Dict{MixedParameter, Set{LLVM.CallInst}}, cf.mixed, f)
+            union!(get!(Set{LLVM.CallInst}, params, (idx, key)), passed)
         end
     end
     return
@@ -3091,13 +3097,14 @@ struct ConstantCallerCopies
 end
 ConstantCallerCopies() = ConstantCallerCopies(Ref(-1), Dict{LLVM.Function, Bool}())
 
-# Give the calls that pass constant data to a function of `cf.mixed` a copy of it, one for
-# each set of parameters they pass it for. The other calls keep the function. libEnzyme
-# differentiates a function once for each activity of its arguments anyway, so a copy for
-# constant arguments adds no derivative. One for a slot passed by reference does, since the
-# slot is active either way, in exchange for the copy of the array on every call. A function
-# that calls itself is left alone, since its copy would call the original again. The copies
-# are bounded as in `readonly_callee_copy!`. Returns whether one was made.
+# Give the calls that pass constant data to a function of `cf.mixed` a copy of it, one for each
+# set of parameters and fields they pass it for. The other calls, or the first set if there are
+# none, keep the function. libEnzyme differentiates a function once for each activity of its
+# arguments anyway, so a copy for constant arguments adds no derivative. One for a slot passed
+# by reference does, since the slot is active either way, in exchange for the copy of the array
+# on every call. A function that calls itself is left alone, since its copy would call the
+# original again. The copies are bounded as in `readonly_callee_copy!`. Returns whether one was
+# made.
 function copy_for_constant_callers!(mod::LLVM.Module, cf::ConstantFields, copies::ConstantCallerCopies)::Bool
     isempty(cf.mixed) && return false
     copied = false
@@ -3105,13 +3112,13 @@ function copy_for_constant_callers!(mod::LLVM.Module, cf::ConstantFields, copies
         params = get(cf.mixed, f, nothing)
         params === nothing && continue
         calls_itself(f, copies.recursive) && continue
-        idxs = sort!(collect(keys(params)))
+        passed = collect(values(params))
         groups = Vector{Pair{BitVector, Vector{LLVM.CallInst}}}()
         for u in f.uses
             call = u.user::LLVM.CallInst
-            pattern = BitVector(undef, length(idxs))
-            for (k, i) in enumerate(idxs)
-                pattern[k] = call in params[i]
+            pattern = BitVector(undef, length(passed))
+            for (k, calls) in enumerate(passed)
+                pattern[k] = call in calls
             end
             at = nothing
             for (g, group) in enumerate(groups)

@@ -1423,7 +1423,14 @@ ArrayWalk(
 function NamedArray(fn::LLVM.Function, roots::ArrayRoots, summaries::StorageSummaries)
     direct = Tuple{LLVM.Value, StoragePath}[]
     for (i, path) in roots.direct
-        push!(direct, (fn.parameters[i], path))
+        param = fn.parameters[i]
+        if isa(param.value_type, LLVM.IntegerType)
+            for ptr in pointers_from_address(param)
+                push!(direct, (ptr, ptr.operands[1] == param ? path : whole_block(path)))
+            end
+        else
+            push!(direct, (param, path))
+        end
     end
     held = Tuple{LLVM.Value, Int, StoragePath}[]
     for (i, at, path) in roots.held
@@ -1483,7 +1490,7 @@ function callee_roots(
     roots = ArrayRoots(name.globals, name.behind)
     for (i, op) in enumerate(call.arguments)
         i <= length(called.parameters) || continue
-        path = get(name.paths, op, nothing)
+        path = get(name.paths, passes_address(call, i) ? op.operands[1] : op, nothing)
         path === nothing || numbers_in_copy(path) || push!(roots.direct, (i, bounded_path(path)))
         base, off = constant_field_pointer(op)
         haskey(name.paths, base) && continue
@@ -1843,7 +1850,7 @@ function array_accesses(
                 when == NOT_ACCESSED || push!(found, ArrayAccess(inst, when == ANY_LATER_TIME))
             elseif isa(inst, LLVM.PtrToIntInst) && reaches_numbers(name, inst.operands[1])
                 # An address may also be the key of a table.
-                address_uses!(found, inst, name, Set{LLVM.Value}()) || (writes && !walk.escapes) ||
+                address_uses!(found, inst, name, dead, Set{LLVM.Value}()) || (writes && !walk.escapes) ||
                     push!(found, ArrayAccess(inst, true))
             end
         end
@@ -1861,33 +1868,78 @@ end
 
 # Add the calls that get the address `val`, an integer: routines such as those of BLAS, which use
 # it during the call. An address that is only compared, as in a check whether two arrays
-# overlap, gives no access. `false` if the address may be used otherwise.
-function address_uses!(found::Vector{ArrayAccess}, val::LLVM.Instruction, name::NamedArray, seen::Set{LLVM.Value})::Bool
+# overlap, gives no access. Nor does a number computed from it that is only compared, as
+# the end of a loop into which LLVM moves a check of its bounds. What happens in the blocks
+# `dead` does not count: there the number is the index that the error shows. `false` if the
+# address may be used otherwise.
+function address_uses!(
+        found::Vector{ArrayAccess}, val::LLVM.Instruction, name::NamedArray, dead::Set{LLVM.BasicBlock},
+        seen::Set{LLVM.Value},
+    )::Bool
     val in seen && return true
     push!(seen, val)
     known = true
     for u in val.uses
         user = u.user
+        isa(user, LLVM.Instruction) && user.parent in dead && continue
         (isa(user, LLVM.ICmpInst) || is_distance(name, user)) && continue
-        if isa(user, LLVM.CallInst)
+        if computes_number(user)
+            known &= address_uses!(found, user, name, dead, seen)
+        elseif isa(user, LLVM.CallInst)
             called = user.called_operand
             if !(isa(called, LLVM.Function) && isempty(called.blocks))
-                known = false
+                # The search goes on in the callee (`callee_roots`).
+                for (i, op) in enumerate(user.arguments)
+                    op != val || passes_address(user, i) || (known = false)
+                end
                 continue
             end
             # The index of an element, computed from its address.
             public_runtime_name(called.name) in ELEMENT_CALLS && continue
+            # The index that an error shows, where a `catch` may take that error.
+            public_runtime_name(called.name) == "jl_bounds_error_int" && continue
             # An array that wraps the memory.
             is_wrapped_by(user, val) && haskey(name.paths, user) && continue
             holds_pointer(user.value_type) ? (known = false) : push!(found, ArrayAccess(user))
-        elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
-                isa(user, LLVM.Instruction) && user.opcode in (LLVM.Opcode.Add, LLVM.Opcode.Sub, LLVM.Opcode.And, LLVM.Opcode.LShr)
-            known &= address_uses!(found, user, name, seen)
         else
             known = false
         end
     end
     return known
+end
+
+# Whether `user` computes an integer from others, or takes one of them, and does nothing else.
+function computes_number(@nospecialize(user::LLVM.Value))::Bool
+    isa(user, LLVM.Instruction) || return false
+    (isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) || user.opcode in NUMBER_OPCODES) && return true
+    isa(user, LLVM.CallInst) || return false
+    nm = called_function_name(user)
+    return any(Base.Fix1(startswith, nm), NUMBER_CALLS)
+end
+const NUMBER_OPCODES = (
+    LLVM.Opcode.Add, LLVM.Opcode.Sub, LLVM.Opcode.Mul, LLVM.Opcode.UDiv, LLVM.Opcode.SDiv, LLVM.Opcode.Shl,
+    LLVM.Opcode.LShr, LLVM.Opcode.AShr, LLVM.Opcode.And, LLVM.Opcode.Or, LLVM.Opcode.Xor, LLVM.Opcode.ZExt,
+    LLVM.Opcode.SExt, LLVM.Opcode.Trunc, LLVM.Opcode.Freeze,
+)
+const NUMBER_CALLS = ("llvm.umin.", "llvm.umax.", "llvm.smin.", "llvm.smax.", "llvm.usub.sat.")
+
+# Whether `call` gives a function the address of a pointer as an integer, as Julia 1.10 does for a `Ptr`, and the function
+# only makes a pointer of it again.
+function passes_address(call::LLVM.CallInst, i::Int)::Bool
+    isa(call.arguments[i], LLVM.PtrToIntInst) || return false
+    called = call.called_operand
+    (isa(called, LLVM.Function) && !isempty(called.blocks) && i <= length(called.parameters)) || return false
+    return becomes_pointer(called.parameters[i], Set{LLVM.Value}())
+end
+function becomes_pointer(@nospecialize(address::LLVM.Value), seen::Set{LLVM.Value})::Bool
+    address in seen && return true
+    push!(seen, address)
+    for u in address.uses
+        user = u.user
+        (isa(user, LLVM.IntToPtrInst) || isa(user, LLVM.ICmpInst)) && continue
+        (isa(user, AddressStep) && becomes_pointer(user, seen)) || return false
+    end
+    return true
 end
 
 # Whether `val` is how far apart two addresses in the array are, from which Julia 1.12 computes an index.
@@ -2369,6 +2421,8 @@ A call of `OVERWRITTEN_READ_CHECK` at the start of `primalf`, with the number of
 before all of them, gives its handler (`check_overwritten_reads!`) the activity analysis. So does
 the derivative that `autodiff` runs for arguments that share no memory: it compares only what that
 derivative relies on being apart (`disjoint_derivative_applies`), often nothing.
+
+If the arguments share memory, the running derivative tells whether something is lost (`add_range_notes!`).
 """
 function mark_overwritten_reads!(
         mod::LLVM.Module, primalf::LLVM.Function, args_activity::Vector{API.CDIFFE_TYPE},
@@ -2395,6 +2449,8 @@ function mark_overwritten_reads!(
         break
     end
     call!(builder, fty, check, LLVM.Value[LLVM.ConstantInt(LLVM.Int64Type(), length(readers)); readers; writers])
+    given = Bool[activity != API.DFT_CONSTANT for activity in args_activity]
+    add_range_notes!(mod, primalf, constants, shadoweds, given, builder)
     LLVM.dispose(builder)
     return nothing
 end
@@ -2816,6 +2872,9 @@ function view_address!(B::LLVM.IRBuilder, @nospecialize(arg::LLVM.Value), array:
     return isempty(at) ? bytes : LLVM.inbounds_gep!(B, i8, bytes, at)
 end
 
+# On `views_overlap`, which only reads what it gets: a function may call it twice (`may_run_twice`).
+const COMPARES_VIEWS = "enzymejl_compares_views"
+
 # `overlap`, unless both arrays are parents of views that have no element in common.
 function views_overlap!(
         B::LLVM.IRBuilder, gutils::GradientUtils, @nospecialize(overlap::LLVM.Value),
@@ -2826,6 +2885,7 @@ function views_overlap!(
     mod = B.insert_block.parent.parent
     callee = nested_codegen!(get_mode(gutils), mod, views_overlap, Tuple{Bool, Ptr{reader.view}, Ptr{writer.view}})
     push!(callee.function_attributes, StringAttribute("enzyme_inactive"))
+    push!(callee.function_attributes, StringAttribute(COMPARES_VIEWS))
     args = LLVM.Value[
         zext!(B, overlap, LLVM.Int8Type()), view_address!(B, constant, reader), view_address!(B, shadowed, writer),
     ]
@@ -2906,8 +2966,10 @@ function check_overwritten_reads!(B::LLVM.IRBuilder, gutils::GradientUtils, orig
         append!(constant ? constants : shadoweds, argument_arrays(fn, findfirst(==(arg), params)::Int, source))
     end
     pairs = late_pairs(fn, ArraysBySource(fn.parent, constants, shadoweds), gutils)
+    relies_on_separate_arrays!(fn.parent, pairs)
     raise_behind_objects!(B, gutils, orig, filter(has_object, pairs))
     filter!(!has_object, pairs)
+    start_range_notes!(B, gutils, orig, pairs)
     many = Dict{PairOrigin, Vector{LatePair}}()
     for pair in pairs
         reader, writer, found = pair

@@ -597,12 +597,33 @@ const CONSTANT_STORAGE_CHECK = "julia.enzyme.constant_storage_check"
 # one array (`mark_overwritten_reads!`).
 const OVERWRITTEN_READ_CHECK = "julia.enzyme.overwritten_read_check"
 
+# Calls that note which bytes of such an array the function stores and reads (`add_range_notes!`), with their operands.
+# (address, what the notes are about...): gives the address, which `start_range_notes!` puts in.
+const RANGE_NOTES = "julia.enzyme.range_notes"
+# (notes, writer, number of the store, pointer, first byte, end) or (notes, writer, 0, array)
+const NOTE_STORED_RANGE = "julia.enzyme.note_stored_range"
+# (notes, pair, writer, pointer, first byte, end) or (notes, pair, writer, array)
+const NOTE_READ_RANGE = "julia.enzyme.note_read_range"
+# (notes, pair, pointer, first byte, end, pointer, first byte, end): 1 if the pair shares memory and the two overlap
+const RANGES_MEET = "julia.enzyme.ranges_meet"
+# (notes, pairs, number of pairs)
+const RAISE_LOST_READS = "julia.enzyme.raise_lost_reads"
+# (notes, pair): the function may read the array at any time from now on
+const NOTE_LATE_READS = "julia.enzyme.note_late_reads"
+# (notes, bytes): there is nothing in the notes yet
+const CLEAR_RANGE_NOTES = "julia.enzyme.clear_range_notes"
+# (notes, pair, array, first address, end): where an array of the pair lies at the end of the function
+const NOTE_MOVED_ARRAY = "julia.enzyme.note_moved_array"
+# The operands of `RAISE_LOST_READS`: gives the address of the message, or 0
+const FIND_LOST_READ = "julia.enzyme.find_lost_read"
+const RANGE_NOTE_CALLS = (NOTE_STORED_RANGE, NOTE_READ_RANGE, NOTE_LATE_READS, RANGES_MEET, RAISE_LOST_READS)
+
 # Calls that take a pointer without reading or writing what it points to.
 const STORAGE_NEUTRAL_CALLS = (
     "julia.write_barrier", "julia.write_barrier_binding", "julia.typeof",
     "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
     "julia.gc_preserve_begin", "julia.gc_preserve_end",
-    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK,
+    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS...,
 )
 
 # Whether a call of the function named `nm` neither reads nor writes the memory its
@@ -791,6 +812,21 @@ function leads_to_active(
     return false
 end
 
+# Whether the struct `agg` only keeps what it refers to alive during calls (`jl_roots`), besides uses in the blocks `dead`.
+function only_keeps_alive(dead::Set{LLVM.BasicBlock}, agg::LLVM.InsertValueInst)::Bool
+    for u in agg.uses
+        user = u.user
+        isa(user, LLVM.Instruction) || return false
+        user.parent in dead && continue
+        if isa(user, LLVM.CallInst)
+            (rooted_call_operand(user, agg) === true && !(agg in user.arguments)) || return false
+        else
+            (isa(user, LLVM.InsertValueInst) && only_keeps_alive(dead, user)) || return false
+        end
+    end
+    return true
+end
+
 # Steps from one address, an integer, to another.
 const AddressStep = Union{
     LLVM.AddInst, LLVM.SubInst, LLVM.AndInst, LLVM.OrInst, LLVM.PHIInst, LLVM.SelectInst, LLVM.FreezeInst,
@@ -813,7 +849,7 @@ function addressed_by(ptr::LLVM.IntToPtrInst)::Vector{LLVM.Value}
 end
 
 # The pointers computed from `address`, an integer.
-function pointers_from_address(address::LLVM.PtrToIntInst)::Vector{LLVM.Value}
+function pointers_from_address(@nospecialize(address::LLVM.Value))::Vector{LLVM.Value}
     found = LLVM.Value[]
     seen = Set{LLVM.Value}()
     todo = LLVM.Value[address]
@@ -1174,7 +1210,7 @@ function storage_use(
                             reach!(paths, todo, ptr, whole_block(path))
                         end
                     end
-                elseif isa(user, LLVM.InsertValueInst) && aggregate_only_used_in(dead, user)
+                elseif isa(user, LLVM.InsertValueInst) && (aggregate_only_used_in(dead, user) || only_keeps_alive(dead, user))
                     # Packed for the error of a bounds check, which is not differentiated.
                 elseif isa(user, LLVM.CallInst)
                     call_storage_use!(use, moves, calls, slots, paths, todo, user, cur, path, gutils, dead, summaries, summary)
@@ -2203,6 +2239,13 @@ function follow_memory!(
             (at == ANY_OFFSET || from <= at) || continue
             here = offset_from(at, from)
             changed |= hold!(slots, inst, here, with_copy(path, chosen_copy(summaries, slots, inst, here, path)))
+        elseif isa(inst, LLVM.StoreInst) && !isa(inst.operands[1].value_type, LLVM.PointerType)
+            # The struct itself, not its address.
+            size = Int(LLVM.abi_size(fn.parent.datalayout, inst.operands[1].value_type))
+            (at == ANY_OFFSET || from <= at < from + size) || continue
+            changed |= put_pointer!(
+                use, slots, paths, inst, inst.operands[2], offset_from(at, from), path, fn, gutils, summaries, summary,
+            )
         elseif isa(inst, LLVM.StoreInst)
             (at == ANY_OFFSET || 0 <= from <= at) || continue
             inside = with_via(path, pushfirst!(copy(path.via), offset_from(at, from)))
@@ -2634,6 +2677,15 @@ function put_pointer!(
     return hold_pointer!(use, slots, paths, inst, root, offsets[1], path, fn, summaries, summary) || changed
 end
 
+# Whether the struct `load` is only stored as a whole or taken apart.
+function only_unpacked(load::LLVM.LoadInst)::Bool
+    for u in load.uses
+        user = u.user
+        isa(user, LLVM.ExtractValueInst) || (isa(user, LLVM.StoreInst) && user.operands[1] == load) || return false
+    end
+    return true
+end
+
 """
     slot_uses!(paths, todo, calls, moved, chosen, ptr, offset, held, dl, dead, to_caller)::Union{Nothing, LLVM.Instruction}
 
@@ -2680,8 +2732,9 @@ function slot_uses!(
             else
                 # An element at a position only known when the function runs may be any of them, but
                 # the field in it is known.
-                found = slot_uses!(
-                    paths, todo, calls, moved, chosen, user, offset + off, held, dl, dead, to_caller, gcd(stride, step),
+                reached = step == 0 || stride != 0 ? held : held_in_tuple(held, user, offset, dl)
+                found = isempty(reached) ? nothing : slot_uses!(
+                        paths, todo, calls, moved, chosen, user, offset + off, reached, dl, dead, to_caller, gcd(stride, step),
                 )
             end
         elseif stride != 0 && !isa(user, LLVM.LoadInst)
@@ -2694,6 +2747,10 @@ function slot_uses!(
                 (offset == 0 || !in_loop(user))
             # In a loop, a pointer with an offset could move on in each step, which counts as a read.
             push!(chosen, (user, offset))
+        elseif moved !== nothing && stride == 0 && isa(user, LLVM.LoadInst) && read_plan_is_aggregate(user.value_type) &&
+                only_unpacked(user)
+            # A copy of a struct, field by field or at once.
+            found = slot_uses!(paths, todo, calls, moved, chosen, user, offset, held, dl, dead, false, stride)
         elseif isa(user, LLVM.LoadInst)
             ty = user.value_type
             len = Int(LLVM.storage_size(dl, ty))
@@ -2770,6 +2827,33 @@ function reaches_pointer(at::Int, offset::Int, stride::Int, len::Int)::Bool
     stride == 0 && return at < offset + len && offset < at + sizeof(Int)
     past = mod(at - offset, stride)
     return past < len || stride - past < sizeof(Int)
+end
+
+# Those of the pointers `held` that `gep` may point to, whose base is at `offset`. The index of an element of a tuple in a
+# struct, as the size of a matrix has, stays in that tuple.
+function held_in_tuple(
+        held::Vector{Tuple{Int, StoragePath}}, gep::LLVM.GetElementPtrInst, offset::Int, dl::LLVM.DataLayout,
+    )::Vector{Tuple{Int, StoragePath}}
+    ty = LLVM.LLVMType(LLVM.API.LLVMGetGEPSourceElementType(gep))
+    for (i, idx) in enumerate(gep.operands[2:end])
+        if i > 1 && isa(ty, LLVM.StructType)
+            field = convert(Int, idx::LLVM.ConstantInt)
+            offset += Int(LLVM.offsetof(dl, ty, field + 1))
+            ty = ty.elements[field + 1]
+            continue
+        elseif !isa(idx, LLVM.ConstantInt)
+            (i > 1 && isa(ty, LLVM.ArrayType)) || return held
+            stop = offset + Int(LLVM.abi_size(dl, ty))
+            reached = Tuple{Int, StoragePath}[]
+            for (at, path) in held
+                (at == ANY_OFFSET || (at < stop && offset < at + sizeof(Int))) && push!(reached, (at, path))
+            end
+            return reached
+        end
+        i > 1 && (ty = ty.element_type)
+        offset += convert(Int, idx) * Int(LLVM.abi_size(dl, ty))
+    end
+    return held
 end
 
 # Where `gep` points, in bytes from its base: at the first number, or if the second one is not
@@ -4573,8 +4657,10 @@ function add_seen_stores!(
     return nothing
 end
 
-# Remove the calls of `mark_constant_storage!` and `mark_overwritten_reads!` from the derivative and from the primal.
-function unmark_constant_storage!(mod::LLVM.Module)::Nothing
+# Remove the calls of `mark_constant_storage!` and `mark_overwritten_reads!` from the derivative and from the primal, or
+# replace them by what they stand for.
+function unmark_constant_storage!(mod::LLVM.Module, mode::API.CDerivativeMode)::Nothing
+    place_range_notes!(mod, mode)
     for name in (CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK)
         haskey(mod.functions, name) || continue
         fn = mod.functions[name]
@@ -4592,9 +4678,9 @@ function checked_store(check::LLVM.CallInst)::Union{Nothing, LLVM.Instruction}
     while inst !== nothing
         isa(inst, LLVM.StoreInst) && return inst
         if isa(inst, LLVM.CallInst)
-            # Another check of the same store, or a note for the debugger.
+            # Another check of the same store, a note of what it stores, or a note for the debugger.
             name = called_function_name(inst)
-            (name == CONSTANT_STORAGE_CHECK || startswith(name, "llvm.dbg.")) || return inst
+            (name == CONSTANT_STORAGE_CHECK || name in RANGE_NOTE_CALLS || startswith(name, "llvm.dbg.")) || return inst
         end
         inst = LLVM.next(inst)
     end

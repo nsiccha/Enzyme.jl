@@ -543,9 +543,11 @@ include("compiler/unread_tapes.jl")
 include("compiler/zero_fills.jl")
 include("compiler/tracked_tape_pool.jl")
 include("compiler/unread_call_records.jl")
-# The JIT's `__init__` takes these too. `compiler/arrays_behind_objects.jl` defines them.
+# The JIT's `__init__` takes these too. `compiler/arrays_behind_objects.jl` and `compiler/swallowed_errors.jl`
+# define them.
 function enter_overwrites_behind end
 function enter_overwrites_between end
+function swallowed_error end
 include("compiler/orcv2.jl")
 
 include("gradientutils.jl")
@@ -3869,6 +3871,20 @@ GPUCompiler.method_table(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:Enzyme
 GPUCompiler.method_table_view(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:EnzymeCompilerParams})) =
     GPUCompiler.method_table_view(unwrap_enzyme_job(job))
 
+# `deferred_id_generator` looks up the function to differentiate on the host, where the methods
+# that a kernel uses in place of the host's are not known. For a derivative that is linked into a
+# kernel, take the kernel's method, as for every function that this one calls. The return type in
+# the job is the kernel's already (see `deferred_return_type`).
+function with_kernel_method(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:EnzymeCompilerParams}))
+    job.config.target.target isa GPUCompiler.NativeCompilerTarget && return job
+    sig = job.source.specTypes
+    sig isa DataType || return job
+    interp = GPUCompiler.get_interpreter(unwrap_enzyme_job(job))
+    mi = my_methodinstance(interp, sig.parameters[1], Tuple{sig.parameters[2:end]...})
+    (mi === nothing || mi === job.source) && return job
+    return CompilerJob(mi, job.config, job.world)
+end
+
 struct UnknownTapeType end
 
 
@@ -3952,7 +3968,9 @@ include("compiler/global_arrays.jl")
 include("compiler/arrays_behind_objects.jl")
 include("compiler/derived_values.jl")
 include("compiler/overwritten_reads.jl")
+include("compiler/stored_ranges.jl")
 include("compiler/slot_field_types.jl")
+include("compiler/field_readers.jl")
 include("compiler/argument_copies.jl")
 include("compiler/forward_slot_fields.jl")
 include("compiler/memory_lengths.jl")
@@ -4436,7 +4454,7 @@ function enzyme!(
         for fn in to_delete
             LLVM.erase!(fn)
         end
-        unmark_constant_storage!(mod)
+        unmark_constant_storage!(mod, mode)
         LLVM.verify(mod)
 
         API.EnzymeLogicErasePreprocessedFunctions(logic)
@@ -7189,6 +7207,7 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     if isassigned(ENZYME_CONTEXT) && ENZYME_CONTEXT[].world > job.world
         job = CompilerJob(job.source, job.config, ENZYME_CONTEXT[].world)
     end
+    job = with_kernel_method(job)
     enzyme_ctx = EnzymeContext(job.world)
     enzyme_ctx.without_tape_arena = isassigned(ENZYME_CONTEXT) || WITHOUT_TAPE_ARENA[]
     enzyme_ctx.job = job
@@ -8554,6 +8573,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         memcpy_alloca_to_loadstore(mod, job.world, enzyme_ctx)
         force_recompute!(mod)
         API.EnzymeDetectReadonlyOrThrow(mod)
+        mark_field_readers!(mod, enzyme_ctx)
 
         adjointf, augmented_primalf, TapeType = enzyme!(
             job,
@@ -8577,6 +8597,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         # The activity hints that must not reach an outer differentiation of the result.
         strip_activity_inactive_md!(mod)
         strip_shared_callee_marks!(mod)
+        strip_field_reader_marks!(mod)
         # Nor may libEnzyme's marks of the stack slots of the function it differentiated.
         strip_stack_slot_markers!(mod)
 
@@ -9605,8 +9626,9 @@ function _link(
 
     # libEnzyme adds this flag when a caching decision relied on the check `autodiff` makes for
     # a derivative compiled with `ConstArgsDisjoint`; without it the calls need no check.
+    # The same goes for one that would lose a derivative (`relies_on_separate_arrays!`).
     no_check = job.config.params.constArgsDisjoint &&
-        !haskey(LLVM.flags(mod), "enzyme_const_origin_relied")
+        !haskey(LLVM.flags(mod), "enzyme_const_origin_relied") && !haskey(LLVM.flags(mod), SEPARATE_ARRAYS_FLAG)
 
     # Now invoke the JIT
     jit_dylib = JIT.add!(mod)
@@ -9831,9 +9853,10 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 # `tracked_tape_pool`): the bitcode an outer derivative would import releases them.
 # So is one that calls the grow-storage helpers directly for a vector read from a place that
 # is not declared as one vector type (see `grown_shadow_relocation`).
+# So is one that notes which elements of shared arrays are stored and read (`takes_range_notes`).
 uses_tape_arena(mod::LLVM.Module) =
     haskey(LLVM.functions(mod), TAPE_ARENA_RESERVE) || haskey(LLVM.functions(mod), TAPE_SCOPE_RESERVE) ||
-    calls_shared_callees(mod) ||
+    calls_shared_callees(mod) || takes_range_notes(mod) ||
     haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees") ||
     haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot")
 

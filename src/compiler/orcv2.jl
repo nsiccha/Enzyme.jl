@@ -187,7 +187,8 @@ end
 # references (repair `tracked_tape_pool`): `@cfunction`s of `tape_pool_malloc`, `tape_pool_free`,
 # `tape_pool_realloc`, `tracked_tape_take`, `tracked_tape_give` and `tracked_tape_copy`, which
 # derivatives call by name. So are the walks that look for an array behind an object
-# (`enter_overwrites_behind` and `enter_overwrites_between`).
+# (`enter_overwrites_behind` and `enter_overwrites_between`), and the search for an error of
+# Enzyme that a `catch` is about to drop (`swallowed_error`).
 #
 # Before Julia 1.12, a `@cfunction` compiled into a package image or a system image calls its
 # target through `jl_apply_generic`, boxing each argument and result that is not a Julia
@@ -220,6 +221,7 @@ end
             cfunction_expr(Compiler.tape_scope_malloc, Ptr{Cvoid}, Csize_t, Ptr{UInt}),
             cfunction_expr(Compiler.enter_overwrites_behind, Int, Any, Ptr{Int}, Int, Ptr{UInt}, Int),
             cfunction_expr(Compiler.enter_overwrites_between, Int, Any, Ptr{Int}, Any, Ptr{Int}),
+            cfunction_expr(Compiler.swallowed_error, Any, Int),
         ),
     )::Expr
 
@@ -227,7 +229,7 @@ end
         # `eval` rewrites a thunk's code in place (it evaluates the argument types), so it gets
         # a copy.
         thunk = Expr(:thunk, copy(ENTRY_POINTS.args[1]::Core.CodeInfo))
-        return Core.eval(Main, thunk)::NTuple{10, Ptr{Cvoid}}
+        return Core.eval(Main, thunk)::NTuple{11, Ptr{Cvoid}}
     end
 else
     entry_points() = (
@@ -241,6 +243,7 @@ else
         @cfunction(Compiler.tape_scope_malloc, Ptr{Cvoid}, (Csize_t, Ptr{UInt})),
         @cfunction(Compiler.enter_overwrites_behind, Int, (Any, Ptr{Int}, Int, Ptr{UInt}, Int)),
         @cfunction(Compiler.enter_overwrites_between, Int, (Any, Ptr{Int}, Any, Ptr{Int})),
+        @cfunction(Compiler.swallowed_error, Any, (Int,)),
     )
 end
 
@@ -262,7 +265,7 @@ function __init__()
 
     pairs = Pair{LLVMSymbol, Ptr{Cvoid}}[]
     # The pools of Reverse caches, which derivatives call by name.
-    malloc_ptr, free_ptr, realloc_ptr, take_ptr, give_ptr, copy_ptr, enter_ptr, scope_malloc_ptr, behind_ptr, between_ptr =
+    malloc_ptr, free_ptr, realloc_ptr, take_ptr, give_ptr, copy_ptr, enter_ptr, scope_malloc_ptr, behind_ptr, between_ptr, swallowed_ptr =
         entry_points()
     Compiler.reset_tape_pool!()
     if Compiler.tape_pool_supported()
@@ -280,6 +283,8 @@ function __init__()
     # The walks that look for an array behind an object.
     push!(pairs, mangle(lljit, Compiler.OVERWRITES_BEHIND) => behind_ptr)
     push!(pairs, mangle(lljit, Compiler.OVERWRITES_BETWEEN) => between_ptr)
+    # The search for an error of Enzyme that a `catch` is about to drop.
+    push!(pairs, mangle(lljit, Compiler.SWALLOWED_ERROR) => swallowed_ptr)
     define!(jd_globals, absolute_symbols(pairs))
 
     return atexit() do
