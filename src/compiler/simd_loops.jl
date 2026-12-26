@@ -123,7 +123,8 @@ function is_matvec_row_update(bb::LLVM.BasicBlock)::Bool
             store = inst
         elseif inst isa Union{LLVM.LoadInst, LLVM.FPExtInst, LLVM.FMulInst, LLVM.FAddInst}
             nfloat += 1
-        elseif inst isa Union{LLVM.PHIInst, LLVM.AddInst, LLVM.ICmpInst}
+        elseif inst isa Union{LLVM.PHIInst, LLVM.AddInst, LLVM.ICmpInst, LLVM.ShlInst}
+            # With Memory, Julia shifts the row indices to get byte offsets.
             inst.value_type isa LLVM.IntegerType || return false
         elseif !(inst isa Union{LLVM.GetElementPtrInst, LLVM.BrInst})
             return false

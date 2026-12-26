@@ -208,7 +208,7 @@ end
     X = ones(Float32, 128, 3)
     r, q = zeros(128), ones(3)
     ir = sla_running_ir(sla_matvec!, r, Const(X), q)
-    if VERSION < v"1.11" && Base.JLOptions().check_bounds != 1
+    if Base.JLOptions().check_bounds != 1
         @test occursin(r"call reassoc nsz contract double @llvm.vector.reduce.fadd", ir)
     end
     @test !occursin(r"f(?:mul|div) reassoc", ir)
