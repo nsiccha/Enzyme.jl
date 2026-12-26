@@ -39,6 +39,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and then overwrites it with differentiated values through `vec(a)`, `reshape(a, 4)` or a view such
   as `view(a, 1:2)`. It did not keep what the array held before, and the gradient was wrong without
   an error. Check for `const_overwritten_after_read` with `Enzyme.has_dogfood_repair`.
+- Enzyme uses the custom rule of a function that returns one of its arguments unchanged, such as
+  `scaled(a) = a` with a rule that scales the gradient, and takes the result of such a function for
+  constant if it is marked with `EnzymeRules.inactive`. On `dogfood` since 25 December 2026, it put
+  the argument in place of the result of the call before it differentiated, and the gradient was
+  wrong without an error. Check for `returned_argument_rules` with `Enzyme.has_dogfood_repair`.
 - An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
   `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
   value and derivative of the `catch` block without an error. This happened to a callable that is not

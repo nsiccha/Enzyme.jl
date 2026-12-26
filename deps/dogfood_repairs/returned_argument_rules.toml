@@ -1,0 +1,2 @@
+summary = "The custom rule or the inactive mark of a function that returns its argument unchanged is used"
+tests = ["test/returned_argument_rules.jl"]
