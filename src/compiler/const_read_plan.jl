@@ -557,6 +557,11 @@ mutable struct BuildReadNode
 end
 BuildReadNode() = BuildReadNode(false, false, false, Set{Int}(), Dict{Int, BuildReadNode}(), nothing, false)
 
+function read_plan_empty(n::BuildReadNode)::Bool
+    return !n.all && !n.used && !n.written && !n.any_ptrint && isempty(n.ptrints) &&
+        isempty(n.children) && n.elements === nothing
+end
+
 mutable struct ReadPlanner
     const dl::LLVM.DataLayout
     const walk::MixedSiteWalk
@@ -1111,10 +1116,7 @@ function plan_const_args(
         )
         root = BuildReadNode()
         read_plan_follow!(p, prm, root, 0, 0)
-        if !root.all && !root.used && isempty(root.children) && root.elements === nothing &&
-                !root.any_ptrint && isempty(root.ptrints)
-            continue
-        end
+        read_plan_empty(root) && continue
         nodes[i] = compile_read_node(root, counter)
     end
     return ConstReadPlan(nodes, TT)
