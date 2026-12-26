@@ -1643,7 +1643,9 @@ end
         }
     }
     function _emit_unresolved_llvm_impl(@nospecialize(job::CompilerJob))::UnresolvedLLVMResult
-        ir, meta = GPUCompiler.emit_llvm(job; resolve_relocations = false)
+        # A static call would still let changes to emit_llvm discard this helper's
+        # own precompiled code on Julia 1.10, even with a dynamic caller.
+        ir, meta = Base.inferencebarrier(GPUCompiler.emit_llvm)(job; resolve_relocations = false)::Tuple{LLVM.Module, Any}
         return (
             ir::LLVM.Module,
             (;
