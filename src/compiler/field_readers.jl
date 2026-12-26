@@ -78,6 +78,14 @@ function mark_field_readers!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)::Nothi
     return nothing
 end
 
+# Julia may box a Const tuple before passing it to a reader that accepts any tuple.
+# Reuse the check for a box filled only from constant arguments (`boxed_constant_argument`).
+# Before differentiation the proof for its stores and payload copies comes from
+# `ConstantFields`.
+is_constant_value(cf::ConstantFields, arg::LLVM.Argument) = constant_field_derived(cf, arg)
+constant_argument_data(cf::ConstantFields, @nospecialize(ptr::LLVM.Value), enzyme_ctx) =
+    constant_field_derived(cf, ptr)
+
 # The return slot for a union is an output. The other arguments must all be constant:
 # a function that reads one constant object can also read a differentiated one.
 function constant_field_reader_call(cf::ConstantFields, fn::LLVM.Function, call::LLVM.CallInst)::Bool
@@ -87,7 +95,7 @@ function constant_field_reader_call(cf::ConstantFields, fn::LLVM.Function, call:
         haskey(attrs, "enzymejl_sret_union_bytes") && continue
         haskey(attrs, "enzyme_inactive") && continue
         (isa(arg, LLVM.ConstantInt) || isa(arg, LLVM.ConstantFP)) && continue
-        constant_field_derived(cf, arg) || return false
+        constant_field_derived(cf, arg) || boxed_constant_argument(cf, arg, call, cf.enzyme_ctx) || return false
         found = true
     end
     # Leave readers with no data argument (e.g. a read from a global) alone.
