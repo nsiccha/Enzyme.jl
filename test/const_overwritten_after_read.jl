@@ -113,26 +113,32 @@ end
 @testset "An address used to compute the index of a bounds error" begin
     LLVM.Context() do ctx
         ptr = LLVM.supports_typed_pointers(ctx) ? "i8*" : "ptr"
+        slot = LLVM.supports_typed_pointers(ctx) ? "i64*" : "ptr"
         for (handler, extra, safe) in (
                 ("", "", true),
                 ("call void @ijl_enter_handler()", "", false),
                 ("", "call void @escape(i64 %index)", false),
+                ("", "%status = call i64 @save_index(i64 %index)", false),
+                ("", "%old = atomicrmw xchg $slot %out, i64 %index monotonic, align 8", false),
             )
             mod = parse(
                 LLVM.Module, """
                 declare void @ijl_bounds_error_int($ptr, i64)
                 declare void @ijl_enter_handler()
                 declare void @escape(i64)
-                define void @check($ptr %array, $ptr %data) {
+                declare i64 @save_index(i64)
+                declare i64 @llvm.umin.i64(i64, i64)
+                define void @check($ptr %array, $ptr %data, $slot %out) {
                     %addr = ptrtoint $ptr %data to i64
-                    %index = lshr i64 %addr, 3
+                    %limit = lshr i64 %addr, 3
+                    %index = call i64 @llvm.umin.i64(i64 %limit, i64 123)
                     $extra
                     call void @ijl_bounds_error_int($ptr %array, i64 %index)
                     unreachable
                 }
-                define void @caller($ptr %array, $ptr %data) {
+                define void @caller($ptr %array, $ptr %data, $slot %out) {
                     $handler
-                    call void @check($ptr %array, $ptr %data)
+                    call void @check($ptr %array, $ptr %data, $slot %out)
                     ret void
                 }
                 """

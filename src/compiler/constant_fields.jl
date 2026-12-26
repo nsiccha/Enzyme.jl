@@ -2163,6 +2163,19 @@ function never_pointer_again(
         if isa(user, LLVM.SubInst) && all(address_integer, user.operands)
             continue
         elseif isa(user.value_type, LLVM.IntegerType)
+            # Returning an integer does not prevent a call from keeping the address, or
+            # an atomic exchange from storing it. Loop bounds use integer min and max.
+            if context isa MixedSiteWalk
+                isa(user, LLVM.AtomicRMWInst) && return false
+                if isa(user, LLVM.CallBase)
+                    isa(user, LLVM.CallInst) && isa(user.called_operand, LLVM.Function) &&
+                        isempty(user.operand_bundles) || return false
+                    LLVM.API.LLVMGetIntrinsicID(user.called_operand) in (
+                        LLVM.Intrinsic("llvm.umin").id, LLVM.Intrinsic("llvm.umax").id,
+                        LLVM.Intrinsic("llvm.smin").id, LLVM.Intrinsic("llvm.smax").id,
+                    ) || return false
+                end
+            end
             never_pointer_again(context, user, seen) || return false
         elseif context isa MixedSiteWalk && isa(user, LLVM.CallInst)
             # A catch block could use the index preserved in the exception.
