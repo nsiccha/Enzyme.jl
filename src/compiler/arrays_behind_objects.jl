@@ -48,6 +48,7 @@ const PLAN_READS_ALL = 1
 const PLAN_ANY_ADDRESS = 2
 const PLAN_HAS_ELEMENTS = 4
 const PLAN_IS_WRITTEN = 8
+const PLAN_MAY_GROW = 16
 
 function add_plan_words!(words::Vector{Int}, n::BuildReadNode)::Nothing
     n.all && (push!(words, PLAN_READS_ALL); return nothing)
@@ -176,7 +177,12 @@ Whether an array that the function reads from the object `reader` along the `pla
 shares memory with one that it writes from the object `writer` along `written`.
 """
 function overwrites_between(walks::DisjointWalks, @nospecialize(reader), @nospecialize(writer))::Bool
+    # The compiler found a possible read after a store. An empty vector has no element range
+    # to compare on entry, but a push! can create that range before the read.
     question = walks.question
+    if reader === writer && reader isa Vector && isempty(reader)
+        unsafe_load(question.written) & PLAN_MAY_GROW != 0 && return true
+    end
     written = reset!(walks.others, nothing, typemax(Int), true, true)
     walk_planned!(written, writer, decoded_plan(walks, question.written))
     written.oversize && return true

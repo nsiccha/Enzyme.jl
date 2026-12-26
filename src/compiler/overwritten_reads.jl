@@ -201,10 +201,10 @@ function counted_loops(fn::LLVM.Function)::Tuple{Vector{CountedLoop}, Bool}
 end
 
 # Runtime functions that change the size of an array (Julia 1.10).
-const ARRAY_RESIZES = (
-    "jl_array_grow_beg", "jl_array_grow_end", "jl_array_grow_at", "jl_array_del_beg",
-    "jl_array_del_end", "jl_array_del_at", "jl_array_ptr_1d_push", "jl_array_ptr_1d_append",
+const ARRAY_GROWTH = (
+    "jl_array_grow_beg", "jl_array_grow_end", "jl_array_grow_at", "jl_array_ptr_1d_push", "jl_array_ptr_1d_append",
 )
+const ARRAY_RESIZES = (ARRAY_GROWTH..., "jl_array_del_beg", "jl_array_del_end", "jl_array_del_at")
 # libEnzyme moves some stack slots to the heap and clears them there (`zero_allocation`).
 is_zero_fill(name::String)::Bool = startswith(name, "zeroType.")
 
@@ -1763,7 +1763,7 @@ end
 
 # Functions of Base that move what a vector or a table holds, to make room for more or to close a gap.
 const MOVES_CONTENTS = (
-    "rehash!", "_growend!", "_growbeg!", "_growat!", "_deleteend!", "_deletebeg!", "_deleteat!", "sizehint!",
+    "rehash!", "_growend!", "_growend_internal!", "_growbeg!", "_growat!", "_deleteend!", "_deletebeg!", "_deleteat!", "sizehint!",
 )
 
 # Whether `call` only moves what an object of Base holds within that object.
@@ -2558,6 +2558,23 @@ function array_row!(B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function,
     return LLVM.Value[start, stop, LLVM.ptrtoint!(B, object, LLVM.Int64Type()), sizes...]
 end
 
+# Whether the code can change the length of the vector it gets from this global.
+function may_grow_vector(array::GlobalArray)::Bool
+    for (fn, objects) in array.objects, bb in fn.blocks, inst in bb.instructions
+        if VERSION < v"1.11-"
+            isa(inst, LLVM.CallInst) || continue
+            public_runtime_name(called_function_name(inst)) in ARRAY_GROWTH || continue
+            may_be_object(inst.arguments[1], objects) && return true
+        elseif isa(inst, LLVM.StoreInst) && inst.operands[1].value_type == LLVM.Int64Type()
+            # Julia writes the new length into the vector itself. A store to an
+            # element goes through the data pointer and cannot change the length.
+            base, at = constant_field_pointer(inst.operands[2])
+            at == array_size_byte(1, 1) && may_be_object(base, objects) && return true
+        end
+    end
+    return false
+end
+
 # The object of `array`, which stands for the arrays behind it, and the plan of the walk to them (`plan_behind`).
 function object_and_plan!(
         B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray, writes::Bool,
@@ -2568,6 +2585,9 @@ function object_and_plan!(
     behind = reached === nothing ? plan_behind(fn.parameters[array.position], array.at, writes, enzyme_context()) :
         plan_behind(reached, fn.parent, writes, enzyme_context())
     add_plan_words!(words, behind)
+    if writes && reached !== nothing && may_grow_vector(reached)
+        words[1] |= PLAN_MAY_GROW
+    end
     given = LLVM.ConstantArray(i64, [LLVM.ConstantInt(i64, word) for word in words])
     plan = private_constant!(B.insert_block.parent.parent, given, "enzyme_read_plan")
     reached === nothing || return global_object!(B, reached), plan

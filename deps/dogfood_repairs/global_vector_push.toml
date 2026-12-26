@@ -1,0 +1,2 @@
+summary = "Appending a vector to a global list can keep the derivative of the original vector, while a read through the list still raises even if the list starts empty"
+tests = ["test/overwritten_global_buffers.jl"]

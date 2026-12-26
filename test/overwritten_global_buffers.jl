@@ -559,3 +559,58 @@ const OGB_KEEPING = (
     x = ogb_x()
     @test ogb_gradient(Val(mode), f, x) ≈ expected(ogb_x())
 end
+
+# Making room for a new entry copies the old entries. Only the functions that read
+# the new entry from the log need a derivative for the log.
+const OGB_ANY_LOG = Any[]
+const OGB_TYPED_LOG = Vector{Float64}[]
+ogb_append_any(x) = (y = 2 .* x; push!(OGB_ANY_LOG, y); sum(y))
+ogb_append_typed(x) = (y = 2 .* x; push!(OGB_TYPED_LOG, y); sum(y))
+ogb_read_any(x) = (push!(OGB_ANY_LOG, 2 .* x); sum(OGB_ANY_LOG[end]::Vector{Float64}))
+ogb_read_typed(x) = (push!(OGB_TYPED_LOG, 2 .* x); sum(OGB_TYPED_LOG[end]))
+function ogb_replace_existing(x)
+    isempty(OGB_TYPED_LOG) && return sum(x)
+    OGB_TYPED_LOG[1] = 2 .* x
+    return sum(OGB_TYPED_LOG[1])
+end
+
+@testset "Append to a global list of $T ($mode)" for (T, history, keep, read_back) in (
+            (Any, OGB_ANY_LOG, ogb_append_any, ogb_read_any),
+            (Vector{Float64}, OGB_TYPED_LOG, ogb_append_typed, ogb_read_typed),
+        ), mode in (:reverse, :forward)
+    empty!(history)
+    sizehint!(history, 0)
+    if T === Vector{Float64}
+        @test ogb_gradient(Val(mode), ogb_replace_existing, ogb_x()) ≈ ones(3)
+    end
+    # Check the first call alone. An error on the second direction could hide a
+    # lost derivative on the first, when the list had no elements yet.
+    if mode == :forward
+        @test_throws OGBError autodiff(Forward, Const(read_back), Duplicated(ogb_x(), ones(3)))
+    else
+        @test_throws OGBError ogb_gradient(Val(mode), read_back, ogb_x())
+    end
+    @test ogb_gradient(Val(mode), keep, ogb_x()) ≈ fill(2.0, 3)
+    @test last(history) == 2 .* ogb_x()
+    @test_throws OGBError ogb_gradient(Val(mode), read_back, ogb_x())
+
+    # Make the next append grow the backing memory even if an earlier call left spare space.
+    if VERSION >= v"1.11-"
+        memory = history.ref.mem
+        capacity = length(memory) + 1 - Base.memoryrefoffset(history.ref)
+        for _ in (length(history) + 1):capacity
+            push!(history, zeros(3))
+        end
+    end
+    before = copy(history)
+    @test ogb_gradient(Val(mode), keep, ogb_x()) ≈ fill(2.0, 3)
+    @test history[1:length(before)] == before
+    @test length(history) == length(before) + (mode == :forward ? 3 : 1)
+    if VERSION >= v"1.11-"
+        @test history.ref.mem !== memory
+    end
+    empty!(history)
+    sizehint!(history, 0)
+    @test_throws OGBError ogb_gradient(Val(mode), read_back, ogb_x())
+    @test isempty(history)
+end
