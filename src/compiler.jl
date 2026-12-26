@@ -538,6 +538,7 @@ include("compiler/utils.jl")
 # Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
 include("compiler/tape_pool.jl")
 include("compiler/tape_workspace.jl")
+include("compiler/tape_frame_chunk.jl")
 include("compiler/unread_tapes.jl")
 include("compiler/zero_fills.jl")
 include("compiler/tracked_tape_pool.jl")
@@ -9705,6 +9706,8 @@ function thunk_module(job, postopt::Bool)::Tuple{LLVM.Module, Vector{Any}, Strin
             # The caches it takes come from the workspace its task borrows for this call
             # (repair `tape_workspaces`).
             mark_tape_scope!(adjointf, augmented_primalf)
+            # Its small caches start in its own frame (repair `tape_frame_chunk`).
+            use_tape_frame_chunks!(mod)
             # It also inlines the Julia bodies of known math functions, which the bitcode
             # kept above keeps as calls for an outer derivative (repair `known_math_inlined`).
             inline_known_math!(mod)

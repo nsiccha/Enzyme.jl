@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient of a small function takes less time per call. The check that a `Const` array
+  shares no memory with the other arguments compares a few arrays directly instead of first
+  looking up an earlier answer (`plain_check_first`), the caches of a short loop are in the
+  derivative's own frame instead of memory taken for each call (`tape_frame_chunk`, Linux and
+  macOS), and `exp` and similar functions are not computed again for their own derivative
+  (`merged_math_calls`). On Julia 1.10, a gradient through a loop of one round that keeps a running
+  sum runs 370 instructions instead of 893. A function with `ifelse` in its loop still takes longer
+  than with the registered Enzyme, as its derivative guards the branch not taken against `NaN`.
+  Check for these names with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse now differentiates a loop that calls `dot(previous, row)` for each
   row of a matrix, where `previous` starts as a vector and becomes the previous row view.
   Enzyme used to assign both layouts to one reference and raise `IllegalTypeAnalysisException`.
