@@ -2300,6 +2300,15 @@ struct ArrayAccesses
     name::NamedArray
     accesses::Vector{ArrayAccess}
 end
+
+# Top-level accesses only. A pointer returned by a callee can still be used by its caller.
+function ArrayAccesses(fn::LLVM.Function, roots::ArrayRoots, writes::Bool, activity::ActivitySource, walk::ArrayWalk)
+    name = NamedArray(fn, roots, walk.summaries)
+    accesses = array_accesses(fn, name, writes, activity, walk)
+    writes && filter!(!is_only_returned, accesses)
+    return ArrayAccesses(roots, name, accesses)
+end
+
 struct ArrayAccessCache
     walk::ArrayWalk
     reads::Dict{ArgumentArray, ArrayAccesses}
@@ -2313,11 +2322,7 @@ function array_accesses!(
     saved = writes ? cache.writes : cache.reads
     prior = get(saved, array, nothing)
     prior === nothing || return prior
-    roots = ArrayRoots(array)
-    name = NamedArray(fn, roots, cache.walk.summaries)
-    accesses = array_accesses(fn, name, writes, activity, cache.walk)
-    writes && filter!(!is_only_returned, accesses)
-    return saved[array] = ArrayAccesses(roots, name, accesses)
+    return saved[array] = ArrayAccesses(fn, ArrayRoots(array), writes, activity, cache.walk)
 end
 
 function late_reads(
@@ -2356,6 +2361,40 @@ function late_reads(
     return LateReads(READS_FIRST_IN_ONE, found.read, found.write)
 end
 
+# The first search treats a group of possible writers as one array. Keep their accesses
+# with the walk that numbered the copies and wrappers. The function, activity and source
+# of the reads are fixed for the batch. The list of writers also determines escape handling.
+mutable struct WriterGroup
+    fn::LLVM.Function
+    activity::ActivitySource
+    writers::Vector{ArgumentArray}
+    walk::ArrayWalk
+    writes::Union{Nothing, ArrayAccesses}
+end
+function WriterGroup(
+        fn::LLVM.Function, activity::ActivitySource, writers::Vector{ArgumentArray},
+        from_globals::Bool, catches::Bool, facts::Dict{LLVM.Function, OffsetFacts},
+    )
+    walk = ArrayWalk(false, catches; from_globals, escapes = any(escape_counts, writers), facts)
+    return WriterGroup(fn, activity, writers, walk, nothing)
+end
+
+function may_read_late(group::WriterGroup, readers::Vector{ArgumentArray})::Bool
+    fn, activity, walk = group.fn, group.activity, group.walk
+    # Even a single reader is only a possible name here. ArrayRoots(reader) would
+    # additionally tell the comparison that it is the array for sure.
+    a = ArrayAccesses(fn, ArrayRoots(readers), false, activity, walk)
+    isempty(a.accesses) && return false
+    b = group.writes
+    if b === nothing
+        b = group.writes = ArrayAccesses(fn, ArrayRoots(group.writers), true, activity, walk)
+    end
+    isempty(b.accesses) && return false
+    return compare_accesses(
+        fn, a.roots, b.roots, activity, walk, SizeRoots(), a.name, b.name, a.accesses, b.accesses, offset_facts!(walk, fn),
+    ).kind != NO_LATE_READ
+end
+
 # The pairs that the derivative has to compare. There can be many arrays, so all of them are taken
 # for one first, which finds more late reads.
 function late_pairs(
@@ -2365,14 +2404,25 @@ function late_pairs(
     pairs = LatePair[]
     (isempty(readers) || isempty(writers)) && return pairs
     catches = may_catch_errors(fn)
-    may_read_late(fn, readers, writers, facts, activity, catches) || return pairs
+    from_globals = first(readers).source == FROM_GLOBAL
+    all_writers = WriterGroup(fn, activity, writers, from_globals, catches, facts)
+    may_read_late(all_writers, readers) || return pairs
     # Activity and the source of the reads are fixed for this batch. Whether a store
     # through an escaped pointer counts and whether sizes are fixed can vary by pair.
     resizes = may_resize_arrays(fn)
     caches = Dict{Tuple{Bool, Bool}, ArrayAccessCache}()
+    # Keep only the last subset alongside the whole group. When each Const reader
+    # excludes itself, retaining all those nearly identical lists would take quadratic space.
+    subset = all_writers
     for reader in readers
         others = filter(Base.Fix1(may_lose, reader), writers)
-        may_read_late(fn, ArgumentArray[reader], others, facts, activity, catches) || continue
+        isempty(others) && continue
+        group = all_writers
+        if length(others) != length(writers)
+            others == subset.writers || (subset = WriterGroup(fn, activity, others, from_globals, catches, facts))
+            group = subset
+        end
+        may_read_late(group, ArgumentArray[reader]) || continue
         for writer in others
             # Only a vector can change its size.
             sizes_fixed = !resizes || (
@@ -2381,7 +2431,7 @@ function late_pairs(
             escapes = escape_counts(writer)
             key = (sizes_fixed, escapes)
             if !haskey(caches, key)
-                walk = ArrayWalk(sizes_fixed, catches; from_globals = reader.source == FROM_GLOBAL, escapes, facts)
+                walk = ArrayWalk(sizes_fixed, catches; from_globals, escapes, facts)
                 caches[key] = ArrayAccessCache(walk)
             end
             found = late_reads(caches[key], fn, reader, writer, activity)
@@ -2399,11 +2449,10 @@ function may_read_late(
         facts::Dict{LLVM.Function, OffsetFacts}, activity::ActivitySource = nothing, catches::Union{Nothing, Bool} = nothing,
     )::Bool
     (isempty(readers) || isempty(writers)) && return false
-    walk = ArrayWalk(
-        false, catches === nothing ? may_catch_errors(fn) : catches;
-        from_globals = first(readers).source == FROM_GLOBAL, escapes = any(escape_counts, writers), facts,
+    group = WriterGroup(
+        fn, activity, writers, first(readers).source == FROM_GLOBAL, catches === nothing ? may_catch_errors(fn) : catches, facts,
     )
-    return late_reads(fn, ArrayRoots(readers), ArrayRoots(writers), activity, walk).kind != NO_LATE_READ
+    return may_read_late(group, readers)
 end
 
 # The arrays that a function has, by their source.

@@ -1,0 +1,2 @@
+summary = "When checking for overwritten reads, Enzyme reuses the search for writes shared by several readers"
+tests = ["test/overwritten_array_pairs.jl"]

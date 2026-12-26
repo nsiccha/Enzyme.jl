@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- When several arrays might be read after writes through the same group of
+  arguments, Reverse now reuses the search for those writes during compilation.
+  Each read still has its own ordering and overlap checks. Check for
+  `shared_writer_groups` with `Enzyme.has_dogfood_repair`.
 - Reverse keeps a `Float64` derivative through local `Float32` arithmetic when reversing
   a conversion to `Float64`. For example, the derivative of `(x / 1.0f-30) * 1.0e-60`
   at `x = 2.0f0` is now `1.0f-30`. It used to round to zero before the division.
