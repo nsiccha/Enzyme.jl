@@ -110,12 +110,14 @@ end
 end
 
 @testset "Constant tuple" begin
-    d = zero(FR_X)
     t = (copy(FR_X), copy(FR_Y))
     # The function puts the constant tuple where the compiler does not know its type.
-    autodiff(set_runtime_activity(Reverse), fr_weighted, Active, fr_work(), Duplicated(copy(FR_X), d), Const(t), Const(2))
-    @test d == 12 .* [FR_X[2], FR_X[1]]
-    @test t == (FR_X, FR_Y)
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        d = zero(FR_X)
+        autodiff(mode, fr_weighted, Active, fr_work(), Duplicated(copy(FR_X), d), Const(t), Const(2))
+        @test d == 12 .* [FR_X[2], FR_X[1]]
+        @test t == (FR_X, FR_Y)
+    end
     forward = autodiff(
         set_runtime_activity(Forward), fr_weighted, fr_work(), Duplicated(copy(FR_X), ones(2)), Const(t), Const(2),
     )

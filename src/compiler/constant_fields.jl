@@ -3281,6 +3281,7 @@ function mark_constant_fields!(mod::LLVM.Module, primalf::LLVM.Function, @nospec
         cf = ConstantFields(primalf, const_args, enzyme_ctx; repeated = true)
         marked += tag_constant_fields!(mod, cf, enzyme_ctx)
     end
+    mark_constant_field_readers!(cf)
     # After the tags: this can clone and erase the accesses `cf` recorded, and a clone
     # keeps its tags.
     split_constant_merges!(mod, cf)

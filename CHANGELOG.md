@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse can again read a field of a `Const` object by name through a
+  helper that Julia does not inline. If the same helper reads a `Duplicated`
+  object, Reverse still adds to that object's derivative. Check for
+  `constant_field_readers` with `Enzyme.has_dogfood_repair`.
 - Reverse keeps a `Float64` derivative through local `Float32` arithmetic when reversing
   a conversion to `Float64`. For example, the derivative of `(x / 1.0f-30) * 1.0e-60`
   at `x = 2.0f0` is now `1.0f-30`. It used to round to zero before the division.
