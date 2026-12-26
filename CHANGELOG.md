@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse on Julia 1.10 now differentiates filtered nested sums such as
+  `sum(x * y^2 for x in q for y in q if x > y)`. The inner sum can return a number or an
+  empty marker. Enzyme used to mistake the number's bits for a pointer and abort Julia
+  during compilation. Check for `single_union_payload` with `Enzyme.has_dogfood_repair`.
 - An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
   `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
   value and derivative of the `catch` block without an error. This happened to a callable that is not

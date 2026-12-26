@@ -2407,7 +2407,17 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                     # Ptr{RT} can reuse an equivalent cached type whose parameter
                     # represents a union of tuples as a tuple of unions. The sret
                     # buffer follows the original return convention, so retain RT.
-                    rest = copy(typetree_in_world(world, RT, ctx, dl, seen))
+                    # A zero-size member such as Base._InitialValue contributes only
+                    # a tag. If just one isbits payload remains, even integer copies
+                    # of the buffer have that member's layout.
+                    buffer_type = RT
+                    if RT isa Union
+                        payload = union_load_payload_type(RT)
+                        if isbitstype(payload)
+                            buffer_type = payload
+                        end
+                    end
+                    rest = copy(typetree_in_world(world, buffer_type, ctx, dl, seen))
                     sret_size = @dispose layout = LLVM.DataLayout(dl) begin
                         LLVM.storage_size(layout, sret_ty(f, 1))
                     end
