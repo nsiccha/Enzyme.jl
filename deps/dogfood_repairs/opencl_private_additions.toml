@@ -1,0 +1,2 @@
+summary = "Reverse mode in an OpenCL kernel adds derivatives plainly into the memory of its own work-item, where compilation stopped with InvalidIRError: unsupported atomic operation in address space 0"
+tests = ["test/opencl_builtins.jl"]

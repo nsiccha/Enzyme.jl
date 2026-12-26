@@ -1,0 +1,2 @@
+summary = "Derivatives of the math functions that a SPIR-V kernel calls as OpenCL built-ins, such as sin, exp, sqrt and muladd in a kernel on the CPU backend of KernelAbstractions 0.10, where compilation stopped with InvalidIRError"
+tests = ["test/opencl_builtins.jl"]

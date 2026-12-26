@@ -1515,6 +1515,9 @@ function emit_printf(B::LLVM.IRBuilder, string::String, v::LLVM.Value...)
     return call!(B, exc.function_type, exc, args)
 end
 
+# Names the type of an error that `emit_error` reports in device code.
+const ERROR_TYPE_MD = "enzymejl_error_type"
+
 function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.Instruction}), @nospecialize(string::Union{String, LLVM.Value, Tuple{Union{String, LLVM.Value}, Core.MethodInstance, UInt}}), @nospecialize(errty::Type) = EnzymeRuntimeException, @nospecialize(cond::Union{Nothing, LLVM.Value}) = nothing)
     current_bb = B.insert_block
     fn = current_bb.parent
@@ -1540,7 +1543,8 @@ function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.I
 
         stringv = coerce_ptr!(B, stringv, ptr)
 
-        call!(B, exc.function_type, exc, [stringv])
+        report = call!(B, exc.function_type, exc, [stringv])
+        report.metadata[ERROR_TYPE_MD] = MDNode([MDString(String(nameof(errty)))])
 
         framefn, ft = get_function!(
             mod,
@@ -1601,6 +1605,40 @@ function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.I
         mark_inserted_error!(ct)
     end
     return ct
+end
+
+"""
+    report_at_exception_sites!(job::CompilerJob, mod::LLVM.Module)
+
+Report the errors that `emit_error` put into the device code `mod` the way the backend of `job`
+expects. A backend that `uses_exception_sites` does not define `gpu_report_exception`,
+`gpu_report_exception_frame` and `gpu_signal_exception`. Its device code passes the number of the
+exception site to `gpu_exception_site`, and the host looks up the message.
+
+`emit_error` does not know the job, so this runs after differentiation.
+"""
+function report_at_exception_sites!(@nospecialize(job::CompilerJob), mod::LLVM.Module)
+    @static if isdefined(GPUCompiler, :uses_exception_sites)
+        GPUCompiler.uses_exception_sites(job) || return nothing
+        haskey(mod.functions, "gpu_report_exception") || return nothing
+        for report in called_directly(mod.functions["gpu_report_exception"])
+            type = get(report.metadata, ERROR_TYPE_MD, nothing)
+            name = type === nothing ? "EnzymeError" : convert(String, type.operands[1]::MDString)
+            message = something(GPUCompiler.constant_string(report.arguments[1]), "")
+            LLVM.@dispose B = IRBuilder() begin
+                position!(B, LLVM.before(report))
+                GPUCompiler.emit_exception_site!(job, B, name, String(message), report)
+            end
+        end
+        for name in ("gpu_report_exception", "gpu_report_exception_frame", "gpu_signal_exception")
+            haskey(mod.functions, name) || continue
+            f = mod.functions[name]
+            isempty(f.blocks) || continue
+            foreach(LLVM.erase!, called_directly(f))
+            isempty(f.uses) && LLVM.erase!(f)
+        end
+    end
+    return nothing
 end
 
 # Call-site attribute marking an error `emit_error` inserted into a block that
