@@ -156,6 +156,9 @@ cgs_job_lost(t, x) = (cgs_put_job!(AggregateJob(t[2], 3), x); cgs_sum(t[2]))
     @test mode(cgs_numbered_read, cgs_numbered()) ≈ [1.0^2 + 3.0^2, 0.0] rtol = 1.0e-6
     # The sum of the squares of `3 .* x`.
     @test mode(cgs_numbered_own, cgs_numbered()) ≈ 18 .* CGS_X rtol = 1.0e-6
+    # With a matching size, the same helpers return a view of the constant matrix.
+    @test_throws AggregateStorageError mode(cgs_numbered_own, AggregateNumbered(1.0, ones(2, 1)))
+    @test_throws AggregateStorageError mode(cgs_other_own_view, (ones(2), ones(2, 1), 1))
 end
 
 # Reverse compiles the derivative of a `@noinline` function once for all its callers. The write
@@ -446,14 +449,14 @@ cgs_reset!(c::AggregateCache) = fill!(c.a, 1.0)
 # One of the two arrays.
 cgs_picked(c::AggregateCache) = length(c.a) == 2 ? c.a : c.b
 const CgsRuled = Union{typeof(cgs_buffer), typeof(cgs_copied), typeof(cgs_reset!), typeof(cgs_picked)}
-cgs_buffer_shadow(config, c) = Enzyme.EnzymeRules.width(config) == 1 ? zero(c.a) :
-    ntuple(i -> zero(c.a), Val(Enzyme.EnzymeRules.width(config)))
+cgs_buffer_shadow(config, a) = Enzyme.EnzymeRules.width(config) == 1 ? zero(a) :
+    map(zero, ntuple(Returns(a), Val(Enzyme.EnzymeRules.width(config))))
 function Enzyme.EnzymeRules.forward(
         config::Enzyme.EnzymeRules.FwdConfig, f::Const{<:CgsRuled}, ::Type{<:Annotation},
         c::Const{AggregateCache},
     )
     primal = f.val(c.val)
-    shadow = cgs_buffer_shadow(config, c.val)
+    shadow = cgs_buffer_shadow(config, primal)
     Enzyme.EnzymeRules.needs_shadow(config) || return Enzyme.EnzymeRules.needs_primal(config) ? primal : nothing
     Enzyme.EnzymeRules.needs_primal(config) || return shadow
     return Enzyme.EnzymeRules.width(config) == 1 ? Duplicated(primal, shadow) : BatchDuplicated(primal, shadow)
@@ -464,7 +467,7 @@ function Enzyme.EnzymeRules.augmented_primal(
     )
     returned = f.val(c.val)
     primal = Enzyme.EnzymeRules.needs_primal(config) ? returned : nothing
-    shadow = Enzyme.EnzymeRules.needs_shadow(config) ? cgs_buffer_shadow(config, c.val) : nothing
+    shadow = Enzyme.EnzymeRules.needs_shadow(config) ? cgs_buffer_shadow(config, returned) : nothing
     return Enzyme.EnzymeRules.AugmentedReturn(primal, shadow, nothing)
 end
 Enzyme.EnzymeRules.reverse(
@@ -514,6 +517,14 @@ cgs_rule_dynamic(c, x) = (cgs_fill!(cgs_buffer(c), x); Base.inferencebarrier(cgs
             (cgs_rule_picked, 1), (cgs_rule_behind, 1),
         )
         @test mode(f, AggregateCache(ones(2), ones(2))) ≈ 18 * times * CGS_X
+    end
+    # The same compiled functions can select b, or select a when it shares b's data.
+    for f in (cgs_rule_picked, cgs_rule_behind)
+        @test_throws AggregateStorageError mode(f, AggregateCache(ones(3), ones(2)))
+        data = ones(2, 1)
+        c = AggregateCache(vec(data), vec(data))
+        @test c.a !== c.b && pointer(c.a) == pointer(c.b)
+        @test_throws AggregateStorageError mode(f, c)
     end
     for f in (
             cgs_rule_other, cgs_rule_other_assigned, cgs_rule_both, cgs_rule_helper, cgs_rule_before,

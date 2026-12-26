@@ -104,6 +104,11 @@ read_by_blas(b, u, x) = (z = scratch(b, x); z .= u .* x; dot(z, x))
 @noinline fill_from!(b, u, x) = (z = scratch(b, x); z .= exp.(u .* x); nothing)
 @noinline read_from(b, x) = (z = scratch(b, x); sum(z) + sum(z .* x))
 split_calls(b, u, x) = (fill_from!(b, u, x); read_from(b, x))
+function shared_slot(b, other, u, x)
+    z = scratch(b, x)
+    fill_exp!(z, u, x)
+    return sum(z) + read_from(other, x)
+end
 
 # The same with a BLAS reader. Julia 1.12 declares the BLAS routine under a name of
 # the call site, so only its `enzyme_math` attribute says that it is `ddot`.
@@ -248,6 +253,13 @@ workspace(A, x) = (w = Workspace(A, Ref{Union{Nothing, Vector{Float64}}}(nothing
         @test autodiff(Forward, Const(BufferedSum()), Duplicated(u, 1.0), Const(x))[1] ≈ expected
         @test autodiff(Reverse, Const(filled([1.0])), Active, Active(u), Const(x))[1][1] ≈ expected
         @test autodiff(Forward, Const(filled([1.0])), Duplicated(u, 1.0), Const(x))[1] ≈ expected
+        # A second helper fetches the new pointer from the constant slot itself.
+        @test_throws StorageError autodiff(Reverse, split_arg, Active, Const(BufferedSum()), Active(u), Const(x))
+        @test_throws StorageError autodiff(Forward, split_arg, Const(BufferedSum()), Duplicated(u, 1.0), Const(x))
+        b = BufferedSum()
+        @test_throws StorageError autodiff(Reverse, shared_slot, Active, Const(b), Const(BufferedSum(b.slot)), Active(u), Const(x))
+        b = BufferedSum()
+        @test_throws StorageError autodiff(Forward, shared_slot, Const(b), Const(BufferedSum(b.slot)), Duplicated(u, 1.0), Const(x))
     end
 
     @testset "Duplicated storage differentiates" begin

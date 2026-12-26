@@ -1571,6 +1571,10 @@ function storage_use(
     for (at, store) in placed_pointers
         put = store.operands[1]
         haskey(paths, put) && !comes_from_other(put, paths, slots) && continue
+        # A local variable can be either a buffer loaded before the replacement or the
+        # replacement itself. Reading that variable does not reload the stored pointer.
+        !summary && summaries.direct && summaries.copies_only && !at.deep && at.copy == 0 &&
+            unread_replacement(store) && continue
         # What is read through the new pointer is not the object's, but its derivative is as lost.
         into = at.deep ? at : StoragePath(at, vcat(at.fields, at.offset), ANY_OFFSET, true)
         if gutils === nothing && summaries.direct
@@ -1639,6 +1643,52 @@ function storage_use(
         use.called_reread, use.moved, use.reread_moves,
         use.placed,
     )
+end
+
+# Whether a by-value argument only gives a slot for a new buffer and the function
+# never reads it back. Follow all extractions, including duplicates. A load in a loop
+# may see a previous iteration's replacement. Leave escapes and callers to the full check.
+function unread_replacement(store::LLVM.StoreInst)::Bool
+    put = store.operands[1]
+    (is_fresh_object(put) || isa(put, LLVM.CallInst) && public_runtime_name(called_function_name(put)) in ARRAY_ALLOCATIONS) || return false
+    slot, _ = constant_field_pointer(store.operands[2])
+    isa(slot, LLVM.ExtractValueInst) || return false
+    arg = slot.operands[1]
+    isa(arg, LLVM.Argument) || return false
+    # A second holder could read the very same reference through another argument.
+    # Limit the proof to one reference to a numeric buffer and other inputs that
+    # cannot contain that reference.
+    for (i, param) in enumerate(arg.parent.parameters)
+        holds_pointer(param.value_type) || continue
+        T, _ = enzyme_extract_parm_type(arg.parent, i, false)
+        if param == arg
+            (T isa DataType && isconcretetype(T) && fieldcount(T) == 1) || return false
+            R = fieldtype(T, 1)
+            (R isa DataType && R <: Base.RefValue) || return false
+            for S in Base.uniontypes(fieldtype(R, 1))
+                (S === Nothing || is_number_array(S)) || return false
+            end
+        elseif !is_number_array(T)
+            return false
+        end
+    end
+    after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    todo = LLVM.Value[arg]
+    while !isempty(todo)
+        ptr = pop!(todo)
+        for u in ptr.uses
+            user = u.user
+            if isa(user, LLVM.ExtractValueInst) || isa(user, LLVM.BitCastInst) ||
+                    isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+                push!(todo, user)
+            elseif isa(user, LLVM.LoadInst)
+                may_follow(user, store, after) && return false
+            elseif user != store && !(isa(user, LLVM.CallInst) && is_storage_neutral_call(called_function_name(user)))
+                return false
+            end
+        end
+    end
+    return true
 end
 
 # Let the pointers in `use.placed` lead to every parameter of `fn`.
@@ -2715,7 +2765,16 @@ function only_in_object(
         return true
     elseif isa(val, LLVM.LoadInst) || isa(val, LLVM.GetElementPtrInst) || isa(val, LLVM.BitCastInst) ||
             isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.ExtractValueInst) || isa(val, LLVM.FreezeInst)
-        isa(val, LLVM.LoadInst) && in_own_memory(val.operands[1], paths, slots, summaries, seen) && return true
+        if isa(val, LLVM.LoadInst)
+            ptr = val.operands[1]
+            base, _ = constant_field_pointer(ptr)
+            # A helper can return a view of either the argument or its own allocation.
+            # The slot that holds the returned reference is not itself part of the argument.
+            # Do not revisit it as such after stores_only_object has marked it seen.
+            is_stack_slot(base) && haskey(slots, base) && !haskey(paths, base) &&
+                return in_own_memory(ptr, paths, slots, summaries, seen)
+            in_own_memory(ptr, paths, slots, summaries, seen) && return true
+        end
         return only_in_object(val.operands[1], paths, slots, summaries, seen)
     end
     # An argument, or the stack slot such an argument was put into.
@@ -6227,7 +6286,7 @@ function mark_constant_storage!(
         add_rule_stores!(late, seen_past, seen_results, compared, p, past, through, true, past_rules, with_results)
         add_late_stores!(late, seen_in_rules, p, storage_use(LLVM.Value[p], primalf, nothing, in_rules), false, false, true, in_rules)
     end
-    isempty(marked) && isempty(late.stores) && isempty(late.selected) && return nothing
+    isempty(marked) && isempty(late.stores) && isempty(late.selected) && isempty(late.buffers) && return nothing
     # The full check decides for a function that both walks met.
     for walk in (by_value, summaries), ((fn, direct, held), use) in walk.known
         (!may_misuse(use) || !isempty(held) || length(direct) != 1) && continue
@@ -6252,6 +6311,20 @@ function mark_constant_storage!(
             builder, fty, check,
             LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), marked[p] ? CHECK_COPIES : CHECK_ALL)],
         )
+    end
+    # A helper writes through the selected array. Guard the check with the overlap
+    # of its data and the field read directly, including distinct headers on one buffer.
+    for (store, p, i, offset, written, read) in late.buffers
+        position!(builder, LLVM.before(store))
+        writer = ArgumentArray(FROM_CONST, i, ARGUMENT_ITSELF, written, true, nothing)
+        reader = ArgumentArray(FROM_CONST, 0, offset, read, true, nothing)
+        field = argument_array!(builder, p, reader, mod.datalayout)
+        overlap = arrays_overlap!(builder, field, reader, store.arguments[i], writer, LATE_READ)
+        call!(
+            builder, fty, check,
+            LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), CHECK_STORE_BELOW), overlap],
+        )
+        push!(checked, store.parent.parent)
     end
     for (store, p, kind) in late.stores
         position!(builder, LLVM.before(store))
@@ -6306,10 +6379,14 @@ struct LateStores
     known::Set{Tuple{LLVM.Instruction, LLVM.Argument, Int}}
     calls::Set{LLVM.CallInst}
     selected::Vector{Tuple{LLVM.StoreInst, LLVM.LoadInst, LLVM.Argument}}
+    # Call, constant argument, array operand number, byte offset of the field read,
+    # and the Julia types of the selected array and that field.
+    buffers::Vector{Tuple{LLVM.CallInst, LLVM.Argument, Int, Int, DataType, DataType}}
 end
 LateStores() = LateStores(
     Tuple{LLVM.Instruction, LLVM.Argument, Int}[], Set{Tuple{LLVM.Instruction, LLVM.Argument, Int}}(),
     Set{LLVM.CallInst}(), Tuple{LLVM.StoreInst, LLVM.LoadInst, LLVM.Argument}[],
+    Tuple{LLVM.CallInst, LLVM.Argument, Int, Int, DataType, DataType}[],
 )
 
 function add_late_store!(late::LateStores, store::LLVM.Instruction, param::LLVM.Argument, kind::Int)::Nothing
@@ -6378,6 +6455,9 @@ function copy_late_callee!(
     end
     for (i, (store, read, param)) in enumerate(late.selected)
         store.parent.parent == fn && (late.selected[i] = (twins[store], twins[read], twins[param]))
+    end
+    for (j, (store, param, i, offset, written, read)) in enumerate(late.buffers)
+        store.parent.parent == fn && (late.buffers[j] = (twins[store], twins[param], i, offset, written, read))
     end
     for call in collect(late.calls)
         call.parent.parent == fn || continue
@@ -6657,6 +6737,44 @@ function check_selected!(
     return true
 end
 
+# The same choice when the writer is a helper. Only one of its arguments may
+# be written through. Compare whole arrays, since the individual stores are in
+# another function. An unknown field, changing size or another possible writer
+# leaves the unconditional check in place.
+function check_selected_buffer!(
+        late::LateStores, param::LLVM.Argument, store::LLVM.CallInst, written::StoragePath,
+        read_at::StoragePath, summaries::StorageSummaries,
+    )::Bool
+    isa(param.value_type, LLVM.PointerType) && return false
+    length(written.fields) == length(read_at.fields) == 2 || return false
+    offset = read_at.fields[1]
+    written.fields[1] == ANY_OFFSET && offset != ANY_OFFSET || return false
+    for (call, arg, _, at, _, _) in late.buffers
+        (call == store && arg == param && at == offset) && return true
+    end
+    length(late.buffers) < MAX_ROUND_PAIRS || return false
+    called = store.called_operand
+    differentiates_body(called) || return false
+    pos = 0
+    for (i, op) in enumerate(store.arguments)
+        holds_pointer(op.value_type) && may_store_through(store, i, summaries) || continue
+        (pos == 0 && is_tracked_object(op) && (from_rule(op) || from_body(op))) || return false
+        pos = i
+    end
+    0 < pos <= length(called.parameters) || return false
+    T, _ = enzyme_extract_parm_type(called, pos, false)
+    is_number_array(T) || return false
+    fn = param.parent
+    n = findfirst(==(param), collect(fn.parameters))::Int
+    for field in argument_arrays(fn, n, FROM_CONST)
+        field.at == offset && field.fixed && is_number_array(field.T) || continue
+        may_resize_arrays(fn) && return false
+        push!(late.buffers, (store, param, pos, offset, T, field.T))
+        return true
+    end
+    return false
+end
+
 # Add the stores in `stores`, which are some of those of `use`, that one of `reads` may see: each
 # where it happens, as `add_late_stores!` does. The stores go through a rule (`ruled_stores`), or
 # the reads do.
@@ -6683,6 +6801,8 @@ function add_seen_stores!(
         if !(ruled_stores ? in_ruled_block(written, read_at, of_array) : in_ruled_block(read_at, written, of_array))
             (written.deep || read_at.deep) && continue
             store in direct && check_selected!(late, param, store, read, after) && continue
+            ruled_stores && store in direct && store isa LLVM.CallInst &&
+                check_selected_buffer!(late, param, store, written, read_at, summaries) && continue
         end
         viewed = first(get(lost, store, (false, StoragePath[]))) || in_reshaped(written) && in_view(written)
         lost[store] = (viewed, StoragePath[])
@@ -6806,8 +6926,12 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
         isempty(use.misused) && return nothing
         store, read = first(use.misused)
     end
-    last === nothing || (last.metadata[RAISES_FOR_STORE] = LLVM.MDNode(LLVM.Metadata[]))
     message = constant_storage_message(data, store, read, instruction_backtrace(store))
+    if kind == CHECK_STORE_BELOW && length(orig.arguments) == 3
+        raise_overwritten_read!(B, orig, message, new_from_original(gutils, orig.arguments[3]))
+        return nothing
+    end
+    last === nothing || (last.metadata[RAISES_FOR_STORE] = LLVM.MDNode(LLVM.Metadata[]))
     mi, world = mixed_activity_method(orig)
     if mi === nothing
         emit_error(B, nothing, message, EnzymeRuntimeActivityError{Cstring, Nothing, Nothing})
