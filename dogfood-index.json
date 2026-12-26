@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "8d60e0b0aa34eba26dde602553115134af9a5e0f"
+    "sha": "079b15cd82de175a57eb7bef62e2384fb153143a"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "b261dbceb5d94209958b3b1e1d6076b1b4abc634"
   },
-  "prepared_at": "2026-12-26T13:39:14Z",
+  "prepared_at": "2026-12-26T15:15:52Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -21306,11 +21306,25 @@
         },
         {
           "base": "8d60e0b0aa34eba26dde602553115134af9a5e0f",
+          "native_build": "901fbc4f5ed3f02d725caa2120c9d7bfe6db4248",
+          "julia": "1.10.12",
+          "bounds": "default",
           "tests": [
-            "test/precompile.jl"
+            "test/precompile.jl (packages with generic methods leave Enzyme's compiler precompiled)"
           ],
-          "result": "not-run",
-          "detail": "The package-loading checks have not been run separately for this catalogue update. The version-specific limits are from the registration at this revision."
+          "result": "passed",
+          "detail": "All ten assertions passed across both load orders. This test uses a small package that defines generic methods. It does not import each package named in the registration."
+        },
+        {
+          "base": "8d60e0b0aa34eba26dde602553115134af9a5e0f",
+          "native_build": "901fbc4f5ed3f02d725caa2120c9d7bfe6db4248",
+          "julia": "1.13.5",
+          "bounds": "default",
+          "tests": [
+            "test/precompile.jl (packages with generic methods leave Enzyme's compiler precompiled)"
+          ],
+          "result": "failed",
+          "detail": "Six assertions passed and two failed. In both load orders the test counted zero precompiled specializations of enzyme! and compile_unhooked_impl. This test uses a small package that defines generic methods. It does not import each package named in the registration."
         }
       ]
     },
@@ -26151,6 +26165,344 @@
           ],
           "result": "not-run",
           "detail": "No separate validation of this change for this catalogue update."
+        }
+      ]
+    },
+    {
+      "id": "direct-error-search",
+      "role": "fix",
+      "title": "A catch in the differentiated function adds a dynamic call to the derivative",
+      "summary": "The search for an error of Enzyme that a catch of the differentiated function took looks up no method unless it raises one, so the derivative of a type-stable function with a catch is type stable",
+      "repairs": [
+        {
+          "id": "direct_error_search",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "a8d958b0f1a57b094e68aab4f3c4574c270f24a9"
+        ],
+        "commits": [],
+        "why_together": "The JIT entry, the check at the end of a catch and the test for an image loaded in a fresh process change together."
+      },
+      "depends_on": [
+        "swallowed-errors"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "079b15cd82de175a57eb7bef62e2384fb153143a",
+          "tests": [
+            "test/swallowed_errors.jl",
+            "test/precompile.jl"
+          ],
+          "result": "not-run",
+          "detail": "No separate test of this change for the catalogue at this revision."
+        }
+      ]
+    },
+    {
+      "id": "stored-ranges",
+      "role": "fix",
+      "title": "A constant and a result can occupy separate parts of the same buffer",
+      "summary": "When Const and Duplicated share a buffer, the derivative tracks the regions read and written. Disjoint regions can keep their gradient. Overlapping regions can raise EnzymeRuntimeActivityError at the end of the function.",
+      "repairs": [
+        {
+          "id": "stored_ranges",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "a3728f118cfd5b2b816041fe2b379b888122c752",
+          "2ef1ea212bf7dcfec2f081a803fc1e3b1db9b7f3",
+          "f61a840092b8c8ae7994a9744fc07dd9cff50eb3",
+          "04c71b23b4655d754ffdc811d3b63d0d2980d41c"
+        ],
+        "commits": [],
+        "why_together": "The first change records reads and writes by range. The others cover copies of the derivative and of a loop, and keep the code for recording ranges precompiled. Strided loops can still count the gaps between touched elements."
+      },
+      "depends_on": [
+        "overwritten-const-reads",
+        "overwritten-container-reads"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "079b15cd82de175a57eb7bef62e2384fb153143a",
+          "tests": [
+            "test/stored_ranges.jl"
+          ],
+          "result": "not-run",
+          "detail": "No separate test of this change for the catalogue at this revision."
+        }
+      ]
+    },
+    {
+      "id": "constant-fields-by-call",
+      "role": "fix",
+      "title": "Calls of one function can hold a constant array in different fields",
+      "summary": "Keep a Const array uncopied, and differentiable in a kernel, where two calls of one function hold it in different fields of a struct",
+      "repairs": [
+        {
+          "id": "constant_fields_by_call",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "5aca24809d107c7c95ad15b1108fd9e2568bcc0e"
+        ],
+        "commits": [],
+        "why_together": "The constant_fields.jl change groups calls by field as well as by argument. The same original also changes deferred method lookup, recorded separately under deferred-kernel-methods."
+      },
+      "depends_on": [
+        "constant-shared-callees",
+        "device-constant-fields"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "079b15cd82de175a57eb7bef62e2384fb153143a",
+          "tests": [
+            "test/shared_constant_fields.jl",
+            "test/integration/OpenCL/runtests.jl"
+          ],
+          "result": "not-run",
+          "detail": "No separate test of this change for the catalogue at this revision."
+        }
+      ]
+    },
+    {
+      "id": "deferred-kernel-methods",
+      "role": "fix",
+      "title": "A deferred derivative inside a kernel can select the host method",
+      "summary": "In a kernel, autodiff_deferred of a math function itself, such as Const(sin), uses the kernel's method instead of the processor's",
+      "repairs": [
+        {
+          "id": "deferred_kernel_methods",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "5aca24809d107c7c95ad15b1108fd9e2568bcc0e"
+        ],
+        "commits": [],
+        "why_together": "The compiler.jl change selects the kernel method for the function being differentiated. The same original also contains the independent constant-fields-by-call change."
+      },
+      "depends_on": [
+        "deferred-return-inference"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "079b15cd82de175a57eb7bef62e2384fb153143a",
+          "tests": [
+            "test/integration/OpenCL/runtests.jl"
+          ],
+          "result": "not-run",
+          "detail": "No separate test of this change for the catalogue at this revision."
+        }
+      ]
+    },
+    {
+      "id": "field-readers",
+      "role": "fix",
+      "title": "Reverse can lose the shadow of an object read through a helper",
+      "summary": "Reverse through a function that is not inlined and reads a field of an object whose type is known only at run time adds to the shadow of the object instead of raising a BoundsError",
+      "repairs": [
+        {
+          "id": "field_readers",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "ced9fa0b69021976f5124d1f0f18ed76d49052d6",
+          "d55ef826c433e7890d09d5d2b5e0a1552582b662"
+        ],
+        "commits": [],
+        "why_together": "One commit identifies calls through which the field reader needs the shadow. The other adds examples that lost it."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "079b15cd82de175a57eb7bef62e2384fb153143a",
+          "tests": [
+            "test/field_readers.jl"
+          ],
+          "result": "not-run",
+          "detail": "No separate test of this change for the catalogue at this revision."
+        }
+      ]
+    },
+    {
+      "id": "shared-array-accesses",
+      "role": "fix",
+      "title": "Checks for overwritten reads repeat the same array analysis",
+      "summary": "When many arguments or fields hold arrays, Enzyme reuses the analysis of their reads and writes while compiling checks for overwritten reads",
+      "repairs": [
+        {
+          "id": "shared_array_accesses",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "32d86b4ddf64b3f113e9ae618be7dbf36f39ff1d",
+          "aaa090e41a2b9b5301ad2d8f63cc73624ba681a6"
+        ],
+        "commits": [],
+        "why_together": "The second commit keeps the single-batch interface working after the first shares analysis across batches."
+      },
+      "depends_on": [
+        "overwritten-const-reads",
+        "batched-object-walks"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "079b15cd82de175a57eb7bef62e2384fb153143a",
+          "tests": [
+            "test/overwritten_array_pairs.jl"
+          ],
+          "result": "not-run",
+          "detail": "No separate test of this change for the catalogue at this revision."
+        }
+      ]
+    },
+    {
+      "id": "mixed-matvec-adjoint-sum",
+      "role": "fix",
+      "title": "Reverse can vectorize the coefficient gradient of a mixed-precision matrix-vector product",
+      "summary": "Reverse may regroup each coefficient gradient in the dense row loop of mul! with a Float32 matrix and Float64 vectors",
+      "repairs": [
+        {
+          "id": "mixed_matvec_adjoint_sum",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "f63e26066ccddc26453bc6eea001aa0ab135e3b5",
+          "a432d05a4edb0dddcf3a8aae5b8d7376f02e6953"
+        ],
+        "commits": [],
+        "why_together": "The second commit recognizes byte offsets for the same row loop. Reordering the additions can change rounding, particularly for terms that cancel."
+      },
+      "depends_on": [
+        "simd-loop-adjoint-sums",
+        "nsiccha/Enzyme#native-simd-loop-adjoints"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme f281abbb",
+          "repo": "nsiccha/Enzyme",
+          "sha": "f281abbb2fef42819ac1bcd2f1d990cca2918fa6",
+          "build": "f281abbb2fef42819ac1bcd2f1d990cca2918fa6",
+          "why": "The native build this registration names."
+        }
+      ],
+      "validation": [
+        {
+          "base": "079b15cd82de175a57eb7bef62e2384fb153143a",
+          "tests": [
+            "test/simd_loop_adjoint_sums.jl"
+          ],
+          "result": "not-run",
+          "detail": "No separate test of this change for the catalogue at this revision."
+        }
+      ]
+    },
+    {
+      "id": "cache-ir-expectations",
+      "role": "regression",
+      "title": "Recognize combined derivatives and version-specific cache tags in IR tests",
+      "summary": "The distance tests allow a combined derivative that rereads its input. The branch test checks for the absence of invariant groups before LLVM 18 when reused_local_variables is present.",
+      "repairs": [
+        {
+          "id": "fresh_buffer_later_calls",
+          "covers": [
+            "regression"
+          ]
+        },
+        {
+          "id": "owned_view_writes",
+          "covers": [
+            "regression"
+          ]
+        },
+        {
+          "id": "overwritten_branch_cache",
+          "covers": [
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "46fd6c9ea06e73172a4e80a081ff8942ea9eaeb0"
+        ],
+        "commits": [],
+        "why_together": "All three expectations changed in a single test-only commit."
+      },
+      "depends_on": [
+        "fresh-buffer-later-calls",
+        "owned-view-writes",
+        "overwritten-branch-cache",
+        "reused-local-variables"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "079b15cd82de175a57eb7bef62e2384fb153143a",
+          "tests": [
+            "test/fresh_buffer_cache.jl",
+            "test/lapack_view_owned_writes.jl",
+            "test/overwritten_branch_cache.jl"
+          ],
+          "result": "not-run",
+          "detail": "No separate run of these three tests for the catalogue at this revision."
         }
       ]
     }
