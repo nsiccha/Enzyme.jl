@@ -1216,6 +1216,163 @@ function write_range_note!(B::LLVM.IRBuilder, mode::API.CDerivativeMode, call::L
     return nothing
 end
 
+# What a loop may note. `RAISE_LOST_READS` comes at the end of a function.
+const LOOP_NOTE_CALLS = (NOTE_STORED_RANGE, NOTE_READ_RANGE, NOTE_LATE_READS, RANGES_MEET)
+
+# Whether `call`, one of `RANGE_NOTE_CALLS`, does nothing. A function that is not differentiated stores nothing with a
+# derivative.
+function is_without_effect(call::LLVM.CallInst)::Bool
+    notes = call.arguments[1]
+    (isa(notes, LLVM.ConstantInt) || isa(notes, LLVM.UndefValue)) && return true
+    name = called_function_name(call)
+    return name == RAISE_LOST_READS ||
+        (name == NOTE_STORED_RANGE && convert(Int, call.arguments[3]::LLVM.ConstantInt) != STORE_HAS_DERIVATIVE)
+end
+
+# Where the address that `call` gets comes from: the parameter of its function, or the call that gives it. The address
+# may be replaced by 0 on the way (`note_loop!`).
+function notes_source(call::LLVM.CallInst)::Union{Nothing, LLVM.Argument, LLVM.CallInst}
+    notes = call.arguments[1]
+    while isa(notes, LLVM.SelectInst)
+        notes = isa(notes.operands[2], LLVM.ConstantInt) ? notes.operands[3] : notes.operands[2]
+    end
+    isa(notes, LLVM.Argument) && return notes
+    return isa(notes, LLVM.CallInst) && called_function_name(notes) == RANGE_NOTES ? notes : nothing
+end
+
+"""
+    split_noted_functions!(mod)
+
+Move the notes of each function in `mod` with a loop to a copy of it, which it calls if there is something to note. Then
+it runs as fast as without them if not: a test in each step of a loop would keep the loop from using vector instructions,
+and one before it can make LLVM allocate the memory for saved values in two places.
+"""
+function split_noted_functions!(mod::LLVM.Module)::Nothing
+    sources = LLVM.Value[]
+    for name in LOOP_NOTE_CALLS
+        haskey(mod.functions, name) || continue
+        for u in mod.functions[name].uses
+            call = u.user::LLVM.CallInst
+            is_without_effect(call) && continue
+            source = notes_source(call)
+            source === nothing || source in sources || push!(sources, source)
+        end
+    end
+    for source in sources
+        fn = isa(source, LLVM.Argument) ? source.parent : source.parent.parent
+        loops, reducible = counted_loops(fn)
+        (reducible && isempty(loops)) || split_noted_function!(fn, source)
+    end
+    return nothing
+end
+
+function split_noted_function!(fn::LLVM.Function, @nospecialize(source::LLVM.Value))::Nothing
+    i64 = LLVM.Int64Type()
+    none = LLVM.ConstantInt(i64, 0)
+    if isa(source, LLVM.CallInst)
+        address = source.arguments[1]
+        # The address of the notes if arrays share memory, else 0 (`start_range_notes!`).
+        isa(address, LLVM.SelectInst) || return nothing
+        first_after = source
+    else
+        first_after = first(fn.entry.instructions)
+        while isa(first_after, LLVM.AllocaInst)
+            first_after = LLVM.next(first_after)
+        end
+    end
+    may_run_twice(first_after) || return nothing
+    # Both functions stay in the module, so its debug information is copied too.
+    copied = LLVM.clone(fn; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
+    copied.name = fn.name * "_noted"
+    copied.linkage = LLVM.Linkage.Internal
+    withdraw_shared_callee!(copied, "the notes about stored ranges belong to one call")
+    for kind in (:alwaysinline, :inlinehint)
+        haskey(copied.function_attributes, kind) && delete!(copied.function_attributes, kind)
+    end
+    append!(copied.function_attributes, LLVM.Attribute[EnumAttribute(:noinline), EnumAttribute(:cold), EnumAttribute(:optsize)])
+
+    before = first_after.parent
+    before == fn.entry && move_slots_before!(first_after)
+    rest = LLVM.split_block!(first_after, "unnoted")
+    noted = LLVM.BasicBlock(fn, "noted")
+    LLVM.erase!(before.terminator)
+    B = IRBuilder()
+    position!(B, LLVM.at_end(noted))
+    # A call from a function with debug information to another one with it needs a place in the source.
+    subprogram = fn.subprogram
+    subprogram === nothing || (B.debug_location = DILocation(0, 0, subprogram))
+    call = call!(B, copied.function_type, copied, collect(LLVM.Value, fn.parameters))
+    call.callconv = copied.callconv
+    append!(call.return_attributes, collect(copied.return_attributes))
+    for i in 1:length(fn.parameters)
+        append!(call.argument_attributes[i], collect(copied.parameter_attributes[i]))
+    end
+    call.value_type == LLVM.VoidType() ? LLVM.ret!(B) : LLVM.ret!(B, call)
+    position!(B, LLVM.at_end(before))
+    if isa(source, LLVM.CallInst)
+        address = source.arguments[1]::LLVM.SelectInst
+        LLVM.br!(B, address.operands[1], noted, rest)
+        LLVM.replace_uses!(address, none)
+    else
+        LLVM.replace_uses!(source, none)
+        call.arguments[source_number(fn, source)] = source
+        LLVM.br!(B, LLVM.icmp!(B, LLVM.API.LLVMIntNE, source, none), noted, rest)
+    end
+    LLVM.dispose(B)
+    return nothing
+end
+
+source_number(fn::LLVM.Function, source::LLVM.Argument)::Int = findfirst(==(source), collect(LLVM.Value, fn.parameters))::Int
+
+# Whether what the function runs before `inst` may run once more: it writes to the stack at most.
+function may_run_twice(inst::LLVM.Instruction)::Bool
+    todo = LLVM.BasicBlock[inst.parent]
+    seen = Set{LLVM.BasicBlock}(todo)
+    while !isempty(todo)
+        bb = pop!(todo)
+        for other in bb.instructions
+            other == inst && break
+            writes_stack_only(other) || return false
+        end
+        for before in LLVM.predecessors(bb)
+            before == inst.parent && return false
+            before in seen && continue
+            push!(seen, before)
+            push!(todo, before)
+        end
+    end
+    return true
+end
+
+function writes_stack_only(inst::LLVM.Instruction)::Bool
+    LLVM.may_have_side_effects(inst) || return true
+    if isa(inst, LLVM.StoreInst)
+        return isa(first(get_base_and_offset(inst.operands[2])), LLVM.AllocaInst)
+    end
+    isa(inst, LLVM.CallInst) || return false
+    name = called_function_name(inst)
+    startswith(name, "llvm.memset.") && return isa(first(get_base_and_offset(inst.arguments[1])), LLVM.AllocaInst)
+    return name in (CLEAR_RANGE_NOTES, "llvm.assume") || startswith(name, "llvm.lifetime.") || startswith(name, "llvm.dbg.")
+end
+
+# Move the stack slots of fixed size after `inst` in the first block of the function to before it: anywhere else, a slot
+# is taken from the stack each time.
+function move_slots_before!(inst::LLVM.Instruction)::Nothing
+    B = IRBuilder()
+    position!(B, LLVM.before(inst))
+    slot = LLVM.next(inst)
+    while slot !== nothing
+        after = LLVM.next(slot)
+        if isa(slot, LLVM.AllocaInst) && isa(slot.operands[1], LLVM.ConstantInt)
+            LLVM.API.LLVMInstructionRemoveFromParent(slot)
+            LLVM.API.LLVMInsertIntoBuilder(B, slot)
+        end
+        slot = after
+    end
+    LLVM.dispose(B)
+    return nothing
+end
+
 """
     place_range_notes!(mod, mode)
 
@@ -1223,6 +1380,7 @@ Replace the calls of `add_range_notes!` by what they stand for, which runs only 
 A function that is not differentiated stores nothing with a derivative.
 """
 function place_range_notes!(mod::LLVM.Module, mode::API.CDerivativeMode)::Nothing
+    split_noted_functions!(mod)
     if haskey(mod.functions, RANGE_NOTES)
         for u in collect(mod.functions[RANGE_NOTES].uses)
             call = u.user::LLVM.CallInst
@@ -1230,6 +1388,19 @@ function place_range_notes!(mod::LLVM.Module, mode::API.CDerivativeMode)::Nothin
             LLVM.erase!(call)
         end
         LLVM.erase!(mod.functions[RANGE_NOTES])
+    end
+    # First, what decides whether a loop notes each step.
+    if haskey(mod.functions, RANGES_MEET)
+        unnoted = LLVM.Function[]
+        for u in collect(mod.functions[RANGES_MEET].uses)
+            call = u.user::LLVM.CallInst
+            is_without_effect(call) || continue
+            push!(unnoted, call.parent.parent)
+            place_range_note!(mode, call)
+        end
+        for fn in unique!(unnoted)
+            run!(InstSimplifyPass(), fn)
+        end
     end
     for name in (RANGE_NOTE_CALLS..., CLEAR_RANGE_NOTES, NOTE_MOVED_ARRAY, FIND_LOST_READ)
         haskey(mod.functions, name) || continue
@@ -1246,8 +1417,7 @@ function place_range_note!(mode::API.CDerivativeMode, call::LLVM.CallInst)::Noth
     none = LLVM.ConstantInt(i64, 0)
     name = called_function_name(call)
     notes = call.arguments[1]
-    if isa(notes, LLVM.ConstantInt) || isa(notes, LLVM.UndefValue) || name == RAISE_LOST_READS ||
-            (name == NOTE_STORED_RANGE && convert(Int, call.arguments[3]::LLVM.ConstantInt) != STORE_HAS_DERIVATIVE)
+    if is_without_effect(call)
         call.value_type == i64 && LLVM.replace_uses!(call, none)
         LLVM.erase!(call)
         return nothing

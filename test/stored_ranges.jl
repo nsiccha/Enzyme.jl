@@ -249,6 +249,42 @@ sr_back_gemv(c, b) = (mul!(sr_part(c, 2), sr_matrix(b, 0, 2, 2), view(b, 1:2)); 
     end
 end
 
+# When no memory is shared, nothing is noted, and the derivative runs as fast as without the notes: they are in a copy of
+# it, so its loops, also those of the reverse pass, can use vector instructions.
+function sr_exp!(y, c, x)
+    for i in eachindex(y, c, x)
+        @inbounds y[i] = exp(c[i]) * x[i]
+    end
+    s = 0.0
+    for i in eachindex(y)
+        @inbounds s += y[i] * c[i]
+    end
+    return s
+end
+
+@testset "Loops without notes, $(nameof(A)), $(nameof(V))" for (mode, A) in
+        ((Enzyme.API.DEM_ForwardMode, Const), (Enzyme.API.DEM_ReverseModeCombined, Active)),
+        V in (Vector{Float64}, typeof(view(zeros(4), 1:2)))
+    ir = sprint() do io
+        Enzyme.Compiler.enzyme_code_llvm(
+            io, sr_exp!, A, Tuple{Duplicated{V}, Const{V}, Duplicated{Vector{Float64}}};
+            mode, optimize = true, run_enzyme = true, debuginfo = :none,
+        )
+    end
+    functions = split(ir, "\ndefine ")
+    copied = filter(f -> occursin(r"_noted\"?\(", first(split(f, '\n'))), functions)
+    derivative = filter(f -> occursin(r"call [^\n]*_noted\"?\(", f), functions)
+    @test length(copied) == length(derivative) == 1
+    # `noted.end` is where a loop goes on after a note.
+    @test occursin("noted.end", only(copied))
+    @test !occursin("noted.end", only(derivative))
+    # With `--check-bounds=yes`, `@inbounds` has no effect, and a loop with bounds checks uses no vector instructions, with
+    # or without notes.
+    if Base.JLOptions().check_bounds != 1
+        @test occursin(r"fmul .*<\d+ x double>", only(derivative))
+    end
+end
+
 # The derivative computes the range that a loop reads or stores before the loop. LLVM may leave values in the loop that
 # are the same in each step, as with `--check-bounds=yes`.
 const SR_LOOP = """
