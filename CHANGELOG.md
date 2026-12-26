@@ -5537,6 +5537,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `EnzymeRuntimeActivityError`. A member of an active call's result now takes
   the shadow the callee's derivative gave it, a tape member no reverse pass
   reads needs none, and a merge of `true` and `false` is known to be a `Bool`.
+- Reverse through a function that is not inlined and reads an element of a tuple, or a field of
+  another object, whose type is known only at run time, as in `getindex(t::Tuple, i::Int)`, no
+  longer raises `BoundsError: attempt to access Nothing`. Enzyme took the call for inactive, as it
+  only reads memory, and passed its reverse `nothing` instead of the shadow of the object. Whether
+  Julia compiled such a function could depend on what had been differentiated before it, so on
+  Julia 1.10 a gradient could work alone and fail later in the same session. Check for
+  `field_readers` with `Enzyme.has_dogfood_repair`.
 
 ## 0.13.228
 

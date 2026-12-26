@@ -1,0 +1,2 @@
+summary = "Reverse through a function that is not inlined and reads a field of an object whose type is known only at run time adds to the shadow of the object instead of raising a BoundsError"
+tests = ["test/field_readers.jl"]

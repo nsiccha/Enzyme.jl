@@ -3970,6 +3970,7 @@ include("compiler/derived_values.jl")
 include("compiler/overwritten_reads.jl")
 include("compiler/stored_ranges.jl")
 include("compiler/slot_field_types.jl")
+include("compiler/field_readers.jl")
 include("compiler/argument_copies.jl")
 include("compiler/forward_slot_fields.jl")
 include("compiler/memory_lengths.jl")
@@ -8572,6 +8573,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         memcpy_alloca_to_loadstore(mod, job.world, enzyme_ctx)
         force_recompute!(mod)
         API.EnzymeDetectReadonlyOrThrow(mod)
+        mark_field_readers!(mod, enzyme_ctx)
 
         adjointf, augmented_primalf, TapeType = enzyme!(
             job,
@@ -8595,6 +8597,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         # The activity hints that must not reach an outer differentiation of the result.
         strip_activity_inactive_md!(mod)
         strip_shared_callee_marks!(mod)
+        strip_field_reader_marks!(mod)
         # Nor may libEnzyme's marks of the stack slots of the function it differentiated.
         strip_stack_slot_markers!(mod)
 
