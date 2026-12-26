@@ -16,8 +16,8 @@
 """
     SimdLoopMark
 
-The name of the loop metadata that tells libEnzyme that Julia's `@simd` marked a loop, so that
-floating-point sums over its iterations may be reordered.
+The name of the loop metadata that lets libEnzyme reorder additions to the adjoint of
+a value defined outside the loop. It grants no permission to reorder memory accesses.
 """
 const SimdLoopMark = "enzyme.simd"
 
@@ -36,6 +36,15 @@ function loop_id(bb::LLVM.BasicBlock)::Union{Nothing, LLVM.MDNode}
     haskey(md, "llvm.loop") || return nothing
     id = md["llvm.loop"]
     return id isa LLVM.MDNode ? id : nothing
+end
+
+function adjoint_sum_loop_id(ops)::LLVM.MDTuple
+    push!(ops, LLVM.MDNode(LLVM.Metadata[LLVM.MDString(SimdLoopMark)]))
+    # The first operand of a loop's node is the node itself.
+    ops[1] = nothing
+    new = LLVM.MDNode(ops; distinct = true)
+    new.operands[1] = new
+    return new
 end
 
 """
@@ -58,16 +67,82 @@ function mark_simd_loops!(fn::LLVM.Function)::Bool
                 simd |= is_md_string(op, "julia.simdloop")
             end
             simd || continue
-            push!(ops, LLVM.MDNode(LLVM.Metadata[LLVM.MDString(SimdLoopMark)]))
-            # The first operand of a loop's node is the node itself.
-            ops[1] = nothing
-            new = LLVM.MDNode(ops; distinct = true)
-            new.operands[1] = new
+            new = adjoint_sum_loop_id(ops)
             marked[id.ref] = new
         end
         bb.terminator.metadata["llvm.loop"] = new
     end
     return !isempty(marked)
+end
+
+# Repair `mixed_matvec_adjoint_sum`. Julia's generic mul!(C, A, B) reads b = B[k]
+# once per column, then adds A[i,k] * b to C[i] for every row. The reverse sums
+# A[i,k] * dC[i] into db. Allow regrouping that dot product even though the row
+# loop has no primal reduction and LinearAlgebra does not annotate it with @simd.
+function is_mixed_matvec(mi::Core.MethodInstance)::Bool
+    mi.def isa Method && mi.def.module === LinearAlgebra || return false
+    sig = mi.specTypes
+    if isdefined(LinearAlgebra, :_generic_matvecmul!)
+        F = typeof(LinearAlgebra._generic_matvecmul!)
+        if isdefined(LinearAlgebra, :MulAddMul)
+            M = LinearAlgebra.MulAddMul{true, true, Bool, Bool}
+            sig === Tuple{F, Vector{Float64}, Char, Matrix{Float32}, Vector{Float64}, M} && return true
+        end
+        sig === Tuple{F, Vector{Float64}, Char, Matrix{Float32}, Vector{Float64}, Bool, Bool} && return true
+    end
+    # Newer LinearAlgebra versions dispatch separately on the operation on A.
+    isdefined(LinearAlgebra, :__generic_matvecmul!) || return false
+    G = typeof(LinearAlgebra.__generic_matvecmul!)
+    return sig === Tuple{G, typeof(identity), Vector{Float64}, Matrix{Float32}, Vector{Float64}, Bool, Bool}
+end
+
+function mark_matvec_rows!(fn::LLVM.Function)::Nothing
+    for bb in fn.blocks
+        term = bb.terminator
+        term isa LLVM.BrInst && bb in term.successors || continue
+        is_matvec_row_update(bb) || continue
+        id = loop_id(bb)
+        ops = id === nothing ? Union{Nothing, LLVM.Metadata}[nothing] : collect(LLVM.operands(id))
+        term.metadata["llvm.loop"] = adjoint_sum_loop_id(ops)
+    end
+    return nothing
+end
+
+# The same method also initializes C and handles transpose. Require the entire
+# floating-point computation of the single-block loop to be
+# C[i] = C[i] + Float64(A[i,k]) * b, with only b coming from outside.
+function is_matvec_row_update(bb::LLVM.BasicBlock)::Bool
+    store = nothing
+    nfloat = 0
+    for inst in bb.instructions
+        if inst isa Union{LLVM.LoadInst, LLVM.StoreInst}
+            (inst.volatile || LLVM.isatomic(inst)) && return false
+        end
+        if inst isa LLVM.StoreInst
+            store === nothing || return false
+            store = inst
+        elseif inst isa Union{LLVM.LoadInst, LLVM.FPExtInst, LLVM.FMulInst, LLVM.FAddInst}
+            nfloat += 1
+        elseif inst isa Union{LLVM.PHIInst, LLVM.AddInst, LLVM.ICmpInst}
+            inst.value_type isa LLVM.IntegerType || return false
+        elseif !(inst isa Union{LLVM.GetElementPtrInst, LLVM.BrInst})
+            return false
+        end
+    end
+    store === nothing && return false
+    nfloat == 5 || return false
+    sum, ptr = store.operands
+    sum isa LLVM.FAddInst && sum.parent == bb && sum.value_type isa LLVM.DoubleType || return false
+    c, product = sum.operands
+    c isa LLVM.FMulInst && ((c, product) = (product, c))
+    c isa LLVM.LoadInst && c.parent == bb && c.operands[1] == ptr || return false
+    product isa LLVM.FMulInst && product.parent == bb || return false
+    a, b = product.operands
+    b isa LLVM.FPExtInst && ((a, b) = (b, a))
+    b isa LLVM.LoadInst && b.parent != bb && !b.volatile && !LLVM.isatomic(b) || return false
+    a isa LLVM.FPExtInst && a.parent == bb || return false
+    load = a.operands[1]
+    return load isa LLVM.LoadInst && load.parent == bb && load.value_type isa LLVM.FloatType
 end
 
 """
