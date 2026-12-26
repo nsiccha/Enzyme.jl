@@ -6352,17 +6352,26 @@ only_place(path::StoragePath)::StoragePath = with_via(path, NO_MEMORY)
 
 # Whether an access at `direct` is in the block that `ruled`, a place reached through the result
 # of a rule, is in. A rule that returns one of several arrays says nothing about a certain one, so
-# the fields that lead to the array must be the same. The last one leads to its numbers, and may be
-# either of two from Julia 1.11 on: an array has a pointer to its data and one to its memory.
-function in_ruled_block(ruled::StoragePath, direct::StoragePath)::Bool
+# the fields that lead to the array must be the same. From Julia 1.11 on, the last one may differ:
+# an array has a pointer to its data and one to its memory. If there is no field before it, that is
+# so only if the object is an array itself (`of_array`), and not a tuple of two `Ref`s, say.
+function in_ruled_block(ruled::StoragePath, direct::StoragePath, of_array::Bool)::Bool
     ruled.deep && return false
     direct.deep && return starts_with(ruled.fields, direct.fields)
     n = length(ruled.fields)
     length(direct.fields) == n && starts_with(ruled.fields, direct.fields) || return false
-    for i in 1:(n - 1)
+    for i in 1:(VERSION >= v"1.11-" && (n > 1 || of_array) ? n - 1 : n)
         ruled.fields[i] == direct.fields[i] || return false
     end
     return true
+end
+
+# Whether `param` may be an array, by the type that its function declares.
+function may_be_array(param::LLVM.Argument)::Bool
+    isa(param.value_type, LLVM.PointerType) || return false
+    fn = param.parent
+    ty, _ = enzyme_extract_parm_type(fn, findfirst(==(param), collect(fn.parameters))::Int, false)
+    return ty === nothing || typeintersect(ty, Array) !== Union{}
 end
 
 """
@@ -6412,10 +6421,11 @@ function add_seen_stores!(
     )::Nothing
     lost = Dict{LLVM.Instruction, Tuple{Bool, Vector{StoragePath}}}()
     after = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    of_array = may_be_array(param)
     for (written, store) in stores, (read_at, read) in reads
         # What goes through a copy, the other walk checks (`StorageSummaries.copies_only`).
         (written.copy == 0 && read_at.copy == 0 && may_overlap(written, read_at)) || continue
-        (ruled_stores ? in_ruled_block(written, read_at) : in_ruled_block(read_at, written)) || continue
+        (ruled_stores ? in_ruled_block(written, read_at, of_array) : in_ruled_block(read_at, written, of_array)) || continue
         kept_in_reshaped(written, read_at) && continue
         may_follow(read, store, after) || continue
         viewed = first(get(lost, store, (false, StoragePath[]))) || in_reshaped(written) && in_view(written)
