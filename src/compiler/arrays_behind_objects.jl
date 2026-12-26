@@ -49,18 +49,30 @@ const PLAN_ANY_ADDRESS = 2
 const PLAN_HAS_ELEMENTS = 4
 const PLAN_IS_WRITTEN = 8
 
-function add_plan_words!(words::Vector{Int}, n::BuildReadNode)::Nothing
+# Loading a pointer reads its slot, but need not access anything through it. For
+# example, on Julia 1.10 an array store loads the owner for the GC write barrier.
+# Keeping that empty branch in a writer's plan makes the array walk see an
+# unfamiliar header offset and count every array reachable from the elements.
+function add_plan_words!(words::Vector{Int}, n::BuildReadNode, writes::Bool)::Nothing
     n.all && (push!(words, PLAN_READS_ALL); return nothing)
-    flags = (n.any_ptrint ? PLAN_ANY_ADDRESS : 0) | (n.elements === nothing ? 0 : PLAN_HAS_ELEMENTS) |
-        (n.written ? PLAN_IS_WRITTEN : 0)
-    push!(words, flags, length(n.ptrints), length(n.children))
-    append!(words, sort!(collect(Int, n.ptrints)))
-    for at in sort!(collect(Int, keys(n.children)))
-        push!(words, at)
-        add_plan_words!(words, n.children[at])
-    end
     elements = n.elements
-    elements === nothing || add_plan_words!(words, elements)
+    if writes && elements !== nothing && read_plan_empty(elements)
+        elements = nothing
+    end
+    offsets = Int[]
+    for (at, child) in n.children
+        writes && read_plan_empty(child) && continue
+        push!(offsets, at)
+    end
+    flags = (n.any_ptrint ? PLAN_ANY_ADDRESS : 0) | (elements === nothing ? 0 : PLAN_HAS_ELEMENTS) |
+        (n.written ? PLAN_IS_WRITTEN : 0)
+    push!(words, flags, length(n.ptrints), length(offsets))
+    append!(words, sort!(collect(Int, n.ptrints)))
+    for at in sort!(offsets)
+        push!(words, at)
+        add_plan_words!(words, n.children[at], writes)
+    end
+    elements === nothing || add_plan_words!(words, elements, writes)
     return nothing
 end
 

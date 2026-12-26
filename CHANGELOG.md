@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse now accepts a reused cache of records that keep references
+  to read-only rows of a `Const` argument. Replacing the records no longer counts
+  as writing the rows. Check for `read_only_record_rows` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse can now vectorize the sum for each entry of the gradient of `q` in
   `mul!(r, X, q)` when `X` is a `Matrix{Float32}` and `r` and `q` are `Vector{Float64}`.
   Enzyme lets the compiler regroup these additions when it recognizes the row loop
