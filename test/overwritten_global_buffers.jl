@@ -272,6 +272,18 @@ function ogb_table(x)
     end
     return s
 end
+# The same, where an index out of bounds would be caught.
+function ogb_table_or_number(x)
+    s = 0.0
+    try
+        for i in eachindex(x)
+            s += OGB_TABLE[i] * x[i]
+        end
+    catch
+        return -1.0
+    end
+    return s
+end
 # Reads the array before it stores something there.
 function ogb_read_first(x)
     s = 0.0
@@ -341,7 +353,7 @@ const OGB_KEPT = (
     (ogb_one_wrapper, x -> 8 .* x), (ogb_wrapper_given, x -> 8 .* x), (ogb_wrapper_only_read, x -> OGB_TABLE),
     (ogb_wrapper_only_stored, x -> 2 .* x),
     (ogb_other_returned, x -> ones(3)), (ogb_two_objects, x -> ones(3)), (ogb_own_object, x -> 8 .* x), (ogb_chosen_read, x -> [2.0, 3.0, 4.0]),
-    (ogb_table, x -> OGB_TABLE), (ogb_read_first, x -> [1.0, 0.0, 0.0]), (ogb_only_stored, x -> 2 .* x),
+    (ogb_table, x -> OGB_TABLE), (ogb_table_or_number, x -> OGB_TABLE), (ogb_read_first, x -> [1.0, 0.0, 0.0]), (ogb_only_stored, x -> 2 .* x),
     (ogb_constants, x -> [1.0, 2.0, 3.0]), (ogb_total, x -> 2 .* x), (ogb_compared, x -> [3.0, 0.0, 0.0]), (ogb_log, x -> 2 .* x),
 )
 

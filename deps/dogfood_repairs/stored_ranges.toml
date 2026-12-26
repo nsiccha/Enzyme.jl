@@ -1,0 +1,2 @@
+summary = "One buffer passed as both Const and Duplicated keeps its right gradient if the function stores and reads separate parts of it; the derivative notes which elements it stores and reads, and raises EnzymeRuntimeActivityError only if they overlap"
+tests = ["test/stored_ranges.jl"]

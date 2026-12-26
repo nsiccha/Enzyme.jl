@@ -94,6 +94,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   1.10, and in Forward on Julia 1.12 for a field that is never set. Enzyme now keeps the first store
   of every reference in a new object.
   Check for `unwritten_references` with `Enzyme.has_dogfood_repair`.
+- One buffer passed as both `Const` and `Duplicated`, with constants in one part and what the
+  function computes in another, no longer raises `EnzymeRuntimeActivityError`, in Reverse and
+  Forward. Enzyme compared whole arrays before the function ran. If the arrays share memory, the
+  derivative now notes which elements the function stores through one argument and which it reads
+  through the other, and raises only if they overlap. That error now comes at the end of the
+  function instead of before it. Elements are told apart in loops, broadcasts, copies, functions
+  that the function calls, and the common products and vector routines of BLAS. In functions that
+  call themselves, in calls that Julia only resolves at run time, for arrays that change their size,
+  and in a derivative that is itself differentiated, all elements still count. For a loop that skips
+  elements, such as `x[3i] = …`, all from the first to the last one count, so constants that lie
+  between the results still raise. When no memory is shared, nothing is noted. Check for
+  `stored_ranges` with `Enzyme.has_dogfood_repair`.
 - C and C++ programs that use libEnzyme as a compiler plugin can register derivative rules for a
   function in more forms. Enzyme.jl does not register rules this way, so Julia code compiles as before.
   Check for `registered_rule_values`, `registered_rule_struct_arguments` and `registered_rule_forms` with

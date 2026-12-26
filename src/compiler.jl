@@ -3954,6 +3954,7 @@ include("compiler/global_arrays.jl")
 include("compiler/arrays_behind_objects.jl")
 include("compiler/derived_values.jl")
 include("compiler/overwritten_reads.jl")
+include("compiler/stored_ranges.jl")
 include("compiler/slot_field_types.jl")
 include("compiler/argument_copies.jl")
 include("compiler/forward_slot_fields.jl")
@@ -4438,7 +4439,7 @@ function enzyme!(
         for fn in to_delete
             LLVM.erase!(fn)
         end
-        unmark_constant_storage!(mod)
+        unmark_constant_storage!(mod, mode)
         LLVM.verify(mod)
 
         API.EnzymeLogicErasePreprocessedFunctions(logic)
@@ -9607,8 +9608,9 @@ function _link(
 
     # libEnzyme adds this flag when a caching decision relied on the check `autodiff` makes for
     # a derivative compiled with `ConstArgsDisjoint`; without it the calls need no check.
+    # The same goes for one that would lose a derivative (`relies_on_separate_arrays!`).
     no_check = job.config.params.constArgsDisjoint &&
-        !haskey(LLVM.flags(mod), "enzyme_const_origin_relied")
+        !haskey(LLVM.flags(mod), "enzyme_const_origin_relied") && !haskey(LLVM.flags(mod), SEPARATE_ARRAYS_FLAG)
 
     # Now invoke the JIT
     jit_dylib = JIT.add!(mod)
@@ -9833,9 +9835,10 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 # `tracked_tape_pool`): the bitcode an outer derivative would import releases them.
 # So is one that calls the grow-storage helpers directly for a vector read from a place that
 # is not declared as one vector type (see `grown_shadow_relocation`).
+# So is one that notes which elements of shared arrays are stored and read (`takes_range_notes`).
 uses_tape_arena(mod::LLVM.Module) =
     haskey(LLVM.functions(mod), TAPE_ARENA_RESERVE) || haskey(LLVM.functions(mod), TAPE_SCOPE_RESERVE) ||
-    calls_shared_callees(mod) ||
+    calls_shared_callees(mod) || takes_range_notes(mod) ||
     haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees") ||
     haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot")
 
