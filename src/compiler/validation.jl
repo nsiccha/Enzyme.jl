@@ -2427,12 +2427,13 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
             end
         end
 
-        msg = sprint() do io::IO
-            println(io, "Enzyme Internal Error (rewrite_union_returns_as_ref[2])")
-            println(io, string(enzymefn))
-            println(io, "cur=", string(cur))
-            println(io, "off=", off)
-        end
+        # Capturing the reassigned cur in a closure boxes it. The resulting
+        # Tuple{Any, AggregatePath} conversions in push! invalidate the compiler
+        # when packages add conversion methods on Julia 1.13.
+        msg = string(
+            "Enzyme Internal Error (rewrite_union_returns_as_ref[2])\n",
+            string(enzymefn), "\ncur=", string(cur), "\noff=", off, "\n",
+        )
         throw(AssertionError(msg))
     end
     return
