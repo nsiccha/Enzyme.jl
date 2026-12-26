@@ -4479,9 +4479,10 @@ end
 
 # Whether an access at `direct` is in the block that `ruled`, a place reached through the result
 # of a rule, is in. A rule that returns one of several arrays says nothing about a certain one, so
-# the fields that lead to the array must be the same. From Julia 1.11 on, the last one may differ:
-# an array has a pointer to its data and one to its memory. If there is no field before it, that is
-# so only if the object is an array itself (`of_array`), and not a tuple of two `Ref`s, say. A copy of
+# the fields that lead to the array must be the same. From Julia 1.11 on, merging the pointers
+# to an array's data and memory can leave the last field unknown. Allow that wildcard, but still
+# require overlapping paths. For the first field, the object itself must be a possible array
+# (`of_array`), to keep the two fields of a tuple of `Ref`s apart, for example. A copy of
 # the numbers of an array is `deep`, and in the block that it copies. A function that Enzyme cannot
 # look into may read anything below the array that it gets, so also its numbers, which are behind the
 # first or the second field. Else, where `ruled` is anything below another place, it may be in some
