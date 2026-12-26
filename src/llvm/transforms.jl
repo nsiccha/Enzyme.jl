@@ -3696,8 +3696,67 @@ function fix_decayaddr!(mod::LLVM.Module)
     return nothing
 end
 
+const RETURNED_ARGUMENT = "julia.enzyme.returned_argument"
+
+"""
+    hide_returned_arguments!(mod)
+
+Hide from the Attributor that a function which Enzyme handles itself (`enzyme_math_name`) returns one
+of its arguments: put a call of a function without a body around what it returns, until
+`show_returned_arguments!`. The Attributor would replace the result of each call of the function by that
+argument, and the custom rule, or that the function is inactive, would be lost with it, as in
+`returned_through_itself`.
+"""
+function hide_returned_arguments!(mod::LLVM.Module)::Nothing
+    for fn in collect(mod.functions)
+        (isempty(fn.blocks) || enzyme_math_name(fn) === nothing) && continue
+        ty = fn.function_type.return_type
+        ty == LLVM.VoidType() && continue
+        rets = LLVM.Instruction[]
+        returned = LLVM.Value[]
+        for bb in fn.blocks
+            isa(bb.terminator, LLVM.RetInst) || continue
+            push!(rets, bb.terminator)
+            push!(returned, bb.terminator.operands[1])
+        end
+        always = false
+        for (i, arg) in enumerate(fn.parameters)
+            always = always || arg.value_type == ty && returns_parameter(fn, i, returned)
+        end
+        always || continue
+        fty = LLVM.FunctionType(ty, LLVM.LLVMType[ty])
+        # LLVM numbers the names, as the types differ.
+        hide = LLVM.Function(mod, RETURNED_ARGUMENT, fty)
+        for attr in (:nounwind, :willreturn, :nofree, :nosync)
+            push!(hide.function_attributes, EnumAttribute(attr))
+        end
+        hide.memory_effects = LLVM.MemoryEffects(:none)
+        for ret in rets
+            B = IRBuilder()
+            position!(B, LLVM.before(ret))
+            ret.operands[1] = call!(B, fty, hide, LLVM.Value[ret.operands[1]])
+        end
+    end
+    return nothing
+end
+
+# Undo `hide_returned_arguments!`.
+function show_returned_arguments!(mod::LLVM.Module)::Nothing
+    for fn in collect(mod.functions)
+        startswith(fn.name, RETURNED_ARGUMENT) || continue
+        for u in collect(fn.uses)
+            inst = u.user::LLVM.CallInst
+            replace_uses!(inst, inst.arguments[1])
+            erase!(inst)
+        end
+        erase!(fn)
+    end
+    return nothing
+end
+
 function pre_attr!(mod::LLVM.Module, run_attr)
     if run_attr
+        hide_returned_arguments!(mod)
         for fn in mod.functions
             if isempty(fn.blocks)
                 continue
@@ -3761,6 +3820,7 @@ end
 
 function post_attr!(mod::LLVM.Module, run_attr)
     if run_attr
+        show_returned_arguments!(mod)
         for fn in mod.functions
             if haskey(fn.function_attributes, "restorelinkage_internal")
                 delete!(fn.function_attributes, "restorelinkage_internal")

@@ -50,6 +50,22 @@ function EnzymeRules.forward(
     return single ? Duplicated(result, shadow) : BatchDuplicated(result, shadow)
 end
 
+# The same for numbers. Before Julia 1.12, an LLVM pass put the argument in place of these results.
+rar_number(x) = x
+@noinline rar_number_noinline(x) = x
+const RARNumber = Union{typeof(rar_number), typeof(rar_number_noinline)}
+rar_twofold(d::Active) = 2 * d.val
+rar_twofold(d::Real) = 2 * d
+rar_twofold(d::Tuple) = map(rar_twofold, d)
+EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig, ::Const{<:RARNumber}, ::Type, x::Active) =
+    EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? x.val : nothing, nothing, nothing)
+EnzymeRules.reverse(::EnzymeRules.RevConfig, ::Const{<:RARNumber}, dret, ::Nothing, ::Active) = (rar_twofold(dret),)
+function EnzymeRules.forward(config::EnzymeRules.FwdConfig, ::Const{<:RARNumber}, ::Type, x::Annotation)
+    EnzymeRules.needs_shadow(config) || return EnzymeRules.needs_primal(config) ? x.val : nothing
+    EnzymeRules.needs_primal(config) || return rar_twofold(x.dval)
+    return EnzymeRules.width(config) == 1 ? Duplicated(x.val, rar_twofold(x.dval)) : BatchDuplicated(x.val, rar_twofold(x.dval))
+end
+
 rar_stop(a) = a
 @noinline rar_stop_noinline(a) = a
 EnzymeRules.inactive(::typeof(rar_stop), args...) = nothing
@@ -67,6 +83,8 @@ rar_twice(a) = sum(abs2, rar_double(rar_double_noinline(a)))
 @noinline rar_wrapped(a) = rar_double(a)
 rar_through_wrapper(a) = sum(abs2, rar_wrapped(a))
 rar_in_object(a) = (q = RARBox(1 .* a); sum(abs2, rar_double(q.a)))
+
+rar_numbers(a) = rar_number(a[1])^2 + rar_number_noinline(a[2])^2
 
 rar_stopped(a) = a[1] + sum(abs2, rar_stop(a))
 rar_stopped_noinline(a) = a[1] + sum(abs2, rar_stop_noinline(a))
@@ -105,7 +123,7 @@ rar_batched_forward(f, x) = collect(only(autodiff(Forward, f, BatchDuplicated(co
             (rar_later_argument, [2.0, 6.0]), (rar_with_store, [4.5, 9.0]), (rar_in_helper, [2.0, 6.0]),
             (rar_own, [2.0, 6.0]), (rar_twice, [4.0, 12.0]), (rar_in_object, [2.0, 6.0]),
             (rar_stopped, [1.0, 0.0]), (rar_stopped_noinline, [1.0, 0.0]), (rar_stopped_own, [1.0, 0.0]),
-            (rar_through_wrapper, [2.0, 6.0]), (rar_sorted, [1.0, 3.0]), (rar_no_rule, [1.0, 3.0]),
+            (rar_through_wrapper, [2.0, 6.0]), (rar_numbers, [2.0, 6.0]), (rar_sorted, [1.0, 3.0]), (rar_no_rule, [1.0, 3.0]),
         )
         @test rar_reverse(f, x) ≈ expected
         @test rar_forward(f, x) ≈ expected
