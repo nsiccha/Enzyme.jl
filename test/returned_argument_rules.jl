@@ -167,6 +167,7 @@ rar_const_called_elements(t, x) = (t.b .= 2 .* x; y = sort!(t.b); Base.invokelat
 # Only the number of elements is read, or the numbers are constant.
 rar_const_length(t, x) = (t.b .= x; y = rar_double_noinline(t.b); length(y) * x[2])
 rar_const_numbers(t, x) = (t.b .= 2.0; y = rar_double_noinline(t.b); y[1] * x[2])
+rar_const_sorted_numbers(t, x) = (t.b .= 2.0; y = sort!(t.b); y[1] * x[2])
 rar_const_other(t, x) = (t.o .= x; y = copy(rar_double_noinline(t.b)); (y[1] + 2) * x[2])
 
 rar_reverse(f, x) = (dx = zero(x); autodiff(Reverse, f, Active, Duplicated(copy(x), dx)); dx)
@@ -181,17 +182,13 @@ rar_batched_forward(f, x) = collect(only(autodiff(Forward, f, BatchDuplicated(co
             (rar_later_argument, [2.0, 6.0]), (rar_with_store, [4.5, 9.0]), (rar_in_helper, [2.0, 6.0]),
             (rar_own, [2.0, 6.0]), (rar_twice, [4.0, 12.0]), (rar_in_object, [2.0, 6.0]),
             (rar_stopped, [1.0, 0.0]), (rar_stopped_noinline, [1.0, 0.0]), (rar_stopped_own, [1.0, 0.0]),
-            (rar_numbers, [2.0, 6.0]), (rar_numbers_through, [2.0, 6.0]), (rar_no_rule, [1.0, 3.0]),
+            (rar_numbers, [2.0, 6.0]), (rar_numbers_through, [2.0, 6.0]), (rar_sorted, [1.0, 3.0]), (rar_no_rule, [1.0, 3.0]),
         )
         @test rar_reverse(f, x) ≈ expected
         @test rar_forward(f, x) ≈ expected
         @test all(≈(expected), rar_batched(f, x))
         @test rar_batched_forward(f, x) ≈ expected
     end
-    # The reverse rule of `sort!` takes one direction only.
-    @test rar_reverse(rar_sorted, x) ≈ [1.0, 3.0]
-    @test rar_forward(rar_sorted, x) ≈ [1.0, 3.0]
-    @test rar_batched_forward(rar_sorted, x) ≈ [1.0, 3.0]
     # The reverse pass of a rule whose result another function returns gets a wrong tape here, with or
     # without this repair.
     @test rar_forward(rar_through_wrapper, x) ≈ [2.0, 6.0]
@@ -208,7 +205,7 @@ rar_batched_forward(f, x) = collect(only(autodiff(Forward, f, BatchDuplicated(co
             Reverse, f, Active, buffer(), BatchDuplicated(copy(x), (zero(x), zero(x))),
         )
     end
-    @testset "$f keeps differentiating" for f in (rar_const_length, rar_const_numbers, rar_const_other)
+    @testset "$f keeps differentiating" for f in (rar_const_length, rar_const_numbers, rar_const_sorted_numbers, rar_const_other)
         dx = zero(x)
         autodiff(Reverse, f, Active, buffer(), Duplicated(copy(x), dx))
         @test dx ≈ [0.0, 2.0]

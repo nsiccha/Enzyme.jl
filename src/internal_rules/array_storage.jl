@@ -1,11 +1,11 @@
+array_storage_shadows(x::Union{Duplicated, DuplicatedNoNeed}) = (x.dval,)
+array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
+
 # From Julia 1.11, shrinking a vector changes its size and sizehint! can replace
 # its MemoryRef. Earlier reverse instructions recompute element addresses through
 # this header, so restore each shadow header before reversing those instructions.
 # Keep the old storage alive too: adjoints can arrive through aliases to it.
 @static if VERSION >= v"1.11-"
-    array_storage_shadows(x::Union{Duplicated, DuplicatedNoNeed}) = (x.dval,)
-    array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
-
     function restore_array_storage_shadow(tape)
         old, shadow, after = tape
         if old.ref.mem !== after.mem
