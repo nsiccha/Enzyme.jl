@@ -185,7 +185,7 @@ end
 # such derivative, and its walks at run time for a vector of vectors.
 @setup_workload begin
     precompile(Compiler.raise_behind_objects!, (LLVM.IRBuilder, Compiler.GradientUtils, LLVM.CallInst, Vector{Compiler.LatePair}))
-    precompile(Compiler.plan_behind, (LLVM.Argument, Int, Bool, Compiler.EnzymeContext))
+    precompile(Compiler.plan_behind, (Compiler.BuildReadNode, Int, Bool))
     precompile(Compiler.enter_overwrites_behind, (Any, Ptr{Int}, Int, Ptr{UInt}, Int))
     precompile(Compiler.enter_overwrites_between, (Any, Ptr{Int}, Any, Ptr{Int}))
     precompile(Compiler.overwrites_behind, (Compiler.DisjointWalks, Vector{Vector{Float64}}))

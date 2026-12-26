@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Gradients of functions that read and write many arrays inside other objects, such as a
+  tuple of vectors of vectors, take less work to compile and run. Enzyme plans where to
+  look once per argument and checks the arrays together. It still checks only the pairs
+  where a read might follow a store. Check for `batched_object_walks` with
+  `Enzyme.has_dogfood_repair`.
 - `autodiff_deferred` inside a kernel that is compiled to SPIR-V differentiates `sin`, `exp`,
   `sqrt`, `muladd` and the other math functions that such a kernel calls as OpenCL built-ins. The
   `CPU` backend of KernelAbstractions 0.10 compiles kernels this way. libEnzyme did not know the

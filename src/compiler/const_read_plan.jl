@@ -559,8 +559,10 @@ mutable struct ReadPlanner
 end
 
 # A planner for one question.
-ReadPlanner(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing}) = ReadPlanner(
-    mod.datalayout, MixedSiteWalk(READ_PLAN_MAX_STEPS, mod, enzyme_ctx, Dict{LLVM.Function, Bool}()),
+ReadPlanner(
+    mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing}, caught::Dict{LLVM.Function, Bool} = Dict{LLVM.Function, Bool}(),
+) = ReadPlanner(
+    mod.datalayout, MixedSiteWalk(READ_PLAN_MAX_STEPS, mod, enzyme_ctx, caught),
     Dict{Tuple{LLVM.Function, Int}, BuildReadNode}(), Set{Tuple{LLVM.Function, Int}}(),
     Set{Tuple{LLVM.Value, BuildReadNode, Int}}(), READ_PLAN_MAX_STEPS, 1,
 )

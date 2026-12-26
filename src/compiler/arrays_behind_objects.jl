@@ -93,14 +93,12 @@ writes_somewhere(n::BuildReadNode)::Bool = n.all || n.written || any(writes_some
     (n.elements !== nothing && writes_somewhere(n.elements))
 
 """
-    plan_behind(param, at, writes, enzyme_ctx)::BuildReadNode
+    plan_behind(root, at, writes)::BuildReadNode
 
-What the function reads through the reference at byte `at` of its parameter `param`, or with a negative `at`
-through `param`. With `writes`, it writes there, and the plan says where.
+The part of a parameter's or global's plan for the object at byte `at`, or for the whole object
+if `at` is negative. With `writes`, the search for late reads found a store through that object.
 """
-function plan_behind(param::LLVM.Argument, at::Int, writes::Bool, enzyme_ctx::Union{EnzymeContext, Nothing})::BuildReadNode
-    root = BuildReadNode()
-    read_plan_follow!(ReadPlanner(param.parent.parent, enzyme_ctx), param, root, 0, 0)
+function plan_behind(root::BuildReadNode, at::Int, writes::Bool)::BuildReadNode
     behind = root
     if at >= 0
         behind = BuildReadNode()
@@ -110,21 +108,22 @@ function plan_behind(param::LLVM.Argument, at::Int, writes::Bool, enzyme_ctx::Un
         # The search for late reads found some, so the plan has lost them.
         (root.all || (child === nothing && root.elements === nothing)) && read_plan_give_up!(behind)
     end
-    # The same for the stores.
-    writes && !writes_somewhere(behind) && read_plan_give_up!(behind)
+    # Do not widen the shared plan for reads when the plan missed a store.
+    if writes && !writes_somewhere(behind)
+        behind = BuildReadNode()
+        read_plan_give_up!(behind)
+    end
     return behind
 end
 
 # The same for what one can reach from an object that the functions have from a global.
-function plan_behind(array::GlobalArray, mod::LLVM.Module, writes::Bool, enzyme_ctx::Union{EnzymeContext, Nothing})::BuildReadNode
+function object_plan(array::GlobalArray, planner::ReadPlanner)::BuildReadNode
     behind = BuildReadNode()
-    planner = ReadPlanner(mod, enzyme_ctx)
     for objects in values(array.objects), object in objects
         read_plan_follow!(planner, object, behind, 0, 0)
     end
     # Nothing tells from where these are.
     isempty(array.behind) || read_plan_give_up!(behind)
-    writes && !writes_somewhere(behind) && read_plan_give_up!(behind)
     return behind
 end
 
@@ -177,6 +176,13 @@ shares memory with one that it writes from the object `writer` along `written`.
 """
 function overwrites_between(walks::DisjointWalks, @nospecialize(reader), @nospecialize(writer))::Bool
     question = walks.question
+    # A single plan begins with nonnegative flags. For a group, the two pointers
+    # describe the pairs and the objects respectively (see `object_tables!`).
+    if unsafe_load(question.plan) < 0
+        lost = first_object_overlap!(walks, reader, writer, question.plan, question.written)
+        unsafe_store!(question.written, lost)
+        return lost != 0
+    end
     written = reset!(walks.others, nothing, typemax(Int), true, true)
     walk_planned!(written, writer, decoded_plan(walks, question.written))
     written.oversize && return true
@@ -185,6 +191,90 @@ function overwrites_between(walks::DisjointWalks, @nospecialize(reader), @nospec
     walk = reset!(walks.consts, written.ranges, typemax(Int), true)
     walk_planned!(walk, reader, decoded_plan(walks, question.plan))
     return walk.overlap || walk.oversize
+end
+
+# A writer contributes (start, stop, j), a reader (stop, start, -i). At the same
+# address process reads first: ranges are half open.
+object_boundary(entry::Tuple{UInt, UInt, Int}) = (entry[1], entry[3])
+
+function first_reader(pairs::Ptr{Int}, readers::Int, writer::Int)::Int
+    for i in 1:readers
+        for at in unsafe_load(pairs, i + 2):2:(unsafe_load(pairs, i + 3) - 1)
+            unsafe_load(pairs, at) <= writer <= unsafe_load(pairs, at + 1) && return i
+        end
+    end
+    error("Unpaired writer in the check for overwritten arrays")
+end
+
+# Sweep by address. At a reader's end, all writers starting before it are in
+# the tree. Each leaf holds one writer's greatest end, each parent the greater
+# of its children's. Thus even a reader paired with a long run of writers takes
+# only a logarithmic number of comparisons for that run.
+function overlapping_reader!(objects::DisjointCheck.ObjectRanges, pairs::Ptr{Int}, writers::Int)::Int
+    entries, ends = objects.entries, objects.ends
+    sort!(entries; by = object_boundary, scratch = objects.scratch)
+    fill!(resize!(ends, 2 * writers), 0)
+    found = 0
+    for (_, limit, index) in entries
+        if index > 0
+            k = writers + index - 1
+            while k > 0 && ends[k] < limit
+                ends[k] = limit
+                k >>= 1
+            end
+        elseif ends[1] > limit
+            i = -index
+            0 < found <= i && continue
+            for at in unsafe_load(pairs, i + 2):2:(unsafe_load(pairs, i + 3) - 1)
+                lo = writers + unsafe_load(pairs, at) - 1
+                hi = writers + unsafe_load(pairs, at + 1) - 1
+                while lo <= hi
+                    if (isodd(lo) && ends[lo] > limit) || (iseven(hi) && ends[hi] > limit)
+                        found = i
+                        break
+                    end
+                    lo = (lo + 1) >> 1
+                    hi = (hi - 1) >> 1
+                end
+                found == i && break
+            end
+            found == 1 && return found
+        end
+    end
+    return found
+end
+
+# Walk each root separately: plan node numbers and the set of visited objects are
+# local to that walk. Only the ranges survive it. No Julia object is kept in scratch.
+function first_object_overlap!(
+        walks::DisjointWalks, @nospecialize(reader), @nospecialize(writer), pairs::Ptr{Int}, table::Ptr{Int},
+    )::Int
+    readers, writers = -unsafe_load(pairs), unsafe_load(pairs, 2)
+    entries = empty!(walks.objects.entries)
+    for row in 1:(writers + readers)
+        writes = row <= writers
+        i = writes ? row : row - writers
+        object = if i == 1
+            writes ? writer : reader
+        else
+            Base.unsafe_pointer_to_objref(Ptr{Cvoid}(unsafe_load(table, 2 * row - 1)))
+        end
+        plan = Ptr{Int}(unsafe_load(table, 2 * row))
+        walk = reset!(walks.others, nothing, typemax(Int), true, writes)
+        walk_planned!(walk, object, decoded_plan(walks, plan))
+        if walk.oversize
+            # A writer that stopped early always fails its first pair. A reader
+            # fails only where its writer actually found something to compare.
+            writes && return first_reader(pairs, readers, i)
+            push!(entries, (typemax(UInt), UInt(0), -i))
+        else
+            for (start, stop) in walk.ranges
+                push!(entries, writes ? (start, stop, i) : (stop, start, -i))
+            end
+        end
+        row == writers && isempty(entries) && return 0
+    end
+    return overlapping_reader!(walks.objects, pairs, writers)
 end
 
 # The plan at `words`, decoded once per task.
