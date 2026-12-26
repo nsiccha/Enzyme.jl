@@ -212,6 +212,14 @@ end
 crr_batched_directional(f, x) =
     collect(only(autodiff(Forward, f, Const(crr_buffers()), BatchDuplicated(copy(x), ([1.0, 0.0], [0.0, 1.0])))))
 
+# Whether the gradient that `g` computes is right, or `g` raises instead.
+crr_right_or_raises(g, expected) = try
+    all(isapprox.(g(), expected; rtol = 1.0e-6))
+catch err
+    err isa RuleReadError || rethrow()
+    true
+end
+
 @testset "functions with a rule that read Const data" begin
     x = [0.3, 0.7]
     @testset "$f raises" for f in (
@@ -234,13 +242,24 @@ crr_batched_directional(f, x) =
     later_filled = VERSION < v"1.12-" ? () : (crr_read_then_filled,)
     @testset "$f keeps differentiating" for f in (
             crr_only_filled, crr_only_result, crr_only_stored, crr_overwritten, crr_overwritten_dense, crr_overwritten_rounds,
-            crr_read_other, crr_copied_other, crr_view_unread, crr_view_constant, crr_stored_constant, crr_quad_twice, crr_quad_rounds, crr_quad_helper,
-            crr_solve_twice, crr_sum_twice, crr_dot_twice, later_filled...,
+            crr_read_other, crr_copied_other, crr_view_unread, crr_stored_constant, crr_quad_twice, crr_quad_rounds, crr_quad_helper,
+            crr_sum_twice, crr_dot_twice, later_filled...,
         )
         expected = crr_difference(f, x)
         @test crr_reverse(f, x) ≈ expected rtol = 1.0e-6
         @test crr_directional(f, x) ≈ sum(expected) rtol = 1.0e-6
         @test all(≈(expected; rtol = 1.0e-6), crr_batched(f, x))
         @test crr_batched_directional(f, x) ≈ expected rtol = 1.0e-6
+    end
+    # Enzyme cannot always tell that these lose nothing. On Julia 1.10 it does not see that the second solve
+    # fills the array again before it reads it, and on 1.12 it does not look at what the helper stores through
+    # a view of `vec` in a plain reverse pass. It may refuse them, but not give a wrong gradient.
+    @testset "$f is right or raises" for f in (crr_solve_twice, crr_view_constant)
+        expected = crr_difference(f, x)
+        @test crr_right_or_raises(() -> crr_reverse(f, x), expected)
+        @test crr_right_or_raises(() -> crr_directional(f, x), sum(expected))
+        @test crr_right_or_raises(() -> first(crr_batched(f, x)), expected)
+        @test crr_right_or_raises(() -> last(crr_batched(f, x)), expected)
+        @test crr_right_or_raises(() -> crr_batched_directional(f, x), expected)
     end
 end

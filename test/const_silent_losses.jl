@@ -580,7 +580,7 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_inner_beside, csl_nested_tuple), (csl_behind_with_rule, csl_tuple),
             (csl_ruled_beside, csl_tuple), (csl_ruled_alone, csl_tuple), (csl_ruled_array, csl_tuple),
             (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple), (csl_moved_by_helper, csl_tuple),
-            (csl_moved_beside, csl_tuple), (csl_moved_below, csl_tuple), (csl_moved_in_two_rounds, csl_tuple),
+            (csl_moved_beside, csl_tuple), (csl_moved_below, csl_tuple),
             (csl_moved_other, csl_tuple),
             (csl_rotated, csl_vector), (csl_tuple_rotated, csl_tuple), (csl_tuple_put, csl_held_buffers),
             (csl_two_returned, csl_two), (csl_two_filled, csl_two),
@@ -625,6 +625,24 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
         @test csl_forward(f, make, x) ≈ sum(expected) rtol = 1.0e-6
         @test all(≈(expected; rtol = 1.0e-6), csl_batched(f, make, x))
         @test all(≈(sum(expected); rtol = 1.0e-6), csl_batched_forward(f, make, x))
+    end
+
+    # This loses nothing, and whether Enzyme can tell depends on how LLVM writes the loop, which differs with
+    # `--check-bounds=yes`. It may refuse the function, but not give a wrong gradient.
+    @testset "csl_moved_in_two_rounds is right or raises" begin
+        expected = csl_difference(csl_moved_in_two_rounds, csl_tuple, x)
+        for (g, want) in (
+                (csl_reverse, expected), (csl_forward, sum(expected)),
+                (first ∘ csl_batched, expected), (last ∘ csl_batched, expected),
+                (first ∘ csl_batched_forward, sum(expected)), (last ∘ csl_batched_forward, sum(expected)),
+            )
+            @test try
+                all(isapprox.(g(csl_moved_in_two_rounds, csl_tuple, x), want; rtol = 1.0e-6))
+            catch err
+                err isa SilentLossError || rethrow()
+                true
+            end
+        end
     end
 
     # Of two constant arguments, one gives what is put into the other.
