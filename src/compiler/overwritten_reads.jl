@@ -2695,7 +2695,7 @@ function object_and_plan!(
     i64 = LLVM.Int64Type()
     words = Int[]
     behind = plan_behind(object_plan!(plans, fn, array), array.at, writes)
-    add_plan_words!(words, behind)
+    add_plan_words!(words, behind, writes)
     given = LLVM.ConstantArray(i64, [LLVM.ConstantInt(i64, word) for word in words])
     plan = private_constant!(B.insert_block.parent.parent, given, "enzyme_read_plan")
     return plans.emitted[(array, writes)] = (array_holder!(B, gutils, fn, array), plan)

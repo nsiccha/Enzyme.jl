@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, Reverse accepts a reused cache of records that keep read-only rows of a Const argument when the function replaces the records"
+tests = ["test/overwritten_record_cache.jl"]
