@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "079b15cd82de175a57eb7bef62e2384fb153143a"
+    "sha": "f449058127f2bb783134fb0c2c1069185863e0f7"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "b261dbceb5d94209958b3b1e1d6076b1b4abc634"
   },
-  "prepared_at": "2026-12-26T15:15:52Z",
+  "prepared_at": "2026-12-26T20:46:40Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -26361,6 +26361,28 @@
           ],
           "result": "not-run",
           "detail": "No separate test of this change for the catalogue at this revision."
+        },
+        {
+          "base": "8d60e0b0aa34eba26dde602553115134af9a5e0f",
+          "native_build": "901fbc4f5ed3f02d725caa2120c9d7bfe6db4248",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "tests": [
+            "test/typeunstable.jl, isolated get_const_obj_4266 assertion at line 995"
+          ],
+          "result": "passed",
+          "detail": "Static Reverse returned a derivative approximately equal to 2.5. A helper reads the field named by a Symbol from a Const mutable object. This checks a different case from the Duplicated objects in test/field_readers.jl."
+        },
+        {
+          "base": "079b15cd82de175a57eb7bef62e2384fb153143a",
+          "native_build": "901fbc4f5ed3f02d725caa2120c9d7bfe6db4248",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "tests": [
+            "test/typeunstable.jl, isolated get_const_obj_4266 assertion at line 995"
+          ],
+          "result": "failed",
+          "detail": "Static Reverse raised EnzymeRuntimeActivityError in get_field_4266 while reading the field. The derivative should be 2.5. A helper reads the field named by a Symbol from a Const mutable object. This checks a different case from the Duplicated objects in test/field_readers.jl."
         }
       ]
     },
@@ -26503,6 +26525,89 @@
           ],
           "result": "not-run",
           "detail": "No separate run of these three tests for the catalogue at this revision."
+        }
+      ]
+    },
+    {
+      "id": "read-only-record-rows",
+      "role": "fix",
+      "title": "Reverse can treat replacing a record as a write to its read-only row",
+      "summary": "On Julia 1.10, Reverse accepts a reused cache of records that keep read-only rows of a Const argument when the function replaces the records",
+      "repairs": [
+        {
+          "id": "read_only_record_rows",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "7f96651bc894966256aa26346e76e89542d9835d"
+        ],
+        "commits": [],
+        "why_together": "The change omits empty pointer branches from the write plan. The tests cover reuse of the records and a write through a shared row."
+      },
+      "depends_on": [
+        "overwritten-object-writes",
+        "batched-object-walks"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "f449058127f2bb783134fb0c2c1069185863e0f7",
+          "tests": [
+            "test/overwritten_record_cache.jl"
+          ],
+          "result": "not-run",
+          "detail": "No separate test of this change for the catalogue at this revision."
+        }
+      ]
+    },
+    {
+      "id": "mixed-precision-adjoints",
+      "role": "fix",
+      "title": "A Float32 derivative can round to zero or infinity before rescaling",
+      "summary": "Reverse keeps a Float64 derivative through local Float32 arithmetic after a Float32-to-Float64 conversion, avoiding premature underflow and overflow before a rescaling division or product",
+      "repairs": [
+        {
+          "id": "mixed_precision_adjoints",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "d882e329ac385c48b7a4ae1f462ed5e18af1e69f"
+        ],
+        "commits": [],
+        "why_together": "The registration, native build selection and checks for rounding in reverse mode are in the same commit."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "libEnzyme a22ce918",
+          "repo": "nsiccha/Enzyme",
+          "sha": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "why": "The native build implements the change to reverse arithmetic. The Julia commit selects it and adds tests."
+        }
+      ],
+      "validation": [
+        {
+          "base": "f449058127f2bb783134fb0c2c1069185863e0f7",
+          "tests": [
+            "test/mixed_precision_adjoints.jl"
+          ],
+          "result": "not-run",
+          "detail": "No separate test of this change for the catalogue at this revision."
         }
       ]
     }
