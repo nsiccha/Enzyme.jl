@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `Pkg.gc` keeps the libEnzyme that `deps/dogfood-libenzyme/install.jl` installed for as long
+  as the environment exists. An environment names the library only in its preferences, which
+  Pkg does not read, so a cleanup deleted it and Enzyme then stopped with
+  `could not load library`. `Pkg.rm`, `Pkg.up`, `Pkg.pin` and `Pkg.free` start a cleanup about
+  once a week. Run the installer again in an environment that an older installer set up.
 - Reverse keeps a `Float64` derivative through local `Float32` arithmetic when reversing
   a conversion to `Float64`. For example, the derivative of `(x / 1.0f-30) * 1.0e-60`
   at `x = 2.0f0` is now `1.0f-30`. It used to round to zero before the division.
