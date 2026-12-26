@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can now vectorize the sum for each entry of the gradient of `q` in
+  `mul!(r, X, q)` when `X` is a `Matrix{Float32}` and `r` and `q` are `Vector{Float64}`.
+  Enzyme lets the compiler regroup these additions when it recognizes the row loop
+  in LinearAlgebra. Large terms that cancel can leave a different result. Atomic
+  accumulation keeps its order. Check for `mixed_matvec_adjoint_sum` with
+  `Enzyme.has_dogfood_repair`.
 - When a function writes to many arrays and then reads from others, Enzyme spends less
   time compiling the checks for shared storage. It reuses what it knows about each array
   across the possible pairs. Check for `shared_array_accesses` with
