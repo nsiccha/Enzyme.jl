@@ -1,3 +1,3 @@
 summary = "Reverse gives the augmented forward pass of a custom rule the shadow of an object or array that the calling function makes for itself, so a rule may keep that shadow in its tape, and a C or C++ rule may compare it with the primal to see whether the argument is constant; a C or C++ rule called through another function also gets the address of an output that this function only writes through"
-libenzyme_build = "2944435d21bd58a8c6bd0553b0cc1281b4ee1ad2"
+libenzyme_build = "9ed4dae48c3272ac099ac46c54ee7cc39aa1ad16"
 tests = ["test/custom_rule_local_shadow.jl"]
