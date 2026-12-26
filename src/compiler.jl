@@ -8289,7 +8289,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     sretkind = :sret
 
     for f in mod.functions
-        _, RT = enzyme_custom_extract_mi(f, false)
+        fmi, RT = enzyme_custom_extract_mi(f, false)
+        if fmi isa Core.MethodInstance && is_mixed_matvec(fmi)
+            mark_matvec_rows!(f)
+        end
         valid_type = RT !== nothing && Base.isconcretetype(RT) && !(
             RT isa UnionAll ||
                 RT isa Union ||

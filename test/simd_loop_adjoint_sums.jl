@@ -1,4 +1,5 @@
 using Enzyme, Test
+using LinearAlgebra: mul!
 
 # A `@simd ivdep` loop that uses a value from outside it, as the bias in
 # `y[i, j] = f(x[i, j] + b[j])`. Its reverse loop sums into the adjoint of `b[j]` (repair
@@ -77,22 +78,24 @@ end
 
 # The optimized module of the derivative, as `_thunk` prints it under `DumpPostOpt`: the code
 # that runs.
-function sla_running_ir(f!, args...)
+function sla_running_ir(f!, args...; atomic = false)
     path, io = mktemp()
     try
         redirect_stderr(io) do
             Enzyme.Compiler.DumpPostOpt[] = true
             try
                 autodiff(
-                    set_atomic_add(Reverse, false), Const(f!), Const,
-                    (Duplicated(a, zero(a)) for a in args)...,
+                    set_atomic_add(Reverse, atomic), Const(f!), Const,
+                    (a isa Const ? a : Duplicated(a, zero(a)) for a in args)...,
                 )
             finally
                 Enzyme.Compiler.DumpPostOpt[] = false
             end
         end
         close(io)
-        return read(path, String)
+        ir = read(path, String)
+        @test occursin(r"^define "m, ir)
+        return ir
     finally
         rm(path; force = true)
     end
@@ -182,4 +185,66 @@ end
     @test !occursin("reassoc", sla_running_ir(sla_plain!, zero(x), x, b))
     # Nor is the reverse parallel when two iterations read one element.
     @test !occursin("llvm.loop.parallel_accesses", sla_running_ir(sla_stencil!, zeros(48), vec(x)[1:49]))
+end
+
+# Repair mixed_matvec_adjoint_sum. The inner loop of the generic mul! has
+# no primal sum but its reverse accumulates a dot product for each column.
+sla_matvec!(r, X, q) = (mul!(r, X, q); nothing)
+sla_transpose!(r, X, q) = (mul!(r, transpose(X), q); nothing)
+
+# Even a function with the same name and row update keeps its order.
+@noinline function _generic_matvecmul!(r, X, q)
+    for k in axes(X, 2)
+        b = q[k]
+        for i in axes(X, 1)
+            @inbounds r[i] += X[i, k] * b
+        end
+    end
+    return nothing
+end
+
+@testset "Only the coefficient sum of the dense mixed mul! may regroup" begin
+    # Get the IR before a derivative of this specialization has been cached.
+    X = ones(Float32, 128, 3)
+    r, q = zeros(128), ones(3)
+    ir = sla_running_ir(sla_matvec!, r, Const(X), q)
+    if Base.JLOptions().check_bounds != 1
+        @test occursin(r"call reassoc nsz contract double @llvm.vector.reduce.fadd", ir)
+    end
+    @test !occursin(r"f(?:mul|div) reassoc", ir)
+    @test !occursin("llvm.loop.parallel_accesses", ir)
+    @test !occursin("reassoc", sla_running_ir(sla_matvec!, r, Const(X), q; atomic = true))
+    @test !occursin("reassoc", sla_running_ir(_generic_matvecmul!, r, Const(X), q))
+    @test !occursin("reassoc", sla_running_ir(sla_transpose!, q, Const(X), r))
+    @test !occursin("reassoc", sla_running_ir(sla_matvec!, r, Const(view(X, :, :)), q))
+
+    for m in (0, 1, 7, 8, 9, 127, 128, 129), n in (0, 1, 3), split in (false, true)
+        X = Float32[sin(0.3i * j) for i in 1:m, j in 1:n]
+        q = [0.2 * cos(j) for j in 1:n]
+        seed = [sin(0.7i) for i in 1:m]
+        r, dr, dq = fill(2.0, m), copy(seed), fill(0.25, n)
+        args = (Duplicated(r, dr), Const(X), Duplicated(q, dq))
+        if split
+            fwd, rev = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(sla_matvec!)}, Const, map(typeof, args)...)
+            tape, _, _ = fwd(Const(sla_matvec!), args...)
+            rev(Const(sla_matvec!), args..., tape)
+        else
+            autodiff(Reverse, Const(sla_matvec!), Const, args...)
+        end
+        @test r ≈ Float64.(X) * q atol = 1.0e-13
+        @test dq ≈ transpose(Float64.(X)) * seed .+ 0.25 atol = 1.0e-13
+        @test iszero(dr)
+    end
+
+    X = ones(Float32, 128, 1)
+    for tail in ((-2.0^54, 1.0, 2.0^54), (1.0, -2.0^54, 2.0^54))
+        dr, dq = zeros(128), zeros(1)
+        dr[126:128] .= tail
+        autodiff(Reverse, Const(sla_matvec!), Const, Duplicated(zeros(128), dr), Const(X), Duplicated([0.0], dq))
+        # Either rounding of this sum is possible, depending on vector width.
+        @test only(dq) in (0.0, 1.0)
+    end
+    dq = zeros(1)
+    autodiff(Reverse, Const(sla_matvec!), Const, Duplicated(zeros(128), fill(2.0^-1000, 128)), Const(X), Duplicated([0.0], dq))
+    @test only(dq) == 2.0^-993
 end
