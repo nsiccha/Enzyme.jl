@@ -154,6 +154,8 @@ crr_second_filled(t, x) = (t.o .= x; crr_read_second((t, 1, t.b), x[2]))
 crr_second_twice(t, x) = (t.o .= x; crr_read_second((t, 1, t.o), x[2]))
 @noinline crr_copy_second(q, z) = (y = zeros(2); copyto!(y, crr_second(q[1])); y[1] * z + length(q[3]))
 crr_second_copied(t, x) = (t.o .= x; crr_copy_second((t, 1, t.o), x[2]))
+crr_pair_copied(t, x) = (t.o .= x; crr_copy_second((t, 1, t.b), x[2]))
+crr_copied_whole(t, x) = (t.o .= x; y = copy(crr_second(t)); y[1] * x[2])
 @noinline crr_times_second(q, z) = crr_times(q[1].o, z) + length(q[3])
 crr_second_given(t, x) = (crr_second(t)[1] = x[1]; crr_times_second((t, 1, t.o), x[2]))
 @noinline crr_two_ways(v, t, s) = v[1] * s + crr_third(t)[1] * s
@@ -164,6 +166,7 @@ crr_vec_beside(t, x) = crr_put_vec((t, 1, vec(t.W)), x[1], x[2])
 # Nothing is lost: another array is read, a constant is stored, or it is scratch memory of the function with a rule.
 crr_read_other(t, x) = (t.b[1] = x[1]; crr_times(t.o, x[2]) + x[1] * x[2])
 crr_view_unread(t, x) = crr_put_read!(view(crr_first(t), 1:2), t.o, x[1]) + x[1] * x[2]
+crr_copied_other(t, x) = (t.b .= x; y = copy(crr_second(t)); (y[1] + 2) * x[2])
 @noinline crr_set!(v, s) = (v[1] = s; nothing)
 crr_view_constant(t, x) = (crr_set!(view(vec(crr_third(t)), 1:2), 2.0); t.W[1] * x[2] + x[1])
 @noinline crr_read_two(q, s) = crr_times(q[1], s) + crr_times(q[2], s)
@@ -219,7 +222,7 @@ crr_batched_directional(f, x) =
             crr_stored_vec, crr_stored_third,
             crr_copied, crr_copied_looked, crr_second_read, crr_second_stored, crr_through_view, crr_given_view,
             crr_given_vec, crr_beside, crr_second_filled,
-            crr_second_twice, crr_second_copied, crr_second_given, crr_vec_and_rule, crr_vec_beside,
+            crr_second_twice, crr_second_copied, crr_pair_copied, crr_copied_whole, crr_second_given, crr_vec_and_rule, crr_vec_beside,
         )
         @test_throws RuleReadError crr_reverse(f, x)
         @test_throws RuleReadError crr_directional(f, x)
@@ -231,7 +234,7 @@ crr_batched_directional(f, x) =
     later_filled = VERSION < v"1.12-" ? () : (crr_read_then_filled,)
     @testset "$f keeps differentiating" for f in (
             crr_only_filled, crr_only_result, crr_only_stored, crr_overwritten, crr_overwritten_dense, crr_overwritten_rounds,
-            crr_read_other, crr_view_unread, crr_view_constant, crr_stored_constant, crr_quad_twice, crr_quad_rounds, crr_quad_helper,
+            crr_read_other, crr_copied_other, crr_view_unread, crr_view_constant, crr_stored_constant, crr_quad_twice, crr_quad_rounds, crr_quad_helper,
             crr_solve_twice, crr_sum_twice, crr_dot_twice, later_filled...,
         )
         expected = crr_difference(f, x)

@@ -6453,10 +6453,11 @@ only_place(path::StoragePath)::StoragePath = with_via(path, NO_MEMORY)
 # of a rule, is in. A rule that returns one of several arrays says nothing about a certain one, so
 # the fields that lead to the array must be the same. From Julia 1.11 on, the last one may differ:
 # an array has a pointer to its data and one to its memory. If there is no field before it, that is
-# so only if the object is an array itself (`of_array`), and not a tuple of two `Ref`s, say.
+# so only if the object is an array itself (`of_array`), and not a tuple of two `Ref`s, say. A copy of
+# the numbers of an array is `deep`, and in the block that it copies. Where `ruled` is anything below
+# another place, it may be in some other block.
 function in_ruled_block(ruled::StoragePath, direct::StoragePath, of_array::Bool)::Bool
-    ruled.deep && return false
-    direct.deep && return starts_with(ruled.fields, direct.fields)
+    direct.deep && !ruled.deep && return starts_with(ruled.fields, direct.fields)
     n = length(ruled.fields)
     length(direct.fields) == n && starts_with(ruled.fields, direct.fields) || return false
     for i in 1:(VERSION >= v"1.11-" && (n > 1 || of_array) ? n - 1 : n)
