@@ -376,20 +376,25 @@ csl_behind_with_rule(t, x) = (csl_put_behind!((t, 1, t[2]), x[1]); csl_sum(t[2],
 # A function with a rule returns the array that the caller filled, with a shadow of its own. The helper that
 # calls it also gets two pointers to the other array.
 csl_ruled_first(t) = t[1]
+csl_ruled_chosen(t) = t[3][1] > 1 ? t[1] : t[2]
+csl_ruled_same(a) = a
+const CslRuledPart = Union{typeof(csl_ruled_first), typeof(csl_ruled_chosen), typeof(csl_ruled_same)}
+csl_ruled_zero(a::Array) = zero(a)
+csl_ruled_zero(a::Base.RefValue) = Ref(zero(a[]))
 csl_ruled_shadow(config, a) =
-    EnzymeRules.width(config) == 1 ? zero(a) : map(zero, ntuple(Returns(a), Val(EnzymeRules.width(config))))
+    EnzymeRules.width(config) == 1 ? csl_ruled_zero(a) : map(csl_ruled_zero, ntuple(Returns(a), Val(EnzymeRules.width(config))))
 function EnzymeRules.augmented_primal(
-        config::EnzymeRules.RevConfig, ::Const{typeof(csl_ruled_first)}, ::Type, t::Annotation,
+        config::EnzymeRules.RevConfig, f::Const{<:CslRuledPart}, ::Type, t::Annotation,
     )
-    a = csl_ruled_first(t.val)
+    a = f.val(t.val)
     shadow = EnzymeRules.needs_shadow(config) ? csl_ruled_shadow(config, a) : nothing
     return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? a : nothing, shadow, nothing)
 end
-EnzymeRules.reverse(::EnzymeRules.RevConfig, ::Const{typeof(csl_ruled_first)}, ::Type, tape, ::Annotation) = (nothing,)
+EnzymeRules.reverse(::EnzymeRules.RevConfig, ::Const{<:CslRuledPart}, ::Type, tape, ::Annotation) = (nothing,)
 function EnzymeRules.forward(
-        config::EnzymeRules.FwdConfig, ::Const{typeof(csl_ruled_first)}, ::Type, t::Annotation,
+        config::EnzymeRules.FwdConfig, f::Const{<:CslRuledPart}, ::Type, t::Annotation,
     )
-    a = csl_ruled_first(t.val)
+    a = f.val(t.val)
     EnzymeRules.needs_shadow(config) || return EnzymeRules.needs_primal(config) ? a : nothing
     shadow = csl_ruled_shadow(config, a)
     EnzymeRules.needs_primal(config) || return shadow
@@ -399,6 +404,11 @@ end
 csl_ruled_beside(t, x) = (t[1] .= x; csl_read_ruled((t, 1, t[2]), x[2]))
 @noinline csl_read_ruled_alone(t, s) = csl_ruled_first(t)[1] * s
 csl_ruled_alone(t, x) = (t[1] .= x; csl_read_ruled_alone(t, x[2]))
+@noinline csl_fill_ruled(a, x) = (a .= x; csl_ruled_same(a)[1] * x[2])
+csl_ruled_array(t, x) = csl_fill_ruled(t[1], x)
+# The function with a rule returns the other one of two, and that is constant.
+csl_two_refs() = (Ref(0.5), Ref(0.25), [0.0])
+csl_ruled_other(t, x) = (t[1][] = x[1]; csl_ruled_chosen(t)[] * x[2])
 # A helper moves what the caller wrote another way within the view it gets, and reads it.
 @noinline csl_shift_read(v, s) = (v[2] = v[1]; v[2] * s)
 csl_moved_in_view(t, x) = (t[2][1] = x[1]; csl_shift_read(view(vec(t[2]), 1:2), x[2]))
@@ -567,7 +577,7 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_view_second_read, csl_tuple), (csl_behind_copied, csl_tuple), (csl_moved_in_view, csl_tuple),
             (csl_copied_beside, csl_nested), (csl_moved_there, csl_tuple), (csl_moved_on, csl_tuple),
             (csl_inner_beside, csl_nested_tuple), (csl_behind_with_rule, csl_tuple),
-            (csl_ruled_beside, csl_tuple), (csl_ruled_alone, csl_tuple),
+            (csl_ruled_beside, csl_tuple), (csl_ruled_alone, csl_tuple), (csl_ruled_array, csl_tuple),
             (csl_moved_in_vec, csl_tuple), (csl_moved_in_second, csl_tuple), (csl_moved_by_helper, csl_tuple),
             (csl_moved_beside, csl_tuple), (csl_moved_below, csl_tuple), (csl_moved_in_two_rounds, csl_tuple),
             (csl_moved_other, csl_tuple),
@@ -607,6 +617,7 @@ csl_either(t, w, x) = (csl_put_either!((t[2], t[1]), w, x[2] > 0, x[1]); t[1][1]
             (csl_own_list_unread, csl_with_list), (csl_first_read, csl_tuple),
             (csl_view_first_read, csl_tuple), (csl_read_before, csl_tuple), told_apart...,
             (csl_refreshed, csl_counted), (csl_masked, csl_mask), (csl_tuple_counted, csl_tuple),
+            (csl_ruled_other, csl_two_refs),
         )
         expected = csl_difference(f, make, x)
         @test csl_reverse(f, make, x) ≈ expected rtol = 1.0e-6
