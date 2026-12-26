@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- When a function writes to many arrays and then reads from others, Enzyme spends less
+  time compiling the checks for shared storage. It reuses what it knows about each array
+  across the possible pairs. Check for `shared_array_accesses` with
+  `Enzyme.has_dogfood_repair`.
 - `autodiff_deferred` inside a kernel differentiates a math function itself, such as `Const(sin)`. The
   function got the method of the processor, where every function that it calls gets the one of the
   kernel. With the `CPU` backend of KernelAbstractions 0.10, compilation stopped with an
