@@ -2148,19 +2148,28 @@ end
 # pass of an inner derivative caches it (`cache_memoryref_pointer_integers`), so a
 # nested derivative stores it into a cache or inserts it into its tape. With bounds checks on,
 # LLVM also computes from such addresses how often a loop runs, and passes that index to the
-# call that throws the error: a block that is never differentiated, skipped where `cf` is given.
+# call that throws the error. The constant-field pass skips blocks that are never differentiated.
+# The storage check can also ignore the integer index sent to a bounds error that nobody catches.
 never_pointer_again(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool = never_pointer_again(nothing, val, seen)
-function never_pointer_again(cf::Union{Nothing, ConstantFields}, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
+function never_pointer_again(
+        context::Union{Nothing, ConstantFields, MixedSiteWalk}, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value},
+    )::Bool
     val in seen && return true
     push!(seen, val)
     for u in val.uses
         user = u.user
         isa(user, LLVM.Instruction) || return false
-        cf !== nothing && in_unreachable(cf, user) && continue
+        context isa ConstantFields && in_unreachable(context, user) && continue
         if isa(user, LLVM.SubInst) && all(address_integer, user.operands)
             continue
         elseif isa(user.value_type, LLVM.IntegerType)
-            never_pointer_again(cf, user, seen) || return false
+            never_pointer_again(context, user, seen) || return false
+        elseif context isa MixedSiteWalk && isa(user, LLVM.CallInst)
+            # A catch block could use the index preserved in the exception.
+            public_runtime_name(called_function_name(user)) == "jl_bounds_error_int" &&
+                length(user.arguments) == 2 && user.arguments[2] == val &&
+                isa(user.parent.terminator, LLVM.UnreachableInst) &&
+                uncaught_exception(user.parent.parent, context) || return false
         elseif isa(user, LLVM.GetElementPtrInst)
             # An index: the GEP's activity is its pointer operand's (the byte offsets
             # `nodecayed_phis!` computes on Julia 1.12).

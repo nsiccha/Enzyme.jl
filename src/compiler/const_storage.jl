@@ -1322,6 +1322,7 @@ function storage_use(
     use = StorageUse(summaries.headers)
     returned = nothing
     dead = guaranteed_unreachable(fn)
+    address_walk = nothing
     todo = LLVM.Value[]
     # Copies out of the start of a block, and pointers into the object stored
     # somewhere, decided once every pointer is known.
@@ -1472,7 +1473,8 @@ function storage_use(
                 elseif isa(user, LLVM.PtrToIntInst)
                     # An address that only gives a byte offset or a comparison (Julia
                     # 1.12's bounds check of a `MemoryRef`) reads nothing.
-                    (never_pointer_again(user, Set{LLVM.Value}()) || only_copied_from(user)) && continue
+                    address_walk === nothing && !isempty(dead) && (address_walk = MixedSiteWalk(fn.parent))
+                    (never_pointer_again(address_walk, user, Set{LLVM.Value}()) || only_copied_from(user)) && continue
                     only_wrapped!(paths, todo, user, path, summaries) && continue
                     record_lost!(use, below(path), user)
                     if summaries.origins !== nothing && !summaries.direct

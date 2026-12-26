@@ -1,4 +1,5 @@
 using Enzyme, Test
+using Enzyme.Compiler: LLVM
 
 # A function reads a `Const` array and then overwrites it with differentiated numbers, which nothing
 # reads. The reverse pass needs what the array held before, so the forward pass keeps a copy. From
@@ -105,4 +106,41 @@ end
 @testset "A Const array overwritten in a helper with a shared derivative" begin
     @test oar_reverse(oar_only_written, oar_matrix()) ≈ 2 .* OAR_X rtol = 1.0e-12
     @test oar_reverse(oar_in_helper, oar_matrix()) ≈ OAR_GRADIENT rtol = 1.0e-12
+end
+
+# With forced bounds checks the loop limit comes from the array's address and is passed as
+# the index of a BoundsError. Only a handler or another use could recover the address.
+@testset "An address used to compute the index of a bounds error" begin
+    LLVM.Context() do ctx
+        ptr = LLVM.supports_typed_pointers(ctx) ? "i8*" : "ptr"
+        for (handler, extra, safe) in (
+                ("", "", true),
+                ("call void @ijl_enter_handler()", "", false),
+                ("", "call void @escape(i64 %index)", false),
+            )
+            mod = parse(
+                LLVM.Module, """
+                declare void @ijl_bounds_error_int($ptr, i64)
+                declare void @ijl_enter_handler()
+                declare void @escape(i64)
+                define void @check($ptr %array, $ptr %data) {
+                    %addr = ptrtoint $ptr %data to i64
+                    %index = lshr i64 %addr, 3
+                    $extra
+                    call void @ijl_bounds_error_int($ptr %array, i64 %index)
+                    unreachable
+                }
+                define void @caller($ptr %array, $ptr %data) {
+                    $handler
+                    call void @check($ptr %array, $ptr %data)
+                    ret void
+                }
+                """
+            )
+            @test LLVM.verify(mod) === nothing
+            addr = first(LLVM.entry(mod.functions["check"]).instructions)
+            walk = Enzyme.Compiler.MixedSiteWalk(mod)
+            @test Enzyme.Compiler.never_pointer_again(walk, addr, Set{LLVM.Value}()) == safe
+        end
+    end
 end

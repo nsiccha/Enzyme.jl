@@ -126,7 +126,10 @@ MixedSiteWalk(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing} = noth
 # completes never took that path.
 function ends_primal(call::LLVM.CallInst, walk::MixedSiteWalk)::Bool
     never_returns(call) || return false
-    fn = LLVM.parent(LLVM.parent(call))
+    return uncaught_exception(call.parent.parent, walk)
+end
+
+function uncaught_exception(fn::LLVM.Function, walk::MixedSiteWalk)::Bool
     caught = get(walk.caught, fn, nothing)
     if caught === nothing
         caught = exception_may_be_caught(fn, walk.mod)
