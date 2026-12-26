@@ -4063,9 +4063,14 @@ The parameter that `fn`, a function that calls itself, always returns, or `nothi
 a parameter the attribute `returned` only if every return names it. A function such as
 `f(a, n) = (n == 0 && return a; b = f(a, n - 1); b[1] *= 2; b)` returns it, too: the
 innermost call returns `a`, and each other one what the call inside it returned.
+
+A function that Enzyme handles itself (`enzyme_math_name`) is not looked at, even if all it does is
+to return its argument: a custom rule gives its result another derivative than the argument has, and
+an inactive function gives it none.
 """
 function returned_through_itself(fn::LLVM.Function)::Union{Nothing, Int}
     isa(fn.function_type.return_type, LLVM.PointerType) || return nothing
+    enzyme_math_name(fn) === nothing || return nothing
     returned = LLVM.Value[]
     for bb in fn.blocks
         isa(bb.terminator, LLVM.RetInst) && push!(returned, bb.terminator.operands[1])
