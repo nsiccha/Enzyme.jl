@@ -655,7 +655,8 @@ ogb_log_index(history) = VERSION < v"1.11-" ? (Const(length(history) + 1),) : ()
 end
 
 # Several such lists are compared in one check.
-ogb_append_both(x) = (y = 2 .* x; push!(OGB_ANY_LOG, y); push!(OGB_TYPED_LOG, y); sum(y))
+ogb_append_both(x) = (y = 2 .* x; push!(OGB_ANY_LOG, y); push!(OGB_TYPED_LOG, 3 .* x); sum(y))
+ogb_append_shared(x) = (y = 2 .* x; push!(OGB_ANY_LOG, y); push!(OGB_TYPED_LOG, y); sum(y))
 function ogb_read_both(x, i)
     push!(OGB_ANY_LOG, 2 .* x)
     push!(OGB_TYPED_LOG, 3 .* x)
@@ -674,4 +675,15 @@ end
     end
     @test length(OGB_ANY_LOG) == length(OGB_TYPED_LOG) == (mode == :forward ? 6 : 2)
     @test_throws OGBError ogb_log_derivative(mode, ogb_read_both, Const(1))
+end
+
+# One vector in both lists. Where a closure of `_growend!` moves the elements, a gradient is refused once both
+# lists hold the same vector, although the function reads neither.
+@testset "Append one vector to two global lists ($mode)" for mode in (:reverse, :forward)
+    foreach(empty!, (OGB_ANY_LOG, OGB_TYPED_LOG))
+    for round in 1:2
+        # Forward takes one derivative for each element of `x`.
+        held = round == 2 || mode == :forward
+        @test ogb_gradient(Val(mode), ogb_append_shared, ogb_x()) ≈ fill(2.0, 3) broken = held && v"1.11-" <= VERSION < v"1.13-"
+    end
 end
