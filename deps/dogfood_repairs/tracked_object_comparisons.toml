@@ -1,0 +1,2 @@
+summary = "Reverse can replay an identity test that chooses between reusing a vector and allocating its replacement in a loop without saving a derived pointer"
+tests = ["test/alternating_vectors.jl"]

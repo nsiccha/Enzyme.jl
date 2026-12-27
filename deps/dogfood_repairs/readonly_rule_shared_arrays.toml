@@ -1,0 +1,2 @@
+summary = "Reverse no longer refuses one array as a Const and a Duplicated argument of a function whose rule declares with has_readonly_rule that it only reads"
+tests = ["test/overwritten_readonly_rules.jl"]

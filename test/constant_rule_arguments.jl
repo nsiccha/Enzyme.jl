@@ -1,5 +1,4 @@
-using Enzyme, EnzymeCore, LinearAlgebra, SparseArrays, Test
-using EnzymeCore.EnzymeRules
+using Enzyme, LinearAlgebra, SparseArrays, Test
 import LLVM
 
 @testset "Custom rule reads select field classes by location" begin
