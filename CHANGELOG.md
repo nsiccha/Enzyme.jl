@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse through `pop!`, `resize!` or `empty!` on a vector whose elements are arrays or
+  mutable objects cleared memory behind the vector, and a later garbage collection could stop Julia with a
+  segmentation fault. `shortened_vectors`, the entry below, repaired only vectors that hold their elements
+  directly, such as numbers. Check with `Enzyme.has_dogfood_repair(:shortened_reference_vectors)`.
 - On Julia 1.10, Reverse could crash Julia after differentiating a function that makes a
   vector and then shortens it with `pop!` or `resize!`. The derivative wrote past the end of
   the vector, and a later garbage collection stopped with a segmentation fault or "GC error
