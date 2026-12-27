@@ -356,6 +356,10 @@ EnzymeRules.reverse(::EnzymeRules.RevConfig, ::Const{<:NumberedRule}, dret, tape
 
 const NUMBERED = NumberedRule([1.0], 1.0)
 const NUMBERED_NESTED = NumberedRule((Dict(:a => 1), NumberedRule([:a], 2.0)), 3.0f0)
+# Julia copies numbers that lie side by side in a literal with one `memcpy`.
+const NUMBERED_BLOCK = NumberedRule([1.0], (1.0, 2.0, 3.0, 4.0, 5.0, 6.0))
+const NUMBERED_MIXED = NumberedRule(([1.0], [:a]), (a = 1.0, b = 2, c = 3.0f0, d = (true, 4.0)))
+const NUMBERED_BETWEEN = NumberedRule([1.0], (1.0 + 2.0im, "abc", 3.0, 4))
 @noinline numbered_first(args::Tuple) = args[1](args[2][1])
 @noinline numbered_dot(args::Tuple) = scaled_dot(args[3], args[1].(args[2]))
 numbered_call(x, w, r) = numbered_first((r, x))
@@ -363,11 +367,21 @@ numbered_tuple(x, w, r) = numbered_dot((r, x, w))
 numbered_plain(x, w, r) = scaled_dot(w, r.(x))
 numbered_literal(x, w) = numbered_dot((NUMBERED, x, w))
 numbered_nested(x, w) = numbered_dot((NUMBERED_NESTED, x, w))
+numbered_block(x, w) = numbered_dot((NUMBERED_BLOCK, x, w))
+numbered_mixed(x, w) = numbered_dot((NUMBERED_MIXED, x, w))
+numbered_between(x, w) = numbered_dot((NUMBERED_BETWEEN, x, w))
+# Built from a `Const` array and literal numbers, which Julia copies from data of the module.
+numbered_built(x, w, v) = numbered_dot((NumberedRule(v, 2.0), x, w))
+numbered_built_block(x, w, v) = numbered_dot((NumberedRule(v, (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)), x, w))
+numbered_built_mixed(x, w, v) = numbered_dot((NumberedRule(v, (1.0, 2, 3.0f0, (true, 4.0))), x, w))
 
 @testset "A constant callable that holds a number and references, beside an active array" begin
     x = [0.0, 1.0, 2.0]
     w = [4.0, 1.0, 1.0]
-    for r in (NUMBERED, NUMBERED_NESTED, NumberedRule([1.0], 1), NumberedRule([1.0], nothing)),
+    for r in (
+                NUMBERED, NUMBERED_NESTED, NUMBERED_BLOCK, NUMBERED_MIXED, NUMBERED_BETWEEN,
+                NumberedRule([1.0], 1), NumberedRule([1.0], nothing),
+            ),
             f in (numbered_call, numbered_tuple, numbered_plain)
         empty!(NUMBERED_SEEN)
         dx = zero(x)
@@ -375,12 +389,17 @@ numbered_nested(x, w) = numbered_dot((NUMBERED_NESTED, x, w))
         @test !isempty(NUMBERED_SEEN) && all(==(Const{typeof(r)}), NUMBERED_SEEN)
         @test dx ≈ (f === numbered_call ? [1.0, 0.0, 0.0] : w .* cos.(x))
     end
-    for f in (numbered_literal, numbered_nested)
+    for f in (numbered_literal, numbered_nested, numbered_block, numbered_mixed, numbered_between)
         dx = zero(x)
         autodiff(Reverse, f, Active, Duplicated(x, dx), Const(w))
         @test dx ≈ w .* cos.(x)
     end
-    @test NUMBERED.data == [1.0]
+    for f in (numbered_built, numbered_built_block, numbered_built_mixed)
+        dx = zero(x)
+        autodiff(Reverse, f, Active, Duplicated(x, dx), Const(w), Const([1.0]))
+        @test dx ≈ w .* cos.(x)
+    end
+    @test NUMBERED.data == NUMBERED_BLOCK.data == [1.0]
 end
 
 # An immutable with a size beside its number and array, and a rule that takes every

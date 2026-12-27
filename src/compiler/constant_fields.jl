@@ -92,8 +92,9 @@
 # `SparseMatrixCSC` cannot, only the roots array has to be constant. A number beside the
 # pointers can hold one, so then the bytes of the data operand have to be constant too
 # (`custom_rule_partner`). Julia fills the data of such a record with literals and with
-# numbers read from a `Const` argument or from an immutable literal object
-# (`reads_immutable_literal`), and the bytes of its pointers with ones (`filled`).
+# numbers read or copied from a `Const` argument or from an immutable literal object
+# (`reads_immutable_literal`, `copies_literal_numbers`), and the bytes of its pointers with
+# ones (`filled`).
 # Julia 1.13 passes a pointer into the caller's own roots array, which also holds the
 # active arrays of the tuple, so libEnzyme finds that operand active. Without the tag, the
 # rule received a `SparseMatrixCSC` as `Duplicated` with the primal arrays as its shadow
@@ -190,9 +191,10 @@ mutable struct ConstantFields
     # (offset, length) of each `memcpy` from or to part of the memory (`copies_part`). The fields
     # in these bytes escape. `record_constant_fields!` moves them all to the roots.
     copied::Dict{LLVM.Value, Vector{Tuple{Int, Int}}}
-    # (offset, length) of each `memset` with a constant byte that is not zero: constant data,
-    # and no reference. Julia 1.12+ fills the bytes of the pointers so in the data of a record
-    # whose pointers are kept in an array of roots.
+    # (offset, length) of each `memset` with a constant byte that is not zero, and of each copy of
+    # literal numbers (`copies_literal_numbers`): constant data, and no reference.
+    # Julia 1.12+ fills the bytes of the pointers with ones in the data of a record whose pointers
+    # are kept in an array of roots.
     filled::Dict{LLVM.Value, Vector{Tuple{Int, Int}}}
     reachable::Set{LLVM.Function}
     unreachable::Dict{LLVM.Function, Set{LLVM.BasicBlock}}
@@ -678,6 +680,10 @@ function walk_constant_field_call!(cf::ConstantFields, @nospecialize(base::LLVM.
                 push!(set[base], (offset, convert(Int, ops[3])))
                 return
             end
+        end
+        if copies_literal_numbers(cf, call, ptr)
+            push!(cf.filled[base], (offset, copied_bytes(call)::Int))
+            return
         end
         if copies_part(cf, call)
             push!(cf.copied[base], (offset, copied_bytes(call)::Int))
@@ -2959,27 +2965,63 @@ function rule_region_classes(
     return classes
 end
 
-# Whether `ld` reads a value stored inline in an immutable object that the code names, as a
-# number of a record that is a global constant. Nothing can write there. An object behind
-# a reference in it can change, and so can a mutable object that the code names.
-function reads_immutable_literal(ld::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, Nothing}, dl::LLVM.DataLayout)::Bool
-    base, off = get_base_and_offset(ld.operands[1]; inttoptr = true, inst = ld)
+# The type of the immutable object that the code names and in which the `len` bytes at `ptr`
+# lie, and their offset in it, or `nothing`. A record that is a global constant is such an
+# object. Nothing can write to these bytes. An object behind a reference in them can change,
+# and so can a mutable object that the code names.
+function immutable_literal_bytes(@nospecialize(ptr::LLVM.Value), len::Int, inst::LLVM.Instruction, enzyme_ctx::Union{EnzymeContext, Nothing})::Union{Nothing, Tuple{DataType, Int}}
+    base, off = get_base_and_offset(ptr; inttoptr = true, inst)
     if isa(base, LLVM.ConstantInt)
         # Before Julia 1.12 the number can be the address of a field.
         address = convert(UInt, base)
         object = literal_object_at(enzyme_ctx, address)
-        object === nothing && return false
+        object === nothing && return nothing
         T = type_of_object_at(object)
         off += Int(address - object)
     elseif isa(base, LLVM.GlobalVariable) || (isa(base, LLVM.LoadInst) && isa(base.operands[1], LLVM.GlobalVariable))
         legal, object = absint(base, enzyme_ctx, false, true)
-        legal || return false
+        legal || return nothing
         T = Core.Typeof(unbind(object))
     else
-        return false
+        return nothing
     end
-    (isconcretetype(T) && !ismutabletype(T) && !(T <: Type)) || return false
-    return 0 <= off && off + Int(LLVM.storage_size(dl, ld.value_type)) <= sizeof(T)
+    (isa(T, DataType) && isconcretetype(T) && !ismutabletype(T) && !(T <: Type)) || return nothing
+    return 0 <= off && off + len <= sizeof(T) ? (T, off) : nothing
+end
+
+# Whether `ld` reads a value stored inline in an immutable object that the code names, as a
+# number of a record that is a global constant.
+reads_immutable_literal(ld::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, Nothing}, dl::LLVM.DataLayout)::Bool =
+    immutable_literal_bytes(ld.operands[1], Int(LLVM.storage_size(dl, ld.value_type)), ld, enzyme_ctx) !== nothing
+
+# Whether `val` is a reference that the code names, or one read from such an object. Before
+# Julia 1.12 the code reads the references of a record that is a global constant from it.
+function literal_reference(@nospecialize(val::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
+    literal_julia_object(val, enzyme_ctx) && return true
+    while isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst)
+        val = val.operands[1]
+    end
+    (isa(val, LLVM.LoadInst) && is_array_field_pointer(val.value_type)) || return false
+    return immutable_literal_bytes(val.operands[1], sizeof(Int), val, enzyme_ctx) !== nothing
+end
+
+# Whether `call` copies bytes that hold no reference to `ptr`, from such an object or from
+# constant data of the module. Julia copies the numbers of a record so where they lie side by
+# side: from a record that is a global constant, or for one built around literal numbers.
+function copies_literal_numbers(cf::ConstantFields, call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Bool
+    len = copied_bytes(call)
+    (len === nothing || call.arguments[1] != ptr || call.arguments[2] == ptr) && return false
+    source, _ = get_base_and_offset(call.arguments[2]; inttoptr = true, inst = call)
+    if isa(source, LLVM.GlobalVariable) && source.initializer !== nothing
+        return source.constant && !holds_pointer(source.global_value_type)
+    end
+    bytes = immutable_literal_bytes(call.arguments[2], len, call, cf.enzyme_ctx)
+    bytes === nothing && return false
+    T, off = bytes
+    for at in (off - off % sizeof(Int)):sizeof(Int):(off + len - 1)
+        has_reference_at(T, at) && return false
+    end
+    return true
 end
 
 # Julia can copy a record into a second slot when packing varargs. Only tracked
@@ -2989,8 +3031,13 @@ end
 function constant_rule_value(cf::ConstantFields, @nospecialize(val::LLVM.Value), accesses::FieldAccesses, dl::LLVM.DataLayout, seen::Set{LLVM.LoadInst})::Bool
     (isa(val, LLVM.ConstantInt) || isa(val, LLVM.ConstantFP)) && return true
     constant_field_data(cf, val, Set{LLVM.Value}()) && return true
-    isa(val, LLVM.LoadInst) || return false
     isa(val.value_type, LLVM.PointerType) && return false
+    # Before Julia 1.12 the code can load all numbers of a record at once. Every byte that is
+    # loaded has to be constant then.
+    while isa(val, LLVM.ExtractValueInst)
+        val = val.operands[1]
+    end
+    isa(val, LLVM.LoadInst) || return false
     reads_immutable_literal(val, cf.enzyme_ctx, dl) && return true
     base, off = constant_field_pointer(val.operands[1])
     is_constant_field_base(cf, base) || return false
@@ -3256,7 +3303,7 @@ function settle_constant_fields!(
                 key in unobserved && continue
                 val = st.operands[1]
                 constant_field_data(cf, val, Set{LLVM.Value}()) && continue
-                key in rule_only && literal_julia_object(val, enzyme_ctx) && continue
+                key in rule_only && literal_reference(val, enzyme_ctx) && continue
                 note_mixed_callers!(cf, val)
                 note_mixed_places!(cf, key, shared, accesses)
                 cf.constant[key] = false

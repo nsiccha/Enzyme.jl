@@ -14,7 +14,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   shadow whose number is zero. Both raised `CallingConventionMismatchError`. When the object was
   the function itself, a `BoundsError` inside Enzyme hid that message, and any other error about
   an argument of a rule. If the rule of such a function has no method for the annotation it gets,
-  the `MethodError` now says so, where an `AssertionError` named the type of a tape. Check for `split_rule_argument_activity` with
+  the `MethodError` now says so, where an `AssertionError` named the type of a tape. On Julia 1.10,
+  a global constant with references raised `EnzymeRuntimeActivityError` in such a tuple, and also
+  reaches the rule as `Const` now. Check for `split_rule_argument_activity` with
   `Enzyme.has_dogfood_repair`.
 - Reverse now gives the augmented primal of a custom rule the shadow of an object or array that
   the calling function makes for itself, such as `s = Slot(x)` before `rule!(out, s)` in a function
