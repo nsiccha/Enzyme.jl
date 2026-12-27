@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- When compiling a Reverse gradient with many arrays, Enzyme now indexes
+  possible reads and writes once per batch. Looking up another array skips
+  unrelated instructions and reuses the locations of simple pointer fields.
+  Check with `Enzyme.has_dogfood_repair(:indexed_array_accesses)`.
 - A function whose rule declares with `EnzymeRules.has_readonly_rule` that it only reads its
   arguments can now get one array both as part of a `Const` and of a `Duplicated` argument. Reverse
   raised `EnzymeRuntimeActivityError` if the function called something that Enzyme cannot follow, as
