@@ -16,7 +16,6 @@ macro compiler_workload()
                 # none, so without `g` the first derivative of a session compiles those passes'
                 # code.
                 g(x) = cos(x)
-                h(x) = sum(abs2, x)
                 end
 
                 # This workload is for Enzyme's compiler, and has no use for these derivatives
@@ -26,13 +25,6 @@ macro compiler_workload()
                 $PrecompileTools.@compile_workload begin
                     $Enzyme.autodiff($Enzyme.Reverse, precompile_module.f, $Enzyme.Active(2.0))
                     $Enzyme.autodiff($Enzyme.Reverse, precompile_module.g, $Enzyme.Active(2.0))
-                    # On Julia 1.10 the scalar calls leave parts of abstract_call and
-                    # abstract_apply for the first primal that indexes an array or splats
-                    # arguments. Inferring a reduction reaches both without compiling a
-                    # third derivative.
-                    if VERSION < v"1.11-"
-                        $Enzyme.Compiler.primal_return_type($Enzyme.Reverse, typeof(precompile_module.h), Tuple{Vector{Float64}})
-                    end
                     # Reflection enters the compiler world dynamically.
                     $Enzyme.Compiler.enzyme_code_llvm(devnull, precompile_module.f, $Enzyme.Active, Tuple{$Enzyme.Active{Float64}})
                     $Enzyme.Compiler.enzyme_code_native(devnull, precompile_module.f, $Enzyme.Active, Tuple{$Enzyme.Active{Float64}})
@@ -58,6 +50,22 @@ end
 # specializes on the kind of LLVM value it is given, so each needs one signature.
 function precompile_handlers()
     C = Compiler
+    # Inferring an array reduction reaches these calls, but running that inference
+    # in the workload on Julia 1.10 still leaves them to compile in each session.
+    # Keep the compiler for Enzyme's interpreter in the image. The primal itself
+    # is inferred in the world of the caller.
+    @static if VERSION < v"1.11-"
+        CC = Core.Compiler
+        interp = C.Interpreter.EnzymeInterpreter{Nothing}
+        for state in (CC.InferenceState, CC.IRInterpretationState)
+            precompile(CC.abstract_call, (interp, CC.ArgInfo, CC.StmtInfo, state, Int))
+        end
+        precompile(CC.abstract_apply, (interp, Vector{Any}, CC.StmtInfo, CC.InferenceState, Int))
+        precompile(
+            CC.abstract_call_method_with_const_args,
+            (interp, CC.MethodCallResult, Any, CC.ArgInfo, CC.StmtInfo, Core.MethodMatch, CC.InferenceState, Nothing),
+        )
+    end
     # `@callback_cfunction` C -> Julia callbacks sit behind dynamic world-age
     # boundaries (`invoke_callback`), so precompile their hot entry points explicitly.
     precompile(
