@@ -1,2 +1,2 @@
-summary = "The module of a derivative no longer holds the code that builds and prints error messages: a callee that runs only before an error is called through Julia, so the first derivative of a function with checks compiles faster"
+summary = "On the CPU, Enzyme can call helpers that only build error messages through Julia so that each new derivative can skip compiling them"
 tests = ["test/error_only_callees.jl", "test/precompile.jl"]

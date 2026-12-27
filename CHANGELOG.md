@@ -7,15 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
-- The first derivative of a function that can raise an error compiles faster. The code that builds
-  and prints the message (`string`, `show` of a type and all they call) went into the module of
-  every derivative. A derivative now calls it through Julia, and only when the error is raised. This
-  holds for a function that never returns, and for a call such as `string` in
-  `throw(ArgumentError("got $x"))`. The error and its message are the same, and its backtrace now
-  names the function that raised it. Code that may run inside a `try` of the differentiated
-  function is compiled as before, as is code for a GPU. The method that raises the error now runs as
-  Julia compiles it, so `within_autodiff()` is `false` in it. Check for `error_only_callees` with
-  `Enzyme.has_dogfood_repair`.
+- The first derivative can compile faster on the CPU when a check formats an error message.
+  Enzyme can now call helpers through Julia when they never return or run only on paths that
+  raise an error, such as `string` in `throw(ArgumentError("got $x"))`. Julia may compile the
+  helpers the first time the check fails. Their names can appear in the backtrace, and
+  `within_autodiff()` returns `false` in them, which can affect messages that depend on it.
+  Code that may run inside a `try` in the differentiated function and GPU code compile as
+  before. Check with `Enzyme.has_dogfood_repair(:error_only_callees)`.
 - Reverse now gives the augmented primal of a custom rule the shadow of an object or array that
   the calling function makes for itself, such as `s = Slot(x)` before `rule!(out, s)` in a function
   that is not inlined. It passed an undefined address, so a rule that kept `s.dval` in its tape and
