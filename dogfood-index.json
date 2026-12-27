@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "f449058127f2bb783134fb0c2c1069185863e0f7"
+    "sha": "cf80448bfac199566585ba9545e14a4868d8ee11"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
-    "sha": "b261dbceb5d94209958b3b1e1d6076b1b4abc634"
+    "sha": "f52fcc1560f1aab9811673427a314f73a57e84c5"
   },
-  "prepared_at": "2026-12-26T20:46:40Z",
+  "prepared_at": "2026-12-27T02:04:02Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
@@ -26608,6 +26608,406 @@
           ],
           "result": "not-run",
           "detail": "No separate test of this change for the catalogue at this revision."
+        }
+      ]
+    },
+    {
+      "id": "returned-argument-rules",
+      "role": "fix",
+      "title": "Enzyme can skip the custom rule of a function that returns its argument",
+      "summary": "The custom rule or the inactive mark of a function that returns its argument unchanged is used",
+      "repairs": [
+        {
+          "id": "returned_argument_rules",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "e6b3c5a3d9759270ea00ff00a54537e169e0ce98"
+        ],
+        "commits": [],
+        "why_together": "One commit keeps the call through the passes that replace a result by the argument it equals. It also checks reads of constant storage through the result of a rule, and adds the tests."
+      },
+      "depends_on": [
+        "recursive-returned-argument",
+        "constant-aggregate-storage"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "tests": [
+            "test/returned_argument_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on the same upstream merge before the float_slot_stores, sort_batched_and_const and custom_rule_local_shadow changes of this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "9ed4dae48c3272ac099ac46c54ee7cc39aa1ad16",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "tests": [
+            "test/returned_argument_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on a source tree identical to this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "julia": "1.13.5",
+          "bounds": "default",
+          "tests": [
+            "test/returned_argument_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on the same upstream merge before the float_slot_stores, sort_batched_and_const and custom_rule_local_shadow changes of this commit."
+        }
+      ]
+    },
+    {
+      "id": "constant-field-readers",
+      "role": "fix",
+      "title": "Static Reverse can reject a field read from a Const object through a helper",
+      "summary": "Static Reverse keeps a field read from a Const object constant even when the same helper also reads a Duplicated object",
+      "repairs": [
+        {
+          "id": "constant_field_readers",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "9158745a8032095eef9ba789afe0554be3d12654",
+          "2a1eb8d6f729be8c1d7a6e5db4395e75838de3cd"
+        ],
+        "commits": [],
+        "why_together": "The first commit marks calls that read only constant fields as inactive. The second recognizes the constant tuple that Julia 1.12 boxes before such a call when bounds checks are on."
+      },
+      "depends_on": [
+        "field-readers",
+        "boxed-constant-argument",
+        "byref-const-field-shadow",
+        "constant-shared-callees"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "tests": [
+            "test/typeunstable.jl",
+            "test/field_readers.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on the same upstream merge before the float_slot_stores, sort_batched_and_const and custom_rule_local_shadow changes of this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "tests": [
+            "test/typeunstable.jl",
+            "test/field_readers.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on the same upstream merge before the sort_batched_and_const and custom_rule_local_shadow changes of this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "julia": "1.13.5",
+          "bounds": "default",
+          "tests": [
+            "test/typeunstable.jl",
+            "test/field_readers.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on the same upstream merge before the float_slot_stores, sort_batched_and_const and custom_rule_local_shadow changes of this commit."
+        }
+      ]
+    },
+    {
+      "id": "shared-writer-groups",
+      "role": "fix",
+      "title": "Compiling Reverse repeats the same search for writes for each array that is read",
+      "summary": "When checking for overwritten reads, Enzyme reuses the search for writes shared by several readers",
+      "repairs": [
+        {
+          "id": "shared_writer_groups",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "cd539b0c063b4371c3f04af09f16386fb914733b"
+        ],
+        "commits": [],
+        "why_together": "One commit keeps the writes found for a group of arguments and compares each reader with them. The tests check that every reader keeps its own order."
+      },
+      "depends_on": [
+        "shared-array-accesses",
+        "overwritten-container-reads"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "tests": [
+            "test/overwritten_array_pairs.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on the same upstream merge before the float_slot_stores, sort_batched_and_const and custom_rule_local_shadow changes of this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "tests": [
+            "test/overwritten_array_pairs.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on the same upstream merge before the sort_batched_and_const and custom_rule_local_shadow changes of this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "julia": "1.13.5",
+          "bounds": "default",
+          "tests": [
+            "test/overwritten_array_pairs.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on the same upstream merge before the float_slot_stores, sort_batched_and_const and custom_rule_local_shadow changes of this commit."
+        }
+      ]
+    },
+    {
+      "id": "float-slot-stores",
+      "role": "fix",
+      "title": "Reverse can warn that it cannot deduce the type of a store into a mixed argument tuple",
+      "summary": "A store of a float into a matching field of a stack tuple keeps its type even when a vararg method receives zero, avoiding the Cannot deduce type of store warning in Reverse",
+      "repairs": [
+        {
+          "id": "float_slot_stores",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "3b9e0f8e4f1ce4dfbba85d146f4a0dac4ec9aac2"
+        ],
+        "commits": [],
+        "why_together": "One commit reads the type of the selected field from the stack slot of the argument tuple, and adds the tests."
+      },
+      "depends_on": [
+        "slot-reload-layouts",
+        "float-stack-slot"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "tests": [
+            "test/truetype_loadstore.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on the same upstream merge before the sort_batched_and_const and custom_rule_local_shadow changes of this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "tests": [
+            "test/truetype_loadstore.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on the same upstream merge before the sort_batched_and_const and custom_rule_local_shadow changes of this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "a22ce918f2054206eda6826cf0503f4b7d919cfa",
+          "julia": "1.13.5",
+          "bounds": "default",
+          "tests": [
+            "test/truetype_loadstore.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on the same upstream merge before the sort_batched_and_const and custom_rule_local_shadow changes of this commit."
+        }
+      ]
+    },
+    {
+      "id": "sort-batched-and-const",
+      "role": "fix",
+      "title": "Reverse through sort! supports only one direction and rejects constant arrays",
+      "summary": "sort! on floating-point arrays supports batched Reverse and constant inputs and skips inactive shadows that share the primal",
+      "repairs": [
+        {
+          "id": "sort_batched_and_const",
+          "covers": [
+            "implementation",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "732b322b690a998d35d590594a41a460c1d234e8",
+          "bf4d864690abc5f10c86e550915b40623145631c",
+          "fb57d243ce28c38845e58a56f4d9e230dd742af5"
+        ],
+        "commits": [],
+        "why_together": "The first commit applies one permutation to the primal and every shadow. The second leaves an inactive direction alone when its shadow is the primal array. The third registers the change."
+      },
+      "depends_on": [
+        "resized-sort-shadows"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "9ed4dae48c3272ac099ac46c54ee7cc39aa1ad16",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "tests": [
+            "test/rules/internal_rules/sorting.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on a source tree identical to this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "9ed4dae48c3272ac099ac46c54ee7cc39aa1ad16",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "tests": [
+            "test/rules/internal_rules/sorting.jl",
+            "test/returned_argument_rules.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on a source tree identical to this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "9ed4dae48c3272ac099ac46c54ee7cc39aa1ad16",
+          "julia": "1.13.5",
+          "bounds": "default",
+          "tests": [
+            "test/rules/internal_rules/sorting.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on a source tree identical to this commit."
+        }
+      ]
+    },
+    {
+      "id": "custom-rule-local-shadow",
+      "role": "fix",
+      "title": "Reverse gives a custom rule no shadow for an object that the calling function makes itself",
+      "summary": "Reverse gives the augmented forward pass of a custom rule the shadow of an object or array that the calling function makes for itself, so a rule may keep that shadow in its tape, and a C or C++ rule may compare it with the primal to see whether the argument is constant; a C or C++ rule called through another function also gets the address of an output that this function only writes through",
+      "repairs": [
+        {
+          "id": "custom_rule_local_shadow",
+          "covers": [
+            "native-prerequisite",
+            "regression"
+          ]
+        }
+      ],
+      "draft": null,
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "4dbcb5dbac64cd9fc5f61a02fc5a223e28d91a63",
+          "ab5e0ab6c3d5d4c7cc737b20fa56f395a942b9a5"
+        ],
+        "commits": [],
+        "why_together": "The first commit adds the tests and selects the native change. The second moves both to the published build, which also has the mixed precision change."
+      },
+      "depends_on": [
+        "nsiccha/Enzyme#native-custom-rule-argument-addresses"
+      ],
+      "requires": [
+        {
+          "name": "libEnzyme 9ed4dae4",
+          "repo": "nsiccha/Enzyme",
+          "sha": "9ed4dae48c3272ac099ac46c54ee7cc39aa1ad16",
+          "build": "9ed4dae48c3272ac099ac46c54ee7cc39aa1ad16",
+          "why": "The native build passes the addresses of the arguments to a custom rule in both passes. The Julia commits select it and add tests."
+        }
+      ],
+      "validation": [
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "9ed4dae48c3272ac099ac46c54ee7cc39aa1ad16",
+          "julia": "1.10.12",
+          "bounds": "default",
+          "tests": [
+            "test/custom_rule_local_shadow.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on a source tree identical to this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "9ed4dae48c3272ac099ac46c54ee7cc39aa1ad16",
+          "julia": "1.12.7",
+          "bounds": "default",
+          "tests": [
+            "test/custom_rule_local_shadow.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on a source tree identical to this commit."
+        },
+        {
+          "base": "cf80448bfac199566585ba9545e14a4868d8ee11",
+          "native_build": "9ed4dae48c3272ac099ac46c54ee7cc39aa1ad16",
+          "julia": "1.13.5",
+          "bounds": "default",
+          "tests": [
+            "test/custom_rule_local_shadow.jl"
+          ],
+          "result": "passed",
+          "detail": "Whole test files, run on a source tree identical to this commit."
         }
       ]
     }
