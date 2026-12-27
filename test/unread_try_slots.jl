@@ -23,6 +23,21 @@ end
 
 @noinline ts_check(j, k) = j > k ? throw(ArgumentError("j")) : j
 
+# The original failure needs no throw. The loop carries a reference and a
+# Float64 together across the catch, even though it only uses the reference.
+function ts_inner_array(p, d)
+    s = 0.0
+    for j in 1:3
+        s += d.inner.v[1] * p * j
+        try
+            ts_check(j, 9)
+        catch
+            s -= 1.0
+        end
+    end
+    return s
+end
+
 function ts_array(p, d, k)
     s = 0.0
     for j in 1:3
@@ -123,6 +138,15 @@ const TS_P = 0.7
 const TS_D = TsWeighted([1.5, -0.4, 2.5], 0.3)
 const TS_PAIR = TsPair([1.5, 0.2], 1.1, [0.5, -2.0], 0.3)
 const TS_NESTED = TsNested(3, TsWeighted([1.5], 0.3), [0.5, -2.0, 0.25])
+
+@testset "only the inner array contributes to the derivative" begin
+    d = TS_NESTED
+    dd = ts_zero(d)
+    @test autodiff(Reverse, ts_inner_array, Active, Active(TS_P), Const(d))[1][1] == 9.0
+    @test autodiff(Reverse, ts_inner_array, Active, Active(TS_P), Duplicated(d, dd))[1][1] == 9.0
+    @test dd.inner.v ≈ [6 * TS_P]
+    @test iszero(dd.w)
+end
 
 # The value and the derivative in the first argument, and those in the struct where it is `MixedDuplicated`.
 function ts_reverse(f, d, k)
