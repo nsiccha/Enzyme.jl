@@ -968,6 +968,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   now leaves out objects without bytes, such as `nothing`. Check for `empty_object_storage`
   with `Enzyme.has_dogfood_repair`.
 
+- On Julia 1.13, Reverse can now differentiate a gather of rows from a
+  reshaped view when a helper takes the indices as a tuple. It could raise
+  `IllegalTypeAnalysisException` by treating a dimension of the view as a
+  pointer to the row indices. Check for `partial_argument_copies` with
+  `Enzyme.has_dogfood_repair`.
+
 - On Julia 1.10, a Reverse gradient no longer allocates on each call of a `@noinline` method
   that collects its operands with `args::Vararg` and passes a `view` among them to another
   function, even on a branch that is not taken, such as
