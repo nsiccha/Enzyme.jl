@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse now preserve Julia's `Base.mightalias` check for overlapping
+  views. Passing a pair of views to a function taking `args...` could silently
+  change both the return value and the derivative on Julia 1.10.
+  Check with `Enzyme.has_dogfood_repair(:view_aliasing)`.
 - Record that the repair `kept_stack_slot_markers` also prevents a crash of registered
   Enzyme 0.13.234 (Enzyme_jll 0.0.321). There, a Reverse derivative of a Reverse
   derivative with runtime activity could end Julia with a segmentation fault while it
