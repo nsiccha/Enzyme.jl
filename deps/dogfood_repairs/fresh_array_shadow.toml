@@ -1,0 +1,2 @@
+summary = "Static Reverse gives a fresh constant array with an isbits element type a zero shadow when it meets an active array, including at the start of a loop"
+tests = ["test/constant_array_branch.jl"]
