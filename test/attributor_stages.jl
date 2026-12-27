@@ -19,10 +19,12 @@ function attributor_stage()
     return :before_ad
 end
 
-# Derivatives compile in the world Enzyme was loaded in, where the methods below do not
-# exist. This makes them compile in the calling world, for the rest of the process, so
+# With FrozenWorld, derivatives compile in the world Enzyme was loaded in, where the
+# methods below do not exist. Switch to the calling world for the rest of the process.
 # `runtests.jl` gives this file a process of its own.
-Enzyme.Compiler.GPUCompiler.unfreeze_compiler!()
+if isdefined(Enzyme.Compiler.GPUCompiler, :FrozenWorld)
+    Enzyme.Compiler.GPUCompiler.unfreeze_compiler!()
+end
 
 # On AArch64 Linux a backtrace from LLVM's callback ends in LLVM, before the Julia
 # frames that identify the stage. Read it when `removeDeadArgs!` makes the pass.
