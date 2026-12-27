@@ -175,11 +175,6 @@ function split_world_gradient(f, x)
     return value, dx
 end
 
-# Julia 1.10 tells Enzyme's inference cache about a redefinition only when the cache holds the
-# redefined function itself, not when only a generator looked it up. That is so without
-# bounded code too.
-const FOLLOWS_GENERATOR_EDGES = Enzyme.Compiler.Interpreter.HAS_INTEGRATED_CACHE
-
 @testset "A callee redefined beside generated code bounded at the present world" begin
     rt = Enzyme.Compiler.primal_return_type
     x = [3.0]
@@ -205,15 +200,20 @@ const FOLLOWS_GENERATOR_EDGES = Enzyme.Compiler.Interpreter.HAS_INTEGRATED_CACHE
         @test Base.invokelatest(rt, mode, typeof(beside_bounded_returned), Tuple{Vector{Float64}}) === Float32
     end
 
-    # An unrelated definition compiles nothing again.
+    # Even on the same method table, an unrelated definition compiles nothing again.
     n = length(Enzyme.Compiler.cache)
     @eval unrelated_to_bounded(x) = x
+    @eval bounded_dependency(x::String) = x
     @test Base.invokelatest(world_gradient, beside_bounded_reverse, x) == (27.0, [27.0])
     @test Base.invokelatest(world_tangent, beside_bounded_forward, x) == 27.0
     @test length(Enzyme.Compiler.cache) == n
 
-    # What the bounded code itself depends on is followed too.
+    # Only the generator looked this method up. In Julia 1.10, adding a more specific
+    # method and removing it notify the inference cache through different callbacks.
     @eval bounded_dependency(x::Float64) = x
-    @test Base.invokelatest(world_gradient, beside_bounded_reverse, x) == (0.0, [0.0]) broken = !FOLLOWS_GENERATOR_EDGES
-    @test Base.invokelatest(world_tangent, beside_bounded_forward, x) == 0.0 broken = !FOLLOWS_GENERATOR_EDGES
+    @test Base.invokelatest(world_gradient, beside_bounded_reverse, x) == (0.0, [0.0])
+    @test Base.invokelatest(world_tangent, beside_bounded_forward, x) == 0.0
+    Base.delete_method(Base.invokelatest(which, bounded_dependency, Tuple{Float64}))
+    @test Base.invokelatest(world_gradient, beside_bounded_reverse, x) == (27.0, [27.0])
+    @test Base.invokelatest(world_tangent, beside_bounded_forward, x) == 27.0
 end

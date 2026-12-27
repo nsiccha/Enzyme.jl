@@ -7,6 +7,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse and Forward could silently return the old derivative
+  after a method looked up only by a generator changed. Check for `generator_edges`
+  with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse and Forward could miss a match when comparing an argument
   with an object from an array using `===`. This gave wrong values and derivatives.
   In Reverse through a CUDA kernel launch it could raise “Deactivating wrong context”
