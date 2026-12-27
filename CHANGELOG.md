@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse and Forward could miss a match when comparing an argument
+  with an object from an array using `===`. This gave wrong values and derivatives.
+  In Reverse through a CUDA kernel launch it could raise “Deactivating wrong context”
+  while computing the tape type. Check for `object_identity_search` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse and Forward can again differentiate host code that copies arrays to and from
   the GPU, such as `sum(abs2, Array(cu(x)))`. Sharing bookkeeping such as a CUDA stream
   could raise `EnzymeRuntimeActivityError` even when the arrays held separate data.
