@@ -419,8 +419,8 @@ end
     return nothing
 end
 
-@inline deepcopy_no_derivative(x, ::Val{1}) = Enzyme.make_zero(x)
-@inline deepcopy_no_derivative(x, ::Val{W}) where {W} = ntuple(Returns(Enzyme.make_zero(x)), Val(W))
+@inline zero_active_derivative(x, ::Val{1}) = Enzyme.make_zero(x)
+@inline zero_active_derivative(x, ::Val{W}) where {W} = ntuple(Returns(Enzyme.make_zero(x)), Val(W))
 
 function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
@@ -435,7 +435,7 @@ function EnzymeRules.reverse(
         # of a bits value to a function that returns its argument, and a caller then
         # reads the argument in place of the copy.
         @assert !EnzymeRules.needs_shadow(config)
-        return (deepcopy_no_derivative(x.val, Val(EnzymeRules.width(config))),)
+        return (zero_active_derivative(x.val, Val(EnzymeRules.width(config))),)
     end
     # A `Const` argument has no shadow. The copy got a zero shadow of its own, and the
     # derivative accumulated there is not that of anything differentiated.
@@ -907,11 +907,16 @@ end
 
 function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
-        func::Const{typeof(EnzymeCore.make_zero)},
-        ::Type{RT},
+        ::Const{typeof(EnzymeCore.make_zero)},
+        dret,
         tape,
-        prev::Annotation{T},
-    ) where {RT, T}
+        prev::Annotation,
+    )
+    # The result can carry an Active seed (one per lane in a batch). None
+    # of it flows back to the input, even for a number beside an array.
+    if prev isa Active
+        return (zero_active_derivative(prev.val, Val(EnzymeRules.width(config))),)
+    end
     return (nothing,)
 end
 

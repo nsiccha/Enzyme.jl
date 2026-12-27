@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through `make_zero` now contributes zero to the gradient of an
+  active input in every batch lane. On Julia 1.10, differentiating
+  `x^2 + make_zero(x)` could raise a `MethodError` when the call survived
+  constant folding. Check with `Enzyme.has_dogfood_repair(:make_zero_reverse)`.
+
 - Forward and Reverse now preserve Julia's `Base.mightalias` check for overlapping
   views. Passing a pair of views to a function taking `args...` could silently
   change both the return value and the derivative on Julia 1.10.
