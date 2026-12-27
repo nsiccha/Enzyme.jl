@@ -1,0 +1,2 @@
+summary = "Reverse can gather rows of a reshaped view on Julia 1.13 without confusing the first dimension with the pointer to the row indices"
+tests = ["test/argument_copies.jl"]

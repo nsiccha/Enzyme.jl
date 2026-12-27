@@ -17,9 +17,9 @@
 # (`GPUCompiler.BITS_REF`) is immutable, so nothing writes there while the function runs. The
 # attribute `readonly` alone would only say that nothing is written through this argument.
 #
-# The slot then has, at each byte, that of the argument or an undefined one, no matter in which
-# order the function writes and reads. So the order is not checked, only that nothing else is
-# written there.
+# The order of writes and reads does not matter. Each byte read must come from the same
+# place in the argument whenever it is written. A byte that is never written needs care
+# even though its value is undefined (see `writes_cover`).
 
 # A diagnostic switch for comparing both in one process: it applies to derivatives compiled after
 # it is set.
@@ -179,9 +179,25 @@ function argument_alignment(uses::SlotUses, copy::ArgumentCopy, offset::Int)::In
     return known
 end
 
+# Julia can pass the references in a tuple separately. In (rows, size(x, 2)) only the
+# second word is then copied into the slot. The preceding word in x can be another size.
+# Passing both words from x makes type analysis see that size as the pointer to rows.
+# Check that the writes cover the read. `redundant_copy` puts them in address order and
+# `only_copy` has checked that every overlapping write comes from the same argument.
+function writes_cover(writes::Vector{SlotWrite}, read::SlotRead)::Bool
+    next = read.offset
+    for write in writes
+        write.offset > next && break
+        next = max(next, write.offset + write.len)
+        next >= read.offset + read.len && return true
+    end
+    return false
+end
+
 # Whether `read` may read from the argument instead.
 function movable_read(read::SlotRead, uses::SlotUses, copy::ArgumentCopy)::Bool
     in_copy(copy, read.offset, read.len) || return false
+    writes_cover(uses.writes, read) || return false
     inst = read.inst
     if inst isa LLVM.LoadInst
         return !LLVM.isatomic(inst) || argument_alignment(uses, copy, read.offset) >= read.len
@@ -213,9 +229,12 @@ function holds_copy(uses::SlotUses)::Bool
     return false
 end
 
+slot_write_offset(write::SlotWrite) = write.offset
+
 # The copy of an argument in the slot that the function can do without: nothing else is written
 # there, and each read there is one of the argument alone.
 function redundant_copy(uses::SlotUses, dead::Set{LLVM.BasicBlock})::Union{Nothing, ArgumentCopy}
+    sort!(uses.writes; by = slot_write_offset)
     seen = Set{ArgumentCopy}()
     for write in uses.writes
         copy = write.copy
