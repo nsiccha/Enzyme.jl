@@ -13,6 +13,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   compiled, even when the program never called it. Seen on Julia 1.10.12, 1.12.7 and
   1.13.5, for functions that pass tuples to a function Julia does not inline. On Julia
   1.10.12, Enzyme 0.13.233 gives the right result. New test: `test/kept_stack_slots.jl`.
+- On Julia 1.10, Reverse could crash Julia after differentiating a function that makes a
+  vector and then shortens it with `pop!` or `resize!`. The derivative wrote past the end of
+  the vector, and a later garbage collection stopped with a segmentation fault or "GC error
+  (probable corruption)". If the vector had grown first, as with `push!` before `pop!`, the
+  gradient could be wrong without an error. Check with
+  `Enzyme.has_dogfood_repair(:shortened_vectors)`.
 - Reverse through a helper that repeatedly calls `push!` and then reads the
   vector now uses the current storage on each iteration. With one Julia thread
   and no interactive thread, the second push could raise `Vector has invalid
