@@ -225,6 +225,15 @@ function protect_growth_frame!(mod, adjointf, mode, needed)
     FT = adjointf.function_type
     wrapper = LLVM.Function(mod, name, FT)
     LLVM.clone_into!(wrapper, template; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
+    # The clone has the adjoint's arguments. Leaving the zero-argument
+    # template's Julia identity here makes set_module_types! classify
+    # those arguments against the wrong method signature.
+    for key in (
+            "enzymejl_mi", "enzymejl_rt", "enzymejl_sigt",
+            "enzyme_parmremove", "enzyme_retremove", LOWERED_CONVENTION_ATTR_KIND,
+        )
+        delete!(wrapper.function_attributes, key)
+    end
     wrapper.linkage = adjointf.linkage
     wrapper.callconv = adjointf.callconv
     adjointf.linkage = LLVM.Linkage.Internal

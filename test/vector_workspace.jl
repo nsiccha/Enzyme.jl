@@ -255,6 +255,30 @@ end
 grow_once!(w, x) = use_buffer!(w, x, Val(:resize))
 current_frame() = get(task_local_storage(), Enzyme.Compiler.GROWTH_FRAME_KEY, nothing)
 
+workspace_sum_squares(x) = sum(abs2, x)
+
+@testset "Growth wrappers keep the adjoint's signature" begin
+    C = Enzyme.Compiler
+    T = Duplicated{Vector{Float64}}
+    # A growing buffer needs the guard. A split adjoint that calls out
+    # without growing anything only consumes its caller's marker.
+    for (f, args) in ((grow_once!, Tuple{T, T}), (workspace_sum_squares, Tuple{T}))
+        C.JuliaContext() do ctx
+            entry, mod = C.reflect(f, Active, args; mode = Enzyme.API.DEM_ReverseModePrimal, second_stage = false)
+            @test length(entry.parameters) > Int(C.has_swiftself(entry))
+            mismatches = String[]
+            for fn in mod.functions
+                isempty(fn.parameters) && continue
+                mi = C.function_method_instance(fn)
+                mi === nothing && continue
+                mi.specTypes in (Tuple{typeof(C.guarded_growth!)}, Tuple{typeof(C.unguarded_growth!)}) || continue
+                length(fn.parameters) == Int(C.has_swiftself(fn)) || push!(mismatches, fn.name)
+            end
+            @test isempty(mismatches)
+        end
+    end
+end
+
 @testset "Split calls need no pending list between passes" begin
     T = Duplicated{Vector{Float64}}
     f = Const(grow_once!)
