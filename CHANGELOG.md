@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.12 and 1.13, Reverse now works through `copy` of an array that the function has
+  just computed, such as `sum(copy(2 .* q))`. It raised `EnzymeNoTypeError` ("Cannot deduce type of
+  copy"), whatever the length. Check for `copied_fresh_arrays` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse now gives the augmented primal of a custom rule the shadow of an object or array that
   the calling function makes for itself, such as `s = Slot(x)` before `rule!(out, s)` in a function
   that is not inlined. It passed an undefined address, so a rule that kept `s.dval` in its tape and

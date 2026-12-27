@@ -1118,7 +1118,9 @@ function abs_typeof(
             typ = merged_global_slots_type(ce, enzyme_ctx)
             typ === nothing || return (true, typ, GPUCompiler.BITS_REF)
         end
-        larg, offset = get_base_and_offset(arg.operands[1])
+        # The address can be a constant expression, as for a field of an object that a global
+        # names. Its offset needs the data layout, which `inst` gives.
+        larg, offset = get_base_and_offset(arg.operands[1]; inst = arg)
         legal, typ, byref = abs_typeof(larg, enzyme_ctx, false, seenphis)
         if !legal && isa(larg, LLVM.GetElementPtrInst)
             # e.g. `gep {ptr, i64}, %arrayptr, i64 %i, i32 1`: a field of an
