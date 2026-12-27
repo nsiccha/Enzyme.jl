@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.12 and 1.13, Reverse now works through `copy` of an array that the function has
+  just computed, such as `sum(copy(2 .* q))`. It raised `EnzymeNoTypeError` ("Cannot deduce type of
+  copy"), whatever the length. Check for `copied_fresh_arrays` with
+  `Enzyme.has_dogfood_repair`.
 - On Julia 1.12 and later, a custom rule can again take an immutable that holds a number beside its
   arrays or other references when a tuple or a broadcast keeps it next to an active array. A
   function with a rule and such fields, as in `dot(w, rule.(x))`, is one. A constant object reaches

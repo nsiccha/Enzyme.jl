@@ -1,0 +1,2 @@
+summary = "Reverse through copy of an array that the function has just computed, such as sum(copy(2 .* q)), works on Julia 1.12 and 1.13 instead of raising EnzymeNoTypeError (Cannot deduce type of copy)"
+tests = ["test/copied_fresh_arrays.jl"]
