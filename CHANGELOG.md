@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse now gives the right gradient in three more cases where a function reads a `Const` array
+  and later overwrites it with numbers that depend on the active input: through an array returned
+  by a function that is only known when the program runs (such as `h.f(a)` with `f::Any`), through
+  an element of a list such as `Any[a]`, and through `unsafe_wrap(Array, pointer(a), n)`. It was
+  wrong without an error. Where the result of such a call is written to, Enzyme now keeps a copy
+  of what it reads from the array, also if the call returns another array. Check for
+  `const_overwritten_through_unknown` with `Enzyme.has_dogfood_repair`.
 - Reverse and Forward now raise `EnzymeRuntimeActivityError` in more programs that store
   differentiated values in a `Const` array and read them back. They returned a wrong derivative
   without a message when the store went through an array, tuple or object that the function makes,

@@ -23,7 +23,9 @@
 #
 # Enzyme's own rule for `reshape` on Julia 1.11+ breaks the premise as well: it gives the array it
 # makes of a constant one a shadow of its own, so what is written through that array counts as
-# differentiable and lands in the memory of the constant one (`record_reshaped_constant!`).
+# differentiable and lands in the memory of the constant one (`record_reshaped_constant!`). So do what a
+# function only known at run time returns (`record_unknown_result!`), the array that `unsafe_wrap` puts
+# around constant data and an array fetched from a constant list (`record_active_from_constant!`).
 function record_mixed_activity!(
         B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), @nospecialize(data2::LLVM.Value),
         enzyme_ctx::Union{EnzymeContext, Nothing},
@@ -47,24 +49,64 @@ end
 # differentiates, makes an active array of a constant one that existed when the function was called, and
 # something writes through it.
 function record_reshaped_constant!(call::LLVM.CallInst, gutils::GradientUtils)::Nothing
-    mod = LLVM.parent(LLVM.parent(LLVM.parent(call)))
-    needs_mixed_activity_mark(mod) || return nothing
-    is_constant_value(gutils, call) && return nothing
+    needs_constant_result_mark(call, gutils) || return nothing
     enzyme_ctx = enzyme_context()
     for source in call.arguments
         ty = source.value_type
         # The other argument, the size, is no Julia object.
         (isa(ty, LLVM.PointerType) && ty.addrspace == Tracked && is_constant_value(gutils, source)) || continue
         fresh_reference_free_array(source, enzyme_ctx, Set{LLVM.Value}()) && continue
-        walk = MixedSiteWalk(mod, enzyme_ctx)
-        if !only_read(call, Set{LLVM.Value}(), walk)
-            mark_mixed_activity!(mod)
-            break
-        end
-        # A caller in another module, which shares the derivative of this function, may write through it.
-        (walk.returned || walk.filled) && mark_reshaped_constant_left!(mod)
+        return mark_constant_result!(call, enzyme_ctx)
     end
     return nothing
+end
+
+# The same for `call`, a call of a function that is only known at run time: it may return one of its
+# arguments, or an array that shares memory with one, as `h.f(a)` does where the field `f` holds `vec`.
+function record_unknown_result!(call::LLVM.CallInst, gutils::GradientUtils)::Nothing
+    needs_constant_result_mark(call, gutils) || return nothing
+    enzyme_ctx = enzyme_context()
+    for source in call.arguments
+        (may_lead_to_numbers(source, enzyme_ctx) && is_constant_value(gutils, source)) || continue
+        fresh_reference_free_array(source, enzyme_ctx, Set{LLVM.Value}()) && continue
+        return mark_constant_result!(call, enzyme_ctx)
+    end
+    return nothing
+end
+
+# The same for `call`, which makes an active array of the constant `source`: `unsafe_wrap` puts one around
+# constant data (`jl_ptr_to_array`), and the element of a constant list may be a constant array
+# (`ELEMENT_CALLS`). The rules of both give it a shadow of zeros.
+function record_active_from_constant!(
+        call::LLVM.CallInst, @nospecialize(source::LLVM.Value), gutils::GradientUtils,
+    )::Nothing
+    needs_constant_result_mark(call, gutils) || return nothing
+    is_constant_value(gutils, source) && mark_constant_result!(call, enzyme_context())
+    return nothing
+end
+
+needs_constant_result_mark(call::LLVM.CallInst, gutils::GradientUtils)::Bool =
+    needs_mixed_activity_mark(LLVM.parent(LLVM.parent(LLVM.parent(call)))) && !is_constant_value(gutils, call)
+
+# Mark the module if something writes through the active array that `call` made of a constant one.
+function mark_constant_result!(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Nothing
+    mod = LLVM.parent(LLVM.parent(LLVM.parent(call)))
+    walk = MixedSiteWalk(mod, enzyme_ctx)
+    if !only_read(call, Set{LLVM.Value}(), walk)
+        mark_mixed_activity!(mod)
+    elseif walk.returned || walk.filled
+        # A caller in another module, which shares the derivative of this function, may write through it.
+        mark_reshaped_constant_left!(mod)
+    end
+    return nothing
+end
+
+# Whether `v`, an argument of a call, is a Julia object from which one may reach an array of numbers.
+function may_lead_to_numbers(@nospecialize(v::LLVM.Value), enzyme_ctx::EnzymeContext)::Bool
+    ty = v.value_type
+    (isa(ty, LLVM.PointerType) && ty.addrspace == Tracked) || return false
+    legal, T, byref = abs_typeof(v, enzyme_ctx, true)
+    return !legal || leads_to_numbers(T)
 end
 
 # Note that a function in `mod` hands such an array to its callers, which only read it there.
@@ -75,8 +117,8 @@ function mark_reshaped_constant_left!(mod::LLVM.Module)::Nothing
     return nothing
 end
 
-# Whether something writes through an array that `reshape` makes in `fn` or in a function it calls, of
-# whatever array.
+# Whether something writes through an array that a call in `fn`, or in a function it calls, makes or fetches
+# in one of the ways that the functions above mark (`may_return_constant`), of whatever array.
 function writes_reshaped(fn::LLVM.Function, enzyme_ctx::EnzymeContext)::Bool
     mod = LLVM.parent(fn)
     seen = Set{LLVM.Function}((fn,))
@@ -86,7 +128,7 @@ function writes_reshaped(fn::LLVM.Function, enzyme_ctx::EnzymeContext)::Bool
             isa(inst, LLVM.CallInst) || continue
             called = inst.called_operand
             isa(called, LLVM.Function) || continue
-            if calls_reshape(inst)
+            if may_return_constant(inst)
                 only_read(inst, Set{LLVM.Value}(), MixedSiteWalk(mod, enzyme_ctx)) || return true
             elseif !isempty(called.blocks) && !(called in seen)
                 push!(seen, called)
@@ -95,6 +137,13 @@ function writes_reshaped(fn::LLVM.Function, enzyme_ctx::EnzymeContext)::Bool
         end
     end
     return false
+end
+
+function may_return_constant(call::LLVM.CallInst)::Bool
+    calls_reshape(call) && return true
+    dynamic_call_operands(call) === nothing || return true
+    name = public_runtime_name(called_function_name(call))
+    return name in ARRAY_WRAPS || name in ELEMENT_CALLS
 end
 
 # How many uses `only_read` and `slot_loads!` follow for one site before they answer that the
