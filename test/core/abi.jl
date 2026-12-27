@@ -514,6 +514,7 @@ fill_write_rev(xs) = autodiff(Reverse, g -> (fill!(xs, g); sum(xs)), Active, Act
 helper_write_rev(xs) = autodiff(Reverse, g -> (scale_captured_outer!(xs, g); sum(xs)), Active, Active(0.7))
 helper_write_fwd(xs) = autodiff(Forward, g -> (scale_captured_outer!(xs, g); sum(xs)), Duplicated(0.7, 1.0))
 const_loop_write_rev(xs) = autodiff(Reverse, Const(g -> (scale_captured!(xs, g); sum(xs))), Active, Active(0.7))
+const_loop_output_rev(xs) = autodiff(Reverse, Const(g -> (scale_captured!(xs, g); g * g)), Active, Active(0.7))
 loop_read_rev(xs) = autodiff(Reverse, g -> sum_captured(xs, g), Active, Active(0.7))
 
 @testset "Readonly error for a closure that writes its capture without throwing" begin
@@ -526,8 +527,13 @@ loop_read_rev(xs) = autodiff(Reverse, g -> sum_captured(xs, g), Active, Active(0
         @test xs == sin.(1:5)
     end
 
+    # Const permits the write, but summing the updated elements would lose
+    # their derivatives through xs, which has no shadow.
+    @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError const_loop_write_rev(sin.(1:5))
+
+    # The same writes are valid when the result never reads them back.
     xs = sin.(1:5)
-    const_loop_write_rev(xs)
+    @test const_loop_output_rev(xs)[1][1] ≈ 1.4
     @test xs ≈ 0.7 .* sin.(1:5)
 
     xs = sin.(1:5)
