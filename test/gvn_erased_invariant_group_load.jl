@@ -1,7 +1,7 @@
 using Enzyme, Test
 import LLVM
 
-# libEnzyme gives the loads and stores of its caches `!invariant.group`. For such a
+# On LLVM 18 and later libEnzyme tags cache accesses with `!invariant.group`. For such a
 # load, LLVM's MemoryDependenceAnalysis caches the dominating load or store of the same
 # pointer in another block as the value the load equals. When GVN erases a load whose
 # type is not a pointer, LLVM 15 through 23 keep it in that cache
@@ -64,37 +64,42 @@ function gvn_cache_loop(x)
     return s
 end
 
-# Loads tagged `!invariant.group` in printed IR, by whether they load a pointer.
-function tagged_loads(ir::AbstractString)
-    nonpointer = pointer = 0
-    for line in eachline(IOBuffer(ir))
-        m = match(r"= load (?:atomic )?(?:volatile )?([^,]+),.*!invariant\.group", line)
-        m === nothing && continue
-        ty = strip(m.captures[1])
-        if endswith(ty, "*") || startswith(ty, "ptr")
-            pointer += 1
-        else
-            nonpointer += 1
-        end
-    end
-    return (; nonpointer, pointer)
-end
-
-# The derivative's module before (`second_stage = false`) or after `post_optimize!`,
-# metadata kept (`raw = true`).
-derivative_ir(second_stage) = sprint() do io
-    Enzyme.Compiler.enzyme_code_llvm(
-        io, gvn_cache_loop, Active, Tuple{Duplicated{Vector{Float64}}};
-        dump_module = true, second_stage, raw = true, debuginfo = :none
+function tagged_nonpointer_loads(mod)
+    return count(
+        inst isa LLVM.LoadInst && !(inst.value_type isa LLVM.PointerType) && has_group(inst)
+            for f in mod.functions for bb in f.blocks for inst in bb.instructions
     )
 end
 
+# Before LLVM 18 libEnzyme omits the tags to protect reused local variables.
+# Restore them only in this test's IR. In this derivative the indexed double
+# loads in address space zero read the cache. Array data are in address space
+# 13 and the scalar adjoints are loaded directly from stack slots.
+function tag_cache_loads!(f)
+    for bb in f.blocks, inst in bb.instructions
+        inst isa LLVM.LoadInst && inst.value_type == LLVM.DoubleType() || continue
+        ptr = inst.operands[1]
+        ptr isa LLVM.GetElementPtrInst && ptr.value_type.addrspace == 0 || continue
+        inst.metadata[LLVM.MD_invariant_group] = LLVM.MDNode(LLVM.Metadata[])
+    end
+    return
+end
+
 @testset "A Reverse derivative's cache loads leave the post-AD pipeline untagged" begin
-    # Julia 1.13.1: 10 tagged non-pointer loads before `post_optimize!`; after it none
-    # with the strip, and 2 with the strip made a no-op.
-    @test tagged_loads(derivative_ir(false)).nonpointer > 0
-    after = tagged_loads(derivative_ir(true)).nonpointer
-    STRIPS ? (@test after == 0) : (@test after > 0)
+    Enzyme.Compiler.JuliaContext() do ctx
+        f, mod = Enzyme.Compiler.reflect(
+            gvn_cache_loop, Active, Tuple{Duplicated{Vector{Float64}}}; second_stage = false
+        )
+        if Base.libllvm_version < v"18" && Enzyme.has_dogfood_repair(:reused_local_variables)
+            @test tagged_nonpointer_loads(mod) == 0
+            tag_cache_loads!(f)
+        end
+        @test tagged_nonpointer_loads(mod) > 0
+        Enzyme.Compiler.inline_known_math!(mod)
+        Enzyme.Compiler.post_optimize!(mod, Enzyme.Compiler.JIT.get_tm())
+        after = tagged_nonpointer_loads(mod)
+        STRIPS ? (@test after == 0) : (@test after > 0)
+    end
     x = [0.5, -1.0, 2.0, 0.25, 3.0]
     dx = zero(x)
     autodiff(Reverse, gvn_cache_loop, Active, Duplicated(x, dx))
@@ -115,7 +120,7 @@ end
     # and in 1 of 1 on 1.12.7; `add_gvn!` passed every time.
     LLVM.Context() do ctx
         mod = parse(LLVM.Module, read(joinpath(@__DIR__, "gvn_erased_invariant_group_load.ll"), String))
-        @test tagged_loads(string(mod)).nonpointer > 0
+        @test tagged_nonpointer_loads(mod) > 0
         LLVM.@dispose pb = LLVM.PassBuilder(; verify_each = true) begin
             LLVM.register!(pb, Enzyme.Compiler.StripNonPointerLoadInvariantGroups())
             LLVM.add!(pb, LLVM.AAManager()) do aam
@@ -132,7 +137,7 @@ end
         end
         LLVM.verify(mod)
         if STRIPS
-            @test tagged_loads(string(mod)).nonpointer == 0
+            @test tagged_nonpointer_loads(mod) == 0
         end
     end
 end

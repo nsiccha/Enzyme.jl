@@ -21,6 +21,7 @@ macro compiler_workload()
                 # This workload is for Enzyme's compiler, and has no use for these derivatives
                 # afterwards.
                 $Enzyme.Compiler.RetainDerivatives[] = false
+                $Enzyme.Compiler.MarkImages[] = false
                 $PrecompileTools.@compile_workload begin
                     $Enzyme.autodiff($Enzyme.Reverse, precompile_module.f, $Enzyme.Active(2.0))
                     $Enzyme.autodiff($Enzyme.Reverse, precompile_module.g, $Enzyme.Active(2.0))
@@ -30,6 +31,7 @@ macro compiler_workload()
                     $Enzyme.precompile_handlers()
                 end
                 $Enzyme.Compiler.RetainDerivatives[] = true
+                $Enzyme.Compiler.MarkImages[] = true
 
                 # Everything the workload cached belongs to this process: thunks are held as JIT
                 # addresses, the rule and activity memos are keyed on worlds that mean nothing
