@@ -190,7 +190,7 @@ end
         @test LLVM.verify(mod) === nothing
         addr = first(LLVM.entry(mod.functions["read_later"]).instructions)
         accesses = Enzyme.Compiler.ArrayAccess[]
-        # `array_accesses` then counts a read at any later time.
+        # `array_accesses` then counts an access at any later time (also for stores, see `chosen_address_used`).
         @test !Enzyme.Compiler.address_uses!(accesses, addr, name, Set{LLVM.BasicBlock}(), Set{LLVM.Value}())
     end
 end

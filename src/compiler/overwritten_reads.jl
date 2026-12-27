@@ -1922,7 +1922,9 @@ function array_accesses(
                 when == NOT_ACCESSED || push!(found, ArrayAccess(inst, when == ANY_LATER_TIME))
             elseif isa(inst, LLVM.PtrToIntInst) && reaches_numbers(name, inst.operands[1])
                 # An address may also be the key of a table.
-                address_uses!(found, inst, name, dead, Set{LLVM.Value}()) || (writes && !walk.escapes) ||
+                seen = Set{LLVM.Value}()
+                address_uses!(found, inst, name, dead, seen) ||
+                    (writes && !walk.escapes && !chosen_address_used(seen, name, dead)) ||
                     push!(found, ArrayAccess(inst, true))
             end
         end
@@ -1978,6 +1980,17 @@ function address_uses!(
         end
     end
     return known
+end
+
+# Whether a minimum or maximum among `seen`, the numbers computed from an address (`address_uses!`), may be
+# used as an address. The stores through a pointer made of one are not found otherwise: the walk that follows
+# computed addresses to pointers (`pointers_from_address`) does not go through a call.
+function chosen_address_used(seen::Set{LLVM.Value}, name::NamedArray, dead::Set{LLVM.BasicBlock})::Bool
+    for val in seen
+        isa(val, LLVM.CallInst) || continue
+        address_uses!(ArrayAccess[], val, name, dead, Set{LLVM.Value}()) || return true
+    end
+    return false
 end
 
 # Whether `user` computes an integer from others, or takes one of them, and does nothing else.
