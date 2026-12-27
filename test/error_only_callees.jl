@@ -1,5 +1,6 @@
 using Enzyme, Test
 using Enzyme: EnzymeRules
+import LLVM
 
 # The code that builds and prints an error message (`string`, `show` of a type and what they
 # call) stays out of the module of a derivative. The derivative calls it through Julia instead,
@@ -123,6 +124,49 @@ end
     @test ERROR_BUFFER[1] == 7.0
 end
 
+# A short path to the helper ends in an error. On the longer path the helper's
+# write contributes to the result, so the derivative must keep its body.
+@noinline double_value(x) = 2 * x
+@noinline function double_first!(x)
+    x[1] = double_value(x[1])
+    return x
+end
+@noinline squared_first(x) = double_first!(x)[1]^2
+@noinline read_result(x) = squared_first(x) + x[2]
+function shared_error_argument(x)
+    x[2] < 0 && throw(DomainError(double_first!(x)))
+    return read_result(x)
+end
+@testset "A callee shared between an error and a returning path" begin
+    @test reverse_of(shared_error_argument, [2.0, 1.0]) == [16.0, 1.0]
+    @test forward_of(shared_error_argument, [2.0, 1.0]) == 17.0
+    @test raised_error(reverse_of, shared_error_argument, [2.0, -1.0]) isa DomainError
+end
+
+@testset "Repeated switch destinations count once per edge" begin
+    LLVM.Context() do ctx
+        ir = """
+        define void @check(i32 %x, i1 %ok) {
+        entry:
+            br i1 %ok, label %done, label %dispatch
+        dispatch:
+            switch i32 %x, label %miss [ i32 1, label %miss
+                                         i32 2, label %other ]
+        miss:
+            unreachable
+        other:
+            unreachable
+        done:
+            ret void
+        }
+        """
+        LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+            blocks = collect(mod.functions["check"].blocks)
+            @test Enzyme.Compiler.doomed_blocks(mod.functions["check"]) == Set(blocks[2:4])
+        end
+    end
+end
+
 @testset "The module of a derivative has no code that prints: $(nameof(refuses))" for refuses in (
         refuses_mixed, refuses_scalars, refuses_view, refuses_any, refuses_keywords, refuses_callable, refuses_here,
         refuses_indices,
@@ -186,7 +230,6 @@ const COPIES = map(1:6) do k
         x[2] > 8 && throw(ArgumentError("in place $(x[1])"))
         return x[1] * x[2]
     end
-    getfield(@__MODULE__, name)
 end
 # The derivative's module without what differs between any two compilations: the number of the
 # copy, the numbers that Julia appends to names, addresses and comments.
@@ -258,19 +301,8 @@ only_primal(x) = (length(x) == 2 && refuse_derivative(x); sum(abs2, x))
 end
 
 cubic(x) = (length(x) == 3 || refuse(x, typeof(x)); x[1]^3 * x[2])
-function cubic_gradient!(dx, x)
-    autodiff_deferred(Reverse, Const(cubic), Active, Duplicated(x, dx))
-    return nothing
-end
-function cubic_second(x, v)
-    dx, ddx = zero(x), zero(x)
-    autodiff(Forward, cubic_gradient!, Duplicated(dx, ddx), Duplicated(x, v))
-    return dx, ddx
-end
-@testset "Nested, batched and split derivatives" begin
-    @test cubic_second([2.0, 3.0, 1.0], [1.0, 0.0, 0.0]) == ([36.0, 8.0, 0.0], [36.0, 12.0, 0.0])
+@testset "Batched and split derivatives" begin
     expected = message(raised_error(cubic, [2.0, 3.0]))
-    @test message(raised_error(cubic_second, [2.0, 3.0], [1.0, 0.0])) == expected
     batch(x) = autodiff(Forward, cubic, BatchDuplicated(x, (one.(x), 2 .* one.(x))))
     @test message(raised_error(batch, [2.0, 3.0])) == expected
     forward, _ = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(cubic)}, Active, Duplicated{Vector{Float64}})

@@ -50,26 +50,41 @@ function invoke_error_only_callees!(mod::LLVM.Module, @nospecialize(job::Compile
     for fn in names
         isempty(fn.blocks) && continue
         internal = fn.linkage in (LLVM.Linkage.Internal, LLVM.Linkage.Private)
-        (fn.ref == entry || !(internal || haskey(search.methods, fn.ref))) && keep_body!(search, fn.ref)
+        (fn.ref == entry || !(internal || haskey(search.methods, fn.ref))) && push!(search.bodies, fn.ref)
     end
 
-    # A body that stays can call a callee where no error follows, or inside a `try`, which lets
-    # that callee's body stay too.
+    # Process each retained body once. A later caller may need a body that an earlier caller
+    # only used before an error. In that case put the callee on the worklist too.
     replaced = Set{FunctionRef}()
-    settled = false
-    while !settled
-        settled = true
-        empty!(replaced)
-        for ref in collect(search.bodies), callee in get(search.used, ref, FunctionRef[])
-            (callee in search.bodies || callee in replaced) && continue
-            isempty(LLVM.Function(callee).blocks) && continue
-            if runs_only_before_error(search, callee)
-                push!(replaced, callee)
-            else
-                keep_body!(search, callee)
-                settled = false
-            end
+    handlers = FunctionRef[]
+    todo = collect(search.bodies)
+    while !isempty(todo)
+        ref = pop!(todo)
+        callees = get(search.used, ref, nothing)
+        callees === nothing && continue
+        if any(is_handler_ref, callees)
+            push!(handlers, ref)
+            continue
         end
+        required = get(search.required, ref, nothing)
+        for callee in callees
+            callee in search.bodies && continue
+            isempty(LLVM.Function(callee).blocks) && continue
+            if callee in replaced
+                (required !== nothing && callee in required) || continue
+                delete!(replaced, callee)
+            elseif runs_only_before_error(search, callee)
+                push!(replaced, callee)
+                continue
+            end
+            push!(search.bodies, callee)
+            push!(todo, callee)
+        end
+    end
+    # Every callee below a handler stays, even one shared with an uncaught error path.
+    if !isempty(handlers)
+        union!(search.bodies, reached_functions(handlers, search.used))
+        setdiff!(replaced, search.bodies)
     end
     isempty(replaced) && return nothing
 
@@ -95,7 +110,7 @@ end
 
 # What `invoke_error_only_callees!` knows of a module: the method of each compiled function, the
 # functions each function uses, the functions whose bodies stay and the blocks of them that end in
-# an error, the functions that may run inside a `try`, and which methods `jl_invoke` can call.
+# an error, and the callees each new caller would need on a path that may return.
 struct ErrorOnlySearch
     interp::Any
     world::UInt
@@ -103,38 +118,22 @@ struct ErrorOnlySearch
     used::Dict{FunctionRef, Vector{FunctionRef}}
     bodies::Set{FunctionRef}
     doomed::Dict{FunctionRef, Set{LLVM.BasicBlock}}
-    caught::Set{FunctionRef}
-    invocable::Dict{FunctionRef, Bool}
+    required::Dict{FunctionRef, Set{FunctionRef}}
 end
 ErrorOnlySearch(@nospecialize(interp), world::UInt) = ErrorOnlySearch(
     interp, world, Dict{FunctionRef, Core.MethodInstance}(), Dict{FunctionRef, Vector{FunctionRef}}(), Set{FunctionRef}(),
-    Dict{FunctionRef, Set{LLVM.BasicBlock}}(), Set{FunctionRef}(), Dict{FunctionRef, Bool}(),
+    Dict{FunctionRef, Set{LLVM.BasicBlock}}(), Dict{FunctionRef, Set{FunctionRef}}(),
 )
 
-function keep_body!(search::ErrorOnlySearch, ref::FunctionRef)::Nothing
-    push!(search.bodies, ref)
-    for callee in get(search.used, ref, FunctionRef[])
-        if is_exception_handler(LLVM.Function(callee))
-            union!(search.caught, reached_functions(FunctionRef[ref], search.used))
-            break
-        end
-    end
-    return nothing
-end
-
+is_handler_ref(ref::FunctionRef) = is_exception_handler(LLVM.Function(ref))
 method_return_type(search::ErrorOnlySearch, ref::FunctionRef)::Type = return_type(search.interp, search.methods[ref])
 
 function runs_only_before_error(search::ErrorOnlySearch, ref::FunctionRef)::Bool
-    (haskey(search.methods, ref) && !(ref in search.caught)) || return false
+    haskey(search.methods, ref) || return false
     fn = LLVM.Function(ref)
     mi = search.methods[ref]
     method_return_type(search, ref) === Union{} || used_only_before_error(search, fn) || return false
-    invocable = get(search.invocable, ref, nothing)
-    if invocable === nothing
-        invocable = is_invocable(search, fn, mi)
-        search.invocable[ref] = invocable
-    end
-    return invocable
+    return is_invocable(search, fn, mi)
 end
 
 # Whether each use of `fn` in a body that stays is in a block that is certain to end in an error.
@@ -144,13 +143,14 @@ function used_only_before_error(search::ErrorOnlySearch, fn::LLVM.Function)::Boo
         user isa LLVM.Instruction || return false
         block = LLVM.parent(user)
         caller = LLVM.parent(block)
-        caller.ref in search.bodies || continue
         doomed = get(search.doomed, caller.ref, nothing)
         if doomed === nothing
             doomed = doomed_blocks(caller)
             search.doomed[caller.ref] = doomed
         end
-        block in doomed || return false
+        block in doomed && continue
+        caller.ref in search.bodies && return false
+        push!(get!(Set{FunctionRef}, search.required, caller.ref), fn.ref)
     end
     return true
 end
@@ -158,6 +158,7 @@ end
 # The blocks of `fn` from which every path ends in `unreachable`, as after a `throw`.
 function doomed_blocks(fn::LLVM.Function)::Set{LLVM.BasicBlock}
     doomed = Set{LLVM.BasicBlock}()
+    remaining = Dict{LLVM.BasicBlock, Int}()
     todo = LLVM.BasicBlock[]
     for bb in fn.blocks
         bb.terminator isa LLVM.UnreachableInst && push!(todo, bb)
@@ -167,7 +168,13 @@ function doomed_blocks(fn::LLVM.Function)::Set{LLVM.BasicBlock}
         bb in doomed && continue
         push!(doomed, bb)
         for pred in bb.predecessors
-            all(in(doomed), pred.terminator.successors) && push!(todo, pred)
+            # Count edges, including repeated destinations of a switch. Checking all
+            # successors again for every edge is quadratic in the number of cases.
+            n = get(remaining, pred, 0)
+            iszero(n) && (n = length(pred.terminator.successors))
+            n -= 1
+            remaining[pred] = n
+            iszero(n) && push!(todo, pred)
         end
     end
     return doomed
