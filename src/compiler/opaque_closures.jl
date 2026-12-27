@@ -7,8 +7,8 @@
 #
 # Julia's codegen calls a closure whose type it knows through its `specptr` field. The callee
 # receives the closure itself as its first argument (see `codegen_signature`). Enzyme cannot
-# differentiate such an indirect call. `rewrite_opaque_closure_calls!` retargets it to
-# `opaque_closure_call`, which calls the closure by dynamic dispatch. Enzyme's run-time rules
+# differentiate such an indirect call. On Julia 1.10, `rewrite_opaque_closure_calls!`
+# retargets it to `opaque_closure_call`, which uses dynamic dispatch. Enzyme's run-time rules
 # then differentiate the method of the closure they reach (see `opaque_closure_mi`,
 # `callee_thunk`), with the closure as the annotated function. The shadow of a closure is a
 # closure with the same method that captures the shadows of the captured values.
@@ -16,10 +16,9 @@
 """
     OPAQUE_CLOSURES_DIFFERENTIATED
 
-Whether Enzyme differentiates opaque closures on this Julia: on Julia 1.10 only. Elsewhere
-the rules, the rewrite of calls and the other steps in this file stay out, and
-differentiating code that builds or calls a closure fails as it did before: with an error,
-or in one case of `test/opaque_closures.jl` on Julia 1.12 with an abort in libEnzyme.
+Whether Enzyme differentiates opaque closures on this Julia. On Julia 1.11 and later,
+[`rewrite_opaque_closure_calls!`](@ref) replaces calls through `specptr` with an error.
+Calls that Julia has already inlined need no special handling.
 
 From Julia 1.11 a closure's method is valid from no world (its `primary_world` is
 `typemax(UInt)`, as it is never added to a method table), and GPUCompiler refuses to compile
@@ -136,6 +135,8 @@ function opaque_closure_call_site(inst::LLVM.CallInst, enzyme_ctx::EnzymeContext
     end
     dest isa LLVM.LoadInst || return nothing
     base, offset = get_base_and_offset(dest.operands[1])
+    # Even inside another value, the entry point is at least this far from the base.
+    offset >= OPAQUE_CLOSURE_SPECPTR_OFFSET || return nothing
     legal, typ, _ = abs_typeof(base, enzyme_ctx)
     legal || return nothing
     at = opaque_closure_at(typ, offset)
@@ -286,14 +287,37 @@ end
 """
     rewrite_opaque_closure_calls!(mod::LLVM.Module, mode)
 
-Retarget every call in `mod` of an opaque closure through its `specptr` field (see
-[`opaque_closure_call_site`](@ref)) to [`opaque_closure_call`](@ref) for that closure
-type. That function takes the arguments the indirect call passes, except that it takes the
-closure by reference, as a function takes an immutable struct, rather than through the
-untyped pointer the closure's own method receives.
+Find calls through an opaque closure's `specptr` field (see [`opaque_closure_call_site`](@ref)).
+On Julia 1.11 and later, replace each with a throw of `EnzymeNoDerivativeError`.
+On Julia 1.10, retarget each to [`opaque_closure_call`](@ref) for that closure type. That
+function takes the arguments the indirect call passes, except that it takes the closure by
+reference, as a function takes an immutable struct, rather than through the untyped pointer
+the closure's own method receives.
 """
 function rewrite_opaque_closure_calls!(mod::LLVM.Module, mode::API.CDerivativeMode)::Nothing
     enzyme_ctx = enzyme_context()
+    if !OPAQUE_CLOSURES_DIFFERENTIATED
+        # Passing the indirect call to libEnzyme can produce a derivative that
+        # segfaults. Replace it before differentiation, but raise the error only
+        # on paths that would execute the call.
+        sites = opaque_closure_call_sites(mod, enzyme_ctx)
+        isempty(sites) && return nothing
+        cleared = Set{LLVM.Function}()
+        @dispose B = LLVM.IRBuilder() begin
+            for (inst, _, OC) in sites
+                msg = "Enzyme supports differentiating calls to opaque closures on Julia 1.10 only. " *
+                    "The called closure has type $(_safe_string(enzyme_world(), OC)). " *
+                    "Use an ordinary function or closure instead."
+                position!(B, LLVM.before(inst))
+                emit_error(B, inst, msg, EnzymeNoDerivativeError{Nothing, Nothing})
+                clear_nounwind!(inst.parent.parent, cleared)
+                isempty(inst.uses) || replace_uses!(inst, LLVM.UndefValue(inst.value_type))
+                erase!(inst)
+            end
+        end
+        return nothing
+    end
+
     # Emit the functions first: linking a module can merge functions of `mod`, which would
     # leave calls found before it dangling. An emitted function can itself call a closure of
     # another type, such as one its closure captures, so emit until no new type appears.

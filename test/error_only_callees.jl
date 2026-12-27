@@ -199,19 +199,29 @@ end
     @test count(prints, defined_functions(catches_error)) > 2
 end
 
-# The derivative after a caught error.
+# In an unrolled print_to_string loop the Float64 arm of the type test can
+# still contain a load of a double from the tuple field that holds a type.
 @noinline refuse_quietly(x) = throw(ArgumentError("refused $(x[1])"))
-function recovers(x)
+@noinline refuse_number_and_type(x) = throw(ArgumentError(string(x[1], typeof(x))))
+@noinline refuse_interpolated(x) = throw(ArgumentError("wrote $(x[1]) $(typeof(x))"))
+
+struct Recovers{F}
+    refuses::F
+end
+function (f::Recovers)(x)
     try
-        x[2] > 0 && refuse_quietly(x)
+        x[2] > 0 && f.refuses(x)
     catch
     end
     return x[1]^2
 end
-@testset "A derivative goes on after an error that its function catches" begin
-    for x in ([4.0, 1.0], [4.0, -1.0])
-        @test reverse_of(recovers, x) == [8.0, 0.0]
-        @test forward_of(recovers, x) == 8.0
+@testset "A derivative goes on after a caught error from $refuses" for refuses in (
+        refuse_quietly, refuse_number_and_type, refuse_interpolated,
+    )
+    f = Recovers(refuses)
+    for x in ([3.0, 1.0], [3.0, -1.0])
+        @test reverse_of(f, x) == [6.0, 0.0]
+        @test forward_of(f, x) == 6.0
     end
 end
 

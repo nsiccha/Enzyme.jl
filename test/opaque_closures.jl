@@ -182,6 +182,65 @@ if Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED
         end
     end
 else
+    oc_call(x, f) = f(x)
+    oc_call_weighted(x, w, f) = f(x, w)
+    const oc_square = Base.Experimental.@opaque (x::Float64) -> x * x
+    oc_call_global(x) = oc_square(x)
+    oc_carry(x, f) = x * x
+    oc_maybe_call(x, use_f, f) = use_f ? f(x) : x * x
+    function oc_call_local(x)
+        f = Base.Experimental.@opaque (y::Float64) -> y * y
+        return f(x)
+    end
+
+    # A call through the closure's specptr could crash Julia in either mode.
+    # Check the reason too: calls with untyped arguments already threw unrelated errors.
+    function test_unsupported_opaque_call(oc, f, args...)
+        for mode in (Reverse, Forward)
+            err = try
+                if mode === Reverse
+                    autodiff(Reverse, Const(f), Active, Active(2.0), args...)
+                else
+                    autodiff(Forward, Const(f), Duplicated(2.0, 1.0), args...)
+                end
+                nothing
+            catch e
+                e isa Enzyme.Compiler.EnzymeNoDerivativeError || rethrow()
+                e
+            end
+            @test err isa Enzyme.Compiler.EnzymeNoDerivativeError
+            if err !== nothing
+                msg = sprint(showerror, err)
+                @test occursin(string(typeof(oc)), msg)
+                @test occursin("Julia 1.10 only", msg)
+                @test occursin("ordinary function or closure", msg)
+            end
+        end
+        return nothing
+    end
+
+    @testset "Unsupported indirect calls to opaque closures" begin
+        w = [3.0]
+        captured = Base.Experimental.@opaque (x::Float64) -> x * w[1]
+        weighted = Base.Experimental.@opaque (x::Float64, w::Vector{Float64}) -> x * w[1]
+        untyped = Base.Experimental.@opaque (x, w) -> x * w[1]
+        test_unsupported_opaque_call(oc_square, oc_call, Const(oc_square))
+        test_unsupported_opaque_call(captured, oc_call, Const(captured))
+        test_unsupported_opaque_call(weighted, oc_call_weighted, Const(w), Const(weighted))
+        test_unsupported_opaque_call(weighted, oc_call_weighted, Duplicated(w, zero(w)), Const(weighted))
+        test_unsupported_opaque_call(untyped, oc_call_weighted, Const(w), Const(untyped))
+        test_unsupported_opaque_call(oc_square, oc_call_global)
+        test_unsupported_opaque_call(oc_square, oc_maybe_call, Const(true), Const(oc_square))
+
+        # Passing a closure, skipping its call, or inlining its body must still work.
+        @test autodiff(Reverse, oc_carry, Active, Active(2.0), Const(oc_square)) == ((4.0, nothing),)
+        @test autodiff(Forward, oc_carry, Duplicated(2.0, 1.0), Const(oc_square)) == (4.0,)
+        @test autodiff(Reverse, oc_maybe_call, Active, Active(2.0), Const(false), Const(oc_square)) == ((4.0, nothing, nothing),)
+        @test autodiff(Forward, oc_maybe_call, Duplicated(2.0, 1.0), Const(false), Const(oc_square)) == (4.0,)
+        @test autodiff(Reverse, oc_call_local, Active, Active(2.0)) == ((4.0,),)
+        @test autodiff(Forward, oc_call_local, Duplicated(2.0, 1.0)) == (4.0,)
+    end
+
     # Julia 1.11+: Enzyme does not differentiate opaque closures there (see
     # `Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED`). Whatever it does instead, it must
     # not return a wrong derivative: each case gives the right one or throws.

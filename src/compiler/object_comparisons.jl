@@ -24,7 +24,11 @@ function object_comparison!(mod::LLVM.Module, T::LLVM.PointerType)::LLVM.Functio
     for attr in (:nounwind, :willreturn, :nofree, :nosync, :speculatable)
         push!(f.function_attributes, EnumAttribute(attr))
     end
-    f.memory_effects = LLVM.MemoryEffects(:none)
+    # A parameter used only by this call would be readnone. The Attributor
+    # then gives it noalias, and LLVM 15 folds the restored comparison with
+    # a pointer loaded from an array to false, even for the same object.
+    # Allow a read until show_object_comparisons! restores the comparison.
+    f.memory_effects = RunAttributor[] ? LLVM.MemoryEffects(argmem = :read) : LLVM.MemoryEffects(:none)
     return f
 end
 

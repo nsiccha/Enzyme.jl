@@ -1,0 +1,2 @@
+summary = "On Julia 1.11 and later, Forward and Reverse raise EnzymeNoDerivativeError for indirect calls to opaque closures passed as arguments, which could crash Julia"
+tests = ["test/opaque_closures.jl"]

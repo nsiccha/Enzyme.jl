@@ -53,6 +53,26 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   could abort Julia 1.10 while compiling Reverse with
   `Attributes 'readonly and writeonly' are incompatible!`. In C and C++ the gradient
   could silently be zero.
+- Forward through `LAPACK.trtrs!` now accepts calls that need only the tangent, including
+  batches of directions. These could raise a `MethodError` on Julia 1.12 and later.
+  The rule also stops copying the n×n matrix tangent. It allocates nothing for a vector
+  on the right-hand side and uses one 16×16 buffer per active direction for a matrix.
+  Check for `trtrs_forward` with `Enzyme.has_dogfood_repair`.
+- Forward and Reverse now differentiate through a caught error whose message prints both
+  a number and a type, such as `string(x[1], typeof(x))` for a `Vector{Float64}`. This
+  could raise an assertion about `Core.TypeName` while compiling the derivative.
+  Check with `Enzyme.has_dogfood_repair(:caught_message_types)`.
+- On Julia 1.11 and later, Forward and Reverse now raise `EnzymeNoDerivativeError`
+  when a function calls an opaque closure (`Base.Experimental.@opaque`) that Julia did
+  not inline. The error names the closure's type. When the closure was an argument, such
+  a derivative could crash Julia. Calls that Julia inlines still work, and Julia 1.10
+  still differentiates opaque closures. Tested on Julia 1.12 and 1.13, not on 1.11. Check
+  with `Enzyme.has_dogfood_repair(:opaque_closure_call_error)`.
+- On Julia 1.10, Reverse and Forward could miss a match when comparing an argument
+  with an object from an array using `===`. This gave wrong values and derivatives.
+  In Reverse through a CUDA kernel launch it could raise “Deactivating wrong context”
+  while computing the tape type. Check for `object_identity_search` with
+  `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, the first derivative of a session now uses the native code that a package loaded
   after Enzyme holds for Enzyme's compiler, because it takes derivatives while it precompiles.
   Enzyme compiled those functions again in every session: in split mode always, and in the other
@@ -3620,11 +3640,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   run-time rules differentiate the closure's own method instance with the closure as the
   annotated function. Also: under runtime activity the rule for `tuple` no longer throws
   `UndefRefError` for a tuple whose type is inferred only abstractly. Still unsupported:
-  a closure with a vararg signature, and any closure on Julia 1.11 and later, which still
-  stops with the error it gave before: there GPUCompiler refuses to compile a closure's
-  method, whose `primary_world` is `typemax(UInt)`, and on Julia 1.12, with that worked
-  around, static Reverse returned a zero derivative for the captured values in several of
-  the tested cases (`Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED`).
+  a closure with a vararg signature, and opaque closure methods on Julia 1.11 and later.
+  There GPUCompiler refuses to compile a closure's method, whose `primary_world` is
+  `typemax(UInt)`. On Julia 1.12, with that worked around, static Reverse returned a
+  zero derivative for captured values in several tests
+  (`Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED`).
   `Enzyme.has_dogfood_repair(:opaque_closures)` reports the repair; the test is
   `test/opaque_closures.jl`, which on Julia 1.11 and later checks that no case returns a
   wrong derivative.
