@@ -40,7 +40,8 @@ end
     # the largest entry moves between columns.
     for (m, n) in ((5, 4), (5, 3), (4, 60), (1, 3), (2, 1), (5, 1), (16, 5), (70, 3))
         A = [Float64(mod(11i + 3j, m)) for i in 1:m, j in 1:n]
-        a = 10.0 .* (1:m)
+        # A `Vector`, not a range: with a range this passes without the repair.
+        a = [10.0i for i in 1:m]
         expected = [a[i] + (i == argmax(view(A, :, j))) for i in 1:m, j in 1:n]
         for _ in 1:2
             dA = zero(A)
