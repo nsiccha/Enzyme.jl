@@ -1,0 +1,2 @@
+summary = "Reverse and Forward raise EnzymeRuntimeActivityError where a function stores differentiated values in a Const array and reads them back, and the store goes through a tuple, object or array that the function makes, through a recursive call, through a rule that may return another array, or through a method that is only known when the program runs"
+tests = ["test/const_lost_writes.jl"]

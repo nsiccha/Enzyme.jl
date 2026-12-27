@@ -424,7 +424,13 @@ const HAS_GPUCOMPILER_2 = isdefined(GPUCompiler, :cache_owner)
         params.shadowInit && print(io, "_si")
         params.abiwrap && print(io, "_aw")
         params.byPointerArguments && print(io, "_bp")
-        params.err_if_func_written && print(io, "_ew")
+        written = params.err_if_func_written
+        written === false || print(io, "_ew")
+        if written isa Tuple
+            for flag in written
+                print(io, flag isa Tuple ? string("l", string(places_hash(flag), base = 16)) : flag === true ? "1" : "0")
+            end
+        end
         params.run_enzyme || print(io, "_norun")
         # The arguments that are not overwritten between the forward and the reverse pass.
         mask = hex_mask(map(!, params.modifiedBetween))
@@ -2699,6 +2705,7 @@ function nested_codegen!(
     set_module_types!(interp, otherMod, nothing, job, edges, run_enzyme, mode, enzyme_ctx)
 
     # Apply first stage of optimization's so that this module is at the same stage as `mod`
+    record_literal_objects!(enzyme_ctx, otherMod)
     optimize!(otherMod, JIT.get_tm(), enzyme_ctx)
 
     if DumpPostNestedOpt[]
@@ -4154,6 +4161,9 @@ function enzyme!(
     uncacheable_args = Bool[]
     args_typeInfo = TypeTree[]
     args_known_values = API.IntList[]
+    # The parameters that the caller, which reached this method by a dynamic call, may read later, and where.
+    read_later = Pair{Int, Tuple}[]
+    written = job.config.params.err_if_func_written
 
 
     @assert length(modifiedBetween) == length(tt_params)
@@ -4194,6 +4204,7 @@ function enzyme!(
 
         if T <: Const
             push!(args_activity, API.DFT_CONSTANT)
+            written isa Tuple && written[i] isa Tuple && push!(read_later, length(args_activity) => written[i])
             if inline_root
                 push!(args_activity, API.DFT_CONSTANT)
             end
@@ -4276,7 +4287,7 @@ function enzyme!(
         infer_array_writes!(primalf)
         enzyme_ctx.const_read_plan = plan_const_args(primalf, TT, boxedArgs, enzyme_ctx)
     end
-    runtimeActivity || mark_constant_storage!(mod, primalf, args_activity)
+    runtimeActivity || mark_constant_storage!(mod, primalf, args_activity, read_later)
     mark_overwritten_reads!(mod, primalf, args_activity)
 
     # The return of createprimal and gradient has this ABI
@@ -8066,6 +8077,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     for f in mod.functions
         permit_inlining!(f)
     end
+    params.run_enzyme && record_literal_objects!(enzyme_ctx, mod)
 
     # A derivative linked into this module as a deferred job calls its rules
     # natively. Differentiating it again needs their bodies.
@@ -8357,7 +8369,6 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if params.run_enzyme && primal_target isa GPUCompiler.NativeCompilerTarget
         fold_expnegexp!(mod, mode, custom)
     end
-    params.run_enzyme && record_literal_objects!(enzyme_ctx, mod)
     optimize!(mod, target_machine, enzyme_ctx, target_info)
 
     if process_module

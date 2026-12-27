@@ -81,9 +81,12 @@ const OBJECT_TAGS = (
 """
     record_literal_objects!(enzyme_ctx, mod)
 
-Record the addresses of the objects that the code of `mod` holds as numbers, before LLVM optimizes it
-(`literal_object_at`). Julia 1.12 and later give each object a name instead. The code of a derivative that `mod`
-contains is optimized already (`mark_optimized!`), so a number in it may also be the address of a field.
+Record the addresses of the objects that the code of `mod` holds as numbers (`literal_object_at`). Julia 1.12 and
+later give each object a name instead.
+
+Call this before any pass of LLVM runs on `mod`. `InstCombine` adds the offset of a field to the address of its
+object, and what is before a field is no type: it can be another reference, or a type that is not that of an object
+there. The code of a derivative that `mod` contains is optimized already (`mark_optimized!`) and is left out.
 """
 function record_literal_objects!(enzyme_ctx::EnzymeContext, mod::LLVM.Module)::Nothing
     VERSION < v"1.12-" || return nothing

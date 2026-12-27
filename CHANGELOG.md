@@ -20,6 +20,27 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `popfirst!`, the caller could get a gradient one element too short.
   Check for `Enzyme.has_dogfood_repair(:vector_growth_adjoints)`.
 
+- A function whose rule declares with `EnzymeRules.has_readonly_rule` that it only reads its
+  arguments can now get one array both as part of a `Const` and of a `Duplicated` argument. Reverse
+  raised `EnzymeRuntimeActivityError` if the function called something that Enzyme cannot follow, as
+  `solve` of DifferentialEquations does. It still raises without that declaration, or if the caller
+  stores in that array, also where it gets the array back from the function. If only a call that
+  Enzyme cannot follow returns the array, Enzyme misses that store, as it did before for functions
+  with no other such call. Check for `readonly_rule_shared_arrays` with `Enzyme.has_dogfood_repair`.
+- Reverse and Forward now raise `EnzymeRuntimeActivityError` in more programs that store
+  differentiated values in a `Const` array and read them back. They returned a wrong derivative
+  without a message when the store went through an array, tuple or object that the function makes,
+  through a recursive call, through a custom rule that returns either the array or another one, or
+  through a method that is only known when the program runs, such as a function from a `Ref{Any}` or
+  `Base.invokelatest`. The error names the argument; pass it as `Duplicated`. Not seen yet: a call
+  with splatted arguments whose method is only known when the program runs, and a store that only
+  another such call reads. Check for `constant_lost_writes` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, the derivative of a function that calls a BLAS routine for which Enzyme uses a
+  fallback, such as `asum`, could fail to compile with `TypeError: in <:, expected Type` or crash
+  Julia. Enzyme took the address of a field of a global object for that of an object. It could also
+  miss an array in such an object, and then lose part of a gradient without the error it raises for
+  that. The same could happen in the derivative of a derivative that calls a custom rule. Check for
+  `literal_field_addresses` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse through `pop!`, `resize!` or `empty!` on a vector whose elements are arrays or
   mutable objects cleared memory behind the vector, and a later garbage collection could stop Julia with a
   segmentation fault. `shortened_vectors`, the entry below, repaired only vectors that hold their elements
@@ -506,6 +527,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   step, and tried a step again for both of its uses. The first gradient of such a loop took 41 s
   with 30 arrays and takes 3.4 s, with the same gradient and the same tape.
   Check for `merge_chain_rebuild` with `Enzyme.has_dogfood_repair`.
+- Large Reverse derivatives with branches can spend less time in LLVM's stack slot
+  promotion. When LLVM combines reads of cached pointers into a single load, Enzyme
+  can put the reads back in their branches so libEnzyme can promote the slots itself.
 - Creating and optimizing a large Reverse derivative takes less time in libEnzyme, with the same
   gradient. The promotion of stack slots, described below, also covers the slots that keep a
   value of the forward part for the reverse part. The Attributor run before differentiation, on

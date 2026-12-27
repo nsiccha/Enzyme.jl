@@ -9,22 +9,33 @@ using Enzyme, Test
 # tests pin the stages the Attributor runs in, and that the derivative does not depend on it.
 
 const ATTRIBUTOR_RUNS = Dict{Symbol, Int}()
+const ATTRIBUTOR_STAGE = Ref(:unknown)
 
 function attributor_stage()
     names = Set{Symbol}(fr.func for fr in stacktrace(backtrace()))
+    :removeDeadArgs! in names || return :unknown
     :fixup_callconv! in names && return :callconv
     :post_optimize! in names && return :post
     return :before_ad
 end
 
-# Derivatives compile in the world Enzyme was loaded in, where the method below does not
-# exist. This makes them compile in the calling world, for the rest of the process, so
+# With FrozenWorld, derivatives compile in the world Enzyme was loaded in, where the
+# methods below do not exist. Switch to the calling world for the rest of the process.
 # `runtests.jl` gives this file a process of its own.
-Enzyme.Compiler.GPUCompiler.unfreeze_compiler!()
+if isdefined(Enzyme.Compiler.GPUCompiler, :FrozenWorld)
+    Enzyme.Compiler.GPUCompiler.unfreeze_compiler!()
+end
 
-# It counts each run and then does what the pass does.
+# On AArch64 Linux a backtrace from LLVM's callback ends in LLVM, before the Julia
+# frames that identify the stage. Read it when `removeDeadArgs!` makes the pass.
+@eval Enzyme.Compiler function EnzymeAttributorPass()
+    $ATTRIBUTOR_STAGE[] = $attributor_stage()
+    return ModulePass("enzyme_attributor", enzyme_attributor_pass!)
+end
+
+# Count actual runs only. Registering a pass need not run it.
 @eval Enzyme.Compiler function enzyme_attributor_pass!(mod::LLVM.Module)
-    stage = $attributor_stage()
+    stage = $ATTRIBUTOR_STAGE[]
     $ATTRIBUTOR_RUNS[stage] = get($ATTRIBUTOR_RUNS, stage, 0) + 1
     ccall((:RunAttributorOnModule, API.libEnzyme), Cvoid, (LLVM.API.LLVMModuleRef,), mod)
     return true
@@ -76,6 +87,7 @@ const ATTRIBUTOR_RUNS_BEFORE_AD = Enzyme.Compiler.RunAttributor[]
     @test (get(ATTRIBUTOR_RUNS, :before_ad, 0) > 0) == ATTRIBUTOR_RUNS_BEFORE_AD
     @test get(ATTRIBUTOR_RUNS, :callconv, 0) == 0
     @test get(ATTRIBUTOR_RUNS, :post, 0) == 0
+    @test get(ATTRIBUTOR_RUNS, :unknown, 0) == 0
 
     # The derivatives are the same with it. Machine code can differ, the floating-point
     # operations it computes do not.
@@ -85,6 +97,7 @@ const ATTRIBUTOR_RUNS_BEFORE_AD = Enzyme.Compiler.RunAttributor[]
         g_on, h_on = attributor_hvp(attributor_density_on, Val(3))
         @test (get(ATTRIBUTOR_RUNS, :callconv, 0) > 0) == ATTRIBUTOR_RUNS_BEFORE_AD
         @test (get(ATTRIBUTOR_RUNS, :post, 0) > 0) == ATTRIBUTOR_RUNS_BEFORE_AD
+        @test get(ATTRIBUTOR_RUNS, :unknown, 0) == 0
         @test g_on == g_off
         @test all(h_on .== h_off)
     finally
@@ -98,6 +111,7 @@ end
     g, wide = attributor_hvp(attributor_density_wide, Val(12))
     @test get(ATTRIBUTOR_RUNS, :callconv, 0) == 0
     @test get(ATTRIBUTOR_RUNS, :post, 0) == 0
+    @test get(ATTRIBUTOR_RUNS, :unknown, 0) == 0
     for k in 1:12
         @test wide[k] == narrow[mod1(k, 3)]
     end
