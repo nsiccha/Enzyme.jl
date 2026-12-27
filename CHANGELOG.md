@@ -188,6 +188,79 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `t.b .= x`, and then read through what a function with a rule returned, as in `y = sort!(t.b)`, now
   raises `EnzymeRuntimeActivityError` like one that is filled element by element.
   Check for `returned_argument_rules` with `Enzyme.has_dogfood_repair`.
+- With `--check-bounds=yes`, Enzyme could refuse a correct gradient when
+  a loop read an array before overwriting it or only read a global array.
+  The check for reads after a write now recognizes when Julia uses the array
+  address only to compute loop limits and report an uncaught bounds error.
+  In a matrix broadcast such as `x .= W .* x` with `W` and `x` the same
+  matrix, it also recognizes when a size check keeps the remaining loop
+  from reading the first row again (`overwritten_array_bounds`).
+
+- With runtime activity enabled, Reverse could silently return a zero gradient when
+  `mul!(C, A, B)` with sparse `A` returned a constant destination selected at run time.
+  Batched Reverse could also modify the original arrays. The rule now checks each
+  direction separately. If `C` is a plain `Array` of numbers and cannot hold the
+  derivative, reading the product through the returned array or through `C`
+  now raises `EnzymeRuntimeActivityError`. With the default settings, selecting
+  a constant destination and leaving the product unread could raise that error
+  unnecessarily (`sparse_mul_constant_storage`).
+
+- On Julia 1.13, `push!(history, y)` could make Enzyme refuse a correct
+  gradient when `history` was a global list and the function used `y`
+  directly. Enzyme now recognizes the copy that makes room in the list.
+  If the compiled function loads the new vector through the list, Enzyme
+  now detects the lost derivative even when the list started empty
+  (`global_vector_push`).
+
+- On Julia versions before 1.13, compiling a Reverse gradient with atomic accumulation
+  could crash when a custom rule returned a shadow whose only use was an atomic addition.
+  The compiler now keeps storage for the field being updated (`atomic_shadow_fields`).
+
+- A function that stores differentiated values in a `Const` array and then solves or multiplies with
+  that array, as in `t.b .= 2 .* x; y = t.A \ t.b`, now raises `EnzymeRuntimeActivityError` in
+  Reverse and Forward. The derivative was zero without an error: `\`, `ldiv!`, `mul!` and `dot` have
+  rules of their own, which get the array without a shadow. The same check covers
+  `mul!(t.b, t.A, x)` when the caller reads `t.b` afterwards. For sparse products it also covers
+  reading the returned array. Pass the argument holding the destination as `Duplicated`.
+  Some correct programs can also raise, for example when a second product replaces the contents of
+  the array before a solve reads it. Check for `const_read_by_rule` with
+  `Enzyme.has_dogfood_repair`.
+- More functions that write differentiated values into `Const` data and read them back now raise
+  `EnzymeRuntimeActivityError`. Reverse and Forward lost the derivative without an error where
+  - the function itself moves such a number to another place of the array, as in
+    `for i in length(v):-1:2; v[i] = v[i - 1]; end`, or a helper does so in an array of a `Const`
+    tuple or struct;
+  - an active array is put into a field of a `Const` object and read from there;
+  - the number is written with `flipsign`, which changes its bits;
+  - a helper writes through a view with a vector of indices, such as `view(vec(a), [1, 3])`;
+  - a round of a loop leaves the number for a later round, which reads it through a view or
+    `vec(a)` of its own;
+  - two functions that call each other write and read it;
+  - a helper returns either an array of a `Const` tuple or struct, or a view of it, or a new array, and
+    the function writes into what it got. The arrays are compared when the derivative runs, so that a
+    write into the new one is accepted. If the `Const` array is itself an argument of the differentiated
+    function, both raise, as before.
+
+  On the other hand, constants from an array that a helper builds with `push!`, `pushfirst!`,
+  `insert!`, `popfirst!` or `deleteat!` may be written into a `Const` array and read back. That
+  raised, though no derivative is lost. Check for `constant_storage_losses` with
+  `Enzyme.has_dogfood_repair`. Some functions that lose nothing now raise, too: for example, one that
+  calls a helper with an array twice in one tuple, as in `f((t, t.b))`, if the helper writes a
+  differentiated number into one array of `t` and a constant into another, and only the constant is read.
+  Still lost without an error: a number that a round of a loop leaves for a later one, if each round
+  goes to other places of the array or if the loop writes or reads it at an index instead of through
+  a function.
+- A gradient that raises an error no longer breaks later ones. If a function calls a `@noinline`
+  function with a view and its derivative raises, such as with "Constant data is used as temporary
+  storage", the derivative that it compiled of the callee lacked data that the reverse pass of the
+  callee reads. A later gradient of another function that calls the same callee used that
+  derivative and crashed. That was only seen on Julia 1.13, with a view that has a vector of
+  indices and one of the new errors above. Check for `shared_callee_before_error` with
+  `Enzyme.has_dogfood_repair`.
+- Julia 1.11 and later: Reverse returns the right gradient for a function that reads a `Const` array
+  and then overwrites it with differentiated values through `vec(a)`, `reshape(a, 4)` or a view such
+  as `view(a, 1:2)`. It did not keep what the array held before, and the gradient was wrong without
+  an error. Check for `const_overwritten_after_read` with `Enzyme.has_dogfood_repair`.
 - An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
   `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
   value and derivative of the `catch` block without an error. This happened to a callable that is not
@@ -269,11 +342,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Whether Enzyme found such a write also depended on the order in which it looked at the code:
   `view(W, :, 1) .= 2 .* a; out .= W .* a[1]` with a `Const` matrix `W` lost the derivative
   without an error on Julia 1.12, in Reverse and Forward, and now raises, too.
-  Check for `constant_view_storage` with `Enzyme.has_dogfood_repair`. Still lost without an error:
-  a number that one round of a loop writes through a view of `vec` or `reshape` and a later
-  round reads through another one (written through `vec(a)` itself, it raises), one that the
-  function itself moves within the array in a loop, and one written in a helper through a view
-  with a vector of indices.
+  Check for `constant_view_storage` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.13, a function that takes a `Const` tuple or object no longer raises
   `EnzymeRuntimeActivityError` for writing into a view that a helper returned when nothing is
   lost, for example because the view is of an array that the helper made. Check for

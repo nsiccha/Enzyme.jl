@@ -923,7 +923,8 @@ value the derivative may reach the cache as (`tape_use`). Those values are follo
 casts, address computations, phis, selects and freezes of it; an aggregate that holds it, and the
 member taken out of one (`extractvalue`); the value of each call of a function that returns it
 (`tape_callers`), also through memory of the caller (`frame_loads`), and the argument of a
-function of the module that a call gives it. Only the
+function of the module that a call gives it, or for a shared derivative its reverse pass
+(`shared_tape_reader`). Only the
 cache itself, not a pointer into it, may be held in an aggregate, returned or passed (`whole`).
 The function that fills a cache (`zero_fill_function!`) is not followed: where a cache grows it
 takes a pointer into the new one, the start of the part to fill, and `check` knows the call.
@@ -966,10 +967,17 @@ function tape_uses(check, @nospecialize(tape::LLVM.Value); across::Bool = true, 
             elseif user isa LLVM.RetInst
                 whole || return false
                 across || continue
-                callers = tape_callers(LLVM.parent(LLVM.parent(user)))
+                f = LLVM.parent(LLVM.parent(user))
+                callers = tape_callers(f)
                 callers === nothing && return false
                 for call in callers
                     push!(todo, (call, path, whole))
+                end
+                if is_defined_shared_callee(f)
+                    # What it returns beside its tape goes to callers in other modules.
+                    reader = shared_tape_reader(f)
+                    reader !== nothing && starts_with_path(path, reader[1]) || return false
+                    push!(todo, (reader[2], path[(length(reader[1]) + 1):end], whole))
                 end
             elseif user isa LLVM.CallInst && defined_callee(user) !== nothing && !only_writes_tape(user, val)
                 whole || return false

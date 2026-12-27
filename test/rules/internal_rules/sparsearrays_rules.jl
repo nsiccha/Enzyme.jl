@@ -297,3 +297,46 @@ end
         @test dxs[b] ≈ b .* [2.0, 3.0]
     end
 end
+
+@testset "Sparse mul! checks each shadow against its own primal" begin
+    A = sparse([2.0 5.0; 1.0 3.0])
+    B = [1.0, 2.0]
+    C = [3.0, 4.0]
+    old = copy(C)
+    seeds = ([2.0, -1.0], [1.0, 1.0])
+    # One different array is constant in each direction. Only the first two
+    # directions carry a derivative of the product.
+    dA = (A, Enzyme.make_zero(A), Enzyme.make_zero(A))
+    dB = (zero(B), B, zero(B))
+    dC = (copy(seeds[1]), copy(seeds[2]), C)
+    operands = (BatchDuplicated(C, dC), BatchDuplicated(A, dA), BatchDuplicated(B, dB), Active(2.0), Active(0.5))
+    overwritten = (false, false, false, false, false, false)
+    config = EnzymeRules.RevConfig{true, false, 3, overwritten, true, false}()
+    f = Const(mul!)
+    aug = EnzymeRules.augmented_primal(config, f, typeof(Const(C)), operands...)
+    deriv = EnzymeRules.reverse(config, f, typeof(Const(C)), aug.tape, operands...)
+    @test A == [2.0 5.0; 1.0 3.0]
+    @test B == [1.0, 2.0]
+    @test C == 2 * A * B + 0.5 * old
+    @test dA[2] == 2 * seeds[2] * B'
+    @test dB[1] == 2 * A' * seeds[1]
+    @test iszero(dA[3]) && iszero(dB[3])
+    @test dC[1] == 0.5 * seeds[1] && dC[2] == 0.5 * seeds[2]
+    @test deriv[4] == (dot(seeds[1], A * B), dot(seeds[2], A * B), 0.0)
+    @test deriv[5] == (dot(seeds[1], old), dot(seeds[2], old), 0.0)
+
+    # The second direction has no storage for an active product. The same
+    # destination is fine if all the factors in that direction are constant.
+    select = EnzymeRules.RevConfig{true, true, 2, overwritten, true, false}()
+    dest = BatchDuplicated(C, (copy(seeds[1]), C))
+    active = BatchDuplicated(B, (zero(B), zero(B)))
+    args = (select, f, typeof(dest), dest, Const(A))
+    @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError EnzymeRules.augmented_primal(args..., active, Const(true), Const(false))
+    partial = BatchDuplicated(B, (zero(B), B))
+    aug = EnzymeRules.augmented_primal(args..., partial, Const(true), Const(false))
+    @test aug.shadow === dest.dval
+    EnzymeRules.reverse(select, f, typeof(dest), aug.tape, dest, Const(A), partial, Const(true), Const(false))
+    @test C == A * B
+    @test partial.dval[1] == A' * seeds[1]
+    @test B == [1.0, 2.0]
+end

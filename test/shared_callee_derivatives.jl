@@ -463,7 +463,120 @@ end
     @test plain == expected
 end
 
-# The same without a recursion. The copy goes through pointers to a union, and only the caller
+# The first derivative that needs one of a callee raises before it calls it: the callee writes active
+# numbers into a constant array, which the caller reads. So no caller in its module hands the tape of the
+# callee's augmented forward pass to the callee's reverse pass. What that reads from the tape counted as
+# unread, so the forward pass kept `nothing` instead of the index list of the view, and the next
+# caller, which got the same shared derivative, read the size of the list from there and crashed
+# (repair `shared_callee_before_error`).
+@noinline function sc_fill_view!(v, x, ::Val)
+    for i in eachindex(v)
+        v[i] = 2 * x[i]
+    end
+    return nothing
+end
+@noinline sc_fill_listed!(a, x, tag::Val) = (sc_fill_view!(view(vec(a), [1, 2]), x, tag); nothing)
+# Two levels of such callees.
+@noinline sc_fill_twice!(a, x, tag::Val) = (sc_fill_listed!(a, x, tag); sc_fill_listed!(a, x, tag); nothing)
+@noinline sc_read(a) = a[1]
+sc_raises(fill!, a, x, tag) = (fill!(a, x, tag); sc_read(a) * x[2])
+sc_goes_on(fill!, a, x, tag) = (fill!(a, x, tag); x[1] * x[2])
+# The error is in a helper with a forward and a reverse pass of its own. Its forward pass never
+# returns, while the reverse pass of the caller still calls that of the helper.
+@noinline sc_raises_there(fill!, a, x, tag) = (fill!(a, x, tag); sc_read(a) * x[2])
+@noinline sc_goes_on_there(fill!, a, x, tag) = (fill!(a, x, tag); x[1] * x[2])
+sc_raises_inside(fill!, a, x, tag) = (s = sc_raises_there(fill!, a, x, tag); x[1] = s; s * x[2])
+sc_goes_on_inside(fill!, a, x, tag) = (s = sc_goes_on_there(fill!, a, x, tag); x[1] = s; s * x[2])
+
+sc_combined(f, args...) = autodiff(Reverse, f, Active, args...)
+# Forward and reverse pass are functions of their own.
+function sc_split(f, args...)
+    forward, reverse = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(f)}, Active, map(typeof, args)...)
+    tape, _, _ = forward(Const(f), args...)
+    return reverse(Const(f), args..., 1.0, tape)
+end
+
+@testset "a caller that raises, $name: $fill!" for fill! in (sc_fill_listed!, sc_fill_twice!),
+        (name, raises, goes_on, gradient, expected) in (
+            (:combined, sc_raises, sc_goes_on, sc_combined, [2.0, 1.5, 0.0]),
+            (:inside, sc_raises_inside, sc_goes_on_inside, sc_combined, [4.0, 6.0, 0.0]),
+            (:split, sc_raises, sc_goes_on, sc_split, [2.0, 1.5, 0.0]),
+        )
+    tag = Val((nameof(fill!), name))
+    a = ones(2, 2)
+    x = [1.5, 2.0, 3.0]
+    dx = zero(x)
+    filled = copy(a)
+    fill!(filled, x, tag)
+    @test_throws SC.EnzymeRuntimeActivityError gradient(
+        raises, Const(fill!), Const(copy(a)), Duplicated(copy(x), copy(dx)), Const(tag),
+    )
+    gradient(goes_on, Const(fill!), Const(a), Duplicated(x, dx), Const(tag))
+    @test dx == expected
+    @test a == filled
+end
+
+# The two functions of a shared derivative, as the module has them that defines it. The forward pass
+# returns the reference to a record, such as a view, beside a number in its tape. No function there
+# passes the tape on, as where the caller raises between the two. `read` is what the reverse pass
+# does with the reference. A second function stores one into a cache it takes from its own tape.
+function sc_tape_module(read, typed)
+    ref = typed ? "{} addrspace(10)*" : "ptr addrspace(10)"
+    derived(T) = typed ? "$T addrspace(11)*" : "ptr addrspace(11)"
+    tape = "{ $ref, i64 }"
+    marks(role) = "\"enzymejl_shared_callee_defined\"=\"$role\""
+    return """
+    define internal $tape @forward($ref %record, i64 %n) $(marks("augmented")) \"enzymejl_shared_callee_tape\"=\"-1 reverse\" {
+      %held = insertvalue $tape undef, $ref %record, 0
+      %tape = insertvalue $tape %held, i64 %n, 1
+      ret $tape %tape
+    }
+    define internal i64 @reverse($tape %tape) $(marks("gradient")) {
+      %record = extractvalue $tape %tape, 0
+      %n = extractvalue $tape %tape, 1
+      $(read ? "%address = addrspacecast $ref %record to $(derived("{}"))" : "")
+      $(read && typed ? "%size = bitcast $(derived("{}")) %address to $(derived("i64"))" : "")
+      $(read ? "%list = load i64, $(derived("i64")) $(typed ? "%size" : "%address"), align 8" : "")
+      ret i64 $(read ? "%list" : "%n")
+    }
+    define internal void @keep($tape %tape, $ref %record) $(marks("gradient")) {
+      %cache = extractvalue $tape %tape, 0
+      %address = addrspacecast $ref %cache to $(derived("{}"))
+      $(typed ? "%slot = bitcast $(derived("{}")) %address to $(derived(ref))" : "")
+      store $ref %record, $(derived(ref)) $(typed ? "%slot" : "%address"), align 8
+      ret void
+    }
+    """
+end
+
+# Whether the module's code leaves the reference that the forward pass returns unread, and whether
+# the caches are known that `@keep` stores one into.
+function sc_tape_unread(read)
+    return SC.LLVM.Context() do ctx
+        mod = parse(SC.LLVM.Module, sc_tape_module(read, SC.LLVM.supports_typed_pointers(ctx)))
+        try
+            SC.LLVM.verify(mod)
+            held = first(mod.functions["forward"].entry.instructions)
+            store = only(i for i in mod.functions["keep"].entry.instructions if i isa SC.LLVM.StoreInst)
+            unread = SC.reference_unread(SC.ReferenceHolder[(held, Cuint[0], nothing)])
+            known = SC.hold_in_caches!(SC.ReferenceHolder[], store.operands[2], 0, nothing, mod.datalayout)
+            return (; unread, known)
+        finally
+            SC.LLVM.dispose(mod)
+        end
+    end
+end
+
+# The gradients above no longer get to the code that decides this (repair
+# `shared_callee_before_error`): a callee that makes a view of constant data is not shared, nor is
+# one that notes which bytes it stores.
+@testset "the tape of a shared derivative that no caller passes on" begin
+    # Other modules call the two functions, so what the reverse pass reads has to stay in the tape.
+    @test sc_tape_unread(true) == (; unread = false, known = false)
+    @test sc_tape_unread(false) == (; unread = true, known = false)
+end
+
+# A declined callee without a recursion. The copy goes through pointers to a union, and only the caller
 # knows which of its types the data has, so the shared derivative of this callee is declined once
 # libEnzyme has made it, and the callee is differentiated with its caller, which asks for the
 # derivative of `sc_square!` again. (A callee that takes a `Ptr{Cvoid}` is not shared at all.)

@@ -1,4 +1,5 @@
 using Enzyme, LinearAlgebra, Test
+using Enzyme.Compiler: LLVM
 
 # One array passed as both `Const(W)` and `Duplicated(x, dx)`, written through `x`.
 #
@@ -529,6 +530,88 @@ end
                 nothing
             end
             @test grad === nothing || grad ≈ ocr_reference(f, x0, true)
+        end
+    end
+end
+
+# After a store to row 1, the broadcast loop starts at row 2. A read of
+# row 1 would see the store. Only a guard on the same dimension rules it out.
+@testset "Broadcast indices after the first row" begin
+    LLVM.Context() do ctx
+        ptr = LLVM.supports_typed_pointers(ctx) ? "i64*" : "ptr"
+        rows = Enzyme.Compiler.array_size_byte(1, 2) ÷ sizeof(Int)
+        cols = Enzyme.Compiler.array_size_byte(2, 2) ÷ sizeof(Int)
+        @testset "$case" for case in (
+                :equal, :unequal, :other_dimension, :other_bound, :reversed, :bypass,
+                :resize, :compound, :unknown_rank, :vector, :other_field,
+            )
+            guard = "icmp eq i64 %rows, 1"
+            case == :unequal && (guard = "icmp ne i64 %rows, 1")
+            case == :other_dimension && (guard = "icmp eq i64 %cols, 1")
+            case == :other_bound && (guard = "icmp eq i64 %rows, 2")
+            case == :compound && (guard = "and i1 %one, %flag")
+            entry = case == :bypass ? "br i1 %flag, label %start, label %check" : "br label %check"
+            edges = case in (:unequal, :reversed) ? "label %start, label %exit" : "label %exit, label %start"
+            # Two objects with the same data and sizes can have different flags or capacities.
+            field = case == :vector ? cols : case == :other_field ? rows - 1 : rows
+            mod = parse(
+                LLVM.Module, """
+                define void @column($ptr %dst, $ptr %src, i1 %flag, $ptr %data) {
+                entry:
+                    %a = getelementptr i64, $ptr %dst, i64 $field
+                    %b = getelementptr i64, $ptr %src, i64 $field
+                    %c = getelementptr i64, $ptr %dst, i64 $cols
+                    %rows = load i64, $ptr %a
+                    %source_rows = load i64, $ptr %b
+                    %cols = load i64, $ptr %c
+                    store i64 0, $ptr %data
+                    %single = icmp eq i64 %source_rows, 1
+                    $entry
+                check:
+                    %one = icmp eq i64 %rows, 1
+                    %test = $guard
+                    br i1 %test, $edges
+                start:
+                    br label %loop
+                loop:
+                    %row = phi i64 [ 2, %start ], [ %next, %loop ]
+                    %index = select i1 %single, i64 1, i64 %row
+                    %offset = add i64 %index, -1
+                    %p = getelementptr i64, $ptr %data, i64 %offset
+                    %val = load i64, $ptr %p
+                    %next = add i64 %row, 1
+                    %last = icmp eq i64 %row, %rows
+                    br i1 %last, label %exit, label %loop
+                exit:
+                    ret void
+                }
+                """,
+            )
+            @test LLVM.verify(mod) === nothing
+            fn = mod.functions["column"]
+            arrays = LLVM.Value[fn.parameters[1], fn.parameters[2]]
+            dims = case == :vector ? 1 : case == :unknown_rank ? 0 : 2
+            facts = Enzyme.Compiler.OffsetFacts(fn)
+            scope = Enzyme.Compiler.OffsetScope(facts, arrays, case != :resize, dims)
+            union!(scope.sure, arrays)
+            store = only(i for i in fn.entry.instructions if i isa LLVM.StoreInst)
+            load = only(i for i in only(scope.loops).header.instructions if i isa LLVM.LoadInst)
+            push!(scope.blocks, load.parent, store.parent)
+            _, at = Enzyme.Compiler.pointer_place(scope, load.operands[1])
+            first_row = Enzyme.Compiler.constant_offset(0)
+            safe = case in (:equal, :unequal)
+            @test Enzyme.Compiler.reads_before_write(scope, load, store, at, first_row, 8) == safe
+            # Reading the previous row must still count as a read of row 1.
+            previous = Enzyme.Compiler.plus(at, Enzyme.Compiler.constant_offset(-8))
+            @test !Enzyme.Compiler.reads_before_write(scope, load, store, previous, first_row, 8)
+            # A proof kept for other pairs of arrays must say that it asked about this argument.
+            if case == :equal
+                asked = Set{Tuple{LLVM.Value, Int}}()
+                unnamed = Enzyme.Compiler.OffsetScope(facts, LLVM.Value[], true, dims, asked)
+                index = only(i for i in load.parent.instructions if i isa LLVM.SelectInst)
+                @test !Enzyme.Compiler.excludes_singleton(unnamed, index, index.operands[1].operands[1])
+                @test (fn.parameters[2], Enzyme.Compiler.ARGUMENT_ITSELF) in asked
+            end
         end
     end
 end

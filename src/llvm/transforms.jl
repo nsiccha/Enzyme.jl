@@ -10,10 +10,33 @@
 const ALLOC_OPT_DROPS_METADATA = (v"1.12.0-" <= VERSION < v"1.12.5") ||
     (v"1.13.0-" <= VERSION < v"1.13.2")
 
+# Before Julia 1.13, AllocOpt counts an atomic update as a read of the object but
+# only a write to its field. When splitting the object it can omit that field's
+# stack slot and still redirect the update to it. Make the read explicit just
+# before AllocOpt. An unused unordered load can then be removed, and the original
+# update keeps its ordering. Only locally allocated objects can be split.
+function mark_atomic_field_read!(inst::Union{LLVM.AtomicRMWInst, LLVM.AtomicCmpXchgInst})::Bool
+    ptr = inst.operands[1]
+    is_fresh_object(first(get_base_and_offset(ptr))) || return false
+    LLVM.@dispose builder = IRBuilder() begin
+        position!(builder, LLVM.before(inst))
+        read = load!(builder, inst.operands[2].value_type, ptr)
+        read.alignment = inst.alignment
+        read.ordering = LLVM.AtomicOrdering.Unordered
+    end
+    return true
+end
+
 function stash_gc_alloc_types!(f::LLVM.Function)
-    ALLOC_OPT_DROPS_METADATA || return false
-    types = LLVM.Metadata[]
+    (ALLOC_OPT_DROPS_METADATA || VERSION < v"1.13-") || return false
+    haskey(f.parent.functions, "julia.gc_alloc_obj") || return false
+    changed = false
+    types = ALLOC_OPT_DROPS_METADATA ? LLVM.Metadata[] : nothing
     for bb in f.blocks, inst in bb.instructions
+        if VERSION < v"1.13-" && inst isa Union{LLVM.AtomicRMWInst, LLVM.AtomicCmpXchgInst}
+            changed |= mark_atomic_field_read!(inst)
+        end
+        ALLOC_OPT_DROPS_METADATA || continue
         inst isa LLVM.CallInst || continue
         haskey(inst.metadata, "enzymejl_gc_alloc_rt") || continue
         called_function_name(inst) == "julia.gc_alloc_obj" || continue
@@ -21,12 +44,14 @@ function stash_gc_alloc_types!(f::LLVM.Function)
         isempty(nm) && continue
         push!(types, MDString(nm), inst.metadata["enzymejl_gc_alloc_rt"].operands[1]::MDString)
     end
-    if isempty(types)
+    if !ALLOC_OPT_DROPS_METADATA
+        return changed
+    elseif isempty(types)
         delete!(f.metadata, "enzymejl_gc_alloc_types")
     else
         f.metadata["enzymejl_gc_alloc_types"] = MDNode(types)
     end
-    return false
+    return changed
 end
 
 function restore_gc_alloc_types!(f::LLVM.Function)

@@ -1,0 +1,10 @@
+summary = "The check for reads after a write recognizes loop bounds computed from array addresses and matrix broadcasts that handle the first row separately"
+tests = [
+    "test/const_overwritten_after_read.jl",
+    "test/overwritten_const_reads.jl",
+    "test/overwritten_container_reads.jl",
+    "test/overwritten_global_buffers.jl",
+    "test/overwritten_global_reads.jl",
+    "test/overwritten_object_reads.jl",
+    "test/overwritten_object_writes.jl",
+]

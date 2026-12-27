@@ -571,3 +571,119 @@ const OGB_KEEPING = (
     x = ogb_x()
     @test ogb_gradient(Val(mode), f, x) ≈ expected(ogb_x())
 end
+
+# Making room for a new entry copies the old entries. Only the functions that read
+# the new entry from the log need a derivative for the log.
+const OGB_ANY_LOG = Any[]
+const OGB_TYPED_LOG = Vector{Float64}[]
+ogb_append_any(x) = (y = 2 .* x; push!(OGB_ANY_LOG, y); sum(y))
+ogb_append_typed(x) = (y = 2 .* x; push!(OGB_TYPED_LOG, y); sum(y))
+ogb_read_any(x) = (push!(OGB_ANY_LOG, 2 .* x); sum(OGB_ANY_LOG[end]::Vector{Float64}))
+ogb_read_typed(x) = (push!(OGB_TYPED_LOG, 2 .* x); sum(OGB_TYPED_LOG[end]))
+ogb_read_any(x, i) = (push!(OGB_ANY_LOG, 2 .* x); sum(OGB_ANY_LOG[i]::Vector{Float64}))
+ogb_read_typed(x, i) = (push!(OGB_TYPED_LOG, 2 .* x); sum(OGB_TYPED_LOG[i]))
+function ogb_replace_existing(x)
+    isempty(OGB_TYPED_LOG) && return sum(x)
+    OGB_TYPED_LOG[1] = 2 .* x
+    return sum(OGB_TYPED_LOG[1])
+end
+
+function ogb_log_derivative(mode, f, args...)
+    x = ogb_x()
+    if mode == :forward
+        return only(autodiff(Forward, Const(f), Duplicated(x, ones(3)), args...))
+    end
+    dx = zero(x)
+    autodiff(Reverse, Const(f), Active, Duplicated(x, dx), args...)
+    return dx
+end
+
+# On Julia 1.10 the compiler can replace history[end] with the vector just stored.
+# Pass the index at run time to make sure that the derivative really reads the list.
+ogb_log_index(history) = VERSION < v"1.11-" ? (Const(length(history) + 1),) : ()
+
+@testset "Append to a global list of $T ($mode)" for (T, history, keep, read_back) in (
+            (Any, OGB_ANY_LOG, ogb_append_any, ogb_read_any),
+            (Vector{Float64}, OGB_TYPED_LOG, ogb_append_typed, ogb_read_typed),
+        ), mode in (:reverse, :forward)
+    empty!(history)
+    sizehint!(history, 0)
+    if T === Vector{Float64}
+        @test ogb_gradient(Val(mode), ogb_replace_existing, ogb_x()) ≈ ones(3)
+    end
+    # Check the first call alone. An error on the second direction could hide a
+    # lost derivative on the first, when the list had no elements yet.
+    @test_throws OGBError ogb_log_derivative(mode, read_back, ogb_log_index(history)...)
+    @test isempty(history)
+    @test ogb_gradient(Val(mode), keep, ogb_x()) ≈ fill(2.0, 3)
+    @test last(history) == 2 .* ogb_x()
+    @test_throws OGBError ogb_log_derivative(mode, read_back, ogb_log_index(history)...)
+
+    # Make the next append grow the backing memory even if an earlier call left spare space.
+    if VERSION >= v"1.11-"
+        memory = history.ref.mem
+        capacity = length(memory) + 1 - Base.memoryrefoffset(history.ref)
+        for _ in (length(history) + 1):capacity
+            push!(history, zeros(3))
+        end
+    end
+    before = copy(history)
+    @test ogb_gradient(Val(mode), keep, ogb_x()) ≈ fill(2.0, 3)
+    @test history[1:length(before)] == before
+    @test length(history) == length(before) + (mode == :forward ? 3 : 1)
+    if VERSION >= v"1.11-"
+        @test history.ref.mem !== memory
+    end
+    empty!(history)
+    sizehint!(history, 0)
+    @test_throws OGBError ogb_log_derivative(mode, read_back, ogb_log_index(history)...)
+    @test isempty(history)
+
+    if VERSION < v"1.11-"
+        # Also check the literal history[end]. If the load disappears the sum must
+        # still receive the full derivative, even on the first call.
+        for _ in 1:2
+            result = try
+                ogb_log_derivative(mode, read_back)
+            catch err
+                err isa OGBError || rethrow()
+                nothing
+            end
+            @test result === nothing || result ≈ (mode == :forward ? 6.0 : fill(2.0, 3))
+        end
+    end
+end
+
+# Several such lists are compared in one check.
+ogb_append_both(x) = (y = 2 .* x; push!(OGB_ANY_LOG, y); push!(OGB_TYPED_LOG, 3 .* x); sum(y))
+ogb_append_shared(x) = (y = 2 .* x; push!(OGB_ANY_LOG, y); push!(OGB_TYPED_LOG, y); sum(y))
+function ogb_read_both(x, i)
+    push!(OGB_ANY_LOG, 2 .* x)
+    push!(OGB_TYPED_LOG, 3 .* x)
+    return sum(OGB_ANY_LOG[i]::Vector{Float64}) + sum(OGB_TYPED_LOG[i])
+end
+@testset "Append to two global lists ($mode)" for mode in (:reverse, :forward)
+    for history in (OGB_ANY_LOG, OGB_TYPED_LOG)
+        empty!(history)
+        sizehint!(history, 0)
+    end
+    @test_throws OGBError ogb_log_derivative(mode, ogb_read_both, Const(1))
+    @test isempty(OGB_ANY_LOG) && isempty(OGB_TYPED_LOG)
+    # The second round finds entries in both.
+    for _ in 1:2
+        @test ogb_gradient(Val(mode), ogb_append_both, ogb_x()) ≈ fill(2.0, 3)
+    end
+    @test length(OGB_ANY_LOG) == length(OGB_TYPED_LOG) == (mode == :forward ? 6 : 2)
+    @test_throws OGBError ogb_log_derivative(mode, ogb_read_both, Const(1))
+end
+
+# One vector in both lists. Where a closure of `_growend!` moves the elements, a gradient is refused once both
+# lists hold the same vector, although the function reads neither.
+@testset "Append one vector to two global lists ($mode)" for mode in (:reverse, :forward)
+    foreach(empty!, (OGB_ANY_LOG, OGB_TYPED_LOG))
+    for round in 1:2
+        # Forward takes one derivative for each element of `x`.
+        held = round == 2 || mode == :forward
+        @test ogb_gradient(Val(mode), ogb_append_shared, ogb_x()) ≈ fill(2.0, 3) broken = held && v"1.11-" <= VERSION < v"1.13-"
+    end
+end

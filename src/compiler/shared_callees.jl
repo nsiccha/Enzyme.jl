@@ -57,6 +57,9 @@ const SHARED_CALLEE_DECL_ATTR = "enzymejl_shared_callee"
 # The functions of a shared derivative in the module that defines them, and that module.
 const SHARED_CALLEE_DEFINED_ATTR = "enzymejl_shared_callee_defined"
 const SHARED_CALLEE_DEFINED_FLAG = "enzymejl_shared_callees_defined"
+# On the augmented forward pass of one, there: the index of its tape in what it returns, or -1 if it
+# returns nothing else, and the name of its reverse pass (`shared_tape_reader`).
+const SHARED_CALLEE_TAPE_ATTR = "enzymejl_shared_callee_tape"
 # A module that calls shared derivatives. Another derivative cannot differentiate it again.
 const SHARED_CALLEE_FLAG = "enzymejl_shared_callees"
 
@@ -208,7 +211,11 @@ them in its module (`import_shared_callee!`). `validity` is a `CodeInstance` tha
 derivative was compiled from (`track_validity`). `relied` says that the module it was compiled
 in carries `enzyme_const_origin_relied`: a caching decision there, perhaps in this derivative,
 relied on the check `autodiff` makes before a call, so every module that calls it needs that
-check as well (`import_shared_callee!`).
+check as well (`import_shared_callee!`). `mixed` says the same of `enzyme_mixed_activity`: code there,
+perhaps in this derivative, may write active data into memory of a `Const` argument, so a module
+that calls it must not rely on that check either (`record_mixed_activity!`). `reshaped_left` says
+that a function there hands an array that `reshape` made of a constant one to its callers, which only read it
+in that module.
 """
 struct SharedCalleeDerivative
     key::SharedCalleeKey
@@ -226,6 +233,8 @@ struct SharedCalleeDerivative
     by_threads::Bool
     findings::Any
     relied::Bool
+    mixed::Bool
+    reshaped_left::Bool
 end
 
 """
@@ -524,23 +533,32 @@ end
 # The kinds of metadata that mark code with facts of the function being differentiated.
 struct CallerActivityKinds
     inactive::Cuint
+    inactive_val::Cuint
     constant_field_store::Cuint
     constant_rule_args::Cuint
+    reshape_source::Cuint
 end
 
 function CallerActivityKinds(mod::LLVM.Module)
     ctx = LLVM.context(mod)
     inactive = "enzyme_inactive"
+    inactive_val = "enzyme_inactive_val"
     return CallerActivityKinds(
         LLVM.API.LLVMGetMDKindIDInContext(ctx, inactive, length(inactive)),
+        LLVM.API.LLVMGetMDKindIDInContext(ctx, inactive_val, length(inactive_val)),
         LLVM.API.LLVMGetMDKindIDInContext(ctx, CONSTANT_FIELD_STORE, length(CONSTANT_FIELD_STORE)),
         LLVM.API.LLVMGetMDKindIDInContext(ctx, CONSTANT_RULE_ARGS, length(CONSTANT_RULE_ARGS)),
+        LLVM.API.LLVMGetMDKindIDInContext(ctx, RESHAPE_SOURCE, length(RESHAPE_SOURCE)),
     )
 end
 
 function has_caller_activity(inst::LLVM.API.LLVMValueRef, kinds::CallerActivityKinds)::Bool
     LLVM.API.LLVMGetMetadata(inst, kinds.constant_field_store) != C_NULL && return true
     LLVM.API.LLVMGetMetadata(inst, kinds.constant_rule_args) != C_NULL && return true
+    LLVM.API.LLVMGetMetadata(inst, kinds.reshape_source) != C_NULL && return true
+    if LLVM.API.LLVMGetMetadata(inst, kinds.inactive_val) != C_NULL
+        inactive_reason(LLVM.Instruction(inst).metadata["enzyme_inactive_val"]) == INACTIVE_CONSTANT_FIELD && return true
+    end
     LLVM.API.LLVMGetMetadata(inst, kinds.inactive) != C_NULL || return false
     md = LLVM.Instruction(inst).metadata
     return inactive_reason(md["enzyme_inactive"]) in (INACTIVE_FROM_ACTIVITY, INACTIVE_CONSTANT_FIELD)
@@ -753,6 +771,15 @@ function import_shared_callee!(fn::LLVM.Function, entry::SharedCalleeDerivative,
     # others (its key says this module carries `enzyme_const_args_disjoint`): `_link` then
     # keeps the check `autodiff` makes before each call of this module's derivative.
     entry.relied && record_const_origin_reliance!(mod)
+    # Nothing of the callee is differentiated here, so no handler marks what it writes.
+    if (entry.mixed || entry.reshaped_left) && needs_mixed_activity_mark(mod)
+        if entry.mixed || writes_reshaped(fn, enzyme_ctx)
+            mark_mixed_activity!(mod)
+        else
+            # A derivative made here may hand the array on to another module.
+            mark_reshaped_constant_left!(mod)
+        end
+    end
     if !haskey(LLVM.flags(mod), SHARED_CALLEE_FLAG)
         LLVM.flags(mod)[SHARED_CALLEE_FLAG, LLVM.API.LLVMModuleFlagBehaviorWarning] =
             LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
@@ -898,6 +925,7 @@ function define_shared_callee!(fn::LLVM.Function, key::SharedCalleeKey, enzyme_c
     if augmented_primalf !== nothing
         augmented_name = shared_callee_name("augmented_", primal, id)
         augmented_type = export_shared_callee!(augmented_primalf, augmented_name, "augmented")
+        existed[1] && push!(augmented_primalf.function_attributes, StringAttribute(SHARED_CALLEE_TAPE_ATTR, string(returns[1], ' ', gradient)))
     end
     if !haskey(LLVM.flags(mod), SHARED_CALLEE_DEFINED_FLAG)
         LLVM.flags(mod)[SHARED_CALLEE_DEFINED_FLAG, LLVM.API.LLVMModuleFlagBehaviorWarning] =
@@ -1144,7 +1172,8 @@ function publish_defined_shared_callee!(mod::LLVM.Module, jd, defined::DefinedSh
     entry = SharedCalleeDerivative(
         use.key, world, validity, "", use.augmented, use.gradient, declarations, use.returns,
         use.existed, use.uses_arena, edges, activity_deps, defined.enzyme_ctx.by_threads, findings,
-        haskey(LLVM.flags(mod), "enzyme_const_origin_relied"),
+        haskey(LLVM.flags(mod), "enzyme_const_origin_relied"), haskey(LLVM.flags(mod), "enzyme_mixed_activity"),
+        haskey(LLVM.flags(mod), "enzyme_reshaped_constant_left"),
     )
     lock(SHARED_CALLEE_LOCK)
     try
@@ -1209,6 +1238,29 @@ end
 
 is_defined_shared_callee(f::LLVM.Function)::Bool = haskey(f.function_attributes, SHARED_CALLEE_DEFINED_ATTR)
 
+"""
+    shared_tape_reader(f)::Union{Nothing, Tuple{Vector{Cuint}, LLVM.Argument}}
+
+Where the tape of `f` goes if `f` is the augmented forward pass of a shared derivative that this
+module defines: the index path of the tape in what `f` returns, and the parameter of its reverse
+pass that takes it. Other modules call the two by address, so what the reverse pass does with the
+tape counts also where no caller in this module gets that far. One that throws after the forward
+pass, such as for constant data used as temporary storage, has no call of the reverse pass, or one
+that no tape of `f` reaches.
+"""
+function shared_tape_reader(f::LLVM.Function)::Union{Nothing, Tuple{Vector{Cuint}, LLVM.Argument}}
+    for attr in collect(f.function_attributes)
+        (attr isa LLVM.StringAttribute && attr.kind == SHARED_CALLEE_TAPE_ATTR) || continue
+        index, gradient = split(attr.value, ' '; limit = 2)
+        functions = LLVM.functions(LLVM.parent(f))
+        haskey(functions, String(gradient)) || return nothing
+        # libEnzyme appends the tape to the other parameters.
+        tape = last(collect(LLVM.parameters(functions[String(gradient)])))
+        return (index == "-1" ? Cuint[] : Cuint[parse(Cuint, index)], tape)
+    end
+    return nothing
+end
+
 # Why there is no shared derivative of `key`, kept until the callee or a rule changes.
 function declined_shared_callee(key::SharedCalleeKey, world::UInt, reason::String)::SharedCalleeDerivative
     edges = add_edge!(Any[], key.mi)
@@ -1216,7 +1268,7 @@ function declined_shared_callee(key::SharedCalleeKey, world::UInt, reason::Strin
     validity = track_validity(edges)
     return SharedCalleeDerivative(
         key, world, validity, reason, "", "", UInt8[], (0, 0, 0), (false, false, false),
-        false, edges, Any[], false, nothing, false,
+        false, edges, Any[], false, nothing, false, false, false,
     )
 end
 

@@ -133,6 +133,25 @@ function cow_zerofill(u, X, y, z, consts)
     return cow_probe(sum(abs2, y) + z[1])
 end
 
+# The matrix is an array that `reshape` makes of a vector, and nothing is written through it.
+function cow_reshaped(u, X, y, z, consts)
+    mul!(y, reshape(consts[2], COW_N, COW_D), u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+# A helper returns that array.
+@noinline cow_as_matrix(consts) = reshape(consts[2], COW_N, COW_D)
+function cow_reshaped_returned(u, X, y, z, consts)
+    mul!(y, cow_as_matrix(consts), u)
+    return cow_probe(cow_finish!(z, y))
+end
+
+# Such an array of the other buffer, written with differentiable numbers.
+function cow_buffer_reshaped(u, X, y, z, consts)
+    mul!(y, X, u)
+    return cow_probe(cow_finish!(reshape(z, COW_N ÷ 2, 2), y))
+end
+
 # A constant stored into the matrix itself, through a vector sharing its
 # memory: legal for Const memory, and the reverse pass must read the matrix as
 # the product saw it.
@@ -186,7 +205,7 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
     reference, _ = cow_gradient(cow_fresh)
     @test any(!iszero, reference)
 
-    @testset "gradient: $f" for f in (cow_direct, cow_slots)
+    @testset "gradient: $f" for f in (cow_direct, cow_slots, cow_reshaped, cow_reshaped_returned, cow_buffer_reshaped)
         du, _ = cow_gradient(f)
         @test du ≈ reference rtol = 1.0e-12
     end
@@ -209,12 +228,19 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
     if COW_MALLINFO2[] != C_NULL
         matrix_bytes = COW_N * COW_D * sizeof(Float64)
         constant_writes = (cow_constantstore, cow_constantcall, cow_zerofill)
-        uncopied = (cow_direct, cow_slots, cow_activestore)
+        uncopied = (cow_direct, cow_slots, cow_activestore, cow_buffer_reshaped)
         COW_POINTER_WRITES && (uncopied = (uncopied..., constant_writes...))
         @testset "matrix not copied: $f" for f in uncopied
             cow_gradient(f)
             _, live = cow_gradient(f)
             @test live < matrix_bytes ÷ 2
+        end
+        # Enzyme.jl marks the constant source of these arrays, but the declared libEnzyme does not
+        # follow that mark yet and saves the matrix. On Julia 1.10 it needs no mark in the first one.
+        @testset "matrix not copied: $f" for f in (cow_reshaped, cow_reshaped_returned)
+            cow_gradient(f)
+            _, live = cow_gradient(f)
+            @test live < matrix_bytes ÷ 2 broken = VERSION >= v"1.11-" || f === cow_reshaped_returned
         end
         # cow_overwrite writes the matrix's own memory and needs the copy, so it is
         # also the control that the measurement sees a copy.
@@ -1518,36 +1544,84 @@ end
 # shares the matrix's memory with the buffer the function writes later: `autodiff`
 # runs the ordinary derivative, which copies the matrix, and the gradient is the
 # one of the matrix as the product read it.
-function cow_alias_gradient()
+function cow_alias_gradient(f)
     X, u = cow_setup()
     du = zero(u)
     # The buffer the function writes after the product is the matrix's own memory.
-    y = (Ref(zeros(COW_N)),)
-    dy = (Ref(zeros(COW_N)),)
-    z = (Ref(vec(X)),)
-    dz = (Ref(zeros(COW_N * COW_D)),)
+    y = zeros(COW_N)
+    dy = zero(y)
+    z = vec(X)
+    dz = zero(z)
+    # For reshapes only the second field overlaps the output.
+    consts = (f === cow_slots ? X : zeros(1, 1), vec(X))
+    if f === cow_slots
+        y, dy, z, dz = (Ref(y),), (Ref(dy),), (Ref(z),), (Ref(dz),)
+    end
     GC.gc()
     pool = Enzyme.Compiler.tape_pool_limit!(0)
     before = COW_MALLINFO2[] == C_NULL ? 0 : cow_live_bytes()
     try
-        autodiff(Reverse, Const(cow_slots), Active, Duplicated(u, du), Const(nothing), Duplicated(y, dy), Duplicated(z, dz), Const((X, vec(X))))
+        autodiff(Reverse, Const(f), Active, Duplicated(u, du), Const(nothing), Duplicated(y, dy), Duplicated(z, dz), Const(consts))
         return du, COW_LIVE_IN_REVERSE[] - before
     finally
         Enzyme.Compiler.tape_pool_limit!(pool)
     end
 end
 
-@testset "An aliasing call of a shape that is not copied otherwise" begin
+@testset "The output shares the matrix's memory: $f" for f in (cow_slots, cow_reshaped, cow_reshaped_returned)
     X, u = cow_setup()
     # The first column of the matrix is overwritten after the product, which saw it whole.
     reference = 1.0e-3 .* (X' * exp.(1.0e-3 .* (X * u)))
-    cow_alias_gradient()
-    du, live = cow_alias_gradient()
+    cow_alias_gradient(f)
+    du, live = cow_alias_gradient(f)
     @test du ≈ reference rtol = 1.0e-12
     if COW_MALLINFO2[] != C_NULL
         @test live >= COW_N * COW_D * sizeof(Float64)
     end
     # The same function on memory that is not shared stays uncopied (testset above).
+end
+
+# Creating the header before a write is not enough. Reading the element
+# through that header afterwards would lose the derivative of the store.
+function cow_reshaped_late_read(u, X, y, z, consts)
+    A = cow_as_matrix(consts)
+    z[1] = u[1]
+    return A[1, 1] * u[1]
+end
+
+function cow_reshaped_overwrite(u, X, y, z, consts)
+    mul!(y, cow_as_matrix(consts), u)
+    consts[2][1] = 5.0
+    return cow_probe(sum(abs2, y))
+end
+
+@testset "Reverse saves the data behind a constant reshape when needed" begin
+    @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError cow_alias_gradient(cow_reshaped_late_read)
+    X, u = cow_setup()
+    cow_gradient(cow_reshaped_overwrite)
+    du, live = cow_gradient(cow_reshaped_overwrite)
+    @test du ≈ cow_sumsq_gradient(X, u) rtol = 1.0e-12
+    COW_MALLINFO2[] != C_NULL && @test live >= sizeof(X)
+
+    w = exp.(1.0e-3 .* (X * u))
+    expected = 1.0e-3 .* (X' * w)
+    @testset "runtime activity and split mode: $f" for f in (cow_reshaped, cow_reshaped_returned)
+        cow_gradient(f, set_runtime_activity(Reverse))
+        du, live = cow_gradient(f, set_runtime_activity(Reverse))
+        @test du ≈ expected rtol = 1.0e-12
+        COW_MALLINFO2[] != C_NULL && @test live >= sizeof(X)
+
+        # Split mode permits the caller to change the matrix between passes.
+        data, grad = copy(X), zero(u)
+        y, z = zeros(COW_N), zeros(COW_N)
+        args = (Duplicated(u, grad), Const(nothing), Duplicated(y, zero(y)), Duplicated(z, zero(z)), Const((data, vec(data))))
+        forward, reverse = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(f)}, Active, typeof.(args)...)
+        tape, primal, _ = forward(Const(f), args...)
+        @test primal ≈ sum(w)
+        fill!(data, 0.0)
+        reverse(Const(f), args..., 1.0, tape)
+        @test grad ≈ expected rtol = 1.0e-12
+    end
 end
 
 # A later call of a function with a custom rule. Whether the call writes differentiable data

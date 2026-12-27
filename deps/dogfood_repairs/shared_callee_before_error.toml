@@ -1,0 +1,2 @@
+summary = "A function whose derivative raises, such as for constant data used as temporary storage, no longer leaves a derivative of a non-inlined callee behind that later gradients crash in"
+tests = ["test/shared_callee_derivatives.jl"]

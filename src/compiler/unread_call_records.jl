@@ -67,7 +67,8 @@ end
 function hold_in_caches!(todo::Vector{ReferenceHolder}, @nospecialize(ptr::LLVM.Value), at::Int, held::Union{Nothing, HeldReference}, dl::LLVM.DataLayout)::Bool
     nesting(held) < TRACKED_TAPE_NESTING || return false
     caches = tape_sources(ptr; into = true)
-    caches === nothing && return false
+    # None for a cache in the tape of a reverse pass that no caller in the module gets to.
+    (caches === nothing || isempty(caches)) && return false
     for cache in caches
         offset = tape_offset(dl, ptr, cache)
         offset isa Tuple || return false
@@ -126,7 +127,7 @@ function tape_use(check::ReferenceReads, @nospecialize(user::LLVM.Value), @nospe
         elseif is_tape_copy(user)
             user.arguments[1] == val && return true
             larger = tape_sources(user.arguments[1])
-            larger === nothing && return false
+            (larger === nothing || isempty(larger)) && return false
             for to in larger
                 push!(check.todo, (to, Cuint[], check.held))
             end

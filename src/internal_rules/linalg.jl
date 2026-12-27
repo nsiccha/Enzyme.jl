@@ -1317,14 +1317,36 @@ end
 
 # SparseArrays' `mul!(C, A, B, α, β)` for a sparse `A` writes only the elements of `C`, so a
 # later call of it does not make this rule copy a `Const` `A` (`rule_primal_writes`).
-Compiler.rule_primal_writes(
-    ::Type{
-        <:Tuple{
-            typeof(LinearAlgebra.mul!), Array, SparseArrays.SparseMatrixCSCUnion, StridedVecOrMat,
-            Number, Number,
-        },
-    },
-) = (2,)
+const SparseMulSignature = Tuple{
+    typeof(LinearAlgebra.mul!), Array, SparseArrays.SparseMatrixCSCUnion, StridedVecOrMat,
+    Number, Number,
+}
+Compiler.rule_primal_writes(::Type{<:SparseMulSignature}) = (2,)
+Compiler.rule_returns_destination(::Type{<:SparseMulSignature}) = true
+
+# With runtime activity, the primal itself in place of a shadow marks a constant
+# in that direction. Returning it is safe only when the product is constant too.
+function _check_sparse_mul_shadow(config, C, A, B, α, β)
+    missing_return = C isa Const && EnzymeRules.needs_shadow(config)
+    for i in 1:EnzymeRules.width(config)
+        _active_shadow(config, C, i) === nothing || continue
+        constant_product = α isa Const && β isa Const &&
+            _active_shadow(config, A, i) === nothing && _active_shadow(config, B, i) === nothing
+        constant_product && !missing_return && continue
+        msg = Compiler.CONSTANT_STORAGE_HEADLINE * "\n\n" *
+            "The product of `mul!(C, A, B, α, β)` needs a derivative in a direction where the destination `C` is constant. " *
+            "Pass the argument holding `C` as `Duplicated(x, make_zero(x))` or allocate `C` inside the differentiated call."
+        throw(Compiler.EnzymeRuntimeActivityError(msg, nothing, nothing))
+    end
+    return nothing
+end
+
+function Compiler.augmented_primal_with_read(
+        config::EnzymeRules.RevConfig, func::Const{typeof(LinearAlgebra.mul!)}, ::Type{RT}, C, A, B, α, β,
+    ) where {RT}
+    _check_sparse_mul_shadow(config, C, A, B, α, β)
+    return EnzymeRules.augmented_primal(config, func, RT, C, A, B, α, β)
+end
 
 function EnzymeRules.augmented_primal(
         config::EnzymeRules.RevConfig,
@@ -1336,6 +1358,10 @@ function EnzymeRules.augmented_primal(
         α::Annotation{<:Number},
         β::Annotation{<:Number}
     ) where {RT}
+
+    # mul! returns C itself. When the result carries a derivative it must share
+    # C's shadow. A separate zero shadow would discard it in the reverse pass.
+    EnzymeRules.needs_shadow(config) && _check_sparse_mul_shadow(config, C, A, B, α, β)
 
     cache_C = !(isa(β, Const)) ? copy(C.val) : nothing
     # Always need to do forward pass otherwise primal may not be correct
@@ -1413,6 +1439,19 @@ function _muladdproject!(::Type{<:Complex}, dB::AbstractArray{<:Real}, A::Abstra
     return dB .+= real.(α .* tmp)
 end
 
+@inline function _sparse_scale_lane(args, i)
+    config, C, scale, value = args
+    dC = _active_shadow(config, C, i)
+    dC === nothing && return zero(scale)
+    return _project(typeof(scale), conj(LinearAlgebra.dot(dC, value)))
+end
+
+@inline function _sparse_scale_derivative(config, C, scale, value)
+    scale isa Const && return nothing
+    args = (config, C, scale.val, value)
+    N = EnzymeRules.width(config)
+    return N == 1 ? _sparse_scale_lane(args, 1) : ntuple(Base.Fix1(_sparse_scale_lane, args), Val(N))
+end
 
 function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
@@ -1430,98 +1469,24 @@ function EnzymeRules.reverse(
     Aval = !isnothing(cache_A) ? cache_A : A.val
     Bval = !isnothing(cache_B) ? cache_B : B.val
 
-    rta = EnzymeRules.runtime_activity(config)
-    A_is_const = isa(A, Const) || (rta && A.dval === A.val)
-    B_is_const = isa(B, Const) || (rta && B.dval === B.val)
-    C_is_const = isa(C, Const) || (rta && C.dval === C.val)
-
-    N = EnzymeRules.width(config)
-    if !C_is_const
-        dCs = C.dval
-        dBs = B_is_const ? dCs : B.dval
-        dα = if !isa(α, Const)
-            if N == 1
-                _project(typeof(α.val), conj(LinearAlgebra.dot(C.dval, cache_α)))
-            else
-                ntuple(Val(N)) do i
-                    Base.@_inline_meta
-                    _project(typeof(α.val), conj(LinearAlgebra.dot(C.dval[i], cache_α)))
-                end
-            end
-        else
-            nothing
+    # Both dot products need the incoming dC, before multiplying it by conj(β).
+    dα = _sparse_scale_derivative(config, C, α, cache_α)
+    dβ = _sparse_scale_derivative(config, C, β, Cval)
+    for i in 1:EnzymeRules.width(config)
+        dC = _active_shadow(config, C, i)
+        dC === nothing && continue
+        dA = _active_shadow(config, A, i)
+        dB = _active_shadow(config, B, i)
+        if dA !== nothing
+            # Only the stored entries of dA receive the outer product.
+            _sparse_accumulate_outer!(dA, dC, Bval, conj(α.val))
         end
-
-        dβ = if !isa(β, Const)
-            if N == 1
-                _project(typeof(β.val), conj(LinearAlgebra.dot(C.dval, Cval)))
-            else
-                ntuple(Val(N)) do i
-                    Base.@_inline_meta
-                    _project(typeof(β.val), conj(LinearAlgebra.dot(C.dval[i], Cval)))
-                end
-            end
-        else
-            nothing
+        if dB !== nothing
+            Targs = promote_type(eltype(Aval), eltype(dC), typeof(α.val))
+            _muladdproject!(Targs, dB, Aval', dC, conj(α.val))
         end
-
-        for i in 1:N
-            if !A_is_const
-                # dA .+= α'dC*B'
-                # You need to be careful so that dA sparsity pattern does not change. Otherwise
-                # you will get incorrect gradients.
-                dA = EnzymeRules.width(config) == 1 ? A.dval : A.dval[i]
-                dC = EnzymeRules.width(config) == 1 ? C.dval : C.dval[i]
-                # Walk the stored entries of dA in place: same entries as `findnz(dA)`,
-                # without allocating the index vectors or searching for each entry.
-                _sparse_accumulate_outer!(dA, dC, Bval, conj(α.val))
-                # mul!(dA, dCs, Bval', α.val, true)
-            end
-
-            if !B_is_const
-                #dB .+= α*A'*dC
-                # Get the type of all arguments since we may need to
-                # project down to a smaller type during accumulation
-                if N == 1
-                    Targs = promote_type(eltype(Aval), eltype(dCs), typeof(α.val))
-                    _muladdproject!(Targs, dBs, Aval', dCs, conj(α.val))
-                else
-                    Targs = promote_type(eltype(Aval), eltype(dCs[i]), typeof(α.val))
-                    _muladdproject!(Targs, dBs[i], Aval', dCs[i], conj(α.val))
-                end
-            end
-            #dC = dC*conj(β.val)
-            if N == 1
-                dCs .*= _project(eltype(dCs), conj(β.val))
-            else
-                dCs[i] .*= _project(eltype(dCs[i]), conj(β.val))
-            end
-        end
-    else
-        # C is constant so there is no gradient information to compute
-
-        dα = if !isa(α, Const)
-            if N == 1
-                zero(α.val)
-            else
-                ntuple(Returns(zero(α.val)), Val(N))
-            end
-        else
-            nothing
-        end
-
-
-        dβ = if !isa(β, Const)
-            if N == 1
-                zero(β.val)
-            else
-                ntuple(Returns(zero(β.val)), Val(N))
-            end
-        else
-            nothing
-        end
+        dC .*= _project(eltype(dC), conj(β.val))
     end
-
     return (nothing, nothing, nothing, dα, dβ)
 end
 

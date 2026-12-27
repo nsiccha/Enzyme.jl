@@ -93,11 +93,46 @@ end
             @test length(cache.reads) == 1
             @test length(cache.writes) == 2
             facts = cache.walk.facts[fn]
-            @test OAP.one_array_blocks!(fn, facts, true, r, b) === facts.branches[true].run
+            @test OAP.one_array_blocks!(fn, facts, true, r, b) === facts.branches[(true, 0)].run
             @test length(OAP.one_array_blocks!(fn, facts, true, r, a)) == 2
             # A caller checking one batch need not supply its own cache.
             pairs = OAP.late_pairs(fn, [r], [a, b], nothing)
             @test pairs == [(r, w, OAP.late_reads(cache, fn, r, w, nothing)) for w in (a, b)]
+        end
+    end
+end
+
+# The array that the store goes to lies in a tuple. Its address is the smaller one of two elements.
+@testset "A store at the minimum of two addresses" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        data = typed ? "double*" : "ptr"
+        obj = typed ? "double**" : "ptr"
+        tup = typed ? "double***" : "ptr"
+        @testset "$use" for (use, lost) in ("store double %x, $data %s" => true, "%bound = icmp eq i64 %m, 0" => false)
+            ir = """
+            declare i64 @llvm.umin.i64(i64, i64)
+            define double @chosen($tup %t, $obj %c, double %x) {
+                %a = load $obj, $tup %t
+                %p = load $data, $obj %a
+                %q = getelementptr double, $data %p, i64 1
+                %pi = ptrtoint $data %p to i64
+                %qi = ptrtoint $data %q to i64
+                %m = call i64 @llvm.umin.i64(i64 %pi, i64 %qi)
+                $(lost ? "%s = inttoptr i64 %m to $data" : "")
+                $use
+                %r = load $data, $obj %c
+                %v = load double, $data %r
+                ret double %v
+            }
+            """
+            LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+                fn = mod.functions["chosen"]
+                w = OAP.ArgumentArray(OAP.FROM_DUPLICATED, 1, 0, Vector{Float64}, true, nothing)
+                r = OAP.ArgumentArray(OAP.FROM_CONST, 2, -1, Vector{Float64}, true, nothing)
+                @test !OAP.escape_counts(w)
+                @test isempty(OAP.late_pairs(fn, [r], [w], nothing)) == !lost
+            end
         end
     end
 end

@@ -145,6 +145,31 @@ cgs_numbered() = AggregateNumbered(1.0, [1.0 2.0; 3.0 4.0])
 cgs_numbered_lost(b, x) = (cgs_fill!(cgs_column(b), x); cgs_sum(b.data))
 cgs_numbered_read(b, x) = cgs_sum(cgs_column(b)) * x[1]
 cgs_numbered_own(b, x) = (v = cgs_column_or_own(b, x); cgs_fill!(v, x); cgs_sum(v))
+# Reading the original matrix instead of the view used to give a silent zero
+# when the helper selected that matrix. A new matrix leaves the original alone.
+cgs_view_then_data(b, x) = (v = cgs_column_or_own(b, x); cgs_fill!(v, x); cgs_sum(b.data))
+cgs_view_then_matrix(t, x) = (v = cgs_own_view(t, x); cgs_fill!(v, x); cgs_sum(t[2]))
+@noinline cgs_fill_column!(b, x) = (cgs_fill!(cgs_column_or_own(b, x), x); nothing)
+cgs_view_in_helper(b, x) = (cgs_fill_column!(b, x); cgs_sum(b.data))
+cgs_column_unread(b, x) = (cgs_fill_column!(b, x); sum(abs2, x))
+# Even with a fresh view, the same writer can reach the original matrix
+# through a different argument.
+@noinline cgs_other_matrix(b, x) = length(b.data) == length(x) ? x * x' : b.data
+@noinline cgs_fill_pair!(v, a, x) = (cgs_fill!(v, x); cgs_fill!(a, x); nothing)
+@noinline cgs_fill_both!(b, x) = cgs_fill_pair!(cgs_column_or_own(b, x), cgs_other_matrix(b, x), x)
+cgs_other_writer(b, x) = (cgs_fill_both!(b, x); cgs_sum(b.data))
+# The helper returns the matrix itself or a new one, and the caller has the matrix in an object
+# or directly.
+@noinline cgs_fill_other!(b, x) = (cgs_fill!(cgs_other_matrix(b, x), x); nothing)
+cgs_other_in_helper(b, x) = (cgs_fill_other!(b, x); cgs_sum(b.data))
+@noinline cgs_same_or_new(a, x) = length(a) == length(x) ? x * x' : a
+@noinline cgs_column_or_new(a, x) = view(length(a) == length(x) ? x * x' : a, :, 1)
+@noinline cgs_fill_same!(a, x) = (cgs_fill!(cgs_same_or_new(a, x), x); nothing)
+@noinline cgs_fill_same_column!(a, x) = (cgs_fill!(cgs_column_or_new(a, x), x); nothing)
+@noinline cgs_fill_second!(a, x) = cgs_fill_pair!(x * x', cgs_same_or_new(a, x), x)
+cgs_direct_same(a, x) = (cgs_fill_same!(a, x); cgs_sum(a))
+cgs_direct_column(a, x) = (cgs_fill_same_column!(a, x); cgs_sum(a))
+cgs_direct_second(a, x) = (cgs_fill_second!(a, x); cgs_sum(a))
 cgs_index_lost(t, x) = (cgs_fill!(cgs_two_rows(t[2]), x); cgs_sum(t[2]))
 cgs_job_lost(t, x) = (cgs_put_job!(AggregateJob(t[2], 3), x); cgs_sum(t[2]))
 
@@ -156,6 +181,27 @@ cgs_job_lost(t, x) = (cgs_put_job!(AggregateJob(t[2], 3), x); cgs_sum(t[2]))
     @test mode(cgs_numbered_read, cgs_numbered()) ≈ [1.0^2 + 3.0^2, 0.0] rtol = 1.0e-6
     # The sum of the squares of `3 .* x`.
     @test mode(cgs_numbered_own, cgs_numbered()) ≈ 18 .* CGS_X rtol = 1.0e-6
+    # With a matching size, the same helpers return a view of the constant matrix.
+    @test_throws AggregateStorageError mode(cgs_numbered_own, AggregateNumbered(1.0, ones(2, 1)))
+    @test_throws AggregateStorageError mode(cgs_other_own_view, (ones(2), ones(2, 1), 1))
+    @test_throws AggregateStorageError mode(cgs_view_then_data, AggregateNumbered(1.0, ones(2, 1)))
+    @test_throws AggregateStorageError mode(cgs_view_then_matrix, (ones(2), ones(2, 1), 1))
+    @test_throws AggregateStorageError mode(cgs_view_in_helper, AggregateNumbered(1.0, ones(2, 1)))
+    @test mode(cgs_view_then_data, cgs_numbered()) == zero(CGS_X)
+    @test mode(cgs_view_then_matrix, cgs_data()) == zero(CGS_X)
+    @test mode(cgs_view_in_helper, cgs_numbered()) == zero(CGS_X)
+    @test mode(cgs_column_unread, AggregateNumbered(1.0, ones(2, 1))) ≈ 2 .* CGS_X
+    @test_throws AggregateStorageError mode(cgs_other_writer, cgs_numbered())
+    @test_throws AggregateStorageError mode(cgs_other_in_helper, cgs_numbered())
+    @test mode(cgs_other_in_helper, AggregateNumbered(1.0, ones(2, 1))) == zero(CGS_X)
+    @testset "$f" for f in (cgs_direct_same, cgs_direct_column, cgs_direct_second)
+        @test_throws AggregateStorageError mode(f, ones(2, 2))
+        # A matrix that is an argument of the differentiated function itself is refused before
+        # it is known which one the helper returns.
+        if mode in (cgs_held_reverse, cgs_held_forward)
+            @test mode(f, ones(2, 1)) == zero(CGS_X)
+        end
+    end
 end
 
 # Reverse compiles the derivative of a `@noinline` function once for all its callers. The write
@@ -446,14 +492,14 @@ cgs_reset!(c::AggregateCache) = fill!(c.a, 1.0)
 # One of the two arrays.
 cgs_picked(c::AggregateCache) = length(c.a) == 2 ? c.a : c.b
 const CgsRuled = Union{typeof(cgs_buffer), typeof(cgs_copied), typeof(cgs_reset!), typeof(cgs_picked)}
-cgs_buffer_shadow(config, c) = Enzyme.EnzymeRules.width(config) == 1 ? zero(c.a) :
-    ntuple(i -> zero(c.a), Val(Enzyme.EnzymeRules.width(config)))
+cgs_buffer_shadow(config, a) = Enzyme.EnzymeRules.width(config) == 1 ? zero(a) :
+    map(zero, ntuple(Returns(a), Val(Enzyme.EnzymeRules.width(config))))
 function Enzyme.EnzymeRules.forward(
         config::Enzyme.EnzymeRules.FwdConfig, f::Const{<:CgsRuled}, ::Type{<:Annotation},
         c::Const{AggregateCache},
     )
     primal = f.val(c.val)
-    shadow = cgs_buffer_shadow(config, c.val)
+    shadow = cgs_buffer_shadow(config, primal)
     Enzyme.EnzymeRules.needs_shadow(config) || return Enzyme.EnzymeRules.needs_primal(config) ? primal : nothing
     Enzyme.EnzymeRules.needs_primal(config) || return shadow
     return Enzyme.EnzymeRules.width(config) == 1 ? Duplicated(primal, shadow) : BatchDuplicated(primal, shadow)
@@ -464,7 +510,7 @@ function Enzyme.EnzymeRules.augmented_primal(
     )
     returned = f.val(c.val)
     primal = Enzyme.EnzymeRules.needs_primal(config) ? returned : nothing
-    shadow = Enzyme.EnzymeRules.needs_shadow(config) ? cgs_buffer_shadow(config, c.val) : nothing
+    shadow = Enzyme.EnzymeRules.needs_shadow(config) ? cgs_buffer_shadow(config, returned) : nothing
     return Enzyme.EnzymeRules.AugmentedReturn(primal, shadow, nothing)
 end
 Enzyme.EnzymeRules.reverse(
@@ -514,6 +560,14 @@ cgs_rule_dynamic(c, x) = (cgs_fill!(cgs_buffer(c), x); Base.inferencebarrier(cgs
             (cgs_rule_picked, 1), (cgs_rule_behind, 1),
         )
         @test mode(f, AggregateCache(ones(2), ones(2))) ≈ 18 * times * CGS_X
+    end
+    # The same compiled functions can select b, or select a when it shares b's data.
+    for f in (cgs_rule_picked, cgs_rule_behind)
+        @test_throws AggregateStorageError mode(f, AggregateCache(ones(3), ones(2)))
+        data = ones(2, 1)
+        c = AggregateCache(vec(data), vec(data))
+        @test c.a !== c.b && pointer(c.a) == pointer(c.b)
+        @test_throws AggregateStorageError mode(f, c)
     end
     for f in (
             cgs_rule_other, cgs_rule_other_assigned, cgs_rule_both, cgs_rule_helper, cgs_rule_before,
