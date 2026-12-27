@@ -128,7 +128,19 @@ function show_object_comparisons!(mod::LLVM.Module)::Nothing
             for u in collect(f.uses)
                 inst = u.user::LLVM.CallInst
                 position!(builder, LLVM.before(inst))
-                same = LLVM.icmp!(builder, LLVM.IntPredicate.EQ, inst.arguments[1], inst.arguments[2])
+                a, b = inst.arguments
+                # When a loop chooses its next object by comparing the current one,
+                # Reverse cannot reconstruct that comparison from the object it is
+                # still reconstructing. Compare the tracked references directly so
+                # it can save the condition instead of an addrspace(11) cast.
+                # Strip only casts, never a field offset.
+                if a.value_type.addrspace == Derived
+                    lhs, rhs = uncast_pointer(a), uncast_pointer(b)
+                    if is_tracked_pointer(lhs.value_type) && lhs.value_type == rhs.value_type
+                        a, b = lhs, rhs
+                    end
+                end
+                same = LLVM.icmp!(builder, LLVM.IntPredicate.EQ, a, b)
                 LLVM.replace_uses!(inst, same)
                 LLVM.erase!(inst)
             end

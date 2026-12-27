@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, a derivative that replaces a BLAS routine such as asum no longer takes the address of a field for an object, which raised a TypeError in <: or could lose part of a gradient"
+tests = ["test/literal_object_addresses.jl"]

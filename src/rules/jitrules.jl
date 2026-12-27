@@ -45,21 +45,37 @@ differentiable.
 """
 struct ReadonlyArg{Active} end
 
+"""
+    ReadLaterArg{Active, Places}()
+
+The activity `generic_setup` passes, instead of `Active::Bool`, for a constant operand of a
+dynamic call through which the method may write into a `Const` argument that is read
+after the call, at `Places` of the operand (`read_later_places`). The derivative of that
+method then checks its stores there (`mark_constant_storage!`).
+"""
+struct ReadLaterArg{Active, Places} end
+
 @inline is_active_arg(active::Bool) = active
 @inline is_active_arg(::ReadonlyArg{Active}) where {Active} = Active
+@inline is_active_arg(::ReadLaterArg{Active}) where {Active} = Active
 
 @inline is_readonly_arg(@nospecialize(activity)) = activity isa ReadonlyArg
 
 # The activity `generic_setup` passes for an operand.
-activity_value(B::LLVM.IRBuilder, active::Bool, readonly::Bool) =
-    unsafe_to_llvm(B, readonly ? ReadonlyArg{active}() : active)
+function activity_value(
+        B::LLVM.IRBuilder, active::Bool, readonly::Bool, @nospecialize(read_later::Union{Nothing, Tuple}) = nothing,
+    )::LLVM.Value
+    readonly && return unsafe_to_llvm(B, ReadonlyArg{active}())
+    read_later === nothing && return unsafe_to_llvm(B, active)
+    return unsafe_to_llvm(B, ReadLaterArg{active, read_later}())
+end
 
 """
     readonly_args(activity::Tuple)
 
 The `err_if_func_written` a dynamic call's rules compile the method it reaches
-with: `Val(false)`, or one entry per operand, the function first, marking those
-whose activity is `ReadonlyArg`.
+with: `Val(false)`, or one entry per operand, the function first: `true` for those
+whose activity is `ReadonlyArg`, the places for `ReadLaterArg`, `false` for others.
 
 It is computed from the type of `activity` alone, so inference knows the result
 wherever it knows that type. The rules pass it to `thunk`, and when an outer
@@ -73,11 +89,11 @@ without a `ReadonlyArg` did not fold, so the result was
 """
 @generated function readonly_args(activity::Tuple)
     params = activity.parameters
-    flags = Vector{Bool}(undef, length(params))
+    flags = Vector{Union{Bool, Tuple}}(undef, length(params))
     for i in eachindex(params)
-        flags[i] = params[i] <: ReadonlyArg
+        flags[i] = params[i] <: ReadonlyArg ? true : params[i] <: ReadLaterArg ? params[i].parameters[2] : false
     end
-    any(flags) || return :(Val(false))
+    all(==(false), flags) && return :(Val(false))
     return :(Val($(Tuple(flags))))
 end
 
@@ -2467,7 +2483,12 @@ function boxed_constant_argument(gutils, @nospecialize(box::LLVM.Value), call::L
                     value = value.operands[1]
                 end
                 value isa Union{LLVM.ConstantInt, LLVM.ConstantFP, LLVM.PointerNull} && continue
-                value isa LLVM.Argument && is_constant_value(gutils, value) || return false
+                # Preprocessing may also split that copy into a load and a store of each field.
+                if value isa LLVM.LoadInst
+                    constant_argument_memory(gutils, value.operands[1], enzyme_ctx) || return false
+                else
+                    value isa LLVM.Argument && is_constant_value(gutils, value) || return false
+                end
                 copied = true
             elseif inst isa LLVM.CallInst
                 # Preprocessing may retain or re-form the full payload copy.
@@ -2535,6 +2556,8 @@ function generic_setup(
 
     # Operands holding data the readonly check left to the method this call reaches.
     readonly = readonly_operands(orig)
+    # Those that lead to a `Const` argument that may be read after this call.
+    later = read_later_operands(orig)
 
     if callee !== nothing
         push!(ActivityList, unsafe_to_llvm(B, false))
@@ -2557,7 +2580,7 @@ function generic_setup(
         checked = (i + firstconst) in readonly
 
         if !active
-            push!(ActivityList, activity_value(B, false, checked))
+            push!(ActivityList, activity_value(B, false, checked, read_later_places(later, i + firstconst)))
         else
             inverted = invert_pointer(gutils, op, B)
             if lookup

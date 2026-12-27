@@ -254,6 +254,75 @@ late_slots_value(n, x) = n <= 0 ? 2x : (n == 1 ? x^2 + 3x : x^2 + 3x + x^3)
     end
 end
 
+@testset "Promote the caches whose addresses InstCombine merged" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        ptr = typed ? "double*" : "ptr"
+        slot = typed ? "double**" : "ptr"
+        ir = """
+        define $ptr @diffe_caches(i1 %cond, $ptr %base) {
+        entry:
+          %adj = alloca double, align 8
+          %a = alloca $ptr, align 8
+          %b = alloca $ptr, align 8
+          br i1 %cond, label %forward_a, label %forward_b
+        forward_a:
+          %x = getelementptr double, $ptr %base, i64 1
+          store $ptr %x, $slot %a, align 8
+          br label %middle
+        forward_b:
+          %y = getelementptr double, $ptr %base, i64 2
+          store $ptr %y, $slot %b, align 8
+          br label %middle
+        middle:
+          br i1 %cond, label %left, label %right
+        left:
+          br label %join
+        right:
+          br label %join
+        join:
+          %where = phi $slot [ %a, %left ], [ %b, %right ]
+          %value = load $ptr, $slot %where, align 8, !noalias !0
+          ret $ptr %value
+        }
+        !0 = !{!1}
+        !1 = distinct !{!1, !2}
+        !2 = distinct !{!2}
+        """
+        LLVM.@dispose m = parse(LLVM.Module, ir) begin
+            f = m.functions["diffe_caches"]
+            before = string(m)
+            @test !Enzyme.Compiler.sink_adjoint_initializers!(f)
+            @test string(m) == before
+            @test !promote_stack_slots!(f, 1)
+            @test Enzyme.Compiler.sink_adjoint_initializers!(f, 1)
+            LLVM.verify(m)
+            @test count("!noalias ", string(f)) == 2
+            @test promote_stack_slots!(f, 1)
+            LLVM.verify(m)
+            @test slot_count(f) == 1
+            @test occursin("%adj = alloca", string(f))
+        end
+        # No speculation, no motion past a write, and no change to a shared
+        # address or to a volatile or atomic access.
+        for text in (
+                replace(ir, "br label %join" => "br i1 %cond, label %join, label %skip\nskip:\n  ret $ptr null"; count = 1),
+                replace(ir, "%value =" => "store $ptr null, $slot %a, align 8\n  %value ="),
+                replace(ir, "[ %b, %right ]" => "[ null, %right ]"),
+                replace(ir, "ret $ptr %value" => "%again = load $ptr, $slot %where\n  ret $ptr %value"),
+                replace(ir, "load $ptr" => "load volatile $ptr"),
+                replace(ir, "load $ptr, $slot %where," => "load atomic $ptr, $slot %where monotonic,"),
+            )
+            LLVM.@dispose m = parse(LLVM.Module, text) begin
+                LLVM.verify(m)
+                before = string(m)
+                @test !Enzyme.Compiler.sink_adjoint_initializers!(m.functions["diffe_caches"], 1)
+                @test string(m) == before
+            end
+        end
+    end
+end
+
 # Many separately allocated buffers handed over as one tuple, each array updated in its own
 # loop. The loop body takes one of two branches, so the reverse pass adds to an adjoint in
 # more than one block of the loop.

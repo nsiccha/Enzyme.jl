@@ -143,6 +143,8 @@ end
 function EnzymeRules.inactive_noinl(::typeof(Base.GC.enable), args...)
     return nothing
 end
+# Keep Julia's overlap check. With the jl_mightalias tag, libEnzyme can
+# compare the addresses of two view descriptors that share array storage.
 function EnzymeRules.inactive_noinl(::typeof(Base.mightalias), args...)
     return nothing
 end
