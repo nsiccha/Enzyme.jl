@@ -20,7 +20,15 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
     storage_return_shadow(config, x) = x.dval
     function storage_return_shadow(config, x::Const)
         width = EnzymeRules.width(config)
-        return width == 1 ? x.val : ntuple(Returns(x.val), Val(width))
+        # Only runtime activity recognizes the primal as an inactive
+        # shadow. Otherwise a sizehint! result stored beside active data
+        # needs independent zero storage in each lane.
+        runtime = EnzymeRules.runtime_activity(config)
+        if width == 1
+            return runtime ? x.val : zero(x.val)
+        end
+        values = ntuple(Returns(x.val), Val(width))
+        return runtime ? values : map(zero, values)
     end
 
     # Insertion and deletion shift the suffix by the signed width of the

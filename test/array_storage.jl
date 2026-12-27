@@ -59,6 +59,42 @@ using Enzyme, Test
         @test dy == fill(2.0, 8)
     end
 
+    function sizehint_beside_active(x, c)
+        arrays = Vector{Float64}[]
+        push!(arrays, sizehint!(c, 64))
+        push!(arrays, x)
+        return sum(abs2, arrays[1]) * sum(abs2, arrays[2])
+    end
+
+    @testset "Constant sizehint! result beside active data, runtime activity = $runtime" for runtime in (false, true)
+        x = [0.5, -1.25, 2.0]
+        original = [2.0, 3.0]
+        expected = 2sum(abs2, original) .* x
+        dx = zero(x)
+        c = copy(original)
+        autodiff(set_runtime_activity(Reverse, runtime), sizehint_beside_active, Active, Duplicated(x, dx), Const(c))
+        @test c == original
+        @test dx ≈ expected
+
+        c = copy(original)
+        direction = [0.1, 1.0, 2.0]
+        dy = only(autodiff(set_runtime_activity(Forward, runtime), sizehint_beside_active, Duplicated(x, direction), Const(c)))
+        @test c == original
+        @test dy ≈ sum(expected .* direction)
+
+        # Exercise the rule directly even when Julia infers an inactive
+        # return at this call site. A lane must never update a sibling.
+        config = EnzymeRules.FwdConfig{false, true, 2, runtime, false}()
+        a, b = EnzymeRules.forward(config, Const(sizehint!), BatchDuplicated{Vector{Float64}, 2}, Const(c), Const(64))
+        if runtime
+            @test a === b === c
+        else
+            @test a == b == zero(c)
+            @test a !== b && a !== c && b !== c
+        end
+        @test c == original
+    end
+
     @testset "Forward storage changes" begin
         original = Float64[1, 2, 3, 4, 5, 6, 7, 8]
         tangent = cos.(eachindex(original))
