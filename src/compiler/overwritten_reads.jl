@@ -1331,8 +1331,9 @@ to at byte `at`. `fixed` says that nothing can put another array in that place. 
 of the view that is there, if the array is the parent of one. An array that the function has from
 a global instead is `reached`, and has no position.
 
-`T` is `Nothing` for all arrays that one can reach from another object that is in that place
-(`arrays_behind_objects.jl`). The search for late reads takes that object for the array.
+For arrays reached through another object (`arrays_behind_objects.jl`), the search for
+late reads takes that object for the array. Keep its type in `T` for a concrete mutable
+record, and `Nothing` otherwise. Only directly accessible arrays have an array type here.
 """
 struct ArgumentArray
     source::ArraySource
@@ -1346,7 +1347,7 @@ end
 ArgumentArray(source::ArraySource, position::Int, at::Int, T::DataType, fixed::Bool, view::Union{Nothing, DataType}) =
     ArgumentArray(source, position, at, T, fixed, view, nothing)
 const ARGUMENT_ITSELF = -1
-is_behind_object(array::ArgumentArray)::Bool = array.T === Nothing
+is_behind_object(array::ArgumentArray)::Bool = !(array.T <: Array)
 
 # The parameters of a function that point into an array, with where each points, and those that
 # point to memory holding such pointers (`callee_storage_use`). `sure` and `sure_held` are those of
@@ -2312,7 +2313,8 @@ function add_field_arrays!(
         elseif isa(S, DataType) && isconcretetype(S) && Base.allocatedinline(S)
             add_field_arrays!(found, source, i, S, at, kept)
         elseif !Base.allocatedinline(S) && leads_to_numbers(S)
-            push!(found, ArgumentArray(source, i, at, Nothing, kept, nothing))
+            holder = isconcretetype(S) && ismutabletype(S) && !(S <: Array) ? S : Nothing
+            push!(found, ArgumentArray(source, i, at, holder, kept, nothing))
         end
     end
     return nothing
@@ -2862,12 +2864,76 @@ function call_object_walk!(B::LLVM.IRBuilder, name::String, args::Vector{LLVM.Va
     return LLVM.icmp!(B, LLVM.API.LLVMIntNE, call, LLVM.ConstantInt(i64, 0))
 end
 
+# A small, fixed set of plain array fields that the walk would compare, or
+# nothing if it needs the general walk. In particular, a mutable record with
+# inline numbers can contribute its own bytes as well as its fields.
+function plain_array_fields(T::DataType, plan::BuildReadNode, writes::Bool, limit::Int)
+    (fieldcount(T) > INLINE_READ_MAX_FIELDS || may_hold_float(T) || plan.elements !== nothing) && return nothing
+    fields = Int[]
+    for i in 1:fieldcount(T)
+        S = fieldtype(T, i)
+        DisjointCheck.type_holds_refs(S) || continue
+        (is_number_array(S) && DisjointCheck.plain_memory(S) && !Base.isfieldatomic(T, i)) || return nothing
+        may_hold_float(eltype(S)) || continue
+        if !plan.all
+            child = get(plan.children, Int(fieldoffset(T, i)), nothing)
+            child === nothing && continue
+            # A write through the data pointer counts on both array layouts.
+            # Leave other paths (including a write through Memory) to the walk.
+            if writes && !child.all
+                data = get(child.children, 0, nothing)
+                (data !== nothing && (data.all || data.written)) || return nothing
+            end
+        end
+        push!(fields, i)
+        length(fields) > limit && return nothing
+    end
+    return isempty(fields) ? nothing : fields
+end
+
+# The object itself can be missing (array_holder!), as can its array field.
+# Use the same backing storage as the walk, including the whole Memory on Julia 1.11+.
+@inline function array_field_overlap(object, ::Val{I}, start::UInt, stop::UInt) where {I}
+    object === nothing && return false
+    isdefined(object, I) || return false
+    return DisjointCheck.ranges_overlap(DisjointCheck.plain_range(getfield(object, I)), (start, stop))
+end
+EnzymeRules.inactive(::typeof(array_field_overlap), args...) = true
+
+function array_fields_overlap!(
+        B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray, writes::Bool,
+        pairs::Vector{LatePair}, fields::Vector{Int},
+    )::LLVM.Value
+    object = array_holder!(B, gutils, fn, array)
+    mode = get_mode(gutils)
+    lost = LLVM.ConstantInt(false)
+    for i in fields
+        tt = Tuple{Union{Nothing, array.T}, Val{i}, UInt, UInt}
+        mi = my_methodinstance(mode == API.DEM_ForwardMode ? Forward : Reverse, typeof(array_field_overlap), tt, enzyme_world())
+        callee = nested_codegen!(mode, fn.parent, mi, true)
+        push!(callee.function_attributes, StringAttribute("enzyme_inactive"))
+        for (reader, writer, _) in pairs
+            other = writes ? reader : writer
+            val = argument_array!(B, given_argument(gutils, fn, other), other, fn.parent.datalayout)
+            start, stop, _ = array_extent!(B, val, other)
+            call = call_with_addresses!(B, callee, LLVM.Value[object, start, stop])
+            lost = LLVM.or!(B, lost, LLVM.icmp!(B, LLVM.API.LLVMIntNE, call, LLVM.null(call.value_type)))
+        end
+    end
+    return lost
+end
+
 # Whether an array behind the object of `array` shares memory with one that `pairs` has beside it, which the
 # function reads if `writes` is set, and else writes (`overwrites_behind`).
 function overwritten_behind!(
         B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray, writes::Bool, pairs::Vector{LatePair},
         plans::ObjectPlans,
     )::LLVM.Value
+    if array.T !== Nothing && length(pairs) <= PAIRS_WITHOUT_TABLE
+        behind = plan_behind(object_plan!(plans, fn, array), array.at, writes)
+        fields = plain_array_fields(array.T, behind, writes, PAIRS_WITHOUT_TABLE ÷ length(pairs))
+        fields === nothing || return array_fields_overlap!(B, gutils, fn, array, writes, pairs, fields)
+    end
     i64 = LLVM.Int64Type()
     words = LLVM.Value[]
     for (reader, writer, found) in pairs

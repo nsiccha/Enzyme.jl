@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Checking for an overwritten array on each derivative call is faster when a small
+  mutable object such as a `Ref` holds the buffer and the other array is known.
+  Enzyme can compare the current storage ranges directly. Check with
+  `Enzyme.has_dogfood_repair(:inline_array_fields)`.
 - On Julia 1.10, Reverse through `pop!`, `resize!` or `empty!` on a vector whose elements are arrays or
   mutable objects cleared memory behind the vector, and a later garbage collection could stop Julia with a
   segmentation fault. `shortened_vectors`, the entry below, repaired only vectors that hold their elements
