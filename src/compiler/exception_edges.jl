@@ -1,4 +1,4 @@
-# Julia enters a `try` with `julia.except_enter`, which returns a second time when something
+# Julia enters a `try` with `julia.except_enter` or `setjmp`, which returns a second time when something
 # below it throws. In LLVM's CFG the `catch` block therefore follows the call that entered the
 # `try`, not the call that threw. The reverse pass goes back along the CFG: from the `catch`
 # straight to the code before the `try`. It never undid what the `try` did before the exception,
@@ -21,11 +21,43 @@ const HANDLER_POPS = (
 
 # Functions of the runtime that end or observe a handler, or never throw.
 const NEVER_THROWS = (
-    HANDLER_POPS..., "jl_restore_excstack", "ijl_restore_excstack", "jl_excstack_state",
+    HANDLER_POPS..., EXCEPTION_HANDLER_PUSHES..., "jl_restore_excstack", "ijl_restore_excstack", "jl_excstack_state",
     "ijl_excstack_state", "jl_current_exception", "ijl_current_exception", "julia.except_enter",
     "julia.safepoint", "julia.write_barrier", "julia.get_pgcstack", "julia.pointer_from_objref",
     "julia.gc_alloc_obj", "julia.gc_loaded", "julia.call", "julia.typeof",
 )
+
+# Julia 1.13 sets up the handler on the stack and calls setjmp directly. Match
+# the two calls by the buffer they share. A C setjmp alone does not enter a try.
+function handler_setup(buffer::LLVM.AllocaInst)::Union{Nothing, LLVM.CallInst}
+    for use in buffer.uses
+        setup = use.user
+        isa(setup, LLVM.CallInst) && called_function_name(setup) in EXCEPTION_HANDLER_PUSHES || continue
+        length(setup.arguments) == 2 && setup.arguments[2] == buffer && return setup
+    end
+    return nothing
+end
+
+function is_handler_entry(call::LLVM.CallInst)::Bool
+    name = called_function_name(call)
+    name == "julia.except_enter" && return true
+    name in EXCEPTION_HANDLER_ENTRIES && !isempty(call.arguments) || return false
+    buffer = call.arguments[1]
+    return isa(buffer, LLVM.AllocaInst) && handler_setup(buffer) !== nothing
+end
+
+function handler_entries(mod::LLVM.Module)::Vector{LLVM.CallInst}
+    enters = LLVM.CallInst[]
+    for name in EXCEPTION_HANDLER_ENTRIES
+        haskey(mod.functions, name) || continue
+        entry = mod.functions[name]
+        for use in entry.uses
+            call = use.user
+            isa(call, LLVM.CallInst) && call.called_operand == entry && is_handler_entry(call) && push!(enters, call)
+        end
+    end
+    return enters
+end
 
 # A `try`: the call that entered it, the block it begins with, and the block of its `catch`.
 struct TryRegion
@@ -74,7 +106,7 @@ end
 function writes_memory(call::LLVM.CallInst)::Bool
     callee = call.called_operand
     isa(callee, LLVM.InlineAsm) && return false
-    return !isa(callee, LLVM.Function) || !(LLVM.isintrinsic(callee) || callee.name in NEVER_THROWS)
+    return !isa(callee, LLVM.Function) || !(LLVM.isintrinsic(callee) || callee.name in NEVER_THROWS || is_handler_entry(call))
 end
 
 ## One entry for each `try`
@@ -301,7 +333,7 @@ function handler_depths(region::TryRegion)::Dict{LLVM.BasicBlock, Int}
         depth = depths[bb]
         for inst in bb.instructions
             isa(inst, LLVM.CallInst) || continue
-            called_function_name(inst) == "julia.except_enter" && (depth += 1)
+            is_handler_entry(inst) && (depth += 1)
             depth -= popped_handlers(inst)
             depth <= 0 && break
         end
@@ -322,7 +354,7 @@ function is_inside(depths::Dict{LLVM.BasicBlock, Int}, inst::LLVM.Instruction)::
     for other in inst.parent.instructions
         (depth <= 0 || other == inst) && break
         isa(other, LLVM.CallInst) || continue
-        called_function_name(other) == "julia.except_enter" && (depth += 1)
+        is_handler_entry(other) && (depth += 1)
         depth -= popped_handlers(other)
     end
     return depth > 0
@@ -387,6 +419,7 @@ function written_pointers(inst::LLVM.Instruction, known::WrittenArguments, on_th
         value = inst.operands[1]
         handler = isa(value, LLVM.ExtractValueInst) && isa(value.operands[1], LLVM.CallInst) &&
             called_function_name(value.operands[1]) == "julia.except_enter"
+        handler |= isa(value, LLVM.AllocaInst) && handler_setup(value) !== nothing
         handler || push!(pointers, inst.operands[2])
         return pointers
     end
@@ -914,7 +947,7 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
         end
         for inst in bb.instructions
             if isa(inst, LLVM.CallInst)
-                called_function_name(inst) == "julia.except_enter" && (depth += 1)
+                is_handler_entry(inst) && (depth += 1)
                 depth -= popped_handlers(inst)
                 depth <= 0 && break
                 if depth == 1 && may_throw(inst)
@@ -938,13 +971,22 @@ end
 # Where Julia 1.11 and later store the current handler: the address that the `try` of `enter`
 # stores its own to.
 function handler_address(enter::LLVM.CallInst)::Union{Nothing, LLVM.Value}
+    if called_function_name(enter) != "julia.except_enter"
+        return handler_store_address(enter.arguments[1])
+    end
     for use in enter.uses
         value = use.user
         isa(value, LLVM.ExtractValueInst) || continue
-        for inner in value.uses
-            store = inner.user
-            isa(store, LLVM.StoreInst) && store.operands[1] == value && return store.operands[2]
-        end
+        address = handler_store_address(value)
+        address === nothing || return address
+    end
+    return nothing
+end
+
+function handler_store_address(value::LLVM.Value)::Union{Nothing, LLVM.Value}
+    for inner in value.uses
+        store = inner.user
+        isa(store, LLVM.StoreInst) && store.operands[1] == value && return store.operands[2]
     end
     return nothing
 end
@@ -958,7 +1000,7 @@ function pop_handler!(B::LLVM.IRBuilder, enter::LLVM.CallInst, threw::Bool)::LLV
         args = LLVM.Value[LLVM.ConstantInt(Int32(1))]
     else
         name = threw ? "$(prefix)_pop_handler" : "$(prefix)_pop_handler_noexcept"
-        args = LLVM.Value[only(enter.arguments), LLVM.ConstantInt(Int32(1))]
+        args = LLVM.Value[enter.arguments[1], LLVM.ConstantInt(Int32(1))]
     end
     FT = LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[LLVM.value_type(arg) for arg in args])
     pop, _ = get_function!(
@@ -968,6 +1010,21 @@ function pop_handler!(B::LLVM.IRBuilder, enter::LLVM.CallInst, threw::Bool)::LLV
         ],
     )
     return call!(B, FT, pop, args)
+end
+
+# Give the nested handler its own jump buffer, preserving the target's size and
+# alignment. Reusing the outer buffer would replace the catch we must resume.
+function new_handler_buffer!(B::LLVM.IRBuilder, enter::LLVM.CallInst, head::LLVM.BasicBlock)::Tuple{LLVM.CallInst, LLVM.AllocaInst}
+    old = enter.arguments[1]::LLVM.AllocaInst
+    setup = handler_setup(old)::LLVM.CallInst
+    position!(B, LLVM.at_begin(head.parent.entry))
+    buffer = LLVM.Instruction(LLVM.API.LLVMInstructionClone(old))::LLVM.AllocaInst
+    LLVM.API.LLVMInsertIntoBuilderWithName(B, buffer, "handler_buffer")
+    position!(B, LLVM.at_end(head))
+    push = LLVM.Instruction(LLVM.API.LLVMInstructionClone(setup))::LLVM.CallInst
+    push.arguments[2] = buffer
+    LLVM.API.LLVMInsertIntoBuilder(B, push)
+    return push, buffer
 end
 
 # Give `call`, which is in the `try` of `region`, a handler of its own that goes on to the
@@ -989,8 +1046,13 @@ function add_exception_edge!(
     B = LLVM.IRBuilder()
 
     LLVM.API.LLVMInstructionEraseFromParent(head.terminator)
+    own = LLVM.Instruction(LLVM.API.LLVMInstructionClone(enter))::LLVM.CallInst
+    setup = enter
+    if called_function_name(enter) != "julia.except_enter"
+        setup, handler = new_handler_buffer!(B, enter, head)
+        own.arguments[1] = handler
+    end
     position!(B, LLVM.at_end(head))
-    own = LLVM.Instruction(LLVM.API.LLVMInstructionClone(enter))
     LLVM.API.LLVMInsertIntoBuilderWithName(B, own, "own_handler")
     own.debug_location = loc
     status = own
@@ -1006,11 +1068,11 @@ function add_exception_edge!(
     end
     if returns
         position!(B, LLVM.after(call))
-        pop_handler!(B, enter, false).debug_location = loc
+        pop_handler!(B, setup, false).debug_location = loc
     end
 
     position!(B, LLVM.at_end(lands))
-    pop_handler!(B, enter, true).debug_location = loc
+    pop_handler!(B, setup, true).debug_location = loc
     mark_lost_updates!(B, places)
     br!(B, region.handler)
     add_incoming_like!(region.handler, before, lands)
@@ -1270,13 +1332,8 @@ Give the calls of each `try` in `mod` that may throw a handler of their own, whi
 In Forward, Enzyme then differentiates the code that always ends in a throw.
 """
 function exception_edges!(mod::LLVM.Module, forward::Bool)::Nothing
-    haskey(mod.functions, "julia.except_enter") || return nothing
-    entry = mod.functions["julia.except_enter"]
-    enters = LLVM.CallInst[]
-    for use in entry.uses
-        call = use.user
-        isa(call, LLVM.CallInst) && call.called_operand == entry && push!(enters, call)
-    end
+    enters = handler_entries(mod)
+    isempty(enters) && return nothing
     known = WrittenArguments()
     regions = TryRegion[]
     for enter in enters

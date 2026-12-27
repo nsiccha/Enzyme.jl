@@ -220,12 +220,11 @@ In each function with a `try`, remove the stores into stack slots, and the parts
 function only copies to other slots.
 """
 function remove_unread_try_slots!(mod::LLVM.Module)::Nothing
-    fns = mod.functions
-    haskey(fns, "julia.except_enter") || return nothing
+    entries = handler_entries(mod)
+    isempty(entries) && return nothing
     seen = Set{LLVM.Function}()
-    for u in (fns["julia.except_enter"]).uses
-        isa(u.user, LLVM.CallInst) || continue
-        f = u.user.parent.parent
+    for entry in entries
+        f = entry.parent.parent
         f in seen && continue
         push!(seen, f)
         remove_unread_slots!(f)
