@@ -626,6 +626,9 @@ end
     end
 end
 
+const FIELDS_TYPE = "struct FieldsLike{T, N} <: AbstractArray{T, N} end"
+const ARRAY_CONVERSION = "Base.convert(::Type{Array{T, N}}, ::FieldsLike{T, N}) where {T, N} = Array{T, N}(undef, ntuple(Returns(0), Val(N)))"
+
 # Methods like those DataStructures, CategoricalArrays, CommonWorldInvalidations and
 # VectorizationBase add to Base: each matches a call that Enzyme's compiler once made, or
 # GPUCompiler's makes, with an argument it could not infer. Loading such a package then
@@ -681,9 +684,9 @@ struct StaticLike <: Integer end
 Base.:(:)(::Integer, b::StaticLike) = b
 Base.:(:)(a::StaticLike, ::Integer) = a
 # As StaticArrays: arrays that a C function can be given, and that convert to an `Array`.
-struct FieldsLike{T, N} <: AbstractArray{T, N} end
+$FIELDS_TYPE
 Base.cconvert(::Type{<:Ptr}, a::FieldsLike) = a
-Base.convert(::Type{Array{T, N}}, ::FieldsLike{T, N}) where {T, N} = Array{T, N}(undef, ntuple(Returns(0), Val(N)))
+$ARRAY_CONVERSION
 Base.any(f::Function, ::FieldsLike; dims = :) = false
 Base.all(f::Function, ::FieldsLike; dims = :) = true
 # As a package with functions of its own that it compares by value.
@@ -694,7 +697,10 @@ end
 
 const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
     C = Enzyme.Compiler
-    for f in (C.enzyme!, C.compile_unhooked_impl, C.check_ir!, C.thunk_generator, C.handle_compiled)
+    for f in (
+        C.enzyme!, C.compile_unhooked_impl, C.check_ir!, C.thunk_generator, C.handle_compiled,
+        C.shared_tape_reader, C.callee_storage_use,
+    )
         print(precompiled_specializations(f), " ")
     end
     ours(mi) = mi.def isa Method && Base.moduleroot(mi.def.module) === Enzyme
@@ -702,9 +708,31 @@ const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
     print(length(refused), " ", precompiled_specializations(Enzyme.LLVM.property_error))
     """
 
-@testset "packages with generic methods leave Enzyme's compiler precompiled" begin
+# Julia 1.10 can restore two invocations of setindex! with the same invoke signature
+# onto one specialization (jl_collect_edges in staticdata_utils.c). Then push! on an
+# IdSet of Any, which stores only nothing, depends on a dictionary that stores arrays.
+# Check for that impossible dependency in a fresh process with just the conversion.
+# Losing push! loses the code that computes the element types of keyword arguments.
+function array_conversion_invalidates_idset()
+    return mktempdir() do load_path
+        code = """
+        using Enzyme
+        $FIELDS_TYPE
+        invalidations = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+        $ARRAY_CONVERSION
+        ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+        sig = Tuple{typeof(push!), Base.IdSet{Any}, Any}
+        print(Int(any(x -> x isa Core.MethodInstance && x.specTypes === sig, invalidations)))
+        """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        return only(fields) == "1"
+    end
+end
+
+function test_generic_methods(methods, lost_idset)
     precompile_test_harness() do load_path
-        write(joinpath(load_path, "EnzymeGenericMethods.jl"), GENERIC_METHODS)
+        write(joinpath(load_path, "EnzymeGenericMethods.jl"), methods)
         for packages in ("EnzymeGenericMethods, Enzyme", "Enzyme, EnzymeGenericMethods")
             load = """
             invalidations = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
@@ -713,17 +741,42 @@ const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
             """
             ok, fields = run_child(load_path, load * COMPILER_AFTER_LOADING)
             @test ok
-            @test length(fields) == 7
+            @test length(fields) == 9
+            lost_code = refused_code = false
+            if lost_idset
+                # Require the conversion alone to account for every lost specialization
+                # and the full count of refused functions. It can affect just one order.
+                precompile_test_harness() do control
+                    source = "module EnzymeGenericMethods\n$FIELDS_TYPE\n$ARRAY_CONVERSION\nend\n"
+                    write(joinpath(control, "EnzymeGenericMethods.jl"), source)
+                    ok_control, alone = run_child(control, load * COMPILER_AFTER_LOADING)
+                    @test ok_control
+                    @test fields == alone
+                    lost_code = "0" in alone[1:(end - 2)]
+                    refused_code = startswith(packages, "EnzymeGenericMethods") && parse(Int, alone[end - 1]) > 0
+                end
+            end
             # On Julia 1.12, LLVM.jl up to 10.14 writes its error for an unknown property with calls
             # that these methods match. Most functions of the compiler read a property of an LLVM
             # value, so Julia discards them with that code, whatever Enzyme does.
-            llvm_kept = parse(Int, fields[7]) > 0
+            llvm_kept = parse(Int, fields[end]) > 0
             llvm_kept || @test v"1.12" <= VERSION < v"1.13-"
-            @test all(n -> parse(Int, n) > 0, fields[1:5]) broken = !llvm_kept
+            @test all(n -> parse(Int, n) > 0, fields[1:(end - 2)]) broken = !llvm_kept || lost_code
             # On later versions Julia's own inference is discarded, and the methods with which
             # Enzyme's interpreter extends it.
-            VERSION < v"1.11" && @test parse(Int, fields[6]) == 0
+            if VERSION < v"1.11"
+                @test parse(Int, fields[end - 1]) == 0 broken = refused_code
+            end
         end
+    end
+end
+
+@testset "packages with generic methods leave Enzyme's compiler precompiled" begin
+    lost_idset = VERSION < v"1.11" && array_conversion_invalidates_idset()
+    test_generic_methods(GENERIC_METHODS, lost_idset)
+    if lost_idset
+        # Still require every other method to leave the compiler intact, in both orders.
+        test_generic_methods(replace(GENERIC_METHODS, ARRAY_CONVERSION => ""), false)
     end
 end
 
