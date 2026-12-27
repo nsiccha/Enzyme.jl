@@ -17,11 +17,15 @@ function attributor_stage()
     return :before_ad
 end
 
-# Derivatives compile at their first call, in the calling world, so this method is the one
-# they run. It counts each run and then does what the pass does.
+# Derivatives compile in the world Enzyme was loaded in, where the method below does not
+# exist. This makes them compile in the calling world, for the rest of the process, so
+# `runtests.jl` gives this file a process of its own.
+Enzyme.Compiler.GPUCompiler.unfreeze_compiler!()
+
+# It counts each run and then does what the pass does.
 @eval Enzyme.Compiler function enzyme_attributor_pass!(mod::LLVM.Module)
-    stage = Main.attributor_stage()
-    Main.ATTRIBUTOR_RUNS[stage] = get(Main.ATTRIBUTOR_RUNS, stage, 0) + 1
+    stage = $attributor_stage()
+    $ATTRIBUTOR_RUNS[stage] = get($ATTRIBUTOR_RUNS, stage, 0) + 1
     ccall((:RunAttributorOnModule, API.libEnzyme), Cvoid, (LLVM.API.LLVMModuleRef,), mod)
     return true
 end
