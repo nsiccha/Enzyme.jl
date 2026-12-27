@@ -7299,7 +7299,11 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     end
     job = with_kernel_method(job)
     enzyme_ctx = EnzymeContext(job.world)
-    enzyme_ctx.without_growth_frame = WITHOUT_TAPE_ARENA[]
+    # An outer derivative imports either a cached adjoint (rebuilt under
+    # WITHOUT_TAPE_ARENA) or an autodiff_deferred call compiled directly
+    # into it. Parallel workers are toplevel jobs and still need their
+    # own frame to hand the restored buffers back to the parent.
+    enzyme_ctx.without_growth_frame = WITHOUT_TAPE_ARENA[] || outer !== nothing
     enzyme_ctx.without_tape_arena = isassigned(ENZYME_CONTEXT) || enzyme_ctx.without_growth_frame
     enzyme_ctx.job = job
     enzyme_ctx.share_callees = shares_callee_derivatives(job, enzyme_ctx)

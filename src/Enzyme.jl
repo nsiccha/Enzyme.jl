@@ -215,7 +215,7 @@ mutable struct EnzymeContext
     # Compile without libEnzyme's tape arena: another compilation is in progress, which may
     # differentiate what this one compiles again (repair `tape_arena`).
     without_tape_arena::Bool
-    # This particular thunk is being rebuilt for import by another derivative.
+    # This thunk is being built for import by another derivative.
     # A worker compiled inside a first-order derivative still needs its frame.
     without_growth_frame::Bool
     # Shared derivatives of `@noinline` callees (repair `shared_callee_derivatives`, see
