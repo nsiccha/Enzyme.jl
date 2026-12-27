@@ -1335,8 +1335,8 @@ Before GC lowering, give back to every function defined in `mod` that may reach 
 GC safepoint the memory effects that a safepoint has.
 
 `handle_compiled` annotates the Julia definitions of known functions (math
-functions such as `tanh`, `sqrt` and `pow`, `eps`, `Base.mightalias`,
-`Threads.threadid`, ...) as `readnone` or `readonly` (`memory(none)` /
+functions such as `tanh`, `sqrt` and `pow`, `eps`, `Threads.threadid`, ...)
+as `readnone` or `readonly` (`memory(none)` /
 `memory(read)` on LLVM 16+), which is true of the value they compute and lets
 Enzyme recompute them. Their bodies are still Julia code with a GC safepoint.
 Julia's GC lowering treats a call to such a function as a point where no

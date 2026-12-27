@@ -20,6 +20,81 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `popfirst!`, the caller could get a gradient one element too short.
   Check for `Enzyme.has_dogfood_repair(:vector_growth_adjoints)`.
 
+- On Julia 1.13, Reverse gives the right gradient when a function makes an array and hands it to one
+  function that both appends to it and reads it, such as `append_and_sum!([1.0, 0.0], k)`, if that
+  function is not inlined and the result is used again, for example squared or in a loop. The
+  gradient was zero without an error, or the reverse wrote past the end of the array's storage and
+  Julia's garbage collector crashed later. Julia 1.10 and 1.12 were right before. On 1.12 the
+  compiler cannot show that such a function keeps no reference to the array, so Enzyme already
+  kept the array's derivatives for the reverse pass. The repair is in libEnzyme.
+  Check for `grown_local_shadow` with `Enzyme.has_dogfood_repair`.
+- In the C and C++ plugin, Forward now returns both the correct value and the derivative
+  through a function pointer or virtual method. It could substitute the derivative for
+  the value. Split Forward now reports an unsupported indirect call at compile time.
+  Calls with `char`, `bool` and other integers narrower than 16 bits could also crash
+  in both modes. Check for `forward_pointer_calls` and `small_integer_pointer_calls`.
+- Reverse supports `enzyme_width` greater than one through function pointers and
+  virtual methods. It passes a zero seed for an unused numerical result, including
+  when the caller only compares the result. Check for `batched_pointer_calls` and
+  `unused_pointer_results`.
+- C and C++ derivatives can use one constant function table or class with virtual
+  methods in different modes and widths. Reverse no longer stores derivatives of
+  numbers into constant data beside function pointers. The plugin also handles
+  tables encoded as relative offsets by LLVM from `-O1` on. If another file defines
+  a constant function table whose derivatives are unavailable, the compiler reports
+  an error, or warns when only some targets are unknown. Check for
+  `function_tables_by_mode`, `constant_table_numbers`, `relative_tables` and
+  `unknown_function_tables`.
+- Forward could read what Reverse accumulated into the derivative of a global
+  variable. The plugin separates the shadows of private globals by mode and width.
+  For an externally visible variable `g`, `g_shadow` keeps the layout of width one.
+  Wider derivatives have separate lanes. If the compiler sees both scalar modes
+  share that buffer without a program-supplied shadow, it warns for width one alone
+  and reports an error when the program also uses a wider derivative. Check for
+  `global_shadows_by_mode`.
+- The plugin now reconstructs floating-point copies made in parts, such as a
+  `double` copied byte by byte, or diagnoses a recognized copy it cannot reconstruct.
+  A function that only sees untyped bytes can still lose the derivative. Check for
+  `number_parts`.
+- Copying a whole struct could silently give a zero derivative for a number
+  following an array, pointer or integer, including in a nested struct copied
+  into another record. Check for `pointer_first_structs`.
+- `Enzyme.has_dogfood_repair(:kept_rule_shadows)` identifies the earlier native
+  repair for a registered C or C++ rule that saves a shadow address for Reverse.
+- `Enzyme.has_dogfood_repair(:returned_addresses)` now identifies the native repair for
+  reads and writes through addresses returned by calls. A write through a returned object
+  could abort Julia 1.10 while compiling Reverse with
+  `Attributes 'readonly and writeonly' are incompatible!`. In C and C++ the gradient
+  could silently be zero.
+- On Julia 1.10, Reverse no longer crashes Julia while it compiles the derivative of `copyto!` or
+  `unsafe_copyto!` between two arrays that a function receives as arguments, when their elements are
+  structs that hold an array. The repair is in the native library, so install the declared libEnzyme
+  build. Check with `Enzyme.has_dogfood_repair(:preserved_copy_arguments)`.
+- Checking for an overwritten array on each derivative call is faster when a small
+  mutable object such as a `Ref` holds the buffer and the other array is known.
+  Enzyme can compare the current storage ranges directly. Check with
+  `Enzyme.has_dogfood_repair(:inline_array_fields)`.
+- When compiling a Reverse gradient with many arrays, Enzyme now indexes
+  possible reads and writes once per batch. Looking up another array skips
+  unrelated instructions and reuses the locations of simple pointer fields.
+  Check with `Enzyme.has_dogfood_repair(:indexed_array_accesses)`.
+- Reverse through `make_zero` now contributes zero to the gradient of an
+  active input in every batch lane. On Julia 1.10, differentiating
+  `x^2 + make_zero(x)` could raise a `MethodError` when the call survived
+  constant folding. Check with `Enzyme.has_dogfood_repair(:make_zero_reverse)`.
+
+- Forward and Reverse now preserve Julia's `Base.mightalias` check for overlapping
+  views. Passing a pair of views to a function taking `args...` could silently
+  change both the return value and the derivative on Julia 1.10.
+  Check with `Enzyme.has_dogfood_repair(:view_aliasing)`.
+- Record that the repair `kept_stack_slot_markers` also prevents a crash of registered
+  Enzyme 0.13.234 (Enzyme_jll 0.0.321). There, a Reverse derivative of a Reverse
+  derivative with runtime activity could end Julia with a segmentation fault while it
+  compiled, even when the program never called it, because the kept code of the inner one
+  carried libEnzyme's marks of moved stack slots. Seen on Julia 1.10.12, 1.12.7 and
+  1.13.5, for functions that pass tuples to a function Julia does not inline. On Julia
+  1.10.12, Enzyme 0.13.233 gives the right result. The new test `test/kept_stack_slots.jl`
+  uses first derivatives only: it checks that the code Enzyme keeps of them has no such marks.
 - A function whose rule declares with `EnzymeRules.has_readonly_rule` that it only reads its
   arguments can now get one array both as part of a `Const` and of a `Duplicated` argument. Reverse
   raised `EnzymeRuntimeActivityError` if the function called something that Enzyme cannot follow, as
@@ -64,6 +139,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - On Julia 1.10, Reverse and Forward could silently return the old derivative
   after a method looked up only by a generator changed. Check for `generator_edges`
   with `Enzyme.has_dogfood_repair`.
+- Reverse can now differentiate loops that use `===` to choose between reusing a
+  buffer and allocating a new vector. Saving a derived pointer for the comparison
+  could abort Julia 1.10 or raise an LLVM pointer type error on Julia 1.12.
+  Check with `Enzyme.has_dogfood_repair(:tracked_object_comparisons)`.
 - Forward through `LAPACK.trtrs!` now accepts calls that need only the tangent, including
   batches of directions. These could raise a `MethodError` on Julia 1.12 and later.
   The rule also stops copying the n×n matrix tangent. It allocates nothing for a vector

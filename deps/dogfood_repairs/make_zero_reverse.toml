@@ -1,0 +1,2 @@
+summary = "Reverse through make_zero accepts active return seeds and contributes a typed zero for each active input lane. On Julia 1.10.12 registered Enzyme 0.13.234 folds the ordinary scalar call away but raises ReverseRuleReturnError when make_zero is called by dynamic dispatch."
+tests = ["test/make_zero_reverse.jl"]

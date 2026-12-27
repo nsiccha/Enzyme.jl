@@ -90,7 +90,9 @@ same source change.
 The release archive contains `<native-commit>/llvm<major>/`, with both shared
 libraries, `SHA256SUMS`, `BUILD_INFO.toml` and the license from that native
 source commit. `package.jl` packages existing libraries; it does not compile
-them. First update the matching bundle file from verified build records, then run:
+them. It refuses a library or bundle file that names a folder under `/home` or
+`/Users`; `build.sh` leaves those out. First update the matching bundle file from
+verified build records, then run:
 
 ```sh
 julia --startup-file=no deps/dogfood-libenzyme/package.jl \

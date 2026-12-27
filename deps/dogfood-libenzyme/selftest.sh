@@ -192,6 +192,12 @@ O=$D/$c1
 ok "default targets: exit status 0" [ $rc -eq 0 ]
 ok "default targets: ends with BUILD_OK" last_line_is BUILD_OK
 ok "all four default targets use line tables" [ "$(grep -c -- '-DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-g1 ' "$STUB_LOG")" -eq 4 ]
+for t in lib15 lib18 lib20 lit16; do
+  toolchain=$(sed -En "s|^LLVM${t#???}=.*/([0-9a-f]{40}).*|\\1|p" "$script")
+  ok "$t names no folder of the build host" grep -Eq -- "-g1 -ffile-prefix-map=$D/build/$c1-$t=build -ffile-prefix-map=$D/src/enzyme=enzyme -ffile-prefix-map=[^ ]*/$toolchain=llvm " "$STUB_LOG"
+done
+ok "only the three Julia libraries leave out RUNPATH" [ "$(grep -c -- '-DCMAKE_SKIP_RPATH=ON' "$STUB_LOG")" -eq 3 ]
+ok "the lit16 plugin keeps its RUNPATH" bash -c "! grep -- '-B$D/build/$c1-lit16 ' '$STUB_LOG' | grep -q SKIP_RPATH"
 ok "artifact root in the build directory" grep -Fxq "$D/Artifacts.toml" "$STUB_ARTIFACTS"
 ok "default targets need all four trees" grep -Fxq "llvm15 llvm18 llvm20 llvm16" "$STUB_ARTIFACTS"
 for v in 15 16 18 20; do
@@ -228,6 +234,7 @@ run KB_DOGFOOD_DEBUG=full -- lib15
 ok "full debug: exit status 0" [ $rc -eq 0 ]
 ok "the full-debug tree is read-only too" sealed "$D/full-debug/build/$c1-lib15"
 ok "full debug uses the native RelWithDebInfo flags" grep -q -- '-DCMAKE_BUILD_TYPE=RelWithDebInfo -DENZYME_ENABLE_BENCHMARKS=' "$STUB_LOG"
+ok "full debug keeps the real source paths" bash -c "! grep -q -- -ffile-prefix-map '$STUB_LOG'"
 ok "full debug uses its own build tree" grep -Fq -- "--build $D/full-debug/build/$c1-lib15 " "$STUB_LOG"
 ok "full debug has a separate install with matching checksums" bash -c "cd $D/full-debug/$c1/llvm15 && sha256sum -c SHA256SUMS"
 ok "full-debug BUILD_INFO records the mode" grep -q ' debug=full ' "$D/full-debug/$c1/BUILD_INFO"

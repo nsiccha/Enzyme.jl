@@ -1,0 +1,2 @@
+summary = "In C and C++ from -O1 on, Forward and Reverse work through a constant table of pointers"
+libenzyme_build = "1db67a445ed4abe8c18bb54c697a6dbcebd0d4b2"

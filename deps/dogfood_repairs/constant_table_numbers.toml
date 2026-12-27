@@ -1,0 +1,2 @@
+summary = "In C and C++, Reverse works where a function reads a number from a constant table that also holds functions or that another file defines"
+libenzyme_build = "1db67a445ed4abe8c18bb54c697a6dbcebd0d4b2"

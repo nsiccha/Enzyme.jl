@@ -1,0 +1,2 @@
+summary = "Forward and Reverse preserve Base.mightalias for overlapping views passed in a tuple"
+tests = ["test/view_aliasing.jl"]
