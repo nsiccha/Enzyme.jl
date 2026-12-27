@@ -1,0 +1,2 @@
+summary = "In C and C++, Reverse is right where a function is called through a pointer and the caller does not use the number it returns"
+libenzyme_build = "1db67a445ed4abe8c18bb54c697a6dbcebd0d4b2"

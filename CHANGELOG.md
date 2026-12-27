@@ -7,6 +7,56 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.13, Reverse gives the right gradient when a function makes an array and hands it to one
+  function that both appends to it and reads it, such as `append_and_sum!([1.0, 0.0], k)`, if that
+  function is not inlined and the result is used again, for example squared or in a loop. The
+  gradient was zero without an error, or the reverse wrote past the end of the array's storage and
+  Julia's garbage collector crashed later. Julia 1.10 and 1.12 were right before. On 1.12 the
+  compiler cannot show that such a function keeps no reference to the array, so Enzyme already
+  kept the array's derivatives for the reverse pass. The repair is in libEnzyme.
+  Check for `grown_local_shadow` with `Enzyme.has_dogfood_repair`.
+- In the C and C++ plugin, Forward now returns both the correct value and the derivative
+  through a function pointer or virtual method. It could substitute the derivative for
+  the value. Split Forward now reports an unsupported indirect call at compile time.
+  Calls with `char`, `bool` and other integers narrower than 16 bits could also crash
+  in both modes. Check for `forward_pointer_calls` and `small_integer_pointer_calls`.
+- Reverse supports `enzyme_width` greater than one through function pointers and
+  virtual methods. It passes a zero seed for an unused numerical result, including
+  when the caller only compares the result. Check for `batched_pointer_calls` and
+  `unused_pointer_results`.
+- C and C++ derivatives can use one constant function table or class with virtual
+  methods in different modes and widths. Reverse no longer stores derivatives of
+  numbers into constant data beside function pointers. The plugin also handles
+  tables encoded as relative offsets by LLVM from `-O1` on. If another file defines
+  a constant function table whose derivatives are unavailable, the compiler reports
+  an error, or warns when only some targets are unknown. Check for
+  `function_tables_by_mode`, `constant_table_numbers`, `relative_tables` and
+  `unknown_function_tables`.
+- Forward could read what Reverse accumulated into the derivative of a global
+  variable. The plugin separates the shadows of private globals by mode and width.
+  For an externally visible variable `g`, `g_shadow` keeps the layout of width one.
+  Wider derivatives have separate lanes. If the compiler sees both scalar modes
+  share that buffer without a program-supplied shadow, it warns for width one alone
+  and reports an error when the program also uses a wider derivative. Check for
+  `global_shadows_by_mode`.
+- The plugin now reconstructs floating-point copies made in parts, such as a
+  `double` copied byte by byte, or diagnoses a recognized copy it cannot reconstruct.
+  A function that only sees untyped bytes can still lose the derivative. Check for
+  `number_parts`.
+- Copying a whole struct could silently give a zero derivative for a number
+  following an array, pointer or integer, including in a nested struct copied
+  into another record. Check for `pointer_first_structs`.
+- `Enzyme.has_dogfood_repair(:kept_rule_shadows)` identifies the earlier native
+  repair for a registered C or C++ rule that saves a shadow address for Reverse.
+- `Enzyme.has_dogfood_repair(:returned_addresses)` now identifies the native repair for
+  reads and writes through addresses returned by calls. A write through a returned object
+  could abort Julia 1.10 while compiling Reverse with
+  `Attributes 'readonly and writeonly' are incompatible!`. In C and C++ the gradient
+  could silently be zero.
+- On Julia 1.10, Reverse no longer crashes Julia while it compiles the derivative of `copyto!` or
+  `unsafe_copyto!` between two arrays that a function receives as arguments, when their elements are
+  structs that hold an array. The repair is in the native library, so install the declared libEnzyme
+  build. Check with `Enzyme.has_dogfood_repair(:preserved_copy_arguments)`.
 - Checking for an overwritten array on each derivative call is faster when a small
   mutable object such as a `Ref` holds the buffer and the other array is known.
   Enzyme can compare the current storage ranges directly. Check with
