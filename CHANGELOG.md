@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Checking for an overwritten array on each derivative call is faster when a small
+  mutable object such as a `Ref` holds the buffer and the other array is known.
+  Enzyme can compare the current storage ranges directly. Check with
+  `Enzyme.has_dogfood_repair(:inline_array_fields)`.
 - When compiling a Reverse gradient with many arrays, Enzyme now indexes
   possible reads and writes once per batch. Looking up another array skips
   unrelated instructions and reuses the locations of simple pointer fields.
