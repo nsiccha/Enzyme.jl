@@ -1,0 +1,2 @@
+summary = "Forward and Reverse differentiate the real factor in lmul! and rmul! at one on Julia 1.13 and later"
+tests = ["test/scalar_scaling.jl"]

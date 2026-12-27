@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.13 and later, Forward and Reverse now differentiate the real
+  scaling factor in `lmul!(s, X)` and `rmul!(X, s)` at `s == 1` for floating-point
+  arrays and their views. This fixes gradients of normalizations when the
+  entries already sum to one. Check for `scalar_array_scaling` with
+  `Enzyme.has_dogfood_repair`.
 - On Julia 1.12 and 1.13, Reverse now works through `copy` of an array that the function has
   just computed, such as `sum(copy(2 .* q))`. It raised `EnzymeNoTypeError` ("Cannot deduce type of
   copy"), whatever the length. Check for `copied_fresh_arrays` with

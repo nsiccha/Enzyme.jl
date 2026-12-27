@@ -1619,6 +1619,31 @@ include("foreach.jl")
 include("tuple_map.jl")
 include("tuple_foldl.jl")
 
+@static if VERSION >= v"1.13-"
+    import LinearAlgebra: lmul!, rmul!
+    const LMUL_SCALAR_METHOD = which(lmul!, Tuple{Number, AbstractArray})
+    const RMUL_SCALAR_METHOD = which(rmul!, Tuple{AbstractArray, Number})
+
+    # Only redirect isone(s) in these two methods. This keeps the library's
+    # own loop even when lmul! or rmul! is the entry point of autodiff.
+    function is_scaling_shortcut(sv::AbsIntState, argtypes)
+        mi = Core.Compiler.frame_instance(sv)
+        left = mi.def === LMUL_SCALAR_METHOD
+        left || mi.def === RMUL_SCALAR_METHOD || return false
+        length(argtypes) == 2 && !(argtypes[2] isa Core.Const) || return false
+        widenconst(argtypes[2]) <: Base.IEEEFloat || return false
+        Base.isdispatchtuple(mi.specTypes) || return false
+        A = mi.specTypes.parameters[left ? 3 : 2]
+        # As for concatenation, admit only Arrays and their ordinary wrappers.
+        # An arbitrary AbstractArray need not even support writes at one.
+        return concat_operand(A) && eltype(A) <: Union{Base.IEEEFloat, Complex{<:Base.IEEEFloat}}
+    end
+
+    # Inference knows literal factors, but only the differentiation pass
+    # knows whether a run-time factor is Const. See internal_rules/linalg.jl.
+    @noinline skip_scaling(s) = isone(s)
+end
+
 # A boxed element of an array whose element type is abstract can be an immutable
 # record with active fields, such as a `(Float64, Vector{Float64})` in a
 # `Vector{Any}`. Its shadow in the shadow array is a record of the same type, but a
@@ -2281,6 +2306,11 @@ function enzyme_abstract_call_known(
     end
 
     if interp.broadcast_rewrite
+        @static if VERSION >= v"1.13-"
+            if f === isone && is_scaling_shortcut(sv, argtypes)
+                return infer_replacement(interp, skip_scaling, arginfo, si, vtypes, sv, max_methods)
+            end
+        end
         replacement = concat_rewrite(interp, f, argtypes, sv)
         if f === plain_array_property
             replacement = plain_property_rewrite(interp, argtypes, sv)

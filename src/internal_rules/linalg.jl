@@ -1,3 +1,29 @@
+@static if VERSION >= v"1.13-"
+    import .Compiler.Interpreter: skip_scaling
+
+    # lmul! and rmul! skip the loop at one. With an active factor the
+    # result still depends on it, so differentiate the loop at one too.
+    # The predicate itself contributes no derivative.
+    function EnzymeRules.forward(
+            config::EnzymeRules.FwdConfig, ::Const{typeof(skip_scaling)}, ::Type{<:Const}, s::Annotation,
+        )
+        return EnzymeRules.needs_primal(config) ? s isa Const && isone(s.val) : nothing
+    end
+
+    function EnzymeRules.augmented_primal(
+            config::EnzymeRules.RevConfig, ::Const{typeof(skip_scaling)}, ::Type{<:Const}, s::Annotation,
+        )
+        primal = EnzymeRules.needs_primal(config) ? s isa Const && isone(s.val) : nothing
+        return EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+    end
+
+    function EnzymeRules.reverse(
+            ::EnzymeRules.RevConfig, ::Const{typeof(skip_scaling)}, ::Type{<:Const}, ::Nothing, s::Annotation,
+        )
+        return (s isa Active ? zero(s.val) : nothing,)
+    end
+end
+
 # How `A \ b` solves with a matrix, as LinearAlgebra's `\` decides it (generic.jl, the same
 # on Julia 1.10, 1.12 and 1.13): a diagonal, lower or upper triangular solve, or an LU
 # factorization of a square matrix, and a pivoted QR factorization of a rectangular one.
