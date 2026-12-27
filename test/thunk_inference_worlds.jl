@@ -135,3 +135,85 @@ calls_interpreted_directly(x) = later_interpreted(x[1], Val(2))
         @test Base.invokelatest(rt, mode, typeof(f), Tuple{Vector{Float64}}) === Float32
     end
 end
+
+# Code whose generator bounds it at the world it ran in, and names what it depends on. Julia
+# follows those edges and keeps the code in every later world. Inference in the generators of
+# `thunk` and `primal_return_type` took such code, and all that calls it, for code that had
+# already been replaced, and followed none of the edges of the callers.
+bounded_dependency(x) = x
+function bounded_generator(world::UInt, source, self, x)
+    match = only(Base._methods_by_ftype(Tuple{typeof(bounded_dependency), Float64}, -1, world))
+    general = match.method.sig === Tuple{typeof(bounded_dependency), Any}
+    lowered = Expr(
+        :lambda, Any[Symbol("#self#"), :x],
+        Expr(Symbol("scope-block"), Expr(:block, Expr(:return, general))),
+    )
+    ci = Meta.lower(@__MODULE__, lowered)
+    ci.min_world = world
+    ci.max_world = world
+    ci.edges = Any[Core.Compiler.specialize_method(match)]
+    return ci
+end
+@eval function bounded(x)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, bounded_generator))
+end
+
+# Never called before the redefinition: native code of the primal has backedges of its own,
+# which hid the fault.
+for name in (:reverse, :forward, :split, :returned, :specialized)
+    callee, primal = Symbol(:bounded_callee_, name), Symbol(:beside_bounded_, name)
+    @eval @noinline $callee(x) = x * x
+    @eval $primal(x) = bounded(x[1]) ? $callee(x[1]) : zero(x[1])
+end
+
+function split_world_gradient(f, x)
+    dx = zero(x)
+    forward, pullback = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(f)}, Active, Duplicated{typeof(x)})
+    tape, value, _ = forward(Const(f), Duplicated(x, dx))
+    pullback(Const(f), Duplicated(x, dx), 1.0, tape)
+    return value, dx
+end
+
+# Julia 1.10 tells Enzyme's inference cache about a redefinition only when the cache holds the
+# redefined function itself, not when only a generator looked it up. That is so without
+# bounded code too.
+const FOLLOWS_GENERATOR_EDGES = Enzyme.Compiler.Interpreter.HAS_INTEGRATED_CACHE
+
+@testset "A callee redefined beside generated code bounded at the present world" begin
+    rt = Enzyme.Compiler.primal_return_type
+    x = [3.0]
+    @test world_gradient(beside_bounded_reverse, x) == (9.0, [6.0])
+    @test world_tangent(beside_bounded_forward, x) == 6.0
+    @test split_world_gradient(beside_bounded_split, x) == (9.0, [6.0])
+    @test world_gradient(beside_bounded_specialized, x) == (9.0, [6.0])
+    for mode in (Forward, Reverse)
+        @test rt(mode, typeof(beside_bounded_returned), Tuple{Vector{Float64}}) === Float64
+    end
+
+    @eval @noinline bounded_callee_reverse(x) = x * x * x
+    @eval @noinline bounded_callee_forward(x) = x * x * x
+    @eval @noinline bounded_callee_split(x) = x * x * x
+    @eval @noinline bounded_callee_specialized(x::Float64) = x * x * x
+    @eval @noinline bounded_callee_returned(x) = Float32(x)
+
+    @test Base.invokelatest(world_gradient, beside_bounded_reverse, x) == (27.0, [27.0])
+    @test Base.invokelatest(world_tangent, beside_bounded_forward, x) == 27.0
+    @test Base.invokelatest(split_world_gradient, beside_bounded_split, x) == (27.0, [27.0])
+    @test Base.invokelatest(world_gradient, beside_bounded_specialized, x) == (27.0, [27.0])
+    for mode in (Forward, Reverse)
+        @test Base.invokelatest(rt, mode, typeof(beside_bounded_returned), Tuple{Vector{Float64}}) === Float32
+    end
+
+    # An unrelated definition compiles nothing again.
+    n = length(Enzyme.Compiler.cache)
+    @eval unrelated_to_bounded(x) = x
+    @test Base.invokelatest(world_gradient, beside_bounded_reverse, x) == (27.0, [27.0])
+    @test Base.invokelatest(world_tangent, beside_bounded_forward, x) == 27.0
+    @test length(Enzyme.Compiler.cache) == n
+
+    # What the bounded code itself depends on is followed too.
+    @eval bounded_dependency(x::Float64) = x
+    @test Base.invokelatest(world_gradient, beside_bounded_reverse, x) == (0.0, [0.0]) broken = !FOLLOWS_GENERATOR_EDGES
+    @test Base.invokelatest(world_tangent, beside_bounded_forward, x) == 0.0 broken = !FOLLOWS_GENERATOR_EDGES
+end

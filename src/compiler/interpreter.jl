@@ -406,18 +406,53 @@ end
 # `typemax(UInt)`, so that package images do not save it as code of the host. Such code holds
 # until something it depends on changes, like code valid up to `typemax(UInt)`, and Julia 1.10
 # only treats a bound of exactly `typemax(UInt)` that way. It matters where Enzyme infers in
-# the generator of `thunk` or `primal_return_type`: the world counter reads `typemax(UInt)`
-# there, so inference took whatever calls capped code for code that had already been replaced.
-# It stored no backedges for it, and redefining a callee left the derivative of the old code
-# in use.
+# the generator of `thunk` or `primal_return_type` (see `misses_present_world`): inference took
+# whatever calls capped code for code that had already been replaced.
 @static if isdefined(GPUCompiler, :MAX_WORLD)
     uncapped_world(world::UInt)::UInt = world >= GPUCompiler.MAX_WORLD ? typemax(UInt) : world
+else
+    uncapped_world(world::UInt)::UInt = world
+end
+
+"""
+    misses_present_world()
+
+Whether Julia's inference, started here, would take code that is valid up to the present
+world for code that has already been replaced.
+
+Julia keeps code that holds in the newest world for every later one, and follows what it
+depends on through backedges. It tells such code by comparing its bound with the world
+counter, which reads `typemax(UInt)` inside a generator, and Enzyme infers the primal in the
+generators of `thunk` and `primal_return_type`. A callee can be bounded at the present world,
+as the code of a generated function is when its generator says so. Inference then stored no
+backedges for anything that calls it, and redefining another callee left the derivative of
+the old code in use.
+
+Not while a package image is written: code that holds an address of this process is bounded
+at the present world there to keep it, and what calls it, out of the image (see
+`Compiler.thunk_codeinfo`).
+"""
+function misses_present_world()
+    return Base.get_world_counter() == typemax(UInt) && ccall(:jl_generating_output, Cint, ()) == 0
+end
+
+@static if VERSION < v"1.12-"
+    # The bound of code that holds in the present world, as inference outside a generator
+    # would widen it.
+    function widened_world(bound::UInt)::UInt
+        bound = uncapped_world(bound)
+        if bound != typemax(UInt) && misses_present_world()
+            present = Core.Intrinsics.atomic_pointerref(cglobal(:jl_world_counter, UInt), :acquire)
+            bound >= present && return typemax(UInt)
+        end
+        return bound
+    end
 
     # The last step before inference stores the backedges of `me` and caches its result, with
     # the worlds of its callees taken into account.
     function Core.Compiler.finish(me::Core.Compiler.InferenceState, interp::EnzymeInterpreter)
         worlds = me.valid_worlds
-        me.valid_worlds = Core.Compiler.WorldRange(worlds.min_world, uncapped_world(worlds.max_world))
+        me.valid_worlds = Core.Compiler.WorldRange(worlds.min_world, widened_world(worlds.max_world))
         return @invoke Core.Compiler.finish(
             me::Core.Compiler.InferenceState, interp::Core.Compiler.AbstractInterpreter,
         )
@@ -425,7 +460,7 @@ end
 
     # What a call with constant arguments resolved to depends on more than the callee's own
     # code does. The edges are stored where the interpretation ends, so store them here when
-    # only the cap kept Julia from doing so.
+    # only the bound kept Julia from doing so.
     function Core.Compiler.ir_abstract_constant_propagation(
             interp::EnzymeInterpreter, irsv::Core.Compiler.IRInterpretationState,
         )
@@ -433,13 +468,11 @@ end
             interp::Core.Compiler.AbstractInterpreter, irsv::Core.Compiler.IRInterpretationState,
         )
         bound = irsv.valid_worlds.max_world
-        if bound < Base.get_world_counter() <= uncapped_world(bound)
+        if bound < Base.get_world_counter() <= widened_world(bound)
             Core.Compiler.store_backedges(Core.Compiler.frame_instance(irsv), irsv.edges)
         end
         return result
     end
-else
-    uncapped_world(world::UInt)::UInt = world
 end
 
 # No need to do any locking since we're not putting our results into the runtime cache
@@ -524,9 +557,26 @@ function Core.Compiler.typeinf(interp::EnzymeInterpreter, frame::InferenceState)
     outer = get(tls, IN_ENZYME_INFERENCE, false)::Bool
     tls[IN_ENZYME_INFERENCE] = true
     try
-        return @invoke Core.Compiler.typeinf(interp::AbstractInterpreter, frame::InferenceState)
+        @static if VERSION >= v"1.12-"
+            misses_present_world() && return infer_in_present_world(interp, frame)
+        end
+        return infer_frame(interp, frame)
     finally
         tls[IN_ENZYME_INFERENCE] = outer
+    end
+end
+
+@noinline function infer_frame(interp::EnzymeInterpreter, frame::InferenceState)
+    return @invoke Core.Compiler.typeinf(interp::AbstractInterpreter, frame::InferenceState)
+end
+
+@static if VERSION >= v"1.12-"
+    # Julia starts its own inference this way, also inside a generator: the call leaves the
+    # generator until it returns, so the world counter reads the present world. It also enters
+    # the compiler's world, which knows no `EnzymeInterpreter`, so go back to this one.
+    function infer_in_present_world(interp::EnzymeInterpreter, frame::InferenceState)
+        args = Any[Core._call_in_world, Base.tls_world_age(), infer_frame, interp, frame]
+        return ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
     end
 end
 

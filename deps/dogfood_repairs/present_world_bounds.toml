@@ -1,0 +1,2 @@
+summary = "Derivatives follow redefined callees when the primal also calls generated code that is bounded at the present world"
+tests = ["test/thunk_inference_worlds.jl"]

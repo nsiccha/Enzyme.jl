@@ -67,6 +67,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   return value. With runtime activity, a shadow that shares the input array no
   longer causes a second permutation. Check for `sort_batched_and_const` with
   `Enzyme.has_dogfood_repair`.
+- Redefining a function that a differentiated function calls now always reaches its
+  derivative. When the differentiated function also called a generated function whose
+  generator bounds its code at the current world, as some generators do to follow what
+  they looked up, `autodiff` kept returning the derivative of the old definition without
+  an error. A plain call of the function before the redefinition hid the fault. Check for
+  `present_world_bounds` with `Enzyme.has_dogfood_repair`.
 - Reverse keeps a `Float64` derivative through local `Float32` arithmetic when reversing
   a conversion to `Float64`. For example, the derivative of `(x / 1.0f-30) * 1.0e-60`
   at `x = 2.0f0` is now `1.0f-30`. It used to round to zero before the division.
