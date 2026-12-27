@@ -26,6 +26,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   arguments, Reverse now reuses the search for those writes during compilation.
   Each read still has its own ordering and overlap checks. Check for
   `shared_writer_groups` with `Enzyme.has_dogfood_repair`.
+- Reverse no longer loses derivatives when Julia copies an array of structs that hold both numbers
+  and references, such as `struct P; w::Float64; v::Vector{Float64}; end`. On Julia 1.11 and later,
+  `copy`, `copyto!`, `push!`, `append!`, `vcat` and slices of such an array gave a gradient without
+  the part that goes through the copied numbers, and no error. `copyto!` into a `Duplicated` array
+  also replaced the derivatives that the caller passed in its shadow. On Julia 1.10, `copy` lost
+  them if the reference comes first in the struct, and crashed when the derivative used the
+  reference in the copy if a number comes first. If a union of several types with data, such as
+  `Union{Int, Float64}`, hides where the numbers are, Reverse now raises an error. Check for
+  `copied_struct_numbers` with `Enzyme.has_dogfood_repair`.
 - Static Reverse can again read a field of a `Const` object by name through a
   helper that Julia does not inline. If the same helper reads a `Duplicated`
   object, Reverse still adds to that object's derivative. Check for
