@@ -1,5 +1,5 @@
 # Run with --project=deps/dogfood-libenzyme, after instantiating that environment.
-using Test, TOML, SHA, Pkg
+using Test, TOML, SHA, Pkg, Dates
 using Base.BinaryPlatforms: Platform
 include("artifact_install.jl")
 using .DogfoodArtifact
@@ -86,6 +86,83 @@ end
             finally
                 chmod(installer, 0o755)
             end
+        end
+    end
+end
+
+# Write the source files that `install` reads, declaring a libEnzyme build of small
+# text files, with that build in the first depot. Returns the build's artifact hash.
+function write_source(source, commit)
+    declaration = "commit = \"$commit\"\nrepository = \"fixture\"\n"
+    installer = mkpath(joinpath(source, "deps", "dogfood-libenzyme"))
+    write(joinpath(source, "deps", "dogfood_libenzyme.toml"), declaration)
+    bundle = VERSION.minor == 13 ? "bundle-llvm20.toml" : "bundle.toml"
+    spec = TOML.parsefile(joinpath(@__DIR__, bundle))
+    merge!(spec, Dict("commit" => commit, "repository" => "fixture"))
+    spec["libraries"] = Dict(name => bytes2hex(sha256("$commit $name")) for name in keys(spec["libraries"]))
+    open(io -> TOML.print(io, spec), joinpath(installer, bundle), "w")
+    hash = Pkg.Artifacts.create_artifact() do root
+        directory = mkpath(joinpath(root, commit, "llvm$(DogfoodArtifact.llvm_major(spec))"))
+        for name in keys(spec["libraries"])
+            write(joinpath(directory, name), "$commit $name")
+        end
+    end
+    metadata = Dict(DogfoodArtifact.artifact_name(spec) => Dict("git-tree-sha1" => string(hash), "lazy" => true))
+    open(io -> TOML.print(io, metadata), joinpath(installer, "Artifacts.toml"), "w")
+    return hash
+end
+
+function install_fixture(environment, source)
+    project = Base.active_project()
+    return try
+        DogfoodArtifact.install(environment; source, artifacts_toml = joinpath(source, "deps", "dogfood-libenzyme", "Artifacts.toml"))
+    finally
+        Pkg.activate(dirname(project); io = devnull)
+    end
+end
+
+function collect_depot(depot)
+    # `Pkg.gc` collects the first depot, which must never be the user's here.
+    first(DEPOT_PATH) == depot || error("Refusing to collect $(first(DEPOT_PATH))")
+    # Julia 1.13 deletes at once and warns about the delay.
+    return VERSION < v"1.13-" ? Pkg.gc(; collect_delay = Day(0), io = devnull) : Pkg.gc(; io = devnull)
+end
+
+@testset "Pkg.gc keeps the installed build while its environment exists" begin
+    mktempdir() do root
+        root = realpath(root)
+        depot = mkpath(joinpath(root, "depot"))
+        pushfirst!(DEPOT_PATH, depot)
+        try
+            source = joinpath(root, "Enzyme")
+            core = joinpath(source, "lib", "EnzymeCore")
+            mkpath(dirname(core))
+            cp(joinpath(DogfoodArtifact.SOURCE, "lib", "EnzymeCore"), core)
+            environment = write_environment(joinpath(root, "environment"), source, core)
+            installed(hash) = isdir(joinpath(depot, "artifacts", string(hash)))
+
+            unused = write_source(joinpath(root, "unused"), repeat("0", 40))
+            first_build = write_source(source, repeat("1", 40))
+            directory = install_fixture(environment, source)
+            collect_depot(depot)
+            @test !installed(unused)
+            @test installed(first_build)
+            preferences = TOML.parsefile(joinpath(environment, "LocalPreferences.toml"))["Enzyme_jll"]
+            @test dirname(preferences["libEnzyme_path"]) == directory
+            @test isfile(preferences["libEnzyme_path"])
+            @test read(joinpath(environment, ".dogfood-libenzyme", ".gitignore"), String) == "*\n"
+
+            second_build = write_source(source, repeat("2", 40))
+            install_fixture(environment, source)
+            collect_depot(depot)
+            @test !installed(first_build)
+            @test installed(second_build)
+
+            rm(environment; recursive = true)
+            collect_depot(depot)
+            @test !installed(second_build)
+        finally
+            popfirst!(DEPOT_PATH)
         end
     end
 end

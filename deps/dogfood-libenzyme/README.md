@@ -57,6 +57,14 @@ two `Enzyme_jll` paths to the target's local preferences. Preferences may add
 `Enzyme_jll` to the project's `[extras]` table so those settings take effect.
 Other preferences are preserved. Start a new Julia process afterward.
 
+The installer also writes `.dogfood-libenzyme/Artifacts.toml` in the target environment,
+in a directory that git ignores. It tells Pkg that the environment uses the library:
+Pkg does not read preferences, and its cleanup (`Pkg.gc`, which `Pkg.rm`, `Pkg.up`,
+`Pkg.pin` and `Pkg.free` also start about once a week) deletes artifacts that no recorded
+file names. Installing another build or deleting the environment releases the library.
+Run the installer again in an environment without this directory, such as one that an
+older installer set up or a copy at a new path.
+
 The canaries verify the loaded source paths, both loaded library hashes,
 `Enzyme.dogfood_libenzyme().matches`, a quadratic derivative, and a running-max
 derivative that exercises native repairs. A path containing a native commit

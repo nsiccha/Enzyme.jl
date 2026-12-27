@@ -52,6 +52,23 @@ function provision(spec; artifacts_toml = joinpath(@__DIR__, "Artifacts.toml"))
     return verify_libraries(directory, spec)
 end
 
+"""
+    root_artifact(environment, hash)
+
+Keep the artifact `hash` installed for as long as `environment` exists. `Pkg.gc` deletes an
+artifact unless a file that Pkg has on record names it. The environment names its libEnzyme
+only in its preferences, which Pkg does not read, so this writes such a file beside them;
+`bind_artifact!` puts it on record. The file has one entry: installing another build
+releases the former one.
+"""
+function root_artifact(environment, hash)
+    directory = mkpath(joinpath(environment, ".dogfood-libenzyme"))
+    # The environment can be a directory of a repository.
+    write(joinpath(directory, ".gitignore"), "*\n")
+    bind_artifact!(joinpath(directory, "Artifacts.toml"), "libenzyme", hash; force = true)
+    return nothing
+end
+
 function dependency_source(uuid)
     info = get(Pkg.dependencies(), uuid, nothing)
     info === nothing && return nothing
@@ -81,6 +98,7 @@ function install(environment; source = SOURCE, artifacts_toml = joinpath(@__DIR_
     Pkg.activate(environment)
     check_checkout(source)
     directory = provision(spec; artifacts_toml)
+    root_artifact(dirname(Base.active_project()), artifact_hash(artifact_name(spec), artifacts_toml))
     Preferences.set_preferences!(
         (JLL, "Enzyme_jll"),
         "libEnzyme_path" => joinpath(directory, "libEnzyme-$(llvm_major(spec)).so"),
