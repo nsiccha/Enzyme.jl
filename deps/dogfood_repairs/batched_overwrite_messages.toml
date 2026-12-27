@@ -1,0 +1,2 @@
+summary = "Enzyme shares instruction printing across the messages for overwritten reads in a function"
+tests = ["test/overwritten_array_pairs.jl", "test/overwritten_object_pairs.jl", "test/stored_ranges.jl"]

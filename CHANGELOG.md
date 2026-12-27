@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- When checking for overwritten reads in many arrays, Enzyme now formats the
+  stores and reads in a batch during compilation. The overlap checks and
+  the instructions shown in each error stay the same. Metadata numbers in
+  large batches now match LLVM's print of the function. Check with
+  `Enzyme.has_dogfood_repair(:batched_overwrite_messages)`.
 - On Julia 1.10, Reverse and Forward could silently return the old derivative
   after a method looked up only by a generator changed. Check for `generator_edges`
   with `Enzyme.has_dogfood_repair`.
