@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A function whose rule declares with `EnzymeRules.has_readonly_rule` that it only reads its
+  arguments can now get one array both as part of a `Const` and of a `Duplicated` argument. Reverse
+  raised `EnzymeRuntimeActivityError` if the function called something that Enzyme cannot follow, as
+  `solve` of DifferentialEquations does. It still raises without that declaration, or if the caller
+  stores in that array, also where it gets the array back from the function. If only a call that
+  Enzyme cannot follow returns the array, Enzyme misses that store, as it did before for functions
+  with no other such call. Check for `readonly_rule_shared_arrays` with `Enzyme.has_dogfood_repair`.
 - Reverse and Forward now raise `EnzymeRuntimeActivityError` in more programs that store
   differentiated values in a `Const` array and read them back. They returned a wrong derivative
   without a message when the store went through an array, tuple or object that the function makes,
