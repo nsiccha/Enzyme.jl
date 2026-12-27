@@ -1695,6 +1695,21 @@ function copies_reference(copy::LLVM.CallInst, name::NamedArray)::Bool
     return !haskey(name.slots, into)
 end
 
+# Whether `call` stores in nothing that its arguments lead to, so not in the array of `name` either. The author of a
+# rule declares that with `EnzymeRules.has_readonly_rule`, also for a function with calls that this search cannot
+# follow. Such a function still stores what it returns in memory of the caller.
+function only_reads_arguments(call::LLVM.CallInst, name::NamedArray)::Bool
+    fn = call.called_operand
+    is_marked_readonly(call.function_attributes) || (isa(fn, LLVM.Function) && is_marked_readonly(fn.function_attributes)) || return false
+    for (i, arg) in enumerate(call.arguments)
+        any(is_result_slot_attr, call_argument_attributes(call, i)) && reaches_array(name, arg) && return false
+    end
+    return true
+end
+# The references in an argument are marked like those in a result, but the function only reads them.
+is_result_slot_attr(attr::LLVM.Attribute)::Bool = is_sret_like_attr(attr) && attr.kind != "enzymejl_rooted_typ"
+is_marked_readonly(attrs)::Bool = haskey(attrs, "enzyme_ReadOnlyOrThrow") || haskey(attrs, "enzyme_LocalReadOnlyOrThrow")
+
 # When `call` reads elements of the array through `name`, or with `writes` stores some that may
 # carry a derivative.
 function call_accesses(
@@ -1707,6 +1722,8 @@ function call_accesses(
     hidden = !writes || walk.escapes
     # What stays in a table or vector that makes room is found where the function stores or reads it.
     (writes || walk.from_globals) && only_moves(call) && return NOT_ACCESSED
+    # The function may still get the array back from the call and store in it then.
+    writes && only_reads_arguments(call, name) && !(hidden && may_return_array(call, name)) && return NOT_ACCESSED
     # Which arguments bring something with a derivative, if that is known.
     given = isa(activity, DerivedValues) ? derived_arguments(activity, call) : Bool[]
     writes && isa(activity, DerivedValues) && !any(given) && return NOT_ACCESSED
