@@ -3842,7 +3842,10 @@ function holds_only_object(
             if !isempty(slots) && isa(stored.value_type, LLVM.PointerType)
                 made, _ = constant_field_pointer(stored)
                 haskey(slots, made) &&
-                    (isa(made, LLVM.CallInst) || is_stack_slot(made) || is_viewed_header(made, slots[made])) && continue
+                    (
+                    isa(made, LLVM.CallInst) || is_stack_slot(made) || is_viewed_header(made, slots[made]) ||
+                        isa(made, LLVM.LoadInst) && is_element_pointer(made, paths)
+                ) && continue
             end
             (holds_pointer(stored.value_type) || holds_float(stored.value_type)) && !made_inactive(stored) && return false
         elseif isa(user, LLVM.CallInst) && same_memory(user) == ptr
@@ -3859,11 +3862,38 @@ function holds_only_object(
     return true
 end
 
-# Whether `load` gives the address of the elements of an array or of memory that the function makes in the runtime.
+# Whether `load` gives the address of the elements of an array or of memory that the function makes. Small memory of
+# a constant length is an object in which the function stores that address, and Julia 1.12 may read it back.
 function is_element_pointer(load::LLVM.LoadInst, paths::Dict{LLVM.Value, StoragePath})::Bool
     isa(load.value_type, LLVM.PointerType) && !is_tracked_object(load) || return false
     root, offsets = memory_root(load.operands[1], paths)
-    return length(offsets) == 1 && is_made_memory(root) && !is_fresh_object(root)
+    length(offsets) == 1 && is_made_memory(root) || return false
+    return !is_fresh_object(root) || holds_own_address(root, root, offsets[1], paths) === true
+end
+
+# Whether all pointers that are stored `at` bytes into the object `root` through `ptr` point into the object itself, or
+# `nothing` if there are none.
+function holds_own_address(
+        @nospecialize(ptr::LLVM.Value), root::LLVM.CallInst, at::Int, paths::Dict{LLVM.Value, StoragePath},
+    )::Union{Nothing, Bool}
+    found = nothing
+    for u in ptr.uses
+        user = u.user
+        if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+            own = holds_own_address(user, root, at, paths)
+        elseif isa(user, LLVM.StoreInst) && user.operands[2] == ptr
+            base, off = constant_field_pointer(ptr)
+            (base == root && off == at) || continue
+            stored = user.operands[1]
+            own = isa(stored.value_type, LLVM.PointerType) && !isa(stored, LLVM.LoadInst) &&
+                first(memory_root(stored, paths)) == root
+        else
+            continue
+        end
+        own === false && return false
+        own === nothing || (found = own)
+    end
+    return found
 end
 
 # Whether `made`, memory that holds the pointers `held`, is the header of an array that `reshape` made, loaded
