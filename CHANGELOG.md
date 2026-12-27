@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.12 and later, a custom rule can again take an immutable that holds a number beside its
+  arrays or other references when a tuple or a broadcast keeps it next to an active array. A
+  function with a rule and such fields, as in `dot(w, rule.(x))`, is one. A constant object reaches
+  the rule as `Const`. If only the number is constant, as in `Scaled(x, 2.0)`, the rule gets a
+  shadow whose number is zero. Both raised `CallingConventionMismatchError`. When the object was
+  the function itself, a `BoundsError` inside Enzyme hid that message, and any other error about
+  an argument of a rule. If the rule of such a function has no method for the annotation it gets,
+  the `MethodError` now says so, where an `AssertionError` named the type of a tape. On Julia 1.10,
+  a global constant with references raised `EnzymeRuntimeActivityError` in such a tuple, and also
+  reaches the rule as `Const` now. Check for `split_rule_argument_activity` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse through a triangular solve with a real matrix (`ldiv!`, `\` or `LAPACK.trtrs!`) no
   longer makes an n×n matrix on every call when the triangular matrix has a shadow. For a
   vector on the right-hand side the rule now allocates nothing: with 300 rows, a gradient of an

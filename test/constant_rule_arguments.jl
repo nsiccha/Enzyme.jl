@@ -271,94 +271,335 @@ scaled_active_v(x, v, out) = scaled_dot(scaled_step!((out, Scaled(v, 2.0))), x)
 scaled_picked(x, pick, v, w, out) = scaled_dot(scaled_step!((out, Scaled(pick ? v : w, 2.0))), x)
 
 # Julia 1.12 passes `Scaled` to the rule in two operands, its data and an array of its
-# inline roots (`Enzyme.Compiler.inline_roots_type`). There these tuple shapes raise
-# `CallingConventionMismatchError`, on the unmodified dogfood too: todo `1vi4gor`.
-const SCALED_SPLIT = VERSION > v"1.12-"
+# inline roots (`Enzyme.Compiler.inline_roots_type`). libEnzyme finds the data constant when
+# the number is a literal, and the roots active when they lie in the tuple's array of roots,
+# which also holds the active arrays. That raised `CallingConventionMismatchError`.
+@testset "A rule receives an immutable of constant data beside active arrays as Const" begin
+    n = 64
+    x = [sin(i) for i in 1:n]
+    v = [cos(3i) for i in 1:n]
+    w = [sin(5i) / 2 for i in 1:n]
+    v0 = copy(v)
+    out = zeros(n)
+    dout = zeros(n)
+    dx = zero(x)
 
-if SCALED_SPLIT
-    @testset "A rule on an immutable split into data and roots, from a tuple beside active arrays" begin
-        x = [sin(i) for i in 1:8]
-        v = [cos(3i) for i in 1:8]
-        @test_broken try
-            autodiff(Reverse, scaled_const, Active, Duplicated(x, zero(x)), Const(v), Duplicated(zeros(8), zeros(8)))
-            true
-        catch e
-            e isa Enzyme.Compiler.CallingConventionMismatchError || rethrow()
-            false
-        end
+    empty!(SCALED_SEEN)
+    fill!(out, 0)
+    fill!(dout, 0)
+    autodiff(Reverse, scaled_const, Active, Duplicated(x, dx), Const(v), Duplicated(out, dout))
+    @test SCALED_SEEN == [Const{Scaled}]
+    @test dx ≈ 2 .* v
+    @test v == v0
+    run_const() = (fill!(out, 0); fill!(dout, 0); fill!(dx, 0); autodiff(Reverse, scaled_const, Active, Duplicated(x, dx), Const(v), Duplicated(out, dout)))
+    run_const()
+    # No zero-filled copy of `v`.
+    @test minimum(_ -> @allocated(run_const()), 1:3) < sizeof(v) ÷ 4
 
-        # A constant array beside an active number: the number's derivative arrives, and
-        # the array's never lands in the array itself. On Julia 1.13 the rule got the
-        # constant array as its own shadow here, so `ds` came out wrong and `v` changed.
-        v0 = copy(v)
-        for _ in 1:2
-            empty!(SCALED_SEEN)
-            dx = zero(x)
-            _, ds, _, _ = autodiff(Reverse, scaled_active_s, Active, Duplicated(x, dx), Active(1.5), Const(v), Duplicated(zeros(8), zeros(8)))[1]
-            @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
-            @test ds ≈ dot(v0, x)
-            @test dx ≈ 1.5 .* v0
-            @test v == v0
-        end
-    end
-else
-    @testset "A rule receives an immutable of constant data beside active arrays as Const" begin
-        n = 64
-        x = [sin(i) for i in 1:n]
-        v = [cos(3i) for i in 1:n]
-        w = [sin(5i) / 2 for i in 1:n]
-        v0 = copy(v)
-        out = zeros(n)
-        dout = zeros(n)
-        dx = zero(x)
-
-        empty!(SCALED_SEEN)
-        fill!(out, 0)
-        fill!(dout, 0)
-        autodiff(Reverse, scaled_const, Active, Duplicated(x, dx), Const(v), Duplicated(out, dout))
-        @test SCALED_SEEN == [Const{Scaled}]
-        @test dx ≈ 2 .* v
-        @test v == v0
-        run_const() = (fill!(out, 0); fill!(dout, 0); fill!(dx, 0); autodiff(Reverse, scaled_const, Active, Duplicated(x, dx), Const(v), Duplicated(out, dout)))
-        run_const()
-        # No zero-filled copy of `v`.
-        @test minimum(_ -> @allocated(run_const()), 1:3) < sizeof(v) ÷ 4
-
-        # An active number in the bytes the rule reads: the argument keeps its shadow, and
-        # the number's derivative arrives.
+    # An active number in the bytes the rule reads: the argument keeps its shadow, and
+    # the number's derivative arrives. The array's never lands in the array itself: on
+    # Julia 1.13 the rule got the constant array as its own shadow here, so `ds` came out
+    # wrong and `v` changed.
+    for _ in 1:2
         empty!(SCALED_SEEN)
         fill!(out, 0)
         fill!(dout, 0)
         fill!(dx, 0)
         _, ds, _, _ = autodiff(Reverse, scaled_active_s, Active, Duplicated(x, dx), Active(1.5), Const(v), Duplicated(out, dout))[1]
         @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
-        @test ds ≈ dot(v, x)
-        @test dx ≈ 1.5 .* v
+        @test ds ≈ dot(v0, x)
+        @test dx ≈ 1.5 .* v0
+        @test v == v0
+    end
 
-        # An active array in those bytes.
+    # An active array in those bytes.
+    empty!(SCALED_SEEN)
+    fill!(out, 0)
+    fill!(dout, 0)
+    fill!(dx, 0)
+    dv = zero(v)
+    autodiff(Reverse, scaled_active_v, Active, Duplicated(x, dx), Duplicated(v, dv), Duplicated(out, dout))
+    @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
+    @test dv ≈ 2 .* x
+    @test dx ≈ 2 .* v
+
+    # A merge of constant and active arrays in those bytes.
+    for pick in (true, false)
         empty!(SCALED_SEEN)
         fill!(out, 0)
         fill!(dout, 0)
         fill!(dx, 0)
-        dv = zero(v)
-        autodiff(Reverse, scaled_active_v, Active, Duplicated(x, dx), Duplicated(v, dv), Duplicated(out, dout))
+        dw = zero(w)
+        autodiff(Reverse, scaled_picked, Active, Duplicated(x, dx), Const(pick), Const(v), Duplicated(w, dw), Duplicated(out, dout))
         @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
-        @test dv ≈ 2 .* x
-        @test dx ≈ 2 .* v
+        @test dx ≈ 2 .* (pick ? v : w)
+        @test dw ≈ (pick ? zero(w) : 2 .* x)
+    end
+    @test v == v0
+end
 
-        # A merge of constant and active arrays in those bytes.
-        for pick in (true, false)
-            empty!(SCALED_SEEN)
-            fill!(out, 0)
-            fill!(dout, 0)
-            fill!(dx, 0)
-            dw = zero(w)
-            autodiff(Reverse, scaled_picked, Active, Duplicated(x, dx), Const(pick), Const(v), Duplicated(w, dw), Duplicated(out, dout))
-            @test !isempty(SCALED_SEEN) && all(!=(Const{Scaled}), SCALED_SEEN)
-            @test dx ≈ 2 .* (pick ? v : w)
-            @test dw ≈ (pick ? zero(w) : 2 .* x)
-        end
+# A callable with a rule, such as a kernel with a derivative of its own, holds a number
+# beside its references, and a broadcast keeps it in a record with the active array. The
+# rule takes it only as `Const`.
+struct NumberedRule{D, P}
+    data::D
+    plain::P
+end
+@noinline (r::NumberedRule)(x::Float64) = sin(x) + 0 * length(r.data)
+const NUMBERED_SEEN = Type[]
+function EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig, r::Const{<:NumberedRule}, ::Type, x::Annotation{Float64})
+    push!(NUMBERED_SEEN, typeof(r))
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? r.val(x.val) : nothing, nothing, cos(x.val))
+end
+EnzymeRules.reverse(::EnzymeRules.RevConfig, ::Const{<:NumberedRule}, dret::Active, tape, ::Active) = (dret.val * tape,)
+EnzymeRules.reverse(::EnzymeRules.RevConfig, ::Const{<:NumberedRule}, dret, tape, ::Const) = (nothing,)
+
+const NUMBERED = NumberedRule([1.0], 1.0)
+const NUMBERED_NESTED = NumberedRule((Dict(:a => 1), NumberedRule([:a], 2.0)), 3.0f0)
+# Julia copies numbers that lie side by side in a literal with one `memcpy`.
+const NUMBERED_BLOCK = NumberedRule([1.0], (1.0, 2.0, 3.0, 4.0, 5.0, 6.0))
+const NUMBERED_MIXED = NumberedRule(([1.0], [:a]), (a = 1.0, b = 2, c = 3.0f0, d = (true, 4.0)))
+const NUMBERED_BETWEEN = NumberedRule([1.0], (1.0 + 2.0im, "abc", 3.0, 4))
+@noinline numbered_first(args::Tuple) = args[1](args[2][1])
+@noinline numbered_dot(args::Tuple) = scaled_dot(args[3], args[1].(args[2]))
+numbered_call(x, w, r) = numbered_first((r, x))
+numbered_tuple(x, w, r) = numbered_dot((r, x, w))
+numbered_plain(x, w, r) = scaled_dot(w, r.(x))
+numbered_literal(x, w) = numbered_dot((NUMBERED, x, w))
+numbered_nested(x, w) = numbered_dot((NUMBERED_NESTED, x, w))
+numbered_block(x, w) = numbered_dot((NUMBERED_BLOCK, x, w))
+numbered_mixed(x, w) = numbered_dot((NUMBERED_MIXED, x, w))
+numbered_between(x, w) = numbered_dot((NUMBERED_BETWEEN, x, w))
+numbered_built(x, w, v) = numbered_dot((NumberedRule(v, 2.0), x, w))
+
+@testset "A constant callable that holds a number and references, beside an active array" begin
+    x = [0.0, 1.0, 2.0]
+    w = [4.0, 1.0, 1.0]
+    for r in (
+                NUMBERED, NUMBERED_NESTED, NUMBERED_BLOCK, NUMBERED_MIXED, NUMBERED_BETWEEN,
+                NumberedRule([1.0], 1), NumberedRule([1.0], nothing),
+            ),
+            f in (numbered_call, numbered_tuple, numbered_plain)
+        empty!(NUMBERED_SEEN)
+        dx = zero(x)
+        autodiff(Reverse, f, Active, Duplicated(x, dx), Const(w), Const(r))
+        @test !isempty(NUMBERED_SEEN) && all(==(Const{typeof(r)}), NUMBERED_SEEN)
+        @test dx ≈ (f === numbered_call ? [1.0, 0.0, 0.0] : w .* cos.(x))
+    end
+    for f in (numbered_literal, numbered_nested, numbered_block, numbered_mixed, numbered_between)
+        dx = zero(x)
+        autodiff(Reverse, f, Active, Duplicated(x, dx), Const(w))
+        @test dx ≈ w .* cos.(x)
+    end
+    dx = zero(x)
+    autodiff(Reverse, numbered_built, Active, Duplicated(x, dx), Const(w), Const([1.0]))
+    @test dx ≈ w .* cos.(x)
+    @test NUMBERED.data == NUMBERED_BLOCK.data == [1.0]
+end
+
+# A callable built around a `Const` array and several literal numbers, which Julia copies from
+# data of the module. Its rule takes every annotation.
+struct BuiltRule{P}
+    data::Vector{Float64}
+    plain::P
+end
+@noinline (r::BuiltRule)(x::Float64) = sin(x) + 0 * length(r.data)
+const BUILT_SEEN = Type[]
+function EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig, r::Annotation{<:BuiltRule}, ::Type, x::Annotation{Float64})
+    push!(BUILT_SEEN, typeof(r))
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? r.val(x.val) : nothing, nothing, cos(x.val))
+end
+EnzymeRules.reverse(::EnzymeRules.RevConfig, ::Annotation{<:BuiltRule}, dret::Active, tape, ::Active) = (dret.val * tape,)
+
+built_block(x, w, v) = numbered_dot((BuiltRule(v, (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)), x, w))
+built_mixed(x, w, v) = numbered_dot((BuiltRule(v, (1.0, 2, 3.0f0, (true, 4.0))), x, w))
+
+@testset "A callable built around a constant array and several literal numbers" begin
+    x = [0.0, 1.0, 2.0]
+    w = [4.0, 1.0, 1.0]
+    v = [1.0]
+    for f in (built_block, built_mixed)
+        empty!(BUILT_SEEN)
+        dx = zero(x)
+        autodiff(Reverse, f, Active, Duplicated(x, dx), Const(w), Const(v))
+        @test dx ≈ w .* cos.(x)
+        @test v == [1.0]
+        # Julia 1.12 builds the record in memory of its own and copies it whole. The proof does
+        # not follow a copy from one stack slot to another, so the rule gets a shadow it does
+        # not need.
+        @test !isempty(BUILT_SEEN) && all(T -> T <: Const, BUILT_SEEN) broken = v"1.12-" <= VERSION < v"1.13-"
+    end
+end
+
+# An immutable with a size beside its number and array, and a rule that takes every
+# annotation of it. It records the shadows it receives.
+struct Sized
+    v::Vector{Float64}
+    n::Int
+    s::Float64
+end
+@noinline function sized_axpy!(out::Vector{Float64}, h::Sized)
+    @inbounds for i in 1:h.n
+        out[i] += h.s * h.v[i]
+    end
+    return nothing
+end
+
+const SIZED_SEEN = Any[]
+sized_shadows(::Const) = ()
+sized_shadows(h::Duplicated) = (h.dval,)
+sized_shadows(h::BatchDuplicated) = h.dval
+sized_shadows(h::MixedDuplicated) = (h.dval[],)
+sized_shadows(h::BatchMixedDuplicated) = map(getindex, h.dval)
+sized_lanes(out::Duplicated) = (out.dval,)
+sized_lanes(out::BatchDuplicated) = out.dval
+sized_add!(::Annotation, i, s) = nothing
+sized_add!(h::MixedDuplicated, i, s) = (d = h.dval[]; h.dval[] = Sized(d.v, d.n, d.s + s); nothing)
+sized_add!(h::BatchMixedDuplicated, i, s) = (d = h.dval[i][]; h.dval[i][] = Sized(d.v, d.n, d.s + s); nothing)
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, func::Const{typeof(sized_axpy!)}, ::Type{<:Const},
+        out::Annotation, h::Annotation{Sized},
+    )
+    func.val(out.val, h.val)
+    for (dout, dh) in zip(sized_lanes(out), sized_shadows(h))
+        push!(SIZED_SEEN, (dh.n, dh.s))
+        dout .+= h.val.s .* dh.v .+ dh.s .* h.val.v
+    end
+    return nothing
+end
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, func::Const{typeof(sized_axpy!)}, ::Type{<:Const},
+        out::Annotation, h::Annotation{Sized},
+    )
+    func.val(out.val, h.val)
+    return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, func::Const{typeof(sized_axpy!)}, ::Type{<:Const}, tape,
+        out::Annotation, h::Annotation{Sized},
+    )
+    for (i, dh) in enumerate(sized_shadows(h))
+        push!(SIZED_SEEN, (dh.n, dh.s))
+        dout = sized_lanes(out)[i]
+        dh.v .+= h.val.s .* dout
+        sized_add!(h, i, dot(h.val.v, dout))
+    end
+    return (nothing, nothing)
+end
+
+@noinline sized_step!(args::Tuple) = (sized_axpy!(args[1], args[2]); args[1])
+sized_literal(x, v, out) = scaled_dot(sized_step!((out, Sized(v, length(v), 2.0))), x)
+# A constant number that is computed, not stored: `v` may be constant or active.
+sized_computed(x, v, k, out) = scaled_dot(sized_step!((out, Sized(v, length(v), 2 * k[1]))), x)
+# The rule runs in a loop that overwrites its argument, so its data is kept for the reverse pass.
+function sized_loop(x, v, k, out)
+    for i in eachindex(k)
+        sized_step!((out, Sized(v, length(v), k[i])))
+    end
+    return scaled_dot(out, x)
+end
+
+@testset "A constant number beside an active array has a zero in the shadow the rule receives" begin
+    x = [sin(i) for i in 1:8]
+    v = [cos(3i) for i in 1:8]
+    v0 = copy(v)
+    seen_zero() = !isempty(SIZED_SEEN) && all(==((8, 0.0)), SIZED_SEEN)
+    fresh() = Duplicated(zeros(8), zeros(8))
+
+    for (f, args, slope) in (
+            (sized_literal, (), 2.0), (sized_computed, (Const([1.5]),), 3.0),
+            (sized_loop, (Const([1.0, 2.0, 4.0]),), 7.0),
+        )
+        dx, dv = zero(x), zero(v)
+        empty!(SIZED_SEEN)
+        autodiff(Reverse, f, Active, Duplicated(x, dx), Duplicated(v, dv), args..., fresh())
+        @test seen_zero()
+        @test dx ≈ slope .* v
+        @test dv ≈ slope .* x
+
+        # The array is constant too: it is never its own shadow.
+        dx = zero(x)
+        autodiff(Reverse, f, Active, Duplicated(x, dx), Const(v), args..., fresh())
+        @test dx ≈ slope .* v0
         @test v == v0
+
+        # Two lanes.
+        dxs, dvs = (zero(x), zero(x)), (zero(v), zero(v))
+        empty!(SIZED_SEEN)
+        autodiff(
+            Reverse, f, Active, BatchDuplicated(x, dxs), BatchDuplicated(v, dvs), args...,
+            BatchDuplicated(zeros(8), (zeros(8), zeros(8))),
+        )
+        @test seen_zero()
+        @test all(≈(slope .* v), dxs) && all(≈(slope .* x), dvs)
+
+        # Forward: `d(slope * dot(v, x))` along `v`.
+        tangent = [1.0 / i for i in 1:8]
+        empty!(SIZED_SEEN)
+        d = autodiff(Forward, f, Duplicated(x, zero(x)), Duplicated(v, tangent), args..., fresh())[1]
+        @test seen_zero()
+        @test d ≈ slope * dot(tangent, x)
+        empty!(SIZED_SEEN)
+        ds = autodiff(
+            Forward, f, BatchDuplicated(x, (zero(x), zero(x))), BatchDuplicated(v, (tangent, 2 .* tangent)), args...,
+            BatchDuplicated(zeros(8), (zeros(8), zeros(8))),
+        )[1]
+        @test seen_zero()
+        @test ds[1] ≈ slope * dot(tangent, x) && ds[2] ≈ 2 * slope * dot(tangent, x)
+    end
+end
+
+# A rule that is given no annotation for an argument, because its number is active and its
+# array is constant. Enzyme says so. It went on with the arguments before that one, and for
+# the first argument, the function, that was a `BoundsError` that named neither.
+@noinline (h::Scaled)(x::Float64) = h.s * h.v[1] * x
+function EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig, h::Annotation{Scaled}, ::Type, x::Annotation{Float64})
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? h.val(x.val) : nothing, nothing, nothing)
+end
+function EnzymeRules.reverse(::EnzymeRules.RevConfig, h::Annotation{Scaled}, dret::Active, tape, x::Annotation{Float64})
+    if h isa MixedDuplicated
+        d = h.dval[]
+        d.v[1] += dret.val * h.val.s * x.val
+        h.dval[] = Scaled(d.v, d.s + dret.val * h.val.v[1] * x.val)
+    end
+    return (x isa Active ? dret.val * h.val.s * h.val.v[1] : nothing,)
+end
+function EnzymeRules.forward(config::EnzymeRules.FwdConfig, h::Annotation{Scaled}, ::Type{<:Duplicated}, x::Annotation{Float64})
+    ds = h isa Const ? 0.0 : h.dval.s
+    dx = x isa Const ? 0.0 : x.dval
+    return Duplicated(h.val(x.val), ds * h.val.v[1] * x.val + h.val.s * h.val.v[1] * dx)
+end
+scaled_call(s, x, v) = Scaled(v, s)(x)
+
+@testset "A rule argument that has no annotation is reported" begin
+    v = [3.0]
+    for (result, expected) in (
+            (() -> autodiff(Reverse, scaled_call, Active, Active(2.0), Active(5.0), Const(v))[1][1:2], (15.0, 6.0)),
+            (() -> autodiff(ForwardWithPrimal, scaled_call, Duplicated(2.0, 1.0), Const(5.0), Const(v)), (15.0, 30.0)),
+        )
+        got = try
+            result()
+        catch err
+            err
+        end
+        # Whether Enzyme finds the two parts of the argument different depends on the Julia version.
+        if got isa Exception
+            @test got isa Enzyme.Compiler.EnzymeRuntimeActivityError
+        else
+            @test all(got .≈ expected)
+        end
+    end
+    @test v == [3.0]
+
+    # With runtime activity the callable has a shadow, and its rule takes only a `Const`. The error
+    # names the missing method. Where the callable was not counted among the arguments, it was an
+    # `AssertionError` about the type of the tape.
+    x = [0.0, 1.0, 2.0]
+    for r in (NUMBERED, NumberedRule([1.0], nothing))
+        @test_throws MethodError autodiff(
+            set_runtime_activity(Reverse), numbered_call, Active, Duplicated(x, zero(x)), Const(x), Const(r),
+        )
     end
 end
 
