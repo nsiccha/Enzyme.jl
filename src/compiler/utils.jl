@@ -724,6 +724,20 @@ function read_later_places(operands::Vector{Tuple{Int, Vector{Int}, Int, Bool}},
     return Tuple(unique!(places))
 end
 
+# A number for the places in `places` (`read_later_places`), for the name of a job. All types are known here:
+# with `hash(places)`, a method for `>` in another package discarded the native code of the compiler.
+function places_hash(@nospecialize(places::Tuple))::UInt
+    h = UInt(0)
+    for place in places
+        fields, offset, deep = place::Tuple{Tuple, Int, Bool}
+        for field in fields
+            h = hash(field::Int, h)
+        end
+        h = hash(deep, hash(offset, hash(length(fields), h)))
+    end
+    return h
+end
+
 # Whether `inst` calls a method that is only known when the program runs, with each of its arguments on its own.
 function is_dispatch(@nospecialize(inst::LLVM.Value))::Bool
     isa(inst, LLVM.CallInst) || return false

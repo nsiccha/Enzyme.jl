@@ -428,7 +428,7 @@ const HAS_GPUCOMPILER_2 = isdefined(GPUCompiler, :cache_owner)
         written === false || print(io, "_ew")
         if written isa Tuple
             for flag in written
-                print(io, flag isa Tuple ? string("l", string(hash(flag), base = 16)) : flag === true ? "1" : "0")
+                print(io, flag isa Tuple ? string("l", string(places_hash(flag), base = 16)) : flag === true ? "1" : "0")
             end
         end
         params.run_enzyme || print(io, "_norun")

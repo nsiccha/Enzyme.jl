@@ -22,7 +22,14 @@ clw_only(a) = a
 clw_either(a) = isempty(a) ? zeros(3) : a
 clw_holder(a) = ClwHolder(a)
 clw_vector(a) = [a]
-const ClwHand = Union{typeof(clw_only), typeof(clw_either), typeof(clw_holder), typeof(clw_vector)}
+# In these, Julia 1.12 loads the address of the new elements from the memory that it made for them.
+clw_vector_or(a) = isempty(a) ? [zero(a)] : [a]
+clw_vector_of_vector(a) = isempty(a) ? [[zero(a)]] : [[a]]
+clw_repeated(a) = isempty(a) ? [zero(a) for _ in 1:40] : [a for _ in 1:40]
+const ClwHand = Union{
+    typeof(clw_only), typeof(clw_either), typeof(clw_holder), typeof(clw_vector), typeof(clw_vector_or),
+    typeof(clw_vector_of_vector), typeof(clw_repeated),
+}
 clw_shadow(f, a::Const) = f.val(zero(a.val))
 clw_shadow(f, a) = f.val(a.dval)
 function EnzymeRules.forward(config::EnzymeRules.FwdConfigWidth{1}, f::Const{<:ClwHand}, ::Type, a::Annotation)
@@ -41,6 +48,11 @@ EnzymeRules.reverse(::EnzymeRules.RevConfigWidth{1}, ::Const{<:ClwHand}, ::Type,
 # The array comes back in an object that is no memory, or in a vector.
 clw_in_holder(a, x) = (h = clw_holder(a); h.v[1] = 2 * x[1]; a[1] * x[2])
 clw_in_vector(a, x) = (h = clw_vector(a); h[1][1] = 2 * x[1]; a[1] * x[2])
+clw_in_vector_or(a, x) = (h = clw_vector_or(a); h[1][1] = 2 * x[1]; a[1] * x[2])
+clw_in_vector_of_vector(a, x) = (h = clw_vector_of_vector(a); h[1][1][1] = 2 * x[1]; a[1] * x[2])
+clw_in_repeated(a, x) = (h = clw_repeated(a); h[7][1] = 2 * x[1]; a[1] * x[2])
+clw_read_in_vector_or(a, x) = (h = clw_vector_or(a); h[1][2] * x[1] * x[2])
+clw_read_in_repeated(a, x) = (h = clw_repeated(a); h[7][2] * x[1] * x[2])
 @noinline clw_plain_holder(a) = ClwHolder(a)
 @noinline clw_fill!(v, s) = (v[1] = 2 * s; nothing)
 clw_in_plain_holder(a, x) = (h = clw_plain_holder(a); clw_fill!(h.v, x[1]); a[1] * x[2])
@@ -167,6 +179,7 @@ clw_given(a) = Duplicated(a, Enzyme.make_zero(a))
 
 @testset "Writes into Const arrays that are lost: $f" for (f, make) in (
         (clw_in_holder, clw_array), (clw_in_vector, clw_array), (clw_in_plain_holder, clw_array),
+        (clw_in_vector_or, clw_array), (clw_in_vector_of_vector, clw_array), (clw_in_repeated, clw_array),
         (clw_put_write, clw_array), (clw_moved_write, clw_array),
         (clw_next_call, clw_fields), (clw_next_call_either, clw_fields),
         (clw_one_of_two, clw_fields), (clw_read_in_helper, clw_fields),
@@ -186,6 +199,7 @@ end
 @testset "Const arrays that lose nothing: $f" for (f, make, want) in (
         (clw_unread, clw_array, [1.5, 0.5]), (clw_only_read, clw_array, [1.25 * 1.5 + 1.25, 1.25 * 0.5]),
         (clw_read_in_vector, clw_array, [1.25 * 1.5, 1.25 * 0.5]), (clw_put_read, clw_array, [1.25 * 1.5, 1.25 * 0.5]),
+        (clw_read_in_vector_or, clw_array, [1.25 * 1.5, 1.25 * 0.5]), (clw_read_in_repeated, clw_array, [1.25 * 1.5, 1.25 * 0.5]),
         (clw_read_before, clw_array, [0.0, 0.5]), (clw_read_first, clw_fields, [0.0, 0.5]),
         (clw_other_array, clw_fields, [0.0, 0.5]), (clw_other_of_two, clw_fields, [0.0, 0.5]),
         (clw_dispatch_unread, clw_array, [1.5, 0.5]), (clw_dispatch_read, clw_array, [0.5 * 1.5 + 0.5, 0.5 * 0.5]),
