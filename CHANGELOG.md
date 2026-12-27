@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Record that the repair `kept_stack_slot_markers` also prevents a crash of registered
+  Enzyme 0.13.234 (Enzyme_jll 0.0.321). There, a Reverse derivative of a Reverse
+  derivative with runtime activity could end Julia with a segmentation fault while it
+  compiled, even when the program never called it. Seen on Julia 1.10, for functions that
+  pass tuples to a function Julia does not inline. New test: `test/kept_stack_slots.jl`.
 - Forward through `LAPACK.trtrs!` now accepts calls that need only the tangent, including
   batches of directions. These could raise a `MethodError` on Julia 1.12 and later.
   The rule also stops copying the n×n matrix tangent. It allocates nothing for a vector
