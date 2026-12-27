@@ -489,6 +489,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   step, and tried a step again for both of its uses. The first gradient of such a loop took 41 s
   with 30 arrays and takes 3.4 s, with the same gradient and the same tape.
   Check for `merge_chain_rebuild` with `Enzyme.has_dogfood_repair`.
+- Large Reverse derivatives with branches can spend less time in LLVM's stack slot
+  promotion. When LLVM combines reads of cached pointers into a single load, Enzyme
+  can put the reads back in their branches so libEnzyme can promote the slots itself.
 - Creating and optimizing a large Reverse derivative takes less time in libEnzyme, with the same
   gradient. The promotion of stack slots, described below, also covers the slots that keep a
   value of the forward part for the reverse part. The Attributor run before differentiation, on
