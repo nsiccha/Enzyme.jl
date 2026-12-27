@@ -575,6 +575,16 @@ end
     return (false, false)
 end
 
+@register_rev function lost_update_rev(B, orig, gutils, tape)
+    check_lost_update!(B, gutils, orig)
+    return nothing
+end
+
+@register_diffuse function lost_update_diffuse(orig::LLVM.CallInst, gutils::GradientUtils, @nospecialize(val::LLVM.Value), isshadow::Bool, mode::API.CDerivativeMode)
+    reverse = mode == API.DEM_ReverseModeGradient || mode == API.DEM_ReverseModeCombined
+    return (reverse && (isshadow || get_runtime_activity(gutils)), false)
+end
+
 @register_rev function duplicate_rev(B, orig, gutils, tape)
     origops = orig.arguments
     ops = [new_from_original(gutils, o) for o in origops]
@@ -2798,6 +2808,13 @@ end
         @revfunc(range_note_rev),
         @fwdfunc(range_note_fwd),
         @diffusefunc(range_note_diffuse),
+    )
+    register_handler!(
+        (LOST_UPDATE_CHECK,),
+        @augfunc(noop_augfwd),
+        @revfunc(lost_update_rev),
+        @fwdfunc(noop_fwd),
+        @diffusefunc(lost_update_diffuse),
     )
     register_handler!(
         (CONSTANT_STORAGE_CHECK,),

@@ -1,0 +1,265 @@
+# Julia keeps each variable that a `catch` may use in a stack slot, and every access to the slot is
+# volatile: LLVM does not see how the program gets from a throw to the `catch`. So LLVM removes none of
+# these accesses, also where nothing uses what they read. A struct is copied as a whole, with the fields
+# that nothing uses. From Julia 1.12 on, its slot also holds the address of each array a second time, and
+# the program reads the arrays through other slots. With the `try` in a loop, such a field is copied from
+# slot to slot and round the loop, and no instruction shows what type it has. Reverse raised
+# `EnzymeNoTypeError` or `EnzymeInternalError` for it. The pass below removes what is only copied.
+
+# The stack slots of a function that only loads and stores at known places use, and what of them is
+# read for more than a copy.
+struct TrySlots
+    dl::LLVM.DataLayout
+    # The slot of each load and store, and the bytes of it that they read or write.
+    places::Dict{LLVM.Instruction, Tuple{LLVM.AllocaInst, UnitRange{Int}}}
+    stores::Dict{LLVM.AllocaInst, Vector{LLVM.StoreInst}}
+    read::Dict{LLVM.AllocaInst, BitSet}
+    # The bytes of each value that are used for more than a copy, and those whose sources are not known yet.
+    needed::Dict{LLVM.Instruction, BitSet}
+    todo::Vector{Tuple{LLVM.Instruction, BitSet}}
+end
+
+function TrySlots(f::LLVM.Function)
+    slots = TrySlots(LLVM.datalayout(f.parent), Dict(), Dict(), Dict(), Dict(), [])
+    for bb in f.blocks, inst in bb.instructions
+        isa(inst, LLVM.AllocaInst) && add_slot!(slots, inst)
+    end
+    return slots
+end
+
+slot_bytes(dl::LLVM.DataLayout, at::Int, @nospecialize(T::LLVM.LLVMType))::UnitRange{Int} =
+    at:(at + Int(LLVM.storage_size(dl, T)) - 1)
+
+# Add `slot` and its loads and stores, unless other code may use it.
+function add_slot!(slots::TrySlots, slot::LLVM.AllocaInst)::Nothing
+    found = Tuple{LLVM.Instruction, UnitRange{Int}}[]
+    todo = Tuple{LLVM.Instruction, Int}[(slot, 0)]
+    while !isempty(todo)
+        ptr, at = pop!(todo)
+        for u in ptr.uses
+            user = u.user
+            if isa(user, LLVM.BitCastInst)
+                push!(todo, (user, at))
+            elseif isa(user, LLVM.GetElementPtrInst)
+                step = gep_offset(slots.dl, user)
+                step !== nothing && step[2] == 0 || return nothing
+                push!(todo, (user, at + step[1]))
+            elseif isa(user, LLVM.LoadInst) && !LLVM.isatomic(user)
+                push!(found, (user, slot_bytes(slots.dl, at, user.value_type)))
+            elseif isa(user, LLVM.StoreInst) && !LLVM.isatomic(user) && user.operands[1] != ptr
+                push!(found, (user, slot_bytes(slots.dl, at, user.operands[1].value_type)))
+            elseif !(isa(user, LLVM.CallInst) && ignores_frame(user, ptr))
+                return nothing
+            end
+        end
+    end
+    slots.stores[slot] = LLVM.StoreInst[]
+    slots.read[slot] = BitSet()
+    for (inst, bytes) in found
+        slots.places[inst] = (slot, bytes)
+        isa(inst, LLVM.StoreInst) && push!(slots.stores[slot], inst)
+    end
+    return nothing
+end
+
+# Whether `inst` only passes on what it is given.
+passes_on(@nospecialize(inst::LLVM.Instruction))::Bool =
+    isa(inst, LLVM.PHIInst) || isa(inst, LLVM.ExtractValueInst) || isa(inst, LLVM.InsertValueInst) ||
+    isa(inst, LLVM.BitCastInst) && !isa(inst.value_type, LLVM.PointerType)
+
+all_bytes(slots::TrySlots, @nospecialize(val::LLVM.Value))::BitSet = BitSet(slot_bytes(slots.dl, 0, val.value_type))
+
+function moved(bytes::BitSet, by::Int)::BitSet
+    at = BitSet()
+    for byte in bytes
+        push!(at, byte + by)
+    end
+    return at
+end
+
+# The bytes `bytes` of `val` are used for more than a copy.
+function need!(slots::TrySlots, @nospecialize(val::LLVM.Value), bytes::BitSet)::Nothing
+    !isempty(bytes) && isa(val, LLVM.Instruction) && (passes_on(val) || haskey(slots.places, val)) || return nothing
+    needed = get!(BitSet, slots.needed, val)
+    new = setdiff(bytes, needed)
+    isempty(new) && return nothing
+    union!(needed, new)
+    push!(slots.todo, (val, new))
+    return nothing
+end
+
+# The bytes of its record that `inst`, an `extractvalue` or `insertvalue`, takes or sets.
+function member_bytes(slots::TrySlots, inst::Union{LLVM.ExtractValueInst, LLVM.InsertValueInst})::UnitRange{Int}
+    offset, T = member_offset(slots.dl, inst.operands[1].value_type, value_indices(inst))
+    return slot_bytes(slots.dl, offset, T)
+end
+
+# Follow every value used for more than a copy back to the slots it was read from.
+function find_reads!(slots::TrySlots, f::LLVM.Function)::Nothing
+    for bb in f.blocks, inst in bb.instructions
+        (passes_on(inst) || haskey(slots.places, inst)) && continue
+        for op in inst.operands
+            isa(op, LLVM.Instruction) && (passes_on(op) || haskey(slots.places, op)) || continue
+            need!(slots, op, all_bytes(slots, op))
+        end
+    end
+    while !isempty(slots.todo)
+        val, bytes = pop!(slots.todo)
+        if isa(val, LLVM.LoadInst)
+            slot, place = slots.places[val]
+            read = moved(bytes, first(place))
+            union!(slots.read[slot], read)
+            for store in slots.stores[slot]
+                from = last(slots.places[store])
+                need!(slots, store.operands[1], moved(intersect(read, from), -first(from)))
+            end
+        elseif isa(val, LLVM.ExtractValueInst)
+            need!(slots, val.operands[1], moved(bytes, first(member_bytes(slots, val))))
+        elseif isa(val, LLVM.InsertValueInst)
+            member = member_bytes(slots, val)
+            need!(slots, val.operands[2], moved(intersect(bytes, member), -first(member)))
+            need!(slots, val.operands[1], setdiff(bytes, member))
+        elseif isa(val, LLVM.PHIInst)
+            for (from, _) in val.incoming
+                need!(slots, from, bytes)
+            end
+        else
+            need!(slots, val.operands[1], bytes)
+        end
+    end
+    return nothing
+end
+
+# The path, type and bytes of each number and address in a value of type `T`.
+function record_leaves!(leaves, dl::LLVM.DataLayout, path::Vector{Cuint}, at::Int, @nospecialize(T::LLVM.LLVMType))
+    if isa(T, LLVM.StructType) || isa(T, LLVM.ArrayType)
+        for i in 1:(isa(T, LLVM.StructType) ? length(T.elements) : Int(T.length))
+            offset, member = member_offset(dl, T, Cuint[i - 1])
+            push!(path, i - 1)
+            record_leaves!(leaves, dl, path, at + offset, member)
+            pop!(path)
+        end
+    else
+        push!(leaves, (copy(path), T, slot_bytes(dl, at, T)))
+    end
+    return leaves
+end
+
+record_leaves(dl::LLVM.DataLayout, @nospecialize(T::LLVM.LLVMType)) =
+    record_leaves!(Tuple{Vector{Cuint}, LLVM.LLVMType, UnitRange{Int}}[], dl, Cuint[], 0, T)
+
+# Where a slot has bytes that nothing reads, load only the members of `load` that are needed.
+function load_needed_members!(slots::TrySlots, load::LLVM.LoadInst)::Nothing
+    slot, place = slots.places[load]
+    needed = slots.needed[load]
+    issubset(place, slots.read[slot]) && return nothing
+    B = LLVM.IRBuilder()
+    position!(B, LLVM.before(load))
+    whole = false
+    for user in LLVM.Instruction[u.user for u in load.uses]
+        if !isa(user, LLVM.ExtractValueInst)
+            whole = true
+        elseif haskey(slots.needed, user)
+            member = load_record_field!(B, slots.dl, load, value_indices(user), user.value_type)
+            for key in ("enzyme_type", "enzyme_truetype", "enzyme_active")
+                haskey(user.metadata, key) && (member.metadata[key] = user.metadata[key])
+            end
+            replace_uses!(user, member)
+            delete!(slots.needed, user)
+        end
+    end
+    if whole
+        record = LLVM.UndefValue(load.value_type)
+        for (path, T, bytes) in record_leaves(slots.dl, load.value_type)
+            isdisjoint(needed, bytes) && continue
+            record = insert_value!(B, record, load_record_field!(B, slots.dl, load, path, T), path)
+            slots.needed[record] = needed
+        end
+        replace_uses!(load, record)
+    end
+    delete!(slots.needed, load)
+    dispose(B)
+    return nothing
+end
+
+# Store only the members of a record that something reads from the slot.
+function store_read_members!(slots::TrySlots, store::LLVM.StoreInst)::Nothing
+    slot, place = slots.places[store]
+    record, ptr = store.operands
+    leaves = record_leaves(slots.dl, record.value_type)
+    read = moved(intersect(slots.read[slot], place), -first(place))
+    kept = 0
+    for (_, _, bytes) in leaves
+        kept += !isdisjoint(read, bytes)
+    end
+    kept == length(leaves) && return nothing
+    B = LLVM.IRBuilder()
+    position!(B, LLVM.before(store))
+    align = Int(LLVM.alignment(store))
+    for (path, _, bytes) in leaves
+        isdisjoint(read, bytes) && continue
+        member = extract_value!(B, record, path)
+        isa(member, LLVM.Instruction) && (slots.needed[member] = all_bytes(slots, member))
+        indices = LLVM.Value[LLVM.ConstantInt(LLVM.Int32Type(), i) for i in pushfirst!(path, 0)]
+        part = store!(B, member, inbounds_gep!(B, record.value_type, ptr, indices))
+        part.volatile = store.volatile
+        align != 0 && LLVM.alignment!(part, first(bytes) == 0 ? align : gcd(align, first(bytes)))
+        for key in ("tbaa", "alias.scope", "noalias")
+            haskey(store.metadata, key) && (part.metadata[key] = store.metadata[key])
+        end
+    end
+    dispose(B)
+    LLVM.erase!(store)
+    return nothing
+end
+
+"""
+    remove_unread_try_slots!(mod::LLVM.Module)::Nothing
+
+In each function with a `try`, remove the stores into stack slots, and the parts of them, that the
+function only copies to other slots.
+"""
+function remove_unread_try_slots!(mod::LLVM.Module)::Nothing
+    fns = mod.functions
+    haskey(fns, "julia.except_enter") || return nothing
+    seen = Set{LLVM.Function}()
+    for u in (fns["julia.except_enter"]).uses
+        isa(u.user, LLVM.CallInst) || continue
+        f = u.user.parent.parent
+        f in seen && continue
+        push!(seen, f)
+        remove_unread_slots!(f)
+    end
+    return nothing
+end
+
+function remove_unread_slots!(f::LLVM.Function)::Nothing
+    slots = TrySlots(f)
+    find_reads!(slots, f)
+    unread = LLVM.Instruction[]
+    for bb in f.blocks, inst in collect(bb.instructions)
+        if isa(inst, LLVM.StoreInst) && haskey(slots.places, inst)
+            slot, place = slots.places[inst]
+            isdisjoint(slots.read[slot], place) ? push!(unread, inst) : store_read_members!(slots, inst)
+        elseif isa(inst, LLVM.LoadInst) && haskey(slots.needed, inst)
+            load_needed_members!(slots, inst)
+        end
+    end
+    for bb in f.blocks, inst in bb.instructions
+        (passes_on(inst) || isa(inst, LLVM.LoadInst) && haskey(slots.places, inst)) || continue
+        needed = get(slots.needed, inst, nothing)
+        if needed === nothing || isa(inst, LLVM.InsertValueInst) && isdisjoint(needed, member_bytes(slots, inst))
+            push!(unread, inst)
+        end
+    end
+    # They may use each other round a loop.
+    for inst in unread
+        isempty(inst.uses) && continue
+        # The rest of a record is needed where only one member of it is not.
+        replace_uses!(inst, haskey(slots.needed, inst) ? inst.operands[1] : LLVM.UndefValue(inst.value_type))
+    end
+    for inst in unread
+        LLVM.erase!(inst)
+    end
+    return nothing
+end

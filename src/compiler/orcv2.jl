@@ -222,6 +222,7 @@ end
             cfunction_expr(Compiler.enter_overwrites_behind, Int, Any, Ptr{Int}, Int, Ptr{UInt}, Int),
             cfunction_expr(Compiler.enter_overwrites_between, Int, Any, Ptr{Int}, Any, Ptr{Int}),
             cfunction_expr(Compiler.swallowed_error, Any, Int),
+            cfunction_expr(Compiler.lost_derivative, Int, Any),
         ),
     )::Expr
 
@@ -229,7 +230,7 @@ end
         # `eval` rewrites a thunk's code in place (it evaluates the argument types), so it gets
         # a copy.
         thunk = Expr(:thunk, copy(ENTRY_POINTS.args[1]::Core.CodeInfo))
-        return Core.eval(Main, thunk)::NTuple{11, Ptr{Cvoid}}
+        return Core.eval(Main, thunk)::NTuple{12, Ptr{Cvoid}}
     end
 else
     entry_points() = (
@@ -244,6 +245,7 @@ else
         @cfunction(Compiler.enter_overwrites_behind, Int, (Any, Ptr{Int}, Int, Ptr{UInt}, Int)),
         @cfunction(Compiler.enter_overwrites_between, Int, (Any, Ptr{Int}, Any, Ptr{Int})),
         @cfunction(Compiler.swallowed_error, Any, (Int,)),
+        @cfunction(Compiler.lost_derivative, Int, (Any,)),
     )
 end
 
@@ -265,8 +267,8 @@ function __init__()
 
     pairs = Pair{LLVMSymbol, Ptr{Cvoid}}[]
     # The pools of Reverse caches, which derivatives call by name.
-    malloc_ptr, free_ptr, realloc_ptr, take_ptr, give_ptr, copy_ptr, enter_ptr, scope_malloc_ptr, behind_ptr, between_ptr, swallowed_ptr =
-        entry_points()
+    malloc_ptr, free_ptr, realloc_ptr, take_ptr, give_ptr, copy_ptr, enter_ptr, scope_malloc_ptr, behind_ptr, between_ptr,
+        swallowed_ptr, lost_ptr = entry_points()
     Compiler.reset_tape_pool!()
     if Compiler.tape_pool_supported()
         push!(pairs, mangle(lljit, "enzyme_tape_pool_malloc") => malloc_ptr)
@@ -285,6 +287,8 @@ function __init__()
     push!(pairs, mangle(lljit, Compiler.OVERWRITES_BETWEEN) => between_ptr)
     # The search for an error of Enzyme that a `catch` is about to drop.
     push!(pairs, mangle(lljit, Compiler.SWALLOWED_ERROR) => swallowed_ptr)
+    # The search for a derivative in an object that a `try` changed and lost.
+    push!(pairs, mangle(lljit, Compiler.LOST_DERIVATIVE) => lost_ptr)
     define!(jd_globals, absolute_symbols(pairs))
 
     return atexit() do

@@ -574,9 +574,29 @@ The `catch` block does run, up to its end. Enzyme then raises its error again, a
 
 If the `catch` block throws an exception of its own, that one reaches the caller, and Julia shows Enzyme's error as its cause.
 
-The function's own exceptions are caught as usual, and the derivative is that of the `catch` block.
+The function's own exceptions are caught as usual, and Enzyme differentiates what really ran: the part of the `try` before the exception, then the `catch` block.
 
 This also holds for a function that calls `autodiff` in a `try` and is itself differentiated: it cannot catch the errors of the inner call.
+
+### `EnzymeCaughtExceptionError`
+
+Reverse mode undoes what a `try` changed before an exception, with two exceptions of its own. It cannot do so if the exception comes from a call inside a loop of the `try`, or from a function that had already changed an array before it threw. If the derivative depends on such a change, Enzyme raises `EnzymeCaughtExceptionError`:
+
+```julia
+function f(x, n)
+    s = 0.0
+    try
+        for i in 1:n
+            s += x * i
+            check(i)      # throws for i = 3
+        end
+    catch
+    end
+    return s              # uses what the loop added before the exception
+end
+```
+
+Don't change in the `try` what the code after it uses. Here, put the `try` inside the loop, or compute the new value first and assign it after the `try`. `Forward` has no such limit.
 
 ## Mixed activity
 

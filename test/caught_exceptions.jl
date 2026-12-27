@@ -1,0 +1,937 @@
+using Enzyme, Test
+using Enzyme: EnzymeRules
+
+# A `try` changes a variable or an array, then something in it throws, and the program goes on with
+# what was changed. Enzyme lost that change (repair `caught_exceptions`): in both modes for a
+# variable, and in Reverse for an array, because LLVM's control flow goes from the start of the
+# `try` straight to its `catch`.
+
+const LostUpdate = Enzyme.Compiler.EnzymeCaughtExceptionError
+
+@noinline fail(k) = k > 1 ? throw(ArgumentError("k")) : nothing
+@noinline inactive_fail(k) = k > 1 ? throw(ArgumentError("k")) : nothing
+@noinline square(x, k) = k > 1 ? throw(ArgumentError("k")) : x * x
+EnzymeRules.inactive(::typeof(inactive_fail), args...) = nothing
+
+mutable struct Total
+    sum::Float64
+    count::Int
+end
+
+module Forms
+    import ..fail, ..inactive_fail, ..square, ..Total
+    call(x, k) = (
+        s = 0.3x; try
+            s += x; fail(k)
+        catch
+            s += 2x
+        end; s
+    )
+    inactive(x, k) = (
+        s = 0.3x; try
+            s += x; inactive_fail(k)
+        catch
+            s += 2x
+        end; s
+    )
+    active(x, k) = (
+        s = 0.3x; try
+            s += x; s += square(x, k)
+        catch
+            s += 2x
+        end; s
+    )
+    raised(x, k) = (
+        s = 0.3x; try
+            s += x; k > 1 && error("own")
+        catch
+            s += 2x
+        end; s
+    )
+    bounds(x, k) = (
+        s = 0.3x; v = [x, 2x]; try
+            s += x; s += v[k]
+        catch
+            s += 2x
+        end; s
+    )
+    domain(x, k) = (
+        s = 0.3x; try
+            s += x; s += sqrt(3.0 - k)
+        catch
+            s += 2x
+        end; s
+    )
+    parsed(x, k) = (
+        s = 0.3x; try
+            s += x; parse(Int, k > 1 ? "a" : "1")
+        catch
+            s += 2x
+        end; s
+    )
+    asserted(x, k) = (
+        s = 0.3x; try
+            s += x; @assert k < 2
+        catch
+            s += 2x
+        end; s
+    )
+    empty_catch(x, k) = (
+        s = 0.3x; try
+            s = x * x; fail(k)
+        catch
+        end; s
+    )
+    array(x, k) = (
+        s = [0.3x]; try
+            s[1] += x; fail(k)
+        catch
+            s[1] += 2x
+        end; s[1]
+    )
+    ref(x, k) = (
+        s = Ref(0.3x); try
+            s[] += x; fail(k)
+        catch
+            s[] += 2x
+        end; s[]
+    )
+    object(x, k) = (
+        t = Total(0.3x, 0); try
+            t.sum += x; t.count += 1; fail(k)
+        catch
+            t.sum += t.count * 2x
+        end; t.sum
+    )
+    with_finally(x, k) = (
+        s = 0.3x; try
+            try
+                s += x; fail(k)
+            finally
+                s += 7x
+            end
+        catch
+            s += 2x
+        end; s
+    )
+    rethrown(x, k) = (
+        s = 0.3x; try
+            try
+                s += x; fail(k)
+            catch
+                s *= x; rethrow()
+            end
+        catch
+            s += 2x
+        end; s
+    )
+    second(x, k) = (
+        s = 0.3x; try
+            s += x; fail(1); s *= x; fail(k); s += 9x
+        catch
+            s += 2x
+        end; s
+    )
+    nested(x, k) = (
+        s = 0.3x; try
+            s += x; try
+                s *= 3x; fail(k)
+            catch
+                s += x
+            end; fail(k)
+        catch
+            s += 2x
+        end; s
+    )
+    passed_on(x, k) = (
+        s = 0.3x; try
+            try
+                try
+                    s += x; fail(k)
+                catch
+                    s *= 3x; fail(k)
+                end; s += x
+            catch
+                rethrow()
+            end
+        catch
+            s += 2x
+        end; s
+    )
+    # After its cleanup, the `finally` asks whether the inner `try` threw.
+    finished(x, k) = (
+        s = 0.3x; v = [x, 2x]; try
+            try
+                s += v[k]
+            finally
+                s = s * sin(x) + x
+            end
+        catch
+            s += 2x
+        end; s
+    )
+    finished_calls(x, k) = (
+        s = 0.3x; r = Ref(x); try
+            try
+                r[] = x * s; fail(k)
+            finally
+                s = s * sin(x) + r[]; fail(1)
+            end; s += x; fail(k)
+        catch
+            s += 2x
+        end; s + r[]
+    )
+    passed_twice(x, k) = (
+        s = 0.3x; try
+            s *= x; try
+                s += x; fail(k)
+            catch
+                s *= 3x; fail(1)
+            end; s += x; fail(k)
+        catch
+            s += 2x
+        end; s
+    )
+    preserved(x, k) = (
+        s = [0.3x, x]; try
+            GC.@preserve s begin
+                p = pointer(s); unsafe_store!(p, unsafe_load(p) + x); fail(k); unsafe_store!(p, unsafe_load(p, 2), 2); fail(k)
+            end
+        catch
+            s[1] += 2x
+        end; s[1] * s[2]
+    )
+    repeated(x, k) = (
+        s = 0.3x; for i in 1:3
+            try
+                s += i * x; i == 2 && fail(k); s *= x
+            catch
+                s += 2x
+            end
+        end; s
+    )
+    from_loop(x, k) = (
+        s = 0.3x; try
+            for i in 1:(k + 8)
+                s += i * x; i > k && k > 1 && error("own")
+            end
+        catch
+            s += 2x
+        end; s
+    )
+    # The code after the exception uses nothing that the `try` changed.
+    fallback(x, k) = (
+        s = 0.3x; t = 0.0; try
+            for i in 1:(k + 3)
+                t += x * i; fail(i > 4 ? k : 1)
+            end; s += t
+        catch
+            s = 7x
+        end; s
+    )
+    only_reads(x, k) = (
+        u = [0.3x, x]; s = 0.0; for j in 1:3
+            try
+                s += sum(u) * x; j == 2 && fail(k)
+            catch
+                s -= x
+            end
+        end; s + u[1]
+    )
+    returns(x, k) = (
+        u = [0.3x]; try
+            u[1] += x; fail(k)
+        catch
+            return x
+        end; u[1]
+    )
+end
+
+const FORMS = [
+    getfield(Forms, name) for name in (
+            :call, :inactive, :active, :raised, :bounds, :domain, :parsed, :asserted, :empty_catch, :array, :ref, :object,
+            :with_finally, :rethrown, :second, :nested, :passed_on, :finished, :finished_calls, :passed_twice, :preserved, :repeated, :fallback, :only_reads, :returns,
+        )
+]
+
+# Throws from inside a loop, and from a function that has changed an array itself.
+@noinline check(i, k) = i > k ? throw(ArgumentError("k")) : i
+@noinline add!(u, x, k) = (u[1] += x; k > 1 && throw(ArgumentError("k")); u[1] += 3x; nothing)
+@noinline add_and_throw!(u, x, k) = (k > 1 && (u[1] += x; throw(ArgumentError("k"))); u[1] += 3x; nothing)
+slot_in_loop(x, k, n) = (
+    s = 0.3x; try
+        for i in 1:n
+            s += x * i; check(i, k)
+        end
+    catch
+        s += 2x
+    end; s
+)
+array_in_loop(x, k, n) = (
+    u = [0.3x, 0.0]; try
+        for i in 1:n
+            u[1] += x * i; check(i, k)
+        end
+    catch
+        u[1] += 2x
+    end; u[1]
+)
+# Variables that hold two kinds of objects.
+objects_in_loop(x, k, n) = (
+    u = [0.3x]; r = Ref(x); try
+        for i in 1:n
+            u = [x * i]; r = Ref(x * x * i); check(i, k)
+        end
+    catch
+        r[] += 2x
+    end; u[1] + r[]
+)
+changed_by_call(x, k, n) = (
+    u = [0.3x]; try
+        add!(u, x, k)
+    catch
+        u[1] += 2x
+    end; u[1]
+)
+changed_and_thrown(x, k, n) = (
+    u = [0.3x]; try
+        add_and_throw!(u, x, k)
+    catch
+        u[1] += 2x
+    end; u[1]
+)
+changed_unused(x, k, n) = (
+    u = [0.3x]; try
+        add!(u, x, k)
+    catch
+        return x * x
+    end; u[1]
+)
+
+central(f, x, args...) = (f(x + 1.0e-6, args...) - f(x - 1.0e-6, args...)) / 2.0e-6
+
+@testset "exception in a try: $(nameof(f)), k = $k" for f in FORMS, k in (1, 5)
+    x = 0.7
+    value, slope = f(x, k), central(f, x, k)
+    derivative, primal = autodiff(ForwardWithPrimal, f, Duplicated(x, 1.0), Const(k))
+    @test primal ≈ value
+    @test derivative ≈ slope atol = 1.0e-7
+    derivatives, primal = autodiff(ForwardWithPrimal, f, BatchDuplicated(x, (1.0, 2.0)), Const(k))
+    @test primal ≈ value
+    @test derivatives[1] ≈ slope atol = 1.0e-7
+    @test derivatives[2] ≈ 2slope atol = 1.0e-7
+    (derivative, _), primal = autodiff(ReverseWithPrimal, f, Active, Active(x), Const(k))
+    @test primal ≈ value
+    @test derivative ≈ slope atol = 1.0e-7
+    forward, reverse = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(f)}, Active, Active{Float64}, Const{Int})
+    tape, primal, _ = forward(Const(f), Active(x), Const(k))
+    @test primal ≈ value
+    @test reverse(Const(f), Active(x), Const(k), 1.0, tape)[1][1] ≈ slope atol = 1.0e-7
+end
+
+@testset "what Reverse cannot undo: $(nameof(f))" for f in (slot_in_loop, array_in_loop, objects_in_loop, changed_by_call, changed_and_thrown)
+    x, n = 0.7, 9
+    in_loop = f in (slot_in_loop, array_in_loop, objects_in_loop)
+    throws = in_loop ? 4 : 5
+    for k in (in_loop ? n : 1, throws)
+        value, slope = f(x, k, n), central(f, x, k, n)
+        derivative, primal = autodiff(ForwardWithPrimal, f, Duplicated(x, 1.0), Const(k), Const(n))
+        @test primal ≈ value
+        @test derivative ≈ slope atol = 1.0e-7
+        if k == throws
+            @test_throws LostUpdate autodiff(Reverse, f, Active, Active(x), Const(k), Const(n))
+        else
+            @test autodiff(Reverse, f, Active, Active(x), Const(k), Const(n))[1][1] ≈ slope atol = 1.0e-7
+        end
+    end
+end
+
+# The loop and the call have changed something, but the result doesn't depend on it.
+@testset "a change that doesn't matter" begin
+    @test autodiff(Reverse, changed_unused, Active, Active(0.7), Const(5), Const(9))[1][1] ≈ 1.4
+    @test autodiff(Reverse, Forms.fallback, Active, Active(0.7), Const(5))[1][1] ≈ 7.0
+end
+
+# An array of the caller, which already holds a derivative.
+log_density(x, k) = (
+    s = 0.0; try
+        for v in x
+            s -= v * v
+        end; fail(k)
+    catch
+        return -Inf
+    end; s
+)
+accumulated(x, k, n) = (
+    s = 0.0; for j in 1:3
+        try
+            for i in 1:n
+                s += x[i] * j
+            end; j == 2 && fail(k)
+        catch
+            s -= 100
+        end
+    end; s
+)
+@testset "arguments" begin
+    x, dx = [0.5, 0.25], [3.0, 4.0]
+    autodiff(Reverse, log_density, Active, Duplicated(x, dx), Const(5))
+    @test dx == [3.0, 4.0]
+    autodiff(Reverse, log_density, Active, Duplicated(x, dx), Const(1))
+    @test dx == [2.0, 3.5]
+    dx = zeros(2)
+    autodiff(Reverse, accumulated, Active, Duplicated(x, dx), Const(5), Const(2))
+    @test dx == [6.0, 6.0]
+end
+
+struct Holder
+    w::Vector{Float64}
+    scale::Float64
+end
+mutable struct Model
+    params::Vector{Float64}
+    cache::Vector{Float64}
+end
+struct Pair2
+    holder::Holder
+    model::Model
+end
+mutable struct Loose
+    buffer::Any
+end
+buffers(::Type{Vector}) = [0.0, 0.0]
+buffers(::Type{Holder}) = Holder([0.0], 1.0)
+buffers(::Type{Model}) = Model([1.5], [0.0])
+buffers(::Type{Pair2}) = Pair2(buffers(Holder), buffers(Model))
+buffers(::Type{Loose}) = Loose([0.0])
+
+@noinline fill_in!(u, x, k) = (u[1] += x; k > 1 && throw(ArgumentError("k")); u[1] += 3x; nothing)
+Base.@assume_effects :nothrow @noinline quiet!(u, x) = (@inbounds u[1] += x; nothing)
+
+# The `try` changes memory of the caller, which it reaches in different ways.
+module Buffers
+    import ..fail, ..check, ..fill_in!, ..quiet!
+    holder(x, h, k) = (
+        h.w[1] = 0.3x; try
+            h.w[1] += h.scale * x; fail(k)
+        catch
+            h.w[1] += 2x
+        end; h.w[1]
+    )
+    field(x, m, k) = (
+        m.cache[1] = 0.3x; try
+            m.cache[1] += m.params[1] * x; fail(k)
+        catch
+            m.cache[1] += 2x
+        end; m.cache[1]
+    )
+    fields(x, d, k) = (
+        d.holder.w[1] = 0.3x; d.model.cache[1] = x; try
+            d.holder.w[1] += x; d.model.cache[1] *= x; fail(k)
+        catch
+            d.holder.w[1] += 2x
+        end; d.holder.w[1] + d.model.cache[1]
+    )
+    untyped(x, l, k) = (
+        b = l.buffer::Vector{Float64}; b[1] = 0.3x; try
+            (l.buffer::Vector{Float64})[1] += x; fail(k)
+        catch
+            b[1] += 2x
+        end; b[1]
+    )
+    replaced(x, m, k) = (
+        m.cache[1] = 0.3x; try
+            m.cache = [m.cache[1] + x]; fail(k)
+        catch
+            m.cache[1] += 2x
+        end; m.cache[1]
+    )
+    pointed(x, u, k) = (
+        u[1] = 0.3x; GC.@preserve u begin
+            p = pointer(u); try
+                unsafe_store!(p, unsafe_load(p) + x); fail(k)
+            catch
+                u[1] += 2x
+            end
+        end; u[1]
+    )
+    pointed_in(x, u, k) = (
+        u[2] = 0.3x; GC.@preserve u begin
+            try
+                p = pointer(u) + 8; unsafe_store!(p, unsafe_load(p) + x); fail(k)
+            catch
+                u[2] += 2x
+            end
+        end; u[2]
+    )
+    quiet(x, u, k) = (
+        u[1] = 0.3x; try
+            quiet!(u, x); fail(k)
+        catch
+            u[1] += 2x
+        end; u[1]
+    )
+    viewed(x, u, k) = (
+        u[2] = 0.3x; v = view(u, 2:2); try
+            v[1] += x; fail(k)
+        catch
+            u[2] += 2x
+        end; u[2]
+    )
+    in_tuple(x, u, k) = (
+        t = (u, 2.0); u[1] = 0.3x; try
+            t[1][1] += x * t[2]; fail(k)
+        catch
+            u[1] += 2x
+        end; u[1]
+    )
+    either(x, u, k) = (
+        a = [0.3x]; b = [x]; c = k > 3 ? a : b; try
+            c[1] += x; fail(k)
+        catch
+            a[1] += 2x
+        end; a[1] * b[1]
+    )
+    copied(x, u, k) = (
+        u .= 0.3x; v = [x, 2x]; try
+            copyto!(u, v); fail(k)
+        catch
+            u[1] += 2x
+        end; u[1] + u[2]
+    )
+    broadcasted(x, u, k) = (
+        u .= 0.3x; try
+            u .+= x; fail(k)
+        catch
+            u[1] += 2x
+        end; u[1] + u[2]
+    )
+    # Only the cache is changed and it isn't used, but the other field has a derivative.
+    unused_call(x, m, k) = (
+        s = 0.0; for j in 1:3
+            s += m.params[1] * x * j; try
+                fill_in!(m.cache, x, j == 2 ? k : 1)
+            catch
+                s -= 1.0
+            end; m.cache[1] = 0.0
+        end; s
+    )
+    unused_loop(x, m, k) = (
+        s = 0.0; for j in 1:3
+            s += m.params[1] * x * j; try
+                for i in 1:(k + 8)
+                    m.cache[1] += x * i; check(i, j == 2 && k > 1 ? 3 : 99)
+                end
+            catch
+                s -= 1.0
+            end; m.cache[1] = 0.0
+        end; s
+    )
+end
+
+@testset "a buffer: $f, k = $k" for (f, T) in (
+            (:holder, Holder), (:field, Model), (:fields, Pair2), (:untyped, Loose), (:replaced, Model), (:pointed, Vector),
+            (:pointed_in, Vector), (:quiet, Vector), (:viewed, Vector), (:in_tuple, Vector), (:either, Vector), (:copied, Vector),
+            (:broadcasted, Vector), (:unused_call, Model), (:unused_loop, Model),
+        ), k in (1, 5)
+    x, f = 0.7, getfield(Buffers, f)
+    slope = (f(x + 1.0e-6, buffers(T), k) - f(x - 1.0e-6, buffers(T), k)) / 2.0e-6
+    b = buffers(T)
+    @test autodiff(Forward, f, Duplicated(x, 1.0), Duplicated(b, make_zero(b)), Const(k))[1] ≈ slope atol = 1.0e-7
+    b = buffers(T)
+    @test autodiff(Reverse, f, Active, Active(x), Duplicated(b, make_zero(b)), Const(k))[1][1] ≈ slope atol = 1.0e-7
+end
+
+field_in_loop(x, m, k) = (
+    m.cache[1] = 0.3x; try
+        for i in 1:(k + 8)
+            m.cache[1] += x * i; check(i, k > 1 ? 3 : 99)
+        end
+    catch
+        m.cache[1] += 2x
+    end; m.cache[1]
+)
+field_by_call(x, m, k) = (
+    m.cache[1] = 0.3x; try
+        fill_in!(m.cache, x, k)
+    catch
+        m.cache[1] += 2x
+    end; m.cache[1]
+)
+@testset "a buffer that Reverse cannot undo: $(nameof(f))" for f in (field_in_loop, field_by_call)
+    m = buffers(Model)
+    @test_throws LostUpdate autodiff(Reverse, f, Active, Active(0.7), Duplicated(m, make_zero(m)), Const(5))
+    m = buffers(Model)
+    slope = (f(0.7 + 1.0e-6, buffers(Model), 1) - f(0.7 - 1.0e-6, buffers(Model), 1)) / 2.0e-6
+    @test autodiff(Reverse, f, Active, Active(0.7), Duplicated(m, make_zero(m)), Const(1))[1][1] ≈ slope atol = 1.0e-7
+end
+
+# The derivative throws where the program does.
+own_error(x, k) = (
+    s = 0.3x; v = [x, 2x]; r = Ref(x); try
+        try
+            r[] = v[1] * x; s += v[k]
+        finally
+            s = s * sin(x) + x
+        end
+    catch
+        k > 1 && error("thrown by the catch")
+    end; s + r[]
+)
+@testset "a catch that throws" begin
+    @test autodiff(Forward, own_error, Duplicated(0.7, 1.0), Const(1))[1] ≈ central(own_error, 0.7, 1) atol = 1.0e-7
+    @test autodiff(Reverse, own_error, Active, Active(0.7), Const(1))[1][1] ≈ central(own_error, 0.7, 1) atol = 1.0e-7
+    @test_throws "thrown by the catch" autodiff(Forward, own_error, Duplicated(0.7, 1.0), Const(5))
+    @test_throws "thrown by the catch" autodiff(Reverse, own_error, Active, Active(0.7), Const(5))
+end
+
+# A `try` at the head of a loop. LLVM copies the head to the block before the loop, and Julia then enters the
+# same `try` from two places.
+head_of_loop(x, k, n) = (
+    s = 0.3x; for i in 1:n
+        try
+            s += i * x
+            fail(i > 1 ? k : 1)
+        catch
+            s += 2i * x * x
+        end
+    end; s
+)
+head_with_array(x, k, n) = (
+    s = 0.3x; u = [x, 2x]; for i in 1:n
+        try
+            u[1] = u[1] * x + i
+            s += square(u[2], i > 2 ? k : 1)
+        catch
+            s += u[1]
+        end
+    end; s + u[1]
+)
+head_in_try(x, k, n) = (
+    s = 0.3x; try
+        for i in 1:n
+            try
+                s = s * sin(x) + i
+                fail(k)
+            finally
+                s *= 2x
+            end
+            s += i * x
+        end
+    catch
+        s += x
+    end; s
+)
+# A `catch` that leaves the loop.
+head_returns(x, k, n) = (
+    s = 0.3x; for i in 1:n
+        try
+            s += i * x
+            fail(i > 2 ? k : 1)
+        catch
+            return s * x
+        end
+        s *= sin(x)
+    end; s
+)
+head_breaks(x, k, n) = (
+    s = 0.3x; u = [x, 2x]; for i in 1:n
+        try
+            u[1] = u[1] * x + i
+            s += square(u[2], i > 2 ? k : 1)
+        catch
+            s += u[1]
+            break
+        end
+        s = s * sin(x) + i
+    end; s + u[1]
+)
+# What the derivative throws, or the code after it.
+function caught_after(mode, f, x, args...)
+    try
+        autodiff(mode, f, x, map(Const, args)...)
+        error("after the derivative")
+    catch err
+        return err
+    end
+end
+@testset "a try at the head of a loop: $(nameof(f)), k = $k" for f in (head_of_loop, head_with_array, head_in_try, head_returns, head_breaks), k in (1, 5)
+    x, n = 0.7, 4
+    value, slope = f(x, k, n), central(f, x, k, n)
+    derivative, primal = autodiff(ForwardWithPrimal, f, Duplicated(x, 1.0), Const(k), Const(n))
+    @test primal ≈ value
+    @test derivative ≈ slope atol = 1.0e-6
+    # Reverse cannot undo what the outer `try` did before an exception from inside its loop.
+    lost = f === head_in_try && k > 1
+    if !lost
+        (derivative, _), primal = autodiff(ReverseWithPrimal, f, Active, Active(x), Const(k), Const(n))
+        @test primal ≈ value
+        @test derivative ≈ slope atol = 1.0e-6
+    end
+    # The derivative leaves the caller its own `catch`.
+    @test caught_after(Forward, f, Duplicated(x, 1.0), k, n) == ErrorException("after the derivative")
+    @test caught_after(Reverse, f, Active(x), k, n) == (lost ? LostUpdate() : ErrorException("after the derivative"))
+end
+
+@testset "the error says what to do" begin
+    msg = sprint(showerror, LostUpdate())
+    @test occursin("Reverse mode cannot compute this gradient", msg)
+    @test occursin("Forward", msg)
+    @test occursin("Forward mode cannot compute this derivative", sprint(showerror, LostUpdate(true)))
+end
+
+# The checks of code with a `try` look up no method, which strict checks refuse.
+@testset "no generic calls: $(nameof(f))" for f in (Forms.call, Forms.active, head_of_loop)
+    args = f === head_of_loop ? (Const(1), Const(4)) : (Const(1),)
+    report = Enzyme.derivative_report() do
+        autodiff(ForwardWithPrimal, f, Duplicated(0.7, 1.0), args...)
+        autodiff(ReverseWithPrimal, f, Active, Active(0.7), args...)
+    end
+    findings = [finding for derivative in report.derivatives for finding in derivative.findings]
+    @test !any(f -> !f.throw_only && f.kind in (:dynamic_dispatch, :enzyme_runtime_fallback, :box), findings)
+end
+
+
+# Constructing a BoundsError can pass the whole input array to a call. Distinguish
+# that from an exception constructor that actually changes the input.
+module Recovery
+    using Enzyme, Test
+    explicit_bounds(x) = (
+        s = 0.0; for i in 1:3
+            s += try
+                i > length(x) ? throw(ArgumentError("i")) : x[i]^2
+            catch
+                2 * x[1]
+            end
+        end; s
+    )
+    implicit_bounds(x) = (
+        s = 0.0; for i in 1:3
+            s += try
+                x[i]^2
+            catch
+                2 * x[1]
+            end
+        end; s
+    )
+    read_outside(x) = (
+        s = try
+            x[3]^2
+        catch
+            2 * x[1]
+        end; s
+    )
+    read_at_index(x, i) = (
+        s = try
+            i > length(x) ? throw(ArgumentError("i")) : x[i]^2
+        catch
+            2 * x[1]
+        end; s
+    )
+    checked_loop(x) = (
+        s = 0.0; for i in 1:3
+            s += try
+                i > length(x) ? error("i") : @inbounds(x[i]^2)
+            catch
+                2 * x[1]
+            end
+        end; s
+    )
+    constant_fallback(x) = (
+        try
+            x[3]^2
+        catch
+            7.0
+        end
+    )
+    write_outside(x) = (
+        try
+            x[3] = 5.0; x[1]^2
+        catch
+            2 * x[1]
+        end
+    )
+    missing_key(x) = (
+        try
+            get(Dict(1 => 2.0), length(x) + 5, nothing) * x[1]
+        catch
+            2 * x[1]
+        end
+    )
+    invalid_view(x) = (
+        try
+            sum(view(x, 1:(length(x) + 1)))
+        catch
+            2 * x[1]
+        end
+    )
+    negative_root(x) = (
+        try
+            x[1] * sqrt(-abs(x[1]))
+        catch
+            2 * x[1]
+        end
+    )
+
+    struct Refused <: Exception
+        x::Vector{Float64}
+    end
+    struct Loose <: Exception
+        x; y
+    end
+    struct Clears <: Exception
+        x::Vector{Float64}; Clears(x) = (x[1] = 5.0; new(x))
+    end
+    @noinline make(x) = Clears(x)
+
+    typed_exception(x) = (
+        try
+            x[1] > 0 && throw(Refused(x)); x[1]^2
+        catch
+            2 * x[1]
+        end
+    )
+    untyped_exception(x) = (
+        try
+            x[1] > 0 && throw(Loose(x, x[1])); x[1]^2
+        catch
+            2 * x[1]
+        end
+    )
+    mutating_exception(x) = (
+        try
+            x[1] > 0 && throw(Clears(x)); x[1]^2
+        catch
+            2 * x[1]
+        end
+    )
+    size_message(x) = (
+        try
+            x[1] > 0 && throw(DimensionMismatch("size $(size(x))")); x[1]^2
+        catch
+            2 * x[1]
+        end
+    )
+    array_message(x) = (
+        try
+            x[1] > 0 && error("bad $x"); x[1]^2
+        catch
+            2 * x[1]
+        end
+    )
+    scalar_message(x) = (
+        try
+            x[1] > 0 && throw(ArgumentError("bad $(x[1])")); x[1]^2
+        catch
+            2 * x[1]
+        end
+    )
+    inexact(x) = (
+        try
+            Int(x[1] + 0.5) * x[1]
+        catch
+            2 * x[1]
+        end
+    )
+    invalid_shape(x) = (
+        try
+            reshape(x, 3, 4)[1]
+        catch
+            2 * x[1]
+        end
+    )
+    mismatched_sizes(x) = (
+        try
+            sum(x .+ x[1:1] .+ [1.0, 2.0, 3.0])
+        catch
+            2 * x[1]
+        end
+    )
+    invalid_product(x) = (
+        try
+            x * x
+        catch
+            2 * x[1]
+        end
+    )
+    typed_catch(x) = (
+        s = 0.0; for i in 1:3
+            try
+                s += x[i]
+            catch e
+                e isa BoundsError || rethrow(); s += 2 * x[1]
+            end
+        end; s
+    )
+    change_before_bounds(x) = (
+        y = copy(x); try
+            y[1] = 3x[1]; y[3]
+        catch
+        end; y[1] * x[2]
+    )
+    invalid_copy(x) = (
+        try
+            copyto!(x, 1, x, 2, 5); x[1]
+        catch
+            2 * x[1]
+        end
+    )
+    mutating_factory(x) = (
+        try
+            x[1] > 0 && throw(make(x)); x[1]^2
+        catch
+            2 * x[1]
+        end
+    )
+
+    # A successful copy can affect the derivative even when another call throws.
+    function copy_then_throw(x)
+        try
+            copyto!(x, 1, x, 2, 1)
+            error("after the copy")
+        catch
+            return 2 * x[1]
+        end
+    end
+
+    const CASES = (
+        (explicit_bounds, 7.0, [4.0, 4.0]),
+        (implicit_bounds, 7.0, [4.0, 4.0]),
+        (read_outside, 2.0, [2.0, 0.0]),
+        (read_at_index, 2.0, [2.0, 0.0]),
+        (checked_loop, 7.0, [4.0, 4.0]),
+        (constant_fallback, 7.0, [0.0, 0.0]),
+        (write_outside, 2.0, [2.0, 0.0]),
+        (missing_key, 2.0, [2.0, 0.0]),
+        (invalid_view, 2.0, [2.0, 0.0]),
+        (negative_root, 2.0, [2.0, 0.0]),
+        (typed_exception, 2.0, [2.0, 0.0]),
+        (untyped_exception, 2.0, [2.0, 0.0]),
+        (mutating_exception, 10.0, [0.0, 0.0]),
+        (size_message, 2.0, [2.0, 0.0]),
+        (array_message, 2.0, [2.0, 0.0]),
+        (scalar_message, 2.0, [2.0, 0.0]),
+        (inexact, 2.0, [2.0, 0.0]),
+        (invalid_shape, 2.0, [2.0, 0.0]),
+        (mismatched_sizes, 2.0, [2.0, 0.0]),
+        (invalid_product, 2.0, [2.0, 0.0]),
+        (typed_catch, 5.0, [3.0, 1.0]),
+        (change_before_bounds, 6.0, [6.0, 3.0]),
+        (invalid_copy, 2.0, [2.0, 0.0]),
+        (mutating_factory, 10.0, [0.0, 0.0]),
+        (copy_then_throw, 4.0, [0.0, 2.0]),
+    )
+
+    # Several cases deliberately access an array out of bounds.
+    if Base.JLOptions().check_bounds != 2
+        @testset "recover from an exception in $(nameof(f))" for (f, value, gradient) in CASES
+            x = [1.0, 2.0]
+            dx = zero(x)
+            args = f === read_at_index ? (3,) : ()
+            @test f(copy(x), args...) == value
+            _, primal = autodiff(ReverseWithPrimal, Const(f), Active, Duplicated(x, dx), map(Const, args)...)
+            @test primal == value
+            @test dx == gradient
+        end
+    end
+end
