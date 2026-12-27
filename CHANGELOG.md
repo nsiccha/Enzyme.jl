@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse now differentiate through a caught error whose message prints both
+  a number and a type, such as `string(x[1], typeof(x))` for a `Vector{Float64}`. This
+  could raise an assertion about `Core.TypeName` while compiling the derivative.
+  Check with `Enzyme.has_dogfood_repair(:caught_message_types)`.
 - On Julia 1.11 and later, Forward and Reverse now raise `EnzymeNoDerivativeError`
   when a function calls an opaque closure (`Base.Experimental.@opaque`) that Julia did
   not inline. The error names the closure's type. When the closure was an argument, such
