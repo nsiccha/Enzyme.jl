@@ -1091,7 +1091,7 @@ function plan_const_args(
     counter = Ref(UInt32(0))
     walk = MixedSiteWalk(READ_PLAN_MAX_STEPS, mod, enzyme_ctx, Dict{LLVM.Function, Bool}())
     summaries = Dict{Tuple{LLVM.Function, Int}, BuildReadNode}()
-    for (i, A) in enumerate(TT.parameters)
+    for (i, A) in enumerate(TT.parameters::Core.SimpleVector)
         source_typ = eltype(A)
         if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
             continue

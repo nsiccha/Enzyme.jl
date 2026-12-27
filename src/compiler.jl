@@ -4614,7 +4614,7 @@ function create_abi_wrapper(
     end
 
     ActiveRetTypes = Type[]
-    for (i, T) in enumerate(TT.parameters)
+    for (i, T) in enumerate(TT.parameters::Core.SimpleVector)
         source_typ = eltype(T)
         if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
             @assert T <: Const

@@ -141,7 +141,7 @@ end
             (ntuple(i -> [Float64(i)], 7), IC.PLAIN_DISJOINT_INLINE_PAIRS ÷ 7),
         )
         args = (Duplicated(buf, deepcopy(buf)),)
-        @test length(IC.inline_read_layout((typeof(f), typeof(args[1])), false).consts) == room
+        @test length(IC.inline_read_layout(Core.svec(typeof(f), typeof(args[1])), false).consts) == room
         last_listed, _ = offsets_plan(f, args, ((room - 1) * sizeof(Int),))
         check_inline_read(f, buf, last_listed, true)
         alias = buf isa Tuple ? (arrays[room], Base.tail(buf)...) : arrays[room]
