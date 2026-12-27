@@ -393,6 +393,18 @@ function carry_loop_call(x, k)
     return sum(abs2, v)
 end
 
+# The loop header joins the initial vector and the previous step's result.
+# Read every step, so the derivative must propagate through earlier steps too.
+function sum_loop_carries(x, inputs)
+    v = [-0.5, -0.5]
+    s = 0.0
+    for u in inputs
+        v = 0.5 .* v .+ x .* u
+        s += v[1] + v[2]
+    end
+    return s
+end
+
 @testset "Loop carry starting as a fresh constant array" begin
     x0 = [1.0, 2.0]
     for k in (0, 1, 3)
@@ -403,6 +415,13 @@ end
         dx = zero(x0)
         autodiff(Reverse, carry_loop_call, Active, Duplicated(copy(x0), dx), Const(k))
         @test dx ≈ 2.0 .* x0 .* sum(1:k)^2
+    end
+
+    # Each input contributes with weights 1, 1/2, 1/4, ... up to the last step.
+    for (inputs, expected) in ((Float64[], 0.0), ([0.5], 0.5), ([0.5, 1.2, 0.7, 0.9], 4.9875))
+        dx = zero(x0)
+        autodiff(Reverse, sum_loop_carries, Active, Duplicated(copy(x0), dx), Const(inputs))
+        @test dx ≈ fill(expected, 2)
     end
 end
 
