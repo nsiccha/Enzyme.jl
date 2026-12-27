@@ -1031,6 +1031,16 @@ function newtask_split(
     return task_and_shadow(ftask, shadow)
 end
 
+function link_loop_body!(mod, body, enzyme_ctx, value_table, job)
+    merge_julia_value_table!(enzyme_ctx, body, value_table)
+    # _thunk resolved the worker's Julia slots for this process. In a package
+    # image the parent needs their names again, before LLVM can fold a load
+    # (e.g. the GrowthCallee type check) into a process-local address.
+    retains_derivatives(job) && make_slots_symbolic!(body, enzyme_ctx)
+    LLVM.link!(mod, body)
+    return nothing
+end
+
 @inline function threadsfor_common(orig, gutils, B, mode, enzyme_ctx, tape = nothing)
 
     mod = orig.parent.parent.parent
@@ -1170,8 +1180,7 @@ end
 
             cmod, edges, fwdmodenm, _, _, _, value_table = _thunk(ejob, false) #=postopt=#
 
-            merge_julia_value_table!(enzyme_ctx, cmod, value_table)
-            LLVM.link!(mod, cmod)
+            link_loop_body!(mod, cmod, enzyme_ctx, value_table, ejob)
 
             push!(attributes, StringAttribute("enzymejl_forward", fwdmodenm))
             push!(
@@ -1232,8 +1241,7 @@ end
 
             cmod, edges, adjointnm, augfwdnm, TapeType, _, value_table = _thunk(ejob, false) #=postopt=#
 
-            merge_julia_value_table!(enzyme_ctx, cmod, value_table)
-            LLVM.link!(mod, cmod)
+            link_loop_body!(mod, cmod, enzyme_ctx, value_table, ejob)
 
             push!(attributes, StringAttribute("enzymejl_augforward", augfwdnm))
             push!(

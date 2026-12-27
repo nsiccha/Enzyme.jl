@@ -1294,7 +1294,7 @@ function storage_change_callers(mod::LLVM.Module)
             haskey(f.function_attributes, "enzyme_math") || continue
             mi = function_method_instance(f)
             mi === nothing && continue
-            params = Base.unwrap_unionall(mi.specTypes).parameters
+            params = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters::Core.SimpleVector
             isempty(params) && continue
             F = params[1]
             if F === typeof(Core.kwcall) && length(params) >= 3
