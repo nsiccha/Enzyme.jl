@@ -53,6 +53,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   could abort Julia 1.10 while compiling Reverse with
   `Attributes 'readonly and writeonly' are incompatible!`. In C and C++ the gradient
   could silently be zero.
+- On Julia 1.10, Reverse no longer crashes Julia while it compiles the derivative of `copyto!` or
+  `unsafe_copyto!` between two arrays that a function receives as arguments, when their elements are
+  structs that hold an array. The repair is in the native library, so install the declared libEnzyme
+  build. Check with `Enzyme.has_dogfood_repair(:preserved_copy_arguments)`.
 - On Julia 1.10, Reverse through `pop!`, `resize!` or `empty!` on a vector whose elements are arrays or
   mutable objects cleared memory behind the vector, and a later garbage collection could stop Julia with a
   segmentation fault. `shortened_vectors`, the entry below, repaired only vectors that hold their elements
