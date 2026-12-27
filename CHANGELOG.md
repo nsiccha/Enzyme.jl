@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through a helper that repeatedly calls `push!` and then reads the
+  vector now uses the current storage on each iteration. With one Julia thread
+  and no interactive thread, the second push could raise `Vector has invalid
+  state` on Julia 1.12. On Julia 1.13 the loop could exhaust memory.
+
 - Forward through `LAPACK.trtrs!` now accepts calls that need only the tangent, including
   batches of directions. These could raise a `MethodError` on Julia 1.12 and later.
   The rule also stops copying the n×n matrix tangent. It allocates nothing for a vector
