@@ -5269,7 +5269,13 @@ function callee_storage_use(
     open.place[key] = here
     # The answer is kept for every caller, so it must not rest on the object that this one walks.
     origins = summaries.origins
-    walked = origins === nothing ? nothing : splice!(origins.walked, eachindex(origins.walked))
+    # The default replacement for splice! is Any[]. Converting its elements to dictionaries
+    # makes this code depend on a package's != method even though there are no elements.
+    walked = nothing
+    if origins !== nothing && !isempty(origins.walked)
+        walked = copy(origins.walked)
+        empty!(origins.walked)
+    end
     roots = Tuple{LLVM.Value, StoragePath}[]
     for (i, path) in direct
         push!(roots, (fn.parameters[i], path))

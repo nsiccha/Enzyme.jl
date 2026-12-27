@@ -296,6 +296,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and then overwrites it with differentiated values through `vec(a)`, `reshape(a, 4)` or a view such
   as `view(a, 1:2)`. It did not keep what the array held before, and the gradient was wrong without
   an error. Check for `const_overwritten_after_read` with `Enzyme.has_dogfood_repair`.
+- Forward and Reverse now use a custom derivative when Julia infers that a function
+  returns a constant floating-point value. Previously the call could disappear
+  before differentiation, silently giving a zero derivative for that function.
+  Check for `constant_result_rules` with `Enzyme.has_dogfood_repair`.
 - An error that Enzyme throws inside a `try` of the differentiated function now reaches the caller of
   `autodiff`. The function's own `catch` used to take it for one of its own, and Enzyme returned the
   value and derivative of the `catch` block without an error. This happened to a callable that is not

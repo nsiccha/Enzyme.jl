@@ -449,10 +449,11 @@ end
     end
 
     # The last step before inference stores the backedges of `me` and caches its result, with
-    # the worlds of its callees taken into account.
+    # the worlds of its callees taken into account and without a constant that a rule replaces.
     function Core.Compiler.finish(me::Core.Compiler.InferenceState, interp::EnzymeInterpreter)
         worlds = me.valid_worlds
         me.valid_worlds = Core.Compiler.WorldRange(worlds.min_world, widened_world(worlds.max_world))
+        preserve_rule_result!(me, interp)
         return @invoke Core.Compiler.finish(
             me::Core.Compiler.InferenceState, interp::Core.Compiler.AbstractInterpreter,
         )
@@ -472,6 +473,37 @@ end
             Core.Compiler.store_backedges(Core.Compiler.frame_instance(irsv), irsv.edges)
         end
         return result
+    end
+end
+
+# Even a noinline call can disappear if Julia uses the constant calling convention.
+# A rule can give a constant floating-point result a nonzero derivative. Keep the
+# result type, but withhold the value before inference caches it and tells callers.
+function preserve_rule_result!(frame::InferenceState, @nospecialize(interp::EnzymeInterpreter))
+    interp.forward_rules || interp.reverse_rules || return
+    rt = frame.bestguess
+    rt isa Core.Const && rt.val isa AbstractFloat || return
+    kind = enzyme_call_kind(interp, simplify_kw(frame.linfo.specTypes))
+    if kind === :frule || kind === :rrule
+        frame.bestguess = Core.Compiler.widenconst(rt)
+    end
+    return nothing
+end
+
+# Before Julia 1.12 the method of `Core.Compiler.finish` above does this.
+@static if !isdefined(Core.Compiler, :finishinfer!)
+elseif hasmethod(Core.Compiler.finishinfer!, Tuple{InferenceState, AbstractInterpreter, Int})
+    function Core.Compiler.finishinfer!(frame::InferenceState, interp::EnzymeInterpreter, cycleid::Int)
+        preserve_rule_result!(frame, interp)
+        return @invoke Core.Compiler.finishinfer!(frame, interp::AbstractInterpreter, cycleid)
+    end
+else
+    function Core.Compiler.finishinfer!(
+            frame::InferenceState, interp::EnzymeInterpreter, cycleid::Int,
+            opt_cache::Core.Compiler.IdDict{MethodInstance, Core.CodeInstance},
+        )
+        preserve_rule_result!(frame, interp)
+        return @invoke Core.Compiler.finishinfer!(frame, interp::AbstractInterpreter, cycleid, opt_cache)
     end
 end
 
