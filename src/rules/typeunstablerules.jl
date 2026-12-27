@@ -1611,7 +1611,9 @@ function field_may_be_active(
         end
     end
     world = enzyme_world()
-    return any(Base.uniontypes(OT)) do T
+    # On Julia 1.12, all over a range can depend on array reductions that
+    # adding a conversion method invalidates along with the compiler.
+    for T in Base.uniontypes(OT)
         # `getfield` of a `Module` reads a global.
         if !Base.isconcretetype(T) || T === Module
             return true
@@ -1619,10 +1621,16 @@ function field_may_be_active(
         idx = name isa Symbol ? Base.fieldindex(T, name, false) : name
         if idx isa Int
             # Reading a field which does not exist throws.
-            return 1 <= idx <= fieldcount(T) && !field_definitely_nonactive(fieldtype(T, idx), world)
+            if 1 <= idx <= fieldcount(T) && !field_definitely_nonactive(fieldtype(T, idx), world)
+                return true
+            end
+        else
+            for i in 1:fieldcount(T)
+                field_definitely_nonactive(fieldtype(T, i), world) || return true
+            end
         end
-        return !all(i -> field_definitely_nonactive(fieldtype(T, i), world), 1:fieldcount(T))
     end
+    return false
 end
 
 # Whether the reverse rule of the `getfield` call `orig` emits its call to

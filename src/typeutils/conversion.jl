@@ -57,7 +57,7 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
         len = Type.length
         Tup = NTuple{len, T}
         if sub
-            return NamedTuple{index_names(len), Tup}, false
+            return NamedTuple{index_names(Int(len)), Tup}, false
         else
             return Tup, false
         end
@@ -67,7 +67,7 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
         len = Type.length
         Tup = NTuple{len, Core.VecElement{T}}
         if sub
-            return NamedTuple{index_names(len), Tup}, false
+            return NamedTuple{index_names(Int(len)), Tup}, false
         else
             return Tup, false
         end
@@ -118,7 +118,7 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
     error("Can't construct tape type for $(string(Type))")
 end
 
-function tape_type(@nospecialize(LLVMType::LLVM.LLVMType))
+function tape_type(@nospecialize(LLVMType::LLVM.LLVMType))::DataType
     TT, isAny = to_tape_type(LLVMType)
     if isAny
         return AnonymousStruct(Tuple{Any})

@@ -23,10 +23,10 @@ else
     code_instance_max_world(ci::Core.CodeInstance) = ci.max_world
 end
 
-function return_type(
+function _return_type_impl(
         interp::Core.Compiler.AbstractInterpreter,
         mi::Core.MethodInstance,
-        max_world::Union{Nothing, Base.RefValue{UInt}} = nothing,
+        max_world::Union{Nothing, Base.RefValue{UInt}},
     )::Type
     lock_enzyme_inference()
     try
@@ -59,6 +59,14 @@ function return_type(
     finally
         unlock_enzyme_inference()
     end
+end
+
+function return_type(
+        interp::Core.Compiler.AbstractInterpreter,
+        mi::Core.MethodInstance,
+        max_world::Union{Nothing, Base.RefValue{UInt}} = nothing,
+    )::Type
+    return Enzyme._invoke_current_world(_return_type_impl, interp, mi, max_world)::Type
 end
 
 function primal_interp_world(
@@ -112,10 +120,10 @@ function primal_return_type_world(
         @nospecialize(mode::Mode),
         world::UInt,
         @nospecialize(TT::Type),
-    )
+    )::Type
     lock_enzyme_inference()
     try
-        return Core.Compiler._return_type(primal_interp_world(mode, world), TT)
+        return Enzyme._invoke_current_world(Core.Compiler._return_type, primal_interp_world(mode, world), TT)::Type
     finally
         unlock_enzyme_inference()
     end

@@ -5607,6 +5607,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   depend on what had been differentiated before, so a gradient could work alone and fail later in
   the same session. Check for `field_readers` with `Enzyme.has_dogfood_repair`.
 
+## 0.13.234
+
+- Merge upstream through `f52fcc15`. CPU compilation and reflection use GPUCompiler's
+  frozen world when available. Julia callbacks from libEnzyme restore the compiler's
+  world while rule lookup still uses the world of the differentiated code.
+- Pair with EnzymeCore 0.8.32. The Enzyme_jll dependency advances to 0.0.320.
+  The declared native build stays unchanged. GPUArrays 13 and ObjectFile 0.6
+  are now supported by the dependency bounds.
+- Reverse through sparse `mul!` saves the dense input for the matrix gradient
+  even when a later write reuses its buffer (#3725). A disjoint `Const` sparse
+  matrix can still avoid a copy.
+
 ## 0.13.228
 
 - Merge upstream through `b261dbce`, Enzyme 0.13.226 and EnzymeCore 0.8.30. The upstream
