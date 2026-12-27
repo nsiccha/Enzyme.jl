@@ -1176,8 +1176,9 @@ fields of one `MemoryRef` (`ptr_or_offset`, then `mem`, the next pointer-sized w
 `nothing` otherwise.
 
 From Julia 1.11 an element read loads both fields of the array's `MemoryRef` and joins them
-in `julia.gc_loaded`. `force_recompute!` recomputes the data pointer in the reverse pass, and
-libEnzyme then recomputes `julia.gc_loaded` too, so it needs the root there. Left cacheable,
+in `julia.gc_loaded`. Where storage is stable, `force_recompute!` recomputes the data pointer
+in the reverse pass. libEnzyme then recomputes `julia.gc_loaded` too, so it needs the root
+there. Left cacheable,
 that root, or its shadow, went on the tape whenever a later write might overwrite the memory
 holding the `MemoryRef`. The two fields are only ever written together, so reloading the
 data pointer already assumes the `mem` field is unchanged as well, and the tape kept a root
@@ -1278,8 +1279,45 @@ function regroup_memoryref_offset!(gep::LLVM.GetElementPtrInst, intptr::LLVM.Int
     return
 end
 
+# In a separate reverse function, Enzyme can reload a shadow MemoryRef at
+# entry, before reversing the growth that replaced it. In that case the
+# reverse of an earlier store reads the wrong Memory, even though the rule
+# restored the header. Let Enzyme's overwrite analysis decide which loads
+# need a tape in callers of storage-changing rules, including callers that
+# reach one through a helper. Keep recomputation in read-only callees such
+# as pairwise reductions.
+function storage_change_callers(mod::LLVM.Module)
+    callers = Set{LLVM.Function}()
+    @static if VERSION >= v"1.11-"
+        work = LLVM.Function[]
+        for f in mod.functions
+            haskey(f.function_attributes, "enzyme_math") || continue
+            mi = function_method_instance(f)
+            mi === nothing && continue
+            params = Base.unwrap_unionall(mi.specTypes).parameters
+            isempty(params) && continue
+            F = params[1]
+            if F === typeof(Core.kwcall) && length(params) >= 3
+                F = params[3]
+            end
+            F isa Type && F <: Enzyme.ArrayStorageChange && push!(work, f)
+        end
+        while !isempty(work)
+            for inst in pop!(work).users
+                inst isa LLVM.CallInst || continue
+                caller = inst.parent.parent
+                caller in callers && continue
+                push!(callers, caller)
+                push!(work, caller)
+            end
+        end
+    end
+    return callers
+end
+
 function force_recompute!(mod::LLVM.Module)
     intptr = LLVM.intptr(mod.datalayout, 13)
+    changes = storage_change_callers(mod)
     for f in mod.functions, bb in f.blocks
         iter = LLVM.API.LLVMGetFirstInstruction(bb)
         while iter != C_NULL
@@ -1292,7 +1330,7 @@ function force_recompute!(mod::LLVM.Module)
                 cf = inst.called_operand
                 if isa(cf, LLVM.Function) && cf.name == "julia.gc_loaded"
                     root = memoryref_root_load(inst)
-                    if root !== nothing
+                    if root !== nothing && !(f in changes)
                         root.metadata["enzyme_nocache"] = MDNode(LLVM.Metadata[])
                     end
                 end
@@ -1323,7 +1361,9 @@ function force_recompute!(mod::LLVM.Module)
                 end
                 if has_loaded
                     cache_memoryref_pointer_integers(inst)
-                    inst.metadata["enzyme_nocache"] = MDNode(LLVM.Metadata[])
+                    if !(f in changes)
+                        inst.metadata["enzyme_nocache"] = MDNode(LLVM.Metadata[])
+                    end
                 end
             end
             if isa(inst, LLVM.CallInst)

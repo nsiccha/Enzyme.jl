@@ -189,4 +189,63 @@ end
             @test length(x) == 7
         end
     end
+
+    # These vectors start with three elements and no spare capacity. Exercise
+    # both reusing the slots and forcing the next growth to move the storage.
+    function regrow(x, ::Val{op}, ::Val{move}) where {op, move}
+        v = [x[1], 2 * x[1], 3 * x[1]]
+        if op === :pop_push
+            a = pop!(v)
+            push!(v, a * x[2])
+            move && push!(v, a)
+        elseif op === :push_pop
+            move || sizehint!(v, 8)
+            push!(v, x[2])
+            a = pop!(v)
+            return a * sum(abs2, v)
+        elseif op === :resize
+            resize!(v, 2)
+            resize!(v, move ? 4 : 3)
+            v[3] = x[2]
+            move && (v[4] = x[1])
+        elseif op === :front
+            a = popfirst!(v)
+            pushfirst!(v, a * x[2])
+            move && pushfirst!(v, a)
+        elseif op === :empty
+            empty!(v)
+            push!(v, x[2])
+            move && push!(v, x[1], x[1], x[2])
+        end
+        return sum(abs2, v)
+    end
+
+    function regrow_outputs!(out, x, op, move)
+        out[1] = regrow(x, op, move)
+        out[2] = 3 * out[1]
+        return nothing
+    end
+
+    function check_regrowth(x, op, move)
+        expected = similar(x)
+        for i in eachindex(x)
+            lo, hi = copy(x), copy(x)
+            h = eltype(x)(0.125)
+            lo[i] -= h
+            hi[i] += h
+            expected[i] = (regrow(hi, op, move) - regrow(lo, op, move)) / (2h)
+        end
+        dx = zero(x)
+        autodiff(Reverse, regrow, Active, Duplicated(x, dx), Const(op), Const(move))
+        out = BatchDuplicated(zero(x), (eltype(x)[1, 0], eltype(x)[0, 1]))
+        lanes = (zero(x), zero(x))
+        autodiff(Reverse, regrow_outputs!, Const, out, BatchDuplicated(x, lanes), Const(op), Const(move))
+        @test dx ≈ expected
+        @test lanes[1] ≈ expected
+        @test lanes[2] ≈ 3 .* expected
+    end
+
+    @testset "Growth and shortening, $T, $op, reallocate=$move" for T in (Float64, Float32), op in (:pop_push, :push_pop, :resize, :front, :empty), move in (false, true)
+        check_regrowth(T[0.6, 1.3], Val(op), Val(move))
+    end
 end

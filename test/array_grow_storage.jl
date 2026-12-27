@@ -126,7 +126,9 @@ end
         GC.gc(true)
         garbage = [fill(-1.0, 3) for _ in 1:10_000]
     end
-    @test dv[1:3] ≈ 17 .+ 6 .* values broken = SPLIT_GROW_BROKEN
+    # This split case passes on Julia 1.12 with --check-bounds=yes.
+    forced_112 = v"1.12-" <= VERSION < v"1.13-" && Base.JLOptions().check_bounds == 1
+    @test dv[1:3] ≈ 17 .+ 6 .* values broken = SPLIT_GROW_BROKEN && !forced_112
     @static if VERSION < v"1.11-"
         @test pointer(dv) == storage
     end
