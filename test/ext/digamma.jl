@@ -26,10 +26,11 @@ end
             @test only(gradient(Reverse, Const(f), x)) ≈ expected
             @test only(gradient(Forward, Const(f), x)) ≈ expected
             dy, y = autodiff(ForwardWithPrimal, f, Duplicated(x, T(2)))
-            @test y == f(x)
+            # The package image and the derivative can target different CPUs.
+            @test y ≈ f(x) rtol = 4eps(T)
             @test dy ≈ 2expected
             dys, y = autodiff(ForwardWithPrimal, f, BatchDuplicated(x, (T(2), T(-3))))
-            @test y == f(x)
+            @test y ≈ f(x) rtol = 4eps(T)
             @test dys[1] ≈ 2expected
             @test dys[2] ≈ -3expected
             out = Ref(zero(x))
@@ -37,7 +38,7 @@ end
                 Reverse, gamma_to_ref!, Const(f),
                 BatchDuplicated(out, (Ref(T(2)), Ref(T(-3)))), Active(x)
             )[1][3]
-            @test out[] == f(x)
+            @test out[] ≈ f(x) rtol = 4eps(T)
             @test ds[1] ≈ 2expected
             @test ds[2] ≈ -3expected
         end

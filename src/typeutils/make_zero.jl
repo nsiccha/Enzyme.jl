@@ -385,8 +385,10 @@ end
         prev::NamedTuple{A, RT},
         ::Val{copy_if_inactive} = Val(false),
     )::NamedTuple{A, RT} where {copy_if_inactive, A, RT}
-    prevtup = RT(prev)
-    TT = Core.Typeof(prevtup)  # RT can be abstract
+    # A field declared as Type{Int} holds Int, whose type in a tuple is DataType.
+    # Use the values' concrete tuple type and restore the declarations on return.
+    prevtup = values(prev)
+    TT = Core.Typeof(prevtup)
     return NamedTuple{A, RT}(EnzymeCore.make_zero(TT, seen, prevtup, Val(copy_if_inactive)))
 end
 
