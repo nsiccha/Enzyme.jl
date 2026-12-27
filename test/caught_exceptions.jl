@@ -8,6 +8,34 @@ using Enzyme: EnzymeRules
 
 const LostUpdate = Enzyme.Compiler.EnzymeCaughtExceptionError
 
+# Julia 1.13 and foreign code can both call setjmp in the same function.
+@testset "only the buffer set up by Julia enters a try" begin
+    LL = Enzyme.Compiler.LLVM
+    LL.Context() do ctx
+        ptr = LL.supports_typed_pointers(ctx) ? "i8*" : "ptr"
+        mod = parse(
+            LL.Module, """
+            declare void @ijl_enter_handler($ptr, $ptr)
+            declare i32 @__sigsetjmp($ptr, i32) returns_twice
+            define i32 @entries($ptr %task) {
+                %outer = alloca i8, i32 264, align 16
+                %foreign = alloca i8, i32 264, align 16
+                call void @ijl_enter_handler($ptr %task, $ptr %outer)
+                %entered = call i32 @__sigsetjmp($ptr %outer, i32 0)
+                %other = call i32 @__sigsetjmp($ptr %foreign, i32 0)
+                ret i32 %entered
+            }
+            """
+        )
+        try
+            LL.verify(mod)
+            @test only(Enzyme.Compiler.handler_entries(mod)).name == "entered"
+        finally
+            LL.dispose(mod)
+        end
+    end
+end
+
 @noinline fail(k) = k > 1 ? throw(ArgumentError("k")) : nothing
 @noinline inactive_fail(k) = k > 1 ? throw(ArgumentError("k")) : nothing
 @noinline square(x, k) = k > 1 ? throw(ArgumentError("k")) : x * x

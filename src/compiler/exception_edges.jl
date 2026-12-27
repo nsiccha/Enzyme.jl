@@ -578,8 +578,7 @@ struct TryAnalysis
     reached::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}
     tree::LLVM.DomTree
     known::WrittenArguments
-    # The blocks where a call can get no handler: another `try` leads to them too, or all of them, if it is
-    # not known where Julia keeps the current handler.
+    # The blocks where a call can get no handler because another `try` leads to them too.
     without_handler::Set{LLVM.BasicBlock}
 end
 
@@ -608,7 +607,6 @@ end
 
 function without_handler(region::TryRegion, depths::Dict{LLVM.BasicBlock, Int}, regions::Vector{TryRegion})::Set{LLVM.BasicBlock}
     blocks = Set{LLVM.BasicBlock}(keys(depths))
-    VERSION >= v"1.11-" && handler_address(region.enter) === nothing && return blocks
     shared = Set{LLVM.BasicBlock}()
     for other in regions
         (other === region || other in region.inside || other in region.around) && continue
@@ -616,6 +614,19 @@ function without_handler(region::TryRegion, depths::Dict{LLVM.BasicBlock, Int}, 
         union!(shared, intersect(blocks, keys(handler_depths(other))))
     end
     return shared
+end
+
+# LLVM can copy the entry of a loop. The task pointer and its handler field
+# must both be available where we want to install the nested handler.
+function can_install_handler(t::TryAnalysis, call::LLVM.CallInst)::Bool
+    call.parent in t.without_handler && return false
+    VERSION < v"1.11-" && return true
+    enter = t.region.enter
+    address = handler_address(enter)
+    address !== nothing && is_available(t, address, call) || return false
+    called_function_name(enter) == "julia.except_enter" && return true
+    setup = handler_setup(enter.arguments[1]::LLVM.AllocaInst)::LLVM.CallInst
+    return is_available(t, setup.arguments[1], call)
 end
 
 # The blocks that control can reach from the end of `bb` without leaving the `try`, also through an
@@ -954,8 +965,8 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
                     if forward
                         # Next to the program, only the code that always throws is missing.
                         isempty(before) || !never_returns(inst) ||
-                            (bb in t.without_handler ? push!(found.lost, inst) : push!(found.calls, inst => ChangedPlace[]))
-                    elseif isempty(before) || bb in t.without_handler || leaves_loop(t, bb) || splits_preserve(t, inst)
+                            (can_install_handler(t, inst) ? push!(found.calls, inst => ChangedPlace[]) : push!(found.lost, inst))
+                    elseif isempty(before) || !can_install_handler(t, inst) || leaves_loop(t, bb) || splits_preserve(t, inst)
                         union!(found.others, before, changed_places(t, inst, t.region.enter, true))
                     else
                         push!(found.calls, inst => changed_places(t, inst, inst, true))
