@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through a helper that repeatedly calls `push!` and then reads the
+  vector now uses the current storage on each iteration. With one Julia thread
+  and no interactive thread, the second push could raise `Vector has invalid
+  state` on Julia 1.12. On Julia 1.13 the loop could exhaust memory.
+
 - When checking for overwritten reads in many arrays, Enzyme now formats the
   stores and reads in a batch during compilation. The overlap checks and
   the instructions shown in each error stay the same. Metadata numbers in
