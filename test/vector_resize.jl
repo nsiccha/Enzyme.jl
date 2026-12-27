@@ -124,31 +124,44 @@ end
 
     function buffer(x, reserve)
         reserve || return copy(x)
-        mem = Memory{eltype(x)}(undef, 128)
+        # The spare slots in the caller's shadow carry no output seeds.
+        mem = zeros(eltype(x), 128).ref.mem
         return copyto!(Base.wrap(Array, Base.memoryref(mem, 49), length(x)), x)
     end
 
     function check_resize(f, x::Vector{T}, ops, reserve) where {T}
         h = T(0.125)
-        want = similar(x)
-        for i in eachindex(x)
-            lo, hi = copy(x), copy(x)
-            lo[i] -= h
-            hi[i] += h
-            want[i] = (f(hi, ops) - f(lo, ops)) / (2h)
-        end
+        final = copy(x)
+        f(final, ops)
+        # If length is preserved, seed the final contents as well as the
+        # return value. The second batch lane uses the opposite seed.
+        for seeded in (false, true)
+            seeded && length(final) != length(x) && continue
+            seed = seeded ? T[11, 12, 13] : zero(x)
+            want = similar(x)
+            extra = zero(x)
+            for i in eachindex(x)
+                lo, hi = copy(x), copy(x)
+                lo[i] -= h
+                hi[i] += h
+                want[i] = (f(hi, ops) - f(lo, ops)) / (2h)
+                if seeded
+                    extra[i] = (dot(seed, hi) - dot(seed, lo)) / (2h)
+                end
+            end
 
-        dx = buffer(zero(x), reserve)
-        first = buffer(zero(x), reserve)
-        second = buffer(zero(x), reserve)
-        before = (dx.ref, first.ref, second.ref)
-        autodiff(Reverse, f, Active, Duplicated(buffer(x, reserve), dx), Const(ops))
-        out = BatchDuplicated(zeros(T, 2), (T[1, 0], T[0, 1]))
-        autodiff(Reverse, resize_outputs!, Const, out, Const(f), BatchDuplicated(buffer(x, reserve), (first, second)), Const(ops))
-        for (lane, ref, expected) in zip((dx, first, second), before, (want, want, 3 .* want))
-            @test lane.ref === ref
-            @test length(lane) == length(x)
-            @test lane ≈ expected
+            dx = buffer(seed, reserve)
+            first = buffer(seed, reserve)
+            second = buffer(-seed, reserve)
+            before = (dx.ref, first.ref, second.ref)
+            autodiff(Reverse, f, Active, Duplicated(buffer(x, reserve), dx), Const(ops))
+            out = BatchDuplicated(zeros(T, 2), (T[1, 0], T[0, 1]))
+            autodiff(Reverse, resize_outputs!, Const, out, Const(f), BatchDuplicated(buffer(x, reserve), (first, second)), Const(ops))
+            for (lane, ref, expected) in zip((dx, first, second), before, (want + extra, want + extra, 3 .* want - extra))
+                @test lane.ref === ref
+                @test length(lane) == length(x)
+                @test lane ≈ expected
+            end
         end
         return nothing
     end
@@ -168,5 +181,70 @@ end
                 check_resize(replay!, T[0.5, 1.25, 2], ops, reserve)
             end
         end
+    end
+
+    function refill!(y, x, ::Val{op}) where {op}
+        empty!(y)
+        if op === :resize
+            resize!(y, length(x))
+        elseif op === :reserve
+            sizehint!(y, 100)
+        end
+        for i in eachindex(x)
+            if op === :resize
+                y[i] = 2x[i]
+            elseif op === :front
+                pushfirst!(y, 2x[i])
+            elseif op === :append
+                append!(y, (2x[i],))
+            else
+                push!(y, 2x[i])
+            end
+        end
+        return nothing
+    end
+
+    @testset "Refill output vector, $T, $op" for T in (Float32, Float64), op in (:push, :resize, :append, :front, :reserve)
+        x = T[0.5, 1.25, 2]
+        seed = T[1, 10, 100]
+        expected = 2 .* (op === :front ? reverse(seed) : seed)
+        dx, dy = zero(x), copy(seed)
+        ref = dy.ref
+        autodiff(Reverse, refill!, Const, Duplicated(zero(x), dy), Duplicated(x, dx), Const(Val(op)))
+        @test dx == expected
+        @test dy == zero(x)
+        @test dy.ref === ref
+        lanes = (zero(x), zero(x))
+        seeds = (copy(seed), -seed)
+        autodiff(Reverse, refill!, Const, BatchDuplicated(zero(x), seeds), BatchDuplicated(x, lanes), Const(Val(op)))
+        @test lanes == (expected, -expected)
+        @test seeds == (zero(x), zero(x))
+    end
+
+    function twice!(y, x)
+        y .= 2 .* x
+        return nothing
+    end
+    function EnzymeRules.augmented_primal(::EnzymeRules.RevConfigWidth{1}, ::Const{typeof(twice!)}, ::Type{<:Const}, y::Duplicated, x::Duplicated)
+        twice!(y.val, x.val)
+        return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+    end
+    function EnzymeRules.reverse(::EnzymeRules.RevConfigWidth{1}, ::Const{typeof(twice!)}, ::Type{<:Const}, tape, y::Duplicated, x::Duplicated)
+        size(y.val) == size(y.dval) || throw(DimensionMismatch("shadow has wrong length in reverse"))
+        x.dval .+= 2 .* y.dval
+        fill!(y.dval, 0)
+        return (nothing, nothing)
+    end
+    function shorten!(y, x)
+        pop!(y)
+        return twice!(y, x)
+    end
+
+    @testset "A user rule sees a shorter output even with a nonzero third seed" begin
+        x, y = [0.6, 1.3], zeros(3)
+        dx, dy = zero(x), [1.0, 10.0, 100.0]
+        autodiff(Reverse, shorten!, Const, Duplicated(y, dy), Duplicated(x, dx))
+        @test dx == [2.0, 20.0]
+        @test length(dy) == 3
     end
 end

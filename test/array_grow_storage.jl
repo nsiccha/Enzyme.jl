@@ -92,6 +92,13 @@ function gc_buffer_vector(values)
     for value in values
         push!(v, value)
     end
+    # Only the three visible positions have output seeds. Give any slots
+    # exposed by later pushes a deterministic zero seed (issue 1gd5ool).
+    @static if VERSION >= v"1.11-"
+        for i in (length(v) + 1):length(v.ref.mem)
+            v.ref.mem[i] = zero(eltype(v))
+        end
+    end
     return v
 end
 

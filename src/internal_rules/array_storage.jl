@@ -26,8 +26,8 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         dst = Base.memoryrefoffset(before) + offset
         src = Base.memoryrefoffset(after) + offset + shift
         if before.mem === after.mem
-            # Base moved the seeds along with the elements. Move them back
-            # with their new adjoints, allowing the two ranges to overlap.
+            # Move the final positions' adjoints back to the initial positions.
+            # The source and destination may overlap.
             dst == src && return nothing
             Base.unsafe_copyto!(before.mem, dst, after.mem, src, count)
             # Consume only the part of the source outside the destination.
@@ -38,8 +38,8 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
                 @inbounds before.mem[first + j] = zero(eltype(before.mem))
             end
         else
-            # The old Memory still holds its seeds and any contributions from
-            # aliases. Add the new adjoints to them and consume the new ones.
+            # Preserve adjoints from aliases of the old Memory.
+            # Consume the adjoints in the new Memory.
             for j in 0:(count - 1)
                 @inbounds before.mem[dst + j] += after.mem[src + j]
                 @inbounds after.mem[src + j] = zero(eltype(after.mem))
@@ -71,6 +71,45 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         kwargs::K
     end
 
+    # The incoming seeds belong to the final positions in the vector. Leave
+    # their order alone until Reverse undoes the insertion or deletion. Keep
+    # the current length visible to other rules even if a later refill needs
+    # seeds beyond that length.
+    function resize_storage_shadow!(shadow, f, args, gap)
+        before = shadow.ref
+        if f === sizehint!
+            # Reserve at the end, where every shadow grows. Shrinking could
+            # discard the seeds of positions hidden by an earlier deletion.
+            sizehint!(shadow, args[1]; shrink = false)
+        elseif gap === nothing
+            f(shadow, args...)
+        elseif gap[2] > 0
+            Base._growend!(shadow, gap[2])
+        else
+            Base._deleteend!(shadow, -gap[2])
+        end
+        after = shadow.ref
+        before === after && return nothing
+
+        # A reallocation or a move to the front of the same Memory can
+        # expose uninitialized slots. Transfer the old seeds exactly once,
+        # including those hidden by empty! or pop!, then zero new capacity.
+        # As with an in-place refill, unused caller capacity must start zero.
+        first = Base.memoryrefoffset(before)
+        start = Base.memoryrefoffset(after)
+        n = min(length(before.mem) - first + 1, length(after.mem) - start + 1)
+        Base.unsafe_copyto!(after.mem, start, before.mem, first, n)
+        if before.mem !== after.mem
+            for j in 0:(n - 1)
+                @inbounds before.mem[first + j] = zero(eltype(shadow))
+            end
+        end
+        for j in (start + n):length(after.mem)
+            @inbounds after.mem[j] = zero(eltype(shadow))
+        end
+        return nothing
+    end
+
     function (r::ArrayStorageShadow{F, P, N, K, A})(shadow) where {F, P, N, K, A}
         # A constant vector is its own shadow under runtime activity. Give
         # active and inactive lanes the same tape type, even in a mixed batch.
@@ -78,27 +117,12 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         # Save the fields directly. A push that fits in the existing capacity
         # needs no temporary array.
         before, dims = shadow.ref, size(shadow)
-        inactive === true || r.func(shadow, r.args...; r.kwargs...)
         if A
             gap = storage_gap(r.func, r.args)
-            if before.mem !== shadow.ref.mem
-                # The shadow's copied values belong to the old storage. Keep
-                # them there and collect only new contributions in this storage.
-                # Zero all of the new Memory, not only the shadow's length: it
-                # was allocated uninitialized, and later growth within its
-                # capacity (push!, append!, resize!) makes those slots elements
-                # whose adjoints the reverse pass accumulates into.
-                fill!(shadow.ref.mem, zero(eltype(shadow)))
-            elseif inactive !== true && (r.func === Base._growend! || (gap !== nothing && gap[2] > 0))
-                # In-place copies can leave a second copy of a seed in the
-                # gap. Only the newly added slots start with zero adjoints.
-                prefix, width = gap === nothing ? (dims[1], Int(r.args[1])) : gap
-                for j in 1:width
-                    @inbounds shadow[prefix + j] = zero(eltype(shadow))
-                end
-            end
+            inactive === true || resize_storage_shadow!(shadow, r.func, r.args, gap)
             return (before, dims, shadow, shadow.ref, gap, inactive)
         end
+        inactive === true || r.func(shadow, r.args...; r.kwargs...)
         return nothing
     end
 
