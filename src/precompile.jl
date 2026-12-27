@@ -50,22 +50,6 @@ end
 # specializes on the kind of LLVM value it is given, so each needs one signature.
 function precompile_handlers()
     C = Compiler
-    # Inferring an array reduction reaches these calls, but running that inference
-    # in the workload on Julia 1.10 still leaves them to compile in each session.
-    # Keep the compiler for Enzyme's interpreter in the image. The primal itself
-    # is inferred in the world of the caller.
-    @static if VERSION < v"1.11-"
-        CC = Core.Compiler
-        interp = C.Interpreter.EnzymeInterpreter{Nothing}
-        for state in (CC.InferenceState, CC.IRInterpretationState)
-            precompile(CC.abstract_call, (interp, CC.ArgInfo, CC.StmtInfo, state, Int))
-        end
-        precompile(CC.abstract_apply, (interp, Vector{Any}, CC.StmtInfo, CC.InferenceState, Int))
-        precompile(
-            CC.abstract_call_method_with_const_args,
-            (interp, CC.MethodCallResult, Any, CC.ArgInfo, CC.StmtInfo, Core.MethodMatch, CC.InferenceState, Nothing),
-        )
-    end
     # `@callback_cfunction` C -> Julia callbacks sit behind dynamic world-age
     # boundaries (`invoke_callback`), so precompile their hot entry points explicitly.
     precompile(
@@ -170,6 +154,24 @@ function precompile_handlers()
     precompile(C.sink_adjoint_initializers!, (C.LLVM.Function,))
     precompile(C.BudgetMathLoops(Tuple{C.LLVM.CallBase, Int}[]), (C.LLVM.Function, C.LLVM.FunctionAnalysisManager))
     return nothing
+end
+
+# Ask for these specializations before the first derivative. When Julia 1.10 infers them
+# while compiling the rest of the interpreter it can cache only their return types. A
+# later `precompile` then succeeds but leaves each new session to compile them again.
+@static if VERSION < v"1.11-"
+    @setup_workload begin
+        CC = Core.Compiler
+        interp = Compiler.Interpreter.EnzymeInterpreter{Nothing}
+        for state in (CC.InferenceState, CC.IRInterpretationState)
+            precompile(CC.abstract_call, (interp, CC.ArgInfo, CC.StmtInfo, state, Int))
+        end
+        precompile(CC.abstract_apply, (interp, Vector{Any}, CC.StmtInfo, CC.InferenceState, Int))
+        precompile(
+            CC.abstract_call_method_with_const_args,
+            (interp, CC.MethodCallResult, Any, CC.ArgInfo, CC.StmtInfo, Core.MethodMatch, CC.InferenceState, Nothing),
+        )
+    end
 end
 
 # `__init__` sets up the JIT of a loaded Enzyme, and it has not run in the process that writes
