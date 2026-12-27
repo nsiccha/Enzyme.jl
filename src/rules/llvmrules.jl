@@ -2083,15 +2083,9 @@ end
             args = LLVM.Value[anti, offset]
 
             found, arty, byref = abs_typeof(origops[1], enzyme_ctx)
-            elSize = if found
-                LLVM.ConstantInt(Csize_t(actual_size(eltype(arty))))
-            else
-                elSize = LLVM.zext!(
-                    B,
-                    get_array_elsz(B, anti),
-                    LLVM.IntType(8 * sizeof(Csize_t)),
-                )
-            end
+            # Read from the array, like its length: an array of arrays or of mutable objects holds references,
+            # and the size of what they refer to is another one.
+            elSize = LLVM.zext!(B, get_array_elsz(B, anti), LLVM.IntType(8 * sizeof(Csize_t)))
             len = get_array_len(B, anti)
 
             LLVM.call!(B, fty, delF, args)
