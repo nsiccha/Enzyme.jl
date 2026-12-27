@@ -8732,7 +8732,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         end
         empty!(enzyme_ctx.modules_to_link)
         if primal_target isa GPUCompiler.NativeCompilerTarget && mode != API.DEM_ForwardMode
-            adjointf = protect_growth_frame!(mod, adjointf, mode, has_growth_rule)
+            adjointf = protect_growth_frame!(mod, adjointf, mode, has_growth_rule, params.ABI <: FFIABI)
         end
         strip_invariant_group_after_inserted_errors!(mod)
         toremove = String[]

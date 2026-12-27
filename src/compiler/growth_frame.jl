@@ -208,10 +208,14 @@ end
 # compiled try/catch the adjoint's signature and replace its one placeholder
 # call with the adjoint. This keeps the exception path out of every gradient
 # that cannot resize a shadow.
-function protect_growth_frame!(mod, adjointf, mode, needed)
+function protect_growth_frame!(mod, adjointf, mode, needed, accepts_marker)
     guarded = needed || haskey(LLVM.flags(mod), "enzyme_growth_frame")
     split = mode == API.DEM_ReverseModePrimal || mode == API.DEM_ReverseModeGradient
-    guarded || (split && can_call_out(adjointf)) || return adjointf
+    # Only the FFIABI thunks in the dynamic call and task rules are entered
+    # with pass_growth_frame!(). An inline pmap body has no marker to consume.
+    # Pulling the task storage lookup into it can leave JIT-only globals in
+    # the package image Julia writes for its caller.
+    guarded || (accepts_marker && split && can_call_out(adjointf)) || return adjointf
     template_fn = guarded ? guarded_growth! : unguarded_growth!
     template_name = nested_codegen!(mode, mod, template_fn, Tuple{}).name
     ctx = enzyme_context()
