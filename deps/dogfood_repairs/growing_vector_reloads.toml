@@ -1,0 +1,2 @@
+summary = "Reverse reloads a vector's storage after push! in a loop. With one Julia thread, GVN could reuse the original Memory, causing an invalid vector state on Julia 1.12 and excessive allocation on Julia 1.13."
+tests = ["test/growing_vector_reloads.jl", "test/gvn_erased_invariant_group_load.jl"]

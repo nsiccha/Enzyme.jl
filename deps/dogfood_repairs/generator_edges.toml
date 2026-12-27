@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, Reverse and Forward follow changes to methods looked up only by a generator"
+tests = ["test/thunk_inference_worlds.jl"]
