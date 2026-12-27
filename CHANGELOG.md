@@ -8,10 +8,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 ## Unreleased
 
 - On Julia 1.11 and later, Forward and Reverse now raise `EnzymeNoDerivativeError`
-  when a function calls an opaque closure through its `specptr` entry point. Passing
-  the closure as an argument could crash Julia. Calls that Julia inlines still work,
-  and Julia 1.10 retains its support for opaque closures. Check with
-  `Enzyme.has_dogfood_repair(:opaque_closure_call_error)`.
+  when a function calls an opaque closure (`Base.Experimental.@opaque`) that Julia did
+  not inline. The error names the closure's type. When the closure was an argument, such
+  a derivative could crash Julia. Calls that Julia inlines still work, and Julia 1.10
+  still differentiates opaque closures. Tested on Julia 1.12 and 1.13, not on 1.11. Check
+  with `Enzyme.has_dogfood_repair(:opaque_closure_call_error)`.
 - On Julia 1.10, Reverse and Forward could miss a match when comparing an argument
   with an object from an array using `===`. This gave wrong values and derivatives.
   In Reverse through a CUDA kernel launch it could raise “Deactivating wrong context”
