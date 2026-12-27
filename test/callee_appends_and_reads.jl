@@ -3,7 +3,7 @@ using Enzyme, Test
 # A function makes an array and hands it to one function that both appends to it and reads it.
 # Where the result is used again, Reverse differentiates the function in two halves. The first
 # half moves the shadow of the array to larger storage. libEnzyme made the shadow anew for the
-# second half, on the storage from before the call: the gradient was zero, or the second half
+# second half on the original storage. The gradient was zero, or the second half
 # wrote past the end of that storage, and Julia's garbage collector crashed later.
 @noinline function append_and_sum!(v, k, n)
     for i in 1:n
@@ -42,7 +42,7 @@ d_used_again(k, n) = 4 * squares(n) * k * (1 + squares(n) * k^2)
     end
 end
 
-# The program that crashed the garbage collector. Its gradient was right all the same: the number
+# The program that crashed the garbage collector gave the right gradient. The number
 # past the end was the header of the next object, which is almost zero as a `Float64`. The second
 # half added to it and then cleared it. Here every free cell of that size has a live object
 # behind it whose header is compared.
@@ -63,7 +63,9 @@ literal_used_again(k) = append_to_literal(k) * k
 else
     storage(v::Vector) = v
 end
-header(object) = unsafe_load(Ptr{UInt}(pointer_from_objref(object)) - sizeof(UInt))
+function header(object)
+    return GC.@preserve object unsafe_load(Ptr{UInt}(pointer_from_objref(object)) - sizeof(UInt))
+end
 
 @noinline function every_second_storage(n)
     all = [storage(Vector{Float64}(undef, 3)) for _ in 1:(2 * n)]
@@ -83,11 +85,15 @@ end
     kept = every_second_storage(2000)
     GC.gc()
     enabled = GC.enable(false)
-    before = map(header, kept)
-    # Enough gradients to use up the other free cells of this size as well.
-    g = repeated_gradient(literal_used_again, 1.5, 200_000)
-    @test map(header, kept) == before
-    GC.enable(enabled)
+    g, intact = try
+        before = map(header, kept)
+        # Enough gradients to use up the other free cells of this size as well.
+        result = repeated_gradient(literal_used_again, 1.5, 200_000)
+        (result, map(header, kept) == before)
+    finally
+        GC.enable(enabled)
+    end
+    @test intact
     s, ds = 11 * 1.5 + 1.5^2, 11 + 2 * 1.5
     @test g ≈ 2 * s * ds * 1.5 + s^2
 end
