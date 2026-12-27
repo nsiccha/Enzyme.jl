@@ -7,6 +7,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Enzyme now precompiles more of the code that infers a
+  primal's return type. The first Reverse derivative of an array reduction
+  previously compiled these inference routines during the call.
 - Checking for an overwritten array on each derivative call is faster when a small
   mutable object such as a `Ref` holds the buffer and the other array is known.
   Enzyme can compare the current storage ranges directly. Check with

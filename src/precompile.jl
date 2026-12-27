@@ -16,6 +16,7 @@ macro compiler_workload()
                 # none, so without `g` the first derivative of a session compiles those passes'
                 # code.
                 g(x) = cos(x)
+                h(x) = sum(abs2, x)
                 end
 
                 # This workload is for Enzyme's compiler, and has no use for these derivatives
@@ -25,6 +26,13 @@ macro compiler_workload()
                 $PrecompileTools.@compile_workload begin
                     $Enzyme.autodiff($Enzyme.Reverse, precompile_module.f, $Enzyme.Active(2.0))
                     $Enzyme.autodiff($Enzyme.Reverse, precompile_module.g, $Enzyme.Active(2.0))
+                    # On Julia 1.10 the scalar calls leave parts of abstract_call and
+                    # abstract_apply for the first primal that indexes an array or splats
+                    # arguments. Inferring a reduction reaches both without compiling a
+                    # third derivative.
+                    if VERSION < v"1.11-"
+                        $Enzyme.Compiler.primal_return_type($Enzyme.Reverse, typeof(precompile_module.h), Tuple{Vector{Float64}})
+                    end
                     # Reflection enters the compiler world dynamically.
                     $Enzyme.Compiler.enzyme_code_llvm(devnull, precompile_module.f, $Enzyme.Active, Tuple{$Enzyme.Active{Float64}})
                     $Enzyme.Compiler.enzyme_code_native(devnull, precompile_module.f, $Enzyme.Active, Tuple{$Enzyme.Active{Float64}})
