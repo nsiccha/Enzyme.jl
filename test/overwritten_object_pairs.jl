@@ -26,16 +26,27 @@ end
     dw = make_zero(w)
     @test object_gradient(x, dx, r, w, dw) == 22
     @test (@allocated object_gradient(x, dx, r, w, dw)) == 0
+    messages = Dict{Int, String}()
     for i in 1:3, j in 1:3
         # A different outer vector with the same inner array.
         input = Base.setindex(r, [w[j][1]], i)
         if i >= j
-            @test_throws OPC.EnzymeRuntimeActivityError object_gradient(x, dx, input, w, dw)
+            err = try
+                object_gradient(x, dx, input, w, dw)
+            catch e
+                e
+            end
+            @test err isa OPC.EnzymeRuntimeActivityError
+            message = sprint(showerror, err)
+            @test occursin(" A store: ", message)
+            @test occursin(" The read: ", message)
+            @test get!(messages, i, message) == message
         else
             w[j][1][1] = r[i][1][1]
             @test object_gradient(x, dx, input, w, dw) == 22
         end
     end
+    @test length(unique(values(messages))) == 3
     @test object_gradient(x, dx, r, w, dw) == 22
 end
 

@@ -170,20 +170,26 @@ end
 # llvm/llvm-project#219885, fixed by llvm/llvm-project#219929 (`a3b12f0c`, 2026-09-08)
 # after LLVM 23 branched. LLVM 15 through 23 and Julia's LLVM forks do not have it.
 #
-# So before each GVN, `strip_nonpointer_load_invariant_groups!` removes the tag from
-# every load whose type is not a pointer. Loads of pointers and all stores keep it:
-# the entries that refer to an erased pointer are dropped, and GVN never erases a
-# store. A later load of a slot is still forwarded the value of a store to that slot.
+# GVN does drop the entries for an erased pointer, and never erases a store.
 const MEMDEP_KEEPS_ERASED_INVARIANT_GROUP_DEFS = LLVM.version().major < 24
 
-function strip_nonpointer_load_invariant_groups!(f::LLVM.Function)::Bool
-    MEMDEP_KEEPS_ERASED_INVARIANT_GROUP_DEFS || return false
+# There is a second problem with loads through Julia object fields (address space
+# Derived). libEnzyme tags loads it repeats in the reverse pass. When GVN replaces
+# such a load with a phi, it can copy the tag to the incoming loads, even across a
+# write to the field. For example, the reverse of a loop reading a Vector reloads
+# its Memory. GVN tags both the load before a preceding push! loop and the reload
+# after a resize. The next GVN then replaces the reload with the old Memory.
+# Strip the tag before it can spread, including on pointer loads. Keep the tags
+# on pointer loads from tape slots and on stores.
+function strip_unsafe_load_invariant_groups!(f::LLVM.Function)::Bool
     changed = false
     for bb in f.blocks, inst in bb.instructions
         inst isa LLVM.LoadInst || continue
-        inst.value_type isa LLVM.PointerType && continue
         md = inst.metadata
         haskey(md, LLVM.MD_invariant_group) || continue
+        if inst.value_type isa LLVM.PointerType || !MEMDEP_KEEPS_ERASED_INVARIANT_GROUP_DEFS
+            inst.operands[1].value_type.addrspace == Derived || continue
+        end
         delete!(md, LLVM.MD_invariant_group)
         changed = true
     end

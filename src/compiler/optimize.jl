@@ -37,15 +37,14 @@ EnzymeAttributorPass() = ModulePass("enzyme_attributor", enzyme_attributor_pass!
 ReinsertGCMarkerPass() = FunctionPass("reinsert_gcmarker", reinsert_gcmarker_pass!; required = true)
 StashGCAllocTypes() = FunctionPass("stash_gc_alloc_types", stash_gc_alloc_types!)
 RestoreAllocaType() = FunctionPass("restore_alloca_type", restore_alloca_type!)
-StripNonPointerLoadInvariantGroups() =
-    FunctionPass("strip_nonpointer_load_invariant_groups", strip_nonpointer_load_invariant_groups!)
+StripUnsafeLoadInvariantGroups() =
+    FunctionPass("strip_unsafe_load_invariant_groups", strip_unsafe_load_invariant_groups!)
 
-# Every GVN in Enzyme's pipelines is added through this, after
-# `strip_nonpointer_load_invariant_groups!`, which keeps GVN from replacing a load
-# with one it erased (llvm/llvm-project#219885). The pass builder must
-# `register!` `StripNonPointerLoadInvariantGroups()`.
+# Every GVN needs the strip first, both for erased loads (llvm/llvm-project#219885)
+# and for loads from mutable Julia fields. Register StripUnsafeLoadInvariantGroups()
+# with each pass builder that uses this helper.
 function add_gvn!(fpm)
-    add!(fpm, StripNonPointerLoadInvariantGroups())
+    add!(fpm, StripUnsafeLoadInvariantGroups())
     add!(fpm, GVNPass())
     return
 end
@@ -209,7 +208,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         if tti !== nothing
             LLVM.target_transform_info!(pb, tti)
         end
-        register!(pb, StripNonPointerLoadInvariantGroups())
+        register!(pb, StripUnsafeLoadInvariantGroups())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -239,7 +238,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             registerEnzymeAndPassPipeline!(pb)
             register!(pb, StashGCAllocTypes())
             register!(pb, RestoreAllocaType())
-            register!(pb, StripNonPointerLoadInvariantGroups())
+            register!(pb, StripUnsafeLoadInvariantGroups())
             register!(pb, FoldObjectComparisonsPass())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
             register!(pb, MarkSimdLoopsPass())
@@ -372,7 +371,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         if tti !== nothing
             LLVM.target_transform_info!(pb, tti)
         end
-        register!(pb, StripNonPointerLoadInvariantGroups())
+        register!(pb, StripUnsafeLoadInvariantGroups())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -1029,7 +1028,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, SafeAtomicToRegularStorePass())
         register!(pb, StashGCAllocTypes())
         register!(pb, RestoreAllocaType())
-        register!(pb, StripNonPointerLoadInvariantGroups())
+        register!(pb, StripUnsafeLoadInvariantGroups())
         register!(pb, MarkReturnRootsPass())
         register!(pb, PreserveSafepointEffectsPass())
         register!(pb, RemoveAlwaysInlineRootsPass())

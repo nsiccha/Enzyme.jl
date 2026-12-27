@@ -15,13 +15,14 @@ import LLVM
 # the strip itself, not the crash.
 #
 # Before each GVN, Enzyme removes the tag from the loads of non-pointer types
-# (`strip_nonpointer_load_invariant_groups!`). Loads of pointers and stores keep it.
+# (`strip_unsafe_load_invariant_groups!`). It also removes the tag from loads through
+# Julia object fields, where GVN can transfer it across a write.
 
 const STRIPS = Enzyme.Compiler.MEMDEP_KEEPS_ERASED_INVARIANT_GROUP_DEFS
 
 has_group(inst) = haskey(inst.metadata, LLVM.MD_invariant_group)
 
-@testset "Only loads of non-pointer types lose their invariant group" begin
+@testset "Pointer loads from tape slots keep their invariant group" begin
     # Typed-pointer syntax: LLVM 15 reads it as typed pointers, later LLVMs as `ptr`.
     ir = """
     define i64 @f(i64* %p, i8** %q, double* %d, <2 x i8*>* %v) {
@@ -42,7 +43,7 @@ has_group(inst) = haskey(inst.metadata, LLVM.MD_invariant_group)
         f = mod.functions["f"]
         insts = Dict(LLVM.name(i) => i for i in LLVM.instructions(first(LLVM.blocks(f))))
         store = only(i for i in LLVM.instructions(first(LLVM.blocks(f))) if i isa LLVM.StoreInst)
-        @test Enzyme.Compiler.strip_nonpointer_load_invariant_groups!(f) == STRIPS
+        @test Enzyme.Compiler.strip_unsafe_load_invariant_groups!(f) == STRIPS
         # A vector of pointers is not a pointer to LLVM's `removeInstruction` either.
         for nm in ("int", "float", "pointers")
             @test has_group(insts[nm]) == !STRIPS
@@ -50,7 +51,31 @@ has_group(inst) = haskey(inst.metadata, LLVM.MD_invariant_group)
         @test has_group(insts["pointer"])
         @test !has_group(insts["untagged"])
         @test has_group(store)
-        @test !Enzyme.Compiler.strip_nonpointer_load_invariant_groups!(f)
+        @test !Enzyme.Compiler.strip_unsafe_load_invariant_groups!(f)
+        LLVM.verify(mod)
+    end
+end
+
+@testset "Pointers read through Julia object fields can change on resize" begin
+    ir = """
+    define void @read_ref(i8* addrspace(11)* %data, i8 addrspace(10)* addrspace(11)* %mem) {
+    entry:
+      %d = load i8*, i8* addrspace(11)* %data, align 8, !invariant.group !0
+      %m = load i8 addrspace(10)*, i8 addrspace(10)* addrspace(11)* %mem, align 8, !invariant.group !1
+      ret void
+    }
+
+    !0 = distinct !{}
+    !1 = distinct !{}
+    """
+    LLVM.Context() do ctx
+        mod = parse(LLVM.Module, ir)
+        f = mod.functions["read_ref"]
+        loads = [i for i in LLVM.instructions(first(LLVM.blocks(f))) if i isa LLVM.LoadInst]
+        @test length(loads) == 2 && all(has_group, loads)
+        @test Enzyme.Compiler.strip_unsafe_load_invariant_groups!(f)
+        @test !any(has_group, loads)
+        @test !Enzyme.Compiler.strip_unsafe_load_invariant_groups!(f)
         LLVM.verify(mod)
     end
 end
@@ -122,7 +147,7 @@ end
         mod = parse(LLVM.Module, read(joinpath(@__DIR__, "gvn_erased_invariant_group_load.ll"), String))
         @test tagged_nonpointer_loads(mod) > 0
         LLVM.@dispose pb = LLVM.PassBuilder(; verify_each = true) begin
-            LLVM.register!(pb, Enzyme.Compiler.StripNonPointerLoadInvariantGroups())
+            LLVM.register!(pb, Enzyme.Compiler.StripUnsafeLoadInvariantGroups())
             LLVM.add!(pb, LLVM.AAManager()) do aam
                 LLVM.add!(aam, LLVM.ScopedNoAliasAA())
                 LLVM.add!(aam, LLVM.TypeBasedAA())
@@ -155,5 +180,5 @@ end
     src = read(joinpath(pkgdir(Enzyme), "src", "compiler", "optimize.jl"), String)
     helper = match(r"function add_gvn!\(fpm\)\n(.*?)\nend"s, src)
     @test helper !== nothing
-    @test occursin(r"StripNonPointerLoadInvariantGroups\(\)\)\n\s*add!\(fpm, GVNPass\(\)\)", helper.captures[1])
+    @test occursin(r"StripUnsafeLoadInvariantGroups\(\)\)\n\s*add!\(fpm, GVNPass\(\)\)", helper.captures[1])
 end

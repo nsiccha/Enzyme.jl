@@ -107,7 +107,7 @@ function array_shadow_handler(
     nbytes = if memory
         get_memory_nbytes(b, anti, enzyme_ctx)
     else
-        arlen = get_array_len(b, anti)
+        arlen = get_array_len(b, anti; just_allocated = true)
         tot = LLVM.mul!(b, arlen, LLVM.ConstantInt(arlen.value_type, elsz, false))
 
         if elsz == 1 && !isunion

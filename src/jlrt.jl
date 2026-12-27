@@ -1329,7 +1329,14 @@ function get_memory_elsz(B::LLVM.IRBuilder, @nospecialize(array::LLVM.Value), en
     return emit_type_layout_elsz!(B, ty, enzyme_ctx)
 end
 
-function get_array_len(B::LLVM.IRBuilder, @nospecialize(array::LLVM.Value))
+"""
+    get_array_len(B, array; just_allocated = false)
+
+The number of elements of `array`. `just_allocated` says that `B` comes right after the call that
+made it. A vector has the length it was made with only then: `pop!`, `push!` and `resize!` change
+it, so elsewhere the length has to be read from the array.
+"""
+function get_array_len(B::LLVM.IRBuilder, @nospecialize(array::LLVM.Value); just_allocated::Bool = false)
     if isa(array, LLVM.CallInst)
         fn = array.called_operand
         nm = ""
@@ -1345,7 +1352,7 @@ function get_array_len(B::LLVM.IRBuilder, @nospecialize(array::LLVM.Value))
                 ("jl_alloc_array_2d", 3),
                 ("jl_alloc_array_2d", 3),
             )
-            if nm == fname
+            if nm == fname && (num > 1 || just_allocated)
                 res = array.operands[2]
                 for i in 2:num
                     res = mul!(B, res, array.operands[1 + i])
