@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, the first derivative of a session now uses the native code that a package loaded
+  after Enzyme holds for Enzyme's compiler, because it takes derivatives while it precompiles.
+  Enzyme compiled those functions again in every session: in split mode always, and in the other
+  modes since 0.13.234, which runs the compiler in the world in which Enzyme was loaded. The
+  compiler now moves to the world of such a package as that package is loaded. Other packages
+  still cannot discard its native code. Check for `later_image_compiler_code` with
+  `Enzyme.has_dogfood_repair`.
 - `make_zero` now preserves named tuple fields declared as `Type{T}`, such as
   `Type{Int}` or `Type{Vector}`, while zeroing differentiable fields alongside them.
   Check for `make_zero_namedtuple_types` with `Enzyme.has_dogfood_repair`.

@@ -309,11 +309,21 @@ end
         GPUCompiler.invoke_compiler(f, job, args...)
     @inline invoke_frozen_world(f, args...) =
         GPUCompiler.invoke_frozen(f, initialization_world, args...)
+
+    # The world a generator runs the compiler in, for a caller in `world`: that of every other
+    # compile, or the caller's where the compiler is not frozen.
+    function generator_compiler_world(world::UInt)
+        frozen = @atomic :acquire initialization_world.world
+        return frozen == 0 || !GPUCompiler.compiler_frozen[] ? world : frozen
+    end
 else
     freeze_compiler!() = nothing
+    generator_compiler_world(world::UInt) = world
     @inline invoke_compiler_world(f, @nospecialize(job::CompilerJob), args...) = f(job, args...)
     @inline invoke_frozen_world(f, args...) = f(args...)
 end
+
+include("compiler/image_worlds.jl")
 
 # TODO: We shouldn't blanket opt-out
 GPUCompiler.check_invocation(job::CompilerJob{EnzymeTarget}, entry::LLVM.Function) = nothing
@@ -7273,6 +7283,9 @@ function safe_logstate()
 end
 
 function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeTarget})
+    # Every derivative is compiled through here, also one that an image keeps
+    # (`compile_retained`) and one that is only printed.
+    generating_output() && mark_image_with_compiler_code()
     # A derivative compiled on behalf of the compilation in progress, for `autodiff_deferred`
     # in the function that one differentiates, is linked into its module. It is compiled for
     # the number of threads the module is compiled for, and what the number of threads decides
@@ -10962,12 +10975,12 @@ end
 
 function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting, ConstArgsDisjoint::Bool, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(atomicadd::Type), @nospecialize(constargsdisjoint::Type))
     @nospecialize
-    return thunk_codeinfo(thunk, false, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, ConstArgsDisjoint)
+    return call_in_compiler_world(world, thunk_codeinfo, thunk, false, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, ConstArgsDisjoint)
 end
 
 function runtime_thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting, ConstArgsDisjoint::Bool, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(atomicadd::Type), @nospecialize(constargsdisjoint::Type))
     @nospecialize
-    return thunk_codeinfo(runtime_thunk, true, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, ConstArgsDisjoint)
+    return call_in_compiler_world(world, thunk_codeinfo, runtime_thunk, true, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, ConstArgsDisjoint)
 end
 
 """
