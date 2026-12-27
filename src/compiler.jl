@@ -2699,6 +2699,7 @@ function nested_codegen!(
     set_module_types!(interp, otherMod, nothing, job, edges, run_enzyme, mode, enzyme_ctx)
 
     # Apply first stage of optimization's so that this module is at the same stage as `mod`
+    record_literal_objects!(enzyme_ctx, otherMod)
     optimize!(otherMod, JIT.get_tm(), enzyme_ctx)
 
     if DumpPostNestedOpt[]
@@ -8065,6 +8066,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     for f in mod.functions
         permit_inlining!(f)
     end
+    params.run_enzyme && record_literal_objects!(enzyme_ctx, mod)
 
     # A derivative linked into this module as a deferred job calls its rules
     # natively. Differentiating it again needs their bodies.
@@ -8356,7 +8358,6 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if params.run_enzyme && primal_target isa GPUCompiler.NativeCompilerTarget
         fold_expnegexp!(mod, mode, custom)
     end
-    params.run_enzyme && record_literal_objects!(enzyme_ctx, mod)
     optimize!(mod, target_machine, enzyme_ctx, target_info)
 
     if process_module
