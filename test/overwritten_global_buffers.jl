@@ -677,13 +677,23 @@ end
     @test_throws OGBError ogb_log_derivative(mode, ogb_read_both, Const(1))
 end
 
-# One vector in both lists. Where a closure of `_growend!` moves the elements, a gradient is refused once both
-# lists hold the same vector, although the function reads neither.
+# One vector in both lists, neither of which the function reads.
 @testset "Append one vector to two global lists ($mode)" for mode in (:reverse, :forward)
     foreach(empty!, (OGB_ANY_LOG, OGB_TYPED_LOG))
-    for round in 1:2
-        # Forward takes one derivative for each element of `x`.
-        held = round == 2 || mode == :forward
-        @test ogb_gradient(Val(mode), ogb_append_shared, ogb_x()) ≈ fill(2.0, 3) broken = held && v"1.11-" <= VERSION < v"1.13-"
+    for _ in 1:2
+        @test ogb_gradient(Val(mode), ogb_append_shared, ogb_x()) ≈ fill(2.0, 3)
     end
+end
+
+# Here the derivative is lost: the function writes through one list into the vector that it reads through the other.
+ogb_write_grow_read(x) = (OGB_TYPED_LOG[1] .= 2 .* x; push!(OGB_ANY_LOG, copy(x)); sum(OGB_ANY_LOG[1]::Vector{Float64}))
+ogb_grow_write_read(x) = (push!(OGB_ANY_LOG, copy(x)); OGB_TYPED_LOG[1] .= 2 .* x; sum(OGB_ANY_LOG[1]::Vector{Float64}))
+@testset "Read one vector through the other of two global lists ($mode, $f)" for mode in (:reverse, :forward),
+        f in (ogb_write_grow_read, ogb_grow_write_read)
+
+    shared = ones(3)
+    for history in (OGB_ANY_LOG, OGB_TYPED_LOG)
+        push!(empty!(history), shared)
+    end
+    @test_throws OGBError ogb_log_derivative(mode, f)
 end

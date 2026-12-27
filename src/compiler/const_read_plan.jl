@@ -576,6 +576,8 @@ function slot_call_loads!(
         return args[1] == ptr && args[2] != ptr && args[3] != ptr
     end
     ends_primal(call, walk) && return true
+    # For a plan, what such a call moves counts where the function stores or reads it.
+    stop_on_custom && only_moves(callee) && return true
     stop_on_custom && custom_rule_callee(callee) && return false
     (isempty(callee.blocks) || LLVM.isvararg(LLVM.function_type(callee))) && return false
     # The callee reads the slot through the parameter that receives it, `offset` bytes in.
@@ -1055,6 +1057,10 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
         return nothing
     end
     ends_primal(call, p.walk) && return nothing
+    if only_moves(callee)
+        n.used = true
+        return nothing
+    end
     if p.walk.enzyme_ctx !== nothing && is_pointerfree_runtime_copy(call, v, p.walk.enzyme_ctx)
         n.used = true
         return nothing
