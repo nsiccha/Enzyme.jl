@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse now differentiate through a caught error whose message prints both
+  a number and a type, such as `string(x[1], typeof(x))` for a `Vector{Float64}`. This
+  could raise an assertion about `Core.TypeName` while compiling the derivative.
+  Check with `Enzyme.has_dogfood_repair(:caught_message_types)`.
 - Reverse and Forward can again differentiate host code that copies arrays to and from
   the GPU, such as `sum(abs2, Array(cu(x)))`. Sharing bookkeeping such as a CUDA stream
   could raise `EnzymeRuntimeActivityError` even when the arrays held separate data.

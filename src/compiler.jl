@@ -4109,7 +4109,6 @@ function enzyme!(
     if tracked_tape_pool_allowed(job, mode, mod)
         mark_tracked_tape_pool!(mod, "enzyme_tracked_tape_pool")
     end
-    fold_type_tests!(mod, enzyme_ctx)
     # A variable that holds an array or a number has the layout of both (repair `shared_union_boxes`).
     separate_union_boxes!(mod)
     simplify_conditioned_selects!(mod)
@@ -8372,6 +8371,12 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         end
     end
     replace_nothing_loads!(mod)
+
+    # Unrolling a loop over a heterogeneous tuple can make the field index
+    # constant but leave the type tests in place. Remove impossible arms
+    # before typing their loads: e.g. print_to_string can still unbox a
+    # Float64 from a field that is now known to hold a DataType.
+    params.run_enzyme && fold_type_tests!(mod, enzyme_ctx)
 
     seen = TypeTreeTable()
     T_jlvalue = LLVM.StructType(LLVMType[])
