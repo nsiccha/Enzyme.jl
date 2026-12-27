@@ -9,17 +9,23 @@
 # instead. The caller collects those entries when it regains control.
 const GROWTH_FRAME_KEY = gensym(:enzyme_growth_frame)
 const FloatWorkspaceVector = Union{Vector{Float64}, Vector{Float32}, Vector{Float16}}
+# Hold the tail of a circular list so both adding a vector and joining a
+# worker take constant time. The newest entry follows the tail.
 mutable struct PendingGrowth
     shadow::FloatWorkspaceVector
     n::Int
-    next::Union{PendingGrowth, Nothing}
+    next::PendingGrowth
+    function PendingGrowth(shadow, n)
+        entry = new(shadow, n)
+        entry.next = entry
+        return entry
+    end
 end
 
-# Mark just the next adjoint as a callee. If it has no wrapper, the marker
-# itself comes back. No list or frame is allocated until a vector needs it.
 struct GrowthCallee end
+struct GrowthActive end
 const GrowthHead = Union{PendingGrowth, Nothing}
-const GrowthState = Union{GrowthHead, GrowthCallee}
+const GrowthState = Union{GrowthHead, GrowthCallee, GrowthActive}
 
 @inline function growth_state(task::Task = current_task())
     storage = task.storage
@@ -34,7 +40,7 @@ end
 
 function begin_growth_frame!()
     previous = growth_state()
-    previous === nothing || set_growth_state!(nothing)
+    set_growth_state!(GrowthActive())
     return previous
 end
 
@@ -44,36 +50,30 @@ function pass_growth_frame!()
     return previous
 end
 
-function contains_growth(head::GrowthHead, shadow)
-    while head !== nothing
-        head.shadow === shadow && return true
-        head = head.next
-    end
-    return false
-end
-
 @noinline function remember_grown_vector!(shadow::FloatWorkspaceVector, n::Int)
     state = growth_state()
-    head = state isa PendingGrowth ? state : nothing
-    if !contains_growth(head, shadow)
-        set_growth_state!(PendingGrowth(shadow, n, head))
+    if state isa PendingGrowth
+        # A loop usually grows one vector in one or two lanes. Older
+        # duplicates are harmless since extending to n is idempotent.
+        first = state.next
+        (first.shadow === shadow || first.next.shadow === shadow) && return nothing
+        entry = PendingGrowth(shadow, n)
+        entry.next = first
+        state.next = entry
+    elseif state isa GrowthActive
+        set_growth_state!(PendingGrowth(shadow, n))
+    else
+        error("Vector growth outside an active reverse pass")
     end
     return nothing
 end
 
-# Merge only after the callee has finished. No two tasks write to one
-# list, and a vector that grew in several tasks is still extended once.
+# The parent joins completed children. Only one task owns each list.
 function merge_growth(head::GrowthState, child::GrowthState)
     child isa PendingGrowth || return head
-    head isa PendingGrowth || return child
-    while child !== nothing
-        tail = child.next
-        if !contains_growth(head, child.shadow)
-            child.next = head
-            head = child
-        end
-        child = tail
-    end
+    head isa GrowthActive && return child
+    head isa PendingGrowth || error("Vector growth without a parent reverse pass")
+    head.next, child.next = child.next, head.next
     return head
 end
 
@@ -124,9 +124,13 @@ function finish_growth_frame!(previous)
     previous isa GrowthCallee && return nothing
     e = growth_state()
     e === previous || set_growth_state!(previous)
-    while e isa PendingGrowth
-        extend_workspace!(e.shadow, e.n)
-        e = e.next
+    if e isa PendingGrowth
+        tail = e
+        while true
+            e = e.next
+            extend_workspace!(e.shadow, e.n)
+            e === tail && break
+        end
     end
     return nothing
 end
@@ -163,13 +167,53 @@ end
     return nothing
 end
 
+# Dynamic calls and workers enter through a split adjoint. Even if that
+# adjoint cannot grow a vector, consume its marker before running user code.
+# Otherwise an independent autodiff inside a custom rule could inherit it.
+@noinline function consume_growth_callee!()
+    growth_state() isa GrowthCallee && set_growth_state!(nothing)
+    return nothing
+end
+
+@noinline function unguarded_growth!()
+    consume_growth_callee!()
+    growth_body!(current_task())
+    return nothing
+end
+
+# A split adjoint that cannot call out never passes its marker to user
+# code. Leave such derivatives alone, including small arithmetic kernels.
+function can_call_out(adjointf)
+    work = LLVM.Function[adjointf]
+    seen = Set{LLVM.Function}()
+    while !isempty(work)
+        f = pop!(work)
+        f in seen && continue
+        push!(seen, f)
+        for bb in f.blocks, inst in bb.instructions
+            inst isa Union{LLVM.InvokeInst, LLVM.CallBrInst} && return true
+            inst isa LLVM.CallInst || continue
+            callee = inst.called_operand
+            callee isa LLVM.Function || return true
+            LLVM.isintrinsic(callee) && continue
+            callee.name in ("julia.get_pgcstack", "julia.gc_loaded", "julia.pointer_from_objref") && continue
+            LLVM.isdeclaration(callee) && return true
+            push!(work, callee)
+        end
+    end
+    return false
+end
+
 # Use Julia's own exception handling for the target version. Give the
 # compiled try/catch the adjoint's signature and replace its one placeholder
 # call with the adjoint. This keeps the exception path out of every gradient
 # that cannot resize a shadow.
 function protect_growth_frame!(mod, adjointf, mode, needed)
-    needed || haskey(LLVM.flags(mod), "enzyme_growth_frame") || return adjointf
-    template_name = nested_codegen!(mode, mod, guarded_growth!, Tuple{}).name
+    guarded = needed || haskey(LLVM.flags(mod), "enzyme_growth_frame")
+    split = mode == API.DEM_ReverseModePrimal || mode == API.DEM_ReverseModeGradient
+    guarded || (split && can_call_out(adjointf)) || return adjointf
+    template_fn = guarded ? guarded_growth! : unguarded_growth!
+    template_name = nested_codegen!(mode, mod, template_fn, Tuple{}).name
     ctx = enzyme_context()
     for other in ctx.modules_to_link
         link_split_existing!(mod, other)

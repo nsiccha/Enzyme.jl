@@ -285,16 +285,20 @@ end
 
 @testset "A nested call restores the outer list, including on an exception" begin
     C = Enzyme.Compiler
+    @test_throws ErrorException C.remember_grown_vector!(Float64[], 1)
     previous = C.begin_growth_frame!()
     a, b = [3.0], [3.0]
     try
-        @test current_frame() === nothing
+        @test current_frame() isa C.GrowthActive
+        C.remember_grown_vector!(a, 9)
+        @test current_frame().next === current_frame()
         for _ in 1:128
             C.remember_grown_vector!(a, 9)
             C.remember_grown_vector!(b, 2)
         end
         original = current_frame()
-        @test original.next.next === nothing
+        @test original.next !== original
+        @test original.next.next === original
         @test_throws ArgumentError autodiff(Reverse, maybe_throw!, Active, Duplicated([0.0], [0.0]), Active(2.0), Const(true))
         @test current_frame() === original
         dw = [0.0]
@@ -309,4 +313,79 @@ end
     @test a == [3.0; zeros(8)]
     @test b == [3.0, 0.0]
     @test current_frame() === nothing
+end
+
+# The dynamic call and the task both run an adjoint with no growth of its
+# own. A derivative started inside its rule must finish before the rule
+# reuses its buffer, even while the parent is still running.
+using Enzyme: EnzymeRules
+workspace_loss(x) = sum(abs2, x)
+function EnzymeRules.augmented_primal(config, ::Const{typeof(workspace_loss)}, ::Type{<:Active}, x::Duplicated)
+    primal = EnzymeRules.needs_primal(config) ? workspace_loss(x.val) : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, copy(x.val))
+end
+function EnzymeRules.reverse(config, ::Const{typeof(workspace_loss)}, dret::Active, tape, x::Duplicated)
+    w, dw, dx = Float64[], Float64[], zero(tape)
+    for _ in 1:2
+        fill!(dx, 0.0)
+        autodiff(Reverse, Const(grow_once!), Active, Duplicated(w, dw), Duplicated(tape, dx))
+        @assert length(dw) == length(w) == length(tape)
+    end
+    x.dval .+= dret.val .* dx
+    return (nothing,)
+end
+@noinline call_loss(x) = workspace_loss(x)
+const runtime_loss = Ref{Any}(call_loss)
+dynamic_loss(x) = runtime_loss[](x)::Float64
+spawned_loss(x) = fetch(Threads.@spawn call_loss(x))::Float64
+
+@testset "Independent derivative inside a rule" for f in (call_loss, dynamic_loss, spawned_loss)
+    x = [0.5, 1.25, 2.0]
+    dx = zero(x)
+    autodiff(Reverse, Const(f), Active, Duplicated(x, dx))
+    @test dx ≈ 2 .* x
+    @test current_frame() === nothing
+end
+
+function many_small_vectors(x)
+    s = 0.0
+    for v in x
+        b = Float64[]
+        push!(b, v)
+        push!(b, 2v)
+        push!(b, b[1] * v)
+        s += b[1] * b[2] + b[3]
+    end
+    return s
+end
+
+@testset "Distinct vectors and repeated growth" begin
+    C = Enzyme.Compiler
+    a = [Float64[] for _ in 1:16000]
+    previous = C.begin_growth_frame!()
+    try
+        for v in a
+            C.remember_grown_vector!(v, 3)
+            C.remember_grown_vector!(v, 3)
+        end
+        entry = current_frame()
+        for _ in eachindex(a)
+            entry = entry.next
+        end
+        @test entry === current_frame()
+        # A child can contribute the same vector again. Its parent still
+        # needs the original storage until it finishes its own adjoint.
+        C.collect_task_growth!(C.PendingGrowth(first(a), 3))
+        @test all(isempty, a)
+    finally
+        C.finish_growth_frame!(previous)
+    end
+    @test all(==(zeros(3)), a)
+    for n in (100, length(a))
+        x = collect(1.0:n)
+        dx = zero(x)
+        autodiff(Reverse, Const(many_small_vectors), Active, Duplicated(x, dx))
+        @test dx == 6 .* x
+        @test current_frame() === nothing
+    end
 end
