@@ -1,2 +1,2 @@
 summary = "In C and C++, a function that takes or returns a char or bool and is called through a pointer or as a virtual method no longer crashes the program in Forward and Reverse"
-libenzyme_build = "d87a6915e92eb9d344eb6dbebc0388e328abc6e0"
+libenzyme_build = "1db67a445ed4abe8c18bb54c697a6dbcebd0d4b2"

@@ -1,3 +1,3 @@
 summary = "On Julia 1.13, Reverse gives the right gradient, and stays inside the array's storage, when a function hands an array it makes to one function that is not inlined and both appends to it and reads it, and the result is used again"
-libenzyme_build = "d87a6915e92eb9d344eb6dbebc0388e328abc6e0"
+libenzyme_build = "1db67a445ed4abe8c18bb54c697a6dbcebd0d4b2"
 tests = ["test/callee_appends_and_reads.jl"]
