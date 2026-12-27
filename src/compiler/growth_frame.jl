@@ -3,9 +3,10 @@
 # earlier reverse code has used it. At the end, keep the input gradients
 # and make room for the primal's final length, with zero adjoints in the tail.
 #
-# The list starts only in the adjoint, never in the split forward pass.
-# Nested derivatives on a task get a stack of lists. Each child task runs
-# its own adjoint and finishes its buffers before returning to its parent.
+# A reverse pass starts with an empty list. Its wrapper holds the previous
+# head on the call stack, so a nested derivative has an independent list.
+# A dynamic call or a child task contributes to its caller's derivative
+# instead. The caller collects those entries when it regains control.
 const GROWTH_FRAME_KEY = gensym(:enzyme_growth_frame)
 const FloatWorkspaceVector = Union{Vector{Float64}, Vector{Float32}, Vector{Float16}}
 mutable struct PendingGrowth
@@ -13,48 +14,85 @@ mutable struct PendingGrowth
     n::Int
     next::Union{PendingGrowth, Nothing}
 end
-mutable struct GrowthFrame
-    previous::Union{GrowthFrame, Nothing}
-    first::Union{PendingGrowth, Nothing}
-    callee::Bool
-    calling::Bool
+
+# Mark just the next adjoint as a callee. If it has no wrapper, the marker
+# itself comes back. No list or frame is allocated until a vector needs it.
+struct GrowthCallee end
+const GrowthHead = Union{PendingGrowth, Nothing}
+const GrowthState = Union{GrowthHead, GrowthCallee}
+
+@inline function growth_state(task::Task = current_task())
+    storage = task.storage
+    storage === nothing && return nothing
+    return get(storage::IdDict{Any, Any}, GROWTH_FRAME_KEY, nothing)::GrowthState
+end
+
+@inline function set_growth_state!(state::GrowthState)
+    @inline setindex!(task_local_storage(), state, GROWTH_FRAME_KEY)
+    return nothing
 end
 
 function begin_growth_frame!()
-    tls = task_local_storage()
-    outer = get(tls, GROWTH_FRAME_KEY, nothing)::Union{Nothing, GrowthFrame}
-    callee = outer !== nothing && outer.calling
-    callee && (outer.calling = false)
-    frame = GrowthFrame(outer, callee ? outer.first : nothing, callee, false)
-    @inline setindex!(tls, frame, GROWTH_FRAME_KEY)
-    return nothing
+    previous = growth_state()
+    previous === nothing || set_growth_state!(nothing)
+    return previous
 end
 
-# The reverse of a call through dynamic dispatch (including a splat) is
-# compiled separately. Its caller can still need the old storage after it
-# returns. Pass the caller's list to that one adjoint. A nested autodiff
-# inside the callee gets a list of its own.
 function pass_growth_frame!()
-    frame = get(task_local_storage(), GROWTH_FRAME_KEY, nothing)::Union{Nothing, GrowthFrame}
-    frame === nothing || (frame.calling = true)
-    return frame
+    previous = growth_state()
+    set_growth_state!(GrowthCallee())
+    return previous
 end
 
-function reclaim_growth_frame!(frame)
-    # A callee without any storage changes has no wrapper to take the list.
-    frame === nothing || (frame.calling = false)
-    return nothing
+function contains_growth(head::GrowthHead, shadow)
+    while head !== nothing
+        head.shadow === shadow && return true
+        head = head.next
+    end
+    return false
 end
 
 @noinline function remember_grown_vector!(shadow::FloatWorkspaceVector, n::Int)
-    frame = get(task_local_storage(), GROWTH_FRAME_KEY, nothing)::Union{Nothing, GrowthFrame}
-    frame === nothing && error("Missing outer reverse frame for vector growth")
-    e = frame.first
-    while e !== nothing
-        e.shadow === shadow && return nothing
-        e = e.next
+    state = growth_state()
+    head = state isa PendingGrowth ? state : nothing
+    if !contains_growth(head, shadow)
+        set_growth_state!(PendingGrowth(shadow, n, head))
     end
-    frame.first = PendingGrowth(shadow, n, frame.first)
+    return nothing
+end
+
+# Merge only after the callee has finished. No two tasks write to one
+# list, and a vector that grew in several tasks is still extended once.
+function merge_growth(head::GrowthState, child::GrowthState)
+    child isa PendingGrowth || return head
+    head isa PendingGrowth || return child
+    while child !== nothing
+        tail = child.next
+        if !contains_growth(head, child.shadow)
+            child.next = head
+            head = child
+        end
+        child = tail
+    end
+    return head
+end
+
+function reclaim_growth_frame!(previous)
+    set_growth_state!(merge_growth(previous, growth_state()))
+    return nothing
+end
+
+# The only reader is the worker itself or its creator after wait(task).
+function take_task_growth!(task::Task)
+    head = growth_state(task)
+    if head !== nothing
+        @inline setindex!(task.storage::IdDict{Any, Any}, nothing, GROWTH_FRAME_KEY)
+    end
+    return head isa PendingGrowth ? head : nothing
+end
+
+function collect_task_growth!(head::GrowthHead)
+    head === nothing || set_growth_state!(merge_growth(growth_state(), head))
     return nothing
 end
 
@@ -82,21 +120,11 @@ function extend_workspace!(shadow, n)
     return nothing
 end
 
-function pop_growth_frame!()
-    tls = task_local_storage()
-    frame = tls[GROWTH_FRAME_KEY]::GrowthFrame
-    @inline setindex!(tls, frame.previous, GROWTH_FRAME_KEY)
-    return frame
-end
-
-function finish_growth_frame!()
-    frame = pop_growth_frame!()
-    if frame.callee
-        frame.previous.first = frame.first
-        return nothing
-    end
-    e = frame.first
-    while e !== nothing
+function finish_growth_frame!(previous)
+    previous isa GrowthCallee && return nothing
+    e = growth_state()
+    e === previous || set_growth_state!(previous)
+    while e isa PendingGrowth
         extend_workspace!(e.shadow, e.n)
         e = e.next
     end
@@ -124,14 +152,14 @@ end
 end
 
 @noinline function guarded_growth!()
-    begin_growth_frame!()
+    previous = begin_growth_frame!()
     try
         growth_body!(current_task())
     catch
-        pop_growth_frame!()
+        set_growth_state!(previous)
         rethrow()
     end
-    finish_growth_frame!()
+    finish_growth_frame!(previous)
     return nothing
 end
 

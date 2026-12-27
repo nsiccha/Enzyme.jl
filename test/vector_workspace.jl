@@ -146,6 +146,112 @@ end
     end
 end
 
+# The parent still has writes to undo on the old storage after the
+# child's adjoint has finished. Growing the shadow in the child can
+# discard those writes or make the parent use a stale pointer.
+function add_entries!(b, x)
+    for j in eachindex(x)
+        push!(b, b[1] * x[j] + b[end])
+    end
+    return nothing
+end
+function nested_entries!(b, x)
+    wait(Threads.@spawn add_entries!(b, x))
+    return nothing
+end
+function grow_in_rounds(x, ::Val{nested}) where {nested}
+    b = Float64[]
+    push!(b, 2x[1])
+    for r in eachindex(x)
+        push!(b, x[r] * b[end])
+        if nested
+            wait(Threads.@spawn nested_entries!(b, x))
+        else
+            wait(Threads.@spawn add_entries!(b, x))
+        end
+        b[1] += x[r] * b[2]
+    end
+    return sum(abs2, b)
+end
+
+function finish_buffer!(b, x)
+    for j in eachindex(x)
+        push!(b, b[1] * x[j] + b[2])
+    end
+    return nothing
+end
+function grow_in_parallel!(buffers, x, ::Val{threaded}) where {threaded}
+    for i in eachindex(buffers)
+        b = buffers[i]
+        empty!(b)
+        push!(b, i * x[1])
+        push!(b, x[2] * b[1])
+    end
+    if threaded
+        Threads.@threads for i in eachindex(buffers)
+            finish_buffer!(buffers[i], x)
+        end
+    else
+        first, second = buffers
+        a = Threads.@spawn finish_buffer!(first, x)
+        btask = Threads.@spawn finish_buffer!(second, x)
+        wait(a)
+        wait(btask)
+    end
+    s = 0.0
+    for b in buffers, v in b
+        s += v * v
+    end
+    return s
+end
+
+function workspace_fd(f, x)
+    h = 1.0e-6
+    g = similar(x)
+    for i in eachindex(x)
+        a, b = copy(x), copy(x)
+        a[i] += h
+        b[i] -= h
+        g[i] = (f(a) - f(b)) / (2h)
+    end
+    return g
+end
+
+@testset "The parent and its tasks grow the same vectors" begin
+    x = [0.5, 1.25, 0.8]
+    for nested in (false, true)
+        want = workspace_fd(v -> grow_in_rounds(v, Val(nested)), x)
+        for batched in (false, true)
+            grads = batched ? (zero(x), zero(x)) : (zero(x),)
+            ax = batched ? BatchDuplicated(x, grads) : Duplicated(x, only(grads))
+            autodiff(Reverse, grow_in_rounds, Active, ax, Const(Val(nested)))
+            for dx in grads
+                @test dx ≈ want rtol = 1.0e-6
+            end
+        end
+    end
+    for threaded in (false, true)
+        want = workspace_fd(v -> grow_in_parallel!([Float64[], Float64[]], v, Val(threaded)), x)
+        for batched in (false, true)
+            buffers = [Float64[], Float64[]]
+            shadows = batched ? (zero.(buffers), zero.(buffers)) : (zero.(buffers),)
+            ab = batched ? BatchDuplicated(buffers, shadows) : Duplicated(buffers, only(shadows))
+            for _ in 1:5
+                @assert all(length.(lane) == length.(buffers) for lane in shadows)
+                grads = batched ? (zero(x), zero(x)) : (zero(x),)
+                ax = batched ? BatchDuplicated(x, grads) : Duplicated(x, only(grads))
+                autodiff(Reverse, grow_in_parallel!, Active, ab, ax, Const(Val(threaded)))
+                @test length.(buffers) == [5, 5]
+                for (dx, lane) in zip(grads, shadows)
+                    @test dx ≈ want rtol = 1.0e-6
+                    @test length.(lane) == [5, 5]
+                    @test all(iszero, lane)
+                end
+            end
+        end
+    end
+end
+
 grow_once!(w, x) = use_buffer!(w, x, Val(:resize))
 current_frame() = get(task_local_storage(), Enzyme.Compiler.GROWTH_FRAME_KEY, nothing)
 
@@ -179,15 +285,16 @@ end
 
 @testset "A nested call restores the outer list, including on an exception" begin
     C = Enzyme.Compiler
-    C.begin_growth_frame!()
-    original = current_frame()
+    previous = C.begin_growth_frame!()
     a, b = [3.0], [3.0]
     try
+        @test current_frame() === nothing
         for _ in 1:128
             C.remember_grown_vector!(a, 9)
             C.remember_grown_vector!(b, 2)
         end
-        @test original.first.next.next === nothing
+        original = current_frame()
+        @test original.next.next === nothing
         @test_throws ArgumentError autodiff(Reverse, maybe_throw!, Active, Duplicated([0.0], [0.0]), Active(2.0), Const(true))
         @test current_frame() === original
         dw = [0.0]
@@ -197,7 +304,7 @@ end
         @test current_frame() === original
         @test a == b == [3.0]
     finally
-        C.finish_growth_frame!()
+        C.finish_growth_frame!(previous)
     end
     @test a == [3.0; zeros(8)]
     @test b == [3.0, 0.0]

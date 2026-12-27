@@ -42,6 +42,7 @@ struct ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, Rederived}
     thunk::ThunkTy
     ft::FT
     tapes::TT
+    pending::Vector{GrowthHead}
 end
 
 """
@@ -196,7 +197,9 @@ end
 
 function (st::ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, false})(tid) where {ThunkTy, FT, AnyJL, byRef, TT, S}
     enter_loop_task!(st.tapes)
+    pass_growth_frame!()
     pfor_reverse(st.thunk, st.ft, loop_tapes(st.tapes), Val(AnyJL), Val(byRef), tid)
+    st.pending[tid] = take_task_growth!(current_task())
     leave_loop_task!(st.tapes)
     return nothing
 end
@@ -205,7 +208,9 @@ function (st::ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, true})(tid) where {T
     adjoint = rederived_split(ThunkTy, Val(S))[2]
     rederived_tape_check(adjoint, loop_tapes(TT))
     enter_loop_task!(st.tapes)
+    pass_growth_frame!()
     pfor_reverse(adjoint, st.ft, loop_tapes(st.tapes), Val(AnyJL), Val(byRef), tid)
+    st.pending[tid] = take_task_growth!(current_task())
     leave_loop_task!(st.tapes)
     return nothing
 end
@@ -257,10 +262,15 @@ function runtime_pfor_rev(
         threading_args...,
     ) where {ThunkTy, FT, AnyJL, byRef, S}
     loop = is_below_plain(S) ? TeamLoop(tapes) : tapes
+    # One writer per loop slot. The parent reads these only after the join.
+    pending = Vector{GrowthHead}(nothing, Threads.threadpoolsize())
     Base.Threads.threading_run(
-        ReversePFor{ThunkTy, FT, AnyJL, byRef, typeof(loop), S, false}(thunk, ft, loop),
+        ReversePFor{ThunkTy, FT, AnyJL, byRef, typeof(loop), S, false}(thunk, ft, loop, pending),
         threading_args...,
     )
+    for head in pending
+        collect_task_growth!(head)
+    end
     if !AnyJL
         Libc.free(tapes)
     end
@@ -501,12 +511,14 @@ function (st::AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S, true})
 end
 
 function (st::ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, false})() where {ThunkTy, FT, TapeRef, AdjointRef, S}
+    pass_growth_frame!()
     return task_reverse(st.thunk, st.ft, st.tape, st.adjoint)
 end
 
 function (st::ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, true})() where {ThunkTy, FT, TapeRef, AdjointRef, S}
     adjoint = task_split(ThunkTy, Val(S))[2]
     rederived_tape_check(adjoint, TapeRef)
+    pass_growth_frame!()
     return task_reverse(adjoint, st.ft, st.tape, st.adjoint)
 end
 
@@ -843,6 +855,9 @@ function runtime_enq_work_rev(task::Task)
     end
     await_reverse!(task)
     wait(task)
+    # This is the reverse of task creation. The reverse of a wait can
+    # run on a different task, which need not be the creator.
+    collect_task_growth!(take_task_growth!(task))
     return nothing
 end
 
@@ -1393,21 +1408,16 @@ end
         if pdupClosure
 
             if !isghostty(ppfuncT)
-                dv = invert_pointer(gutils, orig.operands[1], B)
-
-                fwdbuilder = if mode == API.DEM_ReverseModeGradient
-                    B2 = LLVM.IRBuilder()
-                    position!(B2, LLVM.before(new_from_original(gutils, orig)))
-                    B2
-                else
-                    B
-                end
+                # Inverting an inactive pointer can emit the tuple of
+                # lane pointers. Build it where we unpack the closure,
+                # before its forward uses, even for the reverse rule.
+                dv = invert_pointer(gutils, orig.operands[1], fwdbuilder)
 
                 spllty = LLVM.LLVMType(API.EnzymeGetShadowType(width, pllty))
                 pv = nothing
 
                 dv2 = if !boxed && inline_roots_type(ppfuncT) != 0
-                    invert_pointer(gutils, orig.operands[2], B)
+                    invert_pointer(gutils, orig.operands[2], fwdbuilder)
                 end
 
                 # The closure's tracked pointers live in the roots array, so its bits
@@ -1699,6 +1709,7 @@ end
         return
     end
 
+    require_growth_frame!(mod)
     common = threadsfor_common(orig, gutils, B, API.DEM_ReverseModeGradient, enzyme_ctx, tape)
     if common === nothing
         threadsfor_dynamic(orig, runtime_generic_rev, Nothing, gutils, B, true, enzyme_ctx; tape)
@@ -1986,6 +1997,7 @@ end
 
 @register_rev function enq_work_rev(B, orig, gutils, tape)
     is_constant_task(gutils, orig) && return nothing
+    require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
     emit_task_rule!(B, orig, gutils, runtime_enq_work_rev, lookup_reverse_task(B, gutils, orig))
     return nothing
 end
