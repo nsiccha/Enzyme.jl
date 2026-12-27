@@ -1183,7 +1183,7 @@ end
 # branch is in a function of its own, as the reverse pass goes on in the block of `B`.
 function call_lost_update_check!(B::LLVM.IRBuilder, @nospecialize(raise), shadow::LLVM.Value, skipped::LLVM.Value)::Nothing
     mod = B.insert_block.parent.parent
-    name = "enzymejl_" * string(nameof(raise)) * (isa(shadow.value_type, LLVM.PointerType) ? "_object" : "")
+    name = "enzymejl_" * string(invoke(nameof, Tuple{Function}, raise)) * (isa(shadow.value_type, LLVM.PointerType) ? "_object" : "")
     T = shadow.value_type
     if isa(T, LLVM.PointerType)
         # Julia 1.10 has a pointer type for each kind of object, and one function takes them all.
