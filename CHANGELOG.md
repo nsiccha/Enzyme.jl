@@ -2855,7 +2855,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   in C and C++ differentiated through the clang or `opt` plugin, for example a column
   update that passes a block of pointer and length to a helper that only reads it, in
   split mode. With the libEnzyme builds Julia 1.10 and 1.13 load, a reduced program of
-  that shape aborted with the default options; no Julia source is known to produce it.
+  that shape aborted with the default options. Julia code reaches it too: on Julia 1.12,
+  registered Enzyme.jl 0.13.233 gives a wrong gradient without an error, or crashes, for a
+  loop over the columns `c` of a matrix that adds `dot(c, a) + maximum(c)`.
   libEnzyme build `2433105d` is `58f5a678`, the native dogfood tip, plus the fix.
   `Enzyme.has_dogfood_repair(:rematerialized_loop_limit)` reports it.
 - libEnzyme build `58f5a678` is `4671688b` plus a portable form of the allocation pool for
