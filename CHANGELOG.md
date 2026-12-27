@@ -13,7 +13,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the rule as `Const`. If only the number is constant, as in `Scaled(x, 2.0)`, the rule gets a
   shadow whose number is zero. Both raised `CallingConventionMismatchError`. When the object was
   the function itself, a `BoundsError` inside Enzyme hid that message, and any other error about
-  an argument of a rule. Check for `split_rule_argument_activity` with
+  an argument of a rule. If the rule of such a function has no method for the annotation it gets,
+  the `MethodError` now says so, where an `AssertionError` named the type of a tape. Check for `split_rule_argument_activity` with
   `Enzyme.has_dogfood_repair`.
 - Reverse now gives the augmented primal of a custom rule the shadow of an object or array that
   the calling function makes for itself, such as `s = Slot(x)` before `rule!(out, s)` in a function

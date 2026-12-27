@@ -3156,7 +3156,8 @@ function enzyme_custom_common_rev(
     end
 
     if !forward
-        funcTy = rev_TT.parameters[isKWCall ? 4 : 2]
+        # Without a method, the world and the rule's function come first (`custom_rule_method_error`).
+        funcTy = rev_TT.parameters[(isKWCall ? 4 : 2) + (applicablefn ? 0 : 2)]
         if needsTape
             @assert tape isa LLVM.Value
             tape_idx = 1

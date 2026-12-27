@@ -543,6 +543,16 @@ scaled_call(s, x, v) = Scaled(v, s)(x)
         end
     end
     @test v == [3.0]
+
+    # With runtime activity the callable has a shadow, and its rule takes only a `Const`. The error
+    # names the missing method. Where the callable was not counted among the arguments, it was an
+    # `AssertionError` about the type of the tape.
+    x = [0.0, 1.0, 2.0]
+    for r in (NUMBERED, NumberedRule([1.0], nothing))
+        @test_throws MethodError autodiff(
+            set_runtime_activity(Reverse), numbered_call, Active, Duplicated(x, zero(x)), Const(x), Const(r),
+        )
+    end
 end
 
 # A rule's `Const` argument and a `Const` record share the stack slot of a vararg
