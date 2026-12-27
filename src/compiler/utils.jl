@@ -252,7 +252,7 @@ function readonly_checked_params(primalf::LLVM.Function, @nospecialize(TT::Type)
     parms = collect(primalf.parameters)
     # Lowered parameters: `swiftself`, then one per argument that is not a ghost.
     idx = Int(has_swiftself(primalf))
-    for (i, T) in enumerate(TT.parameters)
+    for (i, T) in enumerate(TT.parameters::Core.SimpleVector)
         source_typ = eltype(T)
         if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
             continue

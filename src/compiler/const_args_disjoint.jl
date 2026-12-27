@@ -1003,7 +1003,7 @@ end
 # decide. They depend on the types alone, so the code generated for a call and the mask computed
 # for a plan agree on which bit selects which `Const` range. Under a plan the `Const` ranges
 # past the limit are cut off, in field order, and `spans` may reach past those that are left.
-function inline_read_layout(@nospecialize(types), all_fields, records)
+function inline_read_layout(types::Core.SimpleVector, all_fields, records)
     consts = InlineReadLeaf[]
     others = InlineReadLeaf[]
     spans = UnitRange{Int}[]
@@ -1032,7 +1032,7 @@ end
 
 # Mutable objects of a `Const` argument that the plan may not read at all must not take the
 # place of its arrays: leave them out past the limit, and walk if the plan does read one.
-function inline_read_layout(@nospecialize(types), all_fields)
+function inline_read_layout(types::Core.SimpleVector, all_fields)
     layout = inline_read_layout(types, all_fields, true)
     (layout === nothing && !all_fields) || return layout
     return inline_read_layout(types, all_fields, false)
@@ -1145,7 +1145,7 @@ end
     for A in (f, args.parameters...)
         A <: Const || push!(others, A)
     end
-    inline_read_layout(others, true) === nothing || return true
+    inline_read_layout(Core.svec(others...), true) === nothing || return true
     trial = DisjointTrial(nothing)
     return quote
         $(Expr(:meta, :inline))
@@ -1178,7 +1178,7 @@ end
 # The `Const` ranges of `layout` that a plan reads, one bit each, or `nothing` if the plan reads
 # something they do not cover: through a raw pointer or an abstract field, through the fields of
 # a mutable object, or through a field past the limits above.
-function inline_read_mask(@nospecialize(types), nodes, layout)
+function inline_read_mask(types::Core.SimpleVector, nodes, layout)
     mask = UInt64(0)
     for (i, A) in enumerate(types)
         A <: Const || continue
@@ -1205,7 +1205,7 @@ end
 
 @generated function inline_planned_disjoint(f::Annotation, args::Tuple, mask::Union{Nothing, UInt64})
     all_fields = mask === Nothing
-    layout = inline_read_layout((f, args.parameters...), all_fields)
+    layout = inline_read_layout(Core.svec(f, args.parameters...), all_fields)
     layout === nothing && return false
     return compare_plain_ranges(
         Any[leaf.range for leaf in layout.consts],

@@ -727,6 +727,49 @@ const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
     end
 end
 
+# One method each of functions of Base for a type of the package's own, as packages have that are
+# often loaded together. Each matches a call with an argument that Enzyme's compiler, or
+# GPUCompiler's, knew too little about, and loading such a package before Enzyme then discarded
+# the native code that depended on it. In the other order the compiler keeps running in the
+# world it was loaded in, but its code should not depend on these methods either.
+const OWN_METHODS = """
+module EnzymeOwnMethods
+# As BayesianRegressionModels: a callable type that names itself.
+struct NamedLike <: Function end
+Base.nameof(::NamedLike) = :named
+# As ChunkSplitters: chunks of an array that are numbered in their own way.
+struct ChunksLike end
+Base.enumerate(::ChunksLike) = ()
+# As DataStructures: a dictionary whose keys and values are iterated from any state.
+struct TableLike{K, V} <: AbstractDict{K, V} end
+Base.iterate(::Union{Base.KeySet{<:Any, <:TableLike}, Base.ValueIterator{<:TableLike}}, ::Any) = nothing
+# As FillArrays: an array of one value, combined with the value in a reference.
+struct FillLike{T, N} <: AbstractArray{T, N} end
+Base.Broadcast.broadcasted(::Base.Broadcast.DefaultArrayStyle{N}, op, ::Ref, a::FillLike{T, N}) where {T, N} = a
+end
+"""
+
+@testset "packages with a method for a type of their own leave Enzyme's compiler precompiled" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymeOwnMethods.jl"), OWN_METHODS)
+        for packages in ("EnzymeOwnMethods, Enzyme", "Enzyme, EnzymeOwnMethods")
+            code = """
+            using $packages
+            C = Enzyme.Compiler
+            compiler = (
+                C.enzyme!, C.compile_unhooked_impl, C.create_abi_wrapper, C.lookup_accesses, C.plan_const_args,
+                C.readonly_checked_params, C.DisjointCheck.inline_read_layout, C.DisjointCheck.inline_read_mask,
+            )
+            print(join(map(precompiled_specializations, compiler), " "))
+            """
+            ok, fields = run_child(load_path, PRECOMPILED_SPECIALIZATIONS * code)
+            @test ok
+            @test length(fields) == 8
+            @test all(n -> parse(Int, n) > 0, fields)
+        end
+    end
+end
+
 const RETAINED = """
 module EnzymeRetained
 using Enzyme, LinearAlgebra
