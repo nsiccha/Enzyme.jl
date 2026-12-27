@@ -29,6 +29,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   thread). For a matrix of right-hand sides it allocates one buffer of at most 16×16 elements.
   Gradients are the same up to rounding. Check for `trtrs_adjoint_storage` with
   `Enzyme.has_dogfood_repair`.
+- On Julia 1.12 and 1.13, a package image keeps its compiled code that calls
+  `Enzyme.has_dogfood_repair`, `Enzyme.require_dogfood_repairs` or `Enzyme.dogfood_repairs` when
+  another package adds methods that convert its values to strings, as CategoricalArrays does.
+  Julia discarded that code, with every function that calls it, and compiled it again.
 - Reverse now gives the augmented primal of a custom rule the shadow of an object or array that
   the calling function makes for itself, such as `s = Slot(x)` before `rule!(out, s)` in a function
   that is not inlined. It passed an undefined address, so a rule that kept `s.dval` in its tape and
