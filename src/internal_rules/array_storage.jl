@@ -7,12 +7,17 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
 # at that cleared storage. Restore both the MemoryRef and the length at each
 # growth, deletion or size hint.
 @static if VERSION >= v"1.11-"
-    const ArrayStorageChange = Union{typeof(Base._growend!), typeof(Base._growbeg!), typeof(Base._growat!), typeof(Base._deleteend!), typeof(sizehint!)}
+    const ArrayStorageChange = Union{
+        typeof(Base._growend!), typeof(Base._growbeg!), typeof(Base._growat!),
+        typeof(Base._deleteend!), typeof(Base._deletebeg!), typeof(Base._deleteat!), typeof(sizehint!),
+    }
 
-    # Insertion keeps a prefix in place in the logical array and shifts the
-    # suffix by the width of the gap. Either part may move in physical memory.
+    # Insertion and deletion shift the suffix by the signed width of the
+    # gap. Either part may move in physical memory.
     storage_gap(::typeof(Base._growbeg!), args) = (0, Int(args[1]))
     storage_gap(::typeof(Base._growat!), args) = (Int(args[1]) - 1, Int(args[2]))
+    storage_gap(::typeof(Base._deletebeg!), args) = (0, -Int(args[1]))
+    storage_gap(::typeof(Base._deleteat!), args) = (Int(args[1]) - 1, -Int(args[2]))
     storage_gap(f, args) = nothing
     storage_index(arg) = arg.val
 
@@ -23,7 +28,15 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         if before.mem === after.mem
             # Base moved the seeds along with the elements. Move them back
             # with their new adjoints, allowing the two ranges to overlap.
-            dst == src || Base.unsafe_copyto!(before.mem, dst, after.mem, src, count)
+            dst == src && return nothing
+            Base.unsafe_copyto!(before.mem, dst, after.mem, src, count)
+            # Consume only the part of the source outside the destination.
+            # These slots can become visible again when undoing an earlier
+            # pop! or resize!, even when this operation grew the vector.
+            first = dst < src ? max(src, dst + count) : src
+            for j in 0:(min(count, abs(src - dst)) - 1)
+                @inbounds before.mem[first + j] = zero(eltype(before.mem))
+            end
         else
             # The old Memory still holds its seeds and any contributions from
             # aliases. Add the new adjoints to them and consume the new ones.
@@ -41,12 +54,11 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         if gap !== nothing
             prefix, width = gap
             restore_storage_range!(before, after, 0, 0, prefix)
-            restore_storage_range!(before, after, prefix, width, dims[1] - prefix)
+            suffix = prefix - min(width, 0)
+            restore_storage_range!(before, after, suffix, width, dims[1] - suffix)
         elseif before !== after
             restore_storage_range!(before, after, 0, 0, dims[1])
         end
-        # Deletion of isbits elements only changes the logical length. Its old
-        # storage may already contain adjoints from other aliases; keep them.
         setfield!(shadow, :ref, before)
         setfield!(shadow, :size, dims)
         return nothing
@@ -77,7 +89,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
                 # capacity (push!, append!, resize!) makes those slots elements
                 # whose adjoints the reverse pass accumulates into.
                 fill!(shadow.ref.mem, zero(eltype(shadow)))
-            elseif inactive !== true && (gap !== nothing || r.func === Base._growend!)
+            elseif inactive !== true && (r.func === Base._growend! || (gap !== nothing && gap[2] > 0))
                 # In-place copies can leave a second copy of a seed in the
                 # gap. Only the newly added slots start with zero adjoints.
                 prefix, width = gap === nothing ? (dims[1], Int(r.args[1])) : gap

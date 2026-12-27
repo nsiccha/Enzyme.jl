@@ -8,9 +8,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 ## Unreleased
 
 - On Julia 1.11 and later, Reverse now restores the shadow of a floating-point
-  vector when undoing growth at the end, front or middle. `append!`, `push!`,
-  `resize!` followed by writes, `prepend!`, `pushfirst!` and `insert!` could
-  silently lose gradients from earlier iterations, even with multiple threads.
+  vector when undoing growth or deletion at the end, front or middle.
+  `append!`, `push!`, `resize!` followed by writes, `prepend!`, `pushfirst!` and
+  `insert!` could silently lose gradients from earlier iterations. After
+  `popfirst!`, the caller could get a gradient one element too short.
   Check for `Enzyme.has_dogfood_repair(:vector_growth_adjoints)`.
 
 - On Julia 1.10, Reverse could crash Julia after differentiating a function that makes a

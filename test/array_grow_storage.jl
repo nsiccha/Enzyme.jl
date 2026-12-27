@@ -6,10 +6,8 @@ using Enzyme, Test
 # load of `v[1]`) addresses the shadow's old storage, and what ran after it the
 # new one, so the reverse of the grow must hand the retained elements' adjoints
 # back to the old storage. Without that, only the pushed values' gradients
-# arrived. The same programs run on every Julia version. On Julia 1.11 and later,
-# split Reverse through a grown argument or sizehint! still loses adjoints
-# (Enzyme todo 04amh9j).
-const SPLIT_GROW_BROKEN = VERSION >= v"1.11-"
+# arrived. The same programs run on every Julia version. On Julia 1.11 and
+# later, the rules for the storage operations restore the shadow's header.
 
 push_static(x) = (v = x[1:3]; push!(v, v[1]); sum(abs2, v))
 push_runtime(x, k) = (v = x[1:k]; push!(v, v[1]); sum(abs2, v))
@@ -126,9 +124,7 @@ end
         GC.gc(true)
         garbage = [fill(-1.0, 3) for _ in 1:10_000]
     end
-    # This split case passes on Julia 1.12 with --check-bounds=yes.
-    forced_112 = v"1.12-" <= VERSION < v"1.13-" && Base.JLOptions().check_bounds == 1
-    @test dv[1:3] ≈ 17 .+ 6 .* values broken = SPLIT_GROW_BROKEN && !forced_112
+    @test dv ≈ 17 .+ 6 .* values
     @static if VERSION < v"1.11-"
         @test pointer(dv) == storage
     end
@@ -166,7 +162,7 @@ roomy_vector(values) = sizehint!(gc_buffer_vector(values), 1000)
         tape, _, _ = forward(Const(f), Duplicated(v, dv))
         GC.gc(true)
         reverse(Const(f), Duplicated(v, dv), 1.0, tape)
-        @test dv ≈ 17 .+ expected broken = SPLIT_GROW_BROKEN
+        @test dv ≈ 17 .+ expected
     end
 
     x = [0.5, 1.25, 2.0, -1.0]

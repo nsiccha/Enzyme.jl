@@ -1,2 +1,2 @@
-summary = "On Julia 1.11 and later, ordinary and batched Reverse restore the storage and length of a floating-point vector after growth at the end, front or middle. On Julia 1.12.7, registered Enzyme 0.13.234 can silently lose earlier gradients through tuple append!, multi-value push! or resize! followed by writes."
-tests = ["test/vector_growth.jl", "test/growing_vector_reloads.jl", "test/array_grow_storage.jl", "test/array_storage.jl"]
+summary = "On Julia 1.11 and later, ordinary and batched Reverse restore the storage and length of a floating-point vector after growth or deletion at the end, front or middle. On Julia 1.12.7, registered Enzyme 0.13.234 can silently lose earlier gradients through tuple append!, multi-value push! or resize! followed by writes."
+tests = ["test/vector_growth.jl", "test/vector_resize.jl", "test/growing_vector_reloads.jl", "test/array_grow_storage.jl", "test/array_storage.jl"]
