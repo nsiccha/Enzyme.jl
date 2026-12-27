@@ -1,2 +1,2 @@
-summary = "Reverse over Reverse through a Threads.@threads loop compiles on Julia 1.12 and 1.13; it stopped with EnzymeInternalError (Illegal address space propagation), because the code kept for an outer derivative carried libEnzyme's marks of stack slots it had moved to the heap"
-tests = ["test/nested_threads.jl"]
+summary = "Reverse over Reverse through a split derivative that keeps a stack slot on the heap compiles: the code kept for an outer derivative no longer carries libEnzyme's marks of stack slots it had moved there. With registered Enzyme 0.13.234 (Enzyme_jll 0.0.321) such a derivative with runtime activity ended Julia with a segmentation fault on Julia 1.10, 1.12 and 1.13, also when it was only compiled and never called; through a Threads.@threads loop on Julia 1.12 and 1.13 it stopped with EnzymeInternalError (Illegal address space propagation)"
+tests = ["test/nested_threads.jl", "test/kept_stack_slots.jl"]

@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Record that the repair `kept_stack_slot_markers` also prevents a crash of registered
+  Enzyme 0.13.234 (Enzyme_jll 0.0.321). There, a Reverse derivative of a Reverse
+  derivative with runtime activity could end Julia with a segmentation fault while it
+  compiled, even when the program never called it, because the kept code of the inner one
+  carried libEnzyme's marks of moved stack slots. Seen on Julia 1.10.12, 1.12.7 and
+  1.13.5, for functions that pass tuples to a function Julia does not inline. On Julia
+  1.10.12, Enzyme 0.13.233 gives the right result. The new test `test/kept_stack_slots.jl`
+  uses first derivatives only: it checks that the code Enzyme keeps of them has no such marks.
 - A function whose rule declares with `EnzymeRules.has_readonly_rule` that it only reads its
   arguments can now get one array both as part of a `Const` and of a `Duplicated` argument. Reverse
   raised `EnzymeRuntimeActivityError` if the function called something that Enzyme cannot follow, as
