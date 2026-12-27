@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward through `LAPACK.trtrs!` now accepts calls that need only the tangent, including
+  batches of directions. These could raise a `MethodError` on Julia 1.12 and later.
+  The rule also stops copying the n×n matrix tangent. It allocates nothing for a vector
+  on the right-hand side and uses one 16×16 buffer per active direction for a matrix.
+  Check for `trtrs_forward` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.12 and 1.13, Reverse now works through `copy` of an array that the function has
   just computed, such as `sum(copy(2 .* q))`. It raised `EnzymeNoTypeError` ("Cannot deduce type of
   copy"), whatever the length. Check for `copied_fresh_arrays` with
