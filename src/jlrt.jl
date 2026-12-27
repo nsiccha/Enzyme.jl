@@ -471,6 +471,16 @@ function emit_apply_generic!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.
     return res
 end
 
+function declare_invoke!(mod::LLVM.Module)
+    T_jlvalue = LLVM.StructType(LLVMType[])
+    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+    # {} addrspace(10)* ({} addrspace(10)*, {} addrspace(10)**, i32, {} addrspace(10)*)* @ijl_invoke
+    FT = LLVM.FunctionType(T_prjlvalue, [T_prjlvalue, LLVM.PointerType(T_prjlvalue), LLVM.Int32Type(), T_prjlvalue])
+    return get_function!(mod, "ijl_invoke", FT)
+end
+
+# Call the method instance `args[1]` through `jl_invoke`: `args[2]` is the function and the rest are
+# its arguments, all boxed.
 function emit_invoke!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.Value
     current_bb = B.insert_block
     fn = current_bb.parent
@@ -478,21 +488,15 @@ function emit_invoke!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.Value
 
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
-    T_pprjlvalue = LLVM.PointerType(T_prjlvalue)
-    T_int32 = LLVM.Int32Type()
+    inv, gen_FT = declare_invoke!(mod)
 
-    # {} addrspace(10)* ({} addrspace(10)*, {} addrspace(10)**, i32, {} addrspace(10)*)* @ijl_invoke
-    gen_FT =
-        LLVM.FunctionType(T_prjlvalue, [T_prjlvalue, T_pprjlvalue, T_int32, T_prjlvalue])
-    inv = get_function!(mod, "ijl_invoke", gen_FT)
-
-    # %5 = call nonnull {}* ({}* ({}*, {}**, i32)*, {}*, ...) @julia.call({}* ({}*, {}**, i32)* @jl_f_apply_type, {}* null, {}* inttoptr (i64 139640605802128 to {}*), {}* %4, {}* inttoptr (i64 139640590432896 to {}*))
+    # call {}* @julia.call2(@ijl_invoke, {}* method instance, {}* function, {}* arguments...)
     julia_call, FT = get_function!(
         mod,
         "julia.call2",
         LLVM.FunctionType(
             T_prjlvalue,
-            [LLVM.PointerType(generic_FT), T_prjlvalue];
+            [LLVM.PointerType(gen_FT), T_prjlvalue, T_prjlvalue];
             vararg = true,
         ),
     )
@@ -501,8 +505,7 @@ function emit_invoke!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.Value
     for (i, v) in enumerate(args)
         nargs[1 + i] = v
     end
-    res = call!(B, FT, julia_call, nargs)
-    return res
+    return call!(B, FT, julia_call, nargs)
 end
 
 function emit_svec!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.Value
