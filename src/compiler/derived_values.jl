@@ -29,6 +29,13 @@ function DerivedValues(fn::LLVM.Function, given::Vector{Bool})::DerivedValues
     for bb in blocks, inst in bb.instructions
         isa(inst, LLVM.PtrToIntInst) && join_address!(derived, inst, inst.operands[1])
     end
+    # An address that the function gets as an integer (`passes_address`).
+    for param in fn.parameters
+        isa(param.value_type, LLVM.IntegerType) || continue
+        for ptr in pointers_from_address(param)
+            join_groups!(derived, param, ptr)
+        end
+    end
     for bb in blocks, inst in bb.instructions
         join_pointers!(derived, inst)
     end

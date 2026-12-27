@@ -580,7 +580,7 @@ end
 
 @static if VERSION >= v"1.12-"
     infer_natively(interp, mi::Core.MethodInstance) =
-        Core.Compiler.typeinf_ext_toplevel(interp, mi, Core.Compiler.SOURCE_MODE_NOT_REQUIRED)
+        Base.inferencebarrier(Core.Compiler.typeinf_ext_toplevel)(interp, mi, Core.Compiler.SOURCE_MODE_NOT_REQUIRED)
 else
     infer_natively(interp, mi::Core.MethodInstance) = Core.Compiler.typeinf_ext_toplevel(interp, mi)
 end
@@ -606,9 +606,11 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
     symbolic_addresses!(mod, symbols)
 
     # As in `_link`: the code takes its large caches from the pool of large Reverse caches,
-    # and inlines the Julia bodies of known math functions.
+    # starts its small ones in its own frame, and inlines the Julia bodies of known math
+    # functions.
     mark_tape_pool!(mod)
     mark_tape_scope!(meta.adjointf, meta.augmented_primalf)
+    use_tape_frame_chunks!(mod)
     inline_known_math!(mod)
     post_optimize!(mod, JIT.get_tm(); callconv = false, names = Dict{String, Any}(symbols.values))
 
@@ -632,7 +634,9 @@ function compile_retained(@nospecialize(job::CompilerJob))::RetainedDerivative
 
     LLVM.verify(mod)
     object = emit_retained_object(mod)
-    address = address_in_object(object)
+    # The call is dynamic: ObjectFile's iteration does not infer, and a package that adds numbers
+    # (VectorizationBase) invalidates it.
+    address = Base.inferencebarrier(address_in_object)(object)::Union{UInt, Nothing}
     address === nothing || error("the object holds the address $(repr(address)), which is mapped in this process")
 
     # A generated `thunk` holds an edge on the primal only, and leaves the callees to their

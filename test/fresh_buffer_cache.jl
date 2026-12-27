@@ -48,8 +48,15 @@ fresh_buffer_ir(f, argtypes) = sprint() do io
 end
 
 # On Julia 1.10 a split callee rereads x in reverse when nothing after the call
-# can overwrite x, so its augmented forward pass has no tape to return.
+# can overwrite x, so its augmented forward pass has no tape to return. Where the
+# loss only adds the result to others, libEnzyme may instead differentiate the
+# call in one pass, after everything that follows it. That derivative rereads x
+# too, and no augmented forward pass exists.
 const tape_free_distance = r"define[^\n]*void @augmented_julia_fresh_buffer_distance_"
+const augmented_distance = r"define[^\n]*@augmented_julia_fresh_buffer_distance_"
+const distance_derivative = r"define[^\n]*@diffejulia_fresh_buffer_distance_"
+rereads_distance(ir) = occursin(tape_free_distance, ir) ||
+    (!occursin(augmented_distance, ir) && occursin(distance_derivative, ir))
 
 # Julia 1.11 and later keep an array's elements in a Memory, which they merge
 # with the shared empty Memory and, on Julia 1.13 or with bounds checks forced
@@ -101,9 +108,9 @@ end
 
 function test_tape_free(loss::Symbol, ir)
     return if VERSION < v"1.11-" || v"1.12-" <= VERSION < v"1.14-"
-        @test occursin(tape_free_distance, ir) broken = !tape_free_expected(loss)
+        @test rereads_distance(ir) broken = !tape_free_expected(loss)
     else
-        @test_skip occursin(tape_free_distance, ir)
+        @test_skip rereads_distance(ir)
     end
 end
 
@@ -246,7 +253,7 @@ end
         structured_overwrite_loss,
         Tuple{Const{@NamedTuple{x::Vector{Float64}}}, Active{Float64}}
     )
-    @test !occursin(tape_free_distance, overwrite)
+    @test !rereads_distance(overwrite)
     test_tape_free(:reshaped_buffer_loss, reshaped)
     test_tape_free(:structured_buffer_loss, structured)
     test_tape_free(:broadcast_buffer_loss, merged)
@@ -350,18 +357,18 @@ end
     end
 
     argtypes = Tuple{Const{Vector{Float64}}, Active{Float64}}
-    @test !occursin(tape_free_distance, fresh_buffer_ir(doubled_operand_loss, argtypes))
+    @test !rereads_distance(fresh_buffer_ir(doubled_operand_loss, argtypes))
     filled_prior = fresh_buffer_ir(filled_prior_loss, argtypes)
     if const_origin_pointer_writes
         test_tape_free(:filled_prior_loss, filled_prior)
     else
-        @test !occursin(tape_free_distance, filled_prior)
+        @test !rereads_distance(filled_prior)
     end
     doubled_prior = fresh_buffer_ir(doubled_prior_loss, argtypes)
     if const_origin_writes
         test_tape_free(:doubled_prior_loss, doubled_prior)
     else
-        @test !occursin(tape_free_distance, doubled_prior)
+        @test !rereads_distance(doubled_prior)
     end
     for loss in (doses_buffer_loss, readout_buffer_loss, rowsum_buffer_loss)
         test_tape_free(nameof(loss), fresh_buffer_ir(loss, argtypes))

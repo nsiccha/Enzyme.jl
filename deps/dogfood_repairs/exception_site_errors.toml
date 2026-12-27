@@ -1,0 +1,2 @@
+summary = "An error that Enzyme raises inside a kernel, such as a missing derivative, reaches the user as Enzyme's own message where the backend reports exceptions by GPUCompiler's exception sites, instead of an InvalidIRError about gpu_report_exception"
+tests = ["test/opencl_builtins.jl"]

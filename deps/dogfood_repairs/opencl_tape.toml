@@ -1,0 +1,2 @@
+summary = "Reverse mode in an OpenCL kernel, such as one on the CPU backend of KernelAbstractions 0.10, saves the values that the reverse pass needs on the stack of the work-item, where compilation stopped with InvalidIRError at a call to malloc"
+tests = ["test/opencl_builtins.jl"]

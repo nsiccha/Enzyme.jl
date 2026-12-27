@@ -1,0 +1,2 @@
+summary = "The search for an error of Enzyme that a catch of the differentiated function took looks up no method unless it raises one, so the derivative of a type-stable function with a catch is type stable"
+tests = ["test/swallowed_errors.jl", "test/precompile.jl"]

@@ -1,0 +1,2 @@
+summary = "Reverse computes a known math function such as exp once where its derivative needs the same value again, also where the function's body is inlined"
+tests = ["test/known_math_inlined.jl"]

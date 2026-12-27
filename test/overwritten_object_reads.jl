@@ -196,6 +196,36 @@ end
     @test obr_bytes(f, p, x, make_zero(x)) == 0
 end
 
+# The derivative of a function without run-time dispatch has none either (repair `direct_object_search`): it calls
+# the search, which is compiled once, by its name.
+const OBR_LOOKUPS = (:dynamic_dispatch, :enzyme_runtime_fallback, :box)
+const OBR_POOL = [ones(4), ones(4)]
+obr_from_pool(x) = obr_late(OBR_POOL[1], x)
+@testset "The search is called directly: $f ($mode)" for (f, args, x, entry) in (
+            (obr_vectors_late, (Const([ones(4), ones(4)]),), ones(4), "enzyme_overwrites_behind"),
+            (obr_any_late, (Const(OBRAny(ones(4))),), ones(4), "enzyme_overwrites_behind"),
+            (obr_from_pool, (), ones(4), "enzyme_overwrites_behind"),
+            (obr_both_late, (Const([ones(4)]),), [ones(4)], "enzyme_overwrites_between"),
+        ), mode in (Reverse, Forward)
+    dx = make_zero(x)
+    returned = mode isa ForwardMode ? () : (Active,)
+    report = Enzyme.derivative_report() do
+        autodiff(mode, Const(f), returned..., args..., Duplicated(x, dx))
+    end
+    findings = [f for d in report.derivatives if d.findings !== nothing for f in d.findings if !f.throw_only]
+    @test any(f -> f.callee == entry, findings)
+    @test isempty(filter(f -> f.kind in OBR_LOOKUPS, findings))
+    @test iszero(dx)
+end
+@testset "The search in a derivative that Julia compiles into its caller" begin
+    inline = set_abi(Reverse, Enzyme.InlineABI)
+    x = obr_x()
+    dx = zero(x)
+    @test autodiff(inline, Const(obr_vectors_late), Active, Const([[3.0]]), Duplicated(x, dx)) == ((nothing, nothing),)
+    @test iszero(dx)
+    @test_throws OBRError autodiff(inline, Const(obr_vectors_late), Active, Const([x]), Duplicated(x, dx))
+end
+
 # The derivative that looks for the array is differentiated itself. Its gradient is `8 .* W .^ 2 .* x`.
 function obr_weighted(W, x)
     for i in eachindex(x)

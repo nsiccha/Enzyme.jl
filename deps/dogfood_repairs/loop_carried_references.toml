@@ -1,0 +1,2 @@
+summary = "Differentiate a loop that passes a vector on the first iteration and a strided row view on later iterations to dot when a Boolean flag selects the method"
+tests = ["test/loop_carried_references.jl"]

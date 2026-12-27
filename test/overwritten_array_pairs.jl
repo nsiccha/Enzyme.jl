@@ -1,0 +1,140 @@
+using Enzyme, Test
+import LLVM
+
+const OAP = Enzyme.Compiler
+
+@testset "Readers share the search for writes but keep their own order" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        data = typed ? "double*" : "ptr"
+        obj = typed ? "double**" : "ptr"
+        ir = """
+        define double @ordered($obj %r, $obj %a, $obj %b, $obj %unused, double %x) {
+        entry:
+            %s = load $data, $obj %r
+            %early = load double, $data %s
+            %p = load $data, $obj %a
+            store double %x, $data %p
+            %again = load double, $data %p
+            %q = load $data, $obj %b
+            %late = load double, $data %q
+            %sum = fadd double %early, %again
+            %total = fadd double %sum, %late
+            ret double %total
+        }
+        """
+        LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+            fn = mod.functions["ordered"]
+            r, a, b, unused = [OAP.ArgumentArray(OAP.FROM_CONST, i, -1, Vector{Float64}, true, nothing) for i in 1:4]
+            facts = Dict{LLVM.Function, OAP.OffsetFacts}()
+            group = OAP.WriterGroup(fn, nothing, [a, b], false, false, facts)
+            @test !OAP.may_read_late(group, [unused])
+            @test group.writes === nothing
+            @test !OAP.may_read_late(group, [r])
+            first_writes = group.writes
+            @test length(first_writes.accesses) == 1
+            @test isempty(first_writes.roots.sure)
+            @test OAP.may_read_late(group, [b])
+            @test group.writes === first_writes
+            @test !OAP.may_read_late(group, [r])
+            # A caught error can let a read run after a write even when the
+            # ordinary control flow would rule that out.
+            caught = OAP.WriterGroup(fn, nothing, [a, b], false, true, facts)
+            @test OAP.may_read_late(caught, [r])
+            unwritten = OAP.WriterGroup(fn, nothing, [b], false, false, facts)
+            @test !OAP.may_read_late(unwritten, [r])
+            no_writes = unwritten.writes
+            @test isempty(no_writes.accesses)
+            @test !OAP.may_read_late(unwritten, [a])
+            @test unwritten.writes === no_writes
+            # Each Const reader excludes itself. The two subsets have equal length
+            # but only [a] contains a store. Neither order may hide b's late read.
+            for readers in ([r, a, b], [b, a, r])
+                pairs = OAP.late_pairs(fn, readers, [a, b], nothing)
+                @test length(pairs) == 1
+                @test only(pairs)[1:2] == (b, a)
+                @test only(pairs)[3].kind == OAP.LATE_READ
+            end
+        end
+    end
+end
+
+# Keep the branch in the IR. If the reader is the first writer, the read never
+# runs. If it is the second writer, the very same read can lose a derivative.
+@testset "Which writer can rule out a late read" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        data = typed ? "double*" : "ptr"
+        obj = typed ? "double**" : "ptr"
+        ir = """
+        define double @conditional($obj %r, $obj %a, $obj %b, double %x) {
+        entry:
+            %p = load $data, $obj %a
+            store double %x, $data %p
+            %q = load $data, $obj %b
+            store double %x, $data %q
+            %same = icmp eq $obj %r, %a
+            br i1 %same, label %skip, label %take
+        take:
+            %s = load $data, $obj %r
+            %v = load double, $data %s
+            ret double %v
+        skip:
+            ret double %x
+        }
+        """
+        LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+            fn = mod.functions["conditional"]
+            r = OAP.ArgumentArray(OAP.FROM_CONST, 1, -1, Vector{Float64}, true, nothing)
+            a, b = [OAP.ArgumentArray(OAP.FROM_DUPLICATED, i, -1, Vector{Float64}, true, nothing) for i in 2:3]
+            cache = OAP.ArrayAccessCache(OAP.ArrayWalk(true, false))
+            @test OAP.late_reads(cache, fn, r, a, nothing).kind == OAP.READS_FIRST_IN_ONE
+            @test OAP.late_reads(cache, fn, r, b, nothing).kind == OAP.LATE_READ
+            @test length(cache.reads) == 1
+            @test length(cache.writes) == 2
+            facts = cache.walk.facts[fn]
+            @test OAP.one_array_blocks!(fn, facts, true, r, b) === facts.branches[(true, 0)].run
+            @test length(OAP.one_array_blocks!(fn, facts, true, r, a)) == 2
+            # A caller checking one batch need not supply its own cache.
+            pairs = OAP.late_pairs(fn, [r], [a, b], nothing)
+            @test pairs == [(r, w, OAP.late_reads(cache, fn, r, w, nothing)) for w in (a, b)]
+        end
+    end
+end
+
+function read_after_stores(x, r, w)
+    w[1][1] = x[1]
+    w[2][1] = 2 * x[1]
+    w[3][1] = 3 * x[1]
+    a = r[1] === w[1] ? x[1] : r[1][1]
+    return a * w[1][1] + r[2][1] * w[2][1] + r[3][1] * w[3][1]
+end
+
+function array_pair_gradient(x, dx, r, w, dw)
+    dx[1] = 0.0
+    autodiff(Reverse, Const(read_after_stores), Active, Duplicated(x, dx), Const(r), Duplicated(w, dw))
+    return dx[1]
+end
+
+@testset "Direct fields and shared storage" begin
+    x, dx = [2.0], [0.0]
+    r = ([1.0], [3.0], [5.0])
+    w = ([0.0], [0.0], [0.0])
+    dw = make_zero(w)
+    @test array_pair_gradient(x, dx, r, w, dw) == 22
+    for i in 1:3, j in 1:3
+        input = Base.setindex(r, w[j], i)
+        if i == j == 1
+            @test array_pair_gradient(x, dx, input, w, dw) == 25
+        else
+            @test_throws OAP.EnzymeRuntimeActivityError array_pair_gradient(x, dx, input, w, dw)
+        end
+    end
+    # Another array with the same data and sizes takes the read branch.
+    GC.@preserve w begin
+        other = unsafe_wrap(Array, pointer(w[1]), size(w[1]))
+        input = Base.setindex(r, other, 1)
+        @test_throws OAP.EnzymeRuntimeActivityError array_pair_gradient(x, dx, input, w, dw)
+    end
+    @test array_pair_gradient(x, dx, r, w, dw) == 22
+end

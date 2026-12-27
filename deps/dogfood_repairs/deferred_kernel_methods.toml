@@ -1,0 +1,2 @@
+summary = "In a kernel, autodiff_deferred of a math function itself, such as Const(sin), uses the kernel's method instead of the processor's"
+tests = ["test/integration/OpenCL/runtests.jl"]

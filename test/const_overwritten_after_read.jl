@@ -167,8 +167,9 @@ end
             walk = Enzyme.Compiler.MixedSiteWalk(mod)
             @test Enzyme.Compiler.never_pointer_again(walk, addr, Set{LLVM.Value}()) == safe
             accesses = Enzyme.Compiler.ArrayAccess[]
-            known = Enzyme.Compiler.address_uses!(accesses, addr, name, Set{LLVM.Value}(), !isempty(handler))
-            @test (known && isempty(accesses)) == safe
+            known = Enzyme.Compiler.address_uses!(accesses, addr, name, Set{LLVM.BasicBlock}(), Set{LLVM.Value}())
+            # The index in a caught error is a number and no way back to the array.
+            @test (known && isempty(accesses)) == (safe || !isempty(handler))
         end
 
         # A minimum that selects an address can point to an element read
@@ -189,7 +190,7 @@ end
         @test LLVM.verify(mod) === nothing
         addr = first(LLVM.entry(mod.functions["read_later"]).instructions)
         accesses = Enzyme.Compiler.ArrayAccess[]
-        @test Enzyme.Compiler.address_uses!(accesses, addr, name, Set{LLVM.Value}(), false)
-        @test only(accesses).later
+        # `array_accesses` then counts a read at any later time.
+        @test !Enzyme.Compiler.address_uses!(accesses, addr, name, Set{LLVM.BasicBlock}(), Set{LLVM.Value}())
     end
 end

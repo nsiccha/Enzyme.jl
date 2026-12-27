@@ -136,3 +136,83 @@ end
         Enzyme.Compiler.InlineKnownMath[] = true
     end
 end
+
+# `exp` of one parameter, in the forward part and again in the derivative of `exp`.
+function kmi_scale(q, y)
+    s, total = exp(q[1]), 0.0
+    for yi in y
+        total -= (yi / s)^2 / 2
+    end
+    return total + exp(exp(q[1]))
+end
+
+# The calls of `@body` that remain in each function after merging, and the module's text.
+function kmi_merge(ir::String)
+    C = Enzyme.Compiler
+    return C.LLVM.Context() do _
+        mod = parse(C.LLVM.Module, ir)
+        try
+            body = mod.functions["body"]
+            merged = C.merge_known_math_calls!(body)
+            C.LLVM.verify(mod)
+            counts = Dict{String, Int}()
+            for call in body.users
+                name = call.parent.parent.name
+                counts[name] = get(counts, name, 0) + 1
+            end
+            return (; merged, counts, ir = string(mod))
+        finally
+            C.LLVM.dispose(mod)
+        end
+    end
+end
+
+@testset "Equal calls of a known math body merge before they are inlined" begin
+    out = kmi_merge(
+        """
+        declare double @body(double) readnone nounwind willreturn
+        define double @straight(double %x, i1 %c) {
+        entry:
+          %a = call nnan nsz contract double @body(double %x) nounwind willreturn
+          br i1 %c, label %more, label %out
+        more:
+          %b = call nsz arcp double @body(double %x)
+          br label %out
+        out:
+          %r = phi double [ %a, %entry ], [ %b, %more ]
+          %d = call nsz double @body(double %x)
+          %s = fadd double %r, %d
+          ret double %s
+        }
+        define double @branches(double %x, i1 %c) {
+        entry:
+          br i1 %c, label %left, label %right
+        left:
+          %a = call double @body(double %x)
+          br label %out
+        right:
+          %b = call double @body(double %x)
+          br label %out
+        out:
+          %r = phi double [ %a, %left ], [ %b, %right ]
+          ret double %r
+        }
+        define double @different(double %x, double %y) {
+        entry:
+          %a = call double @body(double %x)
+          %b = call double @body(double %y)
+          %s = fadd double %a, %b
+          ret double %s
+        }
+        """
+    )
+    @test out.merged
+    @test out.counts == Dict("straight" => 1, "branches" => 2, "different" => 2)
+    # The call that stays assumes only what every merged one did.
+    @test occursin("%a = call nsz double @body(double %x)", out.ir)
+
+    q, y = [0.3], [0.1, -0.4, 0.9]
+    dq = zero(q)
+    autodiff(Reverse, kmi_scale, Active, Duplicated(q, dq), Const(y))
+    @test dq[1] ≈ sum(abs2, y) * exp(-2 * q[1]) + exp(q[1] + exp(q[1])) rtol = 1.0e-14
+end

@@ -60,6 +60,7 @@ jobs:
           - Oceananigans
           - SciML
           - KernelAbstractions
+          - OpenCL
           - MatrixAlgebraKit
           - MeasureTheory
           - Molly

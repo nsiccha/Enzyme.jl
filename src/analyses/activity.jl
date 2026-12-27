@@ -172,6 +172,17 @@ Base.@nospecializeinfer @inline function unwrapped_number_type(@nospecialize(T::
     return T.parameters[1]
 end
 
+# The tuple type `T` with `Any` for each parameter that is a type variable or a `Vararg`. It
+# fills a vector of a named type: `ntuple` collects a long tuple into one whose element type is
+# not known, and a package that adds a method to `similar` then discards the callers' code.
+Base.@nospecializeinfer function tuple_without_free_parameters(@nospecialize(T::Type))::Type
+    parameters = Any[]
+    for p in (T::DataType).parameters
+        push!(parameters, p isa Union{TypeVar, Core.TypeofVararg} ? Any : p)
+    end
+    return Tuple{parameters...}
+end
+
 # The activity of `T`.
 #
 # World age: this runs in the world of the compilation, which `active_reg` enters with
@@ -422,21 +433,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
     end
 
     nT = if T <: Tuple && !(T isa UnionAll)
-        Tuple{
-            (
-                ntuple(length(T.parameters)) do i
-                    Base.@_inline_meta
-                    sT = T.parameters[i]
-                    if sT isa TypeVar
-                        Any
-                    elseif sT isa Core.TypeofVararg
-                        Any
-                    else
-                        sT
-                    end
-                end
-            )...
-        }
+        tuple_without_free_parameters(T)
     else
         T
     end

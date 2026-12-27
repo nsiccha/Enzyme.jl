@@ -141,10 +141,8 @@ function ohr_check(mode, body, hold_const, get_const, hold_shadowed, get_shadowe
 end
 
 @testset "The array is in a Const $name ($mode)" for (name, hold, get) in OHR_CONTAINERS, mode in OHR_MODES
-    # Where a view starts is only known when the function runs.
-    views = name in ("view", "range")
     ohr_check(mode, ohr_late, hold, get, identity, identity; shared = true, raises = true)
-    ohr_check(mode, ohr_first, hold, get, identity, identity; shared = true, raises = views)
+    ohr_check(mode, ohr_first, hold, get, identity, identity; shared = true, raises = false)
     ohr_check(mode, ohr_before, hold, get, identity, identity; shared = true, raises = false)
     for body in (ohr_late, ohr_first, ohr_before)
         ohr_check(mode, body, hold, get, identity, identity; shared = false, raises = false)
@@ -154,9 +152,8 @@ end
 @testset "The array is in a Duplicated $name ($mode)" for (name, hold, get) in OHR_CONTAINERS, mode in OHR_MODES
     # All arrays of a `Duplicated` tuple need a shadow of their own size.
     name == "tuple of 40" && continue
-    views = name in ("view", "range")
     ohr_check(mode, ohr_late, identity, identity, hold, get; shared = true, raises = true)
-    ohr_check(mode, ohr_first, identity, identity, hold, get; shared = true, raises = views)
+    ohr_check(mode, ohr_first, identity, identity, hold, get; shared = true, raises = false)
     ohr_check(mode, ohr_late, identity, identity, hold, get; shared = false, raises = false)
     ohr_check(mode, ohr_late, hold, get, hold, get; shared = true, raises = true)
     ohr_check(mode, ohr_before, hold, get, hold, get; shared = true, raises = false)

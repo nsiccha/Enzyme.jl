@@ -499,10 +499,10 @@ function single_argument_root(f::LLVM.Function, idx::Int)
     attrs = f.parameter_attributes[idx]
     haskey(attrs, "enzymejl_rooted_typ") || return nothing
     haskey(f.function_attributes, :null_pointer_is_valid) && return nothing
-    haskey(attrs, "enzyme_pointee_size") && attrs["enzyme_pointee_size"].value == string(sizeof(Int)) || return nothing
+    haskey(attrs, "enzyme_pointee_size") && (attrs["enzyme_pointee_size"]::LLVM.StringAttribute).value == string(sizeof(Int)) || return nothing
     haskey(attrs, :readonly) && any(is_nocapture_attr, attrs) || return nothing
-    haskey(attrs, :align) && attrs[:align].value > sizeof(Int) && return nothing
-    haskey(attrs, :dereferenceable) && attrs[:dereferenceable].value > sizeof(Int) && return nothing
+    haskey(attrs, :align) && (attrs[:align]::LLVM.EnumAttribute).value > sizeof(Int) && return nothing
+    haskey(attrs, :dereferenceable) && (attrs[:dereferenceable]::LLVM.EnumAttribute).value > sizeof(Int) && return nothing
     (haskey(attrs, :noalias) || haskey(attrs, "enzyme_inactive")) && return nothing
 
     tracked = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Tracked)
@@ -1431,6 +1431,43 @@ function memcpy_operand_alignment(call::LLVM.CallInst, idx::Int)
     return Int(LLVM.API.LLVMGetEnumAttributeValue(attr))
 end
 
+# Tell Enzyme the type of `src`, a load that copies a value from memory of a known Julia type.
+function type_copied_value!(src::LLVM.LoadInst, world::UInt, enzyme_ctx::EnzymeContext, dl::LLVM.DataLayout, ctx::LLVM.Context, seen::TypeTreeTable)::Nothing
+    T_jlvalue = LLVM.StructType(LLVMType[])
+    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+
+    legal, source_typ, byref = abs_typeof(src, enzyme_ctx)
+    codegen_typ = src.value_type
+    if legal
+        codegen_typ isa Union{LLVM.PointerType, LLVM.IntegerType} || @assert byref == GPUCompiler.BITS_VALUE
+
+        ec = typetree_in_world(world, source_typ, ctx, string(dl), seen)
+        if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
+            ec = copy(ec)
+            merge!(ec, TypeTree(API.DT_Pointer, ctx))
+            only!(ec, -1)
+        end
+        src.metadata["enzyme_type"] = to_md(ec, ctx)
+        if EmitTypeNames[]
+            src.metadata["enzymejl_source_type_$(source_typ)"] = MDNode(LLVM.Metadata[])
+        end
+        src.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
+        mark_load_dereferenceable!(src, source_typ, byref)
+
+        @static if VERSION < v"1.11-"
+        else
+            legal2, obj = absint(src, enzyme_ctx)
+            if legal2 && is_memory_instance(unbind(obj))
+                src.metadata["nonnull"] = MDNode(LLVM.Metadata[])
+            end
+        end
+    elseif codegen_typ == T_prjlvalue
+        src.metadata["enzyme_type"] =
+            to_md(typetree_in_world(world, Ptr{Cvoid}, ctx, dl, seen), ctx)
+    end
+    return nothing
+end
+
 ## given code like
 #  % a = alloca
 #  ...
@@ -1552,44 +1589,7 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                     # The memcpy only promises the alignment of its pointer operands
                     # (default 1), not the ABI alignment of `elty`.
                     LLVM.alignment!(src, memcpy_operand_alignment(copy, 2))
-
-                    T_jlvalue = LLVM.StructType(LLVMType[])
-                    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
-
-                    legal, source_typ, byref = abs_typeof(src, enzyme_ctx)
-                    codegen_typ = src.value_type
-                    if legal
-                        if codegen_typ isa LLVM.PointerType || codegen_typ isa LLVM.IntegerType
-                        else
-                            @assert byref == GPUCompiler.BITS_VALUE
-                            source_typ
-                        end
-
-                        ec = typetree_in_world(world, source_typ, ctx, string(dl), seen)
-                        if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
-                            ec = copy(ec)
-                            merge!(ec, TypeTree(API.DT_Pointer, ctx))
-                            only!(ec, -1)
-                        end
-                        src.metadata["enzyme_type"] = to_md(ec, ctx)
-                        if EmitTypeNames[]
-                            src.metadata["enzymejl_source_type_$(source_typ)"] = MDNode(LLVM.Metadata[])
-                        end
-                        src.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
-                        mark_load_dereferenceable!(src, source_typ, byref)
-
-                        @static if VERSION < v"1.11-"
-                        else
-                            legal2, obj = absint(src, enzyme_ctx)
-                            if legal2 && is_memory_instance(unbind(obj))
-                                src.metadata["nonnull"] = MDNode(LLVM.Metadata[])
-                            end
-                        end
-
-                    elseif codegen_typ == T_prjlvalue
-                        src.metadata["enzyme_type"] =
-                            to_md(typetree_in_world(world, Ptr{Cvoid}, ctx, dl, seen), ctx)
-                    end
+                    type_copied_value!(src, world, enzyme_ctx, dl, ctx, seen)
                     LLVM.lifetime_start!(B, dst0)
                     st = store!(B, src, dst)
                     LLVM.alignment!(st, memcpy_operand_alignment(copy, 1))
@@ -1606,6 +1606,107 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
     end
     return
 end
+
+# How many bytes the `memcpy` or `memmove` `call` copies, if that is known now.
+function copied_bytes(call::LLVM.CallInst)::Union{Nothing, Int}
+    f = call.called_operand
+    isa(f, LLVM.Function) || return nothing
+    intr = f.intrinsic
+    intr == LLVM.Intrinsic("llvm.memcpy") || intr == LLVM.Intrinsic("llvm.memmove") || return nothing
+    len = call.arguments[3]
+    return isa(len, LLVM.ConstantInt) ? convert(Int, len) : nothing
+end
+
+# The offset of a part of a record, in bytes from where a copy starts, and its type.
+const RecordPart = Tuple{Int, LLVM.LLVMType}
+
+# Add the parts in which to copy the bytes from `start` to `stop` of a record, of which `T` lies
+# `offset` bytes into it. Each pointer to a device array is a part of its own. Return `false` if the
+# copy cuts a number or a pointer in two.
+function record_parts!(parts::Vector{RecordPart}, dl::LLVM.DataLayout, @nospecialize(T::LLVM.LLVMType), offset::Int, start::Int, stop::Int)::Bool
+    last = offset + Int(LLVM.storage_size(dl, T))
+    (last == offset || last <= start || stop <= offset) && return true
+    is_record = isa(T, LLVM.StructType) || isa(T, LLVM.ArrayType)
+    if start <= offset && last <= stop && !(is_record && any_device_pointers(T))
+        push!(parts, (offset - start, T))
+        return true
+    end
+    is_record || return false
+    fields = isa(T, LLVM.StructType) ? collect(LLVM.LLVMType, T.elements) : fill(T.element_type, T.length)
+    for (i, F) in enumerate(fields)
+        at = isa(T, LLVM.StructType) ? LLVM.offsetof(dl, T, i) : (i - 1) * LLVM.abi_size(dl, F)
+        record_parts!(parts, dl, F, offset + Int(at), start, stop) || return false
+    end
+    return true
+end
+
+# The parts in which to copy what `call` copies, or none if it copies no pointer to a device array
+# out of or into a stack slot, whose type tells where the pointers are.
+function copied_record_parts(dl::LLVM.DataLayout, call::LLVM.CallInst)::Vector{RecordPart}
+    len = copied_bytes(call)
+    len === nothing && return RecordPart[]
+    for ptr in call.arguments[1:2]
+        slot, start = constant_field_pointer(ptr)
+        isa(slot, LLVM.AllocaInst) || continue
+        T = slot.allocated_type
+        any_device_pointers(T) && 0 <= start && start + len <= Int(LLVM.abi_size(dl, T)) || continue
+        parts = RecordPart[]
+        record_parts!(parts, dl, T, 0, start, start + len) || continue
+        for (_, F) in parts
+            any_device_pointers(F) && return parts
+        end
+    end
+    return RecordPart[]
+end
+
+"""
+    split_record_copies!(mod::LLVM.Module, world::UInt, enzyme_ctx::EnzymeContext)
+
+In a kernel, copy each record that holds pointers to device arrays, or a part of one with such a
+pointer, field by field instead of in one `memcpy`. `mark_constant_fields!` can then follow each
+pointer, so that a `Const` array may sit beside an active one in the record.
+"""
+function split_record_copies!(mod::LLVM.Module, world::UInt, enzyme_ctx::EnzymeContext)::Nothing
+    is_device_triple(mod.triple) || return nothing
+    dl = mod.datalayout
+    ctx = mod.context
+    seen = TypeTreeTable()
+    T_int8 = LLVM.Int8Type()
+    for f in mod.functions, bb in f.blocks, call in collect(bb.instructions)
+        isa(call, LLVM.CallInst) || continue
+        parts = copied_record_parts(dl, call)
+        isempty(parts) && continue
+        LLVM.@dispose B = LLVM.IRBuilder() begin
+            position!(B, LLVM.before(call))
+            B.debug_location = call.debug_location
+            dst, src = call.arguments[1], call.arguments[2]
+            dst = bitcast!(B, dst, LLVM.PointerType(T_int8, dst.value_type.addrspace))
+            src = bitcast!(B, src, LLVM.PointerType(T_int8, src.value_type.addrspace))
+            vals = LLVM.LoadInst[]
+            for (offset, T) in parts
+                val = load!(B, T, record_part_pointer!(B, src, offset, T))
+                LLVM.alignment!(val, alignment_at(memcpy_operand_alignment(call, 2), offset))
+                type_copied_value!(val, world, enzyme_ctx, dl, ctx, seen)
+                push!(vals, val)
+            end
+            for ((offset, T), val) in zip(parts, vals)
+                st = store!(B, val, record_part_pointer!(B, dst, offset, T))
+                LLVM.alignment!(st, alignment_at(memcpy_operand_alignment(call, 1), offset))
+            end
+        end
+        eraseInst(bb, call)
+    end
+    return nothing
+end
+
+# The address of a part of type `T`, `offset` bytes after the byte pointer `ptr`.
+function record_part_pointer!(B::LLVM.IRBuilder, @nospecialize(ptr::LLVM.Value), offset::Int, @nospecialize(T::LLVM.LLVMType))::LLVM.Value
+    ptr = inbounds_gep!(B, LLVM.Int8Type(), ptr, [LLVM.ConstantInt(offset)])
+    return bitcast!(B, ptr, LLVM.PointerType(T, ptr.value_type.addrspace))
+end
+
+# The alignment that is known `offset` bytes into memory with the alignment `align`.
+alignment_at(align::Int, offset::Int) = offset == 0 ? align : min(align, 1 << trailing_zeros(offset))
 
 # Split a memcpy into an sret with jlvaluet into individual load/stores.
 # By default only an sret that mixes GC-tracked pointers with other data is split: the
@@ -1635,7 +1736,7 @@ function memcpy_sret_split!(mod::LLVM.Module; all_tracked::Bool = false)
         sty = nothing
         for attr in collect(f.parameter_attributes[1])
             if attr.kind == sretkind
-                sty = attr.value
+                sty = (attr::LLVM.TypeAttribute).value
                 break
             end
         end
@@ -2265,7 +2366,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 v2, o2 = @dispose b2 = IRBuilder() begin
                     position!(b2, LLVM.before(bb.terminator))
                     v2, o2, hl2 = nodecayed_getparent(st, b2, vt, offset, hasload)
-                    if v2.value_type != sPT
+                    if v2.value_type::LLVM.LLVMType != sPT
                         if haskey(bbcache, bb)
                             v2 = bbcache[bb]
                         else
@@ -2296,9 +2397,9 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             nodecayed_getparent(st, b, v.operands[2], offset, hasload)
         rhs_v, rhs_offset, rhs_skipload =
             nodecayed_getparent(st, b, v.operands[3], offset, hasload)
-        if lhs_v.value_type != rhs_v.value_type ||
-                lhs_offset.value_type != rhs_offset.value_type ||
-                lhs_skipload != rhs_skipload
+        if lhs_v.value_type::LLVM.LLVMType != rhs_v.value_type::LLVM.LLVMType ||
+                lhs_offset.value_type::LLVM.LLVMType != rhs_offset.value_type::LLVM.LLVMType ||
+                lhs_skipload::Bool != rhs_skipload::Bool
             msg = sprint() do io
                 println(
                     io,
@@ -2319,9 +2420,9 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             mi, _ = Compiler.enzyme_custom_extract_mi(st.f, false) #=error=#
             world = enzyme_world_if_active()
             if mi !== nothing && world !== nothing
-                throw(EnzymeInternalError{Core.MethodInstance, UInt}(msg, string(st.f), bt, mi, world))
+                throw(EnzymeInternalError{Core.MethodInstance, UInt}(msg, string(st.f)::String, bt, mi, world))
             else
-                throw(EnzymeInternalError{Nothing, Nothing}(msg, string(st.f), bt, mi, nothing))
+                throw(EnzymeInternalError{Nothing, Nothing}(msg, string(st.f)::String, bt, mi, nothing))
             end
         end
         return select!(b, v.operands[1], lhs_v, rhs_v),
@@ -2341,9 +2442,9 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
     mi, _ = Compiler.enzyme_custom_extract_mi(st.f, false) #=error=#
     world = enzyme_world_if_active()
     if mi !== nothing && world !== nothing
-        throw(EnzymeInternalError{Core.MethodInstance, UInt}(msg, string(st.f), bt, mi, world))
+        throw(EnzymeInternalError{Core.MethodInstance, UInt}(msg, string(st.f)::String, bt, mi, world))
     else
-        throw(EnzymeInternalError{Nothing, Nothing}(msg, string(st.f), bt, mi, nothing))
+        throw(EnzymeInternalError{Nothing, Nothing}(msg, string(st.f)::String, bt, mi, nothing))
     end
 end
 
@@ -4127,10 +4228,10 @@ function remove_readonly_unused_calls!(fn::LLVM.Function, next::Set{String})
 
     for c in calls
         parentf = c.parent.parent
-        push!(next, parentf.name)
+        push!(next, parentf.name::String)
         erase!(c)
     end
-    push!(next, fn.name)
+    push!(next, fn.name::String)
     return true
 end
 
@@ -4244,7 +4345,7 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
             tc, tn = prop_global!(g)
             changed |= tc
             for f in tn
-                push!(next, f)
+                push!(next, f::String)
             end
         end
         tofinalize = Tuple{LLVM.Function, Bool, Vector{Int64}}[]
@@ -4475,7 +4576,7 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
                                 if isa(u, LLVM.CallInst)
                                     f2 = u.called_operand
                                     if isa(f2, LLVM.Function)
-                                        push!(next, f2.name)
+                                        push!(next, f2.name::String)
                                     end
                                 end
                                 changed = true
@@ -4552,7 +4653,7 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
                     end
                     if hasUse
                         changed = true
-                        push!(next, un.parent.parent.name)
+                        push!(next, un.parent.parent.name::String)
                         LLVM.replace_uses!(un, un.operands[argn])
                         # In `fn` itself, the argument may now have the uses the result had, which
                         # the check above has not seen. The next round decides about it.
@@ -4588,7 +4689,7 @@ function propagate_returned!(mod::LLVM.Module; keep_return_roots::Bool = false)
             todo = LLVM.CallInst[]
             for u in fn.uses
                 un = u.user
-                push!(next, un.parent.parent.name)
+                push!(next, un.parent.parent.name::String)
             end
             delete_writes_into_removed_args(fn, toremove, keepret)
             nm = fn.name
@@ -5001,7 +5102,7 @@ function removeDeadArgs!(
                 if length(collect(fn.parameters)) >= idx && any(
                         (
 
-                            (attr.kind == sretkind && any_jltypes(attr.value)) ||
+                            (attr.kind == sretkind && any_jltypes((attr::LLVM.TypeAttribute).value)) ||
                                 attr.kind == "enzymejl_returnRoots"
                         ) for attr in collect(fn.parameter_attributes[idx])
                     )
@@ -5393,7 +5494,7 @@ function remove_alwaysinline_roots!(mod::LLVM.Module)
 
             append!(newinst.function_attributes, inst.function_attributes)
             append!(newinst.return_attributes, inst.return_attributes)
-            for i in 1:(length(inst.arguments))
+            for i in 1:(length(inst.arguments)::Int)
                 append!(newinst.argument_attributes[i], inst.argument_attributes[i])
             end
             API.EnzymeCopyMetadata(newinst, inst)

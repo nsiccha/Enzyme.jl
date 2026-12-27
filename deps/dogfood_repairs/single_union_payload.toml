@@ -1,0 +1,2 @@
+summary = "Preserve the type of the only nonempty isbits member of a union return buffer so Reverse can differentiate filtered nested sums on Julia 1.10."
+tests = ["test/union_return_types.jl"]

@@ -296,6 +296,16 @@ function to_fullmd(world::UInt, @nospecialize(ET::Type), offset::Int, lim::Int, 
     return fullmd_entries_to_md(fullmd_entries(world, ET, offset, lim, sz_et))
 end
 
+# What `get_offsets` returned in another world, where its type is not known, as one concrete type.
+# With offsets of unknown type, `sO != minoff` below is code that other packages' methods of `==` discard.
+function typed_offsets(@nospecialize(offs))::Vector{Tuple{API.CConcreteType, Int}}
+    typed = Tuple{API.CConcreteType, Int}[]
+    for (sT, sO) in offs
+        push!(typed, (sT::API.CConcreteType, sO isa Int ? sO : Base.inferencebarrier(Int)(sO)::Int))
+    end
+    return typed
+end
+
 """
     fullmd_entries(world, T, offset, lim)
     fullmd_entries(world, ET, offset, lim, sz_et)
@@ -305,7 +315,7 @@ offsets relative to `offset`.
 """
 function fullmd_entries(world::UInt, @nospecialize(T::Type), offset::Int, lim::Int)
     entries = Tuple{API.CConcreteType, Int}[]
-    offs = Core._call_in_world_total(world, get_offsets, T)
+    offs = typed_offsets(Core._call_in_world_total(world, get_offsets, T))
 
     minoff = -1
     for (sT, sO) in offs
@@ -332,7 +342,7 @@ end
 
 function fullmd_entries(world::UInt, @nospecialize(ET::Type), offset::Int, lim::Int, sz_et::Int)
     entries = Tuple{API.CConcreteType, Int}[]
-    offs = Core._call_in_world_total(world, get_offsets, ET)
+    offs = typed_offsets(Core._call_in_world_total(world, get_offsets, ET))
     isempty(offs) && return entries
 
     end_off = offset + lim
@@ -584,7 +594,7 @@ else
         kind, T, addrspace = MT.parameters
         (kind === :not_atomic && addrspace === Core.CPU) || return tt
         (T isa Type && allocatedinline(T) && !Base.isbitsunion(T)) || return tt
-        elsize = Base.elsize(MT)
+        elsize = Base.elsize(MT)::Int
         (elsize > 0 && nbytes > INLINE_MEMORY_DATA_OFFSET) || return tt
         elt = typetree_in_world(world, T, ctx, dl, seen)
         for i in 0:(div(nbytes - INLINE_MEMORY_DATA_OFFSET, elsize) - 1)

@@ -1,0 +1,2 @@
+summary = "The search for an overwritten array behind another object, such as in a vector of arrays, looks up no method when a derivative starts it, so the derivative of a type-stable function is type stable"
+tests = ["test/overwritten_object_reads.jl", "test/precompile.jl"]

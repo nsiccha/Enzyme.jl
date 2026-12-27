@@ -1570,9 +1570,7 @@ end
 
 # Whether the reverse of the `getfield` call `orig` may add to the shadow of
 # `obj`: `rt_jl_getfield_rev` and `idx_jl_getfield_rev` only do so if `obj` is
-# active, and the value of its `field` is `ActiveState` or `MixedState`. `field`
-# is the 0-based index of the field if `is_nthfield`, and its name or 1-based
-# index otherwise.
+# active, and the value of its `field` is `ActiveState` or `MixedState`.
 function getfield_needs_rev(
         gutils::GradientUtils,
         orig::LLVM.CallInst,
@@ -1584,6 +1582,18 @@ function getfield_needs_rev(
     if is_constant_value(gutils, orig) || is_constant_value(gutils, obj)
         return false
     end
+    return field_may_be_active(obj, field, is_nthfield, enzyme_ctx)
+end
+
+# Whether the value of the `field` of `obj` may be `ActiveState` or `MixedState`.
+# `field` is the 0-based index of the field if `is_nthfield`, and its name or
+# 1-based index otherwise.
+function field_may_be_active(
+        @nospecialize(obj::LLVM.Value),
+        @nospecialize(field::LLVM.Value),
+        is_nthfield::Bool,
+        enzyme_ctx::EnzymeContext,
+    )::Bool
     found, OT, _ = abs_typeof(obj, enzyme_ctx, true)
     if !found
         return true

@@ -1,0 +1,2 @@
+summary = "Reverse of a loop that adds up squares doubles the adjoint of the sum once before the loop instead of adding each product to itself"
+tests = ["test/doubled_products.jl"]

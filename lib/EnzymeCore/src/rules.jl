@@ -425,7 +425,7 @@ The result has the same variables around the full tuple. Thus a variable has the
 value at each position, and the result has no free type variable.
 """
 function _rule_query(@nospecialize(Config), @nospecialize(TT0))
-    TT = Base.unwrap_unionall(TT0)
+    TT = Base.unwrap_unionall(TT0)::DataType
     ft = TT.parameters[1]
     tt = []
     for TTp in TT.parameters[2:end]

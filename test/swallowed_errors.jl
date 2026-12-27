@@ -268,6 +268,43 @@ end
     @test_throws Enzyme.Compiler.CustomRuleError autodiff(Forward, se_broken_rule, Duplicated(3.0, 1.0))
 end
 
+# The check looks up no method unless it raises an error, so the derivative of code that is type
+# stable is type stable too.
+se_guarded(x) = try
+    sum(abs2, x)
+catch
+    0.0
+end
+function se_recovers(x)
+    s = 0.0
+    for i in 1:3
+        s += try
+            i > length(x) ? throw(ArgumentError("i")) : x[i]^2
+        catch
+            2 * x[1]
+        end
+    end
+    return s
+end
+
+@testset "The check is no generic call: $(nameof(f)), $(nameof(typeof(mode)))" for (f, slope) in (
+            (se_guarded, [2.0, 4.0]), (se_recovers, [4.0, 4.0]),
+        ), mode in (Reverse, Forward)
+    x, dx = [1.0, 2.0], mode isa ForwardMode ? ones(2) : zeros(2)
+    returned = mode isa ForwardMode ? () : (Active,)
+    report = Enzyme.derivative_report() do
+        autodiff(mode, Const(f), returned..., Duplicated(x, dx))
+    end
+    findings = [f for d in report.derivatives for f in d.findings]
+    @test any(f -> f.callee == "enzyme_swallowed_error" && !f.throw_only, findings)
+    @test isempty(filter(f -> !f.throw_only && f.kind in (:dynamic_dispatch, :enzyme_runtime_fallback, :box), findings))
+    if mode isa ForwardMode
+        @test report.value[1] ≈ sum(slope)
+    else
+        @test dx ≈ slope
+    end
+end
+
 # The check itself, on exceptions that are thrown here.
 const SE_MESSAGE = "a write"
 const SE_ERROR = EnzymeMutabilityException(Base.unsafe_convert(Cstring, SE_MESSAGE))
@@ -281,7 +318,8 @@ function se_caught(errs...)
     try
         se_throw_all(errs...)
     catch
-        Enzyme.Compiler.raise_swallowed_error(Int(state))
+        err = Enzyme.Compiler.swallowed_error(Int(state))
+        err === nothing || Enzyme.Compiler.raise_swallowed_error(err)
         return true
     end
 end

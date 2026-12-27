@@ -1,0 +1,2 @@
+summary = "sort! on floating-point arrays supports batched Reverse and constant inputs and skips inactive shadows that share the primal"
+tests = ["test/rules/internal_rules/sorting.jl", "test/returned_argument_rules.jl"]

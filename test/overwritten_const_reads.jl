@@ -591,7 +591,8 @@ end
             fn = mod.functions["column"]
             arrays = LLVM.Value[fn.parameters[1], fn.parameters[2]]
             dims = case == :vector ? 1 : case == :unknown_rank ? 0 : 2
-            scope = Enzyme.Compiler.OffsetScope(fn, arrays, case != :resize, dims)
+            facts = Enzyme.Compiler.OffsetFacts(fn)
+            scope = Enzyme.Compiler.OffsetScope(facts, arrays, case != :resize, dims)
             union!(scope.sure, arrays)
             store = only(i for i in fn.entry.instructions if i isa LLVM.StoreInst)
             load = only(i for i in only(scope.loops).header.instructions if i isa LLVM.LoadInst)
@@ -603,6 +604,14 @@ end
             # Reading the previous row must still count as a read of row 1.
             previous = Enzyme.Compiler.plus(at, Enzyme.Compiler.constant_offset(-8))
             @test !Enzyme.Compiler.reads_before_write(scope, load, store, previous, first_row, 8)
+            # A proof kept for other pairs of arrays must say that it asked about this argument.
+            if case == :equal
+                asked = Set{Tuple{LLVM.Value, Int}}()
+                unnamed = Enzyme.Compiler.OffsetScope(facts, LLVM.Value[], true, dims, asked)
+                index = only(i for i in load.parent.instructions if i isa LLVM.SelectInst)
+                @test !Enzyme.Compiler.excludes_singleton(unnamed, index, index.operands[1].operands[1])
+                @test (fn.parameters[2], Enzyme.Compiler.ARGUMENT_ITSELF) in asked
+            end
         end
     end
 end

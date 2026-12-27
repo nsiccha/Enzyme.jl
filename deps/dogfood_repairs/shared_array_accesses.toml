@@ -1,0 +1,2 @@
+summary = "When many arguments or fields hold arrays, Enzyme reuses the analysis of their reads and writes while compiling checks for overwritten reads"
+tests = ["test/overwritten_array_pairs.jl"]

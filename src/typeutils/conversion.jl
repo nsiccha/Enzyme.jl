@@ -57,7 +57,7 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
         len = Type.length
         Tup = NTuple{len, T}
         if sub
-            return NamedTuple{ntuple(Core.Symbol, Val(len)), Tup}, false
+            return NamedTuple{index_names(len), Tup}, false
         else
             return Tup, false
         end
@@ -67,7 +67,7 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
         len = Type.length
         Tup = NTuple{len, Core.VecElement{T}}
         if sub
-            return NamedTuple{ntuple(Core.Symbol, Val(len)), Tup}, false
+            return NamedTuple{index_names(len), Tup}, false
         else
             return Tup, false
         end

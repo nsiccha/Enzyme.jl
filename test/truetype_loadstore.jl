@@ -75,11 +75,57 @@ end
         # integers only: nothing to say
         @test truetype_of(TruetypeLayout, off_n, 1, W) === nothing
         @test truetype_of(TruetypeLayout, off_n, 2, W) === nothing
-        # the LLVM type already says it is a float
+        # A double store through a cast of integer storage proves no field type.
         @test truetype_of(TruetypeLayout, 0, 3) === nothing
         # the bytes of an inline Union of a float and an integer have no single type
         @test truetype_of(TruetypeUnionLayout, 0, 1) == "!{!\"Float@double\", $I 0}"
         @test truetype_of(TruetypeUnionLayout, 8, 2) === nothing
+    end
+end
+
+# A vararg tuple can keep a floating-point field beside a reference on the
+# stack. Both a literal zero and a parameter receiving it used to go untyped.
+function check_float_field(T, concrete)
+    world = Base.get_world_counter()
+    ctx = Enzyme.Compiler.EnzymeContext(world)
+    mod = LLVM.Module("float_field")
+    return try
+        i32 = LLVM.Int32Type()
+        fn = LLVM.Function(mod, "pack", LLVM.FunctionType(LLVM.VoidType(), [T, i32]))
+        value, index = LLVM.parameters(fn)
+        LLVM.IRBuilder() do b
+            LLVM.position!(b, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+            ty = LLVM.StructType([T, LLVM.PointerType(i32), LLVM.ArrayType(T, 2)])
+            slot = LLVM.alloca!(b, ty)
+            z = LLVM.ConstantInt(i32, 0)
+            two = LLVM.ConstantInt(i32, 2)
+            field = LLVM.gep!(b, ty, slot, [z, z])
+            literal = LLVM.store!(b, LLVM.ConstantFP(T, 0.0), field)
+            arg = LLVM.store!(b, value, field)
+            element = LLVM.gep!(b, ty, slot, [z, two, LLVM.ConstantInt(i32, 1)])
+            nested = LLVM.store!(b, value, element)
+            for st in (literal, arg, nested)
+                @test Enzyme.Compiler.loadstore_entries(world, st, mod.datalayout, ctx) == [(concrete, 0)]
+            end
+            # Neither a variable index nor a constant beyond the end proves
+            # which field the store reaches.
+            for i in (index, two)
+                ptr = LLVM.gep!(b, ty, slot, LLVM.Value[z, two, i])
+                st = LLVM.store!(b, value, ptr)
+                @test Enzyme.Compiler.loadstore_entries(world, st, mod.datalayout, ctx) === nothing
+            end
+            LLVM.ret!(b)
+        end
+    finally
+        LLVM.dispose(mod)
+    end
+end
+
+@testset "floating-point stores to fields of a mixed stack slot" begin
+    LLVM.Context() do _
+        check_float_field(LLVM.HalfType(), Enzyme.API.DT_Half)
+        check_float_field(LLVM.FloatType(), Enzyme.API.DT_Float)
+        check_float_field(LLVM.DoubleType(), Enzyme.API.DT_Double)
     end
 end
 

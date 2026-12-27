@@ -1,0 +1,2 @@
+summary = "When many arguments hold arrays inside other objects, Enzyme shares the plans for finding them and checks groups of possible overwrites together on each gradient call"
+tests = ["test/overwritten_object_pairs.jl"]

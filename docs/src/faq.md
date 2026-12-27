@@ -409,7 +409,21 @@ x = [1.0, 2.0]
 Enzyme.autodiff(Reverse, Const(f), Active, Const(x), Duplicated(x, zero(x)))  # raises
 ```
 
-A function that reads each element before it overwrites it, such as `x .= W .* x`, keeps its right gradient. Enzyme proves that order when it compiles the derivative. Where it cannot, it raises although nothing would be lost. Two arrays that share no memory never raise.
+A function that reads each element before it overwrites it, such as `x .= W .* x`, keeps its right gradient. Two arrays that share no memory never raise.
+
+One buffer can also hold constants in one part and what the function computes in another. Then nothing is lost:
+
+```julia
+function g(W, x)
+    x[3] = 2 * x[1]
+    return W[4] * x[3]  # the function never stores anything in element 4
+end
+
+x = [1.0, 2.0, 0.0, 5.0]
+Enzyme.autodiff(Reverse, Const(g), Active, Const(x), Duplicated(x, zero(x)))
+```
+
+Which elements a function stores and reads is often only known when it runs. If the arguments share memory, the derivative therefore notes both and raises if they overlap. That error comes at the end of the function, which may have changed the arrays by then. In some cases the derivative cannot tell the elements, and all elements of the array count. That goes for functions that call themselves, for calls that Julia only resolves when they run, for arrays that change their size, and for a derivative that is differentiated again. Gaps can count, too: for a loop that skips elements, such as `x[3i] = …`, all elements from the first to the last one count, and if a function stores something in more than 16 separate places, so do elements in some of the gaps between them.
 
 The array can also sit in a tuple, a struct, a view, a `Ref` or a callable, as in `Const((x, 1))` or `Const(view(x, 1:2))`. Two views of one array, such as two columns of a matrix, only count as sharing memory if they have an element in common.
 

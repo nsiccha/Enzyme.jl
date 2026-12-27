@@ -1268,6 +1268,41 @@ end
     @test only_d.called["d"][1] == TP.TAPE_SCOPE_RESERVE
     @test !haskey(only_d.called, TP.TAPE_ARENA_RESERVE)
 
+    # An arena that starts empty takes a chunk for its first small cache. One that starts with a
+    # chunk in the frame may not (repair `tape_frame_chunk`), so what may take a cache after it
+    # may still be the first to borrow.
+    after_small(arena, more) = tpi_scope(
+        TPI_HEAD * TPI_ARENA * """
+            define double @d(double %x, i64 %n) "enzyme_tape_scope"="extent" {
+            entry:
+              %arena = alloca $arena
+              %state = bitcast $arena* %arena to i64*
+              %p = call i8* @__enzyme_caller_tape_reserve(i64* %state, i64 %n)
+              %c = icmp eq i64 %n, 0
+            $more
+            out:
+              call void @__enzyme_caller_tape_release(i64* %state)
+              ret double %x
+            }
+            """
+    )
+    empty, in_frame = "[3 x i64]", "[38 x i64]"
+    branch = "  br i1 %c, label %out, label %work\nwork:\n"
+    helper = "  call void @inner(i64 %n)\n  br label %out"
+    direct = "  %q = call i8* @enzyme_tape_alloc(i64 %n)\n  call void @enzyme_tape_free(i8* %q)\n  br label %out"
+    @test after_small(empty, branch * helper).called["d"] == [TP.TAPE_SCOPE_RESERVE, "inner", TP.TAPE_ARENA_RELEASE]
+    maybe = after_small(in_frame, branch * helper)
+    @test maybe.called["d"] == [TP.TAPE_SCOPE_RESERVE, TP.TAPE_SCOPE_ENTER, "inner", TP.TAPE_ARENA_RELEASE]
+    @test maybe.guards == ["work"]
+    # Where the other always runs, the derivative borrows first of all, as below.
+    @test after_small(empty, helper).called["d"][1] == TP.TAPE_SCOPE_RESERVE
+    @test after_small(in_frame, helper).called["d"] == [TP.TAPE_SCOPE_ENTER, TP.TAPE_ARENA_RESERVE, "inner", TP.TAPE_ARENA_RELEASE]
+    # A cache that gets the frame borrows by itself if it is the first.
+    for arena in (empty, in_frame)
+        @test after_small(arena, branch * direct).called["d"] ==
+            [TP.TAPE_SCOPE_RESERVE, "enzyme_tape_scope_alloc", "enzyme_tape_free", TP.TAPE_ARENA_RELEASE]
+    end
+
     # A function that may take a cache runs where no cache of the derivative ran before: the
     # derivative borrows with a call of its own, first of all.
     for body in (

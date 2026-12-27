@@ -550,6 +550,26 @@ end
     return nothing
 end
 
+@register_fwd function range_note_fwd(B, orig, gutils, normalR, shadowR)
+    keep_range_note!(B, gutils, orig)
+    return true
+end
+
+@register_aug function range_note_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    keep_range_note!(B, gutils, orig)
+    return true
+end
+
+@register_rev function range_note_rev(B, orig, gutils, tape)
+    drop_range_note!(gutils, orig)
+    return nothing
+end
+
+# The reverse pass makes no notes, so the tape holds nothing for them.
+@register_diffuse function range_note_diffuse(orig::LLVM.CallInst, gutils::GradientUtils, @nospecialize(val::LLVM.Value), isshadow::Bool, mode::API.CDerivativeMode)
+    return (false, false)
+end
+
 @register_rev function duplicate_rev(B, orig, gutils, tape)
     origops = orig.arguments
     ops = [new_from_original(gutils, o) for o in origops]
@@ -2727,6 +2747,13 @@ end
         @augfunc(overwritten_read_augfwd),
         @revfunc(overwritten_read_rev),
         @fwdfunc(overwritten_read_fwd),
+    )
+    register_handler!(
+        (RANGE_NOTES, RANGE_NOTE_CALLS...),
+        @augfunc(range_note_augfwd),
+        @revfunc(range_note_rev),
+        @fwdfunc(range_note_fwd),
+        @diffusefunc(range_note_diffuse),
     )
     register_handler!(
         (CONSTANT_STORAGE_CHECK,),

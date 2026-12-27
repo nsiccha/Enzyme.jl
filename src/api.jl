@@ -680,7 +680,7 @@ function EnzymeGradientUtilsGetConstantOriginArgs(gutils, orig::LLVM.CallInst)
     return found == 1 ? data : nothing
 end
 
-EnzymeGradientUtilsGetDiffeType(gutils, op, isforeign) = ccall(
+EnzymeGradientUtilsGetDiffeType(gutils, op::Union{LLVM.Value, LLVM.API.LLVMValueRef}, isforeign::Bool) = ccall(
     (:EnzymeGradientUtilsGetDiffeType, libEnzyme),
     CDIFFE_TYPE,
     (EnzymeGradientUtilsRef, LLVMValueRef, UInt8),
@@ -880,13 +880,13 @@ function sub_transfer(
         if secretty === nothing
             secretty = Base.unsafe_convert(LLVMTypeRef, C_NULL)
         else
-            secretty = Base.unsafe_convert(LLVMTypeRef, secretty)
+            secretty = Base.unsafe_convert(LLVMTypeRef, secretty)::LLVMTypeRef
         end
 
         if origdst === nothing
             origdst = Base.unsafe_convert(LLVMValueRef, C_NULL)
         else
-            origdst = Base.unsafe_convert(LLVMValueRef, origdst)
+            origdst = Base.unsafe_convert(LLVMValueRef, origdst)::LLVMValueRef
         end
 
         EnzymeGradientUtilsSubTransferHelper(
@@ -1267,8 +1267,11 @@ add into one rounding, without globally permitting reassociation or assumptions 
 NaN or infinity. `fast_math_flags!()` clears these global permissions. Independently,
 an eligible primal additive reduction with explicit `reassoc` permission (for example,
 a Julia `@simd` sum) grants that permission to proven independent adjoint sums of
-loop-invariant values. Enzyme adds it only to those additive updates, preserving the
-configured flags on the products and divisions it emits for each contribution.
+loop-invariant values. Enzyme also permits regrouping the coefficient gradient of
+`mul!(r, X, q)` when it recognizes LinearAlgebra's dense row loop with a
+`Matrix{Float32}` and two `Vector{Float64}` arguments. This can change the result
+substantially when terms cancel. Both permissions apply only to additive updates
+and preserve the configured flags on products and divisions.
 `reassoc` can underflow a representable derivative (the Reverse derivative of
 `exp(log(t * 1e-190))` becomes `0.0`), and `arcp` loses digits where a division
 cancels. Only arithmetic libEnzyme emits for derivatives is affected, not the primal

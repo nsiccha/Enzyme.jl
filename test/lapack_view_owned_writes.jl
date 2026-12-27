@@ -88,8 +88,15 @@ owned_view_ir(f, argtypes) = sprint() do io
     )
 end
 
+# The stage has no tape if its augmented forward pass returns nothing, or if
+# libEnzyme differentiates it in one pass, without an augmented forward pass.
 const tape_free_owned_view_distance =
     r"define[^\n]*void @augmented_julia_owned_view_distance_"
+rereads_owned_view_distance(ir) = occursin(tape_free_owned_view_distance, ir) ||
+    (
+    !occursin(r"define[^\n]*@augmented_julia_owned_view_distance_", ir) &&
+        occursin(r"define[^\n]*@diffejulia_owned_view_distance_", ir)
+)
 
 function central_difference(f, x, k; h = 1.0e-6)
     xp = copy(x)
@@ -109,9 +116,9 @@ end
     end
     ir = owned_view_ir(owned_view_loss, Tuple{Duplicated{Vector{Float64}}, Const{Vector{Float64}}})
     if VERSION < v"1.11-"
-        @test occursin(tape_free_owned_view_distance, ir) broken = !owned_view_writes
+        @test rereads_owned_view_distance(ir) broken = !owned_view_writes
     else
-        @test_skip occursin(tape_free_owned_view_distance, ir)
+        @test_skip rereads_owned_view_distance(ir)
     end
 end
 

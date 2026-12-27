@@ -1599,13 +1599,23 @@ end
 import GPUCompiler:
     DYNAMIC_CALL, DELAYED_BINDING, RUNTIME_FUNCTION, UNKNOWN_FUNCTION, POINTER_FUNCTION
 import GPUCompiler: isintrinsic
+
+# Whether the operands are all the same value. A loop, as in `is_among`.
+function all_equal(operands)::Bool
+    v = first(operands)
+    for operand in operands
+        operand == v || return false
+    end
+    return true
+end
+
 function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRError}, imported::Set{String}, inst::LLVM.CallInst, calls::Vector{LLVM.CallInst}, mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     world = job.world
     method_table = Core.Compiler.method_table(interp)
     bt = instruction_backtrace(inst)
     dest = inst.called_operand
 
-    if isa(dest, LLVM.PHIInst) && !isempty(dest.operands) && all(Base.Fix1(==, dest.operands[1]), dest.operands)
+    if isa(dest, LLVM.PHIInst) && !isempty(dest.operands) && all_equal(dest.operands)
         dest = dest.operands[1]
         inst.called_operand = dest
     end
@@ -2027,12 +2037,12 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
             end
 
             if isa(dest, LLVM.Function) && in(dest.name, keys(generic_method_offsets))
-                offset, start = generic_method_offsets[dest.name]
+                offset, start = generic_method_offsets[dest.name]::Tuple{Int, Int}
                 # Add 1 to account for function being first arg
                 legal, flibty, byref = abs_typeof(inst.operands[offset + 1], enzyme_ctx)
                 if legal
                     tys = Union{Type, Core.TypeofVararg}[flibty]
-                    for op in @view inst.arguments[(start + 1):end]
+                    for op in @view inst.arguments[(start::Int + 1):end]
                         legal, typ, byref2 = abs_typeof(op, enzyme_ctx, true)
                         if !legal
                             typ = Any
@@ -2089,12 +2099,12 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
             end
 
             # look it up in the Julia JIT cache
-            frames = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ptr, 0)
+            frames = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ptr, 0)::Core.SimpleVector
 
             if length(frames) >= 1
                 fn, file, line, linfo, fromC, inlined = last(frames)
 
-                fn = string(fn)
+                fn = string(fn)::String
 
                 if fromC
 
@@ -2152,12 +2162,12 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
         end
         dest = dest.operands[1]
         if isa(dest, LLVM.Function) && in(dest.name, keys(generic_method_offsets))
-            offset, start = generic_method_offsets[dest.name]
+            offset, start = generic_method_offsets[dest.name]::Tuple{Int, Int}
 
             legal, flibty, byref = abs_typeof(inst.operands[offset], enzyme_ctx)
             if legal
                 tys = Union{Type, Core.TypeofVararg}[flibty]
-                for op in @view inst.arguments[start:end]
+                for op in @view inst.arguments[(start::Int):end]
                     legal, typ, byref2 = abs_typeof(op, enzyme_ctx, true)
                     if !legal
                         typ = Any
@@ -2168,7 +2178,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                 flib = unbind(flib)
                 if legal && isa(flib, Core.MethodInstance)
                     if !Base.isvarargtype(flib.specTypes.parameters[end])
-                        if length(tys) != length(flib.specTypes.parameters)
+                        if length(tys)::Int != length((flib.specTypes::DataType).parameters)
                             msg = sprint() do io::IO
                                 println(
                                     io,
@@ -2280,7 +2290,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
             for ind in cur.indices
                 noff = (noff..., convert(Int, ind))
             end
-            push!(todo, (cur.operands[1], noff))
+            push!(todo, (cur.operands[1]::LLVM.Value, noff::AggregatePath))
             continue
         end
 
