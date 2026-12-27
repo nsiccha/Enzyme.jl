@@ -1032,33 +1032,85 @@ function EnzymeRules.reverse(
     return (nothing, nothing)
 end
 
-# The part of dA that trtrs! reads.
-function _trtrs_used_part(uplo::AbstractChar, diag::AbstractChar, dA::AbstractMatrix)
-    M = copyto!(similar(dA, size(dA)), dA)
+# Rows of column j with a tangent. A unit diagonal has no tangent.
+@inline function _trtrs_rows(uplo, diag, n, j)
     k = diag == 'U' ? 1 : 0
-    return uplo == 'L' ? tril!(M, -k) : triu!(M, k)
+    return uplo == 'L' ? ((j + k):n) : (1:(j - k))
 end
 
-# dB -= op(M) * X
-function _trtrs_sub_op_mul!(dB, trans::AbstractChar, M, X)
-    α, β = -one(eltype(dB)), one(eltype(dB))
-    if trans == 'N'
-        mul!(dB, M, X, α, β)
-    elseif trans == 'T'
-        mul!(dB, transpose(M), X, α, β)
-    else
-        mul!(dB, adjoint(M), X, α, β)
+# The rows and columns of a block on the diagonal, of which only a triangle is used.
+const _TRTRS_BLOCK = 16
+
+# Once the triangles of all blocks of s rows and columns are done, that of a block of
+# 2s lacks only one rectangle of s×s. Doubling s covers the rest in few large products.
+function _trtrs_offdiag!(f!::F, dA, uplo, args::Vararg{Any, N}) where {F, N}
+    n = size(dA, 1)
+    s = _TRTRS_BLOCK
+    while s < n
+        for mid in s:(2s):(n - 1)
+            before, after = (mid - s + 1):mid, (mid + 1):min(mid + s, n)
+            rows, cols = uplo == 'L' ? (after, before) : (before, after)
+            f!(view(dA, rows, cols), rows, cols, args...)
+        end
+        s *= 2
     end
+    return nothing
+end
+
+# dB -= op(dA) X. Visit dA by column for both the product and its transposes.
+function _trtrs_sub_op_mul!(dB, uplo, trans, diag, dA, X::AbstractVector{T}) where {T}
+    n = size(dA, 1)
+    @inbounds for j in 1:n
+        rows = _trtrs_rows(uplo, diag, n, j)
+        if trans == 'N'
+            x = X[j]
+            @simd for i in rows
+                dB[i] -= dA[i, j] * x
+            end
+        else
+            z = zero(T)
+            @simd for i in rows
+                a = dA[i, j]
+                z += (trans == 'C' ? conj(a) : a) * X[i]
+            end
+            dB[j] -= z
+        end
+    end
+    return dB
+end
+
+function _trtrs_tangent_block!(M, rows, cols, dB, trans, X::AbstractMatrix{T}) where {T}
+    dest, src = trans == 'N' ? (rows, cols) : (cols, rows)
+    LinearAlgebra.BLAS.gemm!(trans, 'N', -one(T), M, view(X, src, :), one(T), view(dB, dest, :))
+    return nothing
+end
+
+# Pack only the diagonal blocks. The same triangle of the buffer stays zero throughout,
+# including the diagonal for a unit triangular solve. All other blocks use dA directly.
+function _trtrs_sub_op_mul!(dB, uplo, trans, diag, dA, X::AbstractMatrix{T}) where {T}
+    isempty(X) && return dB
+    n = size(dA, 1)
+    s = _TRTRS_BLOCK
+    buffer = zeros(T, s, s)
+    for start in 1:s:n
+        J = start:min(start + s - 1, n)
+        m = length(J)
+        M = view(buffer, 1:m, 1:m)
+        D = view(dA, J, J)
+        for j in 1:m, i in _trtrs_rows(uplo, diag, m, j)
+            @inbounds M[i, j] = D[i, j]
+        end
+        _trtrs_tangent_block!(M, J, J, dB, trans, X)
+    end
+    _trtrs_offdiag!(_trtrs_tangent_block!, dA, uplo, dB, trans, X)
     return dB
 end
 
 # dA[i, j] -= G[i, j] over the part of dA that trtrs! reads.
 function _trtrs_sub_used_part!(dA, uplo::AbstractChar, diag::AbstractChar, G)
     n = size(dA, 1)
-    k = diag == 'U' ? 1 : 0
     for j in 1:n
-        rows = uplo == 'L' ? ((j + k):n) : (1:(j - k))
-        for i in rows
+        for i in _trtrs_rows(uplo, diag, n, j)
             @inbounds dA[i, j] -= G[i, j]
         end
     end
@@ -1069,24 +1121,22 @@ end
 # Neither method makes the n×n matrix P Qᵀ.
 function _trtrs_sub_product!(dA, uplo::AbstractChar, diag::AbstractChar, P::AbstractVector, Q::AbstractVector)
     n = size(dA, 1)
-    k = diag == 'U' ? 1 : 0
     @inbounds for j in 1:n
         q = Q[j]
-        rows = uplo == 'L' ? ((j + k):n) : (1:(j - k))
-        @simd for i in rows
+        @simd for i in _trtrs_rows(uplo, diag, n, j)
             dA[i, j] -= P[i] * q
         end
     end
     return dA
 end
 
-# The rows and columns of a block on the diagonal, of which only a triangle is used.
-const _TRTRS_BLOCK = 16
+function _trtrs_adjoint_block!(M, rows, cols, P::AbstractMatrix{T}, Q) where {T}
+    LinearAlgebra.BLAS.gemm!('N', 'T', -one(T), view(P, rows, :), view(Q, cols, :), one(T), M)
+    return nothing
+end
 
 # For matrices, gemm! is much faster than a loop, but it updates whole rectangles. So form the
-# product of each block on the diagonal in a small buffer and subtract its triangle. Once the
-# triangles of all blocks of s rows and columns are done, that of a block of 2s lacks only one
-# rectangle of s×s, so doubling s covers the rest in few and large products.
+# product of each block on the diagonal in a small buffer and subtract its triangle.
 function _trtrs_sub_product!(
         dA, uplo::AbstractChar, diag::AbstractChar, P::AbstractMatrix{T}, Q::AbstractMatrix{T}
     ) where {T}
@@ -1099,21 +1149,14 @@ function _trtrs_sub_product!(
         LinearAlgebra.BLAS.gemm!('N', 'T', one(T), view(P, J, :), view(Q, J, :), zero(T), G)
         _trtrs_sub_used_part!(view(dA, J, J), uplo, diag, G)
     end
-    while s < n
-        for mid in s:(2s):(n - 1)
-            before, after = (mid - s + 1):mid, (mid + 1):min(mid + s, n)
-            rows, cols = uplo == 'L' ? (after, before) : (before, after)
-            LinearAlgebra.BLAS.gemm!('N', 'T', -one(T), view(P, rows, :), view(Q, cols, :), one(T), view(dA, rows, cols))
-        end
-        s *= 2
-    end
+    _trtrs_offdiag!(_trtrs_adjoint_block!, dA, uplo, P, Q)
     return dA
 end
 
 # Tangent of X = op(A) \ B, into dB: dX = op(A) \ (dB - op(dA) X).
 function _trtrs_tangent!(uplo, trans, diag, A, dA, X, dB)
     if dA !== nothing
-        _trtrs_sub_op_mul!(dB, trans, _trtrs_used_part(uplo, diag, dA), X)
+        _trtrs_sub_op_mul!(dB, uplo, trans, diag, dA, X)
     end
     LinearAlgebra.LAPACK.trtrs!(uplo, trans, diag, A, dB)
     return dB
@@ -1136,7 +1179,7 @@ end
 function EnzymeRules.forward(
         config::EnzymeRules.FwdConfig,
         func::Const{typeof(LinearAlgebra.LAPACK.trtrs!)},
-        RT::Type{<:Union{Const, Duplicated, BatchDuplicated}},
+        RT::Type{<:Union{Const, Duplicated, DuplicatedNoNeed, BatchDuplicated, BatchDuplicatedNoNeed}},
         uplo::Const{<:AbstractChar},
         trans::Const{<:AbstractChar},
         diag::Const{<:AbstractChar},

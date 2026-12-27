@@ -1,0 +1,2 @@
+summary = "Forward through LAPACK.trtrs! accepts a tangent-only result and uses the triangular matrix tangent directly, with no allocation for a vector and one 16×16 buffer per active direction for a matrix of right-hand sides"
+tests = ["test/trtrs_forward_storage.jl", "test/rules/internal_rules/triangular_solve.jl"]
