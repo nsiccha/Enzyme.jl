@@ -196,6 +196,128 @@ end
     end
 end
 
+@testset "Indexed accesses keep instruction order across fields" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        data = typed ? "double*" : "ptr"
+        obj = typed ? "double**" : "ptr"
+        fields = typed ? "double***" : "ptr"
+        for n in (2, 32)
+            ir = IOBuffer()
+            println(ir, "define double @fields($fields %r, double %x) {\nentry:")
+            previous = "%x"
+            for i in 1:n
+                println(
+                    ir, """
+                        %at$i = getelementptr $obj, $fields %r, i64 $(i - 1)
+                        %a$i = load $obj, $fields %at$i
+                        %p$i = load $data, $obj %a$i
+                        %q$i = getelementptr double, $data %p$i, i64 1
+                        store double %x, $data %p$i
+                        %early$i = load double, $data %q$i
+                        %late$i = load double, $data %p$i
+                        %pair$i = fadd double %early$i, %late$i
+                        %sum$i = fadd double $previous, %pair$i
+                        br label %next$i
+                    next$i:"""
+                )
+                previous = "%sum$i"
+            end
+            println(ir, "    ret double %sum$n\n}")
+            LLVM.@dispose mod = parse(LLVM.Module, String(take!(ir))) begin
+                LLVM.verify(mod)
+                fn = mod.functions["fields"]
+                index = OAP.ArrayAccessIndex(fn)
+                cache = OAP.ArrayAccessCache(OAP.ArrayWalk(true, false), index)
+                for i in n:-1:1, writes in (true, false)
+                    array = OAP.ArgumentArray(OAP.FROM_CONST, 1, (i - 1) * sizeof(Int), Vector{Float64}, true, nothing)
+                    actual = OAP.array_accesses!(cache, fn, array, writes, nothing)
+                    full = OAP.ArrayAccesses(fn, OAP.ArrayRoots(array), writes, nothing, OAP.ArrayWalk(true, false))
+                    @test actual.accesses == full.accesses
+                    @test length(actual.accesses) == (writes ? 1 : 2)
+                    # The load of the data pointer, the store and both reads.
+                    @test length(OAP.access_candidates(index, actual.name)) == 4
+                end
+                @test length(index.loads[fn.parameters[1]]) == n
+            end
+        end
+    end
+end
+
+@testset "A variable field and multiple paths to one call" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        data = typed ? "double*" : "ptr"
+        obj = typed ? "double**" : "ptr"
+        fields = typed ? "double***" : "ptr"
+        ir = """
+        declare double @consume($data, $data)
+        define double @pick($fields %r, i64 %i) {
+            %at = getelementptr $obj, $fields %r, i64 %i
+            %a = load $obj, $fields %at
+            %p = load $data, $obj %a
+            %v = call double @consume($data %p, $data %p)
+            ret double %v
+        }
+        """
+        LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+            LLVM.verify(mod)
+            fn = mod.functions["pick"]
+            index = OAP.ArrayAccessIndex(fn)
+            for at in (0, sizeof(Int))
+                roots = OAP.ArrayRoots(OAP.ArgumentArray(OAP.FROM_CONST, 1, at, Vector{Float64}, true, nothing))
+                full = OAP.ArrayAccesses(fn, roots, false, nothing, OAP.ArrayWalk(true, false))
+                actual = OAP.ArrayAccesses(fn, roots, false, nothing, OAP.ArrayWalk(true, false), index)
+                @test index.loads[fn.parameters[1]] === nothing
+                @test actual.accesses == full.accesses
+                @test first(actual.accesses).inst isa LLVM.CallInst
+                ids = OAP.access_candidates(index, actual.name)
+                @test issorted(ids) && allunique(ids)
+            end
+        end
+    end
+end
+
+@testset "A callee can read a global without an argument" begin
+    LLVM.Context() do ctx
+        data = LLVM.supports_typed_pointers(ctx) ? "double*" : "ptr"
+        obj = LLVM.supports_typed_pointers(ctx) ? "double**" : "ptr"
+        ir = """
+        @buffer = external global $data
+        define double @get() {
+            %p = load $data, $obj @buffer
+            %v = load double, $data %p
+            ret double %v
+        }
+        define double @caller(i1 %b) {
+            br i1 %b, label %error, label %ok
+        error:
+            %a = call double @get()
+            unreachable
+        ok:
+            %c = call double @get()
+            ret double %c
+        }
+        """
+        LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+            LLVM.verify(mod)
+            fn, callee = mod.functions["caller"], mod.functions["get"]
+            buffer = mod.globals["buffer"]
+            array = OAP.GlobalArray((buffer, Tuple{Int, DataType}[]))
+            array.objects[callee] = LLVM.Value[buffer]
+            push!(array.users, fn, callee)
+            roots = OAP.ArrayRoots([array])
+            index = OAP.ArrayAccessIndex(fn)
+            for catches in (false, true)
+                full = OAP.ArrayAccesses(fn, roots, false, nothing, OAP.ArrayWalk(true, catches))
+                actual = OAP.ArrayAccesses(fn, roots, false, nothing, OAP.ArrayWalk(true, catches), index)
+                @test actual.accesses == full.accesses
+                @test length(actual.accesses) == (catches ? 2 : 1)
+            end
+        end
+    end
+end
+
 function read_after_stores(x, r, w)
     w[1][1] = x[1]
     w[2][1] = 2 * x[1]

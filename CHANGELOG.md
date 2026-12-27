@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- When compiling a Reverse gradient with many arrays, Enzyme now indexes
+  possible reads and writes once per batch. Looking up another array skips
+  unrelated instructions and reuses the locations of simple pointer fields.
+  Check with `Enzyme.has_dogfood_repair(:indexed_array_accesses)`.
 - Reverse through `make_zero` now contributes zero to the gradient of an
   active input in every batch lane. On Julia 1.10, differentiating
   `x^2 + make_zero(x)` could raise a `MethodError` when the call survived
