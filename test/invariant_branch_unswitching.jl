@@ -316,13 +316,30 @@ end
     end
 end
 
+# Count each index choice once per loop. LLVM can unroll a loop and put
+# the leftover iterations in a prologue or epilogue. The two unswitched
+# loops can test the very same condition, so keep their blocks distinct.
+function loop_index_choices(ir)
+    choices = Set{Tuple{String, String}}()
+    block = ""
+    for line in eachline(IOBuffer(ir))
+        label = match(r"^(\S+):", line)
+        if label !== nothing
+            block = replace(label[1], r"\.(?:prol|epil)$" => "")
+        end
+        choice = match(r"select i1 ([^,]+), i64 0, i64 %", line)
+        choice === nothing || push!(choices, (block, choice[1]))
+    end
+    return choices
+end
+
 @testset "An empty reverse loop leaves room to specialize the other loop" begin
     if VERSION < v"1.11" && Base.JLOptions().check_bounds != 1
         ir = guarded_rows_ir(scaled_squared_error)
         @test occursin("fdiv", ir)
         # With the empty loop still present, both copies of the reverse loop
         # select an index per row. Only the singleton case needs that choice now.
-        @test count(r"select i1 [^,\n]+, i64 0, i64 %", ir) <= 1
+        @test length(loop_index_choices(ir)) <= 1
     end
 end
 
