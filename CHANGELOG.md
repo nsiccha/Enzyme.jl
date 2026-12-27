@@ -11,6 +11,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `unsafe_copyto!` between two arrays that a function receives as arguments, when their elements are
   structs that hold an array. The repair is in the native library, so install the declared libEnzyme
   build. Check with `Enzyme.has_dogfood_repair(:preserved_copy_arguments)`.
+- On Julia 1.10, Reverse through `pop!`, `resize!` or `empty!` on a vector whose elements are arrays or
+  mutable objects cleared memory behind the vector, and a later garbage collection could stop Julia with a
+  segmentation fault. `shortened_vectors`, the entry below, repaired only vectors that hold their elements
+  directly, such as numbers. Check with `Enzyme.has_dogfood_repair(:shortened_reference_vectors)`.
 - On Julia 1.10, Reverse could crash Julia after differentiating a function that makes a
   vector and then shortens it with `pop!` or `resize!`. The derivative wrote past the end of
   the vector, and a later garbage collection stopped with a segmentation fault or "GC error
