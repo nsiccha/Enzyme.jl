@@ -694,7 +694,7 @@ end
 
 const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
     C = Enzyme.Compiler
-    for f in (C.enzyme!, C.compile_unhooked_impl, C.check_ir!, C.thunk_generator, C.handle_compiled)
+    for f in (C.enzyme!, C.compile_unhooked_impl, C.check_ir!, C.thunk_generator, C.handle_compiled, C.shared_tape_reader)
         print(precompiled_specializations(f), " ")
     end
     ours(mi) = mi.def isa Method && Base.moduleroot(mi.def.module) === Enzyme
@@ -713,16 +713,16 @@ const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
             """
             ok, fields = run_child(load_path, load * COMPILER_AFTER_LOADING)
             @test ok
-            @test length(fields) == 7
+            @test length(fields) == 8
             # On Julia 1.12, LLVM.jl up to 10.14 writes its error for an unknown property with calls
             # that these methods match. Most functions of the compiler read a property of an LLVM
             # value, so Julia discards them with that code, whatever Enzyme does.
-            llvm_kept = parse(Int, fields[7]) > 0
+            llvm_kept = parse(Int, fields[end]) > 0
             llvm_kept || @test v"1.12" <= VERSION < v"1.13-"
-            @test all(n -> parse(Int, n) > 0, fields[1:5]) broken = !llvm_kept
+            @test all(n -> parse(Int, n) > 0, fields[1:(end - 2)]) broken = !llvm_kept
             # On later versions Julia's own inference is discarded, and the methods with which
             # Enzyme's interpreter extends it.
-            VERSION < v"1.11" && @test parse(Int, fields[6]) == 0
+            VERSION < v"1.11" && @test parse(Int, fields[end - 1]) == 0
         end
     end
 end
