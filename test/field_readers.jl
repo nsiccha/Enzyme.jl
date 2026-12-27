@@ -38,6 +38,7 @@ fr_arrays_base(y, t, i) = fr_product!(y, (@noinline getindex(fr_some_tuple(t), i
 fr_symbol(y, t, s) = fr_product!(y, fr_named(fr_some_object(t), s)::Vector{Float64})
 fr_number(y, t, i) = (y[1] = (fr_numbered(fr_some_object(t), i)::Float64)^2; y[1] * sum(t.a))
 fr_new_tuple(y, x, i) = fr_product!(y, fr_element(fr_some_tuple((x, 2 .* x)), i)::Vector{Float64})
+fr_mixed_tuple(y, x, z, i) = fr_product!(y, fr_element(fr_some_tuple((x, z)), i)::Vector{Float64})
 fr_new_numbers(y, x, i) = (y[1] = (fr_element(fr_some_tuple((x, 2x)), i)::Float64)^2; y[1] * x)
 fr_weighted(y, x, t, i) = (y .= x .* (fr_element(fr_some_tuple(t), i)::Vector{Float64}); y[1] * y[2])
 function fr_loop(y, t, n)
@@ -105,17 +106,25 @@ end
     d = zero(FR_X)
     autodiff(Reverse, fr_new_tuple, Active, fr_work(), Duplicated(copy(FR_X), d), Const(2))
     @test d == 16 .* fr_product_gradient(FR_X)
+    # A boxed tuple that also contains a constant array still needs a shadow.
+    c = copy(FR_X)
+    d = zero(FR_Y)
+    autodiff(Reverse, fr_mixed_tuple, Active, fr_work(), Const(c), Duplicated(copy(FR_Y), d), Const(2))
+    @test d == fr_product_gradient(FR_Y)
+    @test c == FR_X
     @test autodiff(Reverse, fr_new_numbers, Active, fr_work(), Active(1.5), Const(2))[1][2] == 12 * 1.5^2
     @test autodiff(Reverse, fr_new_numbers, Active, fr_work(), Active(1.5), Const(1))[1][2] == 3 * 1.5^2
 end
 
 @testset "Constant tuple" begin
-    d = zero(FR_X)
     t = (copy(FR_X), copy(FR_Y))
     # The function puts the constant tuple where the compiler does not know its type.
-    autodiff(set_runtime_activity(Reverse), fr_weighted, Active, fr_work(), Duplicated(copy(FR_X), d), Const(t), Const(2))
-    @test d == 12 .* [FR_X[2], FR_X[1]]
-    @test t == (FR_X, FR_Y)
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        d = zero(FR_X)
+        autodiff(mode, fr_weighted, Active, fr_work(), Duplicated(copy(FR_X), d), Const(t), Const(2))
+        @test d == 12 .* [FR_X[2], FR_X[1]]
+        @test t == (FR_X, FR_Y)
+    end
     forward = autodiff(
         set_runtime_activity(Forward), fr_weighted, fr_work(), Duplicated(copy(FR_X), ones(2)), Const(t), Const(2),
     )

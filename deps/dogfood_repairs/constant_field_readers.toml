@@ -1,0 +1,2 @@
+summary = "Static Reverse keeps a field read from a Const object constant even when the same helper also reads a Duplicated object"
+tests = ["test/typeunstable.jl", "test/field_readers.jl"]

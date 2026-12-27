@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Static Reverse can again read a field of a `Const` object by name through a
+  helper that Julia does not inline. If the same helper reads a `Duplicated`
+  object, Reverse still adds to that object's derivative. Check for
+  `constant_field_readers` with `Enzyme.has_dogfood_repair`.
 - `Pkg.gc` keeps the libEnzyme that `deps/dogfood-libenzyme/install.jl` installed for as long
   as the environment exists. An environment names the library only in its preferences, which
   Pkg does not read, so a cleanup deleted it and Enzyme then stopped with

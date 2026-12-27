@@ -8,6 +8,8 @@
 #
 # So a call to such a function is marked as an active instruction before the differentiation, and so is a call to
 # what calls it. A function that writes to memory needs no mark: a call to it is active if an argument is.
+# A call with only constant inputs needs no shadow, even if another call of the same function does
+# (`mark_constant_field_readers!`).
 
 const FIELD_READER_MARK = "enzyme_active_inst"
 
@@ -71,6 +73,48 @@ function mark_field_readers!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)::Nothi
             (caller in marked || !is_inactive_reader(caller)) && continue
             push!(marked, caller)
             push!(readers, caller)
+        end
+    end
+    return nothing
+end
+
+# Julia may box a Const tuple before passing it to a reader that accepts any tuple.
+# Reuse the check for a box filled only from constant arguments (`boxed_constant_argument`).
+# Before differentiation the proof for its stores and payload copies comes from
+# `ConstantFields`.
+is_constant_value(cf::ConstantFields, arg::LLVM.Argument) = constant_field_derived(cf, arg)
+constant_argument_data(cf::ConstantFields, @nospecialize(ptr::LLVM.Value), enzyme_ctx) =
+    constant_field_derived(cf, ptr)
+
+# The return slot for a union is an output. The other arguments must all be constant:
+# a function that reads one constant object can also read a differentiated one.
+function constant_field_reader_call(cf::ConstantFields, fn::LLVM.Function, call::LLVM.CallInst)::Bool
+    found = false
+    for (i, arg) in enumerate(call.arguments)
+        attrs = fn.parameter_attributes[i]
+        haskey(attrs, "enzymejl_sret_union_bytes") && continue
+        haskey(attrs, "enzyme_inactive") && continue
+        (isa(arg, LLVM.ConstantInt) || isa(arg, LLVM.ConstantFP)) && continue
+        constant_field_derived(cf, arg) || boxed_constant_argument(cf, arg, call, cf.enzyme_ctx) || return false
+        found = true
+    end
+    # Leave readers with no data argument (e.g. a read from a global) alone.
+    return found
+end
+
+# libEnzyme checks instruction metadata before the function's `enzyme_active_inst`,
+# which otherwise forces even a call on a Const object to propagate derivatives.
+# The fact is local to this differentiation and is stripped with the constant field tags.
+function mark_constant_field_readers!(cf::ConstantFields)::Nothing
+    for fn in cf.reachable
+        haskey(fn.function_attributes, FIELD_READER_MARK) || continue
+        constant_field_callee(cf, fn) || continue
+        for u in fn.uses
+            call = u.user::LLVM.CallInst
+            in_unreachable(cf, call) && continue
+            haskey(call.metadata, "enzyme_inactive") && continue
+            constant_field_reader_call(cf, fn, call) || continue
+            call.metadata["enzyme_inactive"] = inactive_md(INACTIVE_FROM_ACTIVITY)
         end
     end
     return nothing

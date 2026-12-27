@@ -809,6 +809,11 @@ function get_const_obj_4266(x::Float64, cm::Mut4266, sym::Symbol)
     return x * (get_field_4266(cm, sym)::Float64)
 end
 
+@noinline get_through_4266(s, name) = get_field_4266(s, name)
+function get_both_4266(read_field, x, a, b, name)
+    return x * (read_field(a, name)::Float64) * (read_field(b, name)::Float64)
+end
+
 @noinline function get_mut_load_4266(arr::Vector{Mut4266}, name)
     m = arr[1]
     arr[1] = Mut4266(0.0, 0)
@@ -993,6 +998,18 @@ end
 
     cm = Mut4266(2.5, 1)
     @test Enzyme.autodiff(Reverse, get_const_obj_4266, Active, Active(3.0), Const(cm), Const(:x))[1][1] ≈ 2.5
+
+    # The same reader needs a shadow at just one of its two calls.
+    for read_field in (get_field_4266, get_through_4266)
+        m = Mut4266(4.0, 1)
+        dm = Mut4266(1.0, 0)
+        dxs = autodiff(
+            Reverse, get_both_4266, Active, Const(read_field), Active(3.0), Const(cm), Duplicated(m, dm), Const(:x),
+        )[1]
+        @test dxs[2] == 2.5 * 4.0
+        @test dm.x == 1.0 + 3.0 * 2.5
+        @test cm.x == 2.5 && m.x == 4.0
+    end
 
     # Batched split mode (non-active box and active overwritten load)
     dx1 = zero(x)
