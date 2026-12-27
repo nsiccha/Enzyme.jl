@@ -48,6 +48,7 @@ const PLAN_READS_ALL = 1
 const PLAN_ANY_ADDRESS = 2
 const PLAN_HAS_ELEMENTS = 4
 const PLAN_IS_WRITTEN = 8
+const PLAN_MAY_GROW = 16
 
 # Loading a pointer reads its slot, but need not access anything through it. For
 # example, on Julia 1.10 an array store loads the owner for the GC write barrier.
@@ -180,6 +181,12 @@ function walk_overwrites(walks::DisjointWalks, @nospecialize(object))::Bool
     return walk.overlap || walk.oversize
 end
 
+# Whether the function may make the vector `writer`, which is empty now, longer and read that from `reader`. The
+# compiler found a possible read after a store, but there is no range of elements to compare yet. `written` is
+# the plan of what the function writes there.
+grows_from_empty(@nospecialize(reader), @nospecialize(writer), written::Ptr{Int})::Bool =
+    reader === writer && reader isa Vector && isempty(reader) && unsafe_load(written) & PLAN_MAY_GROW != 0
+
 """
     overwrites_between(walks, reader, writer)::Bool
 
@@ -195,6 +202,7 @@ function overwrites_between(walks::DisjointWalks, @nospecialize(reader), @nospec
         unsafe_store!(question.written, lost)
         return lost != 0
     end
+    grows_from_empty(reader, writer, question.written) && return true
     written = reset!(walks.others, nothing, typemax(Int), true, true)
     walk_planned!(written, writer, decoded_plan(walks, question.written))
     written.oversize && return true
@@ -256,37 +264,58 @@ function overlapping_reader!(objects::DisjointCheck.ObjectRanges, pairs::Ptr{Int
     return found
 end
 
+# The object in row `row` of `table` (`object_tables!`). The first one of each side is passed directly.
+group_object(@nospecialize(first_one), table::Ptr{Int}, row::Int, i::Int) =
+    i == 1 ? first_one : Base.unsafe_pointer_to_objref(Ptr{Cvoid}(unsafe_load(table, 2 * row - 1)))
+
+# The first reader of a group that is a vector for which `grows_from_empty` holds with one of its writers, or 0.
+function first_growing_reader(
+        @nospecialize(reader), @nospecialize(writer), pairs::Ptr{Int}, table::Ptr{Int}, readers::Int, writers::Int,
+    )::Int
+    for i in 1:readers
+        list = group_object(reader, table, writers + i, i)
+        (list isa Vector && isempty(list)) || continue
+        for at in unsafe_load(pairs, i + 2):2:(unsafe_load(pairs, i + 3) - 1)
+            for j in unsafe_load(pairs, at):unsafe_load(pairs, at + 1)
+                grows_from_empty(list, group_object(writer, table, j, j), Ptr{Int}(unsafe_load(table, 2 * j))) && return i
+            end
+        end
+    end
+    return 0
+end
+
+# The first of two readers of a group, of which 0 is none.
+first_of_readers(a::Int, b::Int)::Int = a == 0 || b == 0 ? max(a, b) : min(a, b)
+
 # Walk each root separately: plan node numbers and the set of visited objects are
 # local to that walk. Only the ranges survive it. No Julia object is kept in scratch.
 function first_object_overlap!(
         walks::DisjointWalks, @nospecialize(reader), @nospecialize(writer), pairs::Ptr{Int}, table::Ptr{Int},
     )::Int
     readers, writers = -unsafe_load(pairs), unsafe_load(pairs, 2)
+    growing = first_growing_reader(reader, writer, pairs, table, readers, writers)
+    growing == 1 && return growing
     entries = empty!(walks.objects.entries)
     for row in 1:(writers + readers)
         writes = row <= writers
         i = writes ? row : row - writers
-        object = if i == 1
-            writes ? writer : reader
-        else
-            Base.unsafe_pointer_to_objref(Ptr{Cvoid}(unsafe_load(table, 2 * row - 1)))
-        end
+        object = group_object(writes ? writer : reader, table, row, i)
         plan = Ptr{Int}(unsafe_load(table, 2 * row))
         walk = reset!(walks.others, nothing, typemax(Int), true, writes)
         walk_planned!(walk, object, decoded_plan(walks, plan))
         if walk.oversize
             # A writer that stopped early always fails its first pair. A reader
             # fails only where its writer actually found something to compare.
-            writes && return first_reader(pairs, readers, i)
+            writes && return first_of_readers(first_reader(pairs, readers, i), growing)
             push!(entries, (typemax(UInt), UInt(0), -i))
         else
             for (start, stop) in walk.ranges
                 push!(entries, writes ? (start, stop, i) : (stop, start, -i))
             end
         end
-        row == writers && isempty(entries) && return 0
+        row == writers && isempty(entries) && return growing
     end
-    return overlapping_reader!(walks.objects, pairs, writers)
+    return first_of_readers(overlapping_reader!(walks.objects, pairs, writers), growing)
 end
 
 # The plan at `words`, decoded once per task.

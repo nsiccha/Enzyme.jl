@@ -162,6 +162,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   a constant destination and leaving the product unread could raise that error
   unnecessarily (`sparse_mul_constant_storage`).
 
+- On Julia 1.13, `push!(history, y)` could make Enzyme refuse a correct
+  gradient when `history` was a global list and the function used `y`
+  directly. Enzyme now recognizes the copy that makes room in the list.
+  If the compiled function loads the new vector through the list, Enzyme
+  now detects the lost derivative even when the list started empty
+  (`global_vector_push`).
+
 - On Julia versions before 1.13, compiling a Reverse gradient with atomic accumulation
   could crash when a custom rule returned a shadow whose only use was an atomic addition.
   The compiler now keeps storage for the field being updated (`atomic_shadow_fields`).
