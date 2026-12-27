@@ -57,6 +57,11 @@ if filter_tests!(testsuite, args)
 end
 
 function test_worker(name)
+    if name == "growing_vector_reloads"
+        # An interactive thread enables atomic adds. Forced bounds checks
+        # also hide the stale load on Julia 1.12.
+        return addworker(; exeflags = ["--threads=1", "--check-bounds=auto"])
+    end
     if name in (
             "threads/2", "nested_threads/2", "task_results/2", "tracked_tape_pool/2",
             "packed_cache_size_hints/2", "tape_pool/2", "plain_add_tasks/2",

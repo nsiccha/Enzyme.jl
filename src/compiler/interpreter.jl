@@ -414,6 +414,34 @@ else
     uncapped_world(world::UInt)::UInt = world
 end
 
+@static if !HAS_INTEGRATED_CACHE
+    # A generator can depend on a method that inference never visits. On Julia 1.10,
+    # replacing that method calls its invalidation callbacks before clearing its backedges.
+    # Adding a more specific method clears the affected backedges *first*. In that case
+    # notify the generated function directly, through a method table edge for the lookup.
+    function track_generator_edges!(frame::InferenceState, cache::CodeCache)
+        edges = frame.src.edges
+        edges === nothing && return
+        it = Core.Compiler.BackedgeIterator(edges)
+        next = Core.Compiler.iterate(it)
+        while next !== nothing
+            edge, i = next
+            next = Core.Compiler.iterate(it, i)
+            mi = edge.caller
+            mi isa MethodInstance || continue # already a method table edge
+            @static if !Enzyme.Compiler.HAS_GPUCOMPILER_2
+                # GPUCompiler 1 stops at methods with no entry. An empty one suffices.
+                get!(Vector{Core.CodeInstance}, cache.dict, mi)
+            end
+            GPUCompiler.add_codecache_callback!(cache, mi)
+            sig = edge.sig === nothing ? mi.specTypes : edge.sig
+            mt = ccall(:jl_method_table_for, Any, (Any,), sig)
+            mt isa Core.MethodTable && push!(Core.Compiler.get_stmt_edges!(frame, 1), mt, sig)
+        end
+        return nothing
+    end
+end
+
 """
     misses_present_world()
 
@@ -454,6 +482,9 @@ end
         worlds = me.valid_worlds
         me.valid_worlds = Core.Compiler.WorldRange(worlds.min_world, widened_world(worlds.max_world))
         preserve_rule_result!(me, interp)
+        @static if !HAS_INTEGRATED_CACHE
+            track_generator_edges!(me, interp.code_cache)
+        end
         return @invoke Core.Compiler.finish(
             me::Core.Compiler.InferenceState, interp::Core.Compiler.AbstractInterpreter,
         )

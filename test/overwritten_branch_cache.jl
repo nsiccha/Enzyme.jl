@@ -147,7 +147,7 @@ end
 # right gradient.
 #
 # Enzyme.jl hides the defect from a library without the repair as well: on LLVM
-# 15 through 23 `strip_nonpointer_load_invariant_groups!` takes the group off the
+# 15 through 23 `strip_unsafe_load_invariant_groups!` takes the group off the
 # cache's loads before every GVN (repair `gvn_erased_invariant_group_load`), and
 # with that pass switched off the stock library returned zero again. So here the
 # check fails only when both are missing.

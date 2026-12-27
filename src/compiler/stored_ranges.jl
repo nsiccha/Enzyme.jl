@@ -950,7 +950,9 @@ end
 
 # Remove from `pairs` those that notes are about, and start these notes: each pair shares memory or not, and where the
 # arrays lie. `check` is the call that asks for the check of the arguments.
-function start_range_notes!(B::LLVM.IRBuilder, gutils::GradientUtils, check::LLVM.CallInst, pairs::Vector{LatePair})::Nothing
+function start_range_notes!(
+        B::LLVM.IRBuilder, gutils::GradientUtils, check::LLVM.CallInst, pairs::Vector{LatePair}, text::OverwriteText,
+    )::Nothing
     call = LLVM.next(check)
     (isa(call, LLVM.CallInst) && called_function_name(call) == RANGE_NOTES) || return nothing
     places = noted_places(call)
@@ -974,7 +976,7 @@ function start_range_notes!(B::LLVM.IRBuilder, gutils::GradientUtils, check::LLV
         a = argument_array!(B, given_a, reader, fn.parent.datalayout)
         b = argument_array!(B, given_b, writer, fn.parent.datalayout)
         overlap = views_overlap!(B, gutils, arrays_overlap!(B, a, reader, b, writer, LATE_READ), given_a, reader, given_b, writer)
-        message = globalstring_ptr!(B, overwritten_read_message(found, pair_origin(pair)), "enz_exception")
+        message = globalstring_ptr!(B, overwritten_read_message(found, pair_origin(pair), false, text), "enz_exception")
         shares = LLVM.zext!(B, overlap, i64)
         at = 2 * arrays + 3 * (k - 1)
         numbers = Int[convert(Int, call.arguments[3 + 2 * arrays + 2 * (k - 1) + side]::LLVM.ConstantInt) for side in 1:2]

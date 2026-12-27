@@ -7,6 +7,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse could crash Julia after differentiating a function that makes a
+  vector and then shortens it with `pop!` or `resize!`. The derivative wrote past the end of
+  the vector, and a later garbage collection stopped with a segmentation fault or "GC error
+  (probable corruption)". If the vector had grown first, as with `push!` before `pop!`, the
+  gradient could be wrong without an error. Check with
+  `Enzyme.has_dogfood_repair(:shortened_vectors)`.
+- Reverse through a helper that repeatedly calls `push!` and then reads the
+  vector now uses the current storage on each iteration. With one Julia thread
+  and no interactive thread, the second push could raise `Vector has invalid
+  state` on Julia 1.12. On Julia 1.13 the loop could exhaust memory.
+
+- When checking for overwritten reads in many arrays, Enzyme now formats the
+  stores and reads in a batch during compilation. The overlap checks and
+  the instructions shown in each error stay the same. Metadata numbers in
+  large batches now match LLVM's print of the function. Check with
+  `Enzyme.has_dogfood_repair(:batched_overwrite_messages)`.
+- On Julia 1.10, Reverse and Forward could silently return the old derivative
+  after a method looked up only by a generator changed. Check for `generator_edges`
+  with `Enzyme.has_dogfood_repair`.
 - Forward through `LAPACK.trtrs!` now accepts calls that need only the tangent, including
   batches of directions. These could raise a `MethodError` on Julia 1.12 and later.
   The rule also stops copying the n×n matrix tangent. It allocates nothing for a vector
@@ -967,6 +986,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   with other objects elsewhere, and took a store through one of those for a store into Q. It
   now leaves out objects without bytes, such as `nothing`. Check for `empty_object_storage`
   with `Enzyme.has_dogfood_repair`.
+
+- On Julia 1.13, Reverse can now differentiate a gather of rows from a
+  reshaped view when a helper takes the indices as a tuple. It could raise
+  `IllegalTypeAnalysisException` by treating a dimension of the view as a
+  pointer to the row indices. Check for `partial_argument_copies` with
+  `Enzyme.has_dogfood_repair`.
 
 - On Julia 1.10, a Reverse gradient no longer allocates on each call of a `@noinline` method
   that collects its operands with `args::Vararg` and passes a `view` among them to another
