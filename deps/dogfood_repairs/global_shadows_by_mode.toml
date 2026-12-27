@@ -1,2 +1,2 @@
 summary = "C and C++ derivatives separate the shadow lanes of different widths and warn or stop when Forward could read what Reverse added to a shared global shadow"
-libenzyme_build = "62cd7c77693e8ba40cd1d07f400f6f98d7cfae33"
+libenzyme_build = "d87a6915e92eb9d344eb6dbebc0388e328abc6e0"
