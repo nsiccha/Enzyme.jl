@@ -18,3 +18,9 @@ const PRESERVEPRIMAL_ATTR_KIND = "enzyme_preserve_primal"
 # (see `src/compiler/shared_callees.jl`).
 const SHARED_CALLEE_ATTR = "enzyme_external_derivative"
 const LOWERED_CONVENTION_ATTR_KIND = "enzyme_lowered_convention"
+
+@inline is_sret_attr(attr) = attr isa LLVM.TypeAttribute && attr.kind == :sret
+@inline sret_attr_type(attr) =
+    attr isa LLVM.TypeAttribute && attr.kind == :sret ? attr.value : nothing
+@inline is_swiftself_attr(attr) = attr isa LLVM.EnumAttribute && attr.kind == :swiftself
+@inline is_string_attr(attr, kind::String) = attr isa LLVM.StringAttribute && attr.kind == kind

@@ -245,6 +245,11 @@ mutable struct EnzymeContext
     # The addresses of the objects in the code before LLVM optimizes it, in order. Before Julia 1.12 they are
     # numbers, and LLVM adds the offset of a field to them; see `Compiler.literal_object_at`.
     literal_objects::Vector{UInt}
+    # The world age in which the compiler itself is running (as opposed to `world`, which
+    # is the world of the user code being differentiated). Restored in C -> Julia
+    # `@cfunction` callbacks so they stay in the compiler's world (e.g. a `FrozenWorld` or
+    # a generator's `primary_world`) rather than jumping to the latest world.
+    compiler_world::UInt
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -273,6 +278,7 @@ mutable struct EnzymeContext
         IdDict{Any, Any}(),
         Base.IdSet{Any}(),
         UInt[],
+        ccall(:jl_get_tls_world_age, UInt, ())
     )
 end
 
@@ -319,6 +325,57 @@ function enzyme_world_if_active()::Union{Nothing, UInt}
     return ENZYME_CONTEXT[].world
 end
 
+# Enzyme's C++ library calls Julia callbacks through `@cfunction`, which enters the
+# latest world. Restore the world of the active compilation (`ENZYME_CONTEXT[].compiler_world`)
+# so callbacks stay in the compiler's world (matching `LLVM.invoke_callback`).
+# `Base.invoke_in_world` does not change the world in a generated function's generator,
+# while entering a `@cfunction` still does, so use `Core._call_in_world_total` there.
+# Routing the no-context fallback through `Base.invoke_in_world` at the current TLS world
+# also prevents `@cfunction` from eagerly compiling the target or recording static backedges.
+@inline function invoke_callback(f, args...)
+    world = isassigned(ENZYME_CONTEXT) ?
+        ENZYME_CONTEXT[].compiler_world :
+        ccall(:jl_get_tls_world_age, UInt, ())
+    if ccall(:jl_is_in_pure_context, Bool, ())
+        return Core._call_in_world_total(world, f, args...)
+    end
+    return Base.invoke_in_world(world, f, args...)
+end
+
+# Build a C-callable `@cfunction` pointer whose thin zero-capture trampoline restores
+# `ENZYME_CONTEXT[].compiler_world` via `invoke_callback` before entering `f`.
+macro callback_cfunction(f, rt, argtypes)
+    Meta.isexpr(argtypes, :tuple) || error("@callback_cfunction argument types must be a literal tuple")
+    args = [Symbol(:arg_, i) for i in 1:length(argtypes.args)]
+    typed_args = [:($(args[i])::$(argtypes.args[i])) for i in 1:length(args)]
+    inv = GlobalRef(@__MODULE__, :invoke_callback)
+    body = if rt === :Cvoid || rt === :Nothing
+        quote
+            $inv($f, $(args...))
+            return nothing
+        end
+    else
+        :(return $inv($f, $(args...))::$rt)
+    end
+    fn = Expr(:function, Expr(:tuple, typed_args...), body)
+    return esc(Expr(:macrocall, GlobalRef(Base, Symbol("@cfunction")), __source__, fn, rt, argtypes))
+end
+
+# Like `Base.ntuple(f, ::Val{N})`, but narrows `N::Int` before `>= 0` so abstract
+# `Val` calls do not pull a `>=(::Any, ::Int)` backedge invalidated by packages
+# extending `Base.:(>=)` (e.g. ReverseDiff) on Julia < 1.14.
+@inline function ntuple_val(f::F, ::Val{N}) where {F, N}
+    n = N::Int
+    (n >= 0) || throw(ArgumentError(LazyString("tuple length should be ≥ 0, got ", n)))
+    return if @generated
+        N isa Int && N >= 0 ?
+            :(Base.Cartesian.@ntuple $N i -> f(i)) :
+            :(throw(ArgumentError(LazyString("tuple length should be ≥ 0, got ", $N))))
+    else
+        ntuple(f, n)
+    end
+end
+
 # These are defined before the compiler is included because a generator in it calls
 # `vaEltypes` while it generates code (`rev_with_return` in src/rules/jitrules.jl). What a
 # generator calls while it generates must be defined before its generated method.
@@ -354,11 +411,12 @@ end
 end
 
 @inline function vaEltypes(args::Type{Ty}) where {Ty <: Tuple}
+    params = Ty.parameters::Core.SimpleVector
     return Tuple{
         (
-            ntuple(Val(length(Ty.parameters))) do i
+            ntuple_val(Val(length(params))) do i
                 Base.@_inline_meta
-                eltype(Ty.parameters[i])
+                eltype(params[i])
             end
         )...
     }
@@ -398,10 +456,10 @@ import .Compiler: CompilationException
 import .Compiler: derivative_report, DerivativeReport, ReportedDerivative, DerivativeFinding, DerivativeCallSite, call_chains
 
 @inline function falses_from_args(N)
-    return ntuple(Returns(false), Val(N))
+    return ntuple_val(Returns(false), Val(N))
 end
 @inline function trues_from_args(N)
-    return ntuple(Returns(true), Val(N))
+    return ntuple_val(Returns(true), Val(N))
 end
 
 @inline function any_active(args::Vararg{Annotation, N}) where {N}
@@ -1921,5 +1979,10 @@ end
 
 include("late_generated.jl")
 include("precompile.jl")
+
+function __init__()
+    Compiler.freeze_compiler!()
+    return nothing
+end
 
 end # module

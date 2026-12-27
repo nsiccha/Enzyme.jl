@@ -58,4 +58,30 @@ else
     @test_broken autodiff(Forward, call_issue696, Duplicated(1.0, 1.0))[1] ≈ 2.0
 end
 
+@testset "interpreter helper stability" begin
+    @test Enzyme.Compiler.bitcode_replacement() isa Bool
+    for enabled in (true, false)
+        @test Enzyme.Compiler.bitcode_replacement_enabled(enabled) === enabled
+        @test Enzyme.Compiler.bitcode_replacement_enabled(string(enabled)) === enabled
+    end
+    @test Enzyme.Compiler.Interpreter.bc_or_array_or_number_ty(Float64)
+    @test Enzyme.Compiler.Interpreter.bc_or_array_or_number_ty(Vector{Float64})
+    @test !Enzyme.Compiler.Interpreter.bc_or_array_or_number_ty(String)
+    @test Enzyme.Compiler.Interpreter.has_array(Vector{Float64})
+    @test !Enzyme.Compiler.Interpreter.has_array(Float64)
+    bc_ty = Base.Broadcast.Broadcasted{
+        Base.Broadcast.DefaultArrayStyle{1},
+        Nothing,
+        typeof(+),
+        Tuple{Vector{Float64}, Float64},
+    }
+    @test Enzyme.Compiler.Interpreter.bc_or_array_or_number_ty(bc_ty)
+    @test Enzyme.Compiler.Interpreter.has_array(bc_ty)
+    partial = Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{2}, Nothing, typeof(+)}
+    for ty in (partial, partial{Tuple{Vararg{Float64}}}, partial{Tuple{Matrix{Float64}, Vararg{Float64}}})
+        @test !Enzyme.Compiler.Interpreter.bc_or_array_or_number_ty(ty)
+        @test !Enzyme.Compiler.Interpreter.has_array(ty)
+    end
+end
+
 end # module

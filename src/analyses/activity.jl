@@ -94,7 +94,7 @@ Base.@nospecializeinfer function active_reg_recur(
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            )
+            )::ActivityState
                 |
                 active_reg_recur(
                 ST.b,
@@ -103,7 +103,7 @@ Base.@nospecializeinfer function active_reg_recur(
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            )
+            )::ActivityState
         )
     end
     return active_reg_inner(
@@ -429,7 +429,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
 
     @assert !Base.isabstracttype(T)
     if !(Base.isconcretetype(T) || T <: Tuple || T isa UnionAll)
-        throw(AssertionError("Type $T is not concrete type or concrete tuple"))
+        throw(AssertionError(lazy"Type $T is not concrete type or concrete tuple"))
     end
 
     nT = if T <: Tuple && !(T isa UnionAll)
@@ -468,7 +468,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
             justActive,
             UnionSret,
             AbstractIsMixed,
-        )
+        )::ActivityState
 
         if sub == AnyState
             continue

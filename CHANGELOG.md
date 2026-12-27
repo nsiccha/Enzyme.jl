@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse now gives the augmented primal of a custom rule the shadow of an object or array that
+  the calling function makes for itself, such as `s = Slot(x)` before `rule!(out, s)` in a function
+  that is not inlined. It passed an undefined address, so a rule that kept `s.dval` in its tape and
+  used it in `reverse` returned a wrong gradient without an error. A rule that only uses the shadows
+  passed to `reverse` was right. The same holds for C and C++ rules registered with
+  `__enzyme_register_gradient`, also when they compare a shadow with its primal to see whether the
+  argument is constant. A C or C++ rule that is called through another function now also gets the
+  address of an argument that this function only writes through or ignores, so it can read its own
+  output in the reverse pass; the gradient was zero or `nan`. Check for `custom_rule_local_shadow`
+  with `Enzyme.has_dogfood_repair`.
 - Reverse can infer the type of a floating-point store when a vararg method
   packs a zero and a view into a tuple. Compiling calls such as `typed_vcat`
   on Julia 1.10 could warn `Cannot deduce type of store` even though the
@@ -5654,6 +5664,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the reverse ran together with the call. On Julia 1.10, whether Julia calls such a function could
   depend on what had been differentiated before, so a gradient could work alone and fail later in
   the same session. Check for `field_readers` with `Enzyme.has_dogfood_repair`.
+
+## 0.13.234
+
+- Merge upstream through `f52fcc15`. CPU compilation and reflection use GPUCompiler's
+  frozen world when available. Julia callbacks from libEnzyme restore the compiler's
+  world while rule lookup still uses the world of the differentiated code.
+- Pair with EnzymeCore 0.8.32. The Enzyme_jll dependency advances to 0.0.320.
+  The declared native build stays unchanged. GPUArrays 13 and ObjectFile 0.6
+  are now supported by the dependency bounds.
+- Reverse through sparse `mul!` saves the dense input for the matrix gradient
+  even when a later write reuses its buffer (#3725). A disjoint `Const` sparse
+  matrix can still avoid a copy.
 
 ## 0.13.228
 

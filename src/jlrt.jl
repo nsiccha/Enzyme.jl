@@ -124,7 +124,7 @@ function emit_allocobj!(B::LLVM.IRBuilder, @nospecialize(T::DataType), name::Str
     tag = type_tag_to_llvm(B, T)
 
     T_size_t = convert(LLVM.LLVMType, UInt)
-    Size = LLVM.ConstantInt(T_size_t, sizeof(T))
+    Size = LLVM.ConstantInt(T_size_t, Core.sizeof(T))
     return emit_allocobj!(B, tag, Size, false, name) #=needs_workaround=#
 end
 
@@ -378,7 +378,8 @@ function emit_conditional_throw!(B::LLVM.IRBuilder, @nospecialize(cond::LLVM.Val
     end
     FT = LLVM.FunctionType(T_void, argtys)
 
-    name = "jl_conditional_throw_" * string(errty)
+    errname = errty isa DataType ? String(nameof(errty)) : ""
+    name = "jl_conditional_throw_" * errname * "_" * string(objectid(errty))
     if haskey(mod.functions, name)
         fn = mod.functions[name]
     else

@@ -5,6 +5,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 For releases up to and including v0.8.28, see the [GitHub releases](https://github.com/EnzymeAD/Enzyme.jl/releases).
 
+## v0.8.32
+
+### Changed
+
+- Incorporate upstream 0.8.31's rule query construction while retaining the
+  fork's atomic accumulation mode parameter.
+
 ## v0.8.31
 
 ### Changed
