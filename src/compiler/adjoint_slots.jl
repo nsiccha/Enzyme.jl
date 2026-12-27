@@ -259,6 +259,43 @@ end
 large_reverse_function(f::LLVM.Function, min_slots::Int = ADJOINT_MIN_SLOTS) =
     startswith(f.name, "diffe") && has_adjoint_slots(f, min_slots)
 
+# The load is first after the PHIs. On an unconditional incoming edge it
+# crosses no memory operation and executes on exactly the same paths, even
+# when a slot is initialized conditionally.
+function cache_slot_edges(phi::LLVM.PHIInst, ty::LLVM.PointerType, entry::LLVM.BasicBlock)::Bool
+    length(phi.incoming) >= 2 || return false
+    for (slot, pred) in phi.incoming
+        slot isa LLVM.AllocaInst && slot.parent == entry && slot.allocated_type == ty || return false
+        term = pred.terminator
+        term isa LLVM.BrInst && !LLVM.isconditional(term) || return false
+    end
+    return true
+end
+
+# InstCombine can fold loads of cached pointers into a PHI of their
+# stack addresses and one load. Neither slot then has only loads and stores.
+# Put the loads back before sinking zeros, which can insert stores between
+# the PHI and the load. This lets libEnzyme promote the slots on this pass.
+function unfold_cache_loads!(f::LLVM.Function)::Bool
+    entry = first(f.blocks)
+    changed = false
+    LLVM.@dispose builder = LLVM.IRBuilder() begin
+        for bb in f.blocks
+            ld = first_non_phi(bb)
+            ld isa LLVM.LoadInst && ld.value_type isa LLVM.PointerType || continue
+            (ld.volatile || LLVM.isatomic(ld)) && continue
+            phi = ld.operands[1]
+            phi isa LLVM.PHIInst && phi.parent == bb || continue
+            # The load is a use, and must be the only one.
+            LLVM.API.LLVMGetNextUse(LLVM.API.LLVMGetFirstUse(phi)) == C_NULL || continue
+            cache_slot_edges(phi, ld.value_type, entry) || continue
+            unfold_argument_phi_loads!(builder, phi, [(ld, LLVM.Instruction[])])
+            changed = true
+        end
+    end
+    return changed
+end
+
 function sink_adjoint_initializers!(f::LLVM.Function, min_slots::Int = ADJOINT_MIN_SLOTS)::Bool
     startswith(f.name, "diffe") && !isempty(f.blocks) || return false
     slots = LLVM.AllocaInst[
@@ -267,6 +304,7 @@ function sink_adjoint_initializers!(f::LLVM.Function, min_slots::Int = ADJOINT_M
     length(slots) >= min_slots || return false
     has_irregular_control_flow(f) && return false
     changed = merge_block_chains!(f)
+    changed |= unfold_cache_loads!(f)
     blocks, index, starts, firstpred = adjoint_regions(f)
     ending = [AdjointInterval[] for _ in starts]
     eligible = 0
