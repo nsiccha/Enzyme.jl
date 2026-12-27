@@ -60,15 +60,7 @@ function caa_check(::Type{T}, ds, first, scale) where {T}
     return
 end
 
-# From Julia 1.11 on, a runtime function copies such arrays. There Reverse loses the
-# numbers of the elements without the repair `copied_struct_numbers`.
-const caa_TYPES = if VERSION < v"1.11-" || Enzyme.has_dogfood_repair(:copied_struct_numbers)
-    (caa_Array, caa_First, caa_Last)
-else
-    (caa_Array,)
-end
-
-@testset "copyto! between arrays of $T that are arguments" for T in caa_TYPES
+@testset "copyto! between arrays of $T that are arguments" for T in (caa_Array, caa_First, caa_Last)
     @testset "whole array" begin
         ds = caa_zeros(T, 2)
         autodiff(Reverse, caa_copy!, Active, Duplicated(caa_other(T, 2), caa_zeros(T, 2)), Duplicated(caa_source(T), ds))
@@ -107,11 +99,9 @@ end
     end
 end
 
-if caa_First in caa_TYPES
-    @testset "copyto! from an array that the function makes" begin
-        x, dx = [0.5, 1.5], zeros(2)
-        autodiff(Reverse, caa_made_source!, Active, Duplicated(caa_other(caa_First, 2), caa_zeros(caa_First, 2)), Duplicated(x, dx))
-        # x1 * x2^2 + 2 * x2 * x1^2
-        @test dx ≈ [x[2]^2 + 4 * x[1] * x[2], 2 * x[1] * x[2] + 2 * x[1]^2]
-    end
+@testset "copyto! from an array that the function makes" begin
+    x, dx = [0.5, 1.5], zeros(2)
+    autodiff(Reverse, caa_made_source!, Active, Duplicated(caa_other(caa_First, 2), caa_zeros(caa_First, 2)), Duplicated(x, dx))
+    # x1 * x2^2 + 2 * x2 * x1^2
+    @test dx ≈ [x[2]^2 + 4 * x[1] * x[2], 2 * x[1] * x[2] + 2 * x[1]^2]
 end

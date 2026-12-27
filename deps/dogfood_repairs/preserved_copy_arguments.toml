@@ -1,0 +1,3 @@
+summary = "Reverse no longer crashes the compiler on Julia 1.10 when a function copies between arrays of structs that it receives as arguments, with copyto! or unsafe_copyto!, and the structs hold arrays"
+libenzyme_build = "0a55814da1bad59d4134ff36dc8b3881d388b2a1"
+tests = ["test/copied_array_arguments.jl"]
