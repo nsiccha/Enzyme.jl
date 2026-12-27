@@ -158,6 +158,18 @@ cgs_column_unread(b, x) = (cgs_fill_column!(b, x); sum(abs2, x))
 @noinline cgs_fill_pair!(v, a, x) = (cgs_fill!(v, x); cgs_fill!(a, x); nothing)
 @noinline cgs_fill_both!(b, x) = cgs_fill_pair!(cgs_column_or_own(b, x), cgs_other_matrix(b, x), x)
 cgs_other_writer(b, x) = (cgs_fill_both!(b, x); cgs_sum(b.data))
+# The helper returns the matrix itself or a new one, and the caller has the matrix in an object
+# or directly.
+@noinline cgs_fill_other!(b, x) = (cgs_fill!(cgs_other_matrix(b, x), x); nothing)
+cgs_other_in_helper(b, x) = (cgs_fill_other!(b, x); cgs_sum(b.data))
+@noinline cgs_same_or_new(a, x) = length(a) == length(x) ? x * x' : a
+@noinline cgs_column_or_new(a, x) = view(length(a) == length(x) ? x * x' : a, :, 1)
+@noinline cgs_fill_same!(a, x) = (cgs_fill!(cgs_same_or_new(a, x), x); nothing)
+@noinline cgs_fill_same_column!(a, x) = (cgs_fill!(cgs_column_or_new(a, x), x); nothing)
+@noinline cgs_fill_second!(a, x) = cgs_fill_pair!(x * x', cgs_same_or_new(a, x), x)
+cgs_direct_same(a, x) = (cgs_fill_same!(a, x); cgs_sum(a))
+cgs_direct_column(a, x) = (cgs_fill_same_column!(a, x); cgs_sum(a))
+cgs_direct_second(a, x) = (cgs_fill_second!(a, x); cgs_sum(a))
 cgs_index_lost(t, x) = (cgs_fill!(cgs_two_rows(t[2]), x); cgs_sum(t[2]))
 cgs_job_lost(t, x) = (cgs_put_job!(AggregateJob(t[2], 3), x); cgs_sum(t[2]))
 
@@ -180,6 +192,16 @@ cgs_job_lost(t, x) = (cgs_put_job!(AggregateJob(t[2], 3), x); cgs_sum(t[2]))
     @test mode(cgs_view_in_helper, cgs_numbered()) == zero(CGS_X)
     @test mode(cgs_column_unread, AggregateNumbered(1.0, ones(2, 1))) ≈ 2 .* CGS_X
     @test_throws AggregateStorageError mode(cgs_other_writer, cgs_numbered())
+    @test_throws AggregateStorageError mode(cgs_other_in_helper, cgs_numbered())
+    @test mode(cgs_other_in_helper, AggregateNumbered(1.0, ones(2, 1))) == zero(CGS_X)
+    @testset "$f" for f in (cgs_direct_same, cgs_direct_column, cgs_direct_second)
+        @test_throws AggregateStorageError mode(f, ones(2, 2))
+        # A matrix that is an argument of the differentiated function itself is refused before
+        # it is known which one the helper returns.
+        if mode in (cgs_held_reverse, cgs_held_forward)
+            @test mode(f, ones(2, 1)) == zero(CGS_X)
+        end
+    end
 end
 
 # Reverse compiles the derivative of a `@noinline` function once for all its callers. The write

@@ -236,11 +236,11 @@ cow_sumsq_gradient(X, u) = 2 .* (X' * (X * u))
             @test live < matrix_bytes ÷ 2
         end
         # Enzyme.jl marks the constant source of these arrays, but the declared libEnzyme does not
-        # follow that mark yet and saves the matrix.
+        # follow that mark yet and saves the matrix. On Julia 1.10 it needs no mark in the first one.
         @testset "matrix not copied: $f" for f in (cow_reshaped, cow_reshaped_returned)
             cow_gradient(f)
             _, live = cow_gradient(f)
-            @test_broken live < matrix_bytes ÷ 2
+            @test live < matrix_bytes ÷ 2 broken = VERSION >= v"1.11-" || f === cow_reshaped_returned
         end
         # cow_overwrite writes the matrix's own memory and needs the copy, so it is
         # also the control that the measurement sees a copy.
