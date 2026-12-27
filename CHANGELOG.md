@@ -57,6 +57,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `unsafe_copyto!` between two arrays that a function receives as arguments, when their elements are
   structs that hold an array. The repair is in the native library, so install the declared libEnzyme
   build. Check with `Enzyme.has_dogfood_repair(:preserved_copy_arguments)`.
+- Checking for an overwritten array on each derivative call is faster when a small
+  mutable object such as a `Ref` holds the buffer and the other array is known.
+  Enzyme can compare the current storage ranges directly. Check with
+  `Enzyme.has_dogfood_repair(:inline_array_fields)`.
+- When compiling a Reverse gradient with many arrays, Enzyme now indexes
+  possible reads and writes once per batch. Looking up another array skips
+  unrelated instructions and reuses the locations of simple pointer fields.
+  Check with `Enzyme.has_dogfood_repair(:indexed_array_accesses)`.
 - Reverse through `make_zero` now contributes zero to the gradient of an
   active input in every batch lane. On Julia 1.10, differentiating
   `x^2 + make_zero(x)` could raise a `MethodError` when the call survived

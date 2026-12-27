@@ -1,0 +1,2 @@
+summary = "When checking for overwritten reads through many arrays, Enzyme indexes possible accesses and fixed pointer fields once per batch"
+tests = ["test/overwritten_array_pairs.jl"]
