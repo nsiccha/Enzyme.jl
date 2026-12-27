@@ -2699,6 +2699,27 @@ pair_origin(pair::LatePair)::PairOrigin = (pair[1].source, pair[2].source)
 overlap_kind(reader::ArgumentArray, writer::ArgumentArray, found::LateReads)::UInt8 =
     is_behind_object(reader) || is_behind_object(writer) || reader.T === writer.T ? found.kind : LATE_READ
 
+# Whether the address `ptr` lies in the elements of `val`, the array that `array` describes. Compared as pointers, as
+# Julia does not allow a pointer to the data of an array to be converted.
+function lies_in_array!(
+        B::LLVM.IRBuilder, @nospecialize(ptr::LLVM.Value), @nospecialize(val::LLVM.Value), array::ArgumentArray,
+    )::LLVM.Value
+    ty = ptr.value_type
+    words = array_words!(B, val, array)
+    from = LLVM.load!(B, ty, LLVM.pointercast!(B, words, LLVM.PointerType(ty, LLVM.addrspace(words.value_type))))
+    dims = ndims(array.T)::Int
+    bytes = LLVM.ConstantInt(LLVM.Int64Type(), Base.elsize(array.T))
+    for d in 1:dims
+        bytes = LLVM.mul!(B, bytes, load_array_word!(B, words, array_size_byte(d, dims)))
+    end
+    i8 = LLVM.Int8Type()
+    start = LLVM.pointercast!(B, from, LLVM.PointerType(i8, LLVM.addrspace(ty)))
+    stop = LLVM.pointercast!(B, LLVM.gep!(B, i8, start, LLVM.Value[bytes]), ty)
+    return LLVM.and!(
+        B, LLVM.icmp!(B, LLVM.API.LLVMIntULE, from, ptr), LLVM.icmp!(B, LLVM.API.LLVMIntULT, ptr, stop),
+    )
+end
+
 # Whether the elements of the arrays `a` and `b` overlap in a way that `kind` (`LateReads`) does not
 # allow: with the same data and sizes, or as one array object, they may.
 function arrays_overlap!(

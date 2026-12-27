@@ -37,12 +37,10 @@ csn_vector(p::Tuple) = p[2]
 const CSN_TYPES = (CopiedPair, CopiedLast, CopiedNested, Tuple{Float64, Vector{Float64}})
 
 @noinline csn_array(::Type{T}, x) where {T} = T[csn_make(T, k * x[1], [x[2], k * x[1]]) for k in 1:3]
-# This reads single fields. A loop over whole elements raises an EnzymeNoTypeError for
-# `CopiedNested` on Julia 1.10, also without a copy.
 @noinline function csn_total(b)
     s = 0.0
-    for i in eachindex(b)
-        s += i * csn_number(b[i])^2 + csn_number(b[i]) * csn_vector(b[i])[1] * csn_vector(b[i])[2]
+    for (i, p) in enumerate(b)
+        s += i * csn_number(p)^2 + csn_number(p) * csn_vector(p)[1] * csn_vector(p)[2]
     end
     return s
 end
@@ -131,13 +129,9 @@ const CSN_PROGRAMS = (
     # Every program, but not each with every type: these take time to compile.
     if T === CopiedLast || f in (csn_copy, csn_push)
         @test csn_reverse(set_runtime_activity(Reverse), f, T, CSN_X) ≈ want rtol = 1.0e-3
-        # Julia 1.10 gives a wrong gradient in every direction but the first for a union beside
-        # a reference, also without a copy.
-        if VERSION >= v"1.11" || T !== CopiedNested
-            first_direction, second = csn_batched(f, T, CSN_X)
-            @test first_direction ≈ want rtol = 1.0e-3
-            @test second ≈ 3 .* want rtol = 1.0e-3
-        end
+        first_direction, second = csn_batched(f, T, CSN_X)
+        @test first_direction ≈ want rtol = 1.0e-3
+        @test second ≈ 3 .* want rtol = 1.0e-3
         @test csn_forward(f, T, CSN_X) ≈ want rtol = 1.0e-3
     end
 end

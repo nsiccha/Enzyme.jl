@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward now raise `EnzymeRuntimeActivityError` in more programs that store
+  differentiated values in a `Const` array and read them back. They returned a wrong derivative
+  without a message when the store went through an array, tuple or object that the function makes,
+  through a recursive call, through a custom rule that returns either the array or another one, or
+  through a method that is only known when the program runs, such as a function from a `Ref{Any}` or
+  `Base.invokelatest`. The error names the argument; pass it as `Duplicated`. Not seen yet: a call
+  with splatted arguments whose method is only known when the program runs, and a store that only
+  another such call reads. Check for `constant_lost_writes` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, the derivative of a function that calls a BLAS routine for which Enzyme uses a
   fallback, such as `asum`, could fail to compile with `TypeError: in <:, expected Type` or crash
   Julia. Enzyme took the address of a field of a global object for that of an object. It could also
