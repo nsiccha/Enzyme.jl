@@ -1,0 +1,2 @@
+summary = "The reverse rule of LAPACK.trtrs!, which ldiv! and \\ call for a triangular matrix, adds to the shadow of the matrix without making an n×n matrix on every call: it allocates nothing for a vector and at most one 16×16 buffer for a matrix of right-hand sides"
+tests = ["test/trtrs_reverse_storage.jl"]

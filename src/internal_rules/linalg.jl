@@ -1039,6 +1039,51 @@ function _trtrs_sub_used_part!(dA, uplo::AbstractChar, diag::AbstractChar, G)
     return dA
 end
 
+# dA -= P Qᵀ over the part of dA that trtrs! reads, for two vectors or two matrices P and Q.
+# Neither method makes the n×n matrix P Qᵀ.
+function _trtrs_sub_product!(dA, uplo::AbstractChar, diag::AbstractChar, P::AbstractVector, Q::AbstractVector)
+    n = size(dA, 1)
+    k = diag == 'U' ? 1 : 0
+    @inbounds for j in 1:n
+        q = Q[j]
+        rows = uplo == 'L' ? ((j + k):n) : (1:(j - k))
+        @simd for i in rows
+            dA[i, j] -= P[i] * q
+        end
+    end
+    return dA
+end
+
+# The rows and columns of a block on the diagonal, of which only a triangle is used.
+const _TRTRS_BLOCK = 16
+
+# For matrices, gemm! is much faster than a loop, but it updates whole rectangles. So form the
+# product of each block on the diagonal in a small buffer and subtract its triangle. Once the
+# triangles of all blocks of s rows and columns are done, that of a block of 2s lacks only one
+# rectangle of s×s, so doubling s covers the rest in few and large products.
+function _trtrs_sub_product!(
+        dA, uplo::AbstractChar, diag::AbstractChar, P::AbstractMatrix{T}, Q::AbstractMatrix{T}
+    ) where {T}
+    n = size(dA, 1)
+    s = _TRTRS_BLOCK
+    buffer = Matrix{T}(undef, min(n, s), min(n, s))
+    for start in 1:s:n
+        J = start:min(start + s - 1, n)
+        G = view(buffer, 1:length(J), 1:length(J))
+        LinearAlgebra.BLAS.gemm!('N', 'T', one(T), view(P, J, :), view(Q, J, :), zero(T), G)
+        _trtrs_sub_used_part!(view(dA, J, J), uplo, diag, G)
+    end
+    while s < n
+        for mid in s:(2s):(n - 1)
+            before, after = (mid - s + 1):mid, (mid + 1):min(mid + s, n)
+            rows, cols = uplo == 'L' ? (after, before) : (before, after)
+            LinearAlgebra.BLAS.gemm!('N', 'T', -one(T), view(P, rows, :), view(Q, cols, :), one(T), view(dA, rows, cols))
+        end
+        s *= 2
+    end
+    return dA
+end
+
 # Tangent of X = op(A) \ B, into dB: dX = op(A) \ (dB - op(dA) X).
 function _trtrs_tangent!(uplo, trans, diag, A, dA, X, dB)
     if dA !== nothing
@@ -1053,8 +1098,11 @@ end
 function _trtrs_adjoint!(uplo, trans, diag, A, dA, X, dB)
     LinearAlgebra.LAPACK.trtrs!(uplo, trans == 'N' ? 'T' : 'N', diag, A, dB)
     if dA !== nothing
-        G = trans == 'N' ? dB * transpose(X) : X * transpose(dB)
-        _trtrs_sub_used_part!(dA, uplo, diag, G)
+        if trans == 'N'
+            _trtrs_sub_product!(dA, uplo, diag, dB, X)
+        else
+            _trtrs_sub_product!(dA, uplo, diag, X, dB)
+        end
     end
     return dB
 end
