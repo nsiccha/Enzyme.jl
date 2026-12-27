@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- When several arrays might be read after writes through the same group of
+  arguments, Reverse now reuses the search for those writes during compilation.
+  Each read still has its own ordering and overlap checks. Check for
+  `shared_writer_groups` with `Enzyme.has_dogfood_repair`.
 - Static Reverse can again read a field of a `Const` object by name through a
   helper that Julia does not inline. If the same helper reads a `Duplicated`
   object, Reverse still adds to that object's derivative. Check for
