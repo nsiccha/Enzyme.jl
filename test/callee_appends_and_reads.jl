@@ -28,6 +28,14 @@ end
 # Not differentiated in halves, so its shadow was never made anew.
 used_once(k, n) = append_and_sum!([one(k), zero(k), zero(k)], k, n)
 
+# With one Julia thread in all, as in a worker of the test runner, Enzyme adds to a derivative
+# without atomics. Reverse of `used_once` is then broken from Julia 1.12 on, whichever libEnzyme
+# is used (Enzyme todo 1cg4njs). On 1.12 the second append raises "Vector has invalid state", but
+# not with bounds checks. On 1.13, 50 appends allocate until memory runs out, so they are skipped.
+const ONE_THREAD = Threads.nthreads(:default) + Threads.nthreads(:interactive) == 1
+const SECOND_APPEND_BROKEN = ONE_THREAD && v"1.12-" <= VERSION < v"1.13-" && Base.JLOptions().check_bounds != 1
+const MANY_APPENDS_SKIPPED = ONE_THREAD && VERSION >= v"1.13-"
+
 # `appended(k, n)` is 1 + c k^2, where c sums the squares up to n.
 squares(n) = sum(abs2, 1:n; init = 0)
 d_used_again(k, n) = 4 * squares(n) * k * (1 + squares(n) * k^2)
@@ -38,7 +46,11 @@ d_used_again(k, n) = 4 * squares(n) * k * (1 + squares(n) * k^2)
         @test autodiff(Reverse, used_again, Active, Active(k), Const(n))[1][1] ≈ d_used_again(k, n)
         @test autodiff(Reverse, used_again_in_loop, Active, Active(k), Const(n))[1][1] ≈
             sum(i -> i * d_used_again(k * i, n), 1:4)
-        @test autodiff(Reverse, used_once, Active, Active(k), Const(n))[1][1] ≈ 2 * squares(n) * k
+        if n > 2 && MANY_APPENDS_SKIPPED
+            @test_skip autodiff(Reverse, used_once, Active, Active(k), Const(n))[1][1] ≈ 2 * squares(n) * k
+        else
+            @test autodiff(Reverse, used_once, Active, Active(k), Const(n))[1][1] ≈ 2 * squares(n) * k broken = n > 1 && SECOND_APPEND_BROKEN
+        end
     end
 end
 
