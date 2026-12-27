@@ -1,0 +1,2 @@
+summary = "In C and C++, Forward returns the value of a function that is called through a pointer or as a virtual method, where it returned the derivative in its place"
+libenzyme_build = "1db67a445ed4abe8c18bb54c697a6dbcebd0d4b2"

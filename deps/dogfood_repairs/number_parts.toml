@@ -1,0 +1,2 @@
+summary = "The C and C++ plugin reconstructs recognized floating-point copies made in parts or reports an error. A helper that only sees untyped bytes can still lose the derivative."
+libenzyme_build = "1db67a445ed4abe8c18bb54c697a6dbcebd0d4b2"

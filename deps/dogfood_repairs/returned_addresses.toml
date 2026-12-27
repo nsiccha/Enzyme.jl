@@ -1,0 +1,3 @@
+summary = "Reverse follows reads and writes through addresses returned by calls without losing gradients or aborting Julia"
+libenzyme_build = "c1fc9e1694c9e8988f8260a0dc938e52aab32bd4"
+tests = ["test/returned_addresses.jl"]

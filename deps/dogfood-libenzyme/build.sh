@@ -34,9 +34,13 @@
 #   KB_DOGFOOD_OUT   install root <O> (default <D>; a staging root installs nothing the resolver reads)
 #                    Set a staging root to collect rebuilt libraries for an already published target.
 #   KB_DOGFOOD_JOBS  compiler and lit jobs (default 16)
-#   KB_DOGFOOD_DEBUG lines (default) keeps file and line numbers in backtraces.
+#   KB_DOGFOOD_DEBUG lines (default) keeps file and line numbers in backtraces. The files are named
+#                    enzyme/..., build/... and llvm/..., without the folders of the build host, because
+#                    these libraries are published. For the same reason lib15, lib18 and lib20 carry no
+#                    RUNPATH: Julia has loaded its own libLLVM before it loads libEnzyme.
 #                    For local variables and types, run KB_DOGFOOD_DEBUG=full build.sh lib15
-#                    (or another target). Full-debug trees and installs go under <D>/full-debug;
+#                    (or another target), which keeps the real source paths. Full-debug trees and
+#                    installs go under <D>/full-debug;
 #                    KB_DOGFOOD_OUT still overrides the install root.
 # exit status: 0 after BUILD_OK, which needs every requested target built and installed and the
 # lit16 gate passed; 1 after BUILD_FAIL; 2 for a missing/dirty source or invalid debug mode.
@@ -173,9 +177,9 @@ for w in $WHAT; do
   seal_tree "$sealing"; sealing=
   B=$build_root/build/$SHA-$w
   case $w in
-    lib15) LL=$LLVM15; FLAGS="-DENZYME_EXTERNAL_SHARED_LIB=ON"; T="Enzyme-15 EnzymeBCLoad-15"; V=15; H=;;
-    lib18) LL=$LLVM18; FLAGS="-DENZYME_EXTERNAL_SHARED_LIB=ON"; T="Enzyme-18 EnzymeBCLoad-18"; V=18; H=;;
-    lib20) LL=$LLVM20; FLAGS="-DENZYME_EXTERNAL_SHARED_LIB=ON"; T="Enzyme-20 EnzymeBCLoad-20"; V=20; H=;;
+    lib15) LL=$LLVM15; FLAGS="-DENZYME_EXTERNAL_SHARED_LIB=ON -DCMAKE_SKIP_RPATH=ON"; T="Enzyme-15 EnzymeBCLoad-15"; V=15; H=;;
+    lib18) LL=$LLVM18; FLAGS="-DENZYME_EXTERNAL_SHARED_LIB=ON -DCMAKE_SKIP_RPATH=ON"; T="Enzyme-18 EnzymeBCLoad-18"; V=18; H=;;
+    lib20) LL=$LLVM20; FLAGS="-DENZYME_EXTERNAL_SHARED_LIB=ON -DCMAKE_SKIP_RPATH=ON"; T="Enzyme-20 EnzymeBCLoad-20"; V=20; H=;;
     # H: test helpers. test/Enzyme loads the call handler plugin (%loadTestCallHandler);
     # test/ActivityAnalysis runs the re-evaluation program; test/TypeAnalysis runs the type-tree program.
     lit16) LL=$LLVM16; FLAGS="-DENZYME_CLANG=OFF -DENZYME_EXTERNAL_SHARED_LIB=OFF -DLLVM_EXTERNAL_LIT=$LLVM16/tools/lit"; T="LLVMEnzyme-16"; V=16; H="EnzymeTestCallHandler-16 EnzymeActivityReEvaluationTest EnzymeTypeTreeInsertionTest";;
@@ -188,7 +192,11 @@ for w in $WHAT; do
   fi
   sealing=$B
   echo "== $w ($T) $(date +%T)"
-  cmake -DLLVM_DIR=$LL/lib/cmake/llvm "${cmake_flags[@]}" -DENZYME_ENABLE_BENCHMARKS=OFF $FLAGS -B$B -S$SRC > $B.cmake.log 2>&1 || { echo "cmake FAILED $w"; tail -20 $B.cmake.log; fail=1; continue; }
+  target_flags=("${cmake_flags[@]}")
+  if [ "$debug" = lines ]; then  # these libraries are published: name no folder of this host in them
+    target_flags[1]+=" -ffile-prefix-map=$B=build -ffile-prefix-map=$SRC=enzyme -ffile-prefix-map=$LL=llvm"
+  fi
+  cmake -DLLVM_DIR=$LL/lib/cmake/llvm "${target_flags[@]}" -DENZYME_ENABLE_BENCHMARKS=OFF $FLAGS -B$B -S$SRC > $B.cmake.log 2>&1 || { echo "cmake FAILED $w"; tail -20 $B.cmake.log; fail=1; continue; }
   if [ -n "$H" ]; then  # a source older than a helper's tests does not define that helper
     defined=$(cmake --build $B --target help 2>/dev/null)
     for h in $H; do

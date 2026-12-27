@@ -1331,8 +1331,9 @@ to at byte `at`. `fixed` says that nothing can put another array in that place. 
 of the view that is there, if the array is the parent of one. An array that the function has from
 a global instead is `reached`, and has no position.
 
-`T` is `Nothing` for all arrays that one can reach from another object that is in that place
-(`arrays_behind_objects.jl`). The search for late reads takes that object for the array.
+For arrays reached through another object (`arrays_behind_objects.jl`), the search for
+late reads takes that object for the array. Keep its type in `T` for a concrete mutable
+record, and `Nothing` otherwise. Only directly accessible arrays have an array type here.
 """
 struct ArgumentArray
     source::ArraySource
@@ -1346,7 +1347,7 @@ end
 ArgumentArray(source::ArraySource, position::Int, at::Int, T::DataType, fixed::Bool, view::Union{Nothing, DataType}) =
     ArgumentArray(source, position, at, T, fixed, view, nothing)
 const ARGUMENT_ITSELF = -1
-is_behind_object(array::ArgumentArray)::Bool = array.T === Nothing
+is_behind_object(array::ArgumentArray)::Bool = !(array.T <: Array)
 
 # The parameters of a function that point into an array, with where each points, and those that
 # point to memory holding such pointers (`callee_storage_use`). `sure` and `sure_held` are those of
@@ -1487,7 +1488,69 @@ function offset_facts!(walk::ArrayWalk, fn::LLVM.Function)::OffsetFacts
     return walk.facts[fn]
 end
 
-function NamedArray(fn::LLVM.Function, roots::ArrayRoots, summaries::StorageSummaries, follows_return::Bool = false)
+# The instructions that can access an array through a value, in function order.
+# Share only facts about the unmodified function. Whether a use really accesses
+# elements still depends on the paths, activity and escape policy of this walk.
+struct ArrayAccessIndex
+    dead::Set{LLVM.BasicBlock}
+    loads::SlotLoadCache
+    instructions::Vector{LLVM.Instruction}
+    through::Dict{LLVM.Value, Vector{Int}}
+    through_slot::Dict{LLVM.Value, Vector{Int}}
+end
+
+function ArrayAccessIndex(fn::LLVM.Function)
+    instructions = LLVM.Instruction[]
+    through = Dict{LLVM.Value, Vector{Int}}()
+    through_slot = Dict{LLVM.Value, Vector{Int}}()
+    for bb in fn.blocks, inst in bb.instructions
+        i = length(instructions) + 1
+        if isa(inst, LLVM.LoadInst) || isa(inst, LLVM.PtrToIntInst)
+            push!(get!(Vector{Int}, through, inst.operands[1]), i)
+        elseif isa(inst, LLVM.StoreInst)
+            push!(get!(Vector{Int}, through, inst.operands[2]), i)
+        elseif isa(inst, LLVM.CallInst)
+            # A callee can reach a global without receiving it as an argument.
+            called = inst.called_operand
+            isa(called, LLVM.Function) && push!(get!(Vector{Int}, through, called), i)
+            for op in inst.arguments
+                push!(get!(Vector{Int}, through, op), i)
+                # callee_roots also follows pointers passed as integers, and
+                # reaches_array looks through a constant offset from a slot.
+                if isa(op, LLVM.PtrToIntInst)
+                    push!(get!(Vector{Int}, through, op.operands[1]), i)
+                end
+                base, _ = constant_field_pointer(op)
+                push!(get!(Vector{Int}, through_slot, base), i)
+            end
+        else
+            continue
+        end
+        push!(instructions, inst)
+    end
+    return ArrayAccessIndex(guaranteed_unreachable(fn), SlotLoadCache(), instructions, through, through_slot)
+end
+
+function access_candidates(index::ArrayAccessIndex, name::NamedArray)::Vector{Int}
+    ids = Int[]
+    for ptr in keys(name.paths)
+        append!(ids, get(index.through, ptr, ()))
+    end
+    for slot in keys(name.slots)
+        append!(ids, get(index.through_slot, slot, ()))
+    end
+    for array in name.globals, fn in array.users
+        append!(ids, get(index.through, fn, ()))
+    end
+    # Calls can be reached in more than one way. The first witness must
+    # still be the same one as in the full scan, regardless of dictionary order.
+    return unique!(sort!(ids))
+end
+
+function NamedArray(
+        fn::LLVM.Function, roots::ArrayRoots, summaries::StorageSummaries, follows_return::Bool = false,
+        index::Union{Nothing, ArrayAccessIndex} = nothing,
+    )
     direct = Tuple{LLVM.Value, StoragePath}[]
     for (i, path) in roots.direct
         param = fn.parameters[i]
@@ -1514,7 +1577,9 @@ function NamedArray(fn::LLVM.Function, roots::ArrayRoots, summaries::StorageSumm
     end
     paths = Dict{LLVM.Value, StoragePath}()
     slots = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}()
-    use = storage_use(direct, held, fn, nothing, summaries, paths, false, slots, follows_return)
+    dead = index === nothing ? guaranteed_unreachable(fn) : index.dead
+    loads = index === nothing ? nothing : index.loads
+    use = storage_use(direct, held, fn, nothing, summaries, paths, false, slots, follows_return, dead, loads)
     return NamedArray(use, paths, slots, roots.globals, roots.behind)
 end
 
@@ -1914,40 +1979,57 @@ function reaches_array(name::NamedArray, @nospecialize(op::LLVM.Value))::Bool
     return false
 end
 
+# Apply the same tests to a full scan and to an indexed search.
+@inline function record_array_access!(
+        found::Vector{ArrayAccess}, @nospecialize(inst::LLVM.Instruction), name::NamedArray, writes::Bool,
+        activity::ActivitySource, walk::ArrayWalk, kept_in::Union{Nothing, NamedArray}, dead::Set{LLVM.BasicBlock}, dl::LLVM.DataLayout,
+    )::Nothing
+    if isa(inst, LLVM.LoadInst)
+        (!writes && reaches_elements(name, inst.operands[1])) || return nothing
+        (only_compared(inst, kept_in) || (name.behind && !may_load_number(inst))) && return nothing
+        push!(found, ArrayAccess(inst, inst.operands[1], Int(LLVM.abi_size(dl, inst.value_type)), false))
+    elseif isa(inst, LLVM.StoreInst)
+        val, ptr = inst.operands[1], inst.operands[2]
+        (writes && reaches_elements(name, ptr)) || return nothing
+        # A constant leaves nothing to lose.
+        may_be_active(activity, val) || return nothing
+        push!(found, ArrayAccess(inst, ptr, Int(LLVM.abi_size(dl, val.value_type)), false))
+    elseif isa(inst, LLVM.CallInst)
+        when = call_accesses(inst, name, writes, activity, walk)
+        when == NOT_ACCESSED || push!(found, ArrayAccess(inst, when == ANY_LATER_TIME))
+    elseif isa(inst, LLVM.PtrToIntInst) && reaches_numbers(name, inst.operands[1])
+        # An address may also be the key of a table.
+        seen = Set{LLVM.Value}()
+        address_uses!(found, inst, name, dead, seen) ||
+            (writes && !walk.escapes && !chosen_address_used(seen, name, dead)) ||
+            push!(found, ArrayAccess(inst, true))
+    end
+    return nothing
+end
+
 function array_accesses(
         fn::LLVM.Function, name::NamedArray, writes::Bool, activity::ActivitySource,
-        walk::ArrayWalk,
+        walk::ArrayWalk, index::Union{Nothing, ArrayAccessIndex} = nothing,
     )::Vector{ArrayAccess}
     found = ArrayAccess[]
     # What runs before an error loses nothing, unless the error is caught.
-    dead = walk.catches ? Set{LLVM.BasicBlock}() : guaranteed_unreachable(fn)
+    dead = walk.catches ? Set{LLVM.BasicBlock}() : index === nothing ? guaranteed_unreachable(fn) : index.dead
     dl = fn.parent.datalayout
     # What a function reads from an array in a global and stores there again, as in a sum or a log, is no more lost
     # than before.
     kept_in = walk.from_globals ? name : nothing
-    for bb in fn.blocks
-        bb in dead && continue
-        for inst in bb.instructions
-            if isa(inst, LLVM.LoadInst)
-                (!writes && reaches_elements(name, inst.operands[1])) || continue
-                (only_compared(inst, kept_in) || (name.behind && !may_load_number(inst))) && continue
-                push!(found, ArrayAccess(inst, inst.operands[1], Int(LLVM.abi_size(dl, inst.value_type)), false))
-            elseif isa(inst, LLVM.StoreInst)
-                val, ptr = inst.operands[1], inst.operands[2]
-                (writes && reaches_elements(name, ptr)) || continue
-                # A constant leaves nothing to lose.
-                may_be_active(activity, val) || continue
-                push!(found, ArrayAccess(inst, ptr, Int(LLVM.abi_size(dl, val.value_type)), false))
-            elseif isa(inst, LLVM.CallInst)
-                when = call_accesses(inst, name, writes, activity, walk)
-                when == NOT_ACCESSED || push!(found, ArrayAccess(inst, when == ANY_LATER_TIME))
-            elseif isa(inst, LLVM.PtrToIntInst) && reaches_numbers(name, inst.operands[1])
-                # An address may also be the key of a table.
-                seen = Set{LLVM.Value}()
-                address_uses!(found, inst, name, dead, seen) ||
-                    (writes && !walk.escapes && !chosen_address_used(seen, name, dead)) ||
-                    push!(found, ArrayAccess(inst, true))
+    if index === nothing
+        for bb in fn.blocks
+            bb in dead && continue
+            for inst in bb.instructions
+                record_array_access!(found, inst, name, writes, activity, walk, kept_in, dead, dl)
             end
+        end
+    else
+        for i in access_candidates(index, name)
+            inst = index.instructions[i]
+            inst.parent in dead && continue
+            record_array_access!(found, inst, name, writes, activity, walk, kept_in, dead, dl)
         end
     end
     writes && !walk.escapes && return found
@@ -2329,7 +2411,8 @@ function add_field_arrays!(
         elseif isa(S, DataType) && isconcretetype(S) && Base.allocatedinline(S)
             add_field_arrays!(found, source, i, S, at, kept)
         elseif !Base.allocatedinline(S) && leads_to_numbers(S)
-            push!(found, ArgumentArray(source, i, at, Nothing, kept, nothing))
+            holder = isconcretetype(S) && ismutabletype(S) && !(S <: Array) ? S : Nothing
+            push!(found, ArgumentArray(source, i, at, holder, kept, nothing))
         end
     end
     return nothing
@@ -2379,19 +2462,24 @@ struct ArrayAccesses
 end
 
 # Top-level accesses only. A pointer returned by a callee can still be used by its caller.
-function ArrayAccesses(fn::LLVM.Function, roots::ArrayRoots, writes::Bool, activity::ActivitySource, walk::ArrayWalk)
-    name = NamedArray(fn, roots, walk.summaries)
-    accesses = array_accesses(fn, name, writes, activity, walk)
+function ArrayAccesses(
+        fn::LLVM.Function, roots::ArrayRoots, writes::Bool, activity::ActivitySource, walk::ArrayWalk,
+        index::Union{Nothing, ArrayAccessIndex} = nothing,
+    )
+    name = NamedArray(fn, roots, walk.summaries, false, index)
+    accesses = array_accesses(fn, name, writes, activity, walk, index)
     writes && filter!(!is_only_returned, accesses)
     return ArrayAccesses(roots, name, accesses)
 end
 
 struct ArrayAccessCache
     walk::ArrayWalk
+    index::Union{Nothing, ArrayAccessIndex}
     reads::Dict{ArgumentArray, ArrayAccesses}
     writes::Dict{ArgumentArray, ArrayAccesses}
 end
-ArrayAccessCache(walk::ArrayWalk) = ArrayAccessCache(walk, Dict{ArgumentArray, ArrayAccesses}(), Dict{ArgumentArray, ArrayAccesses}())
+ArrayAccessCache(walk::ArrayWalk, index::Union{Nothing, ArrayAccessIndex} = nothing) =
+    ArrayAccessCache(walk, index, Dict{ArgumentArray, ArrayAccesses}(), Dict{ArgumentArray, ArrayAccesses}())
 
 function array_accesses!(
         cache::ArrayAccessCache, fn::LLVM.Function, array::ArgumentArray, writes::Bool, activity::ActivitySource,
@@ -2399,7 +2487,7 @@ function array_accesses!(
     saved = writes ? cache.writes : cache.reads
     prior = get(saved, array, nothing)
     prior === nothing || return prior
-    return saved[array] = ArrayAccesses(fn, ArrayRoots(array), writes, activity, cache.walk)
+    return saved[array] = ArrayAccesses(fn, ArrayRoots(array), writes, activity, cache.walk, cache.index)
 end
 
 function late_reads(
@@ -2456,15 +2544,17 @@ function WriterGroup(
     return WriterGroup(fn, activity, writers, walk, nothing)
 end
 
-function may_read_late(group::WriterGroup, readers::Vector{ArgumentArray})::Bool
+function may_read_late(
+        group::WriterGroup, readers::Vector{ArgumentArray}, index::Union{Nothing, ArrayAccessIndex} = nothing,
+    )::Bool
     fn, activity, walk = group.fn, group.activity, group.walk
     # Even a single reader is only a possible name here. ArrayRoots(reader) would
     # additionally tell the comparison that it is the array for sure.
-    a = ArrayAccesses(fn, ArrayRoots(readers), false, activity, walk)
+    a = ArrayAccesses(fn, ArrayRoots(readers), false, activity, walk, index)
     isempty(a.accesses) && return false
     b = group.writes
     if b === nothing
-        b = group.writes = ArrayAccesses(fn, ArrayRoots(group.writers), true, activity, walk)
+        b = group.writes = ArrayAccesses(fn, ArrayRoots(group.writers), true, activity, walk, index)
     end
     isempty(b.accesses) && return false
     return compare_accesses(
@@ -2487,6 +2577,9 @@ function late_pairs(
     # Activity and the source of the reads are fixed for this batch. Whether a store
     # through an escaped pointer counts, whether sizes are fixed and the number of dimensions
     # that both arrays have can vary by pair.
+    # Only index a function after the first search has found possible losses.
+    # All groups and policies inspect the same instructions in this batch.
+    index = ArrayAccessIndex(fn)
     resizes = may_resize_arrays(fn)
     caches = Dict{Tuple{Bool, Bool, Int}, ArrayAccessCache}()
     # Keep only the last subset alongside the whole group. When each Const reader
@@ -2500,7 +2593,7 @@ function late_pairs(
             others == subset.writers || (subset = WriterGroup(fn, activity, others, from_globals, catches, facts))
             group = subset
         end
-        may_read_late(group, ArgumentArray[reader]) || continue
+        may_read_late(group, ArgumentArray[reader], index) || continue
         for writer in others
             # Only a vector can change its size.
             sizes_fixed = !resizes || (
@@ -2511,7 +2604,7 @@ function late_pairs(
             key = (sizes_fixed, escapes, dims)
             if !haskey(caches, key)
                 walk = ArrayWalk(sizes_fixed, catches; from_globals, escapes, facts, dims)
-                caches[key] = ArrayAccessCache(walk)
+                caches[key] = ArrayAccessCache(walk, index)
             end
             found = late_reads(caches[key], fn, reader, writer, activity)
             # A number of a buffer from a pool that is read first is not read from another buffer of it later.
@@ -2900,12 +2993,76 @@ function call_object_walk!(B::LLVM.IRBuilder, name::String, args::Vector{LLVM.Va
     return LLVM.icmp!(B, LLVM.API.LLVMIntNE, call, LLVM.ConstantInt(i64, 0))
 end
 
+# A small, fixed set of plain array fields that the walk would compare, or
+# nothing if it needs the general walk. In particular, a mutable record with
+# inline numbers can contribute its own bytes as well as its fields.
+function plain_array_fields(T::DataType, plan::BuildReadNode, writes::Bool, limit::Int)
+    (fieldcount(T) > INLINE_READ_MAX_FIELDS || may_hold_float(T) || plan.elements !== nothing) && return nothing
+    fields = Int[]
+    for i in 1:fieldcount(T)
+        S = fieldtype(T, i)
+        DisjointCheck.type_holds_refs(S) || continue
+        (is_number_array(S) && DisjointCheck.plain_memory(S) && !Base.isfieldatomic(T, i)) || return nothing
+        may_hold_float(eltype(S)) || continue
+        if !plan.all
+            child = get(plan.children, Int(fieldoffset(T, i)), nothing)
+            child === nothing && continue
+            # A write through the data pointer counts on both array layouts.
+            # Leave other paths (including a write through Memory) to the walk.
+            if writes && !child.all
+                data = get(child.children, 0, nothing)
+                (data !== nothing && (data.all || data.written)) || return nothing
+            end
+        end
+        push!(fields, i)
+        length(fields) > limit && return nothing
+    end
+    return isempty(fields) ? nothing : fields
+end
+
+# The object itself can be missing (array_holder!), as can its array field.
+# Use the same backing storage as the walk, including the whole Memory on Julia 1.11+.
+@inline function array_field_overlap(object, ::Val{I}, start::UInt, stop::UInt) where {I}
+    object === nothing && return false
+    isdefined(object, I) || return false
+    return DisjointCheck.ranges_overlap(DisjointCheck.plain_range(getfield(object, I)), (start, stop))
+end
+EnzymeRules.inactive(::typeof(array_field_overlap), args...) = true
+
+function array_fields_overlap!(
+        B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray, writes::Bool,
+        pairs::Vector{LatePair}, fields::Vector{Int},
+    )::LLVM.Value
+    object = array_holder!(B, gutils, fn, array)
+    mode = get_mode(gutils)
+    lost = LLVM.ConstantInt(false)
+    for i in fields
+        tt = Tuple{Union{Nothing, array.T}, Val{i}, UInt, UInt}
+        mi = my_methodinstance(mode == API.DEM_ForwardMode ? Forward : Reverse, typeof(array_field_overlap), tt, enzyme_world())
+        callee = nested_codegen!(mode, fn.parent, mi, true)
+        push!(callee.function_attributes, StringAttribute("enzyme_inactive"))
+        for (reader, writer, _) in pairs
+            other = writes ? reader : writer
+            val = argument_array!(B, given_argument(gutils, fn, other), other, fn.parent.datalayout)
+            start, stop, _ = array_extent!(B, val, other)
+            call = call_with_addresses!(B, callee, LLVM.Value[object, start, stop])
+            lost = LLVM.or!(B, lost, LLVM.icmp!(B, LLVM.API.LLVMIntNE, call, LLVM.null(call.value_type)))
+        end
+    end
+    return lost
+end
+
 # Whether an array behind the object of `array` shares memory with one that `pairs` has beside it, which the
 # function reads if `writes` is set, and else writes (`overwrites_behind`).
 function overwritten_behind!(
         B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray, writes::Bool, pairs::Vector{LatePair},
         plans::ObjectPlans,
     )::LLVM.Value
+    if array.T !== Nothing && length(pairs) <= PAIRS_WITHOUT_TABLE
+        behind = plan_behind(object_plan!(plans, fn, array), array.at, writes)
+        fields = plain_array_fields(array.T, behind, writes, PAIRS_WITHOUT_TABLE ÷ length(pairs))
+        fields === nothing || return array_fields_overlap!(B, gutils, fn, array, writes, pairs, fields)
+    end
     i64 = LLVM.Int64Type()
     words = LLVM.Value[]
     for (reader, writer, found) in pairs

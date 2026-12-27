@@ -1604,9 +1604,67 @@ function has_other_active_operand(
     return false
 end
 
+# Repeated walks of different fields of the same argument. Only cache the simple
+# case where slot_uses! just follows pointer loads at known, disjoint offsets.
+# Keep the use-list order within a field, since it sets the order of the worklist.
+const FieldLoads = Dict{Int, Vector{LLVM.Instruction}}
+const SlotLoadCache = Dict{LLVM.Value, Union{Nothing, FieldLoads}}
+
+function index_field_loads!(
+        loads::FieldLoads, @nospecialize(ptr::LLVM.Value), offset::Int, dl::LLVM.DataLayout, dead::Set{LLVM.BasicBlock},
+    )::Bool
+    for u in ptr.uses
+        user = u.user
+        isa(user, LLVM.Instruction) || continue
+        user.parent in dead && continue
+        if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
+            index_field_loads!(loads, user, offset, dl, dead) || return false
+        elseif isa(user, LLVM.GetElementPtrInst) && user.operands[1] == ptr
+            off = constant_gep_offset(user)
+            off === nothing && return false
+            index_field_loads!(loads, user, offset + off, dl, dead) || return false
+        elseif isa(user, LLVM.LoadInst) || isa(user, LLVM.ExtractValueInst)
+            ty = user.value_type
+            isa(ty, LLVM.PointerType) || return false
+            at = offset
+            if isa(user, LLVM.ExtractValueInst)
+                off, _ = read_plan_aggregate_offset(dl, ptr.value_type, read_plan_extract_indices(user))
+                at += off
+                LLVM.abi_size(dl, ty) == sizeof(Int) || return false
+            else
+                LLVM.storage_size(dl, ty) == sizeof(Int) || return false
+            end
+            iszero(rem(at, sizeof(Int))) || return false
+            push!(get!(Vector{LLVM.Instruction}, loads, at), user)
+        else
+            return false
+        end
+    end
+    return true
+end
+
+function follow_field_loads!(
+        cache::SlotLoadCache, paths::Dict{LLVM.Value, StoragePath}, todo::Vector{LLVM.Value}, slot::LLVM.Argument,
+        held::Vector{Tuple{Int, StoragePath}}, dl::LLVM.DataLayout, dead::Set{LLVM.BasicBlock},
+    )::Bool
+    length(held) == 1 || return false
+    at, path = only(held)
+    (at != ANY_OFFSET && iszero(rem(at, sizeof(Int))) && isempty(path.via)) || return false
+    if !haskey(cache, slot)
+        loads = FieldLoads()
+        cache[slot] = index_field_loads!(loads, slot, 0, dl, dead) ? loads : nothing
+    end
+    by_offset = cache[slot]
+    by_offset === nothing && return false
+    for user in get(by_offset, at, ())
+        reach!(paths, todo, user, path)
+    end
+    return true
+end
+
 """
     storage_use(roots, fn, gutils, summaries[, paths])::StorageUse
-    storage_use(roots, held_roots, fn, gutils, summaries, paths, summary, slots, follows_return)::StorageUse
+    storage_use(roots, held_roots, fn, gutils, summaries, paths, summary, slots, follows_return[, dead, loads])::StorageUse
 
 Follow the pointers `roots` to one object through the function `fn`. Casts,
 `getelementptr`s, phis and selects point into the same block of memory, and a
@@ -1691,11 +1749,12 @@ function storage_use(
         summary::Bool,
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}} = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}(),
         follows_return::Bool = false,
+        dead::Set{LLVM.BasicBlock} = guaranteed_unreachable(fn),
+        loads::Union{Nothing, SlotLoadCache} = nothing,
     )::StorageUse
     use = StorageUse(summaries.headers)
     returned = nothing
     by_address = LLVM.Instruction[]
-    dead = guaranteed_unreachable(fn)
     address_walk = nothing
     todo = LLVM.Value[]
     # Copies out of the start of a block, and pointers into the object stored
@@ -1897,7 +1956,7 @@ function storage_use(
         for (path, copy, size) in held_blocks
             hold_block!(slots, block_slots, paths, path, copy, size, gutils, summaries, summary)
         end
-        follow_slots!(use, slots, block_slots, calls, paths, todo, fn, gutils, summaries, dead, summary, follows_return, by_address)
+        follow_slots!(use, slots, block_slots, calls, paths, todo, fn, gutils, summaries, dead, summary, follows_return, by_address, loads)
         walk_passed_over!(todo, passed_over, spilled, paths, fn.parent.datalayout)
         walk_beside_object!(todo, beside, spilled, paths)
         isempty(todo) || continue
@@ -4348,7 +4407,7 @@ function has_other_names(@nospecialize(base::LLVM.Value))::Bool
 end
 
 """
-    follow_slots!(use, slots, block_slots, calls, paths, todo, fn, gutils, summaries, dead, summary, follows_return, by_address)
+    follow_slots!(use, slots, block_slots, calls, paths, todo, fn, gutils, summaries, dead, summary, follows_return, by_address, loads)
 
 Follow the pointers into the object that the memory in `slots` holds
 (`slot_uses!`): a load of one gives it back, and a callee with a body that receives
@@ -4372,6 +4431,7 @@ function follow_slots!(
         summary::Bool,
         follows_return::Bool,
         by_address::Vector{LLVM.Instruction},
+        loads::Union{Nothing, SlotLoadCache},
     )::Nothing
     dl = fn.parent.datalayout
     # What puts pointers from that memory, or its address, elsewhere (`follow_memory!`).
@@ -4385,6 +4445,7 @@ function follow_slots!(
         receiving = LLVM.CallInst[]
         for slot in collect(keys(slots))
             held = slots[slot]
+            loads !== nothing && isa(slot, LLVM.Argument) && follow_field_loads!(loads, paths, todo, slot, held, dl, dead) && continue
             unseen = slot_uses!(
                 paths, todo, receiving, moved, chosen, slot, 0, held, dl, dead, follows_return || (summary && summaries.headers),
             )
