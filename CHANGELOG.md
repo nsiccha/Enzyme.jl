@@ -22,7 +22,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `struct O; w::Union{Nothing, Float64}; v::Vector{Float64}; end` on Julia 1.10 or an array of
   `struct Q; v::Vector{Float64}; a::Float32; w::Float64; end` after `reverse` on Julia 1.12 and 1.13.
   Only the first direction was right: in the others each element also got the derivatives of the
-  elements after it, without an error. C and C++ code was affected too. The repair is in libEnzyme.
+  elements after it, without an error. The repair is in libEnzyme.
   Check for `struct_load_every_direction` with `Enzyme.has_dogfood_repair`.
 - Reverse can infer the type of a floating-point store when a vararg method
   packs a zero and a view into a tuple. Compiling calls such as `typed_vcat`
