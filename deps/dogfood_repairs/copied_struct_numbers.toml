@@ -1,0 +1,2 @@
+summary = "Reverse adds the derivatives of numbers that Julia's runtime copies together with references, as in copy, push!, vcat or a slice of an array of structs with a Float64 and an array, to those of the original"
+tests = ["test/copied_struct_numbers.jl"]

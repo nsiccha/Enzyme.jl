@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, Reverse of copy(b) after push!, append! or resize! carries back the derivatives of all elements of the copy, not only of those b had when it was made"
+tests = ["test/copied_struct_numbers.jl"]

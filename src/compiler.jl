@@ -3763,6 +3763,7 @@ end
 
 include("rules/allocrules.jl")
 include("rules/array_grow_storage.jl")
+include("rules/copied_numbers.jl")
 include("rules/llvmrules.jl")
 
 function add_one_in_place(x)
