@@ -1981,7 +1981,7 @@ include("late_generated.jl")
 include("precompile.jl")
 
 function __init__()
-    Compiler.freeze_compiler!()
+    Compiler.freeze_compiler_for_session!()
     return nothing
 end
 

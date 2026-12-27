@@ -1,0 +1,2 @@
+summary = "on Julia 1.10, the first derivative of a session uses the native code of Enzyme's compiler that a package loaded after Enzyme holds from derivatives it took while it precompiled, instead of compiling those functions again"
+tests = ["test/precompile.jl"]

@@ -846,6 +846,150 @@ end
     end
 end
 
+# A package that differentiates while it precompiles. Its image holds what Enzyme's compiler
+# needs for functions like `weighted` and Enzyme's own image does not: methods of Base for sets
+# and dictionaries of LLVM values, for the most part.
+const LATER_IMAGE = """
+module EnzymeLaterImage
+using Enzyme
+
+struct Terms
+    a::Vector{Float64}
+    b::Vector{Float64}
+    shift::Float64
+end
+
+@noinline cell(x, y) = x > y ? sin(x) * y : x - y^2
+
+function weighted(x::Vector{Float64}, t::Terms)
+    out = Float64[]
+    s = 0.0
+    for i in eachindex(x)
+        push!(out, cell(x[i], t.a[i]) + t.shift)
+        s += out[end] * t.b[i]
+    end
+    y = similar(x)
+    y .= x .* out .+ exp.(x)
+    return s + sum(abs2, y) + maximum(out)
+end
+
+function combined(f, x, t)
+    dx = zero(x)
+    autodiff(Reverse, Const(f), Active, Duplicated(x, dx), Const(t))
+    return dx
+end
+
+function split_mode(f, x, t)
+    dx = zero(x)
+    fwd, rev = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(f)}, Active, Duplicated{typeof(x)}, Const{typeof(t)})
+    tape = first(fwd(Const(f), Duplicated(x, dx), Const(t)))
+    rev(Const(f), Duplicated(x, dx), Const(t), 1.0, tape)
+    return dx
+end
+
+# A package may keep its derivatives out of its image, which still holds the compiler's functions.
+Enzyme.Compiler.RetainDerivatives[] = KEPT
+Enzyme.PrecompileTools.@setup_workload begin
+    t = Terms([1.0, 2.0, 0.5], [0.3, 0.2, 0.1], 0.7)
+    Enzyme.PrecompileTools.@compile_workload begin
+        combined(weighted, [0.1, 2.5, 0.7], t)
+        split_mode(weighted, [0.1, 2.5, 0.7], t)
+    end
+end
+end
+"""
+
+# A function of the session that is compiled through the same functions as `weighted`.
+const AFTER_LATER_IMAGE = """
+# The entries for Julia's own code in the cache of a specialization, and whether one of them is
+# native code for the newest world.
+function julia_code(mi)
+    world = Base.get_world_counter()
+    entries, native = 0, false
+    isdefined(mi, :cache) || return entries, native
+    ci = mi.cache
+    while true
+        if !hasfield(Core.CodeInstance, :owner) || ci.owner === nothing
+            entries += 1
+            native |= ci.min_world <= world <= ci.max_world && ci.invoke != C_NULL
+        end
+        isdefined(ci, :next) || return entries, native
+        ci = ci.next
+    end
+end
+# Those of sets and dictionaries, which the compiler itself uses. The generators of a few small
+# functions run in the world of their own method and compile helpers for it, such as a `push!`
+# to a vector of LLVM types, whatever world the compiler runs in.
+is_collection(T) = T isa Type && T <: Union{AbstractSet, AbstractDict}
+function native_code()
+    found = IdDict{Any, Int}()
+    for f in (push!, setindex!, get!, Base.in!), m in methods(f), mi in Base.specializations(m)
+        mi isa Core.MethodInstance && any(is_collection, Base.unwrap_unionall(mi.specTypes).parameters) || continue
+        entries, native = julia_code(mi)
+        native && (found[mi] = entries)
+    end
+    return found
+end
+compiler_world() = isdefined(Enzyme.Compiler, :initialization_world) ? Enzyme.Compiler.initialization_world.world : UInt(0)
+
+own = native_code()
+as_enzyme_loads = compiler_world()
+using EnzymeLaterImage
+held = native_code()
+after_image = compiler_world()
+using EnzymeGenericMethods
+after_methods = compiler_world()
+
+@noinline part(x, y) = x < y ? cos(x) + y : x * y
+function other(x::Vector{Float64}, t::EnzymeLaterImage.Terms)
+    out = Float64[]
+    s = 1.0
+    for i in eachindex(x)
+        push!(out, part(x[i], t.a[i]) * t.shift)
+        s -= out[end] / t.b[i]
+    end
+    y = similar(x)
+    y .= x .- out .* sin.(x)
+    return s * sum(abs2, y) + minimum(out)
+end
+dx = derivative(other, [0.3, 1.5, 0.9], EnzymeLaterImage.Terms([1.0, 0.2, 2.0], [0.5, 1.5, 2.5], 1.3))
+again = count(mi -> first(julia_code(mi)) > held[mi], collect(keys(held)))
+print(length(held) - length(own), " ", again, " ", Int(after_image > as_enzyme_loads), " ", Int(after_methods == after_image), " ", join(dx, " "))
+"""
+
+@testset "The compiler uses the native code of an image loaded after Enzyme" begin
+    # Enzyme runs its compiler in the world in which it was loaded, so that a later package
+    # cannot discard its native code. Before Julia 1.12 the code of an image is valid only from
+    # the world in which that image is loaded, so the first derivative of a session compiled
+    # again what a later image held.
+    precompile_test_harness() do load_path
+        for (package, kept) in ("EnzymeLaterImage" => "true", "EnzymeLaterImageNotKept" => "false")
+            write(joinpath(load_path, "$package.jl"), replace(LATER_IMAGE, "EnzymeLaterImage" => package, "KEPT" => kept))
+        end
+        write(joinpath(load_path, "EnzymeGenericMethods.jl"), GENERIC_METHODS)
+        for (package, derivative) in (
+                ("EnzymeLaterImage", "combined"), ("EnzymeLaterImage", "split_mode"), ("EnzymeLaterImageNotKept", "combined"),
+            )
+            code = "using Enzyme\nderivative(args...) = $package.$derivative(args...)\n" *
+                replace(AFTER_LATER_IMAGE, "EnzymeLaterImage" => package)
+            ok, fields = run_child(load_path, code)
+            @test ok
+            @test length(fields) == 7
+            if ok && length(fields) == 7
+                # The image does hold such code, and none of it was compiled again.
+                @test parse(Int, fields[1]) > 0
+                @test parse(Int, fields[2]) == 0
+                # The compiler moves to the world of that image, and stays there when a package
+                # without such code is loaded.
+                moves = VERSION < v"1.12-" && isdefined(Enzyme.Compiler, :initialization_world)
+                @test parse(Int, fields[3]) == moves
+                @test parse(Int, fields[4]) == 1
+                @test parse.(Float64, fields[5:7]) ≈ [-3.2606418979372958, -9.57436758005131, -4.619070864601714]
+            end
+        end
+    end
+end
+
 const RETAINED = """
 module EnzymeRetained
 using Enzyme, LinearAlgebra

@@ -11,6 +11,9 @@
 # `max_world == typemax`; fixed on 1.13 by JuliaLang/julia#59436), which costs ~3.4 s of JIT
 # on the first `autodiff` of every session.
 #
+# Before Julia 1.12, `thunk` and `runtime_thunk` leave that world to compile a derivative (see
+# `Compiler.call_in_compiler_world`), as it hides the code of images loaded after Enzyme.
+#
 # Defining the wrappers last makes their `primary_world` postdate all other Enzyme methods, so
 # the code compiled from inside the generators is valid in all later worlds and precompiles.
 # Only the wrapper *methods* live here; the generators stay next to the code they belong to.
