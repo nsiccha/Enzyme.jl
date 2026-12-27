@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward can again differentiate host code that copies arrays to and from
+  the GPU, such as `sum(abs2, Array(cu(x)))`. Sharing bookkeeping such as a CUDA stream
+  could raise `EnzymeRuntimeActivityError` even when the arrays held separate data.
+  Check for `shared_array_metadata` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.12 and 1.13, Reverse now works through `copy` of an array that the function has
   just computed, such as `sum(copy(2 .* q))`. It raised `EnzymeNoTypeError` ("Cannot deduce type of
   copy"), whatever the length. Check for `copied_fresh_arrays` with
