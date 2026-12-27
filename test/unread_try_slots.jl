@@ -130,6 +130,60 @@ function ts_tuple(p, v, k)
     return s
 end
 
+# A `try` around the loop. Its `catch` reads none of the slots of the inner `try`.
+function ts_around(p, d, k)
+    s = 0.0
+    try
+        for j in 1:3
+            try
+                ts_check(j, k)
+            catch
+                s += d.v[j] * p
+            end
+        end
+        ts_check(3, k + 1)
+    catch
+        s = d.v[1] * p
+    end
+    return s
+end
+
+function ts_around_both(p, d, k)
+    s = 0.0
+    try
+        for j in 1:3
+            try
+                s += ts_check(j, k) * d.a * p
+            catch
+                s += d.v[j] * p
+            end
+        end
+    catch
+        s = 2p
+    end
+    return s
+end
+
+# After the exception, the outer loop leads back to the inner `try`, and so to its slots.
+function ts_around_again(p, d, k)
+    s = 0.0
+    for i in 1:2
+        try
+            for j in 1:3
+                try
+                    ts_check(j, k)
+                catch
+                    s += d.v[j] * p
+                end
+            end
+            ts_check(i, k)
+        catch
+            s += d.v[1] * p * i
+        end
+    end
+    return s
+end
+
 ts_zero(d::TsWeighted) = TsWeighted(zero(d.v), 0.0)
 ts_zero(d::TsPair) = TsPair(zero(d.v), 0.0, zero(d.w), 0.0)
 ts_zero(d::TsNested) = TsNested(d.n, ts_zero(d.inner), zero(d.w))
@@ -224,4 +278,27 @@ end
     @test dv ≈ [p, p^2, p^3]
     @test autodiff(Reverse, ts_tuple, Active, Active(p), Const(v), Const(k))[1][1] ≈ want
     @test autodiff(Forward, ts_tuple, Duplicated(p, 1.0), Const(v), Const(k))[1] ≈ want
+end
+
+@testset "try in a loop inside another try, k = $k" for k in (9, 2, 1, 0)
+    p, (v, a) = TS_P, (TS_D.v, TS_D.a)
+    caught = [j > k ? 1.0 : 0.0 for j in 1:3]
+
+    dp, dd = ts_reverse(ts_around, TS_D, k)
+    want = 3 > k + 1 ? [1.0, 0.0, 0.0] : caught
+    @test dp ≈ sum(want .* v)
+    @test dd.v ≈ want .* p
+    @test dd.a == 0
+
+    dp, dd = ts_reverse(ts_around_both, TS_D, k)
+    rounds = sum((1:3) .* (1 .- caught))
+    @test dp ≈ sum(caught .* v) + rounds * a
+    @test dd.v ≈ caught .* p
+    @test dd.a ≈ rounds * p
+
+    dp, dd = ts_reverse(ts_around_again, TS_D, k)
+    want = 2 .* caught .+ [sum(i for i in 1:2 if i > k; init = 0), 0, 0]
+    @test dp ≈ sum(want .* v)
+    @test dd.v ≈ want .* p
+    @test dd.a == 0
 end

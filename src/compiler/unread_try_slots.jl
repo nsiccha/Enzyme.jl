@@ -10,7 +10,8 @@
 # read for more than a copy.
 struct TrySlots
     dl::LLVM.DataLayout
-    # The slot of each load and store, and the bytes of it that they read or write.
+    # The slot of each load and store, and the bytes of it that they read or write. Also of each call that
+    # checks the derivative of a slot after an exception: see `LOST_UPDATE_CHECK`.
     places::Dict{LLVM.Instruction, Tuple{LLVM.AllocaInst, UnitRange{Int}}}
     stores::Dict{LLVM.AllocaInst, Vector{LLVM.StoreInst}}
     read::Dict{LLVM.AllocaInst, BitSet}
@@ -48,6 +49,8 @@ function add_slot!(slots::TrySlots, slot::LLVM.AllocaInst)::Nothing
                 push!(found, (user, slot_bytes(slots.dl, at, user.value_type)))
             elseif isa(user, LLVM.StoreInst) && !LLVM.isatomic(user) && user.operands[1] != ptr
                 push!(found, (user, slot_bytes(slots.dl, at, user.operands[1].value_type)))
+            elseif called_function_name(user) == LOST_UPDATE_CHECK && length(user.arguments) == 2
+                push!(found, (user, slot_bytes(slots.dl, at, user.arguments[2].value_type)))
             elseif !(isa(user, LLVM.CallInst) && ignores_frame(user, ptr))
                 return nothing
             end
@@ -240,6 +243,10 @@ function remove_unread_slots!(f::LLVM.Function)::Nothing
         if isa(inst, LLVM.StoreInst) && haskey(slots.places, inst)
             slot, place = slots.places[inst]
             isdisjoint(slots.read[slot], place) ? push!(unread, inst) : store_read_members!(slots, inst)
+        elseif isa(inst, LLVM.CallInst) && haskey(slots.places, inst)
+            # What nothing reads has no derivative.
+            slot, place = slots.places[inst]
+            isdisjoint(slots.read[slot], place) && push!(unread, inst)
         elseif isa(inst, LLVM.LoadInst) && haskey(slots.needed, inst)
             load_needed_members!(slots, inst)
         end

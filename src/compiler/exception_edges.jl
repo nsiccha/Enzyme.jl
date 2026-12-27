@@ -545,7 +545,7 @@ function reads_slot(@nospecialize(slot::LLVM.Value), blocks::Set{LLVM.BasicBlock
             if isa(user, LLVM.BitCastInst) || isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.AddrSpaceCastInst)
                 push!(todo, user)
             elseif isa(user, LLVM.Instruction) && !isa(user, LLVM.StoreInst)
-                called_function_name(user) in SLOT_MARKS && continue
+                is_slot_mark(user) && continue
                 user.parent in blocks && return true
             end
         end
@@ -553,7 +553,12 @@ function reads_slot(@nospecialize(slot::LLVM.Value), blocks::Set{LLVM.BasicBlock
     return false
 end
 
-const SLOT_MARKS = ("llvm.lifetime.start", "llvm.lifetime.end", "llvm.dbg.declare", "llvm.dbg.value")
+# Whether `inst` only marks where a slot is in use, or what it is for a debugger. LLVM adds the kind of the
+# address to some of the names, as in `llvm.lifetime.end.p0`.
+function is_slot_mark(@nospecialize(inst::LLVM.Value))::Bool
+    name = called_function_name(inst)
+    return startswith(name, "llvm.lifetime.") || startswith(name, "llvm.dbg.")
+end
 
 # Memory that the code after an exception may read: the object `base`, or `offset` bytes behind the
 # address `base` a value of the type `type`, a float or a reference to an object. With the type `void`,

@@ -737,7 +737,13 @@ end
     @test primal ≈ 0.21
     @test derivative ≈ 0.3
     # The handlers of Julia are still in order.
-    @test (try; error("later"); catch err; err; end) isa ErrorException
+    @test (
+        try
+            error("later")
+        catch err
+            err
+        end
+    ) isa ErrorException
 end
 
 @testset "the error says what to do" begin
