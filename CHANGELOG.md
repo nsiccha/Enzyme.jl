@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse now preserve Julia's `Base.mightalias` check for overlapping
+  views. Passing a pair of views to a function taking `args...` could silently
+  change both the return value and the derivative on Julia 1.10.
+  Check with `Enzyme.has_dogfood_repair(:view_aliasing)`.
 - On Julia 1.11 and later, Forward and Reverse now raise `EnzymeNoDerivativeError`
   when a function calls an opaque closure (`Base.Experimental.@opaque`) that Julia did
   not inline. The error names the closure's type. When the closure was an argument, such

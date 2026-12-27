@@ -2033,28 +2033,6 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
         )
         return
     end
-    if func == typeof(Base.mightalias)
-        handleCustom(
-            state,
-            custom,
-            k_name,
-            llvmfn,
-            "jl_mightalias",
-            LLVM.Attribute[
-                StringAttribute("enzyme_shouldrecompute"),
-                StringAttribute("enzyme_inactive"),
-                StringAttribute("enzyme_no_escaping_allocation"),
-                EnumAttribute(:willreturn),
-                EnumAttribute(:nosync),
-                EnumAttribute(:nofree),
-                StringAttribute("enzyme_ta_norecur"),
-            ],
-            true,
-            false,
-            memory_effects = LLVM.MemoryEffects(:read),
-        )
-        return
-    end
     if func == typeof(Base.Threads.threadid) || func == typeof(Base.Threads.nthreads)
         name = (func == typeof(Base.Threads.threadid)) ? "jl_threadid" : "jl_nthreads"
         handleCustom(
