@@ -72,6 +72,17 @@ module ArgumentCopies
     rows(X) = view(X, 1:2, :)
     later_columns(X) = view(X, :, 2:3)
 
+    @noinline function take_rows!(out, x, indices)
+        rows, cols = indices
+        k = 0
+        for j in 1:length(cols), i in eachindex(rows)
+            @inbounds out[k += 1] = x[rows[i], j]
+        end
+        return out
+    end
+    @noinline gather_rows!(out, x, rows) = take_rows!(out, x, Base.to_indices(x, (rows, :)))
+    row_sum!(out, x, rows) = sum(abs2, gather_rows!(out, x, rows))
+
     one(f::F, part::P) where {F, P} = (X, c) -> total(f(c, part(X)))
     product(f::F, part::P, other::Q) where {F, P, Q} = (X, c) -> total(f(c, part(X), other(X)))
     scaled(f::F, part::P) where {F, P} = (X, c) -> total(f(c, part(X), 1.5))
@@ -118,6 +129,23 @@ end
 
 @testset "the repair is registered" begin
     @test Enzyme.has_dogfood_repair(:argument_copies)
+    @test Enzyme.has_dogfood_repair(:partial_argument_copies)
+end
+
+# On Julia 1.13 the second word of the index tuple comes from size(x, 2).
+# Passing both sizes of x as the tuple made the first size conflict with the
+# pointer to the row indices, which Julia passes separately.
+@testset "Reverse through rows of a reshaped view" begin
+    raw = collect(0.0:7.0)
+    draw = zero(raw)
+    x = reshape(view(raw, 2:7), 3, 2)
+    dx = reshape(view(draw, 2:7), 3, 2)
+    rows = [3, 1, 3, 2]
+    out = zeros(4, 2)
+    Enzyme.autodiff(Reverse, AC.row_sum!, Active, Duplicated(out, zero(out)), Duplicated(x, dx), Const(rows))
+    @test out == x[rows, :]
+    @test draw == [0, 2, 4, 12, 8, 10, 24, 0]
+    @test raw == collect(0.0:7.0)
 end
 
 @testset "a warm gradient does not allocate a copy of a view" begin
@@ -290,6 +318,16 @@ ac_memcpy(to, from, space, len) = "call void @llvm.memcpy.$(ac_suffix(0)).$(ac_s
     number = "store double %y, $(ac_pointer("double")) %field.1.1, align 8"
     load = "%read = load double, $(ac_pointer("double")) %field.1.1, align 8\nret double %read"
     @test first(ac_run(; second = number, load)) == (; dropped = 1, slot = true)
+end
+
+@testset "a call may read just the part copied into the slot" begin
+    middle = ac_copy("a", 0; fields = 1:1)
+    @test ac_drops(; first = middle, use = "call void @reads_number($(ac_pointer("double", 11)) %passed.number)")
+    @test ac_keeps(; first = middle)
+    @test ac_keeps(; first = ac_copy("a", 0; fields = 1:2))
+    @test ac_keeps(; first = ac_copy("a", 0; fields = 0:1))
+    @test ac_keeps(; first = ac_copy("a", 0; fields = (0, 2)), load = "ret double %y")
+    @test ac_drops(; first = ac_copy("a", 0; fields = (2, 1, 0)))
 end
 
 @testset "the call is not promised more than the argument has" begin
