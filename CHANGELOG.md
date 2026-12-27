@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse again removes a cache of numbers that nothing reads when libEnzyme reserves it from the
+  derivative's tape arena. Since `tape_arena` such a cache stayed, with the stores that fill it, and
+  a long one could take memory with `malloc`. `Enzyme.derivative_report` listed that as a native
+  allocation. Check for `unread_arena_tapes` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.13 and later, Forward and Reverse now differentiate the real
   scaling factor in `lmul!(s, X)` and `rmul!(X, s)` at `s == 1` for floating-point
   arrays and their views. This fixes gradients of normalizations when the

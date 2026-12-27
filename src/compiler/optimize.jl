@@ -1017,6 +1017,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
     end
 
     removeDeadArgs!(mod, tm, #=post_gc_fixup=# true; attributor = attributor_after_ad())
+    mark_tape_reserve!(mod)
 
     @dispose pb = PassBuilder() begin
         if tti !== nothing
