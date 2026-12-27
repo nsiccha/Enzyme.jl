@@ -3774,6 +3774,7 @@ function emit_inacterror(B::LLVM.API.LLVMBuilderRef, V::LLVM.API.LLVMValueRef, o
 end
 
 include("rules/allocrules.jl")
+include("compiler/growth_frame.jl")
 include("rules/array_grow_storage.jl")
 include("rules/copied_numbers.jl")
 include("rules/llvmrules.jl")
@@ -8684,7 +8685,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         memcpy_sret_split!(mod; all_tracked = true)
         split_record_copies!(mod, job.world, enzyme_ctx)
         memcpy_alloca_to_loadstore(mod, job.world, enzyme_ctx)
-        force_recompute!(mod)
+        has_growth_rule = force_recompute!(mod)
         API.EnzymeDetectReadonlyOrThrow(mod)
         mark_field_readers!(mod, enzyme_ctx)
 
@@ -8719,6 +8720,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             link_split_existing!(mod, otherMod)
         end
         empty!(enzyme_ctx.modules_to_link)
+        if primal_target isa GPUCompiler.NativeCompilerTarget && mode != API.DEM_ForwardMode
+            adjointf = protect_growth_frame!(mod, adjointf, mode, has_growth_rule)
+        end
         strip_invariant_group_after_inserted_errors!(mod)
         toremove = String[]
         # Inline the wrapper

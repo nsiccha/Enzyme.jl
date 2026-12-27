@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- After a floating-point work vector grows, Reverse leaves its gradient
+  buffer large enough for another call. On Julia 1.10, reusing the pair
+  could write past the end of the buffer and crash Julia. The gradients
+  of the original entries come first, followed by zeros.
+  Check for `Enzyme.has_dogfood_repair(:reusable_vector_shadows)`.
+
 - On Julia 1.11 and later, Reverse now restores the shadow of a floating-point
   vector when undoing growth or deletion at the end, front or middle.
   `append!`, `push!`, `resize!` followed by writes, `prepend!`, `pushfirst!` and

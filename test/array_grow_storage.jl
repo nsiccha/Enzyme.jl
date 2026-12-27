@@ -102,26 +102,21 @@ function gc_buffer_vector(values)
     return v
 end
 
-@testset "A grown argument's shadow returns to its storage" begin
+@testset "A grown argument keeps its input gradients and has room for reuse" begin
     values = [0.5, 1.25, 2.0]
     v = gc_buffer_vector(values)
     dv = gc_buffer_vector(fill(17.0, 3))
-    storage = pointer(dv)
     autodiff(Reverse, grow_argument!, Active, Duplicated(v, dv))
     @test v == repeat(values, 3)
-    @test dv ≈ 17 .+ 6 .* values
-    @static if VERSION < v"1.11-"
-        @test pointer(dv) == storage
-    end
+    @test dv ≈ [17 .+ 6 .* values; zeros(6)]
 
-    # The storage outlives a collection between the passes, and holds the
-    # adjoints after the reverse pass put the shadow back on it.
+    # The old storage outlives a collection between the passes. It holds
+    # the adjoints until the last step extends the buffer for reuse.
     forward, reverse = autodiff_thunk(
         ReverseSplitWithPrimal, Const{typeof(grow_argument!)}, Active, Duplicated{Vector{Float64}}
     )
     v = gc_buffer_vector(values)
     dv = gc_buffer_vector(fill(17.0, 3))
-    storage = pointer(dv)
     tape, result, _ = forward(Const(grow_argument!), Duplicated(v, dv))
     @test result ≈ 3 * sum(abs2, values)
     GC.gc(true)
@@ -131,10 +126,7 @@ end
         GC.gc(true)
         garbage = [fill(-1.0, 3) for _ in 1:10_000]
     end
-    @test dv ≈ 17 .+ 6 .* values
-    @static if VERSION < v"1.11-"
-        @test pointer(dv) == storage
-    end
+    @test dv ≈ [17 .+ 6 .* values; zeros(6)]
 end
 
 # Before Julia 1.11 sizehint! can move a vector to new storage, growing or shrinking its
@@ -159,7 +151,7 @@ roomy_vector(values) = sizehint!(gc_buffer_vector(values), 1000)
         v = make(values)
         dv = make(fill(17.0, 3))
         autodiff(Reverse, f, Active, Duplicated(v, dv))
-        @test dv ≈ 17 .+ expected
+        @test dv ≈ [17 .+ expected; zeros(length(v) - length(values))]
 
         forward, reverse = autodiff_thunk(
             ReverseSplitWithPrimal, Const{typeof(f)}, Active, Duplicated{Vector{Float64}}
@@ -169,7 +161,7 @@ roomy_vector(values) = sizehint!(gc_buffer_vector(values), 1000)
         tape, _, _ = forward(Const(f), Duplicated(v, dv))
         GC.gc(true)
         reverse(Const(f), Duplicated(v, dv), 1.0, tape)
-        @test dv ≈ 17 .+ expected
+        @test dv ≈ [17 .+ expected; zeros(length(v) - length(values))]
     end
 
     x = [0.5, 1.25, 2.0, -1.0]
@@ -316,7 +308,8 @@ slots_of(::Type{S}, values) where {S} = [Base.RefValue{S}(copy(v)) for v in valu
             autodiff(Reverse, grow_slots, Active, Const(V), Duplicated(x, dx), Duplicated(slots, dslots))
         end
         @test dx ≈ 24 .* x
-        @test map(getindex, dslots) ≈ 2 .* values
+        wanted = [[2 .* v; zeros(length(x) - length(v))] for v in values]
+        @test map(getindex, dslots) ≈ wanted
         @test isempty(found)
 
         slots = slots_of(S, values)
@@ -330,8 +323,8 @@ slots_of(::Type{S}, values) where {S} = [Base.RefValue{S}(copy(v)) for v in valu
         end
         @test dx1 ≈ 24 .* x
         @test dx2 ≈ 24 .* x
-        @test map(getindex, dslots1) ≈ 2 .* values
-        @test map(getindex, dslots2) ≈ 2 .* values
+        @test map(getindex, dslots1) ≈ wanted
+        @test map(getindex, dslots2) ≈ wanted
         @test isempty(found)
     end
 

@@ -158,9 +158,12 @@ end
             out = BatchDuplicated(zeros(T, 2), (T[1, 0], T[0, 1]))
             autodiff(Reverse, resize_outputs!, Const, out, Const(f), BatchDuplicated(buffer(x, reserve), (first, second)), Const(ops))
             for (lane, ref, expected) in zip((dx, first, second), before, (want + extra, want + extra, 3 .* want - extra))
-                @test lane.ref === ref
-                @test length(lane) == length(x)
-                @test lane ≈ expected
+                n = max(length(x), length(final))
+                if Base.memoryrefoffset(ref) + n - 1 <= length(ref.mem)
+                    @test lane.ref === ref
+                end
+                @test length(lane) == n
+                @test lane ≈ [expected; zeros(T, n - length(x))]
             end
         end
         return nothing

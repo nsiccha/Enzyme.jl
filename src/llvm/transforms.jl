@@ -1383,7 +1383,7 @@ function force_recompute!(mod::LLVM.Module)
             end
         end
     end
-    return
+    return !isempty(changes)
 end
 
 function permit_inlining!(f::LLVM.Function)

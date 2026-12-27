@@ -183,8 +183,10 @@ end
             before = dx.ref
             g = autodiff(Reverse, insert_and_sum!, Active, Duplicated(x, dx), Active(4.0), Const(Val(op)))
             @test g[1][2] ≈ 8.0
-            @test dx.ref === before
-            @test dx ≈ 2 .* values
+            if offset + length(values) <= length(before.mem)
+                @test dx.ref === before
+            end
+            @test dx ≈ [2 .* values; 0.0]
             @test length(x) == 7
         end
     end

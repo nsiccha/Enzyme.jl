@@ -48,7 +48,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         return nothing
     end
 
-    function restore_array_storage_shadow(tape)
+    function restore_array_storage_shadow(tape, final_length)
         before, dims, shadow, after, gap, inactive = tape
         inactive === true && return nothing
         if gap !== nothing
@@ -61,6 +61,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         end
         setfield!(shadow, :ref, before)
         setfield!(shadow, :size, dims)
+        dims[1] < final_length && Enzyme.Compiler.remember_grown_vector!(shadow, final_length)
         return nothing
     end
 
@@ -140,7 +141,14 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             indices::Vararg{Annotation{<:Integer}, N}; kwargs...,
         ) where {N, F <: ArrayStorageChange, T <: Base.IEEEFloat, RT}
         args = map(storage_index, indices)
+        initial = length(x.val)
         value = func.val(x.val, args...; kwargs...)
+        # After an earlier call shortened the primal, its shadow may still
+        # hold the gradients of removed inputs. Work from this call's length.
+        for shadow in array_storage_shadows(x)
+            shadow === x.val && continue
+            length(shadow) > initial && Base._deleteend!(shadow, length(shadow) - initial)
+        end
         lane = array_storage_lane(func.val, x.val, args, values(kwargs), EnzymeRules.runtime_activity(config), Val(true))
         tape = map(lane, array_storage_shadows(x))
         primal = EnzymeRules.needs_primal(config) ? value : nothing
@@ -158,7 +166,10 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             x::Union{Duplicated{Vector{T}}, BatchDuplicated{Vector{T}}},
             indices::Vararg{Annotation{<:Integer}, N}; kwargs...,
         ) where {N, F <: ArrayStorageChange, T <: Base.IEEEFloat}
-        foreach(restore_array_storage_shadow, tape)
+        n = length(x.val)
+        for lane in tape
+            restore_array_storage_shadow(lane, n)
+        end
         return ntuple(Returns(nothing), Val(N + 1))
     end
 

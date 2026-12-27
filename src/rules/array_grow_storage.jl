@@ -109,6 +109,12 @@
         return keeper
     end
 
+    function trim_workspace!(shadow, primal)
+        shadow isa FloatWorkspaceVector || return nothing
+        length(shadow) > length(primal) && resize!(shadow, length(primal))
+        return nothing
+    end
+
     """
         relocate_grown_shadow!(shadow, primal, inc, lane, earlier)
 
@@ -122,6 +128,7 @@
         earlier = earlier::GrownShadowStorage
         # A constant vector under runtime activity is its own shadow, grown by the primal.
         shadow === primal && return earlier
+        trim_workspace!(shadow, primal)
         stores_bits_union(shadow) && return earlier
         GC.@preserve shadow begin
             flags = array_field(shadow, UInt16, ARRAY_FLAGS_FIELD)
