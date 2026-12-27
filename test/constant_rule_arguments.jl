@@ -370,10 +370,7 @@ numbered_nested(x, w) = numbered_dot((NUMBERED_NESTED, x, w))
 numbered_block(x, w) = numbered_dot((NUMBERED_BLOCK, x, w))
 numbered_mixed(x, w) = numbered_dot((NUMBERED_MIXED, x, w))
 numbered_between(x, w) = numbered_dot((NUMBERED_BETWEEN, x, w))
-# Built from a `Const` array and literal numbers, which Julia copies from data of the module.
 numbered_built(x, w, v) = numbered_dot((NumberedRule(v, 2.0), x, w))
-numbered_built_block(x, w, v) = numbered_dot((NumberedRule(v, (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)), x, w))
-numbered_built_mixed(x, w, v) = numbered_dot((NumberedRule(v, (1.0, 2, 3.0f0, (true, 4.0))), x, w))
 
 @testset "A constant callable that holds a number and references, beside an active array" begin
     x = [0.0, 1.0, 2.0]
@@ -394,12 +391,44 @@ numbered_built_mixed(x, w, v) = numbered_dot((NumberedRule(v, (1.0, 2, 3.0f0, (t
         autodiff(Reverse, f, Active, Duplicated(x, dx), Const(w))
         @test dx ≈ w .* cos.(x)
     end
-    for f in (numbered_built, numbered_built_block, numbered_built_mixed)
-        dx = zero(x)
-        autodiff(Reverse, f, Active, Duplicated(x, dx), Const(w), Const([1.0]))
-        @test dx ≈ w .* cos.(x)
-    end
+    dx = zero(x)
+    autodiff(Reverse, numbered_built, Active, Duplicated(x, dx), Const(w), Const([1.0]))
+    @test dx ≈ w .* cos.(x)
     @test NUMBERED.data == NUMBERED_BLOCK.data == [1.0]
+end
+
+# A callable built around a `Const` array and several literal numbers, which Julia copies from
+# data of the module. Its rule takes every annotation.
+struct BuiltRule{P}
+    data::Vector{Float64}
+    plain::P
+end
+@noinline (r::BuiltRule)(x::Float64) = sin(x) + 0 * length(r.data)
+const BUILT_SEEN = Type[]
+function EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig, r::Annotation{<:BuiltRule}, ::Type, x::Annotation{Float64})
+    push!(BUILT_SEEN, typeof(r))
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? r.val(x.val) : nothing, nothing, cos(x.val))
+end
+EnzymeRules.reverse(::EnzymeRules.RevConfig, ::Annotation{<:BuiltRule}, dret::Active, tape, ::Active) = (dret.val * tape,)
+
+built_block(x, w, v) = numbered_dot((BuiltRule(v, (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)), x, w))
+built_mixed(x, w, v) = numbered_dot((BuiltRule(v, (1.0, 2, 3.0f0, (true, 4.0))), x, w))
+
+@testset "A callable built around a constant array and several literal numbers" begin
+    x = [0.0, 1.0, 2.0]
+    w = [4.0, 1.0, 1.0]
+    v = [1.0]
+    for f in (built_block, built_mixed)
+        empty!(BUILT_SEEN)
+        dx = zero(x)
+        autodiff(Reverse, f, Active, Duplicated(x, dx), Const(w), Const(v))
+        @test dx ≈ w .* cos.(x)
+        @test v == [1.0]
+        # Julia 1.12 builds the record in memory of its own and copies it whole. The proof does
+        # not follow a copy from one stack slot to another, so the rule gets a shadow it does
+        # not need.
+        @test !isempty(BUILT_SEEN) && all(T -> T <: Const, BUILT_SEEN) broken = v"1.12-" <= VERSION < v"1.13-"
+    end
 end
 
 # An immutable with a size beside its number and array, and a rule that takes every
