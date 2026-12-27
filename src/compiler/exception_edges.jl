@@ -1049,7 +1049,9 @@ function add_exception_edge!(
     head = call.parent
     loc = call.debug_location
     address = VERSION >= v"1.11-" ? handler_address(enter)::LLVM.Value : nothing
-    returns = !never_returns(call)
+    # LLVM has nothing after a call that never returns, but Enzyme adds its errors in the middle of a
+    # block. What follows there must leave the handler too, as `handler_depths` counts along it.
+    goes_on = !isa(LLVM.Instruction(LLVM.API.LLVMGetNextInstruction(call)), LLVM.UnreachableInst)
     fresh = renew_preserves!(call, region)
     calls = LLVM.split_block!(isempty(fresh) ? call : first(fresh), "calls")
     lands = LLVM.BasicBlock(fn, "lands")
@@ -1076,7 +1078,7 @@ function add_exception_edge!(
         position!(B, LLVM.before(call))
         store!(B, handler, address)
     end
-    if returns
+    if goes_on
         position!(B, LLVM.after(call))
         pop_handler!(B, setup, false).debug_location = loc
     end
