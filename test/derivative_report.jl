@@ -927,6 +927,52 @@ end
     end
 end
 
+@testset "post-AD optimization drops only the unread reservation of a tape arena" begin
+    # The same two tapes, cut out of the derivative's arena by libEnzyme's function.
+    tm = Compiler.JIT.get_tm()
+    ptr = pointer_type("i8")
+    size_ty = "i$(Sys.WORD_SIZE)"
+    ir = """
+    target triple = "$(LLVM.triple(tm))"
+    declare noalias nonnull $ptr @__enzyme_caller_tape_reserve($ptr, $size_ty)
+    declare void @read_tape($ptr)
+
+    define void @sweeps($ptr %arena, $size_ty %n, i8 %value) {
+    entry:
+      %dead = call $ptr @__enzyme_caller_tape_reserve($ptr %arena, $size_ty %n)
+      %live = call $ptr @__enzyme_caller_tape_reserve($ptr %arena, $size_ty %n)
+      %empty = icmp eq $size_ty %n, 0
+      br i1 %empty, label %reverse, label %loop
+    loop:
+      %i = phi $size_ty [ 0, %entry ], [ %next, %loop ]
+      %a = getelementptr i8, $ptr %dead, $size_ty %i
+      %b = getelementptr i8, $ptr %live, $size_ty %i
+      store i8 %value, $ptr %a
+      store i8 %value, $ptr %b
+      %next = add $size_ty %i, 1
+      %done = icmp eq $size_ty %next, %n
+      br i1 %done, label %reverse, label %loop
+    reverse:
+      call void @read_tape($ptr %live)
+      ret void
+    }
+    """
+    LLVM.Context() do _
+        mod = parse(LLVM.Module, ir)
+        try
+            Compiler.post_optimize!(mod, tm, false; callconv = false)
+            @test LLVM.verify(mod) === nothing
+            calls = [inst for bb in mod.functions["sweeps"].blocks for inst in bb.instructions if inst isa LLVM.CallInst]
+            reserved = filter(c -> c.called_operand == mod.functions["__enzyme_caller_tape_reserve"], calls)
+            @test length(reserved) == 1
+            read = only(filter(c -> c.called_operand == mod.functions["read_tape"], calls))
+            @test read.arguments[1] == only(reserved)
+        finally
+            LLVM.dispose(mod)
+        end
+    end
+end
+
 checked_square(x, i) = x[i] * x[i]
 
 @testset "a call that is only reached on the way to an error" begin

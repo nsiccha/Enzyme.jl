@@ -126,3 +126,22 @@ function remove_unread_tracked_tapes!(f::LLVM.Function)::Bool
 end
 
 RemoveUnreadTrackedTapesPass() = FunctionPass("remove_unread_tracked_tapes", remove_unread_tracked_tapes!)
+
+# A small cache of numbers is neither: libEnzyme cuts it out of the derivative's tape arena with a
+# call of `TAPE_ARENA_RESERVE` (repair `tape_arena`). Nothing said that this function allocates, so
+# LLVM kept each cache that nothing reads, with the stores that fill it and the chunk of memory a
+# long one needs (repair `unread_arena_tapes`).
+
+"""
+    mark_tape_reserve!(mod::LLVM.Module)
+
+Tell LLVM that `TAPE_ARENA_RESERVE` allocates, as it knows of `malloc`: it then removes a
+reservation whose memory is only written. The arena needs no reservation for another one, and
+frees its chunks as a whole. Only for code that no outer derivative differentiates again.
+"""
+function mark_tape_reserve!(mod::LLVM.Module)
+    haskey(mod.functions, TAPE_ARENA_RESERVE) || return nothing
+    kind = (AllocFnKind(AFKE_Alloc) | AllocFnKind(AFKE_Uninitialized)).data
+    push!(mod.functions[TAPE_ARENA_RESERVE].function_attributes, LLVM.EnumAttribute(:allockind, kind))
+    return nothing
+end

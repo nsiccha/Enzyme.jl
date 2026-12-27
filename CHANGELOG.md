@@ -12,6 +12,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   could abort Julia 1.10 while compiling Reverse with
   `Attributes 'readonly and writeonly' are incompatible!`. In C and C++ the gradient
   could silently be zero.
+- Reverse again removes a cache of numbers that nothing reads when libEnzyme reserves it from the
+  derivative's tape arena. Since `tape_arena` such a cache stayed, with the stores that fill it, and
+  a long one could take memory with `malloc`. `Enzyme.derivative_report` listed that as a native
+  allocation. Check for `unread_arena_tapes` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.13 and later, Forward and Reverse now differentiate the real
+  scaling factor in `lmul!(s, X)` and `rmul!(X, s)` at `s == 1` for floating-point
+  arrays and their views. This fixes gradients of normalizations when the
+  entries already sum to one. Check for `scalar_array_scaling` with
+  `Enzyme.has_dogfood_repair`.
 - On Julia 1.12 and 1.13, Reverse now works through `copy` of an array that the function has
   just computed, such as `sum(copy(2 .* q))`. It raised `EnzymeNoTypeError` ("Cannot deduce type of
   copy"), whatever the length. Check for `copied_fresh_arrays` with
