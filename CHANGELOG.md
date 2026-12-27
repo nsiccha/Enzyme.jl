@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward can again differentiate host code that copies arrays to and from
+  the GPU, such as `sum(abs2, Array(cu(x)))`. Sharing bookkeeping such as a CUDA stream
+  could raise `EnzymeRuntimeActivityError` even when the arrays held separate data.
+  Check for `shared_array_metadata` with `Enzyme.has_dogfood_repair`.
 - The first derivative can compile faster on the CPU when a check formats an error message.
   Enzyme can now call helpers through Julia when they never return or run only on paths that
   raise an error, such as `string` in `throw(ArgumentError("got $x"))`. Julia may compile the
