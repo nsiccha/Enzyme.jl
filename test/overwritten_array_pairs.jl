@@ -3,6 +3,65 @@ import LLVM
 
 const OAP = Enzyme.Compiler
 
+@testset "Grouped errors keep each reader's instructions" begin
+    LLVM.Context() do ctx
+        ptr = LLVM.supports_typed_pointers(ctx) ? "i64*" : "ptr"
+        # A multiline switch, an unnamed argument, a quoted name and metadata
+        # all precede the unnamed loads. The pairs are in reverse print order.
+        ir = IOBuffer()
+        println(
+            ir, """
+            declare void @change($ptr)
+            define void @other($ptr %p) {
+                store i64 0, $ptr %p, !tag !1
+                ret void
+            }
+            define void @accesses($ptr %0, i64 %i) {
+            entry:
+                switch i64 %i, label %done [ i64 0, label %body ]
+            body:
+                call void @change($ptr %0)
+                %"named read" = load i64, $ptr %0, !tag !0"""
+        )
+        for i in 1:64
+            println(ir, "    store i64 $i, $ptr %0")
+            println(ir, "    %$i = load i64, $ptr %0")
+        end
+        println(ir, "    br label %done\ndone:\n    ret void\n}\n!0 = !{i32 42}\n!1 = !{i32 43}")
+        LLVM.@dispose mod = parse(LLVM.Module, String(take!(ir))) begin
+            LLVM.verify(mod)
+            fn = mod.functions["accesses"]
+            inst = collect(fn.blocks[2].instructions)
+            writer = OAP.ArgumentArray(OAP.FROM_DUPLICATED, 1, -1, Nothing, true, nothing)
+            pairs = OAP.LatePair[]
+            for i in 65:-1:1
+                reader = OAP.ArgumentArray(OAP.FROM_CONST, i, -1, Nothing, true, nothing)
+                push!(pairs, (reader, writer, OAP.LateReads(OAP.LATE_READ, inst[2i], inst[2i - 1])))
+            end
+            text = OAP.overwrite_text(fn, pairs)
+            @test length(text) == 130
+            # The preceding function can change the number of the metadata node.
+            named = only(filter(contains("named read"), split(string(fn), '\n')))
+            @test occursin("!tag !", named)
+            for pair in pairs
+                found = last(pair)
+                expected = found.read == inst[2] ? named : string(found.read)
+                @test text[found.read] == expected
+                @test text[found.write] == string(found.write)
+                message = OAP.overwritten_read_message(found, OAP.pair_origin(pair), true, text)
+                @test endswith(message, " A store:   $(string(found.write))\n The read:  $expected\n")
+            end
+            repeated = fill(first(pairs), 64)
+            small = OAP.overwrite_text(fn, repeated)
+            @test isempty(small)
+            for pair in repeated
+                OAP.overwritten_read_message(last(pair), OAP.pair_origin(pair), false, small)
+            end
+            @test length(small) == 2
+        end
+    end
+end
+
 @testset "Readers share the search for writes but keep their own order" begin
     LLVM.Context() do ctx
         typed = LLVM.supports_typed_pointers(ctx)
