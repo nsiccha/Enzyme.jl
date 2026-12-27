@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through `make_zero` now contributes zero to the gradient of an
+  active input in every batch lane. On Julia 1.10, differentiating
+  `x^2 + make_zero(x)` could raise a `MethodError` when the call survived
+  constant folding. Check with `Enzyme.has_dogfood_repair(:make_zero_reverse)`.
+
 - On Julia 1.10, Reverse could crash Julia after differentiating a function that makes a
   vector and then shortens it with `pop!` or `resize!`. The derivative wrote past the end of
   the vector, and a later garbage collection stopped with a segmentation fault or "GC error
