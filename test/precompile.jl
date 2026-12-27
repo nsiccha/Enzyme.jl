@@ -694,7 +694,10 @@ end
 
 const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
     C = Enzyme.Compiler
-    for f in (C.enzyme!, C.compile_unhooked_impl, C.check_ir!, C.thunk_generator, C.handle_compiled, C.shared_tape_reader)
+    for f in (
+        C.enzyme!, C.compile_unhooked_impl, C.check_ir!, C.thunk_generator, C.handle_compiled,
+        C.shared_tape_reader, C.callee_storage_use,
+    )
         print(precompiled_specializations(f), " ")
     end
     ours(mi) = mi.def isa Method && Base.moduleroot(mi.def.module) === Enzyme
@@ -713,7 +716,7 @@ const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
             """
             ok, fields = run_child(load_path, load * COMPILER_AFTER_LOADING)
             @test ok
-            @test length(fields) == 8
+            @test length(fields) == 9
             # On Julia 1.12, LLVM.jl up to 10.14 writes its error for an unknown property with calls
             # that these methods match. Most functions of the compiler read a property of an LLVM
             # value, so Julia discards them with that code, whatever Enzyme does.
