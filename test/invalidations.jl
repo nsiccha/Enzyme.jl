@@ -617,4 +617,57 @@ end
     @test ok
 end
 
+@testset "dogfood repair checks Base.convert invalidations" begin
+    # A package that asks for a repair while it precompiles stores the code of these functions
+    # in its image. CategoricalArrays adds methods that convert its values to strings, which
+    # must not discard that code, nor that of the package's own functions that ask.
+    code = raw"""
+        import Enzyme
+
+        function isvalid_mi(mi::Core.MethodInstance)
+            isdefined(mi, :cache) || return false
+            code = mi.cache
+            while code.max_world != typemax(UInt)
+                isdefined(code, :next) || return false
+                code = code.next
+            end
+            return true
+        end
+
+        asks() = Enzyme.has_dogfood_repair(:concurrent_gc_safepoints)
+        requires() = Enzyme.require_dogfood_repairs(:concurrent_gc_safepoints; requester = "a test")
+        asks() || error("the repair is missing")
+        requires()
+        Enzyme.dogfood_repairs()
+
+        specs = [
+            "asks" => asks,
+            "requires" => requires,
+            "has_dogfood_repair" => Enzyme.has_dogfood_repair,
+            "require_dogfood_repairs" => Base.bodyfunction(only(methods(Enzyme.require_dogfood_repairs))),
+            "dogfood_repairs" => Enzyme.dogfood_repairs,
+            "dogfood_libenzyme" => Enzyme.dogfood_libenzyme,
+        ]
+        compiled = [
+            name => [mi for m in methods(f) for mi in Base.specializations(m) if mi !== nothing && isvalid_mi(mi)]
+                for (name, f) in specs
+        ]
+        for (name, mis) in compiled
+            isempty(mis) && error("$name failed to compile")
+        end
+
+        struct FakeCategorical end
+        Base.convert(::Type{T}, ::FakeCategorical) where {T <: AbstractString} = T("")
+
+        invalidated = [name for (name, mis) in compiled if !all(isvalid_mi, mis)]
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 end # module InvalidationTests

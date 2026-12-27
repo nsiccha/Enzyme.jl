@@ -64,8 +64,7 @@ function read_dogfood_repairs(dir::AbstractString)
     for file in readdir(dir)
         endswith(file, ".toml") || continue
         entry = TOML.parsefile(joinpath(dir, file))
-        build = get(entry, "libenzyme_build", nothing)
-        repairs[Symbol(chopsuffix(file, ".toml"))] = build === nothing ? nothing : String(build)
+        repairs[Symbol(chopsuffix(file, ".toml"))] = get(entry, "libenzyme_build", nothing)::Union{Nothing, String}
     end
     return repairs
 end
@@ -86,8 +85,7 @@ end
 function declared_libenzyme_build(root::AbstractString)
     path = joinpath(root, "deps", "dogfood_libenzyme.toml")
     isfile(path) || return nothing
-    commit = get(TOML.parsefile(path), "commit", nothing)
-    return commit === nothing ? nothing : String(commit)
+    return get(TOML.parsefile(path), "commit", nothing)::Union{Nothing, String}
 end
 
 # A dogfood build is installed as `<root>/<commit>/llvm<M>/libEnzyme-<M>.<ext>`
