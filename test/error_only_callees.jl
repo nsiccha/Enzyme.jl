@@ -1,4 +1,5 @@
 using Enzyme, Test
+using Enzyme: EnzymeRules
 
 # The code that builds and prints an error message (`string`, `show` of a type and what they
 # call) stays out of the module of a derivative. The derivative calls it through Julia instead,
@@ -152,6 +153,96 @@ end
     @test x == [2.0, 1.0]
     @test any(name -> occursin("halve_and_refuse", name), defined_functions(catches_error))
     @test count(prints, defined_functions(catches_error)) > 2
+end
+
+# The derivative after a caught error.
+@noinline refuse_quietly(x) = throw(ArgumentError("refused $(x[1])"))
+function recovers(x)
+    try
+        x[2] > 0 && refuse_quietly(x)
+    catch
+    end
+    return x[1]^2
+end
+@testset "A derivative goes on after an error that its function catches" begin
+    for x in ([4.0, 1.0], [4.0, -1.0])
+        @test reverse_of(recovers, x) == [8.0, 0.0]
+        @test forward_of(recovers, x) == 8.0
+    end
+end
+
+# Copies of one function, each with several callees that a call through Julia replaces.
+@noinline refuse_first(x) = throw(ArgumentError("first $x"))
+@noinline refuse_second(x, n) = throw(ArgumentError("second $x $n"))
+@noinline refuse_third(n) = throw(DimensionMismatch("third $n"))
+@noinline refuse_fourth(p) = throw(DomainError(p, "fourth $p"))
+const COPIES = map(1:6) do k
+    name = Symbol(:refusing_copy, k)
+    @eval function $name(x)
+        x[1] < 0 && refuse_first(x)
+        x[1] > 9 && refuse_second(x, 2)
+        x[2] < 0 && refuse_third(length(x))
+        x[2] > 9 && refuse_fourth((x[1], 3))
+        x[2] > 8 && throw(ArgumentError("in place $(x[1])"))
+        return x[1] * x[2]
+    end
+    getfield(@__MODULE__, name)
+end
+# The derivative's module without what differs between any two compilations: the number of the
+# copy, the numbers that Julia appends to names, addresses and comments.
+function plain_module(f)
+    ir = sprint() do io
+        Enzyme.Compiler.enzyme_code_llvm(
+            io, f, Active, Tuple{Duplicated{Vector{Float64}}};
+            dump_module = true, second_stage = false, debuginfo = :none
+        )
+    end
+    ir = replace(ir, r"refusing_copy\d+(?:_\d+)*" => "refusing_copy")
+    ir = replace(ir, r"\b(j|julia|japi1|jfptr)_(\w+?)_\d+\b" => s"\1_\2_N")
+    ir = replace(ir, r"#\d+\"" => "#N\"")
+    ir = replace(ir, r"[ \t]*;[^\n]*" => "")
+    return replace(ir, r"\b\d{10,}\b" => "ADDRESS")
+end
+@testset "Identical functions get identical modules" begin
+    modules = map(plain_module, COPIES)
+    @test count("@ijl_invoke", first(modules)) >= 5
+    @test allequal(modules)
+end
+
+# A thunk kept while a function that builds the message is redefined. Julia runs the new
+# definition, and its result is not taken for the type the old one returned.
+@noinline kept_label(x) = kept_text(x)
+kept_text(x) = string("kept ", x[1])
+@noinline kept_refuse(x) = kept_throw(x)
+kept_throw(x) = throw(ArgumentError(string("kept ", x[1])))
+kept_label_error(x) = (x[1] > 0 || throw(ArgumentError(kept_label(x))); x[1]^2)
+kept_refuse_error(x) = (x[1] > 0 || kept_refuse(x); x[1]^2)
+@testset "A thunk that outlives a function of its error message" begin
+    thunk(f) = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(f)}, Active, Duplicated{Vector{Float64}})[1]
+    for (f, redefine) in ((kept_label_error, :(kept_text(x) = 3)), (kept_refuse_error, :(kept_throw(x) = 3)))
+        forward = thunk(f)
+        run(x) = forward(Const(f), Duplicated(x, zero(x)))
+        @test run([2.0])[2] == 4.0
+        @test message(raised_error(run, [-1.0])) == "ArgumentError: kept -1.0"
+        @eval $redefine
+        @test run([2.0])[2] == 4.0
+        @test raised_error(run, [-1.0]) isa Union{ArgumentError, TypeError}
+        @test Base.invokelatest(raised_error, run, [-1.0]) isa Union{ArgumentError, TypeError}
+    end
+end
+
+# The code of a custom rule is differentiated code too, and raises its own errors.
+ruled(x, limit) = x^2
+function EnzymeRules.augmented_primal(config, ::Const{typeof(ruled)}, ::Type{<:Active}, x::Active, limit::Const)
+    x.val < limit.val || refuse(x.val, limit.val, typeof(x))
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? x.val^2 : nothing, nothing, nothing)
+end
+EnzymeRules.reverse(config, ::Const{typeof(ruled)}, dret::Active, tape, x::Active, limit::Const) = (2 * x.val * dret.val, nothing)
+@testset "A custom rule raises an error" begin
+    calls_rule(x) = ruled(x[1], 3.0) * x[2]
+    @test reverse_of(calls_rule, [2.0, 5.0]) == [20.0, 4.0]
+    expected = message(raised_error(refuse, 4.0, 3.0, Active{Float64}))
+    @test message(raised_error(reverse_of, calls_rule, [4.0, 5.0])) == expected
 end
 
 # `within_autodiff()` is `false` in the code that Julia compiles.

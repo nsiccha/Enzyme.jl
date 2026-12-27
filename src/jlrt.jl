@@ -508,6 +508,16 @@ function emit_invoke!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.Value
     return call!(B, FT, julia_call, nargs)
 end
 
+# Raise a `TypeError` unless the object `val` is a `T`.
+function emit_typeassert!(B::LLVM.IRBuilder, val::LLVM.Value, @nospecialize(T::Type), enzyme_ctx::EnzymeContext)::Nothing
+    mod = B.insert_block.parent.parent
+    T_callee_rooted = LLVM.PointerType(LLVM.StructType(LLVMType[]), 12)
+    fn, FT = get_function!(mod, "ijl_typeassert", LLVM.FunctionType(LLVM.VoidType(), [T_callee_rooted, T_callee_rooted]))
+    expected = unsafe_to_llvm(B, T; insert_name_if_not_exists = "asserted_type", enzyme_ctx)
+    call!(B, FT, fn, LLVM.Value[addrspacecast!(B, val, T_callee_rooted), addrspacecast!(B, expected, T_callee_rooted)])
+    return nothing
+end
+
 function emit_svec!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.Value
     current_bb = B.insert_block
     fn = current_bb.parent

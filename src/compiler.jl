@@ -2652,7 +2652,8 @@ function nested_codegen!(
     make_slots_symbolic!(otherMod, enzyme_ctx)
 
     interp = GPUCompiler.get_interpreter(job)
-    invoke_error_only_callees!(otherMod, job, meta, interp, enzyme_ctx)
+    # A GPU module, which has no Julia runtime, takes this code too.
+    is_device_triple(mod.triple) || invoke_error_only_callees!(otherMod, job, meta, interp, enzyme_ctx)
     prepare_llvm(interp, otherMod, job, meta, enzyme_ctx)
 
     entry = (meta.entry::LLVM.Function).name::String

@@ -74,8 +74,10 @@ function invoke_error_only_callees!(mod::LLVM.Module, @nospecialize(job::Compile
     isempty(replaced) && return nothing
 
     unused = setdiff!(reached_functions(collect(replaced), search.used), search.bodies, replaced)
-    for ref in replaced
-        invoke_instead!(LLVM.Function(ref), search.methods[ref], returns_never(search, ref), enzyme_ctx)
+    # In the order of the module, not of the addresses in `replaced`, so that compiling the same
+    # function again gives the same code.
+    for fn in collect(names)
+        fn.ref in replaced && invoke_instead!(fn, search.methods[fn.ref], method_return_type(search, fn.ref), enzyme_ctx)
     end
     erased = LLVM.Function[]
     for ref in unused
@@ -120,13 +122,13 @@ function keep_body!(search::ErrorOnlySearch, ref::FunctionRef)::Nothing
     return nothing
 end
 
-returns_never(search::ErrorOnlySearch, ref::FunctionRef)::Bool = return_type(search.interp, search.methods[ref]) === Union{}
+method_return_type(search::ErrorOnlySearch, ref::FunctionRef)::Type = return_type(search.interp, search.methods[ref])
 
 function runs_only_before_error(search::ErrorOnlySearch, ref::FunctionRef)::Bool
     (haskey(search.methods, ref) && !(ref in search.caught)) || return false
     fn = LLVM.Function(ref)
     mi = search.methods[ref]
-    returns_never(search, ref) || used_only_before_error(search, fn) || return false
+    method_return_type(search, ref) === Union{} || used_only_before_error(search, fn) || return false
     invocable = get(search.invocable, ref, nothing)
     if invocable === nothing
         invocable = is_invocable(search, fn, mi)
@@ -188,7 +190,7 @@ function is_invocable(search::ErrorOnlySearch, fn::LLVM.Function, mi::Core.Metho
     cached_has_rrule(specTypes, search.world, table) && return false
     # `within_autodiff()` is `true` only in code that Enzyme compiles, so a method may raise an
     # error there and return in the code that Julia compiles.
-    return return_type(Core.Compiler.NativeInterpreter(search.world), mi) <: return_type(search.interp, mi)
+    return native_return_type(search.world, mi) <: method_return_type(search, fn.ref)
 end
 
 function calls_compiled(search::ErrorOnlySearch, ref::FunctionRef)::Bool
@@ -240,8 +242,8 @@ function reached_functions(from::Vector{FunctionRef}, used::Dict{FunctionRef, Ve
     return reached
 end
 
-# Put a function in the place of `old` that calls `mi` through `jl_invoke`.
-function invoke_instead!(old::LLVM.Function, mi::Core.MethodInstance, never_returns::Bool, enzyme_ctx::EnzymeContext)::Nothing
+# Put a function in the place of `old` that calls `mi`, which returns an `RT`, through `jl_invoke`.
+function invoke_instead!(old::LLVM.Function, mi::Core.MethodInstance, @nospecialize(RT::Type), enzyme_ctx::EnzymeContext)::Nothing
     mod = LLVM.parent(old)
     name = old.name
     old.name = ""
@@ -278,9 +280,13 @@ function invoke_instead!(old::LLVM.Function, mi::Core.MethodInstance, never_retu
             end
             result = emit_invoke!(B, args)
         end
-        if never_returns
+        # `jl_invoke` runs the method in the present world. A thunk that was kept while a function
+        # that `mi` calls was redefined would take a result of another type for an `RT`.
+        if RT === Union{}
+            emit_typeassert!(B, result, RT, enzyme_ctx)
             unreachable!(B)
         elseif returns_object(fn)
+            RT === Any || emit_typeassert!(B, result, RT, enzyme_ctx)
             ret!(B, result)
         else
             ret!(B)

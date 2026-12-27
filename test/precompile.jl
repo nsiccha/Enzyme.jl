@@ -355,6 +355,29 @@ end
     end
 end
 
+@testset "The first derivative does not compile Julia's inference again" begin
+    # Whether an error message can be left to Julia depends on what Julia infers for the callee.
+    # Asked for in the world of the session, that compiled Julia's own inference again, whose
+    # code Enzyme's methods invalidate: 5 s in each session on Julia 1.12 and 1.13.
+    precompile_test_harness() do load_path
+        trace = joinpath(load_path, "trace.jl")
+        code = """
+        using Enzyme
+        @noinline refuse(x) = throw(ArgumentError("refused \$x of \$(typeof(x))"))
+        f(x) = (length(x) == 3 || refuse(x); x[1]^2)
+        dx = zeros(3)
+        Enzyme.autodiff(Reverse, f, Active, Duplicated([2.0, 1.0, 1.0], dx))
+        print(dx[1])
+        """
+        ok, fields = run_child(load_path, code, `--trace-compile=$trace`)
+        @test ok
+        ok && @test parse(Float64, only(fields)) == 4.0
+        compiled = readlines(trace)
+        @test !isempty(compiled)
+        @test filter(line -> occursin("typeinf_local", line) && occursin("NativeInterpreter", line), compiled) == []
+    end
+end
+
 # The activity of a type is compiled into a package image as a constant. Its edges are to
 # the hook calls it was built from, here `eltype` of a pointer type that has no method for
 # it while the package precompiles. Julia verifies them against the loaded methods when
