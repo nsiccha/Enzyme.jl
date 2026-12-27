@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.11 and later, Forward and Reverse now raise `EnzymeNoDerivativeError`
+  when a function calls an opaque closure through its `specptr` entry point. Passing
+  the closure as an argument could crash Julia. Calls that Julia inlines still work,
+  and Julia 1.10 retains its support for opaque closures. Check with
+  `Enzyme.has_dogfood_repair(:opaque_closure_call_error)`.
 - On Julia 1.10, Reverse and Forward could miss a match when comparing an argument
   with an object from an array using `===`. This gave wrong values and derivatives.
   In Reverse through a CUDA kernel launch it could raise “Deactivating wrong context”
@@ -3579,11 +3584,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   run-time rules differentiate the closure's own method instance with the closure as the
   annotated function. Also: under runtime activity the rule for `tuple` no longer throws
   `UndefRefError` for a tuple whose type is inferred only abstractly. Still unsupported:
-  a closure with a vararg signature, and any closure on Julia 1.11 and later, which still
-  stops with the error it gave before: there GPUCompiler refuses to compile a closure's
-  method, whose `primary_world` is `typemax(UInt)`, and on Julia 1.12, with that worked
-  around, static Reverse returned a zero derivative for the captured values in several of
-  the tested cases (`Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED`).
+  a closure with a vararg signature, and opaque closure methods on Julia 1.11 and later.
+  There GPUCompiler refuses to compile a closure's method, whose `primary_world` is
+  `typemax(UInt)`. On Julia 1.12, with that worked around, static Reverse returned a
+  zero derivative for captured values in several tests
+  (`Enzyme.Compiler.OPAQUE_CLOSURES_DIFFERENTIATED`).
   `Enzyme.has_dogfood_repair(:opaque_closures)` reports the repair; the test is
   `test/opaque_closures.jl`, which on Julia 1.11 and later checks that no case returns a
   wrong derivative.

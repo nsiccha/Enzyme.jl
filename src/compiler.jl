@@ -8281,7 +8281,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     # Before `lower_convention` moves arguments into stack slots: the rewrite reads the
     # type of the closure off the argument that passes it.
-    if params.run_enzyme && OPAQUE_CLOSURES_DIFFERENTIATED
+    if params.run_enzyme
         rewrite_opaque_closure_calls!(mod, mode)
     end
 
