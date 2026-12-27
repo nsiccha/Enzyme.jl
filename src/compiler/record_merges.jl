@@ -141,40 +141,34 @@ function record_field_types(types::LLVM.MDNode, offset::Int, size::Int)::Union{N
     return length(kept) == 1 ? nothing : LLVM.MDNode(kept)
 end
 
-# Load the field at `path` of the record that `inst` loads.
-function load_record_field!(builder::IRBuilder, dl::LLVM.DataLayout, inst::LLVM.LoadInst, path::Vector{Cuint}, @nospecialize(fieldty::LLVM.LLVMType))::LLVM.LoadInst
-    ty = inst.value_type
-    i32 = LLVM.Int32Type()
-    indices = LLVM.Value[LLVM.ConstantInt(i32, 0)]
-    for idx in path
-        push!(indices, LLVM.ConstantInt(i32, idx))
-    end
-    field = load!(builder, fieldty, inbounds_gep!(builder, ty, LLVM.operands(inst)[1], indices))
-    field.volatile = inst.volatile
-    align = Int(LLVM.alignment(inst))
-    offset = record_field_offset(dl, ty, path)
-    align != 0 && LLVM.alignment!(field, offset == 0 ? align : gcd(align, offset))
-    for key in ("tbaa", "alias.scope", "noalias")
-        haskey(inst.metadata, key) && (field.metadata[key] = inst.metadata[key])
-    end
-    types = haskey(inst.metadata, "enzyme_type") ? inst.metadata["enzyme_type"] : nothing
-    # The function may not use this field, and then nothing else tells its type.
-    if types isa LLVM.MDNode
-        field_types = record_field_types(types, offset, Int(LLVM.abi_size(dl, fieldty)))
-        field_types === nothing || (field.metadata["enzyme_type"] = field_types)
-    end
-    return field
-end
-
 function split_record_load!(builder::IRBuilder, dl::LLVM.DataLayout, inst::LLVM.LoadInst)
     ty = inst.value_type
     fields = Tuple{Vector{Cuint}, LLVM.LLVMType}[]
     record_merge_fields!(fields, Cuint[], ty)
     length(fields) > 1 || return false
+    ptr = LLVM.operands(inst)[1]
+    align = Int(LLVM.alignment(inst))
+    i32 = LLVM.Int32Type()
     position!(builder, LLVM.before(inst))
     record = LLVM.UndefValue(ty)
+    types = haskey(inst.metadata, "enzyme_type") ? inst.metadata["enzyme_type"] : nothing
     for (path, fieldty) in fields
-        field = load_record_field!(builder, dl, inst, path, fieldty)
+        indices = LLVM.Value[LLVM.ConstantInt(i32, 0)]
+        for idx in path
+            push!(indices, LLVM.ConstantInt(i32, idx))
+        end
+        addr = inbounds_gep!(builder, ty, ptr, indices)
+        field = load!(builder, fieldty, addr)
+        offset = record_field_offset(dl, ty, path)
+        align != 0 && LLVM.alignment!(field, offset == 0 ? align : gcd(align, offset))
+        for key in ("tbaa", "alias.scope", "noalias")
+            haskey(inst.metadata, key) && (field.metadata[key] = inst.metadata[key])
+        end
+        # The function may not use this field, and then nothing else tells its type.
+        if types isa LLVM.MDNode
+            field_types = record_field_types(types, offset, Int(LLVM.abi_size(dl, fieldty)))
+            field_types === nothing || (field.metadata["enzyme_type"] = field_types)
+        end
         record = insert_value!(builder, record, field, path)
     end
     if record isa LLVM.Instruction

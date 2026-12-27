@@ -1,2 +1,0 @@
-summary = "Reverse works for a try in a loop with a struct of arrays and numbers around, which raised EnzymeNoTypeError or EnzymeInternalError"
-tests = ["test/unread_try_slots.jl"]

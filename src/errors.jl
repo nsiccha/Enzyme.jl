@@ -890,37 +890,6 @@ struct EnzymeMutabilityException <: EnzymeError
     msg::Cstring
 end
 
-# Enzyme cannot follow what a `try` changed before an exception.
-struct EnzymeCaughtExceptionError <: EnzymeError
-    # Whether Forward raised it.
-    forward::Bool
-end
-EnzymeCaughtExceptionError() = EnzymeCaughtExceptionError(false)
-
-function Base.showerror(io::IO, ece::EnzymeCaughtExceptionError)
-    if isdefined(Base.Experimental, :show_error_hints)
-        Base.Experimental.show_error_hints(io, ece)
-    end
-    if ece.forward
-        print(
-            io, "EnzymeCaughtExceptionError: Forward mode cannot compute this derivative. A `try` changed a",
-            " variable or an array before an exception ended it, and Enzyme cannot tell which `catch` runs next.\n"
-        )
-    else
-        print(
-            io, "EnzymeCaughtExceptionError: Reverse mode cannot compute this gradient. A `try` changed a",
-            " variable or an array before an exception ended it, and the result depends on that change.",
-            " Enzyme can undo such a change, but not if the exception came from inside a loop in the `try`,",
-            " or from a function that had already changed the array itself.\n"
-        )
-    end
-    printstyled(io, "Hint"; bold = true, color = :cyan)
-    return printstyled(
-        io, ": don't change in the `try` what the code after the exception uses. For example, compute",
-        " `t = f(x)` in the `try` and add `t` after it.", ece.forward ? "" : " Or use `Forward`.", "\n"; color = :cyan,
-    )
-end
-
 # `set_atomic_add(mode, false)` on a function that starts or waits for work on other threads
 struct EnzymeAtomicAddError <: EnzymeError
     call::String
