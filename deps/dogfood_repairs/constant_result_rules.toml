@@ -1,0 +1,2 @@
+summary = "Forward and Reverse honor custom derivatives when Julia infers a constant floating-point result"
+tests = ["test/constant_result_rules.jl"]
