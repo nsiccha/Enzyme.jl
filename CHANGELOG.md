@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `Enzyme.has_dogfood_repair(:returned_addresses)` now identifies the native repair for
+  reads and writes through addresses returned by calls. A write through a returned object
+  could abort Julia 1.10 while compiling Reverse with
+  `Attributes 'readonly and writeonly' are incompatible!`. In C and C++ the gradient
+  could silently be zero.
 - On Julia 1.12 and 1.13, Reverse now works through `copy` of an array that the function has
   just computed, such as `sum(copy(2 .* q))`. It raised `EnzymeNoTypeError` ("Cannot deduce type of
   copy"), whatever the length. Check for `copied_fresh_arrays` with
