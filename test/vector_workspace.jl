@@ -69,6 +69,33 @@ end
     end
 end
 
+# The splatted call reads and grows the same caller-owned vector.
+append_self!(v) = (append!(v, v...); nothing)
+function grow_by_splat!(v)
+    initial = v[1] * v[2]
+    append!(v, v...)
+    return initial + sum(abs2, v)
+end
+function grow_by_call!(v, action)
+    initial = v[1] * v[2]
+    action[](v)
+    return initial + sum(abs2, v)
+end
+@testset "A callee grows the caller's vector" begin
+    for (f, args) in ((grow_by_splat!, ()), (grow_by_call!, (Const(Ref{Any}(append_self!)),)))
+        for batched in (false, true)
+            v = [0.5, 1.25, 2.0]
+            grads = batched ? (zero(v), zero(v)) : (zero(v),)
+            av = batched ? BatchDuplicated(v, grads) : Duplicated(v, only(grads))
+            autodiff(Reverse, f, Active, av, args...)
+            @test v == [0.5, 1.25, 2.0, 0.5, 1.25, 2.0]
+            for dv in grads
+                @test dv ≈ [3.25, 5.5, 8.0, 0.0, 0.0, 0.0]
+            end
+        end
+    end
+end
+
 function fill_child!(b, x, i)
     resize!(b, length(x))
     for j in eachindex(x)

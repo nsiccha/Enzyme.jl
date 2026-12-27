@@ -16,12 +16,33 @@ end
 mutable struct GrowthFrame
     previous::Union{GrowthFrame, Nothing}
     first::Union{PendingGrowth, Nothing}
+    callee::Bool
+    calling::Bool
 end
 
 function begin_growth_frame!()
     tls = task_local_storage()
-    frame = GrowthFrame(get(tls, GROWTH_FRAME_KEY, nothing)::Union{Nothing, GrowthFrame}, nothing)
+    outer = get(tls, GROWTH_FRAME_KEY, nothing)::Union{Nothing, GrowthFrame}
+    callee = outer !== nothing && outer.calling
+    callee && (outer.calling = false)
+    frame = GrowthFrame(outer, callee ? outer.first : nothing, callee, false)
     @inline setindex!(tls, frame, GROWTH_FRAME_KEY)
+    return nothing
+end
+
+# The reverse of a call through dynamic dispatch (including a splat) is
+# compiled separately. Its caller can still need the old storage after it
+# returns. Pass the caller's list to that one adjoint. A nested autodiff
+# inside the callee gets a list of its own.
+function pass_growth_frame!()
+    frame = get(task_local_storage(), GROWTH_FRAME_KEY, nothing)::Union{Nothing, GrowthFrame}
+    frame === nothing || (frame.calling = true)
+    return frame
+end
+
+function reclaim_growth_frame!(frame)
+    # A callee without any storage changes has no wrapper to take the list.
+    frame === nothing || (frame.calling = false)
     return nothing
 end
 
@@ -69,10 +90,22 @@ function pop_growth_frame!()
 end
 
 function finish_growth_frame!()
-    e = pop_growth_frame!().first
+    frame = pop_growth_frame!()
+    if frame.callee
+        frame.previous.first = frame.first
+        return nothing
+    end
+    e = frame.first
     while e !== nothing
         extend_workspace!(e.shadow, e.n)
         e = e.next
+    end
+    return nothing
+end
+
+function require_growth_frame!(mod)
+    if !haskey(LLVM.flags(mod), "enzyme_growth_frame")
+        LLVM.flags(mod)["enzyme_growth_frame", LLVM.API.LLVMModuleFlagBehaviorWarning] = LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
     end
     return nothing
 end

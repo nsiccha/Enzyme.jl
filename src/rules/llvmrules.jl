@@ -2007,10 +2007,7 @@ end
                         LLVM.Value[shadow, LLVM.ConstantInt(Int64(idx)), tape],
                     )
                     if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{}
-                        m = LLVM.parent(LLVM.parent(B.insert_block))
-                        if !haskey(LLVM.flags(m), "enzyme_growth_frame")
-                            LLVM.flags(m)["enzyme_growth_frame", LLVM.API.LLVMModuleFlagBehaviorWarning] = LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
-                        end
+                        require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
                         primal = lookup_value(gutils, new_from_original(gutils, orig.operands[1]), B)
                         grown_shadow_helper_call!(
                             B, gutils, T, track_workspace_length!, Any[T, T], LLVM.Value[shadow, primal],

@@ -133,6 +133,16 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         return ArrayStorageShadow{typeof(f), typeof(primal), typeof(args), typeof(kwargs), A}(f, primal, args, kwargs)
     end
 
+    # A previous call may have left gradients of removed inputs in a
+    # longer shadow. Read the current lengths together before the resize.
+    # Inlining this comparison into a push! loop on Julia 1.13 can fold
+    # the primal's length to the length it had at allocation.
+    @noinline function trim_vector_shadow!(shadow, primal)
+        extra = length(shadow) - length(primal)
+        extra > 0 && Base._deleteend!(shadow, extra)
+        return nothing
+    end
+
     function EnzymeRules.augmented_primal(
             config::EnzymeRules.RevConfig,
             func::Const{F},
@@ -141,14 +151,10 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             indices::Vararg{Annotation{<:Integer}, N}; kwargs...,
         ) where {N, F <: ArrayStorageChange, T <: Base.IEEEFloat, RT}
         args = map(storage_index, indices)
-        initial = length(x.val)
-        value = func.val(x.val, args...; kwargs...)
-        # After an earlier call shortened the primal, its shadow may still
-        # hold the gradients of removed inputs. Work from this call's length.
         for shadow in array_storage_shadows(x)
-            shadow === x.val && continue
-            length(shadow) > initial && Base._deleteend!(shadow, length(shadow) - initial)
+            trim_vector_shadow!(shadow, x.val)
         end
+        value = func.val(x.val, args...; kwargs...)
         lane = array_storage_lane(func.val, x.val, args, values(kwargs), EnzymeRules.runtime_activity(config), Val(true))
         tape = map(lane, array_storage_shadows(x))
         primal = EnzymeRules.needs_primal(config) ? value : nothing
