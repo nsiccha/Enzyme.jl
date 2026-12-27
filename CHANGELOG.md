@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward now raise `EnzymeRuntimeActivityError` when a function writes numbers that depend
+  on a differentiated argument into a `Const` array through a list that holds it, for example
+  `h = Any[a]; (h[1]::Vector{Float64})[1] = 2 * x[1]; a[1] * x[2]`. So they do when a function with a
+  custom rule returns the array next to another one, as in `[zeros(2), a]`. The derivative was lost
+  without an error. Pass the array as `Duplicated(a, zero(a))`. A correct program can raise as well if
+  a helper function that is not inlined picks the element. Check with
+  `Enzyme.has_dogfood_repair(:const_in_lists)`.
 - Reverse no longer raises `EnzymeRuntimeActivityError` for a correct program that fills a `Const`
   array with constants from an array that the function makes, such as `copyto!(a, [3.0, 4.0])` or
   `a .= [3.0, 4.0]` on Julia 1.10, and `copyto!(view(a, 1:2), [3.0, 4.0])`. Numbers that depend on a
