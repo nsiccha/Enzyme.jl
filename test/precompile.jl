@@ -742,15 +742,18 @@ function test_generic_methods(methods, lost_idset)
             ok, fields = run_child(load_path, load * COMPILER_AFTER_LOADING)
             @test ok
             @test length(fields) == 9
+            lost_code = refused_code = false
             if lost_idset
                 # Require the conversion alone to account for every lost specialization
-                # and the full count of refused functions in this load order.
+                # and the full count of refused functions. It can affect just one order.
                 precompile_test_harness() do control
                     source = "module EnzymeGenericMethods\n$FIELDS_TYPE\n$ARRAY_CONVERSION\nend\n"
                     write(joinpath(control, "EnzymeGenericMethods.jl"), source)
                     ok_control, alone = run_child(control, load * COMPILER_AFTER_LOADING)
                     @test ok_control
                     @test fields == alone
+                    lost_code = "0" in alone[1:(end - 2)]
+                    refused_code = startswith(packages, "EnzymeGenericMethods") && parse(Int, alone[end - 1]) > 0
                 end
             end
             # On Julia 1.12, LLVM.jl up to 10.14 writes its error for an unknown property with calls
@@ -758,11 +761,11 @@ function test_generic_methods(methods, lost_idset)
             # value, so Julia discards them with that code, whatever Enzyme does.
             llvm_kept = parse(Int, fields[end]) > 0
             llvm_kept || @test v"1.12" <= VERSION < v"1.13-"
-            @test all(n -> parse(Int, n) > 0, fields[1:(end - 2)]) broken = !llvm_kept || lost_idset
+            @test all(n -> parse(Int, n) > 0, fields[1:(end - 2)]) broken = !llvm_kept || lost_code
             # On later versions Julia's own inference is discarded, and the methods with which
             # Enzyme's interpreter extends it.
             if VERSION < v"1.11"
-                @test parse(Int, fields[end - 1]) == 0 broken = lost_idset && startswith(packages, "EnzymeGenericMethods")
+                @test parse(Int, fields[end - 1]) == 0 broken = refused_code
             end
         end
     end
