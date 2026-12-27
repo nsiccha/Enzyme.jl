@@ -1,0 +1,3 @@
+summary = "Reverse in several directions at once gives the right gradient when a loop reads structs that hold a number beside a reference, an integer or a number of another type; only the first direction was right"
+libenzyme_build = "f534cd912bd75f29695110a91ef2c494446a63a3"
+tests = ["test/struct_load_every_direction.jl"]
