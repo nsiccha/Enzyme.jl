@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can infer the type of a floating-point store when a vararg method
+  packs a zero and a view into a tuple. Compiling calls such as `typed_vcat`
+  on Julia 1.10 could warn `Cannot deduce type of store` even though the
+  assumed type was correct. Check for `float_slot_stores` with
+  `Enzyme.has_dogfood_repair`.
 - When several arrays might be read after writes through the same group of
   arguments, Reverse now reuses the search for those writes during compilation.
   Each read still has its own ordering and overlap checks. Check for

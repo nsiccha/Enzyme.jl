@@ -258,25 +258,24 @@ function type_slot_field_loads!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContex
     return typed
 end
 
-# The byte offsets, in the stack slot `slot`, of the fields a load through `gep` can read
-# when only its last index is known at run time, as for `caches[i]` with a tuple `caches`
-# of references held in the argument tuple of a vararg method; `nothing` if they are not
-# known. An index past the end of an LLVM array is not undefined by itself, and LLVM may
-# move a constant from the index into the pointer. The indices must therefore walk the
-# slot's own type, from its start, to an array of pointers in it: Julia checks the index
-# of a tuple against the length of just that array.
-function indexed_slot_fields(
-        gep::LLVM.GetElementPtrInst, slot::LLVM.AllocaInst, dl::LLVM.DataLayout,
-    )::Union{Nothing, StepRange{Int, Int}}
+# Follow constant indices through the slot's own type, from its start. Return the
+# selected field's type and byte offset. For a final run-time index, stop at the
+# array it indexes. An LLVM array index past the end is legal pointer arithmetic
+# but the resulting address need no longer point to an element of that type.
+function slot_field_layout(
+        gep::LLVM.GetElementPtrInst, slot::LLVM.AllocaInst, dl::LLVM.DataLayout; indexed::Bool = false,
+    )
     gep.operands[1] == slot || return nothing
     ty = slot.allocated_type
     gep.source_element_type == ty || return nothing
     indices = gep.operands[2:end]
     length(indices) >= 2 || return nothing
     (isa(indices[1], LLVM.ConstantInt) && convert(Int, indices[1]) == 0) || return nothing
-    isa(indices[end], LLVM.ConstantInt) && return nothing
+    indexed && isa(indices[end], LLVM.ConstantInt) && return nothing
     offset = 0
-    for idx in indices[2:(end - 1)]
+    last = indexed ? length(indices) - 1 : length(indices)
+    for j in 2:last
+        idx = indices[j]
         isa(idx, LLVM.ConstantInt) || return nothing
         i = convert(Int, idx)
         if isa(ty, LLVM.StructType)
@@ -289,6 +288,17 @@ function indexed_slot_fields(
             return nothing
         end
     end
+    return ty, offset
+end
+
+# The byte offsets a load such as `caches[i]` in a vararg tuple can read. Julia
+# checks the index of the tuple against the length of just this array of pointers.
+function indexed_slot_fields(
+        gep::LLVM.GetElementPtrInst, slot::LLVM.AllocaInst, dl::LLVM.DataLayout,
+    )::Union{Nothing, StepRange{Int, Int}}
+    field = slot_field_layout(gep, slot, dl; indexed = true)
+    field === nothing && return nothing
+    ty, offset = field
     (isa(ty, LLVM.ArrayType) && ty.length > 0 && isa(ty.element_type, LLVM.PointerType)) || return nothing
     stride = Int(LLVM.abi_size(dl, ty.element_type))
     stride == sizeof(Int) || return nothing
