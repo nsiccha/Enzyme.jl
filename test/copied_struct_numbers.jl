@@ -37,10 +37,12 @@ csn_vector(p::Tuple) = p[2]
 const CSN_TYPES = (CopiedPair, CopiedLast, CopiedNested, Tuple{Float64, Vector{Float64}})
 
 @noinline csn_array(::Type{T}, x) where {T} = T[csn_make(T, k * x[1], [x[2], k * x[1]]) for k in 1:3]
+# This reads single fields. A loop over whole elements raises an EnzymeNoTypeError for
+# `CopiedNested` on Julia 1.10, also without a copy.
 @noinline function csn_total(b)
     s = 0.0
-    for (i, p) in enumerate(b)
-        s += i * csn_number(p)^2 + csn_number(p) * csn_vector(p)[1] * csn_vector(p)[2]
+    for i in eachindex(b)
+        s += i * csn_number(b[i])^2 + csn_number(b[i]) * csn_vector(b[i])[1] * csn_vector(b[i])[2]
     end
     return s
 end

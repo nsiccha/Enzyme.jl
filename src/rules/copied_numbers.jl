@@ -65,15 +65,21 @@ function collect_stored_numbers!(numbers::Vector{Tuple{Int, DataType}}, @nospeci
     return true
 end
 
-# The address of the number at `offset` in element `index` from `elements` on.
+# The address of the number of type `F` at `offset` in element `index` from `elements` on. It counts
+# in numbers, not in bytes: with typed pointers, LLVM only vectorizes a loop over addresses that a
+# `getelementptr` of the number's own type gives.
 function stored_number_address!(
         B::LLVM.IRBuilder, @nospecialize(elements::LLVM.Value), @nospecialize(index::LLVM.Value),
-        stride::Int, offset::Int, @nospecialize(T::LLVM.LLVMType),
+        stride::Int, offset::Int, F::DataType,
     )
     T_size = index.value_type
-    at = add!(B, mul!(B, index, LLVM.ConstantInt(T_size, stride)), LLVM.ConstantInt(T_size, offset))
-    address = inbounds_gep!(B, LLVM.Int8Type(), elements, LLVM.Value[at])
-    return bitcast!(B, address, LLVM.PointerType(T, elements.value_type.addrspace))
+    size = sizeof(F)
+    @assert stride % size == 0 && offset % size == 0
+    T = convert(LLVMType, F)
+    numbers = bitcast!(B, elements, LLVM.PointerType(T, elements.value_type.addrspace))
+    stride == size || (index = mul!(B, index, LLVM.ConstantInt(T_size, stride ÷ size)))
+    offset == 0 || (index = add!(B, index, LLVM.ConstantInt(T_size, offset ÷ size)))
+    return inbounds_gep!(B, T, numbers, LLVM.Value[index])
 end
 
 function load_stored_number!(B::LLVM.IRBuilder, @nospecialize(T::LLVM.LLVMType), @nospecialize(address::LLVM.Value), alignment::Int)
@@ -163,17 +169,17 @@ function stored_numbers_function!(
             for (k, (offset, F)) in enumerate(numbers.numbers)
                 T = convert(LLVMType, F)
                 alignment = min(sizeof(F), sizeof(Int))
-                element = stored_number_address!(builder, elements, index, numbers.stride, offset, T)
+                element = stored_number_address!(builder, elements, index, numbers.stride, offset, F)
                 if gives
                     value = load_stored_number!(builder, T, element, alignment)
                     store_stored_number!(builder, LLVM.null(T), element, alignment)
                     block === loop || continue
-                    original = stored_number_address!(builder, other, index, numbers.stride, offset, T)
+                    original = stored_number_address!(builder, other, index, numbers.stride, offset, F)
                     sum = fadd!(builder, load_stored_number!(builder, T, original, alignment), value)
                     store_stored_number!(builder, sum, original, alignment)
                 else
                     kept = stored_number_address!(
-                        builder, other, index, KEPT_NUMBER_SIZE * length(numbers.numbers), KEPT_NUMBER_SIZE * (k - 1), T
+                        builder, other, index, KEPT_NUMBER_SIZE * length(numbers.numbers), KEPT_NUMBER_SIZE * (k - 1), F
                     )
                     from, into = kind === :keep ? (element, kept) : (kept, element)
                     store_stored_number!(builder, load_stored_number!(builder, T, from, alignment), into, alignment)
