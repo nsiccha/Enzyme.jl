@@ -59,6 +59,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - On Julia 1.10, Reverse and Forward could silently return the old derivative
   after a method looked up only by a generator changed. Check for `generator_edges`
   with `Enzyme.has_dogfood_repair`.
+- Reverse can now differentiate loops that use `===` to choose between reusing a
+  buffer and allocating a new vector. Saving a derived pointer for the comparison
+  could abort Julia 1.10 or raise an LLVM pointer type error on Julia 1.12.
+  Check with `Enzyme.has_dogfood_repair(:tracked_object_comparisons)`.
 - Forward through `LAPACK.trtrs!` now accepts calls that need only the tangent, including
   batches of directions. These could raise a `MethodError` on Julia 1.12 and later.
   The rule also stops copying the n×n matrix tangent. It allocates nothing for a vector
