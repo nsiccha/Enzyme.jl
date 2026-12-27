@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, the derivative of a function that calls a BLAS routine for which Enzyme uses a
+  fallback, such as `asum`, could fail to compile with `TypeError: in <:, expected Type` or crash
+  Julia. Enzyme took the address of a field of a global object for that of an object. It could also
+  miss an array in such an object, and then lose part of a gradient without the error it raises for
+  that. The same could happen in the derivative of a derivative that calls a custom rule. Check for
+  `literal_field_addresses` with `Enzyme.has_dogfood_repair`.
 - Forward through `LAPACK.trtrs!` now accepts calls that need only the tangent, including
   batches of directions. These could raise a `MethodError` on Julia 1.12 and later.
   The rule also stops copying the n×n matrix tangent. It allocates nothing for a vector
