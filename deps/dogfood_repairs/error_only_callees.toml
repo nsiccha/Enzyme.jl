@@ -1,0 +1,2 @@
+summary = "On the CPU, Enzyme can call helpers that only build error messages through Julia so that each new derivative can skip compiling them"
+tests = ["test/error_only_callees.jl", "test/precompile.jl"]

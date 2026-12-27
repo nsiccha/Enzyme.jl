@@ -12,6 +12,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   could abort Julia 1.10 while compiling Reverse with
   `Attributes 'readonly and writeonly' are incompatible!`. In C and C++ the gradient
   could silently be zero.
+- Reverse and Forward can again differentiate host code that copies arrays to and from
+  the GPU, such as `sum(abs2, Array(cu(x)))`. Sharing bookkeeping such as a CUDA stream
+  could raise `EnzymeRuntimeActivityError` even when the arrays held separate data.
+  Check for `shared_array_metadata` with `Enzyme.has_dogfood_repair`.
+- The first derivative can compile faster on the CPU when a check formats an error message.
+  Enzyme can now call helpers through Julia when they never return or run only on paths that
+  raise an error, such as `string` in `throw(ArgumentError("got $x"))`. Julia may compile the
+  helpers the first time the check fails. Their names can appear in the backtrace, and
+  `within_autodiff()` returns `false` in them, which can affect messages that depend on it.
+  Code that may run inside a `try` in the differentiated function and GPU code compile as
+  before. Check with `Enzyme.has_dogfood_repair(:error_only_callees)`.
 - Reverse again removes a cache of numbers that nothing reads when libEnzyme reserves it from the
   derivative's tape arena. Since `tape_arena` such a cache stayed, with the stores that fill it, and
   a long one could take memory with `malloc`. `Enzyme.derivative_report` listed that as a native

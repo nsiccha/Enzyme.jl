@@ -69,6 +69,22 @@ function return_type(
     return Enzyme._invoke_current_world(_return_type_impl, interp, mi, max_world)::Type
 end
 
+"""
+    native_return_type(world, mi)::Type
+
+What `mi` returns in the code that Julia compiles. Julia's inference runs in a world of its own,
+as for `Core.Compiler.return_type`. In a later world, the methods of loaded packages have
+invalidated its code, and compiling that again took 5 s on Julia 1.12 and 1.13.
+"""
+function native_return_type(world::UInt, mi::Core.MethodInstance)::Type
+    args = Any[
+        Core.Compiler.typeinf_type, Core.Compiler.NativeInterpreter(world),
+        mi.def::Method, mi.specTypes, mi.sparam_vals,
+    ]
+    rt = ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
+    return something(rt::Union{Nothing, Type}, Any)
+end
+
 function primal_interp_world(
         @nospecialize(::ReverseMode),
         world::UInt

@@ -13,13 +13,7 @@ const TYPES_WITHOUT_NUMBERS = Union{
     Core.SimpleVector, Task, Ptr,
 }
 
-# Whether a value of type `T`, stored inline, may hold a number with a derivative.
-function may_hold_float(@nospecialize(T))::Bool
-    isa(T, Union) && return may_hold_float(T.a) || may_hold_float(T.b)
-    (isa(T, DataType) && isconcretetype(T)) || return true
-    isprimitivetype(T) && return !(T <: Union{Integer, Char, Enum, Ptr})
-    return any(may_hold_float, fieldtypes(T))
-end
+using .DisjointCheck: may_hold_float, stores_numbers
 
 """
     leads_to_numbers(T, seen = Any[])::Bool
@@ -189,7 +183,8 @@ end
 # compiler found a possible read after a store, but there is no range of elements to compare yet. `written` is
 # the plan of what the function writes there.
 grows_from_empty(@nospecialize(reader), @nospecialize(writer), written::Ptr{Int})::Bool =
-    reader === writer && reader isa Vector && isempty(reader) && unsafe_load(written) & PLAN_MAY_GROW != 0
+    reader === writer && reader isa Vector && isempty(reader) && unsafe_load(written) & PLAN_MAY_GROW != 0 &&
+    stores_numbers(eltype(reader))
 
 """
     overwrites_between(walks, reader, writer)::Bool

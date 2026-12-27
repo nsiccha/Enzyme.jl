@@ -355,6 +355,29 @@ end
     end
 end
 
+@testset "The first derivative does not compile Julia's inference again" begin
+    # Whether an error message can be left to Julia depends on what Julia infers for the callee.
+    # Asked for in the world of the session, that compiled Julia's own inference again, whose
+    # code Enzyme's methods invalidate: 5 s in each session on Julia 1.12 and 1.13.
+    precompile_test_harness() do load_path
+        trace = joinpath(load_path, "trace.jl")
+        code = """
+        using Enzyme
+        @noinline refuse(x) = throw(ArgumentError("refused \$x of \$(typeof(x))"))
+        f(x) = (length(x) == 3 || refuse(x); x[1]^2)
+        dx = zeros(3)
+        Enzyme.autodiff(Reverse, f, Active, Duplicated([2.0, 1.0, 1.0], dx))
+        print(dx[1])
+        """
+        ok, fields = run_child(load_path, code, `--trace-compile=$trace`)
+        @test ok
+        ok && @test parse(Float64, only(fields)) == 4.0
+        compiled = readlines(trace)
+        @test !isempty(compiled)
+        @test filter(line -> occursin("typeinf_local", line) && occursin("NativeInterpreter", line), compiled) == []
+    end
+end
+
 # The activity of a type is compiled into a package image as a constant. Its edges are to
 # the hook calls it was built from, here `eltype` of a pointer type that has no method for
 # it while the package precompiles. Julia verifies them against the loaded methods when
@@ -2036,6 +2059,46 @@ end
             @test ok
             @test parse.(Float64, fields) == expected
         end
+    end
+end
+
+# A derivative calls the code that prints an error message through Julia (see
+# `error_only_callees.jl`), by a method instance that the image has to keep.
+const ERROR_MESSAGES = """
+module EnzymeErrorMessages
+using Enzyme
+struct Settings
+    tolerance::Float64
+    names::Vector{Symbol}
+end
+@noinline refuse(x, settings) = throw(ArgumentError("refused \$(x) of \$(typeof(x)) with \$(settings) and \$(axes(x))"))
+loss(x, tolerance) = (length(x) == 3 || refuse(x, Settings(tolerance, [:a, :b])); tolerance * sum(abs2, x))
+function gradient_of(x, tolerance)
+    dx = zero(x)
+    autodiff(Reverse, loss, Active, Duplicated(x, dx), Const(tolerance))
+    return dx
+end
+const WORKLOAD = gradient_of([1.0, 2.0, 3.0], 0.5)
+end
+"""
+
+@testset "a derivative from a package image raises an error with its message" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymeErrorMessages.jl"), ERROR_MESSAGES)
+        code = """
+        using Enzyme, EnzymeErrorMessages
+        const M = EnzymeErrorMessages
+        raised(f) = try f(); "" catch err; sprint(showerror, err) end
+        g = M.gradient_of([2.0, 3.0, 4.0], 1.5)
+        same = raised(() -> M.gradient_of([1.0, 2.0], 1.5)) == raised(() -> M.loss([1.0, 2.0], 1.5))
+        named = occursin("refused [1.0, 2.0] of Vector{Float64} with", raised(() -> M.gradient_of([1.0, 2.0], 1.5)))
+        print(Enzyme.Compiler.retained_derivative_stats().compiled, " ", same, " ", named, " ", join(g, " "))
+        """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        @test fields[1] == (Enzyme.Compiler.retention_supported() ? "0" : "1")
+        @test fields[2:3] == ["true", "true"]
+        @test parse.(Float64, fields[4:end]) == [6.0, 9.0, 12.0]
     end
 end
 
