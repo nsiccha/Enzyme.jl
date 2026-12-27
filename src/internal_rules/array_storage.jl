@@ -11,6 +11,17 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         typeof(Base._growend!), typeof(Base._growbeg!), typeof(Base._growat!),
         typeof(Base._deleteend!), typeof(Base._deletebeg!), typeof(Base._deleteat!), typeof(sizehint!),
     }
+    const ArrayStorageVector{T} = Union{Const{Vector{T}}, Duplicated{Vector{T}}, BatchDuplicated{Vector{T}}}
+
+    # A storage operation on a Const argument can reach the rule under
+    # runtime activity. Mutate the primal just once. There are no separate
+    # lanes to resize or restore, and sizehint! returns the vector itself.
+    array_storage_shadows(::Const) = ()
+    storage_return_shadow(config, x) = x.dval
+    function storage_return_shadow(config, x::Const)
+        width = EnzymeRules.width(config)
+        return width == 1 ? x.val : ntuple(Returns(x.val), Val(width))
+    end
 
     # Insertion and deletion shift the suffix by the signed width of the
     # gap. Either part may move in physical memory.
@@ -147,7 +158,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             config::EnzymeRules.RevConfig,
             func::Const{F},
             ::Type{RT},
-            x::Union{Duplicated{Vector{T}}, BatchDuplicated{Vector{T}}},
+            x::ArrayStorageVector{T},
             indices::Vararg{Annotation{<:Integer}, N}; kwargs...,
         ) where {N, F <: ArrayStorageChange, T <: Base.IEEEFloat, RT}
         args = map(storage_index, indices)
@@ -158,7 +169,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         lane = array_storage_lane(func.val, x.val, args, values(kwargs), EnzymeRules.runtime_activity(config), Val(true))
         tape = map(lane, array_storage_shadows(x))
         primal = EnzymeRules.needs_primal(config) ? value : nothing
-        shadow = EnzymeRules.needs_shadow(config) ? x.dval : nothing
+        shadow = EnzymeRules.needs_shadow(config) ? storage_return_shadow(config, x) : nothing
         # _growat! can return either nothing or the new size tuple. The
         # rule's primal type must cover both branches even when one runs.
         return EnzymeRules.augmented_rule_return_type(config, RT, tape)(primal, shadow, tape)
@@ -169,7 +180,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             ::Const{F},
             dret,
             tape,
-            x::Union{Duplicated{Vector{T}}, BatchDuplicated{Vector{T}}},
+            x::ArrayStorageVector{T},
             indices::Vararg{Annotation{<:Integer}, N}; kwargs...,
         ) where {N, F <: ArrayStorageChange, T <: Base.IEEEFloat}
         n = length(x.val)
@@ -183,7 +194,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             config::EnzymeRules.FwdConfig,
             func::Const{F},
             ::Type{RT},
-            x::Union{Duplicated{Vector{T}}, BatchDuplicated{Vector{T}}},
+            x::ArrayStorageVector{T},
             indices::Vararg{Annotation{<:Integer}, N}; kwargs...,
         ) where {N, F <: ArrayStorageChange, T <: Base.IEEEFloat, RT}
         args = map(storage_index, indices)
@@ -191,7 +202,8 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         lane = array_storage_lane(func.val, x.val, args, values(kwargs), EnzymeRules.runtime_activity(config), Val(false))
         foreach(lane, array_storage_shadows(x))
         if EnzymeRules.needs_shadow(config)
-            return EnzymeRules.needs_primal(config) ? EnzymeRules.forward_rule_return_type(config, RT)(value, x.dval) : x.dval
+            shadow = storage_return_shadow(config, x)
+            return EnzymeRules.needs_primal(config) ? EnzymeRules.forward_rule_return_type(config, RT)(value, shadow) : shadow
         end
         return EnzymeRules.needs_primal(config) ? value : nothing
     end
