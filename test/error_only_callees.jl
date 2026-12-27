@@ -199,7 +199,8 @@ function plain_module(f)
     end
     ir = replace(ir, r"refusing_copy\d+(?:_\d+)*" => "refusing_copy")
     ir = replace(ir, r"\b(j|julia|japi1|jfptr)_(\w+?)_\d+\b" => s"\1_\2_N")
-    ir = replace(ir, r"#\d+\"" => "#N\"")
+    ir = replace(ir, r"\b(ccall|jlplt)_(\w+?)_\d+(_got)?\b" => s"\1_\2_N\3")
+    ir = replace(ir, r"#\d+(?=[.\"])" => "#N")
     ir = replace(ir, r"[ \t]*;[^\n]*" => "")
     return replace(ir, r"\b\d{10,}\b" => "ADDRESS")
 end
