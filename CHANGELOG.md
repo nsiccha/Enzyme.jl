@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A `try` that changes a variable or an array and then throws, in a function that goes on with what was
+  changed, now gets the right derivative. For `s = 0.3x; try; s += x; error(); catch; s += 2x; end; s`,
+  Enzyme left out the `x` without an error. For a variable, the value and both modes were wrong; for an
+  array or a mutable struct, only Reverse was. Reverse cannot undo the change if the exception comes from a call
+  inside a loop of the `try`, or from a function that has changed an array itself. If the derivative
+  depends on such a change, it now raises an `EnzymeCaughtExceptionError`. Forward supports these too.
+  Check for `caught_exceptions` with `Enzyme.has_dogfood_repair`.
+- Reverse works for a `try` in a loop when the function also uses a struct or tuple of arrays and
+  numbers, such as `for row in rows; s += d.scale * d.v[1]; try; check(row); catch; end; end`. It raised
+  `EnzymeNoTypeError`, or `EnzymeInternalError` on Julia 1.12 for a `Const` struct. Julia keeps the
+  struct in memory for the `catch`; on Julia 1.12 Enzyme found a copy of the array's address there
+  that nothing uses, and on Julia 1.10 it read the array and the number as one value. Check for
+  `unread_try_slots` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.13, Reverse gives the right gradient when a function makes an array and hands it to one
   function that both appends to it and reads it, such as `append_and_sum!([1.0, 0.0], k)`, if that
   function is not inlined and the result is used again, for example squared or in a loop. The

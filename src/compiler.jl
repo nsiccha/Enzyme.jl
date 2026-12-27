@@ -599,11 +599,12 @@ include("compiler/unread_tapes.jl")
 include("compiler/zero_fills.jl")
 include("compiler/tracked_tape_pool.jl")
 include("compiler/unread_call_records.jl")
-# The JIT's `__init__` takes these too. `compiler/arrays_behind_objects.jl` and `compiler/swallowed_errors.jl`
-# define them.
+# The JIT's `__init__` takes these too. `compiler/arrays_behind_objects.jl`, `compiler/swallowed_errors.jl`
+# and `compiler/exception_edges.jl` define them.
 function enter_overwrites_behind end
 function enter_overwrites_between end
 function swallowed_error end
+function lost_derivative end
 include("compiler/orcv2.jl")
 
 include("gradientutils.jl")
@@ -4061,6 +4062,8 @@ include("compiler/property_calls.jl")
 include("compiler/opaque_closures.jl")
 include("compiler/swallowed_errors.jl")
 include("compiler/error_only_callees.jl")
+include("compiler/unread_try_slots.jl")
+include("compiler/exception_edges.jl")
 
 function enzyme!(
         job::CompilerJob,
@@ -4107,6 +4110,8 @@ function enzyme!(
     # A variable that holds an array or a number has the layout of both (repair `shared_union_boxes`).
     separate_union_boxes!(mod)
     simplify_conditioned_selects!(mod)
+    # Copies that a `try` leaves in stack slots and nothing reads (repair `unread_try_slots`).
+    remove_unread_try_slots!(mod)
     # Each member of an unboxed union returned through a payload slot gets its own place in
     # it (repair `split_union_float_returns`).
     split_union_payload_slots!(mod, enzyme_ctx)
@@ -4255,6 +4260,10 @@ function enzyme!(
         type_slot_field_loads!(mod, enzyme_ctx)
         restore_boxed_reference_copies!(mod, enzyme_ctx)
         mark_constant_fields!(mod, primalf, args_activity, enzyme_ctx)
+        # Its copies of blocks can merge whole records again.
+        if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
+            split_record_merges!(mod)
+        end
     end
     type_slot_reload_layouts!(mod, enzyme_ctx, dl, ctx, seen)
     # A callee whose code now carries facts that hold for this differentiation only keeps
@@ -4535,6 +4544,7 @@ function enzyme!(
             LLVM.erase!(fn)
         end
         unmark_constant_storage!(mod, mode)
+        unmark_lost_updates!(mod)
         LLVM.verify(mod)
 
         API.EnzymeLogicErasePreprocessedFunctions(logic)
@@ -8659,6 +8669,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         # After the readonly check, which can copy functions and follows the reads of caught
         # exceptions in the module.
         raise_swallowed_errors!(mod)
+        exception_edges!(mod, params.mode == API.DEM_ForwardMode)
         # Generate the adjoint
         erase_memcpy_from_undef!(mod)
         # Before Julia 1.12 an `sret` buffer holds its GC-tracked pointers inline, and a
