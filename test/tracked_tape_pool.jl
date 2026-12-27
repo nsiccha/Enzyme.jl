@@ -754,7 +754,15 @@ function ttp_phis_module(; right = "%tb")
 end
 
 # The attributes of the `role` pass of a shared derivative (`is_defined_shared_callee`).
-ttp_shared_attribute(shared, role) = shared ? "\"$(TTP.SHARED_CALLEE_DEFINED_ATTR)\"=\"$role\"" : ""
+function ttp_shared_attribute(shared, role)
+    shared || return ""
+    attrs = "\"$(TTP.SHARED_CALLEE_DEFINED_ATTR)\"=\"$role\""
+    # The entire return value of @augmented is the tape read by @reverse.
+    if role == "augmented"
+        attrs *= " \"$(TTP.SHARED_CALLEE_TAPE_ATTR)\"=\"-1 reverse\""
+    end
+    return attrs
+end
 
 # A derivative that calls the augmented forward pass and the reverse pass of a callee: the
 # augmented pass returns two caches in its tape, of which the reverse pass reads and releases the
