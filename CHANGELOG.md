@@ -7,6 +7,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `make_zero` now preserves named tuple fields declared as `Type{T}`, such as
+  `Type{Int}` or `Type{Vector}`, while zeroing differentiable fields alongside them.
+  Check for `make_zero_namedtuple_types` with `Enzyme.has_dogfood_repair`.
 - Reverse and Forward can again differentiate host code that copies arrays to and from
   the GPU, such as `sum(abs2, Array(cu(x)))`. Sharing bookkeeping such as a CUDA stream
   could raise `EnzymeRuntimeActivityError` even when the arrays held separate data.

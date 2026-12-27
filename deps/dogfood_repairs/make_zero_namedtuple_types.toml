@@ -1,0 +1,2 @@
+summary = "make_zero preserves Type{T} fields and the declared type of a named tuple while zeroing its differentiable fields"
+tests = ["test/make_zero.jl"]
