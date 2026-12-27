@@ -222,7 +222,11 @@ end
 # call with the adjoint. This keeps the exception path out of every gradient
 # that cannot resize a shadow.
 function protect_growth_frame!(mod, adjointf, mode, needed, accepts_marker)
-    guarded = needed || haskey(LLVM.flags(mod), "enzyme_growth_frame")
+    # A later caller can reuse a derivative compiled in this module.
+    # Record the requirement even when the storage rule was found before
+    # differentiating, so the caller can establish the same guard.
+    needed && require_growth_frame!(mod)
+    guarded = haskey(LLVM.flags(mod), "enzyme_growth_frame")
     split = mode == API.DEM_ReverseModePrimal || mode == API.DEM_ReverseModeGradient
     # Only the FFIABI thunks in the dynamic call and task rules are entered
     # with pass_growth_frame!(). An inline pmap body has no marker to consume.

@@ -69,6 +69,35 @@ end
     end
 end
 
+# The second caller can import the first caller's derivative of the
+# helper. The imported adjoint still restores the original storage and
+# relies on its caller to extend the gradient buffer at the end.
+@noinline function fill_shared_buffer!(w, x)
+    for xi in x
+        push!(w, xi)
+    end
+    return nothing
+end
+function shared_buffer_loss(w, x)
+    fill_shared_buffer!(w, x)
+    return sum(abs2, w)
+end
+function scaled_shared_buffer_loss(w, x)
+    fill_shared_buffer!(w, x)
+    return 3 * sum(abs2, w)
+end
+
+@testset "Two gradients share a callee that grows the caller's buffer" begin
+    x = collect(1.0:11.0)
+    for (f, scale) in ((shared_buffer_loss, 1), (scaled_shared_buffer_loss, 3))
+        w, dw, dx = Float64[], Float64[], zero(x)
+        autodiff(Reverse, f, Active, Duplicated(w, dw), Duplicated(x, dx))
+        @test w == x
+        @test dw == zero(x)
+        @test dx ≈ 2scale .* x
+    end
+end
+
 # The splatted call reads and grows the same caller-owned vector.
 append_self!(v) = (append!(v, v...); nothing)
 function grow_by_splat!(v)
