@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse again removes a cache of numbers that nothing reads when libEnzyme reserves it from the
+  derivative's tape arena. Since `tape_arena` such a cache stayed, with the stores that fill it, and
+  a long one could take memory with `malloc`. `Enzyme.derivative_report` listed that as a native
+  allocation. Check for `unread_arena_tapes` with `Enzyme.has_dogfood_repair`.
 - Reverse now gives the augmented primal of a custom rule the shadow of an object or array that
   the calling function makes for itself, such as `s = Slot(x)` before `rule!(out, s)` in a function
   that is not inlined. It passed an undefined address, so a rule that kept `s.dval` in its tape and
