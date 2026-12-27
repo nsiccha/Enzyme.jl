@@ -7,12 +7,9 @@ using Enzyme, Test
 # new one, so the reverse of the grow must hand the retained elements' adjoints
 # back to the old storage. Without that, only the pushed values' gradients
 # arrived. The same programs run on every Julia version. On Julia 1.11 and later,
-# where a vector's storage is a `Memory`, some of them are still wrong and are
-# marked broken there: a batched grow that reallocates (Enzyme todo 1t9iw45), a
-# `Duplicated` vector argument grown inside the function or split mode through
-# `sizehint!` (Enzyme todo 04amh9j), and a push! onto a vector read from a union
-# or `Any` slot (Enzyme todo 1amzity).
-const GROWN_MEMORY_BROKEN = VERSION >= v"1.11-"
+# split Reverse through a grown argument or sizehint! still loses adjoints
+# (Enzyme todo 04amh9j).
+const SPLIT_GROW_BROKEN = VERSION >= v"1.11-"
 
 push_static(x) = (v = x[1:3]; push!(v, v[1]); sum(abs2, v))
 push_runtime(x, k) = (v = x[1:k]; push!(v, v[1]); sum(abs2, v))
@@ -64,13 +61,8 @@ const GROW_CASES = (
             dx1 = fill(T(17), length(x))
             dx2 = fill(T(-3), length(x))
             autodiff(mode, f, Active, BatchDuplicated(x, (dx1, dx2)), map(Const, extra)...)
-            if GROWN_MEMORY_BROKEN && f === push_many
-                @test_broken dx1 ≈ T(17) .+ factor .* original
-                @test_broken dx2 ≈ T(-3) .+ factor .* original
-            else
-                @test dx1 ≈ T(17) .+ factor .* original
-                @test dx2 ≈ T(-3) .+ factor .* original
-            end
+            @test dx1 ≈ T(17) .+ factor .* original
+            @test dx2 ≈ T(-3) .+ factor .* original
         end
     end
 end
@@ -112,7 +104,7 @@ end
     storage = pointer(dv)
     autodiff(Reverse, grow_argument!, Active, Duplicated(v, dv))
     @test v == repeat(values, 3)
-    @test dv[1:3] ≈ 17 .+ 6 .* values broken = GROWN_MEMORY_BROKEN
+    @test dv ≈ 17 .+ 6 .* values
     @static if VERSION < v"1.11-"
         @test pointer(dv) == storage
     end
@@ -134,7 +126,7 @@ end
         GC.gc(true)
         garbage = [fill(-1.0, 3) for _ in 1:10_000]
     end
-    @test dv[1:3] ≈ 17 .+ 6 .* values broken = GROWN_MEMORY_BROKEN
+    @test dv[1:3] ≈ 17 .+ 6 .* values broken = SPLIT_GROW_BROKEN
     @static if VERSION < v"1.11-"
         @test pointer(dv) == storage
     end
@@ -172,7 +164,7 @@ roomy_vector(values) = sizehint!(gc_buffer_vector(values), 1000)
         tape, _, _ = forward(Const(f), Duplicated(v, dv))
         GC.gc(true)
         reverse(Const(f), Duplicated(v, dv), 1.0, tape)
-        @test dv ≈ 17 .+ expected broken = GROWN_MEMORY_BROKEN
+        @test dv ≈ 17 .+ expected broken = SPLIT_GROW_BROKEN
     end
 
     x = [0.5, 1.25, 2.0, -1.0]
@@ -199,7 +191,7 @@ end
 
     autodiff(set_runtime_activity(Reverse), grow_either!, Active, Duplicated(x, dx), Const(c), Const(true))
     @test x == [0.5, 1.25, 2.0, 0.5]
-    @test dx[1:3] ≈ [17 + 4 * 0.5, 17 + 2 * 1.25, 17 + 2 * 2.0] broken = GROWN_MEMORY_BROKEN
+    @test dx[1:3] ≈ [17 + 4 * 0.5, 17 + 2 * 1.25, 17 + 2 * 2.0]
 end
 
 # A grow of a vector in a loop compiles to a derivative that neither dispatches nor boxes at
@@ -266,9 +258,8 @@ end
         found = unstable_findings() do
             autodiff(Reverse, push_squares, Active, BatchDuplicated(x, (dx1, dx2)))
         end
-        # A batched grow that reallocates loses adjoints on 1.11+ (see the top of the file).
-        @test dx1 ≈ 2 .* x broken = GROWN_MEMORY_BROKEN
-        @test dx2 ≈ 2 .* x broken = GROWN_MEMORY_BROKEN
+        @test dx1 ≈ 2 .* x
+        @test dx2 ≈ 2 .* x
         @test isempty(found)
     end
 end
@@ -399,11 +390,10 @@ const HVP_CASES = (
     v = [1.0, -0.5, 0.25, 2, 0.75]
     w = [0.3, 0.7, -1.1, 0.4, -2]
     for (f, extra, factor) in HVP_CASES
-        broken = GROWN_MEMORY_BROKEN && f === push_slot
         hv = autodiff(Forward, Const(reverse_gradient), Const(f), Duplicated(copy(x), v), map(Const, extra)...)[1]
-        @test hv ≈ factor .* v broken = broken
+        @test hv ≈ factor .* v
         hvs = autodiff(Forward, Const(reverse_gradient), Const(f), BatchDuplicated(copy(x), (v, w)), map(Const, extra)...)[1]
-        @test hvs[1] ≈ factor .* v broken = broken
-        @test hvs[2] ≈ factor .* w broken = broken
+        @test hvs[1] ≈ factor .* v
+        @test hvs[2] ≈ factor .* w
     end
 end

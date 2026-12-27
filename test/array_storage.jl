@@ -145,12 +145,8 @@ using Enzyme, Test
         return dx1, dx2
     end
 
-    # Two separate defects, present without this rule too: batched Reverse through
-    # pushfirst! or a push! that reallocates loses adjoints (Enzyme todo `1t9iw45`),
-    # and Forward over Reverse through sizehint! then growth past the reserved
-    # storage throws (Enzyme todo `1o8ugkl`). So batch and nest only the shapes that
-    # do neither.
-    reserved_batch_shape(f) = f !== reserved_front && f !== reserved_regrow
+    # Forward over Reverse through sizehint! followed by growth past the
+    # reserved storage is checked separately (Enzyme todo `1o8ugkl`).
     reserved_nested_shape(f) = f !== reserved_regrow
 
     @testset "Growth into storage reserved by sizehint!" begin
@@ -166,7 +162,6 @@ using Enzyme, Test
                     reserved_gradient(Reverse, f, x, hint) ≈ want || (wrong += 1)
                     dirty_freed_storage(lens)
                     reserved_gradient(set_runtime_activity(Reverse), f, x, hint) ≈ want || (wrong += 1)
-                    reserved_batch_shape(f) || continue
                     dirty_freed_storage(lens)
                     dx1, dx2 = reserved_batch_gradient(f, x, hint)
                     dx1 ≈ want && dx2 ≈ want || (wrong += 1)

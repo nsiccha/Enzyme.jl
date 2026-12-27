@@ -1,48 +1,75 @@
 array_storage_shadows(x::Union{Duplicated, DuplicatedNoNeed}) = (x.dval,)
 array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
 
-# From Julia 1.11, shrinking a vector changes its size and sizehint! can replace
-# its MemoryRef. Earlier reverse instructions recompute element addresses through
-# this header, so restore each shadow header before reversing those instructions.
-# Keep the old storage alive too: adjoints can arrive through aliases to it.
+# Earlier reverse instructions can recompute element addresses through the
+# shadow vector's header. Reversing just the copy in _growend! would move
+# the adjoints back and clear their destination, but leave the header pointing
+# at that cleared storage. Restore both the MemoryRef and the length at each
+# growth, deletion or size hint.
 @static if VERSION >= v"1.11-"
-    function restore_array_storage_shadow(tape)
-        old, shadow, after = tape
-        if old.ref.mem !== after.mem
-            # sizehint! copied the retained primal elements to new storage. Move
-            # their adjoints back additively, preserving contributions through
-            # aliases to the old Memory, then consume the new storage's adjoints.
-            # Read them where the call put them: later growth may have moved the
-            # shadow's own header since (pushfirst! into storage reserved at the
-            # front, or a reallocation that moved its adjoints back here).
-            retained = Base.wrap(Array, after, size(old))
-            for i in eachindex(old)
-                @inbounds old[i] += retained[i]
-                @inbounds retained[i] = zero(eltype(retained))
+    const ArrayStorageChange = Union{typeof(Base._growend!), typeof(Base._growbeg!), typeof(Base._growat!), typeof(Base._deleteend!), typeof(sizehint!)}
+
+    # Insertion keeps a prefix in place in the logical array and shifts the
+    # suffix by the width of the gap. Either part may move in physical memory.
+    storage_gap(::typeof(Base._growbeg!), args) = (0, Int(args[1]))
+    storage_gap(::typeof(Base._growat!), args) = (Int(args[1]) - 1, Int(args[2]))
+    storage_gap(f, args) = nothing
+    storage_index(arg) = arg.val
+
+    function restore_storage_range!(before, after, offset, shift, count)
+        count == 0 && return nothing
+        dst = Base.memoryrefoffset(before) + offset
+        src = Base.memoryrefoffset(after) + offset + shift
+        if before.mem === after.mem
+            # Base moved the seeds along with the elements. Move them back
+            # with their new adjoints, allowing the two ranges to overlap.
+            dst == src || Base.unsafe_copyto!(before.mem, dst, after.mem, src, count)
+        else
+            # The old Memory still holds its seeds and any contributions from
+            # aliases. Add the new adjoints to them and consume the new ones.
+            for j in 0:(count - 1)
+                @inbounds before.mem[dst + j] += after.mem[src + j]
+                @inbounds after.mem[src + j] = zero(eltype(after.mem))
             end
+        end
+        return nothing
+    end
+
+    function restore_array_storage_shadow(tape)
+        before, dims, shadow, after, gap, inactive = tape
+        inactive === true && return nothing
+        if gap !== nothing
+            prefix, width = gap
+            restore_storage_range!(before, after, 0, 0, prefix)
+            restore_storage_range!(before, after, prefix, width, dims[1] - prefix)
+        elseif before !== after
+            restore_storage_range!(before, after, 0, 0, dims[1])
         end
         # Deletion of isbits elements only changes the logical length. Its old
         # storage may already contain adjoints from other aliases; keep them.
-        setfield!(shadow, :ref, old.ref)
-        setfield!(shadow, :size, size(old))
+        setfield!(shadow, :ref, before)
+        setfield!(shadow, :size, dims)
         return nothing
     end
-    restore_array_storage_shadow(::Nothing) = nothing
 
     struct ArrayStorageShadow{F, P, N, K, A}
         func::F
         primal::P
-        n::N
+        args::N
         kwargs::K
-        runtime_activity::Bool
     end
 
     function (r::ArrayStorageShadow{F, P, N, K, A})(shadow) where {F, P, N, K, A}
-        r.runtime_activity && shadow === r.primal && return nothing
-        old = A ? shadow_at_call(shadow) : nothing
-        r.func(shadow, r.n; r.kwargs...)
+        # A constant vector is its own shadow under runtime activity. Give
+        # active and inactive lanes the same tape type, even in a mixed batch.
+        inactive = r.primal === nothing ? nothing : shadow === r.primal
+        # Save the fields directly. A push that fits in the existing capacity
+        # needs no temporary array.
+        before, dims = shadow.ref, size(shadow)
+        inactive === true || r.func(shadow, r.args...; r.kwargs...)
         if A
-            if old.ref.mem !== shadow.ref.mem
+            gap = storage_gap(r.func, r.args)
+            if before.mem !== shadow.ref.mem
                 # The shadow's copied values belong to the old storage. Keep
                 # them there and collect only new contributions in this storage.
                 # Zero all of the new Memory, not only the shadow's length: it
@@ -50,14 +77,23 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
                 # capacity (push!, append!, resize!) makes those slots elements
                 # whose adjoints the reverse pass accumulates into.
                 fill!(shadow.ref.mem, zero(eltype(shadow)))
+            elseif inactive !== true && (gap !== nothing || r.func === Base._growend!)
+                # In-place copies can leave a second copy of a seed in the
+                # gap. Only the newly added slots start with zero adjoints.
+                prefix, width = gap === nothing ? (dims[1], Int(r.args[1])) : gap
+                for j in 1:width
+                    @inbounds shadow[prefix + j] = zero(eltype(shadow))
+                end
             end
-            return (old, shadow, shadow.ref)
+            return (before, dims, shadow, shadow.ref, gap, inactive)
         end
         return nothing
     end
 
-    function array_storage_lane(f, x, n, kwargs, rta, ::Val{A}) where {A}
-        return ArrayStorageShadow{typeof(f), typeof(x), typeof(n), typeof(kwargs), A}(f, x, n, kwargs, rta)
+    function array_storage_lane(f, x, args, kwargs, rta, ::Val{A}) where {A}
+        # Without runtime activity the tape needs no flag.
+        primal = rta ? x : nothing
+        return ArrayStorageShadow{typeof(f), typeof(primal), typeof(args), typeof(kwargs), A}(f, primal, args, kwargs)
     end
 
     function EnzymeRules.augmented_primal(
@@ -65,14 +101,17 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             func::Const{F},
             ::Type{RT},
             x::Union{Duplicated{Vector{T}}, BatchDuplicated{Vector{T}}},
-            n::Annotation{<:Integer}; kwargs...,
-        ) where {F <: Union{typeof(Base._deleteend!), typeof(sizehint!)}, T <: Base.IEEEFloat, RT}
-        value = func.val(x.val, n.val; kwargs...)
-        lane = array_storage_lane(func.val, x.val, n.val, values(kwargs), EnzymeRules.runtime_activity(config), Val(true))
+            indices::Vararg{Annotation{<:Integer}, N}; kwargs...,
+        ) where {N, F <: ArrayStorageChange, T <: Base.IEEEFloat, RT}
+        args = map(storage_index, indices)
+        value = func.val(x.val, args...; kwargs...)
+        lane = array_storage_lane(func.val, x.val, args, values(kwargs), EnzymeRules.runtime_activity(config), Val(true))
         tape = map(lane, array_storage_shadows(x))
         primal = EnzymeRules.needs_primal(config) ? value : nothing
         shadow = EnzymeRules.needs_shadow(config) ? x.dval : nothing
-        return EnzymeRules.AugmentedReturn(primal, shadow, tape)
+        # _growat! can return either nothing or the new size tuple. The
+        # rule's primal type must cover both branches even when one runs.
+        return EnzymeRules.augmented_rule_return_type(config, RT, tape)(primal, shadow, tape)
     end
 
     function EnzymeRules.reverse(
@@ -81,10 +120,10 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             dret,
             tape,
             x::Union{Duplicated{Vector{T}}, BatchDuplicated{Vector{T}}},
-            n::Annotation{<:Integer}; kwargs...,
-        ) where {F <: Union{typeof(Base._deleteend!), typeof(sizehint!)}, T <: Base.IEEEFloat}
+            indices::Vararg{Annotation{<:Integer}, N}; kwargs...,
+        ) where {N, F <: ArrayStorageChange, T <: Base.IEEEFloat}
         foreach(restore_array_storage_shadow, tape)
-        return (nothing, nothing)
+        return ntuple(Returns(nothing), Val(N + 1))
     end
 
     function EnzymeRules.forward(
@@ -92,10 +131,11 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             func::Const{F},
             ::Type{RT},
             x::Union{Duplicated{Vector{T}}, BatchDuplicated{Vector{T}}},
-            n::Annotation{<:Integer}; kwargs...,
-        ) where {F <: Union{typeof(Base._deleteend!), typeof(sizehint!)}, T <: Base.IEEEFloat, RT}
-        value = func.val(x.val, n.val; kwargs...)
-        lane = array_storage_lane(func.val, x.val, n.val, values(kwargs), EnzymeRules.runtime_activity(config), Val(false))
+            indices::Vararg{Annotation{<:Integer}, N}; kwargs...,
+        ) where {N, F <: ArrayStorageChange, T <: Base.IEEEFloat, RT}
+        args = map(storage_index, indices)
+        value = func.val(x.val, args...; kwargs...)
+        lane = array_storage_lane(func.val, x.val, args, values(kwargs), EnzymeRules.runtime_activity(config), Val(false))
         foreach(lane, array_storage_shadows(x))
         if EnzymeRules.needs_shadow(config)
             return EnzymeRules.needs_primal(config) ? EnzymeRules.forward_rule_return_type(config, RT)(value, x.dval) : x.dval

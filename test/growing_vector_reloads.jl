@@ -30,3 +30,24 @@ derivative(k, n) = autodiff(Reverse, used_once, Active, Active(k), Const(n))[1][
         @test derivative(k, 50) ≈ 2k * sum(abs2, 1:50)
     end
 end
+
+@noinline function append_pairs!(v, k, n)
+    for i in 1:n
+        append!(v, (k * i, k * (i + 1)))
+    end
+    s = zero(k)
+    for x in v
+        s += x * x
+    end
+    return s
+end
+
+pairs_from_literal(k, n) = append_pairs!([one(k), zero(k), zero(k)], k, n)
+
+@testset "Reverse keeps contributions from before the last append!" begin
+    k = 0.7
+    for n in (15, 16, 20)
+        g = autodiff(Reverse, pairs_from_literal, Active, Active(k), Const(n))[1][1]
+        @test g ≈ 2k * (sum(abs2, 1:n) + sum(abs2, 2:(n + 1)))
+    end
+end

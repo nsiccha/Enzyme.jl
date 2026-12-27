@@ -423,6 +423,10 @@ function addOptimizationPasses!(mpm::LLVM.PassManager, machine::Bool)
     # whose reads have all been optimized away.
     add!(mpm, InferFunctionAttrsPass())
     add!(mpm, FunctionPassManager()) do fpm
+        # The reverse loop can restore a different vector header each iteration.
+        # LICM runs before the first GVN and can hoist a tagged shadow field
+        # load past those restores.
+        add!(fpm, StripUnsafeLoadInvariantGroups())
         add!(fpm, ReinsertGCMarkerPass())
     end
 
