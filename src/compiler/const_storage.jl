@@ -3756,6 +3756,23 @@ function copied_block(copy::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), dead:
     return copies_integers(copy, dead, Set{LLVM.Value}()) ? 0 : size
 end
 
+# Whether the Julia layout of what `copy` moves (`memtransfer_truetype`) says that the word at byte `at` is no pointer,
+# such as the size of an array.
+function moves_no_pointer(copy::LLVM.CallInst, at::Int)::Bool
+    haskey(copy.metadata, "enzyme_truetype") || return false
+    types = copy.metadata["enzyme_truetype"]
+    isa(types, LLVM.MDNode) || return false
+    entries = types.operands
+    for i in 1:2:(length(entries) - 1)
+        kind, offset = entries[i], entries[i + 1]
+        (isa(kind, LLVM.MDString) && isa(offset, LLVM.ConstantAsMetadata)) || return false
+        convert(Int, LLVM.Value(offset)::LLVM.ConstantInt) == at || continue
+        name = convert(String, kind)
+        return name == "Integer" || startswith(name, "Float@")
+    end
+    return false
+end
+
 # Record in `slots` that the memory that `copy` fills holds what the object has in the `size` bytes at `path`. A helper
 # gets a tuple by its address, and copies it at once into an object that it makes. What of it is no pointer is not
 # followed from there.
@@ -3768,8 +3785,11 @@ function hold_block!(
     (is_fresh_object(base) || is_stack_slot(base)) && !haskey(paths, base) && at != ANY_OFFSET || return nothing
     follows = follows_holder(base, paths, gutils, summaries, summary)
     follows || has_shadow_beside(gutils, summaries) || return nothing
-    haskey(slots, base) || push!(block_slots, base)
+    only_blocks = !haskey(slots, base)
     for word in 0:sizeof(Int):(size - sizeof(Int))
+        # A size read from the copy is no read of the elements.
+        moves_no_pointer(copy, word) && continue
+        only_blocks && push!(block_slots, base)
         field = StoragePath(path, add_field(path.fields, path.offset + word), 0, false)
         hold!(slots, base, at + word, follows ? field : beside_active(summaries, copy, field))
     end
