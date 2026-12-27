@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse now raises `EnzymeRuntimeActivityError` when a function copies a single number that
+  depends on a differentiated argument into a `Const` array and reads it there, for example
+  with `copyto!(a, 2, x, 1, 1)`. It returned zeros without an error. Copies of two or more
+  numbers already raised. Pass the array as `Duplicated`. Check with
+  `Enzyme.has_dogfood_repair(:const_copied_elements)`.
 - Reverse now gives the right gradient in three more cases where a function reads a `Const` array
   and later overwrites it with numbers that depend on the active input: through an array returned
   by a function that is only known when the program runs (such as `h.f(a)` with `f::Any`), through

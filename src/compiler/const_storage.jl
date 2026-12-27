@@ -1533,7 +1533,7 @@ function storage_use(
                         end
                         # Decided once every pointer is known (`stored_back`).
                         push!(stored_pointers, (path, user))
-                    elseif (holds_float(stored.value_type) || holds_float_bits(stored)) &&
+                    elseif (holds_float(stored.value_type) || holds_float_bits(stored) || moves_number(user)) &&
                             may_be_active(gutils, stored, summaries)
                         record_access!(use.stores, path, user)
                     elseif summaries.headers && holds_pointer(stored.value_type) && !isa(stored, LLVM.Constant) &&
@@ -1920,8 +1920,10 @@ function add_put_values!(todo::Vector{LLVM.Value}, made::LLVM.Instruction)::Noth
             if isa(user, LLVM.StoreInst)
                 stored = user.operands[1]
                 if user.operands[2] == ptr
-                    (holds_pointer(stored.value_type) || holds_float(stored.value_type) || holds_float_bits(stored)) &&
-                        push!(todo, stored)
+                    (
+                        holds_pointer(stored.value_type) || holds_float(stored.value_type) || holds_float_bits(stored) ||
+                            moves_number(user)
+                    ) && push!(todo, stored)
                 elseif in_made_memory(user.operands[2])
                     # What is reached through that memory, such as a view, is reached through `made`.
                     push!(reached, constant_field_pointer(user.operands[2])[1])
@@ -2193,9 +2195,22 @@ function flips_sign(step::LLVM.Instruction)::Bool
     return false
 end
 
+# Whether `inst`, a load or store of an integer, moves a number: LLVM copies a single element of an
+# array this way. The Julia layout of the memory gives the type (`loadstore_entries`).
+function moves_number(@nospecialize(inst::LLVM.Value))::Bool
+    (isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)) || return false
+    haskey(inst.metadata, "enzyme_truetype") || return false
+    types = inst.metadata["enzyme_truetype"]
+    isa(types, LLVM.MDNode) || return false
+    for entry in types.operands
+        isa(entry, LLVM.MDString) && startswith(convert(String, entry), "Float@") && return true
+    end
+    return false
+end
+
 # Whether the integer `val` has the bits of a number: LLVM loads and stores a number as an integer
-# where only its bits are changed. What is left of one number after a shift, such as its sign, is
-# none, but one of several numbers is.
+# where its bits are only copied or changed. What is left of one number after a shift, such as its
+# sign, is none, but one of several numbers is.
 function holds_float_bits(@nospecialize(val::LLVM.Value))::Bool
     (isa(val.value_type, LLVM.IntegerType) && LLVM.width(val.value_type) in (16, 32, 64, 128)) || return false
     seen = Set{Tuple{LLVM.Value, Bool}}()
@@ -2208,6 +2223,7 @@ function holds_float_bits(@nospecialize(val::LLVM.Value))::Bool
             from = cur.operands[1].value_type
             is_float_data(from) && !(shifted && isa(from, LLVM.FloatingPointType)) && return true
         end
+        !shifted && isa(cur, LLVM.LoadInst) && moves_number(cur) && return true
         isa(cur, BitStep) || continue
         flips_sign(cur) && !shifted && return true
         shifted |= isa(cur, LLVM.LShrInst) || isa(cur, LLVM.TruncInst)
@@ -2229,6 +2245,7 @@ function taken_as_float(@nospecialize(val::LLVM.Value))::Bool
         for u in cur.uses
             user = u.user
             isa(user, LLVM.BitCastInst) && is_float_data(user.value_type) && return true
+            isa(user, LLVM.StoreInst) && (moves_number(user) || moves_number(val)) && return true
             isa(user, BitStep) || continue
             flips_sign(user) && return true
             push!(todo, user)
