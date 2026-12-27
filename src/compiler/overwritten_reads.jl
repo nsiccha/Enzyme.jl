@@ -1801,7 +1801,8 @@ function lookup_accesses(
         return in_first || in_others ? DURING_CALL : NOT_ACCESSED
     end
     hidden && return nothing
-    stores = isa(f, Function) && endswith(String(nameof(f)), '!')
+    # A package may name its callable types itself, and loading it would discard this function's native code. Ask Base.
+    stores = isa(f, Function) && endswith(String(invoke(nameof, Tuple{Function}, f)), '!')
     return stores && (in_first || in_others) ? DURING_CALL : NOT_ACCESSED
 end
 

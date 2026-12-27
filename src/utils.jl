@@ -51,7 +51,7 @@ arguments stays statically dispatched and allocation-free.
 @inline function splatcall(f::F, ts::Vararg{Tuple, N}) where {F, N}
     if @generated
         args = Expr[]
-        for (k, T) in enumerate(ts)
+        for (k, T) in enumerate(ts::Tuple)
             for i in 1:fieldcount(T)
                 push!(args, :(getfield(getfield(ts, $k), $i)))
             end
