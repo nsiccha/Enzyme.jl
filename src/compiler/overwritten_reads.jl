@@ -1822,7 +1822,10 @@ const MOVES_CONTENTS = (
 # Whether `call` only moves what an object of Base holds within that object.
 function only_moves(call::LLVM.CallInst)::Bool
     fn = call.called_operand
-    isa(fn, LLVM.Function) || return false
+    return isa(fn, LLVM.Function) && only_moves(fn)
+end
+
+function only_moves(fn::LLVM.Function)::Bool
     public_runtime_name(fn.name) == "jl_idtable_rehash" && return true
     mi, _ = enzyme_custom_extract_mi(fn, false)
     (isa(mi, Core.MethodInstance) && isa(mi.def, Method) && parentmodule(mi.def) === Base) || return false

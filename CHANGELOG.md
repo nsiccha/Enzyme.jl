@@ -223,6 +223,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   now detects the lost derivative even when the list started empty
   (`global_vector_push`).
 
+- On Julia 1.12, Enzyme could refuse a correct gradient when a function
+  appended the same vector to two global lists, as soon as both lists held it.
+  The check followed the elements into the function with which Julia makes room
+  in a list, and then took every vector in both lists as read and written. It now
+  knows that this function only moves them (`global_vector_shared`).
+
 - On Julia versions before 1.13, compiling a Reverse gradient with atomic accumulation
   could crash when a custom rule returned a shadow whose only use was an atomic addition.
   The compiler now keeps storage for the field being updated (`atomic_shadow_fields`).

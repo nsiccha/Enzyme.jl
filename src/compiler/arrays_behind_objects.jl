@@ -132,8 +132,12 @@ end
 # The same for what one can reach from an object that the functions have from a global.
 function object_plan(array::GlobalArray, planner::ReadPlanner)::BuildReadNode
     behind = BuildReadNode()
-    for objects in values(array.objects), object in objects
-        read_plan_follow!(planner, object, behind, 0, 0)
+    for (fn, objects) in array.objects
+        # What such a function moves counts where another one stores or reads it.
+        only_moves(fn) && continue
+        for object in objects
+            read_plan_follow!(planner, object, behind, 0, 0)
+        end
     end
     # Nothing tells from where these are.
     isempty(array.behind) || read_plan_give_up!(behind)
