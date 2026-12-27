@@ -101,6 +101,8 @@ elements is of type `T_elements`.
 - `:give`: `f(copy, original, n)` adds the numbers of the elements `copy` to those of
   `original` and clears them in `copy`. If `original` is null, it only clears them.
 
+- `:give_apart`: the same for elements that do not overlap.
+
 `:give` is the adjoint of a copy like that of `memmove`: `copy` and `original` may overlap. The
 elements then go in the opposite order of one in which a loop could copy them.
 """
@@ -109,7 +111,8 @@ function stored_numbers_function!(
     )::LLVM.Function
     T_int8 = LLVM.Int8Type()
     T_size = LLVM.IntType(8 * sizeof(Int))
-    T_other = kind === :give ? T_elements : LLVM.PointerType(T_int8)
+    gives = kind === :give || kind === :give_apart
+    T_other = gives ? T_elements : LLVM.PointerType(T_int8)
     FT = LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[T_elements, T_other, T_size])
     name = string("enzymejl_", kind, "_numbers.", T_elements.addrspace, ".", numbers.stride)
     for (offset, T) in numbers.numbers
@@ -126,14 +129,16 @@ function stored_numbers_function!(
     push!(f.function_attributes, EnumAttribute(:nofree))
     # GC lowering takes a call that only accesses its arguments for no safepoint, which is right.
     f.memory_effects = LLVM.MemoryEffects(argmem = :readwrite)
-    push!(f.parameter_attributes[1], nocapture_attr())
-    push!(f.parameter_attributes[2], nocapture_attr())
+    for i in 1:2
+        push!(f.parameter_attributes[i], nocapture_attr())
+        kind === :give || push!(f.parameter_attributes[i], EnumAttribute(:noalias))
+    end
 
     @dispose builder = IRBuilder() begin
         entry = BasicBlock(f, "entry")
         start = BasicBlock(f, "start")
         loop = BasicBlock(f, "loop")
-        clear = kind === :give ? BasicBlock(f, "clear") : nothing
+        clear = gives ? BasicBlock(f, "clear") : nothing
         exit = BasicBlock(f, "exit")
         elements, other, n = collect(f.parameters)
         zero_size, one_size = LLVM.ConstantInt(T_size, 0), LLVM.ConstantInt(T_size, 1)
@@ -159,7 +164,7 @@ function stored_numbers_function!(
                 T = convert(LLVMType, F)
                 alignment = min(sizeof(F), sizeof(Int))
                 element = stored_number_address!(builder, elements, index, numbers.stride, offset, T)
-                if kind === :give
+                if gives
                     value = load_stored_number!(builder, T, element, alignment)
                     store_stored_number!(builder, LLVM.null(T), element, alignment)
                     block === loop || continue
@@ -320,7 +325,8 @@ function give_stored_numbers!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LL
 end
 
 # A copy that the runtime makes in new storage: `jl_array_copy` (`copy` before Julia 1.11) and
-# `jl_genericmemory_copy_slice` (1.11).
+# `jl_genericmemory_copy_slice` (1.11). The rules make the shadow of such a copy even where the
+# original is its own shadow, so the two never share storage.
 
 """
     numbers_in_new_copy(orig)::Union{Nothing, StoredNumbers}
@@ -342,6 +348,21 @@ function copies_unknown_numbers(orig::LLVM.CallInst)::Bool
     return stored_numbers(arty, enzyme_world()) === nothing
 end
 
+"""
+    numbers_of_one_type(orig)::Union{Nothing, StoredNumbers}
+
+The numbers that `orig`, a `jl_array_copy`, copies, if type analysis finds that the array holds
+nothing but numbers of one type. They count as elements of their own here.
+"""
+function numbers_of_one_type(gutils::GradientUtils, orig::LLVM.CallInst)::Union{Nothing, StoredNumbers}
+    tt = TypeTree(API.EnzymeGradientUtilsAllocAndGetTypeTree(gutils, orig))
+    API.EnzymeTypeTreeLookupEq(tt, sizeof(Int), string(orig.parent.parent.parent.datalayout))
+    data0!(tt)
+    ct = API.EnzymeTypeTreeInner0(tt)
+    T = ct == API.DT_Double ? Float64 : ct == API.DT_Float ? Float32 : ct == API.DT_Half ? Float16 : nothing
+    return T === nothing ? nothing : StoredNumbers(sizeof(T), [(0, T)], false)
+end
+
 # The pointer to the first element of an array or memory.
 function first_element(B::LLVM.IRBuilder, @nospecialize(storage::LLVM.Value), memory::Bool)
     data = memory ? get_memory_data(B, storage) : get_array_data(B, storage)
@@ -355,27 +376,30 @@ function clear_stored_numbers!(
         numbers::StoredNumbers, memory::Bool,
     )
     width = Int(get_width(gutils))
-    primal = get_runtime_activity(gutils) ? new_from_original(gutils, orig) : nothing
-    T_size = LLVM.IntType(8 * sizeof(Int))
     for idx in 1:width
         copy = lane_value(B, copies, width, idx)
         elements = first_element(B, copy, memory)
         n = memory ? new_from_original(gutils, orig.operands[3]) : get_array_len(B, copy)
-        count = unless_own_shadow(B, primal, copy, n, LLVM.ConstantInt(T_size, 0))
-        call_stored_numbers_function!(B, :give, numbers, elements, LLVM.null(elements.value_type), count, LLVM.Value[copy])
+        call_stored_numbers_function!(B, :give_apart, numbers, elements, LLVM.null(elements.value_type), n, LLVM.Value[copy])
     end
     return nothing
 end
 
+# Whether the derivative has a shadow of what `orig` returns.
+function needs_shadow(gutils::GradientUtils, orig::LLVM.CallInst)::Bool
+    primal, shadow = Ref{UInt8}(0), Ref{UInt8}(0)
+    API.EnzymeGradientUtilsGetReturnDiffeType(gutils, orig, primal, shadow, API.DEM_ReverseModePrimal)
+    return shadow[] != 0
+end
+
 # The reverse pass of such a copy.
 function give_new_copy!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, numbers::StoredNumbers, memory::Bool)
+    needs_shadow(gutils, orig) || return nothing
     width = Int(get_width(gutils))
-    runtime_activity = get_runtime_activity(gutils)
     T_size = LLVM.IntType(8 * sizeof(Int))
     copies = lookup_value(gutils, invert_pointer(gutils, orig, B), B)
     originals = lookup_value(gutils, invert_pointer(gutils, orig.operands[1], B), B)
-    primal = runtime_activity ? lookup_value(gutils, new_from_original(gutils, orig), B) : nothing
-    source = runtime_activity ? lookup_value(gutils, new_from_original(gutils, orig.operands[1]), B) : nothing
+    source = get_runtime_activity(gutils) ? lookup_value(gutils, new_from_original(gutils, orig.operands[1]), B) : nothing
     if memory
         positions = shadow_positions(B, gutils, orig.operands[2], numbers, true)
         len = lookup_value(gutils, new_from_original(gutils, orig.operands[3]), B)
@@ -387,12 +411,13 @@ function give_new_copy!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.Cal
         original_elements, n = if memory
             runtime_elements(B, original, lane_position(B, positions, width, idx, numbers), numbers), len
         else
-            # The reverse of whatever changed the copy's length has restored it.
-            first_element(B, original, false), get_array_len(B, copy)
+            # The reverse of whatever changed the copy's length has restored it. The original's
+            # may have been another one than it is now, or was where that array was made.
+            size = mul!(B, get_array_len(B, copy), zext!(B, get_array_elsz(B, copy), T_size))
+            first_element(B, original, false), udiv!(B, size, LLVM.ConstantInt(T_size, numbers.stride))
         end
         original_elements = unless_own_shadow(B, source, original, original_elements, LLVM.null(elements.value_type))
-        count = unless_own_shadow(B, primal, copy, n, LLVM.ConstantInt(T_size, 0))
-        call_stored_numbers_function!(B, :give, numbers, elements, original_elements, count, LLVM.Value[copy, original])
+        call_stored_numbers_function!(B, :give_apart, numbers, elements, original_elements, n, LLVM.Value[copy, original])
     end
     return nothing
 end

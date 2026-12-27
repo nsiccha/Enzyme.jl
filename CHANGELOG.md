@@ -35,6 +35,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   reference in the copy if a number comes first. If a union of several types with data, such as
   `Union{Int, Float64}`, hides where the numbers are, Reverse now raises an error. Check for
   `copied_struct_numbers` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse no longer loses derivatives when an array is copied after it grew. For
+  `b = Float64[]; push!(b, x[1]); sum(copy(b))` the gradient was zero, without an error. The same
+  happened after `append!` and `resize!`. Check for `grown_array_copies` with
+  `Enzyme.has_dogfood_repair`.
 - Static Reverse can again read a field of a `Const` object by name through a
   helper that Julia does not inline. If the same helper reads a `Duplicated`
   object, Reverse still adds to that object's derivative. Check for

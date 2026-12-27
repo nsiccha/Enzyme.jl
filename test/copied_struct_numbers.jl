@@ -293,3 +293,53 @@ end
         @test dx ≈ [2 + 5 * 1.5, 5 * 0.5]
     end
 end
+
+# Plain numbers. On Julia 1.10 the reverse pass read the length of the original where that array
+# was made, not where it was copied, so what `push!` had added kept its derivative.
+cgn_push(x) = (b = Float64[]; push!(b, x[1]); sum(copy(b)) * x[2])
+cgn_push_many(x) = (
+    b = Float64[]; for k in 1:9
+        push!(b, k * x[1])
+    end; sum(abs2, copy(b)) * x[2]
+)
+cgn_started(x) = (b = [x[1], 2 * x[1]]; push!(b, 3 * x[1]); sum(copy(b)) * x[2])
+cgn_append(x) = (b = [x[1]]; append!(b, x); sum(copy(b)) * x[2])
+cgn_resize(x) = (b = [x[1]]; resize!(b, 3); b[2] = b[3] = x[1]; sum(copy(b)) * x[2])
+cgn_pop(x) = (b = [x[1], 2 * x[1], 3 * x[1]]; pop!(b); sum(copy(b)) * x[2])
+cgn_single(x) = (b = Float32[]; push!(b, x[1]); push!(b, x[2]); sum(abs2, copy(b)))
+cgn_complex(x) = (b = ComplexF64[]; push!(b, complex(x[1], x[2])); sum(abs2, copy(b)))
+# One of the two arrays changes its length after the copy.
+cgn_original_later(x) = (b = [x[1]]; c = copy(b); push!(b, x[2]); push!(b, x[1]); sum(abs2, c) * sum(b))
+cgn_copy_later(x) = (b = [x[1]]; c = copy(b); push!(c, x[2]); sum(abs2, c) * sum(b))
+cgn_copy_shorter(x) = (b = [x[1], x[2]]; c = copy(b); y = pop!(c); sum(abs2, c) * y)
+@noinline cgn_inner(x, k) = (b = Float64[]; push!(b, k * x[1]); c = copy(b); push!(b, x[2]); sum(abs2, c) * sum(b))
+cgn_called(x) = cgn_inner(x, 1) * cgn_inner(x, 2)
+cgn_loop(x) = (
+    b = Float64[]; s = 0.0; for k in 1:4
+        push!(b, k * x[1]); s += sum(abs2, copy(b)) * x[2]
+    end; s
+)
+cgn_dynamic(x) = Base.inferencebarrier(cgn_inner)(x, 3)::Float64
+cgn_two!(y, f, x) = (y[1] = f(x); y[2] = 3 * y[1]; nothing)
+@testset "Copies of a grown array: $f" for f in (
+        cgn_push, cgn_push_many, cgn_started, cgn_append, cgn_resize, cgn_pop, cgn_single, cgn_complex, cgn_original_later,
+        cgn_copy_later, cgn_copy_shorter, cgn_called, cgn_loop, cgn_dynamic,
+    )
+    x = [0.6, 1.3]
+    want = map(1:2) do i
+        h = 1.0e-3
+        up, down = copy(x), copy(x)
+        up[i] += h
+        down[i] -= h
+        (f(up) - f(down)) / (2 * h)
+    end
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        dx = zero(x)
+        autodiff(mode, Const(f), Active, Duplicated(copy(x), dx))
+        @test dx ≈ want rtol = 1.0e-3
+    end
+    dx = (zero(x), zero(x))
+    autodiff(Reverse, cgn_two!, Const, BatchDuplicated(zeros(2), ([1.0, 0.0], [0.0, 1.0])), Const(f), BatchDuplicated(copy(x), dx))
+    @test dx[1] ≈ want rtol = 1.0e-3
+    @test dx[2] ≈ 3 .* want rtol = 1.0e-3
+end

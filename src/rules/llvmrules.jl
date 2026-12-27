@@ -1011,6 +1011,7 @@ end
     origops = orig.operands
     if !is_constant_value(gutils, origops[1]) && !is_constant_value(gutils, orig)
         numbers = numbers_in_new_copy(orig)
+        numbers === nothing && (numbers = numbers_of_one_type(gutils, orig))
         if numbers === nothing
             arraycopy_common(false, B, orig, origops[1], gutils, nothing, enzyme_ctx)
         else
