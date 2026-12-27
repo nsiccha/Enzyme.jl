@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through a triangular solve with a real matrix (`ldiv!`, `\` or `LAPACK.trtrs!`) no
+  longer makes an n×n matrix on every call when the triangular matrix has a shadow. For a
+  vector on the right-hand side the rule now allocates nothing: with 300 rows, a gradient of an
+  in-place solve allocated 720 kB and took 63 µs, and now takes 21 µs (Julia 1.10, one BLAS
+  thread). For a matrix of right-hand sides it allocates one buffer of at most 16×16 elements.
+  Gradients are the same up to rounding. Check for `trtrs_adjoint_storage` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse now gives the augmented primal of a custom rule the shadow of an object or array that
   the calling function makes for itself, such as `s = Slot(x)` before `rule!(out, s)` in a function
   that is not inlined. It passed an undefined address, so a rule that kept `s.dval` in its tape and
