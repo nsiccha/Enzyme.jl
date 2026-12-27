@@ -1,0 +1,2 @@
+summary = "Reverse and Forward through host copies to and from CUDA arrays no longer mistake shared bookkeeping for a shared array of numbers"
+tests = ["test/shared_array_metadata.jl", "test/cuda.jl"]

@@ -8,6 +8,38 @@ using Test
 # computes for strided BLAS matrices.
 
 trtrs_out(uplo, trans, diag, A, B) = LAPACK.trtrs!(uplo, trans, diag, A, copy(B))
+ldiv_out(F, B) = ldiv!(F, copy(B))
+
+# test_forward requests the primal. When only the tangent escapes, the solver's
+# return activity can instead be DuplicatedNoNeed or BatchDuplicatedNoNeed.
+@testset "Forward solve without the primal result" begin
+    A = [4.0 0 0; 1 5 0; 2 1 6]
+    L = LowerTriangular(A)
+    b, db, eb = [1.0, 2, 3], [0.5, -1, 2], [-2.0, 0, 1]
+    args = (Const('L'), Const('N'), Const('N'), Const(A))
+    # Omit the return activity to request just the shadow even on Julia versions
+    # that retain the primal of a call inside a wrapper.
+    dx, ex = copy(db), copy(eb)
+    @test autodiff(Forward, LAPACK.trtrs!, args..., Duplicated(copy(b), dx))[1] === dx
+    @test dx ≈ L \ db
+    dx = copy(db)
+    batch = autodiff(Forward, LAPACK.trtrs!, args..., BatchDuplicated(copy(b), (dx, ex)))[1]
+    @test Tuple(batch) === (dx, ex)
+    @test dx ≈ L \ db
+    @test ex ≈ L \ eb
+
+    C = A * A'
+    for (f, inputs, M) in (
+            (trtrs_out, args, L),
+            (ldiv_out, (Const(L),), L),
+            (ldiv_out, (Const(cholesky(C)),), C),
+        )
+        @test autodiff(Forward, f, Duplicated, inputs..., Duplicated(b, db))[1] ≈ M \ db
+        dx, ex = autodiff(Forward, f, BatchDuplicated, inputs..., BatchDuplicated(b, (db, eb)))[1]
+        @test dx ≈ M \ db
+        @test ex ≈ M \ eb
+    end
+end
 
 function trtrs_matrix(T, n)
     A = rand(T, n, n)

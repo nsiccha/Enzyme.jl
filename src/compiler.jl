@@ -309,11 +309,21 @@ end
         GPUCompiler.invoke_compiler(f, job, args...)
     @inline invoke_frozen_world(f, args...) =
         GPUCompiler.invoke_frozen(f, initialization_world, args...)
+
+    # The world a generator runs the compiler in, for a caller in `world`: that of every other
+    # compile, or the caller's where the compiler is not frozen.
+    function generator_compiler_world(world::UInt)
+        frozen = @atomic :acquire initialization_world.world
+        return frozen == 0 || !GPUCompiler.compiler_frozen[] ? world : frozen
+    end
 else
     freeze_compiler!() = nothing
+    generator_compiler_world(world::UInt) = world
     @inline invoke_compiler_world(f, @nospecialize(job::CompilerJob), args...) = f(job, args...)
     @inline invoke_frozen_world(f, args...) = f(args...)
 end
+
+include("compiler/image_worlds.jl")
 
 # TODO: We shouldn't blanket opt-out
 GPUCompiler.check_invocation(job::CompilerJob{EnzymeTarget}, entry::LLVM.Function) = nothing
@@ -2658,6 +2668,8 @@ function nested_codegen!(
     make_slots_symbolic!(otherMod, enzyme_ctx)
 
     interp = GPUCompiler.get_interpreter(job)
+    # A GPU module, which has no Julia runtime, takes this code too.
+    is_device_triple(mod.triple) || invoke_error_only_callees!(otherMod, job, meta, interp, enzyme_ctx)
     prepare_llvm(interp, otherMod, job, meta, enzyme_ctx)
 
     entry = (meta.entry::LLVM.Function).name::String
@@ -4069,6 +4081,7 @@ include("compiler/bitcode_wrappers.jl")
 include("compiler/property_calls.jl")
 include("compiler/opaque_closures.jl")
 include("compiler/swallowed_errors.jl")
+include("compiler/error_only_callees.jl")
 
 function enzyme!(
         job::CompilerJob,
@@ -4112,7 +4125,6 @@ function enzyme!(
     if tracked_tape_pool_allowed(job, mode, mod)
         mark_tracked_tape_pool!(mod, "enzyme_tracked_tape_pool")
     end
-    fold_type_tests!(mod, enzyme_ctx)
     # A variable that holds an array or a number has the layout of both (repair `shared_union_boxes`).
     separate_union_boxes!(mod)
     simplify_conditioned_selects!(mod)
@@ -7280,6 +7292,9 @@ function safe_logstate()
 end
 
 function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeTarget})
+    # Every derivative is compiled through here, also one that an image keeps
+    # (`compile_retained`) and one that is only printed.
+    generating_output() && mark_image_with_compiler_code()
     # A derivative compiled on behalf of the compilation in progress, for `autodiff_deferred`
     # in the function that one differentiates, is linked into its module. It is compiled for
     # the number of threads the module is compiled for, and what the number of threads decides
@@ -8055,6 +8070,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     edges = enzyme_ctx.edges
 
     primal_interp = GPUCompiler.get_interpreter(primal_job)
+    invoke_error_only_callees!(mod, primal_job, meta, primal_interp, enzyme_ctx)
     prepare_llvm(primal_interp, mod, primal_job, meta, enzyme_ctx)
     for f in mod.functions
         permit_inlining!(f)
@@ -8274,7 +8290,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     # Before `lower_convention` moves arguments into stack slots: the rewrite reads the
     # type of the closure off the argument that passes it.
-    if params.run_enzyme && OPAQUE_CLOSURES_DIFFERENTIATED
+    if params.run_enzyme
         rewrite_opaque_closure_calls!(mod, mode)
     end
 
@@ -8378,6 +8394,12 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         end
     end
     replace_nothing_loads!(mod)
+
+    # Unrolling a loop over a heterogeneous tuple can make the field index
+    # constant but leave the type tests in place. Remove impossible arms
+    # before typing their loads: e.g. print_to_string can still unbox a
+    # Float64 from a field that is now known to hold a DataType.
+    params.run_enzyme && fold_type_tests!(mod, enzyme_ctx)
 
     seen = TypeTreeTable()
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -10968,12 +10990,12 @@ end
 
 function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting, ConstArgsDisjoint::Bool, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(atomicadd::Type), @nospecialize(constargsdisjoint::Type))
     @nospecialize
-    return thunk_codeinfo(thunk, false, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, ConstArgsDisjoint)
+    return call_in_compiler_world(world, thunk_codeinfo, thunk, false, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, ConstArgsDisjoint)
 end
 
 function runtime_thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting, ConstArgsDisjoint::Bool, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(atomicadd::Type), @nospecialize(constargsdisjoint::Type))
     @nospecialize
-    return thunk_codeinfo(runtime_thunk, true, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, ConstArgsDisjoint)
+    return call_in_compiler_world(world, thunk_codeinfo, runtime_thunk, true, world, source, FA, A, TT, Mode, Width, ModifiedBetween, ReturnPrimal, ShadowInit, ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero, AtomicAdd, ConstArgsDisjoint)
 end
 
 """

@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, Reverse and Forward could miss an object found by identity in an array, giving a wrong derivative or raising Deactivating wrong context during a CUDA launch"
+tests = ["test/object_identity_search.jl", "test/cuda.jl"]

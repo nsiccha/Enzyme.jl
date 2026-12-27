@@ -1,0 +1,2 @@
+summary = "Forward and Reverse can differentiate through a caught error whose message prints both a Float64 and a type"
+tests = ["test/error_only_callees.jl", "test/type_test_folding.jl"]

@@ -1251,7 +1251,9 @@ that no tape of `f` reaches.
 function shared_tape_reader(f::LLVM.Function)::Union{Nothing, Tuple{Vector{Cuint}, LLVM.Argument}}
     for attr in collect(f.function_attributes)
         (attr isa LLVM.StringAttribute && attr.kind == SHARED_CALLEE_TAPE_ATTR) || continue
-        index, gradient = split(attr.value, ' '; limit = 2)
+        # With an abstract string, split can call isequal on an unknown character.
+        # A new comparison method would invalidate the reader and its callers up to enzyme!.
+        index, gradient = split(attr.value::String, ' '; limit = 2)
         functions = LLVM.functions(LLVM.parent(f))
         haskey(functions, String(gradient)) || return nothing
         # libEnzyme appends the tape to the other parameters.

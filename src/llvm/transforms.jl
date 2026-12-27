@@ -2923,18 +2923,21 @@ Whether `fn` may catch an exception it raised: it enters a handler (`try`), whic
 1.10 does with `jl_enter_handler` and a `setjmp`, a `returns_twice` call.
 """
 function catches_exceptions(fn::LLVM.Function)
+    for bb in fn.blocks, inst in bb.instructions
+        isa(inst, LLVM.CallInst) || continue
+        callee = inst.called_operand
+        isa(callee, LLVM.Function) && is_exception_handler(callee) && return true
+    end
+    return false
+end
+
+# Whether a call of `callee` enters an exception handler (see `catches_exceptions`).
+function is_exception_handler(callee::LLVM.Function)::Bool
     handlers = (
         "julia.except_enter", "jl_enter_handler", "ijl_enter_handler", "jl_setjmp",
         "ijl_setjmp", "__sigsetjmp", "sigsetjmp", "_setjmp", "setjmp",
     )
-    for bb in fn.blocks, inst in bb.instructions
-        isa(inst, LLVM.CallInst) || continue
-        callee = inst.called_operand
-        isa(callee, LLVM.Function) || continue
-        callee.name in handlers && return true
-        haskey(callee.function_attributes, :returns_twice) && return true
-    end
-    return false
+    return callee.name in handlers || haskey(callee.function_attributes, :returns_twice)
 end
 
 function never_returns(call::LLVM.CallInst)

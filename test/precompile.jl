@@ -355,6 +355,29 @@ end
     end
 end
 
+@testset "The first derivative does not compile Julia's inference again" begin
+    # Whether an error message can be left to Julia depends on what Julia infers for the callee.
+    # Asked for in the world of the session, that compiled Julia's own inference again, whose
+    # code Enzyme's methods invalidate: 5 s in each session on Julia 1.12 and 1.13.
+    precompile_test_harness() do load_path
+        trace = joinpath(load_path, "trace.jl")
+        code = """
+        using Enzyme
+        @noinline refuse(x) = throw(ArgumentError("refused \$x of \$(typeof(x))"))
+        f(x) = (length(x) == 3 || refuse(x); x[1]^2)
+        dx = zeros(3)
+        Enzyme.autodiff(Reverse, f, Active, Duplicated([2.0, 1.0, 1.0], dx))
+        print(dx[1])
+        """
+        ok, fields = run_child(load_path, code, `--trace-compile=$trace`)
+        @test ok
+        ok && @test parse(Float64, only(fields)) == 4.0
+        compiled = readlines(trace)
+        @test !isempty(compiled)
+        @test filter(line -> occursin("typeinf_local", line) && occursin("NativeInterpreter", line), compiled) == []
+    end
+end
+
 # The activity of a type is compiled into a package image as a constant. Its edges are to
 # the hook calls it was built from, here `eltype` of a pointer type that has no method for
 # it while the package precompiles. Julia verifies them against the loaded methods when
@@ -626,6 +649,9 @@ end
     end
 end
 
+const FIELDS_TYPE = "struct FieldsLike{T, N} <: AbstractArray{T, N} end"
+const ARRAY_CONVERSION = "Base.convert(::Type{Array{T, N}}, ::FieldsLike{T, N}) where {T, N} = Array{T, N}(undef, ntuple(Returns(0), Val(N)))"
+
 # Methods like those DataStructures, CategoricalArrays, CommonWorldInvalidations and
 # VectorizationBase add to Base: each matches a call that Enzyme's compiler once made, or
 # GPUCompiler's makes, with an argument it could not infer. Loading such a package then
@@ -681,9 +707,9 @@ struct StaticLike <: Integer end
 Base.:(:)(::Integer, b::StaticLike) = b
 Base.:(:)(a::StaticLike, ::Integer) = a
 # As StaticArrays: arrays that a C function can be given, and that convert to an `Array`.
-struct FieldsLike{T, N} <: AbstractArray{T, N} end
+$FIELDS_TYPE
 Base.cconvert(::Type{<:Ptr}, a::FieldsLike) = a
-Base.convert(::Type{Array{T, N}}, ::FieldsLike{T, N}) where {T, N} = Array{T, N}(undef, ntuple(Returns(0), Val(N)))
+$ARRAY_CONVERSION
 Base.any(f::Function, ::FieldsLike; dims = :) = false
 Base.all(f::Function, ::FieldsLike; dims = :) = true
 # As a package with functions of its own that it compares by value.
@@ -694,7 +720,10 @@ end
 
 const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
     C = Enzyme.Compiler
-    for f in (C.enzyme!, C.compile_unhooked_impl, C.check_ir!, C.thunk_generator, C.handle_compiled)
+    for f in (
+        C.enzyme!, C.compile_unhooked_impl, C.check_ir!, C.thunk_generator, C.handle_compiled,
+        C.shared_tape_reader, C.callee_storage_use,
+    )
         print(precompiled_specializations(f), " ")
     end
     ours(mi) = mi.def isa Method && Base.moduleroot(mi.def.module) === Enzyme
@@ -702,9 +731,31 @@ const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
     print(length(refused), " ", precompiled_specializations(Enzyme.LLVM.property_error))
     """
 
-@testset "packages with generic methods leave Enzyme's compiler precompiled" begin
+# Julia 1.10 can restore two invocations of setindex! with the same invoke signature
+# onto one specialization (jl_collect_edges in staticdata_utils.c). Then push! on an
+# IdSet of Any, which stores only nothing, depends on a dictionary that stores arrays.
+# Check for that impossible dependency in a fresh process with just the conversion.
+# Losing push! loses the code that computes the element types of keyword arguments.
+function array_conversion_invalidates_idset()
+    return mktempdir() do load_path
+        code = """
+        using Enzyme
+        $FIELDS_TYPE
+        invalidations = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+        $ARRAY_CONVERSION
+        ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+        sig = Tuple{typeof(push!), Base.IdSet{Any}, Any}
+        print(Int(any(x -> x isa Core.MethodInstance && x.specTypes === sig, invalidations)))
+        """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        return only(fields) == "1"
+    end
+end
+
+function test_generic_methods(methods, lost_idset)
     precompile_test_harness() do load_path
-        write(joinpath(load_path, "EnzymeGenericMethods.jl"), GENERIC_METHODS)
+        write(joinpath(load_path, "EnzymeGenericMethods.jl"), methods)
         for packages in ("EnzymeGenericMethods, Enzyme", "Enzyme, EnzymeGenericMethods")
             load = """
             invalidations = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
@@ -713,17 +764,42 @@ const COMPILER_AFTER_LOADING = PRECOMPILED_SPECIALIZATIONS * """
             """
             ok, fields = run_child(load_path, load * COMPILER_AFTER_LOADING)
             @test ok
-            @test length(fields) == 7
+            @test length(fields) == 9
+            lost_code = refused_code = false
+            if lost_idset
+                # Require the conversion alone to account for every lost specialization
+                # and the full count of refused functions. It can affect just one order.
+                precompile_test_harness() do control
+                    source = "module EnzymeGenericMethods\n$FIELDS_TYPE\n$ARRAY_CONVERSION\nend\n"
+                    write(joinpath(control, "EnzymeGenericMethods.jl"), source)
+                    ok_control, alone = run_child(control, load * COMPILER_AFTER_LOADING)
+                    @test ok_control
+                    @test fields == alone
+                    lost_code = "0" in alone[1:(end - 2)]
+                    refused_code = startswith(packages, "EnzymeGenericMethods") && parse(Int, alone[end - 1]) > 0
+                end
+            end
             # On Julia 1.12, LLVM.jl up to 10.14 writes its error for an unknown property with calls
             # that these methods match. Most functions of the compiler read a property of an LLVM
             # value, so Julia discards them with that code, whatever Enzyme does.
-            llvm_kept = parse(Int, fields[7]) > 0
+            llvm_kept = parse(Int, fields[end]) > 0
             llvm_kept || @test v"1.12" <= VERSION < v"1.13-"
-            @test all(n -> parse(Int, n) > 0, fields[1:5]) broken = !llvm_kept
+            @test all(n -> parse(Int, n) > 0, fields[1:(end - 2)]) broken = !llvm_kept || lost_code
             # On later versions Julia's own inference is discarded, and the methods with which
             # Enzyme's interpreter extends it.
-            VERSION < v"1.11" && @test parse(Int, fields[6]) == 0
+            if VERSION < v"1.11"
+                @test parse(Int, fields[end - 1]) == 0 broken = refused_code
+            end
         end
+    end
+end
+
+@testset "packages with generic methods leave Enzyme's compiler precompiled" begin
+    lost_idset = VERSION < v"1.11" && array_conversion_invalidates_idset()
+    test_generic_methods(GENERIC_METHODS, lost_idset)
+    if lost_idset
+        # Still require every other method to leave the compiler intact, in both orders.
+        test_generic_methods(replace(GENERIC_METHODS, ARRAY_CONVERSION => ""), false)
     end
 end
 
@@ -766,6 +842,150 @@ end
             @test ok
             @test length(fields) == 8
             @test all(n -> parse(Int, n) > 0, fields)
+        end
+    end
+end
+
+# A package that differentiates while it precompiles. Its image holds what Enzyme's compiler
+# needs for functions like `weighted` and Enzyme's own image does not: methods of Base for sets
+# and dictionaries of LLVM values, for the most part.
+const LATER_IMAGE = """
+module EnzymeLaterImage
+using Enzyme
+
+struct Terms
+    a::Vector{Float64}
+    b::Vector{Float64}
+    shift::Float64
+end
+
+@noinline cell(x, y) = x > y ? sin(x) * y : x - y^2
+
+function weighted(x::Vector{Float64}, t::Terms)
+    out = Float64[]
+    s = 0.0
+    for i in eachindex(x)
+        push!(out, cell(x[i], t.a[i]) + t.shift)
+        s += out[end] * t.b[i]
+    end
+    y = similar(x)
+    y .= x .* out .+ exp.(x)
+    return s + sum(abs2, y) + maximum(out)
+end
+
+function combined(f, x, t)
+    dx = zero(x)
+    autodiff(Reverse, Const(f), Active, Duplicated(x, dx), Const(t))
+    return dx
+end
+
+function split_mode(f, x, t)
+    dx = zero(x)
+    fwd, rev = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(f)}, Active, Duplicated{typeof(x)}, Const{typeof(t)})
+    tape = first(fwd(Const(f), Duplicated(x, dx), Const(t)))
+    rev(Const(f), Duplicated(x, dx), Const(t), 1.0, tape)
+    return dx
+end
+
+# A package may keep its derivatives out of its image, which still holds the compiler's functions.
+Enzyme.Compiler.RetainDerivatives[] = KEPT
+Enzyme.PrecompileTools.@setup_workload begin
+    t = Terms([1.0, 2.0, 0.5], [0.3, 0.2, 0.1], 0.7)
+    Enzyme.PrecompileTools.@compile_workload begin
+        combined(weighted, [0.1, 2.5, 0.7], t)
+        split_mode(weighted, [0.1, 2.5, 0.7], t)
+    end
+end
+end
+"""
+
+# A function of the session that is compiled through the same functions as `weighted`.
+const AFTER_LATER_IMAGE = """
+# The entries for Julia's own code in the cache of a specialization, and whether one of them is
+# native code for the newest world.
+function julia_code(mi)
+    world = Base.get_world_counter()
+    entries, native = 0, false
+    isdefined(mi, :cache) || return entries, native
+    ci = mi.cache
+    while true
+        if !hasfield(Core.CodeInstance, :owner) || ci.owner === nothing
+            entries += 1
+            native |= ci.min_world <= world <= ci.max_world && ci.invoke != C_NULL
+        end
+        isdefined(ci, :next) || return entries, native
+        ci = ci.next
+    end
+end
+# Those of sets and dictionaries, which the compiler itself uses. The generators of a few small
+# functions run in the world of their own method and compile helpers for it, such as a `push!`
+# to a vector of LLVM types, whatever world the compiler runs in.
+is_collection(T) = T isa Type && T <: Union{AbstractSet, AbstractDict}
+function native_code()
+    found = IdDict{Any, Int}()
+    for f in (push!, setindex!, get!, Base.in!), m in methods(f), mi in Base.specializations(m)
+        mi isa Core.MethodInstance && any(is_collection, Base.unwrap_unionall(mi.specTypes).parameters) || continue
+        entries, native = julia_code(mi)
+        native && (found[mi] = entries)
+    end
+    return found
+end
+compiler_world() = isdefined(Enzyme.Compiler, :initialization_world) ? Enzyme.Compiler.initialization_world.world : UInt(0)
+
+own = native_code()
+as_enzyme_loads = compiler_world()
+using EnzymeLaterImage
+held = native_code()
+after_image = compiler_world()
+using EnzymeGenericMethods
+after_methods = compiler_world()
+
+@noinline part(x, y) = x < y ? cos(x) + y : x * y
+function other(x::Vector{Float64}, t::EnzymeLaterImage.Terms)
+    out = Float64[]
+    s = 1.0
+    for i in eachindex(x)
+        push!(out, part(x[i], t.a[i]) * t.shift)
+        s -= out[end] / t.b[i]
+    end
+    y = similar(x)
+    y .= x .- out .* sin.(x)
+    return s * sum(abs2, y) + minimum(out)
+end
+dx = derivative(other, [0.3, 1.5, 0.9], EnzymeLaterImage.Terms([1.0, 0.2, 2.0], [0.5, 1.5, 2.5], 1.3))
+again = count(mi -> first(julia_code(mi)) > held[mi], collect(keys(held)))
+print(length(held) - length(own), " ", again, " ", Int(after_image > as_enzyme_loads), " ", Int(after_methods == after_image), " ", join(dx, " "))
+"""
+
+@testset "The compiler uses the native code of an image loaded after Enzyme" begin
+    # Enzyme runs its compiler in the world in which it was loaded, so that a later package
+    # cannot discard its native code. Before Julia 1.12 the code of an image is valid only from
+    # the world in which that image is loaded, so the first derivative of a session compiled
+    # again what a later image held.
+    precompile_test_harness() do load_path
+        for (package, kept) in ("EnzymeLaterImage" => "true", "EnzymeLaterImageNotKept" => "false")
+            write(joinpath(load_path, "$package.jl"), replace(LATER_IMAGE, "EnzymeLaterImage" => package, "KEPT" => kept))
+        end
+        write(joinpath(load_path, "EnzymeGenericMethods.jl"), GENERIC_METHODS)
+        for (package, derivative) in (
+                ("EnzymeLaterImage", "combined"), ("EnzymeLaterImage", "split_mode"), ("EnzymeLaterImageNotKept", "combined"),
+            )
+            code = "using Enzyme\nderivative(args...) = $package.$derivative(args...)\n" *
+                replace(AFTER_LATER_IMAGE, "EnzymeLaterImage" => package)
+            ok, fields = run_child(load_path, code)
+            @test ok
+            @test length(fields) == 7
+            if ok && length(fields) == 7
+                # The image does hold such code, and none of it was compiled again.
+                @test parse(Int, fields[1]) > 0
+                @test parse(Int, fields[2]) == 0
+                # The compiler moves to the world of that image, and stays there when a package
+                # without such code is loaded.
+                moves = VERSION < v"1.12-" && isdefined(Enzyme.Compiler, :initialization_world)
+                @test parse(Int, fields[3]) == moves
+                @test parse(Int, fields[4]) == 1
+                @test parse.(Float64, fields[5:7]) ≈ [-3.2606418979372958, -9.57436758005131, -4.619070864601714]
+            end
         end
     end
 end
@@ -1983,6 +2203,46 @@ end
             @test ok
             @test parse.(Float64, fields) == expected
         end
+    end
+end
+
+# A derivative calls the code that prints an error message through Julia (see
+# `error_only_callees.jl`), by a method instance that the image has to keep.
+const ERROR_MESSAGES = """
+module EnzymeErrorMessages
+using Enzyme
+struct Settings
+    tolerance::Float64
+    names::Vector{Symbol}
+end
+@noinline refuse(x, settings) = throw(ArgumentError("refused \$(x) of \$(typeof(x)) with \$(settings) and \$(axes(x))"))
+loss(x, tolerance) = (length(x) == 3 || refuse(x, Settings(tolerance, [:a, :b])); tolerance * sum(abs2, x))
+function gradient_of(x, tolerance)
+    dx = zero(x)
+    autodiff(Reverse, loss, Active, Duplicated(x, dx), Const(tolerance))
+    return dx
+end
+const WORKLOAD = gradient_of([1.0, 2.0, 3.0], 0.5)
+end
+"""
+
+@testset "a derivative from a package image raises an error with its message" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymeErrorMessages.jl"), ERROR_MESSAGES)
+        code = """
+        using Enzyme, EnzymeErrorMessages
+        const M = EnzymeErrorMessages
+        raised(f) = try f(); "" catch err; sprint(showerror, err) end
+        g = M.gradient_of([2.0, 3.0, 4.0], 1.5)
+        same = raised(() -> M.gradient_of([1.0, 2.0], 1.5)) == raised(() -> M.loss([1.0, 2.0], 1.5))
+        named = occursin("refused [1.0, 2.0] of Vector{Float64} with", raised(() -> M.gradient_of([1.0, 2.0], 1.5)))
+        print(Enzyme.Compiler.retained_derivative_stats().compiled, " ", same, " ", named, " ", join(g, " "))
+        """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        @test fields[1] == (Enzyme.Compiler.retention_supported() ? "0" : "1")
+        @test fields[2:3] == ["true", "true"]
+        @test parse.(Float64, fields[4:end]) == [6.0, 9.0, 12.0]
     end
 end
 

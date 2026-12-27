@@ -366,7 +366,27 @@ function grow_planned_seen!(w::DisjointWalk)
     return nothing
 end
 
-function add_range!(w::DisjointWalk, start::UInt, stop::UInt)
+# Whether a slot of type `T` can hold a number with a derivative or a numeric
+# array (as when appending to a global list). For a record, look only at fields
+# stored inline. The walk visits the targets of references separately.
+function may_hold_float(@nospecialize(T))::Bool
+    T === Union{} && return false
+    isa(T, Union) && return may_hold_float(T.a) || may_hold_float(T.b)
+    (isa(T, DataType) && isconcretetype(T)) || return true
+    T <: Array && return may_hold_float(eltype(T))
+    isprimitivetype(T) && return !(T <: Union{Integer, Char, Enum, Ptr})
+    for S in fieldtypes(T)
+        Base.allocatedinline(S) && may_hold_float(S) && return true
+    end
+    return false
+end
+
+# Two arrays can share bookkeeping, such as a stream, without sharing numbers.
+# The proof for ConstArgsDisjoint still needs every byte of both arguments.
+@generated stores_numbers(::Type{T}) where {T} = may_hold_float(T)
+
+@inline function add_range!(w::DisjointWalk, ::Type{T}, start::UInt, stop::UInt) where {T}
+    w.only_overlap && !stores_numbers(T) && return nothing
     against = w.against
     if against === nothing
         push!(w.ranges, (start, stop))
@@ -378,8 +398,8 @@ function add_range!(w::DisjointWalk, start::UInt, stop::UInt)
 end
 
 # The same for memory that a walk along a read plan reached, which the code writes or does not.
-@inline add_planned_range!(w::DisjointWalk, start::UInt, stop::UInt, written::Bool) =
-    w.only_written && !written ? nothing : add_range!(w, start, stop)
+@inline add_planned_range!(w::DisjointWalk, ::Type{T}, start::UInt, stop::UInt, written::Bool) where {T} =
+    w.only_written && !written ? nothing : add_range!(w, T, start, stop)
 
 # Sorts ranges by start, then replaces each end by the largest end so far, so that one binary
 # search answers whether a range overlaps any of them (`overlaps`).
@@ -594,7 +614,7 @@ function walk_value!(w::DisjointWalk, x::T) where {T}
     if ismutabletype(T)
         seen!(w, x) && return nothing
         p = UInt(pointer_from_objref(x))
-        add_range!(w, p, p + UInt(max(sizeof(T), 1)))
+        add_range!(w, T, p, p + UInt(max(sizeof(T), 1)))
     end
     visit!(w) || return nothing
     w.depth += 1
@@ -644,7 +664,7 @@ end
         n = length(m)
         n == 0 && return nothing
         d = UInt(pointer(m))
-        add_range!(w, d, d + UInt(max(data_bytes(T, n, sizeof(m)), 1)))
+        add_range!(w, T, d, d + UInt(max(data_bytes(T, n, sizeof(m)), 1)))
         holds_refs(T) && walk_elements!(w, m)
         return nothing
     end
@@ -671,7 +691,7 @@ else
         n = length(a)
         n == 0 && return nothing
         d = UInt(pointer(a))
-        add_range!(w, d, d + UInt(max(data_bytes(T, n, n * Base.elsize(a)), 1)))
+        add_range!(w, T, d, d + UInt(max(data_bytes(T, n, n * Base.elsize(a)), 1)))
         holds_refs(T) && walk_elements!(w, a)
         return nothing
     end
@@ -1511,7 +1531,7 @@ end
         n == 0 && return nothing
         d = UInt(pointer(m))
         nd = child_at(node, READ_PLAN_PTR_SIZE)
-        add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), is_written(nd))
+        add_planned_range!(w, E, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), is_written(nd))
         w.unknown && return nothing
         holds_refs(E) || return nothing
         nd === nothing && return nothing
@@ -1536,7 +1556,7 @@ end
         n == 0 && return nothing
         d = UInt(pointer(m))
         written = is_written(n_ptr) || is_written(n_mem_ptr)
-        add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), written)
+        add_planned_range!(w, E, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), written)
         w.unknown && return nothing
         holds_refs(E) || return nothing
         if n_ptr !== nothing
@@ -1563,7 +1583,7 @@ end
             n = length(m)
             n == 0 && return nothing
             d = UInt(pointer(m))
-            add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), is_written(child))
+            add_planned_range!(w, E, d, d + UInt(max(data_bytes(E, n, sizeof(m)), 1)), is_written(child))
             w.unknown && return nothing
             holds_refs(E) || return nothing
             return walk_planned_array_elements!(w, m, child)
@@ -1616,7 +1636,7 @@ else
         n == 0 && return nothing
         d = UInt(pointer(a))
         n0 = child_at(node, 0)
-        add_planned_range!(w, d, d + UInt(max(data_bytes(E, n, n * Base.elsize(a)), 1)), is_written(n0))
+        add_planned_range!(w, E, d, d + UInt(max(data_bytes(E, n, n * Base.elsize(a)), 1)), is_written(n0))
         w.unknown && return nothing
         holds_refs(E) || return nothing
         n0 === nothing && return nothing
@@ -1635,7 +1655,7 @@ function walk_planned!(w::DisjointWalk, x::T, node::ConstReadNode) where {T}
     if ismutabletype(T)
         planned_seen!(w, x, node.id) && return nothing
         p = UInt(pointer_from_objref(x))
-        add_planned_range!(w, p, p + UInt(max(sizeof(T), 1)), is_written(node))
+        add_planned_range!(w, T, p, p + UInt(max(sizeof(T), 1)), is_written(node))
         w.unknown && return nothing
     end
     visit!(w) || return nothing

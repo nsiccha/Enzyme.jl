@@ -92,11 +92,11 @@ function call_argument_attributes(call::LLVM.CallInst, i::Int)::Vector{LLVM.Attr
 end
 
 """
-    clear_nounwind!(f::LLVM.Function)
+    clear_nounwind!(f::LLVM.Function, done = Set{LLVM.Function}())
 
 Remove `nounwind` from `f`, from every call of `f`, and from each calling
 function in turn, so that a throw inserted into `f` may unwind through its
-callers.
+callers. Share `done` across a batch of throws to visit common callers once.
 
 Enzyme's preprocessing marks every call it differentiates `willreturn`, and
 inlining a `nounwind` function marks the calls it inlines `nounwind`. A
@@ -104,9 +104,8 @@ inlining a `nounwind` function marks the calls it inlines `nounwind`. A
 unwind nor run forever, so LLVM treats it as unreachable and deletes it,
 together with every path that leads to it.
 """
-function clear_nounwind!(f::LLVM.Function)
+function clear_nounwind!(f::LLVM.Function, done::Set{LLVM.Function} = Set{LLVM.Function}())
     todo = LLVM.Function[f]
-    done = Set{LLVM.Function}()
     while !isempty(todo)
         cur = pop!(todo)
         if cur in done
