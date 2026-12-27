@@ -367,6 +367,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   1.5, 10 and 7.4, about as long as with Enzyme alone.
   On Julia 1.12 and 1.13 such packages also discard part of Julia's own inference, and with it
   the methods with which Enzyme extends it. The first derivative still compiles these again.
+  The repair also covers packages with a method of `nameof` or `enumerate` for a type of their
+  own, such as ChunkSplitters, when they are loaded before Enzyme. With such
+  methods of `nameof`, `enumerate`, `iterate` and `broadcasted` loaded first, the first Reverse
+  gradient of a small loop took 3.5 CPU s on Julia 1.10, 7.3 on 1.12 and 5.1 on 1.13. It takes
+  0.5, 1.1 and 0.9, about as long as with Enzyme alone.
+  With ChunkSplitters, DataStructures, FillArrays and Distributions loaded first, it took 2.1
+  on Julia 1.10 and takes 1.0. Of that, 0.5 goes to code of GPUCompiler, which the `merge`
+  method of DataStructures still discards.
   Another package that adds generic methods can still discard part of the compiler.
   Check for `compiler_code_kept` with `Enzyme.has_dogfood_repair`.
 - Reverse derivatives with many caches are smaller. Where a derivative keeps Julia objects,
