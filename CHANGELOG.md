@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.12 and later, a custom rule can again take an immutable that holds a number beside its
+  arrays or other references when a tuple or a broadcast keeps it next to an active array. A
+  function with a rule and such fields, as in `dot(w, rule.(x))`, is one. A constant object reaches
+  the rule as `Const`. If only the number is constant, as in `Scaled(x, 2.0)`, the rule gets a
+  shadow whose number is zero. Both raised `CallingConventionMismatchError`. When the object was
+  the function itself, a `BoundsError` inside Enzyme hid that message, and any other error about
+  an argument of a rule. Check for `split_rule_argument_activity` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse now gives the augmented primal of a custom rule the shadow of an object or array that
   the calling function makes for itself, such as `s = Slot(x)` before `rule!(out, s)` in a function
   that is not inlined. It passed an undefined address, so a rule that kept `s.dval` in its tape and

@@ -586,6 +586,9 @@ end
 method_argument_index(arg_jl_i::Int, isKWCall::Bool)::Int =
     isKWCall ? (arg_jl_i >= 3 ? arg_jl_i - 2 : arg_jl_i) : (arg_jl_i >= 2 ? arg_jl_i - 1 : arg_jl_i)
 
+# The arguments of a custom rule and their annotations. The last value is false if an argument
+# cannot be passed to a rule. The error is emitted then, and the lists end before that argument,
+# so the caller must not look up a rule with them (`stop_custom_rule`).
 function enzyme_custom_setup_args(
         @nospecialize(B::Union{Nothing, LLVM.IRBuilder}),
         orig::LLVM.CallInst,
@@ -698,10 +701,10 @@ function enzyme_custom_setup_args(
         # data, such as a `Const` matrix inline in a tuple beside active arrays
         # (`mark_constant_fields!`): the fields keep the primal as their shadow, so the
         # rule must not read a shadow of them. An argument split into its data and an
-        # array of its inline roots is tagged at the roots operand, and only when its
-        # data can hold no derivative (`custom_rule_roots_cover_argument`); libEnzyme
-        # may still find that operand active, as when it points into a tuple's roots
-        # that also hold active arrays (Julia 1.13).
+        # array of its inline roots is tagged at the roots operand, and only when both
+        # hold constant data (`custom_rule_partner`); libEnzyme may still find the roots
+        # active, as when they point into a tuple's roots that also hold active arrays
+        # (Julia 1.13).
         constant_arg = if constant_rule_argument(orig, arg.codegen.i)
             @assert inline_roots_type(arg.typ) == 0 "constant rule argument $(arg.typ) has inline roots"
             true
@@ -744,13 +747,26 @@ function enzyme_custom_setup_args(
                         """
                         msg2 = msg_info * "\n" * sprint(Base.Fix2(show_frames, bt))
                         emit_error(B, orig, (msg2, mi, world), CallingConventionMismatchError{Cstring})
-                        return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
+                        return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes, false
                     else
                         throw(AssertionError("v1 roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
                     end
                 end
                 activep = roots_activep
                 any_active_data = false
+            end
+
+            if activep == API.DFT_CONSTANT && roots_activep == API.DFT_DUP_ARG && any_active
+                # A constant number, such as a literal, beside references whose array of
+                # roots is active. The references may still hold no derivative: Julia 1.13
+                # passes a pointer into the roots of the whole tuple or record that the
+                # argument is a field of. Otherwise the rule gets a shadow for both, in
+                # which the constant numbers are zero.
+                if activity_state == ActiveState
+                    roots_activep = API.DFT_CONSTANT
+                else
+                    activep = roots_activep
+                end
             end
 
             if roots_activep != activep && !kwarg_inactive
@@ -772,7 +788,7 @@ function enzyme_custom_setup_args(
                             """
                             msg2 = msg_info * "\n" * sprint(Base.Fix2(show_frames, bt))
                             emit_error(B, orig, (msg2, mi, world), EnzymeRuntimeActivityError{Cstring, Core.MethodInstance, UInt})
-                            return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
+                            return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes, false
                         else
                             throw(AssertionError("roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
                         end
@@ -788,7 +804,7 @@ function enzyme_custom_setup_args(
                         """
                         msg2 = msg_info * "\n" * sprint(Base.Fix2(show_frames, bt))
                         emit_error(B, orig, (msg2, mi, world), CallingConventionMismatchError{Cstring})
-                        return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
+                        return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes, false
                     else
                         throw(AssertionError("roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
                     end
@@ -1027,16 +1043,17 @@ function enzyme_custom_setup_args(
                 ival = if is_constant_value(gutils, op)
                     @assert orig_activep != activep
                     @assert orig_activep == API.DFT_CONSTANT
-                    if val == nothing
-                        ld = load!(B, iarty, ogval, "rules_ival_load")
+                    ld = val
+                    if ld === nothing
+                        ld = load!(B, arty, ogval, "rules_ival_load")
                         ld.metadata["enzyme_mustcache"] = MDNode(LLVM.Metadata[])
                         if roots_op !== nothing
                             ld = nullify_rooted_values!(B, ld)
                         end
-                        ld
-                    else
-                        val
                     end
+                    # A constant number has a derivative of zero. Other fields, such as a
+                    # size, are the same in the shadow.
+                    zero_inline_floats(B, ld)
                 else
                     invert_pointer(gutils, op, B)
                 end
@@ -1139,22 +1156,8 @@ function enzyme_custom_setup_args(
                 if arg.cc == GPUCompiler.BITS_REF && !mixed
                     @assert n_shadow_roots == (width + 1) * n_primal_roots
 
-                    ptr_val = if !is_constant_value(gutils, op)
-                        @assert ival !== nothing
-                        ival
-                    else
-                        if val == nothing
-                            ld = load!(B, iarty, ogval, "rules_bitsref_nonmixed")
-                            ld.metadata["enzyme_mustcache"] = MDNode(LLVM.Metadata[])
-                            if roots_op !== nothing
-                                ld = nullify_rooted_values!(B, ld)
-                            end
-                            ld
-                        else
-                            val
-                        end
-                    end
-                    @assert ptr_val !== nothing
+                    # The shadow's address, or its value when the data is constant.
+                    ptr_val = ival
                     ival = UndefValue(siarty)
                     @assert ival !== nothing
 
@@ -1254,12 +1257,12 @@ function enzyme_custom_setup_args(
 
 
                 if mixed
-                    @assert !is_constant_value(gutils, op)
                     @assert arg.cc == GPUCompiler.BITS_REF
                     # The rule takes the shadow of such an argument in a `Ref` box, one
                     # box per lane (`MixedDuplicated`, `BatchMixedDuplicated`). Each
                     # box gets its lane's shadow value, and what the rule left in it is
-                    # stored back after the call (`mixeds`).
+                    # stored back after the call (`mixeds`). Constant data has no shadow to
+                    # store to: what the rule adds to a constant number is dropped.
                     RefTy = Base.RefValue{arg.typ}
                     llrty = convert(LLVMType, arg.typ)
                     if n_shadow_roots != 0
@@ -1269,9 +1272,13 @@ function enzyme_custom_setup_args(
                     ptr_val = ival
                     ival = UndefValue(siarty)
                     for idx in 1:width
-                        ev = (width == 1) ? ptr_val : extract_value!(B, ptr_val, idx - 1)
-                        ld = load!(B, llrty, ev, "rules_mixed_shadow_load")
-                        ld.metadata["enzyme_mustcache"] = MDNode(LLVM.Metadata[])
+                        ev = nothing
+                        ld = ptr_val
+                        if !is_constant_value(gutils, op)
+                            ev = (width == 1) ? ptr_val : extract_value!(B, ptr_val, idx - 1)
+                            ld = load!(B, llrty, ev, "rules_mixed_shadow_load")
+                            ld.metadata["enzyme_mustcache"] = MDNode(LLVM.Metadata[])
+                        end
                         if n_primal_roots > 0
                             sroots = (width == 1) ? roots_ival : extract_value!(B, roots_ival, idx - 1)
                             ld = recombine_value!(B, ld, sroots)
@@ -1299,7 +1306,7 @@ function enzyme_custom_setup_args(
                             store!(B, refal0, rptr)
                         end
 
-                        push!(mixeds, (ev, arg.typ, refal))
+                        ev === nothing || push!(mixeds, (ev, arg.typ, refal))
                         ival = (width == 1) ? refal0 : insert_value!(B, ival, refal0, idx - 1)
                     end
                 end
@@ -1330,7 +1337,7 @@ function enzyme_custom_setup_args(
         end
 
     end
-    return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
+    return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes, true
 end
 
 function enzyme_custom_setup_ret(
@@ -1789,7 +1796,10 @@ end
 
     # TODO: don't inject the code multiple times for multiple calls
 
-    fmi, (args, TT, fwd_RT, kwtup, RT, needsPrimal, RealRt, origNeedsPrimal, activity, C) = fwd_mi(orig, gutils, B)
+    fmi, setup = fwd_mi(orig, gutils, B)
+    # The error is emitted already.
+    setup === nothing && return false
+    args, TT, fwd_RT, kwtup, RT, needsPrimal, RealRt, origNeedsPrimal, activity, C = setup
 
     if kwtup !== nothing && kwtup <: Duplicated
         mi, _ = enzyme_custom_extract_mi(orig)
@@ -2210,8 +2220,9 @@ end
     isKWCall = isKWCallSignature(mi.specTypes)
 
     # 2) Create activity, and annotate function spec
-    args, activity, overwritten, actives, kwtup, mixeds, byval_tapes =
+    args, activity, overwritten, actives, kwtup, mixeds, byval_tapes, complete =
         enzyme_custom_setup_args(B, orig, gutils, mi, RealRt, !forward, isKWCall, tape) #=reverse=#
+    complete || return nothing, byval_tapes, nothing
     RT, needsPrimal, needsShadow, origNeedsPrimal =
         enzyme_custom_setup_ret(gutils, orig, mi, RealRt, B)
 
@@ -2306,9 +2317,10 @@ end
     end
 
     # 2) Create activity, and annotate function spec
-    args, activity, overwritten, actives, kwtup, _, byval_tapes =
+    args, activity, overwritten, actives, kwtup, _, byval_tapes, complete =
         enzyme_custom_setup_args(B, orig, gutils, mi, RealRt, false, isKWCall, nothing) #=reverse=#
     @assert length(byval_tapes) == 0
+    complete || return nothing, nothing
     RT, needsPrimal, needsShadow, origNeedsPrimal =
         enzyme_custom_setup_ret(gutils, orig, mi, RealRt, B)
     width = get_width(gutils)
@@ -2368,18 +2380,9 @@ end
     return cached_has_readonly_rule(specTypes, world)
 end
 
+# Whether a call that is constant itself is still differentiated with its custom rule. An
+# argument that the rule cannot be given is reported there.
 @inline function has_rule(orig::LLVM.CallInst, gutils::GradientUtils)::Bool
-    if get_mode(gutils) == API.DEM_ForwardMode
-        tup = fwd_mi(orig, gutils)
-        if tup[1] === nothing
-            return false
-        end
-    else
-        if aug_fwd_mi(orig, gutils)[1] === nothing
-            return false
-        end
-    end
-
     # Having a readonly rule for a constant instruction -> no rule override
     if has_readonly_rule_from_call(orig, gutils) && is_constant_inst(gutils, orig)
         return false
@@ -2873,6 +2876,18 @@ end
 
 const MIXED_RETURN_CHECK_MSG = "A number of this rule's result received a derivative that is not zero, and its `EnzymeRules.reverse` method takes the return only as a type. Give the rule a `reverse` method that takes the return as `dret::Active`."
 
+# The tape of a rule call for which an error is emitted instead. The reverse pass reads the
+# cached arguments from the tape before it finds the same error, so they must still be passed
+# to it.
+function stop_custom_rule(B::LLVM.IRBuilder, forward::Bool, byval_tapes::Vector{LLVM.Value})::LLVM.API.LLVMValueRef
+    (forward && !isempty(byval_tapes)) || return C_NULL
+    tapeV = LLVM.UndefValue(LLVM.StructType(LLVM.LLVMType[v.value_type for v in byval_tapes]))
+    for (i, v) in enumerate(byval_tapes)
+        tapeV = LLVM.insert_value!(B, tapeV, v, i - 1)
+    end
+    return tapeV.ref
+end
+
 function enzyme_custom_common_rev(
         forward::Bool,
         B::LLVM.IRBuilder,
@@ -2900,6 +2915,8 @@ function enzyme_custom_common_rev(
 
     # 2) Create activity, and annotate function spec
     ami, augprimal_TT, setup = aug_fwd_mi(orig, gutils, forward, B, tape)
+    # The error is emitted already.
+    setup === nothing && return stop_custom_rule(B, forward, augprimal_TT)
     args,
         activity,
         overwritten,
@@ -2956,16 +2973,7 @@ function enzyme_custom_common_rev(
         bt = instruction_backtrace(orig)
         msg2 = sprint(Base.Fix2(show_frames, bt))
         emit_error(B, orig, (msg2, mi, world), NonConstantKeywordArgException)
-        # The reverse pass reads the cached arguments from the tape before it
-        # reaches this check, so they must still be passed to it.
-        if !forward || length(byval_tapes) == 0
-            return C_NULL
-        end
-        tapeV = LLVM.UndefValue(LLVM.StructType(LLVM.LLVMType[v.value_type for v in byval_tapes]))
-        for (i, v) in enumerate(byval_tapes)
-            tapeV = LLVM.insert_value!(B, tapeV, v, i - 1)
-        end
-        return tapeV.ref
+        return stop_custom_rule(B, forward, byval_tapes)
     end
 
     rev_TT = nothing

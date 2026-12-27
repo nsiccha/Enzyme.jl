@@ -87,14 +87,17 @@
 # libEnzyme through the load's tag, so the rule receives it as `Const` too.
 #
 # Julia 1.12+ splits such an argument into two operands: its data, and an array of its
-# inline roots (its pointers). The data operand is never taken as a read. The roots array
-# is taken as one only when the argument's other fields can hold no derivative, as the
-# integer sizes of a `SparseMatrixCSC` cannot: a tag at the roots operand then stands for
-# the whole argument, and the rule receives it as `Const`. Julia 1.13 passes a pointer
-# into the caller's own roots array there, which also holds the active arrays of the
-# tuple, so libEnzyme finds that operand active; without the tag, the rule received the
-# argument as `Duplicated` with the primal arrays as its shadow and wrote its derivative
-# into the `Const` matrix.
+# inline roots (its pointers). A tag at the roots operand stands for the whole argument.
+# When the argument's other fields can hold no derivative, as the integer sizes of a
+# `SparseMatrixCSC` cannot, only the roots array has to be constant. A number beside the
+# pointers can hold one, so then the bytes of the data operand have to be constant too
+# (`custom_rule_partner`). Julia fills the data of such a record with literals and with
+# numbers read from a `Const` argument or from an immutable literal object
+# (`reads_immutable_literal`), and the bytes of its pointers with ones (`filled`).
+# Julia 1.13 passes a pointer into the caller's own roots array, which also holds the
+# active arrays of the tuple, so libEnzyme finds that operand active. Without the tag, the
+# rule received a `SparseMatrixCSC` as `Duplicated` with the primal arrays as its shadow
+# and wrote its derivative into the `Const` matrix.
 #
 # The struct can also sit in an object on the heap, as `Ref((A, x))` does when it is passed
 # to a function that is not inlined: LLVM cannot turn that object into a stack slot, and the
@@ -187,6 +190,10 @@ mutable struct ConstantFields
     # (offset, length) of each `memcpy` from or to part of the memory (`copies_part`). The fields
     # in these bytes escape. `record_constant_fields!` moves them all to the roots.
     copied::Dict{LLVM.Value, Vector{Tuple{Int, Int}}}
+    # (offset, length) of each `memset` with a constant byte that is not zero: constant data,
+    # and no reference. Julia 1.12+ fills the bytes of the pointers so in the data of a record
+    # whose pointers are kept in an array of roots.
+    filled::Dict{LLVM.Value, Vector{Tuple{Int, Int}}}
     reachable::Set{LLVM.Function}
     unreachable::Dict{LLVM.Function, Set{LLVM.BasicBlock}}
     callee::Dict{LLVM.Function, Bool}
@@ -234,6 +241,7 @@ function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value}, enz
         primalf, const_args, Dict{LLVM.Value, Vector{ConstantField}}(), Set{LLVM.Value}(),
         Dict{LLVM.Value, Vector{Tuple{LLVM.LoadInst, Int}}}(),
         Dict{LLVM.Value, Vector{Tuple{LLVM.StoreInst, Int}}}(),
+        Dict{LLVM.Value, Vector{Tuple{Int, Int}}}(),
         Dict{LLVM.Value, Vector{Tuple{Int, Int}}}(),
         Dict{LLVM.Value, Vector{Tuple{Int, Int}}}(), reachable_functions(primalf),
         Dict{LLVM.Function, Set{LLVM.BasicBlock}}(), Dict{LLVM.Function, Bool}(),
@@ -485,6 +493,7 @@ function add_constant_field_base!(cf::ConstantFields, @nospecialize(base::LLVM.V
     cf.stores[base] = Tuple{LLVM.StoreInst, Int}[]
     cf.zeroed[base] = Tuple{Int, Int}[]
     cf.copied[base] = Tuple{Int, Int}[]
+    cf.filled[base] = Tuple{Int, Int}[]
     return true
 end
 
@@ -664,9 +673,9 @@ function walk_constant_field_call!(cf::ConstantFields, @nospecialize(base::LLVM.
         # Julia 1.12 zeroes the roots array of a by-reference argument first.
         if intr == LLVM.Intrinsic("llvm.memset").id
             ops = call.arguments
-            if ops[1] == ptr && ops[2] != ptr && isa(ops[2], LLVM.ConstantInt) &&
-                    convert(Int, ops[2]) == 0 && isa(ops[3], LLVM.ConstantInt)
-                push!(cf.zeroed[base], (offset, convert(Int, ops[3])))
+            if ops[1] == ptr && ops[2] != ptr && isa(ops[2], LLVM.ConstantInt) && isa(ops[3], LLVM.ConstantInt)
+                set = convert(Int, ops[2]) == 0 ? cf.zeroed : cf.filled
+                push!(set[base], (offset, convert(Int, ops[3])))
                 return
             end
         end
@@ -743,38 +752,64 @@ function custom_rule_single_operand(f::LLVM.Function, i::Int)::Bool
     return inline_roots_type(ty) == 0
 end
 
-# Whether the parameter `i` of `f` is not the array of inline roots of an argument split
-# in two (Julia 1.12+), or is one of an argument whose other fields, in its data operand,
-# can hold no derivative: then the rule reads every derivative-carrying byte of the
-# argument through the roots array.
-function custom_rule_roots_cover_argument(f::LLVM.Function, i::Int)::Bool
+# Whether a field of `T` outside its inline roots can hold a derivative, as a number can.
+function data_holds_derivative(T::DataType)::Bool
+    world = enzyme_world()
+    for ty in non_rooted_types(T)
+        active_reg(ty, world) == AnyState || return true
+    end
+    return false
+end
+
+# The type of the argument whose array of inline roots the parameter `i` of `f` is (Julia
+# 1.12+), or `nothing` if it is another parameter.
+function custom_rule_rooted_type(f::LLVM.Function, i::Int)
     for attr in collect(f.parameter_attributes[i])
         isa(attr, LLVM.StringAttribute) && attr.kind == "enzymejl_rooted_typ" || continue
-        T = Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, (attr::LLVM.StringAttribute).value)))
-        (T isa DataType && inline_roots_type(T) != 0) || return false
-        world = enzyme_world()
-        for ty in non_rooted_types(T)
-            active_reg(ty, world) == AnyState || return false
-        end
+        return Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, (attr::LLVM.StringAttribute).value)))
     end
-    return true
+    return nothing
+end
+
+# The operands of the custom rule `f` that receive the Julia argument with an operand at
+# position `i`: `:whole` if that is the only one, or if it is the array of inline roots of an
+# argument whose data can hold no derivative; `:data` for such data; the position of the
+# other operand if the argument is split in two and its data can hold a derivative;
+# `:unknown` if the type of the argument is not known.
+function custom_rule_partner(f::LLVM.Function, i::Int)::Union{Symbol, Int}
+    i <= length(f.parameters) || return :unknown
+    T = custom_rule_rooted_type(f, i)
+    if T !== nothing
+        (T isa DataType && inline_roots_type(T) != 0) || return :unknown
+        return data_holds_derivative(T) ? i - 1 : :whole
+    end
+    T, _ = enzyme_extract_parm_type(f, i, false)
+    T === nothing && return :unknown
+    inline_roots_type(T) == 0 && return :whole
+    # The roots follow the data.
+    (T isa DataType && i < length(f.parameters) && custom_rule_rooted_type(f, i + 1) === T) || return :unknown
+    return data_holds_derivative(T) ? i + 1 : :data
 end
 
 # Record each by-reference argument of the custom-rule `call` that receives `ptr`,
 # `offset` bytes into `base`, as a read of the argument's bytes, and return true; or
 # return false, and the slot escapes, unless every position receiving `ptr` is a
-# `nocapture` `readonly` argument of known size passed in one operand, or the roots array
-# of an argument whose data holds no derivative (`custom_rule_roots_cover_argument`).
+# `nocapture` `readonly` argument of known size. Of an argument split into its data and an
+# array of its inline roots, both are such reads if the data can hold a derivative, and
+# only the roots array is one otherwise (`custom_rule_partner`).
 function custom_rule_reference_reads!(cf::ConstantFields, @nospecialize(base::LLVM.Value), call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), offset::Int)::Bool
     callee = call.called_operand
     (custom_rule_callee(callee) && callee != ptr) || return false
     reads = Tuple{Int, Int}[]
+    found = false
     for (i, arg) in enumerate(call.arguments)
         arg == ptr || continue
-        custom_rule_single_operand(callee, i) || return false
-        custom_rule_roots_cover_argument(callee, i) || return false
+        partner = custom_rule_partner(callee, i)
+        partner === :unknown && return false
         attrs = call_argument_attributes(call, i)
         (any(is_nocapture_attr, attrs) && any(is_readonly, attrs)) || return false
+        found = true
+        partner === :data && continue
         len = nothing
         for attr in attrs
             if isa(attr, LLVM.StringAttribute) && attr.kind == "enzyme_pointee_size"
@@ -784,7 +819,7 @@ function custom_rule_reference_reads!(cf::ConstantFields, @nospecialize(base::LL
         (len === nothing || len <= 0) && return false
         push!(reads, (i, len))
     end
-    isempty(reads) && return false
+    found || return false
     for (i, len) in reads
         push!(get!(cf.rule_reads, base, Tuple{LLVM.CallInst, Int, Int, Int}[]), (call, i, offset, len))
     end
@@ -2924,6 +2959,29 @@ function rule_region_classes(
     return classes
 end
 
+# Whether `ld` reads a value stored inline in an immutable object that the code names, as a
+# number of a record that is a global constant. Nothing can write there. An object behind
+# a reference in it can change, and so can a mutable object that the code names.
+function reads_immutable_literal(ld::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, Nothing}, dl::LLVM.DataLayout)::Bool
+    base, off = get_base_and_offset(ld.operands[1]; inttoptr = true, inst = ld)
+    if isa(base, LLVM.ConstantInt)
+        # Before Julia 1.12 the number can be the address of a field.
+        address = convert(UInt, base)
+        object = literal_object_at(enzyme_ctx, address)
+        object === nothing && return false
+        T = type_of_object_at(object)
+        off += Int(address - object)
+    elseif isa(base, LLVM.GlobalVariable) || (isa(base, LLVM.LoadInst) && isa(base.operands[1], LLVM.GlobalVariable))
+        legal, object = absint(base, enzyme_ctx, false, true)
+        legal || return false
+        T = Core.Typeof(unbind(object))
+    else
+        return false
+    end
+    (isconcretetype(T) && !ismutabletype(T) && !(T <: Type)) || return false
+    return 0 <= off && off + Int(LLVM.storage_size(dl, ld.value_type)) <= sizeof(T)
+end
+
 # Julia can copy a record into a second slot when packing varargs. Only tracked
 # pointers have field classes that can be marked constant. For a scalar reload,
 # check every write to the source bytes instead, including overlapping stores.
@@ -2933,6 +2991,7 @@ function constant_rule_value(cf::ConstantFields, @nospecialize(val::LLVM.Value),
     constant_field_data(cf, val, Set{LLVM.Value}()) && return true
     isa(val, LLVM.LoadInst) || return false
     isa(val.value_type, LLVM.PointerType) && return false
+    reads_immutable_literal(val, cf.enzyme_ctx, dl) && return true
     base, off = constant_field_pointer(val.operands[1])
     is_constant_field_base(cf, base) || return false
     places = constant_field_places(cf, base)
@@ -3163,12 +3222,15 @@ end
 # needs no shadow even when its stored object could otherwise hold derivatives.
 # A custom rule that reads bytes holding data that is not constant receives its
 # argument with a shadow, so the fields in those bytes are dropped too; the
-# rule arguments refused so are returned.
+# rule arguments refused so are returned. An argument split in two whose data can hold a
+# derivative is refused when either operand is.
 function settle_constant_fields!(
         cf::ConstantFields, rules::RuleRegions, accesses::FieldAccesses,
         dl::LLVM.DataLayout, enzyme_ctx::Union{EnzymeContext, Nothing},
     )::Set{RuleArgument}
     rule_classes = Dict{RuleArgument, Set{ConstantField}}()
+    # The other operand of an argument split in two whose data can hold a derivative.
+    partners = Dict{RuleArgument, Int}()
     rule_observed = Set{ConstantField}()
     if !isempty(rules)
         offsets = rule_field_offsets(cf)
@@ -3176,6 +3238,9 @@ function settle_constant_fields!(
             classes = rule_region_classes(cf, offsets, regions)
             rule_classes[key] = classes
             union!(rule_observed, classes)
+            call, i = key
+            partner = custom_rule_partner(call.called_operand, i)
+            partner isa Int && (partners[key] = partner)
         end
     end
     unobserved, rule_only = unobserved_fields(cf, rule_observed)
@@ -3247,8 +3312,16 @@ function settle_constant_fields!(
                     break
                 end
             end
+            partner = get(partners, key, nothing)
+            if ok && partner !== nothing
+                # The rule receives both operands with one annotation.
+                other = (call, partner)
+                ok = haskey(rules, other) ? !(other in refused) :
+                    constant_field_data(cf, constant_field_pointer(call.arguments[partner])[1], Set{LLVM.Value}())
+            end
             ok && continue
             push!(refused, key)
+            partner === nothing || (changed = true)
             for class in rule_classes[key]
                 if get(cf.constant, class, false)
                     cf.constant[class] = false
@@ -3339,6 +3412,7 @@ function record_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ct
     # in one class. Offsets are bytes into the root.
     accesses = FieldAccesses()
     zeroed = Dict{LLVM.Value, Vector{Tuple{Int, Int}}}()
+    filled = Dict{LLVM.Value, Vector{Tuple{Int, Int}}}()
     for (base, ls) in cf.loads
         places = constant_field_places(cf, base)
         for (inst, off) in Iterators.flatten((ls, cf.stores[base]))
@@ -3356,6 +3430,9 @@ function record_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ct
         end
         for (off, len) in cf.zeroed[base], (root, delta) in places
             push!(get!(zeroed, root, Tuple{Int, Int}[]), (off + delta, len))
+        end
+        for (off, len) in cf.filled[base], (root, delta) in places
+            push!(get!(filled, root, Tuple{Int, Int}[]), (off + delta, len))
         end
     end
     copied = Dict{LLVM.Value, Vector{Tuple{Int, Int}}}()
@@ -3408,6 +3485,10 @@ function record_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ct
                     fields[foff] = false
                 end
             end
+        end
+        # What is not zero there is no reference.
+        for (off, len) in get(filled, root, Tuple{Int, Int}[]), foff in keys(fields)
+            off < foff + sizeof(Int) && foff < off + len && (fields[foff] = false)
         end
         for (foff, ok) in fields
             ok && push!(candidates, (root, foff))
@@ -3511,14 +3592,16 @@ function tag_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ctx::
         haskey(md, "enzyme_inactive") || (md["enzyme_inactive"] = inactive_md(INACTIVE_CONSTANT_FIELD))
     end
     # The custom-rule arguments whose bytes hold only constant data: the rule receives
-    # them as `Const` (`constant_rule_argument`).
+    # them as `Const` (`constant_rule_argument`). One split in two is tagged at its roots.
     rule_args = Dict{LLVM.CallInst, Vector{Int}}()
     for (call, i) in keys(rules)
-        (call, i) in refused && !(cf.repeated && constant_rule_argument(call, i)) && continue
-        push!(get!(rule_args, call, Int[]), i)
+        partner = custom_rule_partner(call.called_operand, i)
+        tagged = partner isa Int ? max(i, partner) : i
+        (call, i) in refused && !(cf.repeated && constant_rule_argument(call, tagged)) && continue
+        push!(get!(rule_args, call, Int[]), tagged)
     end
     for (call, idxs) in rule_args
-        sort!(idxs)
+        unique!(sort!(idxs))
         call.metadata[CONSTANT_RULE_ARGS] = MDNode(LLVM.Metadata[MDString(string(i)) for i in idxs])
     end
     if cf.repeated
