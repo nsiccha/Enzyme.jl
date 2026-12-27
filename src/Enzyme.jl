@@ -215,6 +215,9 @@ mutable struct EnzymeContext
     # Compile without libEnzyme's tape arena: another compilation is in progress, which may
     # differentiate what this one compiles again (repair `tape_arena`).
     without_tape_arena::Bool
+    # This particular thunk is being rebuilt for import by another derivative.
+    # A worker compiled inside a first-order derivative still needs its frame.
+    without_growth_frame::Bool
     # Shared derivatives of `@noinline` callees (repair `shared_callee_derivatives`, see
     # `src/compiler/shared_callees.jl`): the job of this compilation (a `CompilerJob`),
     # whether it may call them, the ones its module calls or defines by what libEnzyme asked
@@ -263,6 +266,7 @@ mutable struct EnzymeContext
         Any[],
         true,
         nothing,
+        false,
         false,
         false,
         false,

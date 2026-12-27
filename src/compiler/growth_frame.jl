@@ -142,6 +142,19 @@ function require_growth_frame!(mod)
     return nothing
 end
 
+# When an outer derivative imports the adjoint, keep the storage moves and
+# the tape unchanged. Drop only the call that registers the restored vector
+# for extension at the boundary of a standalone Reverse call. The Julia
+# helper is @noinline, so the call is still present before LLVM optimization.
+function omit_growth_registration!(f::LLVM.Function)
+    for call in collect(f.users)
+        call isa LLVM.CallInst && call.called_operand == f && isempty(call.uses) ||
+            error("Cannot omit vector growth registration from an imported derivative")
+        LLVM.erase!(call)
+    end
+    return nothing
+end
+
 function track_workspace_length!(shadow, primal)
     shadow isa FloatWorkspaceVector || return nothing
     n = length(primal)
@@ -216,6 +229,7 @@ function protect_growth_frame!(mod, adjointf, mode, needed, accepts_marker)
     # Pulling the task storage lookup into it can leave JIT-only globals in
     # the package image Julia writes for its caller.
     guarded || (accepts_marker && split && can_call_out(adjointf)) || return adjointf
+    mark_tracked_tape_pool!(mod, "enzyme_growth_wrapper")
     template_fn = guarded ? guarded_growth! : unguarded_growth!
     template_name = nested_codegen!(mode, mod, template_fn, Tuple{}).name
     ctx = enzyme_context()

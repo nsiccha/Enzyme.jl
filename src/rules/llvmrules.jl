@@ -2006,7 +2006,7 @@ end
                         Any[T === nothing ? Any : T, Int, GrownShadowStorage],
                         LLVM.Value[shadow, LLVM.ConstantInt(Int64(idx)), tape],
                     )
-                    if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{}
+                    if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
                         require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
                         primal = lookup_value(gutils, new_from_original(gutils, orig.operands[1]), B)
                         grown_shadow_helper_call!(

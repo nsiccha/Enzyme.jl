@@ -969,6 +969,10 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
         end
         llvmfn = mod.functions[k_name]
 
+        if enzyme_ctx.without_growth_frame && mi.specTypes <: Tuple{typeof(remember_grown_vector!), Vararg}
+            omit_growth_registration!(llvmfn)
+        end
+
         RT = return_type(interp, mi)
 
         _, _, returnRoots0 = get_return_info(RT)
@@ -7295,7 +7299,8 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     end
     job = with_kernel_method(job)
     enzyme_ctx = EnzymeContext(job.world)
-    enzyme_ctx.without_tape_arena = isassigned(ENZYME_CONTEXT) || WITHOUT_TAPE_ARENA[]
+    enzyme_ctx.without_growth_frame = WITHOUT_TAPE_ARENA[]
+    enzyme_ctx.without_tape_arena = isassigned(ENZYME_CONTEXT) || enzyme_ctx.without_growth_frame
     enzyme_ctx.job = job
     enzyme_ctx.share_callees = shares_callee_derivatives(job, enzyme_ctx)
     # LLVM.jl logs the warnings that Enzyme reports as LLVM diagnostics with `@warn`, from
@@ -7321,7 +7326,7 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
             task.logstate = previous_logstate
         end
     else
-        @with ENZYME_CONTEXT => enzyme_ctx Base.CoreLogging.CURRENT_LOGSTATE => logstate begin
+        @with ENZYME_CONTEXT => enzyme_ctx Base.CoreLogging.CURRENT_LOGSTATE => logstate WITHOUT_TAPE_ARENA => false begin
             compile_unhooked_impl(output, job)
         end
     end
@@ -8709,7 +8714,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             link_split_existing!(mod, otherMod)
         end
         empty!(enzyme_ctx.modules_to_link)
-        if primal_target isa GPUCompiler.NativeCompilerTarget && mode != API.DEM_ForwardMode
+        if primal_target isa GPUCompiler.NativeCompilerTarget && mode != API.DEM_ForwardMode && !enzyme_ctx.without_growth_frame
             adjointf = protect_growth_frame!(mod, adjointf, mode, has_growth_rule, params.ABI <: FFIABI)
         end
         strip_invariant_group_after_inserted_errors!(mod)
@@ -9969,11 +9974,15 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 # So is one that calls the grow-storage helpers directly for a vector read from a place that
 # is not declared as one vector type (see `grown_shadow_relocation`).
 # So is one that notes which elements of shared arrays are stored and read (`takes_range_notes`).
+# A growth wrapper maintains task-local state for the caller after Reverse.
+# Import the adjoint itself, keeping its tape layout and omitting that bookkeeping.
 uses_tape_arena(mod::LLVM.Module) =
     haskey(LLVM.functions(mod), TAPE_ARENA_RESERVE) || haskey(LLVM.functions(mod), TAPE_SCOPE_RESERVE) ||
     calls_shared_callees(mod) || takes_range_notes(mod) ||
     haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees") ||
-    haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot")
+    haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot") ||
+    haskey(LLVM.flags(mod), "enzyme_growth_frame") ||
+    haskey(LLVM.flags(mod), "enzyme_growth_wrapper")
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()
