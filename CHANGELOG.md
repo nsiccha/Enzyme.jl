@@ -17,6 +17,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   address of an argument that this function only writes through or ignores, so it can read its own
   output in the reverse pass; the gradient was zero or `nan`. Check for `custom_rule_local_shadow`
   with `Enzyme.has_dogfood_repair`.
+- Reverse no longer raises `EnzymeNoTypeError` on Julia 1.10 in a loop over structs with a field
+  that the loop does not use, such as the `Int` of
+  `struct Item; p::Inner; k::Int; m::Union{Nothing, Float64}; end` in
+  `for p in items; s += p.m * p.p.v[1] * p.p.v[2]; end`. Enzyme.jl loads such a struct field by
+  field, and the loads now keep the types of the fields. Check for `unused_record_fields` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse can infer the type of a floating-point store when a vararg method
   packs a zero and a view into a tuple. Compiling calls such as `typed_vcat`
   on Julia 1.10 could warn `Cannot deduce type of store` even though the

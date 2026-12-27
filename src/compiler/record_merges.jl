@@ -122,6 +122,25 @@ function record_field_offset(dl::LLVM.DataLayout, @nospecialize(ty::LLVM.LLVMTyp
     return offset
 end
 
+# The part of `types`, the `enzyme_type` metadata of a record, that describes the `size`
+# bytes from `offset`, or `nothing` when it has no type for them. The node holds the type
+# of the value itself, unknown for a record, and then pairs of a byte offset and the node
+# for what lies there (libEnzyme's `TypeTree::toMD`).
+function record_field_types(types::LLVM.MDNode, offset::Int, size::Int)::Union{Nothing, LLVM.MDNode}
+    ops = types.operands
+    kept = LLVM.Metadata[ops[1]]
+    for i in 2:2:(length(ops) - 1)
+        at = convert(Int, LLVM.Value(ops[i])::LLVM.ConstantInt)
+        # A type at offset -1 holds for every byte.
+        if at == -1
+            push!(kept, ops[i], ops[i + 1])
+        elseif offset <= at < offset + size
+            push!(kept, LLVM.Metadata(LLVM.ConstantInt(LLVM.Int32Type(), at - offset)), ops[i + 1])
+        end
+    end
+    return length(kept) == 1 ? nothing : LLVM.MDNode(kept)
+end
+
 function split_record_load!(builder::IRBuilder, dl::LLVM.DataLayout, inst::LLVM.LoadInst)
     ty = inst.value_type
     fields = Tuple{Vector{Cuint}, LLVM.LLVMType}[]
@@ -132,6 +151,7 @@ function split_record_load!(builder::IRBuilder, dl::LLVM.DataLayout, inst::LLVM.
     i32 = LLVM.Int32Type()
     position!(builder, LLVM.before(inst))
     record = LLVM.UndefValue(ty)
+    types = haskey(inst.metadata, "enzyme_type") ? inst.metadata["enzyme_type"] : nothing
     for (path, fieldty) in fields
         indices = LLVM.Value[LLVM.ConstantInt(i32, 0)]
         for idx in path
@@ -143,6 +163,11 @@ function split_record_load!(builder::IRBuilder, dl::LLVM.DataLayout, inst::LLVM.
         align != 0 && LLVM.alignment!(field, offset == 0 ? align : gcd(align, offset))
         for key in ("tbaa", "alias.scope", "noalias")
             haskey(inst.metadata, key) && (field.metadata[key] = inst.metadata[key])
+        end
+        # The function may not use this field, and then nothing else tells its type.
+        if types isa LLVM.MDNode
+            field_types = record_field_types(types, offset, Int(LLVM.abi_size(dl, fieldty)))
+            field_types === nothing || (field.metadata["enzyme_type"] = field_types)
         end
         record = insert_value!(builder, record, field, path)
     end
@@ -174,9 +199,9 @@ for a field-wise copy (`(m.t, m.a)`), which libEnzyme already differentiated.
 
 Only non-volatile, non-atomic loads of a struct or array type that holds a floating-point
 leaf and a tracked pointer, and is not homogeneous floating-point data, are rewritten. Each
-field keeps the record's TBAA and alias metadata and an alignment implied by the record's
-alignment and the field's offset. `SplitRecordLoads[] = false` before a derivative compiles
-leaves such loads whole.
+field keeps the record's TBAA and alias metadata, its part of the record's `enzyme_type`
+and an alignment implied by the record's alignment and the field's offset.
+`SplitRecordLoads[] = false` before a derivative compiles leaves such loads whole.
 """
 function split_record_loads!(mod::LLVM.Module)
     SplitRecordLoads[] || return nothing
