@@ -1,13 +1,25 @@
+# Sort the values and all their shadows by the same permutation.
+function sort_with_shadows!(config, xs, shadows; kwargs...)
+    inds = sortperm(xs; kwargs...)
+    xs .= xs[inds]
+    # An inactive lane can be the primal itself. Remember this before
+    # shadow_at_call wraps each array in a new header for the reverse pass.
+    inactive = EnzymeRules.runtime_activity(config) ? map(Base.Fix2(===, xs), shadows) : nothing
+    for (i, dx) in enumerate(shadows)
+        inactive !== nothing && inactive[i] && continue
+        dx .= dx[inds]
+    end
+    return inds, inactive
+end
+
 function EnzymeRules.forward(
         config::EnzymeRules.FwdConfig,
         ::Const{typeof(sort!)},
-        RT::Type{<:Union{Const, DuplicatedNoNeed, Duplicated}},
-        xs::Duplicated{T};
+        ::Type{<:Union{Const, DuplicatedNoNeed, Duplicated, BatchDuplicatedNoNeed, BatchDuplicated}},
+        xs::Union{Duplicated{T}, BatchDuplicated{T}};
         kwargs...,
     ) where {T <: AbstractArray{<:AbstractFloat}}
-    inds = sortperm(xs.val; kwargs...)
-    xs.val .= xs.val[inds]
-    xs.dval .= xs.dval[inds]
+    sort_with_shadows!(config, xs.val, array_storage_shadows(xs); kwargs...)
     if EnzymeRules.needs_primal(config) && EnzymeRules.needs_shadow(config)
         return xs
     elseif EnzymeRules.needs_shadow(config)
@@ -19,29 +31,17 @@ function EnzymeRules.forward(
     end
 end
 
+# Even if the result is unused, the caller can still see the sorted array.
 function EnzymeRules.forward(
         config::EnzymeRules.FwdConfig,
         ::Const{typeof(sort!)},
-        RT::Type{<:Union{Const, BatchDuplicatedNoNeed, BatchDuplicated}},
-        xs::BatchDuplicated{T, N};
+        ::Type{<:Const},
+        xs::Const{<:AbstractArray{<:AbstractFloat}};
         kwargs...,
-    ) where {T <: AbstractArray{<:AbstractFloat}, N}
-    inds = sortperm(xs.val; kwargs...)
-    xs.val .= xs.val[inds]
-    for i in 1:N
-        xs.dval[i] .= xs.dval[i][inds]
-    end
-    if EnzymeRules.needs_primal(config) && EnzymeRules.needs_shadow(config)
-        return xs
-    elseif EnzymeRules.needs_shadow(config)
-        return xs.dval
-    elseif EnzymeRules.needs_primal(config)
-        return xs.val
-    else
-        return nothing
-    end
+    )
+    sort!(xs.val; kwargs...)
+    return EnzymeRules.needs_primal(config) ? xs.val : nothing
 end
-
 
 # The shadow as it was when the rule ran, for its reverse pass. Since Julia 1.11 an in-place
 # resize after the call (`resize!`, `unique!`, `push!`, `deleteat!`, ...) rewrites the shadow
@@ -53,39 +53,56 @@ shadow_at_call(dval::AbstractArray) = dval
 end
 
 function EnzymeRules.augmented_primal(
-        config::EnzymeRules.RevConfigWidth{1},
+        config::EnzymeRules.RevConfig,
         ::Const{typeof(sort!)},
-        RT::Type{<:Union{Const, DuplicatedNoNeed, Duplicated}},
-        xs::Duplicated{T};
+        ::Type{<:Union{Const, DuplicatedNoNeed, Duplicated, BatchDuplicatedNoNeed, BatchDuplicated}},
+        xs::Union{Duplicated{T}, BatchDuplicated{T}};
         kwargs...,
     ) where {T <: AbstractArray{<:AbstractFloat}}
-    inds = sortperm(xs.val; kwargs...)
-    xs.val .= xs.val[inds]
-    xs.dval .= xs.dval[inds]
-    if EnzymeRules.needs_primal(config)
-        primal = xs.val
-    else
-        primal = nothing
-    end
-    if RT <: Const
-        shadow = nothing
-    else
-        shadow = xs.dval
-    end
-    return EnzymeRules.AugmentedReturn(primal, shadow, (inds, shadow_at_call(xs.dval)))
+    shadows = array_storage_shadows(xs)
+    inds, inactive = sort_with_shadows!(config, xs.val, shadows; kwargs...)
+    primal = EnzymeRules.needs_primal(config) ? xs.val : nothing
+    shadow = EnzymeRules.needs_shadow(config) ? xs.dval : nothing
+    return EnzymeRules.AugmentedReturn(primal, shadow, (inds, map(shadow_at_call, shadows), inactive))
 end
 
 function EnzymeRules.reverse(
-        config::EnzymeRules.RevConfigWidth{1},
+        config::EnzymeRules.RevConfig,
         ::Const{typeof(sort!)},
-        RT::Type{<:Union{Const, DuplicatedNoNeed, Duplicated}},
+        ::Type{<:Union{Const, DuplicatedNoNeed, Duplicated, BatchDuplicatedNoNeed, BatchDuplicated}},
         tape,
-        xs::Duplicated{T};
+        xs::Union{Duplicated{T}, BatchDuplicated{T}};
         kwargs...,
     ) where {T <: AbstractArray{<:AbstractFloat}}
-    inds, dval = tape
-    back_inds = sortperm(inds)
-    dval .= dval[back_inds]
+    inds, shadows, inactive = tape
+    for (i, dx) in enumerate(shadows)
+        inactive !== nothing && inactive[i] && continue
+        # Send the adjoint of each sorted element back to its original position.
+        dx[inds] = copy(dx)
+    end
+    return (nothing,)
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig,
+        ::Const{typeof(sort!)},
+        ::Type{<:Const},
+        xs::Const{<:AbstractArray{<:AbstractFloat}};
+        kwargs...,
+    )
+    sort!(xs.val; kwargs...)
+    primal = EnzymeRules.needs_primal(config) ? xs.val : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        ::Const{typeof(sort!)},
+        ::Type{<:Const},
+        ::Nothing,
+        xs::Const{<:AbstractArray{<:AbstractFloat}};
+        kwargs...,
+    )
     return (nothing,)
 end
 
