@@ -7,11 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
-- Reverse gives the right gradient when a function makes an array and hands it to one function that
-  both appends to it and reads it, such as `append_and_sum!([1.0, 0.0], k)`, if that function is not
-  inlined and the result is used again, for example squared or in a loop. The gradient was zero
-  without an error, or the reverse wrote past the end of the array's storage and Julia's garbage
-  collector crashed later. Seen on Julia 1.13. The repair is in libEnzyme.
+- On Julia 1.13, Reverse gives the right gradient when a function makes an array and hands it to one
+  function that both appends to it and reads it, such as `append_and_sum!([1.0, 0.0], k)`, if that
+  function is not inlined and the result is used again, for example squared or in a loop. The
+  gradient was zero without an error, or the reverse wrote past the end of the array's storage and
+  Julia's garbage collector crashed later. Julia 1.10 and 1.12 were right before. On 1.12 the
+  compiler cannot show that such a function keeps no reference to the array, so Enzyme already
+  kept the array's derivatives for the reverse pass. The repair is in libEnzyme.
   Check for `grown_local_shadow` with `Enzyme.has_dogfood_repair`.
 - `Enzyme.has_dogfood_repair(:returned_addresses)` now identifies the native repair for
   reads and writes through addresses returned by calls. A write through a returned object
