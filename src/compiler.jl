@@ -2652,7 +2652,7 @@ function nested_codegen!(
     make_slots_symbolic!(otherMod, enzyme_ctx)
 
     interp = GPUCompiler.get_interpreter(job)
-    call_throwing_callees!(otherMod, job, meta, interp, enzyme_ctx)
+    invoke_error_only_callees!(otherMod, job, meta, interp, enzyme_ctx)
     prepare_llvm(interp, otherMod, job, meta, enzyme_ctx)
 
     entry = (meta.entry::LLVM.Function).name::String
@@ -4063,7 +4063,7 @@ include("compiler/bitcode_wrappers.jl")
 include("compiler/property_calls.jl")
 include("compiler/opaque_closures.jl")
 include("compiler/swallowed_errors.jl")
-include("compiler/throwing_callees.jl")
+include("compiler/error_only_callees.jl")
 
 function enzyme!(
         job::CompilerJob,
@@ -8042,7 +8042,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     edges = enzyme_ctx.edges
 
     primal_interp = GPUCompiler.get_interpreter(primal_job)
-    call_throwing_callees!(mod, primal_job, meta, primal_interp, enzyme_ctx)
+    invoke_error_only_callees!(mod, primal_job, meta, primal_interp, enzyme_ctx)
     prepare_llvm(primal_interp, mod, primal_job, meta, enzyme_ctx)
     for f in mod.functions
         permit_inlining!(f)
