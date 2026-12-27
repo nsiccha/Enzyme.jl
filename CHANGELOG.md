@@ -185,7 +185,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   - a helper writes through a view with a vector of indices, such as `view(vec(a), [1, 3])`;
   - a round of a loop leaves the number for a later round, which reads it through a view or
     `vec(a)` of its own;
-  - two functions that call each other write and read it.
+  - two functions that call each other write and read it;
+  - a helper returns either an array of a `Const` tuple or struct, or a view of it, or a new array, and
+    the function writes into what it got. The arrays are compared when the derivative runs, so that a
+    write into the new one is accepted. If the `Const` array is itself an argument of the differentiated
+    function, both raise, as before.
 
   On the other hand, constants from an array that a helper builds with `push!`, `pushfirst!`,
   `insert!`, `popfirst!` or `deleteat!` may be written into a `Const` array and read back. That
