@@ -64,6 +64,9 @@ function test_worker(name)
         # Run these testsets with multiple threads.
         return addworker(; exeflags = ["--threads=2"])
     end
+    # It lifts the freeze of the compiler's world, which cannot be undone in its process.
+    name == "attributor_stages" || return nothing
+    return addworker()
 end
 
 const init_code = quote end
