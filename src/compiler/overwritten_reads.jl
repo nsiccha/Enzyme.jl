@@ -3077,8 +3077,59 @@ end
 
 const OVERWRITTEN_READ_HEADLINE = "The derivative of values stored in an array would be lost."
 
+# Printing an instruction separately makes LLVM number the whole function again.
+# For a batch, walk the instructions and LLVM's print of the function in the same
+# order. Keep only the lines we need, keyed by instruction (even two identical
+# stores can belong to different readers). The original function stays fixed
+# while we build the checks in the derivative. Metadata references then use
+# the numbers in the printed function, which can differ from a standalone print.
+const OverwriteText = Dict{LLVM.Instruction, String}
+const MIN_BATCHED_INSTRUCTIONS = 64
+
+# LLVM starts an instruction with two spaces and a result or an opcode. Block
+# labels, debug records and continuations (e.g. switch cases and the closing
+# bracket, or the destinations of an invoke) do not start this way.
+function starts_instruction(line::SubString{String})::Bool
+    ncodeunits(line) >= 3 && startswith(line, "  ") || return false
+    return line[3] == '%' || 'a' <= line[3] <= 'z'
+end
+
+function overwrite_text(fn::LLVM.Function, pairs::Vector{LatePair})::OverwriteText
+    text = OverwriteText()
+    # Printing every operand in the function costs more than a few slot walks.
+    2 * length(pairs) < MIN_BATCHED_INSTRUCTIONS && return text
+    for (_, _, found) in pairs
+        text[found.read::LLVM.Instruction] = ""
+        text[found.write::LLVM.Instruction] = ""
+    end
+    length(text) < MIN_BATCHED_INSTRUCTIONS && return empty!(text)
+    lines = Iterators.filter(starts_instruction, eachsplit(string(fn), '\n'))
+    next = iterate(lines)
+    for block in fn.blocks, inst in block.instructions
+        # If the printer's layout changes, discard the entire index.
+        next === nothing && return empty!(text)
+        line, state = next
+        # The usual witnesses fit on one line. Keep the standalone printer for
+        # other uses of an escaped pointer, which can span several lines.
+        if haskey(text, inst) && isa(inst, Union{LLVM.LoadInst, LLVM.StoreInst, LLVM.CallInst, LLVM.PtrToIntInst})
+            text[inst] = String(line)
+        end
+        next = iterate(lines, state)
+    end
+    next === nothing || empty!(text)
+    return text
+end
+
+function overwrite_instruction(text::OverwriteText, @nospecialize(inst::LLVM.Instruction))::String
+    line = get(text, inst, "")
+    isempty(line) || return line
+    return text[inst] = string(inst)
+end
+
 # With `one_of_many`, the array that is read may share memory with another one than that of the store.
-function overwritten_read_message(found::LateReads, origin::PairOrigin, one_of_many::Bool = false)::String
+function overwritten_read_message(
+        found::LateReads, origin::PairOrigin, one_of_many::Bool = false, text::OverwriteText = OverwriteText(),
+    )::String
     io = IOBuffer()
     println(io, OVERWRITTEN_READ_HEADLINE)
     println(io)
@@ -3128,8 +3179,8 @@ function overwritten_read_message(found::LateReads, origin::PairOrigin, one_of_m
         )
     end
     println(io)
-    println(io, (one_of_many ? " A store:   " : " The store: ") * string(found.write))
-    println(io, " The read:  " * string(found.read))
+    println(io, one_of_many ? " A store:   " : " The store: ", overwrite_instruction(text, found.write))
+    println(io, " The read:  ", overwrite_instruction(text, found.read))
     return String(take!(io))
 end
 
@@ -3149,9 +3200,10 @@ function check_overwritten_reads!(B::LLVM.IRBuilder, gutils::GradientUtils, orig
     end
     pairs = late_pairs(fn, ArraysBySource(fn.parent, constants, shadoweds), gutils)
     relies_on_separate_arrays!(fn.parent, pairs)
-    raise_behind_objects!(B, gutils, orig, filter(has_object, pairs))
+    text = overwrite_text(fn, pairs)
+    raise_behind_objects!(B, gutils, orig, filter(has_object, pairs), text)
     filter!(!has_object, pairs)
-    start_range_notes!(B, gutils, orig, pairs)
+    start_range_notes!(B, gutils, orig, pairs, text)
     many = Dict{PairOrigin, Vector{LatePair}}()
     for pair in pairs
         reader, writer, found = pair
@@ -3164,10 +3216,10 @@ function check_overwritten_reads!(B::LLVM.IRBuilder, gutils::GradientUtils, orig
         b = argument_array!(B, given_b, writer, fn.parent.datalayout)
         overlap = arrays_overlap!(B, a, reader, b, writer, overlap_kind(reader, writer, found))
         overlap = views_overlap!(B, gutils, overlap, given_a, reader, given_b, writer)
-        raise_overwritten_read!(B, orig, overwritten_read_message(found, pair_origin(pair)), overlap)
+        raise_overwritten_read!(B, orig, overwritten_read_message(found, pair_origin(pair), false, text), overlap)
     end
     for origin in sort!(collect(keys(many)))
-        check_many_pairs!(B, gutils, orig, many[origin], origin)
+        check_many_pairs!(B, gutils, orig, many[origin], origin, text)
     end
     return nothing
 end
@@ -3250,7 +3302,9 @@ function object_tables!(
 end
 
 # The same for pairs of which one array or both are behind another object.
-function raise_behind_objects!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, pairs::Vector{LatePair})::Nothing
+function raise_behind_objects!(
+        B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, pairs::Vector{LatePair}, text::OverwriteText,
+    )::Nothing
     isempty(pairs) && return nothing
     fn = orig.parent.parent
     plans = ObjectPlans()
@@ -3265,11 +3319,11 @@ function raise_behind_objects!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::L
         if length(group) > 1
             readers = unique!(ArgumentArray[pair[1] for pair in group])
             lost = object_tables!(B, gutils, orig, plans, group, readers)
-            raise_many_pairs!(B, orig, group, origin, lost)
+            raise_many_pairs!(B, orig, group, origin, lost, text)
             continue
         end
         reader, writer, found = only(group)
-        message = overwritten_read_message(found, origin)
+        message = overwritten_read_message(found, origin, false, text)
         a = object_and_plan!(B, gutils, fn, reader, false, plans)
         b = object_and_plan!(B, gutils, fn, writer, true, plans)
         raise_overwritten_read!(B, orig, message, overwritten_between!(B, a, b))
@@ -3279,7 +3333,7 @@ function raise_behind_objects!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::L
         for beside in pairs_of_objects(pairs, side)
             array, origin = first(beside)[side], pair_origin(first(beside))
             lost = overwritten_behind!(B, gutils, fn, array, side == 2, beside, plans)
-            message = overwritten_read_message(last(first(beside)), origin, length(beside) > 1)
+            message = overwritten_read_message(last(first(beside)), origin, length(beside) > 1, text)
             raise_overwritten_read!(B, orig, message, lost)
         end
     end
@@ -3288,21 +3342,21 @@ end
 
 # The same for many pairs of one origin at once.
 function check_many_pairs!(
-        B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, many::Vector{LatePair}, origin::PairOrigin,
+        B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, many::Vector{LatePair}, origin::PairOrigin, text::OverwriteText,
     )::Nothing
     readers = unique!(ArgumentArray[pair[1] for pair in many])
     lost = first_overwritten!(B, gutils, orig.parent.parent, many, readers)
-    return raise_many_pairs!(B, orig, many, origin, lost)
+    return raise_many_pairs!(B, orig, many, origin, lost, text)
 end
 
 function raise_many_pairs!(
-        B::LLVM.IRBuilder, orig::LLVM.CallInst, many::Vector{LatePair}, origin::PairOrigin, @nospecialize(lost::LLVM.Value),
+        B::LLVM.IRBuilder, orig::LLVM.CallInst, many::Vector{LatePair}, origin::PairOrigin, @nospecialize(lost::LLVM.Value), text::OverwriteText,
     )::Nothing
     # The first is never raised. The pairs of one reader stand together.
     messages = LLVM.Constant[]
     for (k, (reader, _, found)) in enumerate(many)
         (k > 1 && many[k - 1][1] == reader) && continue
-        push!(messages, globalstring_ptr!(B, overwritten_read_message(found, origin, true), "enz_exception"))
+        push!(messages, globalstring_ptr!(B, overwritten_read_message(found, origin, true, text), "enz_exception"))
     end
     pushfirst!(messages, first(messages))
     # A dynamic call, for the reason given in `julia_undef_value_for_type`.

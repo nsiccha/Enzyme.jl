@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- When checking for overwritten reads in many arrays, Enzyme now formats the
+  stores and reads in a batch during compilation. The overlap checks and
+  the instructions shown in each error stay the same. Metadata numbers in
+  large batches now match LLVM's print of the function. Check with
+  `Enzyme.has_dogfood_repair(:batched_overwrite_messages)`.
 - Forward through `LAPACK.trtrs!` now accepts calls that need only the tangent, including
   batches of directions. These could raise a `MethodError` on Julia 1.12 and later.
   The rule also stops copying the n×n matrix tangent. It allocates nothing for a vector
