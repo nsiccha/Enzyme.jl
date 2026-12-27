@@ -7,6 +7,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `make_zero` now preserves named tuple fields declared as `Type{T}`, such as
+  `Type{Int}` or `Type{Vector}`, while zeroing differentiable fields alongside them.
+  Check for `make_zero_namedtuple_types` with `Enzyme.has_dogfood_repair`.
 - Reverse again removes a cache of numbers that nothing reads when libEnzyme reserves it from the
   derivative's tape arena. Since `tape_arena` such a cache stayed, with the stores that fill it, and
   a long one could take memory with `malloc`. `Enzyme.derivative_report` listed that as a native

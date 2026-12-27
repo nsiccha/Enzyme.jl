@@ -879,6 +879,23 @@ end
 @testset "make_zero!" test_make_zero!()
 @testset "remake_zero!" test_remake_zero!()
 
+@testset "make_zero preserves Type{T} fields of named tuples" begin
+    for T in (Int, Vector, Union{Int, Float64})
+        x = NamedTuple{(:T,), Tuple{Type{T}}}((T,))
+        @test @inferred(make_zero(x)) === x
+        @test make_zero(x, Val(true)) === x
+    end
+
+    v = [1.0]
+    x = @NamedTuple{x::Vector{Float64}, T::Type{Int}, alias::Any}((v, Int, v))
+    z = @inferred make_zero(x)
+    @test typeof(z) === typeof(x)
+    @test z.T === Int
+    @test z.x == [0.0]
+    @test z.x === z.alias && z.x !== v
+    @test v == [1.0]
+end
+
 # `make_zero(x)` of a tuple, named tuple or `Ref` of floating-point numbers,
 # integers, and arrays and `Ref`s of floating-point numbers makes no `seen`
 # table; `make_zero!(x)` and `remake_zero!(x)` of one make no `seen` set.
