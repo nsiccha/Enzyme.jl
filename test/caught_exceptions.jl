@@ -701,6 +701,45 @@ end
     @test caught_after(Reverse, f, Active(x), k, n) == (lost ? LostUpdate() : ErrorException("after the derivative"))
 end
 
+# Enzyme adds an error to the inner `catch`, which may write to the array of a callable that is not
+# `Const`, and the code after it stays. The first `try` ends there too. On Julia 1.10, Reverse counted the
+# code after it as still inside, and took a handler off that was not its own, which ended Julia.
+struct TryAfterTry
+    w::Vector{Float64}
+end
+@noinline tail_sum(w, i, x) = i > length(w) ? 0.0 : w[i] * x + tail_sum(w, i + 1, x)
+function (h::TryAfterTry)(x)
+    s = 0.3x
+    try
+        try
+        catch
+            try
+                s += h.w[2] * x
+                s += tail_sum(h.w, 3, x) * 0.5
+            catch
+                error("wrapped")
+            end
+        end
+        try
+        catch
+            return s * x
+        end
+    catch
+    end
+    return s
+end
+@testset "a try after another one" begin
+    h = TryAfterTry([1.7, 2.0, -0.6])
+    derivative, primal = autodiff(ForwardWithPrimal, h, Duplicated(0.7, 1.0))
+    @test primal ≈ 0.21
+    @test derivative ≈ 0.3
+    (derivative,), primal = autodiff(ReverseWithPrimal, h, Active, Active(0.7))
+    @test primal ≈ 0.21
+    @test derivative ≈ 0.3
+    # The handlers of Julia are still in order.
+    @test (try; error("later"); catch err; err; end) isa ErrorException
+end
+
 @testset "the error says what to do" begin
     msg = sprint(showerror, LostUpdate())
     @test occursin("Reverse mode cannot compute this gradient", msg)
