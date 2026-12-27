@@ -25,6 +25,8 @@ const NEVER_THROWS = (
     "ijl_excstack_state", "jl_current_exception", "ijl_current_exception", "julia.except_enter",
     "julia.safepoint", "julia.write_barrier", "julia.get_pgcstack", "julia.pointer_from_objref",
     "julia.gc_alloc_obj", "julia.gc_loaded", "julia.call", "julia.typeof",
+    # Named like intrinsics, but LLVM does not know them.
+    "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
 )
 
 # Julia 1.13 sets up the handler on the stack and calls setjmp directly. Match
@@ -508,10 +510,7 @@ function returns_after_write(inst::LLVM.Instruction)::Bool
             push!(seen, bb)
             inst = first(bb.instructions)
         else
-            if isa(inst, LLVM.CallInst)
-                fn = inst.called_operand
-                isa(fn, LLVM.Function) && LLVM.isintrinsic(fn) || return false
-            end
+            isa(inst, LLVM.CallInst) && may_throw(inst) && return false
             next = LLVM.next(inst)
             next === nothing && return false
             inst = next
@@ -1171,7 +1170,8 @@ end
 
 is_unknown(place::ChangedPlace)::Bool = place.type == LLVM.VoidType()
 
-# A call of this function asks the reverse pass to raise if the shadow of its argument is not zero.
+# A call of this function asks the reverse pass to raise if the shadow of its argument is not zero: that
+# of an object, or, with a zero as a second argument, that of the float at an address.
 const LOST_UPDATE_CHECK = "julia.enzyme.lost_update_check"
 
 function mark_lost_updates!(B::LLVM.IRBuilder, places)::Nothing
@@ -1189,7 +1189,16 @@ function mark_lost_updates!(B::LLVM.IRBuilder, places)::Nothing
             byte = LLVM.Int8Type()
             ptr = bitcast!(B, place.base, LLVM.PointerType(byte, space))
             ptr = gep!(B, byte, ptr, LLVM.Value[LLVM.ConstantInt(place.offset)])
-            args = LLVM.Value[bitcast!(B, ptr, LLVM.PointerType(place.type, space)), LLVM.null(place.type)]
+            ptr = bitcast!(B, ptr, LLVM.PointerType(place.type, space))
+            if place.type == tracked_reference_type()
+                # The object that is there now. The `catch` of Julia 1.13 clears the slots of its variables.
+                object = load!(B, place.type, ptr)
+                # As Julia does: a slot has not kept its value from before the `try`.
+                object.volatile = true
+                args = LLVM.Value[object]
+            else
+                args = LLVM.Value[ptr, LLVM.null(place.type)]
+            end
         end
         call!(B, FT, check, args)
     end
@@ -1242,12 +1251,8 @@ function check_lost_update!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM
         end
         type = orig.arguments[2].value_type
         value = load!(B, type, shadow)
-        if isa(type, LLVM.PointerType)
-            call_lost_update_check!(B, raise_lost_update, value, LLVM.null(type))
-        else
-            changed = fcmp!(B, LLVM.RealPredicate.UNE, value, LLVM.null(type))
-            call_lost_update_check!(B, raise_lost_update, changed, changed)
-        end
+        changed = fcmp!(B, LLVM.RealPredicate.UNE, value, LLVM.null(type))
+        call_lost_update_check!(B, raise_lost_update, changed, changed)
     end
     return nothing
 end
