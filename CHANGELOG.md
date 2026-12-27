@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse and Forward could miss a match when comparing an argument
+  with an object from an array using `===`. This gave wrong values and derivatives.
+  In Reverse through a CUDA kernel launch it could raise “Deactivating wrong context”
+  while computing the tape type. Check for `object_identity_search` with
+  `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, the first derivative of a session now uses the native code that a package loaded
   after Enzyme holds for Enzyme's compiler, because it takes derivatives while it precompiles.
   Enzyme compiled those functions again in every session: in split mode always, and in the other
