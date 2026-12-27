@@ -244,7 +244,8 @@ end
 The parameters of `primalf` whose data the readonly check follows. `err_if_written`
 is `true` for the function argument alone (`err_if_func_written`), or a tuple with
 one entry per element of `TT.parameters`, the function first, as the rules of a
-dynamic call request it (`src/rules/jitrules.jl`). Only arguments whose type can
+dynamic call request it (`src/rules/jitrules.jl`): `true`, `false`, or places that are
+read later, which are not for this check (`ReadLaterArg`). Only arguments whose type can
 hold derivative data (`DupState` / `MixedState`) are followed.
 """
 function readonly_checked_params(primalf::LLVM.Function, @nospecialize(TT::Type), err_if_written::Union{Bool, Tuple}, world::UInt)::Vector{LLVM.Value}
@@ -258,7 +259,7 @@ function readonly_checked_params(primalf::LLVM.Function, @nospecialize(TT::Type)
             continue
         end
         idx += 1
-        check = err_if_written isa Bool ? (i == 1 && err_if_written) : err_if_written[i]
+        check = err_if_written isa Bool ? (i == 1 && err_if_written) : err_if_written[i] === true
         check || continue
         reg = active_reg(source_typ, world)
         if reg == DupState || reg == MixedState
@@ -666,6 +667,69 @@ function readonly_operands(call::LLVM.Instruction)::Vector{Int}
     haskey(call.metadata, READONLY_OPERANDS_MD) || return Int[]
     mds = (call.metadata[READONLY_OPERANDS_MD]).operands[1]::MDString
     return Int[parse(Int, s) for s in split(Base.convert(String, mds), ",")]
+end
+
+# The operands of a dynamic call that lead to a `Const` argument that may be read after the call, with the
+# places that are read.
+const READ_LATER_OPERANDS_MD = "enzymejl_read_later_operands"
+
+# With more places than this in one operand, all that is reached from a field of it counts as read if one of them
+# is there. Each set of places has a derivative of its own.
+const MAX_READ_LATER_PLACES = 32
+
+"""
+    read_later_operands(call::LLVM.Instruction)
+
+The operands of `call` that lead to such an argument, numbered like `readonly_operands`, each with a place
+in it that is read (`StoragePath`): the byte offsets of the pointers on the way, the byte in the last
+block, and whether everything reached from there counts as read.
+"""
+function read_later_operands(call::LLVM.Instruction)::Vector{Tuple{Int, Vector{Int}, Int, Bool}}
+    found = Tuple{Int, Vector{Int}, Int, Bool}[]
+    haskey(call.metadata, READ_LATER_OPERANDS_MD) || return found
+    text = Base.convert(String, (call.metadata[READ_LATER_OPERANDS_MD]).operands[1]::MDString)
+    numbers = Int[parse(Int, s) for s in split(text, ",")]
+    at = 1
+    while at <= length(numbers)
+        n = numbers[at + 3]
+        push!(found, (numbers[at], numbers[(at + 4):(at + 3 + n)], numbers[at + 1], numbers[at + 2] == 1))
+        at += 4 + n
+    end
+    return found
+end
+
+# Record on the dynamic call `call` that what `operands` has may be read after it (`read_later_operands`).
+function note_read_later!(call::LLVM.CallInst, operands::Vector{Tuple{Int, Vector{Int}, Int, Bool}})::Nothing
+    numbers = Int[]
+    for (i, fields, offset, deep) in sort!(union!(read_later_operands(call), operands))
+        push!(numbers, i, offset, deep, length(fields))
+        append!(numbers, fields)
+    end
+    call.metadata[READ_LATER_OPERANDS_MD] = MDNode(LLVM.Metadata[MDString(join(numbers, ","))])
+    return nothing
+end
+
+# The places in operand `i` among `operands` (`read_later_operands`) as a value that can be a type parameter,
+# or `nothing` if there are none.
+function read_later_places(operands::Vector{Tuple{Int, Vector{Int}, Int, Bool}}, i::Int)::Union{Nothing, Tuple}
+    places = Tuple[]
+    for (operand, fields, offset, deep) in operands
+        operand == i && push!(places, (Tuple(fields), offset, deep))
+    end
+    isempty(places) && return nothing
+    length(places) > MAX_READ_LATER_PLACES || return Tuple(places)
+    for (k, (fields, _, _)) in enumerate(places)
+        # The numbers of an array are behind its first field, so they stay apart from those of another array in a tuple.
+        places[k] = (fields[1:min(1, length(fields))], typemin(Int), true)
+    end
+    return Tuple(unique!(places))
+end
+
+# Whether `inst` calls a method that is only known when the program runs, with each of its arguments on its own.
+function is_dispatch(@nospecialize(inst::LLVM.Value))::Bool
+    isa(inst, LLVM.CallInst) || return false
+    found = dynamic_call_operands(inst)
+    return found !== nothing && !last(found)
 end
 
 """
