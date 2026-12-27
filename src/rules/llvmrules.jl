@@ -994,7 +994,13 @@ end
 
     if !is_constant_value(gutils, origops[1]) && !is_constant_value(gutils, orig)
         shadowres = LLVM.Value(unsafe_load(shadowR))
-        arraycopy_common(true, B, orig, origops[1], gutils, shadowres, enzyme_ctx)
+        numbers = numbers_in_new_copy(orig)
+        if numbers === nothing
+            copies_unknown_numbers(orig) && emit_unknown_numbers_error(B, orig)
+            arraycopy_common(true, B, orig, origops[1], gutils, shadowres, enzyme_ctx)
+        else
+            clear_stored_numbers!(B, gutils, orig, shadowres, numbers, false)
+        end
     end
 
     return false
@@ -1004,7 +1010,12 @@ end
     enzyme_ctx = enzyme_context()
     origops = orig.operands
     if !is_constant_value(gutils, origops[1]) && !is_constant_value(gutils, orig)
-        arraycopy_common(false, B, orig, origops[1], gutils, nothing, enzyme_ctx)
+        numbers = numbers_in_new_copy(orig)
+        if numbers === nothing
+            arraycopy_common(false, B, orig, origops[1], gutils, nothing, enzyme_ctx)
+        else
+            give_new_copy!(B, gutils, orig, numbers, false)
+        end
     end
 
     return nothing
@@ -1076,9 +1087,15 @@ end
     if !is_constant_value(gutils, origops[1]) && !is_constant_value(gutils, orig)
         shadowres = LLVM.Value(unsafe_load(shadowR))
 
-        len = new_from_original(gutils, origops[3])
-        memoryptr = origops[2]
-        arraycopy_common(true, B, orig, origops[1], gutils, shadowres, enzyme_ctx; len, memoryptr)
+        numbers = numbers_in_new_copy(orig)
+        if numbers === nothing
+            copies_unknown_numbers(orig) && emit_unknown_numbers_error(B, orig)
+            len = new_from_original(gutils, origops[3])
+            memoryptr = origops[2]
+            arraycopy_common(true, B, orig, origops[1], gutils, shadowres, enzyme_ctx; len, memoryptr)
+        else
+            clear_stored_numbers!(B, gutils, orig, shadowres, numbers, true)
+        end
     end
 
     return false
@@ -1088,9 +1105,14 @@ end
     enzyme_ctx = enzyme_context()
     origops = orig.operands
     if !is_constant_value(gutils, origops[1]) && !is_constant_value(gutils, orig)
-        len = new_from_original(gutils, origops[3])
-        memoryptr = origops[2]
-        arraycopy_common(false, B, orig, origops[1], gutils, nothing, enzyme_ctx; len, memoryptr)
+        numbers = numbers_in_new_copy(orig)
+        if numbers === nothing
+            len = new_from_original(gutils, origops[3])
+            memoryptr = origops[2]
+            arraycopy_common(false, B, orig, origops[1], gutils, nothing, enzyme_ctx; len, memoryptr)
+        else
+            give_new_copy!(B, gutils, orig, numbers, true)
+        end
     end
 
     return nothing
@@ -2282,10 +2304,26 @@ end
 
     return false
 end
+# The references of a shadow are copied like those of the primal. The numbers beside them are
+# adjoints (`src/rules/copied_numbers.jl`).
 @register_aug function genericmemory_copyto_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    is_constant_inst(gutils, orig) && return true
+    numbers = numbers_copied_by(orig)
+    numbers === nothing && emit_unknown_numbers_error(B, orig)
+    if numbers === nothing || isempty(numbers.numbers)
+        return genericmemory_copyto_fwd(B, orig, gutils, normalR, shadowR)
+    end
+    kept = keep_stored_numbers!(B, gutils, orig, numbers)
     genericmemory_copyto_fwd(B, orig, gutils, normalR, shadowR)
+    put_stored_numbers!(B, kept, numbers)
+    return false
 end
 @register_rev function genericmemory_copyto_rev(B, orig, gutils, tape)
+    is_constant_inst(gutils, orig) && return nothing
+    is_constant_value(gutils, orig.operands[1]) && return nothing
+    numbers = numbers_copied_by(orig)
+    (numbers === nothing || isempty(numbers.numbers)) && return nothing
+    give_stored_numbers!(B, gutils, orig, numbers)
     return nothing
 end
 
