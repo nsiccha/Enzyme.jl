@@ -1125,7 +1125,7 @@ function is_constant_source!(
         elseif copies_array(cur)
             add_source!(walk, cur.arguments[1])
             add_memory!(walk, cur)
-        elseif is_float_intrinsic(cur)
+        elseif is_float_intrinsic(cur) || is_known_math(cur)
             foreach_source!(walk, cur.arguments)
         else
             return false
@@ -1142,6 +1142,10 @@ function foreach_source!(walk::ConstantMemory, vals)::Nothing
     end
     return nothing
 end
+
+# Whether `call` is one of a function such as `sin`, which gives a number for its arguments and does nothing else.
+is_known_math(call::LLVM.CallInst)::Bool = isa(call.called_operand, LLVM.Function) &&
+    enzyme_math_name(call.called_operand) !== nothing && !holds_pointer(call.value_type)
 
 copies_array(call::LLVM.CallInst)::Bool = public_runtime_name(called_function_name(call)) == "jl_array_copy"
 
@@ -1202,6 +1206,8 @@ function follows_address!(walk::ConstantMemory, address::LLVM.Instruction)::Bool
             user = u.user
             (user in seen || isa(user, LLVM.ICmpInst)) && continue
             push!(seen, user)
+            # The distance between two places in such memory.
+            isa(user, LLVM.SubInst) && all(address_integer, user.operands) && continue
             if isa(user, LLVM.IntToPtrInst)
                 add_memory!(walk, user)
             elseif isa(user, AddressStep)
@@ -1225,14 +1231,14 @@ function known_call!(walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(pt
     if same_memory(call) !== nothing
         add_memory!(walk, call)
         return true
-    elseif startswith(nm, "llvm.memset.")
+    elseif startswith(nm, "llvm.memset.") || is_zero_fill(nm)
         return isa(call.arguments[2], LLVM.Constant)
     elseif startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
         call.arguments[1] == ptr && add_source!(walk, call.arguments[2])
         if call.arguments[2] == ptr
             # The pointers in an object itself are other ones than those in the elements of an array.
             from = pointed_memory(ptr)
-            (isa(from, LLVM.AllocaInst) || is_fresh_object(from)) && return false
+            (isa(from, LLVM.AllocaInst) || is_fresh_object(from) && !has_plain_elements(from)) && return false
             walk.copied = true
         end
         return true
@@ -1241,18 +1247,85 @@ function known_call!(walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(pt
         holds_pointer(call.value_type) && !copies_array(call) && may_return(call, ptr) && add_memory!(walk, call)
         return true
     end
-    # What a function fills the memory with comes from its other arguments. With another pointer it could
-    # also put this one elsewhere.
+    # What a function fills the memory with comes from its other arguments, or from what they point to.
     called = call.called_operand
-    differentiates_body(called) || return false
+    (differentiates_body(called) && length(call.arguments) <= length(called.parameters)) || return false
     for (i, op) in enumerate(call.arguments)
-        (op == ptr || isa(op, LLVM.Constant)) && continue
-        i <= length(called.parameters) && haskey(called.parameter_attributes[i], :swiftself) && continue
-        holds_pointer(op.value_type) && return false
-        add_source!(walk, op)
+        if op == ptr
+            only_gets_numbers(called.parameters[i], Set{LLVM.Argument}()) || return false
+        elseif !(isa(op, LLVM.Constant) || haskey(called.parameter_attributes[i], :swiftself))
+            add_source!(walk, op)
+        end
     end
     holds_pointer(call.value_type) && add_memory!(walk, call)
     return true
+end
+
+# Whether a function only reads the memory that its parameter `param` leads to, puts numbers there and
+# returns pointers into it. It may not put a pointer there or store one from there anywhere, such as in a
+# global variable, or hand one to code that is not known: then others could write there, too.
+function only_gets_numbers(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
+    param in seen && return true
+    push!(seen, param)
+    pointers = Set{LLVM.Value}((param,))
+    todo = LLVM.Value[param]
+    while !isempty(todo)
+        ptr = pop!(todo)
+        for u in ptr.uses
+            user = u.user
+            isa(user, LLVM.Instruction) || return false
+            (isa(user, LLVM.ICmpInst) || isa(user, LLVM.RetInst)) && continue
+            if isa(user, LLVM.StoreInst)
+                # Also if it is `ptr` that is stored.
+                holds_pointer(user.operands[1].value_type) && return false
+            elseif isa(user, LLVM.PtrToIntInst)
+                only_computed_with(user, Set{LLVM.Value}()) || return false
+            elseif isa(user, LLVM.CallInst)
+                same_memory(user) !== nothing || only_hands_numbers(user, ptr, seen) || return false
+            elseif !(
+                    isa(user, LLVM.LoadInst) || isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
+                        isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
+                        isa(user, LLVM.InsertValueInst) || isa(user, LLVM.ExtractValueInst)
+                )
+                return false
+            end
+            (holds_pointer(user.value_type) && !(user in pointers)) || continue
+            push!(pointers, user)
+            push!(todo, user)
+        end
+    end
+    return true
+end
+
+# The same for `call`, which gets `ptr` in such a function.
+function only_hands_numbers(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Argument})::Bool
+    (call.called_operand == ptr || rooted_call_operand(call, ptr) === nothing) && return false
+    ptr in call.arguments || return true
+    nm = called_function_name(call)
+    (is_storage_neutral_call(nm) || startswith(nm, "llvm.memset.") || is_zero_fill(nm)) && return true
+    if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
+        return is_pointerfree_copy(call, enzyme_context())
+    end
+    (!startswith(nm, "llvm.") && isa(call.parent.terminator, LLVM.UnreachableInst) || only_reads(call, ptr)) && return true
+    called = call.called_operand
+    (differentiates_body(called) && length(call.arguments) <= length(called.parameters)) || return false
+    for (i, op) in enumerate(call.arguments)
+        op == ptr && (only_gets_numbers(called.parameters[i], seen) || return false)
+    end
+    return true
+end
+
+# Whether the object `made` is a `Memory` whose elements hold no pointers. From Julia 1.12 on, a small
+# array gets its memory this way, and only the elements of a `Memory` are ever copied out of it.
+function has_plain_elements(made::LLVM.CallInst)::Bool
+    @static if VERSION >= v"1.11-"
+        legal, T, _ = abs_typeof(made, enzyme_context())
+        (legal && isa(T, DataType) && isconcretetype(T) && T <: GenericMemory) || return false
+        E = eltype(T)
+        return (isbitstype(E) || Base.isbitsunion(E)) && !has_bits_refs(E)
+    else
+        return false
+    end
 end
 
 # The runtime calls that make an array or its memory.
