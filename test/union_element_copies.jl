@@ -124,3 +124,64 @@ times_second(x, v) = x * number(sort!(copy(v))[2])
         @test autodiff(Reverse, times_second, Active, Active(0.5), Const(v))[1][1] == 0.75
     end
 end
+
+# Julia 1.11 and later copy such arrays with a call of the runtime that takes the index of the first
+# element. Forward used the derivative of that index, 0, and so copied the derivatives to and from the
+# start of the array. From constant data it copied the numbers themselves, not zeros.
+times_copied(x, v) = x * number(copy(v)[2])
+function times_part(x, v)
+    w = MaybeNumber[x, x, x, x]
+    copyto!(w, 2, v, 2, 2)
+    return x * (number(w[1]) + 2 * number(w[2]) + 3 * number(w[3]) + 4 * number(w[4]))
+end
+function shifted(v)
+    w = copy(v)
+    copyto!(w, 2, w, 1, 2)
+    return number(w[1]) + 10 * number(w[2]) + 100 * number(w[3])
+end
+copy_part!(u, v) = (copyto!(u, 2, v, 1, 2); nothing)
+
+@testset "Forward copy of all elements, runtime activity $rta" for rta in (false, true)
+    mode = set_runtime_activity(Forward, rta)
+    v, dv = MaybeNumber[0.75, 0.25, 1.25], MaybeNumber[1.0, 3.0, 5.0]
+    @test autodiff(mode, times_copied, Duplicated(0.5, 1.0), Const(v))[1] == 0.25
+    @test autodiff(mode, times_copied, Duplicated(0.5, 1.0), Duplicated(v, dv))[1] == 0.25 + 1.5
+    @test Tuple(autodiff(mode, times_copied, BatchDuplicated(0.5, (1.0, 2.0)), Const(v))[1]) == (0.25, 0.5)
+    # A shadow that is the primal marks constant data, which must stay as it is.
+    if rta
+        @test autodiff(mode, times_copied, Duplicated(0.5, 1.0), Duplicated(v, v))[1] == 0.25
+        @test v == [0.75, 0.25, 1.25]
+    end
+end
+
+# Julia 1.10 copies a part of such an array with `jl_array_typetagdata`, for which Enzyme has no rule.
+if VERSION >= v"1.11-"
+    @testset "Forward copy of a part, runtime activity $rta" for rta in (false, true)
+        mode = set_runtime_activity(Forward, rta)
+        v, dv = MaybeNumber[0.75, 0.25, 1.25], MaybeNumber[1.0, 3.0, 5.0]
+        x = 0.5
+        # x * (5x + 2v[2] + 3v[3])
+        @test autodiff(mode, times_part, Duplicated(x, 1.0), Const(v))[1] == 5.0 + 4.25
+        @test autodiff(mode, times_part, Duplicated(x, 1.0), Const(MaybeNumber[0.75, 0.25, missing]))[1] == 5.0 + 0.5
+        @test autodiff(mode, times_part, Duplicated(x, 1.0), Duplicated(v, dv))[1] == 5.0 + 4.25 + 10.5
+        batch = BatchDuplicated(v, (dv, MaybeNumber[0.0, 1.0, 0.0]))
+        @test Tuple(autodiff(mode, times_part, BatchDuplicated(x, (1.0, 0.0)), batch)[1]) == (19.75, 1.0)
+        @test autodiff(mode, shifted, Duplicated(v, dv))[1] == 1.0 + 10.0 + 300.0
+        du = MaybeNumber[2.0, missing, 4.0]
+        autodiff(mode, copy_part!, Const, Duplicated(MaybeNumber[9.0, missing, 9.0], du), Duplicated(v, dv))
+        @test du == [2.0, 1.0, 3.0]
+        if rta
+            u = MaybeNumber[9.0, 9.0, 9.0]
+            autodiff(mode, copy_part!, Const, Duplicated(u, u), Duplicated(v, v))
+            @test u == [9.0, 0.75, 0.25] && v == [0.75, 0.25, 1.25]
+        end
+    end
+
+    @testset "Reverse copy of a part keeps the derivatives of the rest" begin
+        du, dv = MaybeNumber[2.0, 3.0, 4.0], MaybeNumber[0.0, 0.0, 0.0]
+        u, v = MaybeNumber[9.0, 9.0, 9.0], MaybeNumber[0.75, 0.25, 1.25]
+        autodiff(Reverse, copy_part!, Const, Duplicated(u, du), Duplicated(v, dv))
+        @test du == [2.0, 0.0, 0.0]
+        @test dv == [3.0, 4.0, 0.0]
+    end
+end
