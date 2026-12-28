@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A loop that reads a `Ref` or a field of a mutable struct and changes it later in the same round now
+  gives the right value and derivative, for example
+  `r = Ref(x); for i in 1:n; s += r[]; grow!(r, x); end` with a function `grow!` that is not inlined.
+  From the second round on, Enzyme used the value from before the loop. Both modes were wrong without
+  an error, and so was the value that `ReverseWithPrimal` and `ForwardWithPrimal` return. On Julia 1.10
+  this also happened to a tuple that a loop in a `try` replaces. C and C++ code can have the same
+  fault. This needs the libEnzyme build that this version declares. Check for `loop_variable_changes`
+  with `Enzyme.has_dogfood_repair`.
 - Reverse and Forward now raise `EnzymeRuntimeActivityError` when a function writes numbers that depend
   on a differentiated argument into a `Const` array through a list or a dictionary that holds it, for
   example `h = Any[a]; (h[1]::Vector{Float64})[1] = 2 * x[1]; a[1] * x[2]`. The derivative was lost
