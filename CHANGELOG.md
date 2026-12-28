@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward no longer raise `EnzymeRuntimeActivityError` ("Constant data is used as temporary
+  storage") on Julia 1.11 and later for a correct program that keeps a `Const` array in the records of a
+  list and only reads it, such as `w = [(t, a)]; push!(w, (2t, a)); w[2][1]`. The error came with the
+  repair `const_in_lists`, if a function stored the records at an index only known when it runs. A list
+  of more than 32 arrays could raise it as well. A write into the array through such a list still raises.
+  Check with `Enzyme.has_dogfood_repair(:const_in_records)`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
   an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`
