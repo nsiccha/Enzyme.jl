@@ -1,0 +1,494 @@
+using Enzyme, Test
+
+mutable struct Workspace
+    buffer::Vector{Float64}
+end
+contents(v::Vector) = v
+contents(w::Workspace) = w.buffer
+
+function use_buffer!(w, x, ::Val{op}) where {op}
+    v = contents(w)
+    if op === :append
+        empty!(v)
+        append!(v, x)
+    elseif op === :push
+        empty!(v)
+        for xi in x
+            push!(v, xi)
+        end
+    else
+        if op === :resize || length(v) < length(x)
+            resize!(v, length(x))
+        end
+        for i in eachindex(x)
+            v[i] = x[i]
+        end
+    end
+    return sum(abs2, v)
+end
+
+function check_workspace(op, wrap, batch)
+    w, dw, other = wrap(Float64[]), wrap(Float64[]), wrap(Float64[])
+    sizes = op === :guarded ? (3, 3, 3, 4, 50, 1000, 1000) : (3, 3, 4, 17, 5, 21, 1000, 1000)
+    for n in sizes
+        x = collect(1.0:n) ./ n
+        dx, dx2 = zero(x), zero(x)
+        initial = length(contents(w))
+        # Never try a second call with a short shadow. A write through an
+        # address recomputed from its header could go past the allocation.
+        @assert length(contents(dw)) >= initial
+        if batch
+            @assert length(contents(other)) >= initial
+            autodiff(
+                Reverse, use_buffer!, Active, BatchDuplicated(w, (dw, other)),
+                BatchDuplicated(x, (dx, dx2)), Const(Val(op)),
+            )
+            @test dx2 ≈ 2 .* x
+        else
+            autodiff(Reverse, use_buffer!, Active, Duplicated(w, dw), Duplicated(x, dx), Const(Val(op)))
+        end
+        @test dx ≈ 2 .* x
+        @test contents(w) == x
+        for lane in (batch ? (dw, other) : (dw,))
+            dv = contents(lane)
+            @test length(dv) == max(initial, n)
+            @test iszero(dv)
+            @static if VERSION >= v"1.11-"
+                # A subsequent refill can expose the capacity the derivative
+                # reserved beyond the end of the vector.
+                @test all(iszero, dv.ref.mem)
+            end
+        end
+    end
+    return
+end
+
+@testset "Repeated use of a growing buffer" begin
+    for op in (:resize, :guarded, :push, :append), wrap in (identity, Workspace), batch in (false, true)
+        check_workspace(op, wrap, batch)
+    end
+end
+
+# The return contains both a GC root and inline data. Reverse must
+# deliver both through its wrapper while extending the gradient buffer.
+function grow_with_record!(b, y, x)
+    push!(b, x)
+    y[1] = 2 * last(b)
+    return (b, x, length(b))
+end
+
+@testset "A growing workspace and a return with a GC root" begin
+    b, db = Float64[], Float64[]
+    y, dy = zeros(1), [3.0]
+    grads, result = autodiff(
+        ReverseWithPrimal, grow_with_record!, Const, Duplicated(b, db), Duplicated(y, dy), Active(1.25),
+    )
+    @test result === (b, 1.25, 1)
+    @test grads[3] == 6.0
+    @test db == [0.0]
+    @test iszero(dy)
+end
+
+# The second caller can import the first caller's derivative of the
+# helper. The imported adjoint still restores the original storage and
+# relies on its caller to extend the gradient buffer at the end.
+@noinline function fill_shared_buffer!(w, x)
+    for xi in x
+        push!(w, xi)
+    end
+    return nothing
+end
+function shared_buffer_loss(w, x)
+    fill_shared_buffer!(w, x)
+    return sum(abs2, w)
+end
+function scaled_shared_buffer_loss(w, x)
+    fill_shared_buffer!(w, x)
+    return 3 * sum(abs2, w)
+end
+
+@testset "Two gradients share a callee that grows the caller's buffer" begin
+    x = collect(1.0:11.0)
+    for (f, scale) in ((shared_buffer_loss, 1), (scaled_shared_buffer_loss, 3))
+        w, dw, dx = Float64[], Float64[], zero(x)
+        autodiff(Reverse, f, Active, Duplicated(w, dw), Duplicated(x, dx))
+        @test w == x
+        @test dw == zero(x)
+        @test dx ≈ 2scale .* x
+    end
+end
+
+# The splatted call reads and grows the same caller-owned vector.
+append_self!(v) = (append!(v, v...); nothing)
+function grow_by_splat!(v)
+    initial = v[1] * v[2]
+    append!(v, v...)
+    return initial + sum(abs2, v)
+end
+function grow_by_call!(v, action)
+    initial = v[1] * v[2]
+    action[](v)
+    return initial + sum(abs2, v)
+end
+@testset "A callee grows the caller's vector" begin
+    for (f, args) in ((grow_by_splat!, ()), (grow_by_call!, (Const(Ref{Any}(append_self!)),)))
+        for batched in (false, true)
+            v = [0.5, 1.25, 2.0]
+            grads = batched ? (zero(v), zero(v)) : (zero(v),)
+            av = batched ? BatchDuplicated(v, grads) : Duplicated(v, only(grads))
+            autodiff(Reverse, f, Active, av, args...)
+            @test v == [0.5, 1.25, 2.0, 0.5, 1.25, 2.0]
+            for dv in grads
+                @test dv ≈ [3.25, 5.5, 8.0, 0.0, 0.0, 0.0]
+            end
+        end
+    end
+end
+
+# Julia 1.13 no longer accepts a call as a ccall library expression.
+module WorkspaceLibrary
+    const calls = Ref(0)
+    function name()
+        calls[] += 1
+        return Base.libm_name
+    end
+end
+@static if VERSION < v"1.13-"
+    store_cosine!(b, a) = (push!(b, a); nothing)
+    function computed_library_loss(b, x, action)
+        a = ccall((:cos, WorkspaceLibrary.name()), Float64, (Float64,), x)
+        action[](b, a)
+        return last(b)^2
+    end
+
+    @testset "A computed library and a dynamic callee that grows the buffer" begin
+        b, db = Float64[], Float64[]
+        action = Const(Ref{Any}(store_cosine!))
+        for x in (0.25, 0.75)
+            @assert length(b) == length(db)
+            dx = autodiff(Reverse, computed_library_loss, Active, Duplicated(b, db), Active(x), action)[1][2]
+            @test dx ≈ -2 * cos(x) * sin(x)
+            @test last(b) ≈ cos(x)
+            @test db == zero(b)
+            @test WorkspaceLibrary.calls[] == 1
+        end
+    end
+end
+
+function fill_child!(b, x, i)
+    resize!(b, length(x))
+    for j in eachindex(x)
+        b[j] = i * x[j]
+    end
+    return nothing
+end
+function child!(b, x, i)
+    fetch(Threads.@spawn fill_child!(b, x, i))
+    return nothing
+end
+function grow_in_tasks!(buffers, x, ::Val{op}) where {op}
+    if op === :threads
+        Threads.@threads for i in eachindex(buffers)
+            fill_child!(buffers[i], x, i)
+        end
+    else
+        for i in eachindex(buffers)
+            b = buffers[i]
+            task = if op === :nested
+                Threads.@spawn child!(b, x, i)
+            else
+                Threads.@spawn fill_child!(b, x, i)
+            end
+            fetch(task)
+        end
+    end
+    s = 0.0
+    for b in buffers, v in b
+        s += v * v
+    end
+    return s
+end
+
+@testset "Child tasks growing separate buffers" for op in (:threads, :spawn, :nested)
+    buffers = [Float64[], Float64[]]
+    shadows = [Float64[], Float64[]]
+    for n in (3, 3, 7, 5, 50, 1000, 1000)
+        x = collect(1.0:n) ./ n
+        dx = zero(x)
+        initial = length.(buffers)
+        @assert all(initial .<= length.(shadows))
+        autodiff(Reverse, grow_in_tasks!, Active, Duplicated(buffers, shadows), Duplicated(x, dx), Const(Val(op)))
+        @test dx ≈ 10 .* x
+        @test all(length.(buffers) .== n)
+        @test length.(shadows) == max.(initial, n)
+        @test all(iszero, shadows)
+    end
+end
+
+# The parent still has writes to undo on the old storage after the
+# child's adjoint has finished. Growing the shadow in the child can
+# discard those writes or make the parent use a stale pointer.
+function add_entries!(b, x)
+    for j in eachindex(x)
+        push!(b, b[1] * x[j] + b[end])
+    end
+    return nothing
+end
+function nested_entries!(b, x)
+    wait(Threads.@spawn add_entries!(b, x))
+    return nothing
+end
+function grow_in_rounds(x, ::Val{nested}) where {nested}
+    b = Float64[]
+    push!(b, 2x[1])
+    for r in eachindex(x)
+        push!(b, x[r] * b[end])
+        if nested
+            wait(Threads.@spawn nested_entries!(b, x))
+        else
+            wait(Threads.@spawn add_entries!(b, x))
+        end
+        b[1] += x[r] * b[2]
+    end
+    return sum(abs2, b)
+end
+
+function finish_buffer!(b, x)
+    for j in eachindex(x)
+        push!(b, b[1] * x[j] + b[2])
+    end
+    return nothing
+end
+function grow_in_parallel!(buffers, x, ::Val{threaded}) where {threaded}
+    for i in eachindex(buffers)
+        b = buffers[i]
+        empty!(b)
+        push!(b, i * x[1])
+        push!(b, x[2] * b[1])
+    end
+    if threaded
+        Threads.@threads for i in eachindex(buffers)
+            finish_buffer!(buffers[i], x)
+        end
+    else
+        first, second = buffers
+        a = Threads.@spawn finish_buffer!(first, x)
+        btask = Threads.@spawn finish_buffer!(second, x)
+        wait(a)
+        wait(btask)
+    end
+    s = 0.0
+    for b in buffers, v in b
+        s += v * v
+    end
+    return s
+end
+
+function workspace_fd(f, x)
+    h = 1.0e-6
+    g = similar(x)
+    for i in eachindex(x)
+        a, b = copy(x), copy(x)
+        a[i] += h
+        b[i] -= h
+        g[i] = (f(a) - f(b)) / (2h)
+    end
+    return g
+end
+
+@testset "The parent and its tasks grow the same vectors" begin
+    x = [0.5, 1.25, 0.8]
+    for nested in (false, true)
+        want = workspace_fd(v -> grow_in_rounds(v, Val(nested)), x)
+        for batched in (false, true)
+            grads = batched ? (zero(x), zero(x)) : (zero(x),)
+            ax = batched ? BatchDuplicated(x, grads) : Duplicated(x, only(grads))
+            autodiff(Reverse, grow_in_rounds, Active, ax, Const(Val(nested)))
+            for dx in grads
+                @test dx ≈ want rtol = 1.0e-6
+            end
+        end
+    end
+    for threaded in (false, true)
+        want = workspace_fd(v -> grow_in_parallel!([Float64[], Float64[]], v, Val(threaded)), x)
+        for batched in (false, true)
+            buffers = [Float64[], Float64[]]
+            shadows = batched ? (zero.(buffers), zero.(buffers)) : (zero.(buffers),)
+            ab = batched ? BatchDuplicated(buffers, shadows) : Duplicated(buffers, only(shadows))
+            for _ in 1:5
+                @assert all(length.(lane) == length.(buffers) for lane in shadows)
+                grads = batched ? (zero(x), zero(x)) : (zero(x),)
+                ax = batched ? BatchDuplicated(x, grads) : Duplicated(x, only(grads))
+                autodiff(Reverse, grow_in_parallel!, Active, ab, ax, Const(Val(threaded)))
+                @test length.(buffers) == [5, 5]
+                for (dx, lane) in zip(grads, shadows)
+                    @test dx ≈ want rtol = 1.0e-6
+                    @test length.(lane) == [5, 5]
+                    @test all(iszero, lane)
+                end
+            end
+        end
+    end
+end
+
+grow_once!(w, x) = use_buffer!(w, x, Val(:resize))
+current_frame() = get(task_local_storage(), Enzyme.Compiler.GROWTH_FRAME_KEY, nothing)
+
+workspace_sum_squares(x) = sum(abs2, x)
+
+@testset "Growth wrappers keep the adjoint's signature" begin
+    C = Enzyme.Compiler
+    T = Duplicated{Vector{Float64}}
+    # A growing buffer needs the guard. A split adjoint that calls out
+    # without growing anything only consumes its caller's marker.
+    for (f, args) in ((grow_once!, Tuple{T, T}), (workspace_sum_squares, Tuple{T}))
+        C.JuliaContext() do ctx
+            entry, mod = C.reflect(f, Active, args; mode = Enzyme.API.DEM_ReverseModePrimal, second_stage = false)
+            @test length(entry.parameters) > Int(C.has_swiftself(entry))
+            mismatches = String[]
+            for fn in mod.functions
+                isempty(fn.parameters) && continue
+                mi = C.function_method_instance(fn)
+                mi === nothing && continue
+                mi.specTypes in (Tuple{typeof(C.guarded_growth!)}, Tuple{typeof(C.unguarded_growth!)}) || continue
+                length(fn.parameters) == Int(C.has_swiftself(fn)) || push!(mismatches, fn.name)
+            end
+            @test isempty(mismatches)
+        end
+    end
+end
+
+@testset "Split calls need no pending list between passes" begin
+    T = Duplicated{Vector{Float64}}
+    f = Const(grow_once!)
+    fw, rev = autodiff_thunk(ReverseSplitWithPrimal, typeof(f), Active, T, T)
+    w = [Duplicated(Float64[], Float64[]) for j in 1:3]
+    x = [Duplicated(collect(1.0:j), zeros(j)) for j in 1:3]
+    first_tape = first(fw(f, w[1], x[1]))
+    fw(f, w[2], x[2])
+    last_tape = first(fw(f, w[3], x[3]))
+    GC.gc(false)
+    @test current_frame() === nothing
+    rev(f, w[1], x[1], 2.0, first_tape)
+    @test current_frame() === nothing
+    @test w[1].dval == zeros(1)
+    @test x[1].dval == [4.0]
+    @test iszero(x[2].dval) && iszero(x[3].dval)
+    rev(f, w[3], x[3], 1.0, last_tape)
+    @test current_frame() === nothing
+    @test w[3].dval == zeros(3)
+    @test x[3].dval == 2 .* x[3].val
+end
+
+function maybe_throw!(b, x, flag)
+    push!(b, x)
+    flag && throw(ArgumentError("after push"))
+    return sum(abs2, b)
+end
+
+@testset "A nested call restores the outer list, including on an exception" begin
+    C = Enzyme.Compiler
+    @test_throws ErrorException C.remember_grown_vector!(Float64[], 1)
+    previous = C.begin_growth_frame!()
+    a, b = [3.0], [3.0]
+    try
+        @test current_frame() isa C.GrowthActive
+        C.remember_grown_vector!(a, 9)
+        @test current_frame().next === current_frame()
+        for _ in 1:128
+            C.remember_grown_vector!(a, 9)
+            C.remember_grown_vector!(b, 2)
+        end
+        original = current_frame()
+        @test original.next !== original
+        @test original.next.next === original
+        @test_throws ArgumentError autodiff(Reverse, maybe_throw!, Active, Duplicated([0.0], [0.0]), Active(2.0), Const(true))
+        @test current_frame() === original
+        dw = [0.0]
+        g = autodiff(Reverse, maybe_throw!, Active, Duplicated([0.0], dw), Active(2.0), Const(false))
+        @test g[1][2] ≈ 4.0
+        @test dw == zeros(2)
+        @test current_frame() === original
+        @test a == b == [3.0]
+    finally
+        C.finish_growth_frame!(previous)
+    end
+    @test a == [3.0; zeros(8)]
+    @test b == [3.0, 0.0]
+    @test current_frame() === nothing
+end
+
+# The dynamic call and the task both run an adjoint with no growth of its
+# own. A derivative started inside its rule must finish before the rule
+# reuses its buffer, even while the parent is still running.
+using Enzyme: EnzymeRules
+workspace_loss(x) = sum(abs2, x)
+function EnzymeRules.augmented_primal(config, ::Const{typeof(workspace_loss)}, ::Type{<:Active}, x::Duplicated)
+    primal = EnzymeRules.needs_primal(config) ? workspace_loss(x.val) : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, copy(x.val))
+end
+function EnzymeRules.reverse(config, ::Const{typeof(workspace_loss)}, dret::Active, tape, x::Duplicated)
+    w, dw, dx = Float64[], Float64[], zero(tape)
+    for _ in 1:2
+        fill!(dx, 0.0)
+        autodiff(Reverse, Const(grow_once!), Active, Duplicated(w, dw), Duplicated(tape, dx))
+        @assert length(dw) == length(w) == length(tape)
+    end
+    x.dval .+= dret.val .* dx
+    return (nothing,)
+end
+@noinline call_loss(x) = workspace_loss(x)
+const runtime_loss = Ref{Any}(call_loss)
+dynamic_loss(x) = runtime_loss[](x)::Float64
+spawned_loss(x) = fetch(Threads.@spawn call_loss(x))::Float64
+
+@testset "Independent derivative inside a rule" for f in (call_loss, dynamic_loss, spawned_loss)
+    x = [0.5, 1.25, 2.0]
+    dx = zero(x)
+    autodiff(Reverse, Const(f), Active, Duplicated(x, dx))
+    @test dx ≈ 2 .* x
+    @test current_frame() === nothing
+end
+
+function many_small_vectors(x)
+    s = 0.0
+    for v in x
+        b = Float64[]
+        push!(b, v)
+        push!(b, 2v)
+        push!(b, b[1] * v)
+        s += b[1] * b[2] + b[3]
+    end
+    return s
+end
+
+@testset "Distinct vectors and repeated growth" begin
+    C = Enzyme.Compiler
+    a = [Float64[] for _ in 1:16000]
+    previous = C.begin_growth_frame!()
+    try
+        for v in a
+            C.remember_grown_vector!(v, 3)
+            C.remember_grown_vector!(v, 3)
+        end
+        entry = current_frame()
+        for _ in eachindex(a)
+            entry = entry.next
+        end
+        @test entry === current_frame()
+        # A child can contribute the same vector again. Its parent still
+        # needs the original storage until it finishes its own adjoint.
+        C.collect_task_growth!(C.PendingGrowth(first(a), 3))
+        @test all(isempty, a)
+    finally
+        C.finish_growth_frame!(previous)
+    end
+    @test all(==(zeros(3)), a)
+    for n in (100, length(a))
+        x = collect(1.0:n)
+        dx = zero(x)
+        autodiff(Reverse, Const(many_small_vectors), Active, Duplicated(x, dx))
+        @test dx == 6 .* x
+        @test current_frame() === nothing
+    end
+end
