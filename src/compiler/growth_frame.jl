@@ -332,7 +332,10 @@ function protect_growth_frame!(mod, adjointf, mode, needed, accepts_marker)
         LLVM.position!(b, LLVM.before(body))
         result = LLVM.call!(b, FT, adjointf, collect(wrapper.parameters))
         result.callconv = adjointf.callconv
-        result.debug_location = body.debug_location
+        # This call is generated. Give LLVM a location for inlining, but
+        # keep the template's line out of the caller's derivative report.
+        sp = wrapper.subprogram
+        result.debug_location = sp === nothing ? nothing : DILocation(0, 0, sp)
         for i in 1:length(adjointf.parameters)
             append!(result.argument_attributes[i], adjointf.parameter_attributes[i])
         end
