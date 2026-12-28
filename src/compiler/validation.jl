@@ -1178,6 +1178,7 @@ function share_runtime_lookup_caches!(mod::LLVM.Module, enzyme_ctx::EnzymeContex
         accesses = LLVM.Instruction[]
         collect_runtime_lookup_accesses!(accesses, slot) || continue
         isempty(accesses) && continue
+        mark_tracked_tape_pool!(mod, "enzyme_ccall_cache")
         @dispose builder = IRBuilder() begin
             position!(builder, LLVM.before(first(accesses)))
             cell = unsafe_to_llvm(builder, Ref{Ptr{Cvoid}}(C_NULL); insert_name_if_not_exists = "ccall_cache", enzyme_ctx)

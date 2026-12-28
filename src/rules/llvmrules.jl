@@ -2024,6 +2024,13 @@ end
                         Any[T === nothing ? Any : T, Int, GrownShadowStorage],
                         LLVM.Value[shadow, LLVM.ConstantInt(Int64(idx)), tape],
                     )
+                    if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
+                        require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
+                        primal = lookup_value(gutils, new_from_original(gutils, orig.operands[1]), B)
+                        grown_shadow_helper_call!(
+                            B, gutils, T, track_workspace_length!, Any[T, T], LLVM.Value[shadow, primal],
+                        )
+                    end
                 end
             end
         end
@@ -2043,6 +2050,21 @@ end
 end
 
 @register_aug function jl_array_del_end_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    @static if VERSION < v"1.11-"
+        if !is_constant_value(gutils, orig.operands[1])
+            T = grown_shadow_relocation(B, orig)
+            if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{}
+                shadows = invert_pointer(gutils, orig.operands[1], B)
+                primal = new_from_original(gutils, orig.operands[1])
+                for lane in 1:get_width(gutils)
+                    shadow = get_width(gutils) == 1 ? shadows : extract_value!(B, shadows, lane - 1)
+                    grown_shadow_helper_call!(
+                        B, gutils, T, trim_workspace!, Any[T, T], LLVM.Value[shadow, primal],
+                    )
+                end
+            end
+        end
+    end
     jl_array_del_end_fwd(B, orig, gutils, normalR, shadowR)
 end
 

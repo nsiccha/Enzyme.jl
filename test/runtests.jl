@@ -62,6 +62,9 @@ function test_worker(name)
         # also hide the stale load on Julia 1.12.
         return addworker(; exeflags = ["--threads=1", "--check-bounds=auto"])
     end
+    if name in ("vector_growth", "vector_resize", "vector_workspace")
+        return addworker(; exeflags = ["--threads=2", "--check-bounds=auto"])
+    end
     if name in (
             "threads/2", "nested_threads/2", "task_results/2", "tracked_tape_pool/2",
             "packed_cache_size_hints/2", "tape_pool/2", "plain_add_tasks/2",

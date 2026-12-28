@@ -913,6 +913,7 @@ function body_runtime_generic_rev(
             ) #=erriffuncwritten=#
 
             separate = before_callee(calleeAtomicAdd)
+            growth_frame = pass_growth_frame!()
             tup =
             if annotation0 <: Active ||
                     annotation0 <: MixedDuplicated ||
@@ -926,6 +927,7 @@ function body_runtime_generic_rev(
             else
                 adjoint(dupClosure0 ? $dup : Const(f), args..., tape.internal_tape)[1]
             end
+            reclaim_growth_frame!(growth_frame)
             after_callee(calleeAtomicAdd, separate)
 
             $(outs...)
@@ -2194,11 +2196,13 @@ end
             ) #=erriffuncwritten=#
 
             separate = before_callee(calleeAtomicAdd)
+            growth_frame = pass_growth_frame!()
             tup = if tape.shadow_return !== nothing
                 $shadadj
             else
                 adjoint(fa, args..., tape.internal_tape)[1]
             end
+            reclaim_growth_frame!(growth_frame)
             after_callee(calleeAtomicAdd, separate)
         end
     end
@@ -2653,6 +2657,9 @@ function generic_setup(
 
         for idx in 1:(ops_count + firstconst)
             push!(ModifiedBetween, uncacheable[(start - 1) + idx] != 0)
+        end
+        if func === runtime_generic_rev || func === runtime_iterate_rev
+            require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)); dynamic = true)
         end
         if func == runtime_generic_rev
             pushfirst!(vals, unsafe_to_llvm(B, Val(get_atomic_add(gutils))))
