@@ -41,6 +41,14 @@ function may_hold_data(@nospecialize(val::LLVM.Value), enzyme_ctx::Union{EnzymeC
     return ismutable(obj) && !(obj isa Union{Type, Symbol, String, Module, Core.TypeName, Method, Core.MethodInstance})
 end
 
+# Whether the integer `val` is the address of the type of an object. From Julia 1.12 on, a run-time
+# type check compares it with the address of another type. LLVM needs what the check tells it:
+# without that, it keeps the offset of an element in a list of lists, which Enzyme rejects.
+function is_type_address(@nospecialize(val::LLVM.Value))::Bool
+    object = type_test_operand(val)
+    return isa(object, LLVM.CallInst) && called_function_name(object) == "julia.typeof"
+end
+
 """
     hide_object_comparisons!(mod::LLVM.Module, enzyme_ctx)
 
@@ -60,7 +68,7 @@ function hide_object_comparisons!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeCont
             # Base.mightalias compares UInt addresses. On the equal edge LLVM can then
             # copy a view's integer indices from the floating-point parent's data pointer.
             # Keep both conversions so the comparison retains its exact integer width.
-            push!(found, inst)
+            is_type_address(a) || is_type_address(b) || push!(found, inst)
         end
     end
     isempty(found) && return nothing
