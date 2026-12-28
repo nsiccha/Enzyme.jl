@@ -971,7 +971,7 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
         end
         llvmfn = mod.functions[k_name]
 
-        if enzyme_ctx.without_growth_frame && mi.specTypes <: Tuple{typeof(remember_grown_vector!), Vararg}
+        if enzyme_ctx.without_growth_frame && mi.specTypes <: Tuple{Union{typeof(remember_grown_vector!), typeof(hide_output_seeds!), typeof(restore_output_seeds!)}, Vararg}
             omit_growth_registration!(llvmfn)
         end
 
