@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse through a loop could crash Julia 1.12, or return a wrong gradient without an error, when
+  one pass makes an object and the next pass needs a number or an address read from it. An
+  example is a loop that replaces a vector by a longer copy of `x[2:end]`, with bounds checks on
+  (`--check-bounds=yes`, the default of `Pkg.test`): the reverse pass read the length of the
+  previous pass from the array of the current one. C and C++ programs can be affected too,
+  through local variables. The repair is in libEnzyme, which now keeps such a value from the forward
+  pass. Check for `loop_carried_loads` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse no longer copies a `Const` array on every call because a function that is
   not inlined compares the array's address and returns the answer, as in
   `pointer(a) != pointer(b)` or `Base.mightalias(a, b)`. This happened where the array sits in one
