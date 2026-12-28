@@ -1,4 +1,4 @@
-using Enzyme, Test
+using Enzyme, LinearAlgebra, Test
 
 # An error can hold data of the function that threw it, such as the array in a `BoundsError`. Enzyme has no
 # derivative for what a `catch` block reads from its error, and lost that of numbers stored there without an error.
@@ -104,9 +104,67 @@ ces_chosen(x) = (
     end; nothing
 )
 ces_below(x) = (b = [3.0, 4.0]; ces_catcher!(b, x[1]); b[1] * x[1])
+
+# The same with other errors, helpers and ways to write.
+struct CESTwo <: Exception
+    p::Vector{Float64}
+    q::Vector{Float64}
+end
+mutable struct CESReport
+    err::Any
+    work::Vector{Float64}
+end
+@noinline ces_find(b, i) = i == -7 ? error("no") : b[i]
+@noinline ces_throw_two(p, q) = isempty(p) ? error("no") : throw(CESTwo(p, q))
+@noinline ces_second(p, q) = q
+@noinline ces_pick!(e, c, v) = (a = v > 0.3 ? (e.a::Vector{Float64}) : c; a[1] = v; nothing)
+@noinline ces_double(e::CESError) = 2 .* e.b
+@noinline ces_diagonal(b) = Diagonal(2 .* b)
+@noinline ces_report(e, w) = CESReport(e, w)
+const CES_SECOND = Ref{Any}(ces_second)
+ces_second_array(x) = (
+    p = [3.0, 4.0]; q = [5.0, 6.0]; try
+        ces_throw_two(p, q)
+    catch e
+        (CES_SECOND[]((e::CESTwo).p, e.q)::Vector{Float64})[1] = x[1]
+    end; q[1] * x[1]
+)
+ces_picked(x) = (
+    b = [3.0, 4.0]; c = zeros(2); try
+        ces_find(b, 5)
+    catch e
+        ces_pick!(e, c, x[1])
+    end; b[1] * x[1]
+)
+ces_mixed(x) = (
+    b = [3.0, 4.0]; d = [5.0, 6.0]; r = Ref{Any}(); try
+        ces_find(b, 5)
+    catch e
+        r[] = e
+    end; try
+        ces_find(d, 5)
+    catch e2
+        a = x[1] > 0.3 ? (r[].a::Vector{Float64}) : (e2.a::Vector{Float64})
+        a[1] = x[1]
+    end; b[1] * x[1]
+)
+ces_axpy(x) = (
+    b = [3.0, 4.0]; try
+        ces_find(b, 5)
+    catch e
+        BLAS.axpy!(2.0, x, e.a::Vector{Float64})
+    end; b[1] * x[1]
+)
+ces_grown(x) = (
+    b = [3.0, 4.0]; try
+        ces_find(b, 5)
+    catch e
+        push!(e.a::Vector{Float64}, x[1])
+    end; b[3] * x[1]
+)
 const CES_LOST = (
     ces_typed, ces_dynamic, ces_helper, ces_own, ces_number, ces_copyto, ces_broadcast, ces_view, ces_after, ces_kept,
-    ces_chosen, ces_below,
+    ces_chosen, ces_below, ces_second_array, ces_picked, ces_mixed, ces_axpy, ces_grown,
 )
 
 # No number with a derivative goes through the error, or the program never gets there.
@@ -173,8 +231,73 @@ ces_rethrow(x) = (
         rethrow()
     end; b[1] = x[1]; b[1] * x[1]
 )
+# What is written to is not part of the error.
+ces_not_picked(x) = (
+    b = [3.0, 4.0]; c = zeros(2); try
+        ces_find(b, 5)
+    catch e
+        ces_pick!(e, c, 0.1 * x[1])
+    end; c[1] * x[2]
+)
+ces_new_array(x) = (
+    b = [3.0, 4.0]; s = 0.0; try
+        ces_throw(b)
+    catch e
+        e isa CESError || rethrow()
+        c = ces_double(e)
+        c[1] = x[1]
+        s = c[1] * c[2]
+    end; s
+)
+ces_wrapped(x) = (
+    b = [3.0, 4.0]; s = 0.0; try
+        ces_throw(b)
+    catch e
+        D = ces_diagonal((e::CESError).b)
+        D.diag[1] = x[1]
+        s = D.diag[1] * D.diag[2]
+    end; s
+)
+ces_with_report(x) = (
+    w = zeros(2); b = [3.0, 4.0]; s = 0.0; try
+        ces_find(b, 5)
+    catch e
+        r = ces_report(e, w)
+        r.work[1] = x[1]
+        s = r.work[1] * x[2]
+    end; s
+)
+ces_grown_copy(x) = (
+    b = [3.0, 4.0]; s = 0.0; try
+        ces_find(b, 5)
+    catch e
+        c = copy(e.a)::Vector{Float64}
+        push!(c, x[1])
+        s = c[1] * c[3]
+    end; s
+)
+# No error is thrown. Another array grows with the same function of Julia as the one in the `catch` block.
+ces_other_grown(x) = (
+    b = [3.0, 4.0]; out = Float64[]; for k in 1:3
+        push!(out, k * x[1])
+    end; try
+        ces_find(b, 1)
+    catch e
+        c = copy(e.a)::Vector{Float64}
+        push!(c, 1.0)
+        print(devnull, c)
+    end; out[2] * x[2]
+)
+ces_grown_with_constant(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; b[3] * x[1]
+)
 const CES_RIGHT = (
     ces_read, ces_copy, ces_copy_dynamic, ces_other, ces_not_thrown, ces_other_chosen, ces_fallback, ces_rethrow,
+    ces_not_picked, ces_new_array, ces_wrapped, ces_with_report, ces_grown_copy, ces_other_grown, ces_grown_with_constant,
 )
 # With runtime activity only: the plain modes refuse them for another reason on some versions of Julia.
 ces_constant(x) = (
@@ -245,6 +368,9 @@ function ces_check(f, reverse, forward)
     want = ces_differences(f, x)
     for mode in reverse
         @test ces_gradient(mode, f, x) ≈ want rtol = 1.0e-6 atol = 1.0e-9
+        # On 1.13 Julia clears the slot of a variable after the `catch` block read it, and libEnzyme reads it again
+        # with several gradients at once: a program that is right crashes there, with or without this check.
+        VERSION < v"1.13-" || continue
         dx = ces_gradients(mode, f, x)
         @test dx[1] ≈ want rtol = 1.0e-6 atol = 1.0e-9
         @test dx[2] ≈ 3 .* want rtol = 1.0e-6 atol = 1.0e-9
@@ -277,4 +403,38 @@ end
     @test !shares(err, 5)
     @test !shares(err, "text")
     @test !shares(err, Float64[])
+end
+
+@testset "What memory a caught error leads to" begin
+    leads = Enzyme.Compiler.leads_to_address
+    address(v, i) = Int(pointer(v, i))
+    a = [1.0, 2.0]
+    b = [3.0, 4.0]
+    err = BoundsError(a, 5)
+    @test leads(err, address(a, 1))
+    @test leads(err, address(a, 2) + 7)
+    @test !leads(err, address(a, 1) - 1)
+    @test !leads(err, address(b, 1))
+    @test !leads(err, address(copy(a), 1))
+    @test leads(BoundsError(Any[1, a]), address(a, 1))
+    @test leads(BoundsError(view(a, 1:1)), address(a, 1))
+    m = CESNumber(1.0)
+    @test leads(m, Int(pointer_from_objref(m)))
+    @test !leads(m, Int(pointer_from_objref(m)) + sizeof(m))
+    # An empty array that can still grow.
+    grown = sizehint!(Float64[], 4)
+    push!(grown, 1.0)
+    @test leads(BoundsError(grown), address(grown, 1))
+end
+
+# The derivative runs the search for the memory, which allocates: no address of numbers may look like an object then.
+@testset "Garbage is collected while the derivative searches: $f" for f in (ces_grown_copy, ces_not_picked, ces_with_report)
+    for _ in 1:20
+        GC.gc(false)
+        dx = zeros(2)
+        for _ in 1:50
+            autodiff(Reverse, Const(f), Active, Duplicated([0.6, 1.3], dx))
+        end
+        @test all(isfinite, dx)
+    end
 end

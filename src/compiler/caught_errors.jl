@@ -13,42 +13,80 @@
 What `mark_caught_error_stores!` has found.
 
 - `todo`: values to follow.
-- `flags`: the values that may be, or point into, what an error leads to. Each has a flag, an `i1` that is
-  available where the value is and says whether it does when the program runs. `nothing`: not known, so what
-  libEnzyme says about the value decides.
+- `origins`: the values that may point into what an error leads to. Each has its origin, an object that leads to
+  that memory and is available where the value is: the error, or a value of this function of which only libEnzyme
+  can say whether it has a shadow, such as an argument (`own`). `nothing`: there is no such object, so what
+  libEnzyme says about the value itself decides.
+- `own`: the values that are their own origin, other than the errors.
+- `given`: the arguments of the function to differentiate that a dynamic call says come from an error.
 - `holders`: memory of the program that has such a value in it, such as a stack slot.
-- `merges`: phis and selects among the values, each with the one that merges the flags.
-- `tests`: the calls that compute a flag (`shares_caught_data`).
+- `merges`: phis and selects among the values, each with the one that merges the origins.
 - `stores`: the instructions that may write there, each with the pointer.
 - `operands`: the dynamic calls that get such a value, each with the index of the argument.
 """
 struct CaughtErrorWalk
     mod::LLVM.Module
     todo::Vector{LLVM.Value}
-    flags::Dict{LLVM.Value, Union{Nothing, LLVM.Value}}
+    origins::Dict{LLVM.Value, Union{Nothing, LLVM.Value}}
+    own::Set{LLVM.Value}
+    given::Set{LLVM.Value}
     holders::Set{LLVM.Value}
-    merges::Vector{Tuple{LLVM.Instruction, LLVM.Value}}
-    tests::Vector{LLVM.Instruction}
+    merges::Vector{Tuple{LLVM.Instruction, LLVM.Instruction}}
     stores::Vector{Tuple{LLVM.Instruction, LLVM.Value}}
     operands::Vector{Tuple{LLVM.CallInst, Int}}
 end
 CaughtErrorWalk(mod::LLVM.Module) = CaughtErrorWalk(
-    mod, LLVM.Value[], Dict{LLVM.Value, Union{Nothing, LLVM.Value}}(), Set{LLVM.Value}(),
-    Tuple{LLVM.Instruction, LLVM.Value}[], LLVM.Instruction[], Tuple{LLVM.Instruction, LLVM.Value}[],
+    mod, LLVM.Value[], Dict{LLVM.Value, Union{Nothing, LLVM.Value}}(), Set{LLVM.Value}(), Set{LLVM.Value}(), Set{LLVM.Value}(),
+    Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, LLVM.Value}[],
     Tuple{LLVM.CallInst, Int}[],
 )
 
-flag_constant(val::Bool)::LLVM.ConstantInt = LLVM.ConstantInt(LLVM.Int1Type(), val)
+object_type()::LLVM.PointerType = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+no_object()::LLVM.Constant = LLVM.null(object_type())
 
 # Runtime functions that `julia.call` calls to write into the object that they get first.
 const OBJECT_WRITERS = ("jl_f_setfield", "jl_f_swapfield", "jl_f_arrayset", "jl_f_memoryrefset", "jl_f_memoryrefswap")
 
-function follow_caught!(walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value), @nospecialize(flag::Union{Nothing, LLVM.Value}))::Nothing
+function follow_caught!(
+        walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value), @nospecialize(origin::Union{Nothing, LLVM.Value}),
+    )::Nothing
     holds_pointer(val.value_type) || return nothing
-    # A flag that is found later replaces one that is not known.
-    haskey(walk.flags, val) && (flag === nothing || walk.flags[val] !== nothing) && return nothing
-    walk.flags[val] = flag
+    origin === nothing && val.value_type == object_type() && (origin = val)
+    if haskey(walk.origins, val)
+        origin_rank(walk, val, origin) > origin_rank(walk, val, walk.origins[val]) || return nothing
+        delete!(walk.own, val)
+    end
+    origin == val && push!(walk.own, val)
+    walk.origins[val] = origin
     push!(walk.todo, val)
+    return nothing
+end
+
+# An origin that is found later replaces one that says less: none, or a value of which only libEnzyme can say
+# whether it has a shadow.
+function origin_rank(walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value), @nospecialize(origin::Union{Nothing, LLVM.Value}))::Int
+    origin === nothing && return 0
+    return origin == val || origin in walk.own ? 1 : 2
+end
+
+# Follow `val`, a pointer that was converted to an integer.
+function follow_address!(
+        walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value), @nospecialize(origin::Union{Nothing, LLVM.Value}),
+    )::Nothing
+    haskey(walk.origins, val) && (origin === nothing || walk.origins[val] !== nothing) && return nothing
+    walk.origins[val] = origin
+    for u in val.uses
+        user = u.user
+        if isa(user, LLVM.IntToPtrInst)
+            follow_caught!(walk, user, origin)
+        elseif isa(user, LLVM.CallInst) && differentiates_body(user.called_operand)
+            for (i, op) in enumerate(user.arguments)
+                op == val && i <= length(user.called_operand.parameters) &&
+                    follow_address!(walk, user.called_operand.parameters[i], nothing)
+            end
+        end
+        isa(user, LLVM.CallInst) && writes_address(user, val) && add_caught_store!(walk, user, val)
+    end
     return nothing
 end
 
@@ -56,7 +94,7 @@ function follow_holder!(walk::CaughtErrorWalk, @nospecialize(ptr::LLVM.Value))::
     base = first(constant_field_pointer(ptr))
     base in walk.holders && return nothing
     push!(walk.holders, base)
-    haskey(walk.flags, base) || push!(walk.todo, base)
+    haskey(walk.origins, base) || push!(walk.todo, base)
     if isa(base, LLVM.LoadInst)
         follow_slot_holders!(walk, base.operands[1])
     elseif isa(base, LLVM.PHIInst)
@@ -92,27 +130,38 @@ function follow_slot_holders!(walk::CaughtErrorWalk, @nospecialize(slot::LLVM.Va
 end
 
 """
-    mark_caught_error_stores!(mod::LLVM.Module, primalf::LLVM.Function)::Nothing
+    mark_caught_error_stores!(mod, primalf, args_activity, read_later)::Nothing
 
 Ask for a check of every store through an error that code in `mod` caught, right before it. The handler
 of the check (`check_caught_error_store!`) has the activity analysis: it raises if the number has a
 derivative, when the program gets there. A dynamic call says that what it gets from the error may be
 read later (`note_read_later!`) and gets it as constant (`caught_operand_flag`), so the method that it
-reaches checks its stores.
+reaches checks its stores: `read_later` has the parameters of `primalf` for which such a call has said it, as
+for `mark_constant_storage!`.
 """
-function mark_caught_error_stores!(mod::LLVM.Module, primalf::LLVM.Function)::Nothing
+function mark_caught_error_stores!(
+        mod::LLVM.Module, primalf::LLVM.Function, args_activity::Vector{API.CDIFFE_TYPE}, read_later::Vector{Pair{Int, Tuple}},
+    )::Nothing
     walk = CaughtErrorWalk(mod)
     for read in caught_exception_reads(mod)
-        follow_caught!(walk, read, flag_constant(true))
+        walk.origins[read] = read
+        push!(walk.todo, read)
+    end
+    for (n, places) in read_later
+        param = primalf.parameters[n]
+        # Such a call says that all that the argument leads to may be read.
+        args_activity[n] == API.DFT_CONSTANT && param.value_type == object_type() && ((), ANY_OFFSET, true) in places || continue
+        follow_caught!(walk, param, nothing)
+        push!(walk.given, param)
     end
     while !isempty(walk.todo)
         val = pop!(walk.todo)
         # The walk adds uses of its own.
         for user in LLVM.Value[u.user for u in val.uses]
-            haskey(walk.flags, val) ? follow_caught_use!(walk, val, user, walk.flags[val]) : follow_holder_use!(walk, val, user)
+            haskey(walk.origins, val) ? follow_caught_use!(walk, val, user, walk.origins[val]) : follow_holder_use!(walk, val, user)
         end
     end
-    set_merged_flags!(walk)
+    set_merged_origins!(walk)
     checked = Set{LLVM.Function}()
     if !isempty(walk.stores) || !isempty(walk.operands)
         check, fty = constant_storage_check!(mod)
@@ -123,27 +172,43 @@ function mark_caught_error_stores!(mod::LLVM.Module, primalf::LLVM.Function)::No
             n = i - first(dynamic_call_operands(call)) + 1
             note_read_later!(call, Tuple{Int, Vector{Int}, Int, Bool}[(n, Int[], ANY_OFFSET, true)])
             push!(checked, call.parent.parent)
-            flag = walk.flags[ptr]
-            flag === nothing && continue
+            origin = walk.origins[ptr]
+            # What libEnzyme says about the argument decides.
+            (origin === nothing || comes_from(walk.own, origin)) && continue
             position!(builder, LLVM.before(call))
+            flag = shares_data!(builder, walk.mod, origin, ptr)
             call!(builder, fty, check, LLVM.Value[ptr, ConstantInt(i32, CHECK_CAUGHT_OPERAND), flag, ConstantInt(i32, n)])
         end
         for (store, ptr) in walk.stores
             args = LLVM.Value[ptr, ConstantInt(i32, CHECK_CAUGHT)]
-            flag = walk.flags[ptr]
-            flag === nothing || push!(args, flag)
+            origin = walk.origins[ptr]
+            origin === nothing || push!(args, origin, ConstantInt(i32, comes_from(walk.given, origin)))
             position!(builder, LLVM.before(store))
             call!(builder, fty, check, args)
             push!(checked, store.parent.parent)
         end
         dispose(builder)
     end
-    drop_unused_flags!(walk)
+    drop_unused_origins!(walk)
     isempty(checked) || withdraw_checked_callees!(checked, primalf)
     return nothing
 end
 
-# What `user` does with memory that holds a value of `walk.flags`.
+# Whether `origin` is one of `roots`, or may be.
+function comes_from(roots::Set{LLVM.Value}, @nospecialize(origin::LLVM.Value))::Bool
+    met = Set{LLVM.Value}()
+    todo = LLVM.Value[origin]
+    while !isempty(todo)
+        cur = pop!(todo)
+        cur in met && continue
+        push!(met, cur)
+        cur in roots && return true
+        is_merged_origin(cur) && append!(todo, choices(cur))
+    end
+    return false
+end
+
+# What `user` does with memory that holds a value of `walk.origins`.
 function follow_holder_use!(walk::CaughtErrorWalk, @nospecialize(ptr::LLVM.Value), @nospecialize(user::LLVM.Value))::Nothing
     if isa(user, LLVM.LoadInst)
         follow_caught!(walk, user, nothing)
@@ -173,32 +238,32 @@ function is_block_copy(call::LLVM.CallInst)::Bool
     return startswith(name, "llvm.memcpy.") || startswith(name, "llvm.memmove.")
 end
 
-# What `user` does with `val`, which has `flag` in `walk.flags`.
+# What `user` does with `val`, which has `origin` in `walk.origins`.
 function follow_caught_use!(
         walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value), @nospecialize(user::LLVM.Value),
-        @nospecialize(flag::Union{Nothing, LLVM.Value}),
+        @nospecialize(origin::Union{Nothing, LLVM.Value}),
     )::Nothing
     if isa(user, LLVM.CallInst)
-        follow_caught_call!(walk, val, user, flag)
+        follow_caught_call!(walk, val, user, origin)
     elseif isa(user, LLVM.StoreInst)
         user.operands[1] == val && follow_holder!(walk, user.operands[2])
         user.operands[2] == val && add_caught_store!(walk, user, val)
     elseif isa(user, LLVM.AtomicRMWInst) || isa(user, LLVM.AtomicCmpXchgInst)
         user.operands[1] == val && add_caught_store!(walk, user, val)
     elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)
-        merge_flags!(walk, user)
-    elseif isa(user, LLVM.InsertValueInst) || isa(user, LLVM.InsertElementInst)
-        # There may be other pointers beside it.
-        follow_caught!(walk, user, nothing)
+        merge_origins!(walk, user)
     elseif isa(user, LLVM.RetInst)
         fn = user.parent.parent
         for u in fn.uses
             call = u.user
             isa(call, LLVM.CallInst) && call.called_operand == fn && follow_caught!(walk, call, nothing)
         end
+    elseif isa(user, LLVM.PtrToIntInst)
+        # BLAS gets its arrays this way on Julia 1.10.
+        follow_address!(walk, user, origin)
     elseif isa(user, LLVM.Instruction)
-        # A load, a cast, an address in it, or a part of a tuple.
-        follow_caught!(walk, user, flag)
+        # A load, a cast, an address in it, a part of a tuple, or a tuple with it.
+        follow_caught!(walk, user, origin)
     end
     return nothing
 end
@@ -208,45 +273,59 @@ function add_caught_store!(walk::CaughtErrorWalk, store::LLVM.Instruction, @nosp
     return nothing
 end
 
-# Follow a phi or select with a flag that says whether the value taken has one that holds. Its operands are set
-# once all flags are known (`set_merged_flags!`).
-function merge_flags!(walk::CaughtErrorWalk, inst::LLVM.Instruction)::Nothing
-    get(walk.flags, inst, nothing) === nothing || return nothing
+const CAUGHT_ORIGIN = "enzymejl_caught_origin"
+
+# Whether `val` merges the origins of several values (`merge_origins!`).
+is_merged_origin(@nospecialize(val::LLVM.Value))::Bool =
+    (isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)) && haskey(val.metadata, CAUGHT_ORIGIN)
+
+# Follow a phi or select, with one of the origins of what it chooses from. The operands of that are set once all
+# origins are known (`set_merged_origins!`).
+function merge_origins!(walk::CaughtErrorWalk, inst::LLVM.Instruction)::Nothing
+    origin = get(walk.origins, inst, nothing)
+    origin !== nothing && is_merged_origin(origin) && return nothing
+    if all(val -> get(walk.origins, val, nothing) === nothing, choices(inst))
+        return follow_caught!(walk, inst, nothing)
+    end
     builder = IRBuilder()
     position!(builder, LLVM.before(inst))
-    flag = isa(inst, LLVM.PHIInst) ? phi!(builder, LLVM.Int1Type()) :
-        select!(builder, inst.operands[1], flag_constant(false), flag_constant(false))
+    merged = isa(inst, LLVM.PHIInst) ? phi!(builder, object_type()) :
+        LLVM.Instruction(LLVM.API.LLVMBuildSelect(builder, inst.operands[1], no_object(), no_object(), ""))
     dispose(builder)
-    push!(walk.merges, (inst, flag))
-    follow_caught!(walk, inst, flag)
+    merged.metadata[CAUGHT_ORIGIN] = LLVM.MDNode(LLVM.Metadata[])
+    push!(walk.merges, (inst, merged))
+    delete!(walk.own, inst)
+    walk.origins[inst] = merged
+    push!(walk.todo, inst)
     return nothing
 end
 
-function flag_of(walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value))::LLVM.Value
-    flag = get(walk.flags, val, nothing)
-    return flag === nothing ? flag_constant(false) : flag
+function origin_of(walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value))::LLVM.Value
+    origin = get(walk.origins, val, nothing)
+    return origin === nothing ? no_object() : origin
 end
 
-function set_merged_flags!(walk::CaughtErrorWalk)::Nothing
-    for (inst, flag) in walk.merges
-        if isa(flag, LLVM.PHIInst)
-            append!(flag.incoming, Tuple{LLVM.Value, LLVM.BasicBlock}[(flag_of(walk, val), bb) for (val, bb) in inst.incoming])
-        elseif isa(flag, LLVM.SelectInst)
-            flag.operands[2] = flag_of(walk, inst.operands[2])
-            flag.operands[3] = flag_of(walk, inst.operands[3])
+function set_merged_origins!(walk::CaughtErrorWalk)::Nothing
+    for (inst, merged) in walk.merges
+        if isa(merged, LLVM.PHIInst)
+            append!(merged.incoming, Tuple{LLVM.Value, LLVM.BasicBlock}[(origin_of(walk, val), bb) for (val, bb) in inst.incoming])
+        else
+            merged.operands[2] = origin_of(walk, inst.operands[2])
+            merged.operands[3] = origin_of(walk, inst.operands[3])
         end
     end
     return nothing
 end
 
-# Remove what only flags use that nothing asks for. A test searches all that the error leads to.
-function drop_unused_flags!(walk::CaughtErrorWalk)::Nothing
-    left = LLVM.Instruction[walk.tests; LLVM.Instruction[flag for (_, flag) in walk.merges if isa(flag, LLVM.Instruction)]]
+# Remove what only merges origins that no check asks for.
+function drop_unused_origins!(walk::CaughtErrorWalk)::Nothing
+    left = LLVM.Instruction[merged for (_, merged) in walk.merges]
     dropped = true
     while dropped
         dropped = false
         for i in length(left):-1:1
-            isempty(left[i].uses) || continue
+            all(u -> u.user == left[i], left[i].uses) || continue
+            isempty(left[i].uses) || LLVM.replace_uses!(left[i], no_object())
             LLVM.erase!(left[i])
             deleteat!(left, i)
             dropped = true
@@ -256,7 +335,7 @@ function drop_unused_flags!(walk::CaughtErrorWalk)::Nothing
 end
 
 function follow_caught_call!(
-        walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value), call::LLVM.CallInst, @nospecialize(flag::Union{Nothing, LLVM.Value}),
+        walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value), call::LLVM.CallInst, @nospecialize(origin::Union{Nothing, LLVM.Value}),
     )::Nothing
     called = call.called_operand
     name = called_function_name(call)
@@ -276,15 +355,9 @@ function follow_caught_call!(
             (call, i) in walk.operands || push!(walk.operands, (call, i))
         end
     end
-    # The callee does not know the flag.
-    ((body && isa(flag, LLVM.Instruction)) || (!body && dispatched === nothing)) && writes_caught(call, val) &&
-        add_caught_store!(walk, call, val)
-    if flag !== nothing && is_tracked_object(val) && is_tracked_object(call)
-        # What a call returns may be part of the error, or new.
-        haskey(walk.flags, call) || follow_caught!(walk, call, sharing_flag!(walk, val, call, flag))
-    else
-        follow_caught!(walk, call, flag)
-    end
+    dispatched === nothing && writes_caught(call, val) && add_caught_store!(walk, call, val)
+    # What a call returns may be part of the error, or new.
+    follow_caught!(walk, call, origin)
     return nothing
 end
 
@@ -311,26 +384,38 @@ function writes_caught(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Boo
     return false
 end
 
-# The flag of `result`, which the call `result` returned for `val` with `flag`.
-function sharing_flag!(
-        walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value), result::LLVM.CallInst, @nospecialize(flag::LLVM.Value),
-    )::LLVM.Value
-    test = sharing_test!(walk.mod)
-    builder = IRBuilder()
-    position!(builder, LLVM.before(LLVM.next(result)))
-    shares = call!(builder, test.function_type, test, LLVM.Value[flag, val, result])
-    result.debug_location === nothing || (shares.debug_location = result.debug_location)
-    dispose(builder)
-    push!(walk.tests, shares)
-    return shares
+# Whether `val` leads to data that the object `origin` also leads to (`shares_caught_data`).
+shares_data!(builder::LLVM.IRBuilder, mod::LLVM.Module, @nospecialize(origin::LLVM.Value), @nospecialize(val::LLVM.Value))::LLVM.Value =
+    call_origin_test!(builder, origin_test!(mod, SHARES_CAUGHT_DATA, shares_caught_data), LLVM.Value[origin, val])
+
+# Whether the object `origin` leads to the memory that `ptr`, an address or a pointer, points into
+# (`leads_to_address`).
+function leads_there!(builder::LLVM.IRBuilder, mod::LLVM.Module, @nospecialize(origin::LLVM.Value), @nospecialize(ptr::LLVM.Value))::LLVM.Value
+    test = origin_test!(mod, LEADS_TO_ADDRESS, leads_to_address)
+    return call_origin_test!(builder, test, LLVM.Value[origin, address_word!(builder, plain_pointer!(builder, ptr))])
 end
 
-# A function in `mod` that calls `shares_caught_data` if its first argument holds.
-function sharing_test!(mod::LLVM.Module)::LLVM.Function
-    haskey(mod.functions, SHARES_CAUGHT_DATA) && return mod.functions[SHARES_CAUGHT_DATA]
-    object = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
-    i1 = LLVM.Int1Type()
-    test = LLVM.Function(mod, SHARES_CAUGHT_DATA, LLVM.FunctionType(i1, [i1, object, object]))
+# `ptr` as a pointer that may be converted to an integer, if it is an object or points into one.
+function plain_pointer!(builder::LLVM.IRBuilder, @nospecialize(ptr::LLVM.Value))::LLVM.Value
+    isa(ptr.value_type, LLVM.PointerType) && LLVM.addrspace(ptr.value_type) in (Tracked, Derived) || return ptr
+    ptr = pointercast!(builder, ptr, LLVM.PointerType(LLVM.StructType(LLVMType[]), LLVM.addrspace(ptr.value_type)))
+    LLVM.addrspace(ptr.value_type) == Tracked &&
+        (ptr = addrspacecast!(builder, ptr, LLVM.PointerType(LLVM.StructType(LLVMType[]), Derived)))
+    return emit_pointerfromobjref!(builder, ptr)
+end
+
+call_origin_test!(builder::LLVM.IRBuilder, test::LLVM.Function, args::Vector{LLVM.Value})::LLVM.Value =
+    call!(builder, test.function_type, test, args)
+
+const LEADS_TO_ADDRESS = "enzymejl_leads_to_address"
+
+# A function in `mod` that calls `f` with an object, unless that is null, and with another object or an address.
+function origin_test!(mod::LLVM.Module, name::String, f::Function)::LLVM.Function
+    haskey(mod.functions, name) && return mod.functions[name]
+    by_address = name == LEADS_TO_ADDRESS
+    test = LLVM.Function(
+        mod, name, LLVM.FunctionType(LLVM.Int1Type(), [object_type(), by_address ? LLVM.Int64Type() : object_type()]),
+    )
     test.linkage = LLVM.Linkage.Internal
     push!(test.function_attributes, EnumAttribute(:noinline))
     push!(test.function_attributes, StringAttribute("enzyme_inactive"))
@@ -339,13 +424,14 @@ function sharing_test!(mod::LLVM.Module)::LLVM.Function
     builder = LLVM.IRBuilder()
     position!(builder, LLVM.at_end(entry))
     reinsert_gcmarker!(test, builder)
-    flag, val, result = test.parameters
-    br!(builder, flag, search, done)
+    origin, other = test.parameters
+    br!(builder, LLVM.icmp!(builder, LLVM.API.LLVMIntEQ, origin, no_object()), done, search)
     position!(builder, LLVM.at_end(search))
-    shares = emit_apply_generic!(builder, LLVM.Value[unsafe_to_llvm(builder, shares_caught_data), val, result])
-    ret!(builder, LLVM.icmp!(builder, LLVM.API.LLVMIntEQ, shares, unsafe_to_llvm(builder, true)))
+    by_address && (other = emit_box_int64!(builder, other))
+    found = emit_apply_generic!(builder, LLVM.Value[unsafe_to_llvm(builder, f), origin, other])
+    ret!(builder, LLVM.icmp!(builder, LLVM.API.LLVMIntEQ, found, unsafe_to_llvm(builder, true)))
     position!(builder, LLVM.at_end(done))
-    ret!(builder, flag_constant(false))
+    ret!(builder, LLVM.ConstantInt(LLVM.Int1Type(), false))
     LLVM.dispose(builder)
     return test
 end
@@ -406,6 +492,67 @@ function add_array_data!(data::Set{UInt}, todo::Vector{Any}, @nospecialize(array
     return nothing
 end
 
+"""
+    leads_to_address(root, address::Int)::Bool
+
+Whether `address` is in the memory of an array or a mutable object that one can reach from `root`.
+"""
+function leads_to_address(@nospecialize(root), address::Int)::Bool
+    met = Base.IdSet{Any}()
+    todo = Any[root]
+    while !isempty(todo)
+        obj = pop!(todo)
+        (leads_to_data(obj) && !(obj in met)) || continue
+        length(met) < MAX_CAUGHT_OBJECTS || return true
+        push!(met, obj)
+        if obj isa Array || (@static VERSION < v"1.11-" ? false : obj isa GenericMemory)
+            in_array(obj, address) && return true
+            in_object(obj, address) && return true
+            (isbitstype(eltype(obj)) || Base.isbitsunion(eltype(obj))) && continue
+            for i in eachindex(obj)
+                isassigned(obj, i) && push!(todo, obj[i])
+            end
+            continue
+        end
+        ismutable(obj) && in_object(obj, address) && return true
+        for i in 1:Core.nfields(obj)
+            isdefined(obj, i) && push!(todo, getfield(obj, i))
+        end
+    end
+    return false
+end
+
+# Whether `address` is in the elements of `array`, or in the memory that a `Vector` can still grow into.
+function in_array(@nospecialize(array), address::Int)::Bool
+    isempty(array) && return false
+    data = @static VERSION < v"1.11-" ? array : array isa Array ? array.ref.mem : array
+    start = Int(pointer(data))
+    return start <= address < start + max(sizeof(data), 1)
+end
+
+# Whether `address` is in the fields of the mutable object `obj`, or in the header of an array.
+function in_object(@nospecialize(obj), address::Int)::Bool
+    start = Int(pointer_from_objref(obj))
+    size = obj isa Array ? 5 * sizeof(Int) : (@static VERSION < v"1.11-" ? false : obj isa GenericMemory) ? 2 * sizeof(Int) : sizeof(typeof(obj))
+    return start <= address < start + size
+end
+
+# Whether `call` may write to the address `val`, an integer.
+function writes_address(call::LLVM.CallInst, @nospecialize(val::LLVM.Value), depth::Int = 0)::Bool
+    called = call.called_operand
+    differentiates_body(called) || return writes_caught(call, val)
+    depth < MAX_MEMORY_DEPTH || return true
+    for (i, op) in enumerate(call.arguments)
+        op == val && i <= length(called.parameters) || continue
+        for u in called.parameters[i].uses
+            user = u.user
+            isa(user, LLVM.IntToPtrInst) && return true
+            isa(user, LLVM.CallInst) && writes_address(user, called.parameters[i], depth + 1) && return true
+        end
+    end
+    return false
+end
+
 # The flag of operand `n` of the dynamic call `call` (`CaughtErrorWalk`), numbered as in `read_later_operands`.
 function caught_operand_flag(call::LLVM.CallInst, n::Int)::Union{Nothing, LLVM.Value}
     inst = call.prev
@@ -417,15 +564,29 @@ function caught_operand_flag(call::LLVM.CallInst, n::Int)::Union{Nothing, LLVM.V
     return nothing
 end
 
-# The handler of a check that `mark_caught_error_stores!` put before a store. `orig` has the pointer and its flag.
+# The handler of a check that `mark_caught_error_stores!` put before a store. `orig` has the pointer, its origin,
+# and whether that is an argument that a dynamic call has marked.
 function check_caught_error_store!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst)::Nothing
     ptr = orig.arguments[1]
-    flag = length(orig.arguments) > 2 ? orig.arguments[3] : nothing
-    unknown = flag === nothing && !is_constant_value(gutils, ptr)
-    unknown && !get_runtime_activity(gutils) && return nothing
     store = checked_store(orig)
     store === nothing && return nothing
-    always = !unknown && (flag === nothing || isa(flag, LLVM.ConstantInt))
+    if isa(store, LLVM.CallInst) && differentiates_body(store.called_operand) && is_constant_value(gutils, ptr)
+        # The callee has checks of its own. It cannot tell what comes from an error if that has a shadow, as what a
+        # dynamic call returns.
+        return nothing
+    end
+    if length(orig.arguments) > 2
+        origin = orig.arguments[3]
+        may_lack_shadow(gutils, origin) && stores_active(gutils, store, ptr) || return nothing
+        without_shadow = origin_without_shadow!(B, gutils, origin, Dict{LLVM.Value, LLVM.Value}())
+        there = leads_there!(B, B.insert_block.parent.parent, without_shadow, new_from_original(gutils, ptr))
+        given = !iszero(convert(Int, orig.arguments[4]::LLVM.ConstantInt))
+        message = given ? constant_storage_message(ptr, store, nothing, instruction_backtrace(store)) : caught_error_message(store)
+        raise_overwritten_read!(B, orig, message, there)
+        return nothing
+    end
+    always = is_constant_value(gutils, ptr)
+    always || get_runtime_activity(gutils) || return nothing
     last = B.insert_block.terminator
     always && last !== nothing && haskey(last.metadata, RAISES_FOR_STORE) && return nothing
     stores_active(gutils, store, ptr) || return nothing
@@ -434,9 +595,64 @@ function check_caught_error_store!(B::LLVM.IRBuilder, gutils::GradientUtils, ori
         last === nothing || (last.metadata[RAISES_FOR_STORE] = LLVM.MDNode(LLVM.Metadata[]))
         raise_constant_storage!(B, orig, message)
     else
-        raise_overwritten_read!(B, orig, message, unknown ? lacks_shadow!(B, gutils, ptr) : new_from_original(gutils, flag))
+        raise_overwritten_read!(B, orig, message, lacks_shadow!(B, gutils, ptr))
     end
     return nothing
+end
+
+# Whether `origin`, or one of those it is chosen from, may have no shadow.
+function may_lack_shadow(gutils::GradientUtils, @nospecialize(origin::LLVM.Value))::Bool
+    met = Set{LLVM.Value}()
+    todo = LLVM.Value[origin]
+    while !isempty(todo)
+        cur = pop!(todo)
+        (cur in met || isa(cur, LLVM.Constant)) && continue
+        push!(met, cur)
+        if is_merged_origin(cur)
+            append!(todo, choices(cur))
+        elseif get_runtime_activity(gutils) || is_constant_value(gutils, cur)
+            return true
+        end
+    end
+    return false
+end
+
+"""
+    origin_without_shadow!(B, gutils, origin, merged)::LLVM.Value
+
+The object `origin` in the derivative, or null if it has a shadow: what is stored there keeps its derivative
+then. `merged` has what stands for the merges that were met.
+"""
+function origin_without_shadow!(
+        B::LLVM.IRBuilder, gutils::GradientUtils, @nospecialize(origin::LLVM.Value), merged::Dict{LLVM.Value, LLVM.Value},
+    )::LLVM.Value
+    isa(origin, LLVM.Constant) && return origin
+    known = get(merged, origin, nothing)
+    known === nothing || return known
+    if !is_merged_origin(origin)
+        is_constant_value(gutils, origin) && return new_from_original(gutils, origin)
+        get_runtime_activity(gutils) || return no_object()
+        return select!(B, lacks_shadow!(B, gutils, origin), new_from_original(gutils, origin), no_object())
+    end
+    inst = new_from_original(gutils, origin)
+    builder = IRBuilder()
+    position!(builder, LLVM.before(inst))
+    if isa(origin, LLVM.PHIInst)
+        chosen = merged[origin] = phi!(builder, object_type())
+        # Read again each time: what is put into a block may split it.
+        for (i, val) in enumerate(choices(origin))
+            block = inst.incoming[i][2]
+            position!(builder, LLVM.before(block.terminator))
+            taken = origin_without_shadow!(builder, gutils, val, merged)
+            append!(chosen.incoming, Tuple{LLVM.Value, LLVM.BasicBlock}[(taken, inst.incoming[i][2])])
+        end
+    else
+        first_choice = origin_without_shadow!(builder, gutils, origin.operands[2], merged)
+        second_choice = origin_without_shadow!(builder, gutils, origin.operands[3], merged)
+        chosen = merged[origin] = select!(builder, inst.operands[1], first_choice, second_choice)
+    end
+    dispose(builder)
+    return chosen
 end
 
 # With runtime activity, memory without a derivative is its own shadow.

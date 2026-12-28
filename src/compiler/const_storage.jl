@@ -7829,7 +7829,7 @@ end
 # write memory no other code sees, which keeps the call until libEnzyme meets it.
 constant_storage_check!(mod::LLVM.Module) = get_function!(
     mod, CONSTANT_STORAGE_CHECK, LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[]; vararg = true),
-    LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), only_inaccessible_memory()],
+    LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), EnumAttribute(:nofree), only_inaccessible_memory()],
 )
 
 # The places in parameter `n` that `read_later` has (`mark_constant_storage!`).
