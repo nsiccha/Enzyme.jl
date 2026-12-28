@@ -752,6 +752,32 @@ function union_load_payload_type(@nospecialize(T::Type))::Type
     return T
 end
 
+# The type of the number that `ld` reads from an array with elements of an inline union, such as
+# `Union{Nothing, Float64}`, if all members of the union that hold data have one concrete type;
+# otherwise `nothing`.
+#
+# The bytes that select the member follow the elements in the same buffer. So a pointer into the
+# buffer has no element type, and a number copied from one array into another was taken for an
+# integer: its derivative was lost without an error. Julia marks a load of an element
+# (`jtbaa_arraybuf`) and one of a selector byte (`jtbaa_arrayselbyte`) by different TBAA.
+function union_element_load_type(ld::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, Nothing}, seenphis::Set{LLVM.Instruction})::Union{Type, Nothing}
+    md = ld.metadata
+    haskey(md, "tbaa") || return nothing
+    ops = md["tbaa"].operands
+    (length(ops) >= 2 && md_node_name(ops[2]) == "jtbaa_arraybuf") || return nothing
+    base = ld.operands[1]
+    while isa(base, LLVM.GetElementPtrInst) || isa(base, LLVM.BitCastInst) || isa(base, LLVM.AddrSpaceCastInst)
+        base = base.operands[1]
+    end
+    legal, typ, byref = abs_typeof(base, enzyme_ctx, false, seenphis)
+    (legal && byref == GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)) || return nothing
+    U = eltype(typ)
+    Base.isbitsunion(U) || return nothing
+    T = union_load_payload_type(U)
+    (Base.isconcretetype(T) && sizeof(T) == LLVM.storage_size(ld.parent.parent.parent.datalayout, ld.value_type)) || return nothing
+    return T
+end
+
 function abs_typeof(
         @nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing},
         partial::Bool = false, seenphis::Set{LLVM.Instruction} = Set{LLVM.Instruction}()
@@ -1135,6 +1161,11 @@ function abs_typeof(
             if tested !== nothing
                 legal, typ, byref = true, tested, ismutabletype(tested) ? GPUCompiler.MUT_REF : GPUCompiler.BITS_REF
             end
+        end
+
+        if !legal
+            element = union_element_load_type(arg, enzyme_ctx, seenphis)
+            element === nothing || return (true, element, GPUCompiler.BITS_VALUE)
         end
 
         dl = arg.parent.parent.parent.datalayout

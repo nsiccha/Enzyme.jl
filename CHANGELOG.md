@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer loses the derivative of a number that is copied between arrays with missing
+  values, as in `u[i] = v[i]` for elements of `Union{Missing, Float64}` or `Union{Nothing, Float64}`.
+  There was no error. Copies between arrays of `Union{Int, Float64}` and other unions of several types
+  with data are not repaired. Check for `union_element_copies` with `Enzyme.has_dogfood_repair`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
   an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`
