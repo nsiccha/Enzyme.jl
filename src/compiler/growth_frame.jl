@@ -127,8 +127,10 @@ end
             break
         end
     end
-    for i in (length(shadow) - removed + 1):length(shadow)
-        shadow[i] = workspace_zero(eltype(shadow))
+    @static if VERSION < v"1.11-"
+        for i in (length(shadow) - removed + 1):length(shadow)
+            shadow[i] = zero(eltype(shadow))
+        end
     end
     return nothing
 end
@@ -139,15 +141,11 @@ end
         shadow isa FloatWorkspaceVector || return nothing
     end
     state = growth_state()
-    saved = nothing
-    if state isa OutputSeeds
-        saved = (Base.@lock state.lock get(state.data, shadow, nothing))::Union{Nothing, typeof(shadow)}
-    elseif VERSION < v"1.11-"
-        # Julia 1.10 has already cleared the added slots in the grow rule.
-        return nothing
-    end
-    for i in (length(shadow) - added + 1):length(shadow)
-        shadow[i] = saved === nothing || i > length(saved) ? workspace_zero(eltype(shadow)) : saved[i]
+    state isa OutputSeeds || return nothing
+    saved = (Base.@lock state.lock get(state.data, shadow, nothing))::Union{Nothing, typeof(shadow)}
+    saved === nothing && return nothing
+    for i in (length(shadow) - added + 1):min(length(shadow), length(saved))
+        shadow[i] = saved[i]
     end
     return nothing
 end

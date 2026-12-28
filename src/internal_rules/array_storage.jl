@@ -149,7 +149,12 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         before = shadow.ref
         n = length(shadow)
         delta = gap !== nothing ? gap[2] : f === Base._deleteend! ? -Int(args[1]) : 0
-        delta < 0 && Enzyme.Compiler.hide_output_seeds!(shadow, nothing, -delta)
+        if delta < 0
+            Enzyme.Compiler.hide_output_seeds!(shadow, nothing, -delta)
+            for i in (n + delta + 1):n
+                @inbounds shadow[i] = Enzyme.Compiler.workspace_zero(eltype(shadow))
+            end
+        end
         if f === sizehint!
             # Reserve at the end, where every shadow grows.
             sizehint!(shadow, args[1]; shrink = false)
@@ -167,7 +172,14 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
                 @inbounds before.mem[first + j] = storage_clear(before.mem[first + j])
             end
         end
-        length(shadow) > n && Enzyme.Compiler.restore_output_seeds!(shadow, nothing, length(shadow) - n)
+        if length(shadow) > n
+            # Initialization is part of the storage change. Keep the stores
+            # visible even when the caller omits the seed bookkeeping.
+            for i in (n + 1):length(shadow)
+                @inbounds shadow[i] = Enzyme.Compiler.workspace_zero(eltype(shadow))
+            end
+            Enzyme.Compiler.restore_output_seeds!(shadow, nothing, length(shadow) - n)
+        end
         return nothing
     end
 
