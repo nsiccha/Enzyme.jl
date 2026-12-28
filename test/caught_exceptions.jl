@@ -655,6 +655,121 @@ field_by_call(x, m, k) = (
     @test autodiff(Reverse, f, Active, Active(0.7), Duplicated(m, make_zero(m)), Const(1))[1][1] ≈ slope atol = 1.0e-7
 end
 
+# The `try` hands an array to a function, inside something else. The function changes the array and throws.
+struct Nested
+    holder::Holder
+    b::Float64
+end
+mutable struct Named
+    w::Vector{Float64}
+    a::Float64
+end
+struct Adds
+    w::Vector{Float64}
+end
+@noinline change!(w::AbstractArray, s, k) = (@inbounds w[1] += s; fail(k); s)
+@noinline change!(h::Union{Holder, Named, NamedTuple}, s, k) = change!(h.w, s, k)
+@noinline change!(n::Nested, s, k) = (@inbounds n.holder.w[1] += s; fail(k); s)
+@noinline change!(t::Union{Tuple, Vector{Vector{Float64}}, Vector{Holder}}, s, k) = change!(t[1], s, k)
+@noinline change!(p::Ptr{Float64}, s, k) = (unsafe_store!(p, unsafe_load(p) + s); fail(k); s)
+@noinline (a::Adds)(s, k) = (@inbounds a.w[1] += s; fail(k); s)
+@noinline change_by!(s, k; w, a = 1.0) = (@inbounds w[1] += s * a; fail(k); s)
+@noinline named(w, x) = Named(w, x)
+@noinline swapped!(a, b, s, k, n) = (n > 0 && swapped!(b, a, s, k, n - 1); n == 0 && change!(a, s, k); s)
+@noinline first_of!(a, b, s, k, n) = (n > 0 && second_of!(a, b, s, k, n - 1); n == 0 && change!(a, s, k); s)
+@noinline second_of!(a, b, s, k, n) = (n > 0 && first_of!(b, a, s, k, n - 1); s)
+const CHANGE = Ref{Any}(change!)
+
+module Handed
+    import ..Holder, ..Nested, ..Adds, ..change!, ..change_by!, ..named, ..swapped!, ..first_of!, ..second_of!, ..CHANGE
+    const WAYS = Function[]
+    for (name, call) in (
+            :holder => :(change!(Holder(w, x), s, k)), :nested => :(change!(Nested(Holder(w, x), x), s, k)), :given => :(change!(h, s, k)),
+            :tuple => :(change!((w, x), s, k)), :named_tuple => :(change!((w = w, a = x), s, k)), :viewed => :(change!(view(w, 1:2), s, k)),
+            :reshaped => :(change!(reshape(w, 2, 1), s, k)), :arrays => :(change!([w, [x]], s, k)), :holders => :(change!([Holder(w, x)], s, k)),
+            :pointed => :(GC.@preserve w change!(pointer(w), s, k)), :callable => :(Adds(w)(s, k)), :keyword => :(change_by!(s, k; w, a = x)),
+            :new_object => :(change!(named(w, x), s, k)), :at_run_time => :(CHANGE[](Holder(w, x), s, k)::Float64),
+            :calls_itself => :(swapped!([x], w, s, k, 1)), :call_each_other => :(first_of!(w, [x], s, 1, 9); second_of!([x], w, s, k, 1)),
+        )
+        @eval $name(x, h, k) = (
+            s = 0.3x; w = [0.9, x]; try
+                $call; s = 0.3x
+            catch
+                s += 2x
+            end; s + w[1] + h.w[1]
+        )
+        @eval push!(WAYS, $name)
+    end
+end
+@testset "an array handed over in something else: $(nameof(f))" for f in Handed.WAYS
+    x, h = 0.7, () -> Holder([1.7, 0.4], 1.3)
+    for k in (1, 5)
+        slope = (f(x + 1.0e-6, h(), k) - f(x - 1.0e-6, h(), k)) / 2.0e-6
+        @test autodiff(Forward, f, Duplicated(x, 1.0), Duplicated(h(), make_zero(h())), Const(k))[1] ≈ slope atol = 1.0e-7
+        if k == 1
+            @test autodiff(Reverse, f, Active, Active(x), Duplicated(h(), make_zero(h())), Const(k))[1][1] ≈ slope atol = 1.0e-7
+        else
+            @test_throws LostUpdate autodiff(Reverse, f, Active, Active(x), Duplicated(h(), make_zero(h())), Const(k))
+        end
+    end
+end
+
+# Such a function has changed something else than what the derivative needs, as a work array next to the parameters.
+struct Worker
+    params::Vector{Float64}
+    cache::Vector{Float64}
+end
+@noinline work!(m, s, k) = (@inbounds m.cache[1] = m.params[1] * s; fail(k); m.cache[1])
+@noinline work_on!((p, cache), s, k) = (@inbounds cache[1] = p[1] * s; fail(k); cache[1])
+@noinline fill_first!(t, s, k) = (@inbounds t[1] = s; fail(k); t[1])
+@noinline copied(p) = (copy(p), 1.0)
+@noinline worker(p, x) = Worker(p, [x, x])
+module Unneeded
+    import ..Worker, ..work!, ..work_on!, ..fill_first!, ..copied, ..worker
+    using LinearAlgebra: mul!
+    for (name, call) in (
+            :in_struct => :(work!(m, s, k)), :in_tuple => :(work_on!((m.params, m.cache), s, k)), :in_new_struct => :(work!(worker(w, x), s, k)),
+            :in_copy => :(fill_first!(copied(m.params)[1], s, k)), :in_product => :(t = [0.0, 0.0]; mul!(t, [x 1.0; 2.0 x], w); fill_first!(t, s, k)),
+        )
+        @eval $name(x, m, k) = (
+            s = 0.3x; w = [0.9, x]; try
+                s = $call
+            catch
+                s = 2x
+            end; s * m.params[1] + w[1] * w[2]
+        )
+    end
+end
+@testset "a work array that a throw leaves changed: $(nameof(f)), k = $k" for f in (
+            Unneeded.in_struct, Unneeded.in_tuple, Unneeded.in_new_struct, Unneeded.in_copy, Unneeded.in_product,
+        ), k in (1, 5)
+    x, m = 0.7, () -> Worker([1.5, 0.5], [0.0, 0.0])
+    slope = (f(x + 1.0e-6, m(), k) - f(x - 1.0e-6, m(), k)) / 2.0e-6
+    @test autodiff(Reverse, f, Active, Active(x), Duplicated(m(), make_zero(m())), Const(k))[1][1] ≈ slope atol = 1.0e-7
+end
+
+# The exception comes from a function that is only known at run time.
+const FAIL, SQUARE = Ref{Any}(fail), Ref{Any}(square)
+fails_at_run_time(x, k) = (
+    s = 0.3x; try
+        s += x; FAIL[](k)
+    catch
+        s += 2x
+    end; s
+)
+squares_at_run_time(x, k) = (
+    s = 0.3x; u = [x, 2x]; try
+        u[1] += x; s += SQUARE[](x, k)::Float64
+    catch
+        u[2] += x
+    end; s + u[1] * u[2]
+)
+@testset "an exception from a function known at run time: $(nameof(f)), k = $k" for f in (fails_at_run_time, squares_at_run_time), k in (1, 5)
+    slope = central(f, 0.7, k)
+    @test autodiff(Forward, f, Duplicated(0.7, 1.0), Const(k))[1] ≈ slope atol = 1.0e-7
+    @test autodiff(Reverse, f, Active, Active(0.7), Const(k))[1][1] ≈ slope atol = 1.0e-7
+end
+
 # The derivative throws where the program does.
 own_error(x, k) = (
     s = 0.3x; v = [x, 2x]; r = Ref(x); try

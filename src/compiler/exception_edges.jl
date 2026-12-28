@@ -24,7 +24,7 @@ const NEVER_THROWS = (
     HANDLER_POPS..., EXCEPTION_HANDLER_PUSHES..., "jl_restore_excstack", "ijl_restore_excstack", "jl_excstack_state",
     "ijl_excstack_state", "jl_current_exception", "ijl_current_exception", "julia.except_enter",
     "julia.safepoint", "julia.write_barrier", "julia.get_pgcstack", "julia.pointer_from_objref",
-    "julia.gc_alloc_obj", "julia.gc_loaded", "julia.call", "julia.typeof",
+    "julia.gc_alloc_obj", "julia.gc_loaded", "julia.typeof",
     # Named like intrinsics, but LLVM does not know them.
     "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
 )
@@ -92,9 +92,16 @@ function try_region(enter::LLVM.CallInst)::Union{Nothing, TryRegion}
     return TryRegion(enter, body, handler, TryRegion[], TryRegion[])
 end
 
+# Functions of Julia itself that never throw, which it can call as it does any function of unknown type.
+const BUILTINS_WITHOUT_THROW = ("jl_f_tuple", "jl_f_is", "jl_f_typeof", "jl_f_nfields")
+
 function may_throw(call::LLVM.CallInst)::Bool
-    writes_memory(call) || return false
+    runs_program(call) || return false
     callee = call.called_operand
+    if called_function_name(call) == "julia.call"
+        builtin = call.arguments[1]
+        isa(builtin, LLVM.Function) && public_runtime_name(builtin.name) in BUILTINS_WITHOUT_THROW && return false
+    end
     isa(callee, LLVM.Function) && haskey(callee.function_attributes, :nounwind) && return false
     nounwind = EnumAttribute(:nounwind).kind
     for attr in callsite_function_attributes(call)
@@ -105,7 +112,10 @@ end
 
 # Whether `call` may change memory of the program, as neither the runtime's own functions nor
 # intrinsics do, other than those that copy.
-function writes_memory(call::LLVM.CallInst)::Bool
+writes_memory(call::LLVM.CallInst)::Bool = runs_program(call) && !is_nonwriting_runtime_call(call)
+
+# Whether `call` runs more than an intrinsic or a function of the runtime for exceptions and memory.
+function runs_program(call::LLVM.CallInst)::Bool
     callee = call.called_operand
     isa(callee, LLVM.InlineAsm) && return false
     return !isa(callee, LLVM.Function) || !(LLVM.isintrinsic(callee) || callee.name in NEVER_THROWS || is_handler_entry(call))
@@ -377,75 +387,271 @@ end
 
 ## What a `try` may have changed
 
-# What a function may write of the memory behind its arguments: their positions, or 0 for all.
-const WrittenArguments = Dict{LLVM.Function, BitSet}
+# An address: `value` itself, or with `inside` a reference in the memory at `value`, at that byte or anywhere. If
+# it is `deep`, also all that one can reach from it.
+struct Address
+    value::LLVM.Value
+    inside::Int
+    deep::Bool
+end
 
-# The values that the address `ptr` is computed or loaded from: arguments, slots, calls and constants.
-function address_sources(@nospecialize(ptr::LLVM.Value))::Vector{LLVM.Value}
-    sources, seen, todo = LLVM.Value[], Set{LLVM.Value}(), LLVM.Value[ptr]
+const ITSELF = -1
+const ANYWHERE = -2
+
+Address(@nospecialize(value::LLVM.Value), deep::Bool)::Address = Address(value, ITSELF, deep)
+
+# Arguments of a function, by their position, or 0 for all, each with an `inside` as in a deep `Address`.
+const ArgumentParts = Vector{Tuple{Int, Int}}
+
+# Which parts of the arguments of a function to find: behind which it may write (`:written`), which it may return
+# (`:returned`), or which it may put in the memory for a result, at a position and a byte (`:result`).
+const PartsKey = Tuple{Symbol, LLVM.Function, Int, Int}
+
+# What the pass knows of the functions that a `try` calls.
+struct KnownFunctions
+    parts::Dict{PartsKey, ArgumentParts}
+    # Those that it is looking at, and whether one of them led back to itself.
+    open::Vector{PartsKey}
+    cyclic::Base.RefValue{Bool}
+end
+
+KnownFunctions()::KnownFunctions = KnownFunctions(Dict{PartsKey, ArgumentParts}(), PartsKey[], Ref(false))
+
+function known_parts!(known::KnownFunctions, key::PartsKey)::ArgumentParts
+    if haskey(known.parts, key)
+        known.cyclic[] |= key in known.open
+        return known.parts[key]
+    end
+    parts = known.parts[key] = Tuple{Int, Int}[]
+    push!(known.open, key)
+    union!(parts, find_parts(known, key))
+    pop!(known.open)
+    if isempty(known.open) && known.cyclic[]
+        # A function in a cycle was read before all was known of the others. Repeat until nothing is new.
+        known.cyclic[] = false
+        while add_parts!(known)
+        end
+    end
+    return parts
+end
+
+function add_parts!(known::KnownFunctions)::Bool
+    added = false
+    for key in collect(PartsKey, keys(known.parts))
+        parts = known.parts[key]
+        before = length(parts)
+        union!(parts, find_parts(known, key))
+        added |= length(parts) > before
+    end
+    return added
+end
+
+function find_parts(known::KnownFunctions, key::PartsKey)::ArgumentParts
+    what, fn, i, inside = key
+    what == :written && return find_written(known, fn)
+    what == :returned && return find_returned(known, fn)
+    return find_result(known, fn, i, inside)
+end
+
+# The values that the addresses `todo` are computed or loaded from: arguments, objects, calls and constants.
+function address_sources(todo::Vector{Address}, known::KnownFunctions)::Vector{Address}
+    sources, seen = Address[], Set{Address}()
     while !isempty(todo)
-        val = pop!(todo)
-        val in seen && continue
-        push!(seen, val)
-        from = address_origins(val)
-        isempty(from) ? push!(sources, val) : append!(todo, from)
+        address = pop!(todo)
+        address in seen && continue
+        push!(seen, address)
+        from = address_origins(address, known)
+        isempty(from) ? push!(sources, address) : append!(todo, from)
     end
     return sources
 end
 
-# The operands that the address `val` is computed or loaded from.
-function address_origins(@nospecialize(val::LLVM.Value))::Vector{LLVM.Value}
+# What `address` is computed or loaded from, one step back.
+function address_origins(address::Address, known::KnownFunctions)::Vector{Address}
+    val, deep = address.value, address.deep
+    address.inside == ITSELF || return reference_origins(address, known)
     if isa(val, LLVM.PHIInst)
-        return LLVM.Value[from for (from, _) in val.incoming]
+        return Address[Address(from, deep) for (from, _) in val.incoming]
     elseif isa(val, LLVM.SelectInst)
-        return LLVM.Value[val.operands[2], val.operands[3]]
+        return Address[Address(val.operands[2], deep), Address(val.operands[3], deep)]
+    elseif isa(val, LLVM.LoadInst)
+        return Address[Address(val.operands[1], 0, deep)]
     elseif isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.GetElementPtrInst) ||
-            isa(val, LLVM.LoadInst) || isa(val, LLVM.ExtractValueInst) || isa(val, LLVM.IntToPtrInst) || isa(val, LLVM.PtrToIntInst)
-        return LLVM.Value[val.operands[1]]
-    elseif isa(val, LLVM.Instruction) && val.opcode in (LLVM.Opcode.Add, LLVM.Opcode.Sub)
+            isa(val, LLVM.ExtractValueInst) || isa(val, LLVM.IntToPtrInst) || isa(val, LLVM.PtrToIntInst)
+        return Address[Address(val.operands[1], deep)]
+    elseif isa(val, LLVM.Instruction) && val.opcode in (LLVM.Opcode.Add, LLVM.Opcode.Sub, LLVM.Opcode.InsertValue)
         # Julia 1.10 computes with a `Ptr` as an integer.
-        return LLVM.Value[val.operands[1], val.operands[2]]
-    elseif isa(val, LLVM.CallInst) && called_function_name(val) in ("julia.gc_loaded", "julia.pointer_from_objref")
-        return LLVM.Value[last(val.arguments)]
-    elseif isa(val, LLVM.CallInst) && called_function_name(val) in ARRAY_RESHAPES && length(val.arguments) == 3
-        return LLVM.Value[val.arguments[2]]
+        return Address[Address(val.operands[1], deep), Address(val.operands[2], deep)]
+    elseif isa(val, LLVM.Instruction) && val.opcode == LLVM.Opcode.Freeze
+        return Address[Address(val.operands[1], deep)]
+    elseif is_address_call(val)
+        return Address[Address(last(val.arguments), deep)]
+    elseif makes_new_object(val)
+        return deep ? stored_references(val, ANYWHERE, true, known) : Address[]
+    elseif isa(val, LLVM.CallInst)
+        return returned_origins(val, known)
     end
-    return LLVM.Value[]
+    return Address[]
 end
 
-# The pointers to what `inst` may write.
-function written_pointers(inst::LLVM.Instruction, known::WrittenArguments, on_throw::Bool = false)::Vector{LLVM.Value}
-    pointers = LLVM.Value[]
+# Whether `val` is a call that returns the address in its last argument.
+is_address_call(@nospecialize(val::LLVM.Value))::Bool =
+    isa(val, LLVM.CallInst) && called_function_name(val) in ("julia.gc_loaded", "julia.pointer_from_objref")
+
+# What the reference `address.inside` the memory at `address.value` comes from.
+function reference_origins(address::Address, known::KnownFunctions)::Vector{Address}
+    base, offset = get_base_and_offset(address.value)
+    inside, deep = address.inside == ANYWHERE ? ANYWHERE : address.inside + offset, address.deep
+    if isa(base, LLVM.AllocaInst)
+        return stored_references(base, inside, deep, known)
+    elseif makes_new_object(base)
+        found = stored_references(base, inside, deep, known)
+        # The runtime itself puts the address of its data in an array.
+        return isempty(found) ? Address[Address(base, true)] : found
+    elseif isa(base, LLVM.PHIInst)
+        return Address[Address(from, inside, deep) for (from, _) in base.incoming]
+    elseif isa(base, LLVM.SelectInst)
+        return Address[Address(base.operands[2], inside, deep), Address(base.operands[3], inside, deep)]
+    elseif isa(base, LLVM.GetElementPtrInst)
+        return Address[Address(base.operands[1], ANYWHERE, deep)]
+    elseif is_address_call(base)
+        return Address[Address(last(base.arguments), inside, deep)]
+    elseif isa(base, LLVM.Argument) && is_passed_by_reference(base)
+        return base == address.value ? Address[] : Address[Address(base, inside, deep)]
+    end
+    # A part of an object leads to all of it.
+    return Address[Address(base, true)]
+end
+
+# The parts of the arguments of `call` that lead to what it returns.
+function returned_origins(call::LLVM.CallInst, known::KnownFunctions)::Vector{Address}
+    may_hold_address(call.value_type) || return Address[]
+    if called_function_name(call) in ARRAY_RESHAPES
+        return length(call.arguments) == 3 ? Address[Address(call.arguments[2], true)] : Address[]
+    end
+    isa(call.called_operand, LLVM.InlineAsm) && return Address[]
+    callee = call.called_operand
+    return argument_addresses(call, isa(callee, LLVM.Function) ? known_parts!(known, (:returned, callee, 0, 0)) : [(0, ITSELF)])
+end
+
+# The addresses that `parts` of the arguments of `call` stand for.
+function argument_addresses(call::LLVM.CallInst, parts::ArgumentParts)::Vector{Address}
+    found = Address[]
+    callee = call.called_operand
+    blas = isa(callee, LLVM.Function) && isempty(callee.blocks) && known_blas_routine(callee)
+    for (i, arg) in enumerate(call.arguments), (position, inside) in parts
+        position in (0, i) && is_address(arg) || continue
+        attrs = call_argument_attributes(call, i)
+        # What BLAS only reads is marked. Elsewhere, such a mark says nothing about what the memory refers to.
+        (any(is_result_slot_attr, attrs) || blas && any(is_readonly, attrs)) && continue
+        if inside != ITSELF
+            push!(found, Address(arg, inside, true))
+        elseif isa(callee, LLVM.Function) && i <= length(callee.parameters) && passed_type(callee, i) !== nothing
+            # A call never changes what Julia passes by reference, only what that refers to.
+            push!(found, Address(arg, ANYWHERE, true))
+        else
+            push!(found, Address(arg, true))
+            is_tracked_reference(arg) || push!(found, Address(arg, ANYWHERE, true))
+        end
+    end
+    return found
+end
+
+function argument_parts(sources::Vector{Address})::ArgumentParts
+    return Tuple{Int, Int}[(LLVM.index(a.value), a.inside == ANYWHERE ? ITSELF : a.inside) for a in sources if isa(a.value, LLVM.Argument)]
+end
+
+# The parts of the arguments of `fn` that it may return, alone or in a new object.
+function find_returned(known::KnownFunctions, fn::LLVM.Function)::ArgumentParts
+    isempty(fn.blocks) && return [(0, ITSELF)]
+    returned = Tuple{Int, Int}[]
+    for bb in fn.blocks
+        isa(bb.terminator, LLVM.RetInst) || continue
+        for val in bb.terminator.operands
+            union!(returned, argument_parts(address_sources(Address[Address(val, true)], known)))
+        end
+    end
+    return returned
+end
+
+# The parts of the arguments of `fn` that it may put in its memory for a result, the parameter `i`.
+function find_result(known::KnownFunctions, fn::LLVM.Function, i::Int, inside::Int)::ArgumentParts
+    isempty(fn.blocks) && return [(0, ITSELF)]
+    result = fn.parameters[i]
+    sources = address_sources(stored_references(result, inside, true, known), known)
+    return argument_parts(Address[a for a in sources if a.value != result])
+end
+
+# Whether a value of the type `T` can hold an address.
+function may_hold_address(T::LLVM.LLVMType)::Bool
+    isa(T, LLVM.PointerType) && return true
+    (isa(T, LLVM.ArrayType) || isa(T, LLVM.VectorType)) && return may_hold_address(T.element_type)
+    isa(T, LLVM.StructType) || return false
+    for E in collect(T.elements)
+        may_hold_address(E) && return true
+    end
+    return false
+end
+
+# Whether `val` is an address, or an aggregate that can hold one. On Julia 1.10, a `Ptr` is an integer.
+function is_address(@nospecialize(val::LLVM.Value))::Bool
+    may_hold_address(val.value_type) && return true
+    isa(val.value_type, LLVM.IntegerType) && val.value_type.width == 8 * sizeof(Int) || return false
+    seen, todo = Set{LLVM.Value}(), LLVM.Value[val]
+    while !isempty(todo)
+        val = pop!(todo)
+        val in seen && continue
+        push!(seen, val)
+        if isa(val, LLVM.PtrToIntInst)
+            return true
+        elseif isa(val, LLVM.Argument)
+            T, _ = enzyme_extract_parm_type(val.parent, LLVM.index(val), false)
+            isa(T, Type) && T <: Ptr && return true
+        elseif isa(val, LLVM.PHIInst)
+            append!(todo, LLVM.Value[from for (from, _) in val.incoming])
+        elseif isa(val, LLVM.SelectInst)
+            push!(todo, val.operands[2], val.operands[3])
+        elseif isa(val, LLVM.Instruction) && val.opcode in (LLVM.Opcode.Add, LLVM.Opcode.Sub)
+            push!(todo, val.operands[1], val.operands[2])
+        end
+    end
+    return false
+end
+
+# The type of the memory that the parameter `i` of `fn` points to, if that is a struct or a tuple that Julia
+# passes by reference, or the array of its references that Julia 1.12 and later pass next to it.
+function passed_type(fn::LLVM.Function, i::Int)::Union{Nothing, LLVM.LLVMType}
+    param = fn.parameters[i]
+    isa(param.value_type, LLVM.PointerType) && !is_tracked_reference(param) || return nothing
+    rooted = custom_rule_rooted_type(fn, i)
+    rooted === nothing || return LLVM.ArrayType(tracked_reference_type(), inline_roots_type(rooted))
+    T, cc = enzyme_extract_parm_type(fn, i, false)
+    return isa(T, Type) && cc == GPUCompiler.BITS_REF ? convert(LLVM.LLVMType, T)::LLVM.LLVMType : nothing
+end
+
+is_passed_by_reference(arg::LLVM.Argument)::Bool = passed_type(arg.parent, LLVM.index(arg)) !== nothing
+
+# The addresses that `inst` may write to.
+function written_addresses(inst::LLVM.Instruction, known::KnownFunctions, on_throw::Bool = false)::Vector{Address}
     if isa(inst, LLVM.StoreInst)
         # Julia 1.11 and later store the new handler in the task.
         value = inst.operands[1]
         handler = isa(value, LLVM.ExtractValueInst) && isa(value.operands[1], LLVM.CallInst) &&
             called_function_name(value.operands[1]) == "julia.except_enter"
         handler |= isa(value, LLVM.AllocaInst) && handler_setup(value) !== nothing
-        handler || push!(pointers, inst.operands[2])
-        return pointers
+        return handler ? Address[] : Address[Address(inst.operands[2], false)]
     end
-    isa(inst, LLVM.CallInst) || return pointers
-    if startswith(called_function_name(inst), "llvm.mem")
-        push!(pointers, inst.arguments[1])
-        return pointers
-    end
-    (writes_memory(inst) && root_path_may_write(inst)) || return pointers
+    isa(inst, LLVM.CallInst) || return Address[]
+    startswith(called_function_name(inst), "llvm.mem") && return Address[Address(inst.arguments[1], false)]
+    (writes_memory(inst) && root_path_may_write(inst)) || return Address[]
     # Julia 1.10 reshapes an array by making a header that shares its data. A later
-    # store through the new header still reaches the data (see `address_origins`).
-    called_function_name(inst) in ARRAY_RESHAPES && return pointers
-    makes_exception(inst) && return pointers
+    # store through the new header still reaches the data (see `returned_origins`).
+    called_function_name(inst) in ARRAY_RESHAPES && return Address[]
+    makes_exception(inst) && return Address[]
     callee = inst.called_operand
-    written = isa(callee, LLVM.Function) ? written_arguments!(known, callee) : BitSet(0)
-    if on_throw && !isempty(written) && isa(callee, LLVM.Function) && !isempty(callee.blocks)
-        writes_only_on_return(known, callee) && return pointers
-    end
-    for (i, arg) in enumerate(inst.arguments)
-        (i in written || 0 in written) || continue
-        isa(arg.value_type, LLVM.PointerType) || continue
-        any(is_sret_like_attr, call_argument_attributes(inst, i)) || push!(pointers, arg)
-    end
-    return pointers
+    isa(callee, LLVM.Function) || return argument_addresses(inst, [(0, ITSELF)])
+    on_throw && !isempty(callee.blocks) && writes_only_on_return(known, callee) && return Address[]
+    return argument_addresses(inst, known_parts!(known, (:written, callee, 0, 0)))
 end
 
 # Whether Julia is constructing an exception without changing its arguments.
@@ -489,12 +695,9 @@ end
 # `copyto!` checks both ranges before it moves any data. Keep counting the move when
 # the call returns and a *later* call throws. Only discard a write here if a straight
 # path from it to a return contains no further call that could throw.
-function writes_only_on_return(known::WrittenArguments, fn::LLVM.Function)::Bool
+function writes_only_on_return(known::KnownFunctions, fn::LLVM.Function)::Bool
     for bb in fn.blocks, inst in bb.instructions
-        for ptr in written_pointers(inst, known), from in address_sources(ptr)
-            isa(from, LLVM.Argument) || continue
-            returns_after_write(inst) || return false
-        end
+        writes_arguments(inst, known) && !returns_after_write(inst) && return false
     end
     return true
 end
@@ -519,19 +722,16 @@ function returns_after_write(inst::LLVM.Instruction)::Bool
     return
 end
 
-function written_arguments!(known::WrittenArguments, fn::LLVM.Function)::BitSet
-    haskey(known, fn) && return known[fn]
-    # A cycle finds its writes in the other functions of the cycle.
-    written = known[fn] = BitSet()
-    attrs = fn.function_attributes
-    haskey(attrs, "enzyme_inactive") && return written
-    if isempty(fn.blocks)
-        # Those that only throw write nothing of the program.
-        is_noreturn(fn) || push!(written, 0)
-        return written
-    end
-    for bb in fn.blocks, inst in bb.instructions, ptr in written_pointers(inst, known), from in address_sources(ptr)
-        isa(from, LLVM.Argument) && push!(written, LLVM.index(from))
+writes_arguments(inst::LLVM.Instruction, known::KnownFunctions)::Bool =
+    !isempty(argument_parts(address_sources(written_addresses(inst, known), known)))
+
+function find_written(known::KnownFunctions, fn::LLVM.Function)::ArgumentParts
+    haskey(fn.function_attributes, "enzyme_inactive") && return Tuple{Int, Int}[]
+    # Those that only throw write nothing of the program.
+    isempty(fn.blocks) && return is_noreturn(fn) ? Tuple{Int, Int}[] : [(0, ITSELF)]
+    written = Tuple{Int, Int}[]
+    for bb in fn.blocks, inst in bb.instructions
+        union!(written, argument_parts(address_sources(written_addresses(inst, known), known)))
     end
     return written
 end
@@ -581,12 +781,12 @@ struct TryAnalysis
     # See `reached_blocks`.
     reached::Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}
     tree::LLVM.DomTree
-    known::WrittenArguments
+    known::KnownFunctions
     # The blocks where a call can get no handler because another `try` leads to them too.
     without_handler::Set{LLVM.BasicBlock}
 end
 
-function TryAnalysis(region::TryRegion, known::WrittenArguments, regions::Vector{TryRegion})
+function TryAnalysis(region::TryRegion, known::KnownFunctions, regions::Vector{TryRegion})
     fn = region.enter.parent.parent
     inner = Pair{Dict{LLVM.BasicBlock, Int}, LLVM.BasicBlock}[handler_depths(other) => other.handler for other in region.inside]
     todo = LLVM.BasicBlock[region.handler]
@@ -658,18 +858,33 @@ end
 # values that are available at `at`.
 function changed_places(t::TryAnalysis, inst::LLVM.Instruction, at::LLVM.Instruction, on_throw::Bool = false)::Vector{ChangedPlace}
     places = ChangedPlace[]
-    for ptr in written_pointers(inst, t.known, on_throw)
-        base, offset = get_base_and_offset(ptr)
+    for address in written_addresses(inst, t.known, on_throw)
+        base, offset = get_base_and_offset(address.value)
         type = isa(inst, LLVM.StoreInst) ? inst.operands[1].value_type : nothing
-        if isa(base, LLVM.AllocaInst) || (type !== nothing && isa(base, LLVM.Argument) && !is_tracked_reference(base))
+        if address.inside == ITSELF && (isa(base, LLVM.AllocaInst) || (type !== nothing && isa(base, LLVM.Argument) && !is_tracked_reference(base)))
             add_memory!(places, t, base, offset, type)
         else
-            add_objects!(places, t, ptr, at)
+            add_objects!(places, t, address, at)
             # A float behind an address that no object is known for.
-            isempty(places) && isa(type, LLVM.FloatingPointType) && add_unknown!(places, t, ptr)
+            isempty(places) && isa(type, LLVM.FloatingPointType) && add_unknown!(places, t, address)
         end
     end
     return places
+end
+
+# Add the reference `inside` the memory of the argument `arg`, which Julia passes by reference, or all of them.
+function add_references!(places::Vector{ChangedPlace}, arg::LLVM.Argument, inside::Int)::Nothing
+    fn = arg.parent
+    any(is_result_slot_attr, collect(fn.parameter_attributes[LLVM.index(arg)])) && return nothing
+    T, _ = enzyme_extract_parm_type(fn, LLVM.index(arg), false)
+    # Julia 1.12 and later pass the references next to such a value, and not in it.
+    isa(T, Type) && inline_roots_type(T) != 0 && return nothing
+    found = ChangedPlace[]
+    add_scalars!(found, arg, 0, passed_type(fn, LLVM.index(arg))::LLVM.LLVMType, fn.parent.datalayout)
+    for place in found
+        place.type == tracked_reference_type() && inside in (ANYWHERE, place.offset) && push!(places, place)
+    end
+    return nothing
 end
 
 # Add the floats and references of a value of the type `type` that is stored `offset` bytes behind
@@ -688,7 +903,7 @@ function add_memory!(places::Vector{ChangedPlace}, t::TryAnalysis, @nospecialize
     else
         # Typed, as in `TrySlots`: `collect` of an unknown type calls conversions that any package can add.
         arg = base::LLVM.Argument
-        any(is_sret_like_attr, collect(arg.parent.parameter_attributes[LLVM.index(arg)])) && return nothing
+        any(is_result_slot_attr, collect(arg.parent.parameter_attributes[LLVM.index(arg)])) && return nothing
     end
     type === nothing || add_scalars!(places, base, offset, type, t.region.enter.parent.parent.parent.datalayout)
     return nothing
@@ -716,35 +931,52 @@ function add_scalars!(places::Vector{ChangedPlace}, base::LLVM.Value, offset::In
     return nothing
 end
 
-# The objects that lead to `ptr` and that are available at `at`, the nearest ones.
-function add_objects!(places::Vector{ChangedPlace}, t::TryAnalysis, @nospecialize(ptr::LLVM.Value), at::LLVM.Instruction)::Nothing
-    seen, todo = Set{LLVM.Value}(), LLVM.Value[ptr]
+# The objects that lead to `address` and that are available at `at`, the nearest ones.
+function add_objects!(places::Vector{ChangedPlace}, t::TryAnalysis, address::Address, at::LLVM.Instruction)::Nothing
+    seen, todo = Set{Address}(), Address[address]
     while !isempty(todo)
-        val = pop!(todo)
-        val in seen && continue
-        push!(seen, val)
+        address = pop!(todo)
+        address in seen && continue
+        push!(seen, address)
+        val = address.value
         isa(val, LLVM.Constant) && continue
-        if is_tracked_reference(val) && is_available(t, val, at)
-            push!(places, ChangedPlace(val, 0, nothing))
-        elseif isa(val, LLVM.AllocaInst)
-            add_memory!(places, t, val, 0, nothing)
-        elseif isa(val, LLVM.LoadInst)
-            base, offset = get_base_and_offset(val.operands[1])
-            slot = address_root(base)
-            if isa(slot, LLVM.AllocaInst)
-                # What the slot refers to. The code after the exception may know it from elsewhere.
-                append!(todo, stored_references(slot))
-                add_memory!(places, t, slot, 0, nothing)
-            elseif isa(base, LLVM.Argument) && !is_tracked_reference(base)
-                add_memory!(places, t, base, offset, val.value_type)
-            else
-                push!(todo, val.operands[1])
+        base = first(get_base_and_offset(val))
+        if address.inside == ITSELF
+            if is_tracked_reference(val) && is_available(t, val, at)
+                push!(places, ChangedPlace(val, 0, nothing))
+                # If nothing needs the shadow of an object that the `try` made, the reverse pass may have an empty
+                # one. What that object refers to can be older, and must be checked too.
+                comes_from_try(t, val) || continue
+            elseif isa(val, LLVM.AllocaInst)
+                add_memory!(places, t, val, 0, nothing)
+                continue
             end
-        else
-            append!(todo, address_origins(val))
+        elseif isa(base, LLVM.AllocaInst)
+            # What the slot refers to. The code after the exception may know it from elsewhere.
+            add_memory!(places, t, base, 0, nothing)
+        elseif isa(base, LLVM.Argument) && is_passed_by_reference(base)
+            offset = last(get_base_and_offset(val))
+            add_references!(places, base, address.inside == ANYWHERE ? ANYWHERE : address.inside + offset)
+            continue
         end
+        append!(todo, address_origins(address, t.known))
     end
     return nothing
+end
+
+# Whether the object `val` can be one that the `try` made, or a part of one.
+function comes_from_try(t::TryAnalysis, @nospecialize(val::LLVM.Value))::Bool
+    is_available(t, val, t.region.enter) && return false
+    seen, todo = Set{Address}(), Address[Address(val, false)]
+    while !isempty(todo)
+        address = pop!(todo)
+        address in seen && continue
+        push!(seen, address)
+        from = address.value
+        isa(from, LLVM.CallInst) && !is_address_call(from) && !instruction_dominates(t.tree, from, t.region.enter) && return true
+        append!(todo, address_origins(address, t.known))
+    end
+    return false
 end
 
 # The address that `ptr` is a part of.
@@ -755,28 +987,79 @@ function address_root(@nospecialize(ptr::LLVM.Value))::LLVM.Value
     return ptr
 end
 
-# The values that are stored in `slot`, and the addresses that something is copied to it from.
-function stored_references(slot::LLVM.AllocaInst)::Vector{LLVM.Value}
-    values, todo = LLVM.Value[], LLVM.Value[slot]
+# The addresses that are stored in the slot or the object `memory`, at the byte `inside` or anywhere.
+function stored_references(@nospecialize(memory::LLVM.Value), inside::Int, deep::Bool, known::KnownFunctions)::Vector{Address}
+    found, seen, todo = Address[], Set{LLVM.Value}(), LLVM.Value[memory]
     while !isempty(todo)
         ptr = pop!(todo)
+        ptr in seen && continue
+        push!(seen, ptr)
+        base, offset = get_base_and_offset(ptr)
+        # Where in what is stored at `ptr` the reference is. A negative number is before it.
+        anywhere = base != memory || inside == ANYWHERE
+        part = anywhere ? ANYWHERE : inside - offset
         for use in ptr.uses
             user = use.user
             if isa(user, LLVM.StoreInst)
-                user.operands[2] == ptr && push!(values, user.operands[1])
+                value = user.operands[1]
+                user.operands[2] == ptr && is_address(value) || continue
+                anywhere || 0 <= part < Int(LLVM.abi_size(user.parent.parent.parent.datalayout, value.value_type)) || continue
+                push!(found, Address(value, deep))
+            elseif is_address_call(user)
+                last(user.arguments) == ptr && push!(todo, user)
             elseif isa(user, LLVM.CallInst)
-                startswith(called_function_name(user), "llvm.mem") && user.arguments[1] == ptr &&
-                    isa(user.arguments[2].value_type, LLVM.PointerType) && push!(values, user.arguments[2])
+                (anywhere || part >= 0) && append!(found, copied_references(user, ptr, part, deep, memory, known))
             elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+                user.operands[1] == ptr && push!(todo, user)
+            elseif isa(user, LLVM.LoadInst) && !isa(memory, LLVM.AllocaInst) && !is_tracked_reference(user) &&
+                    isa(user.value_type, LLVM.PointerType)
+                # The elements of an array.
                 push!(todo, user)
             end
         end
     end
-    return values
+    return found
 end
 
-function add_unknown!(places::Vector{ChangedPlace}, t::TryAnalysis, @nospecialize(ptr::LLVM.Value))::Nothing
-    for from in address_sources(ptr)
+# The addresses that `call` may store in `memory`, to a part of which its argument `ptr` points: a copy, the
+# result of a call, or for an object, anything else that the call has.
+function copied_references(
+        call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), part::Int, deep::Bool, @nospecialize(memory::LLVM.Value),
+        known::KnownFunctions,
+    )::Vector{Address}
+    args = collect(call.arguments)
+    if startswith(called_function_name(call), "llvm.mem")
+        args[1] == ptr && isa(args[2].value_type, LLVM.PointerType) || return Address[]
+        return Address[Address(args[2], part, deep)]
+    end
+    i = findfirst(==(ptr), args)
+    i === nothing && return Address[]
+    if any(is_result_slot_attr, call_argument_attributes(call, i))
+        callee = call.called_operand
+        has_parameter = isa(callee, LLVM.Function) && i <= length(callee.parameters)
+        return argument_addresses(call, has_parameter ? known_parts!(known, (:result, callee, i, part)) : [(0, ITSELF)])
+    end
+    isa(memory, LLVM.AllocaInst) && return Address[]
+    may_refer(memory) && ptr in LLVM.Value[a.value for a in written_addresses(call, known)] || return Address[]
+    # It may also store what it makes itself, which is only known as a part of the object.
+    found = Address[Address(memory, true)]
+    for address in argument_addresses(call, [(0, ITSELF)])
+        address.value == ptr || push!(found, address)
+    end
+    return found
+end
+
+# Whether the object `memory` can refer to others, as an array of numbers can not.
+function may_refer(@nospecialize(memory::LLVM.Value))::Bool
+    found, T, _ = abs_typeof(memory, enzyme_context())
+    found && isa(T, DataType) && isconcretetype(T) || return true
+    T <: DenseArray && return !isbitstype(eltype(T))
+    return !Base.datatype_pointerfree(T)
+end
+
+function add_unknown!(places::Vector{ChangedPlace}, t::TryAnalysis, address::Address)::Nothing
+    for source in address_sources(Address[address], t.known)
+        from = source.value
         # An integer added to the address, or memory that the `try` allocates.
         is_available(t, from, t.region.enter) && isa(from.value_type, LLVM.PointerType) || continue
         isa(from, LLVM.Constant) || push!(places, ChangedPlace(from, 0, LLVM.VoidType()))
@@ -795,25 +1078,26 @@ function is_available(t::TryAnalysis, @nospecialize(val::LLVM.Value), at::LLVM.I
         # A field of an object that is known to have it, whatever the `try` tests first.
         base, offset = get_base_and_offset(val.operands[1])
         return is_tracked_reference(val) && is_tracked_reference(base) && offset >= 0 &&
-            offset + sizeof(Int) <= object_bytes(base) && is_available(t, base, at)
+            offset + sizeof(Int) <= object_bytes(base, t.known) && is_available(t, base, at)
     end
     return false
 end
 
 # How many bytes the object `ref` is known to have, wherever it comes from.
-function object_bytes(@nospecialize(ref::LLVM.Value))::Int
+function object_bytes(@nospecialize(ref::LLVM.Value), known::KnownFunctions)::Int
     bytes, seen, todo = typemax(Int), Set{LLVM.Value}(), LLVM.Value[ref]
     while !isempty(todo)
         val = pop!(todo)
         val in seen && continue
         push!(seen, val)
-        known = marked_bytes(val)
-        if known > 0
-            bytes = min(bytes, known)
+        marked = marked_bytes(val)
+        if marked > 0
+            bytes = min(bytes, marked)
         elseif isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst) || isa(val, LLVM.BitCastInst)
-            append!(todo, address_origins(val))
+            append!(todo, LLVM.Value[from.value for from in address_origins(Address(val, false), known)])
         elseif isa(val, LLVM.LoadInst) && isa(address_root(val.operands[1]), LLVM.AllocaInst)
-            append!(todo, stored_references(address_root(val.operands[1])))
+            # What is copied to the slot is not the object itself, and has no such mark.
+            append!(todo, LLVM.Value[from.value for from in address_origins(Address(val.operands[1], 0, false), known)])
         elseif !(isa(val, LLVM.Constant) && LLVM.isnull(val))
             return 0
         end
@@ -1366,7 +1650,7 @@ In Forward, Enzyme then differentiates the code that always ends in a throw.
 function exception_edges!(mod::LLVM.Module, forward::Bool)::Nothing
     enters = handler_entries(mod)
     isempty(enters) && return nothing
-    known = WrittenArguments()
+    known = KnownFunctions()
     regions = TryRegion[]
     for enter in enters
         region = try_region(enter)
@@ -1421,7 +1705,7 @@ function expose_writes_before_throws!(t::TryAnalysis)::Nothing
             fn = inst.called_operand
             (isa(fn, LLVM.Function) && !(fn in seen)) || continue
             push!(seen, fn)
-            (isempty(fn.blocks) || isempty(written_arguments!(t.known, fn))) && continue
+            (isempty(fn.blocks) || isempty(known_parts!(t.known, (:written, fn, 0, 0)))) && continue
             append!(todo, fn.blocks)
             writers = LLVM.BasicBlock[bb for bb in dead_ends(fn) if writes_arguments(bb, t.known)]
             reached = Set{LLVM.BasicBlock}(writers)
@@ -1468,9 +1752,9 @@ function add_return_path!(bb::LLVM.BasicBlock)::Nothing
     return nothing
 end
 
-function writes_arguments(bb::LLVM.BasicBlock, known::WrittenArguments)::Bool
-    for inst in bb.instructions, ptr in written_pointers(inst, known), from in address_sources(ptr)
-        isa(from, LLVM.Argument) && return true
+function writes_arguments(bb::LLVM.BasicBlock, known::KnownFunctions)::Bool
+    for inst in bb.instructions
+        writes_arguments(inst, known) && return true
     end
     return false
 end

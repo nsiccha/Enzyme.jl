@@ -598,6 +598,8 @@ end
 
 Don't change in the `try` what the code after it uses. Here, put the `try` inside the loop, or compute the new value first and assign it after the `try`. `Forward` has no such limit.
 
+Enzyme can't always tell what a function changed before it threw, so the error can also appear where the derivative doesn't depend on the change. A mutable struct counts as changed as a whole. If it holds both parameters and a work array, pass the work array on its own, or make the struct immutable.
+
 ## Mixed activity
 
 Sometimes in Reverse mode (but not forward mode), you may see an error `Type T has mixed internal activity types` for some type. This error arises when a variable in a computation cannot be fully represented as either a Duplicated or Active variable.

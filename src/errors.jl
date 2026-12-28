@@ -909,7 +909,7 @@ function Base.showerror(io::IO, ece::EnzymeCaughtExceptionError)
     else
         print(
             io, "EnzymeCaughtExceptionError: Reverse mode cannot compute this gradient. A `try` changed a",
-            " variable or an array before an exception ended it, and the result depends on that change.",
+            " variable or an array before an exception ended it, and the result may depend on that change.",
             " Enzyme can undo such a change, but not if the exception came from inside a loop in the `try`,",
             " or from a function that had already changed the array itself.\n"
         )
