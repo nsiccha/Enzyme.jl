@@ -8732,6 +8732,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         empty!(enzyme_ctx.modules_to_link)
         if primal_target isa GPUCompiler.NativeCompilerTarget && mode != API.DEM_ForwardMode && !enzyme_ctx.without_growth_frame
             adjointf = protect_growth_frame!(mod, adjointf, mode, has_growth_rule, params.ABI <: FFIABI)
+            if augmented_primalf !== nothing
+                augmented_primalf = protect_growth_frame!(mod, augmented_primalf, mode, false, params.ABI <: FFIABI, true)
+            end
         end
         strip_invariant_group_after_inserted_errors!(mod)
         # LICM runs before the first GVN. A reverse loop that restores a

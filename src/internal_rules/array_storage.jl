@@ -97,9 +97,11 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
     # seeds beyond that length.
     function resize_storage_shadow!(shadow, f, args, gap)
         before = shadow.ref
+        n = length(shadow)
+        delta = gap !== nothing ? gap[2] : f === Base._deleteend! ? -Int(args[1]) : 0
+        delta < 0 && Enzyme.Compiler.hide_output_seeds!(shadow, nothing, -delta)
         if f === sizehint!
-            # Reserve at the end, where every shadow grows. Shrinking could
-            # discard the seeds of positions hidden by an earlier deletion.
+            # Reserve at the end, where every shadow grows.
             sizehint!(shadow, args[1]; shrink = false)
         elseif gap === nothing
             f(shadow, args...)
@@ -109,24 +111,13 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             Base._deleteend!(shadow, -gap[2])
         end
         after = shadow.ref
-        before === after && return nothing
-
-        # A reallocation or a move to the front of the same Memory can
-        # expose uninitialized slots. Transfer the old seeds exactly once,
-        # including those hidden by empty! or pop!, then zero new capacity.
-        # As with an in-place refill, unused caller capacity must start zero.
-        first = Base.memoryrefoffset(before)
-        start = Base.memoryrefoffset(after)
-        n = min(length(before.mem) - first + 1, length(after.mem) - start + 1)
-        Base.unsafe_copyto!(after.mem, start, before.mem, first, n)
         if before.mem !== after.mem
+            first = Base.memoryrefoffset(before)
             for j in 0:(n - 1)
                 @inbounds before.mem[first + j] = zero(eltype(shadow))
             end
         end
-        for j in (start + n):length(after.mem)
-            @inbounds after.mem[j] = zero(eltype(shadow))
-        end
+        length(shadow) > n && Enzyme.Compiler.restore_output_seeds!(shadow, nothing, length(shadow) - n)
         return nothing
     end
 

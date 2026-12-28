@@ -350,7 +350,10 @@ workspace_sum_squares(x) = sum(abs2, x)
                 isempty(fn.parameters) && continue
                 mi = C.function_method_instance(fn)
                 mi === nothing && continue
-                mi.specTypes in (Tuple{typeof(C.guarded_growth!)}, Tuple{typeof(C.unguarded_growth!)}) || continue
+                mi.specTypes in (
+                    Tuple{typeof(C.guarded_growth!)}, Tuple{typeof(C.unguarded_growth!)},
+                    Tuple{typeof(C.guarded_augmentation!)}, Tuple{typeof(C.unguarded_augmentation!)},
+                ) || continue
                 length(fn.parameters) == Int(C.has_swiftself(fn)) || push!(mismatches, fn.name)
             end
             @test isempty(mismatches)
@@ -448,6 +451,134 @@ spawned_loss(x) = fetch(Threads.@spawn call_loss(x))::Float64
     autodiff(Reverse, Const(f), Active, Duplicated(x, dx))
     @test dx ≈ 2 .* x
     @test current_frame() === nothing
+end
+
+function fill_values!(y, x)
+    for xi in x
+        push!(y, 2xi)
+    end
+    return nothing
+end
+clear_values!(y) = (empty!(y); nothing)
+const runtime_clear = Ref{Any}(clear_values!)
+const runtime_fill = Ref{Any}(fill_values!)
+function in_parts!(y, x, ::Val{op}) where {op}
+    if op === :task_clear
+        wait(Threads.@spawn clear_values!(y))
+    elseif op === :dynamic_clear
+        runtime_clear[](y)
+    else
+        empty!(y)
+    end
+    if op === :task_fill
+        wait(Threads.@spawn fill_values!(y, x))
+    elseif op === :dynamic_fill
+        runtime_fill[](y, x)
+    else
+        fill_values!(y, x)
+    end
+    return nothing
+end
+
+@testset "A refill across the caller and its callee" for op in (:dynamic_clear, :dynamic_fill, :task_clear, :task_fill)
+    x = [0.5, 1.25, 2.0]
+    dx, dy = zero(x), [1.0, 10.0, 100.0]
+    autodiff(Reverse, in_parts!, Const, Duplicated(zero(x), dy), Duplicated(x, dx), Const(Val(op)))
+    @test dx == [2.0, 20.0, 200.0]
+    @test iszero(dy)
+    @test current_frame() === nothing
+end
+
+@testset "An independent split derivative uses its own seeds" begin
+    C = Enzyme.Compiler
+    T = Duplicated{Vector{Float64}}
+    f = Const(in_parts!)
+    op = Const(Val(:direct))
+    fw, rev = autodiff_thunk(ReverseSplitNoPrimal, typeof(f), Const, T, T, typeof(op))
+    y = Duplicated(zeros(3), zeros(3))
+    x = Duplicated([0.5, 1.25, 2.0], zeros(3))
+    previous = C.begin_growth_frame!()
+    try
+        for input in ([1.0, 10.0, 100.0], [7.0, 13.0, 17.0], zeros(3))
+            copyto!(y.dval, input)
+            fill!(x.dval, 0)
+            tape = first(fw(f, y, x, op))
+            @test current_frame() isa C.GrowthActive
+            rev(f, y, x, op, tape)
+            @test x.dval == 2 .* input
+            @test iszero(y.dval)
+        end
+    finally
+        C.finish_growth_frame!(previous)
+    end
+    @test current_frame() === nothing
+end
+
+function threaded_refill!(a, b, x, y, ::Val{op}) where {op}
+    if op === :nested
+        first = Threads.@spawn begin
+            wait(
+                Threads.@spawn begin
+                    empty!(a)
+                    nothing
+                end
+            )
+            nothing
+        end
+        second = Threads.@spawn begin
+            empty!(b)
+            nothing
+        end
+        wait(second)
+        wait(first)
+    elseif op === :threads
+        Threads.@threads for i in 1:2
+            if i == 1
+                empty!(a)
+            else
+                empty!(b)
+            end
+        end
+    else
+        empty!(a)
+        empty!(b)
+    end
+    if op === :fill
+        Threads.@threads for i in 1:2
+            if i == 1
+                fill_values!(a, x)
+            else
+                fill_values!(b, y)
+            end
+        end
+    else
+        fill_values!(a, x)
+        fill_values!(b, y)
+    end
+    return nothing
+end
+@testset "Concurrent and nested refills" begin
+    for op in (:threads, :fill, :nested)
+        x = [0.5, 1.25, 2.0]
+        y = reverse(x)
+        sa = [1.0, 10.0, 100.0]
+        sb = [7.0, 13.0, 17.0]
+        dx, dy = zero(x), zero(y)
+        a, b = Duplicated(zero(x), copy(sa)), Duplicated(zero(y), copy(sb))
+        autodiff(Reverse, threaded_refill!, Const, a, b, Duplicated(x, dx), Duplicated(y, dy), Const(Val(op)))
+        @test (dx, dy) == (2 .* sa, 2 .* sb)
+        @test iszero(a.dval) && iszero(b.dval)
+        @test current_frame() === nothing
+        lanes = (zero(x), zero(x))
+        other = (zero(y), zero(y))
+        aa = BatchDuplicated(zero(x), (copy(sa), copy(sb)))
+        bb = BatchDuplicated(zero(y), (-sb, -sa))
+        autodiff(Reverse, threaded_refill!, Const, aa, bb, BatchDuplicated(x, lanes), BatchDuplicated(y, other), Const(Val(op)))
+        @test lanes == (2 .* sa, 2 .* sb)
+        @test other == (-2 .* sb, -2 .* sa)
+        @test all(iszero, aa.dval) && all(iszero, bb.dval)
+        @test current_frame() === nothing
+    end
 end
 
 function many_small_vectors(x)

@@ -1956,6 +1956,16 @@ end
         need_result = false
     ) #=lookup=#
 
+    @static if VERSION < v"1.11-"
+        if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
+            for idx in 1:width
+                shadow = width == 1 ? shadowin : extract_value!(B, shadowin, idx - 1)
+                grown_shadow_helper_call!(
+                    B, gutils, T, restore_output_seeds!, Any[T, T, Int], LLVM.Value[shadow, primal, inc],
+                )
+            end
+        end
+    end
 
     return false
 end
@@ -2061,6 +2071,13 @@ end
                     grown_shadow_helper_call!(
                         B, gutils, T, trim_workspace!, Any[T, T], LLVM.Value[shadow, primal],
                     )
+                    if !enzyme_context().without_growth_frame
+                        require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
+                        removed = new_from_original(gutils, orig.operands[2])
+                        grown_shadow_helper_call!(
+                            B, gutils, T, hide_output_seeds!, Any[T, T, Int], LLVM.Value[shadow, primal, removed],
+                        )
+                    end
                 end
             end
         end

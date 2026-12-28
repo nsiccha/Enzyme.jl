@@ -25,7 +25,14 @@ end
 struct GrowthCallee end
 struct GrowthActive end
 const GrowthHead = Union{PendingGrowth, Nothing}
-const GrowthState = Union{GrowthHead, GrowthCallee, GrowthActive}
+struct OutputSeeds
+    data::IdDict{FloatWorkspaceVector, FloatWorkspaceVector}
+    lock::ReentrantLock
+end
+struct SeedCallee{T <: Union{GrowthActive, OutputSeeds}}
+    parent::T
+end
+const GrowthState = Union{GrowthHead, GrowthCallee, GrowthActive, OutputSeeds, SeedCallee}
 
 @inline function growth_state(task::Task = current_task())
     storage = task.storage
@@ -50,6 +57,74 @@ function pass_growth_frame!()
     return previous
 end
 
+# Only a call that continues this forward pass may use its output seeds.
+# Independent split calls inside a rule can reuse the same shadow with a
+# different seed. Never give them the caller's saved values.
+@noinline function pass_output_seeds!()
+    state = growth_state()
+    state isa Union{GrowthActive, OutputSeeds} && set_growth_state!(SeedCallee(state))
+    return nothing
+end
+
+@noinline function consume_output_seeds!()
+    state = growth_state()
+    state isa SeedCallee && set_growth_state!(state.parent)
+    return nothing
+end
+
+# Worker tasks may add entries for different vectors at the same time.
+# Only the augmented forward pass needs this table. The lists of
+# workspaces for the reverse pass still belong to individual tasks.
+@noinline function shared_output_seeds!()
+    state = growth_state()
+    state isa OutputSeeds && return state
+    state isa GrowthActive || return nothing
+    seeds = OutputSeeds(IdDict{FloatWorkspaceVector, FloatWorkspaceVector}(), ReentrantLock())
+    set_growth_state!(seeds)
+    return seeds
+end
+
+# The incoming seeds are indexed by final position. A temporary deletion
+# can hide them. Remember the initial contents only for shadows that lose
+# a nonzero seed. A fresh slot beyond the initial length always starts at
+# zero, regardless of what was in the allocation before this derivative.
+@noinline function hide_output_seeds!(shadow, primal, removed::Int)
+    shadow === primal && return nothing
+    shadow isa FloatWorkspaceVector || return nothing
+    state = growth_state()
+    state isa Union{GrowthActive, OutputSeeds} || return nothing
+    for i in (length(shadow) - removed + 1):length(shadow)
+        if !iszero(shadow[i])
+            seeds = shared_output_seeds!()::OutputSeeds
+            Base.@lock seeds.lock begin
+                haskey(seeds.data, shadow) || (seeds.data[shadow] = copy(shadow))
+            end
+            break
+        end
+    end
+    for i in (length(shadow) - removed + 1):length(shadow)
+        shadow[i] = zero(eltype(shadow))
+    end
+    return nothing
+end
+
+@noinline function restore_output_seeds!(shadow, primal, added::Int)
+    shadow === primal && return nothing
+    shadow isa FloatWorkspaceVector || return nothing
+    state = growth_state()
+    saved = nothing
+    if state isa OutputSeeds
+        saved = Base.@lock state.lock get(state.data, shadow, nothing)
+    elseif VERSION < v"1.11-"
+        # Julia 1.10 has already cleared the added slots in the grow rule.
+        return nothing
+    end
+    for i in (length(shadow) - added + 1):length(shadow)
+        shadow[i] = saved === nothing || i > length(saved) ? 0 : saved[i]
+    end
+    return nothing
+end
+
 @noinline function remember_grown_vector!(shadow::FloatWorkspaceVector, n::Int)
     state = growth_state()
     if state isa PendingGrowth
@@ -60,7 +135,7 @@ end
         entry = PendingGrowth(shadow, n)
         entry.next = first
         state.next = entry
-    elseif state isa GrowthActive
+    elseif state isa Union{GrowthActive, OutputSeeds}
         set_growth_state!(PendingGrowth(shadow, n))
     else
         error("Vector growth outside an active reverse pass")
@@ -71,7 +146,7 @@ end
 # The parent joins completed children. Only one task owns each list.
 function merge_growth(head::GrowthState, child::GrowthState)
     child isa PendingGrowth || return head
-    head isa GrowthActive && return child
+    head isa Union{GrowthActive, OutputSeeds} && return child
     head isa PendingGrowth || error("Vector growth without a parent reverse pass")
     head.next, child.next = child.next, head.next
     return head
@@ -99,22 +174,9 @@ end
 function extend_workspace!(shadow, n)
     len = length(shadow)
     if len < n
-        @static if VERSION >= v"1.11-"
-            # Julia can reserve more than n elements. Later growth treats
-            # any spare capacity we leave behind as incoming seeds.
-            before = shadow.ref
-            resize!(shadow, n)
-            after = shadow.ref
-            start = Base.memoryrefoffset(after)
-            last = before === after ? start + n - 1 : length(after.mem)
-            for i in (start + len):last
-                @inbounds after.mem[i] = zero(eltype(shadow))
-            end
-        else
-            resize!(shadow, n)
-            for i in (len + 1):n
-                @inbounds shadow[i] = zero(eltype(shadow))
-            end
+        resize!(shadow, n)
+        for i in (len + 1):n
+            @inbounds shadow[i] = zero(eltype(shadow))
         end
     end
     return nothing
@@ -217,6 +279,27 @@ end
     return nothing
 end
 
+# The two halves of a refill can be in separate augmented callees.
+@noinline function guarded_augmentation!()
+    previous = growth_state()
+    own = !(previous isa SeedCallee)
+    set_growth_state!(own ? GrowthActive() : previous.parent)
+    try
+        growth_body!(current_task())
+    catch
+        own && set_growth_state!(previous)
+        rethrow()
+    end
+    own && set_growth_state!(previous)
+    return nothing
+end
+
+@noinline function unguarded_augmentation!()
+    consume_output_seeds!()
+    growth_body!(current_task())
+    return nothing
+end
+
 # Dynamic calls and workers enter through a split adjoint. Even if that
 # adjoint cannot grow a vector, consume its marker before running user code.
 # Otherwise an independent autodiff inside a custom rule could inherit it.
@@ -258,7 +341,7 @@ end
 # compiled try/catch the adjoint's signature and replace its one placeholder
 # call with the adjoint. This keeps the exception path out of every gradient
 # that cannot resize a shadow.
-function protect_growth_frame!(mod, adjointf, mode, needed, accepts_marker)
+function protect_growth_frame!(mod, adjointf, mode, needed, accepts_marker, augmentation = false)
     # A later caller can reuse a derivative compiled in this module.
     # Record the requirement even when the storage rule was found before
     # differentiating, so the caller can establish the same guard.
@@ -271,7 +354,11 @@ function protect_growth_frame!(mod, adjointf, mode, needed, accepts_marker)
     # the package image Julia writes for its caller.
     guarded || (accepts_marker && split && can_call_out(adjointf)) || return adjointf
     mark_tracked_tape_pool!(mod, "enzyme_growth_wrapper")
-    template_fn = guarded ? guarded_growth! : unguarded_growth!
+    template_fn = if augmentation
+        guarded ? guarded_augmentation! : unguarded_augmentation!
+    else
+        guarded ? guarded_growth! : unguarded_growth!
+    end
     template_name = nested_codegen!(mode, mod, template_fn, Tuple{}).name
     ctx = enzyme_context()
     for other in ctx.modules_to_link
@@ -284,6 +371,9 @@ function protect_growth_frame!(mod, adjointf, mode, needed, accepts_marker)
     FT = adjointf.function_type
     wrapper = LLVM.Function(mod, name, FT)
     LLVM.clone_into!(wrapper, template; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
+    # The task rule links an augmented loop body with alwaysinline. Only
+    # its template needs the noinline marker.
+    augmentation && delete!(wrapper.function_attributes, :noinline)
     # The clone has the adjoint's arguments. Leaving the zero-argument
     # template's Julia identity here makes set_module_types! classify
     # those arguments against the wrong method signature.

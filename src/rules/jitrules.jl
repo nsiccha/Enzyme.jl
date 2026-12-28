@@ -672,7 +672,11 @@ function body_runtime_generic_augfwd(N, Width, wrapped, primttypes, active_refs,
                 calleeAtomicAdd,
             ) #=erriffuncwritten=#
 
-            (forward(dupClosure0 ? $dup : Const(f), args...)..., annotationA)
+            pass_output_seeds!()
+            result = forward(dupClosure0 ? $dup : Const(f), args...)
+            # A leaf without calls can have no entry wrapper.
+            consume_output_seeds!()
+            (result..., annotationA)
         end
 
         resT = typeof(origRet)
@@ -1797,7 +1801,10 @@ function augfwd_with_return(
             strongZero,
             calleeAtomicAdd,
         ) #=erriffuncwritten=#
-        forward(fa, args...)
+        pass_output_seeds!()
+        result = forward(fa, args...)
+        consume_output_seeds!()
+        result
     else
         annotation0 = guess_activity(tt, API.DEM_ReverseModePrimal)
         nothing,
