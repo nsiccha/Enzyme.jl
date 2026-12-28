@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, a second Reverse call could write past the end of the
+  gradient buffer after a vector of complex numbers or homogeneous tuples
+  of floats grew at the end. Reverse now preserves the input gradients and
+  extends the buffer with zeros up to the final vector length.
+  Check for `Enzyme.has_dogfood_repair(:reusable_record_shadows)`.
+
 - Forward and Reverse can now differentiate `popfirst!` and `deleteat!` on
   vectors of inline records that hold a number and an array. Julia 1.12
   and 1.13 could report `IllegalTypeAnalysisException` when clearing the
