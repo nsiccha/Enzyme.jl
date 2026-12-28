@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Loading Enzyme now warns when its native library is not the build this source declares in
+  `deps/dogfood_libenzyme.toml`, for example when a project pins a commit of this line and
+  keeps the stock `Enzyme_jll`. Repairs in the library can then be missing, and a gradient be
+  wrong without an error: on Julia 1.10, split Reverse through a `push!` that moves a vector
+  can lose gradients of the elements it held before. The warning names the declared build, the
+  library that loaded and the preferences that select it. `Enzyme.dogfood_libenzyme()` returns
+  the same facts. Check with `Enzyme.has_dogfood_repair(:library_mismatch_warning)`.
+
 - Forward and Reverse can now differentiate `popfirst!` and `deleteat!` on
   vectors of inline records that hold a number and an array. Julia 1.12
   and 1.13 could report `IllegalTypeAnalysisException` when clearing the
