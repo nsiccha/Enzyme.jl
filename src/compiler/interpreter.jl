@@ -1237,6 +1237,13 @@ else
     # a pointer type on the cleared storage.
     Base.@propagate_inbounds function clear_inline_record(a::MemoryRef)
         @boundscheck Base.memoryref(a, 1)
+        # Keep the typed MemoryRef argument visible to Enzyme. Inlining
+        # this loop into _growat! can leave only an untyped data pointer
+        # once Julia has removed the bounds checks.
+        return @noinline clear_inline_words(a)
+    end
+
+    function clear_inline_words(a::MemoryRef)
         mem = a.mem
         GC.@preserve mem begin
             ptr = Ptr{UInt}(@inbounds pointer(a))
@@ -2426,10 +2433,7 @@ function enzyme_abstract_call_known(
         if replacement === nothing && f === getindex
             replacement = boxed_index_rewrite(interp, argtypes, sv)
         end
-        # With default bounds checking the element type can disappear
-        # before the store. Keep Base's pointer type then. An integer
-        # zero with no other type information would leave Enzyme guessing.
-        @static if VERSION >= v"1.11-" && Base.JLOptions().check_bounds == 1
+        @static if VERSION >= v"1.11-"
             if replacement === nothing && f === Base._unsetindex!
                 replacement = unset_inline_rewrite(interp, argtypes, sv)
             end

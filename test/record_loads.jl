@@ -8,8 +8,9 @@ struct NumberAndArray{T, A}
 end
 
 @static if VERSION >= v"1.11-"
-    # With --check-bounds=yes, Base used to clear the floating field with
-    # a null pointer store, giving Enzyme two types for the same location.
+    # Base clears the floating field with a null pointer store. This gave
+    # Enzyme two types for one location on front deletion and, with
+    # --check-bounds=yes, on insertion.
     function edit_record(t, ::Val{op}) where {op}
         w = [NumberAndArray(t, zeros(2, 2)), NumberAndArray(2t, zeros(2, 2))]
         if op === :insert

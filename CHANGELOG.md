@@ -7,10 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
-- With bounds checks enabled, Forward and Reverse can now differentiate
-  `insert!`, `popfirst!` and `deleteat!` on vectors of inline records that
-  hold a number and an array. On Julia 1.12 the compiler could report
-  `IllegalTypeAnalysisException` when clearing the record.
+- Forward and Reverse can now differentiate `popfirst!` and `deleteat!` on
+  vectors of inline records that hold a number and an array. Julia 1.12
+  and 1.13 could report `IllegalTypeAnalysisException` when clearing the
+  record. With `--check-bounds=yes`, `insert!` could fail the same way.
   Check for `Enzyme.has_dogfood_repair(:inline_record_clears)`.
 
 - After a floating-point work vector grows, Reverse leaves its gradient
