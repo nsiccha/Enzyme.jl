@@ -20,6 +20,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `popfirst!`, the caller could get a gradient one element too short.
   Check for `Enzyme.has_dogfood_repair(:vector_growth_adjoints)`.
 
+- Reverse and Forward no longer raise `EnzymeRuntimeActivityError` ("Constant data is used as temporary
+  storage") on Julia 1.11 and later for a correct program that keeps a `Const` array in the records of a
+  list and only reads it, such as `w = [(t, a)]; push!(w, (2t, a)); w[2][1]`. The error came with the
+  repair `const_in_lists`, if a function stored the records at an index only known when it runs. A list
+  of more than 32 arrays could raise it as well. A write into the array through such a list still raises.
+  Check with `Enzyme.has_dogfood_repair(:const_in_records)`.
+- On Julia 1.10, Reverse and Forward no longer raise `EnzymeRuntimeActivityError` for a function that
+  compares two `Const` arrays of integers with `==`, `!=` or `cmp` when both are the same array, such as
+  `f(x, a, b) = a == b ? sum(abs2, x[b]) : 0.0` with `Const(i)` for `a` and `b`. The arrays can also be
+  fields of a `Const` struct. Julia compares them with the C function `memcmp`, and Enzyme took that call
+  for a store. A function that does store differentiated values through one of the two names and reads them
+  through the other still raises. Check for `compared_const_arrays` with `Enzyme.has_dogfood_repair`.
 - Reverse through a loop could crash Julia 1.12, or return a wrong gradient without an error, when
   one pass makes an object and the next pass needs a number or an address read from it. An
   example is a loop that replaces a vector by a longer copy of `x[2:end]`, with bounds checks on
