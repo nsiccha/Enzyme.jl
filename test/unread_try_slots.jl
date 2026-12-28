@@ -302,3 +302,55 @@ end
     @test dd.v ≈ want .* p
     @test dd.a == 0
 end
+
+# The `catch` uses only the number of a struct that Julia copied to a stack slot as a whole. Reverse loaded the
+# struct as a whole there, nothing used its shadow, and Julia aborted, also when nothing threw.
+@noinline ts_square(p, k) = k < 1 ? throw(ArgumentError("k")) : p * p
+
+@noinline function ts_number_left(p, d, k)
+    s = p
+    try
+        s += d.v[1] * p
+        ts_check(1, k)
+    catch
+        try
+            ts_check(1, k)
+            s += d.a
+        catch
+            s += d.a * p
+        end
+    end
+    return s
+end
+
+@noinline function ts_replaced(p, d, k)
+    s, c = p, d
+    try
+        c = TsWeighted(d.v, d.a * p)
+        s += ts_square(p, k)
+    catch
+        try
+            s += c.v[1]
+            ts_check(1, k)
+        catch
+            s += c.a
+        end
+    end
+    return s + c.a
+end
+
+ts_number_left_called(p, d, k) = ts_number_left(p, d, k) + d.v[1]
+ts_replaced_called(p, d, k) = ts_replaced(p, d, k) + d.v[1]
+
+@testset "a catch uses only the number of a struct, k = $k" for k in (1, 0)
+    p, (v, a), thrown = TS_P, (TS_D.v, TS_D.a), k == 0
+    dp, dd = ts_reverse(ts_number_left_called, TS_D, k)
+    @test dp ≈ 1 + v[1] + thrown * a
+    @test dd.v ≈ [p + 1, 0, 0]
+    @test dd.a ≈ thrown * p
+
+    dp, dd = ts_reverse(ts_replaced_called, TS_D, k)
+    @test dp ≈ (thrown ? 1 + 2a : 1 + 2p + a)
+    @test dd.v ≈ [1 + thrown, 0, 0]
+    @test dd.a ≈ (1 + thrown) * p
+end

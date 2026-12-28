@@ -226,8 +226,9 @@ function store_read_members!(slots::TrySlots, store::LLVM.StoreInst)::Nothing
     return nothing
 end
 
-# If only some members of the record `load`, which is not in a slot, are left in use, load each of them alone. No
-# single type fits a record of an address and a number that LLVM loads as two integers.
+# If only some members of the record `load` are left in use, load each of them alone. No
+# single type fits a record of an address and a number that LLVM loads as two integers, and libEnzyme cannot
+# remove the shadow of a whole record that is loaded for a number alone.
 function load_used_members!(slots::TrySlots, load::LLVM.LoadInst)::Nothing
     LLVM.isatomic(load) && return nothing
     users = LLVM.Instruction[u.user for u in load.uses]
@@ -298,8 +299,18 @@ function remove_unread_slots!(f::LLVM.Function)::Nothing
         # The rest of a record is needed where only one member of it is not.
         replace_uses!(inst, haskey(slots.needed, inst) ? inst.operands[1] : LLVM.UndefValue(inst.value_type))
     end
+    # The records that lose a use here.
+    left = Set{LLVM.LoadInst}()
     for inst in unread
+        if isa(inst, LLVM.ExtractValueInst) || isa(inst, LLVM.StoreInst)
+            record = inst.operands[1]
+            isa(record, LLVM.LoadInst) && (haskey(slots.needed, record) || !haskey(slots.places, record)) && push!(left, record)
+        end
         LLVM.erase!(inst)
+    end
+    isempty(left) && return nothing
+    for bb in f.blocks, inst in collect(bb.instructions)
+        isa(inst, LLVM.LoadInst) && inst in left && load_used_members!(slots, inst)
     end
     return nothing
 end
