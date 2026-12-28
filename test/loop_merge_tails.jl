@@ -68,3 +68,28 @@ end
 @testset "a catch in a loop assigns a new array" begin
     @test autodiff(Reverse, loop_catch, Active, Active(0.7), Const(1))[1][1] ≈ 45.3
 end
+
+# A `select` between constant and differentiated memory becomes a branch, which also gives the head of the loop new
+# phis. The new merge still took the array of the round before from an old one: Reverse gave 18.0 without an error.
+function loop_select(base, rows, w)
+    old, prev = rows[2], rows[1]
+    s = 0.0
+    @inbounds for i in eachindex(rows)
+        u = w[i] > 0.5 ? prev : base
+        s += u[1] * u[2] * old[2]
+        old = prev
+        prev = rows[i]
+    end
+    return s
+end
+
+@testset "a constant array or the array of the round before" begin
+    rows = [[1.0, 2.0], [0.5, 3.0], [1.5, 0.7], [0.2, 0.9]]
+    base, w = [0.3, 1.1], [1.0, 0.0, 1.0, 1.0]
+    # By hand: s = r1[1] * r1[2] * r2[2] + b[1] * b[2] * r1[2] + r2[1] * r2[2] * r1[2] + r3[1] * r3[2] * r2[2]
+    slopes = [[6.0, 4.83], [6.0, 4.05], [2.1, 4.5], [0.0, 0.0]]
+    d = zero.(rows)
+    value = autodiff(ReverseWithPrimal, loop_select, Active, Const(base), Duplicated(rows, d), Const(w))[2]
+    @test value ≈ loop_select(base, rows, w)
+    @test d ≈ slopes
+end
