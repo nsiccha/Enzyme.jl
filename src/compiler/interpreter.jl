@@ -2476,13 +2476,13 @@ function enzyme_abstract_call_known(
         if f === plain_array_property
             replacement = plain_property_rewrite(interp, argtypes, sv)
         end
-        if replacement === nothing && f === getindex
-            replacement = boxed_index_rewrite(interp, argtypes, sv)
-        end
         @static if VERSION >= v"1.11-"
             if replacement === nothing && interp.reverse_rules && (f isa Enzyme.ArrayStorageChange || f === copy || f === copyto!)
                 replacement = record_storage_rewrite(interp, f, argtypes, sv)
             end
+        end
+        if replacement === nothing && f === getindex
+            replacement = boxed_index_rewrite(interp, argtypes, sv)
         end
         if replacement === nothing
             replacement = foreach_rewrite(interp, f, argtypes, sv)

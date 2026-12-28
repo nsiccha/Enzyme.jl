@@ -7,11 +7,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
-- On Julia 1.11 and later, Reverse now preserves earlier gradients as a
-  vector of complex numbers, numeric tuples or inline numeric structs
-  grows. Integer fields keep their input values when the gradient moves.
-  Check `Enzyme.has_dogfood_repair(:numeric_record_growth)`.
-
 - After a floating-point work vector grows, Reverse leaves its gradient
   buffer large enough for another call. On Julia 1.10, reusing the pair
   could write past the end of the buffer and crash Julia. The gradients
@@ -29,6 +24,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `insert!` could silently lose gradients from earlier iterations. After
   `popfirst!`, the caller could get a gradient one element too short.
   Check for `Enzyme.has_dogfood_repair(:vector_growth_adjoints)`.
+
+- On Julia 1.11 and later, Reverse now preserves earlier gradients as a
+  vector of complex numbers, numeric tuples or inline numeric structs
+  grows. Integer fields keep their input values when the gradient moves.
+  Check `Enzyme.has_dogfood_repair(:numeric_record_growth)`.
 
 - Reverse and Forward no longer raise `EnzymeRuntimeActivityError` ("Constant data is used as temporary
   storage") on Julia 1.11 and later for a correct program that keeps a `Const` array in the records of a
