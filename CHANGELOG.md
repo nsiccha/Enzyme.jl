@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can differentiate through a view such as `view(2 .* x, ones(Int, 3))`
+  on Julia 1.12. When checking whether the arrays share storage, the compiler
+  could use the floating-point data pointer to copy the integer indices.
+  This caused an `IllegalTypeAnalysisException`. Check for `view_index_copy`
+  with `Enzyme.has_dogfood_repair`.
 - On Julia 1.13, Reverse gives the right gradient when a function makes an array and hands it to one
   function that both appends to it and reads it, such as `append_and_sum!([1.0, 0.0], k)`, if that
   function is not inlined and the result is used again, for example squared or in a loop. The
