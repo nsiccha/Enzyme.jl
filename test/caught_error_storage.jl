@@ -263,11 +263,43 @@ ces_do_block_dynamic(x) = (
         end
     end; b[1] * x[1]
 )
+# The error holds what is called, or that is made from its array: a closure or a struct with the array.
+struct CESCallback <: Exception
+    f::Any
+end
+struct CESSetter
+    a::Vector{Float64}
+end
+(s::CESSetter)(v) = (s.a[1] = v; nothing)
+@noinline ces_throw_callback(f) = throw(CESCallback(f))
+@noinline ces_setter(a) = v -> (a[1] = v; nothing)
+const CES_SETTER = Ref{Any}(ces_setter)
+ces_called_struct(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw_callback(CESSetter(b))
+    catch e
+        e.f(x[1])
+    end; b[1] * x[1]
+)
+ces_called_closure(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw_callback(v -> (b[1] = v; nothing))
+    catch e
+        e.f(x[1])
+    end; b[1] * x[1]
+)
+ces_called_made(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        CES_SETTER[](e.a)(x[1])
+    end; b[1] * x[1]
+)
 const CES_LOST = (
     ces_typed, ces_dynamic, ces_helper, ces_own, ces_number, ces_copyto, ces_broadcast, ces_view, ces_after, ces_kept,
     ces_chosen, ces_below, ces_second_array, ces_picked, ces_mixed, ces_axpy, ces_grown, ces_boxed_pointer,
     ces_pointer_copy, ces_pointer_field, ces_view_dynamic, ces_adjoint_dynamic, ces_passed_on, ces_from_empty, ces_mapped,
-    ces_scaled,
+    ces_scaled, ces_called_struct, ces_called_closure, ces_called_made,
 )
 struct CESNode
     a::Any
@@ -497,11 +529,75 @@ ces_repaired(x) = (
         CES_REPAIR[](e, y, y[1] * x[2])
     end; sum(abs2, y)
 )
+# A function writes into a copy of the array of the error in one call, and in another into the array of the program, which
+# the error holds, too.
+ces_copy_and_own(x) = (
+    y = 2 .* x; s = 0.0; try
+        ces_get(y, 5)
+    catch e
+        c = copy(e.a)::Vector{Float64}
+        ces_put!(c, x[1])
+        ces_put!(y, x[2])
+        s = y[1] * y[2]
+    end; s
+)
+ces_copy_and_own_grown(x) = (
+    y = 2 .* x; s = 0.0; try
+        ces_get(y, 5)
+    catch e
+        c = copy(e.a)::Vector{Float64}
+        append!(c, x)
+        append!(y, x)
+        s = y[1] * y[3]
+    end; s
+)
+ces_copy_and_own_nested(x) = (
+    y = 2 .* x; b = [3.0, 4.0]; s = 0.0; try
+        ces_get(y, 5)
+    catch
+        try
+            ces_get(b, 5)
+        catch e
+            c = copy(e.a)::Vector{Float64}
+            ces_put!(c, x[1])
+            ces_put!(y, x[2])
+            s = y[1] * y[2] * c[1]
+        end
+    end; s
+)
+@noinline ces_guarded(b, v) =
+try
+    ces_get(b, 5)
+catch e
+    c = copy(e.a)::Vector{Float64}
+    ces_put!(c, v)
+    c[1] * c[2]
+end
+ces_copy_below(x) = (
+    y = 2 .* x; try
+        ces_get(y, 5)
+    catch
+        ces_put!(y, ces_guarded([3.0, 4.0], x[1]))
+    end; y[1] * y[2]
+)
+# A function that writes into a copy calls itself.
+@noinline ces_count_down!(a, v, n) = (a[1] = v; n == 0 ? nothing : ces_count_down!(a, 2 * v, n - 1))
+ces_copy_recursive(x) = (
+    y = 2 .* x; s = 0.0; try
+        ces_get(y, 5)
+    catch e
+        c = copy(e.a)::Vector{Float64}
+        ces_count_down!(c, x[1], 2)
+        ces_count_down!(y, x[2], 1)
+        s = y[1] * y[2] * c[1]
+    end; s
+)
 const CES_RIGHT = (
     ces_read, ces_copy, ces_copy_dynamic, ces_other, ces_not_thrown, ces_other_chosen, ces_fallback, ces_rethrow,
     ces_not_picked, ces_new_array, ces_wrapped, ces_with_report, ces_grown_copy, ces_other_grown, ces_grown_with_constant,
     ces_error_and_numbers, ces_many_arrays, ces_recovered, ces_replaced_in_loop, ces_new_returned, ces_same_returned,
-    ces_collected, ces_repaired,
+    ces_collected, ces_repaired, ces_copy_and_own, ces_copy_and_own_grown, ces_copy_and_own_nested, ces_copy_below,
+    ces_copy_recursive,
 )
 # With runtime activity only: the plain modes refuse them for another reason on some versions of Julia.
 ces_constant(x) = (
@@ -592,6 +688,23 @@ end
 
 # Several gradients at once stop with a `TypeError` on some versions of Julia if a call gets an error, or what is read from
 # it, as a keyword argument or in a closure.
+@testset "The program differentiates while it handles an error" begin
+    x = [0.6, 1.3]
+    scaled!(x) = (s = ces_guarded([3.0, 4.0], x[1]); ces_put!(x, x[1] * x[2]); s * x[1])
+    want = ces_gradient(Reverse, scaled!, x)
+    for mode in CES_REVERSE
+        dx = zero(x)
+        y = copy(x)
+        try
+            ces_get(y, 5)
+        catch
+            autodiff(mode, Const(scaled!), Active, Duplicated(y, dx))
+        end
+        @test dx == want
+        @test dx ≈ ces_differences(scaled!, x)
+    end
+end
+
 @testset "A caught error as a keyword argument, or in a closure" begin
     x = [0.6, 1.3]
     for f in CES_LOST_WITH_OTHERS

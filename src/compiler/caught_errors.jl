@@ -26,7 +26,9 @@ What `mark_caught_error_stores!` has found.
 - `merges`: phis and selects among the values, each with the one that merges the origins.
 - `stores`: the instructions that may write there, each with the pointer.
 - `operands`: the dynamic calls that get such a value, or an object that holds one, such as a view, each with the
-  index of the argument.
+  index of the argument. The object that is called counts as one, as a closure holds what it captures.
+- `copies`: the copies of functions for the calls that hand them such a value, and `budget`: how many instructions
+  further ones may have (`caught_callee!`).
 """
 struct CaughtErrorWalk
     mod::LLVM.Module
@@ -40,18 +42,23 @@ struct CaughtErrorWalk
     merges::Vector{Tuple{LLVM.Instruction, LLVM.Instruction}}
     stores::Vector{Tuple{LLVM.Instruction, LLVM.Value}}
     operands::Vector{Tuple{LLVM.CallInst, Int}}
+    copies::Dict{LLVM.Function, LLVM.Function}
+    budget::Base.RefValue{Int}
 end
 CaughtErrorWalk(mod::LLVM.Module) = CaughtErrorWalk(
     mod, LLVM.Value[], Dict{LLVM.Value, Union{Nothing, LLVM.Value}}(), Set{LLVM.Value}(), Set{LLVM.Value}(), Set{LLVM.Value}(),
     Set{LLVM.Value}(), Dict{LLVM.Value, Vector{LLVM.Value}}(), Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, LLVM.Value}[],
-    Tuple{LLVM.CallInst, Int}[],
+    Tuple{LLVM.CallInst, Int}[], Dict{LLVM.Function, LLVM.Function}(), Ref(-1),
 )
 
 object_type()::LLVM.PointerType = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
 no_object()::LLVM.Constant = LLVM.null(object_type())
 
 # Runtime functions that `julia.call` calls to write into the object that they get first.
-const OBJECT_WRITERS = ("jl_f_setfield", "jl_f_swapfield", "jl_f_arrayset", "jl_f_memoryrefset", "jl_f_memoryrefswap")
+const OBJECT_WRITERS = (
+    "jl_f_setfield", "jl_f_swapfield", "jl_f_modifyfield", "jl_f_replacefield", "jl_f_setfieldonce", "jl_f_arrayset",
+    "jl_f_memoryrefset", "jl_f_memoryrefswap", "jl_f_memoryrefmodify", "jl_f_memoryrefreplace", "jl_f_memoryrefsetonce",
+)
 
 function follow_caught!(
         walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value), @nospecialize(origin::Union{Nothing, LLVM.Value}),
@@ -66,6 +73,68 @@ function follow_caught!(
     walk.origins[val] = origin
     push!(walk.todo, val)
     return nothing
+end
+
+function follow_error!(walk::CaughtErrorWalk, error::LLVM.Instruction)::Nothing
+    walk.origins[error] = error
+    push!(walk.todo, error)
+    return nothing
+end
+
+# The function that `call` calls, which gets something that may come from an error: a copy that only such calls call,
+# if others call it, too. Nothing in the function tells one from the other: a helper may write into a copy of an array
+# in one call and into an array of the program, which the error holds as well, in another.
+function caught_callee!(walk::CaughtErrorWalk, call::LLVM.CallInst)::LLVM.Function
+    fn = call.called_operand::LLVM.Function
+    fn in values(walk.copies) && return fn
+    copied = get(walk.copies, fn, nothing)
+    if copied === nothing
+        calls = LLVM.CallInst[]
+        direct_call_sites!(calls, fn, walk.mod) && length(calls) == 1 && return fn
+        if walk.budget[] < 0
+            walk.budget[] = max(sum(instruction_count, walk.mod.functions; init = 0), READONLY_COPY_FLOOR)
+        end
+        size = instruction_count(fn)
+        size > walk.budget[] && return fn
+        walk.budget[] -= size
+        copied = walk.copies[fn] = copy_caught_callee!(walk, fn)
+    end
+    call.called_function = copied
+    follow_returned!(walk, call, copied)
+    return copied
+end
+
+# Follow what `call` gets from `called`, a function whose walk may be done.
+function follow_returned!(walk::CaughtErrorWalk, call::LLVM.CallInst, called::LLVM.Function)::Nothing
+    for (i, param) in enumerate(called.parameters)
+        param in walk.holders && follow_holder!(walk, call.arguments[i])
+    end
+    for block in called.blocks
+        ret = block.terminator
+        isa(ret, LLVM.RetInst) && length(ret.operands) == 1 && haskey(walk.origins, ret.operands[1]) &&
+            follow_caught!(walk, call, nothing)
+    end
+    return nothing
+end
+
+function copy_caught_callee!(walk::CaughtErrorWalk, fn::LLVM.Function)::LLVM.Function
+    # Both functions stay in the module, so its debug information is copied too.
+    copied = LLVM.clone(fn; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
+    copied.linkage = LLVM.Linkage.Internal
+    withdraw_shared_callee!(copied, "a check of what comes from a caught error needs the activity of its caller")
+    # The walk of `fn` may have begun.
+    merged = LLVM.Instruction[]
+    for block in copied.blocks, inst in block.instructions
+        is_merged_origin(inst) && push!(merged, inst)
+    end
+    for inst in merged
+        LLVM.replace_uses!(inst, no_object())
+        LLVM.erase!(inst)
+    end
+    for read in caught_exception_reads(walk.mod)
+        read.parent.parent == copied && follow_error!(walk, read)
+    end
+    return copied
 end
 
 # An origin that is found later replaces one that says less: none, or a value of which only libEnzyme can say
@@ -86,9 +155,9 @@ function follow_address!(
         if isa(user, LLVM.IntToPtrInst)
             follow_caught!(walk, user, origin)
         elseif isa(user, LLVM.CallInst) && differentiates_body(user.called_operand)
+            called = caught_callee!(walk, user)
             for (i, op) in enumerate(user.arguments)
-                op == val && i <= length(user.called_operand.parameters) &&
-                    follow_address!(walk, user.called_operand.parameters[i], nothing)
+                op == val && i <= length(called.parameters) && follow_address!(walk, called.parameters[i], nothing)
             end
         end
         isa(user, LLVM.CallInst) && writes_address(user, val) && add_caught_store!(walk, user, val)
@@ -154,8 +223,7 @@ function mark_caught_error_stores!(
     )::Nothing
     walk = CaughtErrorWalk(mod)
     for read in caught_exception_reads(mod)
-        walk.origins[read] = read
-        push!(walk.todo, read)
+        follow_error!(walk, read)
     end
     for (n, places) in read_later
         param = primalf.parameters[n]
@@ -224,7 +292,8 @@ function mark_caught_error_stores!(
             object !== nothing && get(walk.origins, object, nothing) === nothing && (object = nothing)
             object === nothing || (origin = walk.origins[object])
             if origin !== nothing
-                status = comes_from(walk.noted, origin) ? NOTED_ARGUMENT : comes_from(walk.given, origin) ? GIVEN_ARGUMENT : 0
+                status = comes_from(walk.noted, origin) ? NOTED_ARGUMENT : comes_from(walk.given, origin) ? GIVEN_ARGUMENT :
+                    origin == object && isa(object, LLVM.Argument) && object.parent != primalf ? CHECKED_BY_CALLER : 0
                 push!(args, origin, ConstantInt(i32, status))
                 object === nothing || push!(args, object)
             end
@@ -240,9 +309,11 @@ function mark_caught_error_stores!(
 end
 
 # What a check of a store says of the origin (`mark_caught_error_stores!`): whether it may be one of `walk.given` or
-# one of `walk.noted`.
+# one of `walk.noted`, or is an argument into which the function writes itself. The check of each call that may get
+# such an argument from an error covers that, and it knows the error.
 const GIVEN_ARGUMENT = 1
 const NOTED_ARGUMENT = 2
+const CHECKED_BY_CALLER = 3
 
 # The object into which `ptr` points, or into the elements of which, or `nothing` if that is not known.
 function pointed_object(@nospecialize(ptr::LLVM.Value))::Union{Nothing, LLVM.Value}
@@ -349,6 +420,7 @@ function follow_holder_use!(walk::CaughtErrorWalk, @nospecialize(ptr::LLVM.Value
     elseif isa(user, LLVM.CallInst)
         called = user.called_operand
         if differentiates_body(called)
+            called = caught_callee!(walk, user)
             for (i, op) in enumerate(user.arguments)
                 op == ptr && i <= length(called.parameters) || continue
                 noted ? note_holder!(walk, called.parameters[i]) : follow_holder!(walk, called.parameters[i])
@@ -487,6 +559,7 @@ function follow_caught_call!(
         return nothing
     end
     if differentiates_body(called)
+        called = caught_callee!(walk, call)
         for (i, op) in enumerate(call.arguments)
             op == val && i <= length(called.parameters) && follow_caught!(walk, called.parameters[i], nothing)
         end
@@ -504,7 +577,7 @@ function add_caught_operands!(walk::CaughtErrorWalk, call::LLVM.CallInst, @nospe
     first_operand, iterated = dispatched
     iterated && return true
     for (i, op) in enumerate(call.arguments)
-        op == val && i > first_operand && !((call, i) in walk.operands) && push!(walk.operands, (call, i))
+        op == val && i >= first_operand && !((call, i) in walk.operands) && push!(walk.operands, (call, i))
     end
     return true
 end
@@ -884,6 +957,7 @@ function check_caught_error_store!(B::LLVM.IRBuilder, gutils::GradientUtils, ori
     if length(orig.arguments) > 2
         origin = orig.arguments[3]
         status = convert(Int, orig.arguments[4]::LLVM.ConstantInt)
+        status == CHECKED_BY_CALLER && !get_runtime_activity(gutils) && !is_constant_value(gutils, origin) && return nothing
         stores_active(gutils, store, ptr) || return nothing
         there = if status == NOTED_ARGUMENT && get_runtime_activity(gutils)
             lacks_shadow!(B, gutils, ptr)
