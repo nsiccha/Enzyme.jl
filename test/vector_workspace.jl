@@ -69,6 +69,41 @@ end
     end
 end
 
+# A call can change the length more than once. Only the lengths on entry
+# and on return count, not a longer one in between.
+function resize_in_steps!(v, lengths, a)
+    s = sum(abs2, v)
+    for n in lengths
+        resize!(v, n)
+        for i in 1:n
+            v[i] = i * a
+        end
+        s += sum(abs2, v)
+    end
+    return s
+end
+
+@testset "The shadow is as long as the vector on entry or on return, whichever is longer" begin
+    a = 0.25
+    for (start, lengths) in (
+                (8, Int[]), (8, [5]), (5, [8]), (8, [5, 8]), (5, [8, 5]),
+                (5, [40, 5]), (8, [5, 3]), (5, [8, 11]), (1, [20, 5]),
+            ), batch in (false, true)
+        initial = collect(1.0:start)
+        final = isempty(lengths) ? start : last(lengths)
+        v = copy(initial)
+        lanes = batch ? (zeros(start), zeros(start)) : (zeros(start),)
+        av = batch ? BatchDuplicated(v, lanes) : Duplicated(v, only(lanes))
+        g = autodiff(Reverse, resize_in_steps!, Active, av, Const(lengths), Active(a))[1][3]
+        slope = 2a * sum(n -> sum(abs2, 1:n), lengths; init = 0)
+        @test all(≈(slope), g)
+        @test length(v) == final
+        for dv in lanes
+            @test dv == [2 .* initial; zeros(max(final - start, 0))]
+        end
+    end
+end
+
 # The return contains both a GC root and inline data. Reverse must
 # deliver both through its wrapper while extending the gradient buffer.
 function grow_with_record!(b, y, x)
