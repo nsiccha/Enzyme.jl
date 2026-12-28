@@ -13,8 +13,33 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   (`--check-bounds=yes`, the default of `Pkg.test`): the reverse pass read the length of the
   previous pass from the array of the current one. C and C++ programs can be affected too,
   through local variables. The repair is in libEnzyme, which now keeps such a value from the forward
-  pass.
-  Check for `loop_carried_loads` with `Enzyme.has_dogfood_repair`.
+  pass. Check for `loop_carried_loads` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, adding a more specific method for a function called by
+  differentiated code could silently give a wrong value and derivative in
+  Reverse and Forward, even when the return type stayed the same. Check
+  with `Enzyme.has_dogfood_repair(:callee_specializations)`.
+- Reverse no longer raises `EnzymeRuntimeActivityError` for a correct program that fills a `Const`
+  array with constants from an array that the function makes, such as `copyto!(a, [3.0, 4.0])` or
+  `a .= [3.0, 4.0]` on Julia 1.10, and `copyto!(view(a, 1:2), [3.0, 4.0])`. Numbers that depend on a
+  differentiated argument still raise, also where they get into that array later or through another
+  function. Check with `Enzyme.has_dogfood_repair(:const_filled_with_constants)`.
+- Reverse now raises `EnzymeRuntimeActivityError` when a function copies a single number that
+  depends on a differentiated argument into a `Const` array and reads it there, for example
+  with `copyto!(a, 2, x, 1, 1)`. It returned zeros without an error. Copies of two or more
+  numbers already raised. Pass the array as `Duplicated`. Check with
+  `Enzyme.has_dogfood_repair(:const_copied_elements)`.
+- Reverse now gives the right gradient in three more cases where a function reads a `Const` array
+  and later overwrites it with numbers that depend on the active input: through an array returned
+  by a function that is only known when the program runs (such as `h.f(a)` with `f::Any`), through
+  an element of a list such as `Any[a]`, and through `unsafe_wrap(Array, pointer(a), n)`. It was
+  wrong without an error. Where the result of such a call is written to, Enzyme now keeps a copy
+  of what it reads from the array, also if the call returns another array. Check for
+  `const_overwritten_through_unknown` with `Enzyme.has_dogfood_repair`.
+- Reverse can differentiate through a view such as `view(2 .* x, ones(Int, 3))`
+  on Julia 1.12. When checking whether the arrays share storage, the compiler
+  could use the floating-point data pointer to copy the integer indices.
+  This caused an `IllegalTypeAnalysisException`. Check for `view_index_copy`
+  with `Enzyme.has_dogfood_repair`.
 - On Julia 1.13, Reverse gives the right gradient when a function makes an array and hands it to one
   function that both appends to it and reads it, such as `append_and_sum!([1.0, 0.0], k)`, if that
   function is not inlined and the result is used again, for example squared or in a loop. The
@@ -69,6 +94,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   mutable object such as a `Ref` holds the buffer and the other array is known.
   Enzyme can compare the current storage ranges directly. Check with
   `Enzyme.has_dogfood_repair(:inline_array_fields)`.
+- On Julia 1.10, Enzyme now precompiles more of the code that infers a
+  primal's return type. The first Reverse derivative of an array reduction
+  previously compiled these inference routines during the call.
 - When compiling a Reverse gradient with many arrays, Enzyme now indexes
   possible reads and writes once per batch. Looking up another array skips
   unrelated instructions and reuses the locations of simple pointer fields.

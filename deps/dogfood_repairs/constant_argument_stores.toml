@@ -1,0 +1,2 @@
+summary = "Static Reverse accepts a Const array argument stored in active memory, including a fresh list that tracks which inputs already have a copy so repeated inputs share one copy"
+tests = ["test/constant_argument_stores.jl"]
