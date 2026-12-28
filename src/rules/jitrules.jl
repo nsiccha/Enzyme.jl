@@ -51,7 +51,8 @@ struct ReadonlyArg{Active} end
 The activity `generic_setup` passes, instead of `Active::Bool`, for a constant operand of a
 dynamic call through which the method may write into a `Const` argument that is read
 after the call, at `Places` of the operand (`read_later_places`). The derivative of that
-method then checks its stores there (`mark_constant_storage!`).
+method then checks its stores there (`mark_constant_storage!`). An operand that is not constant
+has it if all its data comes from an error that the program caught (`mark_caught_error_stores!`).
 """
 struct ReadLaterArg{Active, Places} end
 
@@ -2586,28 +2587,28 @@ function generic_setup(
             if lookup
                 inverted = lookup_value(gutils, inverted, B)
             end
-            activity = if get_runtime_activity(gutils)
+            activity = activity_value(B, true, checked)
+            # The method checks its stores into what comes from an error that the program caught, as nothing tells
+            # whether that has a derivative (`mark_caught_error_stores!`).
+            caught = caught_operand_flag(orig, i + firstconst)
+            if caught !== nothing
+                flag = new_from_original(gutils, caught)
+                lookup && (flag = lookup_value(gutils, flag, B))
+                noted = activity_value(B, true, checked, read_later_places(later, i + firstconst))
+                activity = select!(B, flag, noted, activity)
+            end
+            if get_runtime_activity(gutils)
                 inv_0 = if width == 1
                     inverted
                 else
                     extract_value!(B, inverted, 0)
                 end
-                select!(
+                activity = select!(
                     B,
                     icmp!(B, LLVM.IntPredicate.NE, val, inv_0),
-                    activity_value(B, true, checked),
+                    activity,
                     activity_value(B, false, checked, read_later_places(later, i + firstconst)),
                 )
-            else
-                activity_value(B, true, checked)
-            end
-            # What comes from an error that the program caught has no derivative (`mark_caught_error_stores!`).
-            caught = caught_operand_flag(orig, i + firstconst)
-            if caught !== nothing
-                flag = new_from_original(gutils, caught)
-                lookup && (flag = lookup_value(gutils, flag, B))
-                constant = activity_value(B, false, checked, read_later_places(later, i + firstconst))
-                activity = select!(B, flag, constant, activity)
             end
             push!(ActivityList, activity)
         end

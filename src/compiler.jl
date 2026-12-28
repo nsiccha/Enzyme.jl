@@ -4202,6 +4202,7 @@ function enzyme!(
                 T <: MixedDuplicated ||
                 T <: BatchMixedDuplicated
             push!(args_activity, API.DFT_DUP_ARG)
+            written isa Tuple && written[i] isa Tuple && push!(read_later, length(args_activity) => written[i])
             if inline_root
                 push!(args_activity, API.DFT_DUP_ARG)
             end
