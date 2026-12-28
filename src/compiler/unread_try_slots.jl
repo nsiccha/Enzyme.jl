@@ -222,6 +222,31 @@ function store_read_members!(slots::TrySlots, store::LLVM.StoreInst)::Nothing
     end
     dispose(B)
     LLVM.erase!(store)
+    isa(record, LLVM.LoadInst) && !haskey(slots.places, record) && load_used_members!(slots, record)
+    return nothing
+end
+
+# If only some members of the record `load`, which is not in a slot, are left in use, load each of them alone. No
+# single type fits a record of an address and a number that LLVM loads as two integers.
+function load_used_members!(slots::TrySlots, load::LLVM.LoadInst)::Nothing
+    LLVM.isatomic(load) && return nothing
+    users = LLVM.Instruction[u.user for u in load.uses]
+    for user in users
+        isa(user, LLVM.ExtractValueInst) || return nothing
+    end
+    B = LLVM.IRBuilder()
+    position!(B, LLVM.before(load))
+    for user in users
+        member = load_record_field!(B, slots.dl, load, value_indices(user), user.value_type)
+        for key in ("enzyme_type", "enzyme_truetype", "enzyme_active")
+            haskey(user.metadata, key) && (member.metadata[key] = user.metadata[key])
+        end
+        replace_uses!(user, member)
+        delete!(slots.needed, user)
+        LLVM.erase!(user)
+    end
+    dispose(B)
+    LLVM.erase!(load)
     return nothing
 end
 

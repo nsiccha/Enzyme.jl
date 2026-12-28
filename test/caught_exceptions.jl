@@ -941,6 +941,230 @@ end
     @test autodiff(Forward, f, Duplicated(0.7, 1.0), Const(5))[1] ≈ central(f, 0.7, 5) atol = 1.0e-7
 end
 
+# A loop of the `try` changes the array in a field and then puts another one there, or a function does that with an object
+# that only holds a number. In the `catch`, the object leads to the new one.
+mutable struct Number
+    value::Float64
+end
+mutable struct Numbers
+    number::Number
+    other::Number
+end
+struct Fixed
+    object::Link
+    n::Float64
+end
+@noinline next_array!(o, s) = (@inbounds o.w[1] += s; o.w = o.old; nothing)
+@noinline next_number!(o, s, k) = (o.number.value += s; o.number = o.other; fail(k); s)
+@noinline last_number!(v, s, k) = (v[2].value += s; pop!(v); fail(k); s)
+@noinline replace_inside!(h, s, k) = (@inbounds h.object.w[1] += s; h.object.w = h.object.old; fail(k); s)
+module ReplacedInLoop
+    import ..fail, ..Link, ..Number, ..Numbers, ..Fixed, ..next_array!, ..next_number!, ..last_number!, ..replace_inside!
+    number_in(w::Vector{Float64}) = w[1]
+    number_in(n::Number) = n.value
+    for (name, setup, loop) in (
+            (:array, :(w = [x, 0.9]; o = Link([x, x], w)), :(@inbounds(o.w[1] += s); o.w = o.old)),
+            (:by_function, :(w = [x, 0.9]; o = Link([x, x], w)), :(next_array!(o, s))),
+            (:in_ref, :(w = [x, 0.9]; o = Ref(w)), :(@inbounds(o[][1] += s); o[] = [x, x])),
+            (:number, :(w = Number(x); o = Numbers(w, Number(x))), :(o.number.value += s; o.number = o.other)),
+        )
+        @eval begin
+            # LLVM must not know the number of rounds, or it writes them out one by one and nothing is lost.
+            @noinline function $(Symbol(name, :_called))(w, o, x, k)
+                s = 0.3x
+                try
+                    for i in 1:(k + 4)
+                        $loop
+                        fail(i >= 3 ? k : 1)
+                    end
+                catch
+                    s += 2x
+                end
+                return s + number_in(w)
+            end
+            $name(x, k) = ($setup; $(Symbol(name, :_called))(w, o, x, k))
+        end
+    end
+    for (name, setup, call, result) in (
+            (:number_in_object, :(n = Number(x); o = Numbers(n, Number(x))), :(next_number!(o, s, k)), :(n.value)),
+            (:number_in_array, :(n = Number(x); o = [Number(x), n]), :(last_number!(o, s, k)), :(n.value)),
+            (:in_immutable, :(w = [0.9, x]; o = Fixed(Link([x, x], w), x)), :(replace_inside!(o, s, k)), :(w[1])),
+            (:in_named_tuple, :(w = [0.9, x]; o = (object = Link([x, x], w), n = x)), :(replace_inside!(o, s, k)), :(w[1])),
+        )
+        @eval begin
+            @noinline $(Symbol(name, :_called))(o, x, k) = (
+                s = 0.3x; try
+                    s += $call
+                catch
+                    s += 2x
+                end; s
+            )
+            $name(x, k) = ($setup; $(Symbol(name, :_called))(o, x, k) + $result)
+        end
+    end
+end
+right_or_lost(f, k) =
+try
+    isapprox(autodiff(Reverse, f, Active, Active(0.7), Const(k))[1][1], central(f, 0.7, k); atol = 1.0e-7)
+catch err
+    err isa LostUpdate || rethrow()
+    true
+end
+@testset "a reference is replaced in a loop or by a function: $(nameof(f))" for f in (
+        ReplacedInLoop.array, ReplacedInLoop.by_function, ReplacedInLoop.in_ref, ReplacedInLoop.number, ReplacedInLoop.number_in_object,
+        ReplacedInLoop.number_in_array, ReplacedInLoop.in_immutable, ReplacedInLoop.in_named_tuple,
+    )
+    @test autodiff(Reverse, f, Active, Active(0.7), Const(1))[1][1] ≈ central(f, 0.7, 1) atol = 1.0e-7
+    @test right_or_lost(f, 5)
+    @test autodiff(Forward, f, Duplicated(0.7, 1.0), Const(5))[1] ≈ central(f, 0.7, 5) atol = 1.0e-7
+end
+
+# The `try` is in a function that the differentiated one calls, and gets its array in something that Julia passes by
+# reference: `EnzymeInternalError` in Reverse, also where nothing throws. Where only the number of such a struct is used in or
+# after the `catch`, Julia 1.12 and 1.13 stopped with `LLVM ERROR: function failed verification`.
+struct Params
+    w::Vector{Float64}
+    a::Float64
+end
+@noinline change_first!(h, x, k) = (@inbounds h.w[1] += x; fail(k); @inbounds h.w[2] * x)
+@noinline change_first!(w::AbstractVector, x, k) = (@inbounds w[1] += x; fail(k); @inbounds w[2] * x)
+module InCalled
+    import ..change_first!, ..square
+    @noinline changes(h, x, k) = (
+        s = x; try
+            s += change_first!(h, x, k)
+        catch
+            s += x
+        end; s
+    )
+    @noinline field(h, x, k) = (
+        s = x; w = h.w; try
+            s += change_first!(w, x, k)
+        catch
+            s += x
+        end; s + w[2]
+    )
+    @noinline rounds(h, x, k) = (
+        s = x; for i in 1:3
+            try
+                s += change_first!(h, x, i == 2 ? k : 1)
+            catch
+                s += x
+            end
+        end; s
+    )
+    @noinline number_after(h, x, k) = (
+        s = x; try
+            s += square(x, k)
+        catch
+            s += x
+        end; s + h.a
+    )
+    @noinline number_in_catch(h, x, k) = (
+        s = x; try
+            s += square(x, k)
+        catch
+            s = h.a
+        end; s
+    )
+end
+first_of(h) = h.w[1]
+first_of(w::AbstractVector) = w[1]
+in_called(f, make, x, k) = (h = make(x); f(h, x, k) + first_of(h))
+unneeded(f, make, x, k) = (h = make(x); f(h, x, k))
+as_struct(x) = Params([x, 0.3], 2x)
+as_named_tuple(x) = (w = [x, 0.3], a = 2x)
+as_mutable(x) = Link([x, x], [x, 0.3])
+as_view(x) = view([x, 0.3, x], 1:2)
+@testset "a try in a called function: $(nameof(f)), $(nameof(make))" for (f, make, changes) in (
+        (InCalled.changes, as_struct, true), (InCalled.changes, as_named_tuple, true), (InCalled.changes, as_mutable, true),
+        (InCalled.changes, as_view, true), (InCalled.field, as_struct, true), (InCalled.rounds, as_struct, true),
+        (InCalled.number_after, as_struct, false), (InCalled.number_after, as_named_tuple, false),
+        (InCalled.number_in_catch, as_struct, false), (InCalled.number_in_catch, as_named_tuple, false),
+    )
+    reverse(g, k) = autodiff(Reverse, g, Active, Const(f), Const(make), Active(0.7), Const(k))[1][3]
+    slope(g, k) = (g(f, make, 0.7 + 1.0e-6, k) - g(f, make, 0.7 - 1.0e-6, k)) / 2.0e-6
+    @test reverse(in_called, 1) ≈ slope(in_called, 1) atol = 1.0e-7
+    if changes
+        @test_throws LostUpdate reverse(in_called, 5)
+    else
+        @test reverse(in_called, 5) ≈ slope(in_called, 5) atol = 1.0e-7
+        # With `Reverse`, the exception can leave the program: `2026-12-28T09-52-25-315-0f9f4p1`.
+        both = autodiff(ReverseWithPrimal, unneeded, Active, Const(f), Const(make), Active(0.7), Const(5))
+        @test both[1][3] ≈ slope(unneeded, 5) atol = 1.0e-7
+        @test both[2] ≈ unneeded(f, make, 0.7, 5)
+    end
+    @test autodiff(Forward, in_called, Const(f), Const(make), Duplicated(0.7, 1.0), Const(5))[1] ≈ slope(in_called, 5) atol = 1.0e-7
+end
+
+# With runtime activity, the shadow of the constant array is that array itself. What it holds is no derivative.
+@noinline scaled!(o, s, k) = (@inbounds o.w[1] += s * o.old[1]; fail(k); s)
+function beside_constant(c, w, x, k)
+    o = Link(c, w)
+    s = 0.3x
+    try
+        scaled!(o, s, k)
+    catch
+        s += 2x
+    end
+    w[1] = x
+    w[2] = x
+    return s + w[1] + o.old[1]
+end
+@testset "constant data in a changed object, k = $k" for k in (1, 5)
+    given = (Const([2.0]), Duplicated([1.0, 2.0], [0.0, 0.0]), Active(0.7), Const(k))
+    @test autodiff(set_runtime_activity(Reverse), beside_constant, Active, given...)[1][3] ≈ (k == 1 ? 1.3 : 3.3)
+end
+
+# A task that the `try` waits for fails, or changes something before the `try` throws. Reverse waited for ever for the reverse
+# pass of the task. Run as tasks, so that the test ends then too.
+@noinline task_body(w, x, k) = (@inbounds w[2] *= x; fail(k); nothing)
+@noinline wait_and_fail(t, k) = (wait(t); fail(k); nothing)
+module WithTask
+    import ..fail, ..task_body, ..wait_and_fail
+    waits(x, k) = (
+        w = [x, x]; s = 0.3x; try
+            wait(Threads.@spawn task_body(w, x, k)); s *= x
+        catch
+            s += 2x
+        end; s + w[2]
+    )
+    fetches(x, k) = (
+        s = 0.3x; try
+            s += fetch(Threads.@spawn (fail(k); x * x))::Float64
+        catch
+            s += 2x
+        end; s
+    )
+    in_function(x, k) = (
+        w = [x, x]; s = 0.3x; t = Threads.@spawn task_body(w, x, 1); try
+            wait_and_fail(t, k); s *= x
+        catch
+            s += 2x
+        end; s + w[2]
+    )
+    in_loop(x, k) = (
+        w = [x, x]; s = 0.3x; try
+            for i in 1:3
+                wait(Threads.@spawn task_body(w, x, 1)); fail(i == 2 ? k : 1)
+            end
+        catch
+            s += 2x
+        end; s + w[2]
+    )
+end
+@testset "a task in a try: $(nameof(f))" for f in (WithTask.waits, WithTask.fetches, WithTask.in_function, WithTask.in_loop)
+    result(k) = (
+        t = Threads.@spawn try
+            autodiff(Reverse, f, Active, Active(0.7), Const(k))[1][1]
+        catch err
+            err
+        end; timedwait(() -> istaskdone(t), 600.0) === :ok ? fetch(t) : nothing
+    )
+    @test result(1) ≈ central(f, 0.7, 1) atol = 1.0e-7
+    @test result(5) isa LostUpdate
+end
+
 # A half precision number that a loop of the `try` changes.
 @noinline half_step(p, s) = p + Float16(s)
 half(x, k) = (

@@ -428,10 +428,39 @@ struct KnownFunctions
     cyclic::Base.RefValue{Bool}
     # What `stored_references` found, for as long as the code does not change.
     stored::Dict{Address, Vector{Address}}
+    # Those that start a task or wait for one, also through what they call.
+    tasks::Set{LLVM.Function}
 end
 
-KnownFunctions()::KnownFunctions =
-    KnownFunctions(Dict{PartsKey, ArgumentParts}(), PartsKey[], Ref(false), Dict{Address, Vector{Address}}())
+KnownFunctions(mod::LLVM.Module)::KnownFunctions = KnownFunctions(
+    Dict{PartsKey, ArgumentParts}(), PartsKey[], Ref(false), Dict{Address, Vector{Address}}(), functions_with_tasks(mod),
+)
+
+# Whether `fn` is the function of Julia that starts a task, or the one that waits for a task.
+function starts_or_waits(fn::LLVM.Function)::Bool
+    haskey(fn.function_attributes, "enzyme_math") || return false
+    return (fn.function_attributes["enzyme_math"]::LLVM.StringAttribute).value in ("jl_enq_work", "jl_wait")
+end
+
+# The functions of `mod` that start a task or wait for one. If such a call throws, or something else before the
+# `catch` whose way back leaves it out, no reverse pass undoes what the task did. The reverse of starting the task
+# would even wait for ever for that of the task, which the reverse of waiting starts (`runtime_enq_work_rev`).
+function functions_with_tasks(mod::LLVM.Module)::Set{LLVM.Function}
+    found, todo = Set{LLVM.Function}(), LLVM.Function[]
+    for fn in mod.functions
+        starts_or_waits(fn) && push!(todo, fn)
+    end
+    while !isempty(todo)
+        fn = pop!(todo)
+        fn in found && continue
+        push!(found, fn)
+        for use in fn.uses
+            call = use.user
+            isa(call, LLVM.CallInst) && call.called_operand == fn && push!(todo, call.parent.parent)
+        end
+    end
+    return found
+end
 
 function known_parts!(known::KnownFunctions, key::PartsKey)::ArgumentParts
     if haskey(known.parts, key)
@@ -681,6 +710,7 @@ function written_addresses(inst::LLVM.Instruction, known::KnownFunctions, on_thr
         handler |= isa(value, LLVM.AllocaInst) && handler_setup(value) !== nothing
         return handler ? Address[] : Address[Address(inst.operands[2], false)]
     end
+    isa(inst, Union{LLVM.AtomicRMWInst, LLVM.AtomicCmpXchgInst}) && return Address[Address(inst.operands[1], false)]
     isa(inst, LLVM.CallInst) || return Address[]
     name = called_function_name(inst)
     startswith(name, "llvm.mem") && return Address[Address(inst.arguments[1], false)]
@@ -947,7 +977,11 @@ function changed_places(t::TryAnalysis, inst::LLVM.Instruction, at::LLVM.Instruc
             add_objects!(places, t, address, at)
         end
     end
-    isa(inst, LLVM.CallInst) && add_lost_references!(places, t, inst, at)
+    if isa(inst, LLVM.CallInst)
+        add_lost_references!(places, t, inst, at)
+        callee = inst.called_operand
+        isa(callee, LLVM.Function) && callee in t.known.tasks && push!(places, unknown_place())
+    end
     return unique!(places)
 end
 
@@ -1112,20 +1146,48 @@ is_result_slot(arg::LLVM.Argument)::Bool =
 # older than the `try`. After it threw, that object may no longer lead to the numbers. Raise then, or if only the
 # value itself tells its type, let the reverse pass decide.
 function add_lost_references!(places::Vector{ChangedPlace}, t::TryAnalysis, call::LLVM.CallInst, at::LLVM.Instruction)::Nothing
-    may_lose_numbers(places) && !isempty(number_addresses(call, t.known)) || return nothing
+    may_lose_numbers(t, places, at) && !isempty(number_addresses(call, t.known)) || return nothing
     append!(places, replaced_in_older_objects(t, call, at))
     return nothing
 end
 
-# Whether one of `places` is an object that leads to its numbers by references that code may replace.
-function may_lose_numbers(places::Vector{ChangedPlace})::Bool
+# Whether one of `places`, named by values that are available at `at`, leads to its numbers by references that code
+# may replace.
+function may_lose_numbers(t::TryAnalysis, places::Vector{ChangedPlace}, at::LLVM.Instruction)::Bool
     for place in places
         is_unknown(place) && return true
-        place.type === nothing || continue
-        known, T, _ = abs_typeof(place.base, enzyme_context())
+        if place.type === nothing
+            # The `catch` loads this object anew, and may find another one.
+            isa(place.base, LLVM.Instruction) && !instruction_dominates(t.tree, place.base, at) && return true
+            known, T, _ = abs_typeof(place.base, enzyme_context())
+        elseif place.type == tracked_reference_type()
+            known, T = referred_type(place)
+        else
+            continue
+        end
         (!known || may_lose_reference(T, 0)) && return true
     end
     return false
+end
+
+# Whether the type of the object that the variable `place` holds is known, and that type.
+function referred_type(place::ChangedPlace)::Tuple{Bool, Type}
+    arg = place.base
+    isa(arg, LLVM.Argument) || return (false, Any)
+    T, _ = enzyme_extract_parm_type(arg.parent, LLVM.index(arg), false)
+    at = place.offset
+    while isa(T, DataType) && isconcretetype(T)
+        i = 0
+        for j in 1:fieldcount(T)
+            Int(fieldoffset(T, j)) <= at && Core.sizeof(T) > 0 && (i = j)
+        end
+        i == 0 && return (false, Any)
+        at -= Int(fieldoffset(T, i))
+        F = fieldtype(T, i)
+        isa(F, Type) && Base.allocatedinline(F) || return (at == 0 && isa(F, DataType) && isconcretetype(F)) ? (true, F) : (false, Any)
+        T = F
+    end
+    return (false, Any)
 end
 
 # What to check because `inst` may replace a reference to numbers in an object that is older than the `try`: that
@@ -1180,7 +1242,7 @@ function replaced_addresses(inst::LLVM.Instruction, known::KnownFunctions)::Vect
         is_array(first(get_base_and_offset(inst.operands[2]))) && return Address[]
         return written_addresses(inst, known)
     end
-    isa(inst, LLVM.CallInst) || return Address[]
+    isa(inst, LLVM.CallInst) || return written_addresses(inst, known)
     callee = inst.called_operand
     if isa(callee, LLVM.Function)
         public_runtime_name(callee.name) in GROWS_AN_ARRAY && return Address[]
@@ -1231,11 +1293,11 @@ function may_lose_reference(@nospecialize(T::Type), depth::Int)::Bool
     isa(T, DataType) && isconcretetype(T) && depth < 5 || return true
     T <: Union{Type, Module, Symbol, String, Core.MethodInstance} && return false
     E = stored_type(T)
-    E === nothing || return has_address(E) && leads_to_number(E, depth + 1)
+    E === nothing || return is_or_has_address(E) && leads_to_number(E, depth + 1)
     has_address(T) || return false
     for i in 1:fieldcount(T)
         F = fieldtype(T, i)
-        ismutabletype(T) && has_address(F) && leads_to_number(F, depth + 1) && return true
+        ismutabletype(T) && is_or_has_address(F) && leads_to_number(F, depth + 1) && return true
         may_lose_reference(F, depth + 1) && return true
     end
     return false
@@ -1385,8 +1447,12 @@ function may_refer(@nospecialize(memory::LLVM.Value))::Bool
     found, T, _ = abs_typeof(memory, enzyme_context())
     found && isa(T, DataType) && isconcretetype(T) || return true
     E = stored_type(T)
-    return has_address(E === nothing ? T : E)
+    return E === nothing ? has_address(T) : is_or_has_address(E)
 end
+
+# Whether an element or a field of the type `T` is a reference, also to an object that only holds numbers, or has one
+# or a `Ptr` in it.
+is_or_has_address(@nospecialize(T))::Bool = !Base.allocatedinline(T) || has_address(T)
 
 # Whether a value of the type `T` holds a reference or a `Ptr`.
 function has_address(@nospecialize(T))::Bool
@@ -1580,7 +1646,7 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
         append!(get!(Vector{ChangedPlace}, changes, bb), places)
         # As in `add_lost_references!`, for numbers that one call changes and a reference that another replaces.
         union!(replaced, replaced_in_older_objects(t, inst, t.region.enter))
-        numbers = numbers || may_lose_numbers(places) && !isempty(number_addresses(inst, t.known))
+        numbers = numbers || may_lose_numbers(t, places, t.region.enter) && !isempty(number_addresses(inst, t.known))
     end
     lost = numbers ? replaced : ChangedPlace[]
     for bb in blocks
@@ -1982,7 +2048,7 @@ function note_lost_shadows!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM
     is_constant_value(gutils, ptr) && return nothing
     T = tracked_reference_type()
     note, FT = get_function!(
-        B.insert_block.parent.parent, LOST_SHADOWS, LLVM.FunctionType(T, [T, T]),
+        B.insert_block.parent.parent, LOST_SHADOWS, LLVM.FunctionType(T, [T, T, T]),
         LLVM.Attribute[EnumAttribute(:nofree), StringAttribute("enzyme_inactive")],
     )
     none = unsafe_to_llvm(B, nothing)
@@ -1990,10 +2056,12 @@ function note_lost_shadows!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM
     width = get_width(gutils)
     for i in 1:width
         shadow = width == 1 ? shadows : extract_value!(B, shadows, i - 1)
-        # With runtime activity, the shadow of constant data is the data itself.
-        data = get_runtime_activity(gutils) ? new_from_original(gutils, ptr) : LLVM.null(shadow.value_type)
+        # With runtime activity, the shadow of constant data is the data itself, also inside an object.
+        runtime = get_runtime_activity(gutils)
+        data = runtime ? new_from_original(gutils, ptr) : LLVM.null(shadow.value_type)
         skipped = icmp!(B, LLVM.IntPredicate.EQ, shadow, data)
-        noted = call!(B, FT, note, LLVM.Value[select!(B, skipped, none, bitcast!(B, shadow, T)), noted])
+        x, own = select!(B, skipped, none, bitcast!(B, shadow, T)), runtime ? bitcast!(B, data, T) : none
+        noted = call!(B, FT, note, LLVM.Value[x, own, noted])
     end
     return noted
 end
@@ -2082,15 +2150,17 @@ mutable struct LostShadows
     may_lose::Bool
 end
 
-# Add what the shadow `x` leads to now to `noted`, or to a new note. The derivative calls this by name.
-function lost_shadows(@nospecialize(x), @nospecialize(noted))::LostShadows
+# Add what the shadow `x` leads to now to `noted`, or to a new note. With runtime activity, `data` is what `x` is the
+# shadow of, and `nothing` without. The derivative calls this by name.
+function lost_shadows(@nospecialize(x), @nospecialize(data), @nospecialize(noted))::LostShadows
     lost = isa(noted, LostShadows) ? noted : LostShadows(Any[], false)
     x === nothing && return lost
     lost.may_lose |= may_lose_reference(typeof(x), 0)
-    seen, todo = Base.IdSet{Any}(), Any[x]
+    # Each shadow, and behind it what it is the shadow of.
+    seen, todo = Base.IdSet{Any}(), Any[data, x]
     # The objects themselves, and never copies of them: the reverse pass changes them later.
     while !isempty(todo)
-        object = pop!(todo)
+        object, own = pop!(todo), pop!(todo)
         T = typeof(object)
         T <: Union{Type, Module, Symbol, String, Task, Core.MethodInstance} && continue
         if ismutabletype(T)
@@ -2100,13 +2170,13 @@ function lost_shadows(@nospecialize(x), @nospecialize(noted))::LostShadows
         E = stored_type(T)
         if E === nothing
             (T <: DenseArray || has_own_number(T)) && push!(lost.holders, object)
-            T <: DenseArray || add_fields!(todo, object)
+            T <: DenseArray || add_fields!(todo, object, own)
         elseif T <: Array && VERSION >= v"1.11-"
             # All of its memory, which other arrays may share.
-            push!(todo, getfield(getfield(object, :ref), :mem))
+            push!(todo, isa(own, T) ? array_memory(own) : nothing, array_memory(object))
         else
             has_own_number(E) && push!(lost.holders, object)
-            has_references(E) && add_elements!(todo, object, E)
+            has_references(E) && add_elements!(todo, object, own, E)
         end
     end
     return lost
@@ -2129,22 +2199,35 @@ end
 has_references(@nospecialize(T))::Bool =
     !Base.allocatedinline(T) || isa(T, DataType) && !Base.datatype_pointerfree(T)
 
-function add_fields!(todo::Vector{Any}, @nospecialize(object))::Nothing
+array_memory(@nospecialize(array)) = getfield(getfield(array, :ref), :mem)
+
+function add_fields!(todo::Vector{Any}, @nospecialize(object), @nospecialize(own))::Nothing
     T = typeof(object)
     for i in 1:fieldcount(T)
         F = fieldtype(T, i)
         has_references(F) && is_field_defined(object, i) || continue
-        Base.allocatedinline(F) ? add_fields!(todo, read_field(object, i)) : push!(todo, read_field(object, i))
+        data = isa(own, T) && is_field_defined(own, i) ? read_field(own, i) : nothing
+        add_shadow!(todo, read_field(object, i), data, F)
     end
     return nothing
 end
 
-function add_elements!(todo::Vector{Any}, @nospecialize(array), @nospecialize(E))::Nothing
+function add_elements!(todo::Vector{Any}, @nospecialize(array), @nospecialize(own), @nospecialize(E))::Nothing
     is_plain_array(array) || return nothing
     for i in 1:(length(array)::Int)
         isassigned(array, i)::Bool || continue
-        Base.allocatedinline(E) ? add_fields!(todo, array[i]) : push!(todo, array[i])
+        data = isa(own, typeof(array)) && isassigned(own, i)::Bool ? own[i] : nothing
+        add_shadow!(todo, array[i], data, E)
     end
+    return nothing
+end
+
+# Add the shadow `x` of `data`, both from a field or an element of the type `F`.
+function add_shadow!(todo::Vector{Any}, @nospecialize(x), @nospecialize(data), @nospecialize(F))::Nothing
+    Base.allocatedinline(F) && return add_fields!(todo, x, data)
+    # Constant data. Not one that is only equal, as the shadow of a boxed number can be to that number.
+    ismutable(x) && x === data && return nothing
+    push!(todo, data, x)
     return nothing
 end
 
@@ -2205,7 +2288,7 @@ In Forward, Enzyme then differentiates the code that always ends in a throw.
 function exception_edges!(mod::LLVM.Module, forward::Bool)::Nothing
     enters = handler_entries(mod)
     isempty(enters) && return nothing
-    known = KnownFunctions()
+    known = KnownFunctions(mod)
     regions = TryRegion[]
     for enter in enters
         region = try_region(enter)

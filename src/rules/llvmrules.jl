@@ -587,8 +587,10 @@ end
 end
 
 @register_diffuse function lost_update_diffuse(orig::LLVM.CallInst, gutils::GradientUtils, @nospecialize(val::LLVM.Value), isshadow::Bool, mode::API.CDerivativeMode)
-    reverse = mode == API.DEM_ReverseModeGradient || mode == API.DEM_ReverseModeCombined
-    return (reverse && (isshadow || get_runtime_activity(gutils)), false)
+    # Of an object, the forward pass notes the shadow, also that of a function which another one calls. Only that of a
+    # number is read in the reverse pass.
+    pass = names_object(orig) ? API.DEM_ReverseModePrimal : API.DEM_ReverseModeGradient
+    return ((mode == pass || mode == API.DEM_ReverseModeCombined) && (isshadow || get_runtime_activity(gutils)), false)
 end
 
 @register_rev function duplicate_rev(B, orig, gutils, tape)

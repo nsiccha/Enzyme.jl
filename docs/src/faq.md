@@ -575,6 +575,7 @@ The `catch` block does run, up to its end. Enzyme then raises its error again, a
 If the `catch` block throws an exception of its own, that one reaches the caller, and Julia shows Enzyme's error as its cause.
 
 The function's own exceptions are caught as usual, and Enzyme differentiates what really ran: the part of the `try` before the exception, then the `catch` block.
+One case differs: if nothing needs the value of the call that throws, `Reverse` can raise the function's own exception although the function catches it. `ReverseWithPrimal` gives the right derivative then.
 
 This also holds for a function that calls `autodiff` in a `try` and is itself differentiated: it cannot catch the errors of the inner call.
 
@@ -594,7 +595,7 @@ end
 
 ### `EnzymeCaughtExceptionError`
 
-Reverse mode undoes what a `try` changed before an exception. It cannot do so in three cases: the exception comes from a call inside a loop of the `try`, from a function that had already changed an array before it threw, or, in some cases, from code in or after a `GC.@preserve` block of the `try`. If the derivative depends on such a change, Enzyme raises `EnzymeCaughtExceptionError`:
+Reverse mode undoes what a `try` changed before an exception. It cannot do so in these cases: the exception comes from a call inside a loop of the `try`, from a function that had already changed an array before it threw, or, in some cases, from code in or after a `GC.@preserve` block of the `try`. If the derivative depends on such a change, Enzyme raises `EnzymeCaughtExceptionError`:
 
 ```julia
 function f(x, n)
@@ -611,6 +612,8 @@ end
 ```
 
 Don't change in the `try` what the code after it uses. Here, put the `try` inside the loop, or compute the new value first and assign it after the `try`. `Forward` has no such limit.
+
+Tasks are a fourth case. If the `try` starts a task or waits for one, also through `@sync`, `fetch` or `Threads.@threads`, and the task fails or the `try` throws later, `Reverse` always raises this error. Put the `try` inside the task instead of around it.
 
 Enzyme can't always tell what a function changed before it threw, so the error can also appear where the derivative doesn't depend on the change. A mutable struct counts as changed as a whole. If it holds both parameters and a work array, pass the work array on its own, or make the struct immutable. If the function changed memory through a `Ptr` that Enzyme can't trace to an array, or changed numbers and also put another array in an object, the error appears whenever the exception happens.
 

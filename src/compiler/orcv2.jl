@@ -222,7 +222,7 @@ end
             cfunction_expr(Compiler.enter_overwrites_behind, Int, Any, Ptr{Int}, Int, Ptr{UInt}, Int),
             cfunction_expr(Compiler.enter_overwrites_between, Int, Any, Ptr{Int}, Any, Ptr{Int}),
             cfunction_expr(Compiler.swallowed_error, Any, Int),
-            cfunction_expr(Compiler.lost_shadows, Any, Any, Any),
+            cfunction_expr(Compiler.lost_shadows, Any, Any, Any, Any),
             cfunction_expr(Compiler.lost_derivative, Int, Any),
         ),
     )::Expr
@@ -246,7 +246,7 @@ else
         @cfunction(Compiler.enter_overwrites_behind, Int, (Any, Ptr{Int}, Int, Ptr{UInt}, Int)),
         @cfunction(Compiler.enter_overwrites_between, Int, (Any, Ptr{Int}, Any, Ptr{Int})),
         @cfunction(Compiler.swallowed_error, Any, (Int,)),
-        @cfunction(Compiler.lost_shadows, Any, (Any, Any)),
+        @cfunction(Compiler.lost_shadows, Any, (Any, Any, Any)),
         @cfunction(Compiler.lost_derivative, Int, (Any,)),
     )
 end
