@@ -269,6 +269,10 @@ const CES_LOST = (
     ces_pointer_copy, ces_pointer_field, ces_view_dynamic, ces_adjoint_dynamic, ces_passed_on, ces_from_empty, ces_mapped,
     ces_scaled,
 )
+struct CESNode
+    a::Any
+    b::Any
+end
 const CES_LOST_WITH_OTHERS = (ces_keywords, ces_do_block, ces_do_block_dynamic)
 
 # No number with a derivative goes through the error, or the program never gets there.
@@ -521,27 +525,7 @@ ces_logged(x) = (
         ces_log(io, e, x[1])
     end; x[1] * x[2] + 0 * position(io)
 )
-# The parts of an error may be shared, which must not make the search long. In the plain modes, `make_zero` of the error
-# takes twice as long for each level.
-struct CESNode
-    a::Any
-    b::Any
-end
-ces_tree(n) = n == 0 ? CESNode([1.0], "end") : (t = ces_tree(n - 1); CESNode(t, t))
-const CES_TREE = ces_tree(60)
-@noinline ces_throw_tree(b) = isempty(b) ? error("no") : throw(CompositeException(Any[CES_TREE]))
-@noinline ces_zeros(v) = zeros(2)
-const CES_ZEROS = Ref{Any}(ces_zeros)
-ces_shared_parts(x) = (
-    s = 0.0; try
-        ces_throw_tree([1.0])
-    catch e
-        c = CES_ZEROS[](e.exceptions)::Vector{Float64}
-        c[1] = x[1]
-        s = c[1] * x[2]
-    end; s
-)
-const CES_RIGHT_WITH_RUNTIME_ACTIVITY = (ces_constant, ces_message, ces_logged, ces_shared_parts)
+const CES_RIGHT_WITH_RUNTIME_ACTIVITY = (ces_constant, ces_message, ces_logged)
 
 function ces_differences(f, x)
     d = zero(x)
@@ -683,7 +667,13 @@ end
     @test holds(err, CESPointer(pointer(a)))
     @test !holds(err, CESPointer(pointer(many[1])))
     @static VERSION >= v"1.11" && @test holds(err, a.ref)
-    @test !holds(CES_TREE, a)
+    # Shared parts must not make the search long: each level has twice as many as the one below.
+    shared = CESNode(a, "end")
+    for _ in 1:60
+        shared = CESNode(shared, shared)
+    end
+    found = holds(shared, a), holds(shared, many[1]), Enzyme.Compiler.caught_share(shared, a)
+    @test found == (true, false, Enzyme.Compiler.ONLY_CAUGHT_DATA)
     partly = Vector{Vector{Float64}}(undef, 3)
     partly[2] = a
     @test holds(BoundsError(partly), a)
