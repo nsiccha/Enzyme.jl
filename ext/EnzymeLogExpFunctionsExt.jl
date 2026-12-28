@@ -35,12 +35,6 @@ end
     return iszero(x) && iszero(y) ? zero(ratio) : ratio
 end
 
-# `xexpy(x, y)` for a known `expy = exp(y)`.
-@inline function xexpy_product(x::Real, y::Real, expy::Real)
-    product = x * expy
-    return (iszero(x) && isfinite(y)) || (iszero(expy) && !isnan(x)) ? zero(product) : product
-end
-
 EnzymeRules.@easy_rule(LogExpFunctions.xlogx(x::Real), (LimitSlope(log(x) + 1),))
 
 EnzymeRules.@easy_rule(
@@ -53,10 +47,19 @@ EnzymeRules.@easy_rule(
     (LimitSlope(log1p(y)), LimitSlope(limit_ratio(x, 1 + y))),
 )
 
-EnzymeRules.@easy_rule(
-    LogExpFunctions.xexpy(x::Real, y::Real),
-    @setup(expy = exp(y)),
-    (LimitSlope(expy), LimitSlope(xexpy_product(x, y, expy))),
-)
+# LogExpFunctions 0.3.2 does not have `xexpy` yet.
+@static if isdefined(LogExpFunctions, :xexpy)
+    # `xexpy(x, y)` for a known `expy = exp(y)`.
+    @inline function xexpy_product(x::Real, y::Real, expy::Real)
+        product = x * expy
+        return (iszero(x) && isfinite(y)) || (iszero(expy) && !isnan(x)) ? zero(product) : product
+    end
+
+    EnzymeRules.@easy_rule(
+        LogExpFunctions.xexpy(x::Real, y::Real),
+        @setup(expy = exp(y)),
+        (LimitSlope(expy), LimitSlope(xexpy_product(x, y, expy))),
+    )
+end
 
 end
