@@ -1986,6 +1986,7 @@ include("precompile.jl")
 
 function __init__()
     Compiler.freeze_compiler_for_session!()
+    warn_libenzyme_mismatch()
     return nothing
 end
 
