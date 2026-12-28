@@ -692,12 +692,51 @@ ces_exchanged(x) = (
         y[1] = x[1]
     end; y[1] * x[2] * (@atomic c.n)
 )
+# A helper that gets a number too, and writes text or an integer through the error, which can hold no derivative.
+const CES_NAMES = ["ccc", "dddd"]
+@noinline ces_note_beside!(l, y, note, v) = (l[1] = note; y[1] = v; nothing)
+ces_notes_text(x) = (
+    l = ["a", "bb"]; y = zeros(1); try
+        ces_get(l, 5)
+    catch e
+        ces_note_beside!(e.a::Vector{String}, y, CES_NAMES[x[1] > 0 ? 1 : 2], x[1])
+    end; y[1] * x[2] * length(l[1])
+)
+ces_notes_integers(x) = (
+    l = [[1], [2]]; y = zeros(1); try
+        ces_get(l, 5)
+    catch e
+        ces_note_beside!(e.a::Vector{Vector{Int}}, y, [3, 4], x[1])
+    end; y[1] * x[2] * l[1][1]
+)
+mutable struct CESState
+    @atomic n::Int
+    note::String
+    y::Vector{Float64}
+end
+@noinline ces_note_state!(m, note, v) = (m.note = note; 2 * v)
+@noinline ces_count_state!(m, v) = (@atomic m.n += 1; 2 * v)
+ces_notes_in_state(x) = (
+    m = CESState(0, "", [x[1]]); r = 0.0; try
+        ces_bound(m)
+    catch e
+        r = ces_note_state!(e.a::CESState, CES_NAMES[x[1] > 0 ? 1 : 2], x[2])
+    end; r * m.y[1] * length(m.note)
+)
+ces_counts_in_state(x) = (
+    m = CESState(0, "", [x[1]]); r = 0.0; try
+        ces_bound(m)
+    catch e
+        r = ces_count_state!(e.a::CESState, x[2])
+    end; r * m.y[1] * (@atomic m.n)
+)
 const CES_RIGHT = (
     ces_read, ces_copy, ces_copy_dynamic, ces_other, ces_not_thrown, ces_other_chosen, ces_fallback, ces_rethrow,
     ces_not_picked, ces_new_array, ces_wrapped, ces_with_report, ces_grown_copy, ces_other_grown, ces_grown_with_constant,
     ces_error_and_numbers, ces_many_arrays, ces_recovered, ces_replaced_in_loop, ces_new_returned, ces_same_returned,
     ces_collected, ces_repaired, ces_copy_and_own, ces_copy_and_own_grown, ces_copy_and_own_nested, ces_copy_below,
-    ces_copy_recursive, ces_calls_itself, ces_counted,
+    ces_copy_recursive, ces_calls_itself, ces_counted, ces_notes_text, ces_notes_integers, ces_notes_in_state,
+    ces_counts_in_state,
     # libEnzyme cannot differentiate this exchange on Julia 1.10.
     (VERSION >= v"1.11" ? (ces_exchanged,) : ())...,
 )

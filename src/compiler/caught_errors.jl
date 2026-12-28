@@ -522,14 +522,28 @@ function add_callers_stores!(walk::CaughtErrorWalk)::Nothing
     return nothing
 end
 
-# Whether `store` may write a number that has a derivative, or something that holds one.
+# Whether `store` may write a number that has a derivative, or an object that can hold one.
 function writes_number(store::LLVM.Instruction)::Bool
     isa(store, LLVM.CallInst) && return true
     val = stored_value(store)
     isa(val, LLVM.Constant) && return false
-    # Nothing tells the bits of a number in an atomic exchange from an integer.
-    return !isa(store, LLVM.StoreInst) || holds_float(val.value_type) || holds_pointer(val.value_type) || holds_float_bits(val) ||
-        moves_number(store)
+    holds_pointer(val.value_type) && return may_hold_number(val)
+    # Nothing but its Julia type tells the bits of a number in an atomic exchange from an integer that it only moves.
+    isa(store, LLVM.StoreInst) || return !counts_integers(store) && may_hold_number(val)
+    return holds_float(val.value_type) || holds_float_bits(val) || moves_number(store)
+end
+
+# Whether `val`, or what it leads to, may hold a number that has a derivative. Text and arrays of integers can't.
+function may_hold_number(@nospecialize(val::LLVM.Value))::Bool
+    legal, T, _ = abs_typeof(val, enzyme_context())
+    return !legal || active_reg(T, enzyme_world()) != AnyState
+end
+
+# Whether the atomic update `store` calculates with integers, as a counter does. Julia 1.10 calculates before an exchange.
+function counts_integers(store::LLVM.Instruction)::Bool
+    val = stored_value(store)
+    isa(val, Union{LLVM.AddInst, LLVM.SubInst, LLVM.MulInst}) && return true
+    return isa(store, LLVM.AtomicRMWInst) && isa(val.value_type, LLVM.IntegerType) && store.binop != LLVM.AtomicRMWBinOp.Xchg
 end
 
 # What `store`, which is no call, writes. An atomic exchange that compares has the number that it expects before it.
