@@ -174,6 +174,27 @@ negzero_times_strict(x) = -0.0 * x
     end
 end
 
+# These slopes divide by 1 + x and by 1 - x, which is +0 at the pole. With `nsz` on that
+# divisor, LLVM's code generator could divide by its negation instead, x - 1 for 1 - x,
+# which is +0 as well, so the infinite slope had the wrong sign (Enzyme snag
+# log1p-neg-x-slop-ff7b0d95).
+neg_log1p(x, c) = -c * log1p(x)
+log1p_neg(x, c) = c * log1p(-x)
+
+@testset "Sign of an infinite slope" begin
+    for T in (Float64, Float32), (f, pole) in ((neg_log1p, -1), (log1p_neg, 1)), c in (T(1), T(-0.5))
+        x = T(pole)
+        slope = c > 0 ? T(-Inf) : T(Inf)
+        @test autodiff(Reverse, Const(f), Active, Active(x), Const(c))[1][1] === slope
+        @test autodiff(Reverse, Const(f), Active, Active(x), Active(c))[1][1] === slope
+        @test autodiff(Forward, Const(f), Duplicated(x, T(1)), Const(c))[1] === slope
+        @test Tuple(autodiff(Forward, Const(f), BatchDuplicated(x, (T(1), T(-2))), Const(c))[1]) === (slope, -slope)
+        # Away from the pole nothing changes.
+        inside = x / 2
+        @test autodiff(Reverse, Const(f), Active, Active(inside), Const(c))[1][1] ≈ -c / (1 - abs(inside))
+    end
+end
+
 # x^2 / Inf is zero for every finite x, so these sums are 0 and so is their gradient.
 # With every fast-math flag on derivative arithmetic (registered Enzyme's default),
 # LLVM merged the adjoint's divisions by 1 + x^2 / df and by df into one division by

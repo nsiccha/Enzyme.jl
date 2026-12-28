@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward now give an infinite slope of `log1p` the right sign. The derivative
+  of `-log1p(x)` at `x = -1`, and of `log1p(-x)` at `x = 1`, was `Inf` instead of `-Inf`.
+  Enzyme let LLVM ignore the sign of a zero in derivatives, also where the derivative
+  divides by that zero. In C and C++, `-atanh(x)` at `x = 1` had the same fault. The repair
+  is in libEnzyme. Check for `signed_zero_divisors` with `Enzyme.has_dogfood_repair`.
+
 - After a floating-point work vector grows, Reverse leaves its gradient
   buffer large enough for another call. On Julia 1.10, reusing the pair
   could write past the end of the buffer and crash Julia. The gradients
