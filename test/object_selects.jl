@@ -75,3 +75,28 @@ end
     @test ga.v ≈ da
     @test gb.v ≈ db
 end
+
+# Without a defined condition, two `select`s could take the object from one side and the offset from the other.
+if VERSION >= v"1.12"
+    @testset "both selects use one condition" begin
+        ir = """
+        define double @f(ptr addrspace(10) %a, ptr addrspace(10) %b) {
+          %p = addrspacecast ptr addrspace(10) %a to ptr addrspace(11)
+          %q = getelementptr i8, ptr addrspace(11) %p, i64 80
+          %r = addrspacecast ptr addrspace(10) %b to ptr addrspace(11)
+          %s = select i1 undef, ptr addrspace(11) %q, ptr addrspace(11) %r
+          %v = load double, ptr addrspace(11) %s
+          ret double %v
+        }"""
+        Enzyme.LLVM.Context() do ctx
+            mod = parse(Enzyme.LLVM.Module, ir)
+            f = Enzyme.LLVM.functions(mod)["f"]
+            Enzyme.Compiler.nodecayed_selects!(f)
+            result = string(f)
+            condition = match(r"(%\w+) = freeze i1 undef", result)
+            @test condition !== nothing
+            @test occursin("select i1 $(condition[1]), ptr addrspace(10) %a, ptr addrspace(10) %b", result)
+            @test occursin("select i1 $(condition[1]), i64 80, i64 0", result)
+        end
+    end
+end

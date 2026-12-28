@@ -3224,6 +3224,8 @@ function nodecayed_selects!(f::LLVM.Function)::Nothing
         position!(b, LLVM.before(sel))
         lhs.value_type == rhs.value_type || (rhs = bitcast!(b, rhs, lhs.value_type))
         cond = sel.operands[1]
+        # Even for an undefined condition, the object and the offset must be from the same side.
+        loff == roff || (cond = freeze!(b, cond))
         obj = select!(b, cond, lhs, rhs)
         ptr = addrspacecast!(b, obj, LLVM.PointerType(i8, Derived))
         if loff != 0 || roff != 0
