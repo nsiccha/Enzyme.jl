@@ -208,9 +208,9 @@ function (st::ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, true})(tid) where {T
     adjoint = rederived_split(ThunkTy, Val(S))[2]
     rederived_tape_check(adjoint, loop_tapes(TT))
     enter_loop_task!(st.tapes)
-    pass_growth_frame!()
+    # Imported adjoints omit the growth frame. Leave this worker's slot
+    # at nothing so the outer derivative never has to trace task storage.
     pfor_reverse(adjoint, st.ft, loop_tapes(st.tapes), Val(AnyJL), Val(byRef), tid)
-    st.pending[tid] = take_task_growth!(current_task())
     leave_loop_task!(st.tapes)
     return nothing
 end
@@ -268,9 +268,7 @@ function runtime_pfor_rev(
         ReversePFor{ThunkTy, FT, AnyJL, byRef, typeof(loop), S, false}(thunk, ft, loop, pending),
         threading_args...,
     )
-    for head in pending
-        collect_task_growth!(head)
-    end
+    collect_worker_growth!(pending)
     if !AnyJL
         Libc.free(tapes)
     end
@@ -518,7 +516,7 @@ end
 function (st::ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, true})() where {ThunkTy, FT, TapeRef, AdjointRef, S}
     adjoint = task_split(ThunkTy, Val(S))[2]
     rederived_tape_check(adjoint, TapeRef)
-    pass_growth_frame!()
+    # As in the rederived loop body, the imported adjoint has no frame.
     return task_reverse(adjoint, st.ft, st.tape, st.adjoint)
 end
 
@@ -815,6 +813,24 @@ end
     return nothing
 end
 
+# Only a standalone reverse pass registers vectors. Keep the join and the
+# dynamic caller's saved state opaque when importing that pass, just like
+# the task accounting below. The worker lists stay inside the join.
+@noinline function collect_worker_growth!(pending::Vector{GrowthHead})
+    for head in pending
+        collect_task_growth!(head)
+    end
+    return nothing
+end
+
+@noinline function collect_worker_growth!(task::Task)
+    collect_task_growth!(take_task_growth!(task))
+    return nothing
+end
+
+EnzymeRules.inactive(::typeof(collect_worker_growth!), args...) = nothing
+EnzymeRules.inactive(::typeof(pass_growth_frame!), args...) = nothing
+EnzymeRules.inactive(::typeof(reclaim_growth_frame!), args...) = nothing
 EnzymeRules.inactive(::typeof(claim!), args...) = nothing
 EnzymeRules.inactive(::typeof(count_wait!), args...) = nothing
 EnzymeRules.inactive(::typeof(last_wait!), args...) = nothing
@@ -857,7 +873,7 @@ function runtime_enq_work_rev(task::Task)
     wait(task)
     # This is the reverse of task creation. The reverse of a wait can
     # run on a different task, which need not be the creator.
-    collect_task_growth!(take_task_growth!(task))
+    collect_worker_growth!(task)
     return nothing
 end
 
