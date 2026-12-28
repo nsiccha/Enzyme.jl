@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can differentiate matrix literals that mix numbers with dense array blocks,
+  such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
+  an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`
+  with `Enzyme.has_dogfood_repair`.
 - The first Reverse gradient of a large function with many branches spends much less time in
   LLVM's stack slot promotion. Enzyme's faster promotion of these slots, added earlier, did
   nothing once a derivative was inlined into its caller, as `autodiff` does, and it never
