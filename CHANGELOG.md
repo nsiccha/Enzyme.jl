@@ -15,7 +15,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   custom rule returns next to another one, as in `[zeros(2), a]`. Pass the array as
   `Duplicated(a, zero(a))`. A correct program can raise as well if it writes into another array of the
   same list or dictionary and Enzyme cannot tell the two apart: after `append!`, after an element was
-  replaced or swapped, in a dictionary, or if a helper function that is not inlined picks the element.
+  replaced or swapped, in a dictionary, or if a function that is not inlined stores or picks an element.
   An array that `IdDict(key => a)` holds can still lose its derivative without an error on Julia 1.11
   and later. Check with `Enzyme.has_dogfood_repair(:const_in_lists)`.
 - Reverse no longer raises `EnzymeRuntimeActivityError` for a correct program that fills a `Const`

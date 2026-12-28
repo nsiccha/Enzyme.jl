@@ -34,6 +34,18 @@ EnzymeRules.reverse(::EnzymeRules.RevConfigWidth{1}, ::Const{<:CilHand}, ::Type,
 @inline cil_converted(h, i)::Vector{Float64} = h[i]
 @noinline cil_pick(h, i) = h[i]::Vector{Float64}
 @noinline cil_put!(h, i, v) = (h[i] = v; nothing)
+@noinline cil_put_first!(h, v) = (h[1] = v; nothing)
+@noinline cil_push!(h, v) = (push!(h, v); nothing)
+@noinline cil_put_field!(h, i, v) = (h.list[i] = v; nothing)
+@noinline cil_put_inner!(h, v) = ((h[1]::Vector{Any})[1] = v; nothing)
+@noinline cil_swap!(h) = (t = h[1]; h[1] = h[2]; h[2] = t; nothing)
+struct CilShelf
+    list::Vector{Any}
+end
+mutable struct CilBox
+    list::Vector{Any}
+    n::Int
+end
 
 # These write into the array through the list and then read the array.
 cil_lost_own(a, x) = (h = Any[a]; cil_vector(h, 1)[1] = 2 * x[1]; a[1] * x[2])
@@ -105,6 +117,41 @@ function cil_lost_dict_list(a, x)
 end
 cil_lost_iddict(a, x) = (h = IdDict{Any, Any}(); h[:a] = a; (h[:a]::Vector{Float64})[1] = 2 * x[1]; a[1] * x[2])
 cil_lost_dict_arrays(a, x) = (h = Dict{Symbol, Vector{Float64}}(:a => a); h[:a][1] = 2 * x[1]; a[1] * x[2])
+
+# In these, a function that is not inlined puts the array into the list.
+cil_put_direct(a, x) = (h = Any[zeros(2), zeros(2)]; cil_put_first!(h, a); cil_vector(h, 1)[1] = 2 * x[1]; a[1] * x[2])
+cil_put_pushed(a, x) = (h = Any[zeros(2)]; cil_push!(h, a); cil_vector(h, 2)[1] = 2 * x[1]; a[1] * x[2])
+function cil_put_shelf(a, x)
+    h = Any[zeros(2), zeros(2)]
+    cil_put_field!(CilShelf(h), 2, a)
+    cil_vector(h, 2)[1] = 2 * x[1]
+    return a[1] * x[2]
+end
+function cil_put_box(a, x)
+    h = Any[zeros(2), zeros(2)]
+    cil_put_field!(CilBox(h, 1), 2, a)
+    cil_vector(h, 2)[1] = 2 * x[1]
+    return a[1] * x[2]
+end
+function cil_put_inner(a, x)
+    k = Any[zeros(2)]
+    cil_put_inner!(Any[k], a)
+    cil_vector(k, 1)[1] = 2 * x[1]
+    return a[1] * x[2]
+end
+function cil_put_view(a, x)
+    h = Any[zeros(2), zeros(2)]
+    cil_put_first!(view(h, 2:2), a)
+    cil_vector(h, 2)[1] = 2 * x[1]
+    return a[1] * x[2]
+end
+cil_put_swapped(a, x) = (h = Any[zeros(2), a]; cil_swap!(h); cil_vector(h, 1)[1] = 2 * x[1]; a[1] * x[2])
+function cil_put_same(a, x)
+    h = Any[zeros(2), zeros(2)]
+    cil_put_first!(h, a)
+    cil_vector(h, 1)[1] = 2 * x[1]
+    return cil_vector(h, 1)[1] * x[2]
+end
 
 # These lose nothing: they write into another array of the list, or only read.
 cil_other(a, x) = (h = Any[zeros(2), a]; cil_vector(h, 1)[1] = 2 * x[1]; cil_vector(h, 1)[1] * x[2] + a[1] * x[1])
@@ -235,6 +282,21 @@ end
     @test forward === nothing || VERSION < v"1.11-" && forward ≈ 2 * x[2]
     # Reverse cannot take an array out of a list with `pop!` yet: it raises an `UndefRefError`.
     @test cil_reverse(f, Duplicated(cil_array(), zeros(2)), x) ≈ [2 * x[2], 2 * x[1]] broken = f === cil_lost_pop
+end
+
+@testset "A function puts a Const array into a list: $f" for f in (
+        cil_put_direct, cil_put_pushed, cil_put_shelf, cil_put_box, cil_put_inner, cil_put_view, cil_put_swapped,
+    )
+    x = [0.5, 1.5]
+    @test_throws ListWriteError cil_reverse(f, Const(cil_array()), x)
+    @test_throws ListWriteError cil_forward(f, Const(cil_array()), x)
+    @test cil_reverse(f, Duplicated(cil_array(), zeros(2)), x) ≈ [2 * x[2], 2 * x[1]]
+end
+
+@testset "A function puts a Const array into a list that is read again" begin
+    x = [0.5, 1.5]
+    @test cil_reverse(cil_put_same, Const(cil_array()), x) ≈ [3.0, 1.0]
+    @test cil_forward(cil_put_same, Const(cil_array()), x) ≈ 3.0
 end
 
 @testset "Another element of a list: $f" for f in (cil_other_picked, cil_other_append, cil_other_set, cil_other_dict)

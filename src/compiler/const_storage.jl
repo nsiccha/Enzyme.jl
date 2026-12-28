@@ -4463,7 +4463,8 @@ function follow_slots!(
                     continue
                 end
                 changed |= follow_memory!(use, slots, paths, inst, from, held, fn, gutils, summaries, summary)
-                isa(inst, LLVM.LoadInst) && !(inst in by_address) && known_by_address(held, from) && push!(by_address, inst)
+                isa(inst, LLVM.LoadInst) && !(inst in by_address) && !holds_only_references(slot) &&
+                    known_by_address(held, from) && push!(by_address, inst)
             end
             moved === nothing || empty!(moved)
             summaries.dispatched && hand_slot_to_dispatch!(use, slot, held, gutils, summaries, dead)
@@ -4911,6 +4912,17 @@ function memory_root(
         # The elements are those of the array that it is made from.
         return memory_root(base.arguments[2], paths, depth)
     end
+    if isa(base, LLVM.CallInst) && reads_reference(base)
+        address = element_address(base)
+        if address === nothing
+            root, offsets = memory_root(base.arguments[1], paths, depth + 1)
+            offsets[end] = add_offsets(offsets[end], ELEMENT_POINTER_OFFSET)
+            push!(offsets, element_place(base))
+        else
+            root, offsets = memory_root(address, paths, depth + 1)
+        end
+        return root, push!(offsets, off)
+    end
     if isa(base, LLVM.GetElementPtrInst)
         # An element at a position only known when the function runs.
         root, offsets = memory_root(base.operands[1], paths, depth + 1)
@@ -5030,8 +5042,8 @@ function in_other_memory(
     return through_view(path)
 end
 
-# Record that `inst` puts a pointer with `path` `off` bytes past `addr` (`put_in_memory!`), and in every array that
-# has the same elements (`shared_elements`). Returns whether a slot holds a pointer it did not.
+# Record that `inst` puts a pointer with `path` `off` bytes past `addr` (`put_in_memory!`), and in all other memory of
+# which that is a part (`other_places!`). Returns whether a slot holds a pointer it did not.
 function put_pointer!(
         use::StorageUse,
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
@@ -5045,49 +5057,99 @@ function put_pointer!(
         summaries::StorageSummaries,
         summary::Bool,
     )::Bool
-    changed = put_in_memory!(use, slots, paths, inst, addr, off, path, fn, gutils, summaries, summary)
-    summaries.headers || return changed
+    summaries.headers ||
+        return put_in_memory!(use, slots, paths, inst, addr, off, path, fn, gutils, summaries, summary)
     root, offsets = memory_root(addr, paths)
     offsets[end] = add_offsets(offsets[end], off)
-    append!(offsets, path.via)
-    for _ in 1:MAX_MEMORY_DEPTH
-        shared = shared_elements(root, offsets, paths)
-        shared === nothing && break
-        root, offsets = shared
-        inside = with_via(path, offsets[2:end])
-        changed |= put_in_memory!(use, slots, paths, inst, root, offsets[1], inside, fn, gutils, summaries, summary)
+    places = Tuple{LLVM.Value, Vector{Int}}[]
+    add_memory_place!(places, root, append!(offsets, path.via))
+    changed = false
+    n = 0
+    while n < length(places) && n < MAX_MEMORY_PLACES
+        n += 1
+        if n == 1 && places[1] == (root, offsets)
+            changed |= put_in_memory!(use, slots, paths, inst, addr, off, path, fn, gutils, summaries, summary)
+        else
+            root, offsets = places[n]
+            inside = with_via(path, offsets[2:end])
+            changed |= put_in_memory!(use, slots, paths, inst, root, offsets[1], inside, fn, gutils, summaries, summary)
+        end
+        other_places!(places, places[n]..., paths)
     end
     return changed
 end
 
-# If the memory that `offsets` lead to from the array `root` (`memory_root`) are the elements of another array, whose
-# address `root` was made from, as `reshape` does from Julia 1.11 on: that array, and the byte offsets on the way from it.
-# The function makes `root` itself, or gets it from a call that makes it.
-function shared_elements(
-        @nospecialize(root::LLVM.Value), offsets::Vector{Int}, paths::Dict{LLVM.Value, StoragePath},
-    )::Union{Nothing, Tuple{LLVM.Value, Vector{Int}}}
-    (length(offsets) > 1 && isa(root, LLVM.CallInst) && !haskey(paths, root)) || return nothing
-    made = is_fresh_object(root) ? root : returned_object(root)
-    made === nothing && return nothing
-    found = stored_pointers(made, made, offsets[1])
-    length(found) == 1 || return nothing
-    elements, behind = constant_field_pointer(found[1])
-    isa(elements, LLVM.LoadInst) || return nothing
-    if made == root
-        other, before = memory_root(elements, paths)
-        other == root && return nothing
-        before[end] = add_offsets(before[end], behind)
-    else
-        param, at = constant_field_pointer(elements.operands[1])
-        isa(param, LLVM.Argument) || return nothing
-        n = findfirst(==(param), collect(param.parent.parameters))
-        (n === nothing || n > length(root.arguments)) && return nothing
-        other, before = memory_root(root.arguments[n], paths)
-        before[end] = add_offsets(before[end], at)
-        push!(before, behind)
+# How many names `put_pointer!` follows for one place in memory.
+const MAX_MEMORY_PLACES = 64
+
+# Add the place that `offsets` lead to from `root` to `places`. An unknown byte of a small `Memory`, which has its
+# elements right behind its length and their address, is one of an element.
+function add_memory_place!(
+        places::Vector{Tuple{LLVM.Value, Vector{Int}}}, @nospecialize(root::LLVM.Value), offsets::Vector{Int},
+    )::Nothing
+    n = offsets[1] == ANY_OFFSET ? inline_elements(root) : 0
+    if n == 0 || n > MAX_MEMORY_PLACES ÷ 2
+        (root, offsets) in places || push!(places, (root, offsets))
+        return nothing
     end
-    before[end] = add_offsets(before[end], offsets[2])
-    return other, append!(before, offsets[3:end])
+    by_address = pushfirst!(copy(offsets), ELEMENT_POINTER_OFFSET)
+    (root, by_address) in places || push!(places, (root, by_address))
+    for i in 1:n
+        place = (root, [(i + 1) * sizeof(Int); offsets[2:end]])
+        place in places || push!(places, place)
+    end
+    return nothing
+end
+
+# How many references the `Memory` that `val` makes has room for in itself, or 0 if `val` does not make one.
+function inline_elements(@nospecialize(val::LLVM.Value))::Int
+    @static if VERSION < v"1.11-"
+        return 0
+    else
+        (is_fresh_object(val) && called_function_name(val) == "julia.gc_alloc_obj") || return 0
+        size = val.arguments[2]
+        isa(size, LLVM.ConstantInt) || return 0
+        legal, T, _ = abs_typeof(val, enzyme_context())
+        (legal && isa(T, DataType) && T <: GenericMemory && !Base.allocatedinline(eltype(T))) || return 0
+        return max(convert(Int, size) ÷ sizeof(Int) - 2, 0)
+    end
+end
+
+# Add to `places` where else the memory is that `offsets` lead to from `root` (`memory_root`), if the function puts a
+# pointer in between: from the memory which that pointer leads to, the rest of the way. That may be another array with
+# the same elements, as `reshape` makes it from Julia 1.11 on, the `Memory` that has the elements of an array, or a list
+# in an object or in a list. The function makes `root` itself, or gets it from a call that makes it.
+function other_places!(
+        places::Vector{Tuple{LLVM.Value, Vector{Int}}}, @nospecialize(root::LLVM.Value), offsets::Vector{Int},
+        paths::Dict{LLVM.Value, StoragePath},
+    )::Nothing
+    (length(offsets) > 1 && !haskey(paths, root)) || return nothing
+    own = is_stack_slot(root) || is_made_memory(root)
+    made = own ? root : isa(root, LLVM.CallInst) ? returned_object(root) : nothing
+    made === nothing && return nothing
+    for (pointer, n) in stored_pointers(made, offsets, own ? paths : Dict{LLVM.Value, StoragePath}())
+        elements, behind = constant_field_pointer(pointer)
+        if own
+            other, before = memory_root(elements, paths)
+            haskey(paths, other) && continue
+            followed = isa(elements, LLVM.LoadInst) ? other != root : is_own_memory(other) || isa(other, LLVM.Argument)
+            followed || continue
+        else
+            # From what the call gets.
+            loaded = isa(elements, LLVM.LoadInst)
+            param, at = loaded ? constant_field_pointer(elements.operands[1]) : (elements, 0)
+            isa(param, LLVM.Argument) || continue
+            i = findfirst(==(param), collect(param.parent.parameters))
+            (i === nothing || i > length(root.arguments)) && continue
+            other, before = memory_root(root.arguments[i], paths)
+            haskey(paths, other) && continue
+            before[end] = add_offsets(before[end], at)
+            loaded && push!(before, 0)
+        end
+        before[end] = add_offsets(add_offsets(before[end], behind), offsets[n + 1])
+        add_memory_place!(places, other, append!(before, offsets[(n + 2):end]))
+    end
+    return nothing
 end
 
 # Whether `val` is an object or an array that the function makes, or that a function which it calls makes for it.
@@ -5110,16 +5172,31 @@ function returned_object(call::LLVM.CallInst)::Union{Nothing, LLVM.Value}
     return made
 end
 
-# The pointers that are stored `at` bytes into `root` through `ptr`.
+# The pointers that the function which makes `root` stores on the way that `offsets` lead from there (`memory_root`), each
+# with how many of the offsets lead to its place.
 function stored_pointers(
-        @nospecialize(ptr::LLVM.Value), root::LLVM.Value, at::Int, found::Vector{LLVM.Value} = LLVM.Value[],
-    )::Vector{LLVM.Value}
-    for u in ptr.uses
-        user = u.user
-        if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
-            stored_pointers(user, root, at, found)
-        elseif isa(user, LLVM.StoreInst) && user.operands[2] == ptr && isa(user.operands[1].value_type, LLVM.PointerType)
-            constant_field_pointer(ptr) == (root, at) && !(user.operands[1] in found) && push!(found, user.operands[1])
+        root::LLVM.Value, offsets::Vector{Int}, paths::Dict{LLVM.Value, StoragePath},
+    )::Vector{Tuple{LLVM.Value, Int}}
+    found = Tuple{LLVM.Value, Int}[]
+    todo = LLVM.Value[root]
+    seen = Set{LLVM.Value}(todo)
+    while !isempty(todo)
+        ptr = pop!(todo)
+        for u in ptr.uses
+            user = u.user
+            if isa(user, LLVM.StoreInst)
+                pointer = user.operands[1]
+                (user.operands[2] == ptr && isa(pointer.value_type, LLVM.PointerType)) || continue
+                from, way = memory_root(ptr, paths)
+                (from == root && length(way) < length(offsets) && all(splat(offsets_overlap), zip(way, offsets))) || continue
+                (pointer, length(way)) in found || push!(found, (pointer, length(way)))
+            elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst) ||
+                    (isa(user, LLVM.LoadInst) && isa(user.value_type, LLVM.PointerType)) ||
+                    (isa(user, LLVM.CallInst) && same_memory(user) == ptr)
+                user in seen && continue
+                push!(seen, user)
+                first(memory_root(user, paths)) == root && push!(todo, user)
+            end
         end
     end
     return found
@@ -5300,7 +5377,8 @@ function slot_uses!(
                     found = user
                 end
             end
-            if moved !== nothing && stride == 0 && known_by_address(held, offset) && reads_elements(user, Set{LLVM.Value}())
+            if moved !== nothing && stride == 0 && known_by_address(held, offset) &&
+                    !holds_only_references(first(constant_field_pointer(ptr))) && reads_elements(user, Set{LLVM.Value}())
                 push!(moved, (user, offset))
             end
         elseif isa(user, LLVM.FreezeInst) && !isa(ptr.value_type, LLVM.PointerType)
@@ -5545,6 +5623,23 @@ function only_by_address(held::Vector{Tuple{Int, StoragePath}}, at::Int, path::S
         other.via[1] == ELEMENT_POINTER_OFFSET && same_path(with_via(other, other.via[2:end]), path) && return false
     end
     return true
+end
+
+# Whether `slot` has nothing but references to objects, as the memory on the stack for those of a closure. A `Memory`
+# there does not have its elements in the one behind it (`only_by_address`).
+function holds_only_references(@nospecialize(slot::LLVM.Value))::Bool
+    if isa(slot, LLVM.AllocaInst)
+        ty = slot.allocated_type
+        while isa(ty, LLVM.ArrayType)
+            ty = eltype(ty)
+        end
+        return isa(ty, LLVM.PointerType) && LLVM.addrspace(ty) == Tracked
+    end
+    isa(slot, LLVM.Argument) || return false
+    fn = slot.parent
+    i = findfirst(==(slot), collect(fn.parameters))
+    i === nothing && return false
+    return gets_roots(fn, i) || haskey(fn.parameter_attributes[i], "enzymejl_returnRoots")
 end
 
 # Whether that holds for one of the pointers in `held`.
