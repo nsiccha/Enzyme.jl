@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse can differentiate arithmetic on values that may each be a `Float32` or a
+  `Float64`, such as `f(x[1]) + f(x[2])` with `f(a) = a > 0.5 ? Float32(a) : a * a`, a running total
+  of such values, and `sum` or `maximum` of a `Vector{Union{Float32, Float64}}`. They raised
+  `IllegalTypeAnalysisException`. Values that may be a float or an integer are not covered. Check
+  with `Enzyme.has_dogfood_repair(:mixed_float_payloads)`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
   an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`

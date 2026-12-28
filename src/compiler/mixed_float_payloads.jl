@@ -103,12 +103,16 @@ is_payload_float(@nospecialize(ty::LLVM.LLVMType))::Bool = ty isa LLVM.FloatingP
 
 # A test the program has passed: `value` is what the leaf gives (`holds`), or not. `steps` leads
 # from the leaf to the tested value: pairs of an expression and its one leaf, outermost first.
+# With `others` it says less: this is so, or one of them is.
 struct FloatTagFact
     leaf::LLVM.Value
     steps::Vector{Tuple{LLVM.Value, LLVM.Value}}
     value::LLVM.ConstantInt
     holds::Bool
+    others::Vector{FloatTagFact}
 end
+
+FloatTagFact(leaf, steps, value, holds) = FloatTagFact(leaf, steps, value, holds, FloatTagFact[])
 
 # A load, a store or a lifetime marker (`len` 0) of a stack slot; offset and length in bits.
 struct FloatSlotAccess
@@ -461,7 +465,7 @@ end
 
 function same_float_fact(a::FloatTagFact, b::FloatTagFact)::Bool
     a.leaf === b.leaf && a.value === b.value && a.holds == b.holds || return false
-    return same_fact_steps(a, b)
+    return same_fact_steps(a, b) && same_float_facts(a.others, b.others)
 end
 
 function same_fact_steps(a::FloatTagFact, b::FloatTagFact)::Bool
@@ -482,7 +486,7 @@ end
 function push_float_fact!(facts::Vector{FloatTagFact}, fact::FloatTagFact)::Nothing
     # A Boolean that is not one value is the other.
     if isempty(fact.steps) && !fact.holds && fact.leaf.value_type == LLVM.Int1Type()
-        fact = FloatTagFact(fact.leaf, fact.steps, LLVM.ConstantInt(!convert(Bool, fact.value)), true)
+        fact = FloatTagFact(fact.leaf, fact.steps, LLVM.ConstantInt(!convert(Bool, fact.value)), true, fact.others)
     end
     has_float_fact(facts, fact) || push!(facts, fact)
     return nothing
@@ -527,12 +531,30 @@ function learn_float_fact!(facts::Vector{FloatTagFact}, @nospecialize(tested::LL
             push_float_fact!(facts, FloatTagFact(tested, Tuple{LLVM.Value, LLVM.Value}[], LLVM.ConstantInt(taken), true))
             return learn_float_fact!(facts, tested.operands[1], yes, taken, depth - 1) &&
                 learn_float_fact!(facts, tested.operands[2], yes, taken, depth - 1)
+        elseif (tested isa LLVM.AndInst || tested isa LLVM.OrInst) && select_condition_leaf(tested) === nothing
+            # At least one of the parts came out like this.
+            push_float_fact!(facts, FloatTagFact(tested, Tuple{LLVM.Value, LLVM.Value}[], LLVM.ConstantInt(taken), true))
+            parts = FloatTagFact[]
+            learn_float_parts!(parts, tested, taken, depth) || return true
+            isempty(parts) && return false
+            push_float_fact!(facts, either_float_fact(parts))
+            return true
         elseif tested isa LLVM.ICmpInst
             predicate = LLVM.API.LLVMGetICmpPredicate(tested)
             other = tested.operands[2]
             if other isa LLVM.ConstantInt && (predicate == LLVM.API.LLVMIntEQ || predicate == LLVM.API.LLVMIntNE)
                 return learn_float_fact!(facts, tested.operands[1], other, taken == (predicate == LLVM.API.LLVMIntEQ), depth - 1)
             end
+        end
+    end
+    if depth > 0 && tested isa LLVM.AddInst
+        # Julia counts the types of a union from 1 and stores a type index that starts at 0.
+        width = float_bits_width(tested.value_type)
+        for (index, other) in ((1, 2), (2, 1))
+            step = tested.operands[index]
+            step isa LLVM.ConstantInt && 0 < width <= 64 || continue
+            before = (convert(UInt64, value) - convert(UInt64, step)) & low_bits(width)
+            return learn_float_fact!(facts, tested.operands[other], LLVM.ConstantInt(tested.value_type, before), holds, depth - 1)
         end
     end
     if depth > 0 && tested isa LLVM.CallInst
@@ -555,6 +577,37 @@ function learn_float_fact!(facts::Vector{FloatTagFact}, @nospecialize(tested::LL
     return true
 end
 
+# The one fact that says that at least one of `parts` is so.
+function either_float_fact(parts::Vector{FloatTagFact})::FloatTagFact
+    first_part = parts[1]
+    return FloatTagFact(first_part.leaf, first_part.steps, first_part.value, first_part.holds, parts[2:end])
+end
+
+# The parts of `fact`, each without the others.
+function float_fact_parts(fact::FloatTagFact)::Vector{FloatTagFact}
+    parts = FloatTagFact[FloatTagFact(fact.leaf, fact.steps, fact.value, fact.holds)]
+    append!(parts, fact.others)
+    return parts
+end
+
+# Collect what may have made the joined test `tested` come out as `taken`: one fact for each of its
+# parts that can. Returns whether that says anything: not if a part always comes out like this.
+function learn_float_parts!(parts::Vector{FloatTagFact}, @nospecialize(tested::LLVM.Value), taken::Bool, depth::Int)::Bool
+    if depth > 0 && (taken ? tested isa LLVM.OrInst : tested isa LLVM.AndInst)
+        return learn_float_parts!(parts, tested.operands[1], taken, depth - 1) &&
+            learn_float_parts!(parts, tested.operands[2], taken, depth - 1)
+    end
+    learned = FloatTagFact[]
+    learn_float_fact!(learned, tested, LLVM.ConstantInt(true), taken, depth) || return true
+    # Of several facts that hold together, one alone is true as well.
+    for fact in learned
+        isempty(fact.others) || continue
+        push!(parts, fact)
+        return true
+    end
+    return false
+end
+
 # Whether `fact` is true where its leaf is `constant`, if that can be computed.
 function float_fact_at(fact::FloatTagFact, constant::LLVM.ConstantInt)::Union{Nothing, Bool}
     current = constant
@@ -567,22 +620,63 @@ function float_fact_at(fact::FloatTagFact, constant::LLVM.ConstantInt)::Union{No
     return (current == fact.value) == fact.holds
 end
 
+# Whether `a` pins its leaf to a value for which `b` is `outcome`.
+function pins_float_fact(a::FloatTagFact, b::FloatTagFact, outcome::Bool)::Bool
+    a.leaf === b.leaf && isempty(a.steps) && a.holds || return false
+    return float_fact_at(b, a.value) === outcome
+end
+
+# Whether two facts without alternatives exclude each other.
+function float_facts_exclude(a::FloatTagFact, b::FloatTagFact)::Bool
+    a.leaf === b.leaf || return false
+    pins_float_fact(a, b, false) && return true
+    pins_float_fact(b, a, false) && return true
+    same_fact_steps(a, b) || return false
+    return a.value === b.value ? a.holds != b.holds : a.holds && b.holds
+end
+
 # Whether two of the facts exclude each other.
 function float_facts_conflict(facts::Vector{FloatTagFact})::Bool
     for i in 1:length(facts)
-        a = facts[i]
-        pins = isempty(a.steps) && a.holds
-        for j in 1:length(facts)
-            b = facts[j]
-            i != j && a.leaf === b.leaf || continue
-            pins && float_fact_at(b, a.value) === false && return true
-            if same_fact_steps(a, b)
-                a.value === b.value && a.holds != b.holds && return true
-                a.value !== b.value && a.holds && b.holds && return true
-            end
+        isempty(facts[i].others) || continue
+        for j in 1:(i - 1)
+            isempty(facts[j].others) && float_facts_exclude(facts[i], facts[j]) && return true
         end
     end
     return false
+end
+
+# Drop the alternatives that the other facts rule out. One that is left alone is so, and may rule
+# out more. Returns whether every fact keeps one.
+function settle_float_facts!(facts::Vector{FloatTagFact})::Bool
+    index = 1
+    while index <= length(facts)
+        fact = facts[index]
+        index += 1
+        isempty(fact.others) && continue
+        parts = float_fact_parts(fact)
+        left = FloatTagFact[]
+        settled = false
+        for part in parts
+            excluded = false
+            for other in facts
+                isempty(other.others) || continue
+                excluded |= float_facts_exclude(part, other)
+                settled |= same_float_fact(part, other) || pins_float_fact(other, part, true)
+            end
+            excluded || push!(left, part)
+        end
+        if settled
+            index -= 1
+            deleteat!(facts, index)
+        elseif length(left) < length(parts)
+            isempty(left) && return false
+            deleteat!(facts, index - 1)
+            push_float_fact!(facts, either_float_fact(left))
+            index = 1
+        end
+    end
+    return true
 end
 
 # Add what the edge from `pred` to `block` says. Returns whether it can be taken.
@@ -624,8 +718,39 @@ function float_facts_in(cx::MixedFloats, block::LLVM.BasicBlock)::Vector{FloatTa
             has_float_fact(facts, fact) || push!(facts, fact)
         end
     end
+    settle_float_facts!(facts)
     cx.block_facts[block] = facts
     return facts
+end
+
+# Whether all that `fact` is about is known at the end of the blocks that enter `merge`.
+function float_fact_enters(cx::MixedFloats, fact::FloatTagFact, merge::LLVM.BasicBlock)::Bool
+    leaf = fact.leaf
+    (leaf isa LLVM.PHIInst && leaf.parent == merge) || carried_across(cx, leaf, merge) || return false
+    for other in fact.others
+        float_fact_enters(cx, other, merge) || return false
+    end
+    return true
+end
+
+# Add what `fact`, which holds below `merge` and has no alternatives, says at the end of `pred`.
+# Returns whether it can be so if `merge` was entered from there.
+function carry_float_fact!(out::Vector{FloatTagFact}, fact::FloatTagFact, merge::LLVM.BasicBlock, pred::LLVM.BasicBlock)::Bool
+    leaf = fact.leaf
+    if !(leaf isa LLVM.PHIInst && leaf.parent == merge)
+        push_float_fact!(out, fact)
+        return true
+    end
+    value = phi_value_from(leaf, pred)::LLVM.Value
+    value isa LLVM.ConstantInt && return float_fact_at(fact, value) !== false
+    isempty(fact.steps) && return learn_float_fact!(out, value, fact.value, fact.holds)
+    if length(fact.steps) < 4
+        below = something(select_condition_leaf(value), value)
+        steps = copy(fact.steps)
+        below == value || push!(steps, (value, below))
+        push_float_fact!(out, FloatTagFact(below, steps, fact.value, fact.holds))
+    end
+    return true
 end
 
 # What `facts`, which hold below `merge`, say at the end of `pred`, together with what holds there,
@@ -634,31 +759,36 @@ function float_facts_across(cx::MixedFloats, facts::Vector{FloatTagFact}, merge:
     out = copy(float_facts_in(cx, pred))
     learn_float_edge!(out, pred, merge) || return nothing
     for fact in facts
-        leaf = fact.leaf
-        if leaf isa LLVM.PHIInst && leaf.parent == merge
-            value = phi_value_from(leaf, pred)::LLVM.Value
-            if value isa LLVM.ConstantInt
-                float_fact_at(fact, value) === false && return nothing
-            elseif isempty(fact.steps)
-                learn_float_fact!(out, value, fact.value, fact.holds) || return nothing
-            elseif length(fact.steps) < 4
-                below = something(select_condition_leaf(value), value)
-                steps = copy(fact.steps)
-                below == value || push!(steps, (value, below))
-                push_float_fact!(out, FloatTagFact(below, steps, fact.value, fact.holds))
-            end
-        elseif carried_across(cx, leaf, merge)
-            push_float_fact!(out, fact)
+        float_fact_enters(cx, fact, merge) || continue
+        if isempty(fact.others)
+            carry_float_fact!(out, fact, merge, pred) || return nothing
+            continue
         end
+        left = FloatTagFact[]
+        open = false
+        for part in float_fact_parts(fact)
+            carried = FloatTagFact[]
+            carry_float_fact!(carried, part, merge, pred) || continue
+            # A part that says nothing here may be so.
+            alone = nothing
+            for other in carried
+                alone === nothing && isempty(other.others) && (alone = other)
+            end
+            alone === nothing ? (open = true) : push!(left, alone)
+        end
+        open && continue
+        isempty(left) && return nothing
+        push_float_fact!(out, either_float_fact(left))
     end
+    settle_float_facts!(out) || return nothing
     return float_facts_conflict(out) ? nothing : out
 end
 
 # The last block above where `facts` hold whose PHIs they are about.
 function last_float_merge(cx::MixedFloats, facts::Vector{FloatTagFact})::Union{Nothing, LLVM.BasicBlock}
     merge = nothing
-    for fact in facts
-        leaf = fact.leaf
+    for fact in facts, part in float_fact_parts(fact)
+        leaf = part.leaf
         leaf isa LLVM.PHIInst || continue
         if merge === nothing || strictly_above(cx, merge, leaf.parent)
             merge = leaf.parent
@@ -880,8 +1010,7 @@ function plan_float_merge(cx::MixedFloats, bits::Vector{FloatBits}, merge::LLVM.
     always = float_facts_in(cx, merge)
     added = FloatTagFact[]
     for fact in facts
-        leaf = fact.leaf
-        (leaf isa LLVM.PHIInst && leaf.parent == merge) || carried_across(cx, leaf, merge) || continue
+        float_fact_enters(cx, fact, merge) || continue
         has_float_fact(always, fact) || push!(added, fact)
     end
     for (index, other) in enumerate(cx.merges)
@@ -1103,7 +1232,7 @@ function float_test_reused(@nospecialize(tested::LLVM.Value), depth::Int = 6)::B
         count += 1
         count >= 2 && return true
     end
-    depth > 0 && (select_condition_expression(tested) || tested isa LLVM.CallInst) || return false
+    depth > 0 && (select_condition_expression(tested) || tested isa LLVM.AddInst || tested isa LLVM.CallInst) || return false
     for operand in tested.operands
         float_bits_width(operand.value_type) in 1:32 && float_test_reused(operand, depth - 1) && return true
     end
@@ -1146,6 +1275,8 @@ function record_float_suspects!(cx::MixedFloats, fn::LLVM.Function)::Vector{LLVM
                 for run in bits
                     source = run.source
                     suspect |= run.kind == FLOAT_BITS_SLOT || source isa LLVM.PHIInst || source isa LLVM.SelectInst
+                    # The bits of the other type, which LLVM may compute before the tag is tested.
+                    suspect |= source isa LLVM.Value && is_payload_float(source.value_type) && source.value_type != inst.value_type
                     source isa LLVM.LoadInst || continue
                     push!(reads, (source, inst))
                     get!(read_as, source, inst.value_type) == inst.value_type || push!(read_twice, source)
@@ -1256,7 +1387,9 @@ function split_mixed_float_stores!(builder::IRBuilder, cx::MixedFloats, fn::LLVM
         block = store.parent
         plan = plan_float(cx, bits, ty, block, store, float_facts_in(cx, block), 48)
         plan === nothing && continue
-        float_plan_mixed(cx, plan, Set{Int}()) && float_plan_typed(cx, plan, Set{Int}()) || continue
+        # A store that is never reached has no effect on the memory, only on its type.
+        plan.kind == FLOAT_PLAN_EXCLUDED || float_plan_mixed(cx, plan, Set{Int}()) || continue
+        float_plan_typed(cx, plan, Set{Int}()) || continue
         value = emit_float!(builder, cx, plan, ty, block, store)
         position!(builder, LLVM.before(store))
         LLVM.API.LLVMSetOperand(store, 0, bitcast!(builder, value, stored.value_type))
@@ -1335,8 +1468,37 @@ function erase_written_float_slots!(fn::LLVM.Function, slots::Set{LLVM.AllocaIns
     return !isempty(written)
 end
 
+# LLVM 20 joins two flags before it tests them. Test each of them, and join the outcomes: the low bit
+# of `a & b` or `a | b` is that of the low bits of `a` and `b`.
+function test_joined_flags_apart!(fn::LLVM.Function)
+    joined = LLVM.TruncInst[]
+    for bb in fn.blocks, inst in bb.instructions
+        inst isa LLVM.TruncInst && inst.value_type == LLVM.Int1Type() && push!(joined, inst)
+    end
+    @dispose builder = IRBuilder() begin
+        while !isempty(joined)
+            inst = pop!(joined)
+            flags = inst.operands[1]
+            flags isa LLVM.AndInst || flags isa LLVM.OrInst || continue
+            a, b = flags.operands
+            # Joined with a constant, or with itself, it is a test of one flag.
+            (a isa LLVM.ConstantInt || b isa LLVM.ConstantInt || a == b) && continue
+            position!(builder, LLVM.before(inst))
+            first_flag = trunc!(builder, a, LLVM.Int1Type())
+            second_flag = trunc!(builder, b, LLVM.Int1Type())
+            both = flags isa LLVM.AndInst ? and!(builder, first_flag, second_flag) : or!(builder, first_flag, second_flag)
+            LLVM.replace_uses!(inst, both)
+            LLVM.erase!(inst)
+            first_flag isa LLVM.TruncInst && push!(joined, first_flag)
+            second_flag isa LLVM.TruncInst && push!(joined, second_flag)
+        end
+    end
+    return nothing
+end
+
 function split_mixed_float_payloads!(fn::LLVM.Function)::Int
     moves_two_float_types(fn) || return 0
+    test_joined_flags_apart!(fn)
     # Every edge between two blocks that have others gets a block, where a member can be read from
     # memory on that edge alone.
     run!(BreakCriticalEdgesPass(), fn)
@@ -1383,35 +1545,86 @@ end
 
 # --- Arrays that hold both --------------------------------------------------------------
 
-# The load of the data pointer that `address` is computed from through casts and indexing, if that
-# is the storage of a Julia array whose elements may be of several bits types. In any other array
-# two types of float in one place are the same bytes read as both, which has no derivative.
-function union_array_data(@nospecialize(address::LLVM.Value), enzyme_ctx::EnzymeContext)::Union{Nothing, LLVM.LoadInst}
+# The array (an object and an offset into it) whose data pointer `data` is: a load of it, or a merge
+# of loads of it on several paths. `nothing` if `data` is something else, or may be another array's.
+function array_of_data(@nospecialize(data::LLVM.Value))::Union{Nothing, Tuple{LLVM.Value, Int}}
+    array = nothing
+    todo = LLVM.Value[data]
+    seen = Set{LLVM.Value}(todo)
+    while !isempty(todo)
+        value = pop!(todo)
+        if value isa LLVM.PHIInst && length(seen) <= 64
+            for (incoming, _) in value.incoming
+                incoming in seen && continue
+                push!(seen, incoming)
+                push!(todo, incoming)
+            end
+            continue
+        end
+        value isa LLVM.LoadInst && !value.volatile && !LLVM.isatomic(value) || return nothing
+        from = get_base_and_offset(value.operands[1])
+        array === nothing || array == from || return nothing
+        array = from
+    end
+    return array
+end
+
+# The array whose element or data `address` is, computed through casts and indexing, if the elements
+# may be of several bits types. In any other array two types of float in one place are the same bytes
+# read as both, which has no derivative.
+function union_array_of(@nospecialize(address::LLVM.Value), enzyme_ctx::EnzymeContext)::Union{Nothing, Tuple{LLVM.Value, Int}}
     while address isa LLVM.GetElementPtrInst || address isa LLVM.BitCastInst
         address = address.operands[1]
     end
     T = boxed_storage_type(address, enzyme_ctx)
     T === nothing && return nothing
     eltype(T) isa Union && Base.isbitsunion(eltype(T)) || return nothing
-    data = address isa LLVM.CallInst ? address.arguments[2] : address
-    return data isa LLVM.LoadInst && !data.volatile && !LLVM.isatomic(data) ? data : nothing
+    return array_of_data(address isa LLVM.CallInst ? address.arguments[2] : address)
 end
 
 # `value`, an address in an array or its data pointer, computed again for the elements of type `ty`,
-# from its own load of the data pointer.
-function address_for_float!(copies::Dict{Tuple{LLVM.Value, LLVM.LLVMType}, LLVM.Value}, builder::IRBuilder, @nospecialize(value::LLVM.Value), data::LLVM.LoadInst, @nospecialize(ty::LLVM.LLVMType))::LLVM.Value
+# from its own loads of the data pointer.
+function address_for_float!(copies::Dict{Tuple{LLVM.Value, LLVM.LLVMType}, LLVM.Value}, builder::IRBuilder, @nospecialize(value::LLVM.Value), @nospecialize(ty::LLVM.LLVMType))::LLVM.Value
     key = (value, ty)
     haskey(copies, key) && return copies[key]
     inst = value::LLVM.Instruction
     copied = LLVM.Instruction(LLVM.API.LLVMInstructionClone(inst))
-    if value != data
-        operand = inst isa LLVM.CallInst ? 2 : 1
-        LLVM.API.LLVMSetOperand(copied, operand - 1, address_for_float!(copies, builder, inst.operands[operand], data, ty))
-    end
     position!(builder, LLVM.before(inst))
     LLVM.API.LLVMInsertIntoBuilderWithName(builder, copied, "float.address")
+    # Known before its operands are: a merge in a loop may lead back to itself.
     copies[key] = copied
+    inst isa LLVM.LoadInst && return copied
+    operands = inst isa LLVM.PHIInst ? (1:length(inst.operands)) : inst isa LLVM.CallInst ? (2:2) : (1:1)
+    for index in operands
+        LLVM.API.LLVMSetOperand(copied, index - 1, address_for_float!(copies, builder, inst.operands[index], ty))
+    end
     return copied
+end
+
+# Whether a float is still put together from narrower integers loaded from an array of such a union.
+# libEnzyme gives each part the type of the whole, and Reverse ends the process at a load that is
+# smaller than its type. As long as the elements share an address, it reports their two types instead.
+function joins_loaded_parts(fn::LLVM.Function, enzyme_ctx::EnzymeContext)::Bool
+    todo = Tuple{LLVM.Value, Int}[]
+    seen = Set{LLVM.Value}()
+    for bb in fn.blocks, inst in bb.instructions
+        inst isa LLVM.BitCastInst && is_payload_float(inst.value_type) && number_bitcast(inst) || continue
+        push!(todo, (inst.operands[1], float_bits_width(inst.value_type)))
+    end
+    while !isempty(todo)
+        value, width = pop!(todo)
+        value isa LLVM.Instruction && !(value in seen) || continue
+        push!(seen, value)
+        if value isa LLVM.LoadInst
+            float_bits_width(value.value_type) < width || continue
+            union_array_of(value.operands[1], enzyme_ctx) === nothing || return true
+        elseif value isa Union{LLVM.PHIInst, LLVM.SelectInst, LLVM.OrInst, LLVM.AndInst, LLVM.ShlInst, LLVM.ZExtInst, LLVM.FreezeInst}
+            for operand in value.operands
+                push!(todo, (operand, width))
+            end
+        end
+    end
+    return false
 end
 
 # An array of `Union{Float32, Float64}` stores the elements of both types from the same addresses on.
@@ -1419,7 +1632,7 @@ end
 # every other element. Two data pointers loaded from one array may have different types for it, so
 # load one for each type of element. Returns the number of accesses it gave another address.
 function separate_float_elements!(fn::LLVM.Function, enzyme_ctx::EnzymeContext)::Int
-    accesses = Tuple{LLVM.Instruction, LLVM.LLVMType, LLVM.LoadInst, Tuple{LLVM.Value, Int}}[]
+    accesses = Tuple{LLVM.Instruction, LLVM.LLVMType, Tuple{LLVM.Value, Int}}[]
     types = Dict{Tuple{LLVM.Value, Int}, LLVM.LLVMType}()
     mixed = Set{Tuple{LLVM.Value, Int}}()
     for bb in fn.blocks, inst in bb.instructions
@@ -1431,20 +1644,19 @@ function separate_float_elements!(fn::LLVM.Function, enzyme_ctx::EnzymeContext):
             continue
         end
         is_payload_float(ty) && address.value_type.addrspace == 13 || continue
-        data = union_array_data(address, enzyme_ctx)
-        data === nothing && continue
-        array = get_base_and_offset(data.operands[1])
-        push!(accesses, (inst, ty, data, array))
+        array = union_array_of(address, enzyme_ctx)
+        array === nothing && continue
+        push!(accesses, (inst, ty, array))
         get!(types, array, ty) == ty || push!(mixed, array)
     end
-    isempty(mixed) && return 0
+    (isempty(mixed) || joins_loaded_parts(fn, enzyme_ctx)) && return 0
     changed = 0
     copies = Dict{Tuple{LLVM.Value, LLVM.LLVMType}, LLVM.Value}()
     @dispose builder = IRBuilder() begin
-        for (inst, ty, data, array) in accesses
+        for (inst, ty, array) in accesses
             array in mixed || continue
             index = inst isa LLVM.LoadInst ? 1 : 2
-            LLVM.API.LLVMSetOperand(inst, index - 1, address_for_float!(copies, builder, inst.operands[index], data, ty))
+            LLVM.API.LLVMSetOperand(inst, index - 1, address_for_float!(copies, builder, inst.operands[index], ty))
             changed += 1
         end
     end
