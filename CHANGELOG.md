@@ -15,6 +15,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `ForwardWithPrimal` return could be wrong too. On Julia 1.10 this also happened to a tuple that a loop in
   a `try` replaces. C and C++ code can have the same fault. This needs the libEnzyme build that this version
   declares. Check for `loop_variable_changes` with `Enzyme.has_dogfood_repair`.
+- Reverse through a loop could crash Julia 1.12, or return a wrong gradient without an error, when
+  one pass makes an object and the next pass needs a number or an address read from it. An
+  example is a loop that replaces a vector by a longer copy of `x[2:end]`, with bounds checks on
+  (`--check-bounds=yes`, the default of `Pkg.test`): the reverse pass read the length of the
+  previous pass from the array of the current one. C and C++ programs can be affected too,
+  through local variables. The repair is in libEnzyme, which now keeps such a value from the forward
+  pass. Check for `loop_carried_loads` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse no longer copies a `Const` array on every call because a function that is
+  not inlined compares the array's address and returns the answer, as in
+  `pointer(a) != pointer(b)` or `Base.mightalias(a, b)`. This happened where the array sits in one
+  tuple with active data, for example with a function that takes its data and its work arrays as
+  `contexts...`. A constant array of 1,000 numbers cost 8 kB per gradient. The gradient was right.
+  Check for `constant_compared_addresses` with `Enzyme.has_dogfood_repair`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
   an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`
