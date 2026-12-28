@@ -23,7 +23,7 @@ trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/recipe"
 git -C "$repo" archive "$source_sha" > "$stage/source.tar"
 test "$(git get-tar-commit-id < "$stage/source.tar")" = "$source_sha"
-git -C "$repo" archive "$recipe_sha" deps/dogfood-aarch64 | tar -xf - -C "$stage/recipe"
+git -C "$repo" archive "$recipe_sha" deps/dogfood-aarch64 deps/dogfood-libenzyme/local_paths.jl | tar -xf - -C "$stage/recipe"
 git -C "$resolver_repo" show "$resolver_sha:lib-resolve.sh" > "$stage/lib-resolve.sh"
 # Only emit the maintained public resolver program. Supplying its registry
 # variables avoids unrelated repository discovery and Bash dependencies.

@@ -9,12 +9,7 @@ const BUNDLE = TOML.parsefile(BUNDLE_FILE)
 const LLVM_MAJOR = VersionNumber(BUNDLE["llvm"]).major
 const NAME = "libenzyme-$(BUNDLE["commit"])-llvm$LLVM_MAJOR-x86_64-linux-gnu"
 
-# A published file must not name folders of the machine that built it.
-function refuse_local_paths(path)
-    found = unique!([m.match for m in eachmatch(r"/(?:home|Users)/[!-~]*"a, read(path, String))])
-    isempty(found) && return nothing
-    return error("$path names $(length(found)) local paths, such as $(first(found)). Build it with the current build.sh, which leaves them out.")
-end
+include("local_paths.jl")
 
 function stage_bundle(root)
     directory = joinpath(root, BUNDLE["commit"], "llvm$LLVM_MAJOR")

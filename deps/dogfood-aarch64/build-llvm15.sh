@@ -36,7 +36,7 @@ os = "linux"
     url = "https://github.com/JuliaBinaryWrappers/LLVM_full_jll.jl/releases/download/LLVM_full-v15.0.7+14/LLVM_full.v15.0.7.aarch64-linux-gnu-cxx11.tar.gz"
 ARTIFACTS
 # Exact platform entries from LLVM_full_jll 15.0.7+14, using Julia's shared artifact store.
-julia --startup-file=no --project=@stdlib -e 'using Pkg.Artifacts, Base.BinaryPlatforms; p=HostPlatform(); Sys.islinux() && (p["cxxstring_abi"]="cxx11"); f=ARGS[1]; ensure_artifact_installed("LLVM_full",f; platform=p); h=artifact_hash("LLVM_full",f; platform=p); h === nothing && error("Unsupported platform"); write(ARGS[2],artifact_path(h)); println("LLVM_ARTIFACT ",h)' "$build_state/Artifacts.toml" "$build_state/llvm-root"
+julia --startup-file=no --project=@stdlib -e 'using Pkg.Artifacts, Base.BinaryPlatforms; p=HostPlatform(); Sys.islinux() && (p["cxxstring_abi"]="cxx11"); f=ARGS[1]; ensure_artifact_installed("LLVM_full",f; platform=p); h=artifact_hash("LLVM_full",f; platform=p); h === nothing && error("Unsupported platform"); write(ARGS[2],artifact_path(h)); write(ARGS[3],string(h)); println("LLVM_ARTIFACT ",h)' "$build_state/Artifacts.toml" "$build_state/llvm-root" "$build_state/llvm-tree"
 llvm_root=$(cat "$build_state/llvm-root")
 # LLVM_full_jll ships llvm-config under tools/, not bin/; cmake needs only the config files.
 test -f "$llvm_root/lib/cmake/llvm/LLVMConfig.cmake"
@@ -57,7 +57,19 @@ if test "$jobs" -gt 4; then jobs=4; fi
 printf 'CONFIGURE jobs=%s source=%s llvm=%s\n' "$jobs" "$src" "$llvm_root"
 # EnzymeBCLoad-15 exists only when CMake finds the artifact's Clang (ENZYME_CLANG, the
 # default and gordito's lib15 setting); set it explicitly so a stale cache cannot turn it off.
-cmake -S "$src/enzyme" -B "$build_dir" -DLLVM_DIR="$llvm_root/lib/cmake/llvm" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENZYME_ENABLE_BENCHMARKS=OFF -DENZYME_CLANG=ON -DENZYME_EXTERNAL_SHARED_LIB=ON
+# Keep the -O2 build, but omit debug records (including Mach-O object paths).
+# __FILE__ can name the source, a generated header, or the LLVM installation.
+maps="-ffile-prefix-map=$build_dir=build -ffile-prefix-map=$src/enzyme=enzyme -ffile-prefix-map=$llvm_root=llvm"
+# Julia already loaded LLVM. Keep its absolute directory out of the loader's
+# search paths and give macOS libraries a relocatable install name.
+link_flags=(-DCMAKE_SKIP_RPATH=ON)
+if test "$(uname -s)" = Darwin; then
+    link_flags=(-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH=
+                -DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON -DCMAKE_INSTALL_NAME_DIR=@rpath)
+fi
+cmake -S "$src/enzyme" -B "$build_dir" -DLLVM_DIR="$llvm_root/lib/cmake/llvm" \
+    -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS=$maps" "${link_flags[@]}" \
+    -DENZYME_ENABLE_BENCHMARKS=OFF -DENZYME_CLANG=ON -DENZYME_EXTERNAL_SHARED_LIB=ON
 cmake --build "$build_dir" --parallel "$jobs" --target Enzyme-15 EnzymeBCLoad-15
 ext=$(julia --startup-file=no --project=@stdlib -e 'using Libdl; print(Libdl.dlext)')
 built_enzyme="$build_dir/Enzyme/libEnzyme-15.$ext"
@@ -73,19 +85,23 @@ if test "$(uname -s)" = Linux; then
         stripped=debug
     fi
 fi
-# Create the install directory only after a successful build: the native runner
-# refuses an existing one, so a failed compile must not leave it behind.
-mkdir -p "$out"
-cp "$built_enzyme" "$built_bcload" "$out/"
-(cd "$out" && sum256 "libEnzyme-15.$ext" "libEnzymeBCLoad-15.$ext" > SHA256SUMS && sum256 -c SHA256SUMS)
 {
-    printf 'backend_commit=%s\nllvm_root=%s\ncompiler_jobs=%s\nstripped=%s\n' "$backend_sha" "$llvm_root" "$jobs" "$stripped"
+    printf 'backend_commit=%s\nllvm_full_jll_tree=%s\ncompiler_jobs=%s\nstripped=%s\n' "$backend_sha" "$(cat "$build_state/llvm-tree")" "$jobs" "$stripped"
     uname -srm
     julia --startup-file=no -e 'println("julia=",VERSION," llvm=",Base.libllvm_version," machine=",Sys.MACHINE)'
     cmake --version
-    git -C "$src" show -s --format=fuller HEAD
     date -u +%FT%TZ
-} >"$out/BUILD_INFO"
+} >"$build_state/BUILD_INFO"
+# Use the public packager's check before creating an installation. The VM's
+# workspace and artifact store can also be outside the usual home directories.
+julia --startup-file=no --project=@stdlib -L "$(dirname "$0")/../dogfood-libenzyme/local_paths.jl" -e '
+    for path in ARGS[3:end]
+        refuse_local_paths(path, ARGS[1], ARGS[2])
+        println("LOCAL_PATH_CHECK_PASSED ", basename(path))
+    end' "$build_state" "$llvm_root" "$built_enzyme" "$built_bcload" "$build_state/BUILD_INFO"
+mkdir -p "$out"
+cp "$built_enzyme" "$built_bcload" "$build_state/BUILD_INFO" "$out/"
+(cd "$out" && sum256 "libEnzyme-15.$ext" "libEnzymeBCLoad-15.$ext" > SHA256SUMS && sum256 -c SHA256SUMS)
 cp "$out/SHA256SUMS" "$out/BUILD_INFO" "$build_state/Artifacts.toml" "$build_dir/CMakeCache.txt" "$evidence_dir/"
 if test "$(uname -s)" = Linux; then
     # Registration of a VM build (POST /mac_jobs/libenzyme) reads a job's collected outputs.

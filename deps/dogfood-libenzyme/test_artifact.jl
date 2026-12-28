@@ -3,6 +3,19 @@ using Test, TOML, SHA, Pkg, Dates
 using Base.BinaryPlatforms: Platform
 include("artifact_install.jl")
 using .DogfoodArtifact
+include("local_paths.jl")
+
+@testset "Public packages and ARM64 installations must omit local paths" begin
+    mktemp() do path, io
+        close(io)
+        write(path, "enzyme/Enzyme.cpp\0build/generated.h\0llvm/include")
+        @test isnothing(refuse_local_paths(path, "/work/source", "/tools/llvm"))
+        for root in ("/home/example", "/Users/example", "/work/source", "/tools/llvm")
+            write(path, UInt8[0x00, 0xff], root, "/header.h\0")
+            @test_throws "local build path" refuse_local_paths(path, "/work/source", "/tools/llvm")
+        end
+    end
+end
 
 # An environment whose manifest names these two package directories, without resolving
 # Enzyme's dependencies.
