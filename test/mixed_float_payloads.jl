@@ -505,6 +505,77 @@ const MFP_UNION = Union{Float32, Float64}
     end
 end
 
+# One element of an array, copied where the byte at index `tag` says it is a `Float64`. The elements
+# come first, then a byte for each. `T` is the type of the object that holds them.
+@static if VERSION < v"1.11-"
+    const MFP_ELEMENTS = Vector{MFP_UNION}
+    mfp_elements_fixture(T, element, tag) = """
+    define void @test({} addrspace(10)* $T %array, i64* %out, i64 %i, i64 %j) {
+    entry:
+        %fields = addrspacecast {} addrspace(10)* %array to i64 addrspace(13)* addrspace(11)*
+        %data = load i64 addrspace(13)*, i64 addrspace(13)* addrspace(11)* %fields
+        %words = bitcast i64 addrspace(13)* addrspace(11)* %fields to i64 addrspace(11)*
+        %size_at = getelementptr i64, i64 addrspace(11)* %words, i64 4
+        %size = load i64, i64 addrspace(11)* %size_at
+        %end = getelementptr i64, i64 addrspace(13)* %data, i64 %size
+        %tags = bitcast i64 addrspace(13)* %end to i8 addrspace(13)*
+        %tag_at = getelementptr i8, i8 addrspace(13)* %tags, i64 $tag
+        %tag = load i8, i8 addrspace(13)* %tag_at
+        %element_at = getelementptr i64, i64 addrspace(13)* %data, i64 $element
+        %element = load i64, i64 addrspace(13)* %element_at
+        %single = icmp eq i8 %tag, 0
+        br i1 %single, label %done, label %copy
+    copy:
+        store i64 %element, i64* %out
+        br label %done
+    done:
+        ret void
+    }
+    """
+else
+    const MFP_ELEMENTS = Memory{MFP_UNION}
+    mfp_elements_fixture(T, element, tag) = """
+    declare ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10), ptr)
+    define void @test(ptr addrspace(10) $T %memory, ptr %out, i64 %i, i64 %j) {
+    entry:
+        %fields = addrspacecast ptr addrspace(10) %memory to ptr addrspace(11)
+        %size = load i64, ptr addrspace(11) %fields
+        %data_at = getelementptr i8, ptr addrspace(11) %fields, i64 8
+        %raw = load ptr, ptr addrspace(11) %data_at
+        %data = call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) %memory, ptr %raw)
+        %tags = getelementptr i64, ptr addrspace(13) %data, i64 %size
+        %tag_at = getelementptr i8, ptr addrspace(13) %tags, i64 $tag
+        %tag = load i8, ptr addrspace(13) %tag_at
+        %element_at = getelementptr i64, ptr addrspace(13) %data, i64 $element
+        %element = load i64, ptr addrspace(13) %element_at
+        %single = icmp eq i8 %tag, 0
+        br i1 %single, label %done, label %copy
+    copy:
+        store i64 %element, ptr %out
+        br label %done
+    done:
+        ret void
+    }
+    """
+end
+
+@testset "A copied element has the type that its own byte names" begin
+    @test Base.uniontypes(MFP_UNION) == [Float32, Float64]
+    for (element, tag, proven) in (("%i", "%i", true), ("0", "0", true), ("%i", "%j", false), ("0", "%j", false), ("%i", "0", false))
+        LLVM.Context() do ctx
+            T = "\"enzymejl_parmtype\"=\"$(UInt(Enzyme.Compiler.unsafe_to_pointer(MFP_ELEMENTS)))\" " *
+                "\"enzymejl_parmtype_ref\"=\"$(UInt(Enzyme.Compiler.GPUCompiler.MUT_REF))\""
+            mod = parse(LLVM.Module, mfp_elements_fixture(T, element, tag))
+            fn = mod.functions["test"]
+            enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+            copies = GC.@preserve MFP_ELEMENTS Enzyme.Compiler.split_float_element_copies!(fn, enzyme_ctx)
+            @test copies == (proven ? (1, 0) : (0, 1))
+            LLVM.verify(mod)
+            @test any(load -> load.value_type == LLVM.DoubleType(), mfp_loads(fn)) == proven
+        end
+    end
+end
+
 mfp_cell(a, s) = a > 0.5 ? Float32(a * s) : a * a * s
 mfp_slope(a, s) = a > 0.5 ? s : 2a * s
 
@@ -605,6 +676,78 @@ function mfp_expected(f, x, s)
 end
 
 const MFP_POINTS = ([0.1, 0.7, 0.3], [0.7, 0.2, 0.9], [0.65, 0.9, 0.6], [0.1, 0.25, 0.3])
+
+# Julia copies an element as the integer with its bits, on a path of its own for each type. Such a
+# copy had no type, and could lose its derivative without an error. Each program is right or stops.
+mfp_copy_one!(u, v) = (u[1] = v[2]; nothing)
+mfp_move_in!(u, v) = (u[2] = u[1]; u[1] = v[1]; nothing)
+function mfp_copy_loop!(u, v)
+    for i in eachindex(u, v)
+        u[i] = v[i]
+    end
+    return nothing
+end
+
+mfp_bits(T, x) = Union{Float32, Float64}[t(a) for (t, a) in zip(T, x)]
+
+@testset "$f of $T" for (f, expected) in (mfp_copy_one! => [0.0, 2.0, 0.0], mfp_copy_loop! => [2.0, 3.0, 5.0], mfp_move_in! => [2.0, 0.0, 0.0]),
+        T in ((Float64, Float64, Float64), (Float32, Float32, Float32), (Float64, Float32, Float64))
+    u, v = mfp_bits(T, [0.1, 0.7, 0.3]), mfp_bits(T, [0.4, 0.8, 0.2])
+    copied = copy(u)
+    f(copied, v)
+    # The derivative of each number has the type of the number it ends up as.
+    du = mfp_bits(typeof.(copied), [2.0, 3.0, 5.0])
+    dv = mfp_bits(T, zeros(3))
+    autodiff(Reverse, Const(f), Const, Duplicated(u, du), Duplicated(v, dv))
+    @test dv == expected
+end
+
+# The bits copied are not those of a float of the same type.
+mfp_low_half!(u, v) = (a = v[1]; a isa Float64 && (u[1] = reinterpret(Float32, reinterpret(UInt64, a) % UInt32)); nothing)
+
+@testset "Half of a `Float64` stored as a `Float32`" begin
+    dv = mfp_bits((Float64, Float64), [0.0, 0.0])
+    stopped = try
+        autodiff(Reverse, Const(mfp_low_half!), Const, Duplicated(mfp_bits((Float32, Float64), [0, 1]), mfp_bits((Float32, Float64), [2, 3])), Duplicated(mfp_bits((Float64, Float64), [0.4, 0.8]), dv))
+        false
+    catch err
+        err isa Enzyme.Compiler.EnzymeError || rethrow()
+        true
+    end
+    @test stopped || dv == [0.0, 0.0]
+end
+
+function mfp_copied(x, s)
+    v = Union{Float32, Float64}[mfp_cell(a, s) for a in x]
+    w = similar(v)
+    for i in eachindex(v, w)
+        w[i] = v[i]
+    end
+    return Float64(sum(w))
+end
+
+function mfp_sum_and_copy(x, s)
+    v = Union{Float32, Float64}[mfp_cell(a, s) for a in x]
+    w = similar(v)
+    for i in eachindex(v, w)
+        w[i] = v[i]
+    end
+    return Float64(sum(v)) + 2 * Float64(w[1] + w[2])
+end
+
+# Arrays whose elements all turn out to be of one type are the ones that lost a derivative.
+@testset "$f at $x" for (f, weights) in (mfp_copied => [1, 1, 1], mfp_sum_and_copy => [3, 3, 1]),
+        x in ([0.1, 0.2, 0.3], [0.7, 0.8, 0.9], [0.1, 0.7, 0.3])
+    dx = zero(x)
+    stopped = try
+        autodiff(Reverse, f, Active, Duplicated(x, dx), Const(1.5))
+        false
+    catch err
+        err isa Enzyme.Compiler.EnzymeError || rethrow()
+        true
+    end
+    @test stopped || dx ≈ weights .* mfp_slope.(x, 1.5)
+end
 
 @testset "$f" for f in (
         mfp_one, mfp_two, mfp_mix, mfp_from32, mfp_from64, mfp_from_first, mfp_last,
