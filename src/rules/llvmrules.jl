@@ -2250,6 +2250,7 @@ end
 end
 
 @register_aug function jl_ptr_to_array_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    record_active_from_constant!(orig, orig.operands[2], gutils)
     jl_ptr_to_array_fwd(B, orig, gutils, normalR, shadowR)
 end
 @register_rev function jl_ptr_to_array_rev(B, orig, gutils, tape)

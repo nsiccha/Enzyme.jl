@@ -1,0 +1,2 @@
+summary = "Reverse no longer refuses a correct program that fills a Const array with constants from an array it makes, as with copyto!(a, [3.0, 4.0]) on Julia 1.10"
+tests = ["test/const_filled_with_constants.jl"]

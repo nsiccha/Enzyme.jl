@@ -1,0 +1,2 @@
+summary = "Reverse through a view with locally computed data and integer indices keeps the element type of the indices when checking for aliasing"
+tests = ["test/view_index_copy.jl"]

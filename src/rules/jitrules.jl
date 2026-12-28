@@ -2820,6 +2820,7 @@ function common_generic_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)
             is_constant_inst(gutils, orig)
         return true
     end
+    record_unknown_result!(orig, gutils)
 
     width = get_width(gutils)
     sret = generic_setup(
@@ -3022,6 +3023,7 @@ function common_apply_latest_augfwd(offset, B, orig, gutils, normalR, shadowR, t
             is_constant_inst(gutils, orig)
         return true
     end
+    record_unknown_result!(orig, gutils)
 
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
@@ -3323,6 +3325,7 @@ function common_apply_iterate_augfwd(offset, B, orig, gutils, normalR, shadowR, 
             is_constant_inst(gutils, orig)
         return true
     end
+    record_unknown_result!(orig, gutils)
 
     v, isiter = absint(orig.operands[offset + 1], enzyme_ctx)
     v2, istup = absint(orig.operands[offset + 2], enzyme_ctx)
@@ -3538,6 +3541,7 @@ function common_invoke_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)
             is_constant_inst(gutils, orig)
         return true
     end
+    record_unknown_result!(orig, gutils)
     normal =
         (unsafe_load(normalR) != C_NULL) ? LLVM.Instruction(unsafe_load(normalR)) : nothing
     shadow =
