@@ -7,6 +7,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer raises `EnzymeRuntimeActivityError` for a correct program that fills a `Const`
+  array with constants from an array that the function makes, such as `copyto!(a, [3.0, 4.0])` or
+  `a .= [3.0, 4.0]` on Julia 1.10, and `copyto!(view(a, 1:2), [3.0, 4.0])`. Numbers that depend on a
+  differentiated argument still raise, also where they get into that array later or through another
+  function. Check with `Enzyme.has_dogfood_repair(:const_filled_with_constants)`.
+- Reverse now raises `EnzymeRuntimeActivityError` when a function copies a single number that
+  depends on a differentiated argument into a `Const` array and reads it there, for example
+  with `copyto!(a, 2, x, 1, 1)`. It returned zeros without an error. Copies of two or more
+  numbers already raised. Pass the array as `Duplicated`. Check with
+  `Enzyme.has_dogfood_repair(:const_copied_elements)`.
+- Reverse now gives the right gradient in three more cases where a function reads a `Const` array
+  and later overwrites it with numbers that depend on the active input: through an array returned
+  by a function that is only known when the program runs (such as `h.f(a)` with `f::Any`), through
+  an element of a list such as `Any[a]`, and through `unsafe_wrap(Array, pointer(a), n)`. It was
+  wrong without an error. Where the result of such a call is written to, Enzyme now keeps a copy
+  of what it reads from the array, also if the call returns another array. Check for
+  `const_overwritten_through_unknown` with `Enzyme.has_dogfood_repair`.
 - Reverse can differentiate through a view such as `view(2 .* x, ones(Int, 3))`
   on Julia 1.12. When checking whether the arrays share storage, the compiler
   could use the floating-point data pointer to copy the integer indices.
