@@ -8,12 +8,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 ## Unreleased
 
 - Forward and Reverse can differentiate arithmetic on values that may each be a `Float32` or a
-  `Float64`, such as `f(x[1]) + f(x[2])` with `f(a) = a > 0.5 ? Float32(a) : a * a`, a running total
-  of such values, and `sum` or `maximum` of a `Vector{Union{Float32, Float64}}`. They raised
-  `IllegalTypeAnalysisException`. A loop that copies the elements of such an array to another
-  keeps their derivative in Reverse, which could be lost without an error. Not covered are `copy`
-  and `copyto!` of the whole array, copying an element to a field of a struct that may hold either
-  type, and values that may be a float or an integer. Check with
+  `Float64`, such as `f(x[1]) + f(x[2])` with `f(a) = a > 0.5 ? Float32(a) : a * a`, a running
+  total of such values, and `sum` or `maximum` of a `Vector{Union{Float32, Float64}}`. They raised
+  `IllegalTypeAnalysisException`. On Julia 1.12 and 1.13 they can also differentiate a loop with
+  a declared local that is a `Float64` or a `Float32`, such as
+  `y::Float64 = active[i] ? exp(x[i]) : 1.5f0`, which raised `EnzymeNoTypeError`. A loop that
+  copies the elements of such an array to another keeps their derivative in Reverse, which could
+  be lost without an error. Not covered are `copy` and `copyto!` of the whole array, copying an
+  element to a field of a struct that may hold either type, and values that may be a float or an
+  integer. Check with
   `Enzyme.has_dogfood_repair(:mixed_float_payloads)`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
@@ -4499,7 +4502,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     branch, one load per side, when reads prove both outcomes.
   `Enzyme.has_dogfood_repair(:branch_union_payloads)` reports it. Not covered:
   on Julia 1.12 and 1.13, a `Float32` constant beside a `Float64` inside a loop
-  (`y::Float64 = c ? exp(x) : 1.5f0`) still fails, now with `EnzymeNoTypeError`;
+  (`y::Float64 = c ? exp(x) : 1.5f0`) needs `mixed_float_payloads` as well;
   on Julia 1.12 under `--check-bounds=yes`, two array reads
   (`c ? xs[i] : counts[i]`) still raise `IllegalTypeAnalysisException`.
 - An unannotated callable that holds a matrix and multiplies by it twice,
