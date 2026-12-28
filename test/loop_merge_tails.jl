@@ -45,3 +45,26 @@ end
     @test g ≈ dw
     @test autodiff(Forward, loop_merge, Duplicated(0.7, 1.0), Duplicated(w, [0.0, 0.0]), Const(c))[1] ≈ slope
 end
+
+# The same crash, on Julia 1.12, when a `catch` in the loop assigns a new array. `k = 1` means that nothing throws.
+@noinline loop_catch_fail(k) = k > 1 ? error("k") : nothing
+@noinline loop_catch_add!(w, s, k) = (w[1] += s; loop_catch_fail(k); s)
+function loop_catch(x, k)
+    s = 0.3x
+    t = 0.0
+    for i in 1:9
+        w = [x, i * x]
+        try
+            loop_catch_add!(w, s, i % 7 == 0 ? k : 1)
+        catch
+            w = [x, x]
+            s += 2x
+        end
+        t += w[2]
+    end
+    return s + t
+end
+
+@testset "a catch in a loop assigns a new array" begin
+    @test autodiff(Reverse, loop_catch, Active, Active(0.7), Const(1))[1][1] ≈ 45.3
+end
