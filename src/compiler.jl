@@ -4039,6 +4039,7 @@ include("compiler/fold_type_tests.jl")
 include("compiler/shared_union_boxes.jl")
 include("compiler/conditioned_selects.jl")
 include("compiler/union_payload_slots.jl")
+include("compiler/mixed_float_payloads.jl")
 include("compiler/constant_fields.jl")
 include("compiler/array_writes.jl")
 include("compiler/shared_callees.jl")
@@ -4116,6 +4117,9 @@ function enzyme!(
     # Each member of an unboxed union returned through a payload slot gets its own place in
     # it (repair `split_union_float_returns`).
     split_union_payload_slots!(mod, enzyme_ctx)
+    # A read of a value that may be a `Float32` or a `Float64` gets a value of its own type
+    # (repair `mixed_float_payloads`).
+    split_mixed_float_payloads!(mod, enzyme_ctx)
     seen = TypeTreeTable()
     narrow_tuple_fields!(mod, enzyme_ctx, seen)
     relax_empty_array_types!(mod, enzyme_ctx)

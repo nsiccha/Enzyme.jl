@@ -1,0 +1,1347 @@
+# Julia keeps a value that is a `Float32` or a `Float64` in one place of eight bytes, next to a
+# tag that says which of the two it is. LLVM takes that place apart: the bits of a `Float64`
+# cross a merge as one integer, as two integer halves, or in a stack slot that another path
+# fills with a `Float32`, and they are put together again where the program reads them. Type
+# analysis gives each value and each place in memory one type, whatever path led there, so it
+# finds the bits to be both and stops.
+#
+# `split_mixed_float_payloads!` gives such a read a value of its own type. It describes the
+# bits it reads as runs of bits of other values, follows the runs through the merges they came
+# from, one incoming edge at a time, and leaves out the edges that cannot lead to this read. The
+# remaining edges each have to deliver a number of the type that is read; a PHI of that type then
+# takes the place of the integers. Nothing changes where one of them does not.
+#
+# What rules an edge out are the branches the read lies behind. In a running total
+# (`t = 0.0f0; for a in x; t += f(a); end`) no branch on the way to the read chose the member: the
+# tag is a PHI of the same loop header. A test of the tag says something about the value the tag
+# has on each edge, so the facts are carried across each edge together with the bits.
+
+# --- Runs of bits -----------------------------------------------------------------------
+
+const FLOAT_BITS_UNDEF = 0x00
+const FLOAT_BITS_CONSTANT = 0x01
+# `len` bits of an SSA value, from bit `from`.
+const FLOAT_BITS_VALUE = 0x02
+# `len` bits, from bit `from`, of what a stack slot holds on entry to `block`.
+const FLOAT_BITS_SLOT = 0x03
+
+struct FloatBits
+    kind::UInt8
+    source::Union{Nothing, LLVM.Value}
+    block::Union{Nothing, LLVM.BasicBlock}
+    from::Int
+    len::Int
+    bits::UInt64
+end
+
+undef_float_bits(len::Int) = FloatBits(FLOAT_BITS_UNDEF, nothing, nothing, 0, len, UInt64(0))
+constant_float_bits(bits::UInt64, len::Int) =
+    FloatBits(FLOAT_BITS_CONSTANT, nothing, nothing, 0, len, bits & low_bits(len))
+value_float_bits(@nospecialize(value::LLVM.Value), from::Int, len::Int) =
+    FloatBits(FLOAT_BITS_VALUE, value, nothing, from, len, UInt64(0))
+slot_float_bits(slot::LLVM.AllocaInst, block::LLVM.BasicBlock, from::Int, len::Int) =
+    FloatBits(FLOAT_BITS_SLOT, slot, block, from, len, UInt64(0))
+
+low_bits(len::Int)::UInt64 = len >= 64 ? typemax(UInt64) : (UInt64(1) << len) - UInt64(1)
+
+function same_float_bits(a::FloatBits, b::FloatBits)::Bool
+    return a.kind == b.kind && a.from == b.from && a.len == b.len && a.bits == b.bits &&
+        a.source === b.source && a.block === b.block
+end
+
+function same_float_bits(a::Vector{FloatBits}, b::Vector{FloatBits})::Bool
+    length(a) == length(b) || return false
+    for i in 1:length(a)
+        same_float_bits(a[i], b[i]) || return false
+    end
+    return true
+end
+
+# The `len` bits of `run` from its bit `skip`.
+function part_of_float_bits(run::FloatBits, skip::Int, len::Int)::FloatBits
+    run.kind == FLOAT_BITS_UNDEF && return undef_float_bits(len)
+    run.kind == FLOAT_BITS_CONSTANT && return constant_float_bits(run.bits >> skip, len)
+    return FloatBits(run.kind, run.source, run.block, run.from + skip, len, UInt64(0))
+end
+
+# Append `run`, joined with the run before it where the two continue each other.
+function push_float_bits!(out::Vector{FloatBits}, run::FloatBits)::Nothing
+    run.len == 0 && return nothing
+    if !isempty(out)
+        last_run = out[end]
+        len = last_run.len + run.len
+        if last_run.kind == run.kind
+            if run.kind == FLOAT_BITS_UNDEF
+                out[end] = undef_float_bits(len)
+                return nothing
+            elseif run.kind == FLOAT_BITS_CONSTANT && len <= 64
+                out[end] = constant_float_bits(last_run.bits | (run.bits << last_run.len), len)
+                return nothing
+            elseif run.kind != FLOAT_BITS_CONSTANT && run.source === last_run.source &&
+                    run.block === last_run.block && run.from == last_run.from + last_run.len
+                out[end] = FloatBits(run.kind, run.source, run.block, last_run.from, len, UInt64(0))
+                return nothing
+            end
+        end
+    end
+    push!(out, run)
+    return nothing
+end
+
+# The width of a scalar whose bits a payload can hold, or 0.
+function float_bits_width(@nospecialize(ty::LLVM.LLVMType))::Int
+    ty isa LLVM.IntegerType && return Int(ty.width)
+    ty isa LLVM.DoubleType && return 64
+    ty isa LLVM.FloatType && return 32
+    (ty isa LLVM.HalfType || ty isa LLVM.BFloatType) && return 16
+    return 0
+end
+
+is_payload_float(@nospecialize(ty::LLVM.LLVMType))::Bool = ty isa LLVM.FloatingPointType && float_bits_width(ty) != 0
+
+# --- The function being repaired --------------------------------------------------------
+
+# A test the program has passed: `value` is what the leaf gives (`holds`), or not. `steps` leads
+# from the leaf to the tested value: pairs of an expression and its one leaf, outermost first.
+struct FloatTagFact
+    leaf::LLVM.Value
+    steps::Vector{Tuple{LLVM.Value, LLVM.Value}}
+    value::LLVM.ConstantInt
+    holds::Bool
+end
+
+# A load, a store or a lifetime marker (`len` 0) of a stack slot; offset and length in bits.
+struct FloatSlotAccess
+    inst::LLVM.Instruction
+    slot::LLVM.AllocaInst
+    offset::Int
+    len::Int
+end
+
+const FLOAT_PLAN_VALUE = 0x00
+# The read is not reached this way.
+const FLOAT_PLAN_EXCLUDED = 0x01
+# Bits of an integer, from bit `at`.
+const FLOAT_PLAN_SLICE = 0x02
+# Read the memory that the integer load `value` read again, from bit `at`, as a float.
+const FLOAT_PLAN_LOAD = 0x03
+# The merge with index `at`.
+const FLOAT_PLAN_MERGE = 0x04
+# A select on `value` between the two arms.
+const FLOAT_PLAN_SELECT = 0x05
+
+struct FloatPlan
+    kind::UInt8
+    value::Union{Nothing, LLVM.Value}
+    at::Int
+    arms::Union{Nothing, Tuple{FloatPlan, FloatPlan}}
+    # Whether planning left out a way here that delivers something else than this type.
+    mixed::Bool
+end
+
+FloatPlan(kind::UInt8, value, at::Int = 0) = FloatPlan(kind, value, at, nothing, false)
+
+mutable struct FloatMerge
+    const block::LLVM.BasicBlock
+    const type::LLVM.LLVMType
+    const bits::Vector{FloatBits}
+    const facts::Vector{FloatTagFact}
+    const incoming::Vector{Tuple{LLVM.BasicBlock, FloatPlan}}
+    mixed::Bool
+    failed::Bool
+    phi::Union{Nothing, LLVM.PHIInst}
+end
+
+mutable struct MixedFloats
+    const tree::LLVM.DomTree
+    const reachable::Set{LLVM.BasicBlock}
+    const predecessors::Dict{LLVM.BasicBlock, Vector{LLVM.BasicBlock}}
+    # The accesses of the slots that hold more than one type, in the order of each block.
+    const accesses::Dict{LLVM.BasicBlock, Vector{FloatSlotAccess}}
+    const slot_loads::Dict{LLVM.LoadInst, FloatSlotAccess}
+    # Floats read from bits that may be another type's, and the PHIs and selects they reach.
+    const suspects::Set{LLVM.Value}
+    # Those of them that read memory which holds more than one type.
+    const memory_reads::Set{LLVM.Value}
+    # The facts that hold in every block its key dominates.
+    const anchors::Vector{Tuple{LLVM.BasicBlock, Vector{FloatTagFact}}}
+    const block_facts::Dict{LLVM.BasicBlock, Vector{FloatTagFact}}
+    const merges::Vector{FloatMerge}
+    # The bits that an integer PHI or select can have.
+    const possible_bits::Dict{LLVM.Value, UInt64}
+    # What is left of the work allowed for the current read.
+    budget::Int
+    slot_read::Bool
+end
+
+function float_predecessors(cx::MixedFloats, block::LLVM.BasicBlock)::Vector{LLVM.BasicBlock}
+    return get(cx.predecessors, block, LLVM.BasicBlock[])
+end
+
+strictly_above(cx::MixedFloats, above::LLVM.BasicBlock, block::LLVM.BasicBlock)::Bool =
+    above != block && conditioned_block_dominates(cx.tree, above, block)
+
+# Whether `value` is the same at the end of a predecessor of `merge` as below `merge`: it is
+# computed before the last entry into `merge`, and not again after it.
+function carried_across(cx::MixedFloats, @nospecialize(value::LLVM.Value), merge::LLVM.BasicBlock)::Bool
+    return !(value isa LLVM.Instruction) || strictly_above(cx, value.parent, merge)
+end
+
+# A PHI or a select to look behind.
+function splits_float_bits(cx::MixedFloats, @nospecialize(value))::Bool
+    value isa LLVM.PHIInst || value isa LLVM.SelectInst || return false
+    return value.value_type isa LLVM.IntegerType || value in cx.suspects
+end
+
+function phi_value_from(phi::LLVM.PHIInst, pred::LLVM.BasicBlock)::Union{Nothing, LLVM.Value}
+    for (value, block) in phi.incoming
+        block == pred && return value
+    end
+    return nothing
+end
+
+# --- What a value's bits are ------------------------------------------------------------
+
+function constant_shift(@nospecialize(value::LLVM.Instruction), width::Int)::Int
+    amount = value.operands[2]
+    amount isa LLVM.ConstantInt && width <= 64 || return -1
+    shift = convert(UInt64, amount)
+    return shift < width ? Int(shift) : -1
+end
+
+# Append the `len` bits of `value` from its bit `from`, lowest first.
+function float_bits!(out::Vector{FloatBits}, cx::MixedFloats, @nospecialize(value::LLVM.Value), from::Int, len::Int, depth::Int = 16)::Nothing
+    len == 0 && return nothing
+    if value isa LLVM.UndefValue || value isa LLVM.PoisonValue
+        return push_float_bits!(out, undef_float_bits(len))
+    end
+    width = float_bits_width(value.value_type)
+    if 0 < width <= 64
+        if value isa LLVM.ConstantInt
+            return push_float_bits!(out, constant_float_bits(convert(UInt64, value) >> from, len))
+        elseif value isa LLVM.ConstantFP
+            return push_float_bits!(out, constant_float_bits(UInt64(value.bitpattern) >> from, len))
+        end
+    end
+    if depth > 0 && width > 0 && value isa LLVM.Instruction
+        if value isa LLVM.BitCastInst
+            input = value.operands[1]
+            float_bits_width(input.value_type) == width && return float_bits!(out, cx, input, from, len, depth - 1)
+        elseif value isa LLVM.TruncInst
+            return float_bits!(out, cx, value.operands[1], from, len, depth - 1)
+        elseif value isa LLVM.ZExtInst
+            input = value.operands[1]
+            live = clamp(float_bits_width(input.value_type) - from, 0, len)
+            float_bits!(out, cx, input, from, live, depth - 1)
+            return zero_float_bits!(out, len - live)
+        elseif value isa LLVM.LShrInst
+            shift = constant_shift(value, width)
+            if shift >= 0
+                live = clamp(width - shift - from, 0, len)
+                float_bits!(out, cx, value.operands[1], from + shift, live, depth - 1)
+                return zero_float_bits!(out, len - live)
+            end
+        elseif value isa LLVM.ShlInst
+            shift = constant_shift(value, width)
+            if shift >= 0
+                dead = clamp(shift - from, 0, len)
+                zero_float_bits!(out, dead)
+                return float_bits!(out, cx, value.operands[1], from + dead - shift, len - dead, depth - 1)
+            end
+        elseif value isa LLVM.AndInst && width <= 64
+            masked_float_bits!(out, cx, value, from, len, depth) && return nothing
+        elseif value isa LLVM.OrInst && width <= 64
+            left, right = FloatBits[], FloatBits[]
+            float_bits!(left, cx, value.operands[1], from, len, depth - 1)
+            float_bits!(right, cx, value.operands[2], from, len, depth - 1)
+            joined = joined_float_bits(left, right)
+            if joined !== nothing
+                for run in joined
+                    push_float_bits!(out, run)
+                end
+                return nothing
+            end
+        elseif value isa LLVM.LoadInst && haskey(cx.slot_loads, value)
+            access = cx.slot_loads[value]
+            return slot_content!(out, cx, access.slot, access.offset + from, len, value.parent, value, depth - 1)
+        end
+    end
+    if (value isa LLVM.PHIInst || value isa LLVM.SelectInst) && value.value_type isa LLVM.IntegerType && 0 < width <= 64
+        # The upper half of a `Float64` is a PHI of integers whose lower half is zero on each edge.
+        possible = get(cx.possible_bits, value, nothing)
+        if possible === nothing
+            possible = possible_bits(value, width, 8)
+            cx.possible_bits[value] = possible
+        end
+        at = from
+        while at < from + len
+            set, stop = run_of_mask(possible, at, from + len)
+            push_float_bits!(out, set ? value_float_bits(value, at, stop - at) : constant_float_bits(UInt64(0), stop - at))
+            at = stop
+        end
+        return nothing
+    end
+    return push_float_bits!(out, value_float_bits(value, from, len))
+end
+
+# Whether bit `at` of `mask` is set, and where the run of bits like it ends, at most at `limit`.
+function run_of_mask(mask::UInt64, at::Int, limit::Int)::Tuple{Bool, Int}
+    set = isodd(mask >> at)
+    stop = at + 1
+    while stop < limit && isodd(mask >> stop) == set
+        stop += 1
+    end
+    return set, stop
+end
+
+# The bits that may be set in `value`, an integer of `width` bits. A PHI that leads back to itself
+# may have any: `depth` ends the search.
+function possible_bits(@nospecialize(value::LLVM.Value), width::Int, depth::Int)::UInt64
+    all_bits = low_bits(width)
+    0 < width <= 64 || return all_bits
+    (value isa LLVM.UndefValue || value isa LLVM.PoisonValue) && return UInt64(0)
+    value isa LLVM.ConstantInt && return convert(UInt64, value)
+    depth > 0 || return all_bits
+    if value isa LLVM.PHIInst
+        found = UInt64(0)
+        for (incoming, _) in value.incoming
+            found |= possible_bits(incoming, width, depth - 1)
+            found == all_bits && break
+        end
+        return found
+    elseif value isa LLVM.SelectInst
+        return possible_bits(value.operands[2], width, depth - 1) | possible_bits(value.operands[3], width, depth - 1)
+    elseif value isa LLVM.AndInst
+        return possible_bits(value.operands[1], width, depth - 1) & possible_bits(value.operands[2], width, depth - 1)
+    elseif value isa LLVM.OrInst
+        return possible_bits(value.operands[1], width, depth - 1) | possible_bits(value.operands[2], width, depth - 1)
+    elseif value isa LLVM.ZExtInst
+        input = value.operands[1]
+        return possible_bits(input, float_bits_width(input.value_type), depth - 1)
+    elseif value isa LLVM.ShlInst
+        shift = constant_shift(value, width)
+        shift >= 0 && return (possible_bits(value.operands[1], width, depth - 1) << shift) & all_bits
+    elseif value isa LLVM.LShrInst
+        shift = constant_shift(value, width)
+        shift >= 0 && return possible_bits(value.operands[1], width, depth - 1) >> shift
+    end
+    return all_bits
+end
+
+function zero_float_bits!(out::Vector{FloatBits}, len::Int)::Nothing
+    while len > 0
+        part = min(len, 64)
+        push_float_bits!(out, constant_float_bits(UInt64(0), part))
+        len -= part
+    end
+    return nothing
+end
+
+function masked_float_bits!(out::Vector{FloatBits}, cx::MixedFloats, value::LLVM.AndInst, from::Int, len::Int, depth::Int)::Bool
+    input, mask = value.operands[1], value.operands[2]
+    if input isa LLVM.ConstantInt
+        input, mask = mask, input
+    end
+    mask isa LLVM.ConstantInt || return false
+    kept = convert(UInt64, mask)
+    at = from
+    while at < from + len
+        set, stop = run_of_mask(kept, at, from + len)
+        if set
+            float_bits!(out, cx, input, at, stop - at, depth - 1)
+        else
+            zero_float_bits!(out, stop - at)
+        end
+        at = stop
+    end
+    return true
+end
+
+known_zero(run::FloatBits)::Bool =
+    run.kind == FLOAT_BITS_UNDEF || (run.kind == FLOAT_BITS_CONSTANT && run.bits == 0)
+
+# The bits of `left | right` where at most one of the two has a bit, or `nothing`. An undefined
+# bit counts as zero, one of the values it may take.
+function joined_float_bits(left::Vector{FloatBits}, right::Vector{FloatBits})::Union{Nothing, Vector{FloatBits}}
+    out = FloatBits[]
+    i = j = 1
+    skip_left = skip_right = 0
+    while i <= length(left) && j <= length(right)
+        len = min(left[i].len - skip_left, right[j].len - skip_right)
+        a = part_of_float_bits(left[i], skip_left, len)
+        b = part_of_float_bits(right[j], skip_right, len)
+        if known_zero(a)
+            push_float_bits!(out, b)
+        elseif known_zero(b)
+            push_float_bits!(out, a)
+        elseif a.kind == FLOAT_BITS_CONSTANT && b.kind == FLOAT_BITS_CONSTANT
+            push_float_bits!(out, constant_float_bits(a.bits | b.bits, len))
+        else
+            return nothing
+        end
+        skip_left += len
+        skip_right += len
+        if skip_left == left[i].len
+            i += 1
+            skip_left = 0
+        end
+        if skip_right == right[j].len
+            j += 1
+            skip_right = 0
+        end
+    end
+    return out
+end
+
+# Append what `slot` holds, `len` bits from bit `from`, before `inst` in `block`, or at the end of
+# `block` if `inst` is `nothing`.
+function slot_content!(out::Vector{FloatBits}, cx::MixedFloats, slot::LLVM.AllocaInst, from::Int, len::Int, block::LLVM.BasicBlock, @nospecialize(inst::Union{Nothing, LLVM.Instruction}), depth::Int)::Nothing
+    len == 0 && return nothing
+    cx.slot_read = true
+    for _ in 1:64
+        accesses = get(cx.accesses, block, nothing)
+        if accesses !== nothing
+            before = inst === nothing
+            for index in length(accesses):-1:1
+                access = accesses[index]
+                if !before
+                    before = access.inst == inst
+                    continue
+                end
+                access.slot == slot && !(access.inst isa LLVM.LoadInst) || continue
+                # Nothing is known of the content outside the slot's lifetime.
+                access.len == 0 && return push_float_bits!(out, undef_float_bits(len))
+                first_bit = max(from, access.offset)
+                stop = min(from + len, access.offset + access.len)
+                first_bit < stop || continue
+                slot_content!(out, cx, slot, from, first_bit - from, block, access.inst, depth)
+                float_bits!(out, cx, access.inst.operands[1], first_bit - access.offset, stop - first_bit, max(depth, 0))
+                return slot_content!(out, cx, slot, stop, from + len - stop, block, access.inst, depth)
+            end
+        end
+        preds = float_predecessors(cx, block)
+        isempty(preds) && return push_float_bits!(out, undef_float_bits(len))
+        length(preds) == 1 || break
+        block, inst = preds[1], nothing
+    end
+    return push_float_bits!(out, slot_float_bits(slot, block, from, len))
+end
+
+# The bits at the end of `pred` that `bits` are below `merge`, entered from `pred`.
+function float_bits_across(cx::MixedFloats, bits::Vector{FloatBits}, merge::LLVM.BasicBlock, pred::LLVM.BasicBlock)::Vector{FloatBits}
+    out = FloatBits[]
+    for run in bits
+        source = run.source
+        if run.kind == FLOAT_BITS_SLOT && run.block == merge
+            slot_content!(out, cx, source::LLVM.AllocaInst, run.from, run.len, pred, nothing, 16)
+        elseif run.kind == FLOAT_BITS_VALUE && source isa LLVM.PHIInst && source.parent == merge
+            float_bits!(out, cx, phi_value_from(source, pred)::LLVM.Value, run.from, run.len)
+        else
+            push_float_bits!(out, run)
+        end
+    end
+    return out
+end
+
+# The bits that `bits` are where `condition` is `taken`.
+function float_bits_selected(cx::MixedFloats, bits::Vector{FloatBits}, @nospecialize(condition::LLVM.Value), taken::Bool)::Vector{FloatBits}
+    out = FloatBits[]
+    for run in bits
+        source = run.source
+        if run.kind == FLOAT_BITS_VALUE && source isa LLVM.SelectInst && source.operands[1] == condition && splits_float_bits(cx, source)
+            float_bits!(out, cx, source.operands[taken ? 2 : 3], run.from, run.len)
+        else
+            push_float_bits!(out, run)
+        end
+    end
+    return out
+end
+
+# --- What the branches say --------------------------------------------------------------
+
+function same_float_fact(a::FloatTagFact, b::FloatTagFact)::Bool
+    a.leaf === b.leaf && a.value === b.value && a.holds == b.holds || return false
+    return same_fact_steps(a, b)
+end
+
+function same_fact_steps(a::FloatTagFact, b::FloatTagFact)::Bool
+    length(a.steps) == length(b.steps) || return false
+    for i in 1:length(a.steps)
+        a.steps[i][1] === b.steps[i][1] || return false
+    end
+    return true
+end
+
+function has_float_fact(facts::Vector{FloatTagFact}, fact::FloatTagFact)::Bool
+    for other in facts
+        same_float_fact(other, fact) && return true
+    end
+    return false
+end
+
+function push_float_fact!(facts::Vector{FloatTagFact}, fact::FloatTagFact)::Nothing
+    # A Boolean that is not one value is the other.
+    if isempty(fact.steps) && !fact.holds && fact.leaf.value_type == LLVM.Int1Type()
+        fact = FloatTagFact(fact.leaf, fact.steps, LLVM.ConstantInt(!convert(Bool, fact.value)), true)
+    end
+    has_float_fact(facts, fact) || push!(facts, fact)
+    return nothing
+end
+
+# Add what follows from `tested` being `value` (`holds`), or not being it. Returns whether that is
+# possible at all. A part of a test that says nothing about a single value is left out.
+function learn_float_fact!(facts::Vector{FloatTagFact}, @nospecialize(tested::LLVM.Value), value::LLVM.ConstantInt, holds::Bool, depth::Int = 8)::Bool
+    tested isa LLVM.ConstantInt && return (tested == value) == holds
+    if depth > 0 && tested.value_type == LLVM.Int1Type()
+        taken = convert(Bool, value) == holds
+        yes = LLVM.ConstantInt(true)
+        if tested isa LLVM.XorInst
+            for (index, other) in ((1, 2), (2, 1))
+                flip = tested.operands[index]
+                flip isa LLVM.ConstantInt || continue
+                return learn_float_fact!(facts, tested.operands[other], yes, taken != convert(Bool, flip), depth - 1)
+            end
+        elseif (tested isa LLVM.AndInst && taken) || (tested isa LLVM.OrInst && !taken)
+            return learn_float_fact!(facts, tested.operands[1], yes, taken, depth - 1) &&
+                learn_float_fact!(facts, tested.operands[2], yes, taken, depth - 1)
+        elseif tested isa LLVM.ICmpInst
+            predicate = LLVM.API.LLVMGetICmpPredicate(tested)
+            other = tested.operands[2]
+            if other isa LLVM.ConstantInt && (predicate == LLVM.API.LLVMIntEQ || predicate == LLVM.API.LLVMIntNE)
+                return learn_float_fact!(facts, tested.operands[1], other, taken == (predicate == LLVM.API.LLVMIntEQ), depth - 1)
+            end
+        end
+    end
+    if depth > 0 && tested isa LLVM.ZExtInst && float_bits_width(tested.value_type) <= 64
+        input = tested.operands[1]
+        width = float_bits_width(input.value_type)
+        if width > 0
+            bits = convert(UInt64, value)
+            bits & ~low_bits(width) == 0 || return !holds
+            return learn_float_fact!(facts, input, LLVM.ConstantInt(input.value_type, bits), holds, depth - 1)
+        end
+    end
+    leaf = something(select_condition_leaf(tested), tested)
+    steps = Tuple{LLVM.Value, LLVM.Value}[]
+    leaf == tested || push!(steps, (tested, leaf))
+    push_float_fact!(facts, FloatTagFact(leaf, steps, value, holds))
+    return true
+end
+
+# Whether `fact` is true where its leaf is `constant`, if that can be computed.
+function float_fact_at(fact::FloatTagFact, constant::LLVM.ConstantInt)::Union{Nothing, Bool}
+    current = constant
+    for index in length(fact.steps):-1:1
+        expression, leaf = fact.steps[index]
+        result = evaluate_select_condition(expression, leaf, current)
+        result isa LLVM.ConstantInt || return nothing
+        current = result
+    end
+    return (current == fact.value) == fact.holds
+end
+
+# Whether two of the facts exclude each other.
+function float_facts_conflict(facts::Vector{FloatTagFact})::Bool
+    for i in 1:length(facts)
+        a = facts[i]
+        pins = isempty(a.steps) && a.holds
+        for j in 1:length(facts)
+            b = facts[j]
+            i != j && a.leaf === b.leaf || continue
+            pins && float_fact_at(b, a.value) === false && return true
+            if same_fact_steps(a, b)
+                a.value === b.value && a.holds != b.holds && return true
+                a.value !== b.value && a.holds && b.holds && return true
+            end
+        end
+    end
+    return false
+end
+
+# Add what the edge from `pred` to `block` says. Returns whether it can be taken.
+function learn_float_edge!(facts::Vector{FloatTagFact}, pred::LLVM.BasicBlock, block::LLVM.BasicBlock)::Bool
+    term = pred.terminator
+    if term isa LLVM.BrInst && LLVM.isconditional(term)
+        taken, other = term.successors
+        taken == other && return true
+        return learn_float_fact!(facts, term.condition, LLVM.ConstantInt(true), taken == block)
+    elseif term isa LLVM.SwitchInst
+        tested = term.operands[1]
+        hits = 0
+        hit = nothing
+        for (value, target) in term.cases
+            target == block || continue
+            hits += 1
+            hit = value
+        end
+        if term.default_dest == block
+            hits == 0 && length(term.cases) <= 8 || return true
+            for (value, _) in term.cases
+                learn_float_fact!(facts, tested, value, false) || return false
+            end
+        elseif hits == 1
+            return learn_float_fact!(facts, tested, hit::LLVM.ConstantInt, true)
+        end
+    end
+    return true
+end
+
+# The facts that hold wherever `block` runs.
+function float_facts_in(cx::MixedFloats, block::LLVM.BasicBlock)::Vector{FloatTagFact}
+    known = get(cx.block_facts, block, nothing)
+    known === nothing || return known
+    facts = FloatTagFact[]
+    for (anchor, learned) in cx.anchors
+        conditioned_block_dominates(cx.tree, anchor, block) || continue
+        for fact in learned
+            has_float_fact(facts, fact) || push!(facts, fact)
+        end
+    end
+    cx.block_facts[block] = facts
+    return facts
+end
+
+# What `facts`, which hold below `merge`, say at the end of `pred`, together with what holds there,
+# or `nothing` if `merge` was not entered from `pred`.
+function float_facts_across(cx::MixedFloats, facts::Vector{FloatTagFact}, merge::LLVM.BasicBlock, pred::LLVM.BasicBlock)::Union{Nothing, Vector{FloatTagFact}}
+    out = copy(float_facts_in(cx, pred))
+    learn_float_edge!(out, pred, merge) || return nothing
+    for fact in facts
+        leaf = fact.leaf
+        if leaf isa LLVM.PHIInst && leaf.parent == merge
+            value = phi_value_from(leaf, pred)::LLVM.Value
+            if value isa LLVM.ConstantInt
+                float_fact_at(fact, value) === false && return nothing
+            elseif isempty(fact.steps)
+                learn_float_fact!(out, value, fact.value, fact.holds) || return nothing
+            elseif length(fact.steps) < 4
+                below = something(select_condition_leaf(value), value)
+                steps = copy(fact.steps)
+                below == value || push!(steps, (value, below))
+                push_float_fact!(out, FloatTagFact(below, steps, fact.value, fact.holds))
+            end
+        elseif carried_across(cx, leaf, merge)
+            push_float_fact!(out, fact)
+        end
+    end
+    return float_facts_conflict(out) ? nothing : out
+end
+
+# Whether the program can be where `facts` hold. Tags that were chosen together exclude each other
+# only once they are read on the same edge, so look behind the merges they come from.
+function float_facts_possible(cx::MixedFloats, facts::Vector{FloatTagFact}, depth::Int = 3)::Bool
+    float_facts_conflict(facts) && return false
+    depth == 0 && return true
+    seen = LLVM.BasicBlock[]
+    for fact in facts
+        leaf = fact.leaf
+        leaf isa LLVM.PHIInst && !(leaf.parent in seen) || continue
+        merge = leaf.parent
+        push!(seen, merge)
+        possible = false
+        for pred in float_predecessors(cx, merge)
+            cx.budget -= 1
+            cx.budget > 0 || return true
+            across = float_facts_across(cx, facts, merge, pred)
+            across === nothing && continue
+            if float_facts_possible(cx, across, depth - 1)
+                possible = true
+                break
+            end
+        end
+        possible || return false
+    end
+    return true
+end
+
+# --- Planning a value of one type -------------------------------------------------------
+
+# Whether `bits` are something else than one value of type `ty`, a zero, or undefined.
+function unlike_float(cx::MixedFloats, bits::Vector{FloatBits}, @nospecialize(ty::LLVM.LLVMType))::Bool
+    for run in bits
+        known_zero(run) && continue
+        run.kind == FLOAT_BITS_VALUE || return true
+        source = run.source::LLVM.Value
+        source.value_type == ty && length(bits) == 1 && !splits_float_bits(cx, source) || return true
+    end
+    return false
+end
+
+# The memory `inst` can be read from again before `stop` in `block`, or at the end of `block`:
+# every path from it goes there directly, and nothing writes to memory on the way but stores to
+# stack slots that nothing else can address.
+function can_read_again(cx::MixedFloats, inst::LLVM.LoadInst, block::LLVM.BasicBlock, @nospecialize(stop::Union{Nothing, LLVM.Instruction}))::Bool
+    ref = LLVM.API.LLVMGetPreviousInstruction(stop === nothing ? block.terminator : stop)
+    for _ in 1:512
+        if ref == C_NULL
+            preds = float_predecessors(cx, block)
+            length(preds) == 1 || return false
+            block = preds[1]
+            ref = LLVM.API.LLVMGetPreviousInstruction(block.terminator)
+            continue
+        end
+        current = LLVM.Instruction(ref)
+        current == inst && return true
+        root_path_may_write(current) && !is_float_slot_access(cx, current) && return false
+        ref = LLVM.API.LLVMGetPreviousInstruction(current)
+    end
+    return false
+end
+
+function is_float_slot_access(cx::MixedFloats, @nospecialize(inst::LLVM.Instruction))::Bool
+    for access in get(cx.accesses, inst.parent, FloatSlotAccess[])
+        access.inst == inst && return true
+    end
+    return false
+end
+
+# The integer load whose memory holds all of `bits`, one after the other, and the bit it starts
+# at. LLVM reads the lower half of a `Float64` where both members are read, and the upper half
+# only where the tag asks for it.
+function float_reload(cx::MixedFloats, bits::Vector{FloatBits}, block::LLVM.BasicBlock, @nospecialize(stop::Union{Nothing, LLVM.Instruction}))::Union{Nothing, Tuple{LLVM.LoadInst, Int}}
+    head = nothing
+    base = nothing
+    next = 0
+    for run in bits
+        source = run.source
+        run.kind == FLOAT_BITS_VALUE && source isa LLVM.LoadInst || return nothing
+        source.value_type isa LLVM.IntegerType && !source.volatile && !LLVM.isatomic(source) || return nothing
+        iszero(run.from % 8) && iszero(run.len % 8) && iszero(float_bits_width(source.value_type) % 8) || return nothing
+        address = source.operands[1]
+        root, offset = get_base_and_offset(address; addrcast = false)
+        start = 8 * offset + run.from
+        if head === nothing
+            head, base = source, root
+        else
+            root == base && start == next && address.value_type.addrspace == head.operands[1].value_type.addrspace || return nothing
+        end
+        next = start + run.len
+        can_read_again(cx, source, block, stop) || return nothing
+    end
+    return head === nothing ? nothing : (head, bits[1].from)
+end
+
+function plan_float_leaf(cx::MixedFloats, bits::Vector{FloatBits}, @nospecialize(ty::LLVM.LLVMType), block::LLVM.BasicBlock, @nospecialize(stop::Union{Nothing, LLVM.Instruction}))::Union{Nothing, FloatPlan}
+    if length(bits) == 1 && bits[1].kind == FLOAT_BITS_VALUE
+        source = bits[1].source::LLVM.Value
+        source.value_type == ty && return FloatPlan(FLOAT_PLAN_VALUE, source)
+    end
+    reload = float_reload(cx, bits, block, stop)
+    reload === nothing || return FloatPlan(FLOAT_PLAN_LOAD, reload[1], reload[2])
+    if length(bits) == 1 && bits[1].kind == FLOAT_BITS_VALUE
+        source = bits[1].source::LLVM.Value
+        source.value_type isa LLVM.IntegerType && !splits_float_bits(cx, source) &&
+            return FloatPlan(FLOAT_PLAN_SLICE, source, bits[1].from)
+    end
+    return nothing
+end
+
+# A constant of type `ty` with these bits, if they are all known; undefined bits count as zero.
+function constant_float(bits::Vector{FloatBits}, @nospecialize(ty::LLVM.LLVMType))::Union{Nothing, LLVM.Value}
+    result = UInt64(0)
+    at = 0
+    defined = false
+    for run in bits
+        run.kind == FLOAT_BITS_UNDEF || run.kind == FLOAT_BITS_CONSTANT || return nothing
+        defined |= run.kind == FLOAT_BITS_CONSTANT
+        result |= run.bits << at
+        at += run.len
+    end
+    return defined ? LLVM.ConstantFP(ty; bits = result) : LLVM.UndefValue(ty)
+end
+
+# The closest block at or above `block` that several edges enter, if every path to `block` passes it.
+function float_merge_above(cx::MixedFloats, block::LLVM.BasicBlock)::Union{Nothing, LLVM.BasicBlock}
+    for _ in 1:64
+        preds = float_predecessors(cx, block)
+        isempty(preds) && return nothing
+        length(preds) == 1 || return block
+        block = preds[1]
+    end
+    return nothing
+end
+
+# Plan a value of type `ty` with these bits before `stop` in `block`, or at the end of `block`, where
+# `facts` hold.
+function plan_float(cx::MixedFloats, bits::Vector{FloatBits}, @nospecialize(ty::LLVM.LLVMType), block::LLVM.BasicBlock, @nospecialize(stop::Union{Nothing, LLVM.Instruction}), facts::Vector{FloatTagFact}, depth::Int)::Union{Nothing, FloatPlan}
+    cx.budget -= 1
+    cx.budget > 0 && depth > 0 || return nothing
+    constant = constant_float(bits, ty)
+    constant === nothing || return FloatPlan(FLOAT_PLAN_VALUE, constant)
+    merge = nothing
+    for run in bits
+        source = run.source
+        if run.kind == FLOAT_BITS_VALUE && source isa LLVM.SelectInst && splits_float_bits(cx, source) &&
+                (source.operands[1]).value_type == LLVM.Int1Type()
+            return plan_float_select(cx, bits, source.operands[1], ty, block, stop, facts, depth)
+        end
+        from = run.kind == FLOAT_BITS_SLOT ? run.block :
+            run.kind == FLOAT_BITS_VALUE && source isa LLVM.PHIInst && splits_float_bits(cx, source) ? source.parent : nothing
+        from === nothing && continue
+        # Of the merges the bits come from, look behind the last one first.
+        if merge === nothing || strictly_above(cx, merge, from)
+            merge = from
+        end
+    end
+    plan = merge === nothing ? plan_float_leaf(cx, bits, ty, block, stop) :
+        plan_float_merge(cx, bits, merge, ty, facts, depth)
+    # Bits of a loaded integer are better read again as a float where the tag is known.
+    sliced = plan !== nothing && plan.kind == FLOAT_PLAN_SLICE && plan.value isa LLVM.LoadInst
+    plan === nothing || sliced || return plan
+    # What rules an edge out may be known only on each side of a later merge.
+    above = float_merge_above(cx, block)
+    above === nothing || above == merge || return something(plan_float_merge(cx, bits, above, ty, facts, depth), Some(plan))
+    return plan
+end
+
+function plan_float_select(cx::MixedFloats, bits::Vector{FloatBits}, @nospecialize(condition::LLVM.Value), @nospecialize(ty::LLVM.LLVMType), block::LLVM.BasicBlock, @nospecialize(stop::Union{Nothing, LLVM.Instruction}), facts::Vector{FloatTagFact}, depth::Int)::Union{Nothing, FloatPlan}
+    plans = FloatPlan[]
+    mixed = false
+    for taken in (true, false)
+        arm = float_bits_selected(cx, bits, condition, taken)
+        known = copy(facts)
+        if learn_float_fact!(known, condition, LLVM.ConstantInt(true), taken) && float_facts_possible(cx, known)
+            plan = plan_float(cx, arm, ty, block, stop, known, depth - 1)
+            plan === nothing && return nothing
+            push!(plans, plan)
+        else
+            mixed |= unlike_float(cx, arm, ty)
+        end
+    end
+    isempty(plans) && return FloatPlan(FLOAT_PLAN_EXCLUDED, nothing)
+    if length(plans) == 1
+        only_plan = plans[1]
+        return FloatPlan(only_plan.kind, only_plan.value, only_plan.at, only_plan.arms, only_plan.mixed || mixed)
+    end
+    return FloatPlan(FLOAT_PLAN_SELECT, condition, 0, (plans[1], plans[2]), false)
+end
+
+function same_float_facts(a::Vector{FloatTagFact}, b::Vector{FloatTagFact})::Bool
+    length(a) == length(b) || return false
+    for fact in a
+        has_float_fact(b, fact) || return false
+    end
+    return true
+end
+
+function plan_float_merge(cx::MixedFloats, bits::Vector{FloatBits}, merge::LLVM.BasicBlock, @nospecialize(ty::LLVM.LLVMType), facts::Vector{FloatTagFact}, depth::Int)::Union{Nothing, FloatPlan}
+    for run in bits
+        if run.kind == FLOAT_BITS_SLOT
+            run.block == merge || strictly_above(cx, run.block::LLVM.BasicBlock, merge) || return nothing
+        elseif run.kind == FLOAT_BITS_VALUE
+            source = run.source::LLVM.Value
+            (source isa LLVM.PHIInst && source.parent == merge) || carried_across(cx, source, merge) || return nothing
+        end
+    end
+    # Keep what the read adds to what holds in the merge anyway: reads that know the same of it
+    # share one PHI, and a loop comes back to the PHI it started from.
+    always = float_facts_in(cx, merge)
+    added = FloatTagFact[]
+    for fact in facts
+        leaf = fact.leaf
+        (leaf isa LLVM.PHIInst && leaf.parent == merge) || carried_across(cx, leaf, merge) || continue
+        has_float_fact(always, fact) || push!(added, fact)
+    end
+    for (index, other) in enumerate(cx.merges)
+        other.block == merge && other.type == ty && same_float_bits(other.bits, bits) && same_float_facts(other.facts, added) || continue
+        return other.failed ? nothing : FloatPlan(FLOAT_PLAN_MERGE, nothing, index)
+    end
+    length(cx.merges) < 1024 || return nothing
+    # A float in several pieces has no type in any of the integers that carry it.
+    planned = FloatMerge(merge, ty, bits, added, Tuple{LLVM.BasicBlock, FloatPlan}[], length(bits) > 1, false, nothing)
+    push!(cx.merges, planned)
+    index = length(cx.merges)
+    entered = false
+    for pred in float_predecessors(cx, merge)
+        cx.slot_read = false
+        below = float_bits_across(cx, bits, merge, pred)
+        planned.mixed |= cx.slot_read
+        across = float_facts_across(cx, facts, merge, pred)
+        if across === nothing || !float_facts_possible(cx, across)
+            planned.mixed |= unlike_float(cx, below, ty)
+            push!(planned.incoming, (pred, FloatPlan(FLOAT_PLAN_EXCLUDED, nothing)))
+            continue
+        end
+        plan = plan_float(cx, below, ty, pred, nothing, across, depth - 1)
+        if plan === nothing
+            # Plans made since then may lead back to this one.
+            resize!(cx.merges, index)
+            planned.failed = true
+            return nothing
+        end
+        entered |= plan.kind != FLOAT_PLAN_EXCLUDED
+        push!(planned.incoming, (pred, plan))
+    end
+    return entered ? FloatPlan(FLOAT_PLAN_MERGE, nothing, index) : FloatPlan(FLOAT_PLAN_EXCLUDED, nothing)
+end
+
+# Whether the plan is needed: it leaves out a way that delivers another type, or it joins pieces.
+function float_plan_mixed(cx::MixedFloats, plan::FloatPlan, seen::Set{Int})::Bool
+    plan.mixed && return true
+    if plan.kind == FLOAT_PLAN_SELECT
+        first_arm, second_arm = plan.arms::Tuple{FloatPlan, FloatPlan}
+        return float_plan_mixed(cx, first_arm, seen) || float_plan_mixed(cx, second_arm, seen)
+    elseif plan.kind == FLOAT_PLAN_MERGE && !(plan.at in seen)
+        push!(seen, plan.at)
+        merge = cx.merges[plan.at]
+        merge.mixed && return true
+        for (_, incoming) in merge.incoming
+            float_plan_mixed(cx, incoming, seen) && return true
+        end
+    end
+    return false
+end
+
+# --- Writing it down --------------------------------------------------------------------
+
+function position_float!(builder::IRBuilder, block::LLVM.BasicBlock, @nospecialize(stop::Union{Nothing, LLVM.Instruction}))
+    position!(builder, LLVM.before(stop === nothing ? block.terminator : stop))
+    return nothing
+end
+
+function emit_float!(builder::IRBuilder, cx::MixedFloats, plan::FloatPlan, @nospecialize(ty::LLVM.LLVMType), block::LLVM.BasicBlock, @nospecialize(stop::Union{Nothing, LLVM.Instruction}))::LLVM.Value
+    plan.kind == FLOAT_PLAN_VALUE && return plan.value::LLVM.Value
+    plan.kind == FLOAT_PLAN_EXCLUDED && return LLVM.UndefValue(ty)
+    plan.kind == FLOAT_PLAN_MERGE && return emit_float_merge!(builder, cx, cx.merges[plan.at])
+    if plan.kind == FLOAT_PLAN_SELECT
+        first_arm, second_arm = plan.arms::Tuple{FloatPlan, FloatPlan}
+        a = emit_float!(builder, cx, first_arm, ty, block, stop)
+        b = emit_float!(builder, cx, second_arm, ty, block, stop)
+        position_float!(builder, block, stop)
+        return select!(builder, plan.value::LLVM.Value, a, b)
+    end
+    position_float!(builder, block, stop)
+    source = plan.value::LLVM.Value
+    if plan.kind == FLOAT_PLAN_LOAD
+        address = source.operands[1]
+        space = address.value_type.addrspace
+        bytes = plan.at ÷ 8
+        if bytes != 0
+            byte = LLVM.Int8Type()
+            address = bitcast!(builder, address, LLVM.PointerType(byte, space))
+            address = gep!(builder, byte, address, LLVM.Value[LLVM.ConstantInt(bytes)])
+        end
+        address = bitcast!(builder, address, LLVM.PointerType(ty, space))
+        number = load!(builder, ty, address, "float.reload")
+        LLVM.alignment!(number, bytes == 0 ? LLVM.alignment(source) : 1)
+        for kind in ("tbaa", "alias.scope", "noalias")
+            haskey(source.metadata, kind) && (number.metadata[kind] = source.metadata[kind])
+        end
+        return number
+    end
+    if plan.at != 0
+        source = lshr!(builder, source, LLVM.ConstantInt(source.value_type, plan.at))
+    end
+    width = float_bits_width(ty)
+    if float_bits_width(source.value_type) != width
+        source = trunc!(builder, source, LLVM.IntType(width))
+    end
+    return bitcast!(builder, source, ty)
+end
+
+function emit_float_merge!(builder::IRBuilder, cx::MixedFloats, merge::FloatMerge)::LLVM.Value
+    merge.phi === nothing || return merge.phi::LLVM.PHIInst
+    position!(builder, LLVM.before(first(merge.block.instructions)))
+    phi = phi!(builder, merge.type, "float.edge")
+    merge.phi = phi
+    for (pred, plan) in merge.incoming
+        value = emit_float!(builder, cx, plan, merge.type, pred, nothing)
+        # A PHI has one entry per edge, and a switch can have several to one block.
+        for successor in pred.terminator.successors
+            successor == merge.block && push!(phi.incoming, (value, pred))
+        end
+    end
+    return phi
+end
+
+# --- Finding the reads ------------------------------------------------------------------
+
+function is_lifetime_marker(@nospecialize(inst))::Bool
+    inst isa LLVM.CallInst || return false
+    callee = inst.called_operand
+    callee isa LLVM.Function && LLVM.isintrinsic(callee) || return false
+    return callee.intrinsic == LLVM.Intrinsic("llvm.lifetime.start") || callee.intrinsic == LLVM.Intrinsic("llvm.lifetime.end")
+end
+
+# The address that `ptr` is where it can be read: Julia selects between the slot of a union and the box
+# that may hold it instead, and that box is null where the union is never boxed.
+function readable_arm(@nospecialize(ptr::LLVM.Value))::Union{Nothing, LLVM.Value}
+    ptr isa LLVM.SelectInst && ptr.value_type.addrspace == 0 || return nothing
+    _, yes, no = ptr.operands
+    yes isa LLVM.PointerNull && return no
+    no isa LLVM.PointerNull && return yes
+    return nothing
+end
+
+# Whether `ptr` is the address of a stack slot, or of one where it can be read.
+function addresses_float_slot(@nospecialize(ptr::LLVM.Value))::Bool
+    ptr = pointer_cast_source(ptr)
+    arm = readable_arm(ptr)
+    return (arm === nothing ? ptr : pointer_cast_source(arm)) isa LLVM.AllocaInst
+end
+
+# The accesses of `slot` if they are all loads and stores of numbers, of more than one type and at
+# least one of them a float, at constant places, and nothing else can address it.
+function mixed_slot_accesses(slot::LLVM.AllocaInst)::Union{Nothing, Vector{FloatSlotAccess}}
+    accesses = FloatSlotAccess[]
+    types = LLVM.LLVMType[]
+    todo = Tuple{LLVM.Value, Int}[(slot, 0)]
+    while !isempty(todo)
+        address, offset = pop!(todo)
+        for use in address.uses
+            user = use.user
+            if user isa LLVM.LoadInst || user isa LLVM.StoreInst
+                (user.volatile || LLVM.isatomic(user)) && return nothing
+                user isa LLVM.StoreInst && user.operands[1] == address && return nothing
+                ty = user isa LLVM.LoadInst ? user.value_type : (user.operands[1]).value_type
+                width = float_bits_width(ty)
+                0 < width <= 64 && iszero(width % 8) || return nothing
+                ty in types || push!(types, ty)
+                push!(accesses, FloatSlotAccess(user, slot, 8 * offset, width))
+            elseif user isa LLVM.BitCastInst || readable_arm(user) == address
+                push!(todo, (user, offset))
+            elseif user isa LLVM.GetElementPtrInst
+                root, place = get_base_and_offset(user; addrcast = false)
+                root == slot && place >= 0 || return nothing
+                push!(todo, (user, place))
+            elseif is_lifetime_marker(user)
+                push!(accesses, FloatSlotAccess(user, slot, 0, 0))
+            else
+                return nothing
+            end
+            length(accesses) <= 1024 || return nothing
+        end
+    end
+    return length(types) >= 2 && any(is_payload_float, types) ? accesses : nothing
+end
+
+# Whether the function moves the bits of floats of two types: only then can one place hold both.
+function moves_two_float_types(fn::LLVM.Function)::Bool
+    found = nothing
+    for bb in fn.blocks, inst in bb.instructions
+        ty = nothing
+        if inst isa LLVM.BitCastInst && number_bitcast(inst)
+            ty = inst.value_type isa LLVM.IntegerType ? (inst.operands[1]).value_type : inst.value_type
+        elseif inst isa LLVM.LoadInst
+            is_payload_float(inst.value_type) && addresses_float_slot(inst.operands[1]) && (ty = inst.value_type)
+        elseif inst isa LLVM.StoreInst
+            stored = (inst.operands[1]).value_type
+            is_payload_float(stored) && addresses_float_slot(inst.operands[2]) && (ty = stored)
+        end
+        ty === nothing && continue
+        found === nothing || found == ty || return true
+        found = ty
+    end
+    return false
+end
+
+function reachable_blocks!(reachable::Set{LLVM.BasicBlock}, predecessors, fn::LLVM.Function)
+    todo = LLVM.BasicBlock[first(fn.blocks)]
+    push!(reachable, todo[1])
+    while !isempty(todo)
+        block = pop!(todo)
+        for successor in block.terminator.successors
+            preds = get!(predecessors, successor, LLVM.BasicBlock[])
+            block in preds || push!(preds, block)
+            successor in reachable && continue
+            push!(reachable, successor)
+            push!(todo, successor)
+        end
+    end
+    return nothing
+end
+
+# Record, for each block that one edge alone enters, what that edge says about a value that a PHI
+# merges or that more than one branch or select tests.
+function record_float_facts!(cx::MixedFloats, fn::LLVM.Function)
+    tested = Dict{LLVM.Value, Int}()
+    for bb in fn.blocks
+        bb in cx.reachable || continue
+        for inst in bb.instructions
+            leaves = LLVM.Value[]
+            learned = FloatTagFact[]
+            if inst isa LLVM.SelectInst && (inst.operands[1]).value_type == LLVM.Int1Type()
+                learn_float_fact!(learned, inst.operands[1], LLVM.ConstantInt(true), true)
+                learn_float_fact!(learned, inst.operands[1], LLVM.ConstantInt(true), false)
+            elseif (inst isa LLVM.BrInst && LLVM.isconditional(inst)) || inst isa LLVM.SwitchInst
+                for successor in inst.successors
+                    learn_float_edge!(learned, bb, successor)
+                end
+            end
+            for fact in learned
+                fact.leaf in leaves && continue
+                push!(leaves, fact.leaf)
+                tested[fact.leaf] = get(tested, fact.leaf, 0) + 1
+            end
+        end
+    end
+    for bb in fn.blocks
+        bb in cx.reachable || continue
+        preds = float_predecessors(cx, bb)
+        length(preds) == 1 || continue
+        learned = FloatTagFact[]
+        learn_float_edge!(learned, preds[1], bb)
+        facts = FloatTagFact[]
+        for fact in learned
+            fact.leaf isa LLVM.PHIInst || get(tested, fact.leaf, 0) >= 2 || continue
+            push!(facts, fact)
+        end
+        isempty(facts) || push!(cx.anchors, (bb, facts))
+    end
+    return nothing
+end
+
+# Record the floats read from the bits of a merge, a select or a mixed slot, and the PHIs and selects
+# they reach. Returns them in program order, those they reach last.
+function record_float_suspects!(cx::MixedFloats, fn::LLVM.Function)::Vector{LLVM.Value}
+    order = LLVM.Value[]
+    # The integer loads, each with the first type of float it is read as, the reads of each load,
+    # and the loads that are read as another type as well.
+    read_as = Dict{LLVM.LoadInst, LLVM.LLVMType}()
+    reads = Tuple{LLVM.LoadInst, LLVM.Value}[]
+    read_twice = Set{LLVM.LoadInst}()
+    for bb in fn.blocks
+        bb in cx.reachable || continue
+        for inst in bb.instructions
+            if inst isa LLVM.BitCastInst && is_payload_float(inst.value_type) && number_bitcast(inst)
+                bits = FloatBits[]
+                float_bits!(bits, cx, inst, 0, float_bits_width(inst.value_type))
+                suspect = length(bits) > 1
+                for run in bits
+                    source = run.source
+                    suspect |= run.kind == FLOAT_BITS_SLOT || source isa LLVM.PHIInst || source isa LLVM.SelectInst
+                    source isa LLVM.LoadInst || continue
+                    push!(reads, (source, inst))
+                    get!(read_as, source, inst.value_type) == inst.value_type || push!(read_twice, source)
+                end
+                suspect || continue
+            else
+                inst isa LLVM.LoadInst && is_payload_float(inst.value_type) && haskey(cx.slot_loads, inst) || continue
+                push!(cx.memory_reads, inst)
+            end
+            push!(cx.suspects, inst)
+            push!(order, inst)
+        end
+    end
+    for (load, inst) in reads
+        load in read_twice || continue
+        push!(cx.memory_reads, inst)
+        inst in cx.suspects && continue
+        push!(cx.suspects, inst)
+        push!(order, inst)
+    end
+    index = 0
+    while index < length(order)
+        index += 1
+        for use in order[index].uses
+            user = use.user
+            user isa LLVM.PHIInst || user isa LLVM.SelectInst || continue
+            user in cx.suspects && continue
+            push!(cx.suspects, user)
+            push!(order, user)
+        end
+    end
+    return order
+end
+
+function split_mixed_float_reads!(cx::MixedFloats, fn::LLVM.Function)::Int
+    order = record_float_suspects!(cx, fn)
+    isempty(order) && return 0
+    record_float_facts!(cx, fn)
+    changed = 0
+    @dispose builder = IRBuilder() begin
+        for read in order, use in collect(read.uses)
+            user = use.user
+            user isa LLVM.Instruction && !(user in cx.suspects) || continue
+            block = user.parent
+            block in cx.reachable || continue
+            # The integers this gives are followed from where they are read as floats again.
+            user isa LLVM.BitCastInst && user.value_type isa LLVM.IntegerType && continue
+            ty = read.value_type
+            cx.budget = 20_000
+            bits = FloatBits[]
+            float_bits!(bits, cx, read, 0, float_bits_width(ty))
+            plan = plan_float(cx, bits, ty, block, user, float_facts_in(cx, block), 48)
+            plan === nothing && continue
+            needed = read in cx.memory_reads || float_plan_mixed(cx, plan, Set{Int}()) ||
+                (plan.kind == FLOAT_PLAN_EXCLUDED && unlike_float(cx, bits, ty))
+            needed || continue
+            value = emit_float!(builder, cx, plan, ty, block, user)
+            for index in 1:length(user.operands)
+                user.operands[index] == read || continue
+                LLVM.API.LLVMSetOperand(user, index - 1, value)
+                changed += 1
+            end
+        end
+    end
+    return changed
+end
+
+# Remove the slots that are only written now, from `slots` as well. Type analysis would still find
+# two types in them. Returns whether there were any.
+function erase_written_float_slots!(fn::LLVM.Function, slots::Set{LLVM.AllocaInst})::Bool
+    written = Vector{LLVM.Instruction}[]
+    for bb in fn.blocks, inst in bb.instructions
+        inst isa LLVM.AllocaInst && inst in slots || continue
+        users = LLVM.Instruction[inst]
+        index = 0
+        read = false
+        while index < length(users)
+            index += 1
+            users[index] isa LLVM.StoreInst && continue
+            for use in users[index].uses
+                read |= use.user isa LLVM.LoadInst
+                use.user in users || push!(users, use.user)
+            end
+        end
+        read || push!(written, users)
+    end
+    for users in written
+        delete!(slots, users[1])
+        while !isempty(users)
+            progress = false
+            for index in length(users):-1:1
+                isempty(users[index].uses) || continue
+                LLVM.erase!(users[index])
+                deleteat!(users, index)
+                progress = true
+            end
+            progress || break
+        end
+    end
+    return !isempty(written)
+end
+
+function split_mixed_float_payloads!(fn::LLVM.Function)::Int
+    moves_two_float_types(fn) || return 0
+    # Every edge between two blocks that have others gets a block, where a member can be read from
+    # memory on that edge alone.
+    run!(BreakCriticalEdgesPass(), fn)
+    reachable = Set{LLVM.BasicBlock}()
+    predecessors = Dict{LLVM.BasicBlock, Vector{LLVM.BasicBlock}}()
+    reachable_blocks!(reachable, predecessors, fn)
+    slots = Set{LLVM.AllocaInst}()
+    found = Dict{LLVM.Instruction, FloatSlotAccess}()
+    slot_loads = Dict{LLVM.LoadInst, FloatSlotAccess}()
+    for bb in fn.blocks, inst in bb.instructions
+        inst isa LLVM.AllocaInst || continue
+        accesses = mixed_slot_accesses(inst)
+        accesses === nothing && continue
+        push!(slots, inst)
+        for access in accesses
+            found[access.inst] = access
+            access.inst isa LLVM.LoadInst && (slot_loads[access.inst] = access)
+        end
+    end
+    ordered = Dict{LLVM.BasicBlock, Vector{FloatSlotAccess}}()
+    if !isempty(found)
+        for bb in fn.blocks, inst in bb.instructions
+            haskey(found, inst) && push!(get!(ordered, bb, FloatSlotAccess[]), found[inst])
+        end
+    end
+    tree = LLVM.DomTree(fn)
+    cx = MixedFloats(
+        tree, reachable, predecessors, ordered, slot_loads, Set{LLVM.Value}(), Set{LLVM.Value}(),
+        Tuple{LLVM.BasicBlock, Vector{FloatTagFact}}[], Dict{LLVM.BasicBlock, Vector{FloatTagFact}}(),
+        FloatMerge[], Dict{LLVM.Value, UInt64}(), 0, false,
+    )
+    changed = split_mixed_float_reads!(cx, fn)
+    dispose(tree)
+    if changed != 0
+        # The integer PHIs of a loop use each other: only their lack of an effect shows they are dead.
+        # They may be all that reads one slot and all that is written to the next.
+        run!(ADCEPass(), fn)
+        while erase_written_float_slots!(fn, slots)
+            run!(ADCEPass(), fn)
+        end
+    end
+    return changed
+end
+
+# --- Arrays that hold both --------------------------------------------------------------
+
+# The load of the data pointer that `address` is computed from through casts and indexing, if that
+# is the storage of a Julia array whose elements may be of several bits types. In any other array
+# two types of float in one place are the same bytes read as both, which has no derivative.
+function union_array_data(@nospecialize(address::LLVM.Value), enzyme_ctx::EnzymeContext)::Union{Nothing, LLVM.LoadInst}
+    while address isa LLVM.GetElementPtrInst || address isa LLVM.BitCastInst
+        address = address.operands[1]
+    end
+    T = boxed_storage_type(address, enzyme_ctx)
+    T === nothing && return nothing
+    eltype(T) isa Union && Base.isbitsunion(eltype(T)) || return nothing
+    data = address isa LLVM.CallInst ? address.arguments[2] : address
+    return data isa LLVM.LoadInst && !data.volatile && !LLVM.isatomic(data) ? data : nothing
+end
+
+# `value`, an address in an array or its data pointer, computed again for the elements of type `ty`,
+# from its own load of the data pointer.
+function address_for_float!(copies::Dict{Tuple{LLVM.Value, LLVM.LLVMType}, LLVM.Value}, builder::IRBuilder, @nospecialize(value::LLVM.Value), data::LLVM.LoadInst, @nospecialize(ty::LLVM.LLVMType))::LLVM.Value
+    key = (value, ty)
+    haskey(copies, key) && return copies[key]
+    inst = value::LLVM.Instruction
+    copied = LLVM.Instruction(LLVM.API.LLVMInstructionClone(inst))
+    if value != data
+        operand = inst isa LLVM.CallInst ? 2 : 1
+        LLVM.API.LLVMSetOperand(copied, operand - 1, address_for_float!(copies, builder, inst.operands[operand], data, ty))
+    end
+    position!(builder, LLVM.before(inst))
+    LLVM.API.LLVMInsertIntoBuilderWithName(builder, copied, "float.address")
+    copies[key] = copied
+    return copied
+end
+
+# An array of `Union{Float32, Float64}` stores the elements of both types from the same addresses on.
+# Type analysis follows an address back to the data pointer it was computed from, and from there to
+# every other element. Two data pointers loaded from one array may have different types for it, so
+# load one for each type of element. Returns the number of accesses it gave another address.
+function separate_float_elements!(fn::LLVM.Function, enzyme_ctx::EnzymeContext)::Int
+    accesses = Tuple{LLVM.Instruction, LLVM.LLVMType, LLVM.LoadInst, Tuple{LLVM.Value, Int}}[]
+    types = Dict{Tuple{LLVM.Value, Int}, LLVM.LLVMType}()
+    mixed = Set{Tuple{LLVM.Value, Int}}()
+    for bb in fn.blocks, inst in bb.instructions
+        if inst isa LLVM.LoadInst
+            ty, address = inst.value_type, inst.operands[1]
+        elseif inst isa LLVM.StoreInst
+            ty, address = (inst.operands[1]).value_type, inst.operands[2]
+        else
+            continue
+        end
+        is_payload_float(ty) && address.value_type.addrspace == 13 || continue
+        data = union_array_data(address, enzyme_ctx)
+        data === nothing && continue
+        array = get_base_and_offset(data.operands[1])
+        push!(accesses, (inst, ty, data, array))
+        get!(types, array, ty) == ty || push!(mixed, array)
+    end
+    isempty(mixed) && return 0
+    changed = 0
+    copies = Dict{Tuple{LLVM.Value, LLVM.LLVMType}, LLVM.Value}()
+    @dispose builder = IRBuilder() begin
+        for (inst, ty, data, array) in accesses
+            array in mixed || continue
+            index = inst isa LLVM.LoadInst ? 1 : 2
+            LLVM.API.LLVMSetOperand(inst, index - 1, address_for_float!(copies, builder, inst.operands[index], data, ty))
+            changed += 1
+        end
+    end
+    return changed
+end
+
+"""
+    split_mixed_float_payloads!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)::Int
+
+Give each read of a value that may be a `Float32` or a `Float64` a value of the type it is read
+as, where the branches before the read prove which of the two it is, and the elements of an array
+of both one data pointer per type. Returns the number of operands it replaced (repair
+`mixed_float_payloads`).
+"""
+function split_mixed_float_payloads!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)::Int
+    changed = 0
+    for fn in mod.functions
+        isempty(fn.blocks) && continue
+        changed += split_mixed_float_payloads!(fn)
+        changed += separate_float_elements!(fn, enzyme_ctx)
+    end
+    return changed
+end
