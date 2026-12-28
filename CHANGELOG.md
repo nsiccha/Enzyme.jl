@@ -14,6 +14,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   previous pass from the array of the current one. C and C++ programs can be affected too,
   through local variables. The repair is in libEnzyme, which now keeps such a value from the forward
   pass. Check for `loop_carried_loads` with `Enzyme.has_dogfood_repair`.
+- Reverse can differentiate matrix literals that mix numbers with dense array blocks,
+  such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
+  an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`
+  with `Enzyme.has_dogfood_repair`.
+- The first Reverse gradient of a large function with many branches spends much less time in
+  LLVM's stack slot promotion. Enzyme's faster promotion of these slots, added earlier, did
+  nothing once a derivative was inlined into its caller, as `autodiff` does, and it never
+  covered the values that a call under a condition keeps for its reverse. It now covers both.
+  For a function that updates 700 buffers under conditions, this step takes 0.6 s of CPU time
+  where it took 47 s or more, and the first gradient takes 280 s where it took 314 s, with the
+  same gradient. `Enzyme.Compiler.PrintSlotCounts[] = true` prints one line of counts for each
+  such derivative, without names or values of the program. Check with
+  `Enzyme.has_dogfood_repair(:inlined_slot_promotion)`.
 - Reverse and Forward now raise `EnzymeRuntimeActivityError` when a function writes numbers that depend
   on a differentiated argument into a `Const` array through a list or a dictionary that holds it, for
   example `h = Any[a]; (h[1]::Vector{Float64})[1] = 2 * x[1]; a[1] * x[2]`. The derivative was lost
