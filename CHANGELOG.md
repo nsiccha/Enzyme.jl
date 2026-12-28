@@ -11,8 +11,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   changed, now gets the right derivative. For `s = 0.3x; try; s += x; error(); catch; s += 2x; end; s`,
   Enzyme left out the `x` without an error. For a variable, the value and both modes were wrong; for an
   array or a mutable struct, only Reverse was. Reverse cannot undo the change if the exception comes from a call
-  inside a loop of the `try`, from a function that has changed an array itself, or from a `throw`
-  directly inside a `GC.@preserve` block of the `try`. If the derivative
+  inside a loop of the `try`, from a function that has changed an array itself, or in some cases
+  from code in or after a `GC.@preserve` block of the `try`. If the derivative
   depends on such a change, it now raises an `EnzymeCaughtExceptionError`. Forward supports these too.
   Check for `caught_exceptions` with `Enzyme.has_dogfood_repair`.
 - Reverse works for a `try` in a loop when the function also uses a struct or tuple of arrays and

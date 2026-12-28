@@ -882,35 +882,9 @@ function preserve_ends(token::LLVM.CallInst)::Vector{LLVM.CallInst}
     return stops
 end
 
-# Whether control can get from `token` to `call` without passing any of `stops`.
-function reaches_preserved(token::LLVM.CallInst, stops::Vector{LLVM.CallInst}, call::LLVM.CallInst)::Bool
-    seen = Set{LLVM.BasicBlock}()
-    todo = LLVM.BasicBlock[token.parent]
-    started = false
-    while !isempty(todo)
-        bb = pop!(todo)
-        ended = false
-        for inst in bb.instructions
-            if !started
-                started = inst == token
-                continue
-            end
-            inst == call && return true
-            ended = isa(inst, LLVM.CallInst) && inst in stops
-            ended && break
-        end
-        ended && continue
-        for next in bb.terminator.successors
-            next in seen && continue
-            push!(seen, next)
-            push!(todo, next)
-        end
-    end
-    return false
-end
-
 # The calls of `gc_preserve_begin` in the `try` of `region` whose objects are preserved at `call`. What
-# begins before the `try` ends after the `catch` too.
+# begins before the `try` ends after the `catch` too. One with several ends counts after them too: the
+# reverse pass needs the place where all of them meet, and an exit before it leaves none.
 function preserves_at(tree::LLVM.DomTree, region::TryRegion, call::LLVM.CallInst)::Vector{LLVM.CallInst}
     tokens = LLVM.CallInst[]
     mod = call.parent.parent.parent
@@ -921,8 +895,8 @@ function preserves_at(tree::LLVM.DomTree, region::TryRegion, call::LLVM.CallInst
         instruction_dominates(tree, token, call) && !instruction_dominates(tree, token, region.enter) || continue
         stops = preserve_ends(token)
         isempty(stops) && continue
-        open = length(stops) == 1 ? !instruction_dominates(tree, only(stops), call) : reaches_preserved(token, stops, call)
-        open && push!(tokens, token)
+        length(stops) == 1 && instruction_dominates(tree, only(stops), call) && continue
+        push!(tokens, token)
     end
     return tokens
 end
