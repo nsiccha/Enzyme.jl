@@ -156,6 +156,24 @@ function precompile_handlers()
     return nothing
 end
 
+# Ask for these specializations before the first derivative. When Julia 1.10 infers them
+# while compiling the rest of the interpreter it can cache only their return types. A
+# later `precompile` then succeeds but leaves each new session to compile them again.
+@static if VERSION < v"1.11-"
+    @setup_workload begin
+        CC = Core.Compiler
+        interp = Compiler.Interpreter.EnzymeInterpreter{Nothing}
+        for state in (CC.InferenceState, CC.IRInterpretationState)
+            precompile(CC.abstract_call, (interp, CC.ArgInfo, CC.StmtInfo, state, Int))
+        end
+        precompile(CC.abstract_apply, (interp, Vector{Any}, CC.StmtInfo, CC.InferenceState, Int))
+        precompile(
+            CC.abstract_call_method_with_const_args,
+            (interp, CC.MethodCallResult, Any, CC.ArgInfo, CC.StmtInfo, Core.MethodMatch, CC.InferenceState, Nothing),
+        )
+    end
+end
+
 # `__init__` sets up the JIT of a loaded Enzyme, and it has not run in the process that writes
 # Enzyme's own image. An extension's image is written with Enzyme loaded, so this stays out of
 # the macro: running it a second time there would make a second JIT.

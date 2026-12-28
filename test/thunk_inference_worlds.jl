@@ -74,6 +74,85 @@ new_first(x::Float64) = x * x * x
     @test length(Enzyme.Compiler.cache) == n
 end
 
+# Compile both derivatives before adding methods. If the methods already exist when
+# inference first runs, the old lookup has an upper bound and needs no invalidation.
+@noinline specialize_old_first(x) = x * x
+@noinline specialize_new_first(x) = x * x
+
+function check_world_return(world, f, value, slope; checked_first = false)
+    l = WorldLoss(f)
+    x = [3.0]
+    types = Tuple{typeof(l), typeof(x)}
+    checked = checked_first ? only(Base.return_types(world_gradient, types; world)) : nothing
+    for mode in (Reverse, Forward)
+        rt = Base.invoke_in_world(world, Enzyme.Compiler.primal_return_type, mode, typeof(l), Tuple{typeof(x)})
+        @test rt === typeof(value)
+    end
+    if !checked_first
+        checked = only(Base.return_types(world_gradient, types; world))
+    end
+    @test checked === Tuple{typeof(value), typeof(x)}
+    @test Base.invoke_in_world(world, world_gradient, l, x) == (value, [slope])
+    return @test Base.invoke_in_world(world, world_tangent, l, x) == slope
+end
+
+@testset "A more specific callee changes the inferred return type" begin
+    old = Base.get_world_counter()
+    check_world_return(old, specialize_old_first, 9.0, 6.0)
+    check_world_return(old, specialize_new_first, 9.0, 6.0; checked_first = true)
+    n = length(Enzyme.Compiler.cache)
+    @eval specialize_old_first(x::String) = x
+    check_world_return(Base.get_world_counter(), specialize_old_first, 9.0, 6.0)
+    @test length(Enzyme.Compiler.cache) == n
+
+    @eval @noinline specialize_old_first(x::Float64) = Float32(x * x * x)
+    @eval @noinline specialize_new_first(x::Float64) = Float32(x * x * x)
+    new = Base.get_world_counter()
+    check_world_return(old, specialize_old_first, 9.0, 6.0)
+    check_world_return(new, specialize_old_first, 27.0f0, 27.0)
+    check_world_return(new, specialize_new_first, 27.0f0, 27.0; checked_first = true)
+    check_world_return(old, specialize_new_first, 9.0, 6.0; checked_first = true)
+end
+
+# The result type can stay the same even when the inferred constant changes.
+@noinline area_at_radius(r) = 1.0
+twice_area(x) = 2.0 * area_at_radius(x[1])
+
+@testset "A more specific callee no longer returns a constant" begin
+    x = [3.0]
+    @test world_gradient(twice_area, x) == (2.0, [0.0])
+    @test world_tangent(twice_area, x) == 0.0
+    @eval @noinline area_at_radius(r::Float64) = r * r
+    @test Base.invokelatest(world_gradient, twice_area, x) == (18.0, [12.0])
+    @test Base.invokelatest(world_tangent, twice_area, x) == 12.0
+end
+
+# The return type stays Float64. Invalidation must reach the differentiated
+# function through each helper even when the helper is not inlined.
+one_leaf(x::Number) = 2.0 * x
+@noinline one_inner(x) = one_leaf(x)
+one_outer(x) = one_inner(x) + x
+
+two_leaf(x::Number) = 2.0 * x
+@noinline two_inner(x) = two_leaf(x)
+@noinline two_middle(x) = two_inner(x)
+two_outer(x) = two_middle(x) + x
+
+world_scalar_gradient(f) = only(Enzyme.gradient(Reverse, Const(f), 1.0))
+
+@testset "A more specific method behind one or two helpers" begin
+    for f in (one_outer, two_outer)
+        @test Base.invokelatest(f, 1.0) === 3.0
+        @test Base.invokelatest(world_scalar_gradient, f) === 3.0
+    end
+    @eval one_leaf(x::Float64) = 3.0 * x
+    @eval two_leaf(x::Float64) = 3.0 * x
+    for f in (one_outer, two_outer)
+        @test Base.invokelatest(f, 1.0) === 4.0
+        @test Base.invokelatest(world_scalar_gradient, f) === 4.0
+    end
+end
+
 # GPUCompiler 2.30 caps the code in its Julia 1.10 cache just below `typemax(UInt)`. Inference
 # in the generators of `thunk` and `primal_return_type` took such callees for replaced ones and
 # stored no backedges for them, so redefining one left the derivative of its old code in use.

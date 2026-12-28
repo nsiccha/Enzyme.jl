@@ -378,6 +378,32 @@ end
     end
 end
 
+if VERSION < v"1.11-"
+    @testset "The first checked Reverse call has the compiler for primal inference" begin
+        precompile_test_harness() do load_path
+            trace = joinpath(load_path, "trace.jl")
+            code = """
+            using Enzyme
+            f(x) = sum(abs2, x) + x[1]
+            checked(x, dx) = autodiff(Reverse, f, Active, Duplicated(x, dx))
+            x = [2.0, 3.0]
+            dx = zero(x)
+            rt = only(Base.return_types(checked, Tuple{typeof(x), typeof(dx)}))
+            @assert typeof(checked(x, dx)) === rt
+            print(join(dx, " "))
+            """
+            ok, fields = run_child(load_path, code, `--trace-compile=$trace`)
+            @test ok
+            ok && @test parse.(Float64, fields) == [5.0, 6.0]
+            compiled = readlines(trace)
+            @test !isempty(compiled)
+            for name in ("abstract_call", "abstract_apply", "abstract_call_method_with_const_args")
+                @test filter(contains("typeof(Core.Compiler.$name), Enzyme.Compiler.Interpreter.EnzymeInterpreter"), compiled) == []
+            end
+        end
+    end
+end
+
 # The activity of a type is compiled into a package image as a constant. Its edges are to
 # the hook calls it was built from, here `eltype` of a pointer type that has no method for
 # it while the package precompiles. Julia verifies them against the loaded methods when

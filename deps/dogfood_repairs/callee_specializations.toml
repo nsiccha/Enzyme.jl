@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, Reverse and Forward follow more specific callee methods even through non-inlined helpers"
+tests = ["test/thunk_inference_worlds.jl"]

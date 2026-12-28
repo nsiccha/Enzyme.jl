@@ -18,6 +18,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   replaced or swapped, in a dictionary, or if a function that is not inlined stores or picks an element.
   An array that `IdDict(key => a)` holds can still lose its derivative without an error in Reverse on
   Julia 1.12. Check with `Enzyme.has_dogfood_repair(:const_in_lists)`.
+- On Julia 1.10, adding a more specific method for a function called by
+  differentiated code could silently give a wrong value and derivative in
+  Reverse and Forward, even when the return type stayed the same. Check
+  with `Enzyme.has_dogfood_repair(:callee_specializations)`.
 - Reverse no longer raises `EnzymeRuntimeActivityError` for a correct program that fills a `Const`
   array with constants from an array that the function makes, such as `copyto!(a, [3.0, 4.0])` or
   `a .= [3.0, 4.0]` on Julia 1.10, and `copyto!(view(a, 1:2), [3.0, 4.0])`. Numbers that depend on a
@@ -35,6 +39,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   wrong without an error. Where the result of such a call is written to, Enzyme now keeps a copy
   of what it reads from the array, also if the call returns another array. Check for
   `const_overwritten_through_unknown` with `Enzyme.has_dogfood_repair`.
+- Reverse can again differentiate a function that reads an array from a list in another list, such as
+  `h = Any[Any[a]]; (h[1]::Vector{Any})[1]::Vector{Float64}`, on Julia 1.12 and later. It stopped with
+  `EnzymeNoDerivativeError` ("cannot handle unknown binary operator") since the repair
+  `view_index_copy`, which hid type checks from LLVM.
 - Reverse can differentiate through a view such as `view(2 .* x, ones(Int, 3))`
   on Julia 1.12. When checking whether the arrays share storage, the compiler
   could use the floating-point data pointer to copy the integer indices.
@@ -94,6 +102,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   mutable object such as a `Ref` holds the buffer and the other array is known.
   Enzyme can compare the current storage ranges directly. Check with
   `Enzyme.has_dogfood_repair(:inline_array_fields)`.
+- On Julia 1.10, Enzyme now precompiles more of the code that infers a
+  primal's return type. The first Reverse derivative of an array reduction
+  previously compiled these inference routines during the call.
 - When compiling a Reverse gradient with many arrays, Enzyme now indexes
   possible reads and writes once per batch. Looking up another array skips
   unrelated instructions and reuses the locations of simple pointer fields.
