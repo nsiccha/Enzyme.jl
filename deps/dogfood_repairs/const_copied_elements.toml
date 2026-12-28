@@ -1,0 +1,2 @@
+summary = "Reverse raises instead of returning zeros when a single number is copied into a Const array, as with copyto!(a, 2, x, 1, 1), and read there"
+tests = ["test/const_copied_elements.jl"]

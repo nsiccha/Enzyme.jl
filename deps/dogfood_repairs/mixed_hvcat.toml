@@ -1,0 +1,2 @@
+summary = "Differentiate matrix literals that mix numbers with dense vectors and matrices, including constant blocks and supported array wrappers."
+tests = ["test/mixed_hvcat.jl"]

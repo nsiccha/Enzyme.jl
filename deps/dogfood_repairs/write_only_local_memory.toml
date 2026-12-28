@@ -1,0 +1,2 @@
+summary = "C/C++ plugin: a masked store (from LLVM 16 on) or a call marked enzyme_inactive that only writes to memory of the function no longer stops the plugin with \"Illegal replace ficticious phi\" where the reverse pass does not need that memory"
+libenzyme_build = "26c3539c2c39b93804bb1605368a80f1ec9c9b29"

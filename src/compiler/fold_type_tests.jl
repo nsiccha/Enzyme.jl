@@ -25,6 +25,12 @@ function type_test_constant(@nospecialize(v::LLVM.Value), enzyme_ctx::Union{Enzy
             return convert(UInt, v)
         elseif v isa LLVM.PointerNull
             return UInt(0)
+        elseif v isa LLVM.PtrToIntInst || v isa LLVM.ConstantExpr && v.opcode == LLVM.Opcode.PtrToInt
+            # LLVM drops the conversions of both addresses only where it sees the comparison.
+            v.value_type == LLVM.IntType(Sys.WORD_SIZE) || return nothing
+            v = v.operands[1]
+        elseif v isa LLVM.BitCastInst || v isa LLVM.AddrSpaceCastInst
+            v = v.operands[1]
         elseif v isa LLVM.ConstantExpr && v.opcode in
                 (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.IntToPtr)
             v = v.operands[1]

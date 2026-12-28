@@ -1,0 +1,2 @@
+summary = "C/C++ plugin: the derivative of a number that a function returns packed into an integer, as C does for struct { float v; int n; }, is kept instead of silently zero, or the plugin stops with an error"
+libenzyme_build = "26c3539c2c39b93804bb1605368a80f1ec9c9b29"
