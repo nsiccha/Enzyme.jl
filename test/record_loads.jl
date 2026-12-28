@@ -7,6 +7,37 @@ struct NumberAndArray{T, A}
     a::A
 end
 
+@static if VERSION >= v"1.11-"
+    # With --check-bounds=yes, Base used to clear the floating field with
+    # a null pointer store, giving Enzyme two types for the same location.
+    function edit_record(t, ::Val{op}) where {op}
+        w = [NumberAndArray(t, zeros(2, 2)), NumberAndArray(2t, zeros(2, 2))]
+        if op === :insert
+            insert!(w, 2, NumberAndArray(4t, zeros(2, 2)))
+            return w[2].x
+        elseif op === :pop
+            return pop!(w).x
+        elseif op === :popfirst
+            return popfirst!(w).x
+        elseif op === :delete
+            deleteat!(w, 1)
+        elseif op === :resize
+            resize!(w, 1)
+        elseif op === :pushfirst
+            pushfirst!(w, NumberAndArray(4t, zeros(2, 2)))
+        end
+        return w[1].x
+    end
+
+    @testset "Clearing an inline record with a number and a reference" begin
+        for (op, d) in ((:insert, 4), (:pop, 2), (:popfirst, 1), (:delete, 2), (:resize, 1), (:pushfirst, 4))
+            edit = Const(Val(op))
+            @test autodiff(Reverse, edit_record, Active, Active(0.35), edit)[1][1] == d
+            @test only(autodiff(Forward, edit_record, Duplicated(0.35, 1.0), edit)) == d
+        end
+    end
+end
+
 # Each copies its record argument whole into its result, which Julia 1.10 emits
 # as one load of the whole record.
 @noinline nest(r, D) = NumberAndArray(r, D)

@@ -1,0 +1,2 @@
+summary = "On Julia 1.11 and later, Forward and Reverse preserve the type of numeric fields when clearing an inline record containing a reference. With forced bounds checks, insert!, popfirst! and deleteat! on such vectors could raise IllegalTypeAnalysisException."
+tests = ["test/record_loads.jl"]
