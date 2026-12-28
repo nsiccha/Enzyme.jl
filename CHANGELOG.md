@@ -11,12 +11,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   differentiated argument through an error that it caught, for example
   `try b[5] catch e; e.a[1] = x[1] end`, and then reads `b[1]`. The error holds the array, but Enzyme has no
   derivative for what is read from an error, so it was lost without an error, also with runtime activity.
-  Write through the variable that holds the array instead. The check runs where the number is written, and
-  only raises if the error really leads to that place: a copy of the array, a new array made from it and any
-  other array stay right. Not covered: a function that returns the array from an error that it caught if only
-  its caller writes there; errors kept in a list, with runtime activity; and a number that depends on an
-  argument and is read from the error itself, as in `catch e; e.val end`. The derivative can still be lost
-  without an error there.
+  Write through the variable that holds the array instead. The check runs where the number is written, or
+  where a function is called that may write it, and only raises if the error really leads to that array: a copy
+  of the array, a new array made from it and any other array stay right. It also raises if the error holds an
+  array that has a derivative and the program gets that array back from a method: use the variable there, too.
+  Not covered: a function that returns the array from an error that it caught if only its caller writes there;
+  a method that is only known when the program runs and gets the array in a new list or together with other
+  arrays; errors kept in a list, with runtime activity; and a number that depends on an argument and is read
+  from the error itself, as in `catch e; e.val end`. The derivative can still be lost without an error there.
   Check with `Enzyme.has_dogfood_repair(:caught_error_storage)`.
 - Reverse and Forward now raise `EnzymeRuntimeActivityError` when a function writes numbers that depend
   on a differentiated argument into a `Const` array through a list or a dictionary that holds it, for

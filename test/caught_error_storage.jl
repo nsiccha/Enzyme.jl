@@ -295,9 +295,49 @@ ces_grown_with_constant(x) = (
         push!((e::CESError).b, 7.0)
     end; b[3] * x[1]
 )
+# What a dynamic call gets holds the error and numbers with a derivative: a tuple, keyword arguments, or many arrays.
+@noinline ces_second_product(t) = t[2][1] * t[2][2]
+ces_error_and_numbers(x) = (
+    w = 2 .* x; s = 0.0; try
+        ces_get([3.0, 4.0], 5)
+    catch e
+        s = ces_second_product((e, w))::Float64
+    end; s
+)
+@noinline ces_keyword_product(; err, w) = w[1] * w[2]
+ces_error_in_keyword(x) = (
+    w = 2 .* x; s = 0.0; try
+        ces_get([3.0, 4.0], 5)
+    catch e
+        s = ces_keyword_product(; err = e, w)::Float64
+    end; s
+)
+@noinline ces_many(e, x) = [[k * x[1]] for k in 1:10_050]
+@noinline ces_first_two(l) = l[1][1] + l[2][1]
+const CES_MANY = Ref{Any}(ces_many)
+const CES_FIRST_TWO = Ref{Any}(ces_first_two)
+ces_many_arrays(x) = (
+    s = 0.0; try
+        ces_get([3.0, 4.0], 5)
+    catch e
+        s = CES_FIRST_TWO[](CES_MANY[](e, x))::Float64
+    end; s
+)
+# The error holds the array with the derivative, which the program gets back from a method.
+@noinline ces_given_back(e, y) = (e isa CESError || rethrow(); y)
+const CES_GIVEN_BACK = Ref{Any}(ces_given_back)
+const CES_SQUARES = Ref{Any}(y -> sum(abs2, y))
+ces_recovered(x) = (
+    y = 2 .* x; s = 0.0; try
+        ces_throw(y)
+    catch e
+        s = CES_SQUARES[](CES_GIVEN_BACK[](e, y))::Float64
+    end; s
+)
 const CES_RIGHT = (
     ces_read, ces_copy, ces_copy_dynamic, ces_other, ces_not_thrown, ces_other_chosen, ces_fallback, ces_rethrow,
     ces_not_picked, ces_new_array, ces_wrapped, ces_with_report, ces_grown_copy, ces_other_grown, ces_grown_with_constant,
+    ces_error_and_numbers, ces_error_in_keyword, ces_many_arrays, ces_recovered,
 )
 # With runtime activity only: the plain modes refuse them for another reason on some versions of Julia.
 ces_constant(x) = (
@@ -390,19 +430,48 @@ end
     ces_check(f, CES_REVERSE[2:2], CES_FORWARD[2:2])
 end
 
-@testset "What a caught error leads to" begin
-    shares = Enzyme.Compiler.shares_caught_data
+@testset "Whether an operand holds only what a caught error leads to" begin
+    only = Enzyme.Compiler.only_caught_data
     a = [1.0, 2.0]
     err = BoundsError(a, 5)
-    @test shares(err, a)
-    @test shares(err, view(a, 1:1))
-    @test shares(err, reshape(a, 1, 2))
-    @test shares(err, Any[a])
-    @test shares(CESError(a), a)
-    @test !shares(err, copy(a))
-    @test !shares(err, 5)
-    @test !shares(err, "text")
-    @test !shares(err, Float64[])
+    @test only(err, a)
+    @test only(err, reshape(a, 1, 2))
+    @test only((err, [3.0]), (a, 5))
+    @test only(CESError(a), a)
+    @test !only(err, (err, [3.0]))
+    @test !only(err, Any[a])
+    @test !only(err, copy(a))
+    @test !only(err, 5)
+    @test !only(err, "text")
+    @test !only(err, Float64[])
+    @test !only(BoundsError([[1.0] for _ in 1:20_000]), [[1.0] for _ in 1:20_000])
+end
+
+@testset "Whether a caught error leads to an array" begin
+    holds = Enzyme.Compiler.holds_memory_of
+    a = [1.0, 2.0]
+    err = BoundsError(a, 5)
+    @test holds(err, a)
+    @test holds(err, reshape(a, 1, 2))
+    @test holds(BoundsError(reshape(a, 1, 2), 5), a)
+    @test holds(BoundsError(view(a, 2:2), 5), a)
+    @test holds(BoundsError(Any[1, a]), a)
+    @test !holds(err, copy(a))
+    @test !holds(err, Float64[])
+    many = [[1.0] for _ in 1:20_000]
+    @test holds(BoundsError(many), many[end])
+    @test !holds(BoundsError(many), a)
+    m = CESNumber(1.0)
+    @test holds(m, m)
+    @test holds(CompositeException(Any[err, m]), m)
+    @test !holds(err, m)
+    failed = try
+        wait(Threads.@spawn throw(err))
+    catch e
+        e
+    end
+    @test holds(failed, a)
+    @test !holds(failed, m)
 end
 
 @testset "What memory a caught error leads to" begin
