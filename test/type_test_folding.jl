@@ -77,3 +77,65 @@ end
         end
     end
 end
+
+# From Julia 1.12 on, a type test compares addresses. LLVM drops the conversions of both to integers,
+# but not where Enzyme hid the comparison from it: the type is then a load below a `ptrtoint`.
+# The object is an array, whose tag is the address of its type on every version. That of `nothing` is
+# a small number from Julia 1.13 on.
+function converted_type_test(wanted; bits = Sys.WORD_SIZE, second = "@ejl_array", predicate = "eq", swapped = false)
+    typed = LLVM.supports_typed_pointers(LLVM.context())
+    tracked = typed ? "{} addrspace(10)*" : "ptr addrspace(10)"
+    plain, slot = typed ? ("{}*", "{}**") : ("ptr", "ptr")
+    lhs, rhs = swapped ? ("%typeint", "%tagint") : ("%tagint", "%typeint")
+    return parse(
+        LLVM.Module, """
+        @ejl_array = external addrspace(10) global {}
+        @ejl_wanted = external addrspace(10) global {}
+        @jl_true = external addrspace(10) global {}
+        @type_slot = external global $plain
+        declare $tracked @julia.typeof($tracked)
+        define i1 @test(i1 %choose, $tracked %unknown) {
+            %object = select i1 %choose, $tracked @ejl_array, $tracked $second
+            %tag = call $tracked @julia.typeof($tracked %object)
+            %tagint = ptrtoint $tracked %tag to i$bits
+            %type = load $plain, $slot @type_slot
+            %typeint = $(replace(wanted, "TRACKED" => tracked, "PLAIN" => plain)) to i$bits
+            %test = icmp $predicate i$bits $lhs, $rhs
+            ret i1 %test
+        }
+        """
+    )
+end
+
+# A compilation that knows the array, and the type that the test asks for unless it is `nothing`.
+function converted_type_test_context(@nospecialize(T))
+    enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+    enzyme_ctx.inserted_values["array"] = [1.0]
+    T === nothing && return enzyme_ctx
+    enzyme_ctx.inserted_values["wanted"] = T
+    enzyme_ctx.julia_values["type_slot"] = T
+    return enzyme_ctx
+end
+
+@testset "Exact type tests of two addresses converted to integers" begin
+    LLVM.Context() do ctx
+        for predicate in ("eq", "ne"), swapped in (false, true),
+                wanted in ("ptrtoint PLAIN %type", "ptrtoint TRACKED @ejl_wanted"), T in (Vector{Float64}, Float64)
+            mod = converted_type_test(wanted; predicate, swapped)
+            @test Enzyme.Compiler.fold_type_tests!(mod, converted_type_test_context(T)) == 1
+            @test folded_type_test_result(mod) === ((T === Vector{Float64}) == (predicate == "eq"))
+            LLVM.verify(mod)
+        end
+
+        # An unknown type, a genuine mixed answer, an unknown object and a truncated address retain the check.
+        for (options, T) in (
+                ((;), nothing), ((; second = "@jl_true"), Vector{Float64}),
+                ((; second = "%unknown"), Vector{Float64}), ((; bits = 8), Vector{Float64}),
+            )
+            mod = converted_type_test("ptrtoint PLAIN %type"; options...)
+            @test Enzyme.Compiler.fold_type_tests!(mod, converted_type_test_context(T)) == 0
+            @test folded_type_test_result(mod) === nothing
+            LLVM.verify(mod)
+        end
+    end
+end
