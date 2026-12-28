@@ -1649,6 +1649,10 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
         numbers = numbers || may_lose_numbers(t, places, t.region.enter) && !isempty(number_addresses(inst, t.known))
     end
     lost = numbers ? replaced : ChangedPlace[]
+    # The calls with nothing changed before them: those that change something themselves, and those that do not.
+    first_changes, harmless = LLVM.CallInst[], LLVM.CallInst[]
+    # Whether an exception can get no handler of its own.
+    shared = false
     for bb in blocks
         depth = t.depths[bb]
         before = ChangedPlace[]
@@ -1665,9 +1669,12 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
                         # Next to the program, only the code that always throws is missing.
                         isempty(before) || !never_returns(inst) ||
                             (can_install_handler(t, inst) ? push!(found.calls, inst => ChangedPlace[]) : push!(found.lost, inst))
-                    elseif isempty(before) || !can_install_handler(t, inst) || leaves_loop(t, bb) || splits_preserve(t, inst)
+                    elseif !can_install_handler(t, inst) || leaves_loop(t, bb) || splits_preserve(t, inst)
+                        shared = true
                         union!(found.others, before, changed_places(t, inst, t.region.enter, true))
                         isempty(before) || union!(found.others, lost)
+                    elseif isempty(before)
+                        push!(isempty(changed_places(t, inst, t.region.enter, true)) ? harmless : first_changes, inst)
                     else
                         push!(found.calls, inst => changed_places(t, inst, inst, true))
                     end
@@ -1675,6 +1682,16 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
             end
             append!(before, changed_places(t, inst, t.region.enter))
         end
+    end
+    # What a later call changed does not matter after such an exception, as from a test of the arguments. A handler
+    # keeps the two apart, and none is needed if all exceptions without one are alike.
+    if !isempty(found.others)
+        append!(found.calls, Pair{LLVM.CallInst, Vector{ChangedPlace}}[inst => ChangedPlace[] for inst in harmless])
+    end
+    if shared || !isempty(harmless) || length(first_changes) > 1
+        append!(found.calls, Pair{LLVM.CallInst, Vector{ChangedPlace}}[inst => changed_places(t, inst, inst, true) for inst in first_changes])
+    elseif !isempty(first_changes)
+        union!(found.others, changed_places(t, only(first_changes), t.region.enter, true))
     end
     return found
 end

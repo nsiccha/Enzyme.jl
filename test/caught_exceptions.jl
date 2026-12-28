@@ -1165,6 +1165,76 @@ end
     @test result(5) isa LostUpdate
 end
 
+# A test of the arguments fails before the `try` changed anything. What the calls behind it change does not matter then.
+@noinline check_first(k) = k == 5 ? throw(ArgumentError("k")) : nothing
+@noinline scale_first!(w, x, k) = (w[1] *= x; k == 7 && fail(k); nothing)
+@noinline swap_first!(o, x, k) = (o.w[1] *= x; o.w = o.old; k == 7 && fail(k); nothing)
+module CheckFirst
+    import ..check_first, ..scale_first!, ..swap_first!, ..Link
+    scaled(x, k) = (
+        w = [x, 2x]; s = 0.3x; try
+            check_first(k); scale_first!(w, x, k)
+        catch
+            s += 2x
+        end; s + w[1]
+    )
+    in_branches(x, k) = (
+        w = [x, 2x]; s = 0.3x; try
+            check_first(k); x > 0 ? scale_first!(w, x, k) : scale_first!(w, 2x, k)
+        catch
+            s += 2x
+        end; s + w[1]
+    )
+    swapped(x, k) = (
+        o = Link([x, 2x], [3x, x]); s = 0.3x; try
+            check_first(k); swap_first!(o, x, k)
+        catch
+            s += 2x
+        end; s + o.w[1]
+    )
+    # A call in a loop gets no handler of its own.
+    looped(x, k) = (
+        w = [x, 2x]; s = 0.3x; try
+            check_first(k)
+            for i in 1:3
+                scale_first!(w, x, i == 2 ? k : 1)
+            end
+        catch
+            s += 2x
+        end; s + w[1]
+    )
+    threads(x, k) = (
+        w = [x, 2x]; s = 0.3x; try
+            check_first(k)
+            Threads.@threads for i in 1:2
+                w[i] *= x
+            end
+            s = sum(w)
+        catch
+            s += 2x
+        end; s + w[2]
+    )
+    tasks(x, k) = (
+        w = [x, 2x]; s = 0.3x; try
+            check_first(k)
+            @sync for i in 1:2
+                Threads.@spawn w[i] *= x
+            end
+            s = sum(w)
+        catch
+            s += 2x
+        end; s + w[2]
+    )
+end
+@testset "a check before the first change: $(nameof(f))" for f in (
+        CheckFirst.scaled, CheckFirst.in_branches, CheckFirst.swapped, CheckFirst.looped, CheckFirst.threads, CheckFirst.tasks,
+    )
+    for k in (1, 5)
+        @test autodiff(Reverse, f, Active, Active(0.7), Const(k))[1][1] ≈ central(f, 0.7, k) atol = 1.0e-7
+    end
+    f in (CheckFirst.threads, CheckFirst.tasks) || @test_throws LostUpdate autodiff(Reverse, f, Active, Active(0.7), Const(7))
+end
+
 # A half precision number that a loop of the `try` changes.
 @noinline half_step(p, s) = p + Float16(s)
 half(x, k) = (
