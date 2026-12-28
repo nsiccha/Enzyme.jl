@@ -2303,7 +2303,7 @@ function rt_jl_setfield_aug(dptr::T, idx, ::Val{isconst}, val, dval) where {T, i
     return nothing
 end
 
-function rt_jl_setfield_rev(dptr::T, idx, ::Val{isconst}, val, dval, @nospecialize(before)) where {T, isconst}
+function rt_jl_setfield_rev(dptr::T, idx, ::Val{isconst}, val, dval, @nospecialize(before) = nothing) where {T, isconst}
     RT = Core.Typeof(val)
     state = active_reg_nothrow(RT)
     return if state == ActiveState
