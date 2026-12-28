@@ -1101,6 +1101,27 @@ function fold_union_tag_tests!(fn::LLVM.Function, slots, domains)
     return length(tests)
 end
 
+# Julia compares the address of a returned union with null before it reads it. Once the fold above
+# has left only the slot there, the answer is known, but LLVM does not look through the cast to
+# Julia's address space for it, and the comparison would count as another use of the slot.
+function fold_union_slot_null_tests!(fn::LLVM.Function)
+    tests = Tuple{LLVM.ICmpInst, Bool}[]
+    for bb in fn.blocks, inst in bb.instructions
+        inst isa LLVM.ICmpInst || continue
+        predicate = LLVM.API.LLVMGetICmpPredicate(inst)
+        predicate == LLVM.API.LLVMIntEQ || predicate == LLVM.API.LLVMIntNE || continue
+        a, b = inst.operands
+        a isa LLVM.PointerNull && ((a, b) = (b, a))
+        b isa LLVM.PointerNull && pointer_cast_source(a) isa LLVM.AllocaInst || continue
+        push!(tests, (inst, predicate == LLVM.API.LLVMIntNE))
+    end
+    for (test, answer) in tests
+        LLVM.replace_uses!(test, LLVM.ConstantInt(LLVM.Int1Type(), answer))
+        LLVM.erase!(test)
+    end
+    return length(tests)
+end
+
 # A stack slot of one function, not passed to a call, whose accesses each belong to one
 # member by a test of a returned type index: a copy of a union's payload made after the call.
 function split_union_stack_slot!(slot::LLVM.AllocaInst, slots, domains, dl)
@@ -1151,6 +1172,7 @@ function split_union_payload_slots!(mod::LLVM.Module, enzyme_ctx)
     for fn in mod.functions
         isempty(fn.blocks) && continue
         folded += fold_union_tag_tests!(fn, slots, domains)
+        folded += fold_union_slot_null_tests!(fn)
     end
     if folded != 0
         run!(SimplifyCFGPass(), mod)

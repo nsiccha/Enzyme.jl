@@ -502,6 +502,8 @@ function learn_float_fact!(facts::Vector{FloatTagFact}, @nospecialize(tested::LL
                 return learn_float_fact!(facts, tested.operands[other], yes, taken != convert(Bool, flip), depth - 1)
             end
         elseif (tested isa LLVM.AndInst && taken) || (tested isa LLVM.OrInst && !taken)
+            # The other outcome says nothing about the parts, only that it is not this one.
+            push_float_fact!(facts, FloatTagFact(tested, Tuple{LLVM.Value, LLVM.Value}[], LLVM.ConstantInt(taken), true))
             return learn_float_fact!(facts, tested.operands[1], yes, taken, depth - 1) &&
                 learn_float_fact!(facts, tested.operands[2], yes, taken, depth - 1)
         elseif tested isa LLVM.ICmpInst
@@ -1051,30 +1053,19 @@ function reachable_blocks!(reachable::Set{LLVM.BasicBlock}, predecessors, fn::LL
     return nothing
 end
 
-# Record, for each block that one edge alone enters, what that edge says about a value that a PHI
-# merges or that more than one branch or select tests.
-function record_float_facts!(cx::MixedFloats, fn::LLVM.Function)
-    tested = Dict{LLVM.Value, Int}()
-    for bb in fn.blocks
-        bb in cx.reachable || continue
-        for inst in bb.instructions
-            leaves = LLVM.Value[]
-            learned = FloatTagFact[]
-            if inst isa LLVM.SelectInst && (inst.operands[1]).value_type == LLVM.Int1Type()
-                learn_float_fact!(learned, inst.operands[1], LLVM.ConstantInt(true), true)
-                learn_float_fact!(learned, inst.operands[1], LLVM.ConstantInt(true), false)
-            elseif (inst isa LLVM.BrInst && LLVM.isconditional(inst)) || inst isa LLVM.SwitchInst
-                for successor in inst.successors
-                    learn_float_edge!(learned, bb, successor)
-                end
-            end
-            for fact in learned
-                fact.leaf in leaves && continue
-                push!(leaves, fact.leaf)
-                tested[fact.leaf] = get(tested, fact.leaf, 0) + 1
-            end
-        end
+# Whether anything but the test itself can depend on the leaf of `fact`.
+function is_float_tag(fact::FloatTagFact)::Bool
+    fact.leaf isa LLVM.PHIInst && return true
+    count = 0
+    for _ in fact.leaf.uses
+        count += 1
+        count >= 2 && return true
     end
+    return false
+end
+
+# Record, for each block that one edge alone enters, what that edge says about the values tested.
+function record_float_facts!(cx::MixedFloats, fn::LLVM.Function)
     for bb in fn.blocks
         bb in cx.reachable || continue
         preds = float_predecessors(cx, bb)
@@ -1083,8 +1074,7 @@ function record_float_facts!(cx::MixedFloats, fn::LLVM.Function)
         learn_float_edge!(learned, preds[1], bb)
         facts = FloatTagFact[]
         for fact in learned
-            fact.leaf isa LLVM.PHIInst || get(tested, fact.leaf, 0) >= 2 || continue
-            push!(facts, fact)
+            is_float_tag(fact) && push!(facts, fact)
         end
         isempty(facts) || push!(cx.anchors, (bb, facts))
     end
@@ -1144,9 +1134,93 @@ function record_float_suspects!(cx::MixedFloats, fn::LLVM.Function)::Vector{LLVM
     return order
 end
 
+# What holds where `user`, which reads `read`, has an effect, or `nothing` if it never has one. LLVM
+# converts a member before the select or the branch that decides whether the result is used.
+function float_facts_of_use(cx::MixedFloats, @nospecialize(read::LLVM.Value), user::LLVM.Instruction)::Union{Nothing, Vector{FloatTagFact}}
+    facts = float_facts_in(cx, user.parent)
+    value = read
+    for _ in 1:4
+        if user isa LLVM.SelectInst
+            condition, yes, no = user.operands
+            (yes == value) != (no == value) && condition != value && condition.value_type == LLVM.Int1Type() || return facts
+            facts = copy(facts)
+            return learn_float_fact!(facts, condition, LLVM.ConstantInt(true), yes == value) ? facts : nothing
+        elseif user isa LLVM.PHIInst
+            from = nothing
+            for (incoming, pred) in user.incoming
+                incoming == value || continue
+                from === nothing || return facts
+                from = pred
+            end
+            from === nothing && return facts
+            from in cx.reachable || return nothing
+            across = copy(facts)
+            for fact in float_facts_in(cx, from)
+                push_float_fact!(across, fact)
+            end
+            return learn_float_edge!(across, from, user.parent) ? across : nothing
+        end
+        user isa Union{LLVM.FPExtInst, LLVM.FPTruncInst, LLVM.FNegInst} || return facts
+        uses = collect(user.uses)
+        length(uses) == 1 || return facts
+        value = user
+        user = uses[1].user::LLVM.Instruction
+    end
+    return facts
+end
+
+# Whether the plan only passes on numbers that already have its type.
+function float_plan_typed(cx::MixedFloats, plan::FloatPlan, seen::Set{Int})::Bool
+    (plan.kind == FLOAT_PLAN_VALUE || plan.kind == FLOAT_PLAN_EXCLUDED) && return true
+    if plan.kind == FLOAT_PLAN_SELECT
+        first_arm, second_arm = plan.arms::Tuple{FloatPlan, FloatPlan}
+        return float_plan_typed(cx, first_arm, seen) && float_plan_typed(cx, second_arm, seen)
+    elseif plan.kind == FLOAT_PLAN_MERGE
+        plan.at in seen && return true
+        push!(seen, plan.at)
+        for (_, incoming) in cx.merges[plan.at].incoming
+            float_plan_typed(cx, incoming, seen) || return false
+        end
+        return true
+    end
+    return false
+end
+
+# LLVM also stores a member as the integer with its bits. Give each such store of a value that may
+# be of either type the bits of the float that the branches before it prove it is.
+function split_mixed_float_stores!(builder::IRBuilder, cx::MixedFloats, fn::LLVM.Function)::Int
+    stores = LLVM.StoreInst[]
+    for bb in fn.blocks
+        bb in cx.reachable || continue
+        for inst in bb.instructions
+            inst isa LLVM.StoreInst && !is_float_slot_access(cx, inst) && push!(stores, inst)
+        end
+    end
+    changed = 0
+    for store in stores
+        stored = store.operands[1]
+        stored.value_type isa LLVM.IntegerType || continue
+        width = float_bits_width(stored.value_type)
+        ty = width == 32 ? LLVM.FloatType() : width == 64 ? LLVM.DoubleType() : nothing
+        ty === nothing && continue
+        cx.budget = 20_000
+        bits = FloatBits[]
+        float_bits!(bits, cx, stored, 0, width)
+        unlike_float(cx, bits, ty) && constant_float(bits, ty) === nothing || continue
+        block = store.parent
+        plan = plan_float(cx, bits, ty, block, store, float_facts_in(cx, block), 48)
+        plan === nothing && continue
+        float_plan_mixed(cx, plan, Set{Int}()) && float_plan_typed(cx, plan, Set{Int}()) || continue
+        value = emit_float!(builder, cx, plan, ty, block, store)
+        position!(builder, LLVM.before(store))
+        LLVM.API.LLVMSetOperand(store, 0, bitcast!(builder, value, stored.value_type))
+        changed += 1
+    end
+    return changed
+end
+
 function split_mixed_float_reads!(cx::MixedFloats, fn::LLVM.Function)::Int
     order = record_float_suspects!(cx, fn)
-    isempty(order) && return 0
     record_float_facts!(cx, fn)
     changed = 0
     @dispose builder = IRBuilder() begin
@@ -1161,7 +1235,9 @@ function split_mixed_float_reads!(cx::MixedFloats, fn::LLVM.Function)::Int
             cx.budget = 20_000
             bits = FloatBits[]
             float_bits!(bits, cx, read, 0, float_bits_width(ty))
-            plan = plan_float(cx, bits, ty, block, user, float_facts_in(cx, block), 48)
+            facts = float_facts_of_use(cx, read, user)
+            facts === nothing && continue
+            plan = plan_float(cx, bits, ty, block, user, facts, 48)
             plan === nothing && continue
             needed = read in cx.memory_reads || float_plan_mixed(cx, plan, Set{Int}()) ||
                 (plan.kind == FLOAT_PLAN_EXCLUDED && unlike_float(cx, bits, ty))
@@ -1173,6 +1249,7 @@ function split_mixed_float_reads!(cx::MixedFloats, fn::LLVM.Function)::Int
                 changed += 1
             end
         end
+        changed += split_mixed_float_stores!(builder, cx, fn)
     end
     return changed
 end
