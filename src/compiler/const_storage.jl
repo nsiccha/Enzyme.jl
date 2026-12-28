@@ -1124,10 +1124,6 @@ before_throw(inst::LLVM.Instruction)::Bool = isa(inst.parent.terminator, LLVM.Un
 # writes nothing.
 throws_error(call::LLVM.CallInst)::Bool = before_throw(call) && LLVM.next(call) == call.parent.terminator
 
-# Whether the function that `call` calls is declared to do nothing with derivatives, such as `string`.
-is_inactive_call(call::LLVM.CallInst)::Bool = isa(call.called_operand, LLVM.Function) &&
-    haskey(call.called_operand.function_attributes, "enzyme_inactive")
-
 function add_source!(walk::ConstantMemory, @nospecialize(val::LLVM.Value))::Nothing
     val in walk.met && return nothing
     push!(walk.met, val)
