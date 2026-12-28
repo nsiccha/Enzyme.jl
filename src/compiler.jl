@@ -11115,6 +11115,12 @@ function add_rule_edges!(
     return add_edge!(edges, sig)
 end
 
+# An inline pmap body is passed to a task which Julia can compile into a
+# native package image. Its llvmcall may contain both addresses of this
+# process and external globals only Enzyme's JIT can resolve. While writing
+# the image keep its split thunks by name, as for a standalone split call.
+struct PMapBodyABI <: ABI end
+
 # The body of the generators of `thunk` and `runtime_thunk`.
 function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting, ConstArgsDisjoint::Bool)
 
@@ -11144,6 +11150,10 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
 
     # Whether the code returned holds the compiled derivative by its address.
     holds_address = false
+    image_worker = ABI === PMapBodyABI && generating_output()
+    if ABI === PMapBodyABI
+        ABI = image_worker ? FFIABI : InlineABI
+    end
     code = if compiles_lazily(Mode, ABI, untyped_split)
         job, rt2, run_enzyme = thunk_job(
             mi,
@@ -11174,7 +11184,7 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
             Expr(:call, GlobalRef(Compiler, :lazy_thunk), LazyThunk{ThunkT}(job, retained))
         end
         Any[call, Core.Compiler.ReturnNode(Core.SSAValue(1))]
-    elseif keeps_split_thunks_lazy(Mode, ABI)
+    elseif image_worker || keeps_split_thunks_lazy(Mode, ABI)
         job, rt2, run_enzyme = thunk_job(
             mi,
             world,

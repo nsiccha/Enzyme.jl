@@ -1228,6 +1228,42 @@ import Core.Compiler:
 
 @static if VERSION < v"1.11.0-"
 else
+    const UNSET_INLINE_METHOD = which(Base._unsetindex!, (MemoryRef,))
+
+    # Base clears every word in an inline record containing GC references
+    # with an atomic null-pointer store. That gives the numerical fields a
+    # conflicting pointer type when the bounds check preserves their types.
+    # Store the same bits at the same width and ordering, without imposing
+    # a pointer type on the cleared storage.
+    Base.@propagate_inbounds function clear_inline_record(a::MemoryRef)
+        @boundscheck Base.memoryref(a, 1)
+        # Keep the typed MemoryRef argument visible to Enzyme. Inlining
+        # this loop into _growat! can leave only an untyped data pointer
+        # once Julia has removed the bounds checks.
+        return @noinline clear_inline_words(a)
+    end
+
+    function clear_inline_words(a::MemoryRef)
+        mem = a.mem
+        GC.@preserve mem begin
+            ptr = Ptr{UInt}(@inbounds pointer(a))
+            for offset in 0:sizeof(UInt):(Base.elsize(mem) - 1)
+                Core.Intrinsics.atomic_pointerset(ptr + offset, zero(UInt), :monotonic)
+            end
+        end
+        return a
+    end
+
+    function unset_inline_rewrite(interp, argtypes, sv)
+        length(argtypes) == 2 || return nothing
+        A = widenconst(argtypes[2])
+        A isa DataType && isconcretetype(A) && A <: MemoryRef || return nothing
+        T = eltype(A)
+        T isa DataType && isconcretetype(T) && Base.allocatedinline(T) && !Base.datatype_pointerfree(T) || return nothing
+        sig = Core.Compiler.argtypes_to_type(argtypes)
+        return checked_method_rewrite(interp, Base._unsetindex!, sig, sv, (UNSET_INLINE_METHOD, clear_inline_record))
+    end
+
     @inline function myunsafe_copyto!(dest::MemoryRef{T}, src::MemoryRef{T}, n) where {T}
         Base.@_terminates_globally_notaskstate_meta
         # if dest.length < n
@@ -2483,6 +2519,11 @@ function enzyme_abstract_call_known(
         end
         if replacement === nothing && f === getindex
             replacement = boxed_index_rewrite(interp, argtypes, sv)
+        end
+        @static if VERSION >= v"1.11-"
+            if replacement === nothing && f === Base._unsetindex!
+                replacement = unset_inline_rewrite(interp, argtypes, sv)
+            end
         end
         if replacement === nothing
             replacement = foreach_rewrite(interp, f, argtypes, sv)
