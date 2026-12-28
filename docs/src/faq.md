@@ -580,7 +580,7 @@ This also holds for a function that calls `autodiff` in a `try` and is itself di
 
 ### `EnzymeCaughtExceptionError`
 
-Reverse mode undoes what a `try` changed before an exception. It cannot do so in two cases: the exception comes from a call inside a loop of the `try`, or from a function that had already changed an array before it threw. If the derivative depends on such a change, Enzyme raises `EnzymeCaughtExceptionError`:
+Reverse mode undoes what a `try` changed before an exception. It cannot do so in three cases: the exception comes from a call inside a loop of the `try`, from a function that had already changed an array before it threw, or from a `throw` directly inside a `GC.@preserve` block of the `try`. If the derivative depends on such a change, Enzyme raises `EnzymeCaughtExceptionError`:
 
 ```julia
 function f(x, n)
