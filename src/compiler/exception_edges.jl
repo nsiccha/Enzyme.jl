@@ -685,8 +685,10 @@ function add_memory!(places::Vector{ChangedPlace}, t::TryAnalysis, @nospecialize
             # Julia 1.12 makes the slot of a `Float64` an `i64`.
             type = float_of_size(type)
         end
-    elseif any(is_sret_like_attr, collect(base.parent.parameter_attributes[LLVM.index(base)]))
-        return nothing
+    else
+        # Typed, as in `TrySlots`: `collect` of an unknown type calls conversions that any package can add.
+        arg = base::LLVM.Argument
+        any(is_sret_like_attr, collect(arg.parent.parameter_attributes[LLVM.index(arg)])) && return nothing
     end
     type === nothing || add_scalars!(places, base, offset, type, t.region.enter.parent.parent.parent.datalayout)
     return nothing
@@ -1273,7 +1275,9 @@ end
 # branch is in a function of its own, as the reverse pass goes on in the block of `B`.
 function call_lost_update_check!(B::LLVM.IRBuilder, @nospecialize(raise), shadow::LLVM.Value, skipped::LLVM.Value)::Nothing
     mod = B.insert_block.parent.parent
-    name = "enzymejl_" * string(invoke(nameof, Tuple{Function}, raise)) * (isa(shadow.value_type, LLVM.PointerType) ? "_object" : "")
+    # Typed: joining strings of an unknown type calls methods that any package can extend, see `TrySlots`.
+    raiser = String(invoke(nameof, Tuple{Function}, raise)::Symbol)
+    name = string("enzymejl_", raiser, isa(shadow.value_type, LLVM.PointerType) ? "_object" : "")
     T = shadow.value_type
     if isa(T, LLVM.PointerType)
         # Julia 1.10 has a pointer type for each kind of object, and one function takes them all.
