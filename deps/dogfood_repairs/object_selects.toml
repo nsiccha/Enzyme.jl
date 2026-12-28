@@ -1,0 +1,2 @@
+summary = "Reverse no longer raises `EnzymeInternalError` (\"Illegal cached pointer\") where LLVM selects between pointers derived from two objects, as after a short `if` that picks one of them; it selects the object instead"
+tests = ["test/object_selects.jl"]
