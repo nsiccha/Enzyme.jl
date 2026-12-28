@@ -75,3 +75,52 @@ end
     autodiff(Forward, copy_one!, Const, Duplicated(u, du), Duplicated(v, dv))
     @test du == [4.0, 0.0]
 end
+
+# These programs also use the bytes of a number in another way than to compute or to copy, for
+# example to compare it while sorting. With a type for every number read, type analysis raised an
+# error for them.
+const MaybeNumber = Union{Missing, Float64}
+no_numbers() = MaybeNumber[0.0, 0.0, 0.0, 0.0]
+number(::Missing) = 0.0
+number(z::Float64) = z
+function weighted_squares(w)
+    s = 0.0
+    for k in eachindex(w)
+        s += k * number(w[k])^2
+    end
+    return s
+end
+function copy_enumerated(u, v)
+    for (k, z) in enumerate(v)
+        u[k] = z
+    end
+    return weighted_squares(u)
+end
+squares_of_unique(v) = weighted_squares(unique(v))
+function choose_elements(u, v, i)
+    z = ifelse(i > 2, v[i], u[i])
+    y = ifelse(i > 2, v[i - 1], u[i])
+    u[1] = z
+    u[2] = y
+    return weighted_squares(u)
+end
+squares_of_sorted(v) = weighted_squares(sort!(copy(v)))
+times_second(x, v) = x * number(sort!(copy(v))[2])
+
+@testset "bytes of a number that are also read as an integer" begin
+    v = MaybeNumber[0.75, 0.25, 2.0, 1.25]
+    dv = no_numbers()
+    autodiff(Reverse, copy_enumerated, Active, Duplicated(no_numbers(), no_numbers()), Duplicated(copy(v), dv))
+    @test dv == [1.5, 1.0, 12.0, 10.0]
+    @test autodiff(Forward, squares_of_sorted, Duplicated(copy(v), MaybeNumber[1.0, 1.0, 1.0, 1.0]))[1] == 27.0
+    if VERSION < v"1.11-"
+        dv = no_numbers()
+        autodiff(Reverse, squares_of_unique, Active, Duplicated(copy(v), dv))
+        @test dv == [1.5, 1.0, 12.0, 10.0]
+        w, dw = MaybeNumber[0.75, 0.25, missing, 1.25], MaybeNumber[0.0, 0.0, missing, 0.0]
+        autodiff(Reverse, choose_elements, Active, Duplicated(no_numbers(), no_numbers()), Duplicated(w, dw), Const(4))
+        @test isequal(dw, MaybeNumber[0.0, 0.0, missing, 2.5])
+        @test autodiff(Forward, times_second, Duplicated(0.5, 1.0), Const(v))[1] == 0.75
+        @test autodiff(Reverse, times_second, Active, Active(0.5), Const(v))[1][1] == 0.75
+    end
+end
