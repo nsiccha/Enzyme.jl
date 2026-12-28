@@ -335,10 +335,23 @@ ces_recovered(x) = (
         s = CES_SQUARES[](CES_GIVEN_BACK[](e, y))::Float64
     end; s
 )
+# A copy from the error replaces the array only in some rounds of the loop.
+ces_replaced_in_loop(x) = (
+    b = [3.0, 4.0]; d = zeros(2); a = d; for k in 1:4
+        try
+            ces_get_or_stop(b, k)
+        catch e
+            c = copy(e.a)::Vector{Float64}
+            a = k == 3 ? c : a
+        end
+        a[1] += k * x[1]
+        a[2] += x[2]
+    end; a[1] * a[2] + d[1] * d[2]
+)
 const CES_RIGHT = (
     ces_read, ces_copy, ces_copy_dynamic, ces_other, ces_not_thrown, ces_other_chosen, ces_fallback, ces_rethrow,
     ces_not_picked, ces_new_array, ces_wrapped, ces_with_report, ces_grown_copy, ces_other_grown, ces_grown_with_constant,
-    ces_error_and_numbers, ces_many_arrays, ces_recovered,
+    ces_error_and_numbers, ces_many_arrays, ces_recovered, ces_replaced_in_loop,
 )
 # With runtime activity only: the plain modes refuse them for another reason on some versions of Julia.
 ces_constant(x) = (

@@ -406,6 +406,8 @@ function merge_origins!(walk::CaughtErrorWalk, inst::LLVM.Instruction)::Nothing
         LLVM.Instruction(LLVM.API.LLVMBuildSelect(builder, inst.operands[1], no_object(), no_object(), ""))
     dispose(builder)
     merged.metadata[CAUGHT_ORIGIN] = LLVM.MDNode(LLVM.Metadata[])
+    # Only the checks use it, and they ask for the activity of what it is chosen from.
+    merged.metadata["enzyme_inactive"] = LLVM.MDNode(LLVM.Metadata[])
     push!(walk.merges, (inst, merged))
     delete!(walk.own, inst)
     walk.origins[inst] = merged
