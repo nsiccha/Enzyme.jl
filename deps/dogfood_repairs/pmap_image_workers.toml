@@ -1,0 +1,2 @@
+summary = "Julia 1.10 can reload the first derivative of an Enzyme.pmap body that grows a local vector. The body derivatives use relocatable symbols in a package image."
+tests = ["test/precompile.jl"]

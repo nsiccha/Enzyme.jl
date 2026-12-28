@@ -26,6 +26,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   repair `const_in_lists`, if a function stored the records at an index only known when it runs. A list
   of more than 32 arrays could raise it as well. A write into the array through such a list still raises.
   Check with `Enzyme.has_dogfood_repair(:const_in_records)`.
+- On Julia 1.10 a package that differentiated `Enzyme.pmap` during
+  precompilation could fail to load in the next session. Loop bodies
+  that grow a local vector now use saved derivatives that Julia can
+  load in a fresh process. Check `Enzyme.has_dogfood_repair(:pmap_image_workers)`.
 - On Julia 1.10, Reverse and Forward no longer raise `EnzymeRuntimeActivityError` for a function that
   compares two `Const` arrays of integers with `==`, `!=` or `cmp` when both are the same array, such as
   `f(x, a, b) = a == b ? sum(abs2, x[b]) : 0.0` with `Const(i)` for `a` and `b`. The arrays can also be

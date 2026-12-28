@@ -616,7 +616,7 @@ end
         EnzymeRules.strong_zero(config),
         EnzymeRules.width(config),
         EnzymeRules.overwritten(config)[2:end],
-        InlineABI,
+        VERSION < v"1.11-" ? Enzyme.Compiler.PMapBodyABI : InlineABI,
         false,
         false,
         false,
