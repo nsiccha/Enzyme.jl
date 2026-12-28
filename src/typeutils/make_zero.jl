@@ -153,8 +153,12 @@ end
 # object. All such fields then shared one zero: each got the sum of all derivatives, and the next
 # `make_zero` returned that sum.
 @inline function make_zero_own(@nospecialize(T::Type), @nospecialize(x))
-    return make_zero_boxes(T) && isbits(x) ? make_zero_new_object(x) : x
+    return make_zero_boxes(T) && isbits(x) && !isa(x, NumberWithoutDerivative) ? make_zero_new_object(x) : x
 end
+# These never change in a shadow, so they need no object of their own. This is only for speed.
+const NumberWithoutDerivative = Union{Base.BitInteger, Bool, Char, Nothing, Missing}
+# `make_zero(x)` for a call from generated code, which holds the result as an object.
+make_zero_object(@nospecialize(x)) = make_zero_own(Any, make_zero(x))
 # Whether a field or an element of the declared type `T` can hold a number as an object of its own.
 Base.@assume_effects :foldable function make_zero_boxes(@nospecialize(T::Type))::Bool
     return !Base.isconcretetype(T) && !Base.allocatedinline(T)
@@ -166,29 +170,6 @@ end
     return GC.@preserve x ccall(
         :jl_new_bits, Any, (Any, Ptr{Cvoid}), typeof(x), ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
     )
-end
-
-# Give field `i` of the shadow `obj` the number `new`. If the field holds a number of that type as
-# an object, change the number in that object: another part of the derivative may have loaded the
-# object before, and what it adds later must reach the field.
-@inline function set_shadow_number!(obj::T, i, new::RT) where {T, RT}
-    FT = fieldtype(T, i)
-    if make_zero_boxes(FT) && isbits(new) && isdefined(obj, i) && Core.Typeof(getfield(obj, i)) === RT
-        set_boxed_number!(obj, i isa Symbol ? Base.fieldindex(T, i) : Int(i), new)
-    else
-        setfield!(obj, i, make_zero_own(FT, new))
-    end
-    return nothing
-end
-# The object is found through its field: compiled code may pass a copy of the number itself.
-@inline function set_boxed_number!(obj, i::Int, new::RT) where {RT}
-    GC.@preserve obj unsafe_store!(Ptr{RT}(boxed_number(obj, i)), new)
-    return nothing
-end
-@inline boxed_number(obj, i::Int) = ccall(:jl_get_nth_field, Ptr{Cvoid}, (Any, Csize_t), obj, i - 1)
-@inline function set_boxed_number!(obj::Array, i::Int, new::RT) where {RT}
-    GC.@preserve obj unsafe_store!(Ptr{RT}(unsafe_load(Ptr{Ptr{Cvoid}}(pointer(obj)), i)), new)
-    return nothing
 end
 
 # The shadow the table `seen` holds for `prev`. Every method below stores a shadow

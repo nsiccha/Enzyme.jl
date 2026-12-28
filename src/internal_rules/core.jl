@@ -245,13 +245,6 @@ function EnzymeRules.augmented_primal(
 end
 
 
-# Whether a field or an element of the declared type `T` holds the differentiable number `x` as an
-# object. Such a number is changed in its object: an earlier read may have kept the object, and what
-# it adds later must reach the shadow.
-@inline function has_boxed_number(@nospecialize(T::Type), x::RT) where {RT}
-    return Compiler.make_zero_boxes(T) && isbits(x) && !Compiler.guaranteed_const(RT)
-end
-
 @inline function accumulate_into(
         into::RT,
         seen::IdDict,
@@ -272,13 +265,8 @@ end
             isdeffrom = isassigned(from, i)
             if isdefinto && isdeffrom
                 tup = accumulate_into(into[i], seen, from[i], primal[i], Val(rtact))
-                if has_boxed_number(eltype(RT), tup[1])
-                    Compiler.set_boxed_number!(into, i, tup[1])
-                    Compiler.set_boxed_number!(from, i, tup[2])
-                else
-                    @inbounds into[i] = tup[1]
-                    @inbounds from[i] = tup[2]
-                end
+                @inbounds into[i] = tup[1]
+                @inbounds from[i] = tup[2]
             elseif !isdefinto && !isdeffrom
                 continue
             else
@@ -339,10 +327,7 @@ end
                     xi_from = getfield(from, i)
                     xi_primal = getfield(primal, i)
                     tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact))
-                    if has_boxed_number(fieldtype(RT, i), tup[1])
-                        Compiler.set_boxed_number!(into, i, tup[1])
-                        Compiler.set_boxed_number!(from, i, tup[2])
-                    elseif Enzyme.Compiler.is_const_field(RT, i)
+                    if Enzyme.Compiler.is_const_field(RT, i)
                         ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), into, i - 1, tup[1])
                         ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), from, i - 1, tup[2])
                     else
@@ -370,19 +355,8 @@ end
                 xi_from = getfield(from, i)
                 xi_primal = getfield(primal, i)
                 tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact))
-                if has_boxed_number(fieldtype(RT, i), tup[1])
-                    # An inactive value shares its objects with the primal, which must keep its numbers.
-                    if !(rtact && Compiler.boxed_number(into, i) == Compiler.boxed_number(primal, i))
-                        Compiler.set_boxed_number!(into, i, tup[1])
-                    end
-                    Compiler.set_boxed_number!(from, i, tup[2])
-                    # The new structs below keep the objects.
-                    flds_into[i] = ccall(:jl_get_nth_field, Any, (Any, Csize_t), into, i - 1)
-                    flds_from[i] = ccall(:jl_get_nth_field, Any, (Any, Csize_t), from, i - 1)
-                else
-                    flds_into[i] = tup[1]
-                    flds_from[i] = tup[2]
-                end
+                flds_into[i] = tup[1]
+                flds_from[i] = tup[2]
             elseif !isdeffrom && !isdefinto
                 nf_def = i - 1
                 break
@@ -400,9 +374,37 @@ end
 # Add the derivative `from` of a deep copy to the shadow `into` of the copied value
 # `primal`, and clear it.
 @inline function accumulate_copy!(into::RT, from::RT, primal::RT, rtact::Val) where {RT}
-    accumulate_into(into, IdDict(), from, primal, rtact)
+    res = accumulate_into(into, IdDict(), from, primal, rtact)
+    if !ismutabletype(RT)
+        set_untyped_numbers!(into, res[1], primal, rtact)
+        set_untyped_numbers!(from, res[2], primal, Val(false))
+    end
     return nothing
 end
+
+# Give the numbers in fields without a concrete type of the immutable shadow `into` the values in
+# `new`. Such a field cannot take another object, so change the number in its object, as the
+# derivative of a read does. An inactive value shares its objects with the primal, which must keep
+# its numbers.
+function set_untyped_numbers!(into::RT, new::RT, primal::RT, ::Val{rtact}) where {RT, rtact}
+    (isbitstype(RT) || Compiler.guaranteed_const(RT)) && return nothing
+    for i in 1:fieldcount(RT)
+        isdefined(into, i) || break
+        x = getfield(new, i)
+        if ismutable(x) || Compiler.guaranteed_const(Core.Typeof(x))
+            continue
+        elseif !isbits(x)
+            set_untyped_numbers!(getfield(into, i), x, getfield(primal, i), Val(rtact))
+        elseif Compiler.make_zero_boxes(fieldtype(RT, i))
+            object = untyped_number(into, i)
+            rtact && object == untyped_number(primal, i) && continue
+            GC.@preserve into set_number!(object, x)
+        end
+    end
+    return nothing
+end
+@inline untyped_number(@nospecialize(obj), i::Int) = ccall(:jl_get_nth_field, Ptr{Cvoid}, (Any, Csize_t), obj, i - 1)
+set_number!(object::Ptr{Cvoid}, x::T) where {T} = unsafe_store!(Ptr{T}(object), x)
 
 # A boxed value that holds differentiable numbers directly: both shadows are `Ref`
 # boxes of its type (see `deepcopy_shadow`), and the numbers are replaced in the boxes.

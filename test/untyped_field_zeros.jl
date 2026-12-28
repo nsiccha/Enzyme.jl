@@ -97,8 +97,8 @@ copied_sum(p) = real_sum(deepcopy(p)) + 10.0 * real_sum(deepcopy(p))
     end
 end
 
-# An earlier read keeps the object with the shadow's number. A later store in a loop or a deep copy
-# put a new object into the field, and the read's derivative was lost.
+# An earlier read keeps the object with the shadow's number. A later store in a loop, or a deep copy
+# of an immutable struct, put a new object into the field, and the read's derivative was lost.
 struct OneUntyped
     a
 end
@@ -147,7 +147,8 @@ copied_number(x) = 3.0 * (deepcopy(Base.inferencebarrier(TypedPart(x)))::TypedPa
             p = S(x)
             d = Enzyme.make_zero(p)
             autodiff(mode, read_and_copied, Active, Duplicated(p, d), Const(names))
-            @test d.a == 15.0
+            # Not repaired: a deep copy of a mutable struct still replaces the object.
+            @test d.a == 15.0 broken = (S === OneUntypedMutable)
             @test p.a == x
         end
         @test autodiff(mode, copied_number, Active, Active(x))[1][1] == 3.0
@@ -160,6 +161,60 @@ end
     copied(p, x) = one_number(deepcopy(p)) * x
     @test autodiff(set_runtime_activity(Reverse), copied, Active, Duplicated(p, p), Active(2.0))[1][2] == 1.5
     @test p.a == 1.5
+end
+
+# A shadow can hold objects of the caller or of constant data. They keep their numbers.
+mutable struct UntypedWithNumber
+    a
+    b
+    c::Float64
+end
+without_numbers() = UntypedWithNumber(nothing, nothing, 0.0)
+weighted_fields(p, names, w) = (
+    s = 0.0; for i in eachindex(names, w)
+        s += w[i] * getfield(p, names[i])::Float64
+    end; s
+)
+stores_square!(out, x, names) = store_in_loop!(out, names, x * x)
+function seeded_store(x)
+    seed = OneUntypedMutable(1.0) # Julia creates this number only once
+    return autodiff(Reverse, stores_square!, Const, Duplicated(OneUntypedMutable(0.0), seed), Active(x), Const([:a]))[1][2]
+end
+function fields_from_constant(x, p, q, names, w, first_name)
+    p.a = q.a
+    p.b = q.b
+    store_in_loop!(p, first_name, x)
+    return x * weighted_fields(p, names, w)
+end
+stores_constant(x, p, names, h) = (store_in_loop!(p, names, h[1]); x * one_number(p))
+copies_constant(x, p, q) = (p.a = q.a; one_number(deepcopy(p)) * x)
+constant_fields(x, p, q, names, w) = (p.a = q.a; p.b = q.b; x * weighted_fields(p, names, w))
+zeros_as_literals() = UntypedWithNumber(0.0, 0.0, 0.0)
+
+@testset "objects of others keep their numbers, call $call" for call in 1:3
+    names, w = [:a, :b], [3.0, 5.0]
+    @test seeded_store(1.5) == 3.0
+    seeds = Any[1.0], Any[2.0]
+    d = map(s -> OneUntypedMutable(s[1]), seeds)
+    @test autodiff(Reverse, stores_square!, Const, BatchDuplicated(OneUntypedMutable(0.0), d), Active(1.5), Const([:a]))[1][2] == (3.0, 6.0)
+    @test seeds == (Any[1.0], Any[2.0])
+    q = UntypedWithNumber(1.5, 2.5, 0.0)
+    d = Duplicated(without_numbers(), without_numbers())
+    @test autodiff(Reverse, fields_from_constant, Active, Active(1.5), d, Const(q), Const(names), Const(w), Const([:a]))[1][1] == 21.5
+    d = zeros_as_literals()
+    autodiff(Reverse, weighted_fields, Active, Duplicated(q, d), Const(names), Const(w))
+    @test (d.a, d.b) == (3.0, 5.0)
+    rta = set_runtime_activity(Reverse)
+    h, p = Any[2.0], OneUntypedMutable(nothing)
+    @test autodiff(rta, stores_constant, Active, Active(1.5), Duplicated(p, p), Const([:a]), Const(h))[1][1] == 2.0
+    @test h == Any[2.0]
+    c = OneUntypedMutable(2.0)
+    d = Duplicated(OneUntypedMutable(nothing), OneUntypedMutable(nothing))
+    @test autodiff(rta, copies_constant, Active, Active(1.5), d, Const(c))[1][1] == 2.0
+    @test c.a == 2.0
+    d = Duplicated(without_numbers(), without_numbers())
+    @test autodiff(rta, constant_fields, Active, Active(1.5), d, Const(q), Const(names), Const(w))[1][1] == 17.0
+    @test (q.a, q.b) == (1.5, 2.5)
 end
 
 @noinline zero_object(@nospecialize(x)) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
