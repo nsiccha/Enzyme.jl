@@ -604,6 +604,7 @@ include("compiler/unread_call_records.jl")
 function enter_overwrites_behind end
 function enter_overwrites_between end
 function swallowed_error end
+function lost_shadows end
 function lost_derivative end
 include("compiler/orcv2.jl")
 

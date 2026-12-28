@@ -575,8 +575,14 @@ end
     return (false, false)
 end
 
+@register_aug function lost_update_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    noted = note_lost_shadows!(B, gutils, orig)
+    noted === nothing || unsafe_store!(tapeR, noted.ref)
+    return true
+end
+
 @register_rev function lost_update_rev(B, orig, gutils, tape)
-    check_lost_update!(B, gutils, orig)
+    check_lost_update!(B, gutils, orig, tape)
     return nothing
 end
 
@@ -2806,7 +2812,7 @@ end
     )
     register_handler!(
         (LOST_UPDATE_CHECK,),
-        @augfunc(noop_augfwd),
+        @augfunc(lost_update_augfwd),
         @revfunc(lost_update_rev),
         @fwdfunc(noop_fwd),
         @diffusefunc(lost_update_diffuse),

@@ -791,7 +791,19 @@ by_addresses(x, k) = (
         s += 2x
     end; s + w[1]
 )
-@testset "changed where only an address leads: $(nameof(f))" for f in (by_address, by_addresses)
+function in_memory_of_c(x, k)
+    p = Ptr{Float64}(Libc.malloc(sizeof(Float64))); unsafe_store!(p, x); s = 0.3x
+    try
+        for _ in 1:2
+            s += change!(p, s, k)
+        end
+    catch
+        s += 2x
+    end
+    s += unsafe_load(p); Libc.free(p)
+    return s
+end
+@testset "changed where only an address leads: $(nameof(f))" for f in (by_address, by_addresses, in_memory_of_c)
     @test autodiff(Reverse, f, Active, Active(0.7), Const(1))[1][1] ≈ central(f, 0.7, 1) atol = 1.0e-7
     @test_throws LostUpdate autodiff(Reverse, f, Active, Active(0.7), Const(5))
 end
@@ -855,6 +867,150 @@ end
         @test_throws LostUpdate autodiff(Reverse, f, Active, Active(0.7), Const(5), Const(3))
     end
     @test autodiff(Forward, f, Duplicated(0.7, 1.0), Const(5), Const(3))[1] ≈ central(f, 0.7, 5, 3) atol = 1.0e-6
+end
+
+# A reference to the changed array is replaced, so that the object no longer leads to its derivative: after the exception,
+# or before it by a function that reaches the object through a new one or by a copy.
+mutable struct Owner
+    object::Link
+    n::Int
+end
+@noinline replace_in!(h, s, k) = replace!(h.object, s, k)
+@noinline replace_first!(h, s, k) = replace!(h[1], s, k)
+@noinline copy_over!(v, u, s, k) = (@inbounds v[1][1] += s; copyto!(v, u); fail(k); s)
+@noinline shorten!(w, s, k) = (@inbounds w[2] += s; pop!(w); fail(k); s)
+@noinline owner_of(o) = Owner(o, 1)
+module Replaced
+    import ..Link, ..Owner, ..change!, ..replace_in!, ..replace_first!, ..copy_over!, ..shorten!, ..owner_of
+    for (name, setup, call, later) in (
+            (:after, :(o = Link([x, x], w)), :(change!(o, s, k)), :(o.w = o.old)),
+            (:in_array, :(v = [w, [x, x]]), :(change!(v, s, k)), :(v[1] = v[2])),
+            (:by_new_object, :(o = Link([x, x], w)), :(replace_in!(Owner(o, 1), s, k)), nothing),
+            (:by_function, :(o = Link([x, x], w)), :(replace_in!(owner_of(o), s, k)), nothing),
+            (:by_new_array, :(o = Link([x, x], w)), :(replace_first!([o], s, k)), nothing),
+            (:by_copy, :(v = [w]; u = [[x, x]]), :(copy_over!(v, u, s, k)), nothing),
+        )
+        @eval $name(x, k) = (
+            w = [0.9, x]; $setup; s = 0.3x; try
+                $call
+            catch
+                s += 2x
+            end; $later; s + w[1]
+        )
+    end
+    in_catch(x, k) = (
+        w = [0.9, x]; o = Link([x, x], w); s = 0.3x; try
+            change!(o, s, k)
+        catch
+            s += 2x; o.w = o.old
+        end; s + w[1]
+    )
+    # Another array has the same memory.
+    shortened(x, k) = (
+        w = [0.9, x]; m = reshape(w, 2, 1); s = 0.3x; try
+            shorten!(w, s, k)
+        catch
+            s += 2x
+        end; s + m[2]
+    )
+    # Each round changes an array of its own.
+    function in_rounds(x, k)
+        o = Link([x, x], [x, x]); s = 0.3x; t = 0.0
+        for i in 1:2
+            w = o.w = [x, 2x]
+            try
+                change!(o, s, i == 1 ? k : 1)
+            catch
+                s += 2x
+            end
+            t += w[1]
+        end
+        return s + t
+    end
+end
+@testset "a reference to a changed array is replaced: $(nameof(f))" for f in (
+        Replaced.after, Replaced.in_array, Replaced.in_catch, Replaced.in_rounds, Replaced.by_new_object, Replaced.by_function,
+        Replaced.by_new_array, Replaced.by_copy, Replaced.shortened,
+    )
+    # Julia 1.10 doesn't make an array shorter that shares its memory.
+    f === Replaced.shortened && VERSION < v"1.11-" && continue
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        @test autodiff(mode, f, Active, Active(0.7), Const(1))[1][1] ≈ central(f, 0.7, 1) atol = 1.0e-7
+        @test_throws LostUpdate autodiff(mode, f, Active, Active(0.7), Const(5))
+    end
+    @test autodiff(Forward, f, Duplicated(0.7, 1.0), Const(5))[1] ≈ central(f, 0.7, 5) atol = 1.0e-7
+end
+
+# A half precision number that a loop of the `try` changes.
+@noinline half_step(p, s) = p + Float16(s)
+half(x, k) = (
+    p = Float16(x); s = 0.3x; try
+        for i in 1:2
+            p = half_step(p, s); fail(i == 2 ? k : 1)
+        end
+    catch
+        s += 2x
+    end; s + Float64(p)
+)
+@testset "a half precision number in a loop" begin
+    @test autodiff(Reverse, half, Active, Active(0.7), Const(1))[1][1] ≈ 1.9 atol = 1.0e-2
+    @test autodiff(Reverse, half, Active, Active(0.7), Const(5))[1][1] ≈ 3.9 atol = 1.0e-2
+end
+
+# Nearly all memory is allocated where the check notes the arrays of `v`, right after the exception. When it did so before
+# Julia had left the handler, a collection there read the stack of the function that threw: a crash.
+@noinline many_arrays!(v, x, k) = (v[1][1] *= x; fail(k); v[1][1])
+in_many_arrays(v, x, k) = (
+    s = x; try
+        s += many_arrays!(v, x, k)
+    catch
+        s *= 2
+    end; s + v[1][1]
+)
+@testset "a collection right after the exception" begin
+    v, dv = [[1.0] for _ in 1:50_000], [[0.0] for _ in 1:50_000]
+    before = Base.gc_num()
+    raised = 0
+    for _ in 1:60
+        v[1][1] = 1.0
+        try
+            autodiff(Reverse, in_many_arrays, Active, Duplicated(v, dv), Active(0.7), Const(5))
+        catch err
+            err isa LostUpdate || rethrow()
+            raised += 1
+        end
+    end
+    @test raised == 60
+    @test Base.GC_Diff(Base.gc_num(), before).pause > 0
+end
+
+# The reverse pass needs the arrays in two fields after an inner `try`: `EnzymeInternalError` on Julia 1.12 and 1.13.
+two_fields(x, k) = (
+    o = Link([0.3, x], [x, 0.8]); s = x; try
+        try
+            s *= o.w[k]
+        catch
+        end
+        s += o.w[2] * o.old[1]
+    catch
+    end; s
+)
+@testset "two fields after an inner try, k = $k" for k in (2, 5)
+    @test autodiff(Reverse, two_fields, Active, Active(0.7), Const(k))[1][1] ≈ central(two_fields, 0.7, k) atol = 1.0e-7
+end
+
+# Notes about what a loop does are no numbers.
+noted(x, k) = (
+    notes = String[]; s = 0.3x; try
+        for i in 1:3
+            push!(notes, "step"); fail(i == 3 ? k : 1)
+        end
+    catch
+        s += 2x
+    end; s + length(notes)
+)
+@testset "a list of notes in a try, k = $k" for k in (1, 5)
+    @test autodiff(Reverse, noted, Active, Active(0.7), Const(k))[1][1] ≈ central(noted, 0.7, k) atol = 1.0e-7
 end
 
 # Such a function has changed something else than what the derivative needs, as a work array next to the parameters.

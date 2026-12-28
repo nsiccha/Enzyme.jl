@@ -1008,10 +1008,12 @@ function floats_in(type::LLVM.LLVMType)::LLVM.LLVMType
     if isa(type, LLVM.IntegerType)
         type.width == 64 && return LLVM.DoubleType()
         type.width == 32 && return LLVM.FloatType()
+        type.width == 16 && return LLVM.HalfType()
     elseif isa(type, LLVM.ArrayType) && isa(type.element_type, LLVM.IntegerType)
         bytes = Int(type.length) * (Int(type.element_type.width) ÷ 8)
         bytes % 8 == 0 && return LLVM.ArrayType(LLVM.DoubleType(), bytes ÷ 8)
         bytes % 4 == 0 && return LLVM.ArrayType(LLVM.FloatType(), bytes ÷ 4)
+        bytes % 2 == 0 && return LLVM.ArrayType(LLVM.HalfType(), bytes ÷ 2)
     end
     return type
 end
@@ -1077,10 +1079,11 @@ function add_objects!(places::Vector{ChangedPlace}, t::TryAnalysis, address::Add
         end
         origins = address_origins(address, t.known)
         append!(todo, origins)
-        if address.inside == ITSELF && makes_new_object(val)
-            # What it refers to is looked at too. One from before the `try` that has no name here is not left out.
-            is_made_in_try(t, val) || push!(places, unknown_place())
-            ends = true
+        if address.inside == ITSELF && isa(val, LLVM.CallInst) && !is_address_call(val)
+            # What a call before the `try` returned is not left out if it has no name here, as memory of C.
+            is_made_in_try(t, val) || called_function_name(val) in OWN_MEMORY || push!(places, unknown_place())
+            # What a new object refers to is looked at too.
+            ends |= makes_new_object(val)
         end
         isempty(origins) || continue
         if isa(val, LLVM.CallInst) || isa(base, LLVM.AllocaInst) || isa(val, LLVM.Argument) && is_result_slot(val)
@@ -1096,60 +1099,116 @@ function add_objects!(places::Vector{ChangedPlace}, t::TryAnalysis, address::Add
     return nothing
 end
 
+# Calls that return memory of the runtime itself, which holds nothing of the program.
+const OWN_MEMORY = (
+    "julia.get_pgcstack", "julia.get_pgcstack_or_new", "jl_get_pgcstack", "julia.ptls_states", "jl_get_ptls_states",
+    "jl_get_current_task", "ijl_get_current_task",
+)
+
 is_result_slot(arg::LLVM.Argument)::Bool =
     any(is_result_slot_attr, collect(arg.parent.parameter_attributes[LLVM.index(arg)]))
 
-# The function that `call` runs may both change numbers and replace a reference in an object that is older than the
-# `try`. After it threw, that object may no longer lead to the numbers. Raise then, or if only the value itself
-# tells its type, let the reverse pass decide.
+# The function that `call` runs may both change the numbers in `places` and replace a reference in an object that is
+# older than the `try`. After it threw, that object may no longer lead to the numbers. Raise then, or if only the
+# value itself tells its type, let the reverse pass decide.
 function add_lost_references!(places::Vector{ChangedPlace}, t::TryAnalysis, call::LLVM.CallInst, at::LLVM.Instruction)::Nothing
-    replaced = replaced_in_older_objects(t, call)
-    isempty(replaced) || !isempty(number_addresses(call, t.known)) || return nothing
-    for address in replaced
-        val = address.value
-        found = first(abs_typeof(val, enzyme_context()))
-        decides = !found && address.inside == ITSELF && is_tracked_reference(val) && is_available(t, val, at)
-        push!(places, decides ? ChangedPlace(val, OR_REPLACED, nothing) : unknown_place())
-    end
+    may_lose_numbers(places) && !isempty(number_addresses(call, t.known)) || return nothing
+    append!(places, replaced_in_older_objects(t, call, at))
     return nothing
 end
 
-# The addresses in objects older than the `try` where `inst` may replace a reference, by the type of the object.
-function replaced_in_older_objects(t::TryAnalysis, inst::LLVM.Instruction)::Vector{Address}
-    found = Address[]
+# Whether one of `places` is an object that leads to its numbers by references that code may replace.
+function may_lose_numbers(places::Vector{ChangedPlace})::Bool
+    for place in places
+        is_unknown(place) && return true
+        place.type === nothing || continue
+        known, T, _ = abs_typeof(place.base, enzyme_context())
+        (!known || may_lose_reference(T, 0)) && return true
+    end
+    return false
+end
+
+# What to check because `inst` may replace a reference to numbers in an object that is older than the `try`: that
+# object, if it is available at `at` and only its value tells its type, or an unknown place.
+function replaced_in_older_objects(t::TryAnalysis, inst::LLVM.Instruction, at::LLVM.Instruction)::Vector{ChangedPlace}
+    found, seen, todo = ChangedPlace[], Set{Address}(), Address[]
     for address in replaced_addresses(inst, t.known)
-        known, T, _ = abs_typeof(address.value, enzyme_context())
-        isa(inst, LLVM.CallInst) && known && !may_lose_reference(T, 0) && continue
-        is_in_older_object(t, address) && push!(found, address)
+        # A store replaces one in this object, and a call maybe in any that it can reach from here.
+        push!(todo, isa(inst, LLVM.StoreInst) ? owner(address) : address)
+    end
+    while !isempty(todo)
+        address = pop!(todo)
+        address in seen && continue
+        push!(seen, address)
+        val = address.value
+        isa(val, LLVM.Constant) && continue
+        if address.inside == ITSELF && is_tracked_reference(val)
+            known, T, _ = abs_typeof(val, enzyme_context())
+            known && !may_lose_reference(T, 0) && continue
+            older = isa(val, LLVM.CallInst) && !is_address_call(val) && !is_made_in_try(t, val)
+            if older || is_available(t, val, t.region.enter)
+                (known || !is_available(t, val, at)) && return ChangedPlace[unknown_place()]
+                push!(found, ChangedPlace(val, OR_REPLACED, nothing))
+                continue
+            end
+        end
+        origins = address_origins(address, t.known)
+        append!(todo, origins)
+        # An object or a variable of the `try` itself ends the trail.
+        (!isempty(origins) || isa(first(get_base_and_offset(val)), Union{LLVM.AllocaInst, LLVM.CallInst})) && continue
+        if isa(val, LLVM.Argument)
+            is_result_slot(val) && continue
+            T, _ = enzyme_extract_parm_type(val.parent, LLVM.index(val), false)
+            isa(T, Type) && !may_lose_reference(T, 0) && continue
+        end
+        is_address(val) && return ChangedPlace[unknown_place()]
     end
     return found
 end
+
+# Functions of C that make an array longer. They move what it holds and lose nothing.
+const GROWS_AN_ARRAY = (
+    "jl_array_grow_beg", "jl_array_grow_end", "jl_array_grow_at", "jl_array_sizehint", "jl_array_ptr_1d_push",
+    "jl_array_ptr_1d_append",
+)
 
 # The addresses where `inst` may replace a reference. Not those of an array itself, which gets new memory as it
 # grows.
 function replaced_addresses(inst::LLVM.Instruction, known::KnownFunctions)::Vector{Address}
     if isa(inst, LLVM.StoreInst)
-        may_hold_address(inst.operands[1].value_type) || return Address[]
+        may_hold_address(inst.operands[1].value_type) || clears_reference(inst) || return Address[]
         is_array(first(get_base_and_offset(inst.operands[2]))) && return Address[]
         return written_addresses(inst, known)
     end
-    isa(inst, LLVM.CallInst) && writes_memory(inst) || return Address[]
+    isa(inst, LLVM.CallInst) || return Address[]
     callee = inst.called_operand
     if isa(callee, LLVM.Function)
-        startswith(public_runtime_name(callee.name), "jl_array_del_") && return Address[Address(inst.arguments[1], true)]
+        public_runtime_name(callee.name) in GROWS_AN_ARRAY && return Address[]
         isempty(callee.blocks) || return argument_addresses(inst, known_parts!(known, (:replaced, callee, 0, 0)))
-        # A function of C does not know the references of Julia.
-        called_function_name(inst) in ("julia.call", "julia.call2") || return Address[]
     end
     return written_addresses(inst, known)
 end
 
+# Whether `store` may take a reference out of an array, as `delete!` does with the integer 0 on Julia 1.10.
+function clears_reference(store::LLVM.StoreInst)::Bool
+    value = store.operands[1]
+    isa(value, LLVM.ConstantInt) && LLVM.width(value.value_type) == 8 * sizeof(Int) || return false
+    return LLVM.isatomic(store) && convert(Int, value) == 0
+end
+
 # The addresses where `inst` may change a number.
 function number_addresses(inst::LLVM.Instruction, known::KnownFunctions)::Vector{Address}
-    isa(inst, LLVM.StoreInst) && may_hold_address(inst.operands[1].value_type) && return Address[]
-    if isa(inst, LLVM.CallInst) && isa(inst.called_operand, LLVM.Function) && !isempty(inst.called_operand.blocks)
-        writes_memory(inst) || return Address[]
-        return argument_addresses(inst, known_parts!(known, (:numbers, inst.called_operand, 0, 0)))
+    if isa(inst, LLVM.StoreInst)
+        # Not the length of an array.
+        may_hold_address(inst.operands[1].value_type) && return Address[]
+        is_array(first(get_base_and_offset(inst.operands[2]))) && return Address[]
+    elseif isa(inst, LLVM.CallInst) && isa(inst.called_operand, LLVM.Function)
+        callee = inst.called_operand
+        public_runtime_name(callee.name) in GROWS_AN_ARRAY && return Address[]
+        if !isempty(callee.blocks)
+            writes_memory(inst) || return Address[]
+            return argument_addresses(inst, known_parts!(known, (:numbers, callee, 0, 0)))
+        end
     end
     return written_addresses(inst, known)
 end
@@ -1167,16 +1226,33 @@ function has_own_data(@nospecialize(val::LLVM.Value))::Bool
     return found && isa(T, DataType) && stored_type(T) !== nothing
 end
 
-# Whether code may replace a reference in what a value of the type `T` leads to.
+# Whether code may replace a reference to numbers in what a value of the type `T` leads to.
 function may_lose_reference(@nospecialize(T::Type), depth::Int)::Bool
     isa(T, DataType) && isconcretetype(T) && depth < 5 || return true
     T <: Union{Type, Module, Symbol, String, Core.MethodInstance} && return false
     E = stored_type(T)
-    E === nothing || return has_address(E)
+    E === nothing || return has_address(E) && leads_to_number(E, depth + 1)
     has_address(T) || return false
-    ismutabletype(T) && return true
     for i in 1:fieldcount(T)
-        may_lose_reference(fieldtype(T, i), depth + 1) && return true
+        F = fieldtype(T, i)
+        ismutabletype(T) && has_address(F) && leads_to_number(F, depth + 1) && return true
+        may_lose_reference(F, depth + 1) && return true
+    end
+    return false
+end
+
+# Whether a value of the type `T` can hold a float or lead to one.
+function leads_to_number(@nospecialize(T), depth::Int)::Bool
+    isa(T, Union) && return leads_to_number(T.a, depth) || leads_to_number(T.b, depth)
+    isa(T, Type) || return true
+    T <: Union{AbstractString, Type, Module, Symbol, Core.MethodInstance} && return false
+    isa(T, DataType) && isconcretetype(T) && depth < 5 || return true
+    T <: AbstractFloat && return true
+    T <: Ptr && return leads_to_number(T.parameters[1], depth + 1)
+    E = stored_type(T)
+    E === nothing || return leads_to_number(E, depth + 1)
+    for i in 1:fieldcount(T)
+        leads_to_number(fieldtype(T, i), depth + 1) && return true
     end
     return false
 end
@@ -1497,16 +1573,16 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
     blocks = LLVM.BasicBlock[bb for bb in t.region.enter.parent.parent.blocks if haskey(t.depths, bb)]
     # What each block may change.
     changes = Dict{LLVM.BasicBlock, Vector{ChangedPlace}}()
-    replaced, numbers = false, false
+    replaced, numbers = ChangedPlace[], false
     for bb in blocks, inst in bb.instructions
         places = changed_places(t, inst, t.region.enter)
         isempty(places) && continue
         append!(get!(Vector{ChangedPlace}, changes, bb), places)
         # As in `add_lost_references!`, for numbers that one call changes and a reference that another replaces.
-        replaced = replaced || !isempty(replaced_in_older_objects(t, inst))
-        numbers = numbers || !isempty(number_addresses(inst, t.known))
+        union!(replaced, replaced_in_older_objects(t, inst, t.region.enter))
+        numbers = numbers || may_lose_numbers(places) && !isempty(number_addresses(inst, t.known))
     end
-    lost = replaced && numbers ? ChangedPlace[unknown_place()] : ChangedPlace[]
+    lost = numbers ? replaced : ChangedPlace[]
     for bb in blocks
         depth = t.depths[bb]
         before = ChangedPlace[]
@@ -1535,16 +1611,6 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
         end
     end
     return found
-end
-
-# Whether `address` can be in an object that is older than the `try`.
-function is_in_older_object(t::TryAnalysis, address::Address)::Bool
-    # The object itself, whatever it refers to.
-    for source in address_sources(Address[owner(address)], t.known)
-        (isa(source.value, LLVM.AllocaInst) || isa(source.value, LLVM.Constant)) && continue
-        is_available(t, source.value, t.region.enter) && return true
-    end
-    return false
 end
 
 # The object that `address` is in, as far back as one can tell without looking at other stores.
@@ -1627,7 +1693,7 @@ end
 # `before` is the block after which the `catch` runs for any other exception.
 # Returns the entry of that handler and the block that branches to the `catch`.
 function add_exception_edge!(
-        call::LLVM.CallInst, region::TryRegion, places::Vector{ChangedPlace}, before::LLVM.BasicBlock,
+        call::LLVM.CallInst, region::TryRegion, places::Vector{ChangedPlace},
     )::Tuple{LLVM.CallInst, LLVM.BasicBlock}
     enter = region.enter
     fn = call.parent.parent
@@ -1672,7 +1738,7 @@ function add_exception_edge!(
     pop_handler!(B, setup, true).debug_location = loc
     mark_lost_updates!(B, places)
     br!(B, region.handler)
-    add_incoming_like!(region.handler, before, lands)
+    add_incoming_like!(region.handler, enter.parent, lands)
     return own, lands
 end
 
@@ -1777,101 +1843,196 @@ function mark_lost_updates!(B::LLVM.IRBuilder, places::Vector{ChangedPlace})::No
         args = LLVM.Value[place.base]
         place.offset == OR_REPLACED && push!(args, LLVM.null(place.base.value_type))
         if place.type !== nothing
-            space = place.base.value_type.addrspace
-            byte = LLVM.Int8Type()
-            ptr = bitcast!(B, place.base, LLVM.PointerType(byte, space))
-            ptr = gep!(B, byte, ptr, LLVM.Value[LLVM.ConstantInt(place.offset)])
-            ptr = bitcast!(B, ptr, LLVM.PointerType(place.type, space))
-            if place.type == tracked_reference_type()
-                # The object that is there now. The `catch` of Julia 1.13 clears the slots of its variables.
-                object = load!(B, place.type, ptr)
-                # As Julia does: a slot has not kept its value from before the `try`.
-                object.volatile = true
-                args = LLVM.Value[object]
-            else
-                args = LLVM.Value[ptr, LLVM.null(place.type)]
-            end
+            args = place.type == tracked_reference_type() ? LLVM.Value[object_now!(B, place)] :
+                LLVM.Value[variable_address!(B, place), LLVM.null(place.type)]
         end
         call!(B, FT, check, args)
     end
     return nothing
 end
 
-# Check the `places` where an exception reaches the `catch` from the start of the `try`.
-# Returns the block after which the `catch` then runs.
-function mark_other_exceptions!(t::TryAnalysis, places::Vector{ChangedPlace})::LLVM.BasicBlock
-    region = t.region
-    from = region.enter.parent
-    isempty(places) && return from
-    checks = LLVM.BasicBlock(from.parent, "checks")
+function variable_address!(B::LLVM.IRBuilder, place::ChangedPlace)::LLVM.Value
+    space = place.base.value_type.addrspace
+    byte = LLVM.Int8Type()
+    ptr = bitcast!(B, place.base, LLVM.PointerType(byte, space))
+    ptr = gep!(B, byte, ptr, LLVM.Value[LLVM.ConstantInt(place.offset)])
+    return bitcast!(B, ptr, LLVM.PointerType(place.type, space))
+end
+
+# The object that the variable `place` holds now. The `catch` of Julia 1.13 clears its variables later.
+function object_now!(B::LLVM.IRBuilder, place::ChangedPlace)::LLVM.Value
+    object = load!(B, place.type, variable_address!(B, place))
+    # As Julia does: a slot has not kept its value from before the `try`.
+    object.volatile = true
+    return object
+end
+
+# Check the `places` where an exception reaches the `catch` that no handler of `add_exception_edge!` took. Returns the
+# branches to these checks, whose condition `follow_other_exceptions!` sets.
+function mark_other_exceptions!(t::TryAnalysis, places::Vector{ChangedPlace})::Vector{LLVM.BrInst}
+    branches = LLVM.BrInst[]
+    isempty(places) && return branches
+    handler = t.region.handler
+    first_inst, left = first_non_phi(handler), after_pop(handler)
+    if left === nothing || any(is_unknown, places)
+        left, places = nothing, ChangedPlace[unknown_place()]
+    end
+    # The variables first: Julia 1.10 reads them before it leaves the handler, and the reverse pass has to check them
+    # after it has undone that. Of the objects, the shadows are noted, which allocates. Only where the handler is gone
+    # does Julia know again which objects are in use.
+    T = tracked_reference_type()
+    variables, objects = ChangedPlace[], ChangedPlace[]
+    for p in places
+        push!(p.type === nothing && !is_unknown(p) ? objects : variables, p)
+    end
     B = LLVM.IRBuilder()
-    position!(B, LLVM.at_end(checks))
-    mark_lost_updates!(B, ChangedPlace[ChangedPlace(rebuild!(B, t, p.base), p.offset, p.type) for p in places])
-    br!(B, region.handler)
-    successors = from.terminator.successors
-    for i in 1:length(successors)
-        successors[i] == region.handler && (successors[i] = checks)
+    after = left === nothing ? nothing : LLVM.split_block!(left, "caught")
+    # The objects that variables hold.
+    found = ChangedPlace[]
+    if !isempty(variables)
+        rest = LLVM.split_block!(first_inst, "leaves")
+        checks = LLVM.BasicBlock(handler.parent, "checks")
+        push!(branches, branch_to!(B, handler, checks, rest))
+        position!(B, LLVM.at_end(checks))
+        held = LLVM.Value[]
+        for p in variables
+            place = is_unknown(p) ? p : ChangedPlace(rebuild!(B, t, p.base), p.offset, p.type)
+            p.type == T ? push!(held, object_now!(B, place)) : mark_lost_updates!(B, ChangedPlace[place])
+        end
+        br!(B, rest)
+        position!(B, LLVM.before(first(rest.instructions)))
+        for object in held
+            now = phi!(B, T)
+            append!(now.incoming, Tuple{LLVM.Value, LLVM.BasicBlock}[(object, checks), (LLVM.null(T), handler)])
+            push!(found, ChangedPlace(now, 0, nothing))
+        end
     end
-    for inst in region.handler.instructions
-        isa(inst, LLVM.PHIInst) || break
-        incoming = collect(inst.incoming)
-        moved = LLVM.phi!(phi_builder(inst), inst.value_type)
-        append!(moved.incoming, Tuple{LLVM.Value, LLVM.BasicBlock}[(v, bb == from ? checks : bb) for (v, bb) in incoming])
-        replace_uses!(inst, moved)
-        LLVM.erase!(inst)
+    if !isempty(objects) || !isempty(found)
+        leaves = (after::LLVM.BasicBlock).predecessors
+        notes = LLVM.BasicBlock(handler.parent, "notes")
+        push!(branches, branch_to!(B, only(leaves), notes, after))
+        position!(B, LLVM.at_end(notes))
+        append!(found, ChangedPlace[ChangedPlace(rebuild!(B, t, p.base), p.offset, p.type) for p in objects])
+        mark_lost_updates!(B, found)
+        br!(B, after)
     end
-    return checks
+    dispose(B)
+    return branches
+end
+
+# Let `from`, which goes on in `rest`, branch to `checks` or `rest`.
+function branch_to!(B::LLVM.IRBuilder, from::LLVM.BasicBlock, checks::LLVM.BasicBlock, rest::LLVM.BasicBlock)::LLVM.BrInst
+    LLVM.API.LLVMInstructionEraseFromParent(from.terminator)
+    position!(B, LLVM.at_end(from))
+    return br!(B, LLVM.ConstantInt(LLVM.Int1Type(), 1), checks, rest)
+end
+
+# The instruction after the one that leaves the handler in the `catch` that begins with `handler`.
+function after_pop(handler::LLVM.BasicBlock)::Union{Nothing, LLVM.Instruction}
+    block = handler
+    while true
+        popped = false
+        for inst in block.instructions
+            popped && return inst
+            popped = isa(inst, LLVM.CallInst) && popped_handlers(inst) > 0
+        end
+        # Behind the checks for another entry of the same `try`, as in an unrolled loop.
+        successors = block.terminator.successors
+        length(successors) == 2 || return nothing
+        checks, rest = successors
+        next = checks.terminator.successors
+        (length(next) == 1 && first(next) == rest) || return nothing
+        block = rest
+    end
+    return
+end
+
+# Let `branches` lead to the checks only after an exception that comes from the entry of `region`: not one that a
+# handler of `add_exception_edge!` took, nor one from another entry of the same `try`.
+function follow_other_exceptions!(region::TryRegion, branches::Vector{LLVM.BrInst})::Nothing
+    isempty(branches) && return nothing
+    predecessors = region.handler.predecessors
+    length(predecessors) == 1 && return nothing
+    B = LLVM.IRBuilder()
+    position!(B, LLVM.before(first(region.handler.instructions)))
+    int = LLVM.Int1Type()
+    others = phi!(B, int, "others")
+    for pred in predecessors
+        push!(others.incoming, (LLVM.ConstantInt(int, pred == region.enter.parent ? 1 : 0), pred))
+    end
+    for branch in branches
+        LLVM.API.LLVMSetCondition(branch, others)
+    end
+    dispose(B)
+    return nothing
 end
 
 phi_builder(phi::LLVM.PHIInst)::LLVM.IRBuilder = (B = LLVM.IRBuilder(); position!(B, LLVM.before(phi)); B)
 
+# Whether `orig`, a call of `LOST_UPDATE_CHECK`, names an object, and whether to raise too if that may have lost a
+# reference.
+names_object(orig::LLVM.CallInst)::Bool =
+    length(orig.arguments) == 1 || length(orig.arguments) == 2 && isa(orig.arguments[2].value_type, LLVM.PointerType)
+
+# Where the exception reaches the `catch`, note which shadows with numbers the shadow of the object that `orig` names
+# leads to. The program may replace the references to them before the reverse pass comes back here.
+function note_lost_shadows!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst)::Union{Nothing, LLVM.Value}
+    names_object(orig) || return nothing
+    ptr = orig.arguments[1]
+    is_constant_value(gutils, ptr) && return nothing
+    T = tracked_reference_type()
+    note, FT = get_function!(
+        B.insert_block.parent.parent, LOST_SHADOWS, LLVM.FunctionType(T, [T, T]),
+        LLVM.Attribute[EnumAttribute(:nofree), StringAttribute("enzyme_inactive")],
+    )
+    none = unsafe_to_llvm(B, nothing)
+    shadows, noted = invert_pointer(gutils, ptr, B), none
+    width = get_width(gutils)
+    for i in 1:width
+        shadow = width == 1 ? shadows : extract_value!(B, shadows, i - 1)
+        # With runtime activity, the shadow of constant data is the data itself.
+        data = get_runtime_activity(gutils) ? new_from_original(gutils, ptr) : LLVM.null(shadow.value_type)
+        skipped = icmp!(B, LLVM.IntPredicate.EQ, shadow, data)
+        noted = call!(B, FT, note, LLVM.Value[select!(B, skipped, none, bitcast!(B, shadow, T)), noted])
+    end
+    return noted
+end
+
 # In the reverse pass, raise if what comes later in the program depends on the memory that `orig`,
-# a call of `LOST_UPDATE_CHECK`, names.
-function check_lost_update!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst)::Nothing
+# a call of `LOST_UPDATE_CHECK`, names. For an object, `noted` is what `note_lost_shadows!` returned.
+function check_lost_update!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, @nospecialize(noted::Union{Nothing, LLVM.Value}))::Nothing
     if isempty(orig.arguments)
         always = LLVM.ConstantInt(LLVM.Int1Type(), 1)
-        call_lost_update_check!(B, raise_lost_update, always, always)
+        call_lost_update_check!(B, raise_lost_update, always)
         return nothing
     end
     ptr = orig.arguments[1]
     is_constant_value(gutils, ptr) && return nothing
+    if names_object(orig)
+        call_lost_update_check!(B, raise_lost_update, noted::LLVM.Value, length(orig.arguments) == 2)
+        return nothing
+    end
     shadows = lookup_value(gutils, invert_pointer(gutils, ptr, B), B)
+    type = orig.arguments[2].value_type
     width = get_width(gutils)
     for i in 1:width
         shadow = width == 1 ? shadows : extract_value!(B, shadows, i - 1)
-        replaced = length(orig.arguments) == 2 && isa(orig.arguments[2].value_type, LLVM.PointerType)
-        if replaced || length(orig.arguments) == 1
-            # With runtime activity, the shadow of constant data is the data itself.
-            data = get_runtime_activity(gutils) ? lookup_value(gutils, new_from_original(gutils, ptr), B) :
-                LLVM.null(shadow.value_type)
-            call_lost_update_check!(B, raise_lost_update, shadow, data, replaced)
-            continue
-        end
-        type = orig.arguments[2].value_type
         value = load!(B, type, shadow)
-        changed = fcmp!(B, LLVM.RealPredicate.UNE, value, LLVM.null(type))
-        call_lost_update_check!(B, raise_lost_update, changed, changed)
+        call_lost_update_check!(B, raise_lost_update, fcmp!(B, LLVM.RealPredicate.UNE, value, LLVM.null(type)))
     end
     return nothing
 end
 
-# Call `raise`, if `shadow` is a set flag, or with `shadow` if it is an object other than `skipped`, with `replaced`
-# also if it may have lost a reference. The branch is in a function of its own, as the reverse pass goes on in the
-# block of `B`.
-function call_lost_update_check!(
-        B::LLVM.IRBuilder, @nospecialize(raise), shadow::LLVM.Value, skipped::LLVM.Value, replaced::Bool = false,
-    )::Nothing
+# Call `raise` if `given` is a set flag, or if it is what `note_lost_shadows!` noted and a derivative depends on that,
+# with `replaced` also if the object may have lost a reference. The branch is in a function of its own, as the
+# reverse pass goes on in the block of `B`.
+function call_lost_update_check!(B::LLVM.IRBuilder, @nospecialize(raise), given::LLVM.Value, replaced::Bool = false)::Nothing
     mod = B.insert_block.parent.parent
     # Typed: joining strings of an unknown type calls methods that any package can extend, see `TrySlots`.
     raiser = String(invoke(nameof, Tuple{Function}, raise)::Symbol)
-    name = string("enzymejl_", raiser, isa(shadow.value_type, LLVM.PointerType) ? "_object" : "", replaced ? "_replaced" : "")
-    T = shadow.value_type
-    if isa(T, LLVM.PointerType)
-        # Julia 1.10 has a pointer type for each kind of object, and one function takes them all.
-        T = tracked_reference_type()
-        shadow, skipped = bitcast!(B, shadow, T), bitcast!(B, skipped, T)
-    end
-    FT = LLVM.FunctionType(LLVM.VoidType(), [T, T])
+    T = given.value_type
+    name = string("enzymejl_", raiser, isa(T, LLVM.PointerType) ? "_object" : "", replaced ? "_replaced" : "")
+    FT = LLVM.FunctionType(LLVM.VoidType(), [T])
     if !haskey(mod.functions, name)
         fn = LLVM.Function(mod, name, FT)
         fn.linkage = LLVM.Linkage.Internal
@@ -1881,12 +2042,8 @@ function call_lost_update_check!(
         entry, raises, done = LLVM.BasicBlock(fn, "entry"), LLVM.BasicBlock(fn, "raises"), LLVM.BasicBlock(fn, "done")
         position!(inner, LLVM.at_end(entry))
         reinsert_gcmarker!(fn, inner)
-        given, known = fn.parameters
+        flag = first(fn.parameters)
         if isa(T, LLVM.PointerType)
-            # The search looks up no method unless it finds a derivative: see `swallowed_error`.
-            other = LLVM.BasicBlock(fn, "other")
-            br!(inner, icmp!(inner, LLVM.IntPredicate.NE, given, known), other, done)
-            position!(inner, LLVM.at_end(other))
             search, search_ty = get_function!(
                 mod, LOST_DERIVATIVE, LLVM.FunctionType(LLVM.Int64Type(), [T]),
                 LLVM.Attribute[
@@ -1894,12 +2051,12 @@ function call_lost_update_check!(
                     StringAttribute("enzyme_no_escaping_allocation"),
                 ],
             )
-            found = call!(inner, search_ty, search, LLVM.Value[given])
+            found = call!(inner, search_ty, search, LLVM.Value[flag])
             int = LLVM.Int64Type()
-            given = replaced ? icmp!(inner, LLVM.IntPredicate.NE, found, LLVM.ConstantInt(int, 0)) :
+            flag = replaced ? icmp!(inner, LLVM.IntPredicate.NE, found, LLVM.ConstantInt(int, 0)) :
                 icmp!(inner, LLVM.IntPredicate.EQ, found, LLVM.ConstantInt(int, 1))
         end
-        br!(inner, given, raises, done)
+        br!(inner, flag, raises, done)
         position!(inner, LLVM.at_end(raises))
         emit_apply_generic!(inner, LLVM.Value[unsafe_to_llvm(inner, raise)])
         unreachable!(inner)
@@ -1907,52 +2064,131 @@ function call_lost_update_check!(
         ret!(inner)
         dispose(inner)
     end
-    call!(B, FT, mod.functions[name], LLVM.Value[shadow, skipped])
+    call!(B, FT, mod.functions[name], LLVM.Value[given])
     return nothing
 end
 
 raise_lost_update()::Union{} = throw(EnzymeCaughtExceptionError())
 raise_lost_forward()::Union{} = throw(EnzymeCaughtExceptionError(true))
 
-# 1 if the shadow of an object that a `try` lost holds a derivative, 2 if it may no longer lead to one, or 0. The
-# derivative calls this by name.
-lost_derivative(@nospecialize(shadow))::Int =
-    holds_derivative(shadow, Base.IdSet{Any}())::Bool ? 1 : may_lose_reference(typeof(shadow), 0) ? 2 : 0
+const LOST_SHADOWS = "enzyme_lost_shadows"
 const LOST_DERIVATIVE = "enzyme_lost_derivative"
 
-# Whether a float that one can reach from the shadow `x` is not zero.
-holds_derivative(x::AbstractFloat, seen::Base.IdSet{Any})::Bool = !iszero(x)
-holds_derivative(x::Complex, seen::Base.IdSet{Any})::Bool = holds_derivative(real(x), seen) || holds_derivative(imag(x), seen)
-holds_derivative(x::Union{Type, Module, Symbol, String, Task, Core.MethodInstance}, seen::Base.IdSet{Any})::Bool = false
+# The shadows that a `try` lost.
+mutable struct LostShadows
+    # The objects and arrays that hold numbers themselves.
+    const holders::Vector{Any}
+    # Whether a reference to numbers may be missing, by the type of the object.
+    may_lose::Bool
+end
 
-# Nothing knows how much memory there is behind a `Ptr`.
-holds_derivative(x::Ptr{T}, seen::Base.IdSet{Any}) where {T} = x != C_NULL && has_float(T)::Bool
+# Add what the shadow `x` leads to now to `noted`, or to a new note. The derivative calls this by name.
+function lost_shadows(@nospecialize(x), @nospecialize(noted))::LostShadows
+    lost = isa(noted, LostShadows) ? noted : LostShadows(Any[], false)
+    x === nothing && return lost
+    lost.may_lose |= may_lose_reference(typeof(x), 0)
+    seen, todo = Base.IdSet{Any}(), Any[x]
+    # The objects themselves, and never copies of them: the reverse pass changes them later.
+    while !isempty(todo)
+        object = pop!(todo)
+        T = typeof(object)
+        T <: Union{Type, Module, Symbol, String, Task, Core.MethodInstance} && continue
+        if ismutabletype(T)
+            object in seen && continue
+            push!(seen, object)
+        end
+        E = stored_type(T)
+        if E === nothing
+            (T <: DenseArray || has_own_number(T)) && push!(lost.holders, object)
+            T <: DenseArray || add_fields!(todo, object)
+        elseif T <: Array && VERSION >= v"1.11-"
+            # All of its memory, which other arrays may share.
+            push!(todo, getfield(getfield(object, :ref), :mem))
+        else
+            has_own_number(E) && push!(lost.holders, object)
+            has_references(E) && add_elements!(todo, object, E)
+        end
+    end
+    return lost
+end
 
-function has_float(@nospecialize(T))::Bool
-    isa(T, DataType) && isbitstype(T) || return false
+# Whether a value of the type `T` itself has a float or a `Ptr` to one in it, not behind a reference.
+function has_own_number(@nospecialize(T))::Bool
+    isa(T, Union) && return has_own_number(T.a) || has_own_number(T.b)
+    isa(T, DataType) && isconcretetype(T) || return false
     T <: AbstractFloat && return true
+    # Nothing knows how much memory there is behind it.
+    T <: Ptr && return has_own_number(T.parameters[1])
     for i in 1:fieldcount(T)
-        has_float(fieldtype(T, i)) && return true
+        F = fieldtype(T, i)
+        Base.allocatedinline(F) && has_own_number(F) && return true
     end
     return false
 end
 
-function holds_derivative(@nospecialize(x), seen::Base.IdSet{Any})::Bool
-    if ismutable(x)
-        x in seen && return false
-        push!(seen, x)
+has_references(@nospecialize(T))::Bool =
+    !Base.allocatedinline(T) || isa(T, DataType) && !Base.datatype_pointerfree(T)
+
+function add_fields!(todo::Vector{Any}, @nospecialize(object))::Nothing
+    T = typeof(object)
+    for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
+        has_references(F) && is_field_defined(object, i) || continue
+        Base.allocatedinline(F) ? add_fields!(todo, read_field(object, i)) : push!(todo, read_field(object, i))
     end
-    for i in 1:Base.nfields(x)
-        isdefined(x, i) && holds_derivative(getfield(x, i), seen) && return true
+    return nothing
+end
+
+function add_elements!(todo::Vector{Any}, @nospecialize(array), @nospecialize(E))::Nothing
+    is_plain_array(array) || return nothing
+    for i in 1:(length(array)::Int)
+        isassigned(array, i)::Bool || continue
+        Base.allocatedinline(E) ? add_fields!(todo, array[i]) : push!(todo, array[i])
+    end
+    return nothing
+end
+
+# Not one whose elements only an atomic operation reads.
+@static if VERSION >= v"1.11-"
+    is_plain_array(@nospecialize(x))::Bool = isa(x, Memory)
+else
+    is_plain_array(@nospecialize(x))::Bool = isa(x, Array)
+end
+
+is_field_defined(@nospecialize(x), i::Int)::Bool =
+    Base.isfieldatomic(typeof(x), i) ? isdefined(x, i, :monotonic) : isdefined(x, i)
+read_field(@nospecialize(x), i::Int) = Base.isfieldatomic(typeof(x), i) ? getfield(x, i, :monotonic) : getfield(x, i)
+
+# 1 if one of the shadows in `noted` holds a derivative, 2 if a reference to one may be missing, or 0. The
+# derivative calls this by name.
+function lost_derivative(@nospecialize(noted))::Int
+    lost = noted::LostShadows
+    for holder in lost.holders
+        is_nonzero(holder)::Bool && return 1
+    end
+    return lost.may_lose ? 2 : 0
+end
+
+# Whether a float in `x` itself, not behind a reference, is not zero.
+is_nonzero(x::AbstractFloat)::Bool = !iszero(x)
+is_nonzero(x::Ptr)::Bool = x != C_NULL && has_own_number(typeof(x))
+function is_nonzero(@nospecialize(x))::Bool
+    T = typeof(x)
+    stored_type(T) === nothing || return !is_plain_array(x) || has_nonzero(x)::Bool
+    for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
+        Base.allocatedinline(F) && has_own_number(F) && is_field_defined(x, i) && is_nonzero(read_field(x, i))::Bool && return true
     end
     return false
 end
+is_nonzero(x::DenseArray)::Bool = has_nonzero(x)
+@static if VERSION < v"1.11-"
+    is_nonzero(x::Array)::Bool = has_nonzero(x)
+end
 
-function holds_derivative(x::DenseArray, seen::Base.IdSet{Any})::Bool
-    x in seen && return false
-    push!(seen, x)
+function has_nonzero(x::DenseArray)::Bool
     for i in eachindex(x)
-        isassigned(x, i) && holds_derivative(x[i], seen) && return true
+        isassigned(x, i) && is_nonzero(x[i]) && return true
     end
     return false
 end
@@ -1983,17 +2219,18 @@ function exception_edges!(mod::LLVM.Module, forward::Bool)::Nothing
         empty!(known.stored)
         t = TryAnalysis(region, known, regions)
         found = throwing_calls(t, forward)
-        before = mark_other_exceptions!(t, found.others)
+        others = mark_other_exceptions!(t, found.others)
         dispose(t.tree)
         lands = Tuple{LLVM.CallInst, LLVM.BasicBlock}[]
         for (call, places) in found.calls
-            push!(lands, add_exception_edge!(call, region, places, before))
+            push!(lands, add_exception_edge!(call, region, places))
         end
+        follow_other_exceptions!(region, others)
         update_entry_result!(region, lands)
         for call in found.lost
             B = LLVM.IRBuilder()
             position!(B, LLVM.before(call))
-            call_lost_update_check!(B, raise_lost_forward, LLVM.ConstantInt(LLVM.Int1Type(), 1), LLVM.ConstantInt(LLVM.Int1Type(), 1))
+            call_lost_update_check!(B, raise_lost_forward, LLVM.ConstantInt(LLVM.Int1Type(), 1))
             dispose(B)
         end
         forward && expose_writes_before_throws!(t)
