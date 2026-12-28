@@ -1037,9 +1037,24 @@ function type_union_slot_access!(builder::IRBuilder, access::LLVM.Instruction, @
     end
     LLVM.alignment!(typed, LLVM.alignment(access))
     for (kind, node) in LLVM.metadata(access)
-        kind == "enzyme_type" || (LLVM.metadata(typed)[kind] = node)
+        # What these say is about the integer.
+        kind == LLVM.MDKind("enzyme_type") || kind == LLVM.MDKind("range") || (LLVM.metadata(typed)[kind] = node)
     end
     LLVM.erase!(access)
+    return nothing
+end
+
+# Do so for the accesses of several slots, once each: an access may choose between two of them.
+# All must be in place already.
+function type_union_slot_accesses!(plans::Vector{Tuple{UnionSlotUses, Vector{UnionSlotAccess}}})
+    typed = Set{LLVM.Instruction}()
+    builder = IRBuilder()
+    for (found, assigned) in plans, (access, member) in zip(found.accesses, assigned)
+        access in typed && continue
+        push!(typed, access)
+        type_union_slot_access!(builder, access, member.layout)
+    end
+    dispose(builder)
     return nothing
 end
 
@@ -1052,7 +1067,6 @@ function place_union_slot_accesses!(found::UnionSlotUses, assigned::Vector{Union
         moved = place_union_slot_pointer!(builder, pointer, base, offsets[member.layout], member)
         moved === nothing && error("Enzyme: union slot access lost its slot")
         moved == pointer || LLVM.API.LLVMSetOperand(access, index - 1, moved)
-        type_union_slot_access!(builder, access, member.layout)
     end
     dispose(builder)
     # A lifetime marker names the old size; removing it only drops an optimization hint.
@@ -1186,6 +1200,7 @@ function split_union_stack_slot!(slot::LLVM.AllocaInst, slots, domains, dl)
     length(offsets) >= 2 || return false
     base = widen_union_stack_slot!(slot, size)
     place_union_slot_accesses!(found, assigned, offsets, base)
+    type_union_slot_accesses!([(found, assigned)])
     return true
 end
 
@@ -1253,14 +1268,17 @@ function split_union_payload_slots!(mod::LLVM.Module, enzyme_ctx)
         assigned === nothing && continue
         offsets, size = union_slot_offsets(members.layouts, dl)
         place_union_slot_accesses!(found, assigned, offsets, parameter)
+        placed = [(found, assigned)]
         set_union_slot_size!(fn.parameter_attributes[index], size)
         for (slot, slot_uses, slot_assigned) in plans
             base = widen_union_stack_slot!(slot, size)
             place_union_slot_accesses!(slot_uses, slot_assigned, offsets, base)
+            push!(placed, (slot_uses, slot_assigned))
             for call in slot_uses.calls
                 set_union_slot_size!(call.argument_attributes[index], size)
             end
         end
+        type_union_slot_accesses!(placed)
         changed += 1 + length(plans)
     end
     for fn in mod.functions

@@ -316,6 +316,195 @@ end
     end
 end
 
+@testset "One test that short-circuits another" begin
+    LLVM.Context() do ctx
+        # Not (not a `Float32`, or something else) is a `Float32`. The other outcome says nothing.
+        for joined in ("or i1 %is, %other", "select i1 %is, i1 true, i1 %other")
+            mod = payload_fixture("%is = icmp ne i8 %tag, 1\n %joined = $joined\n br i1 %joined, label %no, label %yes")
+            @test mixed_float_changes(mod) == 1
+            LLVM.verify(mod)
+        end
+    end
+end
+
+@testset "A block that nothing reaches still has an edge" begin
+    LLVM.Context() do ctx
+        ir = string(payload_fixture(TAG_TESTS[1]))
+        ir = replace(ir, "[ %bits64, %full ]" => "[ %bits64, %full ], [ undef, %dead ]", "[ 2, %full ]" => "[ 2, %full ], [ undef, %dead ]", r"\nyes:" => "\ndead:\n  br label %merge\n\nyes:")
+        mod = parse(LLVM.Module, ir)
+        @test mixed_float_changes(mod) == 2
+        LLVM.verify(mod)
+        @test integers_left(mod) == 0
+    end
+end
+
+# Pointers have types on Julia 1.10.
+mfp_pointer(ctx, T) = LLVM.supports_typed_pointers(ctx) ? "$T*" : "ptr"
+mfp_loads(fn) = [inst for bb in fn.blocks for inst in bb.instructions if inst isa LLVM.LoadInst]
+
+# A payload in a slot that a call fills, loaded once as an integer from `place` and read behind the
+# tag. `before` stands before the load, and `between` between the load and the reads.
+function slot_fixture(ctx, between; before = "", place = "%slot")
+    bytes, words = mfp_pointer(ctx, "i8"), mfp_pointer(ctx, "i64")
+    holders = mfp_pointer(ctx, words)
+    suffix = LLVM.supports_typed_pointers(ctx) ? "p0i8" : "p0"
+    return parse(
+        LLVM.Module, """
+        declare i8 @fill($words, double)
+        declare void @llvm.lifetime.end.$suffix(i64, $bytes)
+        define double @test(double %x, $holders %holder) {
+        entry:
+            %slot = alloca i64
+            %unrelated = alloca i64
+            %slotbytes = bitcast $words %slot to $bytes
+            %unrelatedbytes = bitcast $words %unrelated to $bytes
+            %tag = call i8 @fill($words %slot, double %x)
+            $(replace(before, "WORDS" => words, "HOLDERS" => holders))
+            %payload = load i64, $words $place
+            $(replace(between, "END" => "call void @llvm.lifetime.end.$suffix(i64 8, $bytes", "\n" => ")\n"))
+            %is = icmp eq i8 %tag, 1
+            br i1 %is, label %yes, label %no
+        yes:
+            %low = trunc i64 %payload to i32
+            %as32 = bitcast i32 %low to float
+            %from32 = fpext float %as32 to double
+            br label %exit
+        no:
+            %as64 = bitcast i64 %payload to double
+            br label %exit
+        exit:
+            %result = phi double [ %from32, %yes ], [ %as64, %no ]
+            ret double %result
+        }
+        """
+    )
+end
+
+@testset "A slot is not read again after its life" begin
+    LLVM.Context() do ctx
+        for (between, again) in (("", true), ("END %unrelatedbytes\n", true), ("END %slotbytes\n", false))
+            mod = slot_fixture(ctx, between)
+            mixed_float_changes(mod)
+            LLVM.verify(mod)
+            floats = count(load -> load.value_type isa LLVM.FloatingPointType, mfp_loads(mod.functions["test"]))
+            @test (floats > 0) == again
+        end
+        # A pointer that was loaded leads to a slot only if the address of that slot was stored.
+        for (before, again) in (("", true), ("store WORDS %unrelated, HOLDERS %holder\n", false))
+            before *= "%loaded = load WORDS, HOLDERS %holder"
+            mod = slot_fixture(ctx, "END %unrelatedbytes\n"; before, place = "%loaded")
+            mixed_float_changes(mod)
+            LLVM.verify(mod)
+            floats = count(load -> load.value_type isa LLVM.FloatingPointType, mfp_loads(mod.functions["test"]))
+            @test (floats > 0) == again
+        end
+    end
+end
+
+# Many branches between a slice of an integer and its only definition must not use up the search
+# for the reads that come after it.
+@testset "Many branches after a value that cannot be told apart" begin
+    LLVM.Context() do ctx
+        branches = 14
+        flags = join(("%flag$i = icmp eq i64 %n, $i\n" for i in 1:branches))
+        diamonds = join(
+            """
+                br i1 %flag$i, label %left$i, label %right$i
+            left$i:
+                br label %join$i
+            right$i:
+                br label %join$i
+            join$i:
+            """ for i in 1:branches
+        )
+        ir = string(payload_fixture(TAG_TESTS[1]))
+        words = mfp_pointer(ctx, "i64")
+        ir = replace(
+            ir, "double %x)" => "double %x, i64 %n, $words %memory, double* %out)",
+            "br i1 %big, label %single, label %full" => """
+                $flags
+                %word = load i64, $words %memory
+                store i64 %n, $words %memory
+                $diamonds
+                %wordlow = trunc i64 %word to i32
+                %word32 = bitcast i32 %wordlow to float
+                %word64 = bitcast i64 %word to double
+                %wordwide = fpext float %word32 to double
+                %wordsum = fadd double %wordwide, %word64
+                store double %wordsum, double* %out
+                br i1 %big, label %single, label %full
+                """
+        )
+        ir = replace(ir, "double*" => mfp_pointer(ctx, "double"))
+        mod = parse(LLVM.Module, ir)
+        @test mixed_float_changes(mod) == 2
+        LLVM.verify(mod)
+        @test count(inst -> inst isa LLVM.PHIInst, inst for bb in (mod.functions["test"]).blocks for inst in bb.instructions) < 10
+    end
+end
+
+const MFP_UNION = Union{Float32, Float64}
+
+# Two calls that return a `Union{Float32, Float64}` through a slot each, and one read that chooses
+# between the slots where both are a `Float64`.
+@testset "One read of either of two returned unions" begin
+    LLVM.Context() do ctx
+        tag32, tag64 = (findfirst(==(T), Base.uniontypes(MFP_UNION)) for T in (Float32, Float64))
+        box, words, single, double = (mfp_pointer(ctx, T) for T in ("i8", "i64", "float", "double"))
+        slot = "$words \"enzymejl_sret_union_bytes\"=\"8\""
+        mod = parse(
+            LLVM.Module, """
+            define internal { $box, i8 } @returned($slot %slot, double %x) "enzymejl_rt"="$(UInt(Enzyme.Compiler.unsafe_to_pointer(MFP_UNION)))" {
+            entry:
+                %big = fcmp ogt double %x, 1.0
+                br i1 %big, label %as32, label %as64
+            as32:
+                %small = fptrunc double %x to float
+                %slot32 = bitcast $words %slot to $single
+                store float %small, $single %slot32
+                br label %done
+            as64:
+                %slot64 = bitcast $words %slot to $double
+                store double %x, $double %slot64
+                br label %done
+            done:
+                %tag = phi i8 [ $tag32, %as32 ], [ $tag64, %as64 ]
+                %unboxed = insertvalue { $box, i8 } undef, $box null, 0
+                %union = insertvalue { $box, i8 } %unboxed, i8 %tag, 1
+                ret { $box, i8 } %union
+            }
+            define double @test(i1 %choice, double %x, double %y) {
+            entry:
+                %a = alloca i64
+                %b = alloca i64
+                %returneda = call { $box, i8 } @returned($slot %a, double %x)
+                %returnedb = call { $box, i8 } @returned($slot %b, double %y)
+                %taga = extractvalue { $box, i8 } %returneda, 1
+                %tagb = extractvalue { $box, i8 } %returnedb, 1
+                %isa = icmp eq i8 %taga, $tag64
+                br i1 %isa, label %next, label %neither
+            next:
+                %isb = icmp eq i8 %tagb, $tag64
+                br i1 %isb, label %both, label %neither
+            both:
+                %chosen = select i1 %choice, $words %a, $words %b
+                %payload = load i64, $words %chosen, !range !0
+                %number = bitcast i64 %payload to double
+                ret double %number
+            neither:
+                ret double 0.0
+            }
+            !0 = !{i64 0, i64 4611686018427387904}
+            """
+        )
+        GC.@preserve MFP_UNION @test Enzyme.Compiler.split_union_payload_slots!(mod, Enzyme.Compiler.EnzymeContext(Base.get_world_counter())) > 0
+        LLVM.verify(mod)
+        loads = mfp_loads(mod.functions["test"])
+        @test length(loads) == 1
+        @test loads[1].value_type == LLVM.DoubleType()
+    end
+end
+
 mfp_cell(a, s) = a > 0.5 ? Float32(a * s) : a * a * s
 mfp_slope(a, s) = a > 0.5 ? s : 2a * s
 
