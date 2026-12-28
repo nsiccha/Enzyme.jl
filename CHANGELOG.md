@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10 a package that differentiated `Enzyme.pmap` during
+  precompilation could fail to load in the next session. Loop bodies
+  that grow a local vector now use saved derivatives that Julia can
+  load in a fresh process. Check `Enzyme.has_dogfood_repair(:pmap_image_workers)`.
+
 - After a floating-point work vector grows, Reverse leaves its gradient
   buffer large enough for another call. On Julia 1.10, reusing the pair
   could write past the end of the buffer and crash Julia. The gradients

@@ -1440,8 +1440,8 @@ function threaded(x)
     return sum(out)
 end
 
-# Enzyme's own parallel loops. Their rule takes the derivative of the loop body with the
-# inline ABI, whose code goes wherever the rule's value goes.
+# Enzyme's own parallel loops. Julia 1.10 keeps the two body derivatives
+# separately in the image. Later versions inline them.
 function fill_sumsq!(i, out, x)
     @inbounds out[i] = sumsq(x)
     return nothing
@@ -1587,6 +1587,59 @@ let r = held("threaded", nothing, REVERSE)
 end
 """
 
+@static if VERSION < v"1.11-"
+    # Growing a local array brings Julia values into the derivative of
+    # the loop body. The native loader cannot resolve Enzyme's JIT names.
+    const MAPPED_GROWTH = """
+    module EnzymeMappedGrowth
+    using Enzyme
+    function grow!(i, out, x)
+        v = Float64[]
+        for j in eachindex(x)
+            push!(v, i * x[j]^2)
+        end
+        out[i] = sum(v)
+        return nothing
+    end
+    function mapped(x)
+        out = zeros(4)
+        Enzyme.pmap(grow!, 4, out, x)
+        return sum(out)
+    end
+    function grad(x)
+        dx = zero(x)
+        autodiff(Reverse, mapped, Active, Duplicated(x, dx))
+        return dx
+    end
+    const IN_IMAGE = ccall(:jl_generating_output, Cint, ()) != 0
+    const RESULT = grad([0.5, 1.5, 2.0])
+    end
+    """
+    const MAPPED_GROWTH_CHECK = """
+    using Enzyme, EnzymeMappedGrowth
+    const G = EnzymeMappedGrowth
+    @assert G.IN_IMAGE && G.RESULT == [10.0, 30.0, 40.0]
+    for n in (3, 19, 40)
+        x = collect(1.0:n)
+        @assert G.grad(x) == 20 .* x
+    end
+    stats = Enzyme.Compiler.retained_derivative_stats()
+    print(stats.compiled, " ", stats.materialized, " ", isempty(stats.rejected), " ", isempty(stats.absent))
+    """
+    @testset "A package image with vector growth in a pmap body" begin
+        precompile_test_harness() do load_path
+            write(joinpath(load_path, "EnzymeMappedGrowth.jl"), MAPPED_GROWTH)
+            for threads in ("1", "2", "1,1")
+                ok, fields = run_child(load_path, MAPPED_GROWTH_CHECK, `--threads=$threads`)
+                @test ok
+                if Enzyme.Compiler.retention_supported()
+                    @test fields == ["0", "2", "true", "true"]
+                end
+            end
+        end
+    end
+end
+
 @testset "a package image keeps threaded loops and nested derivatives for several threads" begin
     precompile_test_harness() do load_path
         write(joinpath(load_path, "EnzymeRetainedThreads.jl"), RETAINED_THREADS)
@@ -1610,7 +1663,9 @@ end
                 @test fields[7:15] == fill("1", 9)
                 if retained
                     @test parse(Int, fields[3]) == 0
-                    @test parse(Int, fields[4]) == 9
+                    # The mapped and paralleled kernels each link one
+                    # additional body on Julia 1.10.
+                    @test parse(Int, fields[4]) == (VERSION < v"1.11-" ? 11 : 9)
                     @test fields[5] == "true" && fields[6] == "true"
                 end
             end
