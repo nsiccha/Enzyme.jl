@@ -558,6 +558,7 @@ function threaded_refill!(a, b, x, y, ::Val{op}) where {op}
     return nothing
 end
 @testset "Concurrent and nested refills" begin
+    @test Enzyme.Compiler.guaranteed_const(Union{Nothing, Enzyme.Compiler.OutputSeeds})
     for op in (:threads, :fill, :nested)
         x = [0.5, 1.25, 2.0]
         y = reverse(x)

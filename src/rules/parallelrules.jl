@@ -846,6 +846,10 @@ EnzymeRules.inactive(::typeof(collect_worker_growth!), args...) = nothing
 EnzymeRules.inactive(::typeof(pass_growth_frame!), args...) = nothing
 EnzymeRules.inactive(::typeof(pass_output_seeds!), args...) = nothing
 EnzymeRules.inactive(::typeof(consume_output_seeds!), args...) = nothing
+# This field of AugmentedPFor and AugmentedTask belongs to the enclosing
+# forward pass. A rederived worker never reads it. Treat the field like
+# its producer so copying the worker does not require a tangent table.
+EnzymeRules.inactive_type(::Type{OutputSeeds}) = true
 EnzymeRules.inactive(::typeof(shared_output_seeds!), args...) = nothing
 EnzymeRules.inactive(::typeof(hide_output_seeds!), args...) = nothing
 EnzymeRules.inactive(::typeof(restore_output_seeds!), args...) = nothing
