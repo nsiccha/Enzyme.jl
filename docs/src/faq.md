@@ -578,6 +578,20 @@ The function's own exceptions are caught as usual, and Enzyme differentiates wha
 
 This also holds for a function that calls `autodiff` in a `try` and is itself differentiated: it cannot catch the errors of the inner call.
 
+An exception does not carry derivatives. A number or an array that the `catch` block reads from the exception, such as `e.value`, counts as a constant in both modes, without an error. Keep it in a variable of the function as well, and read that one:
+
+```julia
+function f(x)
+    value = x * x
+    try
+        throw(Rejected(value))
+    catch e
+        e isa Rejected || rethrow()
+        return value        # not e.value
+    end
+end
+```
+
 ### `EnzymeCaughtExceptionError`
 
 Reverse mode undoes what a `try` changed before an exception. It cannot do so in three cases: the exception comes from a call inside a loop of the `try`, from a function that had already changed an array before it threw, or, in some cases, from code in or after a `GC.@preserve` block of the `try`. If the derivative depends on such a change, Enzyme raises `EnzymeCaughtExceptionError`:
@@ -598,7 +612,7 @@ end
 
 Don't change in the `try` what the code after it uses. Here, put the `try` inside the loop, or compute the new value first and assign it after the `try`. `Forward` has no such limit.
 
-Enzyme can't always tell what a function changed before it threw, so the error can also appear where the derivative doesn't depend on the change. A mutable struct counts as changed as a whole. If it holds both parameters and a work array, pass the work array on its own, or make the struct immutable.
+Enzyme can't always tell what a function changed before it threw, so the error can also appear where the derivative doesn't depend on the change. A mutable struct counts as changed as a whole. If it holds both parameters and a work array, pass the work array on its own, or make the struct immutable. If the function changed memory through a `Ptr` that Enzyme can't trace to an array, or changed numbers and also put another array in an object, the error appears whenever the exception happens.
 
 ## Mixed activity
 

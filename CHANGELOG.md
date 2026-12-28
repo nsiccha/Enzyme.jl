@@ -15,7 +15,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   from code in or after a `GC.@preserve` block of the `try`. If the derivative
   depends on such a change, it now raises an `EnzymeCaughtExceptionError`. It also does so for some
   derivatives that would be right, because it can't always tell what a function changed; a mutable struct
-  counts as a whole. Forward supports these too.
+  counts as a whole. Forward supports these too. A number that the `catch` reads from the exception itself still
+  has no derivative, without an error (see the FAQ).
   For a few functions with a `GC.@preserve` block in a `try`, Reverse now raises an
   `EnzymeNoDerivativeError` ("cannot reverse gc preserve region with several ends"), also when nothing throws.
   Check for `caught_exceptions` with `Enzyme.has_dogfood_repair`.

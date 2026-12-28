@@ -679,9 +679,30 @@ end
 @noinline first_of!(a, b, s, k, n) = (n > 0 && second_of!(a, b, s, k, n - 1); n == 0 && change!(a, s, k); s)
 @noinline second_of!(a, b, s, k, n) = (n > 0 && first_of!(b, a, s, k, n - 1); s)
 const CHANGE = Ref{Any}(change!)
+# Objects that get the array later, lose it before the exception, or hold its address.
+mutable struct Link
+    old::Vector{Float64}
+    w::Vector{Float64}
+end
+struct Spot
+    p::Ptr{Float64}
+    n::Int
+end
+mutable struct MutableSpot
+    p::Ptr{Float64}
+    n::Int
+end
+@noinline change!(o::Link, s, k) = change!(o.w, s, k)
+@noinline change!(h::Union{Spot, MutableSpot}, s, k) = change!(h.p, s, k)
+@noinline link(x) = Link([x], [x])
+@noinline arrays() = Vector{Float64}[]
+@noinline address(w) = pointer(w)
+@noinline replace!(o, s, k) = (@inbounds o.w[1] += s; o.w = o.old; fail(k); s)
+@noinline take_out!(v, s, k) = (w = pop!(v); @inbounds w[1] += s; fail(k); push!(v, w); s)
 
 module Handed
     import ..Holder, ..Nested, ..Adds, ..change!, ..change_by!, ..named, ..swapped!, ..first_of!, ..second_of!, ..CHANGE
+    import ..Link, ..Spot, ..MutableSpot, ..link, ..arrays, ..address, ..replace!, ..take_out!, ..fail
     const WAYS = Function[]
     for (name, call) in (
             :holder => :(change!(Holder(w, x), s, k)), :nested => :(change!(Nested(Holder(w, x), x), s, k)), :given => :(change!(h, s, k)),
@@ -690,9 +711,19 @@ module Handed
             :pointed => :(GC.@preserve w change!(pointer(w), s, k)), :callable => :(Adds(w)(s, k)), :keyword => :(change_by!(s, k; w, a = x)),
             :new_object => :(change!(named(w, x), s, k)), :at_run_time => :(CHANGE[](Holder(w, x), s, k)::Float64),
             :calls_itself => :(swapped!([x], w, s, k, 1)), :call_each_other => :(first_of!(w, [x], s, 1, 9); second_of!([x], w, s, k, 1)),
+            :linked_later => :(l = link(x); l.w = w; change!(l, s, k)), :pushed => :(change!(push!(arrays(), w), s, k)),
+            :array_copy => :(change!(copy([w, [x]]), s, k)), :filled => :(change!(fill(w, k > 0 ? 2 : 1), s, k)),
+            :selected => :(change!(filter(a -> length(a) > 1, [w, [x]]), s, k)), :replaced => :(replace!(o, s, k)),
+            :taken_out => :(take_out!(v, s, k)), :replaced_in_loop => :(
+                for i in 1:(k + 1)
+                    change!(o, s, 1); o.w = o.old; fail(i > k ? k : 1)
+                end
+            ),
+            :returned_pointer => :(GC.@preserve w change!(address(w), s, k)), :pointer_in_struct => :(GC.@preserve w change!(Spot(pointer(w), 2), s, k)),
+            :pointer_in_object => :(GC.@preserve w change!(MutableSpot(pointer(w), 2), s, k)),
         )
         @eval $name(x, h, k) = (
-            s = 0.3x; w = [0.9, x]; try
+            s = 0.3x; w = [0.9, x]; o = Link([x, x], w); v = [[x], w]; try
                 $call; s = 0.3x
             catch
                 s += 2x
@@ -712,6 +743,118 @@ end
             @test_throws LostUpdate autodiff(Reverse, f, Active, Active(x), Duplicated(h(), make_zero(h())), Const(k))
         end
     end
+end
+
+# The `try` gets only an address.
+@noinline try_change!(p::Ptr{Float64}, x, k) = (
+    s = 0.3x; try
+        change!(p, s, k)
+    catch
+        s += 2x
+    end; s
+)
+by_address(x, k) = (w = [0.9, x]; GC.@preserve w (s = try_change!(pointer(w), x, k)); s + w[1])
+# A struct that a loop replaces.
+struct Five
+    a::Float64
+    b::Float64
+    c::Float64
+    d::Float64
+    e::Float64
+    i::Int
+end
+@noinline next(p, s) = Five(p.a + s, p.b * s, p.c, p.d, p.e, p.i + 1)
+stepwise(x, k) = (
+    p = Five(x, x, x, x, x, 1); s = 0.3x; try
+        for i in 1:2
+            p = next(p, s); fail(i == 2 ? k : 1)
+        end
+    catch
+        s += 2x
+    end; s + p.a + p.b
+)
+# The pass followed the address of this loop for ever.
+@noinline function change_all!(p::Ptr{Ptr{Float64}}, n, s, k)
+    stop = p + n * sizeof(p)
+    while p != stop
+        a = unsafe_load(p)
+        unsafe_store!(a, unsafe_load(a) + s)
+        p += sizeof(p)
+    end
+    fail(k)
+    return s
+end
+by_addresses(x, k) = (
+    w = [0.9, x]; u = [x, x]; s = 0.3x; a = [pointer(w), pointer(u)]; GC.@preserve w u a try
+        change_all!(pointer(a), 2, s, k)
+    catch
+        s += 2x
+    end; s + w[1]
+)
+@testset "changed where only an address leads: $(nameof(f))" for f in (by_address, by_addresses)
+    @test autodiff(Reverse, f, Active, Active(0.7), Const(1))[1][1] ≈ central(f, 0.7, 1) atol = 1.0e-7
+    @test_throws LostUpdate autodiff(Reverse, f, Active, Active(0.7), Const(5))
+end
+@testset "a struct that a loop replaces" for k in (1, 5)
+    @test autodiff(Reverse, stepwise, Active, Active(0.7), Const(k))[1][1] ≈ central(stepwise, 0.7, k) atol = 1.0e-7
+end
+
+# The memory of an array whose length is only known at run time comes from one of two branches before the `try`.
+@noinline fill_up!(w, x, k) = (
+    for i in eachindex(w)
+        w[i] = x * i; fail(i == 2 ? k : 1)
+    end; sum(w)
+)
+of_length(x, k, n) = (
+    w = zeros(n); w[1] = x; s = 0.3x; try
+        for _ in 1:2
+            s += fill_up!(w, x, k)
+        end
+    catch
+        s += 2x
+    end; s + w[2]
+)
+of_length_unneeded(x, k, n) = (
+    w = zeros(n); s = 0.3x; try
+        for _ in 1:2
+            s += fill_up!(w, x, k)
+        end
+    catch
+        s = 2x
+    end; s * x
+)
+of_a_branch(x, k, n) = (
+    w = [[x, 1.0]]; n > 2 && (w[1] = [x, x]); s = 0.3x; try
+        for _ in 1:2
+            s += fill_up!(w[1], x, k)
+        end
+    catch
+        s += 2x
+    end; s + w[1][1]
+)
+# An earlier run of the same `try` made the array.
+function of_an_earlier_run(x, k, n)
+    w = [[x, x]]; s = 0.3x
+    for i in 1:n
+        try
+            for j in 1:2
+                i == 1 && (w[1] = [s, x])
+                change!(w[1], s, i == n ? k : 1)
+            end
+        catch
+            s += 2x
+        end
+    end
+    return s + w[1][1]
+end
+@testset "changed in an array from elsewhere: $(nameof(f))" for f in (of_length, of_length_unneeded, of_a_branch, of_an_earlier_run)
+    @test autodiff(Reverse, f, Active, Active(0.7), Const(1), Const(3))[1][1] ≈ central(f, 0.7, 1, 3) atol = 1.0e-6
+    if f === of_length_unneeded
+        @test autodiff(Reverse, f, Active, Active(0.7), Const(5), Const(3))[1][1] ≈ central(f, 0.7, 5, 3) atol = 1.0e-6
+    else
+        @test_throws LostUpdate autodiff(Reverse, f, Active, Active(0.7), Const(5), Const(3))
+    end
+    @test autodiff(Forward, f, Duplicated(0.7, 1.0), Const(5), Const(3))[1] ≈ central(f, 0.7, 5, 3) atol = 1.0e-6
 end
 
 # Such a function has changed something else than what the derivative needs, as a work array next to the parameters.
@@ -770,6 +913,18 @@ squares_at_run_time(x, k) = (
     @test autodiff(Reverse, f, Active, Active(0.7), Const(k))[1][1] ≈ slope atol = 1.0e-7
 end
 
+# With too many arguments, `typeof` throws.
+two_types(x, k) = (
+    s = 0.3x; try
+        s += x; k > 1 && typeof(k, 2)
+    catch
+        s += 2x
+    end; s
+)
+@testset "a builtin that throws, k = $k" for k in (1, 5)
+    @test autodiff(Reverse, two_types, Active, Active(0.7), Const(k))[1][1] ≈ central(two_types, 0.7, k) atol = 1.0e-7
+end
+
 # Many calls that can throw, each after a change. LLVM's SLP vectorizer took a minute for 100 of them.
 @eval many_calls(x, k) = (
     s = 0.3x; w = [0.9, x]; try
@@ -798,6 +953,23 @@ end
 @testset "the SLP vectorizer skips many handlers" begin
     @test slp_marks(16) == (; skipped = false, marked = false, restored = false, left = 0)
     @test slp_marks(17) == (; skipped = true, marked = true, restored = true, left = 0)
+end
+
+# No method fits this call, so it throws before anything changes. One that is defined later does change the array.
+function add_late end
+add_late(w::Int, name) = nothing
+late(x, name) = (
+    w = [x, 1.0]; s = 0.0; try
+        w[1] *= x; add_late(w, name); s = 1.0
+    catch
+        s = 2x
+    end; s + w[1]
+)
+late_gradient() = Base.invokelatest(autodiff, Reverse, late, Active, Active(3.0), Const("a"))[1][1]
+@testset "a call that no method fits" begin
+    @test late_gradient() == 8.0
+    @eval @noinline add_late(w::Vector{Float64}, name) = (w[1] *= w[1]; length(name) > 0 && error("late"); nothing)
+    @test_throws Enzyme.Compiler.EnzymeCaughtExceptionError late_gradient()
 end
 
 # The derivative throws where the program does.
