@@ -770,6 +770,36 @@ squares_at_run_time(x, k) = (
     @test autodiff(Reverse, f, Active, Active(0.7), Const(k))[1][1] ≈ slope atol = 1.0e-7
 end
 
+# Many calls that can throw, each after a change. LLVM's SLP vectorizer took a minute for 100 of them.
+@eval many_calls(x, k) = (
+    s = 0.3x; w = [0.9, x]; try
+        $((:(w[2] = w[2] * x + s; s += 0.1w[1]; fail(k == $i ? 5 : 1)) for i in 1:60)...)
+    catch
+        s += 2x
+    end; s + w[1] + w[2]
+)
+function slp_marks(handlers)
+    calls = join("  %r$i = call i32 @julia.except_enter()\n" for i in 1:handlers)
+    LL = Enzyme.Compiler.LLVM
+    return LL.Context() do ctx
+        mod = parse(LL.Module, "declare i32 @julia.except_enter()\ndefine void @f() {\n$(calls)  ret void\n}\n")
+        f = LL.functions(mod)["f"]
+        attrs = LL.function_attributes(f)
+        skipped = Enzyme.Compiler.skip_slp!(f)
+        marked = haskey(attrs, :noimplicitfloat)
+        restored = Enzyme.Compiler.restore_after_slp!(f)
+        return (; skipped, marked, restored, left = length(collect(attrs)))
+    end
+end
+@testset "many calls in a try, k = $k" for k in (1, 30, 99)
+    @test autodiff(Reverse, many_calls, Active, Active(0.7), Const(k))[1][1] ≈ central(many_calls, 0.7, k) atol = 1.0e-7
+    @test autodiff(Forward, many_calls, Duplicated(0.7, 1.0), Const(k))[1] ≈ central(many_calls, 0.7, k) atol = 1.0e-7
+end
+@testset "the SLP vectorizer skips many handlers" begin
+    @test slp_marks(16) == (; skipped = false, marked = false, restored = false, left = 0)
+    @test slp_marks(17) == (; skipped = true, marked = true, restored = true, left = 0)
+end
+
 # The derivative throws where the program does.
 own_error(x, k) = (
     s = 0.3x; v = [x, 2x]; r = Ref(x); try

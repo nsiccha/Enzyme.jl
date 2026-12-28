@@ -579,7 +579,9 @@ function addOptimizationPasses!(mpm::LLVM.PassManager, machine::Bool)
         add!(fpm, InstCombinePass())
         add!(fpm, JLInstSimplifyPass())
         add!(fpm, SimplifyCFGPass(; aggressiveSimplifyCFGOptions...))
+        add!(fpm, SkipSLPPass())
         add!(fpm, SLPVectorizerPass())
+        add!(fpm, RestoreAfterSLPPass())
         add!(fpm, VectorCombinePass())
         add!(fpm, ADCEPass())
         # Unroll vectorized loops, as well as loops that failed to vectorize.
@@ -1044,6 +1046,8 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, ReleaseWriteBarriersPass())
         register!(pb, SkipEarlyUnswitchPass())
         register!(pb, RestoreAfterEarlyUnswitchPass())
+        register!(pb, SkipSLPPass())
+        register!(pb, RestoreAfterSLPPass())
         # The pipeline finds a pass by its name, so this is the one that runs.
         register!(pb, StackUnreadCallRecordsPass(names))
         register!(pb, PrivateStackArgumentsPass())

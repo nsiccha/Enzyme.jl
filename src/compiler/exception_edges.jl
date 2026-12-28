@@ -1769,3 +1769,40 @@ function unmark_lost_updates!(mod::LLVM.Module)::Nothing
     LLVM.erase!(fn)
     return nothing
 end
+
+## Many handlers in one function
+
+# With so many handlers, the reverse pass has as many entries, and a value that they share has an incoming value
+# for each. LLVM's SLP vectorizer compares these in pairs, over and over: on Julia 1.10, 100 calls in a `try` that
+# each follow a change of an array took it a minute.
+const MANY_HANDLERS = 16
+const SLP_SKIP = "enzymejl_slp_skip"
+
+function has_many_handlers(fn::LLVM.Function)::Bool
+    count = 0
+    for enter in handler_entries(fn.parent)
+        count += enter.parent.parent == fn
+    end
+    return count > MANY_HANDLERS
+end
+
+# Mark `fn` so that the SLP vectorizer leaves it alone, until `restore_after_slp!`.
+function skip_slp!(fn::LLVM.Function)::Bool
+    attrs = fn.function_attributes
+    haskey(attrs, :noimplicitfloat) && return false
+    has_many_handlers(fn) || return false
+    push!(attrs, EnumAttribute(:noimplicitfloat))
+    push!(attrs, StringAttribute(SLP_SKIP))
+    return true
+end
+
+function restore_after_slp!(fn::LLVM.Function)::Bool
+    attrs = fn.function_attributes
+    haskey(attrs, SLP_SKIP) || return false
+    delete!(attrs, :noimplicitfloat)
+    delete!(attrs, SLP_SKIP)
+    return true
+end
+
+SkipSLPPass() = FunctionPass("enzyme_skip_slp", skip_slp!)
+RestoreAfterSLPPass() = FunctionPass("enzyme_restore_after_slp", restore_after_slp!)
