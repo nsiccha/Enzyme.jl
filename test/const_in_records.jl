@@ -85,6 +85,8 @@ end
 
 # Julia 1.10 loses these without an error, as it did before the repair that this file tests.
 const CIR_LOST_ON_1_10 = VERSION < v"1.11-" ? (cir_lost, cir_lost_call, cir_lost_copied, cir_lost_array, cir_lost_any) : ()
+# Enzyme has no derivative of the calls that these two make on Julia 1.10, `jl_array_grow_beg` and `jl_array_grow_at`.
+const CIR_NO_RULE_ON_1_10 = VERSION < v"1.11-" ? (cir_pushed_first, cir_inserted) : ()
 
 @testset "Records in a list with a Const array" begin
     @testset "only read: $f" for (f, want) in (
@@ -93,8 +95,8 @@ const CIR_LOST_ON_1_10 = VERSION < v"1.11-" ? (cir_lost, cir_lost_call, cir_lost
             (cir_pushed_first, 4.0), (cir_inserted, 4.0), (cir_appended, 5.0), (cir_sum, 3.0), (cir_other_array, 2.0),
             (cir_other_any, 2.0),
         )
-        @test cir_reverse(f, Const(cir_matrix())) ≈ want
-        @test cir_forward(f, Const(cir_matrix())) ≈ want
+        @test cir_reverse(f, Const(cir_matrix())) ≈ want broken = f in CIR_NO_RULE_ON_1_10
+        @test cir_forward(f, Const(cir_matrix())) ≈ want broken = f in CIR_NO_RULE_ON_1_10
     end
 
     @testset "written: $f" for f in (
