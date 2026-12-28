@@ -4530,8 +4530,10 @@ function follow_slots!(
             summaries.dispatched && hand_slot_to_dispatch!(use, slot, held, gutils, summaries, dead)
             (unseen === nothing || summaries.dispatched && is_dispatch(unseen)) && continue
             # A second walk follows these (`follow_memory!`).
-            (isa(unseen, LLVM.StoreInst) || startswith(called_function_name(unseen), "llvm.mem")) &&
-                (summaries.met_header[] = true)
+            (
+                isa(unseen, LLVM.StoreInst) || startswith(called_function_name(unseen), "llvm.mem") ||
+                    (isa(unseen, LLVM.LoadInst) && loads_element_address(unseen))
+            ) && (summaries.met_header[] = true)
             for (_, path) in held
                 # Of a block, the copy is a read already, and a pointer that is passed on is read there.
                 slot in block_slots ? record_access!(use.reads, below(path), unseen) : record_lost!(use, below(path), unseen)
@@ -4633,7 +4635,9 @@ function follow_memory!(
         to = isa(size, LLVM.ConstantInt) ? from + convert(Int, size) : typemax(Int)
     end
     for (at, path) in collect(held)
-        if isa(inst, LLVM.LoadInst) || isa(inst, LLVM.ExtractValueInst)
+        if at == ANY_OFFSET && isa(inst, LLVM.LoadInst) && loads_element_address(inst)
+            changed |= hold!(slots, inst, ANY_OFFSET, path)
+        elseif isa(inst, LLVM.LoadInst) || isa(inst, LLVM.ExtractValueInst)
             (offsets_overlap(at, from) && !isempty(path.via)) || continue
             changed |= hold!(slots, inst, path.via[1], with_via(path, path.via[2:end]))
         elseif isa(inst, LLVM.InsertValueInst)
@@ -5085,6 +5089,48 @@ function follow_dict_store!(
     return changed
 end
 
+# Whether `addr` is where a `Memory` has the address of its elements. From Julia 1.11 on, small memory has its elements
+# right behind that address. A pointer at an unknown byte of a `Memory` is in one of the elements, never there, so what is
+# loaded from there leads to memory that holds the pointer and is not the pointer itself.
+function is_element_address(@nospecialize(addr::LLVM.Value))::Bool
+    @static if VERSION < v"1.11-"
+        return false
+    else
+        base, off = constant_field_pointer(addr)
+        while isa(base, LLVM.CallInst) && same_memory(base) !== nothing
+            base, before = constant_field_pointer(same_memory(base)::LLVM.Value)
+            off += before
+        end
+        return off == ELEMENT_POINTER_OFFSET && LLVM.addrspace(base.value_type) == Tracked && is_memory(base)
+    end
+end
+
+# Whether `val` is a `Memory`, or one of several of them: a list that grows may keep its own or get a new one.
+function is_memory(@nospecialize(val::LLVM.Value))::Bool
+    found = false
+    todo = LLVM.Value[val]
+    seen = Set{LLVM.Value}()
+    while !isempty(todo)
+        cur = strip_pointer_casts(pop!(todo))
+        # Nothing reads through a value that is not defined.
+        (cur in seen || isa(cur, LLVM.UndefValue) || isa(cur, LLVM.PoisonValue)) && continue
+        push!(seen, cur)
+        if isa(cur, LLVM.PHIInst) || isa(cur, LLVM.SelectInst)
+            append!(todo, choices(cur))
+            continue
+        end
+        legal, T, _ = abs_typeof(cur, enzyme_context())
+        (legal && isa(T, DataType) && is_memory_type(T)) || return false
+        found = true
+    end
+    return found
+end
+
+is_memory_type(@nospecialize(T::DataType))::Bool = @static VERSION < v"1.11-" ? false : T <: GenericMemory
+
+loads_element_address(load::LLVM.LoadInst)::Bool =
+    isa(load.value_type, LLVM.PointerType) && is_element_address(load.operands[1])
+
 # Whether `val` is an address that was loaded, such as that of the elements of an array.
 is_loaded_address(@nospecialize(val::LLVM.Value))::Bool =
     isa(val, LLVM.LoadInst) || (isa(val, LLVM.CallInst) && same_memory(val) !== nothing)
@@ -5136,13 +5182,12 @@ function put_pointer!(
         return put_in_memory!(use, slots, paths, inst, addr, off, path, fn, gutils, summaries, summary)
     root, offsets = memory_root(addr, paths)
     offsets[end] = add_offsets(offsets[end], off)
-    places = Tuple{LLVM.Value, Vector{Int}}[]
-    add_memory_place!(places, root, append!(offsets, path.via))
+    places = Tuple{LLVM.Value, Vector{Int}}[(root, append!(offsets, path.via))]
     changed = false
     n = 0
     while n < length(places) && n < MAX_MEMORY_PLACES
         n += 1
-        if n == 1 && places[1] == (root, offsets)
+        if n == 1
             changed |= put_in_memory!(use, slots, paths, inst, addr, off, path, fn, gutils, summaries, summary)
         else
             root, offsets = places[n]
@@ -5156,39 +5201,6 @@ end
 
 # How many names `put_pointer!` follows for one place in memory.
 const MAX_MEMORY_PLACES = 64
-
-# Add the place that `offsets` lead to from `root` to `places`. An unknown byte of a small `Memory`, which has its
-# elements right behind its length and their address, is one of an element.
-function add_memory_place!(
-        places::Vector{Tuple{LLVM.Value, Vector{Int}}}, @nospecialize(root::LLVM.Value), offsets::Vector{Int},
-    )::Nothing
-    n = offsets[1] == ANY_OFFSET ? inline_elements(root) : 0
-    if n == 0 || n > MAX_MEMORY_PLACES ÷ 2
-        (root, offsets) in places || push!(places, (root, offsets))
-        return nothing
-    end
-    by_address = pushfirst!(copy(offsets), ELEMENT_POINTER_OFFSET)
-    (root, by_address) in places || push!(places, (root, by_address))
-    for i in 1:n
-        place = (root, [(i + 1) * sizeof(Int); offsets[2:end]])
-        place in places || push!(places, place)
-    end
-    return nothing
-end
-
-# How many references the `Memory` that `val` makes has room for in itself, or 0 if `val` does not make one.
-function inline_elements(@nospecialize(val::LLVM.Value))::Int
-    @static if VERSION < v"1.11-"
-        return 0
-    else
-        (is_fresh_object(val) && called_function_name(val) == "julia.gc_alloc_obj") || return 0
-        size = val.arguments[2]
-        isa(size, LLVM.ConstantInt) || return 0
-        legal, T, _ = abs_typeof(val, enzyme_context())
-        (legal && isa(T, DataType) && T <: GenericMemory && !Base.allocatedinline(eltype(T))) || return 0
-        return max(convert(Int, size) ÷ sizeof(Int) - 2, 0)
-    end
-end
 
 # Add to `places` where else the memory is that `offsets` lead to from `root` (`memory_root`), if the function puts a
 # pointer in between: from the memory which that pointer leads to, the rest of the way. That may be another array with
@@ -5222,7 +5234,8 @@ function other_places!(
             loaded && push!(before, 0)
         end
         before[end] = add_offsets(add_offsets(before[end], behind), offsets[n + 1])
-        add_memory_place!(places, other, append!(before, offsets[(n + 2):end]))
+        place = (other, append!(before, offsets[(n + 2):end]))
+        place in places || push!(places, place)
     end
     return nothing
 end
@@ -5264,6 +5277,7 @@ function stored_pointers(
                 (user.operands[2] == ptr && isa(pointer.value_type, LLVM.PointerType)) || continue
                 from, way = memory_root(ptr, paths)
                 (from == root && length(way) < length(offsets) && all(splat(offsets_overlap), zip(way, offsets))) || continue
+                offsets[length(way)] == ANY_OFFSET && is_element_address(ptr) && continue
                 (pointer, length(way)) in found || push!(found, (pointer, length(way)))
             elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst) ||
                     (isa(user, LLVM.LoadInst) && isa(user.value_type, LLVM.PointerType)) ||
@@ -5442,7 +5456,9 @@ function slot_uses!(
             for (at, path) in held
                 exact = at == ANY_OFFSET || (stride == 0 ? at == offset : mod(at - offset, stride) == 0)
                 exact || reaches_pointer(at, offset, stride, len) || continue
-                if exact && isa(ty, LLVM.PointerType)
+                if at == ANY_OFFSET && stride == 0 && loads_element_address(user)
+                    moved === nothing ? (found = user) : push!(moved, (user, offset))
+                elseif exact && isa(ty, LLVM.PointerType)
                     if isempty(path.via)
                         reach!(paths, todo, user, path)
                     elseif moved !== nothing

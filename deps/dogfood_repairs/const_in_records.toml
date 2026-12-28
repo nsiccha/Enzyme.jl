@@ -1,0 +1,2 @@
+summary = "Reverse and Forward no longer raise EnzymeRuntimeActivityError on Julia 1.11 and later for a correct program that only reads a Const array from the records in a list, such as [(t, a), (2t, a)], or from a list of more than 32 arrays, after a function stored them at an index only known when it runs"
+tests = ["test/const_in_records.jl", "test/record_loads.jl"]
