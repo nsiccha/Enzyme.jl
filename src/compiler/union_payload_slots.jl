@@ -680,6 +680,20 @@ function union_tested_access(domains, @nospecialize(value), @nospecialize(tag), 
     return union_access_for_tags(tags, tag, slots)
 end
 
+# The test of a returned type index that is known to be `taken` where `condition` is, and that
+# index: `condition` itself, or a part of it where Julia joins the test with another.
+function decided_union_tag_test(@nospecialize(condition::LLVM.Value), taken::Bool, slots, depth::Int = 4)
+    tag = union_tag_leaf(condition, slots)
+    tag === nothing || return (condition, tag)
+    joined = taken ? condition isa LLVM.AndInst : condition isa LLVM.OrInst
+    joined && depth > 0 && condition.value_type == LLVM.Int1Type() || return nothing
+    for part in condition.operands
+        found = decided_union_tag_test(part, taken, slots, depth - 1)
+        found === nothing || return found
+    end
+    return nothing
+end
+
 # The type test closest above `block`: walk up while each block has one predecessor, and
 # return the member that the first branch or switch on a returned type index proves.
 function guarded_union_access(block::LLVM.BasicBlock, slots, domains, predecessors)
@@ -692,11 +706,12 @@ function guarded_union_access(block::LLVM.BasicBlock, slots, domains, predecesso
             condition = term.condition
             successors = LLVM.successors(term)
             if successors[1] != successors[2]
-                tag = union_tag_leaf(condition, slots)
-                if tag !== nothing
-                    taken = successors[1] == block
+                taken = successors[1] == block
+                decided = decided_union_tag_test(condition, taken, slots)
+                if decided !== nothing
+                    test, tag = decided
                     targets = LLVM.ConstantInt[LLVM.ConstantInt(LLVM.Int1Type(), taken)]
-                    return union_tested_access(domains, condition, tag, targets, slots)
+                    return union_tested_access(domains, test, tag, targets, slots)
                 end
             end
         elseif term isa LLVM.SwitchInst
@@ -1004,6 +1019,30 @@ function place_union_slot_pointer!(builder, @nospecialize(pointer::LLVM.Value), 
     return nothing
 end
 
+# LLVM may copy a member that is a float as the integer with its bits, which hides its type from
+# the code that differentiates the copy. Give the value stored, or the value loaded, the type
+# `layout` of the member.
+function type_union_slot_access!(builder::IRBuilder, access::LLVM.Instruction, @nospecialize(layout::LLVM.LLVMType))
+    ty = union_access_type(access)
+    layout isa LLVM.FloatingPointType && ty isa LLVM.IntegerType || return nothing
+    index = access isa LLVM.LoadInst ? 1 : 2
+    pointer = access.operands[index]
+    position!(builder, LLVM.before(access))
+    pointer = bitcast!(builder, pointer, LLVM.PointerType(layout, LLVM.addrspace(pointer.value_type)))
+    if access isa LLVM.LoadInst
+        typed = load!(builder, layout, pointer)
+        LLVM.replace_uses!(access, bitcast!(builder, typed, ty))
+    else
+        typed = store!(builder, bitcast!(builder, access.operands[1], layout), pointer)
+    end
+    LLVM.alignment!(typed, LLVM.alignment(access))
+    for (kind, node) in LLVM.metadata(access)
+        kind == "enzyme_type" || (LLVM.metadata(typed)[kind] = node)
+    end
+    LLVM.erase!(access)
+    return nothing
+end
+
 function place_union_slot_accesses!(found::UnionSlotUses, assigned::Vector{UnionSlotAccess}, offsets, @nospecialize(base::LLVM.Value))
     builder = IRBuilder()
     for (access, member) in zip(found.accesses, assigned)
@@ -1013,6 +1052,7 @@ function place_union_slot_accesses!(found::UnionSlotUses, assigned::Vector{Union
         moved = place_union_slot_pointer!(builder, pointer, base, offsets[member.layout], member)
         moved === nothing && error("Enzyme: union slot access lost its slot")
         moved == pointer || LLVM.API.LLVMSetOperand(access, index - 1, moved)
+        type_union_slot_access!(builder, access, member.layout)
     end
     dispose(builder)
     # A lifetime marker names the old size; removing it only drops an optimization hint.

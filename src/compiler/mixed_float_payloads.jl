@@ -488,6 +488,27 @@ function push_float_fact!(facts::Vector{FloatTagFact}, fact::FloatTagFact)::Noth
     return nothing
 end
 
+# The value that `call`, its maximum or minimum with a constant, is if it is `value`; `nothing` if the
+# constant may be `value` instead. LLVM 20 switches on `smax(tag, 0)`.
+function bounded_float_tag(call::LLVM.CallInst, value::LLVM.ConstantInt)::Union{Nothing, LLVM.Value}
+    callee = call.called_operand
+    callee isa LLVM.Function && LLVM.isintrinsic(callee) || return nothing
+    name = callee.name
+    largest = startswith(name, "llvm.smax.") || startswith(name, "llvm.umax.")
+    largest || startswith(name, "llvm.smin.") || startswith(name, "llvm.umin.") || return nothing
+    float_bits_width(value.value_type) in 1:64 || return nothing
+    tag, bound = call.arguments[1], call.arguments[2]
+    tag isa LLVM.ConstantInt && ((tag, bound) = (bound, tag))
+    bound isa LLVM.ConstantInt || return nothing
+    if startswith(name, "llvm.s")
+        a, b = convert(Int64, value), convert(Int64, bound)
+        return (largest ? a > b : a < b) ? tag : nothing
+    end
+    mask = low_bits(float_bits_width(value.value_type))
+    c, d = convert(UInt64, value) & mask, convert(UInt64, bound) & mask
+    return (largest ? c > d : c < d) ? tag : nothing
+end
+
 # Add what follows from `tested` being `value` (`holds`), or not being it. Returns whether that is
 # possible at all. A part of a test that says nothing about a single value is left out.
 function learn_float_fact!(facts::Vector{FloatTagFact}, @nospecialize(tested::LLVM.Value), value::LLVM.ConstantInt, holds::Bool, depth::Int = 8)::Bool
@@ -513,6 +534,10 @@ function learn_float_fact!(facts::Vector{FloatTagFact}, @nospecialize(tested::LL
                 return learn_float_fact!(facts, tested.operands[1], other, taken == (predicate == LLVM.API.LLVMIntEQ), depth - 1)
             end
         end
+    end
+    if depth > 0 && tested isa LLVM.CallInst
+        bounded = bounded_float_tag(tested, value)
+        bounded === nothing || return learn_float_fact!(facts, bounded, value, holds, depth - 1)
     end
     if depth > 0 && tested isa LLVM.ZExtInst && float_bits_width(tested.value_type) <= 64
         input = tested.operands[1]
@@ -629,31 +654,46 @@ function float_facts_across(cx::MixedFloats, facts::Vector{FloatTagFact}, merge:
     return float_facts_conflict(out) ? nothing : out
 end
 
-# Whether the program can be where `facts` hold. Tags that were chosen together exclude each other
-# only once they are read on the same edge, so look behind the merges they come from.
-function float_facts_possible(cx::MixedFloats, facts::Vector{FloatTagFact}, depth::Int = 3)::Bool
-    float_facts_conflict(facts) && return false
-    depth == 0 && return true
-    seen = LLVM.BasicBlock[]
+# The last block above where `facts` hold whose PHIs they are about.
+function last_float_merge(cx::MixedFloats, facts::Vector{FloatTagFact})::Union{Nothing, LLVM.BasicBlock}
+    merge = nothing
     for fact in facts
         leaf = fact.leaf
-        leaf isa LLVM.PHIInst && !(leaf.parent in seen) || continue
-        merge = leaf.parent
-        push!(seen, merge)
-        possible = false
+        leaf isa LLVM.PHIInst || continue
+        if merge === nothing || strictly_above(cx, merge, leaf.parent)
+            merge = leaf.parent
+        end
+    end
+    return merge
+end
+
+# Whether the program can be where `facts` hold. Tags that were chosen together exclude each other
+# only once they are read on the same edge, so follow the edges back from the merges they come from.
+# A place reached again with the same facts, as around a loop, leads nowhere new: if every way back
+# ends in a contradiction or in such a place, the program never started on any of them.
+function float_facts_possible(cx::MixedFloats, facts::Vector{FloatTagFact})::Bool
+    float_facts_conflict(facts) && return false
+    todo = Vector{FloatTagFact}[facts]
+    seen = Tuple{LLVM.BasicBlock, Vector{FloatTagFact}}[]
+    while !isempty(todo)
+        current = pop!(todo)
+        merge = last_float_merge(cx, current)
+        merge === nothing && return true
+        known = false
+        for (block, others) in seen
+            known |= block == merge && same_float_facts(others, current)
+        end
+        known && continue
+        length(seen) < 64 || return true
+        push!(seen, (merge, current))
         for pred in float_predecessors(cx, merge)
             cx.budget -= 1
             cx.budget > 0 || return true
-            across = float_facts_across(cx, facts, merge, pred)
-            across === nothing && continue
-            if float_facts_possible(cx, across, depth - 1)
-                possible = true
-                break
-            end
+            across = float_facts_across(cx, current, merge, pred)
+            across === nothing || push!(todo, across)
         end
-        possible || return false
     end
-    return true
+    return false
 end
 
 # --- Planning a value of one type -------------------------------------------------------
@@ -1053,13 +1093,19 @@ function reachable_blocks!(reachable::Set{LLVM.BasicBlock}, predecessors, fn::LL
     return nothing
 end
 
-# Whether anything but the test itself can depend on the leaf of `fact`.
-function is_float_tag(fact::FloatTagFact)::Bool
-    fact.leaf isa LLVM.PHIInst && return true
+# Whether anything but one branch depends on `tested` or on a value it is computed from: it then says
+# something about another branch, select or merge. Most bounds checks do not.
+function float_test_reused(@nospecialize(tested::LLVM.Value), depth::Int = 6)::Bool
+    tested isa LLVM.PHIInst && return true
+    tested isa LLVM.Instruction || return false
     count = 0
-    for _ in fact.leaf.uses
+    for _ in tested.uses
         count += 1
         count >= 2 && return true
+    end
+    depth > 0 && (select_condition_expression(tested) || tested isa LLVM.CallInst) || return false
+    for operand in tested.operands
+        float_bits_width(operand.value_type) in 1:32 && float_test_reused(operand, depth - 1) && return true
     end
     return false
 end
@@ -1070,12 +1116,12 @@ function record_float_facts!(cx::MixedFloats, fn::LLVM.Function)
         bb in cx.reachable || continue
         preds = float_predecessors(cx, bb)
         length(preds) == 1 || continue
-        learned = FloatTagFact[]
-        learn_float_edge!(learned, preds[1], bb)
+        term = preds[1].terminator
+        tested = term isa LLVM.BrInst && LLVM.isconditional(term) ? term.condition :
+            term isa LLVM.SwitchInst ? term.operands[1] : nothing
+        tested !== nothing && float_test_reused(tested) || continue
         facts = FloatTagFact[]
-        for fact in learned
-            is_float_tag(fact) && push!(facts, fact)
-        end
+        learn_float_edge!(facts, preds[1], bb)
         isempty(facts) || push!(cx.anchors, (bb, facts))
     end
     return nothing
@@ -1201,7 +1247,7 @@ function split_mixed_float_stores!(builder::IRBuilder, cx::MixedFloats, fn::LLVM
         stored = store.operands[1]
         stored.value_type isa LLVM.IntegerType || continue
         width = float_bits_width(stored.value_type)
-        ty = width == 32 ? LLVM.FloatType() : width == 64 ? LLVM.DoubleType() : nothing
+        ty = width == 16 ? LLVM.HalfType() : width == 32 ? LLVM.FloatType() : width == 64 ? LLVM.DoubleType() : nothing
         ty === nothing && continue
         cx.budget = 20_000
         bits = FloatBits[]
@@ -1405,6 +1451,46 @@ function separate_float_elements!(fn::LLVM.Function, enzyme_ctx::EnzymeContext):
     return changed
 end
 
+# Julia 1.11 and later zero the elements of a new array of such a union with a `memset` through the
+# data pointer, which has no type of its own once each type of element has another. Reverse asks
+# whether the zeros replace differentiable numbers. They do not where the array was allocated just
+# before and nothing has stored an element yet: say that they are not numbers. Returns how many.
+function mark_new_union_elements!(fn::LLVM.Function, enzyme_ctx::EnzymeContext)::Int
+    marked = 0
+    for bb in fn.blocks, inst in bb.instructions
+        inst isa LLVM.CallInst || continue
+        callee = inst.called_operand
+        callee isa LLVM.Function && LLVM.isintrinsic(callee) && callee.intrinsic == LLVM.Intrinsic("llvm.memset") || continue
+        haskey(inst.metadata, "enzyme_truetype") && continue
+        data, byte = inst.arguments[1], inst.arguments[2]
+        byte isa LLVM.ConstantInt && iszero(convert(Int, byte)) && data isa LLVM.LoadInst || continue
+        array, _ = get_base_and_offset(data.operands[1])
+        called_function_name(array) in UNCHECKED_MEMORY_ALLOCATORS || continue
+        known, T, _ = abs_typeof(array, enzyme_ctx, true)
+        known && isconcretetype(T) && eltype(T) isa Union && Base.isbitsunion(eltype(T)) || continue
+        new_float_elements(inst, array) || continue
+        inst.metadata["enzyme_truetype"] = fullmd_entries_to_md([(API.DT_Integer, 0)])
+        marked += 1
+    end
+    return marked
+end
+
+# Whether nothing between the allocation `array` and `inst`, later in the same block, may write to
+# memory but stores to the fields of the array object itself.
+function new_float_elements(inst::LLVM.CallInst, array::LLVM.Instruction)::Bool
+    ref = LLVM.API.LLVMGetPreviousInstruction(inst)
+    while ref != C_NULL
+        current = LLVM.Instruction(ref)
+        current == array && return true
+        if root_path_may_write(current)
+            current isa LLVM.StoreInst || return false
+            get_base_and_offset(current.operands[2])[1] == array || return false
+        end
+        ref = LLVM.API.LLVMGetPreviousInstruction(current)
+    end
+    return false
+end
+
 """
     split_mixed_float_payloads!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)::Int
 
@@ -1418,7 +1504,9 @@ function split_mixed_float_payloads!(mod::LLVM.Module, enzyme_ctx::EnzymeContext
     for fn in mod.functions
         isempty(fn.blocks) && continue
         changed += split_mixed_float_payloads!(fn)
-        changed += separate_float_elements!(fn, enzyme_ctx)
+        separated = separate_float_elements!(fn, enzyme_ctx)
+        separated == 0 || mark_new_union_elements!(fn, enzyme_ctx)
+        changed += separated
     end
     return changed
 end
