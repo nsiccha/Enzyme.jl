@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward now raise `EnzymeRuntimeActivityError` when a function writes numbers that depend
+  on a differentiated argument into a `Const` array through a list or a dictionary that holds it, for
+  example `h = Any[a]; (h[1]::Vector{Float64})[1] = 2 * x[1]; a[1] * x[2]`. The derivative was lost
+  without an error. This covers lists that are copied, reshaped, extended or changed, a
+  `Dict{Symbol, Any}`, an `IdDict` that is filled with `d[key] = a`, and arrays that a function with a
+  custom rule returns next to another one, as in `[zeros(2), a]`. Pass the array as
+  `Duplicated(a, zero(a))`. A correct program can raise as well if it writes into another array of the
+  same list or dictionary and Enzyme cannot tell the two apart: after `append!`, after an element was
+  replaced or swapped, in a dictionary, or if a function that is not inlined stores or picks an element.
+  An array that `IdDict(key => a)` holds can still lose its derivative without an error in Reverse on
+  Julia 1.12. Check with `Enzyme.has_dogfood_repair(:const_in_lists)`.
 - On Julia 1.10, adding a more specific method for a function called by
   differentiated code could silently give a wrong value and derivative in
   Reverse and Forward, even when the return type stayed the same. Check
