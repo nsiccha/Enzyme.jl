@@ -11,8 +11,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Float64`, such as `f(x[1]) + f(x[2])` with `f(a) = a > 0.5 ? Float32(a) : a * a`, a running total
   of such values, and `sum` or `maximum` of a `Vector{Union{Float32, Float64}}`. They raised
   `IllegalTypeAnalysisException`. A loop that copies the elements of such an array to another
-  keeps their derivative in Reverse, which could be lost without an error. `copy` and `copyto!` of
-  the whole array and values that may be a float or an integer are not covered. Check with
+  keeps their derivative in Reverse, which could be lost without an error. Not covered are `copy`
+  and `copyto!` of the whole array, copying an element to a field of a struct that may hold either
+  type, and values that may be a float or an integer. Check with
   `Enzyme.has_dogfood_repair(:mixed_float_payloads)`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report

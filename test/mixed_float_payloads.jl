@@ -576,6 +576,32 @@ end
     end
 end
 
+# The number is chosen by a comparison that comes after a write to memory. It cannot be read as a
+# `Float64` before that write, where the choice is not known yet, nor after it.
+@testset "A copied element is read after what chooses it" begin
+    LLVM.Context() do ctx
+        T = "\"enzymejl_parmtype\"=\"$(UInt(Enzyme.Compiler.unsafe_to_pointer(MFP_ELEMENTS)))\" " *
+            "\"enzymejl_parmtype_ref\"=\"$(UInt(Enzyme.Compiler.GPUCompiler.MUT_REF))\""
+        double, out = mfp_pointer(ctx, "double"), mfp_pointer(ctx, "i64")
+        words, bytes = LLVM.supports_typed_pointers(ctx) ? ("i64 addrspace(13)*", "i8 addrspace(13)*") : ("ptr addrspace(13)", "ptr addrspace(13)")
+        source = replace(
+            mfp_elements_fixture(T, "%i", "%i"),
+            "%i, i64 %j)" => "%i, i64 %j, $double %w, double %y)",
+            "store i64 %element, $out %out" => """
+                store double %y, $double %w
+                    %chosen = fcmp ogt double %y, 3.0
+                    %number = select i1 %chosen, i64 %element, i64 0
+                    store i8 1, $bytes %tag_at
+                    store i64 %number, $words %element_at""",
+        )
+        mod = parse(LLVM.Module, source)
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+        copies = GC.@preserve MFP_ELEMENTS Enzyme.Compiler.split_float_element_copies!(mod.functions["test"], enzyme_ctx)
+        LLVM.verify(mod)
+        @test copies == (0, 1)
+    end
+end
+
 mfp_cell(a, s) = a > 0.5 ? Float32(a * s) : a * a * s
 mfp_slope(a, s) = a > 0.5 ? s : 2a * s
 
@@ -702,19 +728,43 @@ mfp_bits(T, x) = Union{Float32, Float64}[t(a) for (t, a) in zip(T, x)]
     @test dv == expected
 end
 
-# The bits copied are not those of a float of the same type.
-mfp_low_half!(u, v) = (a = v[1]; a isa Float64 && (u[1] = reinterpret(Float32, reinterpret(UInt64, a) % UInt32)); nothing)
+# The bits copied are not those of a float of the same type: half of a `Float64` stored as a `Float32`,
+# from one element or from one of two.
+mfp_low_half!(u, v, c) = (a = v[1]; a isa Float64 && (u[1] = reinterpret(Float32, reinterpret(UInt64, a) % UInt32)); nothing)
+mfp_either_low!(u, v, c) = (a = c ? v[1] : v[2]; a isa Float64 && (u[1] = reinterpret(Float32, reinterpret(UInt64, a) % UInt32)); nothing)
+mfp_either_high!(u, v, c) = (a = c ? v[1] : v[2]; a isa Float64 && (u[1] = reinterpret(Float32, (reinterpret(UInt64, a) >> 32) % UInt32)); nothing)
 
-@testset "Half of a `Float64` stored as a `Float32`" begin
+@testset "$f, $c" for f in (mfp_low_half!, mfp_either_low!, mfp_either_high!), c in (true, false)
     dv = mfp_bits((Float64, Float64), [0.0, 0.0])
+    u, du = mfp_bits((Float32, Float64), [0, 1]), mfp_bits((Float32, Float64), [2, 3])
     stopped = try
-        autodiff(Reverse, Const(mfp_low_half!), Const, Duplicated(mfp_bits((Float32, Float64), [0, 1]), mfp_bits((Float32, Float64), [2, 3])), Duplicated(mfp_bits((Float64, Float64), [0.4, 0.8]), dv))
+        autodiff(Reverse, Const(f), Const, Duplicated(u, du), Duplicated(mfp_bits((Float64, Float64), [0.4, 0.8]), dv), Const(c))
         false
     catch err
         err isa Enzyme.Compiler.EnzymeError || rethrow()
         true
     end
     @test stopped || dv == [0.0, 0.0]
+end
+
+mutable struct MFPHolder
+    t::Union{Float32, Float64}
+end
+mfp_hold(holder, v, x) = (holder.t = v[1]; x[1]^2)
+
+@testset "A copy to a field that holds either type, of $T" for T in (Float32, Float64)
+    dx = [0.0]
+    autodiff(Reverse, Const(mfp_hold), Active, Const(MFPHolder(0.0)), Const(mfp_bits((T, Float64), [0.4, 0.8])), Duplicated([3.0], dx))
+    @test dx == [6.0]
+end
+
+@testset "Copies in Forward, of $T" for T in ((Float64, Float64), (Float32, Float32), (Float32, Float64))
+    for dv in (nothing, mfp_bits(T, [2.0, 3.0]))
+        u, v = mfp_bits(T, [0.0, 0.0]), mfp_bits(T, [0.4, 0.8])
+        du = mfp_bits(T, [5.0, 6.0])
+        autodiff(Forward, Const(mfp_copy_loop!), Const, Duplicated(u, du), dv === nothing ? Const(v) : Duplicated(v, dv))
+        @test du == (dv === nothing ? [0.0, 0.0] : [2.0, 3.0])
+    end
 end
 
 function mfp_copied(x, s)
