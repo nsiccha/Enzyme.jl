@@ -1,0 +1,2 @@
+summary = "C/C++ plugin: the derivative of a number that is passed beside another value in one argument, such as { double, ptr } or the integer that C makes of struct { float v; int n; }, is kept instead of silently zero; if the callee uses both, or a function that may be called through a pointer uses the number, the plugin stops with an error"
+libenzyme_build = "26c3539c2c39b93804bb1605368a80f1ec9c9b29"

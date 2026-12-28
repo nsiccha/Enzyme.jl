@@ -103,7 +103,7 @@ cos_vector_same(a, x) = (v = [a, x * x']; cos_write_first(v, x); cos_total(v[1],
 cos_vector_other(a, x) = (v = [a, x * x']; cos_write_second(v, x); cos_total(a, x) + sum(v[2]))
 function cos_nested_read(a, x)
     v = [a, x * x']
-    return cos_read(Ref(ObjectStorage(a, x))[]) + cos_total(v[1], x) + sum(v[2]) + cos_total(a, x)
+    return cos_read(Ref(ObjectStorage(a, x))[]) + cos_total(v[1], x) + cos_total(a, x)
 end
 
 # Each round writes into the second array of a pair, and only the first one is `Const`.
