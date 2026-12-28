@@ -31,9 +31,9 @@ untyped_number(x::Union{Tuple, NamedTuple}) = Float64(x[1])
 untyped_sum(p, ::Type{T}) where {T} = 3.0 * untyped_number(p.a::T) + 5.0 * untyped_number(p.b::T)
 
 @testset "$S with $(typeof(v))" for S in (UntypedFields, UntypedMutable), (v, w) in (
-        (0.4, 0.7), (0.4, 0.4), (0.4f0, 0.7f0), (TypedPart(0.4), TypedPart(0.7)), (TypedPart(0.4), TypedPart(0.4)),
-        ((0.4, 1), (0.7, 1)), ((; x = 0.4), (; x = 0.4)), (TypedObject(0.4), TypedObject(0.4)),
-    )
+            (0.4, 0.7), (0.4, 0.4), (0.4f0, 0.7f0), (TypedPart(0.4), TypedPart(0.7)), (TypedPart(0.4), TypedPart(0.4)),
+            ((0.4, 1), (0.7, 1)), ((; x = 0.4), (; x = 0.4)), (TypedObject(0.4), TypedObject(0.4)),
+        )
     # Twice: the second derivative must not start with the values of the first.
     for _ in 1:2
         p = S(v, w)
