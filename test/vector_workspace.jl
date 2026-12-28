@@ -69,6 +69,26 @@ end
     end
 end
 
+# The return contains both a GC root and inline data. Reverse must
+# deliver both through its wrapper while extending the gradient buffer.
+function grow_with_record!(b, y, x)
+    push!(b, x)
+    y[1] = 2 * last(b)
+    return (b, x, length(b))
+end
+
+@testset "A growing workspace and a return with a GC root" begin
+    b, db = Float64[], Float64[]
+    y, dy = zeros(1), [3.0]
+    grads, result = autodiff(
+        ReverseWithPrimal, grow_with_record!, Const, Duplicated(b, db), Duplicated(y, dy), Active(1.25),
+    )
+    @test result === (b, 1.25, 1)
+    @test grads[3] == 6.0
+    @test db == [0.0]
+    @test iszero(dy)
+end
+
 # The second caller can import the first caller's derivative of the
 # helper. The imported adjoint still restores the original storage and
 # relies on its caller to extend the gradient buffer at the end.

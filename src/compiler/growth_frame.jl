@@ -296,6 +296,14 @@ function protect_growth_frame!(mod, adjointf, mode, needed, accepts_marker)
     wrapper.linkage = adjointf.linkage
     wrapper.callconv = adjointf.callconv
     adjointf.linkage = LLVM.Linkage.Internal
+    # Julia returns a record containing references through an sret buffer
+    # and a separate array of GC roots. The calling convention pass must
+    # see the stores to both in the wrapper. It cannot follow these two
+    # pointers through the call to the body.
+    if length(adjointf.parameters) >= 2 && needs_return_roots(adjointf, 2)
+        delete!(adjointf.function_attributes, :noinline)
+        push!(adjointf.function_attributes, LLVM.EnumAttribute(:alwaysinline))
+    end
     template.linkage = LLVM.Linkage.Internal
     for i in 1:length(adjointf.parameters)
         append!(wrapper.parameter_attributes[i], adjointf.parameter_attributes[i])
