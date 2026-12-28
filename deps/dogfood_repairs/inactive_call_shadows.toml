@@ -1,0 +1,3 @@
+summary = "The reverse of a call that is inactive but returns a pointer whose shadow is used, such as a product stored in a vector beside a Const array and never read, gets the shadows of its arguments instead of undefined pointers, which crashed Julia 1.10. In C and C++, this also holds for a call that returns a struct through memory of its caller, and for one marked enzyme_inactive_inst"
+libenzyme_build = "26c3539c2c39b93804bb1605368a80f1ec9c9b29"
+tests = ["test/unused_result_shadows.jl"]

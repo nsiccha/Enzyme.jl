@@ -65,6 +65,46 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   share that buffer without a program-supplied shadow, it warns for width one alone
   and reports an error when the program also uses a wider derivative. Check for
   `global_shadows_by_mode`.
+- On Julia 1.10, Reverse no longer crashes Julia when a vector or tuple holds a `Const` array
+  beside a product that nothing reads, such as `w = [a, x * x']; g(w[1], x)` with a `Const`
+  matrix `a`. The reverse of the call that makes the product got an undefined pointer in place
+  of the shadow of `x`. The same happened in C and C++ code when a call returns a pointer that
+  is stored and never read. This needs the libEnzyme build that this version declares. Check
+  for `inactive_call_shadows` with `Enzyme.has_dogfood_repair`.
+- Reverse no longer returns a wrong gradient, at times with `NaN`, for a loop that makes an object
+  in each round and passes it to a function that is not inlined, such as
+  `for i in eachindex(x); s += value(Node(2x[i], x)); end`. The reverse pass added to memory that
+  it had not filled, so the result depended on what that memory held before. C and C++ code that
+  allocates in a loop was affected, too. This needs the libEnzyme build that this version declares.
+  Check for `unfilled_loop_shadows` with `Enzyme.has_dogfood_repair`.
+- With the same libEnzyme build, more derivatives of C and C++ code are right. They were
+  wrong before without a message:
+  - A function that returns a number beside another value, such as `struct { double v; long n; }`,
+    keeps the derivative of the number (`returned_number_beside_value`). Where the plugin cannot
+    carry the derivative, it now stops with an error. That can also stop a program that was right
+    before, if it returns a number and a pointer together and uses both, although the number does
+    not depend on the input or does not matter.
+  - So does a number in `struct { float v; int n; }`, which C returns as one integer
+    (`returned_number_in_integer`).
+  - A number that is passed beside another value in one argument, such as `{ double, ptr }` or the
+    integer of a `struct { float v; int n; }`, keeps its derivative, too
+    (`number_in_mixed_argument`). A call through a function pointer with such an argument stops
+    with an error if the number may depend on the input, even where the function called does not
+    use it.
+  - A number keeps its derivative where a struct is put together from a vector that holds it beside
+    zeros, such as `<2 x double>` with one element set, or where it follows a pointer and an integer,
+    as in `struct { void *p; int n; float v; }` (`returned_number_beside_value`). A vector that holds
+    an integer and the bits of a `float` no longer stops the compiler there.
+  - A callback that returns a number which nothing uses no longer adds a leftover value to the
+    gradient (`callback_result_adjoint`).
+  - A call that is inactive and returns a struct through memory of its caller no longer crashes the
+    compiler or the program (`inactive_call_shadows`). A call marked `enzyme_inactive_inst` read
+    and wrote through undefined shadows; it now gets the real ones, so a number that it returns
+    through memory carries its derivative, as in forward mode.
+- The C/C++ plugin no longer stops with "Illegal replace ficticious phi" where only the shadow of
+  a value that a function returns is used. Nor does it where a function fills its own memory with a
+  masked store (from LLVM 16 on), or with a call marked `enzyme_inactive` that only writes to that
+  memory (`write_only_local_memory`).
 - The plugin now reconstructs floating-point copies made in parts, such as a
   `double` copied byte by byte, or diagnoses a recognized copy it cannot reconstruct.
   A function that only sees untyped bytes can still lose the derivative. Check for
