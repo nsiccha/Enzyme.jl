@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse and Forward no longer raise `EnzymeRuntimeActivityError` for a function that
+  compares two `Const` arrays of integers with `==`, `!=` or `cmp` when both are the same array, such as
+  `f(x, a, b) = a == b ? sum(abs2, x[b]) : 0.0` with `Const(i)` for `a` and `b`. The arrays can also be
+  fields of a `Const` struct. Julia compares them with the C function `memcmp`, and Enzyme took that call
+  for a store. A function that does store differentiated values through one of the two names and reads them
+  through the other still raises. Check for `compared_const_arrays` with `Enzyme.has_dogfood_repair`.
 - Reverse through a loop could crash Julia 1.12, or return a wrong gradient without an error, when
   one pass makes an object and the next pass needs a number or an address read from it. An
   example is a loop that replaces a vector by a longer copy of `x[2:end]`, with bounds checks on
