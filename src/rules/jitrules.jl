@@ -2586,24 +2586,30 @@ function generic_setup(
             if lookup
                 inverted = lookup_value(gutils, inverted, B)
             end
-            if get_runtime_activity(gutils)
+            activity = if get_runtime_activity(gutils)
                 inv_0 = if width == 1
                     inverted
                 else
                     extract_value!(B, inverted, 0)
                 end
-                push!(
-                    ActivityList,
-                    select!(
-                        B,
-                        icmp!(B, LLVM.IntPredicate.NE, val, inv_0),
-                        activity_value(B, true, checked),
-                        activity_value(B, false, checked),
-                    ),
+                select!(
+                    B,
+                    icmp!(B, LLVM.IntPredicate.NE, val, inv_0),
+                    activity_value(B, true, checked),
+                    activity_value(B, false, checked, read_later_places(later, i + firstconst)),
                 )
             else
-                push!(ActivityList, activity_value(B, true, checked))
+                activity_value(B, true, checked)
             end
+            # What comes from an error that the program caught has no derivative (`mark_caught_error_stores!`).
+            caught = caught_operand_flag(orig, i + firstconst)
+            if caught !== nothing
+                flag = new_from_original(gutils, caught)
+                lookup && (flag = lookup_value(gutils, flag, B))
+                constant = activity_value(B, false, checked, read_later_places(later, i + firstconst))
+                activity = select!(B, flag, constant, activity)
+            end
+            push!(ActivityList, activity)
         end
 
         for w in 1:width

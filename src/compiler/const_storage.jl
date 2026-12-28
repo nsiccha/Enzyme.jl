@@ -876,12 +876,15 @@ const NOTE_MOVED_ARRAY = "julia.enzyme.note_moved_array"
 const FIND_LOST_READ = "julia.enzyme.find_lost_read"
 const RANGE_NOTE_CALLS = (NOTE_STORED_RANGE, NOTE_READ_RANGE, NOTE_LATE_READS, RANGES_MEET, RAISE_LOST_READS)
 
+# (flag, object, object): whether the two share data, for what a caught error leads to (`caught_errors.jl`)
+const SHARES_CAUGHT_DATA = "enzymejl_shares_caught_data"
+
 # Calls that take a pointer without reading or writing what it points to.
 const STORAGE_NEUTRAL_CALLS = (
     "julia.write_barrier", "julia.write_barrier_binding", "julia.typeof",
     "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
     "julia.gc_preserve_begin", "julia.gc_preserve_end",
-    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS...,
+    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS..., SHARES_CAUGHT_DATA,
 )
 
 # Whether a call of the function named `nm` neither reads nor writes the memory its
@@ -6249,6 +6252,10 @@ const CHECK_SELECTED = 5
 # (or the parent of the selected view) with an array in the constant argument.
 const CHECK_BUFFER = 6
 const CHECK_VIEW_PARENT = 7
+# For the store that comes next, through an error that the program caught (`mark_caught_error_stores!`), and for an
+# operand of the dynamic call that comes next (`caught_operand_flag`).
+const CHECK_CAUGHT = 8
+const CHECK_CAUGHT_OPERAND = 9
 storage_check_kind(check::LLVM.CallInst)::Int = convert(Int, check.arguments[2]::LLVM.ConstantInt)
 
 # Whether the function of `param` asks for a check of it (`mark_constant_storage!`).
@@ -7628,7 +7635,7 @@ function constant_storage_message(
 end
 
 """
-    mark_constant_storage!(mod, primalf, args_activity, read_later = Pair{Int, Tuple}[])
+    mark_constant_storage!(mod, primalf, args_activity, read_later = Pair{Int, Tuple}[], only_read_later = false)
 
 Ask for a check of every `Const` argument of `primalf`, the function to differentiate,
 that it may use as temporary storage for differentiated values.
@@ -7652,11 +7659,11 @@ calls of that function store what nothing reads, it gets a copy of its own (`cop
 A method that a dynamic call reaches is differentiated on its own, when the program runs. A call that
 gets such an argument which may be read afterwards says so (`read_later_operands`), and `read_later`
 has the parameters of `primalf` for which such a call has said it, with the places that are read
-(`ReadLaterArg`): every store that such a read may see is checked.
+(`ReadLaterArg`): every store that such a read may see is checked. With `only_read_later`, nothing else is.
 """
 function mark_constant_storage!(
         mod::LLVM.Module, primalf::LLVM.Function, args_activity::Vector{API.CDIFFE_TYPE},
-        read_later::Vector{Pair{Int, Tuple}} = Pair{Int, Tuple}[],
+        read_later::Vector{Pair{Int, Tuple}} = Pair{Int, Tuple}[], only_read_later::Bool = false,
     )::Nothing
     summaries = StorageSummaries(true)
     by_value = StorageSummaries(true; copies_only = true)
@@ -7679,13 +7686,14 @@ function mark_constant_storage!(
         copies_only = !isa(p.value_type, LLVM.PointerType)
         # What the caller may read there afterwards.
         places = read_places(read_later, n)
+        only_read_later && isempty(places) && continue
         if dispatched !== nothing
             handed = storage_use(LLVM.Value[p], primalf, nothing, dispatched)
             add_late_stores!(late, seen_dispatched, p, handed, false, false, copies_only, dispatched)
             add_read_later!(late, seen_dispatched, p, handed, places, copies_only, dispatched)
         end
         use = storage_use(LLVM.Value[p], primalf, nothing, copies_only ? by_value : summaries)
-        isempty(use.misused) || (marked[p] = copies_only)
+        isempty(use.misused) || only_read_later || (marked[p] = copies_only)
         copies_only || !isempty(places) || continue
         copies_only || (use = storage_use(LLVM.Value[p], primalf, nothing, by_value))
         if !by_value.met_rule[]
@@ -7709,17 +7717,12 @@ function mark_constant_storage!(
         isempty(late.addresses) && isempty(late.dispatches) && return nothing
     # The full check decides for a function that both walks met.
     for walk in (by_value, summaries), ((fn, direct, held), use) in walk.known
-        (!may_misuse(use) || !isempty(held) || length(direct) != 1) && continue
+        (only_read_later || !may_misuse(use) || !isempty(held) || length(direct) != 1) && continue
         (fn == primalf || haskey(fn.function_attributes, "enzyme_math")) && continue
         marked[fn.parameters[direct[1][1]]] = walk.copies_only
     end
     copy_late_callees!(late, marked, primalf)
-    # Variadic, so that it takes a pointer of any type. It may write memory no other
-    # code sees, which keeps the call until libEnzyme meets it.
-    check, fty = get_function!(
-        mod, CONSTANT_STORAGE_CHECK, LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[]; vararg = true),
-        LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), only_inaccessible_memory()],
-    )
+    check, fty = constant_storage_check!(mod)
     builder = IRBuilder()
     checked = Set{LLVM.Function}()
     # In the order of the module, so that the derivative is the same every time.
@@ -7783,6 +7786,13 @@ function mark_constant_storage!(
     withdraw_checked_callees!(checked, primalf)
     return nothing
 end
+
+# The function to call for a check, and its type. It is variadic, so that it takes a pointer of any type. It may
+# write memory no other code sees, which keeps the call until libEnzyme meets it.
+constant_storage_check!(mod::LLVM.Module) = get_function!(
+    mod, CONSTANT_STORAGE_CHECK, LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[]; vararg = true),
+    LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), only_inaccessible_memory()],
+)
 
 # The places in parameter `n` that `read_later` has (`mark_constant_storage!`).
 function read_places(read_later::Vector{Pair{Int, Tuple}}, n::Int)::Vector{StoragePath}
@@ -8616,6 +8626,9 @@ const RAISES_FOR_STORE = "enzymejl_raises_for_store"
 # is temporary storage for differentiated values.
 function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst)::Nothing
     data = orig.arguments[1]
+    kind = storage_check_kind(orig)
+    kind == CHECK_CAUGHT_OPERAND && return nothing
+    kind == CHECK_CAUGHT && return check_caught_error_store!(B, gutils, orig)
     # A function that several calls share may get active data from another one.
     is_constant_value(gutils, data) || return nothing
     roots = storage_roots(data)
@@ -8625,7 +8638,6 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
         held = held.operands[1]
     end
     held != data && isa(held, LLVM.Argument) && (roots = LLVM.Value[held])
-    kind = storage_check_kind(orig)
     if kind == CHECK_SELECTED
         may_be_active(gutils, orig.arguments[3], StorageSummaries(true; copies_only = true)) || return nothing
         same = new_from_original(gutils, orig.arguments[4])
@@ -8667,6 +8679,12 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
             store = raising_store(use, checked, kind, gutils)
         end
     end
+    if store === nothing && kind >= CHECK_STORE && isa(checked, LLVM.StoreInst) && get_runtime_activity(gutils)
+        # The argument went through a stack slot, whose shadow has the argument itself with runtime activity.
+        message = constant_storage_message(data, checked, nothing, instruction_backtrace(checked))
+        raise_overwritten_read!(B, orig, message, lacks_shadow!(B, gutils, checked.operands[2]))
+        return nothing
+    end
     if kind >= CHECK_STORE
         store === nothing && return nothing
     else
@@ -8679,6 +8697,11 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
         return nothing
     end
     last === nothing || (last.metadata[RAISES_FOR_STORE] = LLVM.MDNode(LLVM.Metadata[]))
+    raise_constant_storage!(B, orig, message)
+    return nothing
+end
+
+function raise_constant_storage!(B::LLVM.IRBuilder, orig::LLVM.CallInst, message::String)::Nothing
     mi, world = mixed_activity_method(orig)
     if mi === nothing
         emit_error(B, nothing, message, EnzymeRuntimeActivityError{Cstring, Nothing, Nothing})

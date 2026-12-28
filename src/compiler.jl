@@ -4045,6 +4045,7 @@ include("compiler/record_merges.jl")
 include("compiler/retained_shadows.jl")
 include("compiler/unwritten_references.jl")
 include("compiler/const_storage.jl")
+include("compiler/caught_errors.jl")
 include("compiler/global_arrays.jl")
 include("compiler/arrays_behind_objects.jl")
 include("compiler/derived_values.jl")
@@ -4264,7 +4265,10 @@ function enzyme!(
         infer_array_writes!(primalf)
         enzyme_ctx.const_read_plan = plan_const_args(primalf, TT, boxedArgs, enzyme_ctx)
     end
-    runtimeActivity || mark_constant_storage!(mod, primalf, args_activity, read_later)
+    # With runtime activity, only for what a caller got from an error that it caught.
+    (!runtimeActivity || !isempty(read_later)) &&
+        mark_constant_storage!(mod, primalf, args_activity, read_later, runtimeActivity)
+    mark_caught_error_stores!(mod, primalf)
     mark_overwritten_reads!(mod, primalf, args_activity)
 
     # The return of createprimal and gradient has this ABI
