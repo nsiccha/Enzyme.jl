@@ -8722,9 +8722,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             adjointf = protect_growth_frame!(mod, adjointf, mode, has_growth_rule, params.ABI <: FFIABI)
         end
         strip_invariant_group_after_inserted_errors!(mod)
+        # LICM runs before the first GVN. A reverse loop that restores a
+        # vector header must reload its data pointer each iteration. Elsewhere
+        # keeping the tag until GVN lets LICM hoist it and vectorize the loop.
+        restores_storage = has_growth_rule || haskey(LLVM.flags(mod), "enzyme_growth_frame")
         toremove = String[]
         # Inline the wrapper
         for f in mod.functions
+            restores_storage && strip_unsafe_load_invariant_groups!(f)
             for b in f.blocks
                 term = b.terminator
                 if isa(term, LLVM.UnreachableInst)
