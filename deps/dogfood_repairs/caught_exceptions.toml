@@ -1,0 +1,3 @@
+summary = "Keep what a `try` changed before an exception, in the value and the derivative, or raise `EnzymeCaughtExceptionError` where Reverse cannot undo it"
+libenzyme_build = "1db67a445ed4abe8c18bb54c697a6dbcebd0d4b2"
+tests = ["test/caught_exceptions.jl"]

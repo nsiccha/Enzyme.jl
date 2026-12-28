@@ -90,7 +90,8 @@ sc_g4(x) = sc_heavy(x) * x[4] + x[1]
         @test 1 <= first.compiled - before.compiled <= 2
         @test after.compiled == first.compiled
         @test after.reused - first.reused == 2
-        @test isempty(shared_stats().declined)
+        # The count is of the whole process, and other test files may have run in it.
+        @test shared_stats().declined == before.declined
     else
         @test after.compiled == before.compiled
     end
