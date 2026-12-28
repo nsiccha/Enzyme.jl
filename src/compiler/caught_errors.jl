@@ -457,9 +457,12 @@ function stores_active(gutils::GradientUtils, store::LLVM.Instruction, @nospecia
     return false
 end
 
+# The first line of the error, by which `showerror` tells it from a mixed activity that runtime activity could resolve.
+const CAUGHT_ERROR_HEADLINE = "Function writes numbers with a derivative through an error that it caught."
+
 function caught_error_message(store::LLVM.Instruction)::String
     io = IOBuffer()
-    println(io, "Function writes numbers with a derivative through an error that it caught.")
+    println(io, CAUGHT_ERROR_HEADLINE)
     println(io)
     println(
         io, "An error can hold data of the function that threw it, such as the array in the field `a` of a ",

@@ -929,10 +929,12 @@ function Base.showerror(io::IO, ece::EnzymeRuntimeActivityError)
     else
         ece.msg
     end
-    # Constant data used as temporary storage, or data read through a constant name after it was
-    # overwritten: runtime activity is no remedy, and the message says what is
-    # (`constant_storage_message`, `overwritten_read_message`).
-    if startswith(msg, CONSTANT_STORAGE_HEADLINE) || startswith(msg, OVERWRITTEN_READ_HEADLINE)
+    # Constant data used as temporary storage, data read through a constant name after it was
+    # overwritten, or numbers stored through a caught error: runtime activity is no remedy, and
+    # the message says what is (`constant_storage_message`, `overwritten_read_message`,
+    # `caught_error_message`).
+    if startswith(msg, CONSTANT_STORAGE_HEADLINE) || startswith(msg, OVERWRITTEN_READ_HEADLINE) ||
+            startswith(msg, CAUGHT_ERROR_HEADLINE)
         print(io, "EnzymeRuntimeActivityError: ", msg, '\n')
         if ece.mi !== nothing
             print(io, "Failure within method:\n")
