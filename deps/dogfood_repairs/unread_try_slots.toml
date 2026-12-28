@@ -1,0 +1,3 @@
+summary = "Reverse works for a try in a loop with a struct of arrays and numbers around, which raised EnzymeNoTypeError or EnzymeInternalError"
+libenzyme_build = "1db67a445ed4abe8c18bb54c697a6dbcebd0d4b2"
+tests = ["test/unread_try_slots.jl"]
