@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The first Reverse gradient of a large function with many branches spends much less time in
+  LLVM's stack slot promotion. Enzyme's faster promotion of these slots, added earlier, did
+  nothing once a derivative was inlined into its caller, as `autodiff` does, and it never
+  covered the values that a call under a condition keeps for its reverse. It now covers both.
+  For a function that updates 700 buffers under conditions, this step takes 0.6 s of CPU time
+  where it took 47 s or more, and the first gradient takes 280 s where it took 314 s, with the
+  same gradient. `Enzyme.Compiler.PrintSlotCounts[] = true` prints one line of counts for each
+  such derivative, without names or values of the program. Check with
+  `Enzyme.has_dogfood_repair(:inlined_slot_promotion)`.
 - A `try` that changes a variable or an array and then throws, in a function that goes on with what was
   changed, now gets the right derivative. For `s = 0.3x; try; s += x; error(); catch; s += 2x; end; s`,
   Enzyme left out the `x` without an error. For a variable, the value and both modes were wrong; for an
