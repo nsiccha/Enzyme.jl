@@ -602,6 +602,35 @@ end
     end
 end
 
+# The address that the data pointer is loaded from moves on in a loop, so there is no end to the arrays
+# it may be of.
+@testset "An address that moves on in a loop" begin
+    LLVM.Context() do ctx
+        double, pointers = mfp_pointer(ctx, "double"), mfp_pointer(ctx, mfp_pointer(ctx, "double"))
+        mod = parse(
+            LLVM.Module, """
+            define void @test($pointers %start, i1 %again) {
+            entry:
+                br label %loop
+            loop:
+                %at = phi $pointers [ %start, %entry ], [ %next, %loop ]
+                %next = getelementptr $double, $pointers %at, i64 1
+                br i1 %again, label %loop, label %done
+            done:
+                ret void
+            }
+            """
+        )
+        fn = mod.functions["test"]
+        at = first(collect(fn.blocks)[2].instructions)
+        types = Dict{Tuple{LLVM.Value, Int}, Set{LLVM.LLVMType}}((at, 0) => Set{LLVM.LLVMType}([LLVM.DoubleType()]))
+        Enzyme.Compiler.join_merged_arrays!(types)
+        @test length(types) > Enzyme.Compiler.FLOAT_ARRAYS_LIMIT
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+        @test !Enzyme.Compiler.can_separate_elements(fn, Tuple{}[], types, enzyme_ctx)
+    end
+end
+
 # The number is chosen by a comparison that comes after a write to memory. It cannot be read as a
 # `Float64` before that write, where the choice is not known yet, nor after it.
 @testset "A copied element is read after what chooses it: $chosen" for chosen in ("fcmp ogt double %y, 3.0", "trunc i8 %b to i1")

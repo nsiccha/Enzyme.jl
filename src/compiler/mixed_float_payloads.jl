@@ -2431,29 +2431,38 @@ function float_element_accesses!(types::Dict{Tuple{LLVM.Value, Int}, Set{LLVM.LL
     return accesses
 end
 
+# The arrays that `array` is a merge of: of their data pointers, or of the objects that hold them.
+function merged_arrays(array::Tuple{LLVM.Value, Int})::Vector{Tuple{LLVM.Value, Int}}
+    object, offset = array
+    sources = is_merged_array(array) ? arrays_of_data(object) : nothing
+    sources === nothing || return sources
+    sources = Tuple{LLVM.Value, Int}[]
+    if object isa LLVM.PHIInst
+        for (incoming, _) in object.incoming
+            base, at = get_base_and_offset(incoming)
+            push!(sources, (base, at + offset))
+        end
+    elseif object isa LLVM.SelectInst
+        for incoming in object.operands[2:3]
+            base, at = get_base_and_offset(incoming)
+            push!(sources, (base, at + offset))
+        end
+    end
+    return sources
+end
+
+# How many arrays of one function are told apart.
+const FLOAT_ARRAYS_LIMIT = 256
+
 # Give a merged data pointer and the arrays it may come from all of their types: libEnzyme passes the
-# type of what a merge points to on to each of its inputs.
+# type of what a merge points to on to each of its inputs. Stops at the limit, which an address that
+# moves on in a loop reaches: it is another one each time.
 function join_merged_arrays!(types::Dict{Tuple{LLVM.Value, Int}, Set{LLVM.LLVMType}})
     changed = true
-    while changed
+    while changed && length(types) <= FLOAT_ARRAYS_LIMIT
         changed = false
         for array in collect(keys(types))
-            object, offset = array
-            sources = Tuple{LLVM.Value, Int}[]
-            if is_merged_array(array)
-                append!(sources, arrays_of_data(object)::Vector{Tuple{LLVM.Value, Int}})
-            elseif object isa LLVM.PHIInst
-                for (incoming, _) in object.incoming
-                    base, at = get_base_and_offset(incoming)
-                    push!(sources, (base, at + offset))
-                end
-            elseif object isa LLVM.SelectInst
-                for incoming in object.operands[2:3]
-                    base, at = get_base_and_offset(incoming)
-                    push!(sources, (base, at + offset))
-                end
-            end
-            for source in sources
+            for source in merged_arrays(array)
                 found = get!(Set{LLVM.LLVMType}, types, source)
                 found == types[array] && continue
                 union!(found, types[array])
@@ -2467,6 +2476,7 @@ end
 
 # Whether the arrays with more than one type in `types` can have a data pointer for each.
 function can_separate_elements(fn::LLVM.Function, accesses, types::Dict{Tuple{LLVM.Value, Int}, Set{LLVM.LLVMType}}, enzyme_ctx::EnzymeContext)::Bool
+    length(types) <= FLOAT_ARRAYS_LIMIT || return false
     mixed = false
     for found in values(types)
         mixed |= length(found) > 1
