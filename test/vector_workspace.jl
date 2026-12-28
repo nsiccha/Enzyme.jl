@@ -104,6 +104,101 @@ end
     end
 end
 
+@static if VERSION < v"1.11-"
+    workspace_pair(::Type{Complex{T}}, a, b) where {T} = complex(a, b)
+    workspace_pair(::Type{Tuple{T, T}}, a, b) where {T} = (a, b)
+
+    function fill_records!(v::Vector{T}, x) where {T}
+        length(v) == 8 || resize!(v, 8)
+        s = zero(x[1])
+        for i in eachindex(v)
+            v[i] = workspace_pair(T, i * x[1], x[1])
+            s += abs2(getfield(v[i], 1)) + abs2(getfield(v[i], 2))
+        end
+        return s
+    end
+
+    function grow_records!(v, peak, n)
+        a = v[1]
+        resize!(v, peak)
+        for i in 2:peak
+            v[i] = a
+        end
+        resize!(v, n)
+        s = 0.0
+        for z in v
+            s += getfield(z, 1) + 2 * getfield(z, 2)
+        end
+        return s
+    end
+
+    @testset "Reusing a grown $T buffer on Julia 1.10" for F in (Float16, Float32, Float64), T in (Complex{F}, NTuple{2, F})
+        z = workspace_pair(T, zero(F), zero(F))
+        mark = workspace_pair(T, F(777), F(777))
+        for batch in (false, true)
+            # Keep the markers inside reserved storage even if the first
+            # call fails to extend a shadow. Never reuse a short shadow.
+            v = fill(z, 5)
+            da = resize!(fill(mark, 64), 5)
+            db = resize!(fill(mark, 64), 5)
+            lanes = batch ? (da, db) : (da,)
+            x = F[0.25]
+            for _ in 1:2
+                for dv in lanes
+                    @assert length(dv) == length(v)
+                    fill!(dv, z)
+                end
+                dx, dx2 = zero(x), zero(x)
+                if batch
+                    autodiff(Reverse, fill_records!, Active, BatchDuplicated(v, lanes), BatchDuplicated(x, (dx, dx2)))
+                    @test dx2 == F[106]
+                else
+                    autodiff(Reverse, fill_records!, Active, Duplicated(v, da), Duplicated(x, dx))
+                end
+                # 2x * sum(i^2 + 1 for i in 1:8) at x = 1/4.
+                @test dx == F[106]
+                for dv in lanes
+                    @test dv == fill(z, 8)
+                end
+            end
+            for dv in lanes
+                # The eight live entries fit in the reserved capacity above.
+                @test resize!(dv, 64)[9:64] == fill(mark, 56)
+            end
+
+            # Grow beyond the original allocation and then shrink. Only
+            # the input and final lengths matter, never the temporary peak.
+            for (initial, n) in ((1, 5), (8, 5))
+                v = fill(mark, initial)
+                da, db = fill(z, initial), fill(z, initial)
+                if batch
+                    autodiff(Reverse, grow_records!, Active, BatchDuplicated(v, (da, db)), Const(20), Const(n))
+                else
+                    autodiff(Reverse, grow_records!, Active, Duplicated(v, da), Const(20), Const(n))
+                end
+                expected = fill(z, max(initial, n))
+                expected[1] = workspace_pair(T, F(n), F(2n))
+                @test da == expected
+                batch && @test db == expected
+                # If the vector shrank, the next growth starts with an
+                # eight-entry shadow for a five-entry vector.
+                if initial > n
+                    fill!(da, z)
+                    fill!(db, z)
+                    if batch
+                        autodiff(Reverse, grow_records!, Active, BatchDuplicated(v, (da, db)), Const(20), Const(8))
+                    else
+                        autodiff(Reverse, grow_records!, Active, Duplicated(v, da), Const(20), Const(8))
+                    end
+                    expected[1] = workspace_pair(T, F(8), F(16))
+                    @test da == expected
+                    batch && @test db == expected
+                end
+            end
+        end
+    end
+end
+
 # The return contains both a GC root and inline data. Reverse must
 # deliver both through its wrapper while extending the gradient buffer.
 function grow_with_record!(b, y, x)

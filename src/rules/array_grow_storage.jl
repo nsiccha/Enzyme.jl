@@ -109,8 +109,27 @@
         return keeper
     end
 
+    # These element types contain only floating fields. Extending their
+    # shadows with zero bytes needs neither a constructor nor a write barrier.
+    const FloatRecordVector{T} = Union{Vector{Complex{T}}, Vector{NTuple{N, T}} where {N}}
+    const LegacyRecordVector = Union{FloatRecordVector{Float16}, FloatRecordVector{Float32}, FloatRecordVector{Float64}}
+    const LegacyWorkspaceVector = Union{FloatWorkspaceVector, LegacyRecordVector}
+
+    function track_workspace_length!(shadow, primal)
+        shadow isa LegacyWorkspaceVector || return nothing
+        n = length(primal)
+        if length(shadow) < n
+            if shadow isa FloatWorkspaceVector
+                remember_grown_vector!(shadow, n)
+            else
+                remember_grown_vector!(RecordWorkspace(shadow), n)
+            end
+        end
+        return nothing
+    end
+
     @inline function trim_workspace!(shadow::Vector, primal::Vector)
-        shadow isa FloatWorkspaceVector || return nothing
+        shadow isa LegacyWorkspaceVector || return nothing
         extra = length(shadow) - length(primal)
         extra > 0 && Base._deleteend!(shadow, extra)
         return nothing

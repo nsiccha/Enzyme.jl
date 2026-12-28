@@ -9,22 +9,27 @@
 # instead. The caller collects those entries when it regains control.
 const GROWTH_FRAME_KEY = gensym(:enzyme_growth_frame)
 const FloatWorkspaceVector = Union{Vector{Float64}, Vector{Float32}, Vector{Float16}}
-@static if VERSION >= v"1.11-"
-    # Keep the stride alongside an isbits record vector. Dispatch on the
-    # element type in finish_growth_frame! would also put a dynamic call
-    # in the generated code of derivatives that only grow float vectors.
-    struct RecordWorkspace
-        shadow::Vector
-        stride::Int
+# Keep the stride alongside an isbits record vector. Dispatch on the
+# element type in finish_growth_frame! would also put a dynamic call
+# in the generated code of derivatives that only grow float vectors.
+struct RecordWorkspace
+    shadow::Vector
+    stride::Int
+    @static if VERSION >= v"1.11-"
         function RecordWorkspace(shadow::Vector{T}) where {T}
             isbitstype(T) || error("Expected inline numeric records")
             return new(shadow, Base.elsize(shadow))
         end
+    else
+        # A slot can leave only Vector in the grow's signature. Read the
+        # stride directly, just as relocate_grown_shadow! does.
+        @inline function RecordWorkspace(shadow::Vector)
+            shadow isa LegacyRecordVector || error("Expected inline numeric records")
+            return new(shadow, Int(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD)))
+        end
     end
-    const WorkspaceVector = Union{FloatWorkspaceVector, RecordWorkspace}
-else
-    const WorkspaceVector = FloatWorkspaceVector
 end
+const WorkspaceVector = Union{FloatWorkspaceVector, RecordWorkspace}
 # Hold the tail of a circular list so both adding a vector and joining a
 # worker take constant time. The newest entry follows the tail.
 mutable struct PendingGrowth
@@ -150,7 +155,7 @@ end
     return nothing
 end
 
-@noinline function remember_grown_vector!(v::Vector, n::Int)
+@noinline function remember_grown_vector!(v::Union{Vector, RecordWorkspace}, n::Int)
     shadow = if VERSION >= v"1.11-" && !(v isa FloatWorkspaceVector)
         RecordWorkspace(v)
     else
@@ -210,21 +215,19 @@ workspace_zero(::Type{T}) where {T <: Union{Base.IEEEFloat, Base.BitInteger, Boo
     return Expr(:new, T, fields...)
 end
 
-@static if VERSION >= v"1.11-"
-    function extend_workspace!(entry::RecordWorkspace, n)
-        shadow, stride = entry.shadow, entry.stride
-        len = getfield(shadow, :size)[1]
-        if len < n
-            # Only pointer-free records reach this path. All-zero bits
-            # represent zero for every supported field, including padding.
-            ccall(:jl_array_grow_end, Cvoid, (Any, Csize_t), shadow, n - len)
-            GC.@preserve shadow begin
-                p = ccall(:jl_array_ptr, Ptr{UInt8}, (Any,), shadow)
-                ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), p + stride * len, 0, stride * (n - len))
-            end
+function extend_workspace!(entry::RecordWorkspace, n)
+    shadow, stride = entry.shadow, entry.stride
+    len = @static VERSION >= v"1.11-" ? getfield(shadow, :size)[1] : length(shadow)
+    if len < n
+        # Only pointer-free records reach this path. All-zero bits
+        # represent zero for every supported field, including padding.
+        ccall(:jl_array_grow_end, Cvoid, (Any, Csize_t), shadow, n - len)
+        GC.@preserve shadow begin
+            p = ccall(:jl_array_ptr, Ptr{UInt8}, (Any,), shadow)
+            ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), p + stride * len, 0, stride * (n - len))
         end
-        return nothing
     end
+    return nothing
 end
 
 function extend_workspace!(shadow::FloatWorkspaceVector, n)
@@ -319,13 +322,6 @@ function omit_growth_registration!(f::LLVM.Function)
             error("Cannot omit vector growth registration from an imported derivative")
         LLVM.erase!(call)
     end
-    return nothing
-end
-
-function track_workspace_length!(shadow, primal)
-    shadow isa FloatWorkspaceVector || return nothing
-    n = length(primal)
-    length(shadow) < n && remember_grown_vector!(shadow, n)
     return nothing
 end
 

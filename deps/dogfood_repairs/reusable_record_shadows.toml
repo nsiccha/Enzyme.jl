@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, Reverse through growth at the end of a vector of complex numbers or homogeneous tuples of Float16, Float32 or Float64 keeps the input gradients and extends the shadow with zeros up to the final length. A second gradient could previously write beyond the shadow's end."
+tests = ["test/vector_workspace.jl", "test/array_grow_storage.jl"]

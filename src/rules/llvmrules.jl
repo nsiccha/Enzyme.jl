@@ -2051,7 +2051,7 @@ end
                         Any[T === nothing ? Any : T, Int, GrownShadowStorage],
                         LLVM.Value[shadow, LLVM.ConstantInt(Int64(idx)), tape],
                     )
-                    if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
+                    if T !== nothing && typeintersect(T, LegacyWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
                         require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
                         primal = lookup_value(gutils, new_from_original(gutils, orig.operands[1]), B)
                         grown_shadow_helper_call!(
@@ -2080,7 +2080,7 @@ end
     @static if VERSION < v"1.11-"
         if !is_constant_value(gutils, orig.operands[1])
             T = grown_shadow_relocation(B, orig)
-            if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{}
+            if T !== nothing && typeintersect(T, LegacyWorkspaceVector) !== Union{}
                 shadows = invert_pointer(gutils, orig.operands[1], B)
                 primal = new_from_original(gutils, orig.operands[1])
                 for lane in 1:get_width(gutils)
@@ -2088,7 +2088,7 @@ end
                     grown_shadow_helper_call!(
                         B, gutils, T, trim_workspace!, Any[T, T], LLVM.Value[shadow, primal],
                     )
-                    if !enzyme_context().without_growth_frame
+                    if typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
                         require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
                         removed = new_from_original(gutils, orig.operands[2])
                         hide = T === Vector ? FloatSeedChange{hide_output_seeds!}() : hide_output_seeds!
