@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can differentiate matrix literals that mix numbers with dense array blocks,
+  such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
+  an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`
+  with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, adding a more specific method for a function called by
   differentiated code could silently give a wrong value and derivative in
   Reverse and Forward, even when the return type stayed the same. Check
