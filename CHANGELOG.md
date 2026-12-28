@@ -17,8 +17,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   closures, keyword arguments and methods that are only known when the program runs.
   It also raises if the error holds an array that has a derivative and the program gets that array back from a
   method, or a closure that writes into it: use the variable there, too. A correct program raises as well if it writes
-  such a number through the error and never reads it, calls a function that could write there but does not, or hands a
-  function that is not inlined a tuple of a copy and of an array that the error holds.
+  such a number through the error and never reads it, calls a function that could write such a number there but does
+  not, or hands a function that is not inlined a tuple of a copy and of an array that the error holds.
   Not covered: a `catch` that writes there and then calls `rethrow()`, if another `catch` goes on; a task that the
   `catch` starts and that writes there; `f(args...)` if `f` or the arguments come from the error; `unsafe_wrap` around
   the array on Julia 1.10; and numbers that depend on an argument and are read from the error, as in
@@ -28,6 +28,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   that is kept in a `Ref` or a field of a mutable struct, if the program writes there after the `catch` block. The
   derivative can still be lost without an error there.
   Check with `Enzyme.has_dogfood_repair(:caught_error_storage)`.
+- After a floating-point work vector grows, Reverse leaves its gradient
+  buffer large enough for another call. On Julia 1.10, reusing the pair
+  could write past the end of the buffer and crash Julia. The gradients
+  of the original entries come first, followed by zeros.
+  Check for `Enzyme.has_dogfood_repair(:reusable_vector_shadows)`.
+
+- On Julia 1.11 and later, Reverse now restores the shadow of a floating-point
+  vector when undoing growth or deletion at the end, front or middle.
+  `append!`, `push!`, `resize!` followed by writes, `prepend!`, `pushfirst!` and
+  `insert!` could silently lose gradients from earlier iterations. After
+  `popfirst!`, the caller could get a gradient one element too short.
+  Check for `Enzyme.has_dogfood_repair(:vector_growth_adjoints)`.
+
 - Reverse and Forward no longer raise `EnzymeRuntimeActivityError` ("Constant data is used as temporary
   storage") on Julia 1.11 and later for a correct program that keeps a `Const` array in the records of a
   list and only reads it, such as `w = [(t, a)]; push!(w, (2t, a)); w[2][1]`. The error came with the

@@ -971,6 +971,10 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
         end
         llvmfn = mod.functions[k_name]
 
+        if enzyme_ctx.without_growth_frame && mi.specTypes <: Tuple{typeof(remember_grown_vector!), Vararg}
+            omit_growth_registration!(llvmfn)
+        end
+
         RT = return_type(interp, mi)
 
         _, _, returnRoots0 = get_return_info(RT)
@@ -3761,6 +3765,7 @@ function emit_inacterror(B::LLVM.API.LLVMBuilderRef, V::LLVM.API.LLVMValueRef, o
 end
 
 include("rules/allocrules.jl")
+include("compiler/growth_frame.jl")
 include("rules/array_grow_storage.jl")
 include("rules/copied_numbers.jl")
 include("rules/llvmrules.jl")
@@ -7310,7 +7315,12 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     end
     job = with_kernel_method(job)
     enzyme_ctx = EnzymeContext(job.world)
-    enzyme_ctx.without_tape_arena = isassigned(ENZYME_CONTEXT) || WITHOUT_TAPE_ARENA[]
+    # An outer derivative imports either a cached adjoint (rebuilt under
+    # WITHOUT_TAPE_ARENA) or an autodiff_deferred call compiled directly
+    # into it. Parallel workers are toplevel jobs and still need their
+    # own frame to hand the restored buffers back to the parent.
+    enzyme_ctx.without_growth_frame = WITHOUT_TAPE_ARENA[] || outer !== nothing
+    enzyme_ctx.without_tape_arena = isassigned(ENZYME_CONTEXT) || enzyme_ctx.without_growth_frame
     enzyme_ctx.job = job
     enzyme_ctx.share_callees = shares_callee_derivatives(job, enzyme_ctx)
     # LLVM.jl logs the warnings that Enzyme reports as LLVM diagnostics with `@warn`, from
@@ -7336,7 +7346,7 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
             task.logstate = previous_logstate
         end
     else
-        @with ENZYME_CONTEXT => enzyme_ctx Base.CoreLogging.CURRENT_LOGSTATE => logstate begin
+        @with ENZYME_CONTEXT => enzyme_ctx Base.CoreLogging.CURRENT_LOGSTATE => logstate WITHOUT_TAPE_ARENA => false begin
             compile_unhooked_impl(output, job)
         end
     end
@@ -8690,7 +8700,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         memcpy_sret_split!(mod; all_tracked = true)
         split_record_copies!(mod, job.world, enzyme_ctx)
         memcpy_alloca_to_loadstore(mod, job.world, enzyme_ctx)
-        force_recompute!(mod)
+        has_growth_rule = force_recompute!(mod)
         API.EnzymeDetectReadonlyOrThrow(mod)
         mark_field_readers!(mod, enzyme_ctx)
 
@@ -8725,10 +8735,18 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             link_split_existing!(mod, otherMod)
         end
         empty!(enzyme_ctx.modules_to_link)
+        if primal_target isa GPUCompiler.NativeCompilerTarget && mode != API.DEM_ForwardMode && !enzyme_ctx.without_growth_frame
+            adjointf = protect_growth_frame!(mod, adjointf, mode, has_growth_rule, params.ABI <: FFIABI)
+        end
         strip_invariant_group_after_inserted_errors!(mod)
+        # LICM runs before the first GVN. A reverse loop that restores a
+        # vector header must reload its data pointer each iteration. Elsewhere
+        # keeping the tag until GVN lets LICM hoist it and vectorize the loop.
+        restores_storage = has_growth_rule || haskey(LLVM.flags(mod), "enzyme_growth_frame")
         toremove = String[]
         # Inline the wrapper
         for f in mod.functions
+            restores_storage && strip_unsafe_load_invariant_groups!(f)
             for b in f.blocks
                 term = b.terminator
                 if isa(term, LLVM.UnreachableInst)
@@ -9893,7 +9911,9 @@ function thunk_module(job, postopt::Bool)::Tuple{LLVM.Module, Vector{Any}, Strin
             end
             # Kept for nested differentiation (see autodiff_cache); bitcode
             # is far cheaper to write than textual IR and parses faster.
-            String(convert(Vector{UInt8}, mod))
+            bitcode = String(convert(Vector{UInt8}, mod))
+            record_growth_body!(mod, adjointf)
+            bitcode
         end
         # The bitcode keeps its slots symbolic for a differentiation that imports it, which
         # takes `value_table` along; the code that runs gets the addresses, before it is
@@ -9982,11 +10002,14 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 # So is one that calls the grow-storage helpers directly for a vector read from a place that
 # is not declared as one vector type (see `grown_shadow_relocation`).
 # So is one that notes which elements of shared arrays are stored and read (`takes_range_notes`).
+# A growth wrapper maintains task-local state for the caller after Reverse.
+# Import the adjoint itself, keeping its tape layout and omitting that bookkeeping.
 uses_tape_arena(mod::LLVM.Module) =
     haskey(LLVM.functions(mod), TAPE_ARENA_RESERVE) || haskey(LLVM.functions(mod), TAPE_SCOPE_RESERVE) ||
     calls_shared_callees(mod) || takes_range_notes(mod) ||
     haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees") ||
-    haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot")
+    haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot") ||
+    needs_growth_recompile(mod)
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()
@@ -10040,6 +10063,7 @@ function cached_autodiff_for_several_threads(cached::CachedThunk)::CachedThunk
     if compiled === nothing
         mod, _, adjoint_name, primal_name, TapeType, prepost, value_table, _ = _thunk(for_several_threads(cached.job))
         tape_arena = uses_tape_arena(mod)
+        adjoint_name = cached_adjoint_name(mod, adjoint_name)
         dispose(mod)
         lock(cache_publish_lock)
         compiled = try
@@ -10104,6 +10128,7 @@ function compile_and_publish(@nospecialize(job::CompilerJob), key::UInt)::Compil
     tape_arena = uses_tape_arena(mod)
     # The JIT takes the module: read what its code calls first (see `derivative_report`).
     record, ir = compiled_derivative_record(job, mod)
+    import_name = cached_adjoint_name(mod, adjoint_name)
     obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps, const_read_plan)
     LLVM.dispose(mod)
     publish_derivative_record!(record, ir, obj.adjoint, obj.primal)
@@ -10112,7 +10137,7 @@ function compile_and_publish(@nospecialize(job::CompilerJob), key::UInt)::Compil
     lock(cache_publish_lock)
     try
         if obj.adjoint isa Ptr{Nothing}
-            autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table, job, false, TapeType, by_threads, several_threads, tape_arena, without_tape_arena)
+            autodiff_cache[obj.adjoint] = CachedThunk(import_name, prepost, value_table, job, false, TapeType, by_threads, several_threads, tape_arena, without_tape_arena)
         end
         if obj.primal isa Ptr{Nothing} && primal_name isa String
             autodiff_cache[obj.primal] = CachedThunk(primal_name, prepost, value_table, job, true, TapeType, by_threads, several_threads, tape_arena, without_tape_arena)

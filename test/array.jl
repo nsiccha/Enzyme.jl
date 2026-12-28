@@ -208,10 +208,10 @@ for RTA in (false, true)
             dx.ref.mem
         end
         @test 1.0 ≈ first(Enzyme.autodiff(set_runtime_activity(Reverse, RTA), pusher, Duplicated(x, dx), Active(2.0)))[2]
-        @static if VERSION < v"1.11-"
-            @test dx ≈ [1.0]
-        else
-            @test dx ≈ [0.0, 0.0]
+        # Reverse returns the original input's gradient to the caller
+        # and leaves a zero for the new slot so the pair can be reused.
+        @test dx ≈ [1.0, 0.0]
+        @static if VERSION >= v"1.11-"
             @test rf ≈ [1.0]
         end
         @test x ≈ [2.3, 2.0]
@@ -251,12 +251,9 @@ for RTA in (false, true)
         @test 1.0 ≈ dyr[]
         @test 2.7 ≈ dyr2[]
 
-        @static if VERSION < v"1.11-"
-            @test dx ≈ [1.0]
-            @test dx2 ≈ [2.7]
-        else
-            @test dx ≈ [0.0, 0.0]
-            @test dx2 ≈ [0.0, 0.0]
+        @test dx ≈ [1.0, 0.0]
+        @test dx2 ≈ [2.7, 0.0]
+        @static if VERSION >= v"1.11-"
             @test rf ≈ [1.0]
             @test rf2 ≈ [2.7]
         end
