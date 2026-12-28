@@ -1,2 +1,2 @@
-summary = "make_zero, make_zero! and remake_zero! give each number in a field or element without a concrete type its own zero, as in struct P; a; b; end; Reverse and gradient gave all such fields the sum of their derivatives without an error, because they shared one zero"
+summary = "make_zero, make_zero! and remake_zero! give each number in a field or element without a concrete type its own zero, as in struct P; a; b; end; Reverse and gradient gave all such fields the sum of their derivatives without an error, because they shared one zero; loops that store into or read such fields, and deepcopy, change the number in place, so that no derivative is lost"
 tests = ["test/untyped_field_zeros.jl"]

@@ -12,7 +12,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   derivatives, without an error, and the next call could start with old values. `make_zero`,
   `make_zero!` and `remake_zero!` gave them one shared zero. The same holds for `Ref{Any}`, `Vector{Any}`,
   `Dict{Symbol, Any}` and variables that a closure changes, and for two immutable structs with equal
-  contents. Check for `untyped_field_zeros` with `Enzyme.has_dogfood_repair`.
+  contents. `deepcopy` of such a struct, and a loop that stores into its fields or reads them, no longer
+  lose derivatives. With runtime activity, neither does `deepcopy` of a struct of numbers that are
+  all zero. Check for `untyped_field_zeros` with `Enzyme.has_dogfood_repair`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
   an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`

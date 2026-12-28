@@ -1430,7 +1430,7 @@ function rt_jl_getfield_rev(
                 dRT = Core.Typeof(vload)
                 dptr[] = recursive_field_add(dRT, vload, Val(symname), dret[])
             else
-                setfield!(
+                set_shadow_number!(
                     dptr,
                     symname,
                     recursive_add(cur, dret[], identity, guaranteed_nonactive),
@@ -1442,7 +1442,7 @@ function rt_jl_getfield_rev(
                 dRT = Core.Typeof(vload)
                 dptr[] = recursive_field_add(dRT, vload, Val(symname), dret[1][])
             else
-                setfield!(dptr, symname, recursive_add(cur, dret[1][]))
+                set_shadow_number!(dptr, symname, recursive_add(cur, dret[1][]))
             end
             for i in 1:length(dptrs)
                 if dptrs[i] isa Base.RefValue
@@ -1455,7 +1455,7 @@ function rt_jl_getfield_rev(
                     else
                         Base.getfield(dptrs[i], symname)
                     end
-                    setfield!(
+                    set_shadow_number!(
                         dptrs[i],
                         symname,
                         recursive_add(curi, dret[1 + i][], identity, guaranteed_nonactive),
@@ -1512,7 +1512,7 @@ function idx_jl_getfield_rev(
                 dRT = Core.Typeof(vload)
                 dptr[] = recursive_index_add(dRT, vload, Val(symname + 1), dret[])
             else
-                setfield!(
+                set_shadow_number!(
                     dptr,
                     symname + 1,
                     recursive_add(cur, dret[], identity, guaranteed_nonactive),
@@ -1524,7 +1524,7 @@ function idx_jl_getfield_rev(
                 dRT = Core.Typeof(vload)
                 dptr[] = recursive_index_add(dRT, vload, Val(symname + 1), dret[1][])
             else
-                setfield!(
+                set_shadow_number!(
                     dptr,
                     symname + 1,
                     recursive_add(cur, dret[1][], identity, guaranteed_nonactive),
@@ -1542,7 +1542,7 @@ function idx_jl_getfield_rev(
                     else
                         Base.getfield(dptrs[i], symname + 1)
                     end
-                    setfield!(
+                    set_shadow_number!(
                         dptrs[i],
                         symname + 1,
                         recursive_add(curi, dret[1 + i][], identity, guaranteed_nonactive),
@@ -2271,7 +2271,7 @@ function rt_jl_setfield_aug(dptr::T, idx, ::Val{isconst}, val, dval) where {T, i
         # It only has to be given a zero of the right type when the field is
         # untyped and currently holds a value of another type (or nothing yet).
         if !isdefined(dptr, idx) || Core.Typeof(getfield(dptr, idx)) != RT
-            setfield!(dptr, idx, make_zero(val))
+            set_shadow_number!(dptr, idx, make_zero(val))
         end
     elseif state == MixedState
         throw(
@@ -2291,7 +2291,7 @@ function rt_jl_setfield_rev(dptr::T, idx, ::Val{isconst}, val, dval) where {T, i
         end
         # The store overwrote the field, so no adjoint flows past it to an
         # earlier store: clear the slot whether or not the value was active.
-        setfield!(dptr, idx, make_zero(val))
+        set_shadow_number!(dptr, idx, make_zero(val))
     end
 end
 

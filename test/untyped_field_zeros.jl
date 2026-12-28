@@ -54,6 +54,114 @@ real_sum(p) = 3.0 * (p.a::Float64) + 5.0 * (p.b::Float64)
     @test (g.a, g.b, h.a, h.b) == (3.0, 5.0, 30.0, 50.0)
 end
 
+# A loop chooses the field, so a call at run time stores the number and its zero.
+function fields_set_in_a_loop(x, y, p)
+    for (name, v) in ((:a, x), (:b, y))
+        setproperty!(p, name, v)
+    end
+    return real_sum(p)
+end
+function fields_set_twice(x, y, p)
+    for (name, v) in ((:a, x), (:b, y), (:a, 2.0 * y), (:b, 2.0 * x))
+        setproperty!(p, name, v)
+        name === :b && (p.c += real_sum(p))
+    end
+    return p.c
+end
+mutable struct UntypedSum
+    a
+    b
+    c::Float64
+end
+mutable struct RealMutable
+    a::Real
+    b::Real
+end
+@testset "fields set in a loop: $(typeof(new()))" for new in (() -> UntypedMutable(nothing, nothing), () -> UntypedMutable(1.0, 2.0), () -> RealMutable(1, 2))
+    for _ in 1:2
+        d = Duplicated(new(), Enzyme.make_zero(new()))
+        @test autodiff(Reverse, fields_set_in_a_loop, Active, Active(1.5), Active(2.5), d)[1][1:2] == (3.0, 5.0)
+    end
+end
+@testset "fields set twice in a loop" for _ in 1:2
+    d = Duplicated(UntypedSum(nothing, nothing, 0.0), UntypedSum(nothing, nothing, 0.0))
+    # 3x + 5y + 3 * 2y + 5 * 2x
+    @test autodiff(Reverse, fields_set_twice, Active, Active(1.5), Active(2.5), d)[1][1:2] == (13.0, 11.0)
+end
+
+copied_sum(p) = real_sum(deepcopy(p)) + 10.0 * real_sum(deepcopy(p))
+@testset "a deep copy of $S" for S in (UntypedFields, UntypedMutable)
+    for _ in 1:2
+        g = gradient(Reverse, copied_sum, S(0.4, 0.7))[1]
+        @test (g.a, g.b) == (33.0, 55.0)
+    end
+end
+
+# An earlier read keeps the object with the shadow's number. A later store in a loop or a deep copy
+# put a new object into the field, and the read's derivative was lost.
+struct OneUntyped
+    a
+end
+mutable struct OneUntypedMutable
+    a
+end
+store_in_loop!(p, names, v) = (
+    for name in names
+        setproperty!(p, name, v)
+    end; nothing
+)
+read_in_loop(p, names) = (
+    s = 0.0; for name in names
+        s += 3.0 * getfield(p, name)::Float64
+    end; s
+)
+one_number(p) = p.a::Float64
+function stored_twice(x, y, p, names)
+    store_in_loop!(p, names, x)
+    s = 3.0 * one_number(p)
+    store_in_loop!(p, names, y)
+    return s + 5.0 * one_number(p) + 2.0 * read_in_loop(p, names)
+end
+function multiplied_in_place(x, y, p, names)
+    store_in_loop!(p, names, x)
+    for _ in 1:3
+        store_in_loop!(p, names, one_number(p) * y)
+    end
+    return one_number(p)
+end
+read_then_overwritten(p, names) = (s = 3.0 * one_number(p); store_in_loop!(p, names, 1.0); s)
+read_and_copied(p, names) = 7.0 * one_number(p) + 5.0 * one_number(deepcopy(p)) + read_in_loop(p, names)
+copied_number(x) = 3.0 * (deepcopy(Base.inferencebarrier(TypedPart(x)))::TypedPart).x
+
+@testset "one untyped number, $(typeof(names)), runtime activity $rta" for names in ((:a,), [:a]), rta in (false, true)
+    mode = set_runtime_activity(Reverse, rta)
+    for (f, want) in ((stored_twice, (3.0, 11.0)), (multiplied_in_place, (2.5^3, 1.5 * 3 * 2.5^2)))
+        d = Duplicated(OneUntypedMutable(nothing), OneUntypedMutable(nothing))
+        @test autodiff(mode, f, Active, Active(1.5), Active(2.5), d, Const(names))[1][1:2] == want
+    end
+    for x in (1.5, 0.0)
+        d = Enzyme.make_zero(OneUntypedMutable(x))
+        autodiff(mode, read_then_overwritten, Active, Duplicated(OneUntypedMutable(x), d), Const(names))
+        @test d.a == 3.0
+        for S in (OneUntyped, OneUntypedMutable)
+            p = S(x)
+            d = Enzyme.make_zero(p)
+            autodiff(mode, read_and_copied, Active, Duplicated(p, d), Const(names))
+            @test d.a == 15.0
+            @test p.a == x
+        end
+        @test autodiff(mode, copied_number, Active, Active(x))[1][1] == 3.0
+    end
+end
+
+# With runtime activity, an inactive argument is its own shadow and must keep its numbers.
+@testset "an inactive $S stays unchanged by a copy" for S in (OneUntyped, OneUntypedMutable)
+    p = S(1.5)
+    copied(p, x) = one_number(deepcopy(p)) * x
+    @test autodiff(set_runtime_activity(Reverse), copied, Active, Duplicated(p, p), Active(2.0))[1][2] == 1.5
+    @test p.a == 1.5
+end
+
 @noinline zero_object(@nospecialize(x)) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
 @noinline same_object(@nospecialize(x), @nospecialize(y)) = zero_object(x) == zero_object(y)
 Base.@noinline untyped_named_tuple(x, y) = NamedTuple{(:a, :b), Tuple{Any, Any}}((x, y))

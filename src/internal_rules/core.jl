@@ -245,6 +245,13 @@ function EnzymeRules.augmented_primal(
 end
 
 
+# Whether a field or an element of the declared type `T` holds the differentiable number `x` as an
+# object. Such a number is changed in its object: an earlier read may have kept the object, and what
+# it adds later must reach the shadow.
+@inline function has_boxed_number(@nospecialize(T::Type), x::RT) where {RT}
+    return Compiler.make_zero_boxes(T) && isbits(x) && !Compiler.guaranteed_const(RT)
+end
+
 @inline function accumulate_into(
         into::RT,
         seen::IdDict,
@@ -265,8 +272,13 @@ end
             isdeffrom = isassigned(from, i)
             if isdefinto && isdeffrom
                 tup = accumulate_into(into[i], seen, from[i], primal[i], Val(rtact))
-                @inbounds into[i] = tup[1]
-                @inbounds from[i] = tup[2]
+                if has_boxed_number(eltype(RT), tup[1])
+                    Compiler.set_boxed_number!(into, i, tup[1])
+                    Compiler.set_boxed_number!(from, i, tup[2])
+                else
+                    @inbounds into[i] = tup[1]
+                    @inbounds from[i] = tup[2]
+                end
             elseif !isdefinto && !isdeffrom
                 continue
             else
@@ -310,7 +322,9 @@ end
     if Enzyme.Compiler.guaranteed_const(RT)
         return (into, from)
     end
-    if rtact && into === primal
+    # With runtime activity, a shadow that is its primal marks an inactive value. An immutable value
+    # has no identity: a zero shadow of a value that is zero itself is active.
+    if rtact && ismutable(into) && into === primal
         return (into, from)
     end
     if ismutable(into)
@@ -325,7 +339,10 @@ end
                     xi_from = getfield(from, i)
                     xi_primal = getfield(primal, i)
                     tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact))
-                    if Enzyme.Compiler.is_const_field(RT, i)
+                    if has_boxed_number(fieldtype(RT, i), tup[1])
+                        Compiler.set_boxed_number!(into, i, tup[1])
+                        Compiler.set_boxed_number!(from, i, tup[2])
+                    elseif Enzyme.Compiler.is_const_field(RT, i)
                         ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), into, i - 1, tup[1])
                         ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), from, i - 1, tup[2])
                     else
@@ -353,8 +370,19 @@ end
                 xi_from = getfield(from, i)
                 xi_primal = getfield(primal, i)
                 tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact))
-                flds_into[i] = tup[1]
-                flds_from[i] = tup[2]
+                if has_boxed_number(fieldtype(RT, i), tup[1])
+                    # An inactive value shares its objects with the primal, which must keep its numbers.
+                    if !(rtact && Compiler.boxed_number(into, i) == Compiler.boxed_number(primal, i))
+                        Compiler.set_boxed_number!(into, i, tup[1])
+                    end
+                    Compiler.set_boxed_number!(from, i, tup[2])
+                    # The new structs below keep the objects.
+                    flds_into[i] = ccall(:jl_get_nth_field, Any, (Any, Csize_t), into, i - 1)
+                    flds_from[i] = ccall(:jl_get_nth_field, Any, (Any, Csize_t), from, i - 1)
+                else
+                    flds_into[i] = tup[1]
+                    flds_from[i] = tup[2]
+                end
             elseif !isdeffrom && !isdefinto
                 nf_def = i - 1
                 break
