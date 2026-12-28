@@ -2713,6 +2713,10 @@ function tail_duplicate_block!(bb::LLVM.BasicBlock)
                 haskey(phi.metadata, k) && (new.metadata[k] = phi.metadata[k])
             end
             replace_uses!(phi, new)
+            # In a loop, `bb` can pass on what `phi` held in the round before.
+            for (_, vmap) in copies, (inst, v) in vmap
+                v == phi && (vmap[inst] = new)
+            end
             LLVM.erase!(phi)
         end
     end

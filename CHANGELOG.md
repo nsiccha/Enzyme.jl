@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Enzyme no longer crashes Julia with a segmentation fault while it compiles the derivative of a function
+  in which a loop replaces a small object or array in one branch of an `if`, as in
+  `k = Box([2x, 2x])`, and the function reads it after the loop. Check for `loop_merge_tails` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
   an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`
