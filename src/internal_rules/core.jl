@@ -374,37 +374,40 @@ end
 # Add the derivative `from` of a deep copy to the shadow `into` of the copied value
 # `primal`, and clear it.
 @inline function accumulate_copy!(into::RT, from::RT, primal::RT, rtact::Val) where {RT}
-    res = accumulate_into(into, IdDict(), from, primal, rtact)
-    if !ismutabletype(RT)
-        set_untyped_numbers!(into, res[1], primal, rtact)
-        set_untyped_numbers!(from, res[2], primal, Val(false))
-    end
+    accumulate_into(into, IdDict(), from, primal, rtact)
+    ismutabletype(RT) || move_untyped_numbers!(into, from, primal, rtact)
     return nothing
 end
 
-# Give the numbers in fields without a concrete type of the immutable shadow `into` the values in
-# `new`. Such a field cannot take another object, so change the number in its object, as the
-# derivative of a read does. An inactive value shares its objects with the primal, which must keep
-# its numbers.
-function set_untyped_numbers!(into::RT, new::RT, primal::RT, ::Val{rtact}) where {RT, rtact}
+# Add the numbers in fields without a concrete type of the immutable shadow `from` to those of `into`,
+# and clear them. Such a field cannot take another object, so change the number in its object, as the
+# derivative of a read does. Two fields can share an object, so take one number after the other. An
+# inactive value shares its objects with the primal, which must keep its numbers.
+function move_untyped_numbers!(into::RT, from::RT, primal::RT, ::Val{rtact}) where {RT, rtact}
     (isbitstype(RT) || Compiler.guaranteed_const(RT)) && return nothing
     for i in 1:fieldcount(RT)
         isdefined(into, i) || break
-        x = getfield(new, i)
+        x = getfield(primal, i)
         if ismutable(x) || Compiler.guaranteed_const(Core.Typeof(x))
             continue
         elseif !isbits(x)
-            set_untyped_numbers!(getfield(into, i), x, getfield(primal, i), Val(rtact))
+            move_untyped_numbers!(getfield(into, i), getfield(from, i), x, Val(rtact))
         elseif Compiler.make_zero_boxes(fieldtype(RT, i))
             object = untyped_number(into, i)
-            rtact && object == untyped_number(primal, i) && continue
-            GC.@preserve into set_number!(object, x)
+            inactive = rtact && object == untyped_number(primal, i)
+            GC.@preserve into from move_number!(object, untyped_number(from, i), x, inactive)
         end
     end
     return nothing
 end
 @inline untyped_number(@nospecialize(obj), i::Int) = ccall(:jl_get_nth_field, Ptr{Cvoid}, (Any, Csize_t), obj, i - 1)
-set_number!(object::Ptr{Cvoid}, x::T) where {T} = unsafe_store!(Ptr{T}(object), x)
+@noinline function move_number!(object::Ptr{Cvoid}, copied::Ptr{Cvoid}, primal::T, inactive::Bool) where {T}
+    into, from = Ptr{T}(object), Ptr{T}(copied)
+    res = accumulate_into(unsafe_load(into), IdDict(), unsafe_load(from), primal, Val(false))
+    inactive || unsafe_store!(into, res[1])
+    unsafe_store!(from, res[2])
+    return nothing
+end
 
 # A boxed value that holds differentiable numbers directly: both shadows are `Ref`
 # boxes of its type (see `deepcopy_shadow`), and the numbers are replaced in the boxes.

@@ -217,6 +217,61 @@ zeros_as_literals() = UntypedWithNumber(0.0, 0.0, 0.0)
     @test (q.a, q.b) == (1.5, 2.5)
 end
 
+# A program can change the number in the object that Julia keeps ready for the literal `0.0`. No new zero
+# may be a copy of it. The checks do not use that literal themselves.
+product_of_numbers(p) = (p.a::Float64) * (p.b::Float64)
+literal_shadow() = UntypedMutable(0.0, 0.0)
+clear_number_in_object!(@nospecialize(x)) =
+    GC.@preserve x unsafe_store!(Ptr{UInt64}(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)), UInt64(0))
+mutable struct TypedAndUntyped
+    x::Float64
+    y
+end
+@testset "new zeros after a program has changed a literal" begin
+    literal = literal_shadow()
+    try
+        autodiff(Reverse, product_of_numbers, Active, Duplicated(UntypedMutable(2.0, 3.0), literal))
+        @test literal.a != 0
+        for p in (UntypedMutable(2.0, 3.0), UntypedFields(2.0, 3.0))
+            d = gradient(Reverse, product_of_numbers, p)[1]
+            @test d.a == 3 && d.b == 2
+            d = Enzyme.make_zero(p)
+            @test iszero(d.a) && iszero(d.b)
+        end
+        p = TypedAndUntyped(2.0, TypedPart(3.0))
+        d = Enzyme.make_zero(p)
+        @test iszero(d.x) && iszero(d.y.x)
+        Enzyme.make_zero!(p)
+        @test iszero(p.x) && iszero(p.y.x)
+        @test iszero(Enzyme.make_zero(TypedPart(2.0)).x)
+        @test iszero(Enzyme.make_zero(TypedObject(2.0)).x)
+        @test all(iszero, Enzyme.make_zero(Any[1.0, 2.0f0, 3.0 + 1.0im]))
+    finally
+        clear_number_in_object!(literal.a)
+        clear_number_in_object!(literal.b)
+    end
+end
+
+used_after_store(p, names) = (v = one_number(p); store_in_loop!(p, names, 1.0); 3.0 * v)
+used_after_stores(p, names) = (v = one_number(p); store_in_loop!(p, names, 1.0); store_in_loop!(p, names, 2.0); 3.0 * v + one_number(p))
+shared_and_copied(z) = (x = z.a; c = deepcopy(UntypedFields(x, x)); 3.0 * (c.a::Float64) + 5.0 * (c.b::Float64))
+@testset "a number read before a store and used after it, $(typeof(names))" for names in ((:a,), [:a])
+    for f in (used_after_store, used_after_stores)
+        p = OneUntypedMutable(1.5)
+        d = Enzyme.make_zero(p)
+        autodiff(Reverse, f, Active, Duplicated(p, d), Const(names))
+        @test d.a == 3.0
+    end
+    p = OneUntypedMutable(1.5)
+    d = Enzyme.make_zero(p)
+    d.a = -d.a # -0.0 is a zero too
+    autodiff(Reverse, used_after_store, Active, Duplicated(p, d), Const(names))
+    @test d.a == 3.0
+end
+@testset "a copy with one number in two fields" begin
+    @test gradient(Reverse, shared_and_copied, OneUntypedMutable(1.5))[1].a == 8.0
+end
+
 @noinline zero_object(@nospecialize(x)) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
 @noinline same_object(@nospecialize(x), @nospecialize(y)) = zero_object(x) == zero_object(y)
 Base.@noinline untyped_named_tuple(x, y) = NamedTuple{(:a, :b), Tuple{Any, Any}}((x, y))

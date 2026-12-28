@@ -2264,7 +2264,11 @@ field_object(@nospecialize(obj), idx) = ccall(:jl_get_nth_field, Any, (Any, Csiz
 set_field_object!(@nospecialize(obj), idx, @nospecialize(x)) =
     ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), obj, field_offset(obj, idx), x)
 field_offset(@nospecialize(obj), idx) = (idx isa Symbol ? Base.fieldindex(typeof(obj), idx) : Int(idx)) - 1
-@noinline holds_zero(@nospecialize(object), ::Type{RT}) where {RT} = (object::RT) === make_zero(object::RT)
+# Whether `object`, a number of type `RT`, is zero. A shadow made with `0 .* x` can hold -0.0.
+@noinline function holds_zero(@nospecialize(object), ::Type{RT}) where {RT}
+    x = object::RT
+    return x isa Number ? iszero(x) : x === make_zero(x)
+end
 
 # Returns the object to put back into the shadow's field in the reverse pass, or `nothing`.
 function rt_jl_setfield_aug(dptr::T, idx, ::Val{isconst}, val, dval) where {T, isconst}
@@ -2283,10 +2287,11 @@ function rt_jl_setfield_aug(dptr::T, idx, ::Val{isconst}, val, dval) where {T, i
         elseif make_zero_boxes(fieldtype(T, idx)) && isbits(val)
             # The field holds the number as an object. An earlier read of the field has kept that
             # object and adds to it later, and it can belong to the caller. So give this store an
-            # object of its own, with the seed.
+            # object of its own, with the seed. The reverse pass puts the old one back, with what the
+            # reads have added by then, unless it holds a seed now, which this store uses up.
             before = field_object(dptr, idx)
-            set_field_object!(dptr, idx, make_zero_new_object(before))
-            return before
+            set_field_object!(dptr, idx, copy_number_object(before))
+            return holds_zero(before, RT) ? before : nothing
         end
     elseif state == MixedState
         throw(
@@ -2306,9 +2311,8 @@ function rt_jl_setfield_rev(dptr::T, idx, ::Val{isconst}, val, dval, @nospeciali
             dval[] = recursive_add(dval[], getfield(dptr, idx), identity, guaranteed_nonactive)
         end
         # The store overwrote the field, so no adjoint flows past it to an
-        # earlier store: clear the slot whether or not the value was active. The object from
-        # before the store is clear unless it held a seed, which this store has used.
-        if before !== nothing && holds_zero(before, RT)
+        # earlier store: clear the slot whether or not the value was active.
+        if before !== nothing
             set_field_object!(dptr, idx, before)
         else
             setfield!(dptr, idx, make_zero_own(fieldtype(T, idx), make_zero(val)))

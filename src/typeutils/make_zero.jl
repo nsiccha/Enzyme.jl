@@ -146,7 +146,7 @@ end
 end
 
 
-# `x`, as an object of its own if a field or an element of the declared type `T` holds it as one.
+# The zero `x`, as an object of its own if a field or an element of the declared type `T` holds it as one.
 #
 # Julia keeps a number in a field without a concrete type, such as `a::Any`, as an object, and
 # Reverse adds to the number in that object. But compiled code returns a zero as one ready-made
@@ -155,6 +155,23 @@ end
 @inline function make_zero_own(@nospecialize(T::Type), @nospecialize(x))
     return make_zero_boxes(T) && isbits(x) && !isa(x, NumberWithoutDerivative) ? make_zero_new_object(x) : x
 end
+@inline function make_zero_new_object(@nospecialize(x))
+    # The common types without a call dispatched at run time.
+    x isa Float64 && return make_zero_computed_object(x)
+    x isa Float32 && return make_zero_computed_object(x)
+    return make_zero_computed_object(x)
+end
+# `x` can be the ready-made object, and a program can have changed the number in that one, for example
+# with a shadow that it writes as `Duplicated(p, P(0.0))`. So do not copy `x`, but compute the zero in
+# code for its type, which does not hold it as an object.
+@noinline function make_zero_computed_object(x::T) where {T}
+    zero_of_x = Ref{T}(make_zero(x))
+    return GC.@preserve zero_of_x new_bits_object(T, Base.unsafe_convert(Ptr{T}, zero_of_x))
+end
+new_bits_object(T::DataType, bits::Ptr) = ccall(:jl_new_bits, Any, (Any, Ptr{Cvoid}), T, bits)
+# A new object that holds the same number as the object `x`.
+@noinline copy_number_object(@nospecialize(x)) =
+    GC.@preserve x new_bits_object(typeof(x), ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x))
 # These never change in a shadow, so they need no object of their own. This is only for speed.
 const NumberWithoutDerivative = Union{Base.BitInteger, Bool, Char, Nothing, Missing}
 # `make_zero(x)` for a call from generated code, which holds the result as an object.
@@ -165,11 +182,6 @@ Base.@assume_effects :foldable function make_zero_boxes(@nospecialize(T::Type)):
 end
 Base.@assume_effects :foldable function make_zero_has_boxes(@nospecialize(T::Type))::Bool
     return any(make_zero_boxes, fieldtypes(T))
-end
-@noinline function make_zero_new_object(@nospecialize(x))
-    return GC.@preserve x ccall(
-        :jl_new_bits, Any, (Any, Ptr{Cvoid}), typeof(x), ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
-    )
 end
 
 # The shadow the table `seen` holds for `prev`. Every method below stores a shadow
@@ -562,8 +574,7 @@ end
         make_zero_seen!(seen, y, prev)
         for i in 1:nf
             if isdefined(prev, i)
-                x = make_zero_field(RT, seen, getfield(prev, i), copy_if_inactive)
-                make_zero_setfield!(y, i, make_zero_own(fieldtype(RT, i), x))
+                make_zero_setfield!(y, i, make_zero_field_object(RT, seen, getfield(prev, i), copy_if_inactive))
             end
         end
         return y
@@ -574,7 +585,7 @@ end
     flds = Vector{Any}(undef, nf)
     for i in 1:nf
         if isdefined(prev, i)
-            flds[i] = make_zero_own(fieldtype(RT, i), make_zero_field(RT, seen, getfield(prev, i), copy_if_inactive))
+            flds[i] = make_zero_field_object(RT, seen, getfield(prev, i), copy_if_inactive)
         else
             nf = i - 1 # rest of tail must be undefined values
             break
@@ -599,6 +610,14 @@ end
     )
     Core.Typeof(x) === RT && return make_zero_struct_shared(RT, seen, x, copy_if_inactive)::RT
     return make_zero_part(seen, x, copy_if_inactive)
+end
+# The same for code that takes the number as an object, whatever the type of the field: even a
+# typed field must not read its zero from the ready-made object.
+@inline function make_zero_field_object(
+        @nospecialize(RT::Type), seen::IdDict, @nospecialize(x), copy_if_inactive::Val,
+    )
+    isbits(x) || return make_zero_field(RT, seen, x, copy_if_inactive)
+    return x isa NumberWithoutDerivative ? x : make_zero_new_object(x)
 end
 
 function make_zero_immutable!(prev::T, seen::S)::T where {T <: AbstractFloat, S}
@@ -669,8 +688,10 @@ function make_zero_immutable!(prev::T, seen::S)::T where {T, S}
             ST = Core.Typeof(xi)
             flds[i] = if guaranteed_const(ST)
                 xi
+            elseif isbits(xi)
+                make_zero_new_object(xi) # not the ready-made object, see `make_zero_field_object`
             elseif !ismutabletype(ST)
-                make_zero_own(fieldtype(T, i), make_zero_immutable!(xi, seen))
+                make_zero_immutable!(xi, seen)
             else
                 EnzymeCore.make_zero!(xi, seen)
                 xi
@@ -967,7 +988,7 @@ end
             if activitystate == AnyState  # guaranteed_const
             elseif ismutabletype(T) && !ismutabletype(SBT)
                 yi = make_zero_immutable!(xi, seen)
-                make_zero_setfield!(prev, i, make_zero_own(fieldtype(T, i), yi))
+                make_zero_setfield!(prev, i, make_zero_own(Any, yi))
             elseif activitystate == DupState
                 EnzymeCore.make_zero!(xi, seen)
             else
@@ -1003,7 +1024,7 @@ end
             if activitystate == AnyState  # guaranteed_const
             elseif ismutabletype(T) && !ismutabletype(SBT)
                 yi = make_zero_immutable!(xi, seen)
-                make_zero_setfield!(prev, i, make_zero_own(fieldtype(T, i), yi))
+                make_zero_setfield!(prev, i, make_zero_own(Any, yi))
             elseif activitystate == DupState
                 EnzymeCore.make_zero!(xi, seen)
             elseif activitystate == MixedState
