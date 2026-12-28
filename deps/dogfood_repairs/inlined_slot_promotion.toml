@@ -1,0 +1,3 @@
+summary = "In large Reverse derivatives libEnzyme's promotion of stack slots also applies once the derivative is inlined into its caller, where LLVM's inliner states a lifetime for every slot and libEnzyme then promoted none; the fields of stack records, such as what a conditional call leaves for its reverse, are split into slots of their own first and promoted the same way; Enzyme.Compiler.PrintSlotCounts[] = true prints how many slots each such function has, how many were promoted and why the others were left"
+libenzyme_build = "28a2933d8684b1bc3cf65a20197c16eebf6b36ea"
+tests = ["test/stack_slot_promotion.jl"]
