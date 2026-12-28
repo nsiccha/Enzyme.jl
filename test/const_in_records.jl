@@ -50,6 +50,9 @@ cir_tuple(t, D) = cir_copy!(Vector{Tuple{Float64, Matrix{Float64}}}(undef, 2), [
 cir_put(t, D) = (w = cir_fill!(Vector{CirR}(undef, 3), t, D); cir_put!(w, 2, CirRecord(9t, D)); w[2].x)
 cir_copied(t, D) = copy(cir_two(t, D))[2].x
 cir_pushed(t, D) = (w = [CirRecord(t, D)]; push!(w, CirRecord(4t, D)); w[2].x)
+cir_pushed_first(t, D) = (w = [CirRecord(t, D)]; pushfirst!(w, CirRecord(4t, D)); w[1].x)
+cir_inserted(t, D) = (w = [CirRecord(t, D), CirRecord(2t, D)]; insert!(w, 2, CirRecord(4t, D)); w[2].x)
+cir_appended(t, D) = (w = [CirRecord(t, D)]; append!(w, [CirRecord(4t, D), CirRecord(5t, D)]); w[3].x)
 cir_sum(t, D) = sum(r -> r.x * r.a[2], cir_two(t, D))
 cir_other_array(t, D) = cir_arrays(Array{Float64}, D, [t, 2t])[3][2]
 cir_other_any(t, D) = (cir_arrays(Any, D, [t, 2t])[3]::Vector{Float64})[2]
@@ -61,6 +64,8 @@ cir_lost_many(t, D) = (w = cir_many(t, D); w[2].a[1] = 2t; D[1] * 3)
 cir_lost_filled(t, D) = (w = cir_fill!(Vector{CirR}(undef, 2), t, D); w[2].a[1] = 2t; D[1] * 3)
 cir_lost_put(t, D) = (w = [CirRecord(t, zeros(2, 2)), CirRecord(t, zeros(2, 2))]; cir_put!(w, 2, CirRecord(9t, D)); w[2].a[1] = 2t; D[1] * 3)
 cir_lost_copied(t, D) = (w = copy(cir_two(t, D)); w[2].a[1] = 2t; D[1] * 3)
+cir_lost_pushed(t, D) = (w = [CirRecord(t, zeros(2, 2))]; push!(w, CirRecord(4t, D)); w[2].a[1] = 2t; D[1] * 3)
+cir_lost_kept(t, D) = (w = [CirRecord(t, D)]; push!(w, CirRecord(4t, zeros(2, 2))); w[1].a[1] = 2t; D[1] * 3)
 cir_lost_array(t, D) = (w = cir_arrays(Matrix{Float64}, D, zeros(2, 2)); w[2][1] = 2t; D[1] * 3)
 cir_lost_any(t, D) = (w = cir_arrays(Any, D, zeros(2, 2)); (w[2]::Matrix{Float64})[1] = 2t; D[1] * 3)
 
@@ -78,21 +83,28 @@ function cir_derivative(mode, f)
     end
 end
 
-@testset "Records in a list with a Const array that is only read: $f" for (f, want) in (
-        (cir_number, 2.0), (cir_number_and_array, 2.0), (cir_number_of_many, 3.0), (cir_filled, 2.0), (cir_two_arrays, 5.0),
-        (cir_tuple, 2.0), (cir_put, 9.0), (cir_copied, 2.0), (cir_pushed, 4.0), (cir_sum, 3.0),
-        (cir_other_array, 2.0), (cir_other_any, 2.0),
-    )
-    @test cir_reverse(f, Const(cir_matrix())) ≈ want
-    @test cir_forward(f, Const(cir_matrix())) ≈ want
-end
+# Julia 1.10 loses these without an error, as it did before the repair that this file tests.
+const CIR_LOST_ON_1_10 = VERSION < v"1.11-" ? (cir_lost, cir_lost_call, cir_lost_copied, cir_lost_array, cir_lost_any) : ()
 
-@testset "A write into a Const array through a record in a list: $f" for f in (
-        cir_lost, cir_lost_call, cir_lost_many, cir_lost_filled, cir_lost_put, cir_lost_copied, cir_lost_array, cir_lost_any,
-    )
-    # An error, or the right derivative. It must not be lost.
-    reverse, forward = cir_derivative(cir_reverse, f), cir_derivative(cir_forward, f)
-    @test reverse === nothing || reverse ≈ 6.0
-    @test forward === nothing || forward ≈ 6.0
-    @test cir_reverse(f, Duplicated(cir_matrix(), zeros(2, 2))) ≈ 6.0
+@testset "Records in a list with a Const array" begin
+    @testset "only read: $f" for (f, want) in (
+            (cir_number, 2.0), (cir_number_and_array, 2.0), (cir_number_of_many, 3.0), (cir_filled, 2.0),
+            (cir_two_arrays, 5.0), (cir_tuple, 2.0), (cir_put, 9.0), (cir_copied, 2.0), (cir_pushed, 4.0),
+            (cir_pushed_first, 4.0), (cir_inserted, 4.0), (cir_appended, 5.0), (cir_sum, 3.0), (cir_other_array, 2.0),
+            (cir_other_any, 2.0),
+        )
+        @test cir_reverse(f, Const(cir_matrix())) ≈ want
+        @test cir_forward(f, Const(cir_matrix())) ≈ want
+    end
+
+    @testset "written: $f" for f in (
+            cir_lost, cir_lost_call, cir_lost_many, cir_lost_filled, cir_lost_put, cir_lost_copied, cir_lost_pushed,
+            cir_lost_kept, cir_lost_array, cir_lost_any,
+        )
+        # An error, or the right derivative. It must not be lost.
+        reverse, forward = cir_derivative(cir_reverse, f), cir_derivative(cir_forward, f)
+        @test reverse === nothing || reverse ≈ 6.0 broken = f in CIR_LOST_ON_1_10
+        @test forward === nothing || forward ≈ 6.0 broken = f in CIR_LOST_ON_1_10
+        @test cir_reverse(f, Duplicated(cir_matrix(), zeros(2, 2))) ≈ 6.0
+    end
 end

@@ -5026,11 +5026,32 @@ function is_element_address(@nospecialize(addr::LLVM.Value))::Bool
             base, before = constant_field_pointer(same_memory(base)::LLVM.Value)
             off += before
         end
-        (off == ELEMENT_POINTER_OFFSET && LLVM.addrspace(base.value_type) == Tracked) || return false
-        legal, T, _ = abs_typeof(base, enzyme_context())
-        return legal && isa(T, DataType) && T <: GenericMemory
+        return off == ELEMENT_POINTER_OFFSET && LLVM.addrspace(base.value_type) == Tracked && is_memory(base)
     end
 end
+
+# Whether `val` is a `Memory`, or one of several of them: a list that grows may keep its own or get a new one.
+function is_memory(@nospecialize(val::LLVM.Value))::Bool
+    found = false
+    todo = LLVM.Value[val]
+    seen = Set{LLVM.Value}()
+    while !isempty(todo)
+        cur = strip_pointer_casts(pop!(todo))
+        # Nothing reads through a value that is not defined.
+        (cur in seen || isa(cur, LLVM.UndefValue) || isa(cur, LLVM.PoisonValue)) && continue
+        push!(seen, cur)
+        if isa(cur, LLVM.PHIInst) || isa(cur, LLVM.SelectInst)
+            append!(todo, choices(cur))
+            continue
+        end
+        legal, T, _ = abs_typeof(cur, enzyme_context())
+        (legal && isa(T, DataType) && is_memory_type(T)) || return false
+        found = true
+    end
+    return found
+end
+
+is_memory_type(@nospecialize(T::DataType))::Bool = @static VERSION < v"1.11-" ? false : T <: GenericMemory
 
 loads_element_address(load::LLVM.LoadInst)::Bool =
     isa(load.value_type, LLVM.PointerType) && is_element_address(load.operands[1])
