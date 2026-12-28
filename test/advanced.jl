@@ -318,11 +318,12 @@ end
 @testset "Struct return" begin
     x = [2.0]
     dx = [0.0]
-    @test Enzyme.autodiff(Reverse, invsin2, Active, Duplicated(x, dx)) == ((nothing,),)
     if julia_typed_pointers || VERSION >= v"1.13.2-DEV"
+        @test Enzyme.autodiff(Reverse, invsin2, Active, Duplicated(x, dx)) == ((nothing,),)
         @test dx[1] == -0.4161468365471424
     else
-        @test_broken dx[1] == -0.4161468365471424
+        # `loadsin2` keeps its `x` in a box that belongs to the function, which is `Const` here.
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError Enzyme.autodiff(Reverse, invsin2, Active, Duplicated(x, dx))
     end
 end
 
