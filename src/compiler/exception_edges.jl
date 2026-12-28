@@ -871,16 +871,42 @@ function leaves_loop(t::TryAnalysis, bb::LLVM.BasicBlock)::Bool
     return false
 end
 
-# The one call that ends what `token`, a call of `gc_preserve_begin`, preserves.
-function preserve_end(token::LLVM.CallInst)::Union{Nothing, LLVM.CallInst}
-    stop = nothing
+# The calls that end what `token`, a call of `gc_preserve_begin`, preserves. LLVM can copy the one that
+# Julia wrote.
+function preserve_ends(token::LLVM.CallInst)::Vector{LLVM.CallInst}
+    stops = LLVM.CallInst[]
     for use in token.uses
         user = use.user
-        isa(user, LLVM.CallInst) && called_function_name(user) == "llvm.julia.gc_preserve_end" || continue
-        stop === nothing || return nothing
-        stop = user
+        isa(user, LLVM.CallInst) && called_function_name(user) == "llvm.julia.gc_preserve_end" && push!(stops, user)
     end
-    return stop
+    return stops
+end
+
+# Whether control can get from `token` to `call` without passing any of `stops`.
+function reaches_preserved(token::LLVM.CallInst, stops::Vector{LLVM.CallInst}, call::LLVM.CallInst)::Bool
+    seen = Set{LLVM.BasicBlock}()
+    todo = LLVM.BasicBlock[token.parent]
+    started = false
+    while !isempty(todo)
+        bb = pop!(todo)
+        ended = false
+        for inst in bb.instructions
+            if !started
+                started = inst == token
+                continue
+            end
+            inst == call && return true
+            ended = isa(inst, LLVM.CallInst) && inst in stops
+            ended && break
+        end
+        ended && continue
+        for next in bb.terminator.successors
+            next in seen && continue
+            push!(seen, next)
+            push!(todo, next)
+        end
+    end
+    return false
 end
 
 # The calls of `gc_preserve_begin` in the `try` of `region` whose objects are preserved at `call`. What
@@ -892,16 +918,17 @@ function preserves_at(tree::LLVM.DomTree, region::TryRegion, call::LLVM.CallInst
     for use in mod.functions["llvm.julia.gc_preserve_begin"].uses
         token = use.user
         isa(token, LLVM.CallInst) && token.parent.parent == call.parent.parent || continue
-        stop = preserve_end(token)
-        stop === nothing && continue
-        instruction_dominates(tree, token, call) && !instruction_dominates(tree, stop, call) &&
-            !instruction_dominates(tree, token, region.enter) && push!(tokens, token)
+        instruction_dominates(tree, token, call) && !instruction_dominates(tree, token, region.enter) || continue
+        stops = preserve_ends(token)
+        isempty(stops) && continue
+        open = length(stops) == 1 ? !instruction_dominates(tree, only(stops), call) : reaches_preserved(token, stops, call)
+        open && push!(tokens, token)
     end
     return tokens
 end
 
 # Whether an exit at `call` would leave between the begin and the end of a `GC.@preserve` that other
-# paths end too, so that `renew_preserves!` cannot help.
+# paths end too, or that has several ends, so that `renew_preserves!` cannot help.
 splits_preserve(t::TryAnalysis, call::LLVM.CallInst)::Bool =
     !all(PreserveEndsAfter(t.tree, call), preserves_at(t.tree, t.region, call))
 
@@ -909,19 +936,23 @@ struct PreserveEndsAfter
     tree::LLVM.DomTree
     call::LLVM.CallInst
 end
-(p::PreserveEndsAfter)(token::LLVM.CallInst)::Bool = instruction_dominates(p.tree, p.call, preserve_end(token)::LLVM.CallInst)
+function (p::PreserveEndsAfter)(token::LLVM.CallInst)::Bool
+    stops = preserve_ends(token)
+    return length(stops) == 1 && instruction_dominates(p.tree, p.call, only(stops))
+end
 
 # End what is preserved at `call` before it, and begin again right after. An exit between the two
-# leaves nothing open, which the reverse pass could not close.
+# leaves nothing open, which the reverse pass could not close. An end that other paths reach too keeps
+# its begin: only Forward adds an exit there (see `splits_preserve`), and it closes nothing.
 function renew_preserves!(call::LLVM.CallInst, region::TryRegion)::Vector{LLVM.CallInst}
     fn = call.parent.parent
     haskey(fn.parent.functions, "llvm.julia.gc_preserve_begin") || return LLVM.CallInst[]
     tree = LLVM.DomTree(fn)
-    tokens = preserves_at(tree, region, call)
+    tokens = filter!(PreserveEndsAfter(tree, call), preserves_at(tree, region, call))
     dispose(tree)
     B = LLVM.IRBuilder()
     position!(B, LLVM.before(call))
-    stops = LLVM.CallInst[preserve_end(token)::LLVM.CallInst for token in tokens]
+    stops = LLVM.CallInst[only(preserve_ends(token)) for token in tokens]
     for stop in stops
         LLVM.API.LLVMInsertIntoBuilder(B, LLVM.API.LLVMInstructionClone(stop))
     end

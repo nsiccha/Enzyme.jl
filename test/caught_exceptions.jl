@@ -375,6 +375,67 @@ end
 end
 
 # The loop and the call have changed something, but the result doesn't depend on it.
+# A throw inside `GC.@preserve`, on a path that skips its end. Forward pointed that end at a begin that
+# only the throw reaches, and Julia aborted with "function failed verification".
+thrown_preserved(x, k) = (
+    s = [0.3x, x]; try
+        GC.@preserve s begin
+            p = pointer(s); unsafe_store!(p, unsafe_load(p) + x)
+            k > 1 && throw(ArgumentError("k"))
+            unsafe_store!(p, unsafe_load(p), 2)
+        end
+    catch
+        s[1] += 2x
+    end; s[1] * s[2]
+)
+thrown_preserved_twice(x, k) = (
+    s = [0.3x, x]; r = [x]; try
+        GC.@preserve s begin
+            p = pointer(s)
+            GC.@preserve r begin
+                q = pointer(r); unsafe_store!(p, unsafe_load(p) + unsafe_load(q))
+                k > 1 && throw(ArgumentError("k"))
+                unsafe_store!(q, unsafe_load(p))
+            end
+            unsafe_store!(p, unsafe_load(q), 2)
+        end
+    catch
+        s[1] += 2x
+    end; s[1] * s[2] + r[1]
+)
+# LLVM copies the end of this one, one for each branch.
+preserved_in_branches(x, k) = (
+    s = [0.3x, x]; try
+        GC.@preserve s begin
+            p = pointer(s)
+            if x > 0
+                unsafe_store!(p, unsafe_load(p) + x); fail(k)
+            else
+                unsafe_store!(p, unsafe_load(p) * x); fail(k + 1)
+            end
+        end
+        x > 0 && (s[2] = 2x)
+        fail(k - 1)
+    catch
+        s[1] += 2x
+    end; s[1] * s[2]
+)
+@testset "a throw inside GC.@preserve: $(nameof(f)), k = $k" for f in (thrown_preserved, thrown_preserved_twice, preserved_in_branches), k in (1, 5)
+    x = 0.7
+    value, slope = f(x, k), central(f, x, k)
+    derivative, primal = autodiff(ForwardWithPrimal, f, Duplicated(x, 1.0), Const(k))
+    @test primal ≈ value
+    @test derivative ≈ slope atol = 1.0e-7
+    if k == 1
+        (derivative, _), primal = autodiff(ReverseWithPrimal, f, Active, Active(x), Const(k))
+        @test primal ≈ value
+        @test derivative ≈ slope atol = 1.0e-7
+    else
+        # The reverse pass could not close what the exception left preserved.
+        @test_throws LostUpdate autodiff(Reverse, f, Active, Active(x), Const(k))
+    end
+end
+
 @testset "a change that doesn't matter" begin
     @test autodiff(Reverse, changed_unused, Active, Active(0.7), Const(5), Const(9))[1][1] ≈ 1.4
     @test autodiff(Reverse, Forms.fallback, Active, Active(0.7), Const(5))[1][1] ≈ 7.0
