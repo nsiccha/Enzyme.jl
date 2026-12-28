@@ -125,6 +125,36 @@ end
     end
 end
 
+# Julia 1.13 no longer accepts a call as a ccall library expression.
+module WorkspaceLibrary
+    const calls = Ref(0)
+    function name()
+        calls[] += 1
+        return Base.libm_name
+    end
+end
+@static if VERSION < v"1.13-"
+    store_cosine!(b, a) = (push!(b, a); nothing)
+    function computed_library_loss(b, x, action)
+        a = ccall((:cos, WorkspaceLibrary.name()), Float64, (Float64,), x)
+        action[](b, a)
+        return last(b)^2
+    end
+
+    @testset "A computed library and a dynamic callee that grows the buffer" begin
+        b, db = Float64[], Float64[]
+        action = Const(Ref{Any}(store_cosine!))
+        for x in (0.25, 0.75)
+            @assert length(b) == length(db)
+            dx = autodiff(Reverse, computed_library_loss, Active, Duplicated(b, db), Active(x), action)[1][2]
+            @test dx ≈ -2 * cos(x) * sin(x)
+            @test last(b) ≈ cos(x)
+            @test db == zero(b)
+            @test WorkspaceLibrary.calls[] == 1
+        end
+    end
+end
+
 function fill_child!(b, x, i)
     resize!(b, length(x))
     for j in eachindex(x)

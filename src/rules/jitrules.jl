@@ -2659,7 +2659,7 @@ function generic_setup(
             push!(ModifiedBetween, uncacheable[(start - 1) + idx] != 0)
         end
         if func === runtime_generic_rev || func === runtime_iterate_rev
-            require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
+            require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)); dynamic = true)
         end
         if func == runtime_generic_rev
             pushfirst!(vals, unsafe_to_llvm(B, Val(get_atomic_add(gutils))))

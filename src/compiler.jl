@@ -9894,7 +9894,9 @@ function thunk_module(job, postopt::Bool)::Tuple{LLVM.Module, Vector{Any}, Strin
             end
             # Kept for nested differentiation (see autodiff_cache); bitcode
             # is far cheaper to write than textual IR and parses faster.
-            String(convert(Vector{UInt8}, mod))
+            bitcode = String(convert(Vector{UInt8}, mod))
+            record_growth_body!(mod, adjointf)
+            bitcode
         end
         # The bitcode keeps its slots symbolic for a differentiation that imports it, which
         # takes `value_table` along; the code that runs gets the addresses, before it is
@@ -9990,8 +9992,7 @@ uses_tape_arena(mod::LLVM.Module) =
     calls_shared_callees(mod) || takes_range_notes(mod) ||
     haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees") ||
     haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot") ||
-    haskey(LLVM.flags(mod), "enzyme_growth_frame") ||
-    haskey(LLVM.flags(mod), "enzyme_growth_wrapper")
+    needs_growth_recompile(mod)
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()
@@ -10045,6 +10046,7 @@ function cached_autodiff_for_several_threads(cached::CachedThunk)::CachedThunk
     if compiled === nothing
         mod, _, adjoint_name, primal_name, TapeType, prepost, value_table, _ = _thunk(for_several_threads(cached.job))
         tape_arena = uses_tape_arena(mod)
+        adjoint_name = cached_adjoint_name(mod, adjoint_name)
         dispose(mod)
         lock(cache_publish_lock)
         compiled = try
@@ -10109,6 +10111,7 @@ function compile_and_publish(@nospecialize(job::CompilerJob), key::UInt)::Compil
     tape_arena = uses_tape_arena(mod)
     # The JIT takes the module: read what its code calls first (see `derivative_report`).
     record, ir = compiled_derivative_record(job, mod)
+    import_name = cached_adjoint_name(mod, adjoint_name)
     obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps, const_read_plan)
     LLVM.dispose(mod)
     publish_derivative_record!(record, ir, obj.adjoint, obj.primal)
@@ -10117,7 +10120,7 @@ function compile_and_publish(@nospecialize(job::CompilerJob), key::UInt)::Compil
     lock(cache_publish_lock)
     try
         if obj.adjoint isa Ptr{Nothing}
-            autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table, job, false, TapeType, by_threads, several_threads, tape_arena, without_tape_arena)
+            autodiff_cache[obj.adjoint] = CachedThunk(import_name, prepost, value_table, job, false, TapeType, by_threads, several_threads, tape_arena, without_tape_arena)
         end
         if obj.primal isa Ptr{Nothing} && primal_name isa String
             autodiff_cache[obj.primal] = CachedThunk(primal_name, prepost, value_table, job, true, TapeType, by_threads, several_threads, tape_arena, without_tape_arena)

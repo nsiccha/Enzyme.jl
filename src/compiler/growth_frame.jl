@@ -135,11 +135,48 @@ function finish_growth_frame!(previous)
     return nothing
 end
 
-function require_growth_frame!(mod)
-    if !haskey(LLVM.flags(mod), "enzyme_growth_frame")
-        LLVM.flags(mod)["enzyme_growth_frame", LLVM.API.LLVMModuleFlagBehaviorWarning] = LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
-    end
+function require_growth_frame!(mod; dynamic = false)
+    mark_tracked_tape_pool!(mod, "enzyme_growth_frame")
+    dynamic || mark_tracked_tape_pool!(mod, "enzyme_growth_registration")
     return nothing
+end
+
+# A dynamic call can require a frame even for the expression that computes
+# a ccall library. Rebuilding that derivative would allocate a second cache
+# for the very same call site. If only dynamic calls requested the frame,
+# the body has no registrations to remove. Import it from the original
+# bitcode, provided argument lowering kept the wrapper's ABI intact.
+function record_growth_body!(mod::LLVM.Module, wrapper::LLVM.Function)
+    flags = LLVM.flags(mod)
+    haskey(flags, "enzyme_ccall_cache") || return
+    haskey(flags, "enzyme_growth_frame") || return
+    haskey(flags, "enzyme_growth_registration") && return
+    name = wrapper.name * ".growth_body"
+    haskey(mod.functions, name) || return
+    body = mod.functions[name]
+    body.function_type == wrapper.function_type && body.callconv == wrapper.callconv || return
+    haskey(body.function_attributes, :noinline) && return
+    for call in body.users
+        call isa LLVM.CallInst && call.parent.parent == wrapper && call.called_operand == body || continue
+        collect(call.arguments) == collect(wrapper.parameters) || return
+        # Set this only after serialization. The name belongs to this
+        # thunk and must not propagate into modules that import it.
+        flags["enzyme_growth_import_body", LLVM.API.LLVMModuleFlagBehaviorWarning] = LLVM.MDString(name)
+        return
+    end
+    return
+end
+
+function cached_adjoint_name(mod::LLVM.Module, name::String)
+    flags = LLVM.flags(mod)
+    haskey(flags, "enzyme_growth_import_body") || return name
+    return convert(String, flags["enzyme_growth_import_body"])
+end
+
+function needs_growth_recompile(mod::LLVM.Module)
+    flags = LLVM.flags(mod)
+    haskey(flags, "enzyme_growth_import_body") && return false
+    return haskey(flags, "enzyme_growth_frame") || haskey(flags, "enzyme_growth_wrapper")
 end
 
 # When an outer derivative imports the adjoint, keep the storage moves and
