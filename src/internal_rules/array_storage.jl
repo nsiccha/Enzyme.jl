@@ -117,7 +117,11 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
 
     # Whether an operation without a gap can move the vector. push! does so only if there is no room at the end, so
     # a loop with push! looks through the Memory as rarely as it copies it.
-    may_move(::typeof(sizehint!), v, args) = true
+    # sizehint! moves it to grow the Memory, or to shrink that by more than an eighth.
+    function may_move(::typeof(sizehint!), v, args; first::Bool = false, shrink::Bool = true)
+        capacity, wanted = length(v.ref.mem), max(Int(args[1]), length(v))
+        return wanted > capacity || (shrink && capacity - wanted > div(capacity, 8))
+    end
     may_move(::typeof(Base._growend!), v, args) = Base.memoryrefoffset(v.ref) + length(v) + Int(args[1]) - 1 > length(v.ref.mem)
     may_move(f, v, args) = false
 
@@ -140,7 +144,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
     # v to the front. Returns whether the shadow moved together with the primal.
     function resize_storage_shadow!(shadow, f, args, kwargs, gap)
         before = shadow.ref
-        if (gap !== nothing || may_move(f, shadow, args)) && has_only_zeros(before.mem)
+        if (gap !== nothing || may_move(f, shadow, args; kwargs...)) && has_only_zeros(before.mem)
             f(shadow, args...; kwargs...)
             after = shadow.ref
             after.mem === before.mem || fill!(after.mem, zero(eltype(shadow)))

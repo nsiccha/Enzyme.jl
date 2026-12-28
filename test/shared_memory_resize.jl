@@ -105,8 +105,8 @@ using Enzyme, Test
                 start = dw.ref
                 r = autodiff(mode, g, Active, Duplicated(w, dw), Active(z[7]), Const(f!), Const(call))
                 @test vcat(dw[1:6], r[1][2]) ≈ want rtol = 1.0e-6
-                # The caller's shadow is where it was.
-                @test dw.ref === start
+                # The caller's shadow is where it was, unless `w` has moved to larger memory.
+                length(w) <= 6 && @test dw.ref === start
             end
             dws = (zeros(6), zeros(6))
             r = autodiff(Reverse, g, Active, BatchDuplicated(z[1:6], dws), Active(z[7]), Const(f!), Const(call))
@@ -125,6 +125,13 @@ using Enzyme, Test
     const SMR_DROP = Ref{Any}(popfirst!)
     @noinline smr_drop_at_run_time!(w) = (SMR_DROP[](w); nothing)
     @noinline smr_drop_below!(w) = (smr_drop_first!(w); nothing)
+    @noinline smr_drop_below_at_run_time!(w) = (smr_drop_at_run_time!(w); nothing)
+    # Nothing reads `w` after the call, not even its start or its length.
+    function smr_old_start(w, drop!)
+        first = w.ref
+        drop!(w)
+        return 3.0 * @inbounds(first[])
+    end
     function smr_linear(w, drop!)
         m = reshape(w, 2, :)
         drop!(w)
@@ -155,8 +162,10 @@ using Enzyme, Test
         drop!(w)
         return 3.0 * m[1] + 2.0 * m[2] + w[1]
     end
-    @testset "$f, $drop!" for f in (smr_linear, smr_move_to_front, smr_push_after_drop, smr_room_at_front),
-            drop! in (popfirst!, smr_drop_first!, smr_drop_at_run_time!, smr_drop_below!)
+    @testset "$f, $drop!" for f in (smr_old_start, smr_linear, smr_move_to_front, smr_push_after_drop, smr_room_at_front),
+            drop! in (
+                popfirst!, smr_drop_first!, smr_drop_at_run_time!, smr_drop_below!, smr_drop_below_at_run_time!,
+            )
         z = collect(1.0:8.0)
         want = smr_differences(z -> f(copy(z), drop!), z)
         for mode in (Reverse, set_runtime_activity(Reverse))
