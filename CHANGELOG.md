@@ -28,6 +28,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   wrong without an error. Where the result of such a call is written to, Enzyme now keeps a copy
   of what it reads from the array, also if the call returns another array. Check for
   `const_overwritten_through_unknown` with `Enzyme.has_dogfood_repair`.
+- Reverse can again differentiate a function that reads an array from a list in another list, such as
+  `h = Any[Any[a]]; (h[1]::Vector{Any})[1]::Vector{Float64}`, on Julia 1.12 and later. It stopped with
+  `EnzymeNoDerivativeError` ("cannot handle unknown binary operator") since the repair
+  `view_index_copy`, which hid type checks from LLVM.
 - Reverse can differentiate through a view such as `view(2 .* x, ones(Int, 3))`
   on Julia 1.12. When checking whether the arrays share storage, the compiler
   could use the floating-point data pointer to copy the integer indices.
