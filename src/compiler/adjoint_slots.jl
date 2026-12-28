@@ -333,7 +333,228 @@ SinkAdjointInitializersPass() = FunctionPass("enzyme_sink_adjoint_initializers",
 # so that the code of every other function stays as it is.
 function promote_stack_slots!(f::LLVM.Function, min_slots::Int = ADJOINT_MIN_SLOTS)::Bool
     large_reverse_function(f, min_slots) || return false
-    return API.EnzymePromoteStackSlots(f) > 0
+    API.optional_symbol(:EnzymePromoteStackSlots) == C_NULL && return false
+    before = PrintSlotCounts[] ? entry_slot_count(f) : 0
+    start = time_ns()
+    lifetimes = drop_slot_lifetimes!(f)
+    promoted = API.EnzymePromoteStackSlots(f)
+    middle = time_ns()
+    split = split_record_slots!(f)
+    promoted_fields = split ? API.EnzymePromoteStackSlots(f) : 0
+    PrintSlotCounts[] && print_slot_counts(f, before, promoted, middle - start, promoted_fields, time_ns() - middle)
+    return lifetimes || promoted > 0 || split
 end
 
 PromoteStackSlotsPass() = FunctionPass("enzyme_promote_stack_slots", promote_stack_slots!)
+
+# Enzyme inlines a derivative into its caller before these steps, and LLVM's inliner then
+# states a lifetime for every slot. libEnzyme leaves a slot with a lifetime alone, so it would
+# promote none. SROA turns the slots below into values, which have no lifetime, and drops it.
+function drop_slot_lifetimes!(f::LLVM.Function)::Bool
+    lifetimes = LLVM.Instruction[]
+    uses = SplitUses()
+    for slot in first(f.blocks).instructions
+        slot isa LLVM.AllocaInst && split_uses!(uses, slot) && append!(lifetimes, uses.lifetimes)
+    end
+    foreach(LLVM.erase!, lifetimes)
+    return !isempty(lifetimes)
+end
+
+# A slot can also hold a record of several values, such as what a call in the forward part
+# leaves for its reverse. LLVM's SROA splits it into a slot per value and promotes those at
+# once, by the walks described above. They do not exist before SROA, so the promotion above
+# never sees them. SROA cannot be told to split only. But it splits a record whose fields
+# are accessed by volatile loads and stores as well, keeps the new accesses volatile, and
+# leaves a slot with such an access in memory. So mark the accesses of the records, let SROA
+# split them, take the marks off, and promote the new slots like all others.
+function split_record_slots!(f::LLVM.Function)::Bool
+    marked = LLVM.Instruction[]
+    uses = SplitUses()
+    for slot in first(f.blocks).instructions
+        slot isa LLVM.AllocaInst && is_record(slot.allocated_type) || continue
+        split_uses!(uses, slot) && append!(marked, uses.accesses)
+    end
+    isempty(marked) && return false
+    # The marks could not be told from accesses that are volatile in the program.
+    any_volatile_slot_access(f) && return false
+    for inst in marked
+        inst.volatile = true
+    end
+    run!(SROAPass(), f)
+    LLVM.@dispose builder = LLVM.IRBuilder() begin
+        dl = f.parent.datalayout
+        for slot in LLVM.AllocaInst[i for i in first(f.blocks).instructions if i isa LLVM.AllocaInst]
+            # SROA made new accesses, so look for the marks instead of going through `marked`.
+            unmark_slot_accesses!(slot)
+            split_uses!(uses, slot) && store_cleared_value!(builder, slot, uses.clears, dl)
+        end
+    end
+    return true
+end
+
+is_record(ty::LLVM.LLVMType) = ty isa Union{LLVM.StructType, LLVM.ArrayType}
+
+# The uses of a slot through casts and constant offsets of its address.
+struct SplitUses
+    # Loads and stores of one value each. A volatile access of a whole record would keep it
+    # in one piece, so those are not listed; SROA takes them apart without a mark.
+    accesses::Vector{LLVM.Instruction}
+    clears::Vector{LLVM.Instruction}
+    lifetimes::Vector{LLVM.Instruction}
+    addresses::Vector{LLVM.Value}
+end
+SplitUses() = SplitUses(LLVM.Instruction[], LLVM.Instruction[], LLVM.Instruction[], LLVM.Value[])
+
+# `false` if the address of `slot` is used in a way that keeps SROA from turning it into values.
+function split_uses!(uses::SplitUses, slot::LLVM.AllocaInst)::Bool
+    empty!(uses.accesses)
+    empty!(uses.clears)
+    empty!(uses.lifetimes)
+    empty!(uses.addresses)
+    push!(uses.addresses, slot)
+    while !isempty(uses.addresses)
+        address = pop!(uses.addresses)
+        for use in address.uses
+            split_use!(uses, use.user, address) || return false
+        end
+    end
+    return true
+end
+
+function split_use!(uses::SplitUses, @nospecialize(inst::LLVM.Value), @nospecialize(address::LLVM.Value))::Bool
+    if inst isa LLVM.LoadInst
+        (inst.volatile || LLVM.isatomic(inst)) && return false
+        is_record(inst.value_type) || push!(uses.accesses, inst)
+    elseif inst isa LLVM.StoreInst
+        value = inst.operands[1]
+        (value == address || inst.volatile || LLVM.isatomic(inst)) && return false
+        is_record(value.value_type) || push!(uses.accesses, inst)
+    elseif inst isa LLVM.BitCastInst
+        push!(uses.addresses, inst)
+    elseif inst isa LLVM.GetElementPtrInst
+        for index in inst.operands[2:end]
+            index isa LLVM.ConstantInt || return false
+        end
+        push!(uses.addresses, inst)
+    elseif inst isa LLVM.CallInst
+        callee = inst.called_operand
+        callee isa LLVM.Function && LLVM.isintrinsic(callee) || return false
+        if callee.intrinsic == LLVM.Intrinsic("llvm.lifetime.start") || callee.intrinsic == LLVM.Intrinsic("llvm.lifetime.end")
+            push!(uses.lifetimes, inst)
+        elseif callee.intrinsic == LLVM.Intrinsic("llvm.memset")
+            _, _, len, volatile = inst.arguments
+            len isa LLVM.ConstantInt && is_zero(volatile) || return false
+            push!(uses.clears, inst)
+        elseif callee.intrinsic == LLVM.Intrinsic("llvm.memcpy") || callee.intrinsic == LLVM.Intrinsic("llvm.memmove")
+            _, _, len, volatile = inst.arguments
+            len isa LLVM.ConstantInt && is_zero(volatile) || return false
+        else
+            return false
+        end
+    else
+        return false
+    end
+    return true
+end
+
+function any_volatile_slot_access(f::LLVM.Function)::Bool
+    addresses = LLVM.Value[]
+    for slot in first(f.blocks).instructions
+        slot isa LLVM.AllocaInst || continue
+        push!(addresses, slot)
+        while !isempty(addresses)
+            for use in pop!(addresses).uses
+                inst = use.user
+                if inst isa Union{LLVM.LoadInst, LLVM.StoreInst}
+                    inst.volatile && return true
+                elseif inst isa Union{LLVM.BitCastInst, LLVM.GetElementPtrInst}
+                    push!(addresses, inst)
+                end
+            end
+        end
+    end
+    return false
+end
+
+function unmark_slot_accesses!(slot::LLVM.AllocaInst)
+    addresses = LLVM.Value[slot]
+    while !isempty(addresses)
+        for use in pop!(addresses).uses
+            inst = use.user
+            if inst isa Union{LLVM.LoadInst, LLVM.StoreInst}
+                inst.volatile && (inst.volatile = false)
+            elseif inst isa Union{LLVM.BitCastInst, LLVM.GetElementPtrInst}
+                push!(addresses, inst)
+            end
+        end
+    end
+    return
+end
+
+# With the marks SROA splits the call that clears a record into one for each new slot, where
+# it otherwise stores a zero, and libEnzyme leaves a slot with such a call alone.
+function store_cleared_value!(builder::LLVM.IRBuilder, slot::LLVM.AllocaInst, clears::Vector{LLVM.Instruction}, dl::LLVM.DataLayout)
+    ty = slot.allocated_type
+    is_record(ty) && return
+    for clear in clears
+        _, byte, len, _ = clear.arguments
+        is_zero(byte) && convert(Int, len) == LLVM.storage_size(dl, ty) || continue
+        address = pointer_cast_source(clear.arguments[1])
+        address == slot || continue
+        LLVM.position!(builder, LLVM.before(clear))
+        store = LLVM.store!(builder, LLVM.null(ty), slot)
+        store.alignment = slot.alignment
+        LLVM.erase!(clear)
+    end
+    return
+end
+
+# Print one line of counts and seconds for each function whose slots Enzyme promotes, to see
+# from a program that cannot be shared which slots are left for LLVM. It names nothing in it.
+const PrintSlotCounts = Ref(false)
+
+entry_slot_count(f::LLVM.Function)::Int = count(Base.Fix2(isa, LLVM.AllocaInst), first(f.blocks).instructions)
+
+# Why a slot is left for LLVM. The first two kinds cost LLVM only their uses, the others
+# may cost it a walk over most of the function.
+const LEFT_SLOT_KINDS = (
+    "used in one block", "one store", "several stores", "loads with !nonnull, !noundef or !range",
+    "records", "address used in another way",
+)
+
+function left_slot_kind(slot::LLVM.AllocaInst)::Int
+    uses = SplitUses()
+    split_uses!(uses, slot) || return 6
+    is_record(slot.allocated_type) && return 5
+    blocks = Set{LLVM.BasicBlock}()
+    stores = 0
+    marked = false
+    for inst in uses.accesses
+        push!(blocks, inst.parent)
+        if inst isa LLVM.StoreInst
+            stores += 1
+        else
+            marked |= haskey(inst.metadata, "nonnull") || haskey(inst.metadata, "noundef") || haskey(inst.metadata, "range")
+        end
+    end
+    length(blocks) <= 1 && return 1
+    marked && return 4
+    return stores <= 1 ? 2 : 3
+end
+
+function print_slot_counts(f::LLVM.Function, before::Int, promoted::Int, ns::UInt64, promoted_fields::Int, fields_ns::UInt64)
+    left = zeros(Int, length(LEFT_SLOT_KINDS))
+    for slot in first(f.blocks).instructions
+        slot isa LLVM.AllocaInst && (left[left_slot_kind(slot)] += 1)
+    end
+    io = IOBuffer()
+    print(io, "Enzyme stack slots: ", length(f.blocks), " blocks, ", before, " slots, ", promoted, " promoted in ", ns / 1.0e9, " s, ")
+    print(io, promoted_fields, " fields of records promoted in ", fields_ns / 1.0e9, " s, ", sum(left), " left for LLVM")
+    for (i, kind) in enumerate(LEFT_SLOT_KINDS)
+        print(io, i == 1 ? ": " : ", ", left[i], " ", kind)
+    end
+    println(io)
+    # Written without a task switch, which the compiler must not make.
+    ccall(:jl_safe_printf, Cvoid, (Cstring, Cstring...), "%s", String(take!(io)))
+    return
+end

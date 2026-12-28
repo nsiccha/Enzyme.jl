@@ -1,0 +1,2 @@
+summary = "C/C++ plugin: a call through a function pointer passes the derivative of the result whenever the reverse of the function takes one, so a number that a callback returns and nothing uses no longer adds a leftover value to the gradient; if a used number comes back beside a pointer or an integer, the plugin stops with an error"
+libenzyme_build = "26c3539c2c39b93804bb1605368a80f1ec9c9b29"

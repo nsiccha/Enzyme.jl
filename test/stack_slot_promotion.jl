@@ -323,6 +323,221 @@ end
     end
 end
 
+# `n` steps that each fill a record under a condition, and as many that read it back later
+# under the same condition, as the forward and the reverse part of a derivative do with what
+# a call leaves for its reverse. Each record is cleared first and has a lifetime.
+function record_slots(n, typed)
+    rec = "{ double, i64, [2 x double] }"
+    double, int, byte, slot = typed ? ("double*", "i64*", "i8*", "$rec*") : ("ptr", "ptr", "ptr", "ptr")
+    suffix = typed ? "p0i8" : "p0"
+    io = IOBuffer()
+    println(io, "declare void @llvm.memset.$suffix.i64($byte, i8, i64, i1)")
+    println(io, "declare void @llvm.lifetime.start.$suffix(i64, $byte)")
+    println(io, "define double @diffe_records(i64 %bits, double %x) {\nentry:\n  %adj = alloca double, align 8")
+    for i in 1:n
+        println(io, "  %s$i = alloca $rec, align 8")
+        println(io, "  %b$i = bitcast $slot %s$i to $byte")
+    end
+    for i in 1:n
+        println(io, "  call void @llvm.lifetime.start.$suffix(i64 32, $byte %b$i)")
+        println(io, "  call void @llvm.memset.$suffix.i64($byte align 8 %b$i, i8 0, i64 32, i1 false)")
+    end
+    println(io, "  br label %f1")
+    field(name, i, path) = "  %$name$i = getelementptr inbounds $rec, $slot %s$i, i32 0, $path"
+    for i in 1:n
+        println(io, "f$i:\n  %m$i = and i64 %bits, $(1 << (i - 1))\n  %t$i = icmp eq i64 %m$i, 0")
+        println(io, "  br i1 %t$i, label %g$i, label %w$i\nw$i:")
+        println(io, field("p", i, "i32 0"), "\n  %u$i = fmul double %x, $i.0\n  store double %u$i, $double %p$i, align 8")
+        println(io, field("q", i, "i32 1"), "\n  %v$i = add i64 %bits, $i\n  store i64 %v$i, $int %q$i, align 8")
+        println(io, field("z", i, "i32 2, i32 1"), "\n  %y$i = fadd double %x, $i.0\n  store double %y$i, $double %z$i, align 8")
+        println(io, "  br label %g$i\ng$i:\n  br label %", i < n ? "f$(i + 1)" : "r$n")
+    end
+    for i in n:-1:1
+        println(io, "r$i:\n  %a$i = phi double [ ", i == n ? "0.0, %g$n" : "%o$(i + 1), %e$(i + 1)", " ]")
+        println(io, "  br i1 %t$i, label %e$i, label %l$i\nl$i:")
+        println(io, field("pp", i, "i32 0"), "\n  %uu$i = load double, $double %pp$i, align 8")
+        println(io, field("qq", i, "i32 1"), "\n  %vv$i = load i64, $int %qq$i, align 8\n  %vf$i = sitofp i64 %vv$i to double")
+        println(io, field("rr", i, "i32 2, i32 1"), "\n  %yy$i = load double, $double %rr$i, align 8")
+        println(io, "  %h$i = fadd double %a$i, %uu$i\n  %j$i = fmul double %h$i, %yy$i\n  %k$i = fadd double %j$i, %vf$i")
+        println(io, "  br label %e$i\ne$i:\n  %o$i = phi double [ %a$i, %r$i ], [ %k$i, %l$i ]")
+        println(io, "  br label %", i > 1 ? "r$(i - 1)" : "exit")
+    end
+    println(io, "exit:\n  ret double %o1\n}")
+    return String(take!(io))
+end
+
+function record_slots_value(n, bits, x)
+    acc = 0.0
+    for i in n:-1:1
+        iszero(bits & (1 << (i - 1))) && continue
+        acc = (acc + x * i) * (x + i) + (bits + i)
+    end
+    return acc
+end
+
+record_count(f) = count(i -> i isa LLVM.AllocaInst && Enzyme.Compiler.is_record(i.allocated_type), first(f.blocks).instructions)
+
+@testset "Records are split so that their fields can be promoted" begin
+    LLVM.Context() do ctx
+        ir = record_slots(5, LLVM.supports_typed_pointers(ctx))
+        LLVM.@dispose m = parse(LLVM.Module, ir) begin
+            f = m.functions["diffe_records"]
+            LLVM.verify(m)
+            before = string(m)
+            # One floating-point slot: the default threshold leaves the function alone.
+            @test !promote_stack_slots!(f)
+            @test before == string(m)
+            @test record_count(f) == 5
+            @test Enzyme.Compiler.drop_slot_lifetimes!(f)
+            @test !occursin("call void @llvm.lifetime", string(f))
+            @test !Enzyme.Compiler.drop_slot_lifetimes!(f)
+            # libEnzyme alone promotes no field.
+            @test Enzyme.API.EnzymePromoteStackSlots(f) == 0
+            @test Enzyme.Compiler.split_record_slots!(f)
+            LLVM.verify(m)
+            @test record_count(f) == 0
+            @test !occursin("volatile", string(f))
+            # Each field is cleared by a store of its own.
+            @test !occursin("call void @llvm", string(f))
+            # Three fields of each record are read.
+            @test Enzyme.API.EnzymePromoteStackSlots(f) == 15
+            LLVM.verify(m)
+        end
+        LLVM.@dispose m = parse(LLVM.Module, ir) control = parse(LLVM.Module, ir) begin
+            @test promote_stack_slots!(m.functions["diffe_records"], 1)
+            LLVM.verify(m)
+            for each in (m, control)
+                LLVM.run!(LLVM.SROAPass(), each)
+                # Deletes the clearing of the field that nothing reads, which SROA can leave.
+                LLVM.run!(LLVM.InstCombinePass(), each)
+                LLVM.verify(each)
+                @test slot_count(each.functions["diffe_records"]) == 0
+            end
+            promoted, reference = string(m), string(control)
+            @test !occursin("volatile", promoted)
+            @test count("= phi", promoted) == count("= phi", reference)
+            run_promoted = @eval (n, x) -> Base.llvmcall(($promoted, "diffe_records"), Float64, Tuple{Int64, Float64}, n, x)
+            run_reference = @eval (n, x) -> Base.llvmcall(($reference, "diffe_records"), Float64, Tuple{Int64, Float64}, n, x)
+            for bits in 0:31, x in (0.25, -2.0)
+                got = Base.invokelatest(run_promoted, Int64(bits), x)
+                @test got === Base.invokelatest(run_reference, Int64(bits), x)
+                @test got ≈ record_slots_value(5, bits, x)
+            end
+        end
+    end
+end
+
+# The slots of `branch_slots`, each with the lifetime that LLVM's inliner states for the slots
+# of a function that it inlines.
+function inlined_branch_slots(n, typed)
+    ir = branch_slots(n, typed)
+    byte, suffix = typed ? ("i8*", "p0i8") : ("ptr", "p0")
+    starts, ends = IOBuffer(), IOBuffer()
+    for (name, ty, len) in (("s", "double", 8), ("w", "i8", 1)), i in 1:n
+        println(starts, "  %l$name$i = bitcast ", typed ? "$ty*" : "ptr", " %$name$i to $byte")
+        println(starts, "  call void @llvm.lifetime.start.$suffix(i64 $len, $byte %l$name$i)")
+        println(ends, "  call void @llvm.lifetime.end.$suffix(i64 $len, $byte %l$name$i)")
+    end
+    entry, rest = split(ir, "  br label %head\n"; limit = 2)
+    lines = split(entry, '\n'; keepempty = false)
+    is_slot = contains.(lines, " = alloca ")
+    # The slots first, then their lifetimes, then the stores that initialize them.
+    return string(
+        "declare void @llvm.lifetime.start.$suffix(i64, $byte)\ndeclare void @llvm.lifetime.end.$suffix(i64, $byte)\n",
+        join([lines[1:2]; lines[is_slot]], '\n'), '\n', String(take!(starts)), join(lines[.!is_slot][3:end], '\n'),
+        "\n  br label %head\n", replace(rest, "  ret double" => String(take!(ends)) * "  ret double"),
+    )
+end
+
+@testset "Slots with a lifetime, as in a derivative inlined into its caller" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        ir = inlined_branch_slots(3, typed)
+        LLVM.@dispose m = parse(LLVM.Module, ir) plain = parse(LLVM.Module, branch_slots(3, typed)) begin
+            LLVM.verify(m)
+            f, g = m.functions["diffe_branches"], plain.functions["diffe_branches"]
+            before = string(m)
+            # Below the threshold nothing changes, the lifetimes included.
+            @test !promote_stack_slots!(f)
+            @test string(m) == before
+            @test Enzyme.API.EnzymePromoteStackSlots(f) == 0
+            @test promote_stack_slots!(f, 1)
+            LLVM.verify(m)
+            @test promote_stack_slots!(g, 1)
+            @test slot_count(f) == slot_count(g) == 0
+            @test count("= phi", string(f)) == count("= phi", string(g))
+        end
+        # A slot whose address escapes, or with a volatile access, keeps its lifetime.
+        byte, suffix = typed ? ("i8*", "p0i8") : ("ptr", "p0")
+        for text in (
+                replace(ir, "  br label %head\n" => "  call void @seen($byte %ls1)\n  br label %head\n"; count = 1) * "declare void @seen($byte)\n",
+                replace(ir, "store double 0.0, " => "store volatile double 0.0, "; count = 1),
+            )
+            LLVM.@dispose m = parse(LLVM.Module, text) begin
+                f = m.functions["diffe_branches"]
+                @test Enzyme.Compiler.drop_slot_lifetimes!(f)
+                LLVM.verify(m)
+                @test count("call void @llvm.lifetime.start.$suffix", string(f)) == 1
+                @test count("call void @llvm.lifetime.end.$suffix", string(f)) == 1
+            end
+        end
+    end
+end
+
+@testset "Records that must stay as they are" begin
+    LLVM.Context() do ctx
+        typed = LLVM.supports_typed_pointers(ctx)
+        ir = record_slots(2, typed)
+        int = typed ? "i64*" : "ptr"
+        byte = typed ? "i8*" : "ptr"
+        for text in (
+                # Accesses that are volatile in the program keep every record in the function.
+                replace(ir, "load i64, $int %qq1" => "load volatile i64, $int %qq1"),
+                replace(ir, "store i64 %v2" => "store volatile i64 %v2"),
+                # No record is left that SROA could split.
+                replace(ir, "ret double" => "call void @seen($byte %b1)\n  call void @seen($byte %b2)\n  ret double") *
+                    "declare void @seen($byte)\n",
+            )
+            LLVM.@dispose m = parse(LLVM.Module, text) begin
+                LLVM.verify(m)
+                before = string(m)
+                @test !Enzyme.Compiler.split_record_slots!(m.functions["diffe_records"])
+                @test string(m) == before
+            end
+        end
+        # A record whose address escapes does not keep the other one in memory.
+        text = replace(ir, "ret double" => "call void @seen($byte %b1)\n  ret double") * "declare void @seen($byte)\n"
+        LLVM.@dispose m = parse(LLVM.Module, text) begin
+            f = m.functions["diffe_records"]
+            @test Enzyme.Compiler.split_record_slots!(f)
+            LLVM.verify(m)
+            @test record_count(f) == 1
+            @test !occursin("volatile", string(f))
+        end
+    end
+end
+
+@testset "The printed slot counts" begin
+    LLVM.Context() do ctx
+        ir = record_slots(4, LLVM.supports_typed_pointers(ctx))
+        LLVM.@dispose m = parse(LLVM.Module, ir) begin
+            path = tempname()
+            Enzyme.Compiler.PrintSlotCounts[] = true
+            try
+                open(io -> redirect_stderr(() -> promote_stack_slots!(m.functions["diffe_records"], 1), io), path, "w")
+            finally
+                Enzyme.Compiler.PrintSlotCounts[] = false
+            end
+            line = read(path, String)
+            @test count("\n", line) == 1
+            @test occursin("blocks, 5 slots, 0 promoted in ", line)
+            @test occursin(" 12 fields of records promoted in ", line)
+            @test occursin(" 0 records, 0 address used in another way", line)
+            @test !occursin("diffe", line)
+        end
+    end
+end
+
 # Many separately allocated buffers handed over as one tuple, each array updated in its own
 # loop. The loop body takes one of two branches, so the reverse pass adds to an adjoint in
 # more than one block of the loop.
@@ -392,6 +607,7 @@ end
     # the promotion applies to.
     dump = tempname()
     Enzyme.Compiler.DumpPostEnzyme[] = true
+    Enzyme.Compiler.PrintSlotCounts[] = true
     result = try
         open(dump, "w") do io
             redirect_stderr(io) do
@@ -400,7 +616,16 @@ end
         end
     finally
         Enzyme.Compiler.DumpPostEnzyme[] = false
+        Enzyme.Compiler.PrintSlotCounts[] = false
     end
+    is_count = startswith("Enzyme stack slots: ")
+    counts = filter(is_count, readlines(dump))
+    # The module above is not what the compiler promotes: it first inlines the derivative
+    # into its caller, which states lifetimes for the slots. Check what it did promote.
+    @test length(counts) == 1
+    promoted = match(r"(\d+) slots, (\d+) promoted in ", only(counts))
+    @test parse(Int, promoted[2]) > parse(Int, promoted[1]) ÷ 4
+    @test occursin(" 0 several stores,", only(counts))
     @test result[2] == branch_value(x, n, 1, 0.0)
     for k in eachindex(x)
         step = zero(x)
@@ -413,7 +638,7 @@ end
         @test first_value(dbufs[at]) ≈ expected rtol = 1.0e-6
     end
     LLVM.Context() do ctx
-        LLVM.@dispose m = parse(LLVM.Module, read(dump, String)) begin
+        LLVM.@dispose m = parse(LLVM.Module, join(filter(!is_count, readlines(dump)), '\n')) begin
             f = largest_reverse_function(m)
             @test f !== nothing
             @test Enzyme.Compiler.large_reverse_function(f)

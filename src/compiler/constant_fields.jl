@@ -2305,8 +2305,10 @@ function bounds_error_index(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))
         isempty(call.operand_bundles) && isa(call.parent.terminator, LLVM.UnreachableInst)
 end
 
-# Whether an integer, and everything computed from it, stays an integer. The
-# difference of two addresses is a byte offset, which holds no address: Julia 1.12
+# Whether an integer, and everything computed from it, stays an integer. What a comparison
+# finds holds no address, so it can go anywhere: a function that is not inlined returns it, as
+# `pointer(a) != pointer(b)` does on Julia 1.10, where a `Ptr` is an integer. The
+# difference of two addresses is a byte offset, which holds no address either: Julia 1.12
 # computes a `MemoryRef`'s offset from its data pointer that way, and the reverse
 # pass of an inner derivative caches it (`cache_memoryref_pointer_integers`), so a
 # nested derivative stores it into a cache or inserts it into its tape. With bounds checks on,
@@ -2323,7 +2325,7 @@ function never_pointer_again(
         user = u.user
         isa(user, LLVM.Instruction) || return false
         context isa ConstantFields && in_unreachable(context, user) && continue
-        if isa(user, LLVM.SubInst) && all(address_integer, user.operands)
+        if isa(user, LLVM.ICmpInst) || (isa(user, LLVM.SubInst) && all(address_integer, user.operands))
             continue
         elseif isa(user.value_type, LLVM.IntegerType)
             # Returning an integer does not prevent a call from keeping the address, or
@@ -2600,11 +2602,44 @@ function tail_duplicable(bb::LLVM.BasicBlock, tree::Set{LLVM.Instruction}, domtr
     return true
 end
 
+# The blocks to clone so that the loads in `tree`, which use a merge of `bb`, can leave their blocks for the
+# predecessors of `bb`: empty if they can already, `nothing` if cloning does not help. A block in `dead` has a value
+# that a block that never returns uses. The last block on each way is cloned too only if the loads cannot move out of it.
+function merge_chain(
+        bb::LLVM.BasicBlock, tree::Set{LLVM.Instruction}, dead::Set{LLVM.BasicBlock}, sel::Union{Nothing, LLVM.SelectInst},
+    )::Union{Nothing, Set{LLVM.BasicBlock}}
+    in_block = Dict{LLVM.BasicBlock, Set{LLVM.Instruction}}()
+    for inst in tree
+        push!(get!(Set{LLVM.Instruction}, in_block, inst.parent), inst)
+    end
+    # A block the merge has to leave, as it cannot stay behind for a use that remains.
+    chain = copy(dead)
+    if length(in_block) == 1 && haskey(in_block, bb) && isempty(dead)
+        unsink_order(bb, tree, sel) === nothing || return chain
+        push!(chain, bb)
+    end
+    for b in keys(in_block)
+        depth = 0
+        while b != bb
+            depth += 1
+            depth > MERGE_TAIL_MAX_DEPTH && return nothing
+            preds = LLVM.predecessors(b)
+            length(preds) == 1 || return nothing
+            b = only(preds)
+            push!(chain, b)
+        end
+    end
+    for (b, insts) in in_block
+        (b in chain || b == bb) && continue
+        unsink_order(b, insts) === nothing && push!(chain, b)
+    end
+    return chain
+end
+
 # Whether cloning blocks for each predecessor of `merge` is what it takes to split it,
 # and can be done: its loads sit behind branches, or cannot leave their block past a
 # write, or a block that never returns uses it. Every block of the load tree must be
-# reached from the block of `merge` through blocks with one predecessor. The last block
-# on each way is cloned too only if the loads cannot move out of it.
+# reached from the block of `merge` through blocks with one predecessor.
 function merge_behind_branches(cf::ConstantFields, merge::LLVM.Instruction)::Bool
     isa(merge, LLVM.PHIInst) && !merge_predecessors_branch(merge) && return false
     # One load through a select is split as it is, wherever the load sits.
@@ -2614,38 +2649,13 @@ function merge_behind_branches(cf::ConstantFields, merge::LLVM.Instruction)::Boo
     tree, _, dead = found
     bb = merge.parent
     sel = isa(merge, LLVM.SelectInst) ? merge : nothing
-    in_block = Dict{LLVM.BasicBlock, Set{LLVM.Instruction}}()
-    for inst in tree
-        push!(get!(Set{LLVM.Instruction}, in_block, inst.parent), inst)
-    end
-    # A block the merge has to leave, as it cannot stay behind for a use that remains.
-    chain = copy(dead)
-    if length(in_block) == 1 && haskey(in_block, bb) && isempty(dead)
-        if sel !== nothing
-            # Several loads right after a select can be split once it is a phi.
-            unsink_order(bb, tree, sel) === nothing || return true
-        elseif unsink_order(bb, tree) !== nothing
-            return false
-        end
-        push!(chain, bb)
-    end
-    for b in keys(in_block)
-        depth = 0
-        while b != bb
-            depth += 1
-            depth > MERGE_TAIL_MAX_DEPTH && return false
-            preds = LLVM.predecessors(b)
-            length(preds) == 1 || return false
-            b = only(preds)
-            push!(chain, b)
-        end
-    end
-    for (b, insts) in in_block
-        (b in chain || b == bb) && continue
-        unsink_order(b, insts) === nothing && push!(chain, b)
-    end
+    chain = merge_chain(bb, tree, dead, sel)
+    chain === nothing && return false
+    # Several loads right after a select can be split once it is a phi.
+    isempty(chain) && return sel !== nothing
     tree_set = Set{LLVM.Instruction}(tree)
     push!(tree_set, merge)
+    sel === nothing && add_merges_beside!(tree_set, chain, cf, merge)
     domtree = LLVM.DomTree(bb.parent)
     ok = true
     for b in chain
@@ -2656,6 +2666,26 @@ function merge_behind_branches(cf::ConstantFields, merge::LLVM.Instruction)::Boo
     end
     dispose(domtree)
     return ok
+end
+
+# Where the block before was cloned, one merge of an object has become a merge of each pointer into it that is used
+# here, such as those to the arrays in two of its fields. They are split together: add the loads of the others to
+# `tree`, and the blocks to clone for them to `chain`.
+function add_merges_beside!(tree::Set{LLVM.Instruction}, chain::Set{LLVM.BasicBlock}, cf::ConstantFields, merge::LLVM.PHIInst)::Nothing
+    bb = merge.parent
+    for other in bb.instructions
+        isa(other, LLVM.PHIInst) || break
+        (other == merge || !is_derived_pointer(other.value_type)) && continue
+        (in_unreachable(cf, other) || !merge_wanted(cf, other)) && continue
+        found = merge_load_tree(cf, other)
+        found === nothing && continue
+        more = merge_chain(bb, found[1], found[3], nothing)
+        more === nothing && continue
+        union!(tree, found[1])
+        push!(tree, other)
+        union!(chain, more)
+    end
+    return nothing
 end
 
 # Replace `bb`, which merges its predecessors, by one copy per predecessor. Each copy
