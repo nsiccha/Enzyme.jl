@@ -67,10 +67,34 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         return nothing
     end
 
+    # Undo a move inside one Memory for a shadow that moved with the primal. Every derivative then lies where its
+    # number was, also one that another array left in the same Memory: add it where the number came from.
+    function return_storage_range!(before, after, offset, shift, count)
+        mem = before.mem
+        dst = Base.memoryrefoffset(before) + offset
+        src = Base.memoryrefoffset(after) + offset + shift
+        dst == src && return nothing
+        # The ranges may overlap. Read each source before anything is added to it.
+        for k in 0:(count - 1)
+            j = dst < src ? k : count - 1 - k
+            moved = @inbounds mem[src + j]
+            @inbounds mem[src + j] = zero(eltype(mem))
+            @inbounds mem[dst + j] += moved
+        end
+        return nothing
+    end
+
     function restore_array_storage_shadow(tape, final_length)
-        before, dims, shadow, after, gap, inactive = tape
+        before, dims, shadow, after, gap, inactive, together = tape
         inactive === true && return nothing
-        if gap !== nothing
+        if gap === nothing && together && before.mem === after.mem
+            return_storage_range!(before, after, 0, 0, dims[1])
+        elseif gap !== nothing && together && before.mem === after.mem
+            prefix, width = gap
+            return_storage_range!(before, after, 0, 0, prefix)
+            suffix = prefix - min(width, 0)
+            return_storage_range!(before, after, suffix, width, dims[1] - suffix)
+        elseif gap !== nothing
             prefix, width = gap
             restore_storage_range!(before, after, 0, 0, prefix)
             suffix = prefix - min(width, 0)
@@ -91,12 +115,37 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         kwargs::K
     end
 
+    # Whether an operation without a gap can move the vector. push! does so only if there is no room at the end, so
+    # a loop with push! looks through the Memory as rarely as it copies it.
+    may_move(::typeof(sizehint!), v, args) = true
+    may_move(::typeof(Base._growend!), v, args) = Base.memoryrefoffset(v.ref) + length(v) + Int(args[1]) - 1 > length(v.ref.mem)
+    may_move(f, v, args) = false
+
+    # Whether a Memory holds no seeds, neither for a visible element nor for a hidden one.
+    function has_only_zeros(mem)
+        nonzero = false
+        @simd for i in eachindex(mem)
+            nonzero |= !iszero(@inbounds mem[i])
+        end
+        return !nonzero
+    end
+
     # The incoming seeds belong to the final positions in the vector. Leave
     # their order alone until Reverse undoes the insertion or deletion. Keep
     # the current length visible to other rules even if a later refill needs
     # seeds beyond that length.
-    function resize_storage_shadow!(shadow, f, args, gap)
+    #
+    # Without seeds, change the shadow just as the primal. Another array can share the Memory, such as
+    # reshape(v, 2, :), and its elements stay where they are when popfirst! moves the start of v, or push! moves
+    # v to the front. Returns whether the shadow moved together with the primal.
+    function resize_storage_shadow!(shadow, f, args, kwargs, gap)
         before = shadow.ref
+        if (gap !== nothing || may_move(f, shadow, args)) && has_only_zeros(before.mem)
+            f(shadow, args...; kwargs...)
+            after = shadow.ref
+            after.mem === before.mem || fill!(after.mem, zero(eltype(shadow)))
+            return true
+        end
         if f === sizehint!
             # Reserve at the end, where every shadow grows. Shrinking could
             # discard the seeds of positions hidden by an earlier deletion.
@@ -109,11 +158,12 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             Base._deleteend!(shadow, -gap[2])
         end
         after = shadow.ref
-        before === after && return nothing
+        before === after && return false
 
         # A reallocation or a move to the front of the same Memory can
         # expose uninitialized slots. Transfer the old seeds exactly once,
         # including those hidden by empty! or pop!, then zero new capacity.
+        # New Memory can also have slots before the start of the vector.
         # As with an in-place refill, unused caller capacity must start zero.
         first = Base.memoryrefoffset(before)
         start = Base.memoryrefoffset(after)
@@ -127,7 +177,12 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         for j in (start + n):length(after.mem)
             @inbounds after.mem[j] = zero(eltype(shadow))
         end
-        return nothing
+        if before.mem !== after.mem
+            for j in 1:(start - 1)
+                @inbounds after.mem[j] = zero(eltype(shadow))
+            end
+        end
+        return false
     end
 
     function (r::ArrayStorageShadow{F, P, N, K, A})(shadow) where {F, P, N, K, A}
@@ -139,8 +194,8 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         before, dims = shadow.ref, size(shadow)
         if A
             gap = storage_gap(r.func, r.args)
-            inactive === true || resize_storage_shadow!(shadow, r.func, r.args, gap)
-            return (before, dims, shadow, shadow.ref, gap, inactive)
+            together = inactive !== true && resize_storage_shadow!(shadow, r.func, r.args, r.kwargs, gap)
+            return (before, dims, shadow, shadow.ref, gap, inactive, together)
         end
         inactive === true || r.func(shadow, r.args...; r.kwargs...)
         return nothing

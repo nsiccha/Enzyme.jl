@@ -1302,22 +1302,50 @@ function storage_change_callers(mod::LLVM.Module)
             end
             F isa Type && F <: Enzyme.ArrayStorageChange && push!(work, f)
         end
-        while !isempty(work)
-            for inst in pop!(work).users
-                inst isa LLVM.CallInst || continue
-                caller = inst.parent.parent
-                caller in callers && continue
-                push!(callers, caller)
-                push!(work, caller)
-            end
-        end
+        add_callers!(callers, work)
     end
     return callers
+end
+
+# Adds the functions that call one of `work`, directly or through others.
+function add_callers!(callers::Set{LLVM.Function}, work::Vector{LLVM.Function})::Nothing
+    while !isempty(work)
+        for inst in pop!(work).users
+            inst isa LLVM.CallInst || continue
+            caller = inst.parent.parent
+            caller in callers && continue
+            push!(callers, caller)
+            push!(work, caller)
+        end
+    end
+    return nothing
+end
+
+# Run the forward part of each function that can reach a storage-changing rule where the call is. Otherwise the shadow
+# already holds derivatives of what comes later, and the rule would take them for seeds. A call that Julia resolves when
+# the program runs can reach one, too, unless it only makes an exception.
+function split_storage_changes!(mod::LLVM.Module, callers::Set{LLVM.Function})::Nothing
+    @static if VERSION >= v"1.11-"
+        functions = copy(callers)
+        for name in ("julia.call", "julia.call2")
+            haskey(mod.functions, name) || continue
+            for inst in mod.functions[name].users
+                inst isa LLVM.CallInst && dynamic_call_operands(inst) !== nothing || continue
+                inst.parent.terminator isa LLVM.UnreachableInst || push!(functions, inst.parent.parent)
+            end
+        end
+        add_callers!(functions, collect(functions))
+        for f in functions
+            push!(f.function_attributes, StringAttribute("enzyme_split_reverse"))
+        end
+    end
+    return nothing
 end
 
 function force_recompute!(mod::LLVM.Module)
     intptr = LLVM.intptr(mod.datalayout, 13)
     changes = storage_change_callers(mod)
+    split_storage_changes!(mod, changes)
     for f in mod.functions, bb in f.blocks
         iter = LLVM.API.LLVMGetFirstInstruction(bb)
         while iter != C_NULL

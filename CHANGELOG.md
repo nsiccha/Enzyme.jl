@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.11 and later, Reverse could give a wrong gradient without an error if a function removes or inserts
+  elements of a floating-point vector while another array shares its memory, such as `m = reshape(w, 2, :)` and then
+  `popfirst!(w)`. The derivative of `m[1]` ended up in another element of `w`. The shadow of `w` now changes just as
+  `w` itself, if it holds only zeros when the function is called. If it holds anything else, for example the gradient
+  of an earlier call, this case is still wrong. It is also still wrong if the shadow has more or less reserved memory
+  than `w`, so that only one of the two moves to new memory. This needs the libEnzyme build that this version declares.
+  Check for `shared_memory_resize` with `Enzyme.has_dogfood_repair`.
 - After a floating-point work vector grows, Reverse leaves its gradient
   buffer large enough for another call. On Julia 1.10, reusing the pair
   could write past the end of the buffer and crash Julia. The gradients
