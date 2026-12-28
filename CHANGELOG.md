@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse no longer copies a `Const` array on every call because a function that is
+  not inlined compares the array's address and returns the answer, as in
+  `pointer(a) != pointer(b)` or `Base.mightalias(a, b)`. This happened where the array sits in one
+  tuple with active data, for example with a function that takes its data and its work arrays as
+  `contexts...`. A constant array of 1,000 numbers cost 8 kB per gradient. The gradient was right.
+  Check for `constant_compared_addresses` with `Enzyme.has_dogfood_repair`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
   an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`
