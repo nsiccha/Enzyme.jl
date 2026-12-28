@@ -1,0 +1,2 @@
+summary = "In C and C++, a derivative that is registered with \"width_<n>\" takes all n shadows at once"
+libenzyme_build = "aba6e1b5e93e60bde57303db5c65c382036fa080"

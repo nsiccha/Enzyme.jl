@@ -1,0 +1,2 @@
+summary = "In C and C++, derivatives of functions called through a pointer or virtual method are right for constant arguments"
+libenzyme_build = "aba6e1b5e93e60bde57303db5c65c382036fa080"
