@@ -2139,6 +2139,7 @@ end
     if is_constant_value(gutils, orig) || unsafe_load(shadowR) == C_NULL
         return true
     end
+    record_active_from_constant!(orig, orig.operands[1], gutils)
     res = emit_boxed_memory_rule!(B, orig, gutils, nothing)
     unsafe_store!(shadowR, res.ref)
     unsafe_store!(tapeR, res.ref)

@@ -415,13 +415,12 @@ else
 end
 
 @static if !HAS_INTEGRATED_CACHE
-    # A generator can depend on a method that inference never visits. On Julia 1.10,
-    # replacing that method calls its invalidation callbacks before clearing its backedges.
-    # Adding a more specific method clears the affected backedges *first*. In that case
-    # notify the generated function directly, through a method table edge for the lookup.
-    function track_generator_edges!(frame::InferenceState, cache::CodeCache)
-        edges = frame.src.edges
-        edges === nothing && return
+    # On Julia 1.10 replacing a method runs its callbacks before clearing its backedges.
+    # Adding a more specific method clears the affected backedges *first*. GPUCompiler
+    # then expires the callee but cannot reach its callers. A method table edge for the
+    # lookup notifies the caller while its own backedges are still intact.
+    function track_method_edges!(cache::CodeCache, caller::MethodInstance, edges::Vector{Any})
+        caller.def isa Method || return
         it = Core.Compiler.BackedgeIterator(edges)
         next = Core.Compiler.iterate(it)
         while next !== nothing
@@ -429,14 +428,20 @@ end
             next = Core.Compiler.iterate(it, i)
             mi = edge.caller
             mi isa MethodInstance || continue # already a method table edge
+            # A generator may depend on a method that inference never visits.
             @static if !Enzyme.Compiler.HAS_GPUCOMPILER_2
                 # GPUCompiler 1 stops at methods with no entry. An empty one suffices.
                 get!(Vector{Core.CodeInstance}, cache.dict, mi)
             end
             GPUCompiler.add_codecache_callback!(cache, mi)
+            # A concrete method signature cannot be specialized further. An explicit
+            # invoke of the declared signature also keeps selecting that method.
+            if mi.def isa Method && (Base.isdispatchtuple(mi.def.sig) || edge.sig === mi.def.sig)
+                continue
+            end
             sig = edge.sig === nothing ? mi.specTypes : edge.sig
             mt = ccall(:jl_method_table_for, Any, (Any,), sig)
-            mt isa Core.MethodTable && push!(Core.Compiler.get_stmt_edges!(frame, 1), mt, sig)
+            mt isa Core.MethodTable && EnzymeRules.add_mt_backedge!(caller, mt, sig)
         end
         return nothing
     end
@@ -482,12 +487,16 @@ end
         worlds = me.valid_worlds
         me.valid_worlds = Core.Compiler.WorldRange(worlds.min_world, widened_world(worlds.max_world))
         preserve_rule_result!(me, interp)
-        @static if !HAS_INTEGRATED_CACHE
-            track_generator_edges!(me, interp.code_cache)
-        end
-        return @invoke Core.Compiler.finish(
+        result = @invoke Core.Compiler.finish(
             me::Core.Compiler.InferenceState, interp::Core.Compiler.AbstractInterpreter,
         )
+        @static if !HAS_INTEGRATED_CACHE
+            # finish combines statement and generator dependencies in the first slot.
+            if me.valid_worlds.max_world >= Base.get_world_counter()
+                track_method_edges!(interp.code_cache, me.linfo, me.stmt_edges[1])
+            end
+        end
+        return result
     end
 
     # What a call with constant arguments resolved to depends on more than the callee's own
@@ -500,8 +509,15 @@ end
             interp::Core.Compiler.AbstractInterpreter, irsv::Core.Compiler.IRInterpretationState,
         )
         bound = irsv.valid_worlds.max_world
-        if bound < Base.get_world_counter() <= widened_world(bound)
-            Core.Compiler.store_backedges(Core.Compiler.frame_instance(irsv), irsv.edges)
+        current = Base.get_world_counter()
+        if current <= widened_world(bound)
+            caller = Core.Compiler.frame_instance(irsv)
+            @static if !HAS_INTEGRATED_CACHE
+                track_method_edges!(interp.code_cache, caller, irsv.edges)
+            end
+            if bound < current
+                Core.Compiler.store_backedges(caller, irsv.edges)
+            end
         end
         return result
     end
