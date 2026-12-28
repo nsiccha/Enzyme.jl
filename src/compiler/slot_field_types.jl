@@ -219,6 +219,13 @@ function slot_reload_type(
     return nothing
 end
 
+slot_field_type_md(@nospecialize(T::Type), byref::GPUCompiler.ArgumentCC)::MDNode = MDNode(
+    LLVM.Metadata[
+        MDString(string(convert(UInt, unsafe_to_pointer(T)))),
+        MDString(string(Int(byref))),
+    ]
+)
+
 function type_slot_field_loads!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing})
     # From here on a reload without a tag is typed when asked (`slot_reload_type`).
     get!(mod.metadata, SLOT_TYPED_MODULE)
@@ -245,12 +252,7 @@ function type_slot_field_loads!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContex
             found = slot_field_type(writes, off, enzyme_ctx)
             found === nothing && continue
             T, byref = found
-            ld.metadata[SLOT_FIELD_TYPE] = MDNode(
-                LLVM.Metadata[
-                    MDString(string(convert(UInt, unsafe_to_pointer(T)))),
-                    MDString(string(Int(byref))),
-                ]
-            )
+            ld.metadata[SLOT_FIELD_TYPE] = slot_field_type_md(T, byref)
             typed += 1
             changed = true
         end
@@ -332,7 +334,7 @@ function type_slot_reload_layouts!(
         mod::LLVM.Module, enzyme_ctx::EnzymeContext, dl::String, ctx::LLVM.Context, seen::TypeTreeTable,
     )
     layout = mod.datalayout
-    typed = 0
+    reloads = Tuple{LLVM.LoadInst, Type, GPUCompiler.ArgumentCC}[]
     for f in mod.functions
         dead = nothing
         for bb in f.blocks, slot in bb.instructions
@@ -345,38 +347,84 @@ function type_slot_reload_layouts!(
             writes = Tuple{Int, Int, Union{Nothing, Bool, LLVM.Value}}[]
             slot_field_accesses!(loads, writes, slot, 0, layout; dynamic_loads = indexed, dead) || continue
             for (ld, off) in loads
-                typed += type_slot_reload_layout!(ld, off:sizeof(Int):off, writes, enzyme_ctx, dl, ctx, seen)
+                type_slot_reload_layout!(reloads, ld, off:sizeof(Int):off, writes, enzyme_ctx, dl, ctx, seen)
             end
             for ld in indexed
                 gep = ld.operands[1]
                 isa(gep, LLVM.GetElementPtrInst) || continue
                 fields = indexed_slot_fields(gep, slot, layout)
                 fields === nothing && continue
-                typed += type_slot_reload_layout!(ld, fields, writes, enzyme_ctx, dl, ctx, seen)
+                type_slot_reload_layout!(reloads, ld, fields, writes, enzyme_ctx, dl, ctx, seen)
             end
         end
     end
-    return typed
+    isempty(reloads) || type_loads_through_slots!(mod, reloads, enzyme_ctx, dl, ctx, seen)
+    return length(reloads)
 end
 
 # Attach the layout of the object that `ld` reads from one of the slot's `fields`, if they
-# all hold one concrete type. Returns whether it did.
+# all hold one concrete type, and add the load to `reloads` with that type.
 function type_slot_reload_layout!(
-        ld::LLVM.LoadInst, fields::StepRange{Int, Int},
+        reloads::Vector{Tuple{LLVM.LoadInst, Type, GPUCompiler.ArgumentCC}}, ld::LLVM.LoadInst, fields::StepRange{Int, Int},
         writes::Vector{Tuple{Int, Int, Union{Nothing, Bool, LLVM.Value}}},
         enzyme_ctx::EnzymeContext, dl::String, ctx::LLVM.Context, seen::TypeTreeTable,
-    )::Bool
-    is_tracked_pointer(ld.value_type) || return false
+    )::Nothing
+    is_tracked_pointer(ld.value_type) || return nothing
     found = nothing
     for off in fields
         field = slot_field_type(writes, off, enzyme_ctx)
-        field === nothing && return false
-        (found === nothing || found == field) || return false
+        field === nothing && return nothing
+        (found === nothing || found == field) || return nothing
         found = field
     end
-    found === nothing && return false
+    found === nothing && return nothing
     T, byref = found
-    isconcretetype(T) || return false
+    isconcretetype(T) || return nothing
+    attach_layout!(ld, T, byref, enzyme_ctx, dl, ctx, seen)
+    push!(reloads, (ld, T, byref))
+    return nothing
+end
+
+# Give the loads that depend on a typed reload the layout of what they read.
+#
+# The annotation of the module gives each load the layout of its Julia type before the slots
+# are typed. The address of an array that a `try` or its `catch` may leave through a stack
+# slot is a merge of the array and a reload, which `abs_typeof` could not type then. A load
+# through it stayed untyped, as did a number copied from one such array into another:
+# `EnzymeNoTypeError`. With the type of each reload on it, `abs_typeof` answers.
+#
+# As above, only concrete types are attached, and nothing is said about activity: a reload
+# that carries no type for good, as under runtime activity, loses it again here.
+function type_loads_through_slots!(
+        mod::LLVM.Module, reloads::Vector{Tuple{LLVM.LoadInst, Type, GPUCompiler.ArgumentCC}},
+        enzyme_ctx::EnzymeContext, dl::String, ctx::LLVM.Context, seen::TypeTreeTable,
+    )::Nothing
+    lent = LLVM.LoadInst[]
+    for (ld, T, byref) in reloads
+        haskey(ld.metadata, SLOT_FIELD_TYPE) && continue
+        ld.metadata[SLOT_FIELD_TYPE] = slot_field_type_md(T, byref)
+        push!(lent, ld)
+    end
+    # What the annotation gives a load of a tracked pointer whose type it cannot tell.
+    bare = to_md(typetree_in_world(enzyme_ctx.world, Ptr{Cvoid}, ctx, dl, seen), ctx)
+    for f in mod.functions, bb in f.blocks, ld in bb.instructions
+        isa(ld, LLVM.LoadInst) || continue
+        (!haskey(ld.metadata, "enzyme_type") || ld.metadata["enzyme_type"] == bare) || continue
+        legal, T, byref = abs_typeof(ld, enzyme_ctx)
+        (legal && isconcretetype(T)) || continue
+        attach_layout!(ld, T, byref, enzyme_ctx, dl, ctx, seen)
+    end
+    for ld in lent
+        delete!(ld.metadata, SLOT_FIELD_TYPE)
+    end
+    return nothing
+end
+
+# Attach the layout of a value of type `T` as `ld` returns it.
+function attach_layout!(
+        ld::LLVM.LoadInst, @nospecialize(T::Type), byref::GPUCompiler.ArgumentCC,
+        enzyme_ctx::EnzymeContext, dl::String, ctx::LLVM.Context, seen::TypeTreeTable,
+    )::Nothing
     tree = copy(typetree_in_world(enzyme_ctx.world, T, ctx, dl, seen))
     if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
         merge!(tree, TypeTree(API.DT_Pointer, ctx))
@@ -384,5 +432,5 @@ function type_slot_reload_layout!(
     end
     ld.metadata["enzyme_type"] = to_md(tree, ctx)
     LLVM.dispose(tree)
-    return true
+    return nothing
 end
