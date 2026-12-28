@@ -4,11 +4,12 @@ using Enzyme, Test
 # behind its elements. Enzyme had no type for a number read from it, took it for an integer when it
 # was copied into another array, and lost its derivative without an error.
 copy_one!(u, v) = (u[1] = v[2]; nothing)
-copy_all!(u, v) = (
+function copy_all!(u, v)
     for i in eachindex(u, v)
         u[i] = v[i]
-    end; nothing
-)
+    end
+    return nothing
+end
 function copy_one(x, u, v)
     copy_one!(u, v)
     z = u[1]
