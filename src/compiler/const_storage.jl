@@ -1875,14 +1875,15 @@ function storage_use(
                             continue
                         end
                         if isa(cur.value_type, LLVM.PointerType) && !haskey(paths, slot) &&
-                                (haskey(slots, slot) || (!summaries.direct && is_stack_slot(slot)))
-                            # Followed through the slot (`follow_slots!`).
+                                (haskey(slots, slot) && !is_loaded_address(slot) || (!summaries.direct && is_stack_slot(slot)))
+                            # Followed through the slot (`follow_slots!`). The elements of an array may be reached through
+                            # another load of their address, so the array has to hold the pointer (`put_pointer!`).
                             hold_pointer!(use, slots, paths, user, user.operands[2], 0, path, fn, summaries, summary)
                             continue
                         end
                         if isa(cur.value_type, LLVM.PointerType) && !haskey(paths, slot)
                             fresh = is_fresh_object(slot) ||
-                                (summaries.direct && is_made_memory(first(memory_root(user.operands[2], paths))))
+                                (summaries.direct && in_followed_memory(user.operands[2], slot, paths, summaries, summary))
                             followed = fresh || (!summaries.direct && in_known_memory(user.operands[2], paths))
                             if (followed && summaries.headers) ||
                                     ((summaries.direct || path.copy != 0) && (fresh || is_stack_slot(slot)))
@@ -4457,6 +4458,9 @@ function follow_slots!(
                 if isa(inst, LLVM.CallInst) && reads_reference(inst)
                     changed |= follow_element!(use, slots, paths, todo, inst, from, held, by_address)
                     continue
+                elseif isa(inst, LLVM.CallInst) && copies_elements(inst)
+                    changed |= follow_copied_elements!(use, slots, paths, inst, from, held, fn, gutils, summaries, summary)
+                    continue
                 end
                 changed |= follow_memory!(use, slots, paths, inst, from, held, fn, gutils, summaries, summary)
                 isa(inst, LLVM.LoadInst) && !(inst in by_address) && known_by_address(held, from) && push!(by_address, inst)
@@ -4893,12 +4897,20 @@ function memory_root(
     )::Tuple{LLVM.Value, Vector{Int}}
     base, off = constant_field_pointer(addr)
     same = isa(base, LLVM.CallInst) ? same_memory(base) : nothing
+    if same === nothing && isa(base, LLVM.CallInst)
+        stored = stored_in_dict(base)
+        stored === nothing || (same = stored[1])
+    end
     if same !== nothing
         root, offsets = memory_root(same, paths, depth)
         offsets[end] = add_offsets(offsets[end], off)
         return root, offsets
     end
     (haskey(paths, base) || depth >= MAX_MEMORY_DEPTH) && return base, Int[off]
+    if depth > 0 && off == 0 && isa(base, LLVM.CallInst) && is_reshaped_list(base)
+        # The elements are those of the array that it is made from.
+        return memory_root(base.arguments[2], paths, depth)
+    end
     if isa(base, LLVM.GetElementPtrInst)
         # An element at a position only known when the function runs.
         root, offsets = memory_root(base.operands[1], paths, depth + 1)
@@ -4933,6 +4945,75 @@ function in_known_memory(@nospecialize(addr::LLVM.Value), paths::Dict{LLVM.Value
         (length(offsets) > 1 && is_stack_slot(root))
 end
 
+# If `call` is `dict[key] = value` for a `Dict` with values of any type or an `IdDict`, or stores the value in the table
+# of an `IdDict`: the dictionary or the table, the value, and the byte offsets from the first to the second. Julia does
+# not compile these methods for the type of the value, so it calls them through its runtime. The call returns the
+# dictionary or the table.
+function stored_in_dict(call::LLVM.CallInst)::Union{Nothing, Tuple{LLVM.Value, LLVM.Value, Vector{Int}}}
+    nm = public_runtime_name(called_function_name(call))
+    args = call.arguments
+    # The place of the value in the table depends on its key.
+    nm == "jl_eqtable_put" && return args[1], args[3], Int[ELEMENT_POINTER_OFFSET, ANY_OFFSET]
+    nm == "julia.call2" && length(args) == 6 && isa(args[1], LLVM.Function) || return nothing
+    public_runtime_name(LLVM.name(args[1])) == "jl_invoke" || return nothing
+    legal, mi = absint(args[2], enzyme_context())
+    legal && isa(mi, Core.MethodInstance) && isa(mi.def, Method) || return nothing
+    mi.def.module === Base && mi.def.name === :setindex! && isa(mi.specTypes, DataType) || return nothing
+    T = mi.specTypes.parameters[2]
+    isa(T, DataType) && isconcretetype(T) || return nothing
+    list = T <: IdDict ? :ht : T <: Dict && valtype(T) === Any ? :vals : return nothing
+    return args[4], args[5], Int[fieldoffset(T, Base.fieldindex(T, list)), ELEMENT_POINTER_OFFSET, ANY_OFFSET]
+end
+
+# Follow what `call` puts into a dictionary (`stored_in_dict`): the object, or memory that holds pointers into it.
+# Returns whether a slot holds a pointer it did not.
+function follow_dict_store!(
+        use::StorageUse, slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, paths::Dict{LLVM.Value, StoragePath},
+        call::LLVM.CallInst, @nospecialize(dict::LLVM.Value), @nospecialize(value::LLVM.Value), way::Vector{Int},
+        fn::LLVM.Function, gutils::Union{Nothing, GradientUtils}, summaries::StorageSummaries, summary::Bool,
+    )::Bool
+    changed = false
+    put = StoragePath[]
+    haskey(paths, value) && push!(put, paths[value])
+    base, off = constant_field_pointer(value)
+    for (at, path) in get(slots, base, ())
+        at == ANY_OFFSET || at >= off || continue
+        push!(put, with_via(path, pushfirst!(copy(path.via), offset_from(at, off))))
+    end
+    for path in put
+        inside = with_via(path, vcat(way[2:end], path.via))
+        changed |= put_pointer!(use, slots, paths, call, dict, way[1], inside, fn, gutils, summaries, summary)
+        # What the call returns holds it in any case. The table may be one of two, as after `jl_idtable_rehash`.
+        if path.copy != 0 || follows_holder(call, paths, gutils, summaries, summary, slots)
+            changed |= hold!(slots, call, way[1], inside)
+        elseif has_shadow_beside(gutils, summaries)
+            changed |= hold!(slots, call, way[1], beside_active(summaries, call, inside))
+        end
+    end
+    base, off = constant_field_pointer(dict)
+    for (at, path) in collect(get(slots, base, ()))
+        at == ANY_OFFSET || at >= off || continue
+        changed |= hold!(slots, call, offset_from(at, off), path)
+    end
+    return changed
+end
+
+# Whether `val` is an address that was loaded, such as that of the elements of an array.
+is_loaded_address(@nospecialize(val::LLVM.Value))::Bool =
+    isa(val, LLVM.LoadInst) || (isa(val, LLVM.CallInst) && same_memory(val) !== nothing)
+
+# Whether `addr`, `slot` without its casts and offsets, points into memory that the function makes, or into memory
+# behind a pointer in what a caller gives it, such as the elements of a list. The caller of a function that is
+# summarized (`summary`) follows what that memory holds (`outputs`).
+function in_followed_memory(
+        @nospecialize(addr::LLVM.Value), @nospecialize(slot::LLVM.Value), paths::Dict{LLVM.Value, StoragePath},
+        summaries::StorageSummaries, summary::Bool,
+    )::Bool
+    root, _ = memory_root(addr, paths)
+    is_own_memory(root) && return true
+    return summary && summaries.headers && isa(root, LLVM.Argument) && root != slot && !haskey(paths, root)
+end
+
 # Whether `val` chooses one of several values, once in each call of the function.
 is_choice(@nospecialize(val::LLVM.Value))::Bool = (isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)) && !in_loop(val)
 
@@ -4949,10 +5030,105 @@ function in_other_memory(
     return through_view(path)
 end
 
+# Record that `inst` puts a pointer with `path` `off` bytes past `addr` (`put_in_memory!`), and in every array that
+# has the same elements (`shared_elements`). Returns whether a slot holds a pointer it did not.
+function put_pointer!(
+        use::StorageUse,
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+        paths::Dict{LLVM.Value, StoragePath},
+        inst::LLVM.Instruction,
+        @nospecialize(addr::LLVM.Value),
+        off::Int,
+        path::StoragePath,
+        fn::LLVM.Function,
+        gutils::Union{Nothing, GradientUtils},
+        summaries::StorageSummaries,
+        summary::Bool,
+    )::Bool
+    changed = put_in_memory!(use, slots, paths, inst, addr, off, path, fn, gutils, summaries, summary)
+    summaries.headers || return changed
+    root, offsets = memory_root(addr, paths)
+    offsets[end] = add_offsets(offsets[end], off)
+    append!(offsets, path.via)
+    for _ in 1:MAX_MEMORY_DEPTH
+        shared = shared_elements(root, offsets, paths)
+        shared === nothing && break
+        root, offsets = shared
+        inside = with_via(path, offsets[2:end])
+        changed |= put_in_memory!(use, slots, paths, inst, root, offsets[1], inside, fn, gutils, summaries, summary)
+    end
+    return changed
+end
+
+# If the memory that `offsets` lead to from the array `root` (`memory_root`) are the elements of another array, whose
+# address `root` was made from, as `reshape` does from Julia 1.11 on: that array, and the byte offsets on the way from it.
+# The function makes `root` itself, or gets it from a call that makes it.
+function shared_elements(
+        @nospecialize(root::LLVM.Value), offsets::Vector{Int}, paths::Dict{LLVM.Value, StoragePath},
+    )::Union{Nothing, Tuple{LLVM.Value, Vector{Int}}}
+    (length(offsets) > 1 && isa(root, LLVM.CallInst) && !haskey(paths, root)) || return nothing
+    made = is_fresh_object(root) ? root : returned_object(root)
+    made === nothing && return nothing
+    found = stored_pointers(made, made, offsets[1])
+    length(found) == 1 || return nothing
+    elements, behind = constant_field_pointer(found[1])
+    isa(elements, LLVM.LoadInst) || return nothing
+    if made == root
+        other, before = memory_root(elements, paths)
+        other == root && return nothing
+        before[end] = add_offsets(before[end], behind)
+    else
+        param, at = constant_field_pointer(elements.operands[1])
+        isa(param, LLVM.Argument) || return nothing
+        n = findfirst(==(param), collect(param.parent.parameters))
+        (n === nothing || n > length(root.arguments)) && return nothing
+        other, before = memory_root(root.arguments[n], paths)
+        before[end] = add_offsets(before[end], at)
+        push!(before, behind)
+    end
+    before[end] = add_offsets(before[end], offsets[2])
+    return other, append!(before, offsets[3:end])
+end
+
+# Whether `val` is an object or an array that the function makes, or that a function which it calls makes for it.
+is_own_memory(@nospecialize(val::LLVM.Value))::Bool =
+    is_made_memory(val) || (isa(val, LLVM.CallInst) && returned_object(val) !== nothing)
+
+# The object that the function which `call` calls makes and always returns, or `nothing`.
+function returned_object(call::LLVM.CallInst)::Union{Nothing, LLVM.Value}
+    called = call.called_operand
+    isa(called, LLVM.Function) || return nothing
+    made = nothing
+    for block in called.blocks
+        ret = block.terminator
+        isa(ret, LLVM.RetInst) || continue
+        isempty(ret.operands) && return nothing
+        base, off = constant_field_pointer(ret.operands[1])
+        (off == 0 && is_fresh_object(base) && (made === nothing || made == base)) || return nothing
+        made = base
+    end
+    return made
+end
+
+# The pointers that are stored `at` bytes into `root` through `ptr`.
+function stored_pointers(
+        @nospecialize(ptr::LLVM.Value), root::LLVM.Value, at::Int, found::Vector{LLVM.Value} = LLVM.Value[],
+    )::Vector{LLVM.Value}
+    for u in ptr.uses
+        user = u.user
+        if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+            stored_pointers(user, root, at, found)
+        elseif isa(user, LLVM.StoreInst) && user.operands[2] == ptr && isa(user.operands[1].value_type, LLVM.PointerType)
+            constant_field_pointer(ptr) == (root, at) && !(user.operands[1] in found) && push!(found, user.operands[1])
+        end
+    end
+    return found
+end
+
 # Record that `inst` puts a pointer with `path` `off` bytes past `addr`, in memory that is
 # reached from elsewhere (`memory_root`). Where that may be active, the object has a shadow of
 # its own there. Returns whether a slot holds a pointer it did not.
-function put_pointer!(
+function put_in_memory!(
         use::StorageUse,
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
         paths::Dict{LLVM.Value, StoragePath},
@@ -4986,7 +5162,7 @@ function put_pointer!(
     path = with_via(path, via)
     isempty(via) || (path = in_other_memory(path, fn, slots))
     if summaries.direct
-        made = is_stack_slot(root) || is_made_memory(root)
+        made = is_stack_slot(root) || is_own_memory(root)
         if path.copy == 0 && made && has_shadow_beside(gutils, summaries) && !is_constant_value(gutils, root)
             return hold!(slots, root, offsets[1], beside_active(summaries, inst, path))
         elseif path.copy == 0 && !haskey(slots, root) && !(summary && isa(root, LLVM.Argument))
@@ -5092,6 +5268,8 @@ function slot_uses!(
                         paths, todo, calls, moved, chosen, user, offset + off, reached, dl, dead, to_caller, gcd(stride, step),
                 )
             end
+        elseif stride != 0 && moved !== nothing && isa(user, LLVM.CallInst) && copies_elements(user)
+            copied_elements(user) == ptr && push!(moved, (user, ANY_OFFSET))
         elseif stride != 0 && !isa(user, LLVM.LoadInst)
             # A store of a pointer to the place into it changes nothing here (`put_pointer!`).
             (isa(user, LLVM.StoreInst) && user.operands[1] != ptr) || isa(user, LLVM.ICmpInst) ||
@@ -5176,6 +5354,9 @@ function slot_uses!(
             elseif stride == 0 && args[1] == ptr && reads_reference(user)
                 # What it reads is followed with all that is known of such memory (`follow_element!`).
                 push!(moved, (user, offset))
+            elseif copies_elements(user)
+                # `follow_copied_elements!`. The memory of the source only keeps the elements alive.
+                copied_elements(user) == ptr && push!(moved, (user, offset))
             else
                 slot_call!(calls, user, ptr) || (found = user)
             end
@@ -5187,10 +5368,16 @@ function slot_uses!(
     return unseen
 end
 
+# Runtime functions that give the value of a key in the table of an `IdDict`.
+const TABLE_READS = ("jl_eqtable_get", "jl_eqtable_pop")
+
 # Whether `call` is one of `ELEMENT_CALLS` that gives an element of an array or a `Memory` as it is stored
-# there: a reference, as in a `Vector{Any}`. Of an element that is stored inline it would make a copy.
+# there: a reference, as in a `Vector{Any}`. Of an element that is stored inline it would make a copy. So does a call
+# that gives a value of the table of an `IdDict`.
 function reads_reference(call::LLVM.CallInst)::Bool
-    public_runtime_name(called_function_name(call)) in ELEMENT_CALLS || return false
+    nm = public_runtime_name(called_function_name(call))
+    nm in TABLE_READS && return true
+    nm in ELEMENT_CALLS || return false
     legal, T, _ = abs_typeof(call.arguments[1], enzyme_context())
     # The type of a list that comes out of another list is not known. Enzyme only makes such calls for references
     # (`boxed_memory_getindex`).
@@ -5269,6 +5456,78 @@ function follow_element!(
             reach!(paths, todo, call, with_via(path, Int[]))
         else
             changed |= hold!(slots, call, path.via[2], with_via(path, path.via[3:end]))
+        end
+    end
+    return changed
+end
+
+# Whether `call` is a runtime function that copies elements of an array or a `Memory` as they are stored there, to a
+# new one or to one that it gets, or that returns an array with the same elements (`ARRAY_RESHAPES`).
+function copies_elements(call::LLVM.CallInst)::Bool
+    nm = public_runtime_name(called_function_name(call))
+    return nm in REFERENCE_COPIES || nm in ("jl_array_copy", "jl_reshape_array", "jl_genericmemory_copy_slice")
+end
+
+# The operand that tells which elements such a call copies: the array (Julia 1.10), or the address of the first one.
+function copied_elements(call::LLVM.CallInst)::LLVM.Value
+    nm = public_runtime_name(called_function_name(call))
+    nm == "jl_array_copy" && return call.arguments[1]
+    (nm == "jl_genericmemory_copy_slice" || nm == "jl_reshape_array") && return call.arguments[2]
+    return call.arguments[VERSION < v"1.11-" ? 3 : 4]
+end
+
+# Whether `call` makes another array of the elements of an array of references, as `reshape` does on Julia 1.10.
+function is_reshaped_list(call::LLVM.CallInst)::Bool
+    called_function_name(call) in ARRAY_RESHAPES && length(call.arguments) == 3 || return false
+    legal, T, _ = abs_typeof(call, enzyme_context())
+    return legal && isa(T, DataType) && is_array_type(T) && !Base.allocatedinline(eltype(T))
+end
+
+# How far `address`, which may be an integer, is behind the first element of the array that it is loaded from.
+function element_offset(@nospecialize(address::LLVM.Value))::Int
+    isa(address, LLVM.PtrToIntInst) && (address = address.operands[1])
+    isa(address.value_type, LLVM.PointerType) || return ANY_OFFSET
+    base, off = constant_field_pointer(address)
+    return isa(base, LLVM.LoadInst) ? off : ANY_OFFSET
+end
+
+# Follow the elements that `call` copies (`copies_elements`) from memory which holds the pointers `held` lists and
+# which `call` gets `from` bytes into it (`copied_elements`). Returns whether a slot holds a pointer it did not.
+function follow_copied_elements!(
+        use::StorageUse, slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, paths::Dict{LLVM.Value, StoragePath},
+        call::LLVM.CallInst, from::Int, held::Vector{Tuple{Int, StoragePath}}, fn::LLVM.Function,
+        gutils::Union{Nothing, GradientUtils}, summaries::StorageSummaries, summary::Bool,
+    )::Bool
+    nm = public_runtime_name(called_function_name(call))
+    args = call.arguments
+    changed = false
+    for (at, path) in collect(held)
+        if nm == "jl_array_copy" || nm == "jl_reshape_array"
+            # That array has a header like the one it is made from.
+            changed |= hold!(slots, call, offset_from(at, from), path)
+            continue
+        end
+        if VERSION < v"1.11-"
+            if at != from || isempty(path.via)
+                record_lost!(use, below(path), call)
+                continue
+            end
+            start = element_offset(args[4])
+            at, path = path.via[1], with_via(path, path.via[2:end])
+        else
+            start = from
+        end
+        here = start == ANY_OFFSET ? ANY_OFFSET : offset_from(at, start)
+        n = args[end]
+        len = isa(n, LLVM.ConstantInt) ? convert(Int, n) * sizeof(Int) : typemax(Int)
+        here == ANY_OFFSET || 0 <= here < len || continue
+        if nm == "jl_genericmemory_copy_slice"
+            changed |= hold!(slots, call, ELEMENT_POINTER_OFFSET, with_via(path, pushfirst!(copy(path.via), here)))
+        elseif VERSION < v"1.11-"
+            inside = with_via(path, pushfirst!(copy(path.via), add_offsets(element_offset(args[2]), here)))
+            changed |= put_pointer!(use, slots, paths, call, args[1], 0, inside, fn, gutils, summaries, summary)
+        else
+            changed |= put_pointer!(use, slots, paths, call, args[2], here, path, fn, gutils, summaries, summary)
         end
     end
     return changed
@@ -5428,6 +5687,10 @@ function slot_call!(calls::Vector{LLVM.CallInst}, call::LLVM.CallInst, @nospecia
         return call.operands[2] != ptr && call.operands[1] == ptr
     end
     called = call.called_operand
+    if called != ptr && stored_in_dict(call) !== nothing
+        push!(calls, call)
+        return true
+    end
     (called != ptr && isa(called, LLVM.Function) && !isempty(called.blocks)) || return false
     for (i, op) in enumerate(call.arguments)
         op == ptr && i > length(called.parameters) && return false
@@ -5464,6 +5727,9 @@ function body_call_use!(
         dead::Set{LLVM.BasicBlock},
         summary::Bool,
     )::Bool
+    stored = stored_in_dict(call)
+    stored === nothing ||
+        return follow_dict_store!(use, slots, paths, call, stored..., fn, gutils, summaries, summary)
     called = call.called_operand::LLVM.Function
     ruled = has_own_shadows(called)
     within = summaries
@@ -6581,6 +6847,15 @@ function call_storage_use!(
     if isa(called, LLVM.Function) && !isempty(called.blocks) && last(positions) <= length(called.parameters)
         push!(calls, user)
         return nothing
+    end
+    if direct && !summaries.dispatched && path.copy == 0
+        stored = stored_in_dict(user)
+        if stored !== nothing && stored[2] == cur
+            # The function may read what it puts there. A second walk follows it (`follow_dict_store!`).
+            record_access!(use.reads, below(path), user)
+            summaries.headers ? push!(calls, user) : (summaries.met_header[] = true)
+            return nothing
+        end
     end
     if summaries.dispatched && is_dispatch(user)
         hand_to_dispatch!(use, user, positions, path, gutils, summaries)

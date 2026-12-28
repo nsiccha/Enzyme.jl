@@ -1,2 +1,2 @@
-summary = "Reverse and Forward raise EnzymeRuntimeActivityError where a function writes differentiated values into a Const array through a list that can hold any objects, such as Any[a], or through an array that a function with a custom rule returns next to another one, and then reads the array"
+summary = "Reverse and Forward raise EnzymeRuntimeActivityError where a function writes differentiated values into a Const array through a list or a dictionary that can hold any objects, such as Any[a], or through an array that a function with a custom rule returns next to another one, and then reads the array"
 tests = ["test/const_in_lists.jl"]
