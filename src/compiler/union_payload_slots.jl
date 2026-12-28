@@ -1220,6 +1220,9 @@ function split_union_payload_slots!(mod::LLVM.Module, enzyme_ctx)
         empty!(domains)
     end
     changed += folded
+    for fn in mod.functions
+        isempty(fn.blocks) || (changed += test_returned_tags_alone!(fn, slots, domains))
+    end
     for (fn, (index, members)) in slots
         union_slot_callers_direct(fn, index) || continue
         # Every call passes a stack slot of its own, filled only by calls to `fn`, whose

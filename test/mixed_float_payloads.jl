@@ -390,6 +390,16 @@ function mfp_two_totals(x, s)
     return Float64(t) + 2 * Float64(r)
 end
 
+# One total for each type.
+function mfp_split(x, s)
+    a = 0.0f0
+    b = 0.0
+    for e in Union{Float32, Float64}[mfp_cell(a, s) for a in x]
+        e isa Float32 ? (a += e) : (b += e)
+    end
+    return Float64(a) + b
+end
+
 mfp_ones(x, s, count) = [i <= count ? mfp_slope(x[i], s) : 0.0 for i in eachindex(x)]
 mfp_all(x, s) = mfp_ones(x, s, length(x))
 mfp_others(x, s, i) = prod(Float64(mfp_cell(x[j], s)) for j in eachindex(x) if j != i)
@@ -409,7 +419,7 @@ const MFP_POINTS = ([0.1, 0.7, 0.3], [0.7, 0.2, 0.9], [0.65, 0.9, 0.6], [0.1, 0.
 
 @testset "$f" for f in (
         mfp_one, mfp_two, mfp_mix, mfp_from32, mfp_from64, mfp_from_first, mfp_last,
-        mfp_array_sum, mfp_reduce, mfp_maximum, mfp_calls, mfp_reset, mfp_two_totals,
+        mfp_array_sum, mfp_reduce, mfp_maximum, mfp_calls, mfp_reset, mfp_two_totals, mfp_split,
     )
     s = 1.5
     for x in MFP_POINTS

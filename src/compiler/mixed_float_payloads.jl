@@ -175,7 +175,19 @@ mutable struct MixedFloats
     const possible_bits::Dict{LLVM.Value, UInt64}
     # What is left of the work allowed for the current read.
     budget::Int
-    slot_read::Bool
+    # Whether the bits just followed came through a slot or a mask: what carries them there may be a
+    # part of a number, which has no type.
+    in_parts::Bool
+    # The type indexes that a call can return.
+    const domains::Dict{LLVM.Value, Union{Nothing, Vector{LLVM.ConstantInt}}}
+end
+
+function MixedFloats(tree::LLVM.DomTree, reachable, predecessors, accesses, slot_loads, domains)
+    return MixedFloats(
+        tree, reachable, predecessors, accesses, slot_loads, Set{LLVM.Value}(), Set{LLVM.Value}(),
+        Tuple{LLVM.BasicBlock, Vector{FloatTagFact}}[], Dict{LLVM.BasicBlock, Vector{FloatTagFact}}(),
+        FloatMerge[], Dict{LLVM.Value, UInt64}(), 0, false, domains,
+    )
 end
 
 function float_predecessors(cx::MixedFloats, block::LLVM.BasicBlock)::Vector{LLVM.BasicBlock}
@@ -347,6 +359,7 @@ function masked_float_bits!(out::Vector{FloatBits}, cx::MixedFloats, value::LLVM
         input, mask = mask, input
     end
     mask isa LLVM.ConstantInt || return false
+    cx.in_parts = true
     kept = convert(UInt64, mask)
     at = from
     while at < from + len
@@ -401,7 +414,7 @@ end
 # `block` if `inst` is `nothing`.
 function slot_content!(out::Vector{FloatBits}, cx::MixedFloats, slot::LLVM.AllocaInst, from::Int, len::Int, block::LLVM.BasicBlock, @nospecialize(inst::Union{Nothing, LLVM.Instruction}), depth::Int)::Nothing
     len == 0 && return nothing
-    cx.slot_read = true
+    cx.in_parts = true
     for _ in 1:64
         accesses = get(cx.accesses, block, nothing)
         if accesses !== nothing
@@ -513,6 +526,15 @@ function bounded_float_tag(call::LLVM.CallInst, value::LLVM.ConstantInt)::Union{
     return (largest ? c > d : c < d) ? tag : nothing
 end
 
+# Whether LLVM knows that `inst` drops only zeros (`trunc nuw`, which LLVM 19 introduced).
+function keeps_all_bits(inst::LLVM.TruncInst)::Bool
+    @static if LLVM.version() >= v"19"
+        return LLVM.API.LLVMGetNUW(inst) != 0
+    else
+        return false
+    end
+end
+
 # Add what follows from `tested` being `value` (`holds`), or not being it. Returns whether that is
 # possible at all. A part of a test that says nothing about a single value is left out.
 function learn_float_fact!(facts::Vector{FloatTagFact}, @nospecialize(tested::LLVM.Value), value::LLVM.ConstantInt, holds::Bool, depth::Int = 8)::Bool
@@ -567,6 +589,16 @@ function learn_float_fact!(facts::Vector{FloatTagFact}, @nospecialize(tested::LL
         if width > 0
             bits = convert(UInt64, value)
             bits & ~low_bits(width) == 0 || return !holds
+            return learn_float_fact!(facts, input, LLVM.ConstantInt(input.value_type, bits), holds, depth - 1)
+        end
+    end
+    if depth > 0 && tested isa LLVM.TruncInst && keeps_all_bits(tested)
+        input = tested.operands[1]
+        kept = float_bits_width(tested.value_type)
+        if 0 < kept && float_bits_width(input.value_type) in 1:64
+            bits = convert(UInt64, value) & low_bits(kept)
+            # Of two values, not being one is being the other.
+            kept == 1 && !holds && return learn_float_fact!(facts, input, LLVM.ConstantInt(input.value_type, 1 - bits), true, depth - 1)
             return learn_float_fact!(facts, input, LLVM.ConstantInt(input.value_type, bits), holds, depth - 1)
         end
     end
@@ -707,6 +739,41 @@ function learn_float_edge!(facts::Vector{FloatTagFact}, pred::LLVM.BasicBlock, b
     return true
 end
 
+# Tests of a returned type index joined with other tests may say nothing about any one of them until
+# the index is known. It is one of those the call can return: add what holds for each of these.
+function split_on_returned_tags!(cx::MixedFloats, facts::Vector{FloatTagFact})
+    tags = LLVM.Value[]
+    for fact in facts
+        isempty(fact.others) && continue
+        for part in float_fact_parts(fact)
+            part.leaf isa LLVM.ExtractValueInst && !(part.leaf in tags) && push!(tags, part.leaf)
+        end
+    end
+    for tag in tags
+        domain = union_tag_domain!(cx.domains, tag)
+        (domain === nothing || length(domain) > 8) && continue
+        common = nothing
+        for index in domain
+            known = copy(facts)
+            push_float_fact!(known, FloatTagFact(tag, Tuple{LLVM.Value, LLVM.Value}[], index, true))
+            settle_float_facts!(known) && !float_facts_conflict(known) || continue
+            if common === nothing
+                common = known
+            else
+                for at in length(common):-1:1
+                    has_float_fact(known, common[at]) || deleteat!(common, at)
+                end
+            end
+        end
+        common === nothing && continue
+        for fact in common
+            push_float_fact!(facts, fact)
+        end
+        settle_float_facts!(facts)
+    end
+    return nothing
+end
+
 # The facts that hold wherever `block` runs.
 function float_facts_in(cx::MixedFloats, block::LLVM.BasicBlock)::Vector{FloatTagFact}
     known = get(cx.block_facts, block, nothing)
@@ -719,6 +786,7 @@ function float_facts_in(cx::MixedFloats, block::LLVM.BasicBlock)::Vector{FloatTa
         end
     end
     settle_float_facts!(facts)
+    split_on_returned_tags!(cx, facts)
     cx.block_facts[block] = facts
     return facts
 end
@@ -970,7 +1038,9 @@ function plan_float_select(cx::MixedFloats, bits::Vector{FloatBits}, @nospeciali
     plans = FloatPlan[]
     mixed = false
     for taken in (true, false)
+        cx.in_parts = false
         arm = float_bits_selected(cx, bits, condition, taken)
+        mixed |= cx.in_parts
         known = copy(facts)
         if learn_float_fact!(known, condition, LLVM.ConstantInt(true), taken) && float_facts_possible(cx, known)
             plan = plan_float(cx, arm, ty, block, stop, known, depth - 1)
@@ -985,7 +1055,7 @@ function plan_float_select(cx::MixedFloats, bits::Vector{FloatBits}, @nospeciali
         only_plan = plans[1]
         return FloatPlan(only_plan.kind, only_plan.value, only_plan.at, only_plan.arms, only_plan.mixed || mixed)
     end
-    return FloatPlan(FLOAT_PLAN_SELECT, condition, 0, (plans[1], plans[2]), false)
+    return FloatPlan(FLOAT_PLAN_SELECT, condition, 0, (plans[1], plans[2]), mixed)
 end
 
 function same_float_facts(a::Vector{FloatTagFact}, b::Vector{FloatTagFact})::Bool
@@ -1024,9 +1094,9 @@ function plan_float_merge(cx::MixedFloats, bits::Vector{FloatBits}, merge::LLVM.
     index = length(cx.merges)
     entered = false
     for pred in float_predecessors(cx, merge)
-        cx.slot_read = false
+        cx.in_parts = false
         below = float_bits_across(cx, bits, merge, pred)
-        planned.mixed |= cx.slot_read
+        planned.mixed |= cx.in_parts
         across = float_facts_across(cx, facts, merge, pred)
         if across === nothing || !float_facts_possible(cx, across)
             planned.mixed |= unlike_float(cx, below, ty)
@@ -1312,7 +1382,8 @@ function record_float_suspects!(cx::MixedFloats, fn::LLVM.Function)::Vector{LLVM
 end
 
 # What holds where `user`, which reads `read`, has an effect, or `nothing` if it never has one. LLVM
-# converts a member before the select or the branch that decides whether the result is used.
+# converts a member, or adds it, before the select or the branch that decides whether the result is
+# used. A product is not looked through: its derivative multiplies by the member, used or not.
 function float_facts_of_use(cx::MixedFloats, @nospecialize(read::LLVM.Value), user::LLVM.Instruction)::Union{Nothing, Vector{FloatTagFact}}
     facts = float_facts_in(cx, user.parent)
     value = read
@@ -1337,13 +1408,22 @@ function float_facts_of_use(cx::MixedFloats, @nospecialize(read::LLVM.Value), us
             end
             return learn_float_edge!(across, from, user.parent) ? across : nothing
         end
-        user isa Union{LLVM.FPExtInst, LLVM.FPTruncInst, LLVM.FNegInst} || return facts
+        user isa Union{LLVM.FPExtInst, LLVM.FPTruncInst, LLVM.FNegInst, LLVM.FAddInst, LLVM.FSubInst} || return facts
         uses = collect(user.uses)
         length(uses) == 1 || return facts
         value = user
         user = uses[1].user::LLVM.Instruction
     end
     return facts
+end
+
+# Plan a value of type `ty` with these bits for `stop` in `block`, where `facts` hold.
+function plan_float_use(cx::MixedFloats, bits::Vector{FloatBits}, @nospecialize(ty::LLVM.LLVMType), block::LLVM.BasicBlock, stop::LLVM.Instruction, facts::Vector{FloatTagFact})::Union{Nothing, FloatPlan}
+    plan = plan_float(cx, bits, ty, block, stop, facts, 48)
+    plan === nothing || return plan
+    # LLVM may keep a block that no way around a loop leads to.
+    cx.budget = 20_000
+    return float_facts_possible(cx, facts) ? nothing : FloatPlan(FLOAT_PLAN_EXCLUDED, nothing)
 end
 
 # Whether the plan only passes on numbers that already have its type.
@@ -1385,7 +1465,7 @@ function split_mixed_float_stores!(builder::IRBuilder, cx::MixedFloats, fn::LLVM
         float_bits!(bits, cx, stored, 0, width)
         unlike_float(cx, bits, ty) && constant_float(bits, ty) === nothing || continue
         block = store.parent
-        plan = plan_float(cx, bits, ty, block, store, float_facts_in(cx, block), 48)
+        plan = plan_float_use(cx, bits, ty, block, store, float_facts_in(cx, block))
         plan === nothing && continue
         # A store that is never reached has no effect on the memory, only on its type.
         plan.kind == FLOAT_PLAN_EXCLUDED || float_plan_mixed(cx, plan, Set{Int}()) || continue
@@ -1416,7 +1496,7 @@ function split_mixed_float_reads!(cx::MixedFloats, fn::LLVM.Function)::Int
             float_bits!(bits, cx, read, 0, float_bits_width(ty))
             facts = float_facts_of_use(cx, read, user)
             facts === nothing && continue
-            plan = plan_float(cx, bits, ty, block, user, facts, 48)
+            plan = plan_float_use(cx, bits, ty, block, user, facts)
             plan === nothing && continue
             needed = read in cx.memory_reads || float_plan_mixed(cx, plan, Set{Int}()) ||
                 (plan.kind == FLOAT_PLAN_EXCLUDED && unlike_float(cx, bits, ty))
@@ -1496,6 +1576,67 @@ function test_joined_flags_apart!(fn::LLVM.Function)
     return nothing
 end
 
+# --- Tests of a returned type index -----------------------------------------------------
+
+# The part of the joined test `condition` of `block` that tests a returned type index, if the other
+# part never changes the outcome there: it follows from this one.
+function deciding_tag_test(cx::MixedFloats, @nospecialize(condition::LLVM.Value), block::LLVM.BasicBlock, slots)::Union{Nothing, LLVM.Value}
+    joined = condition isa LLVM.AndInst
+    joined || condition isa LLVM.OrInst || return nothing
+    condition.value_type == LLVM.Int1Type() || return nothing
+    a, b = condition.operands
+    yes = LLVM.ConstantInt(true)
+    for (test, other) in ((a, b), (b, a))
+        union_tag_leaf(test, slots) === nothing && continue
+        # The other part matters where this one alone would come out as `joined`, and it does not.
+        facts = copy(float_facts_in(cx, block))
+        cx.budget = 20_000
+        possible = learn_float_fact!(facts, test, yes, joined) && learn_float_fact!(facts, other, yes, !joined) &&
+            settle_float_facts!(facts) && float_facts_possible(cx, facts)
+        possible || return test
+    end
+    return nothing
+end
+
+# Julia joins the test of a returned type index with one of the running total's type. Where the index
+# alone decides, as the types of the total exclude each other, test the index alone: each read of the
+# returned union then follows a test that names its member.
+function test_returned_tags_alone!(fn::LLVM.Function, slots, domains)::Int
+    calls = false
+    for bb in fn.blocks, inst in bb.instructions
+        calls |= inst isa LLVM.CallInst && inst.called_operand isa LLVM.Function && haskey(slots, inst.called_operand)
+    end
+    calls || return 0
+    test_joined_flags_apart!(fn)
+    branches = LLVM.BrInst[]
+    for bb in fn.blocks
+        term = bb.terminator
+        term isa LLVM.BrInst && LLVM.isconditional(term) || continue
+        condition = term.condition
+        condition isa LLVM.AndInst || condition isa LLVM.OrInst || continue
+        a, b = condition.operands
+        (union_tag_leaf(a, slots) === nothing) == (union_tag_leaf(b, slots) === nothing) || push!(branches, term)
+    end
+    isempty(branches) && return 0
+    reachable = Set{LLVM.BasicBlock}()
+    predecessors = Dict{LLVM.BasicBlock, Vector{LLVM.BasicBlock}}()
+    reachable_blocks!(reachable, predecessors, fn)
+    tree = LLVM.DomTree(fn)
+    accesses = Dict{LLVM.BasicBlock, Vector{FloatSlotAccess}}()
+    cx = MixedFloats(tree, reachable, predecessors, accesses, Dict{LLVM.LoadInst, FloatSlotAccess}(), domains)
+    record_float_facts!(cx, fn)
+    changed = 0
+    for branch in branches
+        branch.parent in reachable || continue
+        test = deciding_tag_test(cx, branch.condition, branch.parent, slots)
+        test === nothing && continue
+        branch.condition = test
+        changed += 1
+    end
+    dispose(tree)
+    return changed
+end
+
 function split_mixed_float_payloads!(fn::LLVM.Function)::Int
     moves_two_float_types(fn) || return 0
     test_joined_flags_apart!(fn)
@@ -1525,11 +1666,8 @@ function split_mixed_float_payloads!(fn::LLVM.Function)::Int
         end
     end
     tree = LLVM.DomTree(fn)
-    cx = MixedFloats(
-        tree, reachable, predecessors, ordered, slot_loads, Set{LLVM.Value}(), Set{LLVM.Value}(),
-        Tuple{LLVM.BasicBlock, Vector{FloatTagFact}}[], Dict{LLVM.BasicBlock, Vector{FloatTagFact}}(),
-        FloatMerge[], Dict{LLVM.Value, UInt64}(), 0, false,
-    )
+    domains = Dict{LLVM.Value, Union{Nothing, Vector{LLVM.ConstantInt}}}()
+    cx = MixedFloats(tree, reachable, predecessors, ordered, slot_loads, domains)
     changed = split_mixed_float_reads!(cx, fn)
     dispose(tree)
     if changed != 0
