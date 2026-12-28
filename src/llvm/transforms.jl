@@ -1300,7 +1300,7 @@ function storage_change_callers(mod::LLVM.Module)
             if F === typeof(Core.kwcall) && length(params) >= 3
                 F = params[3]
             end
-            F isa Type && F <: Enzyme.ArrayStorageChange && push!(work, f)
+            F isa Type && F <: Union{Enzyme.ArrayStorageChange, Interpreter.RecordStorage} && push!(work, f)
         end
         while !isempty(work)
             for inst in pop!(work).users

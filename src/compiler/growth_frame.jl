@@ -9,10 +9,26 @@
 # instead. The caller collects those entries when it regains control.
 const GROWTH_FRAME_KEY = gensym(:enzyme_growth_frame)
 const FloatWorkspaceVector = Union{Vector{Float64}, Vector{Float32}, Vector{Float16}}
+@static if VERSION >= v"1.11-"
+    # Keep the stride alongside an isbits record vector. Dispatch on the
+    # element type in finish_growth_frame! would also put a dynamic call
+    # in the generated code of derivatives that only grow float vectors.
+    struct RecordWorkspace
+        shadow::Vector
+        stride::Int
+        function RecordWorkspace(shadow::Vector{T}) where {T}
+            isbitstype(T) || error("Expected inline numeric records")
+            return new(shadow, Base.elsize(shadow))
+        end
+    end
+    const WorkspaceVector = Union{FloatWorkspaceVector, RecordWorkspace}
+else
+    const WorkspaceVector = FloatWorkspaceVector
+end
 # Hold the tail of a circular list so both adding a vector and joining a
 # worker take constant time. The newest entry follows the tail.
 mutable struct PendingGrowth
-    shadow::FloatWorkspaceVector
+    shadow::WorkspaceVector
     n::Int
     next::PendingGrowth
     function PendingGrowth(shadow, n)
@@ -26,7 +42,7 @@ struct GrowthCallee end
 struct GrowthActive end
 const GrowthHead = Union{PendingGrowth, Nothing}
 mutable struct OutputSeeds
-    data::IdDict{FloatWorkspaceVector, FloatWorkspaceVector}
+    data::IdDict{Vector, Vector}
     lock::Threads.SpinLock
 end
 struct SeedCallee
@@ -79,7 +95,7 @@ end
     state = growth_state()
     state isa OutputSeeds && return state
     state isa GrowthActive || return nothing
-    seeds = OutputSeeds(IdDict{FloatWorkspaceVector, FloatWorkspaceVector}(), Threads.SpinLock())
+    seeds = OutputSeeds(IdDict{Vector, Vector}(), Threads.SpinLock())
     set_growth_state!(seeds)
     return seeds
 end
@@ -90,11 +106,13 @@ end
 # zero, regardless of what was in the allocation before this derivative.
 @noinline function hide_output_seeds!(shadow, primal, removed::Int)
     shadow === primal && return nothing
-    shadow isa FloatWorkspaceVector || return nothing
+    @static if VERSION < v"1.11-"
+        shadow isa FloatWorkspaceVector || return nothing
+    end
     state = growth_state()
     state isa Union{GrowthActive, OutputSeeds} || return nothing
     for i in (length(shadow) - removed + 1):length(shadow)
-        if !iszero(shadow[i])
+        if shadow[i] !== workspace_zero(eltype(shadow))
             seeds = shared_output_seeds!()::OutputSeeds
             # Only the table is shared. Copy the vector outside the lock.
             if !Base.@lock(seeds.lock, haskey(seeds.data, shadow))
@@ -105,14 +123,16 @@ end
         end
     end
     for i in (length(shadow) - removed + 1):length(shadow)
-        shadow[i] = zero(eltype(shadow))
+        shadow[i] = workspace_zero(eltype(shadow))
     end
     return nothing
 end
 
 @noinline function restore_output_seeds!(shadow, primal, added::Int)
     shadow === primal && return nothing
-    shadow isa FloatWorkspaceVector || return nothing
+    @static if VERSION < v"1.11-"
+        shadow isa FloatWorkspaceVector || return nothing
+    end
     state = growth_state()
     saved = nothing
     if state isa OutputSeeds
@@ -122,12 +142,17 @@ end
         return nothing
     end
     for i in (length(shadow) - added + 1):length(shadow)
-        shadow[i] = saved === nothing || i > length(saved) ? 0 : saved[i]
+        shadow[i] = saved === nothing || i > length(saved) ? workspace_zero(eltype(shadow)) : saved[i]
     end
     return nothing
 end
 
-@noinline function remember_grown_vector!(shadow::FloatWorkspaceVector, n::Int)
+@noinline function remember_grown_vector!(v::Vector, n::Int)
+    shadow = if VERSION >= v"1.11-" && !(v isa FloatWorkspaceVector)
+        RecordWorkspace(v)
+    else
+        v
+    end
     state = growth_state()
     if state isa PendingGrowth
         # A loop usually grows one vector in one or two lanes. Older
@@ -173,7 +198,33 @@ function collect_task_growth!(head::GrowthHead)
     return nothing
 end
 
-function extend_workspace!(shadow, n)
+# Construct a fresh, empty adjoint without calling a record's outer
+# constructor. Spare capacity is uninitialized, so there is no value to
+# pass to make_zero here.
+workspace_zero(::Type{T}) where {T <: Union{Base.IEEEFloat, Base.BitInteger, Bool}} = zero(T)
+@generated function workspace_zero(::Type{T}) where {T}
+    fields = Any[:(workspace_zero($(fieldtype(T, i)))) for i in 1:fieldcount(T)]
+    return Expr(:new, T, fields...)
+end
+
+@static if VERSION >= v"1.11-"
+    function extend_workspace!(entry::RecordWorkspace, n)
+        shadow, stride = entry.shadow, entry.stride
+        len = getfield(shadow, :size)[1]
+        if len < n
+            # Only pointer-free records reach this path. All-zero bits
+            # represent zero for every supported field, including padding.
+            ccall(:jl_array_grow_end, Cvoid, (Any, Csize_t), shadow, n - len)
+            GC.@preserve shadow begin
+                p = ccall(:jl_array_ptr, Ptr{UInt8}, (Any,), shadow)
+                ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), p + stride * len, 0, stride * (n - len))
+            end
+        end
+        return nothing
+    end
+end
+
+function extend_workspace!(shadow::FloatWorkspaceVector, n)
     len = length(shadow)
     if len < n
         @static if VERSION >= v"1.11-"

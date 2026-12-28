@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.11 and later, Reverse now preserves earlier gradients as a
+  vector of complex numbers, numeric tuples or inline numeric structs
+  grows. Integer fields keep their input values when the gradient moves.
+  Check `Enzyme.has_dogfood_repair(:numeric_record_growth)`.
+
 - After a floating-point work vector grows, Reverse leaves its gradient
   buffer large enough for another call. On Julia 1.10, reusing the pair
   could write past the end of the buffer and crash Julia. The gradients
