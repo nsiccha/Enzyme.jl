@@ -24,6 +24,39 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   returns, or that is kept in a `Ref` or a field of a mutable struct, if the program writes there after the
   `catch` block. The derivative can still be lost without an error there.
   Check with `Enzyme.has_dogfood_repair(:caught_error_storage)`.
+- Reverse can differentiate matrix literals that mix numbers with dense array blocks,
+  such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
+  an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`
+  with `Enzyme.has_dogfood_repair`.
+- The first Reverse gradient of a large function with many branches spends much less time in
+  LLVM's stack slot promotion. Enzyme's faster promotion of these slots, added earlier, did
+  nothing once a derivative was inlined into its caller, as `autodiff` does, and it never
+  covered the values that a call under a condition keeps for its reverse. It now covers both.
+  For a function that updates 700 buffers under conditions, this step takes 0.6 s of CPU time
+  where it took 47 s or more, and the first gradient takes 280 s where it took 314 s, with the
+  same gradient. `Enzyme.Compiler.PrintSlotCounts[] = true` prints one line of counts for each
+  such derivative, without names or values of the program. Check with
+  `Enzyme.has_dogfood_repair(:inlined_slot_promotion)`.
+- A `try` that changes a variable or an array and then throws, in a function that goes on with what was
+  changed, now gets the right derivative. For `s = 0.3x; try; s += x; error(); catch; s += 2x; end; s`,
+  Enzyme left out the `x` without an error. For a variable, the value and both modes were wrong; for an
+  array or a mutable struct, only Reverse was. Reverse cannot undo the change if the exception comes from a call
+  inside a loop of the `try`, from a function that has changed an array itself, or in some cases
+  from code in or after a `GC.@preserve` block of the `try`. If the derivative
+  depends on such a change, it now raises an `EnzymeCaughtExceptionError`. It also does so for some
+  derivatives that would be right, because it can't always tell what a function changed; a mutable struct
+  counts as a whole. Reverse also raises it if a task that the `try` starts or waits for fails, or if the `try` throws
+  after waiting for one. Forward supports these too. A number that the `catch` reads from the exception itself still
+  has no derivative, without an error (see the FAQ).
+  For a few functions with a `GC.@preserve` block in a `try`, Reverse now raises an
+  `EnzymeNoDerivativeError` ("cannot reverse gc preserve region with several ends"), also when nothing throws.
+  Check for `caught_exceptions` with `Enzyme.has_dogfood_repair`.
+- Reverse works for a `try` in a loop when the function also uses a struct or tuple of arrays and
+  numbers, such as `for row in rows; s += d.scale * d.v[1]; try; check(row); catch; end; end`. It raised
+  `EnzymeNoTypeError`, or `EnzymeInternalError` on Julia 1.12 for a `Const` struct. Julia keeps the
+  struct in memory for the `catch`; on Julia 1.12 Enzyme found a copy of the array's address there
+  that nothing uses, and on Julia 1.10 it read the array and the number as one value. Check for
+  `unread_try_slots` with `Enzyme.has_dogfood_repair`.
 - Reverse and Forward now raise `EnzymeRuntimeActivityError` when a function writes numbers that depend
   on a differentiated argument into a `Const` array through a list or a dictionary that holds it, for
   example `h = Any[a]; (h[1]::Vector{Float64})[1] = 2 * x[1]; a[1] * x[2]`. The derivative was lost

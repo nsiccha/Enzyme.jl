@@ -80,11 +80,11 @@ end
     end
 end
 
+# The reverse pass needs `s` from before each round, so it is cached also with forced bounds checks.
 function gvn_cache_loop(x)
-    s = 0.0
-    @inbounds for i in 2:length(x)
-        t = x[i] * x[i - 1]
-        s += t > 0 ? sin(t) : t * t
+    s = 1.0
+    for i in eachindex(x)
+        s = s * x[i] + cos(s)
     end
     return s
 end
@@ -128,12 +128,12 @@ end
     x = [0.5, -1.0, 2.0, 0.25, 3.0]
     dx = zero(x)
     autodiff(Reverse, gvn_cache_loop, Active, Duplicated(x, dx))
-    want = zero(x)
-    for i in 2:length(x)
-        t = x[i] * x[i - 1]
-        g = t > 0 ? cos(t) : 2t
-        want[i] += g * x[i - 1]
-        want[i - 1] += g * x[i]
+    before = accumulate((s, xi) -> s * xi + cos(s), x; init = 1.0)
+    pushfirst!(before, 1.0)
+    want, ds = zero(x), 1.0
+    for i in reverse(eachindex(x))
+        want[i] = ds * before[i]
+        ds *= x[i] - sin(before[i])
     end
     @test dx ≈ want
 end

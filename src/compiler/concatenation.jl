@@ -29,6 +29,11 @@ end
 
 @inline copy_block!(out::Array, row, col, a::Array) = copy_columns!(out, row, col, a)
 
+@inline function copy_block!(out, row, col, a::Number)
+    out[row, col] = a
+    return out
+end
+
 @inline function copy_block!(out, row, col, a)
     out[row:(row + concat_rows(a) - 1), col:(col + concat_cols(a) - 1)] = a
     return out
@@ -164,6 +169,19 @@ concat_operand(::Type{<:Adjoint{<:Any, P}}) where {P} = concat_operand(P)
 
 concat_operands(types) = all(concat_operand, types)
 
+function mixed_concat_operands(types)
+    scalar = array = false
+    for T in types
+        if T <: Number
+            scalar = true
+        else
+            concat_operand(T) || return false
+            array = true
+        end
+    end
+    return scalar && array
+end
+
 # The types of a call's arguments after the function and its first two arguments. A range as the
 # index (`[4:end]`) would allocate an array of unknown type first.
 operands_after_two(sig) = Base.tail(Base.tail(Base.tail(fieldtypes(sig))))
@@ -260,7 +278,7 @@ end
 
 @inline function override_typed_hvcat(::Type{T}, rows::Tuple, arrays...) where {T}
     height, width, offsets = hvcat_layout(rows, map(concat_rows, arrays), map(concat_cols, arrays))
-    out = similar(first(arrays), T, height, width)
+    out = Base.cat_similar(first(arrays), T, (height, width))
     return copy_hvcat!(out, offsets, 1, arrays)
 end
 
@@ -436,6 +454,7 @@ Base.@constprop :aggressive @inline function override_cat_t(dims, ::Type{T}, arr
 end
 
 const DENSE_TYPED_HVCAT_METHOD = which(Base.typed_hvcat, Tuple{Type{Float64}, Tuple{Int, Int}, Vector{Float64}, Vector{Float64}})
+const MIXED_TYPED_HVCAT_METHOD = which(Base.typed_hvcat, Tuple{Type{Float64}, Tuple{Int, Int}, Vector{Float64}, Float64})
 const DENSE_STACK_METHOD = which(Base.stack, Tuple{Tuple{Vector{Float64}, Vector{Float64}}})
 const DENSE_KW_STACK_METHOD = which(Core.kwcall, Tuple{NamedTuple{(:dims,), Tuple{Int}}, typeof(Base.stack), Tuple{Vector{Float64}, Vector{Float64}}})
 const DENSE_CAT_METHOD = which(Base._cat_t, Tuple{Int, Type{Float64}, Vector{Float64}, Vector{Float64}})
@@ -443,9 +462,15 @@ const DENSE_PROMOTED_CAT_METHOD = which(Base._cat, Tuple{Int, Array{Float64, 3},
 const DENSE_NUMERIC_CAT_METHOD = which(Base._cat, Tuple{Int, Vector{Float64}, Vector{Float64}})
 
 function concat_replacement(::typeof(Base.typed_hvcat), sig)
-    sig <: Tuple{typeof(Base.typed_hvcat), Type, Tuple{Vararg{Int}}, AbstractVecOrMat, Vararg{AbstractVecOrMat}} || return nothing
-    concat_operands(operands_after_two(sig)) || return nothing
-    return DENSE_TYPED_HVCAT_METHOD, override_typed_hvcat
+    if sig <: Tuple{typeof(Base.typed_hvcat), Type, Tuple{Vararg{Int}}, AbstractVecOrMat, Vararg{AbstractVecOrMat}}
+        concat_operands(operands_after_two(sig)) || return nothing
+        return DENSE_TYPED_HVCAT_METHOD, override_typed_hvcat
+    end
+    # A number is a 1×1 block. Mixing one with arrays selects Base's generic
+    # method, which boxes the rows or iterates a heterogeneous tuple in hvncat_fill!
+    sig <: Tuple{typeof(Base.typed_hvcat), Type, Tuple{Int, Vararg{Int}}, Vararg{Union{Number, AbstractVecOrMat}}} || return nothing
+    mixed_concat_operands(operands_after_two(sig)) || return nothing
+    return MIXED_TYPED_HVCAT_METHOD, override_typed_hvcat
 end
 
 function concat_replacement(::typeof(Base.stack), sig)
@@ -462,16 +487,7 @@ end
 
 function concat_replacement(::typeof(Base._cat_t), sig)
     if sig <: Tuple{typeof(Base._cat_t), Val{1}, Type, Vararg{Union{Number, AbstractVector}}}
-        scalar = vector = false
-        for T in operands_after_two(sig)
-            if T <: Number
-                scalar = true
-            else
-                concat_operand(T) || return nothing
-                vector = true
-            end
-        end
-        scalar && vector && return DENSE_CAT_METHOD, override_vector_cat_t
+        mixed_concat_operands(operands_after_two(sig)) && return DENSE_CAT_METHOD, override_vector_cat_t
     end
     sig <: Tuple{typeof(Base._cat_t), Any, Type, Array, Vararg{Array}} || return nothing
     return DENSE_CAT_METHOD, override_cat_t
