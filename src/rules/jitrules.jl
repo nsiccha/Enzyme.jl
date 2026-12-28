@@ -52,7 +52,7 @@ The activity `generic_setup` passes, instead of `Active::Bool`, for a constant o
 dynamic call through which the method may write into a `Const` argument that is read
 after the call, at `Places` of the operand (`read_later_places`). The derivative of that
 method then checks its stores there (`mark_constant_storage!`). An operand that is not constant
-has it if all its data comes from an error that the program caught (`mark_caught_error_stores!`).
+has it if data in it comes from an error that the program caught (`mark_caught_error_stores!`).
 """
 struct ReadLaterArg{Active, Places} end
 
@@ -2590,12 +2590,15 @@ function generic_setup(
             activity = activity_value(B, true, checked)
             # The method checks its stores into what comes from an error that the program caught, as nothing tells
             # whether that has a derivative (`mark_caught_error_stores!`).
-            caught = caught_operand_flag(orig, i + firstconst)
+            caught = caught_operand_share(orig, i + firstconst)
             if caught !== nothing
-                flag = new_from_original(gutils, caught)
-                lookup && (flag = lookup_value(gutils, flag, B))
+                share = new_from_original(gutils, caught)
+                lookup && (share = lookup_value(gutils, share, B))
                 noted = activity_value(B, true, checked, read_later_places(later, i + firstconst))
-                activity = select!(B, flag, noted, activity)
+                partly = get_runtime_activity(gutils) ? noted : activity_value(B, true, checked, PARTLY_CAUGHT)
+                some = icmp!(B, LLVM.IntPredicate.NE, share, LLVM.ConstantInt(share.value_type, NO_CAUGHT_DATA))
+                only = icmp!(B, LLVM.IntPredicate.EQ, share, LLVM.ConstantInt(share.value_type, ONLY_CAUGHT_DATA))
+                activity = select!(B, only, noted, select!(B, some, partly, activity))
             end
             if get_runtime_activity(gutils)
                 inv_0 = if width == 1

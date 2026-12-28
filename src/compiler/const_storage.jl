@@ -878,15 +878,15 @@ const NOTE_MOVED_ARRAY = "julia.enzyme.note_moved_array"
 const FIND_LOST_READ = "julia.enzyme.find_lost_read"
 const RANGE_NOTE_CALLS = (NOTE_STORED_RANGE, NOTE_READ_RANGE, NOTE_LATE_READS, RANGES_MEET, RAISE_LOST_READS)
 
-# (object, object): whether all the data of the second is part of the first, a caught error (`caught_errors.jl`)
-const ONLY_CAUGHT_DATA = "enzymejl_only_caught_data"
+# (object, object): how much of the data of the second is part of the first, a caught error (`caught_share`)
+const CAUGHT_SHARE = "enzymejl_caught_share"
 
 # Calls that take a pointer without reading or writing what it points to.
 const STORAGE_NEUTRAL_CALLS = (
     "julia.write_barrier", "julia.write_barrier_binding", "julia.typeof",
     "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
     "julia.gc_preserve_begin", "julia.gc_preserve_end",
-    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS..., ONLY_CAUGHT_DATA,
+    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS..., CAUGHT_SHARE,
 )
 
 # Whether a call of the function named `nm` neither reads nor writes the memory its
@@ -6291,7 +6291,7 @@ const CHECK_SELECTED = 5
 const CHECK_BUFFER = 6
 const CHECK_VIEW_PARENT = 7
 # For the store that comes next, through an error that the program caught (`mark_caught_error_stores!`), and for an
-# operand of the dynamic call that comes next (`caught_operand_flag`).
+# operand of the dynamic call that comes next (`caught_operand_share`).
 const CHECK_CAUGHT = 8
 const CHECK_CAUGHT_OPERAND = 9
 storage_check_kind(check::LLVM.CallInst)::Int = convert(Int, check.arguments[2]::LLVM.ConstantInt)

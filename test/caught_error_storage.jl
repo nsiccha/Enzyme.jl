@@ -162,10 +162,114 @@ ces_grown(x) = (
         push!(e.a::Vector{Float64}, x[1])
     end; b[3] * x[1]
 )
+# Through a pointer to its elements, a view, a function that calls a method, and an empty array that grows.
+const CES_SET = Ref{Any}((a, v) -> (a[1] = v; nothing))
+@noinline ces_pass!(a, v) = (CES_SET[](a, v); nothing)
+mutable struct CESPointer
+    p::Ptr{Float64}
+end
+@noinline ces_pointer(a) = CESPointer(pointer(a))
+const CES_POINTER = Ref{Any}(ces_pointer)
+ces_boxed_pointer(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        GC.@preserve b unsafe_store!(pointer(e.a)::Ptr{Float64}, x[1])
+    end; b[1] * x[1]
+)
+ces_pointer_copy(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        GC.@preserve b x unsafe_copyto!(pointer(e.a)::Ptr{Float64}, pointer(x), 2)
+    end; b[1] * x[1]
+)
+ces_pointer_field(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        GC.@preserve b unsafe_store!((CES_POINTER[](e.a)::CESPointer).p, x[1])
+    end; b[1] * x[1]
+)
+ces_view_dynamic(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        CES_SET[](view(e.a::Vector{Float64}, 1:1), x[1])
+    end; b[1] * x[1]
+)
+ces_adjoint_dynamic(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        CES_SET[]((e.a::Vector{Float64})', x[1])
+    end; b[1] * x[1]
+)
+ces_passed_on(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        ces_pass!(e.a::Vector{Float64}, x[1])
+    end; b[1] * x[1]
+)
+ces_from_empty(x) = (
+    b = Float64[]; try
+        ces_get(b, 5)
+    catch e
+        push!(e.a, x[1])
+    end; b[1] * x[1]
+)
+ces_mapped(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        map!(v -> v * x[1], e.a, e.a)
+    end; b[1] * x[1]
+)
+ces_scaled(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        e.a .*= x[1]
+    end; b[1] * x[1]
+)
+# Together with other arrays: keyword arguments and a closure.
+@noinline ces_put_from!(; a, v) = (a[1] = v[1]; nothing)
+@noinline ces_run(f) = (f(); nothing)
+const CES_RUN = Ref{Any}(ces_run)
+ces_keywords(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        ces_put_from!(; a = e.a, v = x)
+    end; b[1] * x[1]
+)
+ces_do_block(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        ces_run() do
+            e.a[1] = x[1]
+        end
+    end; b[1] * x[1]
+)
+ces_do_block_dynamic(x) = (
+    b = [3.0, 4.0]; try
+        ces_get(b, 5)
+    catch e
+        a = e.a::Vector{Float64}
+        CES_RUN[]() do
+            a[1] = x[1]
+        end
+    end; b[1] * x[1]
+)
 const CES_LOST = (
     ces_typed, ces_dynamic, ces_helper, ces_own, ces_number, ces_copyto, ces_broadcast, ces_view, ces_after, ces_kept,
-    ces_chosen, ces_below, ces_second_array, ces_picked, ces_mixed, ces_axpy, ces_grown,
+    ces_chosen, ces_below, ces_second_array, ces_picked, ces_mixed, ces_axpy, ces_grown, ces_boxed_pointer,
+    ces_pointer_copy, ces_pointer_field, ces_view_dynamic, ces_adjoint_dynamic, ces_passed_on, ces_from_empty, ces_mapped,
+    ces_scaled,
 )
+const CES_LOST_WITH_OTHERS = (ces_keywords, ces_do_block, ces_do_block_dynamic)
 
 # No number with a derivative goes through the error, or the program never gets there.
 ces_read(x) = (
@@ -348,10 +452,52 @@ ces_replaced_in_loop(x) = (
         a[2] += x[2]
     end; a[1] * a[2] + d[1] * d[2]
 )
+# A function with a `try` returns an array, and its caller writes there. The array is none of the error.
+@noinline ces_twice(e, b) = (e isa BoundsError || rethrow(); 2 .* b)
+@noinline ces_or_twice(b, i) =
+try
+    ces_get_or_stop(b, i)
+    b
+catch e
+    ces_twice(e, b)
+end
+@noinline ces_or_error(b, i) =
+try
+    ces_get_or_stop(b, i)
+    b
+catch e
+    e.a::Vector{Float64}
+end
+ces_new_returned(x) = (b = [3.0, 4.0]; y = ces_or_twice(b, 5); y[1] = x[1]; y[1] * y[2] * x[2])
+ces_same_returned(x) = (b = [3.0, 4.0]; a = ces_or_error(b, 1); a[1] = x[1]; b[1] * x[1])
+# A method gets the array of the error and an empty list of the program, which grows.
+@noinline ces_pair(a, o) = (a, o)
+@noinline ces_collect!(t, v) = (push!(t[2], v); nothing)
+const CES_PAIR = Ref{Any}(ces_pair)
+const CES_COLLECT = Ref{Any}(ces_collect!)
+ces_collected(x) = (
+    b = [3.0, 4.0]; o = Float64[]; try
+        ces_get(b, 5)
+    catch e
+        CES_COLLECT[](CES_PAIR[](e.a, o), x[1])
+    end; o[1] * x[2]
+)
+# Functions that are not inlined repair an array that the error holds as well.
+@noinline ces_repair!(e, y, v) = (y[1] = 3 * v; nothing)
+const CES_REPAIR = Ref{Any}(ces_repair!)
+ces_repaired(x) = (
+    y = 2 .* x; try
+        ces_throw(y)
+    catch e
+        ces_repair!(e, y, x[1])
+        CES_REPAIR[](e, y, y[1] * x[2])
+    end; sum(abs2, y)
+)
 const CES_RIGHT = (
     ces_read, ces_copy, ces_copy_dynamic, ces_other, ces_not_thrown, ces_other_chosen, ces_fallback, ces_rethrow,
     ces_not_picked, ces_new_array, ces_wrapped, ces_with_report, ces_grown_copy, ces_other_grown, ces_grown_with_constant,
-    ces_error_and_numbers, ces_many_arrays, ces_recovered, ces_replaced_in_loop,
+    ces_error_and_numbers, ces_many_arrays, ces_recovered, ces_replaced_in_loop, ces_new_returned, ces_same_returned,
+    ces_collected, ces_repaired,
 )
 # With runtime activity only: the plain modes refuse them for another reason on some versions of Julia.
 ces_constant(x) = (
@@ -375,7 +521,27 @@ ces_logged(x) = (
         ces_log(io, e, x[1])
     end; x[1] * x[2] + 0 * position(io)
 )
-const CES_RIGHT_WITH_RUNTIME_ACTIVITY = (ces_constant, ces_message, ces_logged)
+# The parts of an error may be shared, which must not make the search long. In the plain modes, `make_zero` of the error
+# takes twice as long for each level.
+struct CESNode
+    a::Any
+    b::Any
+end
+ces_tree(n) = n == 0 ? CESNode([1.0], "end") : (t = ces_tree(n - 1); CESNode(t, t))
+const CES_TREE = ces_tree(60)
+@noinline ces_throw_tree(b) = isempty(b) ? error("no") : throw(CompositeException(Any[CES_TREE]))
+@noinline ces_zeros(v) = zeros(2)
+const CES_ZEROS = Ref{Any}(ces_zeros)
+ces_shared_parts(x) = (
+    s = 0.0; try
+        ces_throw_tree([1.0])
+    catch e
+        c = CES_ZEROS[](e.exceptions)::Vector{Float64}
+        c[1] = x[1]
+        s = c[1] * x[2]
+    end; s
+)
+const CES_RIGHT_WITH_RUNTIME_ACTIVITY = (ces_constant, ces_message, ces_logged, ces_shared_parts)
 
 function ces_differences(f, x)
     d = zero(x)
@@ -440,9 +606,18 @@ end
     ces_check(f, CES_REVERSE, CES_FORWARD)
 end
 
-# Several gradients at once stop with a `TypeError` on Julia 1.10 if a call gets an error as a keyword argument.
-@testset "A caught error as a keyword argument" begin
+# Several gradients at once stop with a `TypeError` on some versions of Julia if a call gets an error, or what is read from
+# it, as a keyword argument or in a closure.
+@testset "A caught error as a keyword argument, or in a closure" begin
     x = [0.6, 1.3]
+    for f in CES_LOST_WITH_OTHERS
+        for mode in CES_REVERSE
+            @test_throws CES_RAISES ces_gradient(mode, f, x)
+        end
+        for mode in CES_FORWARD
+            @test_throws CES_RAISES ces_forward(mode, f, x, [1.0, 0.0])
+        end
+    end
     want = ces_differences(ces_error_in_keyword, x)
     for mode in CES_REVERSE
         @test ces_gradient(mode, ces_error_in_keyword, x) ≈ want rtol = 1.0e-6
@@ -456,21 +631,38 @@ end
     ces_check(f, CES_REVERSE[2:2], CES_FORWARD[2:2])
 end
 
-@testset "Whether an operand holds only what a caught error leads to" begin
-    only = Enzyme.Compiler.only_caught_data
+@testset "How much of an operand comes from a caught error" begin
+    share = Enzyme.Compiler.caught_share
+    none, some, only = Enzyme.Compiler.NO_CAUGHT_DATA, Enzyme.Compiler.SOME_CAUGHT_DATA, Enzyme.Compiler.ONLY_CAUGHT_DATA
     a = [1.0, 2.0]
     err = BoundsError(a, 5)
-    @test only(err, a)
-    @test only(err, reshape(a, 1, 2))
-    @test only((err, [3.0]), (a, 5))
-    @test only(CESError(a), a)
-    @test !only(err, (err, [3.0]))
-    @test !only(err, Any[a])
-    @test !only(err, copy(a))
-    @test !only(err, 5)
-    @test !only(err, "text")
-    @test !only(err, Float64[])
-    @test !only(BoundsError([[1.0] for _ in 1:20_000]), [[1.0] for _ in 1:20_000])
+    for operand in (err, a, reshape(a, 1, 2), (a, 5), (a, "text"), view(a, 1:1), Diagonal(a))
+        @test share(err, operand) == only
+    end
+    for operand in (copy(a), 5, "text", Float64[], (1, "text"), Float64, Any[copy(a)])
+        @test share(err, operand) == none
+    end
+    for operand in ((err, [3.0]), Any[a], (a, Float64[]), (; a, v = [3.0]))
+        @test share(err, operand) == some
+    end
+    @test share((err, [3.0]), (a, 5)) == only
+    @test share(CESError(a), a) == only
+    empty = Float64[]
+    @test share(BoundsError(empty, 1), empty) == only
+    many = [[1.0] for _ in 1:20_000]
+    @test share(BoundsError(many), many) == only
+    @test share(BoundsError(many), many[end]) == only
+    @test share(BoundsError(many), copy(many)) == some
+    @test share(BoundsError(many), a) == none
+    current = Enzyme.Compiler.current_errors
+    @test share(current, a) == none
+    try
+        throw(err)
+    catch
+        @test share(current, a) == only
+        @test share(current, copy(a)) == none
+    end
+    @test share(current, a) == none
 end
 
 @testset "Whether a caught error leads to an array" begin
@@ -487,6 +679,15 @@ end
     many = [[1.0] for _ in 1:20_000]
     @test holds(BoundsError(many), many[end])
     @test !holds(BoundsError(many), a)
+    @test holds(err, pointer(a, 2))
+    @test holds(err, CESPointer(pointer(a)))
+    @test !holds(err, CESPointer(pointer(many[1])))
+    @static VERSION >= v"1.11" && @test holds(err, a.ref)
+    @test !holds(CES_TREE, a)
+    partly = Vector{Vector{Float64}}(undef, 3)
+    partly[2] = a
+    @test holds(BoundsError(partly), a)
+    @test !holds(BoundsError(partly), many[1])
     m = CESNumber(1.0)
     @test holds(m, m)
     @test holds(CompositeException(Any[err, m]), m)

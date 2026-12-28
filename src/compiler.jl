@@ -4269,7 +4269,7 @@ function enzyme!(
     # With runtime activity, only for what a caller got from an error that it caught.
     (!runtimeActivity || !isempty(read_later)) &&
         mark_constant_storage!(mod, primalf, args_activity, read_later, runtimeActivity)
-    mark_caught_error_stores!(mod, primalf, args_activity, read_later)
+    mark_caught_error_stores!(mod, primalf, args_activity, read_later, runtimeActivity)
     mark_overwritten_reads!(mod, primalf, args_activity)
 
     # The return of createprimal and gradient has this ABI

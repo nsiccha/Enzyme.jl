@@ -19,12 +19,14 @@ What `mark_caught_error_stores!` has found.
   libEnzyme says about the value itself decides.
 - `own`: the values that are their own origin, other than the errors.
 - `given`: the constant arguments of the function to differentiate that a dynamic call says come from an error.
-- `noted`: the other arguments of which such a call says it (`only_caught_data`), and what is taken from one that is
+- `noted`: the other arguments of which such a call says it (`ONLY_CAUGHT_DATA`), and what is taken from one that is
   no object, such as the array in a view.
 - `holders`: memory of the program that has such a value in it, such as a stack slot.
+- `held`: the values that are stored in such memory.
 - `merges`: phis and selects among the values, each with the one that merges the origins.
 - `stores`: the instructions that may write there, each with the pointer.
-- `operands`: the dynamic calls that get such a value, each with the index of the argument.
+- `operands`: the dynamic calls that get such a value, or an object that holds one, such as a view, each with the
+  index of the argument.
 """
 struct CaughtErrorWalk
     mod::LLVM.Module
@@ -34,13 +36,14 @@ struct CaughtErrorWalk
     given::Set{LLVM.Value}
     noted::Set{LLVM.Value}
     holders::Set{LLVM.Value}
+    held::Dict{LLVM.Value, Vector{LLVM.Value}}
     merges::Vector{Tuple{LLVM.Instruction, LLVM.Instruction}}
     stores::Vector{Tuple{LLVM.Instruction, LLVM.Value}}
     operands::Vector{Tuple{LLVM.CallInst, Int}}
 end
 CaughtErrorWalk(mod::LLVM.Module) = CaughtErrorWalk(
     mod, LLVM.Value[], Dict{LLVM.Value, Union{Nothing, LLVM.Value}}(), Set{LLVM.Value}(), Set{LLVM.Value}(), Set{LLVM.Value}(),
-    Set{LLVM.Value}(), Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, LLVM.Value}[],
+    Set{LLVM.Value}(), Dict{LLVM.Value, Vector{LLVM.Value}}(), Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, LLVM.Value}[],
     Tuple{LLVM.CallInst, Int}[],
 )
 
@@ -133,18 +136,21 @@ function follow_slot_holders!(walk::CaughtErrorWalk, @nospecialize(slot::LLVM.Va
 end
 
 """
-    mark_caught_error_stores!(mod, primalf, args_activity, read_later)::Nothing
+    mark_caught_error_stores!(mod, primalf, args_activity, read_later, runtime_activity)::Nothing
 
 Ask for a check of every store through an error that code in `mod` caught, right before it. The handler
 of the check (`check_caught_error_store!`) has the activity analysis: it raises if the number has a
 derivative, when the program gets there. A dynamic call says that what it gets from the error may be
 read later (`note_read_later!`), so the method that it reaches checks its stores: `read_later` has the parameters
 of `primalf` for which such a call has said it, as for `mark_constant_storage!`. libEnzyme may take such an operand
-for active, as it does with all that an earlier dynamic call returned. It stays active then, and the call only says it
-if all the arrays and mutable objects in the operand are part of the error (`caught_operand_flag`).
+for active, as it does with all that an earlier dynamic call returned. It stays active then, and the call says it if all
+the arrays and mutable objects in the operand are part of the error (`caught_operand_share`). If only some are, the method
+looks up each one that it writes to: with runtime activity, those of the error have no shadow. Without, it compares them
+with the errors that the program handles at the moment (`PARTLY_CAUGHT`).
 """
 function mark_caught_error_stores!(
         mod::LLVM.Module, primalf::LLVM.Function, args_activity::Vector{API.CDIFFE_TYPE}, read_later::Vector{Pair{Int, Tuple}},
+        runtime_activity::Bool,
     )::Nothing
     walk = CaughtErrorWalk(mod)
     for read in caught_exception_reads(mod)
@@ -153,9 +159,18 @@ function mark_caught_error_stores!(
     end
     for (n, places) in read_later
         param = primalf.parameters[n]
-        # Such a call says that all that the argument leads to may be read.
         constant = args_activity[n] == API.DFT_CONSTANT
-        (constant || args_activity[n] == API.DFT_DUP_ARG) && ((), ANY_OFFSET, true) in places || continue
+        (constant || args_activity[n] == API.DFT_DUP_ARG) || continue
+        if places == PARTLY_CAUGHT
+            if isa(param.value_type, LLVM.PointerType) && param.value_type != object_type()
+                follow_holder!(walk, param)
+            else
+                follow_caught!(walk, param, nothing)
+            end
+            continue
+        end
+        # Such a call says that all that the argument leads to may be read.
+        ((), ANY_OFFSET, true) in places || continue
         if param.value_type != object_type()
             # `mark_constant_storage!` checks a constant one.
             constant && continue
@@ -189,13 +204,17 @@ function mark_caught_error_stores!(
             n = i - first(dynamic_call_operands(call)) + 1
             note_read_later!(call, Tuple{Int, Vector{Int}, Int, Bool}[(n, Int[], ANY_OFFSET, true)])
             push!(checked, call.parent.parent)
-            origin = walk.origins[ptr]
-            # What libEnzyme says about the argument decides.
-            (origin === nothing || (comes_from(walk.own, origin) && !comes_from(walk.noted, origin))) && continue
             position!(builder, LLVM.before(call))
-            flag = origin == ptr ? ConstantInt(LLVM.Int1Type(), true) :
-                call_origin_test!(builder, origin_test!(walk.mod, ONLY_CAUGHT_DATA, only_caught_data), LLVM.Value[origin, ptr])
-            call!(builder, fty, check, LLVM.Value[ptr, ConstantInt(i32, CHECK_CAUGHT_OPERAND), flag, ConstantInt(i32, n)])
+            origins = operand_origins(walk, builder, call, ptr, runtime_activity)
+            isempty(origins) && continue
+            share = nothing
+            for origin in origins
+                found = origin == ptr ? ConstantInt(LLVM.Int64Type(), ONLY_CAUGHT_DATA) :
+                    call_origin_test!(builder, origin_test!(walk.mod, CAUGHT_SHARE, caught_share), LLVM.Value[origin, ptr])
+                share = share === nothing ? found :
+                    select!(builder, LLVM.icmp!(builder, LLVM.API.LLVMIntUGT, found, share), found, share)
+            end
+            call!(builder, fty, check, LLVM.Value[ptr, ConstantInt(i32, CHECK_CAUGHT_OPERAND), share, ConstantInt(i32, n)])
         end
         for (store, ptr) in walk.stores
             args = LLVM.Value[ptr, ConstantInt(i32, CHECK_CAUGHT)]
@@ -336,6 +355,8 @@ function follow_holder_use!(walk::CaughtErrorWalk, @nospecialize(ptr::LLVM.Value
             end
         elseif is_block_copy(user) && user.arguments[2] == ptr
             noted ? note_holder!(walk, user.arguments[1]) : follow_holder!(walk, user.arguments[1])
+        elseif ptr.value_type == object_type()
+            add_caught_operands!(walk, user, ptr)
         end
     end
     return nothing
@@ -357,6 +378,8 @@ function follow_caught_use!(
         follow_caught_call!(walk, val, user, origin)
     elseif isa(user, LLVM.StoreInst)
         if user.operands[1] == val
+            held = get!(Vector{LLVM.Value}, walk.held, first(constant_field_pointer(user.operands[2])))
+            val in held || push!(held, val)
             noted ? note_holder!(walk, user.operands[2]) : follow_holder!(walk, user.operands[2])
         end
         user.operands[2] == val && add_caught_store!(walk, user, val)
@@ -370,8 +393,8 @@ function follow_caught_use!(
             call = u.user
             isa(call, LLVM.CallInst) && call.called_operand == fn && follow_caught!(walk, call, nothing)
         end
-    elseif isa(user, LLVM.PtrToIntInst)
-        # BLAS gets its arrays this way on Julia 1.10.
+    elseif isa(user, LLVM.PtrToIntInst) || (isa(user, LLVM.LoadInst) && is_loaded_address_word(user))
+        # BLAS gets its arrays this way on Julia 1.10, and a pointer in an object is loaded so there.
         follow_address!(walk, user, origin)
     elseif isa(user, LLVM.Instruction)
         # A load, a cast, an address in it, a part of a tuple, or a tuple with it.
@@ -380,6 +403,9 @@ function follow_caught_use!(
     end
     return nothing
 end
+
+is_loaded_address_word(load::LLVM.LoadInst)::Bool =
+    load.value_type == LLVM.Int64Type() && any(u -> isa(u.user, LLVM.IntToPtrInst), load.uses)
 
 function add_caught_store!(walk::CaughtErrorWalk, store::LLVM.Instruction, @nospecialize(ptr::LLVM.Value))::Nothing
     (store, ptr) in walk.stores || push!(walk.stores, (store, ptr))
@@ -460,20 +486,52 @@ function follow_caught_call!(
         call.arguments[1] == val && add_caught_store!(walk, call, val)
         return nothing
     end
-    body = differentiates_body(called)
-    dispatched = dynamic_call_operands(call)
-    for (i, op) in enumerate(call.arguments)
-        op == val || continue
-        if body
-            i <= length(called.parameters) && follow_caught!(walk, called.parameters[i], nothing)
-        elseif dispatched !== nothing && !last(dispatched) && i > first(dispatched)
-            (call, i) in walk.operands || push!(walk.operands, (call, i))
+    if differentiates_body(called)
+        for (i, op) in enumerate(call.arguments)
+            op == val && i <= length(called.parameters) && follow_caught!(walk, called.parameters[i], nothing)
         end
     end
-    dispatched === nothing && writes_caught(call, val) && add_caught_store!(walk, call, val)
+    add_caught_operands!(walk, call, val) || writes_caught(call, val) && add_caught_store!(walk, call, val)
     # What a call returns may be part of the error, or new.
     follow_caught!(walk, call, origin)
     return nothing
+end
+
+# Add the operands of `call` that are `val` if it is a dynamic call. Returns whether it is one.
+function add_caught_operands!(walk::CaughtErrorWalk, call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
+    dispatched = dynamic_call_operands(call)
+    dispatched === nothing && return false
+    first_operand, iterated = dispatched
+    iterated && return true
+    for (i, op) in enumerate(call.arguments)
+        op == val && i > first_operand && !((call, i) in walk.operands) && push!(walk.operands, (call, i))
+    end
+    return true
+end
+
+# The origins of `ptr`, an operand of the dynamic call `call`, or of the values that are stored in it. What this function
+# got from another one comes from an error if one of the `current_errors` leads to it.
+function operand_origins(
+        walk::CaughtErrorWalk, builder::LLVM.IRBuilder, call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), runtime_activity::Bool,
+    )::Vector{LLVM.Value}
+    values = haskey(walk.origins, ptr) ? LLVM.Value[ptr] : get(walk.held, ptr, LLVM.Value[])
+    origins = LLVM.Value[]
+    for val in values
+        origin = walk.origins[val]
+        (origin === nothing || origin in origins) && continue
+        if comes_from(walk.own, origin) && !comes_from(walk.noted, origin)
+            # With runtime activity, it is its own shadow if it has none.
+            runtime_activity && continue
+            origin = unsafe_to_llvm(builder, current_errors)
+            origin in origins && continue
+        end
+        push!(origins, origin)
+    end
+    ptr in values && return origins
+    # The call need not come after each store.
+    return @dispose tree = LLVM.DomTree(call.parent.parent) begin
+        filter!(origin -> !isa(origin, LLVM.Instruction) || instruction_dominates(tree, origin, call), origins)
+    end
 end
 
 # Whether `call` may write into what `val` points to.
@@ -518,16 +576,19 @@ end
 call_origin_test!(builder::LLVM.IRBuilder, test::LLVM.Function, args::Vector{LLVM.Value})::LLVM.Value =
     call!(builder, test.function_type, test, args)
 
+# The places of an operand of a dynamic call (`ReadLaterArg`) of which only some data comes from an error.
+const PARTLY_CAUGHT = (((), ANY_OFFSET, false),)
+
 const LEADS_TO_ADDRESS = "enzymejl_leads_to_address"
 const HOLDS_MEMORY_OF = "enzymejl_holds_memory_of"
 
-# A function in `mod` that calls `f` with an object, unless that is null, and with another object or an address.
+# A function in `mod` that calls `f` with an object, unless that is null, and with another object or an address. It gives
+# what `f` returns: a number for `caught_share`, else whether it is `true`.
 function origin_test!(mod::LLVM.Module, name::String, f::Function)::LLVM.Function
     haskey(mod.functions, name) && return mod.functions[name]
-    by_address = name == LEADS_TO_ADDRESS
-    test = LLVM.Function(
-        mod, name, LLVM.FunctionType(LLVM.Int1Type(), [object_type(), by_address ? LLVM.Int64Type() : object_type()]),
-    )
+    by_address, counts = name == LEADS_TO_ADDRESS, name == CAUGHT_SHARE
+    result = counts ? LLVM.Int64Type() : LLVM.Int1Type()
+    test = LLVM.Function(mod, name, LLVM.FunctionType(result, [object_type(), by_address ? LLVM.Int64Type() : object_type()]))
     test.linkage = LLVM.Linkage.Internal
     push!(test.function_attributes, EnumAttribute(:noinline))
     push!(test.function_attributes, StringAttribute("enzyme_inactive"))
@@ -541,9 +602,14 @@ function origin_test!(mod::LLVM.Module, name::String, f::Function)::LLVM.Functio
     position!(builder, LLVM.at_end(search))
     by_address && (other = emit_box_int64!(builder, other))
     found = emit_apply_generic!(builder, LLVM.Value[unsafe_to_llvm(builder, f), origin, other])
-    ret!(builder, LLVM.icmp!(builder, LLVM.API.LLVMIntEQ, found, unsafe_to_llvm(builder, true)))
+    if counts
+        number = pointercast!(builder, found, LLVM.PointerType(result, LLVM.addrspace(found.value_type)))
+        ret!(builder, load!(builder, result, number))
+    else
+        ret!(builder, LLVM.icmp!(builder, LLVM.API.LLVMIntEQ, found, unsafe_to_llvm(builder, true)))
+    end
     position!(builder, LLVM.at_end(done))
-    ret!(builder, LLVM.ConstantInt(LLVM.Int1Type(), false))
+    ret!(builder, LLVM.ConstantInt(result, 0))
     LLVM.dispose(builder)
     return test
 end
@@ -552,150 +618,225 @@ end
 const MAX_CAUGHT_OBJECTS = 1_000_000
 const MAX_COMPARED_OBJECTS = 10_000
 
-"""
-    only_caught_data(caught, operand)::Bool
+# Objects of which a program gets no address to write to.
+leads_to_data(@nospecialize(obj))::Bool = !(isbits(obj) || holds_no_data(typeof(obj)) || obj isa Type)
+# One comparison after the other is faster than `T <: Union{...}`.
+holds_no_data(@nospecialize(T))::Bool =
+    T === String || T === Symbol || T === Module || T === Method || T === Core.MethodInstance || T === Core.SimpleVector
 
-Whether `operand`, which a dynamic call gets, leads to an array or a mutable object, and `caught`, which comes from an
-error, leads to all of them. If `operand` leads to anything else as well, or to more than `MAX_COMPARED_OBJECTS`, the
-answer is no: a method may write active data there.
 """
-function only_caught_data(@nospecialize(caught), @nospecialize(operand))::Bool
-    leads_to_data(operand) || return false
-    data = reached_data(operand, MAX_COMPARED_OBJECTS)
-    (data === nothing || isempty(data)) && return false
-    of_caught = reached_data(caught, MAX_CAUGHT_OBJECTS)
-    return of_caught !== nothing && issubset(data, of_caught)
+    ObjectSearch(root)
+
+The objects that one can reach from `root`, one after the other (`next_object!`). `todo` keeps all of them, so no two
+have the same address in `met`. Comparing immutable objects by what they hold would take too long if they share parts.
+"""
+mutable struct ObjectSearch
+    const met::Set{Ptr{Cvoid}}
+    const todo::Vector{Any}
+    next::Int
+end
+function ObjectSearch(@nospecialize(root))
+    root === current_errors && (root = current_errors())
+    return ObjectSearch(Set{Ptr{Cvoid}}(), leads_to_data(root) ? Any[root] : Any[], 1)
 end
 
-leads_to_data(@nospecialize(obj))::Bool =
-    !(isbits(obj) || obj isa Union{Type, Module, Symbol, String, Method, Core.MethodInstance, Core.SimpleVector})
+# The errors that this task handles at the moment. A test that gets this function instead of an object looks there. Once
+# the `catch` block is done, its error is no longer among them.
+current_errors()::Vector{Any} =
+    ccall(:jl_get_excstack, Any, (Any, Cint, Cint), current_task(), false, typemax(Cint))::Vector{Any}
 
-# The addresses of the arrays and mutable objects that `root` leads to, or `nothing` if there are more than `limit`.
-function reached_data(@nospecialize(root), limit::Int)::Union{Nothing, Set{UInt}}
-    data = Set{UInt}()
-    met = Base.IdSet{Any}()
-    todo = Any[root]
-    while !isempty(todo)
-        obj = pop!(todo)
-        (leads_to_data(obj) && !(obj in met)) || continue
-        length(met) < limit || return nothing
-        push!(met, obj)
-        if is_array_object(obj)
-            add_array_data!(data, todo, obj)
-            continue
-        end
-        ismutable(obj) && push!(data, UInt(pointer_from_objref(obj)))
-        add_fields!(todo, obj)
-    end
-    return data
-end
-
-# Add what the fields of `obj` hold to `todo`. Of a task, that is its result: a `TaskFailedException` holds the task.
-function add_fields!(todo::Vector{Any}, @nospecialize(obj))::Nothing
-    if obj isa Task
-        isdefined(obj, :result) && push!(todo, getfield(obj, :result))
-        return nothing
-    end
-    for i in 1:Core.nfields(obj)
-        isdefined(obj, i) && push!(todo, getfield(obj, i))
+# The next object that was not met, or `nothing` if there is none.
+function next_object!(search::ObjectSearch)::Any
+    while search.next <= length(search.todo)
+        obj = search.todo[search.next]
+        search.next += 1
+        at = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), obj)
+        at in search.met && continue
+        push!(search.met, at)
+        add_parts!(search.todo, obj)
+        return obj
     end
     return nothing
 end
 
-function add_array_data!(data::Set{UInt}, todo::Vector{Any}, @nospecialize(array))::Nothing
-    isempty(array) && return nothing
-    # Arrays of other shapes can have the same data, on Julia 1.11 and later also from another element on.
-    start = @static VERSION < v"1.11-" ? pointer(array) : pointer(array isa Array ? array.ref.mem : array)
-    push!(data, UInt(start))
-    (isbitstype(eltype(array)) || Base.isbitsunion(eltype(array))) && return nothing
-    for i in eachindex(array)
-        isassigned(array, i) && push!(todo, array[i])
-    end
-    return nothing
-end
-
-"""
-    leads_to_address(root, address::Int)::Bool
-
-Whether `address` is in the memory of an array or a mutable object that one can reach from `root`.
-"""
-function leads_to_address(@nospecialize(root), address::Int)::Bool
-    met = Base.IdSet{Any}()
-    todo = Any[root]
-    while !isempty(todo)
-        obj = pop!(todo)
-        (leads_to_data(obj) && !(obj in met)) || continue
-        length(met) < MAX_CAUGHT_OBJECTS || return true
-        push!(met, obj)
-        if is_array_object(obj)
-            in_array(obj, address) && return true
-            in_object(obj, address) && return true
-            (isbitstype(eltype(obj)) || Base.isbitsunion(eltype(obj))) && continue
+# Add what the elements or the fields of `obj` hold to `todo`.
+function add_parts!(todo::Vector{Any}, @nospecialize(obj))::Nothing
+    if is_array_object(obj)
+        T = typeof(obj).parameters[is_memory_object(obj) ? 2 : 1]
+        (isbitstype(T) || holds_no_data(T) || Base.isbitsunion(T) || isempty(obj)) && return nothing
+        if Base.allocatedinline(T)
             for i in eachindex(obj)
-                isassigned(obj, i) && push!(todo, obj[i])
+                isassigned(obj, i) && add_object!(todo, obj[i])
             end
-            continue
+        else
+            GC.@preserve obj begin
+                elements = Ptr{Ptr{Cvoid}}(pointer(obj))
+                for i in 1:(length(obj)::Int)
+                    at = unsafe_load(elements, i)
+                    at == C_NULL || add_object!(todo, unsafe_pointer_to_objref(at))
+                end
+            end
         end
-        ismutable(obj) && in_object(obj, address) && return true
-        add_fields!(todo, obj)
+    elseif obj isa Task
+        # A `TaskFailedException` holds the task.
+        isdefined(obj, :result) && add_object!(todo, getfield(obj, :result))
+    else
+        for i in 1:Core.nfields(obj)
+            isdefined(obj, i) && add_object!(todo, getfield(obj, i))
+        end
+    end
+    return nothing
+end
+
+function add_object!(todo::Vector{Any}, @nospecialize(obj))::Nothing
+    leads_to_data(obj) && push!(todo, obj)
+    return nothing
+end
+
+# How much of the data that a dynamic call gets in an operand comes from an error (`caught_share`).
+const NO_CAUGHT_DATA = 0
+const SOME_CAUGHT_DATA = 1
+const ONLY_CAUGHT_DATA = 2
+
+"""
+    caught_share(caught, operand)::Int
+
+Whether `caught`, which comes from an error, leads to all the arrays and mutable objects to which `operand` leads, which a
+dynamic call gets, to some of them or to none. If there are too many to tell, the answer is some.
+"""
+function caught_share(@nospecialize(caught), @nospecialize(operand))::Int
+    # Most often it is a part of the error itself, which may be large.
+    ismutable(operand) && is_near(caught, operand) && return ONLY_CAUGHT_DATA
+    left = reached_data(operand)
+    left === nothing && return SOME_CAUGHT_DATA
+    isempty(left) && return NO_CAUGHT_DATA
+    all_data = length(left)
+    search = ObjectSearch(caught)
+    for _ in 1:MAX_CAUGHT_OBJECTS
+        obj = next_object!(search)
+        obj === nothing && return length(left) < all_data ? SOME_CAUGHT_DATA : NO_CAUGHT_DATA
+        delete!(left, data_address(obj))
+        isempty(left) && return ONLY_CAUGHT_DATA
+    end
+    return SOME_CAUGHT_DATA
+end
+
+# Whether `obj`, a mutable object, is among the first that one can reach from `root`.
+function is_near(@nospecialize(root), @nospecialize(obj))::Bool
+    search = ObjectSearch(root)
+    for _ in 1:20
+        found = next_object!(search)
+        found === nothing && return false
+        found === obj && return leads_to_data(obj)
     end
     return false
 end
+
+# The addresses of the arrays and mutable objects that `root` leads to (`data_address`), or `nothing` if there are too
+# many.
+function reached_data(@nospecialize(root))::Union{Nothing, Set{Int}}
+    data = Set{Int}()
+    search = ObjectSearch(root)
+    for _ in 1:MAX_COMPARED_OBJECTS
+        obj = next_object!(search)
+        if obj === nothing
+            delete!(data, 0)
+            return data
+        end
+        push!(data, data_address(obj))
+    end
+    return nothing
+end
+
+# The address of the elements of an array, which arrays of other shapes can share, or else that of the object. An
+# immutable object, and the empty memory that all empty arrays of a type share, have none.
+function data_address(@nospecialize(obj))::Int
+    start, stop = element_range(obj)
+    start < stop && return start
+    is_memory_object(obj) && return 0
+    return ismutable(obj) ? Int(pointer_from_objref(obj)) : 0
+end
+
+# Whether `address` is in the memory of an array or a mutable object that one can reach from `root`.
+leads_to_address(@nospecialize(root), address::Int)::Bool = leads_to_places(root, Tuple{Int, Int}[(address, address + 1)])
 
 """
     holds_memory_of(root, target)::Bool
 
-Whether one can reach `target` from `root`, or an array that shares elements with it.
+Whether one can reach `target` from `root`, or an array that shares elements with it, or what a pointer in it points to.
 """
 function holds_memory_of(@nospecialize(root), @nospecialize(target))::Bool
-    start, stop = element_range(target)
-    met = Base.IdSet{Any}()
-    todo = Any[root]
-    while !isempty(todo)
-        obj = pop!(todo)
-        (leads_to_data(obj) && !(obj in met)) || continue
-        obj === target && return true
-        length(met) < MAX_CAUGHT_OBJECTS || return true
-        push!(met, obj)
-        if is_array_object(obj)
-            if start < stop
-                from, to = element_range(obj)
-                from < stop && start < to && return true
-            end
-            (isbitstype(eltype(obj)) || Base.isbitsunion(eltype(obj))) && continue
-            for i in eachindex(obj)
-                isassigned(obj, i) && push!(todo, obj[i])
-            end
-            continue
-        end
-        add_fields!(todo, obj)
-    end
-    return false
+    places = Tuple{Int, Int}[]
+    add_places!(places, target)
+    return leads_to_places(root, places)
 end
 
-is_array_object(@nospecialize(obj))::Bool = obj isa Array || (@static VERSION < v"1.11-" ? false : obj isa GenericMemory)
+function leads_to_places(@nospecialize(root), places::Vector{Tuple{Int, Int}})::Bool
+    isempty(places) && return false
+    search = ObjectSearch(root)
+    for _ in 1:MAX_CAUGHT_OBJECTS
+        obj = next_object!(search)
+        obj === nothing && return false
+        for (from, to) in (element_range(obj), object_range(obj)), (start, stop) in places
+            from < stop && start < to && return true
+        end
+    end
+    return true
+end
 
-# The first address of the elements of `obj` and the one after them, or two equal ones if it has none. From Julia 1.11
-# on, the memory of a `Vector` counts, into which it can still grow.
-function element_range(@nospecialize(obj))::Tuple{Int, Int}
-    is_array_object(obj) || return 0, 0
-    data = @static VERSION < v"1.11-" ? obj : obj isa Array ? obj.ref.mem : obj
+# Add the memory that a function can write to with what it loads from `obj`: the object, its elements, and what a
+# pointer in one of its fields points to. An object in a field is loaded as such, and looked up by itself.
+function add_places!(places::Vector{Tuple{Int, Int}}, @nospecialize(obj))::Nothing
+    for (start, stop) in (element_range(obj), object_range(obj))
+        start < stop && push!(places, (start, stop))
+    end
+    is_array_object(obj) || add_pointers!(places, obj)
+    return nothing
+end
+
+function add_pointers!(places::Vector{Tuple{Int, Int}}, @nospecialize(obj))::Nothing
+    if obj isa Ptr
+        obj == C_NULL || push!(places, (Int(obj), Int(obj) + 1))
+    elseif @static VERSION < v"1.11-" ? false : obj isa GenericMemoryRef
+        push!(places, element_range(obj.mem))
+    else
+        T = typeof(obj)
+        for i in 1:Core.nfields(obj)
+            Base.allocatedinline(fieldtype(T, i)) && isdefined(obj, i) && add_pointers!(places, getfield(obj, i))
+        end
+    end
+    return nothing
+end
+
+# Whether `obj` is an `Array` or a `Memory`. Comparing the names is faster than `obj isa Array`.
+is_array_object(@nospecialize(obj))::Bool = typeof(obj).name === Base.typename(Array) || is_memory_object(obj)
+is_memory_object(@nospecialize(obj))::Bool =
+    @static VERSION < v"1.11-" ? false : typeof(obj).name === Base.typename(GenericMemory)
+
+# The first address of the elements of `obj` and the one after them, or two equal ones if it has none.
+element_range(@nospecialize(obj))::Tuple{Int, Int} = is_array_object(obj) ? array_range(obj) : (0, 0)
+
+# Compiled for each type of array, as a search asks for it often. From Julia 1.11 on, the memory of a `Vector` counts,
+# into which it can still grow.
+function array_range(array)::Tuple{Int, Int}
+    data = @static VERSION < v"1.11-" ? array : array isa Array ? array.ref.mem : array
     isempty(data) && return 0, 0
     start = Int(pointer(data))
     return start, start + max(sizeof(data), 1)
 end
 
-# Whether `address` is in the elements of `array`, or in the memory that a `Vector` can still grow into.
-function in_array(@nospecialize(array), address::Int)::Bool
-    start, stop = element_range(array)
-    return start <= address < stop
-end
-
-# Whether `address` is in the fields of the mutable object `obj`, or in the header of an array.
-function in_object(@nospecialize(obj), address::Int)::Bool
+# The first address of the fields of a mutable object, or of the header of an array, and the one after them.
+function object_range(@nospecialize(obj))::Tuple{Int, Int}
+    ismutable(obj) || return 0, 0
     start = Int(pointer_from_objref(obj))
-    size = obj isa Array ? 5 * sizeof(Int) : (@static VERSION < v"1.11-" ? false : obj isa GenericMemory) ? 2 * sizeof(Int) : sizeof(typeof(obj))
-    return start <= address < start + size
+    size = if is_memory_object(obj)
+        2 * sizeof(Int)
+    elseif VERSION < v"1.11-" && is_array_object(obj)
+        5 * sizeof(Int)
+    else
+        sizeof(typeof(obj))
+    end
+    return start, start + max(size, 1)
 end
 
 # Whether `call` may write to the address `val`, an integer.
@@ -714,12 +855,16 @@ function writes_address(call::LLVM.CallInst, @nospecialize(val::LLVM.Value), dep
     return false
 end
 
-# The flag of operand `n` of the dynamic call `call` (`CaughtErrorWalk`), numbered as in `read_later_operands`.
-function caught_operand_flag(call::LLVM.CallInst, n::Int)::Union{Nothing, LLVM.Value}
+# The share of operand `n` of the dynamic call `call` (`caught_share`), numbered as in `read_later_operands`. The shares
+# of all its operands, and the tests that they come from, are between it and the dynamic call before it.
+function caught_operand_share(call::LLVM.CallInst, n::Int)::Union{Nothing, LLVM.Value}
     inst = call.prev
-    while isa(inst, LLVM.CallInst) && called_function_name(inst) == CONSTANT_STORAGE_CHECK
-        storage_check_kind(inst) == CHECK_CAUGHT_OPERAND && convert(Int, inst.arguments[4]::LLVM.ConstantInt) == n &&
-            return inst.arguments[3]
+    while inst !== nothing
+        if isa(inst, LLVM.CallInst)
+            dynamic_call_operands(inst) === nothing || return nothing
+            called_function_name(inst) == CONSTANT_STORAGE_CHECK && storage_check_kind(inst) == CHECK_CAUGHT_OPERAND &&
+                convert(Int, inst.arguments[4]::LLVM.ConstantInt) == n && return inst.arguments[3]
+        end
         inst = inst.prev
     end
     return nothing
@@ -739,12 +884,11 @@ function check_caught_error_store!(B::LLVM.IRBuilder, gutils::GradientUtils, ori
     if length(orig.arguments) > 2
         origin = orig.arguments[3]
         status = convert(Int, orig.arguments[4]::LLVM.ConstantInt)
-        status == NOTED_ARGUMENT || may_lack_shadow(gutils, origin) || return nothing
         stores_active(gutils, store, ptr) || return nothing
         there = if status == NOTED_ARGUMENT && get_runtime_activity(gutils)
             lacks_shadow!(B, gutils, ptr)
         elseif length(orig.arguments) > 4
-            is_part_of_origin!(gutils, origin, orig.arguments[5], status == NOTED_ARGUMENT)
+            is_part_of_origin!(B, gutils, origin, orig.arguments[5], status == NOTED_ARGUMENT)
         else
             without_shadow = status == NOTED_ARGUMENT ? new_from_original(gutils, origin) :
                 origin_without_shadow!(B, gutils, origin, Dict{LLVM.Value, LLVM.Value}())
@@ -769,20 +913,20 @@ function check_caught_error_store!(B::LLVM.IRBuilder, gutils::GradientUtils, ori
     return nothing
 end
 
-# Whether `origin` leads to `object`, or to an array that shares its elements (`holds_memory_of`), and has no shadow
-# itself unless `noted`. The search runs once, right after the function gets `object`.
+# Whether `origin` leads to the memory of `object` (`holds_memory_of`), and has no shadow itself unless `noted`. The
+# search runs once, right after the function gets `object`, when its own shadow is not there yet.
 function is_part_of_origin!(
-        gutils::GradientUtils, @nospecialize(origin::LLVM.Value), @nospecialize(object::LLVM.Value), noted::Bool,
+        B::LLVM.IRBuilder, gutils::GradientUtils, @nospecialize(origin::LLVM.Value), @nospecialize(object::LLVM.Value), noted::Bool,
     )::LLVM.Value
     target = new_from_original(gutils, object)
+    if origin == object
+        (noted || is_constant_value(gutils, origin)) && return LLVM.ConstantInt(LLVM.Int1Type(), true)
+        get_runtime_activity(gutils) && return lacks_shadow!(B, gutils, origin)
+    end
     builder = IRBuilder()
     position!(builder, after_definition(target))
     from = noted ? new_from_original(gutils, origin) : origin_without_shadow!(builder, gutils, origin, Dict{LLVM.Value, LLVM.Value}())
-    found = if origin == object
-        LLVM.icmp!(builder, LLVM.API.LLVMIntNE, from, no_object())
-    else
-        holds_memory_of!(builder, from, target)
-    end
+    found = holds_memory_of!(builder, from, target)
     dispose(builder)
     return found
 end
@@ -807,28 +951,13 @@ function after_definition(@nospecialize(val::LLVM.Value))
     return LLVM.before(inst)
 end
 
-# Whether `origin`, or one of those it is chosen from, may have no shadow.
-function may_lack_shadow(gutils::GradientUtils, @nospecialize(origin::LLVM.Value))::Bool
-    met = Set{LLVM.Value}()
-    todo = LLVM.Value[origin]
-    while !isempty(todo)
-        cur = pop!(todo)
-        (cur in met || isa(cur, LLVM.Constant)) && continue
-        push!(met, cur)
-        if is_merged_origin(cur)
-            append!(todo, choices(cur))
-        elseif get_runtime_activity(gutils) || is_constant_value(gutils, cur)
-            return true
-        end
-    end
-    return false
-end
-
 """
     origin_without_shadow!(B, gutils, origin, merged)::LLVM.Value
 
 The object `origin` in the derivative, or null if it has a shadow: what is stored there keeps its derivative
-then. `merged` has what stands for the merges that were met.
+then. Without runtime activity, nothing tells whether the shadow of a value that this function got from another one
+is that of an array of the program, or one that nothing uses. Then the `current_errors` stand for it.
+`merged` has what stands for the merges that were met.
 """
 function origin_without_shadow!(
         B::LLVM.IRBuilder, gutils::GradientUtils, @nospecialize(origin::LLVM.Value), merged::Dict{LLVM.Value, LLVM.Value},
@@ -838,7 +967,7 @@ function origin_without_shadow!(
     known === nothing || return known
     if !is_merged_origin(origin)
         is_constant_value(gutils, origin) && return new_from_original(gutils, origin)
-        get_runtime_activity(gutils) || return no_object()
+        get_runtime_activity(gutils) || return unsafe_to_llvm(B, current_errors)
         return select!(B, lacks_shadow!(B, gutils, origin), new_from_original(gutils, origin), no_object())
     end
     inst = new_from_original(gutils, origin)
