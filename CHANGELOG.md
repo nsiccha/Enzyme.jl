@@ -26,7 +26,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   array with constants from an array that the function makes, such as `copyto!(a, [3.0, 4.0])` or
   `a .= [3.0, 4.0]` on Julia 1.10, and `copyto!(view(a, 1:2), [3.0, 4.0])`. Numbers that depend on a
   differentiated argument still raise, also where they get into that array later or through another
-  function. Check with `Enzyme.has_dogfood_repair(:const_filled_with_constants)`.
+  function. This also holds with forced bounds checks (`--check-bounds=yes`, the default of `Pkg.test`)
+  on Julia 1.12, and for two gradients at once. If the program catches the error of an index and writes
+  through the array that the error names, Enzyme raises.
+  Check with `Enzyme.has_dogfood_repair(:const_filled_with_constants)`.
 - Reverse now raises `EnzymeRuntimeActivityError` when a function copies a single number that
   depends on a differentiated argument into a `Const` array and reads it there, for example
   with `copyto!(a, 2, x, 1, 1)`. It returned zeros without an error. Copies of two or more

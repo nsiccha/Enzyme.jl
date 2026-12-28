@@ -27,6 +27,12 @@ const CFC_KEEP = Ref{Any}(cfc_keep!)
 struct CFCHolder
     b::Vector{Float64}
 end
+# With forced bounds checks, Julia 1.12 also puts the array into an object for the error of an index.
+@noinline cfc_put_at!(b, i, v) = (b[i] = v; nothing)
+struct CFCError <: Exception
+    b::Vector{Float64}
+end
+@noinline cfc_put_or_throw!(b, i) = (i > 2 && throw(CFCError(b)); b[1] = 5.0; nothing)
 
 # Only constants go into `a`.
 cfc_one(x, a) = (copyto!(a, 1, [3.0], 1, 1); a[1] * x[1])
@@ -53,10 +59,20 @@ cfc_other_copy(x, a) = (b = [1.0, 2.0, 3.0, 4.0]; c = copy(b); c[3] = x[1]; a .=
 cfc_put(x, a) = (b = zeros(2); cfc_put!(b, 5.0); copyto!(a, 1, b, 1, 2); a[1] * x[1])
 cfc_double(x, a) = (b = [3.0, 4.0]; c = zeros(2); cfc_double!(c, b); copyto!(a, 1, c, 1, 2); a[1] * x[1])
 cfc_sin(x, a) = (b = [1.0, 2.0, 3.0, 4.0]; a .= sin.(b); a[3] * x[2])
+cfc_sum(x, a) = (b = [1.0, 2.0, 3.0, 4.0]; a .= b .* 2 .+ sum(b); a[1] * x[1] + a[4] * x[2])
+cfc_not_thrown(x, a) = (b = [3.0, 4.0]; cfc_put_or_throw!(b, 1); copyto!(a, 1, b, 1, 2); a[1] * x[1])
+# Nothing reads the error here.
+cfc_ignored(x, a) = (
+    b = [3.0, 4.0]; try
+        cfc_put_at!(b, 5, 1.0)
+    catch
+    end; copyto!(a, 1, b, 1, 2); a[1] * x[1]
+)
 const CFC_RIGHT = (
     cfc_one, cfc_two, cfc_literal, cfc_count, cfc_zeros, cfc_dots, cfc_view, cfc_number, cfc_helper, cfc_helper_all,
     cfc_helper_twice, cfc_filled, cfc_choice, cfc_loop, cfc_computed,
     cfc_computed_long, cfc_other_copy, cfc_put, cfc_double, cfc_sin,
+    cfc_sum, cfc_not_thrown, cfc_ignored,
 )
 
 # A number that depends on `x` goes into `a`, also on a detour through the array that is copied.
@@ -93,11 +109,20 @@ cfc_lost_sin(x, a) = (b = [1.0, 2.0, x[1], 4.0]; a .= sin.(b); a[3] * x[2])
 cfc_lost_kept(x, a) = (b = [3.0, 4.0]; cfc_keep!(b); cfc_put_kept!(x[1]); copyto!(a, 1, b, 1, 2); a[1] * x[1])
 cfc_lost_kept_below(x, a) = (b = [3.0, 4.0]; cfc_keep_below!(b); cfc_put_kept!(x[1]); copyto!(a, 1, b, 1, 2); a[1] * x[1])
 cfc_lost_handed(x, a) = (b = [3.0, 4.0]; cfc_hand!(b); cfc_put_kept!(x[1]); copyto!(a, 1, b, 1, 2); a[1] * x[1])
+# The error of an index names the array, and the program that catches it writes there.
+cfc_lost_caught(x, a) = (
+    b = [3.0, 4.0]; try
+        cfc_put_at!(b, 5, 1.0)
+    catch e
+        (e.a::Vector{Float64})[1] = x[1]
+    end; copyto!(a, 1, b, 1, 2); a[1] * x[1]
+)
 const CFC_LOST = (
     cfc_lost, cfc_lost_helper, cfc_lost_made, cfc_lost_beside, cfc_lost_list, cfc_lost_copied_list, cfc_lost_filled,
     cfc_lost_unknown, cfc_lost_dots, cfc_lost_copy, cfc_lost_later, cfc_lost_ccall, cfc_lost_ref, cfc_lost_struct,
     cfc_lost_view, cfc_lost_grown, cfc_lost_choice, cfc_lost_computed, cfc_lost_computed_copy,
     cfc_lost_put, cfc_lost_double, cfc_lost_sin, cfc_lost_kept, cfc_lost_kept_below, cfc_lost_handed,
+    cfc_lost_caught,
 )
 
 # Here LLVM may give the number to the read of `a` directly. Then nothing is lost.

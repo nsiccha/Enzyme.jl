@@ -1045,15 +1045,17 @@ end
 
 # What `made_of_constants` has met: `sources` are the values still to look at, from which numbers or
 # pointers come, and `memory` the pointers into memory that the function makes whose uses are still to
-# look at. `copied` says that what such memory holds goes elsewhere, and `elements_hold` that the
-# elements of an array may be pointers.
+# look at. `functions` are the ones that get such memory, `copied` says that what it holds goes elsewhere,
+# `elements_hold` that the elements of an array may be pointers, and `named` that an error may name it.
 mutable struct ConstantMemory
     const sources::Vector{LLVM.Value}
     const met::Set{LLVM.Value}
     const memory::Vector{LLVM.Value}
     const reached::Set{LLVM.Value}
+    const functions::Set{LLVM.Function}
     copied::Bool
     elements_hold::Bool
+    named::Bool
 end
 
 # How many values `made_of_constants` looks at before libEnzyme's answer stands.
@@ -1070,7 +1072,9 @@ those known here. With any other one, such as a call of code without a body, lib
 function made_of_constants(
         gutils::GradientUtils, @nospecialize(val::LLVM.Value), summaries::StorageSummaries, origins::ActiveOrigins,
     )::Bool
-    walk = ConstantMemory(LLVM.Value[val], Set{LLVM.Value}((val,)), LLVM.Value[], Set{LLVM.Value}(), false, false)
+    walk = ConstantMemory(
+        LLVM.Value[val], Set{LLVM.Value}((val,)), LLVM.Value[], Set{LLVM.Value}(), Set{LLVM.Function}(), false, false, false,
+    )
     while true
         length(walk.met) + length(walk.reached) > MAX_CONSTANT_SOURCES && return false
         if !isempty(walk.sources)
@@ -1078,12 +1082,15 @@ function made_of_constants(
         elseif !isempty(walk.memory)
             gets_known_uses!(walk, pop!(walk.memory)) || return false
         else
-            # Another pointer to what the elements refer to is not followed.
-            return !(walk.copied && walk.elements_hold)
+            # Another pointer to what the elements refer to is not followed, nor one from a caught error.
+            return !(walk.copied && walk.elements_hold) && !(walk.named && any(uses_caught_error, walk.functions))
         end
     end
     return
 end
+
+# Whether `f` may go on after an error that is read somewhere, so that code can write to the array in it.
+uses_caught_error(f::LLVM.Function)::Bool = resumes_after_exception(f) && !isempty(caught_exception_reads(f.parent))
 
 function add_source!(walk::ConstantMemory, @nospecialize(val::LLVM.Value))::Nothing
     val in walk.met && return nothing
@@ -1123,7 +1130,7 @@ function is_constant_source!(
         from = addressed_by(cur)
         foreach_source!(walk, from)
         return !isempty(from)
-    elseif isa(cur, LLVM.AllocaInst) || is_made_memory(cur)
+    elseif is_stack_slot(cur) || is_made_memory(cur)
         add_memory!(walk, cur)
     elseif isa(cur, LLVM.CallInst)
         same = same_memory(cur)
@@ -1185,7 +1192,7 @@ function gets_known_uses!(walk::ConstantMemory, @nospecialize(ptr::LLVM.Value)):
             if holds_pointer(stored.value_type)
                 # The pointer can be loaded again wherever that memory is known.
                 holder = pointed_memory(address)
-                header = isa(holder, LLVM.AllocaInst) || is_fresh_object(holder)
+                header = is_stack_slot(holder) || is_fresh_object(holder)
                 header || holder in walk.reached || return false
                 add_memory!(walk, holder)
                 header || (walk.elements_hold = true)
@@ -1233,8 +1240,12 @@ function known_call!(walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(pt
     ptr in call.arguments || return true
     nm = called_function_name(call)
     is_storage_neutral_call(nm) && return true
+    push!(walk.functions, call.parent.parent)
     # A call that throws an error, such as a bounds error, which gets the array to name it.
-    startswith(nm, "llvm.") || !isa(call.parent.terminator, LLVM.UnreachableInst) || return true
+    if !startswith(nm, "llvm.") && isa(call.parent.terminator, LLVM.UnreachableInst)
+        walk.named = true
+        return true
+    end
     if same_memory(call) !== nothing
         add_memory!(walk, call)
         return true
@@ -1245,12 +1256,13 @@ function known_call!(walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(pt
         if call.arguments[2] == ptr
             # The pointers in an object itself are other ones than those in the elements of an array.
             from = pointed_memory(ptr)
-            (isa(from, LLVM.AllocaInst) || is_fresh_object(from) && !has_plain_elements(from)) && return false
+            (is_stack_slot(from) || is_fresh_object(from) && !has_plain_elements(from)) && return false
             walk.copied = true
         end
         return true
     elseif copies_array(call) || only_reads(call, ptr)
         walk.copied = true
+        has_body(call) && (walk.named = true)
         holds_pointer(call.value_type) && !copies_array(call) && may_return(call, ptr) && add_memory!(walk, call)
         return true
     end
@@ -1259,7 +1271,7 @@ function known_call!(walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(pt
     (differentiates_body(called) && length(call.arguments) <= length(called.parameters)) || return false
     for (i, op) in enumerate(call.arguments)
         if op == ptr
-            only_gets_numbers(called.parameters[i], Set{LLVM.Argument}()) || return false
+            only_gets_numbers(walk, called.parameters[i], Set{LLVM.Argument}()) || return false
         elseif !(isa(op, LLVM.Constant) || haskey(called.parameter_attributes[i], :swiftself))
             add_source!(walk, op)
         end
@@ -1271,9 +1283,10 @@ end
 # Whether a function only reads the memory that its parameter `param` leads to, puts numbers there and
 # returns pointers into it. It may not put a pointer there or store one from there anywhere, such as in a
 # global variable, or hand one to code that is not known: then others could write there, too.
-function only_gets_numbers(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
+function only_gets_numbers(walk::ConstantMemory, param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
     param in seen && return true
     push!(seen, param)
+    push!(walk.functions, param.parent)
     pointers = Set{LLVM.Value}((param,))
     todo = LLVM.Value[param]
     while !isempty(todo)
@@ -1284,11 +1297,18 @@ function only_gets_numbers(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
             (isa(user, LLVM.ICmpInst) || isa(user, LLVM.RetInst)) && continue
             if isa(user, LLVM.StoreInst)
                 # Also if it is `ptr` that is stored.
-                holds_pointer(user.operands[1].value_type) && return false
+                holds_pointer(user.operands[1].value_type) || continue
+                holder = thrown_object(user)
+                holder === nothing && return false
+                walk.named = true
+                holder in pointers && continue
+                push!(pointers, holder)
+                push!(todo, holder)
+                continue
             elseif isa(user, LLVM.PtrToIntInst)
                 only_computed_with(user, Set{LLVM.Value}()) || return false
             elseif isa(user, LLVM.CallInst)
-                same_memory(user) !== nothing || only_hands_numbers(user, ptr, seen) || return false
+                same_memory(user) !== nothing || only_hands_numbers(walk, user, ptr, seen) || return false
             elseif !(
                     isa(user, LLVM.LoadInst) || isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
                         isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
@@ -1304,8 +1324,18 @@ function only_gets_numbers(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
     return true
 end
 
+# The object that `store` fills if its block makes it and then throws an error, or `nothing`. With forced
+# bounds checks, Julia 1.12 makes a `GenericMemoryRef` this way, to name in the error the place that was read.
+function thrown_object(store::LLVM.StoreInst)::Union{Nothing, LLVM.CallInst}
+    isa(store.parent.terminator, LLVM.UnreachableInst) || return nothing
+    holder = pointed_memory(store.operands[2])
+    return is_fresh_object(holder) && holder.parent == store.parent ? holder : nothing
+end
+
 # The same for `call`, which gets `ptr` in such a function.
-function only_hands_numbers(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Argument})::Bool
+function only_hands_numbers(
+        walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Argument},
+    )::Bool
     (call.called_operand == ptr || rooted_call_operand(call, ptr) === nothing) && return false
     ptr in call.arguments || return true
     nm = called_function_name(call)
@@ -1313,11 +1343,15 @@ function only_hands_numbers(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value),
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
         return is_pointerfree_copy(call, enzyme_context())
     end
-    (!startswith(nm, "llvm.") && isa(call.parent.terminator, LLVM.UnreachableInst) || only_reads(call, ptr)) && return true
+    throws = !startswith(nm, "llvm.") && isa(call.parent.terminator, LLVM.UnreachableInst)
+    if throws || only_reads(call, ptr)
+        (throws || has_body(call)) && (walk.named = true)
+        return true
+    end
     called = call.called_operand
     (differentiates_body(called) && length(call.arguments) <= length(called.parameters)) || return false
     for (i, op) in enumerate(call.arguments)
-        op == ptr && (only_gets_numbers(called.parameters[i], seen) || return false)
+        op == ptr && (only_gets_numbers(walk, called.parameters[i], seen) || return false)
     end
     return true
 end
