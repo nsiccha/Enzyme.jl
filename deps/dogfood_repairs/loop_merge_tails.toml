@@ -1,2 +1,2 @@
-summary = "Enzyme no longer crashes Julia while it compiles the derivative of a function in which a loop replaces a small object or array in one branch and the function reads it after the loop; the split of merged constant data used a value that it had erased"
+summary = "Enzyme no longer crashes Julia while it compiles the derivative of a function in which a loop replaces a small object or array in one branch and the function reads it after the loop; the split of merged constant data used a value that it had erased; a loop that chooses between a constant array and one of the round before no longer gives a wrong Reverse gradient without an error"
 tests = ["test/loop_merge_tails.jl"]
