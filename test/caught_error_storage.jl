@@ -296,18 +296,19 @@ ces_grown_with_constant(x) = (
     end; b[3] * x[1]
 )
 # What a dynamic call gets holds the error and numbers with a derivative: a tuple, keyword arguments, or many arrays.
+@noinline ces_get_or_stop(b, i) = i == -7 ? error("no") : b[i]
 @noinline ces_second_product(t) = t[2][1] * t[2][2]
 ces_error_and_numbers(x) = (
-    w = 2 .* x; s = 0.0; try
-        ces_get([3.0, 4.0], 5)
+    b = [3.0, 4.0]; w = 2 .* x; s = 0.0; try
+        ces_get_or_stop(b, 5)
     catch e
         s = ces_second_product((e, w))::Float64
     end; s
 )
 @noinline ces_keyword_product(; err, w) = w[1] * w[2]
 ces_error_in_keyword(x) = (
-    w = 2 .* x; s = 0.0; try
-        ces_get([3.0, 4.0], 5)
+    b = [3.0, 4.0]; w = 2 .* x; s = 0.0; try
+        ces_get_or_stop(b, 5)
     catch e
         s = ces_keyword_product(; err = e, w)::Float64
     end; s
@@ -337,7 +338,7 @@ ces_recovered(x) = (
 const CES_RIGHT = (
     ces_read, ces_copy, ces_copy_dynamic, ces_other, ces_not_thrown, ces_other_chosen, ces_fallback, ces_rethrow,
     ces_not_picked, ces_new_array, ces_wrapped, ces_with_report, ces_grown_copy, ces_other_grown, ces_grown_with_constant,
-    ces_error_and_numbers, ces_error_in_keyword, ces_many_arrays, ces_recovered,
+    ces_error_and_numbers, ces_many_arrays, ces_recovered,
 )
 # With runtime activity only: the plain modes refuse them for another reason on some versions of Julia.
 ces_constant(x) = (
@@ -424,6 +425,18 @@ end
 
 @testset "A program that catches an error: $f" for f in CES_RIGHT
     ces_check(f, CES_REVERSE, CES_FORWARD)
+end
+
+# Several gradients at once stop with a `TypeError` on Julia 1.10 if a call gets an error as a keyword argument.
+@testset "A caught error as a keyword argument" begin
+    x = [0.6, 1.3]
+    want = ces_differences(ces_error_in_keyword, x)
+    for mode in CES_REVERSE
+        @test ces_gradient(mode, ces_error_in_keyword, x) ≈ want rtol = 1.0e-6
+    end
+    for mode in CES_FORWARD
+        @test ces_forward(mode, ces_error_in_keyword, x, [1.0, 0.0]) ≈ want[1] rtol = 1.0e-6
+    end
 end
 
 @testset "A program that catches an error, with runtime activity: $f" for f in CES_RIGHT_WITH_RUNTIME_ACTIVITY

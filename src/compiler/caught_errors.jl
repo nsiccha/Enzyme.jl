@@ -19,7 +19,8 @@ What `mark_caught_error_stores!` has found.
   libEnzyme says about the value itself decides.
 - `own`: the values that are their own origin, other than the errors.
 - `given`: the constant arguments of the function to differentiate that a dynamic call says come from an error.
-- `noted`: the other arguments of which such a call says it (`only_caught_data`).
+- `noted`: the other arguments of which such a call says it (`only_caught_data`), and what is taken from one that is
+  no object, such as the array in a view.
 - `holders`: memory of the program that has such a value in it, such as a stack slot.
 - `merges`: phis and selects among the values, each with the one that merges the origins.
 - `stores`: the instructions that may write there, each with the pointer.
@@ -154,8 +155,18 @@ function mark_caught_error_stores!(
         param = primalf.parameters[n]
         # Such a call says that all that the argument leads to may be read.
         constant = args_activity[n] == API.DFT_CONSTANT
-        (constant || args_activity[n] == API.DFT_DUP_ARG) || continue
-        param.value_type == object_type() && ((), ANY_OFFSET, true) in places || continue
+        (constant || args_activity[n] == API.DFT_DUP_ARG) && ((), ANY_OFFSET, true) in places || continue
+        if param.value_type != object_type()
+            # `mark_constant_storage!` checks a constant one.
+            constant && continue
+            if isa(param.value_type, LLVM.PointerType)
+                note_holder!(walk, param)
+            else
+                push!(walk.noted, param)
+                follow_caught!(walk, param, nothing)
+            end
+            continue
+        end
         follow_caught!(walk, param, nothing)
         push!(constant ? walk.given : walk.noted, param)
     end
@@ -166,6 +177,7 @@ function mark_caught_error_stores!(
             haskey(walk.origins, val) ? follow_caught_use!(walk, val, user, walk.origins[val]) : follow_holder_use!(walk, val, user)
         end
     end
+    isempty(walk.noted) || add_noted_loads!(walk)
     set_merged_origins!(walk)
     checked = Set{LLVM.Function}()
     if !isempty(walk.stores) || !isempty(walk.operands)
@@ -227,6 +239,12 @@ function pointed_object(@nospecialize(ptr::LLVM.Value))::Union{Nothing, LLVM.Val
         if isa(base, LLVM.CallInst)
             next = same_memory(base)
             next === nothing && return nothing
+            if called_function_name(base) == "julia.gc_loaded"
+                # The address may come from memory that is no object, and the `Memory` that has the elements is there, too.
+                object = pointed_object(next)
+                owner = base.arguments[1]
+                return object === nothing && !isa(owner, LLVM.Constant) && owner.value_type == object_type() ? owner : object
+            end
             cur = next
         elseif isa(base, LLVM.LoadInst)
             cur = base.operands[1]
@@ -251,9 +269,55 @@ function comes_from(roots::Set{LLVM.Value}, @nospecialize(origin::LLVM.Value))::
     return false
 end
 
+# Follow what is loaded from `ptr`, memory that holds the fields of a noted argument.
+function note_holder!(walk::CaughtErrorWalk, @nospecialize(ptr::LLVM.Value))::Nothing
+    push!(walk.noted, first(constant_field_pointer(ptr)))
+    follow_holder!(walk, ptr)
+    return nothing
+end
+
+# Add what is loaded from a stack slot that only gets noted values there. The next field may hold another array.
+function add_noted_loads!(walk::CaughtErrorWalk)::Nothing
+    for val in collect(walk.own)
+        is_noted(walk, val, 0) && push!(walk.noted, val)
+    end
+    return nothing
+end
+
+function is_noted(walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value), depth::Int)::Bool
+    val in walk.noted && return true
+    (isa(val, LLVM.LoadInst) && depth < MAX_MEMORY_DEPTH) || return false
+    slot, off = constant_field_pointer(val.operands[1])
+    (is_stack_slot(slot) && off != ANY_OFFSET) || return false
+    found = false
+    todo = LLVM.Value[slot]
+    while !isempty(todo)
+        ptr = pop!(todo)
+        for u in ptr.uses
+            user = u.user
+            if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst)
+                push!(todo, user)
+            elseif isa(user, LLVM.StoreInst)
+                (user.operands[2] == ptr && holds_pointer(user.operands[1].value_type)) || continue
+                at = last(constant_field_pointer(ptr))
+                at == ANY_OFFSET && return false
+                at == off || continue
+                is_noted(walk, user.operands[1], depth + 1) || return false
+                found = true
+            elseif isa(user, LLVM.CallInst)
+                startswith(called_function_name(user), "llvm.memset.") || is_storage_neutral_call(called_function_name(user)) ||
+                    only_reads(user, ptr) || return false
+            end
+        end
+    end
+    return found
+end
+
 # What `user` does with memory that holds a value of `walk.origins`.
 function follow_holder_use!(walk::CaughtErrorWalk, @nospecialize(ptr::LLVM.Value), @nospecialize(user::LLVM.Value))::Nothing
+    noted = first(constant_field_pointer(ptr)) in walk.noted
     if isa(user, LLVM.LoadInst)
+        noted && user.value_type == object_type() && push!(walk.noted, user)
         follow_caught!(walk, user, nothing)
     elseif isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
         for u in user.uses
@@ -267,10 +331,11 @@ function follow_holder_use!(walk::CaughtErrorWalk, @nospecialize(ptr::LLVM.Value
         called = user.called_operand
         if differentiates_body(called)
             for (i, op) in enumerate(user.arguments)
-                op == ptr && i <= length(called.parameters) && follow_holder!(walk, called.parameters[i])
+                op == ptr && i <= length(called.parameters) || continue
+                noted ? note_holder!(walk, called.parameters[i]) : follow_holder!(walk, called.parameters[i])
             end
         elseif is_block_copy(user) && user.arguments[2] == ptr
-            follow_holder!(walk, user.arguments[1])
+            noted ? note_holder!(walk, user.arguments[1]) : follow_holder!(walk, user.arguments[1])
         end
     end
     return nothing
@@ -286,10 +351,14 @@ function follow_caught_use!(
         walk::CaughtErrorWalk, @nospecialize(val::LLVM.Value), @nospecialize(user::LLVM.Value),
         @nospecialize(origin::Union{Nothing, LLVM.Value}),
     )::Nothing
+    # A part of a noted argument that is no object, or memory that gets one.
+    noted = origin === nothing && val in walk.noted
     if isa(user, LLVM.CallInst)
         follow_caught_call!(walk, val, user, origin)
     elseif isa(user, LLVM.StoreInst)
-        user.operands[1] == val && follow_holder!(walk, user.operands[2])
+        if user.operands[1] == val
+            noted ? note_holder!(walk, user.operands[2]) : follow_holder!(walk, user.operands[2])
+        end
         user.operands[2] == val && add_caught_store!(walk, user, val)
     elseif isa(user, LLVM.AtomicRMWInst) || isa(user, LLVM.AtomicCmpXchgInst)
         user.operands[1] == val && add_caught_store!(walk, user, val)
@@ -306,6 +375,7 @@ function follow_caught_use!(
         follow_address!(walk, user, origin)
     elseif isa(user, LLVM.Instruction)
         # A load, a cast, an address in it, a part of a tuple, or a tuple with it.
+        noted && isa(user, LLVM.ExtractValueInst) && push!(walk.noted, user)
         follow_caught!(walk, user, origin)
     end
     return nothing
