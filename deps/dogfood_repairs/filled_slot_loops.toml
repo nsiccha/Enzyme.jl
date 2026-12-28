@@ -1,0 +1,3 @@
+summary = "Reverse over a loop like `for (k, v) in d` for a Dict of arrays, where an inner loop looks for the next filled slot, compiles and gives the right gradient; libEnzyme ended the process with \"undef value upon lcssa\""
+libenzyme_build = "7b81edc7104ecf24a949a2b98781e2e06cb79d70"
+tests = ["test/filled_slot_loops.jl"]

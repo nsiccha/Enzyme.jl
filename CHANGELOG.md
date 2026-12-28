@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer ends the Julia process while it compiles a loop such as `for (k, v) in d; r += k * v[1]; end`
+  over a `Dict` whose values are arrays. The error was "undef value upon lcssa". It happened where a loop looks for
+  an array with an inner loop and still needs the array in its next round, so other loops can be affected too, also
+  in C and C++. No wrong gradient is known from it. This needs the libEnzyme build that this version declares.
+  Check for `filled_slot_loops` with `Enzyme.has_dogfood_repair`.
 - A loop that reads a `Ref` or a field of a mutable struct and changes it later in the same round now gives
   the right value and derivative, for example `r = Ref(x); for i in 1:n; s += r[]; grow!(r, x); end` with a
   function `grow!` that is not inlined. From the second round on, Enzyme used the value from before the
