@@ -10,8 +10,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - Reverse no longer ends the Julia process while it compiles a loop such as `for (k, v) in d; r += k * v[1]; end`
   over a `Dict` whose values are arrays. The error was "undef value upon lcssa". It happened where a loop looks for
   an array with an inner loop and still needs the array in its next round, so other loops can be affected too, also
-  in C and C++. No wrong gradient is known from it. This needs the libEnzyme build that this version declares.
+  in C and C++. C and C++ code of this kind could also get a wrong gradient without an error, if the inner loop runs
+  a different number of times in each round and the array is used after the outer loop. No Julia program with a wrong
+  gradient from this is known. This needs the libEnzyme build that this version declares.
   Check for `filled_slot_loops` with `Enzyme.has_dogfood_repair`.
+- Reverse with several shadows (`BatchDuplicated`) gives the right gradient for a loop that moves an object from one
+  field to another and still uses it in its next round, for example
+  `for _ in 1:n; t = p.a; p.a = p.b; p.b = [3.0 * t[1]]; end`. The derivative went to the wrong object, without an
+  error. With one shadow it was right. This needs the libEnzyme build that this version declares.
+  Check for `batched_moved_objects` with `Enzyme.has_dogfood_repair`.
 - A loop that reads a `Ref` or a field of a mutable struct and changes it later in the same round now gives
   the right value and derivative, for example `r = Ref(x); for i in 1:n; s += r[]; grow!(r, x); end` with a
   function `grow!` that is not inlined. From the second round on, Enzyme used the value from before the
