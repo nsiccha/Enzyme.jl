@@ -575,6 +575,24 @@ end
     return (false, false)
 end
 
+@register_aug function lost_update_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    noted = note_lost_shadows!(B, gutils, orig)
+    noted === nothing || unsafe_store!(tapeR, noted.ref)
+    return true
+end
+
+@register_rev function lost_update_rev(B, orig, gutils, tape)
+    check_lost_update!(B, gutils, orig, tape)
+    return nothing
+end
+
+@register_diffuse function lost_update_diffuse(orig::LLVM.CallInst, gutils::GradientUtils, @nospecialize(val::LLVM.Value), isshadow::Bool, mode::API.CDerivativeMode)
+    # Of an object, the forward pass notes the shadow, also that of a function which another one calls. Only that of a
+    # number is read in the reverse pass.
+    pass = names_object(orig) ? API.DEM_ReverseModePrimal : API.DEM_ReverseModeGradient
+    return ((mode == pass || mode == API.DEM_ReverseModeCombined) && (isshadow || get_runtime_activity(gutils)), false)
+end
+
 @register_rev function duplicate_rev(B, orig, gutils, tape)
     origops = orig.arguments
     ops = [new_from_original(gutils, o) for o in origops]
@@ -2793,6 +2811,13 @@ end
         @revfunc(range_note_rev),
         @fwdfunc(range_note_fwd),
         @diffusefunc(range_note_diffuse),
+    )
+    register_handler!(
+        (LOST_UPDATE_CHECK,),
+        @augfunc(lost_update_augfwd),
+        @revfunc(lost_update_rev),
+        @fwdfunc(noop_fwd),
+        @diffusefunc(lost_update_diffuse),
     )
     register_handler!(
         (CONSTANT_STORAGE_CHECK,),
