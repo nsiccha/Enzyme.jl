@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, adding a more specific method for a function called by
+  differentiated code could silently give a wrong value and derivative in
+  Reverse and Forward, even when the return type stayed the same. Check
+  with `Enzyme.has_dogfood_repair(:callee_specializations)`.
 - Reverse no longer raises `EnzymeRuntimeActivityError` for a correct program that fills a `Const`
   array with constants from an array that the function makes, such as `copyto!(a, [3.0, 4.0])` or
   `a .= [3.0, 4.0]` on Julia 1.10, and `copyto!(view(a, 1:2), [3.0, 4.0])`. Numbers that depend on a
