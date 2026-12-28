@@ -8646,7 +8646,7 @@ end
 function checked_store(check::LLVM.CallInst)::Union{Nothing, LLVM.Instruction}
     inst = LLVM.next(check)
     while inst !== nothing
-        isa(inst, LLVM.StoreInst) && return inst
+        (isa(inst, LLVM.StoreInst) || isa(inst, LLVM.AtomicRMWInst) || isa(inst, LLVM.AtomicCmpXchgInst)) && return inst
         if isa(inst, LLVM.CallInst)
             # Another check of the same store, a note of what it stores, or a note for the debugger.
             name = called_function_name(inst)

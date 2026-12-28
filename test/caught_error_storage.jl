@@ -295,11 +295,73 @@ ces_called_made(x) = (
         CES_SETTER[](e.a)(x[1])
     end; b[1] * x[1]
 )
+# A helper puts a number or an array into a list, or into a field that holds anything.
+@noinline ces_put_any!(l, v) = (l[1] = v; nothing)
+ces_put_number(x) = (
+    l = Any[3.0, 4.0]; try
+        ces_get(l, 5)
+    catch e
+        ces_put_any!(e.a::Vector{Any}, x[1])
+    end; (l[1]::Float64) * x[1]
+)
+ces_put_array(x) = (
+    l = [[3.0], [4.0]]; try
+        ces_get(l, 5)
+    catch e
+        ces_put_any!(e.a::Vector{Vector{Float64}}, 2 .* x)
+    end; l[1][1] * x[1]
+)
+mutable struct CESField
+    a::Any
+end
+@noinline ces_bound(m) = throw(BoundsError(m, 1))
+@noinline ces_put_field!(m, v) = (m.a = v; nothing)
+ces_put_in_field(x) = (
+    m = CESField(3.0); try
+        ces_bound(m)
+    catch e
+        ces_put_field!(e.a::CESField, x[1])
+    end; (m.a::Float64) * x[1]
+)
+# A helper that others call as well gets its array from a function that it hands a tuple.
+@noinline ces_first_of(t) = t[1]
+@noinline ces_through_tuple!(c, b, v) = (
+    try
+        ces_get(b, 5)
+    catch e
+        ces_first_of((e.a::Vector{Float64}, 1, 2.0))[1] = v
+    end; c[1] = 2.0; nothing
+)
+ces_after_tuple(x) = (
+    b = [3.0, 4.0]; d = [5.0, 6.0]; f = [7.0, 8.0]; ces_first_of((f, 2, 3.0))[2] = 1.0; try
+        ces_get(d, 5)
+    catch e
+        ces_through_tuple!(e.a::Vector{Float64}, b, x[1])
+    end; ces_through_tuple!(d, f, 1.0); b[1] * x[1]
+)
+mutable struct CESAtomic
+    @atomic v::Float64
+end
+ces_atomic_swap(x) = (
+    m = CESAtomic(3.0); try
+        ces_bound(m)
+    catch e
+        @atomicswap (e.a::CESAtomic).v = x[1]
+    end; (@atomic m.v) * x[1]
+)
+ces_atomic_add(x) = (
+    m = CESAtomic(3.0); try
+        ces_bound(m)
+    catch e
+        @atomic (e.a::CESAtomic).v += x[1]
+    end; (@atomic m.v) * x[1]
+)
 const CES_LOST = (
     ces_typed, ces_dynamic, ces_helper, ces_own, ces_number, ces_copyto, ces_broadcast, ces_view, ces_after, ces_kept,
     ces_chosen, ces_below, ces_second_array, ces_picked, ces_mixed, ces_axpy, ces_grown, ces_boxed_pointer,
     ces_pointer_copy, ces_pointer_field, ces_view_dynamic, ces_adjoint_dynamic, ces_passed_on, ces_from_empty, ces_mapped,
     ces_scaled, ces_called_struct, ces_called_closure, ces_called_made,
+    ces_put_number, ces_put_array, ces_put_in_field, ces_after_tuple, ces_atomic_swap, ces_atomic_add,
 )
 struct CESNode
     a::Any
@@ -592,12 +654,52 @@ ces_copy_recursive(x) = (
         s = y[1] * y[2] * c[1]
     end; s
 )
+# The function that is differentiated calls itself with a copy.
+function ces_calls_itself(y, v, n)
+    n == 0 && (y[1] = v; return y[1] * y[2])
+    s = 0.0
+    try
+        ces_get(y, 5)
+    catch
+        try
+            ces_get([3.0, 4.0], 5)
+        catch e
+            c = copy(e.a)::Vector{Float64}
+            s = ces_calls_itself(c, v, n - 1)
+            y[1] = v * s
+        end
+    end
+    return y[1] * y[2] + s
+end
+ces_calls_itself(x) = ces_calls_itself(2 .* x, x[2], 1)
+# An atomic counter is no number that has a derivative.
+mutable struct CESCounter
+    @atomic n::Int
+end
+ces_counted(x) = (
+    c = CESCounter(0); y = zeros(2); try
+        ces_bound(c)
+    catch e
+        @atomic (e.a::CESCounter).n += 1
+        y[1] = x[1]
+    end; y[1] * x[2] + (@atomic c.n)
+)
+ces_exchanged(x) = (
+    c = CESCounter(0); y = zeros(2); n = [3, 4]; try
+        ces_bound(c)
+    catch e
+        @atomicswap (e.a::CESCounter).n = n[x[1] > 0 ? 1 : 2]
+        y[1] = x[1]
+    end; y[1] * x[2] * (@atomic c.n)
+)
 const CES_RIGHT = (
     ces_read, ces_copy, ces_copy_dynamic, ces_other, ces_not_thrown, ces_other_chosen, ces_fallback, ces_rethrow,
     ces_not_picked, ces_new_array, ces_wrapped, ces_with_report, ces_grown_copy, ces_other_grown, ces_grown_with_constant,
     ces_error_and_numbers, ces_many_arrays, ces_recovered, ces_replaced_in_loop, ces_new_returned, ces_same_returned,
     ces_collected, ces_repaired, ces_copy_and_own, ces_copy_and_own_grown, ces_copy_and_own_nested, ces_copy_below,
-    ces_copy_recursive,
+    ces_copy_recursive, ces_calls_itself, ces_counted,
+    # libEnzyme cannot differentiate this exchange on Julia 1.10.
+    (VERSION >= v"1.11" ? (ces_exchanged,) : ())...,
 )
 # With runtime activity only: the plain modes refuse them for another reason on some versions of Julia.
 ces_constant(x) = (
@@ -686,8 +788,20 @@ end
     ces_check(f, CES_REVERSE, CES_FORWARD)
 end
 
-# Several gradients at once stop with a `TypeError` on some versions of Julia if a call gets an error, or what is read from
-# it, as a keyword argument or in a closure.
+@testset "A function that calls itself, differentiated directly" begin
+    want = ces_differences(z -> ces_calls_itself([z[1], z[2]], z[3], 1), [1.2, 2.6, 1.3])
+    for mode in CES_REVERSE
+        y = [1.2, 2.6]
+        dy = zero(y)
+        found = autodiff(mode, Const(ces_calls_itself), Active, Duplicated(y, dy), Active(1.3), Const(1))
+        @test [dy; found[1][2]] ≈ want rtol = 1.0e-6 atol = 1.0e-9
+    end
+    for mode in CES_FORWARD
+        found = autodiff(mode, Const(ces_calls_itself), Duplicated, Duplicated([1.2, 2.6], [0.0, 1.0]), Duplicated(1.3, 1.0), Const(1))
+        @test found[1] ≈ want[2] + want[3] rtol = 1.0e-6
+    end
+end
+
 @testset "The program differentiates while it handles an error" begin
     x = [0.6, 1.3]
     scaled!(x) = (s = ces_guarded([3.0, 4.0], x[1]); ces_put!(x, x[1] * x[2]); s * x[1])
@@ -705,6 +819,8 @@ end
     end
 end
 
+# Several gradients at once stop with a `TypeError` on some versions of Julia if a call gets an error, or what is read from
+# it, as a keyword argument or in a closure.
 @testset "A caught error as a keyword argument, or in a closure" begin
     x = [0.6, 1.3]
     for f in CES_LOST_WITH_OTHERS

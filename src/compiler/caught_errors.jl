@@ -10,7 +10,7 @@
 """
     CaughtErrorWalk
 
-What `mark_caught_error_stores!` has found.
+What `mark_caught_error_stores!` has found in `mod` for `primalf`, the function to differentiate.
 
 - `todo`: values to follow.
 - `origins`: the values that may point into what an error leads to. Each has its origin, an object that leads to
@@ -32,6 +32,7 @@ What `mark_caught_error_stores!` has found.
 """
 struct CaughtErrorWalk
     mod::LLVM.Module
+    primalf::LLVM.Function
     todo::Vector{LLVM.Value}
     origins::Dict{LLVM.Value, Union{Nothing, LLVM.Value}}
     own::Set{LLVM.Value}
@@ -45,8 +46,8 @@ struct CaughtErrorWalk
     copies::Dict{LLVM.Function, LLVM.Function}
     budget::Base.RefValue{Int}
 end
-CaughtErrorWalk(mod::LLVM.Module) = CaughtErrorWalk(
-    mod, LLVM.Value[], Dict{LLVM.Value, Union{Nothing, LLVM.Value}}(), Set{LLVM.Value}(), Set{LLVM.Value}(), Set{LLVM.Value}(),
+CaughtErrorWalk(mod::LLVM.Module, primalf::LLVM.Function) = CaughtErrorWalk(
+    mod, primalf, LLVM.Value[], Dict{LLVM.Value, Union{Nothing, LLVM.Value}}(), Set{LLVM.Value}(), Set{LLVM.Value}(), Set{LLVM.Value}(),
     Set{LLVM.Value}(), Dict{LLVM.Value, Vector{LLVM.Value}}(), Tuple{LLVM.Instruction, LLVM.Instruction}[], Tuple{LLVM.Instruction, LLVM.Value}[],
     Tuple{LLVM.CallInst, Int}[], Dict{LLVM.Function, LLVM.Function}(), Ref(-1),
 )
@@ -86,11 +87,15 @@ end
 # in one call and into an array of the program, which the error holds as well, in another.
 function caught_callee!(walk::CaughtErrorWalk, call::LLVM.CallInst)::LLVM.Function
     fn = call.called_operand::LLVM.Function
-    fn in values(walk.copies) && return fn
+    if fn in values(walk.copies)
+        follow_returned!(walk, call, fn)
+        return fn
+    end
     copied = get(walk.copies, fn, nothing)
     if copied === nothing
         calls = LLVM.CallInst[]
-        direct_call_sites!(calls, fn, walk.mod) && length(calls) == 1 && return fn
+        # The program calls `primalf` from outside, too.
+        fn != walk.primalf && direct_call_sites!(calls, fn, walk.mod) && length(calls) == 1 && return fn
         if walk.budget[] < 0
             walk.budget[] = max(sum(instruction_count, walk.mod.functions; init = 0), READONLY_COPY_FLOOR)
         end
@@ -133,6 +138,10 @@ function copy_caught_callee!(walk::CaughtErrorWalk, fn::LLVM.Function)::LLVM.Fun
     end
     for read in caught_exception_reads(walk.mod)
         read.parent.parent == copied && follow_error!(walk, read)
+    end
+    # So may the walk of a function that it calls be done.
+    for block in copied.blocks, inst in block.instructions
+        isa(inst, LLVM.CallInst) && differentiates_body(inst.called_operand) && follow_returned!(walk, inst, inst.called_operand)
     end
     return copied
 end
@@ -221,7 +230,7 @@ function mark_caught_error_stores!(
         mod::LLVM.Module, primalf::LLVM.Function, args_activity::Vector{API.CDIFFE_TYPE}, read_later::Vector{Pair{Int, Tuple}},
         runtime_activity::Bool,
     )::Nothing
-    walk = CaughtErrorWalk(mod)
+    walk = CaughtErrorWalk(mod, primalf)
     for read in caught_exception_reads(mod)
         follow_error!(walk, read)
     end
@@ -262,6 +271,7 @@ function mark_caught_error_stores!(
     end
     isempty(walk.noted) || add_noted_loads!(walk)
     set_merged_origins!(walk)
+    add_callers_stores!(walk)
     checked = Set{LLVM.Function}()
     if !isempty(walk.stores) || !isempty(walk.operands)
         check, fty = constant_storage_check!(mod)
@@ -484,6 +494,48 @@ function add_caught_store!(walk::CaughtErrorWalk, store::LLVM.Instruction, @nosp
     return nothing
 end
 
+# A function leaves what it writes through an argument with a shadow to its callers (`CHECKED_BY_CALLER`). Add each call
+# that needs such a check: `writes_caught` can miss a write that the walk of the function has found, as the one of
+# `setfield!` with a field name that is known only at run time.
+function add_callers_stores!(walk::CaughtErrorWalk)::Nothing
+    done = Set{LLVM.Argument}()
+    i = 0
+    # A call that this adds may be in a function that has callers of its own.
+    while i < length(walk.stores)
+        i += 1
+        store, ptr = walk.stores[i]
+        origin = walk.origins[ptr]
+        (origin === nothing || !writes_number(store)) && continue
+        fn = store.parent.parent
+        fn == walk.primalf && continue
+        for (n, param) in enumerate(fn.parameters)
+            (param in walk.own && !(param in done) && comes_from(Set{LLVM.Value}((param,)), origin)) || continue
+            push!(done, param)
+            for u in fn.uses
+                call = u.user
+                isa(call, LLVM.CallInst) && call.called_operand == fn || continue
+                op = call.arguments[n]
+                haskey(walk.origins, op) && add_caught_store!(walk, call, op)
+            end
+        end
+    end
+    return nothing
+end
+
+# Whether `store` may write a number that has a derivative, or something that holds one.
+function writes_number(store::LLVM.Instruction)::Bool
+    isa(store, LLVM.CallInst) && return true
+    val = stored_value(store)
+    isa(val, LLVM.Constant) && return false
+    # Nothing tells the bits of a number in an atomic exchange from an integer.
+    return !isa(store, LLVM.StoreInst) || holds_float(val.value_type) || holds_pointer(val.value_type) || holds_float_bits(val) ||
+        moves_number(store)
+end
+
+# What `store`, which is no call, writes. An atomic exchange that compares has the number that it expects before it.
+stored_value(store::LLVM.Instruction)::LLVM.Value =
+    store.operands[isa(store, LLVM.StoreInst) ? 1 : isa(store, LLVM.AtomicCmpXchgInst) ? 3 : 2]
+
 const CAUGHT_ORIGIN = "enzymejl_caught_origin"
 
 # Whether `val` merges the origins of several values (`merge_origins!`).
@@ -625,9 +677,18 @@ function writes_caught(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Boo
     end
     summaries = StorageSummaries(true)
     for i in positions
-        may_store_through(call, i, summaries) && return true
+        (may_store_through(call, i, summaries) || may_put_through(call, i, summaries)) && return true
     end
     return false
+end
+
+# Whether the function that `call` calls may put a pointer that it gets into the memory behind its parameter `i`, such
+# as an array or a boxed number into a list.
+function may_put_through(call::LLVM.CallInst, i::Int, summaries::StorageSummaries)::Bool
+    use = callee_storage_use(
+        call.called_operand::LLVM.Function, Tuple{Int, StoragePath}[(i, object_path())], Tuple{Int, Int, StoragePath}[], summaries,
+    )
+    return use === nothing || !isempty(use.placed)
 end
 
 # Whether the object `origin` leads to the memory that `ptr`, an address or a pointer, points into
@@ -1075,10 +1136,9 @@ end
 # Whether `store` may put something with a derivative into what `ptr` points to.
 function stores_active(gutils::GradientUtils, store::LLVM.Instruction, @nospecialize(ptr::LLVM.Value))::Bool
     summaries = StorageSummaries(true; copies_only = true)
-    isa(store, LLVM.StoreInst) && return may_be_active(gutils, store.operands[1], summaries)
-    for op in (isa(store, LLVM.CallInst) ? collect(LLVM.Value, store.arguments) : collect(LLVM.Value, store.operands))
-        (op == ptr || isa(op, LLVM.Constant)) && continue
-        may_be_active(gutils, op, summaries) && return true
+    isa(store, LLVM.CallInst) || return may_be_active(gutils, stored_value(store), summaries)
+    for op in store.arguments
+        op == ptr || isa(op, LLVM.Constant) || !may_be_active(gutils, op, summaries) || return true
     end
     return false
 end
