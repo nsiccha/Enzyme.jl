@@ -2305,8 +2305,10 @@ function bounds_error_index(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))
         isempty(call.operand_bundles) && isa(call.parent.terminator, LLVM.UnreachableInst)
 end
 
-# Whether an integer, and everything computed from it, stays an integer. The
-# difference of two addresses is a byte offset, which holds no address: Julia 1.12
+# Whether an integer, and everything computed from it, stays an integer. What a comparison
+# finds holds no address, so it can go anywhere: a function that is not inlined returns it, as
+# `pointer(a) != pointer(b)` does on Julia 1.10, where a `Ptr` is an integer. The
+# difference of two addresses is a byte offset, which holds no address either: Julia 1.12
 # computes a `MemoryRef`'s offset from its data pointer that way, and the reverse
 # pass of an inner derivative caches it (`cache_memoryref_pointer_integers`), so a
 # nested derivative stores it into a cache or inserts it into its tape. With bounds checks on,
@@ -2323,7 +2325,7 @@ function never_pointer_again(
         user = u.user
         isa(user, LLVM.Instruction) || return false
         context isa ConstantFields && in_unreachable(context, user) && continue
-        if isa(user, LLVM.SubInst) && all(address_integer, user.operands)
+        if isa(user, LLVM.ICmpInst) || (isa(user, LLVM.SubInst) && all(address_integer, user.operands))
             continue
         elseif isa(user.value_type, LLVM.IntegerType)
             # Returning an integer does not prevent a call from keeping the address, or
