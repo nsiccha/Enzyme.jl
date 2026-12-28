@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward now raise `EnzymeRuntimeActivityError` when a function writes numbers that depend on a
+  differentiated argument through an error that it caught, for example
+  `try b[5] catch e; e.a[1] = x[1] end` and then reads `b[1]`. The error holds the array, but Enzyme has no
+  derivative for what is read from an error, so it was lost without an error, also with runtime activity.
+  Write through the variable that holds the array instead. Programs that only read, print or copy what is in
+  the error are not affected, and neither is one that does not get to the write. If a function returns the
+  array from an error that it caught and only its caller writes there, the derivative can still be lost.
+  Check with `Enzyme.has_dogfood_repair(:caught_error_storage)`.
 - Reverse and Forward now raise `EnzymeRuntimeActivityError` when a function writes numbers that depend
   on a differentiated argument into a `Const` array through a list or a dictionary that holds it, for
   example `h = Any[a]; (h[1]::Vector{Float64})[1] = 2 * x[1]; a[1] * x[2]`. The derivative was lost
