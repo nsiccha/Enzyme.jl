@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and `gradient` give the right derivatives for structs whose fields hold numbers but have
+  no concrete type, as in `struct P; a; b; end` or `a::Real`. All such fields got the sum of their
+  derivatives, without an error, and the next call could start with old values. `make_zero`,
+  `make_zero!` and `remake_zero!` gave them one shared zero. The same holds for `Ref{Any}`, `Vector{Any}`,
+  `Dict{Symbol, Any}` and variables that a closure changes, and for two immutable structs with equal
+  contents. Check for `untyped_field_zeros` with `Enzyme.has_dogfood_repair`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
   an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`

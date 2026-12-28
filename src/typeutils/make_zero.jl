@@ -146,6 +146,21 @@ end
 end
 
 
+# `x`, as an object of its own if a field or an element of the declared type `T` holds it as one.
+#
+# Julia keeps a number in a field without a concrete type, such as `a::Any`, as an object, and
+# Reverse adds to the number in that object. But compiled code returns a zero as one ready-made
+# object. All such fields then shared one zero: each got the sum of all derivatives, and the next
+# `make_zero` returned that sum.
+@inline function make_zero_own(@nospecialize(T::Type), @nospecialize(x))
+    return Base.allocatedinline(T) || !isbits(x) ? x : make_zero_new_object(x)
+end
+@noinline function make_zero_new_object(@nospecialize(x))
+    return GC.@preserve x ccall(
+        :jl_new_bits, Any, (Any, Ptr{Cvoid}), typeof(x), ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
+    )
+end
+
 # The shadow the table `seen` holds for `prev`. Every method below stores a shadow
 # of `prev`'s own type, and so does `deepcopy_internal`. Asserting that type keeps
 # the read inferred: without it a method's return type annotation converts the
@@ -276,7 +291,7 @@ end
     make_zero_seen!(seen, newa, prev)
     for I in eachindex(prev)
         if isassigned(prev, I)
-            @inbounds newa[I] = make_zero_part(seen, prev[I], Val(copy_if_inactive))
+            @inbounds newa[I] = make_zero_own(eltype(RT), make_zero_part(seen, prev[I], Val(copy_if_inactive)))
         end
     end
     return newa
@@ -300,7 +315,7 @@ else
         make_zero_seen!(seen, newa, prev)
         for I in eachindex(prev)
             if isassigned(prev, I)
-                @inbounds newa[I] = make_zero_part(seen, prev[I], Val(copy_if_inactive))
+                @inbounds newa[I] = make_zero_own(eltype(RT), make_zero_part(seen, prev[I], Val(copy_if_inactive)))
             end
         end
         return newa
@@ -379,6 +394,17 @@ end
     return N <= MAKE_ZERO_FLAT_FIELDS ? ntuple(f, Val(N)) : ntuple(f, N)
 end
 
+# The named tuple of type `NT` with the fields `x`, each of them its own object where `NT` does
+# not store it inline.
+@inline function make_zero_named_tuple(::Type{NT}, x::Tuple) where {NT <: NamedTuple}
+    all(Base.allocatedinline, fieldtypes(NT)) && return NT(x)
+    return make_zero_boxed_named_tuple(NT, x)::NT
+end
+@noinline function make_zero_boxed_named_tuple(@nospecialize(NT::Type), @nospecialize(x::Tuple))
+    flds = Any[make_zero_own(fieldtype(NT, i), getfield(x, i)) for i in 1:length(x)]
+    return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), NT, flds, length(flds))
+end
+
 @inline function EnzymeCore.make_zero(
         ::Type{NamedTuple{A, RT}},
         seen::IdDict,
@@ -389,7 +415,8 @@ end
     # Use the values' concrete tuple type and restore the declarations on return.
     prevtup = values(prev)
     TT = Core.Typeof(prevtup)
-    return NamedTuple{A, RT}(EnzymeCore.make_zero(TT, seen, prevtup, Val(copy_if_inactive)))
+    zeros = EnzymeCore.make_zero(TT, seen, prevtup, Val(copy_if_inactive))
+    return make_zero_named_tuple(NamedTuple{A, RT}, zeros)
 end
 
 @inline function EnzymeCore.make_zero(
@@ -404,7 +431,7 @@ end
     prev2 = prev.contents
     res = Core.Box()
     make_zero_seen!(seen, res, prev)
-    res.contents = EnzymeCore.make_zero(Core.Typeof(prev2), seen, prev2, Val(copy_if_inactive))
+    res.contents = make_zero_own(Any, EnzymeCore.make_zero(Core.Typeof(prev2), seen, prev2, Val(copy_if_inactive)))
     return res
 end
 
@@ -420,7 +447,7 @@ end
     data = Vector{Any}(undef, length(prev))
     for i in eachindex(prev)
         v = prev[i]
-        @inbounds data[i] = EnzymeCore.make_zero(Core.Typeof(v), seen, v, Val(copy_if_inactive))
+        @inbounds data[i] = make_zero_own(Any, EnzymeCore.make_zero(Core.Typeof(v), seen, v, Val(copy_if_inactive)))
     end
     newa = Core.svec(data...)
     make_zero_seen!(seen, newa, prev)
@@ -440,7 +467,7 @@ end
     make_zero_seen!(seen, res, prev)
     for (k, v) in prev
         new_v = EnzymeCore.make_zero(Core.Typeof(v), seen, v, Val(copy_if_inactive))
-        res[k] = new_v
+        res[k] = make_zero_own(valtype(RT), new_v)
     end
     return res
 end
@@ -502,14 +529,13 @@ end
     # The only value of its type is its own shadow. This saves the lookup of `guaranteed_const`
     # at run time for most values without derivatives.
     Base.issingletontype(RT) && return prev::RT
-    # For the same reason a mutable struct is first looked up in `seen`, where it is found by its
-    # address. An immutable one is hashed by its contents, so there the type goes first.
-    seen_first = Base.ismutabletype(RT)
-    seen_first && haskey(seen, prev) && return seen[prev]::RT
+    # A mutable struct is looked up in `seen`, where it is found by its address. An immutable one
+    # would be found by its contents, and two fields with equal contents would share one shadow.
+    # `deepcopy` does not look it up either.
+    Base.ismutabletype(RT) && haskey(seen, prev) && return seen[prev]::RT
     if guaranteed_const(RT)
         return (copy_if_inactive ? Base.deepcopy_internal(prev, seen) : prev)::RT
     end
-    seen_first || !haskey(seen, prev) || return seen[prev]::RT
     return make_zero_struct(RT, seen, prev, Val(copy_if_inactive))
 end
 
@@ -525,7 +551,8 @@ end
         make_zero_seen!(seen, y, prev)
         for i in 1:nf
             if isdefined(prev, i)
-                make_zero_setfield!(y, i, make_zero_field(RT, seen, getfield(prev, i), copy_if_inactive))
+                x = make_zero_field(RT, seen, getfield(prev, i), copy_if_inactive)
+                make_zero_setfield!(y, i, make_zero_own(fieldtype(RT, i), x))
             end
         end
         return y
@@ -536,22 +563,20 @@ end
     flds = Vector{Any}(undef, nf)
     for i in 1:nf
         if isdefined(prev, i)
-            flds[i] = make_zero_field(RT, seen, getfield(prev, i), copy_if_inactive)
+            flds[i] = make_zero_own(fieldtype(RT, i), make_zero_field(RT, seen, getfield(prev, i), copy_if_inactive))
         else
             nf = i - 1 # rest of tail must be undefined values
             break
         end
     end
-    y = ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), RT, flds, nf)::RT
-    make_zero_seen!(seen, y, prev)
-    return y
+    return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), RT, flds, nf)::RT
 end
 
 # The same, compiled once for all types.
 Base.@nospecializeinfer @noinline function make_zero_struct_shared(
         @nospecialize(RT::Type), seen::IdDict, @nospecialize(prev), copy_if_inactive::Val,
     )
-    haskey(seen, prev) && return seen[prev]::RT
+    ismutable(prev) && haskey(seen, prev) && return seen[prev]::RT
     return make_zero_struct(RT, seen, prev, copy_if_inactive)
 end
 
@@ -599,7 +624,8 @@ function make_zero_immutable!(prev::NamedTuple{a, b}, seen::S)::NamedTuple{a, b}
     if guaranteed_const(NamedTuple{a, b})
         return prev  # unreachable from make_zero!
     end
-    return NamedTuple{a, b}(
+    return make_zero_named_tuple(
+        NamedTuple{a, b},
         ntuple(Val(length(b.parameters))) do i
             Base.@_inline_meta
             p = prev[a[i]]
@@ -633,7 +659,7 @@ function make_zero_immutable!(prev::T, seen::S)::T where {T, S}
             flds[i] = if guaranteed_const(ST)
                 xi
             elseif !ismutabletype(ST)
-                make_zero_immutable!(xi, seen)
+                make_zero_own(fieldtype(T, i), make_zero_immutable!(xi, seen))
             else
                 EnzymeCore.make_zero!(xi, seen)
                 xi
@@ -792,7 +818,7 @@ macro register_make_zero_inplace(sym)
                     if guaranteed_const(SBT)
                         continue
                     elseif !ismutabletype(SBT)
-                        @inbounds prev[I] = make_zero_immutable!(pv, seen)
+                        @inbounds prev[I] = make_zero_own(T, make_zero_immutable!(pv, seen))
                     else
                         $sym(pv, seen)
                     end
@@ -818,7 +844,7 @@ macro register_make_zero_inplace(sym)
                         if guaranteed_const(SBT)
                             continue
                         elseif !ismutabletype(SBT)
-                            @inbounds prev[I] = make_zero_immutable!(pv, seen)
+                            @inbounds prev[I] = make_zero_own(T, make_zero_immutable!(pv, seen))
                         else
                             $sym(pv, seen)
                         end
@@ -844,7 +870,7 @@ macro register_make_zero_inplace(sym)
             if guaranteed_const(SBT)
                 return nothing
             elseif !ismutabletype(SBT)
-                prev[] = make_zero_immutable!(pv, seen)
+                prev[] = make_zero_own(T, make_zero_immutable!(pv, seen))
             else
                 $sym(pv, seen)
             end
@@ -861,7 +887,7 @@ macro register_make_zero_inplace(sym)
             if guaranteed_const(SBT)
                 return nothing
             elseif !ismutabletype(SBT)
-                prev.contents = make_zero_immutable!(pv, seen)
+                prev.contents = make_zero_own(Any, make_zero_immutable!(pv, seen))
             else
                 $sym(pv, seen)
             end
@@ -878,7 +904,7 @@ macro register_make_zero_inplace(sym)
                 if guaranteed_const(SBT)
                     continue
                 elseif !ismutabletype(SBT)
-                    prev[k] = make_zero_immutable!(v, seen)
+                    prev[k] = make_zero_own(valtype(prev), make_zero_immutable!(v, seen))
                 else
                     $sym(v, seen)
                 end
@@ -930,7 +956,7 @@ end
             if activitystate == AnyState  # guaranteed_const
             elseif ismutabletype(T) && !ismutabletype(SBT)
                 yi = make_zero_immutable!(xi, seen)
-                make_zero_setfield!(prev, i, yi)
+                make_zero_setfield!(prev, i, make_zero_own(fieldtype(T, i), yi))
             elseif activitystate == DupState
                 EnzymeCore.make_zero!(xi, seen)
             else
@@ -966,7 +992,7 @@ end
             if activitystate == AnyState  # guaranteed_const
             elseif ismutabletype(T) && !ismutabletype(SBT)
                 yi = make_zero_immutable!(xi, seen)
-                make_zero_setfield!(prev, i, yi)
+                make_zero_setfield!(prev, i, make_zero_own(fieldtype(T, i), yi))
             elseif activitystate == DupState
                 EnzymeCore.make_zero!(xi, seen)
             elseif activitystate == MixedState
