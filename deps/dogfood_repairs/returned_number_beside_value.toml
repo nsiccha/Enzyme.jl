@@ -1,0 +1,2 @@
+summary = "C/C++ plugin: the derivative of a number that a function returns beside another value, such as { double, i64 } or { double, ptr }, is kept instead of silently zero, also where a struct is put together from a vector with zeros in it or holds the number behind a pointer and an integer; if a returned number and a pointer are both used, the plugin stops with an error"
+libenzyme_build = "26c3539c2c39b93804bb1605368a80f1ec9c9b29"
