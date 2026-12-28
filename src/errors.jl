@@ -2179,7 +2179,7 @@ const NONCOLLECTING_JULIA_CALLS = (
 may_collect(@nospecialize(inst::LLVM.Instruction))::Bool = false
 function may_collect(inst::LLVM.CallInst)::Bool
     nm = called_function_name(inst)
-    return !(startswith(nm, "llvm.") || startswith(nm, COMPARED_FLOAT) || nm in NONCOLLECTING_JULIA_CALLS)
+    return !(startswith(nm, "llvm.") || startswith(nm, COMPARED_FLOAT) || names_slot_mark(nm) || nm in NONCOLLECTING_JULIA_CALLS)
 end
 
 # The pointer that `inst` writes through: a store, or a memory intrinsic.
