@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- The derivatives of LogExpFunctions' `xlog1py(x, y)` and `xexpy(x, y)` by `x` are now right
+  at `x = 0`, in Forward and Reverse. They were 0 without an error, where they are `log1p(y)`
+  and `exp(y)`. The slope of a `Beta(a, b)` log density by `b` was therefore wrong at `b = 1`.
+  `xlogy` had the same error unless both arguments were `Float64`. The derivative of `xlogx`
+  at 0 is now `-Inf`, as for `xlogy(x, 0.0)` by `x`, and no longer 0. A broadcast of `xexpy`
+  over 1,000 numbers takes about 1.5 times as long to differentiate as before.
+  Check with `Enzyme.has_dogfood_repair(:product_limit_slopes)`.
+
 - After a floating-point work vector grows, Reverse leaves its gradient
   buffer large enough for another call. On Julia 1.10, reusing the pair
   could write past the end of the buffer and crash Julia. The gradients

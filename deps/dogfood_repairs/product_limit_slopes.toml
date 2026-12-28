@@ -1,0 +1,2 @@
+summary = "The derivatives of LogExpFunctions' xlog1py, xexpy, xlogx and (for Float32, Float16 and mixed argument types) xlogy by x are right at x = 0, where they were silently 0, as in the slope of a Beta log density by a shape of 1"
+tests = ["test/ext/logexpfunctions.jl"]
