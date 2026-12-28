@@ -403,7 +403,8 @@ rests_on_open(open::OpenSummaries)::Bool = !isempty(open.rests_on) && open.rests
 # pointers into the objects for which such a question is open: data that comes from one of them, or
 # goes there, is looked at in its own walk (`in_walked`). `met_walked` says that an answer rests on
 # that, so that it does not hold for another object. `leading` has the parameters that the result of a
-# callee may lead to (`leading_operands`).
+# callee may lead to (`leading_operands`), and `catches` whether the program may go on after an error, once
+# that is known (`goes_on_after_error`).
 struct ActiveOrigins
     active::Set{LLVM.Value}
     constant::Set{LLVM.Value}
@@ -416,11 +417,12 @@ struct ActiveOrigins
     walked::Vector{Dict{LLVM.Value, StoragePath}}
     met_walked::Base.RefValue{Bool}
     leading::Dict{LLVM.Function, Vector{Int}}
+    catches::Base.RefValue{Union{Nothing, Bool}}
 end
 ActiveOrigins() = ActiveOrigins(
     Set{LLVM.Value}(), Set{LLVM.Value}(), LLVM.Value[], KnownStorageUses(), OpenSummaries(), Set{LLVM.Function}(),
     Dict{Tuple{LLVM.Value, Int}, Int}(), Dict{LLVM.Value, Bool}(), Dict{LLVM.Value, StoragePath}[], Ref(false),
-    Dict{LLVM.Function, Vector{Int}}(),
+    Dict{LLVM.Function, Vector{Int}}(), Ref{Union{Nothing, Bool}}(nothing),
 )
 
 # Whether `ptr` points into an object that is walked already to see where numbers come from.
@@ -1048,17 +1050,16 @@ end
 
 # What `made_of_constants` has met: `sources` are the values still to look at, from which numbers or
 # pointers come, and `memory` the pointers into memory that the function makes whose uses are still to
-# look at. `functions` are the ones that get such memory, `copied` says that what it holds goes elsewhere,
-# `elements_hold` that the elements of an array may be pointers, and `named` that an error may name it.
+# look at. `catches` says whether the program may go on after an error (`goes_on_after_error`), `copied` that what
+# such memory holds goes elsewhere, and `elements_hold` that the elements of an array may be pointers.
 mutable struct ConstantMemory
     const sources::Vector{LLVM.Value}
     const met::Set{LLVM.Value}
     const memory::Vector{LLVM.Value}
     const reached::Set{LLVM.Value}
-    const functions::Set{LLVM.Function}
+    const catches::Bool
     copied::Bool
     elements_hold::Bool
-    named::Bool
 end
 
 # How many values `made_of_constants` looks at before libEnzyme's answer stands.
@@ -1075,8 +1076,10 @@ those known here. With any other one, such as a call of code without a body, lib
 function made_of_constants(
         gutils::GradientUtils, @nospecialize(val::LLVM.Value), summaries::StorageSummaries, origins::ActiveOrigins,
     )::Bool
+    isa(val, LLVM.Instruction) || return false
     walk = ConstantMemory(
-        LLVM.Value[val], Set{LLVM.Value}((val,)), LLVM.Value[], Set{LLVM.Value}(), Set{LLVM.Function}(), false, false, false,
+        LLVM.Value[val], Set{LLVM.Value}((val,)), LLVM.Value[], Set{LLVM.Value}(),
+        goes_on_after_error(origins, val.parent.parent.parent), false, false,
     )
     while true
         length(walk.met) + length(walk.reached) > MAX_CONSTANT_SOURCES && return false
@@ -1085,15 +1088,45 @@ function made_of_constants(
         elseif !isempty(walk.memory)
             gets_known_uses!(walk, pop!(walk.memory)) || return false
         else
-            # Another pointer to what the elements refer to is not followed, nor one from a caught error.
-            return !(walk.copied && walk.elements_hold) && !(walk.named && any(uses_caught_error, walk.functions))
+            # Another pointer to what the elements refer to is not followed. A write through a caught error
+            # that names the memory raises where it happens (`mark_caught_error_stores!`).
+            return !(walk.copied && walk.elements_hold)
         end
     end
     return
 end
 
-# Whether `f` may go on after an error that is read somewhere, so that code can write to the array in it.
-uses_caught_error(f::LLVM.Function)::Bool = resumes_after_exception(f) && !isempty(caught_exception_reads(f.parent))
+# Whether a function of `mod` may go on after an error, and so read what was written before a `throw`.
+function goes_on_after_error(origins::ActiveOrigins, mod::LLVM.Module)::Bool
+    known = origins.catches[]
+    known === nothing || return known
+    return origins.catches[] = goes_on_after_error(mod)
+end
+
+function goes_on_after_error(mod::LLVM.Module)::Bool
+    # Most programs have no handler at all.
+    fns = mod.functions
+    found = false
+    for names in (EXCEPTION_HANDLER_PUSHES, EXCEPTION_HANDLER_ENTRIES), nm in names
+        found |= haskey(fns, nm) && !isempty(fns[nm].uses)
+    end
+    found || return false
+    for fn in fns
+        !isempty(fn.blocks) && resumes_after_exception(fn) && return true
+    end
+    return false
+end
+
+# Whether `inst` is in a block that ends in a `throw`.
+before_throw(inst::LLVM.Instruction)::Bool = isa(inst.parent.terminator, LLVM.UnreachableInst)
+
+# Whether `call` is what throws: the last call of such a block. It may name its arguments in the error, but
+# writes nothing.
+throws_error(call::LLVM.CallInst)::Bool = before_throw(call) && LLVM.next(call) == call.parent.terminator
+
+# Whether the function that `call` calls is declared to do nothing with derivatives, such as `string`.
+is_inactive_call(call::LLVM.CallInst)::Bool = isa(call.called_operand, LLVM.Function) &&
+    haskey(call.called_operand.function_attributes, "enzyme_inactive")
 
 function add_source!(walk::ConstantMemory, @nospecialize(val::LLVM.Value))::Nothing
     val in walk.met && return nothing
@@ -1243,12 +1276,9 @@ function known_call!(walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(pt
     ptr in call.arguments || return true
     nm = called_function_name(call)
     is_storage_neutral_call(nm) && return true
-    push!(walk.functions, call.parent.parent)
-    # A call that throws an error, such as a bounds error, which gets the array to name it.
-    if !startswith(nm, "llvm.") && isa(call.parent.terminator, LLVM.UnreachableInst)
-        walk.named = true
-        return true
-    end
+    # An error such as a bounds error names the array. What comes before it is seen by nobody if no one goes on.
+    throws_error(call) && return true
+    !walk.catches && !startswith(nm, "llvm.") && before_throw(call) && return true
     if same_memory(call) !== nothing
         add_memory!(walk, call)
         return true
@@ -1263,9 +1293,11 @@ function known_call!(walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(pt
             walk.copied = true
         end
         return true
-    elseif copies_array(call) || only_reads(call, ptr)
+    elseif before_throw(call) && is_inactive_call(call)
+        # Such as one for the text of the error.
+        return true
+    elseif copies_array(call) || only_reads(call, ptr, Set{LLVM.Argument}(), walk.catches)
         walk.copied = true
-        has_body(call) && (walk.named = true)
         holds_pointer(call.value_type) && !copies_array(call) && may_return(call, ptr) && add_memory!(walk, call)
         return true
     end
@@ -1289,7 +1321,6 @@ end
 function only_gets_numbers(walk::ConstantMemory, param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
     param in seen && return true
     push!(seen, param)
-    push!(walk.functions, param.parent)
     pointers = Set{LLVM.Value}((param,))
     todo = LLVM.Value[param]
     while !isempty(todo)
@@ -1303,7 +1334,6 @@ function only_gets_numbers(walk::ConstantMemory, param::LLVM.Argument, seen::Set
                 holds_pointer(user.operands[1].value_type) || continue
                 holder = thrown_object(user)
                 holder === nothing && return false
-                walk.named = true
                 holder in pointers && continue
                 push!(pointers, holder)
                 push!(todo, holder)
@@ -1346,11 +1376,8 @@ function only_hands_numbers(
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
         return is_pointerfree_copy(call, enzyme_context())
     end
-    throws = !startswith(nm, "llvm.") && isa(call.parent.terminator, LLVM.UnreachableInst)
-    if throws || only_reads(call, ptr)
-        (throws || has_body(call)) && (walk.named = true)
-        return true
-    end
+    before_throw(call) && (!walk.catches || throws_error(call) || is_inactive_call(call)) && return true
+    only_reads(call, ptr, Set{LLVM.Argument}(), walk.catches) && return true
     called = call.called_operand
     (differentiates_body(called) && length(call.arguments) <= length(called.parameters)) || return false
     for (i, op) in enumerate(call.arguments)
@@ -4845,7 +4872,7 @@ end
 # Whether `call` does nothing but read what `ptr`, one of its operands, points to or leads to.
 function only_reads(
         call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value),
-        seen::Set{LLVM.Argument} = Set{LLVM.Argument}(),
+        seen::Set{LLVM.Argument} = Set{LLVM.Argument}(), catches::Bool = false,
     )::Bool
     called = call.called_operand
     isa(called, LLVM.Function) || return false
@@ -4856,7 +4883,7 @@ function only_reads(
             (is_readonly_parameter(call, called, i) && !holds_pointer(call.value_type)) || return false
         elseif !(called.parameters[i] in seen)
             push!(seen, called.parameters[i])
-            is_only_read(called.parameters[i], seen) || return false
+            is_only_read(called.parameters[i], seen, catches) || return false
         end
     end
     return true
@@ -4884,7 +4911,8 @@ function may_return(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Bool
     return false
 end
 
-function is_only_read(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
+# With `catches`, what comes before a `throw` counts, too: the program may go on after the error.
+function is_only_read(param::LLVM.Argument, seen::Set{LLVM.Argument}, catches::Bool)::Bool
     pointers = Set{LLVM.Value}((param,))
     todo = LLVM.Value[param]
     while !isempty(todo)
@@ -4892,10 +4920,24 @@ function is_only_read(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
         for u in ptr.uses
             user = u.user
             isa(user, LLVM.Instruction) || return false
-            (isa(user, LLVM.ICmpInst) || isa(user, LLVM.RetInst) || isa(user.parent.terminator, LLVM.UnreachableInst)) && continue
+            (isa(user, LLVM.ICmpInst) || isa(user, LLVM.RetInst)) && continue
+            if before_throw(user)
+                catches || continue
+                # The error may name the array, and its text may have what is in it.
+                isa(user, LLVM.CallInst) && (throws_error(user) || is_inactive_call(user)) && continue
+                isa(user, LLVM.InsertValueInst) && continue
+                if isa(user, LLVM.StoreInst)
+                    holder = thrown_object(user)
+                    holder === nothing && return false
+                    user.operands[1] == ptr && !(holder in pointers) || continue
+                    push!(pointers, holder)
+                    push!(todo, holder)
+                    continue
+                end
+            end
             if isa(user, LLVM.CallInst)
                 is_storage_neutral_call(called_function_name(user)) && continue
-                same_memory(user) !== nothing || only_reads(user, ptr, seen) || return false
+                same_memory(user) !== nothing || only_reads(user, ptr, seen, catches) || return false
             elseif isa(user, LLVM.PtrToIntInst)
                 only_computed_with(user, Set{LLVM.Value}()) || return false
             elseif isa(user, LLVM.InsertValueInst)
