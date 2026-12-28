@@ -1,0 +1,3 @@
+summary = "Keep a value that the next iteration of a loop needs when it was loaded from memory the reverse pass rebuilds in each iteration"
+libenzyme_build = "c45698d182b9e692c80f30ebb11cc64bcae94d1f"
+tests = ["test/loop_carried_lengths.jl"]
