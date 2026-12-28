@@ -21,7 +21,16 @@ struct TrySlots
 end
 
 function TrySlots(f::LLVM.Function)
-    slots = TrySlots(LLVM.datalayout(f.parent), Dict(), Dict(), Dict(), Dict(), [])
+    # Typed: converting an untyped `Dict()` calls methods that any package can extend, and Julia then
+    # discards the compiled code of everything that calls this.
+    slots = TrySlots(
+        LLVM.datalayout(f.parent),
+        Dict{LLVM.Instruction, Tuple{LLVM.AllocaInst, UnitRange{Int}}}(),
+        Dict{LLVM.AllocaInst, Vector{LLVM.StoreInst}}(),
+        Dict{LLVM.AllocaInst, BitSet}(),
+        Dict{LLVM.Instruction, BitSet}(),
+        Tuple{LLVM.Instruction, BitSet}[],
+    )
     for bb in f.blocks, inst in bb.instructions
         isa(inst, LLVM.AllocaInst) && add_slot!(slots, inst)
     end
