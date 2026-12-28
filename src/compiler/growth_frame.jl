@@ -115,9 +115,14 @@ end
         if shadow[i] !== workspace_zero(eltype(shadow))
             seeds = shared_output_seeds!()::OutputSeeds
             # Only the table is shared. Copy the vector outside the lock.
-            if !Base.@lock(seeds.lock, haskey(seeds.data, shadow))
+            found = Base.@lock seeds.lock get(seeds.data, shadow, nothing)
+            if found === nothing
                 snapshot = copy(shadow)
-                Base.@lock seeds.lock seeds.data[shadow] = snapshot
+                Base.@lock seeds.lock begin
+                    # IdDict does not specialize on its key and value.
+                    # Keep their concrete types visible through the store.
+                    @inline setindex!(seeds.data, snapshot, shadow)
+                end
             end
             break
         end
