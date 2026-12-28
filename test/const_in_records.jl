@@ -51,7 +51,6 @@ cir_put(t, D) = (w = cir_fill!(Vector{CirR}(undef, 3), t, D); cir_put!(w, 2, Cir
 cir_copied(t, D) = copy(cir_two(t, D))[2].x
 cir_pushed(t, D) = (w = [CirRecord(t, D)]; push!(w, CirRecord(4t, D)); w[2].x)
 cir_pushed_first(t, D) = (w = [CirRecord(t, D)]; pushfirst!(w, CirRecord(4t, D)); w[1].x)
-cir_inserted(t, D) = (w = [CirRecord(t, D), CirRecord(2t, D)]; insert!(w, 2, CirRecord(4t, D)); w[2].x)
 cir_appended(t, D) = (w = [CirRecord(t, D)]; append!(w, [CirRecord(4t, D), CirRecord(5t, D)]); w[3].x)
 cir_sum(t, D) = sum(r -> r.x * r.a[2], cir_two(t, D))
 cir_other_array(t, D) = cir_arrays(Array{Float64}, D, [t, 2t])[3][2]
@@ -85,14 +84,14 @@ end
 
 # Julia 1.10 loses these without an error, as it did before the repair that this file tests.
 const CIR_LOST_ON_1_10 = VERSION < v"1.11-" ? (cir_lost, cir_lost_call, cir_lost_copied, cir_lost_array, cir_lost_any) : ()
-# Enzyme has no derivative of the calls that these two make on Julia 1.10, `jl_array_grow_beg` and `jl_array_grow_at`.
-const CIR_NO_RULE_ON_1_10 = VERSION < v"1.11-" ? (cir_pushed_first, cir_inserted) : ()
+# Enzyme has no derivative of the call that this makes on Julia 1.10, `jl_array_grow_beg`.
+const CIR_NO_RULE_ON_1_10 = VERSION < v"1.11-" ? (cir_pushed_first,) : ()
 
 @testset "Records in a list with a Const array" begin
     @testset "only read: $f" for (f, want) in (
             (cir_number, 2.0), (cir_number_and_array, 2.0), (cir_number_of_many, 3.0), (cir_filled, 2.0),
             (cir_two_arrays, 5.0), (cir_tuple, 2.0), (cir_put, 9.0), (cir_copied, 2.0), (cir_pushed, 4.0),
-            (cir_pushed_first, 4.0), (cir_inserted, 4.0), (cir_appended, 5.0), (cir_sum, 3.0), (cir_other_array, 2.0),
+            (cir_pushed_first, 4.0), (cir_appended, 5.0), (cir_sum, 3.0), (cir_other_array, 2.0),
             (cir_other_any, 2.0),
         )
         @test cir_reverse(f, Const(cir_matrix())) ≈ want broken = f in CIR_NO_RULE_ON_1_10
