@@ -510,8 +510,9 @@ end
 @static if VERSION < v"1.11-"
     const MFP_ELEMENTS = Vector{MFP_UNION}
     mfp_elements_fixture(T, element, tag) = """
-    define void @test({} addrspace(10)* $T %array, i64* %out, i64 %i, i64 %j) {
+    define void @test({} addrspace(10)* $T %array, i64 %i, i64 %j) {
     entry:
+        %out = alloca i64
         %fields = addrspacecast {} addrspace(10)* %array to i64 addrspace(13)* addrspace(11)*
         %data = load i64 addrspace(13)*, i64 addrspace(13)* addrspace(11)* %fields
         %words = bitcast i64 addrspace(13)* addrspace(11)* %fields to i64 addrspace(11)*
@@ -536,8 +537,9 @@ else
     const MFP_ELEMENTS = Memory{MFP_UNION}
     mfp_elements_fixture(T, element, tag) = """
     declare ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10), ptr)
-    define void @test(ptr addrspace(10) $T %memory, ptr %out, i64 %i, i64 %j) {
+    define void @test(ptr addrspace(10) $T %memory, i64 %i, i64 %j) {
     entry:
+        %out = alloca i64
         %fields = addrspacecast ptr addrspace(10) %memory to ptr addrspace(11)
         %size = load i64, ptr addrspace(11) %fields
         %data_at = getelementptr i8, ptr addrspace(11) %fields, i64 8
@@ -568,7 +570,7 @@ end
             mod = parse(LLVM.Module, mfp_elements_fixture(T, element, tag))
             fn = mod.functions["test"]
             enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
-            copies = GC.@preserve MFP_ELEMENTS Enzyme.Compiler.split_float_element_copies!(fn, enzyme_ctx)
+            copies = GC.@preserve MFP_ELEMENTS Enzyme.Compiler.split_float_element_copies!(fn, enzyme_ctx, true)
             @test copies == (proven ? (1, 0) : (0, 1))
             LLVM.verify(mod)
             @test any(load -> load.value_type == LLVM.DoubleType(), mfp_loads(fn)) == proven
@@ -576,9 +578,33 @@ end
     end
 end
 
+# A `Float32` in the second half of an element is a part of another number, so the array keeps one data
+# pointer. The copy must stay as it is then: a `Float64` read through the same pointer stops Enzyme.
+@testset "A copy beside a read of part $half of the element" for (half, proven) in ((0, true), (1, false))
+    LLVM.Context() do ctx
+        T = "\"enzymejl_parmtype\"=\"$(UInt(Enzyme.Compiler.unsafe_to_pointer(MFP_ELEMENTS)))\" " *
+            "\"enzymejl_parmtype_ref\"=\"$(UInt(Enzyme.Compiler.GPUCompiler.MUT_REF))\""
+        out = mfp_pointer(ctx, "i64")
+        words, floats = LLVM.supports_typed_pointers(ctx) ? ("i64 addrspace(13)*", "float addrspace(13)*") : ("ptr addrspace(13)", "ptr addrspace(13)")
+        source = replace(
+            mfp_elements_fixture(T, "%i", "%i"),
+            "store i64 %element, $out %out" => """
+                %parts = bitcast $words %element_at to $floats
+                    %half_at = getelementptr float, $floats %parts, i64 $half
+                    %half = load float, $floats %half_at
+                    store i64 %element, $out %out""",
+        )
+        mod = parse(LLVM.Module, source)
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+        copies = GC.@preserve MFP_ELEMENTS Enzyme.Compiler.split_float_element_copies!(mod.functions["test"], enzyme_ctx, false)
+        @test copies == (proven ? (1, 0) : (0, 1))
+        @test !any(load -> load.value_type == LLVM.DoubleType(), mfp_loads(mod.functions["test"]))
+    end
+end
+
 # The number is chosen by a comparison that comes after a write to memory. It cannot be read as a
 # `Float64` before that write, where the choice is not known yet, nor after it.
-@testset "A copied element is read after what chooses it" begin
+@testset "A copied element is read after what chooses it: $chosen" for chosen in ("fcmp ogt double %y, 3.0", "trunc i8 %b to i1")
     LLVM.Context() do ctx
         T = "\"enzymejl_parmtype\"=\"$(UInt(Enzyme.Compiler.unsafe_to_pointer(MFP_ELEMENTS)))\" " *
             "\"enzymejl_parmtype_ref\"=\"$(UInt(Enzyme.Compiler.GPUCompiler.MUT_REF))\""
@@ -586,17 +612,17 @@ end
         words, bytes = LLVM.supports_typed_pointers(ctx) ? ("i64 addrspace(13)*", "i8 addrspace(13)*") : ("ptr addrspace(13)", "ptr addrspace(13)")
         source = replace(
             mfp_elements_fixture(T, "%i", "%i"),
-            "%i, i64 %j)" => "%i, i64 %j, $double %w, double %y)",
+            "%i, i64 %j)" => "%i, i64 %j, $double %w, double %y, i8 %b)",
             "store i64 %element, $out %out" => """
                 store double %y, $double %w
-                    %chosen = fcmp ogt double %y, 3.0
+                    %chosen = $chosen
                     %number = select i1 %chosen, i64 %element, i64 0
                     store i8 1, $bytes %tag_at
                     store i64 %number, $words %element_at""",
         )
         mod = parse(LLVM.Module, source)
         enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
-        copies = GC.@preserve MFP_ELEMENTS Enzyme.Compiler.split_float_element_copies!(mod.functions["test"], enzyme_ctx)
+        copies = GC.@preserve MFP_ELEMENTS Enzyme.Compiler.split_float_element_copies!(mod.functions["test"], enzyme_ctx, true)
         LLVM.verify(mod)
         @test copies == (0, 1)
     end
@@ -755,6 +781,75 @@ mfp_hold(holder, v, x) = (holder.t = v[1]; x[1]^2)
 @testset "A copy to a field that holds either type, of $T" for T in (Float32, Float64)
     dx = [0.0]
     autodiff(Reverse, Const(mfp_hold), Active, Const(MFPHolder(0.0)), Const(mfp_bits((T, Float64), [0.4, 0.8])), Duplicated([3.0], dx))
+    @test dx == [6.0]
+end
+
+# After the first copy, each path has loaded the memory of the array for itself.
+function mfp_copy_two!(u, v, j)
+    @inbounds u[1] = v[2]
+    @inbounds u[j] = v[1]
+    return nothing
+end
+
+@testset "Two copies to one array, of $T" for T in ((Float64, Float64), (Float32, Float64), (Float64, Float32))
+    u, v = mfp_bits((Float32, Float64), [0.0, 1.0]), mfp_bits(T, [0.4, 0.8])
+    du, dv = mfp_bits(reverse(T), [2.0, 3.0]), mfp_bits(T, [0.0, 0.0])
+    autodiff(Reverse, Const(mfp_copy_two!), Const, Duplicated(u, du), Duplicated(v, dv), Const(2))
+    @test u == [v[2], v[1]]
+    @test dv == [3.0, 2.0]
+    @test du == [0.0, 0.0]
+end
+
+# One array, reached both as each path of the first copy has loaded it and through the merge of these.
+# Each has only one type there. All the arrays are constant.
+function mfp_copy_and_write(u, v, w, j, x)
+    @inbounds u[1] = v[2]
+    @inbounds u[j] = 2 * w[1]
+    return x[1]^2
+end
+# The second copy goes to either of two arrays.
+function mfp_copy_and_choose(u, v, w, c, x)
+    @inbounds u[1] = v[2]
+    @inbounds (c ? u : w)[2] = v[1]
+    return x[1]^2
+end
+# The second copy is always of a `Float32`.
+function mfp_copy_and_single(u, v, j, x)
+    a = @inbounds v[1]
+    if a isa Float32
+        @inbounds u[1] = v[2]
+        @inbounds u[j] = a
+    end
+    return x[1]^2
+end
+
+@testset "A constant array reached in two ways, of $T" for T in (Float32, Float64)
+    for v in (mfp_bits((Float64, T), [0.4, 0.8]), mfp_bits((Float32, T), [0.4, 0.8]))
+        u, dx = mfp_bits((Float32, Float64), [0.0, 1.0]), [0.0]
+        autodiff(Reverse, Const(mfp_copy_and_write), Active, Const(u), Const(v), Const(T[0.5]), Const(2), Duplicated([3.0], dx))
+        @test dx == [6.0]
+        @test u == [v[2], 1.0]
+        dx = [0.0]
+        autodiff(Reverse, Const(mfp_copy_and_choose), Active, Const(u), Const(v), Const(copy(u)), Const(true), Duplicated([3.0], dx))
+        @test dx == [6.0]
+        @test u == [v[2], v[1]]
+    end
+    u, v, dx = mfp_bits((Float64, Float64), [0.0, 1.0]), mfp_bits((Float32, T), [0.4, 0.8]), [0.0]
+    autodiff(Reverse, Const(mfp_copy_and_single), Active, Const(u), Const(v), Const(2), Duplicated([3.0], dx))
+    @test dx == [6.0]
+    @test u == [v[2], v[1]]
+end
+
+# The type of the copy to the field is not known. The other copy must stay as it is then, or the two
+# types it can have stop Enzyme where no derivative is lost.
+mfp_hold_and_copy(holder, u, v, x) = (u[1] = v[2]; holder.t = v[1]; x[1]^2)
+
+@testset "A copy beside one that is left alone, of $T" for T in ((Float64, Float64), (Float32, Float64), (Float64, Float32))
+    dx = [0.0]
+    autodiff(
+        Reverse, Const(mfp_hold_and_copy), Active, Const(MFPHolder(0.0)), Const(mfp_bits(T, [0.0, 0.0])),
+        Const(mfp_bits(T, [0.4, 0.8])), Duplicated([3.0], dx)
+    )
     @test dx == [6.0]
 end
 

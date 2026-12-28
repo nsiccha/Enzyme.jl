@@ -1791,10 +1791,10 @@ end
 
 # --- Arrays that hold both --------------------------------------------------------------
 
-# The array (an object and an offset into it) whose data pointer `data` is: a load of it, or a merge
-# of loads of it on several paths. `nothing` if `data` is something else, or may be another array's.
-function array_of_data(@nospecialize(data::LLVM.Value))::Union{Nothing, Tuple{LLVM.Value, Int}}
-    array = nothing
+# The arrays (each an object and an offset into it) that a data pointer `data` may be loaded from: one
+# for a load, several for a merge of loads on several paths. `nothing` if it may be something else.
+function arrays_of_data(@nospecialize(data::LLVM.Value))::Union{Nothing, Vector{Tuple{LLVM.Value, Int}}}
+    arrays = Tuple{LLVM.Value, Int}[]
     todo = LLVM.Value[data]
     seen = Set{LLVM.Value}(todo)
     while !isempty(todo)
@@ -1809,11 +1809,23 @@ function array_of_data(@nospecialize(data::LLVM.Value))::Union{Nothing, Tuple{LL
         end
         value isa LLVM.LoadInst && !value.volatile && !LLVM.isatomic(value) || return nothing
         from = get_base_and_offset(value.operands[1])
-        array === nothing || array == from || return nothing
-        array = from
+        from in arrays || push!(arrays, from)
     end
-    return array
+    return arrays
 end
+
+# The array whose data pointer `data` is. A merge of loads from several objects, such as an array's
+# memory that each path has loaded for itself, stands for its own array. `nothing` if `data` is
+# something else.
+function array_of_data(@nospecialize(data::LLVM.Value))::Union{Nothing, Tuple{LLVM.Value, Int}}
+    arrays = arrays_of_data(data)
+    (arrays === nothing || isempty(arrays)) && return nothing
+    return length(arrays) == 1 ? arrays[1] : (data, 0)
+end
+
+# Whether `array` stands for a merge of data pointers. An object that is itself a merge has an address
+# space of its own.
+is_merged_array(array::Tuple{LLVM.Value, Int}) = array[1] isa LLVM.PHIInst && !(array[1].value_type.addrspace in (10, 11, 12))
 
 # The array whose element or data `address` is, computed through casts and indexing, if the elements
 # may be of several bits types. In any other array two types of float in one place are the same bytes
@@ -1913,8 +1925,29 @@ function array_size_field(@nospecialize(value::LLVM.Value), @nospecialize(object
     return false
 end
 
+# Whether `value` is a size of `array`, as `array_of_data` tells it. Where that is a merge of data
+# pointers from several objects, the size must come with them: merged in the same block, and on each
+# path a size of the array there.
+function is_array_size(@nospecialize(value::LLVM.Value), array::Tuple{LLVM.Value, Int}, depth::Int = 4)::Bool
+    data = array[1]
+    is_merged_array(array) || return array_size_field(value, data)
+    depth > 0 && value isa LLVM.PHIInst && value.parent == data.parent || return false
+    for (incoming, from) in data.incoming
+        size = nothing
+        for (candidate, block) in value.incoming
+            block == from && (size = candidate)
+        end
+        size === nothing && return false
+        incoming == data && size == value && continue
+        source = array_of_data(incoming)
+        source !== nothing && is_array_size(size, source, depth - 1) || return false
+    end
+    return true
+end
+
 # The length that the function itself gives a new array memory `object`, whose first field it is.
 function stored_array_length(@nospecialize(object::LLVM.Value))::Union{Nothing, LLVM.Value}
+    called_function_name(object) in UNCHECKED_MEMORY_ALLOCATORS || return nothing
     found = nothing
     todo = LLVM.Value[object]
     seen = 0
@@ -1969,7 +2002,7 @@ function tags_element(@nospecialize(tag::LLVM.Value), @nospecialize(address::LLV
     # bits says how many.
     elements = false
     for (index, scale) in of_tag
-        array_size_field(index, array[1]) || return false
+        is_array_size(index, array) || return false
         if scale == size
             elements && return false
             elements = true
@@ -1988,8 +2021,8 @@ function starts_element(@nospecialize(address::LLVM.Value), enzyme_ctx::EnzymeCo
     terms = Dict{LLVM.Value, Int}()
     fixed = address_terms!(terms, address, dl)
     fixed !== nothing && iszero(fixed % elements.size) || return false
-    for scale in values(terms)
-        iszero(scale % elements.size) || return false
+    for (index, scale) in terms
+        is_multiple_of(index, elements.size, scale) || iszero(scale % elements.size) || return false
     end
     return true
 end
@@ -2058,6 +2091,9 @@ function carries_float_bits(@nospecialize(value::LLVM.Value))::Bool
         value isa LLVM.OrInst || value isa LLVM.AndInst || value isa LLVM.ShlInst || value isa LLVM.LShrInst
 end
 
+# The operands of such an instruction whose bits it passes on.
+float_bit_inputs(value::LLVM.Instruction) = value isa LLVM.SelectInst ? value.operands[2:3] : value.operands
+
 # Where in its block the number that `store` stores can be read as a float: after what its bits are
 # computed from, and before the next write to memory, which may be to the element they come from.
 function copied_float_place(store::LLVM.StoreInst)::LLVM.Instruction
@@ -2071,7 +2107,11 @@ function copied_float_place(store::LLVM.StoreInst)::LLVM.Instruction
             push!(needed, value)
             continue
         end
-        for input in value.operands
+        if value isa LLVM.SelectInst
+            condition = value.operands[1]
+            condition isa LLVM.Instruction && condition.parent == store.parent && push!(needed, condition)
+        end
+        for input in float_bit_inputs(value)
             input in seen && continue
             push!(seen, input)
             push!(todo, input)
@@ -2096,9 +2136,10 @@ function reads_float_element(@nospecialize(value::LLVM.Value), enzyme_ctx::Enzym
     while !isempty(todo)
         value = pop!(todo)
         if value isa LLVM.LoadInst
-            union_float_elements(value.operands[1], enzyme_ctx) === nothing || return true
+            # A byte says which type an element is.
+            float_bits_width(value.value_type) >= 16 && union_float_elements(value.operands[1], enzyme_ctx) !== nothing && return true
         elseif carries_float_bits(value) || value isa LLVM.PHIInst || value isa LLVM.FreezeInst
-            for input in value.operands
+            for input in (value isa LLVM.PHIInst || value isa LLVM.FreezeInst ? value.operands : float_bit_inputs(value))
                 input isa LLVM.Instruction && input.value_type isa LLVM.IntegerType && !(input in seen) || continue
                 # Without following them all there is no telling.
                 length(seen) < 256 || return true
@@ -2132,8 +2173,9 @@ end
 
 # Julia copies an element of such an array as the integer with its bits, on a path of its own for each
 # type. Without a type for it, Enzyme takes the copy for a pointer and loses its derivative. Read and
-# store it as the float it is. Returns the number of copies changed and of those left.
-function split_float_element_copies!(fn::LLVM.Function, enzyme_ctx::EnzymeContext)::Tuple{Int, Int}
+# store it as the float it is. Returns the number of copies this can be done for, and does it if
+# `change`, and the number of those whose type is not known.
+function split_float_element_copies!(fn::LLVM.Function, enzyme_ctx::EnzymeContext, change::Bool)::Tuple{Int, Int}
     touches = false
     for bb in fn.blocks, inst in bb.instructions
         address = inst isa LLVM.LoadInst ? inst.operands[1] : inst isa LLVM.StoreInst ? inst.operands[2] : continue
@@ -2168,20 +2210,45 @@ function split_float_element_copies!(fn::LLVM.Function, enzyme_ctx::EnzymeContex
             end
         end
     end
-    changed = 0
+    found = 0
+    copied = Dict{Tuple{LLVM.Value, Int}, Set{LLVM.LLVMType}}()
     types = Any[copied_element_type(cx, store, bits, enzyme_ctx, dl) for (store, bits) in copies]
     places = float_types_elsewhere(fn, copies, types, enzyme_ctx)
     @dispose builder = IRBuilder() begin
         for ((store, bits), ty) in zip(copies, types)
             ty === Integer && continue
-            typed = ty !== nothing && !shares_float_place(places, store, enzyme_ctx) && type_element_copy!(builder, cx, store, bits, ty)
-            changed += typed
-            left += !typed
+            plan = nothing
+            if ty !== nothing && has_one_float_type(store, ty, enzyme_ctx) && !shares_float_place(places, store, enzyme_ctx)
+                plan = plan_element_copy(cx, store, bits, ty)
+            end
+            if plan === nothing
+                left += 1
+                continue
+            end
+            found += 1
+            if change
+                type_element_copy!(builder, cx, store, plan, ty)
+            else
+                add_copied_type!(copied, store.operands[2], ty, enzyme_ctx)
+                add_planned_types!(copied, cx, plan, Set{Int}(), ty, enzyme_ctx)
+            end
         end
     end
     dispose(tree)
-    changed == 0 || run!(ADCEPass(), fn)
-    return changed, left
+    if !isempty(copied)
+        accesses = float_element_accesses!(copied, fn, enzyme_ctx)
+        # The copies would only add types that then share an address.
+        can_separate_elements(fn, accesses, copied, enzyme_ctx) || return 0, left + found
+    end
+    change && found != 0 && run!(ADCEPass(), fn)
+    return found, left
+end
+
+# Count a float of type `ty` at `address` among those of its array.
+function add_copied_type!(types::Dict{Tuple{LLVM.Value, Int}, Set{LLVM.LLVMType}}, @nospecialize(address::LLVM.Value), @nospecialize(ty::LLVM.LLVMType), enzyme_ctx::EnzymeContext)
+    union_float_elements(address, enzyme_ctx) === nothing && return
+    push!(get!(Set{LLVM.LLVMType}, types, union_array_of(address, enzyme_ctx)), ty)
+    return
 end
 
 # The type of the element that `store` copies: that of a float, `Integer` for a member that is an
@@ -2219,16 +2286,33 @@ function shares_float_place(places, store::LLVM.StoreInst, enzyme_ctx::EnzymeCon
     return length(places[get_base_and_offset(store.operands[2])]) > 1
 end
 
-# Read the number that `store` copies as the float of type `ty` that it is, and store it as one.
-function type_element_copy!(builder::IRBuilder, cx::MixedFloats, store::LLVM.StoreInst, bits::Vector{FloatBits}, @nospecialize(ty::LLVM.LLVMType))::Bool
+# Whether the place that `store` copies a float of type `ty` to is known not to be a field that holds
+# another type at other times: an element of an array, or a stack slot that only this function uses.
+function has_one_float_type(store::LLVM.StoreInst, @nospecialize(ty::LLVM.LLVMType), enzyme_ctx::EnzymeContext)::Bool
+    address = store.operands[2]
+    union_float_elements(address, enzyme_ctx) === nothing || return true
+    slot = get_base_and_offset(address)[1]
+    slot isa LLVM.AllocaInst && return address_stays_here(slot)
+    while address isa LLVM.GetElementPtrInst || address isa LLVM.BitCastInst
+        address = address.operands[1]
+    end
+    T = boxed_storage_type(address, enzyme_ctx)
+    return T !== nothing && eltype(T) in (Float16, Float32, Float64) && convert(LLVMType, eltype(T)) == ty
+end
+
+# How to read the number that `store` copies as the float of type `ty` that it is. `nothing` if that
+# cannot be proven.
+function plan_element_copy(cx::MixedFloats, store::LLVM.StoreInst, bits::Vector{FloatBits}, @nospecialize(ty::LLVM.LLVMType))::Union{Nothing, FloatPlan}
     block = store.parent
-    stored = store.operands[1]
-    float_bits_width(ty) == float_bits_width(stored.value_type) || return false
-    stop = copied_float_place(store)
+    float_bits_width(ty) == float_bits_width((store.operands[1]).value_type) || return nothing
     allow_float_work!(cx)
-    plan = plan_float_use(cx, bits, ty, block, stop, float_facts_in(cx, block))
-    plan !== nothing && float_plan_typed(cx, plan, Set{Int}(), true) || return false
-    value = emit_float!(builder, cx, plan, ty, block, stop)
+    plan = plan_float_use(cx, bits, ty, block, copied_float_place(store), float_facts_in(cx, block))
+    return plan !== nothing && float_plan_typed(cx, plan, Set{Int}(), true) ? plan : nothing
+end
+
+# Read the number that `store` copies as `plan` says, and store it as the float of type `ty` it is.
+function type_element_copy!(builder::IRBuilder, cx::MixedFloats, store::LLVM.StoreInst, plan::FloatPlan, @nospecialize(ty::LLVM.LLVMType))
+    value = emit_float!(builder, cx, plan, ty, store.parent, copied_float_place(store))
     if value isa LLVM.Instruction && !haskey(value.metadata, "enzyme_type")
         # Nothing else tells Enzyme so where a number is only copied.
         ctx = LLVM.context()
@@ -2237,9 +2321,26 @@ function type_element_copy!(builder::IRBuilder, cx::MixedFloats, store::LLVM.Sto
         LLVM.dispose(tree)
     end
     position!(builder, LLVM.before(store))
-    LLVM.API.LLVMSetOperand(store, 0, bitcast!(builder, value, stored.value_type))
+    LLVM.API.LLVMSetOperand(store, 0, bitcast!(builder, value, (store.operands[1]).value_type))
     type_union_slot_access!(builder, store, ty)
-    return true
+    return
+end
+
+# Count the floats of type `ty` that `plan` reads again among those of their arrays.
+function add_planned_types!(types::Dict{Tuple{LLVM.Value, Int}, Set{LLVM.LLVMType}}, cx::MixedFloats, plan::FloatPlan, seen::Set{Int}, @nospecialize(ty::LLVM.LLVMType), enzyme_ctx::EnzymeContext)
+    if plan.kind == FLOAT_PLAN_LOAD
+        add_copied_type!(types, (plan.value::LLVM.LoadInst).operands[1], ty, enzyme_ctx)
+    elseif plan.kind == FLOAT_PLAN_SELECT
+        for arm in plan.arms::Tuple{FloatPlan, FloatPlan}
+            add_planned_types!(types, cx, arm, seen, ty, enzyme_ctx)
+        end
+    elseif plan.kind == FLOAT_PLAN_MERGE && !(plan.at in seen)
+        push!(seen, plan.at)
+        for (_, incoming) in cx.merges[plan.at].incoming
+            add_planned_types!(types, cx, incoming, seen, ty, enzyme_ctx)
+        end
+    end
+    return
 end
 
 # `value`, an address in an array or its data pointer, computed again for the elements of type `ty`,
@@ -2292,9 +2393,26 @@ end
 # every other element. Two data pointers loaded from one array may have different types for it, so
 # load one for each type of element. Returns the number of accesses it gave another address.
 function separate_float_elements!(fn::LLVM.Function, enzyme_ctx::EnzymeContext)::Int
+    types = Dict{Tuple{LLVM.Value, Int}, Set{LLVM.LLVMType}}()
+    accesses = float_element_accesses!(types, fn, enzyme_ctx)
+    can_separate_elements(fn, accesses, types, enzyme_ctx) || return 0
+    changed = 0
+    copies = Dict{Tuple{LLVM.Value, LLVM.LLVMType}, LLVM.Value}()
+    @dispose builder = IRBuilder() begin
+        for (inst, ty, array) in accesses
+            length(types[array]) > 1 || continue
+            index = inst isa LLVM.LoadInst ? 1 : 2
+            LLVM.API.LLVMSetOperand(inst, index - 1, address_for_float!(copies, builder, inst.operands[index], ty))
+            changed += 1
+        end
+    end
+    return changed
+end
+
+# The reads and writes of floats in arrays of such unions, each with its type and its array. Adds the
+# types to those of the array in `types`.
+function float_element_accesses!(types::Dict{Tuple{LLVM.Value, Int}, Set{LLVM.LLVMType}}, fn::LLVM.Function, enzyme_ctx::EnzymeContext)
     accesses = Tuple{LLVM.Instruction, LLVM.LLVMType, Tuple{LLVM.Value, Int}}[]
-    types = Dict{Tuple{LLVM.Value, Int}, LLVM.LLVMType}()
-    mixed = Set{Tuple{LLVM.Value, Int}}()
     for bb in fn.blocks, inst in bb.instructions
         if inst isa LLVM.LoadInst
             ty, address = inst.value_type, inst.operands[1]
@@ -2307,25 +2425,61 @@ function separate_float_elements!(fn::LLVM.Function, enzyme_ctx::EnzymeContext):
         array = union_array_of(address, enzyme_ctx)
         array === nothing && continue
         push!(accesses, (inst, ty, array))
-        get!(types, array, ty) == ty || push!(mixed, array)
+        push!(get!(Set{LLVM.LLVMType}, types, array), ty)
     end
-    (isempty(mixed) || joins_loaded_parts(fn, enzyme_ctx)) && return 0
+    join_merged_arrays!(types)
+    return accesses
+end
+
+# Give a merged data pointer and the arrays it may come from all of their types: libEnzyme passes the
+# type of what a merge points to on to each of its inputs.
+function join_merged_arrays!(types::Dict{Tuple{LLVM.Value, Int}, Set{LLVM.LLVMType}})
+    changed = true
+    while changed
+        changed = false
+        for array in collect(keys(types))
+            object, offset = array
+            sources = Tuple{LLVM.Value, Int}[]
+            if is_merged_array(array)
+                append!(sources, arrays_of_data(object)::Vector{Tuple{LLVM.Value, Int}})
+            elseif object isa LLVM.PHIInst
+                for (incoming, _) in object.incoming
+                    base, at = get_base_and_offset(incoming)
+                    push!(sources, (base, at + offset))
+                end
+            elseif object isa LLVM.SelectInst
+                for incoming in object.operands[2:3]
+                    base, at = get_base_and_offset(incoming)
+                    push!(sources, (base, at + offset))
+                end
+            end
+            for source in sources
+                found = get!(Set{LLVM.LLVMType}, types, source)
+                found == types[array] && continue
+                union!(found, types[array])
+                union!(types[array], found)
+                changed = true
+            end
+        end
+    end
+    return
+end
+
+# Whether the arrays with more than one type in `types` can have a data pointer for each.
+function can_separate_elements(fn::LLVM.Function, accesses, types::Dict{Tuple{LLVM.Value, Int}, Set{LLVM.LLVMType}}, enzyme_ctx::EnzymeContext)::Bool
+    mixed = false
+    for found in values(types)
+        mixed |= length(found) > 1
+    end
+    mixed || return true
+    joins_loaded_parts(fn, enzyme_ctx) && return false
     # A float in the middle of an element is a part of another number.
     dl = LLVM.datalayout(fn.parent)
     for (inst, _, array) in accesses
-        array in mixed && !starts_element(inst isa LLVM.LoadInst ? inst.operands[1] : inst.operands[2], enzyme_ctx, dl) && return 0
+        length(types[array]) > 1 || continue
+        starts_element(inst isa LLVM.LoadInst ? inst.operands[1] : inst.operands[2], enzyme_ctx, dl) || return false
     end
-    changed = 0
-    copies = Dict{Tuple{LLVM.Value, LLVM.LLVMType}, LLVM.Value}()
-    @dispose builder = IRBuilder() begin
-        for (inst, ty, array) in accesses
-            array in mixed || continue
-            index = inst isa LLVM.LoadInst ? 1 : 2
-            LLVM.API.LLVMSetOperand(inst, index - 1, address_for_float!(copies, builder, inst.operands[index], ty))
-            changed += 1
-        end
-    end
-    return changed
+    return true
 end
 
 # Julia 1.11 and later zero the elements of a new array of such a union with a `memset` through the
@@ -2374,22 +2528,34 @@ end
 Give each read of a value that may be a `Float32` or a `Float64` a value of the type it is read
 as, where the branches before the read prove which of the two it is, and the elements of an array
 of both one data pointer per type. An element that is only copied is read and stored as the float it
-is; where that cannot be proven for every copy, all arrays keep their data pointers. Returns the
+is; where that cannot be proven for every copy, arrays and copies stay as they are. Returns the
 number of operands it replaced (repair `mixed_float_payloads`).
 """
 function split_mixed_float_payloads!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)::Int
     changed = 0
+    copies = 0
     left = 0
     for fn in mod.functions
         isempty(fn.blocks) && continue
         changed += split_mixed_float_payloads!(fn)
-        copied, untyped = split_float_element_copies!(fn, enzyme_ctx)
-        changed += copied
+        copied, untyped = split_float_element_copies!(fn, enzyme_ctx, false)
+        copies += copied
         left += untyped
     end
     # A copy without a type loses its derivative, and Enzyme reports only some of them. As long as the
-    # elements share an address, it reports the two types it finds there.
+    # elements share an address, it reports the two types it finds there, if they are used. Giving
+    # some of the copies a type would add to those, also where no derivative is asked for.
     left == 0 || return changed
+    if copies != 0
+        for fn in mod.functions
+            isempty(fn.blocks) && continue
+            copied, untyped = split_float_element_copies!(fn, enzyme_ctx, true)
+            changed += copied
+            left += untyped
+        end
+        # Where a copy could not be read as planned after all, Enzyme must still find both types.
+        left == 0 || return changed
+    end
     for fn in mod.functions
         isempty(fn.blocks) && continue
         separated = separate_float_elements!(fn, enzyme_ctx)
