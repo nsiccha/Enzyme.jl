@@ -31,6 +31,97 @@ end
     @test only(Enzyme.gradient(Reverse, user_resize, x)) ≈ [2.0, 2.0, 0.0]
 end
 
+function refill!(y, x, ::Val{op}) where {op}
+    if op === :rotate
+        for i in eachindex(x)
+            y[i] = 2x[i]
+        end
+        push!(y, popfirst!(y))
+        return nothing
+    end
+    if op === :repeated
+        while !isempty(y)
+            pop!(y)
+        end
+    else
+        empty!(y)
+    end
+    if op === :resize
+        resize!(y, length(x))
+    elseif op === :reserve
+        sizehint!(y, 100)
+    end
+    for i in eachindex(x)
+        if op === :resize
+            y[i] = 2x[i]
+        elseif op === :front
+            pushfirst!(y, 2x[i])
+        elseif op === :append
+            append!(y, (2x[i],))
+        else
+            push!(y, 2x[i])
+        end
+    end
+    return nothing
+end
+
+function spare_output(x)
+    v = fill(eltype(x)(123), 12)
+    resize!(v, length(x))
+    return copyto!(v, x)
+end
+
+function output_grads(op, x, y, seed, want)
+    dx, dy = zero(x), spare_output(seed)
+    @static if VERSION >= v"1.11-"
+        ref = dy.ref
+    end
+    autodiff(Reverse, refill!, Const, Duplicated(copy(y), dy), Duplicated(x, dx), Const(Val(op)))
+    @test dx == want
+    @test dy == zero(x)
+    @static if VERSION >= v"1.11-"
+        @test dy.ref === ref
+    end
+    lanes = (zero(x), zero(x))
+    seeds = (spare_output(seed), spare_output(-seed))
+    autodiff(Reverse, refill!, Const, BatchDuplicated(copy(y), seeds), BatchDuplicated(x, lanes), Const(Val(op)))
+    @test lanes == (want, -want)
+    @test seeds == (zero(x), zero(x))
+    @test Enzyme.Compiler.growth_state() === nothing
+    return nothing
+end
+
+@testset "Incoming seeds end at the visible length of the output" begin
+    for T in (Float64, Float32)
+        x, seed = T[0.5, 1.25, 2], T[1, 10, 100]
+        for op in (:push, :resize, :append, :repeated)
+            output_grads(op, x, zero(x), seed, 2 .* seed)
+            output_grads(op, x, T[1, 2], seed[1:2], T[2, 20, 0])
+            output_grads(op, x, T[], T[], zero(x))
+        end
+        @static if VERSION >= v"1.11-"
+            output_grads(:front, x, zero(x), seed, 2 .* reverse(seed))
+            output_grads(:rotate, x, zero(x), seed, T[200, 2, 20])
+            output_grads(:reserve, x, zero(x), seed, 2 .* seed)
+        end
+    end
+end
+
+function grow_output!(y, x)
+    push!(y, 2x[1])
+    y[1] = 3x[2]
+    return nothing
+end
+
+@testset "A spare slot cannot seed a push" begin
+    x = [0.5, 1.25, 2.0]
+    dx = zero(x)
+    dy = spare_output([1.0, 0.0, 0.0])
+    autodiff(Reverse, grow_output!, Const, Duplicated(zero(x), dy), Duplicated(x, dx))
+    @test dx == [0, 3, 0]
+    @test dy == zeros(4)
+end
+
 @static if VERSION >= v"1.11-"
     function replace_element!(v, ::Val{op}) where {op}
         if op === :front
@@ -184,44 +275,6 @@ end
                 check_resize(replay!, T[0.5, 1.25, 2], ops, reserve)
             end
         end
-    end
-
-    function refill!(y, x, ::Val{op}) where {op}
-        empty!(y)
-        if op === :resize
-            resize!(y, length(x))
-        elseif op === :reserve
-            sizehint!(y, 100)
-        end
-        for i in eachindex(x)
-            if op === :resize
-                y[i] = 2x[i]
-            elseif op === :front
-                pushfirst!(y, 2x[i])
-            elseif op === :append
-                append!(y, (2x[i],))
-            else
-                push!(y, 2x[i])
-            end
-        end
-        return nothing
-    end
-
-    @testset "Refill output vector, $T, $op" for T in (Float32, Float64), op in (:push, :resize, :append, :front, :reserve)
-        x = T[0.5, 1.25, 2]
-        seed = T[1, 10, 100]
-        expected = 2 .* (op === :front ? reverse(seed) : seed)
-        dx, dy = zero(x), copy(seed)
-        ref = dy.ref
-        autodiff(Reverse, refill!, Const, Duplicated(zero(x), dy), Duplicated(x, dx), Const(Val(op)))
-        @test dx == expected
-        @test dy == zero(x)
-        @test dy.ref === ref
-        lanes = (zero(x), zero(x))
-        seeds = (copy(seed), -seed)
-        autodiff(Reverse, refill!, Const, BatchDuplicated(zero(x), seeds), BatchDuplicated(x, lanes), Const(Val(op)))
-        @test lanes == (expected, -expected)
-        @test seeds == (zero(x), zero(x))
     end
 
     function twice!(y, x)

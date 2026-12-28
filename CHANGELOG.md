@@ -19,6 +19,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   of the original entries come first, followed by zeros.
   Check for `Enzyme.has_dogfood_repair(:reusable_vector_shadows)`.
 
+- Reverse uses the incoming weights of a floating-point output vector
+  when the function empties and refills it. On Julia 1.10 these weights
+  could be lost. On Julia 1.12 and 1.13 unused capacity could contribute
+  spurious weights. Check `Enzyme.has_dogfood_repair(:refilled_vector_seeds)`.
+
 - On Julia 1.11 and later, Reverse now restores the shadow of a floating-point
   vector when undoing growth or deletion at the end, front or middle.
   `append!`, `push!`, `resize!` followed by writes, `prepend!`, `pushfirst!` and
