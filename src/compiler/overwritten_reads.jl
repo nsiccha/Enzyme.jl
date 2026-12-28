@@ -1606,6 +1606,11 @@ const OBJECT_ID_CALLS = ("jl_object_id", "jl_object_id_")
 # Calls that only give another pointer to the array, which the walk follows.
 const ARRAY_POINTER_CALLS = ("julia.gc_loaded", "julia.pointer_from_objref", ARRAY_RESHAPES...)
 
+# Whether `fn` is the C function that compares two pieces of memory, as `==` does for arrays of integers, also under
+# the name of a call site (`known_blas_routine`). It stores nothing, and how they compare has no derivative.
+compares_memory(fn::LLVM.Function)::Bool =
+    isempty(fn.blocks) && something(enzyme_math_name(fn), fn.name) in ("memcmp", "_platform_memcmp")
+
 # A function that calls itself with the next object of a list would reach ever longer paths. No array of
 # numbers has a path of this length.
 const MAX_CALLEE_PATH = 8
@@ -2071,6 +2076,8 @@ function address_uses!(
                 end
                 continue
             end
+            # LLVM cannot mark an address that Julia 1.10 passes as an integer as only read.
+            compares_memory(called) && continue
             # The index of an element, computed from its address.
             public_runtime_name(called.name) in ELEMENT_CALLS && continue
             # The index that an error shows, where a `catch` may take that error.

@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, derivatives no longer refuse one integer array under two Const names that the function compares with =="
+tests = ["test/overwritten_compared_arrays.jl"]
