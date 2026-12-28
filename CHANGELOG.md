@@ -16,8 +16,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Duplicated(a, zero(a))`. A correct program can raise as well if it writes into another array of the
   same list or dictionary and Enzyme cannot tell the two apart: after `append!`, after an element was
   replaced or swapped, in a dictionary, or if a function that is not inlined stores or picks an element.
-  An array that `IdDict(key => a)` holds can still lose its derivative without an error on Julia 1.11
-  and later. Check with `Enzyme.has_dogfood_repair(:const_in_lists)`.
+  An array that `IdDict(key => a)` holds can still lose its derivative without an error in Reverse on
+  Julia 1.12. Check with `Enzyme.has_dogfood_repair(:const_in_lists)`.
 - Reverse no longer raises `EnzymeRuntimeActivityError` for a correct program that fills a `Const`
   array with constants from an array that the function makes, such as `copyto!(a, [3.0, 4.0])` or
   `a .= [3.0, 4.0]` on Julia 1.10, and `copyto!(view(a, 1:2), [3.0, 4.0])`. Numbers that depend on a
@@ -35,6 +35,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   wrong without an error. Where the result of such a call is written to, Enzyme now keeps a copy
   of what it reads from the array, also if the call returns another array. Check for
   `const_overwritten_through_unknown` with `Enzyme.has_dogfood_repair`.
+- Reverse can differentiate through a view such as `view(2 .* x, ones(Int, 3))`
+  on Julia 1.12. When checking whether the arrays share storage, the compiler
+  could use the floating-point data pointer to copy the integer indices.
+  This caused an `IllegalTypeAnalysisException`. Check for `view_index_copy`
+  with `Enzyme.has_dogfood_repair`.
 - On Julia 1.13, Reverse gives the right gradient when a function makes an array and hands it to one
   function that both appends to it and reads it, such as `append_and_sum!([1.0, 0.0], k)`, if that
   function is not inlined and the result is used again, for example squared or in a loop. The

@@ -13,11 +13,12 @@
 const OBJECT_COMPARISON = "enzymejl_same_object"
 
 object_comparison_name(T::LLVM.PointerType)::String = string(OBJECT_COMPARISON, '_', LLVM.addrspace(T))
+object_comparison_name(T::LLVM.IntegerType)::String = string(OBJECT_COMPARISON, "_i", LLVM.width(T))
 
 is_object_comparison(@nospecialize(inst::LLVM.Value))::Bool =
     isa(inst, LLVM.CallInst) && startswith(called_function_name(inst), OBJECT_COMPARISON)
 
-function object_comparison!(mod::LLVM.Module, T::LLVM.PointerType)::LLVM.Function
+function object_comparison!(mod::LLVM.Module, T::Union{LLVM.PointerType, LLVM.IntegerType})::LLVM.Function
     name = object_comparison_name(T)
     haskey(mod.functions, name) && return mod.functions[name]
     f = LLVM.Function(mod, name, LLVM.FunctionType(LLVM.Int1Type(), LLVM.LLVMType[T, T]))
@@ -43,7 +44,7 @@ end
 """
     hide_object_comparisons!(mod::LLVM.Module, enzyme_ctx)
 
-Replace each comparison of two objects that can hold data by a call LLVM cannot see through, until
+Replace comparisons of objects and their data addresses by calls LLVM cannot see through, until
 [`show_object_comparisons!`](@ref).
 """
 function hide_object_comparisons!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing})::Nothing
@@ -53,8 +54,14 @@ function hide_object_comparisons!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeCont
     for f in mod.functions, bb in f.blocks, inst in bb.instructions
         isa(inst, LLVM.ICmpInst) && inst.predicate in (LLVM.API.LLVMIntEQ, LLVM.API.LLVMIntNE) || continue
         a, b = inst.operands
-        a.value_type in types || continue
-        may_hold_data(a, enzyme_ctx) && may_hold_data(b, enzyme_ctx) && push!(found, inst)
+        if a.value_type in types
+            may_hold_data(a, enzyme_ctx) && may_hold_data(b, enzyme_ctx) && push!(found, inst)
+        elseif a.value_type isa LLVM.IntegerType && a isa LLVM.PtrToIntInst && b isa LLVM.PtrToIntInst
+            # Base.mightalias compares UInt addresses. On the equal edge LLVM can then
+            # copy a view's integer indices from the floating-point parent's data pointer.
+            # Keep both conversions so the comparison retains its exact integer width.
+            push!(found, inst)
+        end
     end
     isempty(found) && return nothing
     @dispose builder = LLVM.IRBuilder() begin
@@ -134,7 +141,7 @@ function show_object_comparisons!(mod::LLVM.Module)::Nothing
                 # still reconstructing. Compare the tracked references directly so
                 # it can save the condition instead of an addrspace(11) cast.
                 # Strip only casts, never a field offset.
-                if a.value_type.addrspace == Derived
+                if a.value_type isa LLVM.PointerType && a.value_type.addrspace == Derived
                     lhs, rhs = uncast_pointer(a), uncast_pointer(b)
                     if is_tracked_pointer(lhs.value_type) && lhs.value_type == rhs.value_type
                         a, b = lhs, rhs
