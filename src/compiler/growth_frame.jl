@@ -25,12 +25,12 @@ end
 struct GrowthCallee end
 struct GrowthActive end
 const GrowthHead = Union{PendingGrowth, Nothing}
-struct OutputSeeds
+mutable struct OutputSeeds
     data::IdDict{FloatWorkspaceVector, FloatWorkspaceVector}
-    lock::ReentrantLock
+    lock::Threads.SpinLock
 end
-struct SeedCallee{T <: Union{GrowthActive, OutputSeeds}}
-    parent::T
+struct SeedCallee
+    parent::Union{GrowthActive, OutputSeeds}
 end
 const GrowthState = Union{GrowthHead, GrowthCallee, GrowthActive, OutputSeeds, SeedCallee}
 
@@ -79,7 +79,7 @@ end
     state = growth_state()
     state isa OutputSeeds && return state
     state isa GrowthActive || return nothing
-    seeds = OutputSeeds(IdDict{FloatWorkspaceVector, FloatWorkspaceVector}(), ReentrantLock())
+    seeds = OutputSeeds(IdDict{FloatWorkspaceVector, FloatWorkspaceVector}(), Threads.SpinLock())
     set_growth_state!(seeds)
     return seeds
 end
@@ -96,8 +96,10 @@ end
     for i in (length(shadow) - removed + 1):length(shadow)
         if !iszero(shadow[i])
             seeds = shared_output_seeds!()::OutputSeeds
-            Base.@lock seeds.lock begin
-                haskey(seeds.data, shadow) || (seeds.data[shadow] = copy(shadow))
+            # Only the table is shared. Copy the vector outside the lock.
+            if !Base.@lock(seeds.lock, haskey(seeds.data, shadow))
+                snapshot = copy(shadow)
+                Base.@lock seeds.lock seeds.data[shadow] = snapshot
             end
             break
         end
@@ -114,7 +116,7 @@ end
     state = growth_state()
     saved = nothing
     if state isa OutputSeeds
-        saved = Base.@lock state.lock get(state.data, shadow, nothing)
+        saved = (Base.@lock state.lock get(state.data, shadow, nothing))::Union{Nothing, typeof(shadow)}
     elseif VERSION < v"1.11-"
         # Julia 1.10 has already cleared the added slots in the grow rule.
         return nothing
@@ -174,9 +176,21 @@ end
 function extend_workspace!(shadow, n)
     len = length(shadow)
     if len < n
-        resize!(shadow, n)
-        for i in (len + 1):n
-            @inbounds shadow[i] = zero(eltype(shadow))
+        @static if VERSION >= v"1.11-"
+            # Leave any spare capacity reserved here clear for later use.
+            before = shadow.ref
+            resize!(shadow, n)
+            after = shadow.ref
+            start = Base.memoryrefoffset(after)
+            last = before === after ? start + n - 1 : length(after.mem)
+            for i in (start + len):last
+                @inbounds after.mem[i] = zero(eltype(shadow))
+            end
+        else
+            resize!(shadow, n)
+            for i in (len + 1):n
+                @inbounds shadow[i] = zero(eltype(shadow))
+            end
         end
     end
     return nothing
