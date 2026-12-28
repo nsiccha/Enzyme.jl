@@ -63,12 +63,13 @@ end
 
 rar_double(a) = a
 @noinline rar_double_noinline(a) = a
+@noinline rar_double_copy(a) = copy(a)
 @noinline rar_double_again(a, n) = n == 0 ? a : rar_double_again(a, n - 1)
 @noinline rar_double_second(n, a) = a
 @noinline rar_double_changed(a) = (a[1] += 1; a)
 const RARDouble = Union{
     typeof(rar_double), typeof(rar_double_noinline), typeof(rar_double_again), typeof(rar_double_second),
-    typeof(rar_double_changed),
+    typeof(rar_double_changed), typeof(rar_double_copy),
 }
 
 # The rule doubles the gradient of the array, whichever argument that is.
@@ -137,6 +138,11 @@ rar_own(a) = (b = 1 .* a; sum(abs2, rar_double(b)))
 rar_twice(a) = sum(abs2, rar_double(rar_double_noinline(a)))
 @noinline rar_wrapped(a) = rar_double(a)
 rar_through_wrapper(a) = sum(abs2, rar_wrapped(a))
+# Even a wrapper that only returns its argument needs the input's gradient buffer in
+# reverse. Compare with the same rule on a function that returns a fresh array.
+rar_direct_copy(a) = sum(abs2, rar_double_copy(a))
+@noinline rar_wrapped_copy(a) = rar_double_copy(a)
+rar_through_wrapper_copy(a) = sum(abs2, rar_wrapped_copy(a))
 rar_in_object(a) = (q = RARBox(1 .* a); sum(abs2, rar_double(q.a)))
 
 rar_numbers(a) = rar_number(a[1])^2 + rar_number_noinline(a[2])^2
@@ -181,6 +187,7 @@ rar_batched_forward(f, x) = collect(only(autodiff(Forward, f, BatchDuplicated(co
             (rar_direct, [2.0, 6.0]), (rar_direct_noinline, [2.0, 6.0]), (rar_recursive, [2.0, 6.0]),
             (rar_later_argument, [2.0, 6.0]), (rar_with_store, [4.5, 9.0]), (rar_in_helper, [2.0, 6.0]),
             (rar_own, [2.0, 6.0]), (rar_twice, [4.0, 12.0]), (rar_in_object, [2.0, 6.0]),
+            (rar_through_wrapper, [2.0, 6.0]), (rar_direct_copy, [2.0, 6.0]), (rar_through_wrapper_copy, [2.0, 6.0]),
             (rar_stopped, [1.0, 0.0]), (rar_stopped_noinline, [1.0, 0.0]), (rar_stopped_own, [1.0, 0.0]),
             (rar_numbers, [2.0, 6.0]), (rar_numbers_through, [2.0, 6.0]), (rar_sorted, [1.0, 3.0]), (rar_no_rule, [1.0, 3.0]),
         )
@@ -189,10 +196,6 @@ rar_batched_forward(f, x) = collect(only(autodiff(Forward, f, BatchDuplicated(co
         @test all(≈(expected), rar_batched(f, x))
         @test rar_batched_forward(f, x) ≈ expected
     end
-    # The reverse pass of a rule whose result another function returns gets a wrong tape here, with or
-    # without this repair.
-    @test rar_forward(rar_through_wrapper, x) ≈ [2.0, 6.0]
-    @test rar_batched_forward(rar_through_wrapper, x) ≈ [2.0, 6.0]
 
     buffer() = Const((; b = zeros(2), o = zeros(2)))
     @testset "$f raises" for f in (

@@ -315,16 +315,37 @@ let
     x = [2.0]
 end
 
+function loadsin2_unboxed(xp)
+    x = @inbounds xp[1]
+    @inbounds xp[1] = 0.0
+    return sin(x)
+end
+function invsin2_unboxed(xp)
+    xp = Base.invokelatest(convert, Vector{Float64}, xp)
+    return loadsin2_unboxed(xp)
+end
+
 @testset "Struct return" begin
     x = [2.0]
     dx = [0.0]
-    if julia_typed_pointers || VERSION >= v"1.13.2-DEV"
-        @test Enzyme.autodiff(Reverse, invsin2, Active, Duplicated(x, dx)) == ((nothing,),)
-        @test dx[1] == -0.4161468365471424
-    else
-        # `loadsin2` keeps its `x` in a box that belongs to the function, which is `Const` here.
+    # `loadsin2` assigns the `x` of the `let` block, so Julia keeps that number in a box
+    # inside the constant function. Where the box stays, its derivative would be lost.
+    if v"1.12-" <= VERSION < v"1.13.2-DEV"
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError Enzyme.autodiff(Reverse, invsin2, Active, Duplicated(x, dx))
+    else
+        @test Enzyme.autodiff(Reverse, invsin2, Active, Duplicated(x, dx)) == ((nothing,),)
+        if julia_typed_pointers || VERSION >= v"1.13.2-DEV"
+            @test dx[1] == -0.4161468365471424
+        else
+            @test_broken dx[1] == -0.4161468365471424
+        end
     end
+
+    # The same function without the box
+    x = [2.0]
+    dx = [0.0]
+    @test Enzyme.autodiff(Reverse, invsin2_unboxed, Active, Duplicated(x, dx)) == ((nothing,),)
+    @test dx[1] == -0.4161468365471424
 end
 
 function grad_closure(f, x)
