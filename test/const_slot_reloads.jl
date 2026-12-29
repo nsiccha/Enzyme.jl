@@ -213,6 +213,28 @@ end
     end
 end
 
+# The tuple of trailing arguments lives on the stack on Julia 1.10. Reading a
+# weight at a run-time index must still let us trace the array at a fixed offset
+# back to its Const argument when we store it beside x in the pair.
+@noinline slot_pair_product(p) = p[1][1] * p[2][1]
+@noinline function slot_weighted_product(x, i, data...)
+    a, weights = data
+    return weights[i] * slot_pair_product((a, x))
+end
+
+@testset "A fixed field and an indexed read from the same tuple" begin
+    x, a = [2.0], [3.0]
+    weights = ntuple(Float64, 64)
+    for i in (2, 64)
+        dx = zero(x)
+        args = (Const(i), Const(a), Const(weights))
+        autodiff(Reverse, Const(slot_weighted_product), Active, Duplicated(x, dx), args...)
+        @test dx == [3.0 * i]
+        @test only(autodiff(Forward, Const(slot_weighted_product), Duplicated(x, [1.0]), args...)) == 3.0 * i
+        @test a == [3.0]
+    end
+end
+
 # `objectid` of a struct held on the stack reads the struct through its pointer. When it
 # is the last thing that reads the slot, a call declared to read nothing lost the stores
 # into the slot, and the runtime followed the pointers it found there: a segfault.
