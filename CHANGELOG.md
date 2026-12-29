@@ -7,14 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
-- On Julia 1.11 and later, Reverse could give a wrong gradient without an error if a function removes or inserts
-  elements of a floating-point vector while another array shares its memory, such as `m = reshape(w, 2, :)` and then
-  `popfirst!(w)`. The derivative of `m[1]` ended up in another element of `w`. This also holds for complex numbers, and
-  for tuples and structs of floating-point numbers. The gradient is still wrong if the shadow of `w` is not zero at that
-  point, for example because it has the gradient of an earlier call, or if the vector holds structs with an integer. It
-  is also still wrong if `push!` or a similar function moves only one of `w` and its shadow to new memory. That happens
-  if `w` has reserved memory, as after an earlier `push!`, and its shadow is `zeros(length(w))` or `make_zero(w)`, which
-  have none. This needs the libEnzyme build that this version declares.
+- On Julia 1.11 and later, Reverse now gives the right gradient if a function removes or inserts elements of a vector
+  while another array shares its memory, such as `m = reshape(w, 2, :)` and then `popfirst!(w)`. The derivative of
+  `m[1]` ended up in another element of `w`, without an error. The repair is for vectors of floating-point numbers, of
+  complex numbers, and of tuples and structs that hold only floating-point numbers. These cases can still give a wrong
+  gradient without an error:
+  - The shadow of `w` is not zero at that point, for example because it has the gradient of an earlier call.
+  - The vector holds structs with an integer.
+  - `push!` or a similar function moves only one of `w` and its shadow to new memory. That happens if `w` has reserved
+    memory, as after an earlier `push!`, and its shadow is `zeros(length(w))` or `make_zero(w)`, which have none.
+  - The function makes a vector longer whose shadow shares its memory with another shadow that you passed.
+  - `sizehint!` with a keyword makes the memory of a vector of complex numbers, tuples or structs smaller.
+
+  This needs the libEnzyme build that this version declares.
   Check for `shared_memory_resize` with `Enzyme.has_dogfood_repair`.
 - The derivatives of LogExpFunctions' `xlog1py(x, y)` and `xexpy(x, y)` by `x` are now right
   at `x = 0`, in Forward and Reverse. They were 0 without an error, where they are `log1p(y)`
