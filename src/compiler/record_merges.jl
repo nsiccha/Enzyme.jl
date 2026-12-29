@@ -11,6 +11,25 @@ function record_has_float(ty::LLVM.StructType)::Bool
 end
 record_has_float(ty::Union{LLVM.ArrayType, LLVM.VectorType}) = record_has_float(ty.element_type)
 
+# libEnzyme gives a whole value only one type of numbers, and ends the process for a merge of two `{half, float}`.
+function has_several_float_types(@nospecialize(ty::LLVM.LLVMType))::Bool
+    types = LLVM.LLVMType[]
+    float_types!(types, ty)
+    return length(types) > 1
+end
+function float_types!(types::Vector{LLVM.LLVMType}, @nospecialize(ty::LLVM.LLVMType))::Nothing
+    if ty isa LLVM.FloatingPointType
+        ty in types || push!(types, ty)
+    elseif ty isa LLVM.StructType
+        for element in ty.elements
+            float_types!(types, element)
+        end
+    elseif ty isa Union{LLVM.ArrayType, LLVM.VectorType}
+        float_types!(types, ty.element_type)
+    end
+    return nothing
+end
+
 function record_merge_fields!(fields, path::Vector{Cuint}, @nospecialize(ty::LLVM.LLVMType))
     if ty isa Union{LLVM.StructType, LLVM.ArrayType} && record_has_float(ty) && floating_point_aggregate_type(ty) === nothing
         count = ty isa LLVM.StructType ? length(ty.elements) : Int(ty.length)
@@ -77,7 +96,9 @@ function split_record_merge!(builder::IRBuilder, inst::Union{LLVM.PHIInst, LLVM.
     return true
 end
 
-function split_record_merges!(mod::LLVM.Module)
+# Forward copies the tangent of a whole record. So with `only_floats`, take only those records apart that have several types of
+# numbers.
+function split_record_merges!(mod::LLVM.Module, only_floats::Bool = false)
     pending = Union{LLVM.PHIInst, LLVM.SelectInst}[]
     @dispose builder = IRBuilder() begin
         for f in mod.functions
@@ -89,7 +110,8 @@ function split_record_merges!(mod::LLVM.Module)
                 # Derived addresses require a separate GC root on each edge.
                 # This pass runs after nodecayed_phis! has established those roots.
                 tracked = CountTrackedPointers(ty)
-                tracked.count != 0 && !tracked.derived || continue
+                tracked.derived && continue
+                (tracked.count != 0 && !only_floats || has_several_float_types(ty)) || continue
                 haskey(inst.metadata, "enzyme_inactive") || push!(pending, inst)
             end
             changed = false

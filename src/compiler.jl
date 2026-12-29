@@ -4143,6 +4143,9 @@ function enzyme!(
         split_record_loads!(mod)
         read_argument_copies!(mod)
         forward_slot_fields!(mod)
+    else
+        split_packed_floats!(mod)
+        split_record_merges!(mod, true)
     end
     if DumpPreEnzyme[]
         API.EnzymeDumpModuleRef(mod.ref)
@@ -7435,6 +7438,8 @@ function loadstore_entries(world::UInt, inst::Union{LLVM.LoadInst, LLVM.StoreIns
             return entries
         end
     end
+    # Only padding.
+    length(entries) == 1 && first(entries[1]) == API.DT_Anything && return entries
     return nothing
 end
 

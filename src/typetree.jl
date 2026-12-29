@@ -257,6 +257,8 @@ function push_offset_md!(mds::Vector{LLVM.Metadata}, sT::API.CConcreteType, rel_
         push!(mds, LLVM.MDString("Pointer"))
     elseif sT == API.DT_Integer
         push!(mds, LLVM.MDString("Integer"))
+    elseif sT == API.DT_Anything
+        push!(mds, LLVM.MDString("Anything"))
     elseif sT == API.DT_Unknown
         push!(mds, LLVM.MDString("Unknown"))
     elseif sT == API.DT_Half
@@ -307,17 +309,22 @@ function _get_offsets_typed(@nospecialize(T::Type))::OffsetCollection
     return OffsetEntry[(sT::API.CConcreteType, Int(sO)) for (sT, sO) in offs]
 end
 
-# The offset in `offs` of the part of a type that has the byte at `offset`, or -1 if `offset` is in padding and the bytes from there
-# to before `stop` reach a later part. Padding alone counts to the part in front of it. The entries do not have the size of an
-# integer. A number of another type ends after its size, and the bytes behind it can be padding.
-function entry_at_offset(offs::OffsetCollection, offset::Int, stop::Int, stride::Int)::Int
-    at, type, next = -1, API.DT_Unknown, typemax(Int)
+# The offset in `offs` of the part of a type that has the byte at `offset`, or -1 if `offset` is in padding. The entries do not have
+# the size of an integer. A number of another type ends after its size, and the bytes behind it can be padding.
+function entry_at_offset(offs::OffsetCollection, offset::Int)::Int
+    at, type = -1, API.DT_Unknown
     for (sT, sO) in offs
         at < sO <= offset && ((at, type) = (sO, sT))
-        next = min(next, sO > offset ? sO : stride + sO)
     end
     size = type == API.DT_Half || type == API.DT_BFloat16 ? 2 : type == API.DT_Float ? 4 : type == API.DT_Double ? 8 : typemax(Int) - at
-    return at + size > offset || next >= stop ? at : -1
+    return at + size > offset ? at : -1
+end
+
+# Nothing in padding has a derivative, as in an integer. LLVM also moves padding alone, and packs it into an integer or beside a
+# number. `Anything` agrees with both.
+function end_in_padding!(entries::Vector{OffsetEntry})::Nothing
+    length(entries) == 1 && (entries[1] = (API.DT_Anything, 0))
+    return nothing
 end
 
 """
@@ -331,9 +338,9 @@ function fullmd_entries(world::UInt, @nospecialize(T::Type), offset::Int, lim::I
     entries = OffsetEntry[]
     offs = Core._call_in_world_total(world, _get_offsets_typed, T)::OffsetCollection
 
-    minoff = entry_at_offset(offs, offset, offset + lim, typemax(Int) >> 1)
-    # Nothing in padding has a derivative, as in an integer.
-    minoff == -1 && !isempty(offs) && push!(entries, (API.DT_Integer, 0))
+    minoff = entry_at_offset(offs, offset)
+    in_padding = minoff == -1 && !isempty(offs)
+    in_padding && push!(entries, (API.DT_Integer, 0))
 
     for (sT, sO) in offs
         if sO != minoff && (sO < offset)
@@ -344,6 +351,7 @@ function fullmd_entries(world::UInt, @nospecialize(T::Type), offset::Int, lim::I
         end
         push!(entries, (sT, max(0, sO - offset)))
     end
+    in_padding && end_in_padding!(entries)
     return entries
 end
 
@@ -355,8 +363,7 @@ function fullmd_entries(world::UInt, @nospecialize(ET::Type), offset::Int, lim::
     end_off = offset + lim
     nel = cld(end_off, sz_et)
 
-    minoff = entry_at_offset(offs, offset, end_off, sz_et)
-    # Nothing in padding has a derivative, as in an integer.
+    minoff = entry_at_offset(offs, offset)
     minoff == -1 && push!(entries, (API.DT_Integer, 0))
 
     for (sT, sO) in offs
@@ -379,6 +386,7 @@ function fullmd_entries(world::UInt, @nospecialize(ET::Type), offset::Int, lim::
             push!(entries, (sT, pos - offset))
         end
     end
+    minoff == -1 && end_in_padding!(entries)
     return entries
 end
 

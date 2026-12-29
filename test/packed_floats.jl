@@ -96,9 +96,15 @@ pkf_loop_store(v) = (
         y = v[i]; v[i] = x; x = y
     end; pkf_total(v) + pkf_value(x)
 )
+# LLVM chooses one of the whole structs here.
+@noinline pkf_choose(a, b, first) = first ? a : b
+pkf_chosen(v) = pkf_value(pkf_choose(v[1], v[2], pkf_test(v[3]) > 2))
+@noinline pkf_better(a, b) = pkf_test(a) > pkf_test(b) ? a : b
+pkf_foldl(v) = pkf_value(foldl(pkf_better, v))
+pkf_reduce(v) = pkf_value(reduce(pkf_better, v))
 const PKF_PROGRAMS = (
     pkf_total, pkf_copy, pkf_swap, pkf_shift, pkf_pick, pkf_greatest, pkf_filter, pkf_push, pkf_array_copy, pkf_reverse, pkf_ref,
-    pkf_holder, pkf_calls, pkf_returned, pkf_loop_store,
+    pkf_holder, pkf_calls, pkf_returned, pkf_loop_store, pkf_chosen, pkf_foldl, pkf_reduce,
 )
 const PKF_VALUES = ((0.5, 1.5, 2.0), (0.25, 2.5, 3.0), (1.5, 3.5, 4.0), (2.0, 0.5, 1.0))
 function pkf_gradient(f, ::Type{T}) where {T}
@@ -111,6 +117,8 @@ end
 # These stop with an error, most of them also with `Float64` or before `packed_floats`: `push!` into an empty vector for structs with
 # more numbers, and some programs on Julia 1.10.
 const PKF_LEFT_OUT = Any[(pkf_push, S) for S in (PKFThree, PKFNested, PKFWide, PKFCount)]
+# With two directions, libEnzyme ends the process for this one, also with `Float64`.
+VERSION >= v"1.11-" && push!(PKF_LEFT_OUT, (pkf_reduce, PKFWide))
 VERSION < v"1.11-" && append!(
     PKF_LEFT_OUT, [
         (pkf_greatest, PKFNumbers), (pkf_greatest, PKFCount), (pkf_swap, PKFWide), (pkf_pick, PKFWide), (pkf_filter, PKFWide),
@@ -125,4 +133,20 @@ VERSION < v"1.11-" && append!(
     @test value == want
     @test d == dwant
     @test e == dwant
+end
+
+# The derivatives in the direction of each number.
+function pkf_forward(f, ::Type{T}) where {T}
+    derivatives = Float64[]
+    for i in eachindex(PKF_VALUES), k in 1:3
+        v, d = [pkf_make(T, x...) for x in PKF_VALUES], [pkf_make(T, 0, 0, 0) for _ in PKF_VALUES]
+        d[i] = pkf_make(T, k == 1, k == 2, k == 3)
+        push!(derivatives, autodiff(Forward, f, Duplicated(v, d))[1])
+    end
+    return derivatives
+end
+@testset "$f of $S{$H, $F} in Forward" for S in (PKFBeside, PKFNumbers, PKFThree, PKFWide, PKFNested, PKFCount),
+        f in (pkf_copy, pkf_pick, pkf_greatest, pkf_chosen, pkf_foldl), (H, F) in ((Float16, Float32), (Float32, Float16))
+    VERSION < v"1.11-" && (f, S) in PKF_LEFT_OUT && continue
+    @test pkf_forward(f, S{H, F}) == pkf_forward(f, S{Float64, Float64})
 end

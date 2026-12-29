@@ -7,13 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
-- Reverse differentiates structs that hold a `Float16` right beside a `Float32`, such as
+- Forward and Reverse differentiate structs that hold a `Float16` right beside a `Float32`, such as
   `struct S; h::Float16; f::Float32; v::Vector{Float64}; end`. If a function copied such a struct, as in `v[1] = v[2]`, a swap or
-  a filter, Enzyme could end the Julia process while it compiled, with the failed assertion `ty == ty2`. LLVM copies both numbers
-  as one integer, and libEnzyme can give an integer only one number type. Enzyme now cuts the integer into its numbers before.
-  `push!` into an empty vector can still stop with an `IllegalTypeAnalysisException` or an `EnzymeNoTypeError` if the struct
-  has more numbers beside these two. On Julia 1.10, other programs with such structs can also still stop with an error, such as
-  a swap of two elements or a loop that looks for the greatest one. Check for `packed_floats` with `Enzyme.has_dogfood_repair`.
+  a filter, or chose one of two, as in `c ? a : b` or `reduce`, Enzyme could end the Julia process while it compiled, with the
+  failed assertion `ty == ty2`. LLVM copies both numbers as one integer, and libEnzyme can give an integer only one number type.
+  Enzyme now cuts the integer into its numbers before.
+  Some programs with such structs still stop with an error: `push!` into an empty vector if the struct has more numbers beside
+  these two, `sort!` and `filter!` on Julia 1.11 and later, `@atomicswap`, and on Julia 1.10 others too, such as a swap of two
+  elements or a loop that looks for the greatest one. A loop on Julia 1.10 that also carries a `Bool` of the struct can still end
+  the process. Check for `packed_floats` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse now gives the right gradient if a function reads a vector and then moves it to new storage with a
   call that Julia only finds when the program runs, such as `push!(r[], x)` for `r = Ref{Any}(v)`. The derivatives of what the
   function had read before got lost without an error, and Enzyme wrote to freed memory. That happened in split mode, and in
