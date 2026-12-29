@@ -940,7 +940,7 @@ function hands_on_data(cf::ConstantFields, f::LLVM.Function, i::Int, seen::Set{T
             elseif isa(user, LLVM.CallInst)
                 nm = called_function_name(user)
                 callee = user.called_operand
-                if nm == "julia.gc_loaded" || nm == "julia.pointer_from_objref"
+                if nm in DATA_ADDRESS_CALLS || nm == "julia.pointer_from_objref"
                     push!(todo, user)
                 elseif startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
                     if user.operands[2] == val && first(constant_field_pointer(val)) in holders &&
@@ -1047,6 +1047,10 @@ function constant_field_data(cf::ConstantFields, @nospecialize(val::LLVM.Value),
     return constant_field_data(cf, constant_data_source(base), seen)
 end
 
+# Calls whose result is an address in the memory that their second operand points into. A derivative inside the
+# differentiated function has the second one (`separate_data_distances!`).
+const DATA_ADDRESS_CALLS = ("julia.gc_loaded", DATA_AT_DISTANCE)
+
 # The pointer `val` is computed from, through casts, GEPs at any offset and
 # `julia.gc_loaded`: an element of an array is read at an index known only at run
 # time, and on Julia 1.11+ through `julia.gc_loaded` of the array's memory and data
@@ -1056,7 +1060,7 @@ function constant_data_source(@nospecialize(val::LLVM.Value))::LLVM.Value
         if isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) ||
                 isa(val, LLVM.GetElementPtrInst) || isa(val, LLVM.FreezeInst)
             val = val.operands[1]
-        elseif isa(val, LLVM.CallInst) && called_function_name(val) == "julia.gc_loaded"
+        elseif isa(val, LLVM.CallInst) && called_function_name(val) in DATA_ADDRESS_CALLS
             val = val.operands[2]
         else
             break
@@ -1132,7 +1136,7 @@ function merge_load_tree(cf::ConstantFields, merge::LLVM.Instruction)
             end
             if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
                     isa(user, LLVM.GetElementPtrInst) ||
-                    (isa(user, LLVM.CallInst) && called_function_name(user) == "julia.gc_loaded")
+                    (isa(user, LLVM.CallInst) && called_function_name(user) in DATA_ADDRESS_CALLS)
                 push!(tree, user)
                 push!(work, user)
             elseif isa(user, LLVM.LoadInst) && !Bool(LLVM.API.LLVMGetVolatile(user))
@@ -1805,6 +1809,8 @@ function address_operands(@nospecialize(inst::LLVM.Value))::UnitRange{Int}
     isa(inst, LLVM.CallInst) || return 1:0
     name = called_function_name(inst)
     name == "julia.pointer_from_objref" && return 1:1
+    # The first operand is the distance, a number.
+    name == DATA_AT_DISTANCE && return 2:2
     return name == "julia.gc_loaded" ? (1:2) : (1:0)
 end
 
@@ -2422,7 +2428,9 @@ function constant_field_call_safe(cf::ConstantFields, call::LLVM.CallInst, @nosp
             cf.enzyme_ctx !== nothing && is_pointerfree_copy(call, cf.enzyme_ctx)
     end
     nm = callee.name
-    nm == "julia.gc_loaded" && return constant_field_uses_safe(cf, call, visited, reads_only)
+    nm in DATA_ADDRESS_CALLS && return constant_field_uses_safe(cf, call, visited, reads_only)
+    # The distance between two addresses holds no address, although it has the type of one.
+    nm == DISTANCE_FROM_START && return true
     # The address of the same object, as `pointer(x)` takes it on Julia 1.10.
     nm == "julia.pointer_from_objref" && return constant_field_uses_safe(cf, call, visited, reads_only)
     nm == "julia.write_barrier" && return true
@@ -2493,7 +2501,7 @@ function merge_local_data(cf::ConstantFields, @nospecialize(val::LLVM.Value), se
                 isa(val, LLVM.GetElementPtrInst) || isa(val, LLVM.LoadInst) ||
                 isa(val, LLVM.ExtractValueInst) || isa(val, LLVM.FreezeInst)
             val = val.operands[1]
-        elseif isa(val, LLVM.CallInst) && called_function_name(val) == "julia.gc_loaded"
+        elseif isa(val, LLVM.CallInst) && called_function_name(val) in DATA_ADDRESS_CALLS
             val = val.operands[2]
         else
             break
