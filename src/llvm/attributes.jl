@@ -478,6 +478,31 @@ const inactiveglobs = Set{String}(
     )
 )
 
+# Julia declares that `julia.gc_loaded` never gets or returns a null or undefined address. For memory that LLVM moved to
+# the stack, Julia's own pass replaces the owner by null. If such a call is merged with one for another array, LLVM
+# concludes from the declaration that the branch with the null never runs, and deletes it: the value and the gradient are
+# then wrong without an error. A call can get the same attributes from what LLVM knows about its operands, before the
+# owner is replaced.
+function drop_address_promises!(mod::LLVM.Module)::Nothing
+    haskey(mod.functions, "julia.gc_loaded") || return nothing
+    fn = mod.functions["julia.gc_loaded"]
+    length(fn.parameters) == 2 || return nothing
+    for name in (:nonnull, :noundef)
+        attr = LLVM.EnumAttribute(name)
+        delete!(fn.return_attributes, attr)
+        delete!(fn.parameter_attributes[1], attr)
+        delete!(fn.parameter_attributes[2], attr)
+        for use in fn.uses
+            call = use.user
+            isa(call, LLVM.CallInst) && call.called_operand == fn || continue
+            delete!(call.return_attributes, attr)
+            delete!(call.argument_attributes[1], attr)
+            delete!(call.argument_attributes[2], attr)
+        end
+    end
+    return nothing
+end
+
 function annotate!(mod::LLVM.Module)
     inactive = LLVM.StringAttribute("enzyme_inactive", "")
     active = LLVM.StringAttribute("enzyme_active", "")
@@ -743,6 +768,7 @@ function annotate!(mod::LLVM.Module)
         end
     end
 
+    drop_address_promises!(mod)
     for fname in ("julia.gc_loaded",)
         if haskey(funcs, fname)
             for fn in funcs[fname]
