@@ -1,0 +1,2 @@
+summary = "On Julia 1.11 and later, Reverse keeps the derivatives of a vector of complex numbers, tuples or structs with numbers after sizehint!(v, n; first = true) or sizehint!(v, n; shrink = true); they got lost without an error"
+tests = ["test/record_size_hints.jl"]
