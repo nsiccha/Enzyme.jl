@@ -59,6 +59,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   such a test, and its derivative was lost, in whole or in part. The same held for `!=`,
   `isone`, `===`, `1 <= a <= 1` and every other number than 0; for 0 only `===` was affected.
   Check with `Enzyme.has_dogfood_repair(:equality_branch_slopes)`.
+
+- Reverse no longer returns `NaN` in place of 0 for a function such as
+  `-1 <= x <= 1 ? (y = x * x; y * y) : zero(x)` at an `x` above the range for which the side that is
+  not taken overflows, such as `Inf`. The repair `equality_branch_slopes` had caused this, for a range
+  with an integer as its upper end. Only versions of `dogfood` from 29 December 2026 are affected.
+
 - Reverse can differentiate a function that uses an array in a `try` and later copies a number from
   one array into another, as in `u[k] = get(v, i, x)`. It raised `EnzymeNoTypeError`, because an array
   that Julia reads back from a stack slot after a `try` lost the type of its elements. Check for

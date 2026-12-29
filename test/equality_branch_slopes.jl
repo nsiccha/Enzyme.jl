@@ -73,6 +73,22 @@ end
     @test dx == [2.0, 12.0, 2.0, 27.0]
 end
 
+# A comparison with an integer reaches LLVM as `a < 1.0 | a == 1.0`. LLVM has to make one comparison
+# of it, for Enzyme to see that the side that is not taken adds nothing to the slope.
+ebs_fourth(a) = -1 <= a <= 1 ? (b = a * a; b * b) : zero(a)
+ebs_fourth_either(a) = (a < 1 || a == 1) && (a > -1 || a == -1) ? (b = a * a; b * b) : zero(a)
+@inline ebs_fourth_within(a, n) = -n <= a <= n ? (b = a * a; b * b) : zero(a)
+ebs_fourth_inlined(a) = ebs_fourth_within(a, 1)
+
+@testset "the side that is not taken overflows, $f, $T" for f in (ebs_fourth, ebs_fourth_either, ebs_fourth_inlined),
+        T in (Float64, Float32)
+    for x in T.((-1, -0.5, 0, 1, 2, Inf, -Inf, NaN, floatmax(T), -floatmax(T)))
+        slope = -1 <= x <= 1 ? 4 * x^3 : zero(x)
+        @test ebs_reverse(f, x) ≈ slope
+        @test ebs_forward(f, x) ≈ slope
+    end
+end
+
 @testset "beside a BLAS call" begin
     for f in (ebs_beside_blas, ebs_only_blas) # the second was right before
         @test ebs_reverse(f, 1.0) ≈ 21.0
@@ -174,6 +190,77 @@ define i1 @constant() {
         plain = parse(LLVM.Module, EBS_IR)
         LLVM.run!(LLVM.GVNPass(), plain)
         @test occursin("@f(double 1.000000e+00)", body(plain, "equal"))
+    end
+end
+
+const EBS_JOINED_IR = """
+define i1 @or(double %x) {
+  %a = fcmp olt double %x, 1.000000e+00
+  %b = fcmp oeq double %x, 1.000000e+00
+  %c = or i1 %a, %b
+  ret i1 %c
+}
+define i1 @swapped(double %x) {
+  %a = fcmp olt double 1.000000e+00, %x
+  %b = fcmp oeq double %x, 1.000000e+00
+  %c = select i1 %a, i1 true, i1 %b
+  ret i1 %c
+}
+define i1 @and(double %x) {
+  %a = fcmp ult double %x, 1.000000e+00
+  %b = fcmp une double %x, 1.000000e+00
+  %c = select i1 %a, i1 %b, i1 false
+  ret i1 %c
+}
+define i1 @range(double %x) {
+  %a = fcmp oge double %x, 1.000000e+00
+  %b = fcmp ole double %x, 1.000000e+00
+  %c = and i1 %a, %b
+  ret i1 %c
+}
+define i1 @later(double %x) {
+  %a = fcmp olt double %x, 1.000000e+00
+  %b = fcmp oeq double %x, 1.000000e+00
+  %t = and i1 %b, true
+  %c = or i1 %a, %t
+  ret i1 %c
+}
+define i1 @two(double %x, double %y) {
+  %a = fcmp olt double %x, 1.000000e+00
+  %b = fcmp oeq double %y, 1.000000e+00
+  %c = or i1 %a, %b
+  ret i1 %c
+}
+"""
+
+@testset "comparisons of the same numbers become one" begin
+    LLVM.Context() do ctx
+        mod = parse(LLVM.Module, EBS_JOINED_IR)
+        body(name) = string(mod.functions[name])
+        Enzyme.Compiler.hide_float_equalities!(mod)
+        LLVM.verify(mod)
+        for (name, comparison) in (
+                ("or", "fcmp ole double %x, 1.0"), ("swapped", "fcmp ole double 1.0"),
+                ("and", "fcmp ult double %x, 1.0"),
+            )
+            @test occursin(comparison, body(name))
+            @test count("fcmp", body(name)) == 1
+            @test !occursin("enzymejl_compared_float", body(name))
+        end
+        # This is `x == 1`, and stays hidden.
+        @test count("fcmp", body("range")) == 1
+        @test occursin("fcmp oeq", body("range"))
+        @test occursin("enzymejl_compared_float", body("range"))
+        # Two different numbers.
+        @test count("fcmp", body("two")) == 2
+
+        # LLVM removes the `true` in between, and then one half already compares a copy.
+        @test count("fcmp", body("later")) == 2
+        LLVM.run!(LLVM.InstCombinePass(), mod)
+        Enzyme.Compiler.hide_float_equalities!(mod)
+        LLVM.verify(mod)
+        @test occursin("fcmp ole double %x, 1.0", body("later"))
+        @test count("fcmp", body("later")) == 1
     end
 end
 

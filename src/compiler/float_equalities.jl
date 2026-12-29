@@ -37,6 +37,59 @@ function loses_derivative(@nospecialize(val::LLVM.Value), @nospecialize(other::L
     return !is_compared_float(val) && !(isa(other, LLVM.Constant) && LLVM.isnull(other))
 end
 
+# `x <= 1` with an integer 1 reaches LLVM as `x < 1.0 | x == 1.0`. LLVM makes one comparison of the
+# two, and Enzyme needs that to see which side of a `select` is not taken. It is done here, because
+# LLVM no longer can once `x == 1.0` compares a copy.
+
+# The conditions that `inst` joins, and whether one of them is enough. `||` and `&&` can be a `select`.
+function joined_conditions(@nospecialize(inst::LLVM.Instruction))::Union{Nothing, Tuple{LLVM.Value, LLVM.Value, Bool}}
+    if isa(inst, LLVM.OrInst) || isa(inst, LLVM.AndInst)
+        return inst.operands[1], inst.operands[2], isa(inst, LLVM.OrInst)
+    elseif isa(inst, LLVM.SelectInst)
+        cond, yes, no = inst.operands
+        isa(yes, LLVM.ConstantInt) && !LLVM.isnull(yes) && inst.value_type == LLVM.Int1Type() && return cond, no, true
+        isa(no, LLVM.ConstantInt) && LLVM.isnull(no) && inst.value_type == LLVM.Int1Type() && return cond, yes, false
+    end
+    return nothing
+end
+
+compared_number(@nospecialize(val::LLVM.Value))::LLVM.Value = is_compared_float(val) ? val.arguments[1] : val
+
+# A predicate is the sum of the outcomes it holds for: equal 1, greater 2, less 4, unordered 8.
+swapped_predicate(bits::UInt32)::UInt32 = (bits & 0x09) | ((bits & 0x02) << 1) | ((bits & 0x04) >> 1)
+
+function join_float_comparisons!(f::LLVM.Function)::Bool
+    joins = LLVM.Instruction[]
+    for bb in f.blocks, inst in bb.instructions
+        joined_conditions(inst) === nothing || push!(joins, inst)
+    end
+    changed = false
+    isempty(joins) && return changed
+    @dispose builder = LLVM.IRBuilder() begin
+        for inst in joins
+            left, right, either = joined_conditions(inst)::Tuple{LLVM.Value, LLVM.Value, Bool}
+            isa(left, LLVM.FCmpInst) && isa(right, LLVM.FCmpInst) && left != right || continue
+            a, b = compared_number(left.operands[1]), compared_number(left.operands[2])
+            c, d = compared_number(right.operands[1]), compared_number(right.operands[2])
+            p, q = UInt32(left.predicate), UInt32(right.predicate)
+            if a == d && b == c
+                q = swapped_predicate(q)
+            elseif !(a == c && b == d)
+                continue
+            end
+            position!(builder, LLVM.before(inst))
+            both = LLVM.fcmp!(builder, LLVM.API.LLVMRealPredicate(either ? p | q : p & q), a, b)
+            LLVM.replace_uses!(inst, both)
+            LLVM.erase!(inst)
+            for old in (left, right)
+                isempty(old.uses) && LLVM.erase!(old)
+            end
+            changed = true
+        end
+    end
+    return changed
+end
+
 """
     hide_float_equalities!(f::LLVM.Function)::Bool
     hide_float_equalities!(mod::LLVM.Module)
@@ -46,6 +99,7 @@ until [`show_float_equalities!`](@ref). A copy of a number that is a constant by
 constant.
 """
 function hide_float_equalities!(f::LLVM.Function)::Bool
+    joined = join_float_comparisons!(f)
     known = LLVM.CallInst[]
     found = LLVM.FCmpInst[]
     for bb in f.blocks, inst in bb.instructions
@@ -62,7 +116,7 @@ function hide_float_equalities!(f::LLVM.Function)::Bool
         LLVM.replace_uses!(inst, inst.arguments[1])
         LLVM.erase!(inst)
     end
-    isempty(found) && return !isempty(known)
+    isempty(found) && return joined || !isempty(known)
     copies = Dict{LLVM.Value, LLVM.Value}()
     @dispose builder = LLVM.IRBuilder() begin
         for inst in found
