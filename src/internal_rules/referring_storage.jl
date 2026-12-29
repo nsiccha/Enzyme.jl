@@ -58,12 +58,20 @@
 
     # Move the elements inside their `Memory`, see `changed_places`. The places that they leave hold nothing then. Neither does a gap
     # between them. New elements at an end can have what another array has stored there.
+    #
+    # `_growend!` is the exception: if it moves the elements to the front of the `Memory`, it copies them. Another array can go on
+    # reading them in the old places, so the shadow has to keep the references there, too.
     function move_in_memory!(mem::Memory, start::Int, n::Int, prefix::Int, width::Int, shift::Int)
         rest, first, last = prefix - min(width, 0), start + shift, start + shift + n + width - 1
         # If both parts move to the right, the second one makes room for the first.
         for part in (shift > 0 ? (2, 1) : (1, 2))
             from, by, count = part == 1 ? (start, shift, prefix) : (start + rest, shift + width, n - rest)
             by == 0 || count == 0 || Base.unsafe_copyto!(mem, from + by, mem, from, count)
+        end
+        if prefix == n && shift < 0
+            left = max(start, last + 1)
+            clear_numbers!(mem, left, max(start + n - left, 0))
+            return nothing
         end
         unset_places!(mem, start:min(start + n - 1, first - 1))
         unset_places!(mem, max(start, last + 1):(start + n - 1))
