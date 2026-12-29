@@ -1,2 +1,2 @@
 summary = "In C and C++, derivatives of functions called through a pointer or virtual method are right for constant arguments"
-libenzyme_build = "e3b172514a4104f8abda6049b28fec32cf157b3d"
+libenzyme_build = "690ed03fb3062195057755a9f519ad44467fc58b"

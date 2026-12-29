@@ -1,2 +1,2 @@
 summary = "In C and C++, a registered derivative can take a parameter by reference (\"byref_<n>\") also with LLVM 16 or newer"
-libenzyme_build = "e3b172514a4104f8abda6049b28fec32cf157b3d"
+libenzyme_build = "690ed03fb3062195057755a9f519ad44467fc58b"
