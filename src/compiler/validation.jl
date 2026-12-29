@@ -1034,6 +1034,26 @@ function lazy_lookup_cached(inst::LLVM.CallInst)::Bool
     return false
 end
 
+function read_ccall_global(ref::GlobalRef, mutable_ok::Bool)
+    isdefined(ref.mod, ref.name) || return nothing
+    (mutable_ok || isconst(ref.mod, ref.name)) || return nothing
+    return Some{Any}(getglobal(ref.mod, ref.name))
+end
+
+# The compiler can predate the module that supplies a ccall library or symbol.
+# Check and read the binding together in the differentiated code's world. Even
+# outside a generator, use the pure context so Julia 1.12 treats a constant
+# defined only in a later world as undefined instead of backdating its value.
+function ccall_global_value(ctx::EnzymeContext, ref::GlobalRef, mutable_ok::Bool)
+    @static if isdefined(Base, :lookup_binding_partition)
+        value = Core._call_in_world_total(ctx.world, read_ccall_global, ref, mutable_ok)::Union{Some{Any}, Nothing}
+        value === nothing || push!(ctx.edges, convert(Core.Binding, ref))
+        return value
+    else
+        return read_ccall_global(ref, mutable_ok)
+    end
+end
+
 """
     library_global_value(lib, enzyme_ctx, mutable_ok, reads) -> Union{Some{Any}, Nothing}
 
@@ -1050,7 +1070,7 @@ compiling. Two spellings reach the lookup as a run-time read of a global instead
 - Julia 1.12 and 1.13 read a non-constant global through its binding
   (`jl_get_binding_value_seqcst`).
 
-A `const` binding has one value, so it is taken here. The value of a non-constant global is
+A `const` binding has one value in the world being compiled. The value of a non-constant global is
 taken only where the code itself resolves the library once (`mutable_ok`, see
 [`lazy_lookup_cached`](@ref)), as it already is for the plain binding load Julia 1.10 emits.
 Every call read through is added to `reads`, the innermost first.
@@ -1091,10 +1111,10 @@ function library_global_value(@nospecialize(lib::LLVM.Value), enzyme_ctx::Enzyme
         return nothing
     end
     (isa(mod, Module) && isa(name, Symbol)) || return nothing
-    isdefined(mod, name) || return nothing
-    (isconst(mod, name) || mutable_ok) || return nothing
+    value = ccall_global_value(enzyme_ctx, GlobalRef(mod, name), mutable_ok)
+    value === nothing && return nothing
     push!(reads, lib)
-    return Some{Any}(getglobal(mod, name))
+    return value
 end
 
 # Erase the reads of module globals that `library_global_value` saw through, once the lookup
@@ -1789,8 +1809,8 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                     flib = unbind(flib2)
                 end
             end
-            if isa(flib, GlobalRef) && isdefined(flib.mod, flib.name)
-                flib = getfield(flib.mod, flib.name)
+            if isa(flib, GlobalRef)
+                flib = something(ccall_global_value(enzyme_ctx, flib, lazy_lookup_cached(inst)), flib)
             end
             # A library that is still a run-time read of a module global: Julia 1.12 leaves a
             # module-qualified one (`Mod.lib`) to a dynamic `getproperty` call, and a
@@ -1825,8 +1845,8 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                 legal2, sym = absint(fname_llvm, enzyme_ctx)
                 if legal2
                     sym = unbind(sym)
-                    if isa(sym, GlobalRef) && isdefined(sym.mod, sym.name)
-                        sym = getfield(sym.mod, sym.name)
+                    if isa(sym, GlobalRef)
+                        sym = something(ccall_global_value(enzyme_ctx, sym, true), sym)
                     end
                     if isa(sym, Symbol)
                         fname = String(sym)
