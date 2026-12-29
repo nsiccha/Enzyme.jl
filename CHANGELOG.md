@@ -21,11 +21,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   function had read before got lost without an error, and Enzyme wrote to freed memory. That happened in split mode, and in
   plain Reverse if another function called the one with that call. This needs the libEnzyme build that this version declares.
   Check for `array_grow_dynamic_shadow_address` with `Enzyme.has_dogfood_repair`.
-- On Julia 1.11 and later, Reverse no longer clears derivatives of another array when it makes a shadow longer. That happened
-  without an error if a function makes a vector longer whose shadow shares its memory with another shadow, such as that of `m`
-  for `w = vec(m); pop!(w)` and then `push!(w, x)` in the function. After the call, the shadow now has new memory if the vector
-  has moved to new memory, and otherwise stays in its own. So the two shadows share memory if the two arrays do, also for the
-  next call.
+- On Julia 1.11 and later, Reverse no longer changes derivatives of another array when it makes a shadow longer. That happened
+  without an error if a function makes a vector longer and moves it to new memory while its shadow shares memory with another
+  shadow, such as that of `m` for `w = vec(m); pop!(w)` and then `pushfirst!(w, x)` in the function. The shadow now gets longer
+  in its own memory if the vector still starts at the same place after the call, and otherwise gets new memory. So the two
+  shadows still share memory after the call if the two arrays do.
+  - If a function moves such a vector but leaves it as long as before or shorter, as `push!(w, popfirst!(w))` does, the shadow
+    stays where it is, as before. A second call with the same shadows can then give a wrong gradient without an error, because
+    the shadows share other elements than the arrays. Before that call, make new shadows that share memory as the arrays do.
+    `make_zero` does not do that.
   Check for `grown_shadow_memory` with `Enzyme.has_dogfood_repair`.
 - Reverse now gives the right gradient if a function changes the length of a vector whose elements hold numbers beside
   references, such as `Vector{P}` for `struct P; w::Float64; v::Vector{Float64}; end`. The derivatives of the numbers got
