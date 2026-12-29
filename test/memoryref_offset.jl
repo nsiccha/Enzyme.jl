@@ -21,7 +21,7 @@ using Enzyme.Compiler: LLVM
             }
             """
         )
-        Enzyme.Compiler.force_recompute!(mod)
+        Enzyme.Compiler.force_recompute!(mod, mod.functions["offset"], nothing)
         @test LLVM.verify(mod) === nothing
         ir = string(mod.functions["offset"])
         @test occursin("sub i64 %p, %q", ir)

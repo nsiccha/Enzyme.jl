@@ -15,17 +15,22 @@ const FloatWorkspaceVector = Union{Vector{Float64}, Vector{Float32}, Vector{Floa
 struct RecordWorkspace
     shadow::Vector
     stride::Int
+    # For records with references: the final elements of the shadow, with zeros for their numbers.
+    final::Any
     @static if VERSION >= v"1.11-"
         function RecordWorkspace(shadow::Vector{T}) where {T}
-            isbitstype(T) || error("Expected inline numeric records")
-            return new(shadow, Base.elsize(shadow))
+            isbitstype(T) && return new(shadow, Base.elsize(shadow), nothing)
+            final = Memory{T}(undef, length(shadow))
+            isempty(final) || Base.unsafe_copyto!(final, 1, shadow.ref.mem, Base.memoryrefoffset(shadow.ref), length(final))
+            clear_numbers!(final, 1, length(final))
+            return new(shadow, Base.elsize(shadow), final)
         end
     else
         # A slot can leave only Vector in the grow's signature. Read the
         # stride directly, just as relocate_grown_shadow! does.
         @inline function RecordWorkspace(shadow::Vector)
             shadow isa LegacyRecordVector || error("Expected inline numeric records")
-            return new(shadow, Int(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD)))
+            return new(shadow, Int(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD)), nothing)
         end
     end
 end
@@ -117,7 +122,7 @@ end
     state = growth_state()
     state isa Union{GrowthActive, OutputSeeds} || return nothing
     for i in (length(shadow) - removed + 1):length(shadow)
-        if shadow[i] !== workspace_zero(eltype(shadow))
+        if !is_zero_seed(shadow, i)
             seeds = shared_output_seeds!()::OutputSeeds
             # Only the table is shared. Copy the vector outside the lock.
             found = Base.@lock seeds.lock get(seeds.data, shadow, nothing)
@@ -150,18 +155,20 @@ end
     saved = (Base.@lock state.lock get(state.data, shadow, nothing))::Union{Nothing, typeof(shadow)}
     saved === nothing && return nothing
     for i in (length(shadow) - added + 1):min(length(shadow), length(saved))
-        shadow[i] = saved[i]
+        put_seed!(shadow, saved, i)
     end
     return nothing
 end
 
 @noinline function remember_grown_vector!(v::Union{Vector, RecordWorkspace}, n::Int)
+    state = growth_state()
+    # The copy of the final elements is made once.
+    v isa Vector && !isbitstype(eltype(v)) && state isa PendingGrowth && is_remembered(state, v) && return nothing
     shadow = if VERSION >= v"1.11-" && !(v isa FloatWorkspaceVector)
         RecordWorkspace(v)
     else
         v
     end
-    state = growth_state()
     if state isa PendingGrowth
         # A loop usually grows one vector in one or two lanes. Older
         # duplicates are harmless since extending to n is idempotent.
@@ -176,6 +183,19 @@ end
         error("Vector growth outside an active reverse pass")
     end
     return nothing
+end
+
+# Whether one of the newest entries is for `v`. A loop grows few vectors at a time. For more, there are several copies of the final
+# elements, and the oldest one counts.
+function is_remembered(state::PendingGrowth, v::Vector)
+    entry = state.next
+    for _ in 1:8
+        workspace = entry.shadow
+        workspace isa RecordWorkspace && workspace.shadow === v && return true
+        entry === state && return false
+        entry = entry.next
+    end
+    return false
 end
 
 # The parent joins completed children. Only one task owns each list.
@@ -216,9 +236,11 @@ workspace_zero(::Type{T}) where {T <: Union{Base.IEEEFloat, Base.BitInteger, Boo
 end
 
 function extend_workspace!(entry::RecordWorkspace, n)
-    shadow, stride = entry.shadow, entry.stride
+    shadow, stride, final = entry.shadow, entry.stride, entry.final
     len = @static VERSION >= v"1.11-" ? getfield(shadow, :size)[1] : length(shadow)
-    if len < n
+    if final !== nothing
+        len < n && @static VERSION >= v"1.11-" && extend_with_references!(shadow, final, len, n, stride)
+    elseif len < n
         # Only pointer-free records reach this path. All-zero bits
         # represent zero for every supported field, including padding.
         ccall(:jl_array_grow_end, Cvoid, (Any, Csize_t), shadow, n - len)
@@ -228,6 +250,24 @@ function extend_workspace!(entry::RecordWorkspace, n)
         end
     end
     return nothing
+end
+
+@static if VERSION >= v"1.11-"
+    # C functions, so that there is no call that depends on the element type.
+    function extend_with_references!(@nospecialize(shadow::Vector), @nospecialize(final), len::Int, n::Int, stride::Int)
+        ccall(:jl_array_grow_end, Cvoid, (Any, Csize_t), shadow, n - len)
+        GC.@preserve shadow final begin
+            # A vector begins with the pointer to its first element and the `Memory`, a `Memory` with its length and the pointer.
+            header = ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), shadow)
+            memory = unsafe_load(Ptr{Any}(header), 2)
+            source = unsafe_load(ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), final), 2)
+            ccall(
+                :jl_genericmemory_copyto, Cvoid, (Any, Ptr{Cvoid}, Any, Ptr{Cvoid}, Csize_t),
+                memory, unsafe_load(header) + stride * len, final, source + stride * len, n - len,
+            )
+        end
+        return nothing
+    end
 end
 
 function extend_workspace!(shadow::FloatWorkspaceVector, n)

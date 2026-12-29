@@ -7,6 +7,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse now gives the right gradient if a function changes the length of a vector whose elements hold numbers beside
+  references, such as `Vector{P}` for `struct P; w::Float64; v::Vector{Float64}; end`. The derivatives of the numbers got
+  lost or ended up in another element, often without an error. The numbers must be `Float16`, `Float32` or `Float64`, also
+  in a tuple or a struct inside the element. After the call, the shadow has the elements of the input at their old
+  positions. If the vector has become longer, elements with zeros follow. As before, `v[i] = v[j]` also puts the array of
+  that element into the shadow.
+  - On Julia 1.11 and later, this holds for `push!`, `append!`, `pop!`, `popfirst!`, `pushfirst!`, `insert!`,
+    `deleteat!`, `resize!` and `sizehint!`.
+  - On Julia 1.10, it holds for `push!`, `append!`, `pop!` and `resize!`. The other functions still stop with an
+    `EnzymeNoDerivativeError`, and the shadow does not get longer.
+  - An element with a number in a small union, such as `Union{Float64, Missing}`, is not covered.
+
+  This needs the libEnzyme build that this version declares.
+  Check for `number_and_reference_records` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.11 and later, Reverse now gives the right gradient if a function removes or inserts elements of a vector
   while another array shares its memory, such as `m = reshape(w, 2, :)` and then `popfirst!(w)`. The derivative of
   `m[1]` ended up in another element of `w`, without an error. The repair is for vectors of floating-point numbers, of

@@ -304,7 +304,9 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         # Save the fields directly. A push that fits in the existing capacity
         # needs no temporary array.
         before, dims = shadow.ref, size(shadow)
-        if A
+        if A && Enzyme.Compiler.Interpreter.holds_references(eltype(shadow))
+            return change_referring_storage!(shadow, r.func, r.args, inactive === true)
+        elseif A
             gap = storage_gap(r.func, r.args)
             saved = saved_records(shadow, r.func, r.args, gap, inactive)
             together = inactive !== true && resize_storage_shadow!(shadow, r.func, r.args, r.kwargs, gap)

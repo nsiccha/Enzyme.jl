@@ -1817,8 +1817,8 @@ end
 @static if VERSION < v"1.11-"
     # How the grow `orig` calls the helpers of src/rules/array_grow_storage.jl, decided the same
     # way in its augmented forward pass and its reverse pass. `nothing`: not at all, for a vector
-    # whose element type is known and is not a bits type (its elements are stored as pointers,
-    # inline with pointers, or as a bits union), which the helpers never move. Its type `T`: call
+    # whose element type is known and holds no numbers inline, or is a bits union, which the helpers
+    # never move. Its type `T`: call
     # them compiled for `T`, with no run-time dispatch; `Vector` where the element type is not
     # known. `Any`: through `jl_apply_generic`, where an outer derivative may differentiate this
     # one (`enzyme_no_tape_arena`): that differentiates them where they run, rather than
@@ -1826,7 +1826,7 @@ end
     function grown_shadow_relocation(B::LLVM.IRBuilder, orig::LLVM.CallInst)
         found, P, _ = abs_typeof(orig.operands[1], enzyme_context())
         T = grown_vector_type(found ? P : Any)
-        T isa DataType && !isbitstype(eltype(T)) && return nothing
+        T isa DataType && !isbitstype(eltype(T)) && !Interpreter.holds_references(eltype(T)) && return nothing
         mod = LLVM.parent(LLVM.parent(B.insert_block))
         haskey(LLVM.flags(mod), "enzyme_no_tape_arena") && return Any
         # An outer derivative that imports this one gets a variant that calls the helpers
@@ -1835,6 +1835,10 @@ end
         found && P == T || mark_tracked_tape_pool!(mod, "enzyme_grown_shadow_slot")
         return T
     end
+
+    # Whether the vector of `grown_shadow_relocation` can have elements for `save_deleted_elements`.
+    saves_deleted_elements(@nospecialize(T))::Bool =
+        T !== nothing && (T === Any || T === Vector || Interpreter.holds_references(eltype(T)))
 
     # The type of a vector that `jl_array_grow_end` grows, read from a place of type `T`. Only a
     # `Vector` grows, so the other types the place can hold do not matter: a vector read from a
@@ -2098,6 +2102,19 @@ end
                     end
                 end
             end
+            if saves_deleted_elements(T)
+                shadows = invert_pointer(gutils, orig.operands[1], B)
+                primal, removed = new_from_original(gutils, orig.operands[1]), new_from_original(gutils, orig.operands[2])
+                saved = unsafe_to_llvm(B, NO_GROWN_SHADOW_STORAGE)
+                for lane in 1:get_width(gutils)
+                    shadow = get_width(gutils) == 1 ? shadows : extract_value!(B, shadows, lane - 1)
+                    saved = grown_shadow_helper_call!(
+                        B, gutils, T, save_deleted_elements, Any[T, T, Int, Int, GrownShadowStorage],
+                        LLVM.Value[shadow, primal, removed, LLVM.ConstantInt(Int64(lane)), saved],
+                    )
+                end
+                unsafe_store!(tapeR, saved.ref)
+            end
         end
     end
     jl_array_del_end_fwd(B, orig, gutils, normalR, shadowR)
@@ -2179,6 +2196,16 @@ end
             toset = gep!(B, i8, toset, LLVM.Value[length])
             restored_bytes = LLVM.mul!(B, offset, elSize)
             LLVM.memset!(B, toset, LLVM.ConstantInt(i8, 0, false), restored_bytes, algn)
+
+            @static if VERSION < v"1.11-"
+                if tape !== nothing
+                    T = grown_shadow_relocation(B, orig)
+                    grown_shadow_helper_call!(
+                        B, gutils, T, restore_deleted_elements!, Any[T, Int, GrownShadowStorage],
+                        LLVM.Value[anti, LLVM.ConstantInt(Int64(idx)), tape],
+                    )
+                end
+            end
 
             if get_runtime_activity(gutils)
                 br!(B, endB)

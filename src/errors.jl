@@ -1360,6 +1360,73 @@ else
         return (base_mem, MemT)
     end
 
+    # `nodecayed_phis!` splits a phi of pointers into several `Memory`s into one of the `Memory`s and one of data pointers. For
+    # the second one, `val`: the phi of the `Memory`s. `nothing` for any other value.
+    function memory_phi_of_data(@nospecialize(val::LLVM.Value))::Union{Nothing, LLVM.PHIInst}
+        isa(val, LLVM.PHIInst) || return nothing
+        (isa(val.value_type, LLVM.PointerType) && val.value_type.addrspace == 0) || return nothing
+        for user in val.users
+            isa(user, LLVM.BitCastInst) && (user = something(iterate(user.users), (nothing,))[1])
+            called_function_name(user) == "julia.gc_loaded" || continue
+            mem, offset = get_base_and_offset(user.operands[1]; offsetAllowed = false)
+            offset == 0 && isa(mem, LLVM.PHIInst) && mem.parent == val.parent && return mem
+        end
+        return nothing
+    end
+    # Whether `val` is such a phi of `Memory`s.
+    function merges_memories_of_data(@nospecialize(val::LLVM.Value))::Bool
+        isa(val, LLVM.PHIInst) || return false
+        for inst in val.parent.instructions
+            isa(inst, LLVM.PHIInst) || return false
+            memory_phi_of_data(inst) == val && return true
+        end
+        return false
+    end
+    # The `Memory` that belongs to the incoming value `cur` of the phi `val` of data pointers, at the end of the block of `B`. If
+    # the same value comes in from several blocks, the block decides.
+    function memory_of_merged_data(
+            gutils::GradientUtils, @nospecialize(cur::LLVM.Value), @nospecialize(val::LLVM.Value), B::LLVM.IRBuilder
+        )::Union{Nothing, LLVM.Value}
+        mems = memory_phi_of_data(val)
+        mems === nothing && return nothing
+        found = nothing
+        unique = true
+        for (data, bb) in val.incoming
+            data == cur || continue
+            for (mem, mem_bb) in mems.incoming
+                mem_bb == bb || continue
+                new_from_original(gutils, bb) == B.insert_block && return mem
+                unique &= found === nothing || found == mem
+                found = mem
+            end
+        end
+        return unique ? found : nothing
+    end
+
+    # The shadows of the data pointer `data` into `mem`, both values of the new function: as far from the start of each shadow of
+    # `mem` in `shadow_mem`. Those are zero-filled copies of `mem`, or `mem` itself.
+    function emit_shifted_data_shadows!(
+            B::LLVM.IRBuilder, @nospecialize(shadow_mem::LLVM.Value), @nospecialize(mem::LLVM.Value), @nospecialize(data::LLVM.Value),
+            width::Integer, created::Vector{LLVM.Instruction},
+        )::LLVM.Value
+        T_int8, T_int = LLVM.Int8Type(), LLVM.IntType(8 * sizeof(Int))
+        first_new = length(created) + 1
+        start = load_memory_data_ptr!(B, mem, data.value_type, created)
+        shift = sub!(B, ptrtoint!(B, data, T_int), ptrtoint!(B, start, T_int))
+        push!(created, shift)
+        res = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, data.value_type)))
+        for lane in 1:width
+            lane_mem = width == 1 ? shadow_mem : extract_value!(B, shadow_mem, lane - 1)
+            ptr = bitcast!(B, load_memory_data_ptr!(B, lane_mem, data.value_type, created), LLVM.PointerType(T_int8))
+            ptr = bitcast!(B, gep!(B, T_int8, ptr, LLVM.Value[shift]), data.value_type)
+            isa(ptr, LLVM.Instruction) && push!(created, ptr)
+            width == 1 && return ptr
+            res = insert_value!(B, res, ptr, lane - 1)
+            isa(res, LLVM.Instruction) && push!(created, res)
+        end
+        return res
+    end
+
     # The zero-filled shadow of a fresh `Memory` is made from it at run time
     # (`emit_zero_shadows!`), which reads its length. Store the length again after each
     # allocation that `mem`, a value of the original function, may come from
@@ -2814,6 +2881,23 @@ function julia_error(
                 return seen[cur]
             end
 
+            @static if VERSION >= v"1.11-"
+                # The data pointer has to lead into the shadow that the phi of the `Memory`s has or gets.
+                mem = cur == data2 && enzyme_ctx !== nothing ? memory_of_merged_data(gutils, cur, val, prevbb) : nothing
+                if mem !== nothing
+                    mkey = (prevbb.insert_block, val.parent, mem, mode, Int(width))
+                    shadow_mem = get(enzyme_ctx.fresh_memory_shadows, mkey, nothing)
+                    if shadow_mem === nothing
+                        shadow_mem = make_replacement(mem, prevbb)
+                        illegal && return ncur
+                        enzyme_ctx.fresh_memory_shadows[mkey] = shadow_mem
+                    end
+                    shadowres = emit_shifted_data_shadows!(prevbb, shadow_mem, new_from_original(gutils, mem), ncur, width, created)
+                    seen[cur] = shadowres
+                    return shadowres
+                end
+            end
+
             if mode == API.DEM_ForwardMode && enzyme_ctx !== nothing && inactive_binding_load(cur, enzyme_ctx)
                 return make_batched(ncur, prevbb)
             end
@@ -3343,7 +3427,16 @@ function julia_error(
             return ncur
         end
 
-        replacement = make_replacement(data2, b)
+        mkey = @static if VERSION >= v"1.11-"
+            if enzyme_ctx !== nothing && merges_memories_of_data(val)
+                (b.insert_block, val.parent, data2, mode, Int(width))
+            end
+        end
+        replacement = mkey === nothing ? nothing : get(enzyme_ctx.fresh_memory_shadows, mkey, nothing)
+        if replacement === nothing
+            replacement = make_replacement(data2, b)
+            illegal || mkey === nothing || (enzyme_ctx.fresh_memory_shadows[mkey] = replacement)
+        end
 
         if !illegal
             keep_constant_shadow(replacement)

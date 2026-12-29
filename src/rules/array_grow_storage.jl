@@ -22,12 +22,17 @@
 # A forward pass whose reverse never runs (a split forward pass whose tape is dropped) leaves
 # the shadow on its buffer and leaks one of the two: the old storage when the shadow managed
 # `malloc` storage before (the shadow stays registered, so the collector frees the buffer
-# with it), the buffer otherwise. Storage holding pointers, isbits-union selector bytes or
-# shared data is left to Julia as before.
+# with it), the buffer otherwise. Storage of isbits unions, of pointers without numbers beside
+# them, or of shared data is left to Julia as before.
+#
+# The elements can hold references beside their numbers, such as the array in
+# `struct P; w::Float64; v::Vector{Float64}; end`. The old storage then keeps its references for the
+# reverse pass, and a private array marks what they refer to. Only the numbers move back. Julia
+# deletes the references of the elements that `jl_array_del_end` removes, so these are saved, too.
 #
 # The derivative calls these helpers without run-time dispatch where it can
 # (`grown_shadow_relocation` in `src/rules/llvmrules.jl`): a vector whose element type is known
-# and not a bits type never moves here, so a grow of it calls nothing, one of a known bits
+# and holds no numbers inline never moves here, so a grow of it calls nothing, one of another known
 # element type calls the helpers compiled for it, and one whose element type is not known (read
 # from a `Ref{Any}`) calls them compiled for `Vector`. So the helpers read what depends on the
 # element type from the vector itself, and the two that take a vector from another helper are
@@ -95,8 +100,39 @@
         return T isa Union && Base.allocatedinline(T)
     end
 
-    # A private array that marks the GC buffer `data` points into, as the shadow did.
-    @inline function gc_buffer_keeper(shadow::Vector, data::Ptr{Cvoid}, offset::UInt32, maxsize::UInt)
+    # Where the numbers in an element are, for a vector whose elements hold numbers beside references. `nothing` for all other
+    # vectors. It does not dispatch, also if the derivative does not know the type of `a`.
+    const ElementPlaces = Union{Nothing, Vector{Tuple{Int, DataType}}}
+    @inline element_places(a::Vector) =
+        array_field(a, UInt16, ARRAY_FLAGS_FIELD) & ARRAY_POINTERS == 0 ? nothing : element_type_places((typeof(a)::DataType).parameters[1])
+    @noinline function element_type_places(@nospecialize(T))::ElementPlaces
+        T isa DataType || return nothing
+        return Interpreter.holds_references(T) ? number_places(T) : nothing
+    end
+    function copy_places!(to::Ptr{Cvoid}, from::Ptr{Cvoid}, n::UInt, elsz::UInt, places::Vector{Tuple{Int, DataType}})
+        for k in 0:(Int(n) - 1), (offset, F) in places
+            at = k * Int(elsz) + offset
+            unsafe_copyto!(Ptr{UInt8}(to + at), Ptr{UInt8}(from + at), Core.sizeof(F))
+        end
+        return nothing
+    end
+    function clear_places!(to::Ptr{Cvoid}, n::UInt, elsz::UInt, places::Vector{Tuple{Int, DataType}})
+        for k in 0:(Int(n) - 1), (offset, F) in places
+            ccall(:memset, Ptr{Cvoid}, (Ptr{Cvoid}, Cint, Csize_t), to + k * Int(elsz) + offset, 0, Core.sizeof(F))
+        end
+        return nothing
+    end
+    # An old array now refers to storage or objects that the collector may not have reached through it: queue it to be marked again
+    # (`jl_gc_wb_back`).
+    @inline function mark_array_again!(a::Vector)
+        tag = unsafe_load(Ptr{UInt}(pointer_from_objref(a) - sizeof(UInt)))
+        tag & 0x03 == 0x03 && ccall(:jl_gc_queue_root, Cvoid, (Any,), a)
+        return nothing
+    end
+
+    # A private array that marks the GC buffer `data` points into, as the shadow did, and what its first `n` elements refer to.
+    # With another `how` than 1, it does not own the storage, and only does the latter.
+    @inline function gc_buffer_keeper(shadow::Vector, data::Ptr{Cvoid}, offset::UInt32, maxsize::UInt, n::UInt, how::UInt16)
         # `Vector{T}(undef, 0)` for the shadow's element type `T`, known when compiling or not.
         keeper = ccall(:jl_alloc_array_1d, Any, (Any, Int), typeof(shadow), 0)::typeof(shadow)
         GC.@preserve keeper begin
@@ -104,7 +140,11 @@
             set_array_field!(keeper, ARRAY_MAXSIZE_FIELD, maxsize)
             set_array_field!(keeper, 0, data)
             flags = array_field(keeper, UInt16, ARRAY_FLAGS_FIELD)
-            set_array_field!(keeper, ARRAY_FLAGS_FIELD, (flags & ~ARRAY_HOW) | 0x0001)
+            set_array_field!(keeper, ARRAY_FLAGS_FIELD, (flags & ~ARRAY_HOW) | how)
+            if flags & ARRAY_POINTERS != 0
+                set_array_field!(keeper, ARRAY_LENGTH_FIELD, n)
+                set_array_field!(keeper, ARRAY_NROWS_FIELD, n)
+            end
         end
         return keeper
     end
@@ -154,23 +194,25 @@
         stores_bits_union(shadow) && return earlier
         GC.@preserve shadow begin
             flags = array_field(shadow, UInt16, ARRAY_FLAGS_FIELD)
-            flags & (ARRAY_POINTERS | ARRAY_ISSHARED) == 0 || return earlier
+            flags & ARRAY_ISSHARED == 0 || return earlier
+            references = flags & ARRAY_POINTERS != 0
             offset = array_field(shadow, UInt32, ARRAY_OFFSET_FIELD)
             n = array_field(shadow, UInt, ARRAY_NROWS_FIELD)
             maxsize = array_field(shadow, UInt, ARRAY_MAXSIZE_FIELD)
             needed = offset + n + UInt(inc)
             needed <= maxsize && return earlier
+            references && element_places(shadow) === nothing && return earlier
             how = flags & ARRAY_HOW
             data = array_field(shadow, Ptr{Cvoid}, 0)
             keep = if how == 0x0001
-                gc_buffer_keeper(shadow, data, offset, maxsize)
+                gc_buffer_keeper(shadow, data, offset, maxsize, n, 0x0001)
             elseif how == 0x0003
                 owner = unsafe_pointer_to_objref(array_field(shadow, Ptr{Cvoid}, ARRAY_OWNER_FIELD))
                 # Julia reallocates a String it shares in place of the old one.
                 owner isa String && return earlier
-                owner
+                references ? Any[owner, gc_buffer_keeper(shadow, data, offset, maxsize, n, 0x0002)] : owner
             else
-                nothing
+                references ? gc_buffer_keeper(shadow, data, offset, maxsize, n, 0x0002) : nothing
             end
             elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
             capacity = max(grown_capacity(maxsize), needed)
@@ -214,7 +256,12 @@
             data = array_field(shadow, Ptr{Cvoid}, 0)
             offset = array_field(shadow, UInt32, ARRAY_OFFSET_FIELD)
             flags = array_field(shadow, UInt16, ARRAY_FLAGS_FIELD)
-            unsafe_copyto!(Ptr{UInt8}(saved.data), Ptr{UInt8}(data), saved.retained * elsz)
+            places = element_places(shadow)
+            if places !== nothing
+                copy_places!(saved.data, data, saved.retained, elsz, places)
+            else
+                unsafe_copyto!(Ptr{UInt8}(saved.data), Ptr{UInt8}(data), saved.retained * elsz)
+            end
             # Julia only reallocates the buffer in place of the one moved to (`how` stays 2).
             flags & ARRAY_HOW == 0x0002 && Libc.free(data - offset * elsz)
             set_array_field!(shadow, 0, saved.data)
@@ -224,15 +271,63 @@
             set_array_field!(shadow, ARRAY_LENGTH_FIELD, saved.retained)
             set_array_field!(shadow, ARRAY_NROWS_FIELD, saved.retained)
             how = saved.flags & ARRAY_HOW
-            if how == 0x0001 || how == 0x0003
-                # An old shadow now refers to storage the collector may only have reached through
-                # `saved.keep`: queue it to be marked again (`jl_gc_wb_back`).
-                tag = unsafe_load(Ptr{UInt}(pointer_from_objref(shadow) - sizeof(UInt)))
-                tag & 0x03 == 0x03 && ccall(:jl_gc_queue_root, Cvoid, (Any,), shadow)
-            end
+            # The collector may only have reached the storage through `saved.keep`.
+            (how == 0x0001 || how == 0x0003 || places !== nothing) && mark_array_again!(shadow)
         end
         return nothing
     end
+
+    """
+        save_deleted_elements(shadow, primal, removed, lane, earlier)
+
+    Before `jl_array_del_end(shadow, removed)` in an augmented forward pass: if the elements hold numbers beside references,
+    return a record of the elements that it deletes, linked to `earlier` as in `relocate_grown_shadow!`. Else return `earlier`.
+    """
+    function save_deleted_elements(shadow::Vector, primal, removed::Int, lane::Int, earlier)
+        earlier = earlier::GrownShadowStorage
+        shadow === primal && return earlier
+        GC.@preserve shadow begin
+            places = element_places(shadow)
+            n = array_field(shadow, UInt, ARRAY_NROWS_FIELD)
+            places === nothing && return earlier
+            0 < removed <= n || return earlier
+            deleted = ccall(:jl_alloc_array_1d, Any, (Any, Int), typeof(shadow), removed)::typeof(shadow)
+            GC.@preserve deleted begin
+                elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
+                to, from = array_field(deleted, Ptr{Cvoid}, 0), array_field(shadow, Ptr{Cvoid}, 0) + (n - removed) * elsz
+                # `deleted` is new, so this needs no write barrier.
+                unsafe_copyto!(Ptr{UInt8}(to), Ptr{UInt8}(from), removed * elsz)
+                clear_places!(to, UInt(removed), elsz, places)
+            end
+        end
+        return GrownShadowStorage(C_NULL, 0, 0, 0, n, deleted, lane, pointer_from_objref(shadow), earlier)
+    end
+    save_deleted_elements(shadow, primal, removed, lane, earlier) = earlier
+
+    """
+        restore_deleted_elements!(shadow, lane, saved)
+
+    After the reverse of `jl_array_del_end` has given `shadow` its length back: put what `save_deleted_elements` saved for it there.
+    """
+    function restore_deleted_elements!(shadow::Vector, lane::Int, saved)
+        saved = saved::GrownShadowStorage
+        while saved !== NO_GROWN_SHADOW_STORAGE
+            if saved.lane == lane && saved.array == pointer_from_objref(shadow)
+                deleted = saved.keep::typeof(shadow)
+                GC.@preserve shadow deleted begin
+                    elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
+                    n = array_field(deleted, UInt, ARRAY_NROWS_FIELD)
+                    to, from = array_field(shadow, Ptr{Cvoid}, 0) + (saved.retained - n) * elsz, array_field(deleted, Ptr{Cvoid}, 0)
+                    unsafe_copyto!(Ptr{UInt8}(to), Ptr{UInt8}(from), n * elsz)
+                    mark_array_again!(shadow)
+                end
+                return nothing
+            end
+            saved = saved.next
+        end
+        return nothing
+    end
+    restore_deleted_elements!(shadow, lane, saved) = nothing
 
     # An outer Forward derivative of a derivative that calls these helpers (Forward over Reverse,
     # a Hessian-vector product) gives each shadow vector a tangent vector of its own, which
@@ -255,17 +350,17 @@
     EnzymeRules.inactive_type(::Type{GrownShadowStorage}) = true
 
     function EnzymeRules.forward(
-            config::EnzymeRules.FwdConfig, ::Const{typeof(relocate_grown_shadow!)}, ::Type{RT},
+            config::EnzymeRules.FwdConfig, f::Const{<:Union{typeof(relocate_grown_shadow!), typeof(save_deleted_elements)}}, ::Type{RT},
             shadow::Annotation, primal::Annotation, inc::Annotation, lane::Annotation,
             earlier::Annotation,
         ) where {RT}
-        moved = relocate_grown_shadow!(shadow.val, primal.val, inc.val, lane.val, earlier.val)
+        moved = f.val(shadow.val, primal.val, inc.val, lane.val, earlier.val)
         tangents = grown_shadow_tangents(shadow)
         for w in eachindex(tangents)
             tangent = tangents[w]
             # Under runtime activity a constant shadow is its own tangent, moved already.
             tangent === shadow.val && continue
-            moved = relocate_grown_shadow!(
+            moved = f.val(
                 tangent, grown_shadow_tangent(primal, w), inc.val, lane.val, moved
             )
         end
@@ -273,13 +368,13 @@
     end
 
     function EnzymeRules.forward(
-            config::EnzymeRules.FwdConfig, ::Const{typeof(restore_grown_shadow!)}, ::Type{RT},
+            config::EnzymeRules.FwdConfig, f::Const{<:Union{typeof(restore_grown_shadow!), typeof(restore_deleted_elements!)}}, ::Type{RT},
             shadow::Annotation, lane::Annotation, moved::Annotation,
         ) where {RT}
-        restore_grown_shadow!(shadow.val, lane.val, moved.val)
+        f.val(shadow.val, lane.val, moved.val)
         for tangent in grown_shadow_tangents(shadow)
             tangent === shadow.val && continue
-            restore_grown_shadow!(tangent, lane.val, moved.val)
+            f.val(tangent, lane.val, moved.val)
         end
         return nothing
     end

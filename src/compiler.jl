@@ -3765,6 +3765,7 @@ function emit_inacterror(B::LLVM.API.LLVMBuilderRef, V::LLVM.API.LLVMValueRef, o
 end
 
 include("rules/allocrules.jl")
+include("compiler/record_numbers.jl")
 include("compiler/growth_frame.jl")
 include("rules/array_grow_storage.jl")
 include("rules/copied_numbers.jl")
@@ -7432,7 +7433,8 @@ end
 
 # After Julia's optimizer combines adjacent field copies, a single load can
 # cover parts of several fields. For example, [3 x i64] can hold two Float64s
-# and an Int. Slice the inline element layout at the actual byte offset.
+# and an Int. Slice the inline element layout at the actual byte offset within
+# the element.
 function type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
     haskey(mod.functions, "julia.gc_loaded") || return
     layout = mod.datalayout
@@ -7444,10 +7446,16 @@ function type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
         ptr.value_type.addrspace == 13 && !haskey(ld.metadata, "enzyme_type") || continue
         base, offset = get_base_and_offset(ptr)
         known, PT, cc = abs_typeof(base, enzyme_ctx)
+        if !known && base isa LLVM.GetElementPtrInst
+            known, PT, cc, inner = abs_typeof_variable_gep(base, enzyme_ctx, false, Set{LLVM.Instruction}())
+            offset += inner
+        end
         known && cc == GPUCompiler.BITS_VALUE && PT <: Ptr && isconcretetype(PT) || continue
         ET = eltype(PT)
         width = LLVM.storage_size(layout, ty)
-        isconcretetype(ET) && allocatedinline(ET) && 0 <= offset && offset + width <= sizeof(ET) || continue
+        isconcretetype(ET) && allocatedinline(ET) && sizeof(ET) > 0 || continue
+        offset = Base.mod(offset, Base.aligned_sizeof(ET))
+        offset + width <= sizeof(ET) || continue
         tree = copy(typetree_in_world(enzyme_ctx.world, ET, ctx, dl, seen))
         shift!(tree, dl, offset, width, 0)
         ld.metadata["enzyme_type"] = to_md(tree, ctx)
@@ -8695,7 +8703,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         memcpy_sret_split!(mod; all_tracked = true)
         split_record_copies!(mod, job.world, enzyme_ctx)
         memcpy_alloca_to_loadstore(mod, job.world, enzyme_ctx)
-        has_growth_rule = force_recompute!(mod)
+        has_growth_rule = force_recompute!(mod, primalf, enzyme_ctx)
         API.EnzymeDetectReadonlyOrThrow(mod)
         mark_field_readers!(mod, enzyme_ctx)
 
