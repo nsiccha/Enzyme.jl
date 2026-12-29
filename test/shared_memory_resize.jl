@@ -229,6 +229,51 @@ using Enzyme, Test
         end
     end
 
+    # An empty vector can still get new memory, and then no longer shares it.
+    function smr_refill!(w, x, first)
+        m = reshape(w, 3, 1)
+        s = m[1] * x
+        empty!(w)
+        sizehint!(w, 3; first)
+        push!(w, x)
+        push!(w, 2x)
+        return s + 5.0 * m[1] + 7.0 * w[1] * w[2]
+    end
+    @testset "sizehint! of an empty vector, reserved memory $reserved and $shadow_reserved, first=$first" for (reserved, shadow_reserved, first) in
+        ((3, 3, false), (3, 3, true), (20, 20, false), (3, 20, true))
+        vector(z, n) = resize!([z; fill(7.0, n - length(z))], length(z))
+        z = [1.1, 0.7, 1.7, 0.9]
+        f(z) = smr_refill!(vector(z[1:3], reserved), z[4], first)
+        dw = vector(zeros(3), shadow_reserved)
+        r = autodiff(Reverse, smr_refill!, Active, Duplicated(vector(z[1:3], reserved), dw), Active(z[4]), Const(first))
+        @test vcat(dw[1:3], r[1][2]) ≈ smr_differences(f, z) rtol = 1.0e-6
+    end
+
+    # What the shadow has in its reserved memory does not matter.
+    @testset "reserved memory of the shadow, $f!" for f! in (smr_popfirst!, smr_replace_first!, smr_insert!, smr_grow!, smr_queue!)
+        reserve(z) = resize!([z; fill(7.0, 6)], 6)
+        z = [0.6, 1.1, 1.7, 0.4, 0.9, 2.1, 1.3]
+        want = smr_differences(z -> smr_other_array(reserve(z[1:6]), z[7], f!, false), z)
+        dw = reserve(zeros(6))
+        r = autodiff(Reverse, smr_other_array, Active, Duplicated(reserve(z[1:6]), dw), Active(z[7]), Const(f!), Const(false))
+        @test vcat(dw[1:6], r[1][2]) ≈ want rtol = 1.0e-6
+    end
+
+    # The caller's seeds belong to the final positions. A derivative by the seeds does too, also where they are zero.
+    @testset "derivatives by the seeds, all $seed, $f!" for seed in (0.0, 1.0), (f!, back, forth) in (
+                (w -> (popfirst!(w); nothing), [0.0, 1.0, 2.0, 3.0], [10.0, 100.0, 0.0, 0.0]),
+                (w -> (deleteat!(w, 2); nothing), [1.0, 0.0, 2.0, 3.0], [1.0, 100.0, 0.0, 0.0]),
+            )
+        smr_pullback!(w, dw) = (autodiff(Reverse, f!, Const, Duplicated(w, dw)); nothing)
+        seeds, dseeds = fill(seed, 4), [1.0, 2.0, 3.0, 4.0]
+        autodiff(Forward, smr_pullback!, Duplicated(ones(4), zeros(4)), Duplicated(seeds, dseeds))
+        @test dseeds == back
+        # Reverse over Reverse loses a weight for the last element, with or without another array.
+        weights = [1.0, 10.0, 100.0, 0.0]
+        autodiff(Reverse, smr_pullback!, Const, Duplicated(ones(4), zeros(4)), Duplicated(fill(seed, 4), weights))
+        @test weights == forth
+    end
+
     # The forward and the reverse part in two calls. The caller writes seeds between the two, at the positions that the
     # forward part left.
     @testset "split mode, $f!" for f! in (smr_popfirst!, smr_deleteat!, smr_replace_first!)
