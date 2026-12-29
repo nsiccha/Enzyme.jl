@@ -600,7 +600,7 @@ else
         elt = typetree_in_world(world, T, ctx, dl, seen)
         for i in 0:(div(nbytes - INLINE_MEMORY_DATA_OFFSET, elsize) - 1)
             sub = copy(elt)
-            shift!(sub, dl, 0, sizeof(T), INLINE_MEMORY_DATA_OFFSET + i * elsize)
+            shift!(sub, dl, 0, Core.sizeof(T), INLINE_MEMORY_DATA_OFFSET + i * elsize)
             merge!(tt, sub)
         end
         return tt

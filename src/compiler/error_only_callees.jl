@@ -337,7 +337,7 @@ function boxed_argument!(B::LLVM.IRBuilder, fn::LLVM.Function, i::Int, @nospecia
         LLVM.alignment!(val, align)
         LLVM.alignment!(store!(B, val, data), align)
     else
-        LLVM.memcpy!(B, data, align, param, align, LLVM.ConstantInt(Int64(sizeof(T))))
+        LLVM.memcpy!(B, data, align, param, align, LLVM.ConstantInt(Int64(Core.sizeof(T))))
     end
     return box, i + 1
 end

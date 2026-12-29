@@ -1211,7 +1211,7 @@ function param_layout_matches(
     end
     if read_plan_is_aggregate(prm_ty)
         return isconcretetype(source_typ) && !ismutabletype(source_typ) &&
-            Int(LLVM.abi_size(dl, prm_ty)) == sizeof(source_typ)
+            Int(LLVM.abi_size(dl, prm_ty)) == Core.sizeof(source_typ)
     end
     if prm_ty isa LLVM.PointerType
         return ismutabletype(source_typ) || !isconcretetype(source_typ)

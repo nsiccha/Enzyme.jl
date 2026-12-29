@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A package that adds a method to `Base.sizeof` for one of its types no longer makes Julia discard
+  a large part of Enzyme's compiled code. The first derivative after loading such a package had to compile
+  that code again. Derivatives were right.
+
 - A loop that reads a `Ref` or a field of a mutable struct and changes it later in the same round now gives
   the right value and derivative, for example `r = Ref(x); for i in 1:n; s += r[]; grow!(r, x); end` with a
   function `grow!` that is not inlined. From the second round on, Enzyme used the value from before the
