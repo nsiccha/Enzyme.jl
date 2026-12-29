@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward over Reverse works again through calls that Reverse resolves at run time,
+  including a computed library name in a Julia 1.12 `ccall`. The `refilled_vector_seeds`
+  change had caused `IllegalTypeAnalysisException` during compilation. Check for
+  `Enzyme.has_dogfood_repair(:nested_growth_state)`. Two older limitations remain.
+  Splatting a vector into a dynamic call on Julia 1.12 and 1.13 and differentiating
+  `cumsum(A; dims = 2)` for a matrix on Julia 1.13 can raise `EnzymeRuntimeActivityError`.
+
 - A Reverse gradient no longer searches everything that an object holds for overwritten arrays
   when the function puts the object in an array or a list. It follows only the references that
   the function loads. This matters for an object that keeps much else beside its arrays, such as

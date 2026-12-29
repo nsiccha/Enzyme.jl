@@ -1,0 +1,2 @@
+summary = "Forward over Reverse, such as a Hessian-vector product, works again for a call that Reverse resolves at run time. It raised IllegalTypeAnalysisException because the outer derivative combined the layouts of the objects that can hold the caller's list of grown vectors. Only dogfood commits with refilled_vector_seeds and without this repair are affected."
+tests = ["test/forward_over_reverse_dynamic.jl", "test/forward_over_reverse_tape.jl", "test/ccall_library.jl"]

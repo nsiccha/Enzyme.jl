@@ -72,10 +72,14 @@ function begin_growth_frame!()
     return previous
 end
 
+# The caller only hands the saved state back to reclaim_growth_frame!. Do not
+# let inference see its type there. Julia would split that call into one per
+# member of GrowthState, and an outer derivative of the caller would combine
+# their different layouts for the one saved object.
 function pass_growth_frame!()
     previous = growth_state()
     set_growth_state!(GrowthCallee())
-    return previous
+    return Base.inferencebarrier(previous)
 end
 
 # Only a call that continues this forward pass may use its output seeds.
@@ -187,8 +191,8 @@ function merge_growth(head::GrowthState, child::GrowthState)
     return head
 end
 
-function reclaim_growth_frame!(previous)
-    set_growth_state!(merge_growth(previous, growth_state()))
+function reclaim_growth_frame!(@nospecialize(previous))
+    set_growth_state!(merge_growth(previous::GrowthState, growth_state()))
     return nothing
 end
 
