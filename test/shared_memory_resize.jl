@@ -372,4 +372,122 @@ using Enzyme, Test
         end
         @test vcat(dw[1:6], r[1][2]) ≈ want rtol = 1.0e-6
     end
+
+    # A vector and a matrix in one memory. The vector starts `front` places later and has room for `room` more elements.
+    function smr_sharing(xs, front, room)
+        v = copy(xs)
+        room == 0 || sizehint!(v, length(xs) + room)
+        m = reshape(v, 1, :)
+        for _ in 1:front
+            popfirst!(v)
+        end
+        return v, m
+    end
+    # `push!` moves the vector to the start of the memory, over `m[k]`. Then its shadow must not take the place that
+    # holds the derivative of `m[k]`.
+    function smr_result_beside!(w, m, k)
+        for _ in 1:6
+            popfirst!(w)
+        end
+        push!(w, w[1])
+        m[k] = 3 * w[3 - k]
+        return nothing
+    end
+    @testset "a derivative of the other array, start $front, m[$k], $(room) more for the shadow, split $split" for (front, k) in ((1, 1), (2, 1), (2, 2), (4, 2)),
+            room in (0, 3, 40), split in (false, true)
+        n = front + 8
+        w, m = smr_sharing(collect(1.0:n), front, 0)
+        d, dm = smr_sharing([i == k ? 1.0 : 0.0 for i in 1:n], front, room)
+        if split
+            forward, reverse = autodiff_thunk(
+                ReverseSplitNoPrimal, Const{typeof(smr_result_beside!)}, Const, Duplicated{Vector{Float64}}, Duplicated{Matrix{Float64}}, Const{Int},
+            )
+            tape = forward(Const(smr_result_beside!), Duplicated(w, d), Duplicated(m, dm), Const(k))[1]
+            reverse(Const(smr_result_beside!), Duplicated(w, d), Duplicated(m, dm), Const(k), tape)
+        else
+            autodiff(Reverse, smr_result_beside!, Const, Duplicated(w, d), Duplicated(m, dm), Const(k))
+        end
+        @test vec(dm)[1:n] == [i == front + 9 - k ? 3.0 : 0.0 for i in 1:n]
+    end
+
+    # Only the vector has room at its end, so only its shadow moves.
+    function smr_only_shadow_moves!(w, m)
+        for _ in 1:7
+            popfirst!(w)
+        end
+        push!(w, 0.0)
+        m[2] = 2 * m[1]
+        return nothing
+    end
+    @testset "a derivative of the other array, $room more for the vector" for room in (1, 40)
+        w, m = smr_sharing(collect(1.0:10.0), 2, room)
+        d, dm = smr_sharing([i == 2 ? 1.0 : 0.0 for i in 1:10], 2, 0)
+        autodiff(Reverse, smr_only_shadow_moves!, Const, Duplicated(w, d), Duplicated(m, dm))
+        @test vec(dm)[1:10] == [i == 1 ? 2.0 : 0.0 for i in 1:10]
+    end
+
+    # Two vectors with memory of their own, whose shadows lie one after the other in one memory.
+    function smr_drain(w)
+        for _ in 1:6
+            popfirst!(w)
+        end
+        push!(w, w[1])
+        return w[1] * w[2] + 5 * w[3]
+    end
+    smr_two(a, w) = a[1] * a[8] * smr_drain(w)
+    @testset "shadows in one memory, start $front, derivatives from before $old" for front in (0, 4), old in (0.0, 1.0)
+        w, _ = smr_sharing(collect(1.0:(8 + front)), front, 0)
+        x, a = copy(w), ones(8)
+        mem = fill!(Memory{Float64}(undef, 60), 0.0)
+        da, d = Base.wrap(Array, memoryref(mem, 1), (8,)), Base.wrap(Array, memoryref(mem, 9), (8,))
+        fill!(da, old)
+        autodiff(Reverse, smr_two, Active, Duplicated(a, da), Duplicated(w, d))
+        @test da == [(i in (1, 8) ? x[7] * x[8] + 5 * x[7] : 0.0) + old for i in 1:8]
+        @test d == [i == 7 ? x[8] + 5 : i == 8 ? x[7] : 0.0 for i in 1:8]
+    end
+
+    # Behind the end of a shadow there can be anything: the caller has removed elements, or Julia has not set the memory.
+    smr_squares(w) = sum(abs2, w)
+    smr_insert(w) = (m = reshape(w, 1, :); insert!(w, 4, w[1] * 0 + 0.5); m[1] = 3 * w[2]; w[1])
+    function smr_rest!(w, d, how)
+        if how === :pop
+            autodiff(Reverse, smr_squares, Active, Duplicated(w, d))
+            pop!(w)
+            pop!(d)
+        elseif how === :resize
+            autodiff(Reverse, smr_squares, Active, Duplicated(w, d))
+            resize!(w, 4)
+            resize!(d, 4)
+        else
+            # As fresh memory can be.
+            pop!(w)
+            sizehint!(w, 20)
+            pop!(d)
+            sizehint!(d, 20)
+            for i in 5:length(d.ref.mem)
+                d.ref.mem[i] = convert(eltype(d), 0.7)
+            end
+        end
+        return fill!(d, 0)
+    end
+    @testset "leftovers behind the end after $how, $T, split $split" for how in (:pop, :resize, :sizehint), T in (Float64, Float32), split in (false, true)
+        w = T[1.3, 0.7, 2.1, 0.9, 0.3]
+        d = smr_rest!(w, zeros(T, 5), how)
+        if split
+            forward, reverse = autodiff_thunk(ReverseSplitNoPrimal, Const{typeof(smr_insert)}, Active, Duplicated{Vector{T}})
+            tape = forward(Const(smr_insert), Duplicated(w, d))[1]
+            reverse(Const(smr_insert), Duplicated(w, d), one(T), tape)
+        else
+            autodiff(Reverse, smr_insert, Active, Duplicated(w, d))
+        end
+        @test d[1:4] == T[0, 3, 0, 0]
+    end
+    @testset "leftovers behind the end of one of two shadows" begin
+        w = [1.3, 0.7, 2.1, 0.9, 0.3]
+        d = smr_rest!(w, zeros(5), :pop)
+        e = zeros(4)
+        sizehint!(e, 5)
+        autodiff(Reverse, smr_insert, Active, BatchDuplicated(w, (d, e)))
+        @test d[1:4] == e[1:4] == [0.0, 3.0, 0.0, 0.0]
+    end
 end

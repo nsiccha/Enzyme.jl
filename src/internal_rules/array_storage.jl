@@ -199,32 +199,46 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
     # Whether the vector has moved inside its `Memory`, from `old` to `new`.
     moves_inside((old, new)) = old.mem === new.mem && Base.memoryrefoffset(old) != Base.memoryrefoffset(new)
 
-    # If the vector has moved inside its `Memory`, move a shadow of zeros as far. With other room than the vector, it can be in
-    # another place, and then another array would have its derivatives beside those of the same numbers in the vector.
-    function follow_in_memory!(shadow::Vector, before, moved)
-        now = shadow.ref
-        moves_inside(moved) && now.mem === before.mem || return nothing
-        old, new = moved
-        start = Base.memoryrefoffset(before) + Base.memoryrefoffset(new) - Base.memoryrefoffset(old)
-        start != Base.memoryrefoffset(now) && 1 <= start && start + length(shadow) - 1 <= length(now.mem) || return nothing
-        setfield!(shadow, :ref, start == 1 ? memoryref(now.mem) : memoryref(memoryref(now.mem), start))
-        for i in eachindex(shadow)
-            @inbounds shadow[i] = Enzyme.Compiler.workspace_zero(eltype(shadow))
-        end
-        return nothing
+    # How many elements an operation adds, or removes if negative.
+    length_change(f, args) = storage_gap(f, args)[2]
+    length_change(::typeof(Base._growend!), args) = Int(args[1])
+    length_change(::typeof(Base._deleteend!), args) = -Int(args[1])
+    length_change(::typeof(sizehint!), args) = 0
+
+    # A `MemoryRef` to the element at `start` of `mem`.
+    memory_start(mem, start) = start == 1 ? memoryref(mem) : memoryref(memoryref(mem), start)
+
+    # Memory of zeros like that of the vector at `ref`, with room for `n` elements from there.
+    function zeros_like_memory(::Type{T}, ref, n) where {T}
+        room = max(length(ref.mem), Base.memoryrefoffset(ref) + n - 1)
+        return memory_start(fill!(Memory{T}(undef, room), Enzyme.Compiler.workspace_zero(T)), Base.memoryrefoffset(ref))
     end
 
-    function change_zero_storage!(shadow, f, args, kwargs, moved)
-        before = shadow.ref
-        n = length(shadow)
-        gap = storage_gap(f, args)
-        start = gap === nothing ? n : gap[1]
-        f(shadow, args...; kwargs...)
-        # The other slots hold the zeros from before. Nothing has set the new ones.
-        for i in (start + 1):(start + length(shadow) - n)
-            @inbounds shadow[i] = Enzyme.Compiler.workspace_zero(eltype(shadow))
+    # A shadow of zeros moves in its `Memory` as far as the vector has moved, from `old` to `new`, and then has `n` elements.
+    # Return its new start, or 0 if it needs new memory: the vector has some too, there is no such place, or one in front of the
+    # shadow that it takes holds something. That can be the derivative of another array. What is behind the end does not count,
+    # because Julia leaves anything there: old derivatives after `pop!`, and what was in new memory before after `push!`.
+    function start_beside(shadow, (old, new), n)
+        old.mem === new.mem || return 0
+        mem, first = shadow.ref.mem, Base.memoryrefoffset(shadow.ref)
+        start = first + Base.memoryrefoffset(new) - Base.memoryrefoffset(old)
+        1 <= start <= max(1, length(mem)) && start + n - 1 <= length(mem) || return 0
+        for i in start:min(first - 1, start + n - 1)
+            is_zero_storage(@inbounds mem[i]) || return 0
         end
-        follow_in_memory!(shadow, before, moved)
+        return start
+    end
+
+    # Another array can use the same `Memory`, so write nothing there but zeros for the elements that the shadow gets at its end.
+    function change_zero_storage!(shadow::Vector{T}, start, new, n) where {T}
+        mem, stop = shadow.ref.mem, Base.memoryrefoffset(shadow.ref) + length(shadow)
+        if start != 0
+            for i in max(stop, start):(start + n - 1)
+                @inbounds mem[i] = Enzyme.Compiler.workspace_zero(T)
+            end
+        end
+        setfield!(shadow, :ref, start == 0 ? zeros_like_memory(T, new, n) : memory_start(mem, start))
+        setfield!(shadow, :size, (n,))
         return nothing
     end
 
@@ -235,7 +249,8 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         # An integer in a record belongs to its position, so a record with integers cannot move.
         has_integer_fields(eltype(shadow)) && return false
         (may_move(f, shadow, args; kwargs...) || moves_inside(moved)) && has_only_zeros(shadow) || return false
-        change_zero_storage!(shadow, f, args, kwargs, moved)
+        n = length(shadow) + length_change(f, args)
+        change_zero_storage!(shadow, start_beside(shadow, moved, n), moved[2], n)
         return true
     end
 
@@ -251,10 +266,17 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             together = has_only_zeros(shadow.val) && all(has_only_zeros, array_storage_shadows(shadow))
         end
         if together
-            change_zero_storage!(shadow.val, f.val, args.val, kwargs.val, moved.val)
+            # Reverse compares only the memory of the shadow, so either all stay in their memory or none.
+            n = length(shadow.val) + length_change(f.val, args.val)
+            beside = start_beside(shadow.val, moved.val, n) != 0
             for tangent in array_storage_shadows(shadow)
-                tangent === shadow.val || change_zero_storage!(tangent, f.val, args.val, kwargs.val, moved.val)
+                beside = beside && start_beside(tangent, moved.val, n) != 0
             end
+            for tangent in array_storage_shadows(shadow)
+                tangent === shadow.val ||
+                    change_zero_storage!(tangent, beside ? start_beside(tangent, moved.val, n) : 0, moved.val[2], n)
+            end
+            change_zero_storage!(shadow.val, beside ? start_beside(shadow.val, moved.val, n) : 0, moved.val[2], n)
         end
         return EnzymeRules.needs_primal(config) ? together : nothing
     end
@@ -272,15 +294,13 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         return (nothing, nothing, nothing, nothing, nothing)
     end
 
-    # If the vector has taken a new `Memory` and its shadow has not, as it had more room, another array can still use the old one.
-    # Its derivatives must not mix with those of the vector, so give the shadow a new one like that of the vector.
-    function follow_to_new_memory!(shadow::Vector{T}, before, (old, new)) where {T}
-        now = shadow.ref
-        old.mem !== new.mem && now.mem === before.mem || return nothing
-        offset, n = Base.memoryrefoffset(new), length(shadow)
-        mem = Memory{T}(undef, max(length(new.mem), offset + n - 1))
-        n == 0 || Base.unsafe_copyto!(mem, offset, now.mem, Base.memoryrefoffset(now), n)
-        setfield!(shadow, :ref, offset == 1 ? memoryref(mem) : memoryref(memoryref(mem), offset))
+    # If the vector has taken a new `Memory`, another array can still use the old one. Its derivatives must not mix with those of
+    # the vector, so give the shadow a new one like that of the vector, with room for `n` elements.
+    function follow_to_new_memory!(shadow::Vector{T}, (old, new), n) where {T}
+        old.mem === new.mem && return nothing
+        ref = zeros_like_memory(T, new, max(n, length(shadow)))
+        isempty(shadow) || Base.unsafe_copyto!(ref.mem, Base.memoryrefoffset(ref), shadow.ref.mem, Base.memoryrefoffset(shadow.ref), length(shadow))
+        setfield!(shadow, :ref, ref)
         return nothing
     end
 
@@ -293,12 +313,12 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         before = shadow.ref
         n = length(shadow)
         if move_zero_storage!(shadow, f, args, kwargs, moved)
-            follow_to_new_memory!(shadow, before, moved)
             # An earlier deletion can have hidden seeds.
             length(shadow) > n && Enzyme.Compiler.restore_output_seeds!(shadow, nothing, length(shadow) - n)
             return true
         end
-        delta = gap !== nothing ? gap[2] : f === Base._deleteend! ? -Int(args[1]) : 0
+        delta = length_change(f, args)
+        follow_to_new_memory!(shadow, moved, n + delta)
         if delta < 0
             Enzyme.Compiler.hide_output_seeds!(shadow, nothing, -delta)
             for i in (n + delta + 1):n
@@ -315,7 +335,6 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         else
             Base._deleteend!(shadow, -gap[2])
         end
-        follow_to_new_memory!(shadow, before, moved)
         after = shadow.ref
         if before.mem !== after.mem
             first = Base.memoryrefoffset(before)

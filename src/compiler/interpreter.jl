@@ -1237,21 +1237,25 @@ else
     # a pointer type on the cleared storage.
     Base.@propagate_inbounds function clear_inline_record(a::MemoryRef)
         @boundscheck Base.memoryref(a, 1)
-        # Keep the typed MemoryRef argument visible to Enzyme. Inlining
-        # this loop into _growat! can leave only an untyped data pointer
-        # once Julia has removed the bounds checks.
-        return @noinline clear_inline_words(a)
+        # Keep the typed pointer visible to Enzyme. Inlining this loop into
+        # _growat! can leave only an untyped data pointer once Julia has
+        # removed the bounds checks. Julia does not inline `a.mem` or
+        # `pointer(a)` in a branch that throws, and passes the memory of a
+        # MemoryRef in a second hidden argument from 1.12 on. A derivative
+        # inside another one cannot always pass the shadow of that, so read
+        # the two fields without a call and pass them by themselves.
+        @noinline clear_inline_words(getfield(a, :mem), Core.bitcast(Ptr{eltype(a)}, getfield(a, :ptr_or_offset)))
+        return a
     end
 
-    function clear_inline_words(a::MemoryRef)
-        mem = a.mem
+    function clear_inline_words(mem::Memory{T}, element::Ptr{T}) where {T}
         GC.@preserve mem begin
-            ptr = Ptr{UInt}(@inbounds pointer(a))
+            ptr = Ptr{UInt}(element)
             for offset in 0:sizeof(UInt):(Base.elsize(mem) - 1)
                 Core.Intrinsics.atomic_pointerset(ptr + offset, zero(UInt), :monotonic)
             end
         end
-        return a
+        return nothing
     end
 
     function unset_inline_rewrite(interp, argtypes, sv)
