@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.12 and 1.13, Reverse can now differentiate sums of floating-point
+  values stored in a `Vector{Any}`. When Julia could not infer the type
+  of a value, `Base.reduce_first(Base.add_sum, value)` could raise
+  `IllegalTypeAnalysisException` during differentiation.
+  Check for `Enzyme.has_dogfood_repair(:runtime_box_layouts)`.
+
 - A package that adds a method to `Base.sizeof` for one of its types no longer makes Julia discard
   a large part of Enzyme's compiled code. The first derivative after loading such a package had to compile
   that code again. Derivatives were right.
