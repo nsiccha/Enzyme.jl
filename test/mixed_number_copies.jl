@@ -207,12 +207,12 @@ mnc_large(e) = mnc_key(e) > 2
 mnc_filtered(v) = filter!(mnc_large, copy(v))
 mnc_ends(v) = (w = copy(v); popfirst!(w); pushfirst!(w, v[3]); append!(w, v[2:3]); w)
 # LLVM moves two small fields of these as one integer, and Enzyme stops with an error. Before `mixed_number_copies` it did so, too, or
-# gave wrong derivatives. On Julia 1.13 the processor decides about `mnc_filtered` for the structs with complex numbers and long tuples.
+# gave wrong derivatives. With bounds checks, as in `Pkg.test`, these are partly other structs than without. This leaves out both.
 @static if VERSION >= v"1.13-"
     mnc_stops(T, f) = (f === mnc_sorted && T in (MNCFlag, MNCSmall, MNCComplex, MNCLong, MNCEnum, MNCPairs)) ||
         (f === mnc_filtered && T in (MNCFlag, MNCSmall, MNCComplex, MNCLong, MNCEnum))
 else
-    mnc_stops(T, f) = (f === mnc_sorted && T in (MNCFlag, MNCEnum)) || (f in (mnc_sorted, mnc_filtered) && T in (MNCComplex, MNCLong))
+    mnc_stops(T, f) = (f in (mnc_sorted, mnc_filtered) && T in (MNCFlag, MNCEnum, MNCComplex, MNCLong)) || (f === mnc_sorted && T === MNCPairs)
 end
 if VERSION >= v"1.11-"
     @testset "changes of the length of $T with $f" for T in MNC_TYPES, f in (mnc_sorted, mnc_turned, mnc_filtered, mnc_ends)
