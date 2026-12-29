@@ -21,15 +21,20 @@ end
     holds_mixed_numbers(T)::Bool
 
 Whether a `T` is plain data that holds a floating-point number and data of another type as well.
+Enzyme cannot copy a field of an odd size, such as 24 bits, on its own. A `T` with such a field only counts if the copy of
+the whole element would be wrong: if a number does not come first, or if there are numbers of several types.
 """
 function holds_mixed_numbers(@nospecialize(T))::Bool
     isbitstype(T) && !isprimitivetype(T) || return false
     types = data_types!(DataType[], T)
     length(types) > 1 || return false
+    numbers, odd = 0, false
     for F in types
-        F <: AbstractFloat && return true
+        numbers += F <: AbstractFloat
+        odd |= !ispow2(sizeof(F))
     end
-    return false
+    odd && numbers == 1 && types[1] <: AbstractFloat && return false
+    return numbers > 0
 end
 
 # Whether the plain data `T` holds a raw pointer.

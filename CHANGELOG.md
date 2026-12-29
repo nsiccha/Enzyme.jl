@@ -20,7 +20,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   - On Julia 1.10, a second derivative with Forward over Reverse can still be 0 without an error.
   - Elements with a raw pointer (`Ptr`) that come from constant memory now need runtime activity: on Julia 1.10, and on
     later versions with `unsafe_copyto!(p, q, n)` for pointers `p` and `q`.
-  - Elements with a primitive type of an odd size, such as 24 bits, beside a number now stop with an error.
+  - Elements with a primitive type of an odd size, such as 24 bits, before a number now stop with an error.
 
   Check for `mixed_number_copies` with `Enzyme.has_dogfood_repair`.
 

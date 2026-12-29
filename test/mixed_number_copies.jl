@@ -258,6 +258,23 @@ end
     end
 end
 
+# Enzyme cannot copy 24 bits on their own. Behind the only number they are copied with it, as before.
+primitive type MNCBits 24 end
+struct MNCOdd
+    x::Float64
+    b::MNCBits
+end
+function mnc_odd(v)
+    w = v[1:end]
+    return w[1].x * w[2].x + copy(w)[1].x
+end
+@testset "copies with a field of 24 bits" begin
+    b = Core.Intrinsics.trunc_int(MNCBits, 5)
+    d = [MNCOdd(0.0, b), MNCOdd(0.0, b)]
+    autodiff(Reverse, mnc_odd, Active, Duplicated([MNCOdd(3.0, b), MNCOdd(5.0, b)], d))
+    @test [e.x for e in d] == [6.0, 3.0]
+end
+
 # A raw pointer beside a number. The shadow of the copy has to hold those of the shadow.
 function mnc_pointers(v)
     w = v[1:end]
