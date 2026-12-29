@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer stops with "type Const has no field dval" (on Julia 1.12
+  "FieldError: type Const has no field `dval`") in a function that builds a matrix
+  literal of integers, such as the index matrix in `x[[2 1; 1 2]]`.
+  Check for `Enzyme.has_dogfood_repair(:integer_matrix_literals)`.
+
 - Loading Enzyme now warns when its native library is not the build this source declares in
   `deps/dogfood_libenzyme.toml`, for example when a project pins a commit of this line and
   keeps the stock `Enzyme_jll`. Repairs in the library can then be missing, and a gradient be
