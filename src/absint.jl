@@ -796,7 +796,7 @@ function union_element_type(ld::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, 
     U = eltype(typ)
     Base.isbitsunion(U) || return (true, nothing)
     T = union_load_payload_type(U)
-    (Base.isconcretetype(T) && sizeof(T) == LLVM.storage_size(ld.parent.parent.parent.datalayout, ld.value_type)) || return (true, nothing)
+    (Base.isconcretetype(T) && Core.sizeof(T) == LLVM.storage_size(ld.parent.parent.parent.datalayout, ld.value_type)) || return (true, nothing)
     return (true, T)
 end
 
