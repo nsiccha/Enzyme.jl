@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A combined Reverse gradient that reads arrays inside a `Const` list of structs, such as
+  `fits::Vector{Fit}` with arrays in each `Fit`, no longer walks all the storage it reads before
+  every call. The check that the arguments share no memory then took longer than the derivative of
+  a small function. It now follows such a list directly, even if it is empty, and compares the
+  arrays in it as it does arrays in plain fields. So it does for arrays behind a mutable `Const`
+  object, arrays of arrays, and a tuple of arrays read at an index known only when it runs, if the
+  types of all fields beside that tuple are known. The walk still decides past 64 arrays and objects,
+  and where a type does not tell what is stored, such as `Vector{Any}` or `Ref{Any}`. Values and
+  gradients do not change. Check for `followed_const_reads` with `Enzyme.has_dogfood_repair`.
+
 - Forward over Reverse works again through calls that Reverse resolves at run time,
   including a computed library name in a Julia 1.12 `ccall`. The `refilled_vector_seeds`
   change had caused `IllegalTypeAnalysisException` during compilation. Check for
