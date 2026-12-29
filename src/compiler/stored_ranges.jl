@@ -331,10 +331,20 @@ const NOTED_RAW_READ = "enzymejl_raw_read"
 # Julia marks unsafe_load with the data tag. The address itself can have come
 # from an integer. No reference need lead from its argument to the array it reads.
 function raw_pointer_load(inst::LLVM.LoadInst)::Bool
-    LLVM.addrspace(inst.operands[1].value_type) == 0 && is_float_data(inst.value_type) || return false
-    haskey(inst.metadata, "tbaa") || return false
-    ops = inst.metadata["tbaa"].operands
-    return length(ops) >= 2 && md_node_name(ops[2]) == "jtbaa_data"
+    ptr = inst.operands[1]
+    LLVM.addrspace(ptr.value_type) == 0 && is_float_data(inst.value_type) || return false
+    if haskey(inst.metadata, "tbaa")
+        ops = inst.metadata["tbaa"].operands
+        return length(ops) >= 2 && md_node_name(ops[2]) == "jtbaa_data"
+    end
+    # fixup_metadata! strips the tag from loads through pointer arguments.
+    # The original Ptr type still distinguishes them from by-reference arguments.
+    while isa(ptr, LLVM.GetElementPtrInst) || isa(ptr, LLVM.BitCastInst)
+        ptr = ptr.operands[1]
+    end
+    isa(ptr, LLVM.Argument) || return false
+    T, byref = enzyme_extract_parm_type(ptr.parent, source_number(ptr.parent, ptr), false)
+    return T !== nothing && byref == GPUCompiler.BITS_VALUE && T <: Ptr
 end
 
 # The functions that may read through a raw pointer, including callers. Only if the
