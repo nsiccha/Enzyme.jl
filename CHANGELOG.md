@@ -88,6 +88,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   fields of a `Const` struct. Julia compares them with the C function `memcmp`, and Enzyme took that call
   for a store. A function that does store differentiated values through one of the two names and reads them
   through the other still raises. Check for `compared_const_arrays` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse compiles a loop again in which a function calls another one that returns an array and a number,
+  such as `(zeros(n), x[1])`, and uses only the number. It stopped with "Illegal replace ficticious phi" since the
+  libEnzyme build of 28 December 2026. This needs the libEnzyme build that this version declares.
+  Check for `zeroed_record_buffers` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer ends the Julia process while it compiles a loop such as `for (k, v) in d; r += k * v[1]; end`
   over a `Dict` whose values are arrays. The error was "undef value upon lcssa". It happened where a loop looks for
   an array with an inner loop and still needs the array in its next round, so other loops can be affected too, also
