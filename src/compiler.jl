@@ -4050,6 +4050,7 @@ include("compiler/constant_fields.jl")
 include("compiler/array_writes.jl")
 include("compiler/shared_callees.jl")
 include("compiler/empty_array_types.jl")
+include("compiler/whole_copies.jl")
 include("compiler/record_merges.jl")
 include("compiler/retained_shadows.jl")
 include("compiler/unwritten_references.jl")
@@ -4128,6 +4129,8 @@ function enzyme!(
     # A read of a value that may be a `Float32` or a `Float64` gets a value of its own type
     # (repair `mixed_float_payloads`).
     split_mixed_float_payloads!(mod, enzyme_ctx)
+    # A `memcpy` of a struct on Julia 1.10 gets the types of all its fields (repair `whole_struct_copies`).
+    address_whole_copies!(mod)
     seen = TypeTreeTable()
     narrow_tuple_fields!(mod, enzyme_ctx, seen)
     relax_empty_array_types!(mod, enzyme_ctx)

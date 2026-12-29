@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse now gives the right derivative of a number in a small struct if a `Bool`, an `Int8` or a `UInt8`
+  comes before it, such as `struct W; flag::Bool; x::Float64; end`. If a call at run time made the struct, because Julia did
+  not know the type of a field, a function that returned the struct or stored it in another one lost the derivative of `x`
+  without an error. Newer Julia versions were right.
+  Check for `whole_struct_copies` with `Enzyme.has_dogfood_repair`.
+
 - On Julia 1.12 and 1.13, Reverse can now differentiate sums of floating-point
   values stored in a `Vector{Any}`. When Julia could not infer the type
   of a value, `Base.reduce_first(Base.add_sum, value)` could raise
