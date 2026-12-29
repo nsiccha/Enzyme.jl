@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Differentiating a `ccall` that names a library such as `Mod.lib` no longer makes
+  Julia 1.12 warn about reading the binding before its definition. Enzyme resolves
+  the name in the world of the code being differentiated. Check with
+  `Enzyme.has_dogfood_repair(:ccall_world_age)`.
+
 - On Julia 1.10, reading `weights[i]` from a tuple could make Enzyme lose track
   of a `Const` array in another field of the tuple. Storing that array alongside
   an active array then raised `EnzymeRuntimeActivityError`. Reverse and Forward

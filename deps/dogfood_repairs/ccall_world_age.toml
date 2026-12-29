@@ -1,0 +1,2 @@
+summary = "Enzyme reads a module-qualified ccall library in the world of the differentiated code, avoiding a Julia 1.12 warning about access before its definition."
+tests = ["test/ccall_world_age.jl", "test/ccall_library.jl"]
