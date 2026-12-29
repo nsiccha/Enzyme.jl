@@ -2185,6 +2185,29 @@ struct NoDecayedPhiState
     phicache::Dict{LLVM.PHIInst, Tuple{LLVM.PHIInst, LLVM.PHIInst}}
 end
 
+# Whether `v`, the owner of an address, is null or a merge with null: the owner of memory that LLVM moved to the stack.
+function can_be_null(@nospecialize(v::LLVM.Value))::Bool
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[v]
+    while !isempty(todo)
+        v = pop!(todo)
+        v in seen && continue
+        push!(seen, v)
+        if isa(v, LLVM.PHIInst)
+            for (source, _) in v.incoming
+                push!(todo, source)
+            end
+        elseif isa(v, LLVM.SelectInst)
+            push!(todo, v.operands[2], v.operands[3])
+        elseif isa(v, LLVM.FreezeInst) || isa(v, LLVM.BitCastInst) || isa(v, LLVM.AddrSpaceCastInst)
+            push!(todo, v.operands[1])
+        elseif LLVM.isnull(v)
+            return true
+        end
+    end
+    return false
+end
+
 # Walk `v` back to its addrspace-10 parent, returning (parent, byte offset, hasload).
 function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecialize(v::LLVM.Value), @nospecialize(offset::LLVM.Value), hasload::Bool)::Tuple{LLVM.Value, LLVM.Value, Bool}
     v_pt = LLVM.value_type(v)::LLVM.PointerType
@@ -2224,7 +2247,8 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         end
         if isa(v, LLVM.CallInst)
             cf = v.called_operand
-            if isa(cf, LLVM.Function) && cf.name == "julia.gc_loaded"
+            # `null` has no data to take an offset from (see `merge_unowned_addresses!`).
+            if isa(cf, LLVM.Function) && cf.name == "julia.gc_loaded" && !can_be_null(v.operands[1])
                 root, data = v.operands[1], v.operands[2]
                 # gc_loaded already gives us the root. Only a load from its data field
                 # proves the offset is zero. LLVM can forward the store of a fresh
@@ -3317,11 +3341,183 @@ function nodecayed_selects!(f::LLVM.Function)::Nothing
     return nothing
 end
 
+# A phi of addresses of array elements, with a phi of the objects that own the memory (`null` without one) and a phi of
+# the plain data pointers.
+struct SplitAddressPhi
+    owner::LLVM.PHIInst
+    data::LLVM.PHIInst
+end
+
+# Whether `v` is a call of `julia.gc_loaded`: an address with the object that keeps its memory alive.
+is_owned_address(@nospecialize(v::LLVM.Value))::Bool = isa(v, LLVM.CallInst) && called_function_name(v) == "julia.gc_loaded"
+
+# The addresses that `v` is an offset from, through selects. `nothing` if one of them can not be split into an owner
+# and a data pointer.
+function address_bases(@nospecialize(v::LLVM.Value))::Union{Nothing, Vector{LLVM.Value}}
+    bases = LLVM.Value[]
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[v]
+    while !isempty(todo)
+        v = pop!(todo)
+        while isa(v, LLVM.GetElementPtrInst)
+            v = v.operands[1]
+        end
+        v in seen && continue
+        push!(seen, v)
+        if isa(v, LLVM.SelectInst)
+            push!(todo, v.operands[2], v.operands[3])
+        elseif isa(v, LLVM.PHIInst) || is_owned_address(v) || isa(v, LLVM.PointerNull) || nodecayed_undef_or_poison(v)
+            push!(bases, v)
+        else
+            return nothing
+        end
+    end
+    return bases
+end
+
+# The owner and the data pointer of `v`, computed at the position of `b`.
+function split_address!(b::LLVM.IRBuilder, @nospecialize(v::LLVM.Value), splits::Dict{LLVM.PHIInst, SplitAddressPhi})::Tuple{LLVM.Value, LLVM.Value}
+    if isa(v, LLVM.PHIInst)
+        split = splits[v]
+        return split.owner, split.data
+    elseif isa(v, LLVM.GetElementPtrInst)
+        owner, data = split_address!(b, v.operands[1], splits)
+        T = LLVM.LLVMType(LLVM.API.LLVMGetGEPSourceElementType(v))
+        indices = LLVM.Value[v.operands[i] for i in 2:length(v.operands)]
+        return owner, v.inbounds ? inbounds_gep!(b, T, data, indices) : gep!(b, T, data, indices)
+    elseif isa(v, LLVM.SelectInst)
+        owner, data = split_address!(b, v.operands[2], splits)
+        owner2, data2 = split_address!(b, v.operands[3], splits)
+        owner == owner2 && return owner, select!(b, v.operands[1], data, data2)
+        # Even for an undefined condition, the owner and the data must be from the same side.
+        cond = freeze!(b, v.operands[1])
+        return select!(b, cond, owner, owner2), select!(b, cond, data, data2)
+    elseif is_owned_address(v)
+        return v.operands[1], v.operands[2]
+    end
+    # No memory
+    T = LLVM.PointerType(0)
+    return LLVM.null(LLVM.PointerType(10)), isa(v, LLVM.PointerNull) ? LLVM.null(T) : LLVM.UndefValue(T)
+end
+
+# The phis of `f` that merge an address without an owner, as of an array that LLVM moved to the stack, with other
+# addresses, and all phis that these take their addresses from.
+function unowned_address_phis(f::LLVM.Function)::Vector{LLVM.PHIInst}
+    phis = LLVM.PHIInst[]
+    for bb in f.blocks
+        for inst in bb.instructions
+            isa(inst, LLVM.PHIInst) || break
+            T = inst.value_type
+            isa(T, LLVM.PointerType) && T.addrspace == 13 && LLVM.isopaque(T) && push!(phis, inst)
+        end
+    end
+    isempty(phis) && return phis
+    sources = Dict{LLVM.PHIInst, Vector{LLVM.PHIInst}}()
+    failed = Set{LLVM.PHIInst}()
+    wanted = Set{LLVM.PHIInst}()
+    for phi in phis
+        sources[phi] = LLVM.PHIInst[]
+        for (v, _) in phi.incoming
+            bases = address_bases(v)
+            if bases === nothing
+                push!(failed, phi)
+                break
+            end
+            for base in bases
+                if isa(base, LLVM.PHIInst)
+                    push!(sources[phi], base)
+                elseif is_owned_address(base) && can_be_null(base.operands[1])
+                    push!(wanted, phi)
+                end
+            end
+        end
+    end
+    isempty(wanted) && return empty!(phis)
+    # A phi of a phi with such an address has one too, and a phi can only be split with all that it takes.
+    changed = true
+    while changed
+        changed = false
+        for phi in phis, source in sources[phi]
+            if source in wanted && !(phi in wanted)
+                push!(wanted, phi)
+                changed = true
+            end
+            if source in failed && !(phi in failed)
+                push!(failed, phi)
+                changed = true
+            end
+        end
+    end
+    setdiff!(wanted, failed)
+    todo = collect(wanted)
+    while !isempty(todo)
+        for source in sources[pop!(todo)]
+            source in wanted && continue
+            push!(wanted, source)
+            push!(todo, source)
+        end
+    end
+    return filter!(in(wanted), phis)
+end
+
+# Give a phi of addresses, one of them without an owner, a phi of the owners and a phi of the data pointers instead.
+# `nodecayed_phis!` splits an address into its owner and the offset from the data of the owner. `null` has no data: the
+# offset was right in the primal, but the shadow is at another place, and its derivative was lost.
+function merge_unowned_addresses!(f::LLVM.Function)::Nothing
+    phis = unowned_address_phis(f)
+    isempty(phis) && return nothing
+    splits = Dict{LLVM.PHIInst, SplitAddressPhi}()
+    created = Set{LLVM.PHIInst}()
+    b = IRBuilder()
+    for phi in phis
+        position!(b, LLVM.before(phi))
+        owner = phi!(b, LLVM.PointerType(10), "owner." * phi.name)
+        data = phi!(b, LLVM.PointerType(0), "data." * phi.name)
+        splits[phi] = SplitAddressPhi(owner, data)
+        push!(created, owner, data)
+    end
+    for phi in phis
+        owners = Tuple{LLVM.Value, LLVM.BasicBlock}[]
+        datas = Tuple{LLVM.Value, LLVM.BasicBlock}[]
+        # A block that reaches the phi over several edges passes the same value on each.
+        known = Dict{LLVM.BasicBlock, Int}()
+        for (i, (v, pb)) in enumerate(phi.incoming)
+            j = get!(known, pb, i)
+            if j == i
+                position!(b, LLVM.before(pb.terminator))
+                owner, data = split_address!(b, v, splits)
+                push!(owners, (owner, pb))
+                push!(datas, (data, pb))
+            else
+                push!(owners, owners[j])
+                push!(datas, datas[j])
+            end
+        end
+        append!(splits[phi].owner.incoming, owners)
+        append!(splits[phi].data.incoming, datas)
+    end
+    T = LLVM.PointerType(13)
+    FT = LLVM.FunctionType(T, LLVM.LLVMType[LLVM.PointerType(10), LLVM.PointerType(0)])
+    gc_loaded, _ = get_function!(f.parent, "julia.gc_loaded", FT)
+    for phi in phis
+        position!(b, LLVM.before(first_non_phi(phi.parent)))
+        split = splits[phi]
+        replace_uses!(phi, call!(b, FT, gc_loaded, LLVM.Value[split.owner, split.data]))
+    end
+    for phi in phis
+        erase!(phi)
+    end
+    dispose(b)
+    fold_redundant_nodecayed_phis!(created)
+    return nothing
+end
+
 function nodecayed_phis!(mod::LLVM.Module)
     # Simple handler to fix addrspace 11
     #complex handler for addrspace 13, which itself comes from a load of an
     # addrspace 10
     ctx = mod.context
+    drop_address_promises!(mod)
     for f in mod.functions
 
         guaranteedInactive = false
@@ -3386,6 +3582,7 @@ function nodecayed_phis!(mod::LLVM.Module)
         # a stack slot of references with another address to the heap. Load through both in
         # their predecessors instead.
         unfold_argument_phi_loads!(f)
+        merge_unowned_addresses!(f)
 
         for addr in (11, 13)
 
