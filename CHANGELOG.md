@@ -13,11 +13,44 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   divides by that zero. In C and C++, `-atanh(x)` at `x = 1` had the same fault. The repair
   is in libEnzyme. Check for `signed_zero_divisors` with `Enzyme.has_dogfood_repair`.
 
+- The derivatives of LogExpFunctions' `xlog1py(x, y)` and `xexpy(x, y)` by `x` are now right
+  at `x = 0`, in Forward and Reverse. They were 0 without an error, where they are `log1p(y)`
+  and `exp(y)`. The slope of a `Beta(a, b)` log density by `b` was therefore wrong at `b = 1`.
+  `xlogy` had the same error unless both arguments were `Float64`. The derivative of `xlogx`
+  at 0 is now `-Inf`, as for `xlogy(x, 0.0)` by `x`, and no longer 0. A broadcast of `xexpy`
+  over 1,000 numbers takes about 1.5 times as long to differentiate as before.
+  Check with `Enzyme.has_dogfood_repair(:product_limit_slopes)`.
+
+- Loading Enzyme now warns when its native library is not the build this source declares in
+  `deps/dogfood_libenzyme.toml`, for example when a project pins a commit of this line and
+  keeps the stock `Enzyme_jll`. Repairs in the library can then be missing, and a gradient be
+  wrong without an error: on Julia 1.10, split Reverse through a `push!` that moves a vector
+  can lose gradients of the elements it held before. The warning names the declared build, the
+  library that loaded and the preferences that select it. `Enzyme.dogfood_libenzyme()` returns
+  the same facts. Check with `Enzyme.has_dogfood_repair(:library_mismatch_warning)`.
+
+- On Julia 1.10, a second Reverse call could write past the end of the
+  gradient buffer after a vector of complex numbers or homogeneous tuples
+  of floats grew at the end. Reverse now preserves the input gradients and
+  extends the buffer with zeros up to the final vector length.
+  Check for `Enzyme.has_dogfood_repair(:reusable_record_shadows)`.
+
+- Forward and Reverse can now differentiate `popfirst!` and `deleteat!` on
+  vectors of inline records that hold a number and an array. Julia 1.12
+  and 1.13 could report `IllegalTypeAnalysisException` when clearing the
+  record. With `--check-bounds=yes`, `insert!` could fail the same way.
+  Check for `Enzyme.has_dogfood_repair(:inline_record_clears)`.
+
 - After a floating-point work vector grows, Reverse leaves its gradient
   buffer large enough for another call. On Julia 1.10, reusing the pair
   could write past the end of the buffer and crash Julia. The gradients
   of the original entries come first, followed by zeros.
   Check for `Enzyme.has_dogfood_repair(:reusable_vector_shadows)`.
+
+- Reverse uses the incoming weights of a floating-point output vector
+  when the function empties and refills it. On Julia 1.10 these weights
+  could be lost. On Julia 1.12 and 1.13 unused capacity could contribute
+  spurious weights. Check `Enzyme.has_dogfood_repair(:refilled_vector_seeds)`.
 
 - On Julia 1.11 and later, Reverse now restores the shadow of a floating-point
   vector when undoing growth or deletion at the end, front or middle.
@@ -26,12 +59,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `popfirst!`, the caller could get a gradient one element too short.
   Check for `Enzyme.has_dogfood_repair(:vector_growth_adjoints)`.
 
+- On Julia 1.11 and later, Reverse now preserves earlier gradients as a
+  vector of complex numbers, numeric tuples or inline numeric structs
+  grows. Integer fields keep their input values when the gradient moves.
+  Check `Enzyme.has_dogfood_repair(:numeric_record_growth)`.
+
 - Reverse and Forward no longer raise `EnzymeRuntimeActivityError` ("Constant data is used as temporary
   storage") on Julia 1.11 and later for a correct program that keeps a `Const` array in the records of a
   list and only reads it, such as `w = [(t, a)]; push!(w, (2t, a)); w[2][1]`. The error came with the
   repair `const_in_lists`, if a function stored the records at an index only known when it runs. A list
   of more than 32 arrays could raise it as well. A write into the array through such a list still raises.
   Check with `Enzyme.has_dogfood_repair(:const_in_records)`.
+- On Julia 1.10 a package that differentiated `Enzyme.pmap` during
+  precompilation could fail to load in the next session. Loop bodies
+  that grow a local vector now use saved derivatives that Julia can
+  load in a fresh process. Check `Enzyme.has_dogfood_repair(:pmap_image_workers)`.
 - On Julia 1.10, Reverse and Forward no longer raise `EnzymeRuntimeActivityError` for a function that
   compares two `Const` arrays of integers with `==`, `!=` or `cmp` when both are the same array, such as
   `f(x, a, b) = a == b ? sum(abs2, x[b]) : 0.0` with `Const(i)` for `a` and `b`. The arrays can also be

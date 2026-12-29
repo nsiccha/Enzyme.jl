@@ -1,0 +1,2 @@
+summary = "Loading Enzyme warns when the libEnzyme that loaded is not the build this source declares, because a repair with only its Julia half can give a wrong gradient without an error"
+tests = ["test/dogfood_repairs.jl"]
