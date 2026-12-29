@@ -158,11 +158,13 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         return nothing
     end
 
-    struct ArrayStorageShadow{F, P, N, K, A}
+    struct ArrayStorageShadow{F, P, N, K, M, A}
         func::F
         primal::P
         args::N
         kwargs::K
+        # Where the elements of the vector began before the operation, and where after it. Forward does not need it.
+        moved::M
     end
 
     # Whether an operation can move elements of the vector or its start. push! does so only if there is no room at
@@ -249,15 +251,28 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         return (nothing, nothing, nothing, nothing)
     end
 
+    # If the vector has taken a new `Memory` and its shadow has not, as it had more room, another array can still use the old one.
+    # Its derivatives must not mix with those of the vector, so give the shadow a new one like that of the vector.
+    function follow_to_new_memory!(shadow::Vector{T}, before, (old, new)) where {T}
+        now = shadow.ref
+        old.mem !== new.mem && now.mem === before.mem || return nothing
+        offset, n = Base.memoryrefoffset(new), length(shadow)
+        mem = Memory{T}(undef, max(length(new.mem), offset + n - 1))
+        n == 0 || Base.unsafe_copyto!(mem, offset, now.mem, Base.memoryrefoffset(now), n)
+        setfield!(shadow, :ref, offset == 1 ? memoryref(mem) : memoryref(memoryref(mem), offset))
+        return nothing
+    end
+
     # The incoming seeds belong to the final positions in the vector. Leave
     # their order alone until Reverse undoes the insertion or deletion. Keep
     # the current length visible to other rules even if a later refill needs
     # seeds beyond that length. Returns whether the shadow moved together with
     # the primal.
-    function resize_storage_shadow!(shadow, f, args, kwargs, gap)
+    function resize_storage_shadow!(shadow, f, args, kwargs, moved, gap)
         before = shadow.ref
         n = length(shadow)
         if move_zero_storage!(shadow, f, args, kwargs)
+            follow_to_new_memory!(shadow, before, moved)
             # An earlier deletion can have hidden seeds.
             length(shadow) > n && Enzyme.Compiler.restore_output_seeds!(shadow, nothing, length(shadow) - n)
             return true
@@ -279,6 +294,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         else
             Base._deleteend!(shadow, -gap[2])
         end
+        follow_to_new_memory!(shadow, before, moved)
         after = shadow.ref
         if before.mem !== after.mem
             first = Base.memoryrefoffset(before)
@@ -297,7 +313,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         return false
     end
 
-    function (r::ArrayStorageShadow{F, P, N, K, A})(shadow) where {F, P, N, K, A}
+    function (r::ArrayStorageShadow{F, P, N, K, M, A})(shadow) where {F, P, N, K, M, A}
         # A constant vector is its own shadow under runtime activity. Give
         # active and inactive lanes the same tape type, even in a mixed batch.
         inactive = r.primal === nothing ? nothing : shadow === r.primal
@@ -305,21 +321,21 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         # needs no temporary array.
         before, dims = shadow.ref, size(shadow)
         if A && Enzyme.Compiler.Interpreter.holds_references(eltype(shadow))
-            return change_referring_storage!(shadow, r.func, r.args, inactive === true)
+            return change_referring_storage!(shadow, r.func, r.args, r.moved, inactive === true)
         elseif A
             gap = storage_gap(r.func, r.args)
             saved = saved_records(shadow, r.func, r.args, gap, inactive)
-            together = inactive !== true && resize_storage_shadow!(shadow, r.func, r.args, r.kwargs, gap)
+            together = inactive !== true && resize_storage_shadow!(shadow, r.func, r.args, r.kwargs, r.moved, gap)
             return (before, dims, shadow, shadow.ref, gap, inactive, together, saved)
         end
         inactive === true || r.func(shadow, r.args...; r.kwargs...)
         return nothing
     end
 
-    function array_storage_lane(f, x, args, kwargs, rta, ::Val{A}) where {A}
+    function array_storage_lane(f, x, args, kwargs, rta, moved, ::Val{A}) where {A}
         # Without runtime activity the tape needs no flag.
         primal = rta ? x : nothing
-        return ArrayStorageShadow{typeof(f), typeof(primal), typeof(args), typeof(kwargs), A}(f, primal, args, kwargs)
+        return ArrayStorageShadow{typeof(f), typeof(primal), typeof(args), typeof(kwargs), typeof(moved), A}(f, primal, args, kwargs, moved)
     end
 
     # A previous call may have left gradients of removed inputs in a
@@ -366,8 +382,9 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         for shadow in array_storage_shadows(x)
             trim_vector_shadow!(shadow, x.val)
         end
+        old = x.val.ref
         value = f(x.val, args...; kwargs...)
-        lane = array_storage_lane(f, x.val, args, values(kwargs), EnzymeRules.runtime_activity(config), Val(true))
+        lane = array_storage_lane(f, x.val, args, values(kwargs), EnzymeRules.runtime_activity(config), (old, x.val.ref), Val(true))
         tape = map(lane, array_storage_shadows(x))
         primal = EnzymeRules.needs_primal(config) ? value : nothing
         shadow = EnzymeRules.needs_shadow(config) ? storage_return_shadow(config, x) : nothing
@@ -422,7 +439,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         ) where {N, F <: ArrayStorageChange, T <: Base.IEEEFloat, RT}
         args = map(storage_index, indices)
         value = func.val(x.val, args...; kwargs...)
-        lane = array_storage_lane(func.val, x.val, args, values(kwargs), EnzymeRules.runtime_activity(config), Val(false))
+        lane = array_storage_lane(func.val, x.val, args, values(kwargs), EnzymeRules.runtime_activity(config), nothing, Val(false))
         foreach(lane, array_storage_shadows(x))
         if EnzymeRules.needs_shadow(config)
             shadow = storage_return_shadow(config, x)

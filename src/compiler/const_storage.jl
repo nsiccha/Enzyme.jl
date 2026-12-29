@@ -886,7 +886,7 @@ const STORAGE_NEUTRAL_CALLS = (
     "julia.write_barrier", "julia.write_barrier_binding", "julia.typeof",
     "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
     "julia.gc_preserve_begin", "julia.gc_preserve_end",
-    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS..., CAUGHT_SHARE,
+    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS..., CAUGHT_SHARE, DISTANCE_FROM_START,
 )
 
 # Whether a call of the function named `nm` neither reads nor writes the memory its
@@ -7018,6 +7018,11 @@ function call_storage_use!(
     ) && return nothing
     if nm == "julia.gc_loaded" || nm == "julia.pointer_from_objref"
         reach!(paths, todo, user, path)
+        return nothing
+    end
+    if nm == DATA_AT_DISTANCE
+        # An element of the memory that begins at the second argument, at a distance only known when the function runs.
+        user.arguments[2] == cur && reach!(paths, todo, user, whole_block(path))
         return nothing
     end
     if summaries.choices && public_runtime_name(nm) in ELEMENT_CALLS

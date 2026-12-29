@@ -3429,8 +3429,9 @@ shadow, too. As the result of `DISTANCE_FROM_START`, it is a value with a shadow
 the shadow's two addresses. The forward pass keeps it for the reverse pass, which may find another start or another `Memory` in the
 array.
 
-The analyses before differentiation know the subtraction, so this pass runs last. `lower_data_distances!` replaces the calls
-afterwards.
+The other analyses before differentiation know the subtraction, but not the calls, so `enzyme!` runs this pass after them. The
+check for late reads runs again during the differentiation, and knows both.
+`lower_data_distances!` replaces the calls after the differentiation.
 """
 function separate_data_distances!(mod::LLVM.Module)::Nothing
     marked = LLVM.Instruction[]

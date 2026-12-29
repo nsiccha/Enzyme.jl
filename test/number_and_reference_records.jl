@@ -200,7 +200,7 @@ const NAR_COPIES = filter(in((nar_push, nar_insert, nar_queue, nar_resize)), col
     want = nar_slopes(f, T)
     zeros4() = nar_elements(T, zeros(4), zeros(4))
     right(d) = length(d) >= 4 && all(((x, y),) -> all(isapprox.(x, y; rtol = 1.0e-6, atol = 1.0e-6)), zip(nar_numbers(d, 4), want))
-    @testset "combined" begin
+    @testset "combined, $f of $T" begin
         v, d = nar_elements(T, NAR_W, NAR_A), zeros4()
         autodiff(Reverse, f, Active, Duplicated(v, d))
         @test right(d)
@@ -208,7 +208,7 @@ const NAR_COPIES = filter(in((nar_push, nar_insert, nar_queue, nar_resize)), col
         # The elements past those of the input have derivatives of zero, and what they refer to.
         @test all(i -> iszero(nar_number(d[i])) && length(nar_array(d[i])) == 2, 5:length(d))
     end
-    @testset "split" begin
+    @testset "split, $f of $T" begin
         v, d = nar_elements(T, NAR_W, NAR_A), zeros4()
         @test nar_split(f, v, d) == f(nar_elements(T, NAR_W, NAR_A))
         @test right(d)
@@ -218,12 +218,12 @@ const NAR_COPIES = filter(in((nar_push, nar_insert, nar_queue, nar_resize)), col
         autodiff(mode, f, Active, BatchDuplicated(v, d))
         @test all(right, d)
     end
-    @testset "a vector of its own" begin
+    @testset "a vector of its own, $f of $T" begin
         v, d = nar_elements(T, NAR_W, NAR_A), zeros4()
         autodiff(Reverse, nar_inside, Active, Duplicated(v, d), Const(f))
         @test right(d)
     end
-    @testset "twice with the same shadow" begin
+    @testset "twice with the same shadow, $f of $T" begin
         d = zeros4()
         v = nar_elements(T, NAR_W, NAR_A)
         autodiff(Reverse, f, Active, Duplicated(v, d))
@@ -348,14 +348,24 @@ function nar_shared_program!(v, pool, ops)
             m[op[2]] = pool[op[3]]
         elseif op[1] == 14
             resize!(v, length(v) + 1)
+        elseif op[1] == 15
+            sizehint!(v, op[2]; first = op[4] > 1, shrink = op[4] < 3)
         else
             s += nar_program!(v, pool, (op,))
         end
     end
     return s
 end
+# The vector with free places in its memory, as `push!` leaves them: 1 behind the elements, 2 in front of them, 3 both.
+function nar_with_room!(v, room)
+    room & 1 != 0 && foreach(_ -> push!(v, v[1]), 1:3)
+    room & 2 != 0 && foreach(_ -> pushfirst!(v, v[1]), 1:3)
+    room & 1 != 0 && foreach(_ -> pop!(v), 1:3)
+    room & 2 != 0 && foreach(_ -> popfirst!(v), 1:3)
+    return v
+end
 # Each element holds its own number, so a run without derivatives shows which one an operation reads.
-function nar_shared_check(::Type{T}, seed, mode, weighted) where {T}
+function nar_shared_check(::Type{T}, seed, mode, weighted, room = 0) where {T}
     rng = Xoshiro(seed)
     n, k = rand(rng, 2:8), rand(rng, 1:3)
     ids(range) = nar_elements(T, Float64.(range), Float64.(range))
@@ -365,7 +375,7 @@ function nar_shared_check(::Type{T}, seed, mode, weighted) where {T}
     read!(x, a, b) = (i = Int(nar_number(x)); numbers[i] += a; arrays[i] += b)
     for _ in 1:rand(rng, 1:20)
         len = length(v)
-        kind = rand(rng, len == 0 ? (2, 5, 11, 12, 13, 14) : (1, 2, 4, 4, 5, 6, 7, 7, 8, 9, 12, 12, 12, 13, 13, 14, 14, 14))
+        kind = rand(rng, len == 0 ? (2, 5, 11, 12, 13, 14) : (1, 2, 4, 4, 5, 6, 7, 7, 8, 9, 12, 12, 12, 13, 13, 14, 14, 14, 15, 15))
         i, j, c = rand(rng, 1:max(len, 1)), rand(rng, 1:k), rand(rng, 1:3)
         if kind == 12
             i = rand(rng, 1:n)
@@ -378,6 +388,8 @@ function nar_shared_check(::Type{T}, seed, mode, weighted) where {T}
             # `v` can take back a place where only `m` has an element.
             i = div(pointer(v) - pointer(m), Base.elsize(v)) + len + 1
             1 <= i <= n && isassigned(m, i) || continue
+        elseif kind == 15
+            i = rand(rng, 1:20)
         elseif kind == 1
             read!(v[i], c, 2c)
         elseif kind == 9
@@ -396,12 +408,51 @@ function nar_shared_check(::Type{T}, seed, mode, weighted) where {T}
     v, pool = ids(1:n), ids((n + 1):(n + k))
     d, dpool = nar_elements(T, weights, zeros(n)), nar_elements(T, zeros(k), zeros(k))
     darrays = [nar_array.(d); nar_array.(dpool)]
+    nar_with_room!(d, room)
     autodiff(mode, nar_shared_program!, Active, Duplicated(v, d), Duplicated(pool, dpool), Const(ops))
     return [nar_number.(d[1:n]); nar_number.(dpool)] == numbers && first.(darrays) == arrays
 end
 @static if NAR_ALL
     @testset "random programs with a second array, weights $weighted, $T" for T in (NARPoint, NARMiddle), weighted in (false, true)
         @test filter(seed -> !nar_shared_check(T, seed, Reverse, weighted), 1:200) == []
+        @test filter(seed -> !nar_shared_check(T, seed, Reverse, weighted, mod(seed, 3) + 1), 201:500) == []
+    end
+
+    # The shadow has room where the vector has none, so only the vector needs a new memory. The other array still reads what was in
+    # the old one.
+    nar_total(x) = nar_number(x) * nar_array(x)[1]
+    nar_first_leaves(v) = (m = reshape(v, 1, :); push!(v, v[1]); popfirst!(v); nar_total(m[1]) * nar_total(v[1]))
+    nar_hint_moves(v) = (push!(v, v[1]); m = reshape(v, 1, :); sizehint!(v, 5); popfirst!(v); nar_total(m[1]) * nar_total(v[1]))
+    function nar_front_then_grow(v)
+        m = reshape(v, 1, :)
+        pushfirst!(v, v[2])
+        s = nar_total(m[1]) * nar_total(v[1])
+        for _ in 1:20
+            push!(v, v[1])
+        end
+        return s
+    end
+    @testset "a shadow with room $room, $T, $f" for T in (NARPoint, NARMiddle), room in 0:3,
+            f in (nar_first_leaves, nar_hint_moves, nar_front_then_grow)
+
+        v, d = nar_elements(T, [2.0, 3.0, 5.0, 7.0], [1.5, 0.5, 2.5, 0.8]), nar_elements(T, zeros(4), zeros(4))
+        darrays = nar_array.(d)
+        nar_with_room!(d, room)
+        autodiff(Reverse, f, Active, Duplicated(v, d))
+        @test nar_number.(d[1:4]) == [1.5 * 3 * 0.5, 0.5 * 2 * 1.5, 0, 0]
+        @test first.(darrays) == [2 * 3 * 0.5, 3 * 2 * 1.5, 0, 0]
+    end
+    @testset "two calls with one shadow, $T" for T in (NARPoint, NARMiddle)
+        d = nar_elements(T, zeros(4), zeros(4))
+        for _ in 1:2
+            # The first call leaves the shadow with room at its end.
+            resize!(d, 4)
+            copyto!(d, nar_elements(T, zeros(4), zeros(4)))
+            darrays = nar_array.(d)
+            autodiff(Reverse, nar_front_then_grow, Active, Duplicated(nar_elements(T, [2.0, 3.0, 5.0, 7.0], [1.5, 0.5, 2.5, 0.8]), d))
+            @test nar_number.(d[1:4]) == [2.25, 1.5, 0, 0]
+            @test first.(darrays) == [3, 9, 0, 0]
+        end
     end
 end
 
