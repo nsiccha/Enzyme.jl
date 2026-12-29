@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer stops with "type Const has no field dval" (on Julia 1.12
+  "FieldError: type Const has no field `dval`") in a function that builds a matrix
+  literal of integers, such as the index matrix in `x[[2 1; 1 2]]`.
+  Check for `Enzyme.has_dogfood_repair(:integer_matrix_literals)`.
+
 - After a floating-point work vector grows, Reverse leaves its gradient
   buffer large enough for another call. On Julia 1.10, reusing the pair
   could write past the end of the buffer and crash Julia. The gradients
