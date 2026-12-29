@@ -45,6 +45,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   arrays of the view and of its copy through one address that Enzyme could not move.
   Check with `Enzyme.has_dogfood_repair(:merged_reference_slots)`.
 
+- Reverse through a matrix literal of complex numbers, such as `[z 1.0im; 2.0 w]`, now gives
+  its gradient. It was zero, without an error. Matrix literals also work in a batch
+  (`BatchDuplicated`), where they stopped with `ReverseRuleReturnError`. Floating-point
+  constants in a matrix of `Any` or `Real`, such as `Any[1.0 2.0; 3.0 4.0]`, no longer crash
+  Julia. A literal that stores numbers whose derivative the rule does not know now raises an
+  error.
+  Check for `Enzyme.has_dogfood_repair(:matrix_literal_derivatives)`.
+
 - Reverse no longer stops with "type Const has no field dval" (on Julia 1.12
   "FieldError: type Const has no field `dval`") in a function that builds a matrix
   literal of integers, such as the index matrix in `x[[2 1; 1 2]]`.

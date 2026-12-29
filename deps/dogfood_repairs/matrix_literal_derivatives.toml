@@ -1,0 +1,2 @@
+summary = "Reverse gives the right gradient through a matrix literal of complex numbers, or of real beside complex numbers, and through any matrix literal in a batch. The reverse rule of `Base.hvcat_fill!` also clears the shadow of elements that constants overwrite, gives constants in a matrix of references separate zero shadows, and refuses element types whose derivative it does not know."
+tests = ["test/matrix_literal_derivatives.jl"]

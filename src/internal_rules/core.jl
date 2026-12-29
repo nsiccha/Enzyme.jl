@@ -772,9 +772,120 @@ function EnzymeRules.reverse(
 end
 
 if isdefined(Base, :hvcat_fill!)
-    # The zero of the `k`th element of a tuple of numbers
-    struct ZeroElement{T <: Tuple} end
-    @inline (::ZeroElement{T})(k::Int) where {T} = zero(fieldtype(T, k))
+    # `hvcat_fill!(a, xs)` stores the numbers of the tuple `xs` row by row in `a` and returns `a`.
+    # It has a rule because it reads `xs` at a runtime index, which is type unstable if the
+    # elements differ in type, as in `(1, 2.0, 3, 4.0)`.
+
+    const HvcatFloat = Union{AbstractFloat, Complex{<:AbstractFloat}}
+
+    # Whether the rule knows the derivative of storing an `x::X` in an array of `T`.
+    @inline function hvcat_stores(::Type{T}, ::Type{X}) where {T, X}
+        Compiler.guaranteed_const(X) && return true
+        isbitstype(T) && isbitstype(X) || return false
+        return T === X || (T <: HvcatFloat && X <: HvcatFloat)
+    end
+
+    struct HvcatStores{T, XS <: Tuple} end
+    @inline (::HvcatStores{T, XS})(k::Int) where {T, XS} = hvcat_stores(T, fieldtype(XS, k))
+
+    # An element that the rule does not handle would otherwise lose its derivative.
+    @inline function check_hvcat_stores(::Array{T}, inp::Annotation{XS}) where {T, XS <: Tuple}
+        inp isa Const && return nothing
+        inp isa Active && all(ntuple(HvcatStores{T, XS}(), Val(fieldcount(XS)))) && return nothing
+        throw(
+            ArgumentError(
+                "Reverse cannot differentiate `hvcat_fill!(a, xs)`, which builds a matrix literal such as " *
+                    "`[x y; z w]`, for elements $XS stored in an array of $T. It supports real and complex " *
+                    "floating-point numbers, and other immutable numbers stored without a conversion."
+            )
+        )
+    end
+
+    @inline hvcat_zero(x::Union{Integer, HvcatFloat}) = zero(x)
+    @inline hvcat_zero(x) = EnzymeCore.make_zero(x)
+
+    # The derivative of an `x::X` from that of the element of `a` it was stored in. A real number
+    # stored in a complex element moves only the real part.
+    @inline function hvcat_adjoint(::Type{X}, d::T) where {X, T}
+        X === T && return d
+        return X <: Complex ? X(d) : X(real(d))
+    end
+
+    # The derivative of the `k`th element of `xs`, where `da` is the shadow of `a`, or `nothing` if
+    # `a` is constant. The store overwrites the element of `a`, whose derivative becomes zero.
+    struct HvcatAdjoint{XS <: Tuple, DA <: Union{Nothing, Array}}
+        xs::XS
+        da::DA
+    end
+    @inline (adjoint::HvcatAdjoint{<:Tuple, Nothing})(k::Int) = hvcat_zero(adjoint.xs[k])
+    @inline function (adjoint::HvcatAdjoint{<:Tuple, <:Array})(k::Int)
+        x, da = adjoint.xs[k], adjoint.da
+        i, j = fldmod1(k, size(da, 2))
+        l = i + (j - 1) * size(da, 1)
+        d = da[l]
+        da[l] = hvcat_zero(d)
+        return Compiler.guaranteed_const(typeof(x)) ? hvcat_zero(x) : hvcat_adjoint(typeof(x), d)
+    end
+
+    @inline hvcat_adjoints(da, xs::Tuple) = ntuple(HvcatAdjoint(xs, da), Val(fieldcount(typeof(xs))))
+
+    # The result of the reverse rule in one lane of a batch. With runtime activity, the primal
+    # itself in place of the shadow marks a constant.
+    struct HvcatLane{RuntimeActivity, O <: Annotation, I <: Annotation, S}
+        out::O
+        inp::I
+        saved::S
+    end
+    @inline function (lane::HvcatLane{RuntimeActivity, O, I, S})(b::Int) where {RuntimeActivity, O, I, S}
+        out, inp = lane.out, lane.inp
+        da = O <: Const ? nothing : O <: BatchDuplicated ? out.dval[b] : out.dval
+        if da === nothing || (RuntimeActivity && da === out.val)
+            return I <: Active ? hvcat_adjoints(nothing, inp.val) : nothing
+        elseif I <: Active
+            return hvcat_adjoints(da, inp.val)
+        end
+        if S <: Tuple{Array, Vararg{Array}}
+            copyto!(da, lane.saved[b])
+            return nothing
+        end
+        for l in 1:fieldcount(typeof(inp.val))
+            da[l] = hvcat_zero(da[l])
+        end
+        return nothing
+    end
+
+    # The zero shadow of `x` for an array of references. Derivatives are added in place, so each
+    # entry needs memory of its own, but equal numbers can share one box.
+    @noinline function hvcat_unshared_zero(x::X)::Any where {X}
+        isbitstype(X) && !Compiler.guaranteed_const(X) || return EnzymeCore.make_zero(x)
+        zero_x = Ref(hvcat_zero(x))
+        return GC.@preserve zero_x ccall(:jl_new_bits, Any, (Any, Ptr{Cvoid}), X, Base.unsafe_convert(Ptr{X}, zero_x))
+    end
+
+    # Give the constants stored in `out`, whose elements are not plain bits, their zero shadows in
+    # one lane. Return the references this replaces: they lead to the derivatives of the elements
+    # that the constants overwrite, so the reverse rule puts them back.
+    struct HvcatConstants{RuntimeActivity, O <: Annotation}
+        out::O
+    end
+    @inline function (constants::HvcatConstants{RuntimeActivity, O})(b::Int) where {RuntimeActivity, O}
+        a = constants.out.val
+        da = O <: BatchDuplicated ? constants.out.dval[b] : constants.out.dval
+        inactive = RuntimeActivity && da === a
+        saved = if Base.allocatedinline(eltype(a))
+            nothing
+        elseif inactive
+            similar(da, map(Returns(0), size(da))) # one tape type for all lanes
+        else
+            copy(da)
+        end
+        if !inactive
+            for l in eachindex(a)
+                da[l] = hvcat_unshared_zero(a[l])
+            end
+        end
+        return saved
+    end
 
     # The shadow of the result of `hvcat_fill!`, which is its destination `out`, if that is `Const`.
     # With runtime activity the primal itself marks a constant, which it is with constant elements.
@@ -789,7 +900,6 @@ if isdefined(Base, :hvcat_fill!)
         throw(Compiler.EnzymeRuntimeActivityError(msg, nothing, nothing))
     end
 
-    # Force a rule around hvcat_fill as it is type unstable if the tuple is not of the same type (e.g., int, float, int, float)
     function EnzymeRules.augmented_primal(
             config::EnzymeRules.RevConfig,
             func::Const{typeof(Base.hvcat_fill!)},
@@ -797,6 +907,7 @@ if isdefined(Base, :hvcat_fill!)
             out::Annotation{AT},
             inp::Annotation{BT},
         ) where {RT, AT <: Array, BT <: Tuple}
+        out isa Const || check_hvcat_stores(out.val, inp)
         primal = if EnzymeRules.needs_primal(config)
             out.val
         else
@@ -808,55 +919,28 @@ if isdefined(Base, :hvcat_fill!)
             nothing
         end
         func.val(out.val, inp.val)
-        return EnzymeRules.AugmentedReturn(primal, shadow, nothing)
+        saved = if inp isa Const && !(out isa Const) && !isbitstype(eltype(out.val))
+            constants = HvcatConstants{EnzymeRules.runtime_activity(config), typeof(out)}(out)
+            ntuple(constants, Val(EnzymeRules.width(config)))
+        else
+            nothing
+        end
+        return EnzymeRules.AugmentedReturn(primal, shadow, saved)
     end
 
     function EnzymeRules.reverse(
             config::EnzymeRules.RevConfig,
             func::Const{typeof(Base.hvcat_fill!)},
             ::Type{RT},
-            _,
+            saved,
             out::Annotation{AT},
             inp::Annotation{BT},
         ) where {RT, AT <: Array, BT <: Tuple}
-        # A matrix without a derivative, such as the index matrix `[2 1; 1 2]`, is `Const` and
-        # has no shadow. Nothing flows back from it to the elements.
-        if out isa Const
-            inp isa Active || return (nothing, nothing)
-            dinp = ntuple(ZeroElement{BT}(), Val(fieldcount(BT)))
-            EnzymeRules.width(config) == 1 && return (nothing, dinp)
-            return (nothing, ntuple(Returns(dinp), Val(EnzymeRules.width(config))))
-        end
-        nr, nc = size(out.val, 1), size(out.val, 2)
-        for b in 1:EnzymeRules.width(config)
-            da = if EnzymeRules.width(config) == 1
-                out.dval
-            else
-                out.dval[b]
-            end
-            i = 1
-            j = 1
-            if (typeof(inp) <: Active)
-                dinp = ntuple(Val(length(inp.val))) do k
-                    Base.@_inline_meta
-                    res = da[i, j]
-                    da[i, j] = 0
-                    j += 1
-                    if j == nc + 1
-                        i += 1
-                        j = 1
-                    end
-                    T = BT.parameters[k]
-                    if T <: AbstractFloat
-                        T(res)
-                    else
-                        T(0)
-                    end
-                end
-                return (nothing, dinp)::Tuple{Nothing, BT}
-            end
-        end
-        return (nothing, nothing)
+        lane = HvcatLane{EnzymeRules.runtime_activity(config), typeof(out), typeof(inp), typeof(saved)}(out, inp, saved)
+        width = EnzymeRules.width(config)
+        dinps = ntuple(lane, Val(width))
+        inp isa Active || return (nothing, nothing)
+        return (nothing, width == 1 ? dinps[1] : dinps)
     end
 end
 
