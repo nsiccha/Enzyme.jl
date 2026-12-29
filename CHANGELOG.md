@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Enzyme no longer crashes Julia with a segmentation fault while it compiles the derivative of a function
+  in which a loop replaces a small object or array in one branch of an `if`, as in
+  `k = Box([2x, 2x])`, and the function reads it after the loop. On Julia 1.12, it also crashed
+  for a `catch` in a loop that assigns a new array to a variable. Reverse is also right when a loop
+  chooses between a constant array and one from the round before: the gradient was wrong without an
+  error, or Julia crashed. Check for `loop_merge_tails` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse and `gradient` give the right derivatives for structs whose fields hold numbers but have
   no concrete type, as in `struct P; a; b; end` or `a::Real`. All such fields got the sum of their
   derivatives, without an error, and the next call could start with old values. `make_zero`,
