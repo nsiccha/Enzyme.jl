@@ -130,7 +130,7 @@ define i1 @constant() {
         mod = parse(LLVM.Module, EBS_IR)
         before = Dict(name => body(mod, name) for name in ("equal", "zero", "nan", "integer"))
         Enzyme.Compiler.hide_float_equalities!(mod)
-        verify(mod)
+        LLVM.verify(mod)
         @test hidden(mod, "equal")
         @test !hidden(mod, "zero")
         @test !hidden(mod, "nan")
@@ -153,7 +153,7 @@ define i1 @constant() {
 
         # The functions are the same again afterwards.
         Enzyme.Compiler.show_float_equalities!(mod)
-        verify(mod)
+        LLVM.verify(mod)
         for (name, text) in before
             @test body(mod, name) == text
         end
@@ -168,7 +168,7 @@ define i1 @constant() {
         Enzyme.Compiler.hide_float_equalities!(mod)
         @test !hidden(mod, "constant")
         Enzyme.Compiler.show_float_equalities!(mod)
-        verify(mod)
+        LLVM.verify(mod)
 
         # Control: without the repair GVN reads the constant.
         plain = parse(LLVM.Module, EBS_IR)
@@ -208,7 +208,7 @@ end:
     LLVM.Context() do ctx
         mod = parse(LLVM.Module, EBS_RECORD_IR)
         Enzyme.Compiler.split_record_merges!(mod)
-        verify(mod)
+        LLVM.verify(mod)
         text = string(mod)
         @test occursin("select i1 %c, double %a, double 1.000000e+00", text)
         @test !occursin("enzymejl_compared_float", text)
