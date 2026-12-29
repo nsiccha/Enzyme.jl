@@ -395,6 +395,46 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - Copying a whole struct could silently give a zero derivative for a number
   following an array, pointer or integer, including in a nested struct copied
   into another record. Check for `pointer_first_structs`.
+- C and C++ programs that use libEnzyme as a compiler plugin can register a derivative that takes all shadows
+  at once: put the text `"width_<n>"` behind the functions in the registration, where `<n>` is the value of
+  `enzyme_width`. It takes the shadows of each argument as separate parameters and is called once. A
+  derivative registered for one shadow is still called once per shadow, which is an error where it changes
+  memory that the next call reads. Check for `rules_for_all_shadows` with `Enzyme.has_dogfood_repair`.
+- Reverse in C and C++ on x86-64 can return derivatives as a small struct, such as `struct { float a, b; }`
+  for two `float` arguments, or `struct { double a, b; }` for two derivatives of one `double`. The compiler
+  stopped with "Cannot cast return type of gradient". Check for `returned_derivatives` with
+  `Enzyme.has_dogfood_repair`.
+- A derivative that a C or C++ program registers can take a parameter by reference that the function takes by
+  value: `"byref_<n>"` in the registration says so of parameter `<n>` of the registered derivative. With LLVM
+  16 or newer, the compiler stopped with an assertion. Check for `rule_parameters_by_reference` with
+  `Enzyme.has_dogfood_repair`.
+- Reverse in C and C++ reports a registered derivative that uses the shadow of a constant argument. Constant
+  memory has no shadow, so the derivative gets the address of the argument itself. One that did not compare
+  the two addresses changed the program's constant data, or took it for a derivative, and the result was
+  silently wrong. This is now a compile error that names the argument and the check to add, `if (dw != w)`. It
+  is a warning where the compiler cannot see what the derivative does, and an error at run time where the
+  function is called through a pointer. Check for `registered_rule_constants` with `Enzyme.has_dogfood_repair`.
+- Reverse in C and C++ warns about a registered derivative whose first (augmented) pass overwrites the
+  floating-point shadow of an argument, for example to clear it. The shadow can already hold the derivative that
+  the second pass needs, so the result was silently zero. Read the derivative in the second pass before clearing
+  it there.
+- Forward in C and C++ uses a registered derivative also where an argument is a literal `0` or null. It
+  silently differentiated the function itself. Where an argument points to constant memory it still does that,
+  and the compiler now warns. Check for `forward_rules_with_zero` with `Enzyme.has_dogfood_repair`.
+- In C and C++, a derivative is right where the program calls a function through a pointer, or a virtual
+  method, with a constant array or struct. Only the caller knows that it is constant. The called function took
+  the constant numbers for derivatives, so that Forward was wrong, and Reverse added to them, which changed
+  the program's constant data. Both gave no error. The same happened if such a function returned the address
+  of the constant array or stored it for its caller, for example in an object. Functions that are called
+  through a pointer now have a second derivative for this, and a comparison of the addresses at the start of
+  the call chooses it. This takes about 30 instructions per call in Reverse and 13 in Forward. A constant
+  table of functions gets a second table for it, so that the first call that Enzyme differentiates no longer
+  decides for all others whether addresses are compared, which also made `enzyme_runtime_activity` unreliable.
+  If a registered derivative cannot handle a constant argument there, the program stops with an error that
+  names it. Check for `constant_pointer_arguments` with `Enzyme.has_dogfood_repair`.
+- Reverse in C and C++ gives an integer argument of `__enzyme_autodiff` that is not marked constant the
+  derivative zero. The compiler stopped with "Cannot deduce adding type". An integer of more than 64 bits can
+  hold a floating-point number and still gives this error.
 - `Enzyme.has_dogfood_repair(:kept_rule_shadows)` identifies the earlier native
   repair for a registered C or C++ rule that saves a shadow address for Reverse.
 - `Enzyme.has_dogfood_repair(:returned_addresses)` now identifies the native repair for
