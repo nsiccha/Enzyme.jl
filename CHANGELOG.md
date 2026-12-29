@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.12 and 1.13, Reverse can now differentiate sums of floating-point
+  values stored in a `Vector{Any}`. When Julia could not infer the type
+  of a value, `Base.reduce_first(Base.add_sum, value)` could raise
+  `IllegalTypeAnalysisException` during differentiation.
+  Check for `Enzyme.has_dogfood_repair(:runtime_box_layouts)`.
+
 - Reverse can differentiate a function that uses an array in a `try` and later copies a number from
   one array into another, as in `u[k] = get(v, i, x)`. It raised `EnzymeNoTypeError`, because an array
   that Julia reads back from a stack slot after a `try` lost the type of its elements. Check for
