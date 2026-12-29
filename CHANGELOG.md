@@ -53,8 +53,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     memory, as after an earlier `push!`, and its shadow is `zeros(length(w))` or `make_zero(w)`, which have none.
   - The function makes a vector longer whose shadow shares its memory with another shadow that you passed.
   - The vector grows over elements of the other array whose derivatives were not zero before the call.
-  - The caller has removed elements at the front of both `w` and its shadow, such as with `popfirst!`, whose derivatives were
-    not zero, and the function inserts elements there again.
+  - The memory in front of the shadow's first element is not zero, and the function inserts elements there. That happens
+    after `popfirst!` on both `w` and its shadow if the derivatives were not zero, and after `pushfirst!` on both, because
+    Julia does not set the new memory in front.
 
   This needs the libEnzyme build that this version declares.
   Check for `shared_memory_resize` with `Enzyme.has_dogfood_repair`.
