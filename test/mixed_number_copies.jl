@@ -207,7 +207,12 @@ mnc_large(e) = mnc_key(e) > 2
 mnc_filtered(v) = filter!(mnc_large, copy(v))
 mnc_ends(v) = (w = copy(v); popfirst!(w); pushfirst!(w, v[3]); append!(w, v[2:3]); w)
 # LLVM moves two small fields of these as one integer, and Enzyme stops with an error, as it did before.
-mnc_stops(T, f) = (f === mnc_sorted && T in (MNCFlag, MNCEnum)) || (f in (mnc_sorted, mnc_filtered) && T in (MNCComplex, MNCLong))
+@static if VERSION >= v"1.13-"
+    mnc_stops(T, f) = (f === mnc_sorted && T in (MNCFlag, MNCSmall, MNCComplex, MNCLong, MNCEnum, MNCPairs)) ||
+        (f === mnc_filtered && T in (MNCFlag, MNCSmall, MNCEnum))
+else
+    mnc_stops(T, f) = (f === mnc_sorted && T in (MNCFlag, MNCEnum)) || (f in (mnc_sorted, mnc_filtered) && T in (MNCComplex, MNCLong))
+end
 if VERSION >= v"1.11-"
     @testset "changes of the length of $T with $f" for T in MNC_TYPES, f in (mnc_sorted, mnc_turned, mnc_filtered, mnc_ends)
         mnc_stops(T, f) && continue
@@ -308,6 +313,39 @@ end
         # The loop stores the pointers of a constant array in other memory.
         @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Reverse, mnc_pointers_and_constant, Active, Const(c), Active(3.0))
     end
+end
+
+# Records in a global that a function only copies from. Julia's runtime makes the copy if they hold a raw pointer.
+struct MNCHandle
+    x::Float64
+    p::Ptr{Cvoid}
+end
+const MNC_KEPT = [MNCHandle(1.0, C_NULL), MNCHandle(1.0, C_NULL)]
+const MNC_BUFFER = [MNCHandle(1.0, C_NULL), MNCHandle(1.0, C_NULL)]
+mnc_handles(x) = [MNCHandle(x[i], C_NULL) for i in eachindex(x)]
+mnc_after_kept(x) = vcat(MNC_KEPT, mnc_handles(x))
+mnc_before_kept(x) = append!(mnc_handles(x), MNC_KEPT)
+mnc_beside_kept(x) = (w = similar(MNC_KEPT, 4); copyto!(w, 1, MNC_KEPT, 1, 2); copyto!(w, 3, mnc_handles(x), 1, 2); w)
+mnc_through_buffer(x) = (copyto!(MNC_BUFFER, 1, mnc_handles(x), 1, 2); MNC_BUFFER)
+function mnc_weighted(f, x)
+    w = f(x)
+    s = 0.0
+    for i in eachindex(w)
+        s += i * w[i].x
+    end
+    return s
+end
+@testset "copies of a constant global with $f" for (f, expected) in
+    ((mnc_after_kept, [3.0, 4.0]), (mnc_before_kept, [1.0, 2.0]), (mnc_beside_kept, [3.0, 4.0]))
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        d = zeros(2)
+        autodiff(mode, mnc_weighted, Active, Const(f), Duplicated([1.5, 2.5], d))
+        @test d == expected
+    end
+end
+@testset "a global that receives copies" begin
+    # It has no shadow, so that the derivatives of what is stored there would be lost.
+    @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Reverse, mnc_weighted, Active, Const(mnc_through_buffer), Duplicated([1.5, 2.5], zeros(2)))
 end
 
 @testset "copies in Forward" begin
