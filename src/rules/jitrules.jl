@@ -2442,7 +2442,7 @@ function constant_argument_memory(gutils, @nospecialize(ptr::LLVM.Value), enzyme
             return constant_argument_root(gutils, ptr)
         elseif ptr isa Union{LLVM.BitCastInst, LLVM.AddrSpaceCastInst, LLVM.LoadInst}
             ptr = ptr.operands[1]
-        elseif called_function_name(ptr) == "julia.gc_loaded"
+        elseif called_function_name(ptr) in ("julia.gc_loaded", DATA_AT_DISTANCE)
             ptr = ptr.operands[2]
         else
             return constant_argument_root(gutils, ptr)

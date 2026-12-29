@@ -3765,6 +3765,7 @@ function emit_inacterror(B::LLVM.API.LLVMBuilderRef, V::LLVM.API.LLVMValueRef, o
 end
 
 include("rules/allocrules.jl")
+include("compiler/record_numbers.jl")
 include("compiler/growth_frame.jl")
 include("rules/array_grow_storage.jl")
 include("rules/copied_numbers.jl")
@@ -4281,6 +4282,8 @@ function enzyme!(
     end
     runtimeActivity || mark_constant_storage!(mod, primalf, args_activity, read_later)
     mark_overwritten_reads!(mod, primalf, args_activity)
+    # The analyses above follow an address, but not the calls that this makes.
+    separate_data_distances!(mod)
 
     # The return of createprimal and gradient has this ABI
     #  It returns a struct containing the following values
@@ -7432,7 +7435,8 @@ end
 
 # After Julia's optimizer combines adjacent field copies, a single load can
 # cover parts of several fields. For example, [3 x i64] can hold two Float64s
-# and an Int. Slice the inline element layout at the actual byte offset.
+# and an Int. Slice the inline element layout at the actual byte offset within
+# the element.
 function type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
     haskey(mod.functions, "julia.gc_loaded") || return
     layout = mod.datalayout
@@ -7444,10 +7448,16 @@ function type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
         ptr.value_type.addrspace == 13 && !haskey(ld.metadata, "enzyme_type") || continue
         base, offset = get_base_and_offset(ptr)
         known, PT, cc = abs_typeof(base, enzyme_ctx)
+        if !known && base isa LLVM.GetElementPtrInst
+            known, PT, cc, inner = abs_typeof_variable_gep(base, enzyme_ctx, false, Set{LLVM.Instruction}())
+            offset += inner
+        end
         known && cc == GPUCompiler.BITS_VALUE && PT <: Ptr && isconcretetype(PT) || continue
         ET = eltype(PT)
         width = LLVM.storage_size(layout, ty)
-        isconcretetype(ET) && allocatedinline(ET) && 0 <= offset && offset + width <= sizeof(ET) || continue
+        isconcretetype(ET) && allocatedinline(ET) && sizeof(ET) > 0 || continue
+        offset = Base.mod(offset, Base.aligned_sizeof(ET))
+        offset + width <= sizeof(ET) || continue
         tree = copy(typetree_in_world(enzyme_ctx.world, ET, ctx, dl, seen))
         shift!(tree, dl, offset, width, 0)
         ld.metadata["enzyme_type"] = to_md(tree, ctx)
@@ -8730,6 +8740,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             link_split_existing!(mod, otherMod)
         end
         empty!(enzyme_ctx.modules_to_link)
+        # The derivative of this derivative needs the distances of its own shadows. It also could not tell a distance that the
+        # reverse pass reads back from a pointer. So the outermost derivative replaces the calls.
+        enzyme_ctx.without_growth_frame || lower_data_distances!(mod)
         if primal_target isa GPUCompiler.NativeCompilerTarget && mode != API.DEM_ForwardMode && !enzyme_ctx.without_growth_frame
             adjointf = protect_growth_frame!(mod, adjointf, mode, has_growth_rule, params.ABI <: FFIABI)
             if augmented_primalf !== nothing
@@ -8800,6 +8813,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     else
         adjointf = primalf
         augmented_primalf = nothing
+        # A function that always throws an error can have a derivative inside.
+        enzyme_ctx.without_growth_frame || lower_data_distances!(mod)
     end
 
     LLVM.@dispose pb = LLVM.PassBuilder() begin

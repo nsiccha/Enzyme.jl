@@ -1139,6 +1139,21 @@ function called_function_name(@nospecialize(inst::LLVM.Value))::String
     return isa(fn, LLVM.Function) ? fn.name : ""
 end
 
+# Whether `val` chooses between distances of data pointers from the start of their memory (`separate_data_distances!`).
+function merges_data_distances(@nospecialize(val::LLVM.Value))::Bool
+    seen, todo = Set{LLVM.Value}(), LLVM.Value[val]
+    while !isempty(todo)
+        val = pop!(todo)
+        (isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)) && isa(val.value_type, LLVM.PointerType) && !(val in seen) || continue
+        push!(seen, val)
+        for user in val.users
+            called_function_name(user) == DATA_AT_DISTANCE && return true
+            push!(todo, user)
+        end
+    end
+    return false
+end
+
 function is_array_type(@nospecialize(TT))::Bool
     TT isa DataType || return false
     @static if VERSION < v"1.11-"
@@ -1632,7 +1647,7 @@ function constant_argument_data(
                 isa(ptr, LLVM.BitCastInst) || isa(ptr, LLVM.AddrSpaceCastInst) ||
                 isa(ptr, LLVM.ExtractValueInst) || isa(ptr, LLVM.FreezeInst)
             ptr = ptr.operands[1]
-        elseif called_function_name(ptr) == "julia.gc_loaded"
+        elseif called_function_name(ptr) in ("julia.gc_loaded", DATA_AT_DISTANCE)
             ptr = ptr.operands[2]
         else
             return false
@@ -2167,10 +2182,16 @@ function extract_member_shadow!(
     return res
 end
 
+# `separate_data_distances!` replaces the distances by calls of these two functions. The first gives the distance of a data pointer
+# from the start of the memory, in the type of a plain pointer. libEnzyme takes the second for a `julia.gc_loaded`, which returns
+# its second operand: it gives the address at such a distance from the start.
+const DISTANCE_FROM_START = "enzymejl_distance_from_start"
+const DATA_AT_DISTANCE = "enzymejl_data_at_distance"
+
 # Calls that neither allocate nor run the garbage collector, besides LLVM intrinsics.
 const NONCOLLECTING_JULIA_CALLS = (
     "julia.gc_loaded", "julia.pointer_from_objref", "julia.typeof", "julia.get_pgcstack",
-    OBJECT_WRITE_BARRIERS...,
+    OBJECT_WRITE_BARRIERS..., DISTANCE_FROM_START, DATA_AT_DISTANCE,
 )
 
 # Whether the instruction `inst` may run the garbage collector.
@@ -2801,6 +2822,11 @@ function julia_error(
         end
 
         if isa(val, LLVM.InsertValueInst) && tape_member_never_read(val)
+            return make_batched(new_from_original(gutils, data2), b).ref
+        end
+
+        # The shadow of constant data starts where the data does.
+        if merges_data_distances(val)
             return make_batched(new_from_original(gutils, data2), b).ref
         end
 

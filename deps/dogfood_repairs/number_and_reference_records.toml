@@ -1,0 +1,3 @@
+summary = "Reverse gives the right gradient if a function changes the length of a vector whose elements hold floating-point numbers beside references, such as struct P; w::Float64; v::Vector{Float64}; end; the derivatives of the numbers got lost or ended up in another element, often without an error. On Julia 1.10 this covers push!, append!, pop! and resize!"
+libenzyme_build = "b14a5874bf8485a0ea383658588d2f159c66c8cb"
+tests = ["test/number_and_reference_records.jl"]

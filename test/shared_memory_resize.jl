@@ -259,7 +259,63 @@ using Enzyme, Test
         @test vcat(dw[1:6], r[1][2]) ≈ want rtol = 1.0e-6
     end
 
+    # `push!` moves a vector without free places behind it to the front of its memory. The shadow has some, so it could stay.
+    function smr_store_after_move(w)
+        m = reshape(w, 1, :)
+        foreach(_ -> popfirst!(w), 1:6)
+        m[3] = 2w[2]
+        push!(w, w[1])
+        return m[3] * w[1] + 5w[3]
+    end
+    function smr_read_after_move(w)
+        m = reshape(w, 1, :)
+        foreach(_ -> popfirst!(w), 1:6)
+        push!(w, w[1])
+        return m[7] * w[2] + 5 * m[3] * m[1]
+    end
+    @testset "only the vector moves inside its memory, room $room, split $split, $f" for room in (0, 3, 40), split in (false, true),
+            f in (smr_store_after_move, smr_read_after_move)
+        w, d = [2.0, 3.0, 5.0, 7.0, 1.5, 0.5, 1.0, 2.0], zeros(8)
+        room == 0 || sizehint!(d, 8 + room)
+        if split
+            forward, reverse = autodiff_thunk(ReverseSplitNoPrimal, Const{typeof(f)}, Active, Duplicated{Vector{Float64}})
+            tape = forward(Const(f), Duplicated(copy(w), d))[1]
+            reverse(Const(f), Duplicated(copy(w), d), 1.0, tape)
+        else
+            autodiff(Reverse, f, Active, Duplicated(copy(w), d))
+        end
+        @test d[1:8] ≈ smr_differences(f ∘ copy, w) rtol = 1.0e-6
+    end
+
     # The caller's seeds belong to the final positions. A derivative by the seeds does too, also where they are zero.
+    # The shadow has free places where the vector has none, so only the vector needs a new memory. A store into it must not take the
+    # derivatives of the other array.
+    function smr_store_after_growth(w)
+        m = reshape(w, 1, :)
+        push!(w, w[1])
+        w[2] = 0.0
+        return m[2]^2 + 3 * w[1] + 5 * w[5]
+    end
+    function smr_drop_after_growth(w)
+        m = reshape(w, 1, :)
+        push!(w, w[1])
+        popfirst!(w)
+        return m[1] * w[1] + m[2]^2
+    end
+    @testset "a new memory only for the vector, room $front and $back, weight $weight, $f" for (front, back) in ((0, 0), (0, 3), (3, 0), (3, 3)),
+            weight in (0.0, 1.0), (f, want) in (
+                (smr_store_after_growth, weight == 0 ? [3 + 5, 6, 0, 0] : [3 + 5 + 1, 6, 1, 1]),
+                (smr_drop_after_growth, weight == 0 ? [3, 2 + 6, 0, 0] : [3 + 1, 2 + 6 + 1, 1, 0] .+ [0, 0, 0, 1]),
+            )
+        w, d = [2.0, 3.0, 5.0, 7.0], fill(weight, 4)
+        foreach(_ -> pushfirst!(d, 0.0), 1:front)
+        foreach(_ -> push!(d, 0.0), 1:back)
+        foreach(_ -> pop!(d), 1:back)
+        foreach(_ -> popfirst!(d), 1:front)
+        autodiff(Reverse, f, Active, Duplicated(w, d))
+        @test d[1:4] == want
+    end
+
     @testset "derivatives by the seeds, all $seed, $f!" for seed in (0.0, 1.0), (f!, back, forth) in (
                 (w -> (popfirst!(w); nothing), [0.0, 1.0, 2.0, 3.0], [10.0, 100.0, 0.0, 0.0]),
                 (w -> (deleteat!(w, 2); nothing), [1.0, 0.0, 2.0, 3.0], [1.0, 100.0, 0.0, 0.0]),
@@ -272,6 +328,28 @@ using Enzyme, Test
         weights = [1.0, 10.0, 100.0, 0.0]
         autodiff(Reverse, smr_pullback!, Const, Duplicated(ones(4), zeros(4)), Duplicated(fill(seed, 4), weights))
         @test weights == forth
+    end
+
+    # Julia resolves `popfirst!` when the program runs, and the reverse part in split mode still finds the first number.
+    @noinline smr_untyped(r::Base.RefValue{Any}) = r[]
+    smr_number(x) = first(x)
+    function smr_untyped_popfirst!(w)
+        r = Ref{Any}(w)
+        a = smr_number(w[1])^2
+        popfirst!(smr_untyped(r))
+        return a * smr_number(w[1])
+    end
+    @testset "popfirst! of an untyped vector, elements $T, split $split" for T in (Float64, NTuple{2, Float64}, Tuple{Float64, Int}), split in (false, true)
+        make(x) = T === Float64 ? x : T((x, 0))
+        w, dw = make.([2.0, 3.0, 5.0]), make.([0.0, 0.0, 0.0])
+        if split
+            fwd, rev = autodiff_thunk(ReverseSplitNoPrimal, Const{typeof(smr_untyped_popfirst!)}, Active, Duplicated{Vector{T}})
+            tape, = fwd(Const(smr_untyped_popfirst!), Duplicated(w, dw))
+            rev(Const(smr_untyped_popfirst!), Duplicated(w, dw), 1.0, tape)
+        else
+            autodiff(Reverse, smr_untyped_popfirst!, Active, Duplicated(w, dw))
+        end
+        @test smr_number.(dw) == [12, 4, 0]
     end
 
     # The forward and the reverse part in two calls. The caller writes seeds between the two, at the positions that the

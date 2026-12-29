@@ -1734,6 +1734,33 @@ include("foreach.jl")
 include("tuple_map.jl")
 include("tuple_foldl.jl")
 
+# Whether the elements of a `Vector{T}` hold floating-point numbers beside references, such as those to arrays. The derivatives of
+# the numbers are in the memory of the shadow, so they get lost when the elements move or a later element takes their place. The
+# derivatives of what an element only refers to are in objects of their own.
+# The reverse pass has to find the numbers without a look at the element, so a union that Julia stores inline may not hold one.
+Base.@assume_effects :foldable function holds_references(@nospecialize(T))::Bool
+    T isa DataType && isconcretetype(T) && Base.allocatedinline(T) && !isbitstype(T) || return false
+    return inline_floats(T) == 1
+end
+# `types[i]`, for which Julia 1.10 makes an object of `i`
+@inline type_at(types::Core.SimpleVector, i::Int) = GC.@preserve types unsafe_load(Ptr{Any}(pointer_from_objref(types)), i + 1)
+# 0: none, 1: in fixed places, 2: also of another type or in a union
+Base.@assume_effects :foldable function inline_floats(@nospecialize(T))::Int
+    T isa Union && return max(inline_floats(T.a), inline_floats(T.b)) == 0 ? 0 : 2
+    T <: Base.IEEEFloat && return 1
+    T <: AbstractFloat && return 2
+    T isa DataType || return 0
+    found = 0
+    # Julia 1.10 also asks this at run time, in a derivative that does not know the type: nothing here may dispatch or allocate.
+    fields = Base.datatype_fieldtypes(T)
+    for i in 1:length(fields)
+        F = type_at(fields, i)
+        F isa Type || continue
+        Base.allocatedinline(F) && (found = max(found, inline_floats(F)))
+    end
+    return found
+end
+
 @static if VERSION >= v"1.11-"
     # A Julia method signature cannot restrict T in Vector{T} to numeric
     # isbits records. Keep ordinary rule lookup for vectors of references,
@@ -1801,7 +1828,7 @@ include("tuple_foldl.jl")
         T = eltype(A)
         T isa DataType && !isprimitivetype(T) || return nothing
         fields = storage_fields(T)
-        isodd(fields) || return nothing
+        isodd(fields) || holds_references(T) || return nothing
         replacement = if f === copy
             fields == 3 && length(argtypes) == 2 || return nothing
             (COPY_RECORD_VECTOR, copy_record_vector)
