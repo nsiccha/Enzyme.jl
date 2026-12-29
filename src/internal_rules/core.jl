@@ -310,7 +310,9 @@ end
     if Enzyme.Compiler.guaranteed_const(RT)
         return (into, from)
     end
-    if rtact && into === primal
+    # With runtime activity, a shadow that is its primal marks an inactive value. An immutable value
+    # has no identity: a zero shadow of a value that is zero itself is active.
+    if rtact && ismutable(into) && into === primal
         return (into, from)
     end
     if ismutable(into)
@@ -373,6 +375,37 @@ end
 # `primal`, and clear it.
 @inline function accumulate_copy!(into::RT, from::RT, primal::RT, rtact::Val) where {RT}
     accumulate_into(into, IdDict(), from, primal, rtact)
+    ismutabletype(RT) || move_untyped_numbers!(into, from, primal, rtact)
+    return nothing
+end
+
+# Add the numbers in fields without a concrete type of the immutable shadow `from` to those of `into`,
+# and clear them. Such a field cannot take another object, so change the number in its object, as the
+# derivative of a read does. Two fields can share an object, so take one number after the other. An
+# inactive value shares its objects with the primal, which must keep its numbers.
+function move_untyped_numbers!(into::RT, from::RT, primal::RT, ::Val{rtact}) where {RT, rtact}
+    (isbitstype(RT) || Compiler.guaranteed_const(RT)) && return nothing
+    for i in 1:fieldcount(RT)
+        isdefined(into, i) || break
+        x = getfield(primal, i)
+        if ismutable(x) || Compiler.guaranteed_const(Core.Typeof(x))
+            continue
+        elseif !isbits(x)
+            move_untyped_numbers!(getfield(into, i), getfield(from, i), x, Val(rtact))
+        elseif Compiler.make_zero_boxes(fieldtype(RT, i))
+            object = untyped_number(into, i)
+            inactive = rtact && object == untyped_number(primal, i)
+            GC.@preserve into from move_number!(object, untyped_number(from, i), x, inactive)
+        end
+    end
+    return nothing
+end
+@inline untyped_number(@nospecialize(obj), i::Int) = ccall(:jl_get_nth_field, Ptr{Cvoid}, (Any, Csize_t), obj, i - 1)
+@noinline function move_number!(object::Ptr{Cvoid}, copied::Ptr{Cvoid}, primal::T, inactive::Bool) where {T}
+    into, from = Ptr{T}(object), Ptr{T}(copied)
+    res = accumulate_into(unsafe_load(into), IdDict(), unsafe_load(from), primal, Val(false))
+    inactive || unsafe_store!(into, res[1])
+    unsafe_store!(from, res[2])
     return nothing
 end
 
@@ -616,7 +649,7 @@ end
         EnzymeRules.strong_zero(config),
         EnzymeRules.width(config),
         EnzymeRules.overwritten(config)[2:end],
-        InlineABI,
+        VERSION < v"1.11-" ? Enzyme.Compiler.PMapBodyABI : InlineABI,
         false,
         false,
         false,
@@ -739,6 +772,23 @@ function EnzymeRules.reverse(
 end
 
 if isdefined(Base, :hvcat_fill!)
+    # The zero of the `k`th element of a tuple of numbers
+    struct ZeroElement{T <: Tuple} end
+    @inline (::ZeroElement{T})(k::Int) where {T} = zero(fieldtype(T, k))
+
+    # The shadow of the result of `hvcat_fill!`, which is its destination `out`, if that is `Const`.
+    # With runtime activity the primal itself marks a constant, which it is with constant elements.
+    function constant_hvcat_shadow(config, out::Const, inp::Annotation)
+        if inp isa Const && EnzymeRules.runtime_activity(config)
+            EnzymeRules.width(config) == 1 && return out.val
+            return ntuple(Returns(out.val), Val(EnzymeRules.width(config)))
+        end
+        msg = Compiler.CONSTANT_STORAGE_HEADLINE * "\n\n" *
+            "The result of `hvcat_fill!(a, xs)` needs a derivative, but the destination `a` is constant. " *
+            "Pass the argument holding `a` as `Duplicated(x, make_zero(x))` or allocate `a` inside the differentiated call."
+        throw(Compiler.EnzymeRuntimeActivityError(msg, nothing, nothing))
+    end
+
     # Force a rule around hvcat_fill as it is type unstable if the tuple is not of the same type (e.g., int, float, int, float)
     function EnzymeRules.augmented_primal(
             config::EnzymeRules.RevConfig,
@@ -753,7 +803,7 @@ if isdefined(Base, :hvcat_fill!)
             nothing
         end
         shadow = if EnzymeRules.needs_shadow(config)
-            out.dval
+            out isa Const ? constant_hvcat_shadow(config, out, inp) : out.dval
         else
             nothing
         end
@@ -769,6 +819,14 @@ if isdefined(Base, :hvcat_fill!)
             out::Annotation{AT},
             inp::Annotation{BT},
         ) where {RT, AT <: Array, BT <: Tuple}
+        # A matrix without a derivative, such as the index matrix `[2 1; 1 2]`, is `Const` and
+        # has no shadow. Nothing flows back from it to the elements.
+        if out isa Const
+            inp isa Active || return (nothing, nothing)
+            dinp = ntuple(ZeroElement{BT}(), Val(fieldcount(BT)))
+            EnzymeRules.width(config) == 1 && return (nothing, dinp)
+            return (nothing, ntuple(Returns(dinp), Val(EnzymeRules.width(config))))
+        end
         nr, nc = size(out.val, 1), size(out.val, 2)
         for b in 1:EnzymeRules.width(config)
             da = if EnzymeRules.width(config) == 1

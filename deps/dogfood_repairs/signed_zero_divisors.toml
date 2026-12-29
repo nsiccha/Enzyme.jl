@@ -1,0 +1,3 @@
+summary = "Keep the sign of a zero that a derivative divides by, so that an infinite slope of log1p has the right sign"
+libenzyme_build = "566631ff68892bd6babbf927573b4de8d6cd1698"
+tests = ["test/floating_point.jl"]

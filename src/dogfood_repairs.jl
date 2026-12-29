@@ -6,6 +6,7 @@
 # library that loaded is the build `deps/dogfood_libenzyme.toml` declares. The
 # registry is read from this package's own tree when first asked, not when the
 # package image is written, so a checkout that moved answers for what it holds.
+# Loading Enzyme compares the two builds once and warns when they differ.
 
 import TOML
 
@@ -26,6 +27,9 @@ struct DogfoodRepairMissing <: Exception
     loaded::String
 end
 
+const LOAD_DECLARED_LIBENZYME = "Load the libEnzyme build that deps/dogfood_libenzyme.toml declares: " *
+    "Enzyme_jll's libEnzyme_path and libEnzymeBCLoad_path preferences name its library."
+
 function Base.showerror(io::IO, err::DogfoodRepairMissing)
     print(io, "DogfoodRepairMissing: this process lacks Enzyme dogfood repairs required by ", err.requester, ":")
     outdated = false
@@ -43,10 +47,7 @@ function Base.showerror(io::IO, err::DogfoodRepairMissing)
     print(io, "\nEnzyme.jl source: ", err.source)
     print(io, "\nlibEnzyme: declared build ", something(err.declared, "none"), ", loaded ", err.loaded)
     outdated && print(io, "\nMove Enzyme to a newer commit of the dogfood line.")
-    library && print(
-        io, "\nLoad the libEnzyme build that deps/dogfood_libenzyme.toml declares: ",
-        "Enzyme_jll's libEnzyme_path and libEnzymeBCLoad_path preferences name its library."
-    )
+    library && print(io, "\n", LOAD_DECLARED_LIBENZYME)
     print(io, "\nEnzyme.dogfood_repairs() lists the repairs this process carries.")
     return
 end
@@ -107,7 +108,8 @@ The libEnzyme build this Enzyme.jl source declares in
 `deps/dogfood_libenzyme.toml` (`declared`, a commit, or `nothing`), the library
 this process loaded (`loaded`, `Enzyme_jll.libEnzyme_path`), and whether the
 loaded library is that build (`matches`). With the stock library, or a
-preference that still names an older build, `matches` is `false`.
+preference that still names an older build, `matches` is `false`, and loading
+Enzyme warns.
 """
 function dogfood_libenzyme()
     declared = declared_libenzyme_build(dogfood_root())
@@ -115,6 +117,31 @@ function dogfood_libenzyme()
     matches = declared !== nothing && libenzyme_path_is_build(loaded, declared, Base.libllvm_version.major)
     return (; declared, loaded, matches)
 end
+
+# What to warn of for `lib`, a result of `dogfood_libenzyme`: `nothing` when the declared
+# build loaded, or when the source at `source` declares none.
+function libenzyme_mismatch_message(lib::NamedTuple, source::AbstractString)
+    declared = lib.declared
+    (declared === nothing || lib.matches) && return nothing
+    return string(
+        "Enzyme loaded a libEnzyme that is not the build its Julia code was written for. ",
+        "Repairs in the native library may be missing, and a gradient can be wrong without an error.",
+        "\nEnzyme.jl source: ", source,
+        "\nlibEnzyme: declared build ", declared, ", loaded ", lib.loaded,
+        "\n", LOAD_DECLARED_LIBENZYME,
+        " deps/dogfood-libenzyme/README.md says how to install it.",
+    )
+end
+
+# Called as Enzyme loads. A process that writes a package image stays silent: the
+# process that uses the image loads Enzyme too, and warns itself.
+function warn_libenzyme_mismatch()
+    Compiler.generating_output() && return nothing
+    message = libenzyme_mismatch_message(dogfood_libenzyme(), dogfood_root())
+    message === nothing || @warn message
+    return nothing
+end
+precompile(warn_libenzyme_mismatch, ())
 
 function dogfood_absent(repairs::AbstractDict, libenzyme_matches::Bool, names)
     absent = Tuple{Symbol, Symbol}[]

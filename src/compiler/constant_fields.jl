@@ -2743,6 +2743,10 @@ function tail_duplicate_block!(bb::LLVM.BasicBlock)
                 haskey(phi.metadata, k) && (new.metadata[k] = phi.metadata[k])
             end
             replace_uses!(phi, new)
+            # In a loop, `bb` can pass on what `phi` held in the round before.
+            for (_, vmap) in copies, (inst, v) in vmap
+                v == phi && (vmap[inst] = new)
+            end
             LLVM.erase!(phi)
         end
     end
@@ -2788,9 +2792,11 @@ function block_merge_behind_branches(cf::ConstantFields, bb::LLVM.BasicBlock)::B
     return false
 end
 
-# End the block of `inst` after it with a branch on `c` to two new blocks, which both lead to
-# a third that takes the instructions after `inst`: `(on true, on false, join)`.
-function branch_after!(builder::LLVM.IRBuilder, inst::LLVM.Instruction, c::LLVM.Value)
+# End the block of `inst` after it with a branch on the condition of `sel` to two new blocks,
+# which both lead to a third that takes the instructions after `inst`: `(on true, on false,
+# join)`. If the block leads back to the head of a loop, that head gets new phis, and an
+# operand of `sel` can be one of the old ones: read the operands afterwards.
+function branch_after!(builder::LLVM.IRBuilder, inst::LLVM.Instruction, sel::LLVM.SelectInst)
     bb = inst.parent
     f = bb.parent
     insts = collect(bb.instructions)
@@ -2807,7 +2813,7 @@ function branch_after!(builder::LLVM.IRBuilder, inst::LLVM.Instruction, c::LLVM.
         retarget_phis!(builder, succ, bb, join)
     end
     position!(builder, LLVM.at_end(bb))
-    br!(builder, c, onp, onq)
+    br!(builder, sel.operands[1], onp, onq)
     for side in (onp, onq)
         position!(builder, LLVM.at_end(side))
         br!(builder, join)
@@ -2819,9 +2825,9 @@ end
 # As in `unselect_constant_load!`, each side of the branch runs only when the select
 # would pick it, though neither does anything yet.
 function branch_on_select!(sel::LLVM.SelectInst)
-    c, p, q = sel.operands
     builder = LLVM.IRBuilder()
-    onp, onq, join = branch_after!(builder, sel, c)
+    onp, onq, join = branch_after!(builder, sel, sel)
+    _, p, q = sel.operands
     position!(builder, LLVM.before(first(join.instructions)))
     merged = phi!(builder, sel.value_type, sel.name)
     push!(merged.incoming, (p, onp))
@@ -2887,9 +2893,9 @@ end
 function unselect_constant_load!(sel::LLVM.SelectInst)::Bool
     ld = constant_select_load(sel)
     ld === nothing && return false
-    c, p, q = sel.operands
     builder = LLVM.IRBuilder()
-    onp, onq, join = branch_after!(builder, ld, c)
+    onp, onq, join = branch_after!(builder, ld, sel)
+    _, p, q = sel.operands
     loaded = LLVM.Instruction[]
     for (blk, ptr) in ((onp, p), (onq, q))
         position!(builder, LLVM.before(blk.terminator))

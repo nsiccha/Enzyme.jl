@@ -1,0 +1,2 @@
+summary = "After Reverse through growth of a vector of Float16, Float32 or Float64, the original entries hold their gradients and any extra entries up to the final length hold zeros. Reusing the same work vector could corrupt memory on Julia 1.10 with dogfood. Registered Enzyme 0.13.234 on Julia 1.10.12 left a short shadow but retained its storage."
+tests = ["test/vector_workspace.jl", "test/array_grow_storage.jl", "test/vector_resize.jl"]

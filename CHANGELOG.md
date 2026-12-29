@@ -15,6 +15,139 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `ForwardWithPrimal` return could be wrong too. On Julia 1.10 this also happened to a tuple that a loop in
   a `try` replaces. C and C++ code can have the same fault. This needs the libEnzyme build that this version
   declares. Check for `loop_variable_changes` with `Enzyme.has_dogfood_repair`.
+- Enzyme no longer crashes Julia with a segmentation fault while it compiles the derivative of a function
+  in which a loop replaces a small object or array in one branch of an `if`, as in
+  `k = Box([2x, 2x])`, and the function reads it after the loop. On Julia 1.12, it also crashed
+  for a `catch` in a loop that assigns a new array to a variable. Reverse is also right when a loop
+  chooses between a constant array and one from the round before: the gradient was wrong without an
+  error, or Julia crashed. Check for `loop_merge_tails` with
+  `Enzyme.has_dogfood_repair`.
+- Reverse and `gradient` give the right derivatives for structs whose fields hold numbers but have
+  no concrete type, as in `struct P; a; b; end` or `a::Real`. All such fields got the sum of their
+  derivatives, without an error, and the next call could start with old values. `make_zero`,
+  `make_zero!` and `remake_zero!` gave them one shared zero. The same holds for `Ref{Any}`, `Vector{Any}`,
+  `Dict{Symbol, Any}` and variables that a closure changes, and for two immutable structs with equal
+  contents. If a function reads such a field and a loop stores into it later, or if it copies an
+  immutable struct of that kind with `deepcopy`, the derivative of the read is no longer lost. It
+  still is if the function reads such a field of a mutable struct and also copies the struct with
+  `deepcopy`. With runtime activity, `deepcopy` of a struct of numbers that are all zero no longer
+  loses the derivative. Check for `untyped_field_zeros` with `Enzyme.has_dogfood_repair`.
+- Reverse no longer loses the derivative of a number that is copied between arrays with missing
+  values, as in `u[i] = v[i]` for elements of `Union{Missing, Float64}` or `Union{Nothing, Float64}`.
+  There was no error. Not repaired: copies between arrays of `Union{Int, Float64}` and other unions of
+  several types with data, copies of elements wider than 8 bytes, such as `ComplexF64`, on Julia 1.13,
+  copies from an array that is chosen at run time, and functions that also sort such numbers. On
+  Julia 1.11 and later, Forward gave wrong derivatives without an error for `copy(v)` of constant
+  data with missing values, and for `copyto!` between such arrays that does not start at the first
+  element. Both are right now. Check for `union_element_copies` with
+  `Enzyme.has_dogfood_repair`.
+- Reverse and Forward now give an infinite slope of `log1p` the right sign. The derivative
+  of `-log1p(x)` at `x = -1`, and of `log1p(-x)` at `x = 1`, was `Inf` instead of `-Inf`.
+  Enzyme let LLVM ignore the sign of a zero in derivatives, also where the derivative
+  divides by that zero. In C and C++, `-atanh(x)` at `x = 1` had the same fault. The repair
+  is in libEnzyme. Check for `signed_zero_divisors` with `Enzyme.has_dogfood_repair`.
+
+- On Julia 1.13, Reverse can now differentiate `copyto!(dest, 1, view(m, inds), 1, n)` when
+  `inds` is a matrix of indices. It stopped with an `EnzymeInternalError` while it compiled
+  the derivative. `copyto!` first copies the view if it may overlap `dest`, and LLVM read the
+  arrays of the view and of its copy through one address that Enzyme could not move.
+  Check with `Enzyme.has_dogfood_repair(:merged_reference_slots)`.
+
+- Reverse no longer stops with "type Const has no field dval" (on Julia 1.12
+  "FieldError: type Const has no field `dval`") in a function that builds a matrix
+  literal of integers, such as the index matrix in `x[[2 1; 1 2]]`.
+  Check for `Enzyme.has_dogfood_repair(:integer_matrix_literals)`.
+
+- Reverse and Forward now raise `EnzymeRuntimeActivityError` when a function writes numbers that depend on a
+  differentiated argument through an error that it caught, for example
+  `try b[5] catch e; e.a[1] = x[1] end`, and then reads `b[1]`. The error holds the array, but Enzyme has no
+  derivative for what is read from an error, so it was lost without an error, also with runtime activity.
+  Write through the variable that holds the array instead. The check runs where the number is written, or
+  where a function is called that may write it, and only raises if the error really leads to that array: a copy
+  of the array, a new array made from it and any other array stay right. It also follows the array into views,
+  closures, keyword arguments and methods that are only known when the program runs.
+  It also raises if the error holds an array that has a derivative and the program gets that array back from a
+  method, or a closure that writes into it: use the variable there, too. A correct program raises as well if it writes
+  such a number through the error and never reads it, calls a function that could write such a number there but does
+  not, or hands a function that is not inlined a tuple of a copy and of an array that the error holds.
+  Not covered: a `catch` that writes there and then calls `rethrow()`, if another `catch` goes on; a function that
+  writes there, or into any other array, and then stops with an error that the program also catches; a task that the
+  `catch` starts and that writes there; `f(args...)` if `f` or the arguments come from the error; `unsafe_wrap` around
+  the array on Julia 1.10; and numbers that depend on an argument and are read from the error, as in
+  `catch e; e.val end` or from an array that it holds. With runtime activity, also errors kept in a list, a view or
+  closure with the array that is kept in a `Ref` until after the `catch` block, and `reshape` or `vec` of the array
+  from Julia 1.11 on. On Julia 1.10 without runtime activity, also an array from the error that a function returns, or
+  that is kept in a list, a `Ref` or a field of a mutable struct, if the program writes there after the `catch` block.
+  The derivative can still be lost without an error there.
+  Check with `Enzyme.has_dogfood_repair(:caught_error_storage)`.
+
+- The derivatives of LogExpFunctions' `xlog1py(x, y)` and `xexpy(x, y)` by `x` are now right
+  at `x = 0`, in Forward and Reverse. They were 0 without an error, where they are `log1p(y)`
+  and `exp(y)`. The slope of a `Beta(a, b)` log density by `b` was therefore wrong at `b = 1`.
+  `xlogy` had the same error unless both arguments were `Float64`. The derivative of `xlogx`
+  at 0 is now `-Inf`, as for `xlogy(x, 0.0)` by `x`, and no longer 0. A broadcast of `xexpy`
+  over 1,000 numbers takes about 1.5 times as long to differentiate as before.
+  Check with `Enzyme.has_dogfood_repair(:product_limit_slopes)`.
+
+- Loading Enzyme now warns when its native library is not the build this source declares in
+  `deps/dogfood_libenzyme.toml`, for example when a project pins a commit of this line and
+  keeps the stock `Enzyme_jll`. Repairs in the library can then be missing, and a gradient be
+  wrong without an error: on Julia 1.10, split Reverse through a `push!` that moves a vector
+  can lose gradients of the elements it held before. The warning names the declared build, the
+  library that loaded and the preferences that select it. `Enzyme.dogfood_libenzyme()` returns
+  the same facts. Check with `Enzyme.has_dogfood_repair(:library_mismatch_warning)`.
+
+- On Julia 1.10, a second Reverse call could write past the end of the
+  gradient buffer after a vector of complex numbers or homogeneous tuples
+  of floats grew at the end. Reverse now preserves the input gradients and
+  extends the buffer with zeros up to the final vector length.
+  Check for `Enzyme.has_dogfood_repair(:reusable_record_shadows)`.
+
+- Forward and Reverse can now differentiate `popfirst!` and `deleteat!` on
+  vectors of inline records that hold a number and an array. Julia 1.12
+  and 1.13 could report `IllegalTypeAnalysisException` when clearing the
+  record. With `--check-bounds=yes`, `insert!` could fail the same way.
+  Check for `Enzyme.has_dogfood_repair(:inline_record_clears)`.
+
+- After a floating-point work vector grows, Reverse leaves its gradient
+  buffer large enough for another call. On Julia 1.10, reusing the pair
+  could write past the end of the buffer and crash Julia. The gradients
+  of the original entries come first, followed by zeros.
+  Check for `Enzyme.has_dogfood_repair(:reusable_vector_shadows)`.
+
+- Reverse uses the incoming weights of a floating-point output vector
+  when the function empties and refills it. On Julia 1.10 these weights
+  could be lost. On Julia 1.12 and 1.13 unused capacity could contribute
+  spurious weights. Check `Enzyme.has_dogfood_repair(:refilled_vector_seeds)`.
+
+- On Julia 1.11 and later, Reverse now restores the shadow of a floating-point
+  vector when undoing growth or deletion at the end, front or middle.
+  `append!`, `push!`, `resize!` followed by writes, `prepend!`, `pushfirst!` and
+  `insert!` could silently lose gradients from earlier iterations. After
+  `popfirst!`, the caller could get a gradient one element too short.
+  Check for `Enzyme.has_dogfood_repair(:vector_growth_adjoints)`.
+
+- On Julia 1.11 and later, Reverse now preserves earlier gradients as a
+  vector of complex numbers, numeric tuples or inline numeric structs
+  grows. Integer fields keep their input values when the gradient moves.
+  Check `Enzyme.has_dogfood_repair(:numeric_record_growth)`.
+
+- Reverse and Forward no longer raise `EnzymeRuntimeActivityError` ("Constant data is used as temporary
+  storage") on Julia 1.11 and later for a correct program that keeps a `Const` array in the records of a
+  list and only reads it, such as `w = [(t, a)]; push!(w, (2t, a)); w[2][1]`. The error came with the
+  repair `const_in_lists`, if a function stored the records at an index only known when it runs. A list
+  of more than 32 arrays could raise it as well. A write into the array through such a list still raises.
+  Check with `Enzyme.has_dogfood_repair(:const_in_records)`.
+- On Julia 1.10 a package that differentiated `Enzyme.pmap` during
+  precompilation could fail to load in the next session. Loop bodies
+  that grow a local vector now use saved derivatives that Julia can
+  load in a fresh process. Check `Enzyme.has_dogfood_repair(:pmap_image_workers)`.
+- On Julia 1.10, Reverse and Forward no longer raise `EnzymeRuntimeActivityError` for a function that
+  compares two `Const` arrays of integers with `==`, `!=` or `cmp` when both are the same array, such as
+  `f(x, a, b) = a == b ? sum(abs2, x[b]) : 0.0` with `Const(i)` for `a` and `b`. The arrays can also be
+  fields of a `Const` struct. Julia compares them with the C function `memcmp`, and Enzyme took that call
+  for a store. A function that does store differentiated values through one of the two names and reads them
+  through the other still raises. Check for `compared_const_arrays` with `Enzyme.has_dogfood_repair`.
 - Reverse through a loop could crash Julia 1.12, or return a wrong gradient without an error, when
   one pass makes an object and the next pass needs a number or an address read from it. An
   example is a loop that replaces a vector by a longer copy of `x[2:end]`, with bounds checks on
@@ -80,7 +213,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   array with constants from an array that the function makes, such as `copyto!(a, [3.0, 4.0])` or
   `a .= [3.0, 4.0]` on Julia 1.10, and `copyto!(view(a, 1:2), [3.0, 4.0])`. Numbers that depend on a
   differentiated argument still raise, also where they get into that array later or through another
-  function. Check with `Enzyme.has_dogfood_repair(:const_filled_with_constants)`.
+  function. This also holds with forced bounds checks (`--check-bounds=yes`, the default of `Pkg.test`)
+  on Julia 1.12, and for two gradients at once. If the program catches the error of an index and writes
+  through the array that the error names, Enzyme raises.
+  Check with `Enzyme.has_dogfood_repair(:const_filled_with_constants)`.
 - Reverse now raises `EnzymeRuntimeActivityError` when a function copies a single number that
   depends on a differentiated argument into a `Const` array and reads it there, for example
   with `copyto!(a, 2, x, 1, 1)`. It returned zeros without an error. Copies of two or more

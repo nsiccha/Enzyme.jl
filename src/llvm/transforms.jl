@@ -1176,8 +1176,9 @@ fields of one `MemoryRef` (`ptr_or_offset`, then `mem`, the next pointer-sized w
 `nothing` otherwise.
 
 From Julia 1.11 an element read loads both fields of the array's `MemoryRef` and joins them
-in `julia.gc_loaded`. `force_recompute!` recomputes the data pointer in the reverse pass, and
-libEnzyme then recomputes `julia.gc_loaded` too, so it needs the root there. Left cacheable,
+in `julia.gc_loaded`. Where storage is stable, `force_recompute!` recomputes the data pointer
+in the reverse pass. libEnzyme then recomputes `julia.gc_loaded` too, so it needs the root
+there. Left cacheable,
 that root, or its shadow, went on the tape whenever a later write might overwrite the memory
 holding the `MemoryRef`. The two fields are only ever written together, so reloading the
 data pointer already assumes the `mem` field is unchanged as well, and the tape kept a root
@@ -1278,8 +1279,45 @@ function regroup_memoryref_offset!(gep::LLVM.GetElementPtrInst, intptr::LLVM.Int
     return
 end
 
+# In a separate reverse function, Enzyme can reload a shadow MemoryRef at
+# entry, before reversing the growth that replaced it. In that case the
+# reverse of an earlier store reads the wrong Memory, even though the rule
+# restored the header. Let Enzyme's overwrite analysis decide which loads
+# need a tape in callers of storage-changing rules, including callers that
+# reach one through a helper. Keep recomputation in read-only callees such
+# as pairwise reductions.
+function storage_change_callers(mod::LLVM.Module)
+    callers = Set{LLVM.Function}()
+    @static if VERSION >= v"1.11-"
+        work = LLVM.Function[]
+        for f in mod.functions
+            haskey(f.function_attributes, "enzyme_math") || continue
+            mi = function_method_instance(f)
+            mi === nothing && continue
+            params = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters::Core.SimpleVector
+            isempty(params) && continue
+            F = params[1]
+            if F === typeof(Core.kwcall) && length(params) >= 3
+                F = params[3]
+            end
+            F isa Type && F <: Union{Enzyme.ArrayStorageChange, Interpreter.RecordStorage} && push!(work, f)
+        end
+        while !isempty(work)
+            for inst in pop!(work).users
+                inst isa LLVM.CallInst || continue
+                caller = inst.parent.parent
+                caller in callers && continue
+                push!(callers, caller)
+                push!(work, caller)
+            end
+        end
+    end
+    return callers
+end
+
 function force_recompute!(mod::LLVM.Module)
     intptr = LLVM.intptr(mod.datalayout, 13)
+    changes = storage_change_callers(mod)
     for f in mod.functions, bb in f.blocks
         iter = LLVM.API.LLVMGetFirstInstruction(bb)
         while iter != C_NULL
@@ -1292,7 +1330,7 @@ function force_recompute!(mod::LLVM.Module)
                 cf = inst.called_operand
                 if isa(cf, LLVM.Function) && cf.name == "julia.gc_loaded"
                     root = memoryref_root_load(inst)
-                    if root !== nothing
+                    if root !== nothing && !(f in changes)
                         root.metadata["enzyme_nocache"] = MDNode(LLVM.Metadata[])
                     end
                 end
@@ -1323,7 +1361,9 @@ function force_recompute!(mod::LLVM.Module)
                 end
                 if has_loaded
                     cache_memoryref_pointer_integers(inst)
-                    inst.metadata["enzyme_nocache"] = MDNode(LLVM.Metadata[])
+                    if !(f in changes)
+                        inst.metadata["enzyme_nocache"] = MDNode(LLVM.Metadata[])
+                    end
                 end
             end
             if isa(inst, LLVM.CallInst)
@@ -1343,7 +1383,7 @@ function force_recompute!(mod::LLVM.Module)
             end
         end
     end
-    return
+    return !isempty(changes)
 end
 
 function permit_inlining!(f::LLVM.Function)
@@ -1895,7 +1935,8 @@ end
     unfold_argument_phi_loads!(f::LLVM.Function) -> Bool
 
 Turn a load through an addrspace(11) phi that merges an addrspace(11) argument with a
-pointer into an object back into a phi of loads.
+pointer into an object back into a phi of loads. Do the same for a phi of plain pointers
+that merges a stack slot of references with another address.
 
 `nodecayed_phis!` gives an addrspace(11) phi a phi of addrspace(10) parent objects and
 a phi of offsets. An addrspace(11) argument has no parent in the function (its caller
@@ -1913,8 +1954,19 @@ is. First-order Reverse never runs `nodecayed_phis!` on an augmented primal, but
 nested derivative (Forward over Reverse of `append!(v, @view w[i:end])`) imports it and
 runs the pre-AD pipeline on it again.
 
+The phi of plain pointers comes from the same fold. From Julia 1.12 on, the references of
+an inline struct are passed and returned apart from it, through a plain pointer. On Julia
+1.13, `unaliascopy(src)` leaves them in a stack slot and those of `src` lie behind an
+argument, so instcombine merges the slot with the argument and loads through the phi. In
+split Reverse, libEnzyme moves a stack slot that holds references to the garbage-collected
+heap. A plain pointer to an object would not keep it alive, so libEnzyme cannot give such a
+phi the new address, and stops with "Illegal address space propagation"
+(`EnzymeInternalError`). `copyto!(dest, doffs, view(m, inds), soffs, n)` with a matrix
+`inds` is one.
+
 Only rewrite what is certainly equivalent: a phi in address space 11 with an argument
-among the roots of its incoming values and another root besides, whose users are all
+among the roots of its incoming values and another root besides, or a phi in address space
+0 with a slot of references among them and another root besides, whose users are all
 non-volatile, non-atomic or unordered loads from it, directly or through bitcasts and
 GEPs with constant indices, in its own block, that no memory write there precedes. Each
 load is re-created, with its address, before the terminator of every predecessor, and
@@ -1980,6 +2032,30 @@ function nodecayed_mixed_argument_phi(phi::LLVM.PHIInst)::Bool
     return false
 end
 
+# Whether `v` is a stack slot that holds references to objects. libEnzyme moves such a slot to
+# the garbage-collected heap when the reverse pass may need it (`UpgradeAllocasToMallocs`).
+function reference_slot(@nospecialize(v::LLVM.Value))::Bool
+    isa(v, LLVM.AllocaInst) || return false
+    return CountTrackedPointers(v.allocated_type).count != 0
+end
+
+# Whether the phi `phi` of plain pointers merges a stack slot of references with an address
+# outside of any such slot, so that only some of its incoming values can move to the heap.
+function mixed_reference_slot_phi(phi::LLVM.PHIInst)::Bool
+    ty = phi.value_type
+    (isa(ty, LLVM.PointerType) && ty.addrspace == 0) || return false
+    slot = false
+    other = false
+    for (v, _) in phi.incoming
+        if reference_slot(nodecayed_root(v))
+            slot = true
+        else
+            other = true
+        end
+    end
+    return slot && other
+end
+
 # Whether `ld` is a load that may be moved to the end of a predecessor of its block.
 function unfoldable_phi_load(ld::LLVM.LoadInst)::Bool
     Bool(LLVM.API.LLVMGetVolatile(ld)) && return false
@@ -1992,7 +2068,7 @@ end
 # the bitcasts and constant GEPs that compute its address from `phi` (innermost first),
 # or `nothing`.
 function argument_phi_loads(phi::LLVM.PHIInst)::Union{Nothing, Vector{Tuple{LLVM.LoadInst, Vector{LLVM.Instruction}}}}
-    nodecayed_mixed_argument_phi(phi) || return nothing
+    nodecayed_mixed_argument_phi(phi) || mixed_reference_slot_phi(phi) || return nothing
     bb = phi.parent
     for (_, pred) in phi.incoming
         term = pred.terminator
@@ -3268,7 +3344,9 @@ function nodecayed_phis!(mod::LLVM.Module)
         i8 = LLVM.IntType(8)
 
         # A phi that merges an addrspace(11) argument with a pointer into an object has
-        # no parent to give it below; load through it in its predecessors instead.
+        # no parent to give it below, and libEnzyme cannot move one side of a phi that merges
+        # a stack slot of references with another address to the heap. Load through both in
+        # their predecessors instead.
         unfold_argument_phi_loads!(f)
 
         for addr in (11, 13)
