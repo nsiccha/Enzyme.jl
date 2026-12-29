@@ -4,11 +4,13 @@ using Enzyme, Test
 # rule of `Base.hvcat_fill!`, which builds it.
 
 literal_gather(x) = sum(x[[2 1; 1 2]])
+@noinline literal_reader(m, inds) = sum(abs2, m[inds])
+literal_argument(x) = literal_reader(x .* 2.0, [2 1; 1 2]) * x[1]
 @noinline function literal_copy(m, inds)
     copyto!(m, 1, view(m, inds), 1, length(inds))
     return sum(abs2, m)
 end
-literal_argument(x) = literal_copy(x .* 2.0, [2 1; 1 2]) * x[1]
+literal_copied(x) = literal_copy(x .* 2.0, [2 1; 1 2]) * x[1]
 literal_mixed(x) = sum(x[[2 true; 1 2]])
 literal_runtime(x, n) = sum(x[[n 1; 1 2]])
 literal_beside_active(x) = sum(abs2, [x[1] x[2]; 3 x[1]][[2 1; 1 2]])
@@ -16,18 +18,23 @@ literal_beside_active(x) = sum(abs2, [x[1] x[2]; 3 x[1]][[2 1; 1 2]])
 @testset "Integer matrix literals" begin
     x = [0.7, 1.1, 1.3, 0.4, 0.9]
     before = copy(x)
+    # 8 x[1] (x[1]^2 + x[2]^2)
+    argument_gradient = [24x[1]^2 + 8x[2]^2, 16x[1] * x[2], 0.0, 0.0, 0.0]
     # The copy leaves 2 .* [x[2], x[1], x[1], x[2], x[5]], so the function is
     # 4 x[1] (2 x[1]^2 + 2 x[2]^2 + x[5]^2).
-    argument_gradient = [
+    copied_gradient = [
         24x[1]^2 + 8x[2]^2 + 4x[5]^2, 16x[1] * x[2], 0.0, 0.0, 8x[1] * x[5],
     ]
+    cases = [
+        literal_gather => [2.0, 2.0, 0.0, 0.0, 0.0],
+        literal_argument => argument_gradient,
+        literal_mixed => [2.0, 2.0, 0.0, 0.0, 0.0],
+    ]
+    # On Julia 1.13 Enzyme cannot compile this `copyto!`, with or without a literal.
+    VERSION < v"1.13-" && push!(cases, literal_copied => copied_gradient)
 
     for mode in (Reverse, ReverseWithPrimal, set_runtime_activity(Reverse))
-        for (f, gradient) in (
-                literal_gather => [2.0, 2.0, 0.0, 0.0, 0.0],
-                literal_argument => argument_gradient,
-                literal_mixed => [2.0, 2.0, 0.0, 0.0, 0.0],
-            )
+        for (f, gradient) in cases
             dx = zero(x)
             autodiff(mode, Const(f), Active, Duplicated(x, dx))
             @test dx ≈ gradient
