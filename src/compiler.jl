@@ -817,13 +817,13 @@ include("typeutils/lltypes.jl")
 # The generated field walkers call `isghostty` from jltypes.jl at generation time.
 include("compiler/const_args_disjoint.jl")
 using .DisjointCheck:
-    ConstReadNode, ConstReadPlan, DISJOINT_CHECK_MAX_VISITS, DISJOINT_WALK_MAX_DEPTH,
+    ConstReadNode, ConstReadPlan, DISJOINT_CHECK_MAX_VISITS, DISJOINT_CHECK_SHORT_WALK, DISJOINT_WALK_MAX_DEPTH,
     DisjointTrial, DisjointWalk, DisjointWalks, FOLLOWED_WALKS, INLINE_READ_MAX_FIELDS,
     INLINE_READ_MAX_RANGES, PLAIN_DISJOINT_INLINE_PAIRS, READ_PLAN_MAX_DEPTH,
     READ_PLAN_MAX_NODES, READ_PLAN_MAX_STEPS, READ_PLAN_PTR_SIZE, READ_PLAN_UNKNOWN_OFFSET,
     WALK_DISJOINT, WALK_SHARED, WALK_TOO_LARGE, WalkQuestion, clear_disjoint_checks!, const_args_disjoint,
     const_args_disjoint_candidate, count_visits!, disjoint_check, disjoint_checks,
-    disjoint_derivative_applies, disjoint_walks, first_disjoint_trial!, has_bits_refs,
+    disjoint_derivative_applies, disjoint_walks, first_disjoint_trial!, followed_apart, has_bits_refs,
     holds_memory, inline_planned_disjoint, inline_read_layout, needs_disjoint_check,
     no_disjoint_check!, plain_annotations, record_const_read_plan!, record_disjoint_answer!,
     reset!, sort_ranges!, try_disjoint_derivative, walk!, walk_args_disjointness, walk_planned!,
