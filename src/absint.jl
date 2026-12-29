@@ -752,6 +752,83 @@ function union_load_payload_type(@nospecialize(T::Type))::Type
     return T
 end
 
+# The type of the number that `ld` reads from an array with elements of an inline union, such as
+# `Union{Nothing, Float64}`, if `ld` only copies it and all members of the union that hold data
+# have one concrete type; otherwise `nothing`.
+#
+# The bytes that select the member follow the elements in the same buffer. So a pointer into the
+# buffer has no element type, and a number copied from one array into another was taken for an
+# integer: its derivative was lost without an error. A number that is used in a computation gets its
+# type from that. Functions that also read these bytes as integers, as `sort` does, are left alone:
+# with a type for the copies, type analysis raises an error for them.
+function union_element_load_type(ld::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, Nothing}, seenphis::Set{LLVM.Instruction})::Union{Type, Nothing}
+    legal, T = union_element_type(ld, enzyme_ctx, seenphis)
+    (legal && T !== nothing && only_stored(ld, Set{LLVM.Instruction}())) || return nothing
+    for bb in ld.parent.parent.blocks, inst in bb.instructions
+        (isa(inst, LLVM.LoadInst) && inst != ld && isa(inst.value_type, LLVM.IntegerType)) || continue
+        is_element_load(inst) && read_as_integer(inst) || continue
+        legal, T2 = union_element_type(inst, enzyme_ctx, seenphis)
+        # Another array with a known type of its elements, such as one of indices, does not matter.
+        legal && T2 === nothing || return nothing
+    end
+    return T
+end
+
+# Julia marks a load of an element (`jtbaa_arraybuf`) and one of a selector byte
+# (`jtbaa_arrayselbyte`) by different TBAA.
+function is_element_load(ld::LLVM.LoadInst)::Bool
+    md = ld.metadata
+    haskey(md, "tbaa") || return false
+    ops = md["tbaa"].operands
+    return length(ops) >= 2 && md_node_name(ops[2]) == "jtbaa_arraybuf"
+end
+
+# Whether the type of the array's elements is known, and the type of the numbers that `ld` reads if
+# those elements are an inline union with one type that holds data.
+function union_element_type(ld::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, Nothing}, seenphis::Set{LLVM.Instruction})::Tuple{Bool, Union{Type, Nothing}}
+    is_element_load(ld) || return (false, nothing)
+    base = ld.operands[1]
+    while isa(base, LLVM.GetElementPtrInst) || isa(base, LLVM.BitCastInst) || isa(base, LLVM.AddrSpaceCastInst)
+        base = base.operands[1]
+    end
+    legal, typ, byref = abs_typeof(base, enzyme_ctx, false, seenphis)
+    (legal && byref == GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)) || return (false, nothing)
+    U = eltype(typ)
+    Base.isbitsunion(U) || return (true, nothing)
+    T = union_load_payload_type(U)
+    (Base.isconcretetype(T) && sizeof(T) == LLVM.storage_size(ld.parent.parent.parent.datalayout, ld.value_type)) || return (true, nothing)
+    return (true, T)
+end
+
+# Whether `val` is stored, and used for nothing else.
+function only_stored(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Instruction})::Bool
+    val in seen && return true
+    push!(seen, val)
+    stored = false
+    for u in val.uses
+        user = u.user
+        if isa(user, LLVM.StoreInst) && user.operands[1] == val
+            stored = true
+        elseif isa(user, LLVM.PHIInst)
+            only_stored(user, seen) || return false
+            stored = true
+        else
+            return false
+        end
+    end
+    return stored
+end
+
+# Whether an instruction other than a copy uses the integer that `ld` reads.
+function read_as_integer(ld::LLVM.LoadInst)::Bool
+    for u in ld.uses
+        user = u.user
+        isa(user, LLVM.StoreInst) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
+            isa(user, LLVM.BitCastInst) || return true
+    end
+    return false
+end
+
 function abs_typeof(
         @nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing},
         partial::Bool = false, seenphis::Set{LLVM.Instruction} = Set{LLVM.Instruction}()
@@ -1135,6 +1212,11 @@ function abs_typeof(
             if tested !== nothing
                 legal, typ, byref = true, tested, ismutabletype(tested) ? GPUCompiler.MUT_REF : GPUCompiler.BITS_REF
             end
+        end
+
+        if !legal
+            element = union_element_load_type(arg, enzyme_ctx, seenphis)
+            element === nothing || return (true, element, GPUCompiler.BITS_VALUE)
         end
 
         dl = arg.parent.parent.parent.datalayout

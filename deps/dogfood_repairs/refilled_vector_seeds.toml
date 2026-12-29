@@ -1,0 +1,2 @@
+summary = "Reverse preserves incoming gradients when a floating-point output vector is emptied and refilled. Only the initial visible entries supply output weights, including in batched calls and across tasks."
+tests = ["test/vector_resize.jl", "test/vector_workspace.jl"]

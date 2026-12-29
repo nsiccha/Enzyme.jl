@@ -1845,6 +1845,22 @@ end
         return V isa DataType ? V : Vector
     end
 
+    # A slot such as Union{Vector{Float32}, Vector{Float64}} can leave
+    # only Vector in the LLVM call's signature. Narrow the element type
+    # before the seed helper indexes the vector, to avoid boxing each entry.
+    struct FloatSeedChange{F} end
+    function (::FloatSeedChange{F})(shadow, primal, n::Int) where {F}
+        shadow === primal && return nothing
+        if shadow isa Vector{Float64}
+            F(shadow, nothing, n)
+        elseif shadow isa Vector{Float32}
+            F(shadow, nothing, n)
+        elseif shadow isa Vector{Float16}
+            F(shadow, nothing, n)
+        end
+        return nothing
+    end
+
     # An outer derivative differentiates a direct call of a helper with its forward rule
     # (src/rules/array_grow_storage.jl), which needs every parameter: keep dead-argument
     # elimination from dropping one the derivative passes as a constant (the first lane's
@@ -1956,6 +1972,17 @@ end
         need_result = false
     ) #=lookup=#
 
+    @static if VERSION < v"1.11-"
+        if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
+            restore = T === Vector ? FloatSeedChange{restore_output_seeds!}() : restore_output_seeds!
+            for idx in 1:width
+                shadow = width == 1 ? shadowin : extract_value!(B, shadowin, idx - 1)
+                grown_shadow_helper_call!(
+                    B, gutils, T, restore, Any[T, T, Int], LLVM.Value[shadow, primal, inc],
+                )
+            end
+        end
+    end
 
     return false
 end
@@ -2024,7 +2051,7 @@ end
                         Any[T === nothing ? Any : T, Int, GrownShadowStorage],
                         LLVM.Value[shadow, LLVM.ConstantInt(Int64(idx)), tape],
                     )
-                    if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
+                    if T !== nothing && typeintersect(T, LegacyWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
                         require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
                         primal = lookup_value(gutils, new_from_original(gutils, orig.operands[1]), B)
                         grown_shadow_helper_call!(
@@ -2053,7 +2080,7 @@ end
     @static if VERSION < v"1.11-"
         if !is_constant_value(gutils, orig.operands[1])
             T = grown_shadow_relocation(B, orig)
-            if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{}
+            if T !== nothing && typeintersect(T, LegacyWorkspaceVector) !== Union{}
                 shadows = invert_pointer(gutils, orig.operands[1], B)
                 primal = new_from_original(gutils, orig.operands[1])
                 for lane in 1:get_width(gutils)
@@ -2061,6 +2088,14 @@ end
                     grown_shadow_helper_call!(
                         B, gutils, T, trim_workspace!, Any[T, T], LLVM.Value[shadow, primal],
                     )
+                    if typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
+                        require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
+                        removed = new_from_original(gutils, orig.operands[2])
+                        hide = T === Vector ? FloatSeedChange{hide_output_seeds!}() : hide_output_seeds!
+                        grown_shadow_helper_call!(
+                            B, gutils, T, hide, Any[T, T, Int], LLVM.Value[shadow, primal, removed],
+                        )
+                    end
                 end
             end
         end
@@ -2275,6 +2310,42 @@ end
     return nothing
 end
 
+# Forward copies elements of constant data as if they were their own shadow. For elements of a union
+# without references, such as `Union{Missing, Float64}`, that leaves the numbers of the data in the
+# shadow of the copy, where the function would read them as derivatives. Clear them in the elements
+# that a runtime copy with the arguments `args` has written. `numbers` tells where they are; with
+# `nothing`, only the element does.
+function clear_constant_numbers!(
+        B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, numbers::Union{Nothing, StoredNumbers},
+        args::Vector{LLVM.Value},
+    )
+    T_size = LLVM.IntType(8 * sizeof(Int))
+    none = LLVM.ConstantInt(T_size, 0)
+    mem, n = args[1], args[5]
+    if get_runtime_activity(gutils)
+        # A shadow that is the primal marks constant data.
+        n = unless_own_shadow(B, new_from_original(gutils, orig.operands[1]), mem, n, none)
+        if !is_constant_value(gutils, orig.operands[3])
+            constant = icmp!(B, LLVM.IntPredicate.EQ, new_from_original(gutils, orig.operands[3]), args[3])
+            n = select!(B, constant, n, none)
+        end
+    end
+    position = new_from_original(gutils, orig.operands[2])
+    if numbers !== nothing
+        elements = runtime_elements(B, mem, position, numbers)
+        call_stored_numbers_function!(B, :give_apart, numbers, elements, LLVM.null(elements.value_type), n, LLVM.Value[mem])
+        return nothing
+    end
+    position.value_type isa LLVM.PointerType && (position = ptrtoint!(B, position, T_size))
+    first = add!(B, position, LLVM.ConstantInt(T_size, 1))
+    emit_apply_generic!(
+        B, LLVM.Value[
+            unsafe_to_llvm(B, zero_copied_references!), mem, emit_box_int64!(B, first), emit_box_int64!(B, n),
+        ]
+    )
+    return nothing
+end
+
 @register_fwd function genericmemory_copyto_fwd(B, orig, gutils, normalR, shadowR)
     enzyme_ctx = enzyme_context()
     if is_constant_inst(gutils, orig)
@@ -2286,6 +2357,13 @@ end
     zero_references = is_constant_value(gutils, orig.operands[3]) && legal &&
         clear_constant_copy(gutils, legal, dest_ty, post_genericmemcpy_memset) in
         (post_copy_zero_references, post_copy_zero_elements)
+    # The runtime takes the index of an element of a bits union, not its address.
+    indexed = legal && isconcretetype(dest_ty) && Base.isbitsunion(eltype(dest_ty))
+    # The rule for Reverse keeps the numbers in the shadow of the destination.
+    clear_numbers = indexed && get_mode(gutils) in (API.DEM_ForwardMode, API.DEM_ForwardModeSplit) &&
+        (is_constant_value(gutils, orig.operands[3]) || get_runtime_activity(gutils)) &&
+        !guaranteed_const_nongen(eltype(dest_ty), enzyme_world())
+    numbers = clear_numbers ? stored_numbers(dest_ty, enzyme_world()) : nothing
 
     if !legal
         emit_error(B, orig, "Enzyme: could not deduce element type of value within generic_memory_copyto of " * string(first(orig.operands)) * " within " * string(orig))
@@ -2302,8 +2380,12 @@ end
     end
 
     args = LLVM.Value[]
-    for a in @view orig.operands[1:4]
-        v = invert_pointer(gutils, a, B)
+    for (i, a) in enumerate(@view orig.operands[1:4])
+        v = if indexed && iseven(i)
+            same_in_every_lane(B, new_from_original(gutils, a), width)
+        else
+            invert_pointer(gutils, a, B)
+        end
         push!(args, v)
     end
     push!(args, new_from_original(gutils, orig.operands[5]))
@@ -2321,6 +2403,7 @@ end
         debug_from_orig!(gutils, cal, orig)
         cal.callconv = orig.callconv
         zero_references && post_reference_copy(B, cal, vargs, nothing)
+        clear_numbers && clear_constant_numbers!(B, gutils, orig, numbers, vargs)
     else
         shadowres =
             UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
@@ -2335,6 +2418,7 @@ end
             debug_from_orig!(gutils, cal, orig)
             cal.callconv = orig.callconv
             zero_references && post_reference_copy(B, cal, vargs, nothing)
+            clear_numbers && clear_constant_numbers!(B, gutils, orig, numbers, vargs)
         end
     end
 

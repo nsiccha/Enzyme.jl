@@ -3,7 +3,8 @@ using Enzyme, Test
 # The dogfood repair registry: one file per repair under deps/dogfood_repairs,
 # read through Enzyme.dogfood_repairs, has_dogfood_repair and
 # require_dogfood_repairs. A repair in the native library counts only when the
-# loaded libEnzyme is the build deps/dogfood_libenzyme.toml declares.
+# loaded libEnzyme is the build deps/dogfood_libenzyme.toml declares, and loading
+# Enzyme with another one warns.
 
 const TOML = Enzyme.TOML
 const ROOT = pkgdir(Enzyme)
@@ -59,6 +60,49 @@ end
     link = joinpath(dir, "libEnzyme-link.so")
     symlink(library, link)
     @test Enzyme.libenzyme_path_is_build(link, commit, 15)
+end
+
+@testset "warning for a library that is not the declared build" begin
+    commit = repeat("b", 40)
+    stock = "/depot/artifacts/0123/lib/libEnzyme-15.so"
+    message(; declared = commit, matches = false) =
+        Enzyme.libenzyme_mismatch_message((; declared, loaded = stock, matches), "/src/Enzyme.jl")
+    text = message()
+    @test occursin("declared build $commit, loaded $stock", text)
+    @test occursin("Enzyme.jl source: /src/Enzyme.jl", text)
+    @test occursin("a gradient can be wrong without an error", text)
+    @test occursin("libEnzyme_path and libEnzymeBCLoad_path preferences", text)
+    @test isfile(joinpath(ROOT, "deps", "dogfood-libenzyme", "README.md"))
+    @test occursin("deps/dogfood-libenzyme/README.md", text)
+    @test message(; matches = true) === nothing
+    # Registered Enzyme and upstream's `main` declare no build.
+    @test message(; declared = nothing) === nothing
+
+    # What a new Julia process running `code` prints to stderr. Julia closes the buffer when
+    # the process ends, so each process needs its own.
+    warning = "not the build its Julia code was written for"
+    julia = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project())`
+    function printed(code)
+        err = IOBuffer()
+        @test success(pipeline(`$julia -e $code`; stdout = devnull, stderr = err))
+        return String(take!(err))
+    end
+
+    # Loading Enzyme warns once, and says nothing when the declared build loaded.
+    lib = Enzyme.dogfood_libenzyme()
+    loading = printed("using Enzyme")
+    @test count(warning, loading) == (lib.matches ? 0 : 1)
+    @test occursin(lib.loaded, loading) == !lib.matches
+    # A process that writes a package image leaves the warning to the one that uses it.
+    package = joinpath(mktempdir(), "src")
+    mkpath(package)
+    write(
+        joinpath(package, "LoadsEnzyme.jl"),
+        "module LoadsEnzyme\nusing Enzyme\nprintln(Core.stderr, \"loaded Enzyme\")\nend\n",
+    )
+    compiling = printed("push!(LOAD_PATH, $(repr(package))); Base.compilecache(Base.PkgId(\"LoadsEnzyme\"))")
+    @test occursin("loaded Enzyme", compiling)
+    @test !occursin(warning, compiling)
 end
 
 @testset "this process" begin

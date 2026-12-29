@@ -517,7 +517,7 @@ function newstruct_common(fwd, run, offset, B, orig, gutils, normalR, shadowR, e
         if fwd && icv && !get_runtime_activity(gutils) && o.value_type == T_prjlvalue &&
                 !(found_partial && guaranteed_const_nongen(typ_partial, world))
             no = new_from_original(gutils, o)
-            zargs = LLVM.Value[unsafe_to_llvm(B, Enzyme.make_zero), no]
+            zargs = LLVM.Value[unsafe_to_llvm(B, make_zero_object), no]
             zshadow = if width == 1
                 emit_apply_generic!(B, zargs)
             else
@@ -1139,7 +1139,7 @@ function module_lookup_shadow!(B, orig, gutils, reverse)
     # exceptions. Each batch lane needs its own mutable zero shadow.
     normal = new_from_original(gutils, orig)
     position!(B, LLVM.before(LLVM.Instruction(LLVM.API.LLVMGetNextInstruction(normal))))
-    fn = reverse ? module_lookup_aug_shadow : Enzyme.make_zero
+    fn = reverse ? module_lookup_aug_shadow : make_zero_object
     args = LLVM.Value[unsafe_to_llvm(B, fn), normal]
     width = get_width(gutils)
     if width == 1
@@ -2259,19 +2259,39 @@ function common_setfield_fwd(offset, B, orig, gutils, normalR, shadowR)
 end
 
 
+# The object that field `idx` of `obj` holds, for a field that holds its values as objects.
+field_object(@nospecialize(obj), idx) = ccall(:jl_get_nth_field, Any, (Any, Csize_t), obj, field_offset(obj, idx))
+set_field_object!(@nospecialize(obj), idx, @nospecialize(x)) =
+    ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), obj, field_offset(obj, idx), x)
+field_offset(@nospecialize(obj), idx) = (idx isa Symbol ? Base.fieldindex(typeof(obj), idx) : Int(idx)) - 1
+# Whether `object`, a number of type `RT`, is zero. A shadow made with `0 .* x` can hold -0.0.
+@noinline function holds_zero(@nospecialize(object), ::Type{RT}) where {RT}
+    x = object::RT
+    return x isa Number ? iszero(x) : x === make_zero(x)
+end
+
+# Returns the object to put back into the shadow's field in the reverse pass, or `nothing`.
 function rt_jl_setfield_aug(dptr::T, idx, ::Val{isconst}, val, dval) where {T, isconst}
     RT = Core.Typeof(val)
 
     state = active_reg_nothrow(RT)
 
-    return if state == ActiveState
+    if state == ActiveState
         # The shadow field is the adjoint slot for the stored value and is
         # only consumed (and re-zeroed) in the reverse pass. It may already
         # hold a seed the caller placed there, so it must not be cleared here.
         # It only has to be given a zero of the right type when the field is
         # untyped and currently holds a value of another type (or nothing yet).
         if !isdefined(dptr, idx) || Core.Typeof(getfield(dptr, idx)) != RT
-            setfield!(dptr, idx, make_zero(val))
+            setfield!(dptr, idx, make_zero_own(fieldtype(T, idx), make_zero(val)))
+        elseif make_zero_boxes(fieldtype(T, idx)) && isbits(val)
+            # The field holds the number as an object. An earlier read of the field has kept that
+            # object and adds to it later, and it can belong to the caller. So give this store an
+            # object of its own, with the seed. The reverse pass puts the old one back, with what the
+            # reads have added by then, unless it holds a seed now, which this store uses up.
+            before = field_object(dptr, idx)
+            set_field_object!(dptr, idx, copy_number_object(before))
+            return holds_zero(before, RT) ? before : nothing
         end
     elseif state == MixedState
         throw(
@@ -2280,9 +2300,12 @@ function rt_jl_setfield_aug(dptr::T, idx, ::Val{isconst}, val, dval) where {T, i
     else
         setfield!(dptr, idx, isconst ? val : dval)
     end
+    return nothing
 end
 
-function rt_jl_setfield_rev(dptr::T, idx, ::Val{isconst}, val, dval) where {T, isconst}
+# `before` must be the object itself. Julia ignores `@nospecialize(before) = nothing`: the method then gets the number,
+# and what is put back is a copy.
+function rt_jl_setfield_rev(dptr::T, idx, ::Val{isconst}, val, dval, @nospecialize(before = nothing)) where {T, isconst}
     RT = Core.Typeof(val)
     state = active_reg_nothrow(RT)
     return if state == ActiveState
@@ -2291,7 +2314,11 @@ function rt_jl_setfield_rev(dptr::T, idx, ::Val{isconst}, val, dval) where {T, i
         end
         # The store overwrote the field, so no adjoint flows past it to an
         # earlier store: clear the slot whether or not the value was active.
-        setfield!(dptr, idx, make_zero(val))
+        if before !== nothing
+            set_field_object!(dptr, idx, before)
+        else
+            setfield!(dptr, idx, make_zero_own(fieldtype(T, idx), make_zero(val)))
+        end
     end
 end
 
@@ -2309,6 +2336,8 @@ function common_setfield_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR
         end
 
         mod = orig.parent.parent.parent
+        T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+        before = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, T_prjlvalue)))
 
         for idx in 1:width
             vals = LLVM.Value[
@@ -2326,7 +2355,9 @@ function common_setfield_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR
             cal = emit_apply_generic!(B, vals)
 
             debug_from_orig!(gutils, cal, orig)
+            before = width == 1 ? cal : insert_value!(B, before, cal, idx - 1)
         end
+        unsafe_store!(tapeR, before.ref)
     end
 
     if unsafe_load(shadowR) != C_NULL
@@ -2383,6 +2414,7 @@ function common_setfield_rev(offset, B, orig, gutils, tape)
                 primalval,
                 is_constant_value(gutils, origops[4]) ? unsafe_to_llvm(B, nothing) :
                     ((width == 1) ? shadowval : extract_value!(B, shadowval, idx - 1)),
+                (width == 1) ? tape : extract_value!(B, tape, idx - 1),
             ]
 
             pushfirst!(vals, unsafe_to_llvm(B, rt_jl_setfield_rev))

@@ -1,0 +1,2 @@
+summary = "On Julia 1.11 and later, Reverse restores vector storage for inline records with floating-point fields, including complex numbers, numeric tuples and structs with integer fields. Integer fields retain their original values."
+tests = ["test/vector_resize.jl"]

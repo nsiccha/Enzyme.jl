@@ -51,7 +51,8 @@ struct ReadonlyArg{Active} end
 The activity `generic_setup` passes, instead of `Active::Bool`, for a constant operand of a
 dynamic call through which the method may write into a `Const` argument that is read
 after the call, at `Places` of the operand (`read_later_places`). The derivative of that
-method then checks its stores there (`mark_constant_storage!`).
+method then checks its stores there (`mark_constant_storage!`). An operand that is not constant
+has it if data in it comes from an error that the program caught (`mark_caught_error_stores!`).
 """
 struct ReadLaterArg{Active, Places} end
 
@@ -672,7 +673,11 @@ function body_runtime_generic_augfwd(N, Width, wrapped, primttypes, active_refs,
                 calleeAtomicAdd,
             ) #=erriffuncwritten=#
 
-            (forward(dupClosure0 ? $dup : Const(f), args...)..., annotationA)
+            pass_output_seeds!()
+            result = forward(dupClosure0 ? $dup : Const(f), args...)
+            # A leaf without calls can have no entry wrapper.
+            consume_output_seeds!()
+            (result..., annotationA)
         end
 
         resT = typeof(origRet)
@@ -1797,7 +1802,10 @@ function augfwd_with_return(
             strongZero,
             calleeAtomicAdd,
         ) #=erriffuncwritten=#
-        forward(fa, args...)
+        pass_output_seeds!()
+        result = forward(fa, args...)
+        consume_output_seeds!()
+        result
     else
         annotation0 = guess_activity(tt, API.DEM_ReverseModePrimal)
         nothing,
@@ -2590,24 +2598,33 @@ function generic_setup(
             if lookup
                 inverted = lookup_value(gutils, inverted, B)
             end
+            activity = activity_value(B, true, checked)
+            # The method checks its stores into what comes from an error that the program caught, as nothing tells
+            # whether that has a derivative (`mark_caught_error_stores!`).
+            caught = caught_operand_share(orig, i + firstconst)
+            if caught !== nothing
+                share = new_from_original(gutils, caught)
+                lookup && (share = lookup_value(gutils, share, B))
+                noted = activity_value(B, true, checked, read_later_places(later, i + firstconst))
+                partly = get_runtime_activity(gutils) ? noted : activity_value(B, true, checked, PARTLY_CAUGHT)
+                some = icmp!(B, LLVM.IntPredicate.NE, share, LLVM.ConstantInt(share.value_type, NO_CAUGHT_DATA))
+                only = icmp!(B, LLVM.IntPredicate.EQ, share, LLVM.ConstantInt(share.value_type, ONLY_CAUGHT_DATA))
+                activity = select!(B, only, noted, select!(B, some, partly, activity))
+            end
             if get_runtime_activity(gutils)
                 inv_0 = if width == 1
                     inverted
                 else
                     extract_value!(B, inverted, 0)
                 end
-                push!(
-                    ActivityList,
-                    select!(
-                        B,
-                        icmp!(B, LLVM.IntPredicate.NE, val, inv_0),
-                        activity_value(B, true, checked),
-                        activity_value(B, false, checked),
-                    ),
+                activity = select!(
+                    B,
+                    icmp!(B, LLVM.IntPredicate.NE, val, inv_0),
+                    activity,
+                    activity_value(B, false, checked, read_later_places(later, i + firstconst)),
                 )
-            else
-                push!(ActivityList, activity_value(B, true, checked))
             end
+            push!(ActivityList, activity)
         end
 
         for w in 1:width
