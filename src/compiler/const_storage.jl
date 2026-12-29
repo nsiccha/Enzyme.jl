@@ -6996,6 +6996,11 @@ function call_storage_use!(
         end
         return nothing
     end
+    # Julia 1.11 and later copy the elements of an array with references or raw pointers in the runtime.
+    if public_runtime_name(nm) == "jl_genericmemory_copyto" && user.arguments[2] == cur &&
+            !(gutils === nothing && asks_for_origins(summaries)) && may_be_active(gutils, user.arguments[4], summaries)
+        record_access!(use.stores, whole_block(path), user)
+    end
     # A `memset` stores constant bytes, which carry no derivative.
     (startswith(nm, "llvm.memset.") || is_storage_neutral_call(nm)) && return nothing
     # Julia 1.10 grows a vector at its end in the runtime: it moves the elements, and
