@@ -1,3 +1,3 @@
-summary = "On Julia 1.11 and later, Reverse gives the right gradient if a function removes or inserts elements of a floating-point vector while another array shares its memory, such as reshape(w, 2, :) before popfirst!(w), for a shadow that starts at zero; the derivative ended up in another element without an error"
+summary = "On Julia 1.11 and later, Reverse gives the right gradient if a function removes or inserts elements of a vector of floating-point numbers, or of tuples and structs that hold only those, while another array shares its memory, such as reshape(w, 2, :) before popfirst!(w), for a shadow that starts at zero; the derivative ended up in another element without an error"
 libenzyme_build = "ff83292668715a2707a9411be5aa48f393195988"
 tests = ["test/shared_memory_resize.jl"]

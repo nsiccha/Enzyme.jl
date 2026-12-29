@@ -119,6 +119,60 @@ using Enzyme, Test
         end
     end
 
+    # The elements can also be complex numbers, or tuples and structs of floating-point numbers.
+    struct SMRPoint
+        a::Float64
+        b::Float32
+    end
+    smr_parts(z::ComplexF64) = (real(z), imag(z))
+    smr_parts(p::SMRPoint) = (p.a, Float64(p.b))
+    smr_parts(t::Tuple) = t
+    smr_make(::Type{ComplexF64}, a, b) = ComplexF64(a, b)
+    smr_make(::Type{SMRPoint}, a, b) = SMRPoint(a, b)
+    smr_make(::Type{Tuple{Float64, Float64}}, a, b) = (a, b)
+    smr_number(x) = 2 * smr_parts(x)[1] - 3 * smr_parts(x)[2]
+    smr_vector(T, z) = [smr_make(T, z[2i - 1], z[2i]) for i in 1:(length(z) ÷ 2)]
+
+    smr_remove_first!(w, y) = (popfirst!(w); nothing)
+    smr_remove_second!(w, y) = (deleteat!(w, 2); nothing)
+    smr_put_second!(w, y) = (popfirst!(w); insert!(w, 2, y); nothing)
+    function smr_grow_records!(w, y)
+        for _ in 1:8
+            push!(w, y)
+        end
+        return nothing
+    end
+    smr_front_records!(w, y) = (pushfirst!(w, y); pushfirst!(w, y); nothing)
+    function smr_records(w, y, f!, call)
+        m = reshape(w, 2, :)
+        s = smr_number(m[2])^2
+        call ? smr_call!(f!, w, y) : f!(w, y)
+        for i in eachindex(m)
+            s += i * smr_number(m[i])^2
+        end
+        for i in eachindex(w)
+            s += sin(i) * smr_number(w[i])
+        end
+        return s
+    end
+    @testset "another array shares the memory: $T, $f!, called=$call" for T in (ComplexF64, SMRPoint, Tuple{Float64, Float64}),
+            f! in (smr_remove_first!, smr_remove_second!, smr_put_second!, smr_grow_records!, smr_front_records!), call in (false, true)
+        z = [0.5, 1.0, 1.75, 0.25, -0.5, 2.0, 0.75, -1.0, 1.25, -1.5]
+        # The function is quadratic, so a wide step gives the exact slope also for Float32.
+        want = map(eachindex(z)) do i
+            above, below = copy(z), copy(z)
+            above[i] += 0.25
+            below[i] -= 0.25
+            g(z) = smr_records(smr_vector(T, z[1:8]), only(smr_vector(T, z[9:10])), f!, call)
+            return (g(above) - g(below)) / 0.5
+        end
+        for mode in (Reverse, set_runtime_activity(Reverse))
+            dw = smr_vector(T, zeros(8))
+            r = autodiff(mode, smr_records, Active, Duplicated(smr_vector(T, z[1:8]), dw), Active(only(smr_vector(T, z[9:10]))), Const(f!), Const(call))
+            @test collect(Iterators.flatten(smr_parts.([dw[1:4]; r[1][2]]))) ≈ want rtol = 1.0e-6
+        end
+    end
+
     # Only the derivative needs the numbers here, not the reverse pass, so libEnzyme could run the forward part of a call
     # in the reverse pass, when the shadow already holds derivatives.
     @noinline smr_drop_first!(w) = (popfirst!(w); nothing)

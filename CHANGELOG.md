@@ -14,7 +14,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `resize!`, a vector can have more memory than elements, and the rest can hold anything. `zeros(n)` and `make_zero` are
   safe. If the memory holds anything else, for example the gradient of an earlier call, this case is still wrong. It is
   also still wrong if the shadow has more or less reserved memory than `w`, so that only one of the two moves to new
-  memory. This needs the libEnzyme build that this version declares.
+  memory. Vectors of complex numbers, or of tuples and structs that hold only floating-point numbers, are covered too.
+  Vectors of structs that also hold an integer are not. This needs the libEnzyme build that this version declares.
   Check for `shared_memory_resize` with `Enzyme.has_dogfood_repair`.
 - The derivatives of LogExpFunctions' `xlog1py(x, y)` and `xexpy(x, y)` by `x` are now right
   at `x = 0`, in Forward and Reverse. They were 0 without an error, where they are `log1p(y)`
