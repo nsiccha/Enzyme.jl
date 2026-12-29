@@ -31,6 +31,97 @@ end
     @test only(Enzyme.gradient(Reverse, user_resize, x)) ≈ [2.0, 2.0, 0.0]
 end
 
+function refill!(y, x, ::Val{op}) where {op}
+    if op === :rotate
+        for i in eachindex(x)
+            y[i] = 2x[i]
+        end
+        push!(y, popfirst!(y))
+        return nothing
+    end
+    if op === :repeated
+        while !isempty(y)
+            pop!(y)
+        end
+    else
+        empty!(y)
+    end
+    if op === :resize
+        resize!(y, length(x))
+    elseif op === :reserve
+        sizehint!(y, 100)
+    end
+    for i in eachindex(x)
+        if op === :resize
+            y[i] = 2x[i]
+        elseif op === :front
+            pushfirst!(y, 2x[i])
+        elseif op === :append
+            append!(y, (2x[i],))
+        else
+            push!(y, 2x[i])
+        end
+    end
+    return nothing
+end
+
+function spare_output(x)
+    v = fill(eltype(x)(123), 12)
+    resize!(v, length(x))
+    return copyto!(v, x)
+end
+
+function output_grads(op, x, y, seed, want)
+    dx, dy = zero(x), spare_output(seed)
+    @static if VERSION >= v"1.11-"
+        ref = dy.ref
+    end
+    autodiff(Reverse, refill!, Const, Duplicated(copy(y), dy), Duplicated(x, dx), Const(Val(op)))
+    @test dx == want
+    @test dy == zero(x)
+    @static if VERSION >= v"1.11-"
+        @test dy.ref === ref
+    end
+    lanes = (zero(x), zero(x))
+    seeds = (spare_output(seed), spare_output(-seed))
+    autodiff(Reverse, refill!, Const, BatchDuplicated(copy(y), seeds), BatchDuplicated(x, lanes), Const(Val(op)))
+    @test lanes == (want, -want)
+    @test seeds == (zero(x), zero(x))
+    @test Enzyme.Compiler.growth_state() === nothing
+    return nothing
+end
+
+@testset "Incoming seeds end at the visible length of the output" begin
+    for T in (Float64, Float32)
+        x, seed = T[0.5, 1.25, 2], T[1, 10, 100]
+        for op in (:push, :resize, :append, :repeated)
+            output_grads(op, x, zero(x), seed, 2 .* seed)
+            output_grads(op, x, T[1, 2], seed[1:2], T[2, 20, 0])
+            output_grads(op, x, T[], T[], zero(x))
+        end
+        @static if VERSION >= v"1.11-"
+            output_grads(:front, x, zero(x), seed, 2 .* reverse(seed))
+            output_grads(:rotate, x, zero(x), seed, T[200, 2, 20])
+            output_grads(:reserve, x, zero(x), seed, 2 .* seed)
+        end
+    end
+end
+
+function grow_output!(y, x)
+    push!(y, 2x[1])
+    y[1] = 3x[2]
+    return nothing
+end
+
+@testset "A spare slot cannot seed a push" begin
+    x = [0.5, 1.25, 2.0]
+    dx = zero(x)
+    dy = spare_output([1.0, 0.0, 0.0])
+    autodiff(Reverse, grow_output!, Const, Duplicated(zero(x), dy), Duplicated(x, dx))
+    @test dx == [0, 3, 0]
+    @test dy == zeros(4)
+end
+
 @static if VERSION >= v"1.11-"
     function replace_element!(v, ::Val{op}) where {op}
         if op === :front
@@ -186,42 +277,122 @@ end
         end
     end
 
-    function refill!(y, x, ::Val{op}) where {op}
-        empty!(y)
-        if op === :resize
-            resize!(y, length(x))
-        elseif op === :reserve
-            sizehint!(y, 100)
-        end
-        for i in eachindex(x)
-            if op === :resize
-                y[i] = 2x[i]
-            elseif op === :front
-                pushfirst!(y, 2x[i])
-            elseif op === :append
-                append!(y, (2x[i],))
+    struct ResizePoint
+        x::Float64
+        y::Float64
+    end
+    resize_cost(p::ResizePoint) = abs2(p.x) + 3abs2(p.y)
+    resize_cost(p::ComplexF64) = abs2(p)
+    resize_cost(p::Tuple) = abs2(p[1]) + 3abs2(p[2])
+
+    # Keep both the scalar reads and the writes of complete records in the
+    # differentiated code. In particular a pair appended in one call can
+    # read its shadow through a different address than a single push!.
+    function resize_records!(x, ops, ::Val{local_copy}) where {local_copy}
+        v = local_copy ? copy(x) : x
+        a, b = v[1], v[2]
+        s = 0.0
+        for (op, i) in ops
+            if op == 1
+                push!(v, a)
+            elseif op == 2
+                s += resize_cost(pop!(v))
+            elseif op == 3
+                pushfirst!(v, b)
+            elseif op == 4
+                s += resize_cost(popfirst!(v))
+            elseif op == 5
+                insert!(v, i, a)
+            elseif op == 6
+                s += resize_cost(popat!(v, i))
+            elseif op == 7
+                n = length(v)
+                resize!(v, i)
+                for j in (n + 1):i
+                    v[j] = b
+                end
+            elseif op == 8
+                append!(v, (a, b))
+            elseif op == 9
+                empty!(v)
+            elseif op == 10
+                push!(v, a, b)
             else
-                push!(y, 2x[i])
+                pushfirst!(v, a, b)
             end
+        end
+        for p in v
+            s += resize_cost(p)
+        end
+        return s
+    end
+
+    resize_record(::Type{ComplexF64}, a, b) = complex(a, b)
+    resize_record(::Type{ResizePoint}, a, b) = ResizePoint(a, b)
+    resize_record(::Type{<:Tuple}, a, b) = (a, b)
+
+    function refill_records!(y::Vector{T}, x) where {T}
+        empty!(y)
+        for i in eachindex(x)
+            first = fieldtype(T, 1) === Int ? i : Float64(i)
+            push!(y, resize_record(T, first, 2x[i]))
         end
         return nothing
     end
 
-    @testset "Refill output vector, $T, $op" for T in (Float32, Float64), op in (:push, :resize, :append, :front, :reserve)
-        x = T[0.5, 1.25, 2]
-        seed = T[1, 10, 100]
-        expected = 2 .* (op === :front ? reverse(seed) : seed)
-        dx, dy = zero(x), copy(seed)
-        ref = dy.ref
-        autodiff(Reverse, refill!, Const, Duplicated(zero(x), dy), Duplicated(x, dx), Const(Val(op)))
-        @test dx == expected
-        @test dy == zero(x)
-        @test dy.ref === ref
+    @testset "Two output weights and a spare slot in $T" for T in (ComplexF64, Tuple{Float64, Float64}, ResizePoint, Tuple{Int, Float64})
+        x = [0.5, 1.25, 2.0]
+        first = fieldtype(T, 1) === Int ? (7, 9) : (0.0, 0.0)
+        a = T[resize_record(T, first[1], 1.0), resize_record(T, first[2], 10.0)]
+        b = T[resize_record(T, first[1], 7.0), resize_record(T, first[2], 13.0)]
+        expected = Enzyme.make_zero(a)
+        for seed in (a, b)
+            push!(seed, resize_record(T, first[1], 123.0))
+            pop!(seed)
+        end
         lanes = (zero(x), zero(x))
-        seeds = (copy(seed), -seed)
-        autodiff(Reverse, refill!, Const, BatchDuplicated(zero(x), seeds), BatchDuplicated(x, lanes), Const(Val(op)))
-        @test lanes == (expected, -expected)
-        @test seeds == (zero(x), zero(x))
+        autodiff(Reverse, refill_records!, Const, BatchDuplicated(copy(expected), (a, b)), BatchDuplicated(x, lanes))
+        @test lanes == ([2, 20, 0], [14, 26, 0])
+        @test a[1:2] == b[1:2] == expected
+        @test length(a) == length(b) == 3
+    end
+
+    function record_gradient(x::Vector{T}, ops) where {T}
+        # Perturb one floating field at a time. The objective is quadratic.
+        h = 0.125
+        fields = Matrix{Float64}(undef, 2, length(x))
+        for i in eachindex(x), j in 1:2
+            a, b = getfield(x[i], 1), getfield(x[i], 2)
+            if j == 1 && a isa Int
+                continue
+            end
+            lo, hi = copy(x), copy(x)
+            lo[i] = j == 1 ? resize_record(T, a - h, b) : resize_record(T, a, b - h)
+            hi[i] = j == 1 ? resize_record(T, a + h, b) : resize_record(T, a, b + h)
+            fields[j, i] = (resize_records!(hi, ops, Val(false)) - resize_records!(lo, ops, Val(false))) / (2h)
+        end
+        return [resize_record(T, fieldtype(T, 1) === Int ? x[i][1] : fields[1, i], fields[2, i]) for i in eachindex(x)]
+    end
+
+    @testset "Storage of $T" for T in (ComplexF64, Tuple{Float64, Float64}, ResizePoint, Tuple{Int, Float64})
+        rng = Xoshiro(0x000671df)
+        x = T[resize_record(T, fieldtype(T, 1) === Int ? i : Float64(i), 0.25i) for i in 1:3]
+        sequences = [fill((op, 2), 8) for op in (1, 5, 8, 10, 11)]
+        append!(sequences, [changes(rng, 3, 24) for _ in 1:100])
+        for ops in sequences
+            expected = record_gradient(x, ops)
+            for local_copy in (false, true)
+                v, w = copy(x), copy(x)
+                dx, da, db = Enzyme.make_zero(x), Enzyme.make_zero(x), Enzyme.make_zero(x)
+                autodiff(Reverse, resize_records!, Active, Duplicated(v, dx), Const(ops), Const(Val(local_copy)))
+                autodiff(Reverse, resize_records!, Active, BatchDuplicated(w, (da, db)), Const(ops), Const(Val(local_copy)))
+                @test v == w
+                for lane in (dx, da, db)
+                    @test length(lane) == max(length(x), length(v))
+                    @test lane[eachindex(x)] == expected
+                end
+            end
+        end
     end
 
     function twice!(y, x)

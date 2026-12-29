@@ -36,6 +36,7 @@ struct AugmentedPFor{ThunkTy, FT, AnyJL, byRef, TT, S, Rederived}
     thunk::ThunkTy
     ft::FT
     tapes::TT
+    seeds::Union{Nothing, OutputSeeds}
 end
 
 struct ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, Rederived}
@@ -186,7 +187,13 @@ function (st::ForwardPFor{ThunkTy, FT, S, true})(tid_args...) where {ThunkTy, FT
 end
 
 function (st::AugmentedPFor{ThunkTy, FT, AnyJL, byRef, TT, S, false})(tid) where {ThunkTy, FT, AnyJL, byRef, TT, S}
-    return pfor_augmented(st.thunk, st.ft, st.tapes, Val(AnyJL), Val(byRef), tid)
+    previous = growth_state()
+    st.seeds === nothing || set_growth_state!(SeedCallee(st.seeds))
+    try
+        return pfor_augmented(st.thunk, st.ft, st.tapes, Val(AnyJL), Val(byRef), tid)
+    finally
+        st.seeds === nothing || set_growth_state!(previous)
+    end
 end
 
 function (st::AugmentedPFor{ThunkTy, FT, AnyJL, byRef, TT, S, true})(tid) where {ThunkTy, FT, AnyJL, byRef, TT, S}
@@ -246,7 +253,7 @@ function runtime_pfor_augfwd(
     end
 
     Base.Threads.threading_run(
-        AugmentedPFor{ThunkTy, FT, AnyJL, byRef, typeof(tapes), S, false}(thunk, ft, tapes),
+        AugmentedPFor{ThunkTy, FT, AnyJL, byRef, typeof(tapes), S, false}(thunk, ft, tapes, shared_output_seeds!()),
         threading_args...,
     )
     return tapes
@@ -309,6 +316,7 @@ struct AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT <: Union{Task, Tu
     tape::TapeRef
     adjoint::AdjointRef
     shadow::ShadowT
+    seeds::Union{Nothing, OutputSeeds}
 end
 
 # `waits` counts the waits for the task (`count_wait!`).
@@ -390,7 +398,7 @@ rederived_body(::Type{ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, false}}) 
 rederived_body(::Type{TeamReverse{R}}) where {R} = TeamReverse{rederived_body(R)}
 
 @inline task_fields(st::ForwardTask) = (st.thunk, st.ft, st.shadow, st.claimed)
-@inline task_fields(st::AugmentedTask) = (st.thunk, st.ft, st.tape, st.adjoint, st.shadow)
+@inline task_fields(st::AugmentedTask) = (st.thunk, st.ft, st.tape, st.adjoint, st.shadow, st.seeds)
 @inline task_fields(st::ReverseTask) = (st.thunk, st.ft, st.tape, st.adjoint, st.waits)
 
 """
@@ -499,7 +507,13 @@ function (st::ForwardTask{ThunkTy, FT, ShadowT, S, true})() where {ThunkTy, FT, 
 end
 
 function (st::AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S, false})() where {ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S}
-    return task_augmented(st.thunk, st.ft, st.tape, st.adjoint, st.shadow)
+    previous = growth_state()
+    st.seeds === nothing || set_growth_state!(SeedCallee(st.seeds))
+    try
+        return task_augmented(st.thunk, st.ft, st.tape, st.adjoint, st.shadow)
+    finally
+        st.seeds === nothing || set_growth_state!(previous)
+    end
 end
 
 function (st::AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S, true})() where {ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S}
@@ -830,6 +844,15 @@ end
 
 EnzymeRules.inactive(::typeof(collect_worker_growth!), args...) = nothing
 EnzymeRules.inactive(::typeof(pass_growth_frame!), args...) = nothing
+EnzymeRules.inactive(::typeof(pass_output_seeds!), args...) = nothing
+EnzymeRules.inactive(::typeof(consume_output_seeds!), args...) = nothing
+# This field of AugmentedPFor and AugmentedTask belongs to the enclosing
+# forward pass. A rederived worker never reads it. Treat the field like
+# its producer so copying the worker does not require a tangent table.
+EnzymeRules.inactive_type(::Type{OutputSeeds}) = true
+EnzymeRules.inactive(::typeof(shared_output_seeds!), args...) = nothing
+EnzymeRules.inactive(::typeof(hide_output_seeds!), args...) = nothing
+EnzymeRules.inactive(::typeof(restore_output_seeds!), args...) = nothing
 EnzymeRules.inactive(::typeof(reclaim_growth_frame!), args...) = nothing
 EnzymeRules.inactive(::typeof(claim!), args...) = nothing
 EnzymeRules.inactive(::typeof(count_wait!), args...) = nothing
@@ -1041,7 +1064,7 @@ function newtask_split(
     rtask = new_task(is_below_plain(S) ? TeamReverse(reverse, ReverseMember()) : reverse, post, ssize)
     shadow = reverse_shadow(rtask, post, ssize, Val(width))
     ftask = new_task(
-        AugmentedTask{AugT, FT, TapeRef, AdjointRef, Core.Typeof(shadow), S, false}(forward, ft, tape, dres, shadow),
+        AugmentedTask{AugT, FT, TapeRef, AdjointRef, Core.Typeof(shadow), S, false}(forward, ft, tape, dres, shadow, shared_output_seeds!()),
         post, ssize,
     )
     return task_and_shadow(ftask, shadow)
