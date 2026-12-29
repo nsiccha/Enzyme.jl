@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse now gives the right gradient if a function reads a vector and then moves it to new storage with a
+  call that Julia only finds when the program runs, such as `push!(r[], x)` for `r = Ref{Any}(v)`. The derivatives of what the
+  function had read before got lost without an error, and Enzyme wrote to freed memory. That happened in split mode, and in
+  plain Reverse if another function called the one with that call. This needs the libEnzyme build that this version declares.
+  Check for `array_grow_dynamic_shadow_address` with `Enzyme.has_dogfood_repair`.
 - Reverse now gives the right gradient if a function changes the length of a vector whose elements hold numbers beside
   references, such as `Vector{P}` for `struct P; w::Float64; v::Vector{Float64}; end`. The derivatives of the numbers got
   lost or ended up in another element, often without an error. The numbers must be `Float16`, `Float32` or `Float64`, also

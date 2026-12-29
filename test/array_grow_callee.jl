@@ -15,6 +15,10 @@ using Enzyme, Test
 # pointers there. The process then aborted in a later malloc or free ("free(): chunks in
 # smallbin corrupted", "malloc(): unaligned tcache chunk detected").
 #
+# Two functions, `agc_untyped_read` and `agc_untyped_push`, call one that Julia only finds when the
+# program runs. On Julia 1.10 the derivatives of `p[1]` and `p[2]` were lost there: libEnzyme did not
+# count such a call as one that may grow the vector (repair `array_grow_dynamic_shadow_address`).
+#
 # A child runs the gradients, so that an abort fails this test instead of ending the test
 # process.
 
@@ -51,15 +55,41 @@ end
     return s
 end
 
+# As agc_read, for a vector whose type Julia does not know where the function gets it.
+@noinline agc_untyped(r::Base.RefValue{Any}) = r[]
+@noinline function agc_untyped_read(x)
+    p = [x[1], x[2]]
+    agc_pack!(agc_untyped(Ref{Any}(p)), x)
+    s = zero(eltype(x))
+    for i in eachindex(p)
+        s += i * p[i]^2
+    end
+    return s
+end
+@noinline function agc_untyped_push(x)
+    p = [x[1], x[2]]
+    r = Ref{Any}(p)
+    for v in x
+        push!(agc_untyped(r), v)
+    end
+    s = zero(eltype(x))
+    for i in eachindex(p)
+        s += i * p[i]^2
+    end
+    return s
+end
+
 agc_scaled_read(x) = agc_read(x) * x[4]
 agc_scaled_const(x) = agc_const(x) * x[4]
+agc_scaled_untyped_read(x) = agc_untyped_read(x) * x[4]
+agc_scaled_untyped_push(x) = agc_untyped_push(x) * x[4]
 
 # The gradient of f(x) * x[4], where f's own gradient is g and its value s.
 function agc_want(f, x)
-    p = f === agc_read ? [x[1], x[2], x...] : [zero(eltype(x)), one(eltype(x)), x...]
+    p = f === agc_const ? [zero(eltype(x)), one(eltype(x)), x...] : [x[1], x[2], x...]
     s = sum(i -> i * p[i]^2, eachindex(p))
     g = [2 * (j + 2) * x[j] for j in eachindex(x)]
-    if f === agc_read
+    if f !== agc_const
         g[1] += 2 * x[1]
         g[2] += 4 * x[2]
     end
@@ -70,7 +100,10 @@ end
 
 # 2 elements grow to 13: the vector moves twice.
 x = collect(range(0.1, 1.1; length = 11))
-for (scaled, f) in ((agc_scaled_read, agc_read), (agc_scaled_const, agc_const))
+for (scaled, f) in (
+        (agc_scaled_read, agc_read), (agc_scaled_const, agc_const),
+        (agc_scaled_untyped_read, agc_untyped_read), (agc_scaled_untyped_push, agc_untyped_push),
+    )
     want = agc_want(f, x)
     for round in 1:20
         dx = zero(x)
@@ -164,7 +197,7 @@ function test_array_grow_child(code, args, expected)
 end
 
 @testset "Reverse through a vector a callee grows" begin
-    expected = ["RESULT $f $round exact" for f in (:agc_read, :agc_const) for round in 1:20]
+    expected = ["RESULT $f $round exact" for f in (:agc_read, :agc_const, :agc_untyped_read, :agc_untyped_push) for round in 1:20]
     test_array_grow_child(ARRAY_GROW_CALLEE_CHILD, String[], expected)
 end
 
