@@ -13,6 +13,34 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   arrays of the view and of its copy through one address that Enzyme could not move.
   Check with `Enzyme.has_dogfood_repair(:merged_reference_slots)`.
 
+- Reverse no longer stops with "type Const has no field dval" (on Julia 1.12
+  "FieldError: type Const has no field `dval`") in a function that builds a matrix
+  literal of integers, such as the index matrix in `x[[2 1; 1 2]]`.
+  Check for `Enzyme.has_dogfood_repair(:integer_matrix_literals)`.
+
+- Reverse and Forward now raise `EnzymeRuntimeActivityError` when a function writes numbers that depend on a
+  differentiated argument through an error that it caught, for example
+  `try b[5] catch e; e.a[1] = x[1] end`, and then reads `b[1]`. The error holds the array, but Enzyme has no
+  derivative for what is read from an error, so it was lost without an error, also with runtime activity.
+  Write through the variable that holds the array instead. The check runs where the number is written, or
+  where a function is called that may write it, and only raises if the error really leads to that array: a copy
+  of the array, a new array made from it and any other array stay right. It also follows the array into views,
+  closures, keyword arguments and methods that are only known when the program runs.
+  It also raises if the error holds an array that has a derivative and the program gets that array back from a
+  method, or a closure that writes into it: use the variable there, too. A correct program raises as well if it writes
+  such a number through the error and never reads it, calls a function that could write such a number there but does
+  not, or hands a function that is not inlined a tuple of a copy and of an array that the error holds.
+  Not covered: a `catch` that writes there and then calls `rethrow()`, if another `catch` goes on; a function that
+  writes there, or into any other array, and then stops with an error that the program also catches; a task that the
+  `catch` starts and that writes there; `f(args...)` if `f` or the arguments come from the error; `unsafe_wrap` around
+  the array on Julia 1.10; and numbers that depend on an argument and are read from the error, as in
+  `catch e; e.val end` or from an array that it holds. With runtime activity, also errors kept in a list, a view or
+  closure with the array that is kept in a `Ref` until after the `catch` block, and `reshape` or `vec` of the array
+  from Julia 1.11 on. On Julia 1.10 without runtime activity, also an array from the error that a function returns, or
+  that is kept in a list, a `Ref` or a field of a mutable struct, if the program writes there after the `catch` block.
+  The derivative can still be lost without an error there.
+  Check with `Enzyme.has_dogfood_repair(:caught_error_storage)`.
+
 - The derivatives of LogExpFunctions' `xlog1py(x, y)` and `xexpy(x, y)` by `x` are now right
   at `x = 0`, in Forward and Reverse. They were 0 without an error, where they are `log1p(y)`
   and `exp(y)`. The slope of a `Beta(a, b)` log density by `b` was therefore wrong at `b = 1`.
@@ -145,7 +173,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   array with constants from an array that the function makes, such as `copyto!(a, [3.0, 4.0])` or
   `a .= [3.0, 4.0]` on Julia 1.10, and `copyto!(view(a, 1:2), [3.0, 4.0])`. Numbers that depend on a
   differentiated argument still raise, also where they get into that array later or through another
-  function. Check with `Enzyme.has_dogfood_repair(:const_filled_with_constants)`.
+  function. This also holds with forced bounds checks (`--check-bounds=yes`, the default of `Pkg.test`)
+  on Julia 1.12, and for two gradients at once. If the program catches the error of an index and writes
+  through the array that the error names, Enzyme raises.
+  Check with `Enzyme.has_dogfood_repair(:const_filled_with_constants)`.
 - Reverse now raises `EnzymeRuntimeActivityError` when a function copies a single number that
   depends on a differentiated argument into a `Const` array and reads it there, for example
   with `copyto!(a, 2, x, 1, 1)`. It returned zeros without an error. Copies of two or more
