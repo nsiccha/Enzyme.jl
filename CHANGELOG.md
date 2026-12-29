@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer stops with "type Const has no field dval" (on Julia 1.12
+  "FieldError: type Const has no field `dval`") in a function that builds a matrix
+  literal of integers, such as the index matrix in `x[[2 1; 1 2]]`.
+  Check for `Enzyme.has_dogfood_repair(:integer_matrix_literals)`.
+
 - Reverse and Forward now raise `EnzymeRuntimeActivityError` when a function writes numbers that depend on a
   differentiated argument through an error that it caught, for example
   `try b[5] catch e; e.a[1] = x[1] end`, and then reads `b[1]`. The error holds the array, but Enzyme has no
