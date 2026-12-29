@@ -55,7 +55,8 @@ separate copy with the same files. It then downloads the artifact through Julia'
 artifact store, verifies its tree hash and both library SHA256 hashes, and writes the
 two `Enzyme_jll` paths to the target's local preferences. Preferences may add
 `Enzyme_jll` to the project's `[extras]` table so those settings take effect.
-Other preferences are preserved. Start a new Julia process afterward.
+Other preferences are preserved. Start a new Julia process afterward. Until the declared
+build loads, `using Enzyme` prints a warning that names both libraries.
 
 The installer also writes `.dogfood-libenzyme/Artifacts.toml` in the target environment,
 in a directory that git ignores. It tells Pkg that the environment uses the library:

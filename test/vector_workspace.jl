@@ -69,6 +69,136 @@ end
     end
 end
 
+# A call can change the length more than once. Only the lengths on entry
+# and on return count, not a longer one in between.
+function resize_in_steps!(v, lengths, a)
+    s = sum(abs2, v)
+    for n in lengths
+        resize!(v, n)
+        for i in 1:n
+            v[i] = i * a
+        end
+        s += sum(abs2, v)
+    end
+    return s
+end
+
+@testset "The shadow is as long as the vector on entry or on return, whichever is longer" begin
+    a = 0.25
+    for (start, lengths) in (
+                (8, Int[]), (8, [5]), (5, [8]), (8, [5, 8]), (5, [8, 5]),
+                (5, [40, 5]), (8, [5, 3]), (5, [8, 11]), (1, [20, 5]),
+            ), batch in (false, true)
+        initial = collect(1.0:start)
+        final = isempty(lengths) ? start : last(lengths)
+        v = copy(initial)
+        lanes = batch ? (zeros(start), zeros(start)) : (zeros(start),)
+        av = batch ? BatchDuplicated(v, lanes) : Duplicated(v, only(lanes))
+        g = autodiff(Reverse, resize_in_steps!, Active, av, Const(lengths), Active(a))[1][3]
+        slope = 2a * sum(n -> sum(abs2, 1:n), lengths; init = 0)
+        @test all(≈(slope), g)
+        @test length(v) == final
+        for dv in lanes
+            @test dv == [2 .* initial; zeros(max(final - start, 0))]
+        end
+    end
+end
+
+@static if VERSION < v"1.11-"
+    workspace_pair(::Type{Complex{T}}, a, b) where {T} = complex(a, b)
+    workspace_pair(::Type{Tuple{T, T}}, a, b) where {T} = (a, b)
+
+    function fill_records!(v::Vector{T}, x) where {T}
+        length(v) == 8 || resize!(v, 8)
+        s = zero(x[1])
+        for i in eachindex(v)
+            v[i] = workspace_pair(T, i * x[1], x[1])
+            s += abs2(getfield(v[i], 1)) + abs2(getfield(v[i], 2))
+        end
+        return s
+    end
+
+    function grow_records!(v, peak, n)
+        a = v[1]
+        resize!(v, peak)
+        for i in 2:peak
+            v[i] = a
+        end
+        resize!(v, n)
+        s = 0.0
+        for z in v
+            s += getfield(z, 1) + 2 * getfield(z, 2)
+        end
+        return s
+    end
+
+    @testset "Reusing a grown $T buffer on Julia 1.10" for F in (Float16, Float32, Float64), T in (Complex{F}, NTuple{2, F})
+        z = workspace_pair(T, zero(F), zero(F))
+        mark = workspace_pair(T, F(777), F(777))
+        for batch in (false, true)
+            # Keep the markers inside reserved storage even if the first
+            # call fails to extend a shadow. Never reuse a short shadow.
+            v = fill(z, 5)
+            da = resize!(fill(mark, 64), 5)
+            db = resize!(fill(mark, 64), 5)
+            lanes = batch ? (da, db) : (da,)
+            x = F[0.25]
+            for _ in 1:2
+                for dv in lanes
+                    @assert length(dv) == length(v)
+                    fill!(dv, z)
+                end
+                dx, dx2 = zero(x), zero(x)
+                if batch
+                    autodiff(Reverse, fill_records!, Active, BatchDuplicated(v, lanes), BatchDuplicated(x, (dx, dx2)))
+                    @test dx2 == F[106]
+                else
+                    autodiff(Reverse, fill_records!, Active, Duplicated(v, da), Duplicated(x, dx))
+                end
+                # 2x * sum(i^2 + 1 for i in 1:8) at x = 1/4.
+                @test dx == F[106]
+                for dv in lanes
+                    @test dv == fill(z, 8)
+                end
+            end
+            for dv in lanes
+                # The eight live entries fit in the reserved capacity above.
+                @test resize!(dv, 64)[9:64] == fill(mark, 56)
+            end
+
+            # Grow beyond the original allocation and then shrink. Only
+            # the input and final lengths matter, never the temporary peak.
+            for (initial, n) in ((1, 5), (8, 5))
+                v = fill(mark, initial)
+                da, db = fill(z, initial), fill(z, initial)
+                if batch
+                    autodiff(Reverse, grow_records!, Active, BatchDuplicated(v, (da, db)), Const(20), Const(n))
+                else
+                    autodiff(Reverse, grow_records!, Active, Duplicated(v, da), Const(20), Const(n))
+                end
+                expected = fill(z, max(initial, n))
+                expected[1] = workspace_pair(T, F(n), F(2n))
+                @test da == expected
+                batch && @test db == expected
+                # If the vector shrank, the next growth starts with an
+                # eight-entry shadow for a five-entry vector.
+                if initial > n
+                    fill!(da, z)
+                    fill!(db, z)
+                    if batch
+                        autodiff(Reverse, grow_records!, Active, BatchDuplicated(v, (da, db)), Const(20), Const(8))
+                    else
+                        autodiff(Reverse, grow_records!, Active, Duplicated(v, da), Const(20), Const(8))
+                    end
+                    expected[1] = workspace_pair(T, F(8), F(16))
+                    @test da == expected
+                    batch && @test db == expected
+                end
+            end
+        end
+    end
+end
+
 # The return contains both a GC root and inline data. Reverse must
 # deliver both through its wrapper while extending the gradient buffer.
 function grow_with_record!(b, y, x)
@@ -350,7 +480,10 @@ workspace_sum_squares(x) = sum(abs2, x)
                 isempty(fn.parameters) && continue
                 mi = C.function_method_instance(fn)
                 mi === nothing && continue
-                mi.specTypes in (Tuple{typeof(C.guarded_growth!)}, Tuple{typeof(C.unguarded_growth!)}) || continue
+                mi.specTypes in (
+                    Tuple{typeof(C.guarded_growth!)}, Tuple{typeof(C.unguarded_growth!)},
+                    Tuple{typeof(C.guarded_augmentation!)}, Tuple{typeof(C.unguarded_augmentation!)},
+                ) || continue
                 length(fn.parameters) == Int(C.has_swiftself(fn)) || push!(mismatches, fn.name)
             end
             @test isempty(mismatches)
@@ -448,6 +581,135 @@ spawned_loss(x) = fetch(Threads.@spawn call_loss(x))::Float64
     autodiff(Reverse, Const(f), Active, Duplicated(x, dx))
     @test dx ≈ 2 .* x
     @test current_frame() === nothing
+end
+
+function fill_values!(y, x)
+    for xi in x
+        push!(y, 2xi)
+    end
+    return nothing
+end
+clear_values!(y) = (empty!(y); nothing)
+const runtime_clear = Ref{Any}(clear_values!)
+const runtime_fill = Ref{Any}(fill_values!)
+function in_parts!(y, x, ::Val{op}) where {op}
+    if op === :task_clear
+        wait(Threads.@spawn clear_values!(y))
+    elseif op === :dynamic_clear
+        runtime_clear[](y)
+    else
+        empty!(y)
+    end
+    if op === :task_fill
+        wait(Threads.@spawn fill_values!(y, x))
+    elseif op === :dynamic_fill
+        runtime_fill[](y, x)
+    else
+        fill_values!(y, x)
+    end
+    return nothing
+end
+
+@testset "A refill across the caller and its callee" for op in (:dynamic_clear, :dynamic_fill, :task_clear, :task_fill)
+    x = [0.5, 1.25, 2.0]
+    dx, dy = zero(x), [1.0, 10.0, 100.0]
+    autodiff(Reverse, in_parts!, Const, Duplicated(zero(x), dy), Duplicated(x, dx), Const(Val(op)))
+    @test dx == [2.0, 20.0, 200.0]
+    @test iszero(dy)
+    @test current_frame() === nothing
+end
+
+@testset "An independent split derivative uses its own seeds" begin
+    C = Enzyme.Compiler
+    T = Duplicated{Vector{Float64}}
+    f = Const(in_parts!)
+    op = Const(Val(:direct))
+    fw, rev = autodiff_thunk(ReverseSplitNoPrimal, typeof(f), Const, T, T, typeof(op))
+    y = Duplicated(zeros(3), zeros(3))
+    x = Duplicated([0.5, 1.25, 2.0], zeros(3))
+    previous = C.begin_growth_frame!()
+    try
+        for input in ([1.0, 10.0, 100.0], [7.0, 13.0, 17.0], zeros(3))
+            copyto!(y.dval, input)
+            fill!(x.dval, 0)
+            tape = first(fw(f, y, x, op))
+            @test current_frame() isa C.GrowthActive
+            rev(f, y, x, op, tape)
+            @test x.dval == 2 .* input
+            @test iszero(y.dval)
+        end
+    finally
+        C.finish_growth_frame!(previous)
+    end
+    @test current_frame() === nothing
+end
+
+function threaded_refill!(a, b, x, y, ::Val{op}) where {op}
+    if op === :nested
+        first = Threads.@spawn begin
+            wait(
+                Threads.@spawn begin
+                    empty!(a)
+                    nothing
+                end
+            )
+            nothing
+        end
+        second = Threads.@spawn begin
+            empty!(b)
+            nothing
+        end
+        wait(second)
+        wait(first)
+    elseif op === :threads
+        Threads.@threads for i in 1:2
+            if i == 1
+                empty!(a)
+            else
+                empty!(b)
+            end
+        end
+    else
+        empty!(a)
+        empty!(b)
+    end
+    if op === :fill
+        Threads.@threads for i in 1:2
+            if i == 1
+                fill_values!(a, x)
+            else
+                fill_values!(b, y)
+            end
+        end
+    else
+        fill_values!(a, x)
+        fill_values!(b, y)
+    end
+    return nothing
+end
+@testset "Concurrent and nested refills" begin
+    @test Enzyme.Compiler.guaranteed_const(Union{Nothing, Enzyme.Compiler.OutputSeeds})
+    for op in (:threads, :fill, :nested)
+        x = [0.5, 1.25, 2.0]
+        y = reverse(x)
+        sa = [1.0, 10.0, 100.0]
+        sb = [7.0, 13.0, 17.0]
+        dx, dy = zero(x), zero(y)
+        a, b = Duplicated(zero(x), copy(sa)), Duplicated(zero(y), copy(sb))
+        autodiff(Reverse, threaded_refill!, Const, a, b, Duplicated(x, dx), Duplicated(y, dy), Const(Val(op)))
+        @test (dx, dy) == (2 .* sa, 2 .* sb)
+        @test iszero(a.dval) && iszero(b.dval)
+        @test current_frame() === nothing
+        lanes = (zero(x), zero(x))
+        other = (zero(y), zero(y))
+        aa = BatchDuplicated(zero(x), (copy(sa), copy(sb)))
+        bb = BatchDuplicated(zero(y), (-sb, -sa))
+        autodiff(Reverse, threaded_refill!, Const, aa, bb, BatchDuplicated(x, lanes), BatchDuplicated(y, other), Const(Val(op)))
+        @test lanes == (2 .* sa, 2 .* sb)
+        @test other == (-2 .* sb, -2 .* sa)
+        @test all(iszero, aa.dval) && all(iszero, bb.dval)
+        @test current_frame() === nothing
+    end
 end
 
 function many_small_vectors(x)

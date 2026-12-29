@@ -1845,6 +1845,22 @@ end
         return V isa DataType ? V : Vector
     end
 
+    # A slot such as Union{Vector{Float32}, Vector{Float64}} can leave
+    # only Vector in the LLVM call's signature. Narrow the element type
+    # before the seed helper indexes the vector, to avoid boxing each entry.
+    struct FloatSeedChange{F} end
+    function (::FloatSeedChange{F})(shadow, primal, n::Int) where {F}
+        shadow === primal && return nothing
+        if shadow isa Vector{Float64}
+            F(shadow, nothing, n)
+        elseif shadow isa Vector{Float32}
+            F(shadow, nothing, n)
+        elseif shadow isa Vector{Float16}
+            F(shadow, nothing, n)
+        end
+        return nothing
+    end
+
     # An outer derivative differentiates a direct call of a helper with its forward rule
     # (src/rules/array_grow_storage.jl), which needs every parameter: keep dead-argument
     # elimination from dropping one the derivative passes as a constant (the first lane's
@@ -1956,6 +1972,17 @@ end
         need_result = false
     ) #=lookup=#
 
+    @static if VERSION < v"1.11-"
+        if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
+            restore = T === Vector ? FloatSeedChange{restore_output_seeds!}() : restore_output_seeds!
+            for idx in 1:width
+                shadow = width == 1 ? shadowin : extract_value!(B, shadowin, idx - 1)
+                grown_shadow_helper_call!(
+                    B, gutils, T, restore, Any[T, T, Int], LLVM.Value[shadow, primal, inc],
+                )
+            end
+        end
+    end
 
     return false
 end
@@ -2024,7 +2051,7 @@ end
                         Any[T === nothing ? Any : T, Int, GrownShadowStorage],
                         LLVM.Value[shadow, LLVM.ConstantInt(Int64(idx)), tape],
                     )
-                    if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
+                    if T !== nothing && typeintersect(T, LegacyWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
                         require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
                         primal = lookup_value(gutils, new_from_original(gutils, orig.operands[1]), B)
                         grown_shadow_helper_call!(
@@ -2053,7 +2080,7 @@ end
     @static if VERSION < v"1.11-"
         if !is_constant_value(gutils, orig.operands[1])
             T = grown_shadow_relocation(B, orig)
-            if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{}
+            if T !== nothing && typeintersect(T, LegacyWorkspaceVector) !== Union{}
                 shadows = invert_pointer(gutils, orig.operands[1], B)
                 primal = new_from_original(gutils, orig.operands[1])
                 for lane in 1:get_width(gutils)
@@ -2061,6 +2088,14 @@ end
                     grown_shadow_helper_call!(
                         B, gutils, T, trim_workspace!, Any[T, T], LLVM.Value[shadow, primal],
                     )
+                    if typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
+                        require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
+                        removed = new_from_original(gutils, orig.operands[2])
+                        hide = T === Vector ? FloatSeedChange{hide_output_seeds!}() : hide_output_seeds!
+                        grown_shadow_helper_call!(
+                            B, gutils, T, hide, Any[T, T, Int], LLVM.Value[shadow, primal, removed],
+                        )
+                    end
                 end
             end
         end
