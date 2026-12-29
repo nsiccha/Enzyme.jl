@@ -1810,7 +1810,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                 end
             end
             if isa(flib, GlobalRef)
-                flib = something(ccall_global_value(enzyme_ctx, flib, lazy_lookup_cached(inst)), flib)
+                flib = something(ccall_global_value(enzyme_ctx, flib, true), flib)
             end
             # A library that is still a run-time read of a module global: Julia 1.12 leaves a
             # module-qualified one (`Mod.lib`) to a dynamic `getproperty` call, and a
