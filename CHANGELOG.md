@@ -19,14 +19,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   method, or a closure that writes into it: use the variable there, too. A correct program raises as well if it writes
   such a number through the error and never reads it, calls a function that could write such a number there but does
   not, or hands a function that is not inlined a tuple of a copy and of an array that the error holds.
-  Not covered: a `catch` that writes there and then calls `rethrow()`, if another `catch` goes on; a task that the
+  Not covered: a `catch` that writes there and then calls `rethrow()`, if another `catch` goes on; a function that
+  writes there, or into any other array, and then stops with an error that the program also catches; a task that the
   `catch` starts and that writes there; `f(args...)` if `f` or the arguments come from the error; `unsafe_wrap` around
   the array on Julia 1.10; and numbers that depend on an argument and are read from the error, as in
   `catch e; e.val end` or from an array that it holds. With runtime activity, also errors kept in a list, a view or
   closure with the array that is kept in a `Ref` until after the `catch` block, and `reshape` or `vec` of the array
   from Julia 1.11 on. On Julia 1.10 without runtime activity, also an array from the error that a function returns, or
-  that is kept in a `Ref` or a field of a mutable struct, if the program writes there after the `catch` block. The
-  derivative can still be lost without an error there.
+  that is kept in a list, a `Ref` or a field of a mutable struct, if the program writes there after the `catch` block.
+  The derivative can still be lost without an error there.
   Check with `Enzyme.has_dogfood_repair(:caught_error_storage)`.
 - After a floating-point work vector grows, Reverse leaves its gradient
   buffer large enough for another call. On Julia 1.10, reusing the pair
