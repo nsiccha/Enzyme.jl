@@ -341,6 +341,8 @@ end
 # notes cover every writer may the object search disregard these loads.
 mutable struct RawPointerReads
     const readers::Set{LLVM.Function}
+    const writers::ArrayRoots
+    const escapes::Bool
     const loads::Vector{LLVM.LoadInst}
     covered::Bool
 end
@@ -348,30 +350,39 @@ end
 function raw_pointer_reads(fn::LLVM.Function, writers::Vector{ArgumentArray})::Union{Nothing, RawPointerReads}
     isempty(writers) && return nothing
     readers = Set{LLVM.Function}()
-    for f in fn.parent.functions
+    seen = Set{LLVM.Function}((fn,))
+    todo = LLVM.Function[fn]
+    while !isempty(todo)
+        f = pop!(todo)
         for bb in f.blocks, inst in bb.instructions
-            isa(inst, LLVM.LoadInst) && raw_pointer_load(inst) || continue
-            push!(readers, f)
-            break
+            if isa(inst, LLVM.LoadInst) && raw_pointer_load(inst)
+                push!(readers, f)
+            elseif isa(inst, LLVM.CallInst)
+                called = inst.called_operand
+                differentiates_body(called) && !(called in seen) || continue
+                push!(seen, called)
+                push!(todo, called)
+            end
         end
     end
     isempty(readers) && return nothing
-    todo = collect(readers)
+    append!(todo, readers)
     while !isempty(todo)
-        for use in pop!(todo).uses
+        called = pop!(todo)
+        for use in called.uses
             call = use.user
-            isa(call, LLVM.CallInst) || continue
+            isa(call, LLVM.CallInst) && call.called_operand == called || continue
             caller = call.parent.parent
-            caller in readers && continue
+            caller in seen && !(caller in readers) || continue
             push!(readers, caller)
             push!(todo, caller)
         end
     end
-    fn in readers || return nothing
-    walk = ArrayWalk(true, may_catch_errors(fn))
-    name = NamedArray(fn, ArrayRoots(writers), walk.summaries)
+    roots, escapes = ArrayRoots(writers), any(escape_counts, writers)
+    walk = ArrayWalk(true, may_catch_errors(fn); escapes)
+    name = NamedArray(fn, roots, walk.summaries)
     isempty(array_accesses(fn, name, true, nothing, walk)) && return nothing
-    return RawPointerReads(readers, LLVM.LoadInst[], true)
+    return RawPointerReads(readers, roots, escapes, LLVM.LoadInst[], true)
 end
 
 # State of `note_stored_ranges!`. `stores` counts the stores that got a number. The function may read an array in
@@ -963,7 +974,6 @@ function add_range_notes!(
     # What the notes do cannot be differentiated. So a derivative that is differentiated again compares whole arrays
     # (`takes_range_notes`).
     haskey(LLVM.flags(mod), "enzyme_no_tape_arena") && return nothing
-    grouped = raw === nothing ? nothing : ArrayRoots(shadoweds)
     constants, shadoweds = filter(!is_behind_object, constants), filter(!is_behind_object, shadoweds)
     derived = DerivedValues(fn, given)
     pairs = LatePair[]
@@ -995,11 +1005,12 @@ function add_range_notes!(
     # The reverse pass gets no notes. Doing the call again gives it 0 (`drop_range_note!`), so the tape holds no address.
     push!(calls[RANGE_NOTES].function_attributes, StringAttribute("enzyme_shouldrecompute"))
     catches = may_catch_errors(fn)
-    walk = ArrayWalk(true, catches; escapes = any(escape_counts, layout.writers))
+    escapes = any(escape_counts, layout.writers) || (raw !== nothing && raw.escapes)
+    walk = ArrayWalk(true, catches; escapes)
     rw = RangeWalk(layout, walk, ArrayWalk(true, catches; escapes = false), calls, Set{LLVM.Function}(), Set{Int}(), Dict{LLVM.Function, Bool}(), 0, 0)
     notes = range_call!(rw, builder, RANGE_NOTES, LLVM.Value[LLVM.ConstantInt(i64, 0); layout_operands(layout)])
     writers = map(ArrayRoots, layout.writers)
-    grouped === nothing || push!(writers, grouped)
+    raw === nothing || push!(writers, raw.writers)
     note_stored_ranges!(rw, fn, notes, map(ArrayRoots, layout.readers), writers, derived; raw)
     if raw !== nothing && raw.covered
         for load in raw.loads
