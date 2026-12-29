@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A Reverse gradient no longer searches everything that an object holds for overwritten arrays
+  when the function puts the object in an array or a list. It follows only the references that
+  the function loads. This matters for an object that keeps much else beside its arrays, such as
+  a compiled model with the expressions it was made from. In a small example with 1,000 such
+  expressions, a gradient takes 9,000 instructions instead of 8 million. In one compiled
+  model it takes half as many as before. Nothing changes for a function that calls code Enzyme
+  cannot see, such as most C functions, starts a task or a threaded loop, or gives an object to a
+  custom rule, as that code may load any reference. The same holds for a function that gets a raw
+  pointer or loads one from an object, as that pointer may lead to any array.
+  Check with `Enzyme.has_dogfood_repair(:typed_object_walks)`.
+
 - On Julia 1.12 and 1.13, Reverse can now differentiate sums of floating-point
   values stored in a `Vector{Any}`. When Julia could not infer the type
   of a value, `Base.reduce_first(Base.add_sum, value)` could raise
@@ -31,7 +42,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   such a test, and its derivative was lost, in whole or in part. The same held for `!=`,
   `isone`, `===`, `1 <= a <= 1` and every other number than 0; for 0 only `===` was affected.
   Check with `Enzyme.has_dogfood_repair(:equality_branch_slopes)`.
-
 - Reverse can differentiate a function that uses an array in a `try` and later copies a number from
   one array into another, as in `u[k] = get(v, i, x)`. It raised `EnzymeNoTypeError`, because an array
   that Julia reads back from a stack slot after a `try` lost the type of its elements. Check for

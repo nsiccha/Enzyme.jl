@@ -1,0 +1,2 @@
+summary = "The run-time search for overwritten arrays no longer visits all that an object holds when the function puts the object in an array or a list: it follows the references that the function loads"
+tests = ["test/lost_object_plans.jl"]
