@@ -215,39 +215,84 @@ workspace_zero(::Type{T}) where {T <: Union{Base.IEEEFloat, Base.BitInteger, Boo
     return Expr(:new, T, fields...)
 end
 
+# The memory behind the shadow can belong to another shadow that the caller passed, as for w = vec(m); pop!(w). A
+# growth at the end sets the new elements to zero, and Reverse has taken the derivative of each store from them. So if
+# one is not zero now, it is the derivative of that other array, or was never set. The vector itself has new memory
+# then, and its shadow gets some, too. The same holds if there is no room: do not let resize! move the elements to the
+# front of the memory.
+@static if VERSION >= v"1.11-"
+    # The number of elements that fit into the memory of a record vector. Its element type is not known here.
+    function record_capacity(shadow::Vector)
+        ref = getfield(shadow, :ref)
+        return getfield(getfield(ref, :mem), :length)::Int - Core.memoryrefoffset(ref)::Int + 1
+    end
+
+    function only_zero_bytes(p::Ptr{UInt8}, n::Int)
+        for i in 1:n
+            iszero(unsafe_load(p, i)) || return false
+        end
+        return true
+    end
+end
+
 function extend_workspace!(entry::RecordWorkspace, n)
     shadow, stride = entry.shadow, entry.stride
     len = @static VERSION >= v"1.11-" ? getfield(shadow, :size)[1] : length(shadow)
-    if len < n
-        # Only pointer-free records reach this path. All-zero bits
-        # represent zero for every supported field, including padding.
-        ccall(:jl_array_grow_end, Cvoid, (Any, Csize_t), shadow, n - len)
-        GC.@preserve shadow begin
-            p = ccall(:jl_array_ptr, Ptr{UInt8}, (Any,), shadow)
-            ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), p + stride * len, 0, stride * (n - len))
+    len < n || return nothing
+    # Only pointer-free records reach this path. All-zero bits
+    # represent zero for every supported field, including padding.
+    room = n
+    @static if VERSION >= v"1.11-"
+        capacity = record_capacity(shadow)
+        if capacity >= n
+            free = GC.@preserve shadow only_zero_bytes(ccall(:jl_array_ptr, Ptr{UInt8}, (Any,), shadow) + stride * len, stride * (n - len))
+            # One more than fits takes new memory.
+            free || (room = capacity + 1)
         end
     end
+    ccall(:jl_array_grow_end, Cvoid, (Any, Csize_t), shadow, room - len)
+    GC.@preserve shadow begin
+        p = ccall(:jl_array_ptr, Ptr{UInt8}, (Any,), shadow)
+        ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), p + stride * len, 0, stride * (room - len))
+    end
+    room > n && ccall(:jl_array_del_end, Cvoid, (Any, Csize_t), shadow, room - n)
     return nothing
 end
 
 function extend_workspace!(shadow::FloatWorkspaceVector, n)
     len = length(shadow)
-    if len < n
-        @static if VERSION >= v"1.11-"
-            # Leave any spare capacity reserved here clear for later use.
-            before = shadow.ref
-            resize!(shadow, n)
-            after = shadow.ref
-            start = Base.memoryrefoffset(after)
-            last = before === after ? start + n - 1 : length(after.mem)
-            for i in (start + len):last
-                @inbounds after.mem[i] = zero(eltype(shadow))
+    len < n || return nothing
+    @static if VERSION >= v"1.11-"
+        before = shadow.ref
+        start = Base.memoryrefoffset(before)
+        free = start + n - 1 <= length(before.mem)
+        if free
+            for i in (start + len):(start + n - 1)
+                free &= iszero(@inbounds before.mem[i])
             end
-        else
-            resize!(shadow, n)
+        end
+        if !free
+            # Leave any spare capacity reserved here clear for later use.
+            mem = typeof(before.mem)(undef, Base.overallocation(n))
+            for i in 1:len
+                @inbounds mem[i] = before.mem[start + i - 1]
+            end
+            for i in (len + 1):length(mem)
+                @inbounds mem[i] = zero(eltype(mem))
+            end
+            setfield!(shadow, :ref, memoryref(mem))
+        end
+        setfield!(shadow, :size, (n,))
+        if free
+            # A derivative of this derivative has shadows of the new elements. They start at zero.
             for i in (len + 1):n
                 @inbounds shadow[i] = zero(eltype(shadow))
             end
+        end
+    else
+        resize!(shadow, n)
+        for i in (len + 1):n
+            @inbounds shadow[i] = zero(eltype(shadow))
         end
     end
     return nothing
