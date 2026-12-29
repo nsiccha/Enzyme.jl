@@ -334,7 +334,8 @@ end
 # `jl_genericmemory_copy_slice` (1.11). The rules make the shadow of such a copy even where the
 # original is its own shadow, so the two never share storage.
 
-# The type of the array that `orig` copies, or `nothing`. A branch or a loop can have chosen the array.
+# The type of the array that `orig` copies, or `nothing`. A branch or a loop can have chosen the array, and a loop can copy its
+# own copy again.
 function copied_array_type(orig::LLVM.CallInst)::Union{Nothing, DataType}
     found = nothing
     todo, seen = LLVM.Value[orig.operands[1]], Set{LLVM.Value}()
@@ -348,6 +349,8 @@ function copied_array_type(orig::LLVM.CallInst)::Union{Nothing, DataType}
             end
         elseif val isa LLVM.SelectInst
             push!(todo, val.operands[2], val.operands[3])
+        elseif val isa LLVM.CallInst && called_function_name(val) in ("jl_array_copy", "ijl_array_copy")
+            push!(todo, val.operands[1])
         elseif !(val isa Union{LLVM.UndefValue, LLVM.PoisonValue})
             legal, T, _ = abs_typeof(val, enzyme_context())
             legal && T isa DataType && isconcretetype(T) && (found === nothing || found === T) || return nothing

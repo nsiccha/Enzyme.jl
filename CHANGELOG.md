@@ -13,7 +13,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Float64` it was a wrong number, also with `copy`. Such arrays are now copied field by field in Reverse; arrays
   with one type of number are copied as before. On Julia 1.11 and later, `filter!`, `insert!` and `deleteat!` now also give
   right derivatives if the number stands beside a `Char`, an enum or a raw pointer. `filter!` gave them to other elements
-  without an error, and the others could stop with an `EnzymeNoTypeError`.
+  without an error, and the others could stop with an `EnzymeNoTypeError`. For structs with two fields of 32 bits or less
+  side by side, `insert!` and `filter!` can still stop with an error.
   - These copies still have the fault for such structs: a direct call of `memmove` or `memcpy`, and `unsafe_copyto!` if
     Julia does not know the type of the count or of the pointers when it compiles.
   - On Julia 1.10, a second derivative with Forward over Reverse can still be 0 without an error.
@@ -22,6 +23,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   - Elements with a primitive type of an odd size, such as 24 bits, beside a number now stop with an error.
 
   Check for `mixed_number_copies` with `Enzyme.has_dogfood_repair`.
+
+- On Julia 1.10, Reverse now gives the right derivative of a number in a small struct if a `Bool`, an `Int8` or a `UInt8`
+  comes before it, such as `struct W; flag::Bool; x::Float64; end`. If a call at run time made the struct, because Julia did
+  not know the type of a field, a function that returned the struct or stored it in another one lost the derivative of `x`
+  without an error. Newer Julia versions were right.
+  Check for `whole_struct_copies` with `Enzyme.has_dogfood_repair`.
 
 - On Julia 1.12 and 1.13, Reverse can now differentiate sums of floating-point
   values stored in a `Vector{Any}`. When Julia could not infer the type
