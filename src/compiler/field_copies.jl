@@ -86,6 +86,8 @@ end
 @generated function copy_fields!(dest::Ptr{T}, src::Ptr{T}, n::Int) where {T}
     size = Base.aligned_sizeof(T)
     return quote
+        # Julia 1.10 passes a `Ptr` as an integer. Enzyme has to see which arrays the loop reads and fills.
+        $(VERSION < v"1.11-" ? Expr(:meta, :inline) : nothing)
         i = 0
         if dest <= src || dest >= src + n * $size
             while i < n

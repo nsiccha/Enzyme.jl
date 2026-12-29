@@ -206,10 +206,11 @@ end
 mnc_large(e) = mnc_key(e) > 2
 mnc_filtered(v) = filter!(mnc_large, copy(v))
 mnc_ends(v) = (w = copy(v); popfirst!(w); pushfirst!(w, v[3]); append!(w, v[2:3]); w)
-# LLVM moves two small fields of these as one integer, and Enzyme stops with an error, as it did before.
+# LLVM moves two small fields of these as one integer, and Enzyme stops with an error. Before `mixed_number_copies` it did so, too, or
+# gave wrong derivatives. On Julia 1.13 the processor decides about `mnc_filtered` for the structs with complex numbers and long tuples.
 @static if VERSION >= v"1.13-"
     mnc_stops(T, f) = (f === mnc_sorted && T in (MNCFlag, MNCSmall, MNCComplex, MNCLong, MNCEnum, MNCPairs)) ||
-        (f === mnc_filtered && T in (MNCFlag, MNCSmall, MNCEnum))
+        (f === mnc_filtered && T in (MNCFlag, MNCSmall, MNCComplex, MNCLong, MNCEnum))
 else
     mnc_stops(T, f) = (f === mnc_sorted && T in (MNCFlag, MNCEnum)) || (f in (mnc_sorted, mnc_filtered) && T in (MNCComplex, MNCLong))
 end
@@ -350,7 +351,10 @@ end
 mnc_into(c, x) = (copyto!(c, 1, mnc_handles(x), 1, 2); mnc_weighted(identity, c))
 mnc_appended(c, x) = mnc_weighted(identity, append!(c, mnc_handles(x)))
 @testset "a constant argument that receives copies with $f" for f in (mnc_into, mnc_appended)
-    @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Reverse, f, Active, Const(copy(MNC_KEPT)), Duplicated([1.5, 2.5], zeros(2)))
+    # Julia 1.10 also grows a constant vector without this error.
+    if VERSION >= v"1.11-" || f === mnc_into
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Reverse, f, Active, Const(copy(MNC_KEPT)), Duplicated([1.5, 2.5], zeros(2)))
+    end
     c, dc, d = copy(MNC_KEPT), [MNCHandle(0.0, C_NULL), MNCHandle(0.0, C_NULL)], zeros(2)
     autodiff(Reverse, f, Active, Duplicated(c, dc), Duplicated([1.5, 2.5], d))
     @test d == (f === mnc_into ? [1.0, 2.0] : [3.0, 4.0])
