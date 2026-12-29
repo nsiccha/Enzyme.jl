@@ -215,6 +215,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   LLVM keeps a small array that a function creates on the stack, such as `[3x, 0.2]`, and the function
   reads one of several addresses after an `if` or in a loop: of that array, of another one on the stack,
   of an array on the heap, or of an argument. Check for `stack_array_address_merges` with `Enzyme.has_dogfood_repair`.
+- A warm Reverse gradient no longer allocates in functions such as `copyto!(out, view(a, inds))` with
+  a matrix of indices. Julia copies the view if it may overlap `out`, and since `view_aliasing` the
+  derivative has that branch too. It allocated two objects for the copy on each call, 64 to 96 bytes,
+  also where nothing overlapped. Enzyme now keeps the fields it reads from the copy instead, and does
+  so for other structs that a call returns, unless a loop reads them or they hold a `Ptr` or a
+  `MemoryRef`. An inner derivative of a nested one allocates as before, and so does a split derivative
+  (`autodiff_thunk`). Gradients do not change. Check with
+  `Enzyme.has_dogfood_repair(:returned_slot_reads)`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
   an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`

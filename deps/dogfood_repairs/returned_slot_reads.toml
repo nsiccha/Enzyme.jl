@@ -1,0 +1,2 @@
+summary = "Reverse keeps the fields it reads from a struct that a call returned, such as the copy of a view that may overlap its destination, instead of allocating the struct and its shadow on every call"
+tests = ["test/returned_slot_reads.jl", "test/nested_unalias_view.jl"]
