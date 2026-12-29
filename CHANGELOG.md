@@ -59,6 +59,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   data with missing values, and for `copyto!` between such arrays that does not start at the first
   element. Both are right now. Check for `union_element_copies` with
   `Enzyme.has_dogfood_repair`.
+- A C or C++ function that returns a number beside a pointer, such as
+  `struct { double v; double *next; }`, keeps the derivative of the number if it is not inlined and
+  its caller uses both. Since libEnzyme `26c3539c` this stopped with "No derivative available for the
+  number in the result of a call whose pointer is used, too", and before that the derivative was lost
+  without an error. The same holds for such a function in LLVM code that Julia calls with `llvmcall`.
+  It still stops with the error if the function ends in a call that has to be a tail call.
+  A recursive function that takes a number beside a pointer in one argument no longer gets about a
+  hundred derivatives, or a compilation that does not end if one recursive call uses the result of
+  another. Check with `Enzyme.has_dogfood_repair(:returned_number_and_pointer)`.
+  Reverse over Reverse met the same error in calls that are not inlined. It works again for most of
+  them, but still stops with an error where the values kept for the reverse pass include a number
+  themselves, as with bounds checks forced on in Julia 1.12.
+
 - Reverse and Forward now give an infinite slope of `log1p` the right sign. The derivative
   of `-log1p(x)` at `x = -1`, and of `log1p(-x)` at `x = 1`, was `Inf` instead of `-Inf`.
   Enzyme let LLVM ignore the sign of a zero in derivatives, also where the derivative
