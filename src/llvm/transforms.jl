@@ -1597,6 +1597,19 @@ function type_copied_value!(src::LLVM.LoadInst, world::UInt, enzyme_ctx::EnzymeC
     return nothing
 end
 
+# Give the load `ld` and the store `st`, which together replace the `memcpy` `copy`, the type of the
+# bytes that `copy` had. `type_copied_value!` knows whole Julia values only. LLVM also copies a part of
+# a struct at once, such as the `{ double, i8 }` behind the first number of a `{Float64, Float64, Int8}`
+# in `sort!`. Without a type, Enzyme took all of it for an integer, and the derivative was lost.
+function keep_copied_type!(ld::LLVM.LoadInst, st::LLVM.StoreInst, copy::LLVM.CallInst)::Nothing
+    haskey(ld.metadata, "enzyme_type") && return nothing
+    haskey(copy.metadata, "enzyme_truetype") || return nothing
+    md = copy.metadata["enzyme_truetype"]
+    ld.metadata["enzyme_truetype"] = md
+    st.metadata["enzyme_truetype"] = md
+    return nothing
+end
+
 ## given code like
 #  % a = alloca
 #  ...
@@ -1722,6 +1735,7 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                     LLVM.lifetime_start!(B, dst0)
                     st = store!(B, src, dst)
                     LLVM.alignment!(st, memcpy_operand_alignment(copy, 1))
+                    keep_copied_type!(src, st, copy)
                     push!(todel, copy)
                 end
                 for lt in lifetimestarts
