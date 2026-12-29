@@ -353,3 +353,24 @@ vs_throws_deferred(x) = (d = zero(x); autodiff_deferred(Reverse, Const(vs_square
 @testset "$f in $(nameof(typeof(mode)))" for f in (vs_throws, vs_throws_deferred), mode in (Reverse, Forward)
     @test_throws ArgumentError("[2.0, 4.0]") autodiff(mode, Const(f), Const, Duplicated([1.0, 2.0], [0.0, 0.0]))
 end
+
+# Julia does not inline calls in a branch that throws, so the derivative there passes the vector's fields to functions.
+@static if VERSION >= v"1.11-"
+    @noinline vs_report(a) = throw(ArgumentError(string(a)))
+    function vs_drained(x, drop!)
+        v = [VSPoint(x[1], [x[2]]), VSPoint(x[2], [x[1]]), VSPoint(x[1], [x[1]])]
+        drop!(v)
+        return v[1].w * v[1].v[1]
+    end
+    function vs_derivative(x, drop!)
+        d = zero(x)
+        autodiff_deferred(Reverse, Const(vs_drained), Active, Duplicated(x, d), Const(drop!))
+        return d[1]
+    end
+    vs_checked(x, drop!) = (x[1] < 0 && vs_report(vs_derivative(x, drop!)); vs_drained(x, drop!))
+    @testset "a derivative in a branch that throws, $drop!" for (drop!, want) in ((popfirst!, [2.0, 1.0]), (pop!, [2.0, 1.0]))
+        d = [0.0, 0.0]
+        autodiff(Reverse, vs_checked, Active, Duplicated([1.0, 2.0], d), Const(drop!))
+        @test d == want
+    end
+end
