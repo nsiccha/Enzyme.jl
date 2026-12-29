@@ -189,7 +189,7 @@ end
     root.children[0] = data
     data.elements = IC.BuildReadNode()
     plan = inline_plan(small, args, root)
-    @test plan.inline_signature === nothing
+    @test plan.follow_mask != 0
     budget = IC.DISJOINT_CHECK_MAX_VISITS
     @test IC.walk_args_disjointness(few, args, budget, plan) == IC.WALK_DISJOINT
     @test IC.walk_args_disjointness(small, args, budget, plan) == IC.WALK_TOO_LARGE
@@ -324,8 +324,10 @@ end
             node -> (node.all = true),
         )
         plan = boxed_plan(f, args, change!)
-        @test plan.inline_signature === nothing
+        @test plan.follow_mask != 0
+        @test !IC.followed_apart(f, args, plan.follow_mask)
         @test IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_SHARED
+        @test IC.followed_apart(f, (Duplicated(copy(a), zero(a)),), plan.follow_mask)
     end
     # Julia before 1.12 loads a `Ptr` field as an integer. The walk cannot tell what it points at.
     raw = Const((ConstBox(pointer(a)), :unread))
@@ -335,8 +337,139 @@ end
         @test IC.walk_args_disjointness(raw, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_SHARED
     end
     # The walk reads these by rules of their own.
-    for value in (Any[a], [a], current_task())
+    for value in (Any[a], Union{Nothing, Vector{Float64}}[a], [pointer(a)], current_task())
         @test boxed_plan(Const((value, :unread)), args, identity).inline_signature === nothing
+    end
+end
+
+struct TwoArrays
+    a::Vector{Float64}
+    b::Matrix{Float64}
+    name::Symbol
+end
+TwoArrays() = TwoArrays([1.0], ones(1, 1), :two)
+mutable struct ListHolder
+    n::Int
+    list::Vector{TwoArrays}
+    ListHolder(n) = new(n)
+    ListHolder(n, list) = new(n, list)
+end
+struct Branch
+    x::Vector{Float64}
+    kids::Vector{Branch}
+end
+mutable struct Ring
+    x::Vector{Float64}
+    next::Ring
+    Ring(x) = (r = new(x); r.next = r; r)
+end
+
+# Whether the check holds, and did so without a walk, which would count its visits anew.
+function applies_without_walk(ptr, f, args)
+    walks = IC.disjoint_walks()
+    walks.others.visits = walks.consts.visits = -1
+    return IC.disjoint_derivative_applies(ptr, f, args) && walks.others.visits == walks.consts.visits == -1
+end
+
+allocated_by_check(ptr, f, args) = @allocated IC.disjoint_derivative_applies(ptr, f, args)
+
+# A plan that reads all behind the pointer at `offset` of `f.val`, or at an unknown offset.
+function reading_plan(f, args, offset)
+    root = IC.BuildReadNode()
+    node = IC.BuildReadNode()
+    node.all = true
+    offset === nothing ? (root.elements = node) : (root.children[offset] = node)
+    return inline_plan(f, args, root)
+end
+
+@testset "Arrays behind other objects are compared without a walk" begin
+    a = [1.0]
+    pair = TwoArrays()
+    apart = (Duplicated((copy(a), Ref([0.0])), (copy(a), Ref([0.0]))),)
+    ptr = Ptr{Cvoid}(UInt(136))
+    undefined = Vector{Vector{Float64}}(undef, 3)
+    undefined[2] = a
+    for (value, shared) in (
+            ([pair], pair.a), ([TwoArrays(), pair], pair.a), (TwoArrays[], nothing), ([a, a], a), (undefined, a),
+            (ListHolder(1), nothing), (ListHolder(1, [pair]), pair.a), ([ListHolder(1, [TwoArrays(), pair])], pair.a),
+            ([Branch([0.0], [Branch([1.0], Branch[]), Branch(a, Branch[])])], a), ([view(a, 1:1)], a),
+            ([(1, (; name = "a", x = a, r = Ref(1)))], a), ([[[a]]], a),
+        )
+        # Beside a field that no check can see through, but which the derivative does not read.
+        f = Const((a, value, Ref{Any}(a)))
+        plan = reading_plan(f, apart, sizeof(Int))
+        @test plan.inline_signature === Tuple{typeof(f), typeof(apart)}
+        @test plan.follow_mask != 0
+        IC.record_const_read_plan!(ptr, plan)
+        @test applies_without_walk(ptr, f, apart)
+        allocated_by_check(ptr, f, apart)
+        @test allocated_by_check(ptr, f, apart) == 0
+        @test IC.walk_args_disjointness(f, apart, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_DISJOINT
+        shared === nothing && continue
+        for buf in ((shared, Ref([0.0])), ([0.0], Ref(shared)))
+            args = (Duplicated(buf, deepcopy(buf)),)
+            @test !IC.disjoint_derivative_applies(ptr, f, args)
+            @test IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_SHARED
+        end
+        # The derivative does not read the first field, which holds `a` too.
+        shared === a || @test applies_without_walk(ptr, f, (Duplicated((a, Ref([0.0])), (zero(a), Ref([0.0]))),))
+    end
+    # The objects of the list count as well as what they lead to.
+    holder = ListHolder(1, [pair])
+    f = Const((a, [holder]))
+    args = (Duplicated((holder, 1), (deepcopy(holder), 1)),)
+    plan = reading_plan(f, args, sizeof(Int))
+    @test !IC.followed_apart(f, args, plan.follow_mask)
+    @test IC.walk_args_disjointness(f, args, IC.DISJOINT_CHECK_MAX_VISITS, plan) == IC.WALK_SHARED
+    # A read at an offset that only a run knows is one of all that the argument holds.
+    list = Const((a, copy(a), [pair]))
+    for (buf, expected) in (([0.0], true), (a, false), (pair.a, false))
+        args = (Duplicated((buf, Ref([0.0])), deepcopy((buf, Ref([0.0])))),)
+        plan = reading_plan(list, args, nothing)
+        @test plan.follow_mask != 0
+        IC.record_const_read_plan!(ptr, plan)
+        @test IC.disjoint_derivative_applies(ptr, list, args) == expected
+        expected && @test applies_without_walk(ptr, list, args)
+    end
+    # These types do not tell what they lead to.
+    for value in (Any[a], [(a, pointer(a))], [Ref{Any}(a)], Union{Nothing, Vector{Float64}}[a], [ntuple(Returns(a), 65)])
+        @test reading_plan(Const((a, value)), apart, sizeof(Int)).inline_signature === nothing
+    end
+end
+
+@testset "The walk decides on long lists" begin
+    x = [0.0]
+    args = (Duplicated(x, zero(x)),)
+    ptr = Ptr{Cvoid}(UInt(152))
+    limit = IC.DISJOINT_CHECK_SHORT_WALK
+    lists(n) = Const([(zeros(100), zeros(100)) for _ in 1:n])
+    few, many = lists((limit - 1) ÷ 2), lists((limit - 1) ÷ 2 + 1)
+    root = IC.BuildReadNode()
+    root.all = true
+    plan = inline_plan(few, args, root)
+    IC.record_const_read_plan!(ptr, plan)
+    @test applies_without_walk(ptr, few, args)
+    @test !IC.followed_apart(many, args, plan.follow_mask)
+    @test IC.disjoint_derivative_applies(ptr, many, args)
+    @test !IC.disjoint_derivative_applies(ptr, many, (Duplicated(many.val[end][2], zeros(100)),))
+    # A cycle and a chain end, whatever their length.
+    ring, chain = Const(Ring([1.0])), Ring([1.0])
+    for _ in 1:(2 * limit)
+        link = Ring([1.0])
+        link.next = chain
+        chain = link
+    end
+    plan = inline_plan(ring, args, root)
+    for f in (ring, Const(chain))
+        @test !IC.followed_apart(f, args, plan.follow_mask)
+        @test IC.walk_args_disjointness(f, args, typemax(Int), plan) == IC.WALK_DISJOINT
+    end
+    if VERSION >= v"1.11"
+        # Memory the array has kept for more elements does not count as elements.
+        grown = push!(sizehint!(Vector{Float64}[], limit ÷ 2), [1.0])
+        f = Const(grown)
+        IC.record_const_read_plan!(ptr, inline_plan(f, args, root))
+        @test applies_without_walk(ptr, f, args)
     end
 end
 
@@ -409,6 +542,33 @@ end
     @test inline_gradient!(f, alias) == 3.0
     @test c.y[1] == -6.5
     @test IC.disjoint_derivative_applies(ptr, f, args)
+end
+
+# The same coefficients in a list, as in a fit that keeps the arrays of a second one.
+struct ListedCoefficients
+    parts::Vector{InlineCoefficients}
+end
+(c::ListedCoefficients)(u, buf) = c.parts[1](u, buf)
+
+@testset "Coefficients in an array of structs" begin
+    c, other = InlineCoefficients([1.0, 2.0], [5.0, 7.0], Ref(0)), InlineCoefficients([0.0], [0.0], Ref(0))
+    f = Const(ListedCoefficients([c, other]))
+    point = Duplicated([2.0], [0.0])
+    args = (point, Duplicated(zeros(2), zeros(2)))
+    before = keys(IC.disjoint_checks())
+    @test inline_gradient!(f, args) == 3.0
+    ptr = Ptr{Cvoid}(only(setdiff(keys(IC.disjoint_checks()), before)))
+    @test IC.disjoint_check(ptr).follow_mask != 0
+    @test applies_without_walk(ptr, f, args)
+    @test (@allocated IC.disjoint_derivative_applies(ptr, f, args)) == 0
+    for shared in (other.y, c.y)
+        alias = (point, Duplicated(shared, zero(shared)))
+        @test !IC.disjoint_derivative_applies(ptr, f, alias)
+        @test inline_gradient!(f, alias) == 3.0
+        @test shared[1] == -6.5
+        @test (c.y[1] == -6.5) == (shared === c.y)
+    end
+    @test applies_without_walk(ptr, f, args)
 end
 
 # As above, with the buffer in a scratch record and a coefficient in a box held by `c`.

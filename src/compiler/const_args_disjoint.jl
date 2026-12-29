@@ -28,10 +28,11 @@
 # offsets at which the compiled code reads pointers (or raw pointers) through each `Const`
 # argument, falling back to a full walk (`all = true`) for any use it cannot follow — and
 # `_link` records that plan under `adjoint_ptr` (`DISJOINT_CHECKS`). `disjoint_derivative_applies`
-# compares small sets of planned array ranges directly, otherwise walks `Const` arguments
-# along that plan, and gives up on costly walks (see `const_walk_answer` and
-# `DISJOINT_CHECK_MAX_VISITS`) for the rest of that derivative's calls too. A derivative with no
-# recorded plan (such as one linked from a package image) keeps the bounded full walk.
+# compares small sets of planned array ranges directly, and short lists of objects that hold
+# arrays (`follow_apart`). Otherwise it walks `Const` arguments along that plan, and gives up on
+# costly walks (see `const_walk_answer` and `DISJOINT_CHECK_MAX_VISITS`) for the rest of that
+# derivative's calls too. A derivative with no recorded plan (such as one linked from a package
+# image) keeps the bounded full walk.
 
 # What a call runs before its derivative has a module of its own for its optimization level. Julia
 # takes the level from the module that defines a method, and `Compiler` is at a low one while a
@@ -601,7 +602,10 @@ end
 @inline walk_inline!(w::DisjointWalk, x) = (w.unknown || walk_value!(w, x); nothing)
 
 # Values that hold no memory a derivative writes.
-walk_value!(w::DisjointWalk, ::Union{Symbol, String, Module, Type, Method, Core.MethodInstance, Core.MethodTable, Core.TypeName, Core.CodeInfo, Core.SimpleVector}) = nothing
+const NoStorage = Union{
+    Symbol, String, Module, Type, Method, Core.MethodInstance, Core.MethodTable, Core.TypeName, Core.CodeInfo, Core.SimpleVector,
+}
+walk_value!(w::DisjointWalk, ::NoStorage) = nothing
 walk_value!(w::DisjointWalk, x::Ptr) = (x == C_NULL || not_seen_through!(w); nothing)
 walk_value!(w::DisjointWalk, ::Task) = not_seen_through!(w)
 
@@ -762,10 +766,12 @@ const READ_PLAN_MAX_STEPS = 65536
 # plan as Union{Nothing, ConstReadPlan} otherwise boxes it afresh on each call.
 mutable struct ConstReadPlan
     const nodes::Vector{Union{Nothing, ConstReadNode}}
+    # What `inline_read_mask` returns, and the argument types it is for.
     const inline_signature::Union{Nothing, DataType}
     const read_mask::UInt64
+    const follow_mask::UInt64
 end
-ConstReadPlan(nodes::Vector{Union{Nothing, ConstReadNode}}) = ConstReadPlan(nodes, nothing, 0)
+ConstReadPlan(nodes::Vector{Union{Nothing, ConstReadNode}}) = ConstReadPlan(nodes, nothing, 0, 0)
 
 # One entry per derivative compiled with ConstArgsDisjoint. A plan describes what to
 # check on each call. A Bool is a decision for all calls: true if caching did not rely
@@ -843,7 +849,10 @@ the derivative run the ordinary derivative, which is right for any arguments, wi
     # An overlap in the preliminary check might be in an unread field.
     inline_planned_disjoint(f, args, nothing) && return true
     if plan !== nothing && plan.inline_signature === Tuple{typeof(f), typeof(args)}
-        return inline_planned_disjoint(f, args, plan.read_mask)
+        apart = inline_planned_disjoint(f, args, plan.read_mask)
+        (apart && plan.follow_mask != 0) || return apart
+        # The walk decides if this does not: it knows more of what the derivative reads.
+        followed_apart(f, args, plan.follow_mask) && return true
     end
     return walked_derivative_applies(ptr, f, args, plan)
 end
@@ -970,47 +979,95 @@ function fields_hold_memory(@nospecialize(T))
     return false
 end
 
+# The least number of visits (see `follow_apart`) it takes to reach all memory behind a value of
+# type `T`, with each array counted as one, or `nothing` if the type does not tell which memory
+# that is: behind an abstract field, a raw pointer or a `Task`, or past `INLINE_READ_MAX_FIELDS`
+# parts that hold memory, more than `follow_apart` may visit. `seen` holds the counts of the
+# types met before, 0 for those that lead back to themselves.
+function known_visits(@nospecialize(T), budget = Ref(INLINE_READ_MAX_FIELDS), seen = IdDict{Any, Int}())::Union{Nothing, Int}
+    T <: NoStorage && return 0
+    isconcretetype(T) || return nothing
+    isbitstype(T) && return holds_refs(T) ? nothing : 0
+    (budget[] -= 1) < 0 && return nothing
+    haskey(seen, T) && return seen[T]
+    if plain_array_type(T)
+        seen[T] = 1
+        return known_visits(eltype(T), budget, seen) === nothing ? nothing : 1
+    end
+    ismutabletype(T) && !inline_read_record(T) && return nothing
+    seen[T] = 0
+    visits = takes_visit(T) ? 1 : 0
+    for i in 1:fieldcount(T)
+        more = known_visits(fieldtype(T, i), budget, seen)
+        more === nothing && return nothing
+        visits += more
+    end
+    seen[T] = visits
+    return visits
+end
+
+# An object of its own. The parts of a value that is stored inline are all known from its type.
+takes_visit(@nospecialize(T)) = ismutabletype(T) || !Base.allocatedinline(T)
+
 # A byte range the inline check compares, and the byte offset in its argument at which the plan
-# finds the pointer to it. `record` is the type of a mutable object of a `Const` argument whose
-# range covers only its own bytes, not the memory its fields lead to, and `nothing` for a range
-# that covers all memory behind the pointer.
+# finds the pointer to it. `holder` is the type of an object of a `Const` argument, a mutable
+# object or an array of references, whose range covers only its own bytes, not the memory it leads
+# to, and `nothing` for a range that covers all memory behind the pointer. `follow` compares that
+# memory too (see `follow_apart`), or is `nothing` where the type of the holder does not tell what
+# it leads to.
 struct InlineReadLeaf
     offset::Int
     range::Expr
-    record::Union{Nothing, DataType}
+    holder::Union{Nothing, DataType}
+    follow::Union{Nothing, Expr}
 end
+InlineReadLeaf(offset::Int, range::Expr) = InlineReadLeaf(offset, range, nothing, nothing)
+
+follow_leaf(ex, @nospecialize(T)) = known_visits(T) === nothing ? nothing : :(follow_apart($ex, others, left))
+
+# Which holders of a `Const` argument to list beside the ranges that cover all memory behind them:
+# none, the mutable objects, or also the arrays of references whose type tells what they lead to
+# and, for a read at an offset that is not listed, the argument as a whole.
+const LIST_NO_HOLDERS = 0
+const LIST_RECORDS = 1
+const LIST_ALL_HOLDERS = 2
 
 # For an inline immutable, the planner's offsets are relative to the enclosing object. Record
 # plain arrays and mutable objects at those offsets. With `planned` (a `Const` argument compared
 # under a read plan), anything else is safe to omit, because the plan is refused if it reads
-# there (`inline_read_mask`), and `records` says whether to list mutable objects whose fields
-# hold memory. Without `planned` the argument must be covered in full: a mutable object counts
+# there (`inline_read_mask`), and `holders` says which objects that lead to other memory to list.
+# Without `planned` the argument must be covered in full: a mutable object counts
 # with its own bytes and what its fields hold now, since a scratch slot can be rebound between
 # calls, and the offsets are not used.
-function inline_read_leaves!(leaves, ex, @nospecialize(T), offset, budget, planned, records)
+function inline_read_leaves!(leaves, ex, @nospecialize(T), offset, budget, planned, holders)
     (budget[] -= 1) < 0 && return planned
     if plain_array_type(T) && plain_memory(T)
-        push!(leaves, InlineReadLeaf(offset, :(plain_range($ex)), nothing))
+        push!(leaves, InlineReadLeaf(offset, :(plain_range($ex))))
     elseif planned && inline_read_record(T)
-        record = fields_hold_memory(T) ? T : nothing
-        if record === nothing || records
-            push!(leaves, InlineReadLeaf(offset, :(object_range($ex)), record))
+        if !fields_hold_memory(T)
+            push!(leaves, InlineReadLeaf(offset, :(object_range($ex))))
+        elseif holders >= LIST_RECORDS
+            push!(leaves, InlineReadLeaf(offset, :(object_range($ex)), T, follow_leaf(ex, T)))
         end
+    elseif planned && plain_array_type(T)
+        follow = holders >= LIST_ALL_HOLDERS ? follow_leaf(ex, T) : nothing
+        follow === nothing || push!(leaves, InlineReadLeaf(offset, :(plain_range($ex)), T, follow))
     elseif isbitstype(T) && !holds_refs(T)
         return true
     elseif inline_struct_field(T) || inline_read_record(T)
-        ismutabletype(T) && push!(leaves, InlineReadLeaf(offset, :(object_range($ex)), nothing))
+        ismutabletype(T) && push!(leaves, InlineReadLeaf(offset, :(object_range($ex))))
         for i in 1:fieldcount(T)
             FT = fieldtype(T, i)
             (isghostty(FT) || Core.Compiler.isconstType(FT)) && continue
             start = length(leaves) + 1
             inline_read_leaves!(
-                leaves, :(getfield($ex, $i)), FT, offset + Int(fieldoffset(T, i)), budget, planned, records,
+                leaves, :(getfield($ex, $i)), FT, offset + Int(fieldoffset(T, i)), budget, planned, holders,
             ) || return false
             for j in start:length(leaves)
                 leaf = leaves[j]
                 range = :(isdefined($ex, $i) ? $(leaf.range) : (UInt(0), UInt(0)))
-                leaves[j] = InlineReadLeaf(leaf.offset, range, leaf.record)
+                follow = leaf.follow === nothing ? nothing : :(isdefined($ex, $i) ? $(leaf.follow) : left)
+                leaves[j] = InlineReadLeaf(leaf.offset, range, leaf.holder, follow)
             end
         end
     else
@@ -1023,18 +1080,25 @@ end
 # decide. They depend on the types alone, so the code generated for a call and the mask computed
 # for a plan agree on which bit selects which `Const` range. Under a plan the `Const` ranges
 # past the limit are cut off, in field order, and `spans` may reach past those that are left.
-function inline_read_layout(types::Core.SimpleVector, all_fields, records)
+function inline_read_layout(types::Core.SimpleVector, all_fields, holders)
     consts = InlineReadLeaf[]
     others = InlineReadLeaf[]
     spans = UnitRange{Int}[]
     budget = Ref(INLINE_READ_MAX_FIELDS)
     for (i, A) in enumerate(types)
         ex = i == 1 ? :(f.val) : :(getfield(args, $(i - 1)).val)
+        T = eltype(A)
         leaves = A <: Const ? consts : others
         start = length(leaves) + 1
         planned = !all_fields && A <: Const
         visits = planned ? Ref(INLINE_READ_MAX_PLANNED_FIELDS) : budget
-        inline_read_leaves!(leaves, ex, eltype(A), 0, visits, planned, records) || return nothing
+        inline_read_leaves!(leaves, ex, T, 0, visits, planned, holders) || return nothing
+        if planned && holders >= LIST_ALL_HOLDERS && inline_struct_field(T) && holds_memory(T)
+            # No bytes of its own can be written: the argument is a value.
+            follow = follow_leaf(ex, T)
+            follow === nothing ||
+                push!(leaves, InlineReadLeaf(READ_PLAN_UNKNOWN_OFFSET, :((UInt(0), UInt(0))), T, follow))
+        end
         push!(spans, start:length(leaves))
     end
     if all_fields
@@ -1043,19 +1107,21 @@ function inline_read_layout(types::Core.SimpleVector, all_fields, records)
     else
         room = min(INLINE_READ_MAX_RANGES, PLAIN_DISJOINT_INLINE_PAIRS ÷ max(length(others), 1))
         if length(consts) > room
-            records && return nothing
+            holders == LIST_NO_HOLDERS || return nothing
             resize!(consts, room)
         end
     end
     return (; consts, others, spans)
 end
 
-# Mutable objects of a `Const` argument that the plan may not read at all must not take the
+# Objects of a `Const` argument that the plan may not read at all must not take the
 # place of its arrays: leave them out past the limit, and walk if the plan does read one.
 function inline_read_layout(types::Core.SimpleVector, all_fields)
-    layout = inline_read_layout(types, all_fields, true)
-    (layout === nothing && !all_fields) || return layout
-    return inline_read_layout(types, all_fields, false)
+    for holders in (LIST_ALL_HOLDERS, LIST_RECORDS)
+        layout = inline_read_layout(types, all_fields, holders)
+        (layout === nothing && !all_fields) || return layout
+    end
+    return inline_read_layout(types, all_fields, LIST_NO_HOLDERS)
 end
 
 # If even the non-Const arguments exceed the walk budget, a derivative that relies on
@@ -1092,7 +1158,7 @@ end
 
 function count_visits!(w::DisjointWalk, @nospecialize(x))::Nothing
     w.unknown && return nothing
-    x isa Union{Symbol, String, Module, Type, Method, Core.MethodInstance, Core.MethodTable, Core.TypeName, Core.CodeInfo, Core.SimpleVector} && return nothing
+    x isa NoStorage && return nothing
     T = typeof(x)
     if x isa Ptr
         ccall(:jl_unbox_voidpointer, Ptr{Cvoid}, (Any,), x) == C_NULL || (w.unknown = true)
@@ -1177,14 +1243,47 @@ end
 
 EnzymeRules.inactive(::typeof(try_disjoint_derivative), args...) = true
 
+# Whether a plan reads no pointer through this one.
+reads_no_pointer(node::ConstReadNode) =
+    !node.all && node.elements === nothing && isempty(node.children) && !node.any_ptrint && isempty(node.ptrints)
+
+# Whether a plan reads no pointer from the elements of an array of references: only pointers to
+# its data, as `walk_planned!` for arrays tells them apart.
+@static if VERSION >= v"1.11"
+    function reads_own_data(@nospecialize(T), node::ConstReadNode)
+        (node.all || node.elements !== nothing || node.any_ptrint) && return false
+        for (k, child) in node.children
+            # The first field of a `MemoryRef` is that pointer, the second the `Memory`.
+            memory = T <: Array ? k == READ_PLAN_PTR_SIZE : false
+            data = T <: Array ? k == 0 : k == READ_PLAN_PTR_SIZE
+            (data && reads_no_pointer(child)) || (memory && reads_own_data(Memory, child)) || return false
+        end
+        return !(T <: Array && 0 in node.ptrints)
+    end
+else
+    reads_own_data(@nospecialize(T), node::ConstReadNode) =
+        !node.all && node.elements === nothing && !node.has_non_zero_child &&
+        (isempty(node.children) || reads_no_pointer(only(node.children).second))
+end
+
 # Whether the range of `leaf` covers all that a plan reads through the pointer to it. For a
-# record with fields that hold memory it does when the plan loads no pointer from the record,
-# where `walk_planned!` adds the record's own bytes and follows nothing.
+# holder it does when the plan loads no pointer from it, where `walk_planned!` adds
+# the holder's own bytes and follows nothing.
 function inline_read_covers(leaf::InlineReadLeaf, node::ConstReadNode)
-    record = leaf.record
-    record === nothing && return true
+    holder = leaf.holder
+    holder === nothing && return true
+    plain_array_type(holder) && return reads_own_data(holder, node)
     (node.all || node.elements !== nothing || !isempty(node.children)) && return false
-    return !(has_bits_refs(record) && (node.any_ptrint || !isempty(node.ptrints)))
+    return !(has_bits_refs(holder) && (node.any_ptrint || !isempty(node.ptrints)))
+end
+
+# The bits of leaf `j` in the two masks of `inline_read_mask`, or `nothing` if it does not answer
+# for what the plan reads through it. All memory behind a leaf that is followed counts, so it
+# answers for any plan.
+function inline_leaf_bits(leaves, j::Int, node::ConstReadNode)
+    bit = UInt64(1) << (j - 1)
+    inline_read_covers(leaves[j], node) && return (bit, UInt64(0))
+    return leaves[j].follow === nothing ? nothing : (bit, bit)
 end
 
 function inline_read_leaf_at(leaves, span, offset::Int)
@@ -1195,32 +1294,42 @@ function inline_read_leaf_at(leaves, span, offset::Int)
     return nothing
 end
 
-# The `Const` ranges of `layout` that a plan reads, one bit each, or `nothing` if the plan reads
-# something they do not cover: through a raw pointer or an abstract field, through the fields of
-# a mutable object, or through a field past the limits above.
+# The same for all that a plan reads of one argument of type `T`.
+function inline_argument_bits(@nospecialize(T), node::ConstReadNode, leaves, span)
+    if !inline_struct_field(T)
+        j = inline_read_leaf_at(leaves, span, 0)
+        return j === nothing ? nothing : inline_leaf_bits(leaves, j, node)
+    end
+    j = inline_read_leaf_at(leaves, span, READ_PLAN_UNKNOWN_OFFSET)
+    whole = j === nothing ? nothing : (UInt64(0), UInt64(1) << (j - 1))
+    (node.all || node.elements !== nothing || has_bits_refs(T)) && return whole
+    read = follow = UInt64(0)
+    for (k, child) in node.children
+        j = inline_read_leaf_at(leaves, span, k)
+        j === nothing && return whole
+        bits = inline_leaf_bits(leaves, j, child)
+        bits === nothing && return whole
+        read |= bits[1]
+        follow |= bits[2]
+    end
+    return (read, follow)
+end
+
+# The `Const` ranges of `layout` that a plan reads, one bit each, and those of them to follow, or
+# `nothing` if the plan reads something neither covers: through a raw pointer or an abstract
+# field, or through a field past the limits above.
 function inline_read_mask(types::Core.SimpleVector, nodes, layout)
-    mask = UInt64(0)
+    read = follow = UInt64(0)
     for (i, A) in enumerate(types)
         A <: Const || continue
         node = nodes[i]
         node === nothing && continue
-        T = eltype(A)
-        span = layout.spans[i]
-        if inline_struct_field(T)
-            (node.all || node.elements !== nothing || has_bits_refs(T)) && return nothing
-            for (k, child) in node.children
-                j = inline_read_leaf_at(layout.consts, span, k)
-                j === nothing && return nothing
-                inline_read_covers(layout.consts[j], child) || return nothing
-                mask |= UInt64(1) << (j - 1)
-            end
-        else
-            length(span) == 1 && only(span) <= length(layout.consts) || return nothing
-            inline_read_covers(layout.consts[only(span)], node) || return nothing
-            mask |= UInt64(1) << (only(span) - 1)
-        end
+        bits = inline_argument_bits(eltype(A), node, layout.consts, layout.spans[i])
+        bits === nothing && return nothing
+        read |= bits[1]
+        follow |= bits[2]
     end
-    return mask
+    return (read, follow)
 end
 
 @generated function inline_planned_disjoint(f::Annotation, args::Tuple, mask::Union{Nothing, UInt64})
@@ -1234,14 +1343,82 @@ end
     )
 end
 
+# Compares all memory behind `x`, whose type `known_visits` accepts, with the ranges `others`. An
+# array and an object of its own take a visit each. Returns how many of `left` visits remain, or
+# -1 if there is an overlap or `left` do not suffice. It keeps no record of what it visited, so
+# it needs none of the walk's state, and a cycle uses up the visits.
+@generated function follow_apart(x::T, others::Tuple{Vararg{Tuple{UInt, UInt}}}, left::Int)::Int where {T}
+    T <: NoStorage && return :(left)
+    body = Expr(:block)
+    takes_visit(T) && push!(body.args, :((left -= 1) < 0 && return -1))
+    ismutabletype(T) && push!(body.args, :(overlaps_any(object_range(x), others) && return -1))
+    for i in 1:fieldcount(T)
+        known_visits(fieldtype(T, i)) === 0 && continue
+        push!(body.args, :(isdefined(x, $i) && (left = follow_apart(getfield(x, $i), others, left))))
+        push!(body.args, :(left < 0 && return -1))
+    end
+    push!(body.args, :(return left))
+    return body
+end
+
+@generated element_visits(::Type{T}) where {T} = something(known_visits(T), typemax(Int))
+
+function follow_apart(a::ElementMemory{T}, others::Tuple{Vararg{Tuple{UInt, UInt}}}, left::Int, n::Int = length(a))::Int where {T}
+    (left -= 1) < 0 && return -1
+    overlaps_any(plain_range(a), others) && return -1
+    visits = element_visits(T)
+    visits == 0 && return left
+    # Do not start on a list that is too long. It may have more slots than elements.
+    (length(a) <= DISJOINT_CHECK_SHORT_WALK && n * visits <= left) || return -1
+    for i in eachindex(a)
+        isassigned(a, i) || continue
+        left = follow_apart(@inbounds(a[i]), others, left)
+        left < 0 && return -1
+    end
+    return left
+end
+@static if VERSION >= v"1.11"
+    # The walk also takes the whole memory of the array.
+    follow_apart(a::Array, others::Tuple{Vararg{Tuple{UInt, UInt}}}, left::Int)::Int =
+        follow_apart(a.ref.mem, others, left, length(a))
+end
+
+@inline function overlaps_any(range::Tuple{UInt, UInt}, others::Tuple{Vararg{Tuple{UInt, UInt}}})
+    for other in others
+        ranges_overlap(range, other) && return true
+    end
+    return false
+end
+
+# Whether all memory behind the `Const` objects that `mask` selects is known to be apart from what
+# the other arguments hold now. It may take as many visits as a walk that no answer is held
+# against (`const_walk_answer`). `false` leaves the question to the walk.
+@generated function followed_apart(f::Annotation, args::Tuple, mask::UInt64)
+    layout = inline_read_layout(Core.svec(f, args.parameters...), false)
+    layout === nothing && return false
+    isempty(layout.others) && return true
+    body = quote
+        $(Expr(:meta, :noinline))
+        others = ($((leaf.range for leaf in layout.others)...),)
+        left = DISJOINT_CHECK_SHORT_WALK
+    end
+    for (j, leaf) in enumerate(layout.consts)
+        leaf.follow === nothing && continue
+        push!(body.args, :((mask & $(UInt64(1) << (j - 1))) != 0 && (left = $(leaf.follow))))
+        push!(body.args, :(left < 0 && return false))
+    end
+    push!(body.args, :(return true))
+    return body
+end
+
 function ConstReadPlan(nodes::Vector{Union{Nothing, ConstReadNode}}, @nospecialize(TT::Type))
     params = TT.parameters::Core.SimpleVector
     layout = inline_read_layout(params, false)
     layout === nothing && return ConstReadPlan(nodes)
-    mask = inline_read_mask(params, nodes, layout)
-    mask === nothing && return ConstReadPlan(nodes)
+    masks = inline_read_mask(params, nodes, layout)
+    masks === nothing && return ConstReadPlan(nodes)
     signature = Tuple{params[1], Tuple{params[2:end]...}}
-    return ConstReadPlan(nodes, signature, mask)
+    return ConstReadPlan(nodes, signature, masks...)
 end
 
 @noinline function walk_args_disjointness(
@@ -1512,7 +1689,7 @@ function walk_planned_array_elements!(w::DisjointWalk, a, nd::ConstReadNode)
     return nothing
 end
 
-@inline walk_planned!(w::DisjointWalk, ::Union{Symbol, String, Module, Type, Method, Core.MethodInstance, Core.MethodTable, Core.TypeName, Core.CodeInfo, Core.SimpleVector}, ::ConstReadNode) = nothing
+@inline walk_planned!(w::DisjointWalk, ::NoStorage, ::ConstReadNode) = nothing
 @inline walk_planned!(w::DisjointWalk, x::Ptr, ::ConstReadNode) = (w.unknown || walk_value!(w, x); nothing)
 @inline walk_planned!(w::DisjointWalk, ::Task, ::ConstReadNode) = not_seen_through!(w)
 
@@ -1694,6 +1871,10 @@ const FOLLOWED_WALKS = (
     visit_bits_ref_at!, walk_bits_refs!,
 )
 for f in FOLLOWED_WALKS, m in methods(f)
+    m.recursion_relation = Returns(true)
+end
+# `follow_apart` takes only types for which `known_visits` has reached the end of the types behind them.
+for m in methods(follow_apart)
     m.recursion_relation = Returns(true)
 end
 
