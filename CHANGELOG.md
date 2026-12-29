@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward over Reverse, for example a Hessian-vector product, works again for a call that
+  Reverse resolves at run time. That can be a call of a function whose type Julia does not
+  know, one inside `cumsum(A; dims = 2)` for a matrix `A`, or on Julia 1.12 the call that
+  computes the library name of a `ccall`. It raised `IllegalTypeAnalysisException`. Only
+  commits of this line that have the repair `refilled_vector_seeds` and not this one are
+  affected. On Julia 1.13 the `cumsum` example still raises `EnzymeRuntimeActivityError`, as
+  it did before. Check with `Enzyme.has_dogfood_repair(:nested_growth_state)`.
+
 - A package that adds a method to `Base.sizeof` for one of its types no longer makes Julia discard
   a large part of Enzyme's compiled code. The first derivative after loading such a package had to compile
   that code again. Derivatives were right.
