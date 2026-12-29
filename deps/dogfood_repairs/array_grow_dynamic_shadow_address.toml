@@ -1,3 +1,3 @@
 summary = "On Julia 1.10, Reverse gives the right gradient if a function calls one that Julia only finds when the program runs, such as push!(r[], x) for a Ref{Any}, and that call moves a vector to new storage; derivatives of what the function had read before were lost without an error, and freed memory was written"
-libenzyme_build = "6ae7767292afd6746822cf73f01932ea02462c47"
+libenzyme_build = "d136b28b6e86b228e28e81b17e3327b2a7234f2c"
 tests = ["test/array_grow_callee.jl"]
