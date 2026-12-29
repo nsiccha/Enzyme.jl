@@ -168,7 +168,7 @@ function literal_object_at(enzyme_ctx::Union{EnzymeContext, Nothing}, address::U
     object = enzyme_ctx.literal_objects[i]
     object == address && return object
     T = type_of_object_at(object)
-    return isconcretetype(T) && !is_array_or_memory(T) && fieldcount(T) > 0 && address - object < sizeof(T) ? object : nothing
+    return isconcretetype(T) && !is_array_or_memory(T) && fieldcount(T) > 0 && address - object < Core.sizeof(T) ? object : nothing
 end
 
 # Whether an address in the code is that of an object, or of a reference to one, for sure.
@@ -351,7 +351,7 @@ function reference_type_at(T::DataType, at::Int)::Union{Nothing, Some}
             first_byte == at && return Some{Any}(F)
             continue
         end
-        isa(F, DataType) && first_byte <= at < first_byte + sizeof(F) && return reference_type_at(F, at - first_byte)
+        isa(F, DataType) && first_byte <= at < first_byte + Core.sizeof(F) && return reference_type_at(F, at - first_byte)
     end
     return nothing
 end

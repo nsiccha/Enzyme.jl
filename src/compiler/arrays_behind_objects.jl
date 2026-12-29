@@ -28,7 +28,7 @@ function leads_to_numbers(@nospecialize(T), seen::Vector{Any} = Any[])::Bool
     push!(seen, T)
     if T <: Array || T.name.name === :GenericMemory || T.name.name === :GenericMemoryRef
         E = eltype(T)
-        return isbitstype(E) ? sizeof(E) != 0 && may_hold_float(E) : leads_to_numbers(E, seen)
+        return isbitstype(E) ? Core.sizeof(E) != 0 && may_hold_float(E) : leads_to_numbers(E, seen)
     end
     for S in fieldtypes(T)
         leads_to_numbers(S, seen) && return true

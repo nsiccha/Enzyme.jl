@@ -896,7 +896,7 @@ function is_storage_neutral_call(nm::String)::Bool
     return startswith(nm, "llvm.lifetime.") || startswith(nm, "llvm.dbg.") ||
         startswith(nm, "llvm.assume") || startswith(nm, "llvm.invariant.") ||
         startswith(nm, "llvm.experimental.noalias.scope") ||
-        startswith(nm, "llvm.enzyme.lifetime")
+        startswith(nm, "llvm.enzyme.lifetime") || names_slot_mark(nm)
 end
 
 # Whether the declaration of `fn` or the call says that parameter `i` is only read.

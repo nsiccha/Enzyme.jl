@@ -4065,6 +4065,7 @@ include("compiler/slot_field_types.jl")
 include("compiler/field_readers.jl")
 include("compiler/argument_copies.jl")
 include("compiler/forward_slot_fields.jl")
+include("compiler/returned_slots.jl")
 include("compiler/memory_lengths.jl")
 include("compiler/undefined_shadow_stores.jl")
 include("compiler/bitcode_wrappers.jl")
@@ -4292,6 +4293,11 @@ function enzyme!(
         mark_constant_storage!(mod, primalf, args_activity, read_later, runtimeActivity)
     mark_caught_error_stores!(mod, primalf, args_activity, read_later, runtimeActivity)
     mark_overwritten_reads!(mod, primalf, args_activity)
+    # Last, so that the passes above see each slot as the function uses it. Not for a derivative that may
+    # be differentiated again (see above), nor for a split one, whose tape type this may change.
+    if mode == API.DEM_ReverseModeCombined && !haskey(LLVM.flags(mod), "enzyme_no_tape_arena")
+        mark_returned_slot_reads!(mod)
+    end
 
     # The return of createprimal and gradient has this ABI
     #  It returns a struct containing the following values
@@ -4562,6 +4568,7 @@ function enzyme!(
         end
         unmark_constant_storage!(mod, mode)
         unmark_lost_updates!(mod)
+        unmark_returned_slot_reads!(mod)
         LLVM.verify(mod)
 
         API.EnzymeLogicErasePreprocessedFunctions(logic)
@@ -7463,9 +7470,9 @@ function type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
         known && cc == GPUCompiler.BITS_VALUE && PT <: Ptr && isconcretetype(PT) || continue
         ET = eltype(PT)
         width = LLVM.storage_size(layout, ty)
-        isconcretetype(ET) && allocatedinline(ET) && sizeof(ET) > 0 || continue
+        isconcretetype(ET) && allocatedinline(ET) && Core.sizeof(ET) > 0 || continue
         offset = Base.mod(offset, Base.aligned_sizeof(ET))
-        offset + width <= sizeof(ET) || continue
+        offset + width <= Core.sizeof(ET) || continue
         tree = copy(typetree_in_world(enzyme_ctx.world, ET, ctx, dl, seen))
         shift!(tree, dl, offset, width, 0)
         ld.metadata["enzyme_type"] = to_md(tree, ctx)
@@ -10026,6 +10033,7 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 # So is one that calls the grow-storage helpers directly for a vector read from a place that
 # is not declared as one vector type (see `grown_shadow_relocation`).
 # So is one that notes which elements of shared arrays are stored and read (`takes_range_notes`).
+# So is one that keeps fields of a returned struct, which have no type there (`returned_slot_reads`).
 # A growth wrapper maintains task-local state for the caller after Reverse.
 # Import the adjoint itself, keeping its tape layout and omitting that bookkeeping.
 uses_tape_arena(mod::LLVM.Module) =
@@ -10033,6 +10041,7 @@ uses_tape_arena(mod::LLVM.Module) =
     calls_shared_callees(mod) || takes_range_notes(mod) ||
     haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees") ||
     haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot") ||
+    haskey(LLVM.flags(mod), RETURNED_SLOT_READS_KEPT) ||
     needs_growth_recompile(mod)
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation

@@ -3126,7 +3126,7 @@ function immutable_literal_bytes(@nospecialize(ptr::LLVM.Value), len::Int, inst:
         return nothing
     end
     (isa(T, DataType) && isconcretetype(T) && !ismutabletype(T) && !(T <: Type)) || return nothing
-    return 0 <= off && off + len <= sizeof(T) ? (T, off) : nothing
+    return 0 <= off && off + len <= Core.sizeof(T) ? (T, off) : nothing
 end
 
 # Whether `ld` reads a value stored inline in an immutable object that the code names, as a
