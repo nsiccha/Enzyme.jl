@@ -29,6 +29,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   not know the type of a field, a function that returned the struct or stored it in another one lost the derivative of `x`
   without an error. Newer Julia versions were right.
   Check for `whole_struct_copies` with `Enzyme.has_dogfood_repair`.
+  A vector literal of such structs with a `Float32`, such as `[f(x), f(2x)]`, still stops with an
+  `EnzymeNoShadowError` in Reverse if Julia runs with bounds checks on, as before.
 - A Reverse gradient no longer searches everything that an object holds for overwritten arrays
   when the function puts the object in an array or a list. It follows only the references that
   the function loads. This matters for an object that keeps much else beside its arrays, such as
@@ -417,8 +419,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - Copying a whole struct could silently give a zero derivative for a number
   following an array, pointer or integer, including in a nested struct copied
   into another record. Check for `pointer_first_structs`.
-  A vector literal of such structs with a `Float32`, such as `[f(x), f(2x)]`, still stops with an
-  `EnzymeNoShadowError` in Reverse if Julia runs with bounds checks on, as before.
 - C and C++ programs that use libEnzyme as a compiler plugin can register a derivative that takes all shadows
   at once: put the text `"width_<n>"` behind the functions in the registration, where `<n>` is the value of
   `enzyme_width`. It takes the shadows of each argument as separate parameters and is called once. A
