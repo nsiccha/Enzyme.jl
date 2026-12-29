@@ -11,8 +11,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   integer or have several types, for example `struct S; n::Int; x::Float64; end`. With `w = v[1:end]`, `vcat`,
   `copyto!` or a copy inside one array, the derivative of `x` was lost without an error. For a `Float32` before a
   `Float64` it was a wrong number, also with `copy`. Such arrays are now copied field by field in Reverse; arrays
-  with one type of number are copied as before. A direct call of `memmove` for such structs still has the fault.
-  On Julia 1.10, elements with a raw pointer (`Ptr`) that come from a constant array now need runtime activity.
+  with one type of number are copied as before. On Julia 1.11 and later, `filter!`, `insert!` and `deleteat!` now also give
+  right derivatives if the number stands beside a `Char`, an enum or a raw pointer. `filter!` gave them to other elements
+  without an error, and the others could stop with an `EnzymeNoTypeError`.
+  - These copies still have the fault for such structs: a direct call of `memmove` or `memcpy`, and `unsafe_copyto!` if
+    Julia does not know the type of the count or of the pointers when it compiles.
+  - On Julia 1.10, a second derivative with Forward over Reverse can still be 0 without an error.
+  - Elements with a raw pointer (`Ptr`) that come from constant memory now need runtime activity: on Julia 1.10, and on
+    later versions with `unsafe_copyto!(p, q, n)` for pointers `p` and `q`.
+  - Elements with a primitive type of an odd size, such as 24 bits, beside a number now stop with an error.
+
   Check for `mixed_number_copies` with `Enzyme.has_dogfood_repair`.
 
 - On Julia 1.12 and 1.13, Reverse can now differentiate sums of floating-point

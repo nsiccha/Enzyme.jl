@@ -37,6 +37,21 @@ struct MNCPointer
     p::Ptr{Float64}
     x::Float64
 end
+# Other plain data beside a number
+struct MNCLetter
+    x::Float64
+    c::Char
+end
+@enum MNCColor::Int32 mncred = 1 mncblue = 2
+struct MNCEnum
+    c::MNCColor
+    e::Nothing
+    x::Float32
+end
+# Copied with a loop over the pairs.
+struct MNCPairs
+    t::NTuple{6, Tuple{Float64, Int32}}
+end
 # One type of number, which one `memmove` still copies.
 struct MNCSame
     x::Float64
@@ -44,7 +59,7 @@ struct MNCSame
 end
 const MNC_TYPES = (
     MNCInteger, MNCFlag, MNCSmall, MNCFirst, MNCComplex, MNCLong, MNCPointer, MNCSame,
-    Tuple{Int8, Float64, Float32},
+    Tuple{Int8, Float64, Float32}, MNCLetter, MNCEnum, MNCPairs,
 )
 
 # The numbers in a `T`, by their offsets, and an expression for each.
@@ -65,6 +80,7 @@ mnc_numbers(T) = mnc_numbers!([], T, 0, :e)
 mnc_literal(T) = T <: AbstractFloat ? :($T(i)) : Expr(:new, T, (mnc_literal(fieldtype(T, i)) for i in 1:fieldcount(T))...)
 mnc_literal(::Type{T}) where {T <: Integer} = :($T(1))
 mnc_literal(::Type{Char}) = 'a'
+mnc_literal(::Type{MNCColor}) = :mncblue
 mnc_literal(::Type{Ptr{T}}) where {T} = :(Ptr{$T}(0))
 @generated mnc_make(::Type{T}, i) where {T} = mnc_literal(T)
 mnc_make(::Type{Int}, i) = i
@@ -88,9 +104,22 @@ function mnc_pointers!(v)
     GC.@preserve v unsafe_copyto!(pointer(v, 3), pointer(v, 1), length(v) - 2)
     return v
 end
+# The first number of an element. `mnc_counts` takes the element for its index.
+@generated mnc_key(e) = :(Float64($(first(mnc_numbers(e))[3])))
+mnc_key(e::Int) = Float64(e)
+# A branch or a loop chooses the array.
+mnc_chosen(v) = (a = copyto!(similar(v), v); b = reverse(v); copy(mnc_key(v[1]) > 3 ? a : b))
+function mnc_best(v)
+    w = v[1:end]
+    for _ in 1:2
+        u = reverse(w)
+        mnc_key(u[1]) > mnc_key(w[1]) && (w = u)
+    end
+    return copy(w)
+end
 const MNC_COPIES = (
     mnc_copy, mnc_copyto, mnc_slice, mnc_part, mnc_vcat, mnc_hcat, mnc_repeat, mnc_append, mnc_matrix,
-    mnc_moved, mnc_up!, mnc_down!, mnc_none, mnc_pointers!,
+    mnc_moved, mnc_up!, mnc_down!, mnc_none, mnc_pointers!, mnc_chosen, mnc_best,
 )
 
 function mnc_total(f, v)
@@ -145,6 +174,40 @@ mnc_expected(::Type{T}, counts) where {T} = [2.0 * k * i * counts[i] for k in ea
     value = mnc_total(f, mnc_array(T, n))
     @test autodiff(ReverseWithPrimal, mnc_total, Active, Const(f), Duplicated(v, d))[2] == value
     @test mnc_read(d) == mnc_expected(T, mnc_counts(f, n))
+end
+
+# Copies in vectors that change their length
+function mnc_sorted(v)
+    w = similar(v, 0)
+    for e in v
+        k = 1
+        while k <= length(w) && mnc_key(w[k]) > mnc_key(e)
+            k += 1
+        end
+        insert!(w, k, e)
+    end
+    return w
+end
+function mnc_turned(v)
+    w = copy(v)
+    for _ in 1:3
+        e = w[1]
+        deleteat!(w, 1)
+        insert!(w, 3, e)
+    end
+    return w
+end
+mnc_large(e) = mnc_key(e) > 2
+mnc_filtered(v) = filter!(mnc_large, copy(v))
+mnc_ends(v) = (w = copy(v); popfirst!(w); pushfirst!(w, v[3]); append!(w, v[2:3]); w)
+if VERSION >= v"1.11-"
+    @testset "changes of the length of $T with $f" for T in MNC_TYPES, f in (mnc_sorted, mnc_turned, mnc_filtered, mnc_ends)
+        n = 6
+        d, d1, d2 = mnc_shadow(T, n), mnc_shadow(T, n), mnc_shadow(T, n)
+        autodiff(Reverse, mnc_total, Active, Const(f), Duplicated(mnc_array(T, n), d))
+        autodiff(Reverse, mnc_total, Active, Const(f), BatchDuplicated(mnc_array(T, n), (d1, d2)))
+        @test mnc_read(d) == mnc_read(d1) == mnc_read(d2) == mnc_expected(T, mnc_counts(f, n))
+    end
 end
 
 @testset "copies of $T with $f, other modes" for T in (MNCInteger, MNCComplex, MNCLong), f in (mnc_copy, mnc_slice, mnc_vcat, mnc_up!, mnc_down!)

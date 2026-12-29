@@ -42,11 +42,7 @@ end
 
 # Statements that copy a `T` at the byte offset `at`, in the order of `memmove`: up from the first byte, or down from the last.
 function field_copy_statements(@nospecialize(T), @nospecialize(at), up::Bool)::Expr
-    if isprimitivetype(T)
-        # An integer of 24 bits, for example, has no derivative rule.
-        ispow2(sizeof(T)) || return repeated_copy_statements(UInt8, sizeof(T), 1, at, up)
-        return :(unsafe_store!(Ptr{$T}(to + $at), unsafe_load(Ptr{$T}(from + $at))))
-    end
+    isprimitivetype(T) && return :(unsafe_store!(Ptr{$T}(to + $at), unsafe_load(Ptr{$T}(from + $at))))
     n = fieldcount(T)
     if n > 1 && fieldtype(T, 1) === fieldtype(T, n)
         repeats = true
