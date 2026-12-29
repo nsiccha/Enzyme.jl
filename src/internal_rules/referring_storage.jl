@@ -9,7 +9,7 @@
 # The numbers in the elements follow the rules for vectors of numbers. The incoming ones are seeds for the final positions, so they
 # stay where they are when the elements move. Reverse moves the derivatives back to where the numbers were.
 @static if VERSION >= v"1.11-"
-    import .Compiler: clear_numbers!, move_numbers!, return_numbers!, numbers_are_zero
+    import .Compiler: clear_numbers!, move_numbers!, return_numbers!, has_output_seeds
 
     struct ReferringStorage{T}
         shadow::Vector{T}
@@ -81,7 +81,7 @@
         width < 0 && Enzyme.Compiler.hide_output_seeds!(shadow, nothing, -width)
         # The elements after the gap get other positions, but the seeds do not.
         rest = prefix - min(width, 0)
-        seeds = Memory{T}(undef, rest < n && width != 0 && !numbers_are_zero(shadow) ? n : 0)
+        seeds = Memory{T}(undef, rest < n && width != 0 && has_output_seeds(shadow) ? n : 0)
         isempty(seeds) || Base.unsafe_copyto!(seeds, 1, before.mem, Base.memoryrefoffset(before), n)
         changed = changed_references(f, shadow, args)
         saved = Memory{T}(undef, length(changed))
@@ -121,9 +121,8 @@
         length(shadow) == final_length && Enzyme.Compiler.remember_grown_vector!(shadow, final_length)
         rest = prefix - min(width, 0)
         dst, src = Base.memoryrefoffset(before), Base.memoryrefoffset(after)
-        # The old places have the derivatives of what another array did with the numbers there. New elements can lie on them.
-        clear_numbers!(after.mem, src + prefix, max(width, 0))
-        # Inside one `Memory`, at most one of the two parts has moved.
+        # Inside one `Memory`, at most one of the two parts has moved. The derivatives at the places of the new elements belong to the
+        # elements of another array that were there before. A store of a new element has taken its own.
         return_numbers!(before.mem, dst, after.mem, src, prefix)
         return_numbers!(before.mem, dst + rest, after.mem, src + rest + width, n - rest)
         # The deleted elements have not had a derivative since then.
