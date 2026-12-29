@@ -1842,7 +1842,7 @@ function emit_zero_shadows!(
         end
         args = LLVM.Value[flag, prim]
     else
-        args = LLVM.Value[unsafe_to_llvm(B, f), prim]
+        args = LLVM.Value[unsafe_to_llvm(B, f === make_zero ? make_zero_object : f), prim]
         if taken !== nothing
             flag = select!(B, taken, unsafe_to_llvm(B, true), unsafe_to_llvm(B, false))
             flag isa LLVM.Instruction && push!(created, flag)
@@ -1965,7 +1965,7 @@ function emit_aggregate_zero_shadows!(
     store!(B, prim, ptr)
     emit_writebarrier!(B, get_julia_inner_types(B, boxed, prim))
 
-    args = LLVM.Value[unsafe_to_llvm(B, make_zero), boxed]
+    args = LLVM.Value[unsafe_to_llvm(B, make_zero_object), boxed]
     if taken !== nothing
         flag = select!(B, taken, unsafe_to_llvm(B, true), unsafe_to_llvm(B, false))
         args = LLVM.Value[unsafe_to_llvm(B, shadow_if_taken), flag, args...]

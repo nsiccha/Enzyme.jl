@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and `gradient` give the right derivatives for structs whose fields hold numbers but have
+  no concrete type, as in `struct P; a; b; end` or `a::Real`. All such fields got the sum of their
+  derivatives, without an error, and the next call could start with old values. `make_zero`,
+  `make_zero!` and `remake_zero!` gave them one shared zero. The same holds for `Ref{Any}`, `Vector{Any}`,
+  `Dict{Symbol, Any}` and variables that a closure changes, and for two immutable structs with equal
+  contents. If a function reads such a field and a loop stores into it later, or if it copies an
+  immutable struct of that kind with `deepcopy`, the derivative of the read is no longer lost. It
+  still is if the function reads such a field of a mutable struct and also copies the struct with
+  `deepcopy`. With runtime activity, `deepcopy` of a struct of numbers that are all zero no longer
+  loses the derivative. Check for `untyped_field_zeros` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer loses the derivative of a number that is copied between arrays with missing
   values, as in `u[i] = v[i]` for elements of `Union{Missing, Float64}` or `Union{Nothing, Float64}`.
   There was no error. Not repaired: copies between arrays of `Union{Int, Float64}` and other unions of

@@ -105,6 +105,10 @@ Another typical example is sparse arrays, for which the sparsity pattern of `x` 
 
 To make sure that `∂f_∂x` has the right data layout, create it with `∂f_∂x = Enzyme.make_zero(x)`.
 
+Do not write such a shadow as a literal in a function if its fields have no concrete type.
+With `struct P; a; b; end`, Julia creates `P(0.0, 0.0)` and its two numbers only once, so each call would add to the derivatives of the call before.
+`Enzyme.make_zero` creates new numbers in each call.
+
 ### Circumventing Duplicated Restrictions / Advanced Memory Layout
 
 Advanced users may leverage Enzyme's memory semantics (only touching locations in the shadow that were touched in the primal) for additional performance/memory savings, at the obvious cost of potential safety if used incorrectly.
