@@ -117,3 +117,15 @@ function show_float_equalities!(mod::LLVM.Module)::Nothing
     end
     return nothing
 end
+
+"""
+    simplify_before_ad!(f::LLVM.Function)
+
+InstSimplify for a function that is differentiated afterwards (see [`hide_float_equalities!`](@ref)).
+"""
+function simplify_before_ad!(f::LLVM.Function)::Nothing
+    hide_float_equalities!(f)
+    run!(InstSimplifyPass(), f)
+    show_float_equalities!(f.parent)
+    return nothing
+end

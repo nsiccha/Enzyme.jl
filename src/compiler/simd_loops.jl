@@ -168,10 +168,11 @@ end
     may_write_or_exit(inst::LLVM.Instruction)::Bool
 
 Whether `inst` may write memory, synchronize, throw or not return. Any call counts, apart from
-the LLVM intrinsics that access no memory.
+the LLVM intrinsics that access no memory and the copies of `hide_float_equalities!`.
 """
 function may_write_or_exit(inst::LLVM.Instruction)::Bool
     if inst isa LLVM.CallInst
+        is_compared_float(inst) && return false
         callee = inst.called_operand
         return !(callee isa LLVM.Function && LLVM.isintrinsic(callee) && is_readnone(callee))
     end
