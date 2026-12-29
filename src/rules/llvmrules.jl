@@ -593,6 +593,44 @@ end
     return ((mode == pass || mode == API.DEM_ReverseModeCombined) && (isshadow || get_runtime_activity(gutils)), false)
 end
 
+# The distance of a data pointer from the start of its memory (`separate_data_distances!`). The shadow is the distance between the
+# shadows of the two addresses. The shadow of constant data starts where the data does.
+@register_fwd function distance_from_start_fwd(B, orig, gutils, normalR, shadowR)
+    (is_constant_value(gutils, orig) || unsafe_load(shadowR) == C_NULL) && return true
+    start, data = orig.operands[1], orig.operands[2]
+    width = get_width(gutils)
+    if is_constant_value(gutils, start) || is_constant_value(gutils, data)
+        distance = call_data_distance!(B, DISTANCE_FROM_START, new_from_original(gutils, start), new_from_original(gutils, data))
+        unsafe_store!(shadowR, same_in_every_lane(B, distance, width).ref)
+        return true
+    end
+    starts, datas = invert_pointer(gutils, start, B), invert_pointer(gutils, data, B)
+    if width == 1
+        shadow = call_data_distance!(B, DISTANCE_FROM_START, starts, datas)
+    else
+        shadow = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
+        for lane in 1:width
+            distance = call_data_distance!(B, DISTANCE_FROM_START, extract_value!(B, starts, lane - 1), extract_value!(B, datas, lane - 1))
+            shadow = insert_value!(B, shadow, distance, lane - 1)
+        end
+    end
+    unsafe_store!(shadowR, shadow.ref)
+    return true
+end
+
+@register_aug function distance_from_start_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    distance_from_start_fwd(B, orig, gutils, normalR, shadowR)
+end
+
+@register_rev function distance_from_start_rev(B, orig, gutils, tape)
+    return nothing
+end
+
+# Only the forward pass computes distances.
+@register_diffuse function distance_from_start_diffuse(orig::LLVM.CallInst, gutils::GradientUtils, @nospecialize(val::LLVM.Value), isshadow::Bool, mode::API.CDerivativeMode)
+    return (false, isshadow)
+end
+
 @register_rev function duplicate_rev(B, orig, gutils, tape)
     origops = orig.arguments
     ops = [new_from_original(gutils, o) for o in origops]
@@ -2895,6 +2933,13 @@ end
         @revfunc(range_note_rev),
         @fwdfunc(range_note_fwd),
         @diffusefunc(range_note_diffuse),
+    )
+    register_handler!(
+        (DISTANCE_FROM_START,),
+        @augfunc(distance_from_start_augfwd),
+        @revfunc(distance_from_start_rev),
+        @fwdfunc(distance_from_start_fwd),
+        @diffusefunc(distance_from_start_diffuse),
     )
     register_handler!(
         (LOST_UPDATE_CHECK,),

@@ -352,6 +352,15 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         return augment_storage(config, F, RT, x, indices, (;))
     end
 
+    function EnzymeRules.augmented_primal(
+            config::EnzymeRules.RevConfig,
+            ::Const{Enzyme.Compiler.Interpreter.RecordStorage{Core.kwcall}},
+            ::Type{RT},
+            keywords::Const, f::Const{typeof(sizehint!)}, x::ArrayStorageVector, n::Annotation{<:Integer},
+        ) where {RT}
+        return augment_storage(config, f.val, RT, x, (n,), pairs(keywords.val))
+    end
+
     function augment_storage(config, f, ::Type{RT}, x, indices, kwargs) where {RT}
         args = map(storage_index, indices)
         for shadow in array_storage_shadows(x)
@@ -385,6 +394,15 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             indices::Vararg{Annotation{<:Integer}, N},
         ) where {N, F}
         return reverse_storage(tape, x, Val(N))
+    end
+
+    function EnzymeRules.reverse(
+            ::EnzymeRules.RevConfig,
+            ::Const{Enzyme.Compiler.Interpreter.RecordStorage{Core.kwcall}},
+            dret, tape,
+            keywords::Const, ::Const{typeof(sizehint!)}, x::ArrayStorageVector, n::Annotation{<:Integer},
+        )
+        return reverse_storage(tape, x, Val(3))
     end
 
     function reverse_storage(tape, x, ::Val{N}) where {N}

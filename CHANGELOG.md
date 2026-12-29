@@ -16,11 +16,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   - On Julia 1.11 and later, this holds for `push!`, `append!`, `pop!`, `popfirst!`, `pushfirst!`, `insert!`,
     `deleteat!`, `resize!` and `sizehint!`.
   - On Julia 1.10, it holds for `push!`, `append!`, `pop!` and `resize!`. The other functions still stop with an
-    `EnzymeNoDerivativeError`, and the shadow does not get longer.
-  - An element with a number in a small union, such as `Union{Float64, Missing}`, is not covered.
+    `EnzymeNoDerivativeError`, and the shadow does not get longer. If the shadow holds derivatives before the call, they
+    can end up in other elements.
+  - Elements that also hold a `BigFloat`, a `BFloat16` or a number in a small union, such as `Union{Float64, Missing}`,
+    are not covered. Their derivatives can still be wrong without an error.
+  - If an element holds a `Float16` right beside a `Float32`, Enzyme can still stop with an error.
 
   This needs the libEnzyme build that this version declares.
   Check for `number_and_reference_records` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.11 and later, derivatives no longer end up in the wrong elements when a vector of structs and its shadow start
+  at different places in their memory. That is so after `popfirst!(v)` and `dv = make_zero(v)`. It happened without an error if
+  a loop read a number and an array from each element, as in `s += x.w * x.v[1]` for
+  `struct P; w::Float64; v::Vector{Float64}; end`. Reverse wrote some derivatives in front of or behind the shadow, and Forward
+  read tangents from there. Check for `vector_shadow_starts` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.11 and later, Reverse now gives the right gradient if a function removes or inserts elements of a vector
   while another array shares its memory, such as `m = reshape(w, 2, :)` and then `popfirst!(w)`. The derivative of
   `m[1]` ended up in another element of `w`, without an error. The repair is for vectors of floating-point numbers, of
@@ -31,7 +39,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   - `push!` or a similar function moves only one of `w` and its shadow to new memory. That happens if `w` has reserved
     memory, as after an earlier `push!`, and its shadow is `zeros(length(w))` or `make_zero(w)`, which have none.
   - The function makes a vector longer whose shadow shares its memory with another shadow that you passed.
-  - `sizehint!` with a keyword makes the memory of a vector of complex numbers, tuples or structs smaller.
 
   This needs the libEnzyme build that this version declares.
   Check for `shared_memory_resize` with `Enzyme.has_dogfood_repair`.

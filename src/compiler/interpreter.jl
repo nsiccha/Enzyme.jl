@@ -1768,12 +1768,15 @@ end
     struct RecordStorage{F} end
     @noinline (::RecordStorage{F})(v, n) where {F} = invoke(F, Tuple{Vector, Integer}, v, n)
     @noinline (::RecordStorage{F})(v, i, n) where {F} = invoke(F, Tuple{Vector, Integer, Integer}, v, i, n)
+    # A call with keywords, sizehint!(v, n; first, shrink).
+    @noinline (::RecordStorage{Core.kwcall})(kw, ::typeof(sizehint!), v, n) = invoke(sizehint!, Tuple{Vector, Integer}, v, n; kw...)
 
     const STORAGE_METHODS = (
         which(Base._growend!, (Vector, Integer)), which(Base._growbeg!, (Vector, Integer)),
         which(Base._growat!, (Vector, Integer, Integer)), which(Base._deleteend!, (Vector, Integer)),
         which(Base._deletebeg!, (Vector, Integer)), which(Base._deleteat!, (Vector, Integer, Integer)),
         which(sizehint!, (Vector, Integer)),
+        which(Core.kwcall, (NamedTuple{(:first,), Tuple{Bool}}, typeof(sizehint!), Vector, Integer)),
     )
 
     # Bit 0 marks a floating field, bit 1 an integer. A zero result
@@ -1816,8 +1819,11 @@ end
     end
 
     function record_storage_rewrite(interp, f, argtypes, sv)
+        # After kwcall come the keywords and the function, then the vector.
+        keywords = f === Core.kwcall
+        keywords && (length(argtypes) == 5 && widenconst(argtypes[3]) === typeof(sizehint!) || return nothing)
         length(argtypes) >= 2 || return nothing
-        A = widenconst(argtypes[2])
+        A = widenconst(argtypes[keywords ? 4 : 2])
         A isa DataType && isconcretetype(A) && A <: Vector || return nothing
         T = eltype(A)
         T isa DataType && !isprimitivetype(T) || return nothing
@@ -1834,7 +1840,7 @@ end
             1 <= n <= 16 && argtypes[5] === Core.Const(1) && argtypes[6] === Core.Const(n) || return nothing
             (COPY_RECORD_TUPLE, copy_record_tuple!)
         else
-            length(argtypes) in (3, 4) || return nothing
+            keywords || length(argtypes) in (3, 4) || return nothing
             (STORAGE_METHODS, RecordStorage{f}())
         end
         sig = Core.Compiler.argtypes_to_type(argtypes)
@@ -2540,7 +2546,7 @@ function enzyme_abstract_call_known(
             replacement = plain_property_rewrite(interp, argtypes, sv)
         end
         @static if VERSION >= v"1.11-"
-            if replacement === nothing && interp.reverse_rules && (f isa Enzyme.ArrayStorageChange || f === copy || f === copyto!)
+            if replacement === nothing && interp.reverse_rules && (f isa Enzyme.ArrayStorageChange || f === copy || f === copyto! || f === Core.kwcall)
                 replacement = record_storage_rewrite(interp, f, argtypes, sv)
             end
         end

@@ -7431,6 +7431,30 @@ function memtransfer_truetype(world::UInt, @nospecialize(ptr::LLVM.Value), @nosp
     return fullmd_entries_to_md(entries)
 end
 
+# Whether one register of type `ty`, loaded from `offset` in an element with the numbers `places`, holds floating-point numbers of
+# different types. An `i64` does that for a `Float16` and a `Float32`, and libEnzyme can give it only one type.
+function mixes_float_types(ty::LLVM.LLVMType, offset::Int, places::Vector{Tuple{Int, DataType}}, layout::LLVM.DataLayout)::Bool
+    if ty isa LLVM.ArrayType
+        size = Int(LLVM.abi_size(layout, ty.element_type))
+        for i in 0:(ty.length - 1)
+            mixes_float_types(ty.element_type, offset + i * size, places, layout) && return true
+        end
+        return false
+    elseif ty isa LLVM.StructType
+        for (i, F) in enumerate(ty.elements)
+            mixes_float_types(F, offset + Int(LLVM.offsetof(layout, ty, i)), places, layout) && return true
+        end
+        return false
+    end
+    stop, found = offset + Int(LLVM.storage_size(layout, ty)), nothing
+    for (start, F) in places
+        start < stop && start + sizeof(F) > offset || continue
+        found === nothing || found === F || return true
+        found = F
+    end
+    return false
+end
+
 # After Julia's optimizer combines adjacent field copies, a single load can
 # cover parts of several fields. For example, [3 x i64] can hold two Float64s
 # and an Int. Slice the inline element layout at the actual byte offset within
@@ -7456,6 +7480,7 @@ function type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
         isconcretetype(ET) && allocatedinline(ET) && sizeof(ET) > 0 || continue
         offset = Base.mod(offset, Base.aligned_sizeof(ET))
         offset + width <= sizeof(ET) || continue
+        mixes_float_types(ty, Int(offset), number_places(ET), layout) && continue
         tree = copy(typetree_in_world(enzyme_ctx.world, ET, ctx, dl, seen))
         shift!(tree, dl, offset, width, 0)
         ld.metadata["enzyme_type"] = to_md(tree, ctx)
@@ -8703,9 +8728,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         memcpy_sret_split!(mod; all_tracked = true)
         split_record_copies!(mod, job.world, enzyme_ctx)
         memcpy_alloca_to_loadstore(mod, job.world, enzyme_ctx)
-        has_growth_rule = force_recompute!(mod, primalf, enzyme_ctx)
+        has_growth_rule = force_recompute!(mod)
         API.EnzymeDetectReadonlyOrThrow(mod)
         mark_field_readers!(mod, enzyme_ctx)
+        separate_data_distances!(mod)
 
         adjointf, augmented_primalf, TapeType = enzyme!(
             job,
@@ -8726,6 +8752,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             removedRoots,
             enzyme_ctx,
         )
+        lower_data_distances!(mod)
         # The activity hints that must not reach an outer differentiation of the result.
         strip_activity_inactive_md!(mod)
         strip_shared_callee_marks!(mod)

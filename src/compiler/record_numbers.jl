@@ -44,7 +44,7 @@ end
         end
         return nothing
     end
-    # Adds the numbers of `count` elements to those in another `Memory`, and leaves zeros.
+    # Adds the numbers of `count` elements to those in another `Memory` or in another part of the same one, and leaves zeros.
     function add_numbers!(to::Memory{T}, dst::Int, from::Memory{T}, src::Int, count::Int) where {T}
         GC.@preserve to from for k in 0:(count - 1)
             add_numbers_at!(record_pointer(to, dst + k), record_pointer(from, src + k), T)

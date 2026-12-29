@@ -64,6 +64,14 @@
         return nothing
     end
 
+    # Whether the operation has put all `n` elements into another part of the same `Memory`, away from their old places. These then
+    # still hold the elements, too.
+    function leaves_old_places(before, after, n::Int, prefix::Int, width::Int)
+        width >= 0 && (prefix == 0 || prefix == n) || return false
+        moved = Base.memoryrefoffset(after) - Base.memoryrefoffset(before) + (prefix == 0 ? width : 0)
+        return abs(moved) >= n
+    end
+
     function change_referring_storage!(shadow::Vector{T}, f, args, inactive::Bool) where {T}
         before, n = shadow.ref, length(shadow)
         prefix, width = storage_change(f, n, args)
@@ -85,6 +93,8 @@
         after = shadow.ref
         if after.mem === before.mem
             check_changed_references(changed, n, prefix, width, before, after)
+            # The seeds do not belong to the old places, where another array can read the elements.
+            leaves_old_places(before, after, n, prefix, width) && clear_numbers!(before.mem, Base.memoryrefoffset(before), n)
         else
             saved = Memory{T}(undef, 0)
             # Reverse adds the derivatives to the old memory, which another array can use, too.
@@ -107,14 +117,16 @@
         prefix, width, saved = change.prefix, change.width, change.saved
         # The vector can be longer at the end than it was before. The new elements at its end then need what they refer to.
         # That is known before the first operation is undone.
-        (n < final_length || length(shadow) == final_length) && Enzyme.Compiler.remember_grown_vector!(shadow, final_length)
+        length(shadow) == final_length && Enzyme.Compiler.remember_grown_vector!(shadow, final_length)
         rest = prefix - min(width, 0)
         dst, src = Base.memoryrefoffset(before), Base.memoryrefoffset(after)
-        if before.mem === after.mem
+        if before.mem === after.mem && !leaves_old_places(before, after, n, prefix, width)
             # At most one of the two parts has moved.
             move_numbers!(before.mem, dst, after.mem, src, prefix)
             move_numbers!(before.mem, dst + rest, after.mem, src + rest + width, n - rest)
         else
+            # The old places have the derivatives of what another array did with the numbers there. New elements can lie on them.
+            clear_numbers!(after.mem, src + prefix, max(width, 0))
             add_numbers!(before.mem, dst, after.mem, src, prefix)
             add_numbers!(before.mem, dst + rest, after.mem, src + rest + width, n - rest)
         end

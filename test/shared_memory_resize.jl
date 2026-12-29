@@ -274,6 +274,28 @@ using Enzyme, Test
         @test weights == forth
     end
 
+    # Julia resolves `popfirst!` when the program runs, and the reverse part in split mode still finds the first number.
+    @noinline smr_untyped(r::Base.RefValue{Any}) = r[]
+    smr_number(x) = first(x)
+    function smr_untyped_popfirst!(w)
+        r = Ref{Any}(w)
+        a = smr_number(w[1])^2
+        popfirst!(smr_untyped(r))
+        return a * smr_number(w[1])
+    end
+    @testset "popfirst! of an untyped vector, elements $T, split $split" for T in (Float64, NTuple{2, Float64}, Tuple{Float64, Int}), split in (false, true)
+        make(x) = T === Float64 ? x : T((x, 0))
+        w, dw = make.([2.0, 3.0, 5.0]), make.([0.0, 0.0, 0.0])
+        if split
+            fwd, rev = autodiff_thunk(ReverseSplitNoPrimal, Const{typeof(smr_untyped_popfirst!)}, Active, Duplicated{Vector{T}})
+            tape, = fwd(Const(smr_untyped_popfirst!), Duplicated(w, dw))
+            rev(Const(smr_untyped_popfirst!), Duplicated(w, dw), 1.0, tape)
+        else
+            autodiff(Reverse, smr_untyped_popfirst!, Active, Duplicated(w, dw))
+        end
+        @test smr_number.(dw) == [12, 4, 0]
+    end
+
     # The forward and the reverse part in two calls. The caller writes seeds between the two, at the positions that the
     # forward part left.
     @testset "split mode, $f!" for f! in (smr_popfirst!, smr_deleteat!, smr_replace_first!)

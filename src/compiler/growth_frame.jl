@@ -15,7 +15,7 @@ const FloatWorkspaceVector = Union{Vector{Float64}, Vector{Float32}, Vector{Floa
 struct RecordWorkspace
     shadow::Vector
     stride::Int
-    # For records with references: the final elements of the shadow, with zeros for their numbers.
+    # For records with references: the start of a `Memory` with the final elements of the shadow, with zeros for their numbers.
     final::Any
     @static if VERSION >= v"1.11-"
         function RecordWorkspace(shadow::Vector{T}) where {T}
@@ -23,7 +23,7 @@ struct RecordWorkspace
             final = Memory{T}(undef, length(shadow))
             isempty(final) || Base.unsafe_copyto!(final, 1, shadow.ref.mem, Base.memoryrefoffset(shadow.ref), length(final))
             clear_numbers!(final, 1, length(final))
-            return new(shadow, Base.elsize(shadow), final)
+            return new(shadow, Base.elsize(shadow), memoryref(final))
         end
     else
         # A slot can leave only Vector in the grow's signature. Read the
@@ -162,8 +162,12 @@ end
 
 @noinline function remember_grown_vector!(v::Union{Vector, RecordWorkspace}, n::Int)
     state = growth_state()
-    # The copy of the final elements is made once.
-    v isa Vector && !isbitstype(eltype(v)) && state isa PendingGrowth && is_remembered(state, v) && return nothing
+    if v isa Vector && !isbitstype(eltype(v))
+        # Only the last operation of the forward pass finds the final elements in the shadow. A shorter one has been here before,
+        # perhaps in the list of another call or task, or the vector has got longer since the forward pass.
+        length(v) == n || return nothing
+        state isa PendingGrowth && is_remembered(state, v) && return nothing
+    end
     shadow = if VERSION >= v"1.11-" && !(v isa FloatWorkspaceVector)
         RecordWorkspace(v)
     else
@@ -185,11 +189,10 @@ end
     return nothing
 end
 
-# Whether one of the newest entries is for `v`. A loop grows few vectors at a time. For more, there are several copies of the final
-# elements, and the oldest one counts.
+# Whether one of the newest entries is for `v`. The search does not take longer than the copy of the final elements that it avoids.
 function is_remembered(state::PendingGrowth, v::Vector)
     entry = state.next
-    for _ in 1:8
+    for _ in 1:max(8, length(v))
         workspace = entry.shadow
         workspace isa RecordWorkspace && workspace.shadow === v && return true
         entry === state && return false
@@ -203,6 +206,11 @@ function merge_growth(head::GrowthState, child::GrowthState)
     child isa PendingGrowth || return head
     head isa Union{GrowthActive, OutputSeeds} && return child
     head isa PendingGrowth || error("Vector growth without a parent reverse pass")
+    if child.next === child
+        # A function that calls another one again and again for the same vector does not need the elements of each call.
+        workspace = child.shadow
+        workspace isa RecordWorkspace && refers_to_objects(workspace) && is_remembered(head, workspace.shadow) && return head
+    end
     head.next, child.next = child.next, head.next
     return head
 end
@@ -239,7 +247,7 @@ function extend_workspace!(entry::RecordWorkspace, n)
     shadow, stride, final = entry.shadow, entry.stride, entry.final
     len = @static VERSION >= v"1.11-" ? getfield(shadow, :size)[1] : length(shadow)
     if final !== nothing
-        len < n && @static VERSION >= v"1.11-" && extend_with_references!(shadow, final, len, n, stride)
+        len < n && @static VERSION >= v"1.11-" && extend_with_references!(shadow, final, len, n)
     elseif len < n
         # Only pointer-free records reach this path. All-zero bits
         # represent zero for every supported field, including padding.
@@ -253,19 +261,20 @@ function extend_workspace!(entry::RecordWorkspace, n)
 end
 
 @static if VERSION >= v"1.11-"
-    # C functions, so that there is no call that depends on the element type.
-    function extend_with_references!(@nospecialize(shadow::Vector), @nospecialize(final), len::Int, n::Int, stride::Int)
-        ccall(:jl_array_grow_end, Cvoid, (Any, Csize_t), shadow, n - len)
+    # Only the workspace has the `Memory` with the final elements, so the shadow takes it. Other arrays can use what is behind the
+    # elements in the old one. There is no call here that depends on the element type.
+    function extend_with_references!(@nospecialize(shadow::Vector), @nospecialize(final), len::Int, n::Int)
         GC.@preserve shadow final begin
-            # A vector begins with the pointer to its first element and the `Memory`, a `Memory` with its length and the pointer.
-            header = ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), shadow)
-            memory = unsafe_load(Ptr{Any}(header), 2)
-            source = unsafe_load(ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), final), 2)
+            # A vector and a `MemoryRef` begin with the pointer to the first element and the `Memory`.
+            from = ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), shadow)
+            to = ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), final)
             ccall(
                 :jl_genericmemory_copyto, Cvoid, (Any, Ptr{Cvoid}, Any, Ptr{Cvoid}, Csize_t),
-                memory, unsafe_load(header) + stride * len, final, source + stride * len, n - len,
+                unsafe_load(Ptr{Any}(to), 2), unsafe_load(to), unsafe_load(Ptr{Any}(from), 2), unsafe_load(from), len,
             )
         end
+        setfield!(shadow, :ref, final)
+        setfield!(shadow, :size, (n,))
         return nothing
     end
 end
@@ -299,13 +308,42 @@ function finish_growth_frame!(previous)
     e === previous || set_growth_state!(previous)
     if e isa PendingGrowth
         tail = e
+        has_references = false
         while true
             e = e.next
-            extend_workspace!(e.shadow, e.n)
+            has_references |= refers_to_objects(e.shadow)
+            refers_to_objects(e.shadow) || extend_workspace!(e.shadow, e.n)
             e === tail && break
         end
+        has_references && extend_oldest_first!(tail)
     end
     return nothing
+end
+
+refers_to_objects(::FloatWorkspaceVector) = false
+refers_to_objects(workspace::RecordWorkspace) = workspace.final !== nothing
+
+# A vector can have several entries, from calls that Julia resolves when the program runs. The oldest one has its final elements.
+function extend_oldest_first!(oldest::PendingGrowth)
+    entry = oldest_growth_first!(oldest)
+    while true
+        refers_to_objects(entry.shadow) && extend_workspace!(entry.shadow, entry.n)
+        entry = entry.next
+        entry === oldest && break
+    end
+    return nothing
+end
+
+# Turn the list around, which ends with the oldest entry. Returns that.
+function oldest_growth_first!(oldest::PendingGrowth)
+    last, entry = oldest, oldest.next
+    while entry !== oldest
+        next = entry.next
+        entry.next = last
+        last, entry = entry, next
+    end
+    oldest.next = last
+    return oldest
 end
 
 function require_growth_frame!(mod; dynamic = false)

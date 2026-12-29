@@ -1,0 +1,2 @@
+summary = "On Julia 1.11 and later, Forward and Reverse use the right elements of the shadow if a loop reads a number and an array from each element of a vector of structs, and the vector and its shadow start at different places in their memory, such as after popfirst!(v) and make_zero(v). Derivatives ended up in other elements, or in front of or behind the shadow, without an error."
+tests = ["test/vector_starts.jl"]

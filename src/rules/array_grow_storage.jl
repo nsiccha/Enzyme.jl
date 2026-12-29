@@ -211,8 +211,12 @@
                 # Julia reallocates a String it shares in place of the old one.
                 owner isa String && return earlier
                 references ? Any[owner, gc_buffer_keeper(shadow, data, offset, maxsize, n, 0x0002)] : owner
+            elseif references
+                keeper = gc_buffer_keeper(shadow, data, offset, maxsize, n, 0x0002)
+                # The elements of a small array can be a part of the array object itself.
+                how == 0 ? Any[shadow, keeper] : keeper
             else
-                references ? gc_buffer_keeper(shadow, data, offset, maxsize, n, 0x0002) : nothing
+                nothing
             end
             elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
             capacity = max(grown_capacity(maxsize), needed)

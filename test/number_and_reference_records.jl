@@ -129,9 +129,49 @@ function nar_stack(v)
     end
     return s * nar_first(v)
 end
+# Calls that Julia resolves when the program runs, and tasks. Each keeps a list of its own of the vectors that get longer.
+@noinline nar_untyped(r::Base.RefValue{Any}) = r[]
+nar_add!(v, i) = (push!(v, v[i]); nothing)
+nar_fill!(v, n) = (
+    for _ in 1:n
+        push!(v, v[1])
+    end; nothing
+)
+function nar_untyped_pushes(v)
+    r = Ref{Any}(v)
+    push!(nar_untyped(r), v[2])
+    push!(nar_untyped(r), v[3])
+    return nar_value(v[5]) * nar_value(v[6])
+end
+function nar_untyped_fill(v)
+    r = Ref{Any}(v)
+    nar_fill!(nar_untyped(r), 1)
+    nar_fill!(nar_untyped(r), 100)
+    return nar_first(v) * nar_value(v[end])
+end
+function nar_task_pushes(v)
+    wait(Threads.@spawn nar_add!(v, 1))
+    wait(Threads.@spawn nar_add!(v, 2))
+    return nar_value(v[5]) * nar_value(v[6])
+end
+function nar_untyped_popfirst(v)
+    r = Ref{Any}(v)
+    a = nar_first(v)
+    popfirst!(nar_untyped(r))
+    return a^2 * nar_first(v)
+end
+function nar_untyped_mix(v)
+    r = Ref{Any}(v)
+    a = nar_first(v)
+    push!(nar_untyped(r), v[2])
+    popfirst!(nar_untyped(r))
+    insert!(nar_untyped(r), 2, v[1])
+    return a * nar_sum(v)
+end
 const NAR_PROGRAMS = (
-    nar_pop, nar_push, nar_append, nar_resize, nar_stack, nar_sizehint, (
+    nar_pop, nar_push, nar_append, nar_resize, nar_stack, nar_sizehint, nar_untyped_pushes, nar_untyped_fill, (
         NAR_ALL ? (
+                nar_task_pushes, nar_untyped_popfirst, nar_untyped_mix,
                 nar_popfirst, nar_sum_popfirst, nar_popfirst_twice, nar_deleteat, nar_delete_range, nar_pushfirst, nar_insert, nar_loop,
                 nar_queue,
             ) : ()
@@ -293,4 +333,110 @@ end
     @testset "$removed removed elements, weights $weighted" for removed in (0, 5), weighted in (NAR_ALL ? (false, true) : (false,))
         @test filter(seed -> !nar_random_check(T, seed, mode, removed, weighted), 1:200) == []
     end
+end
+
+# `sizehint!` with keywords. `prepend!` of an iterator uses `first = true`.
+nar_hint!(v, first, shrink) = (sizehint!(v, 50; first, shrink); nothing)
+nar_hint_first!(v, first, shrink) = (sizehint!(v, 50; first = true); pushfirst!(v, v[2]); nothing)
+nar_prepend!(v, first, shrink) = (prepend!(v, (x for x in (v[2], v[1]))); nothing)
+@static if NAR_ALL
+    @testset "weights and sizehint! with first = $first, shrink = $shrink, $T, $f" for T in (NARPoint, NARNested, NARMiddle),
+            first in (false, true), shrink in (false, true), (f, want) in (
+                (nar_hint!, [1, 2, 3, 4]), (nar_hint_first!, [2, 1 + 3, 4, 0]), (nar_prepend!, [2 + 3, 1 + 4, 0, 0]),
+            )
+        make() = nar_elements(T, [1.0, 2.0, 3.0, 4.0], ones(4))
+        d = make()
+        autodiff(Reverse, f, Const, Duplicated(make(), d), Const(first), Const(shrink))
+        @test nar_number.(d[1:4]) == want
+        # More memory than the elements need, so that `shrink` makes it smaller.
+        v, d = sizehint!(make(), 500), make()
+        autodiff(Reverse, f, Const, Duplicated(v, d), Const(first), Const(shrink))
+        @test nar_number.(d[1:4]) == want
+    end
+
+    # Another array reads elements at the places that they had before `push!` moved them to the front of the same memory.
+    function nar_old_places(v)
+        m = reshape(v, 2, :)
+        for _ in 1:6
+            popfirst!(v)
+        end
+        push!(v, v[1])
+        return 3 * nar_number(m[7]) + nar_number(v[1]) + 5 * nar_number(v[2]) + 7 * nar_number(v[3])
+    end
+    @testset "another array at the old places, $T" for T in (NARPoint, NARMiddle)
+        v, d = nar_elements(T, 1.0:8.0, ones(8)), nar_elements(T, zeros(8), zeros(8))
+        autodiff(Reverse, nar_old_places, Active, Duplicated(v, d))
+        @test nar_number.(d) == [0, 0, 0, 0, 0, 0, 3 + 1 + 7, 5]
+    end
+
+    # Two forward parts for the same vector, and a vector that the caller makes longer between the two halves.
+    @testset "split mode with other lengths" begin
+        types = (ReverseSplitNoPrimal, Const{typeof(nar_push)}, Active, Duplicated{Vector{NARPoint}})
+        forward, reverse = autodiff_thunk(types...)
+        make(n) = nar_elements(NARPoint, zeros(n), zeros(n))
+        v, d, e = nar_elements(NARPoint, NAR_W, NAR_A), make(4), make(5)
+        tape = forward(Const(nar_push), Duplicated(v, d))[1]
+        append!(v, nar_elements(NARPoint, ones(2000), ones(2000)))
+        reverse(Const(nar_push), Duplicated(v, d), 1.0, tape)
+        @test all(((x, y),) -> all(isapprox.(x, y; rtol = 1.0e-6)), zip(nar_numbers(d, 2), nar_slopes(nar_push, NARPoint)))
+        @test all(i -> isassigned(d, i) && nar_array(d[i]) isa Vector{Float64}, eachindex(d))
+
+        v, d = nar_elements(NARPoint, NAR_W, NAR_A), make(4)
+        first_tape = forward(Const(nar_push), Duplicated(v, d))[1]
+        second_tape = forward(Const(nar_push), Duplicated(v, e))[1]
+        reverse(Const(nar_push), Duplicated(v, e), 1.0, second_tape)
+        reverse(Const(nar_push), Duplicated(v, d), 1.0, first_tape)
+        GC.gc()
+        @test all(i -> isassigned(d, i) && nar_array(d[i]) isa Vector{Float64}, eachindex(d))
+        @test all(i -> isassigned(e, i) && nar_array(e[i]) isa Vector{Float64}, eachindex(e))
+    end
+
+    # The memory that Reverse uses does not grow with the length of the vectors.
+    function nar_queues(queues, n)
+        s = 0.0
+        for _ in 1:n, q in queues
+            x = popfirst!(q)
+            s += nar_number(x)^2
+            push!(q, x)
+        end
+        return s
+    end
+    function nar_queues_memory(length)
+        queues() = [nar_elements(NARPoint, ones(length), ones(length)) for _ in 1:12]
+        v, d = queues(), queues()
+        return @allocated autodiff(Reverse, nar_queues, Active, Duplicated(v, d), Const(100))
+    end
+    @testset "twelve queues" begin
+        nar_queues_memory(10)
+        @test nar_queues_memory(1000) < nar_queues_memory(10) + 2_000_000
+    end
+end
+
+# A `Float16` and a `Float32` that LLVM copies in one register
+struct NARSmall
+    h::Float16
+    f::Float32
+    v::Vector{Float64}
+end
+nar_small(x) = Float64(x.f) * x.v[1]
+nar_small_push(v) = (push!(v, v[2]); nar_small(v[3]))
+nar_small_loop(v, w) = (
+    for i in eachindex(v)
+        w[i] = v[i]
+    end; sum(nar_small, w)
+)
+@testset "Float16 beside Float32" begin
+    make(f, a) = [NARSmall(0.5, x, [y]) for (x, y) in zip(f, a)]
+    v, d = make((1.5, 2.5), (2.0, 3.0)), make((0, 0), (0.0, 0.0))
+    autodiff(Reverse, nar_small_push, Active, Duplicated(v, d))
+    @test [x.f for x in d[1:2]] == [0, 3] && [x.v[1] for x in d[1:2]] == [0, 2.5]
+    # Not covered, but this must not stop Julia.
+    v, d = make((1.5, 2.5), (2.0, 3.0)), make((0, 0), (0.0, 0.0))
+    right = try
+        autodiff(Reverse, nar_small_loop, Active, Duplicated(v, d), Duplicated(copy(v), make((0, 0), (0.0, 0.0))))
+        [x.f for x in d] == [2, 3] && [x.v[1] for x in d] == [1.5, 2.5]
+    catch e
+        e isa Enzyme.Compiler.EnzymeError
+    end
+    @test right
 end

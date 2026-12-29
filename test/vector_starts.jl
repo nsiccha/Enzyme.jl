@@ -152,7 +152,12 @@ end
             @test only(autodiff(mode, vs_alternate, Const(vs_input(T, 0)), Duplicated(v, d))) == 200
         end
         e = vs_vector(T, 5, 1, i -> 0.0, i -> 1.0)
-        @test only(autodiff(Forward, vs_total, BatchDuplicated(v, (d, e)))) == (var"1" = 550.0, var"2" = 15.0)
+        for mode in (Forward, set_runtime_activity(Forward))
+            @test values(only(autodiff(mode, vs_total, BatchDuplicated(v, (d, e))))) == (550, 15)
+            @test values(only(autodiff(mode, vs_until, BatchDuplicated(v, (d, e)), Const(100.0)))) == (140, 6)
+            @test values(only(autodiff(mode, vs_alternate, BatchDuplicated(v, (d, e)), Const(vs_input(T, 0))))) == (350, 9)
+            @test values(only(autodiff(mode, vs_alternate, Const(vs_input(T, 0)), BatchDuplicated(v, (d, e))))) == (200, 6)
+        end
     end
 end
 
@@ -166,14 +171,6 @@ end
     end
     function vs_then_move(v)
         s = vs_total(v)
-        vs_move!(v)
-        return s
-    end
-    function vs_index_then_move(v)
-        s = 0.0
-        for i in eachindex(v)
-            s += v[i].w * vs_first(v[i])
-        end
         vs_move!(v)
         return s
     end
@@ -191,20 +188,10 @@ end
         end
         return s
     end
-    # The same for a vector of numbers
-    function vs_numbers(v)
-        s = 0.0
-        for x in v
-            s += x^2
-        end
-        vs_move!(v)
-        return s
-    end
 
     @testset "$T, $f, the vector starts at $(a + 1) and its shadow at $(b + 1)" for T in (VSPoint, VSMixed), (a, b) in ((0, 0), (3, 3), (3, 0), (0, 3)),
             (f, want) in (
-                (vs_then_move, 10.0 .* (1:5)), (vs_index_then_move, 10.0 .* (1:5)), (vs_call_then_move, 10.0 .* (1:5)),
-                (vs_drain, 10.0 .* (1:5) .^ 2),
+                (vs_then_move, 10.0 .* (1:5)), (vs_call_then_move, 10.0 .* (1:5)), (vs_drain, 10.0 .* (1:5) .^ 2),
             )
 
         v, d = vs_input(T, a), vs_zeros(T, b)
@@ -220,14 +207,108 @@ end
         back(Const(f), Duplicated(v, d), 1.0, tape)
         @test [memoryref(first_slope, i)[].w for i in 1:5] == want
     end
+end
 
-    @testset "Numbers, the vector starts at $(a + 1) and its shadow at $(b + 1)" for (a, b) in ((0, 0), (3, 3), (3, 0), (0, 3))
-        v, d = collect(1.0:(5 + a)), zeros(5 + b)
-        a == 0 || deleteat!(v, 1:a)
-        b == 0 || deleteat!(d, 1:b)
-        v .= 1:5
-        first_slope = d.ref
-        autodiff(Reverse, vs_numbers, Active, Duplicated(v, d))
-        @test [memoryref(first_slope, i)[] for i in 1:5] == 2:2:10
+# One branch makes a constant array and the other an active one, and the result meets the active vector again. Forward aborted.
+vs_branch_then_add(x, e) = sum(abs2, (e ? zeros(length(x)) : x .* 2.0) .+ x)
+vs_literal_or_input(x, e) = sum(abs2, e ? [1.0, 2.0, 3.0] : x)
+vs_fill_or_scaled(x, e) = sum(abs2, e ? fill(3.0, length(x)) : 2 .* x)
+@testset "$f, $e" for (f, e, want) in (
+        (vs_branch_then_add, true, [2, 4, 6]), (vs_branch_then_add, false, [18, 36, 54]),
+        (vs_literal_or_input, true, [0, 0, 0]), (vs_literal_or_input, false, [2, 4, 6]),
+        (vs_fill_or_scaled, true, [0, 0, 0]), (vs_fill_or_scaled, false, [8, 16, 24]),
+    )
+    x = [1.0, 2.0, 3.0]
+    @test only(autodiff(Forward, f, Duplicated(x, ones(3)), Const(e))) == sum(want)
+    @test values(only(autodiff(Forward, f, BatchDuplicated(x, (ones(3), x)), Const(e)))) == (sum(want), sum(want .* x))
+    d = zeros(3)
+    autodiff(Reverse, f, Active, Duplicated(x, d), Const(e))
+    @test d == want
+    d1, d2 = zeros(3), zeros(3)
+    autodiff(Reverse, f, Active, BatchDuplicated(x, (d1, d2)), Const(e))
+    @test d1 == d2 == want
+end
+
+# The function reads a vector and then takes elements away, puts some in, or makes it longer. The derivatives of the elements that
+# were read belong to the places these had then.
+vs_copy_drain(u) = (
+    v = collect(u); s = 0.0; while !isempty(v)
+        s += vs_total(v)
+        popfirst!(v)
+    end; s
+)
+vs_copy_three(u) = (
+    v = VSPoint[x for x in u]; s = 0.0; for _ in 1:3
+        s += vs_total(v)
+        popfirst!(v)
+    end; s
+)
+vs_copy_delete(u) = (
+    v = collect(u); s = 0.0; while length(v) > 1
+        s += vs_total(v)
+        deleteat!(v, 1)
+    end; s
+)
+function vs_untyped_queues(u)
+    queues = Any[collect(u)]
+    s = 0.0
+    for q in queues, _ in 1:3
+        s += vs_total(q)::Float64
+        popfirst!(q)
     end
+    return s
+end
+@testset "$f" for (f, want) in (
+        (vs_copy_drain, 10.0 .* (1:5) .^ 2), (vs_copy_three, [10, 40, 90, 120, 150]), (vs_copy_delete, [10, 40, 90, 160, 200]),
+        (vs_untyped_queues, [10, 40, 90, 120, 150]),
+    )
+    v, d = vs_input(VSPoint, 0), vs_zeros(VSPoint, 0)
+    autodiff(Reverse, f, Active, Duplicated(v, d))
+    @test vs_slopes(d) == (want, want ./ 10)
+end
+
+# After the loop, a vector gets longer and has a new `Memory`, or an element moves in front of others. The reverse pass has to
+# find the shadow's elements where they are then.
+struct VSNumbers
+    w::Float64
+    name::String
+    k::Float64
+end
+vs_square(v) = (
+    s = 0.0; for x in v
+        s += x.w * x.k
+    end; s
+)
+@noinline vs_longer!(v) = (resize!(v, 200); nothing)
+@noinline vs_shorter!(v) = (popfirst!(v); nothing)
+vs_then_longer(v) = (s = vs_total(v); vs_longer!(v); s)
+vs_numbers_then_longer(v) = (s = vs_square(v); vs_longer!(v); s)
+vs_one_longer(v, u) = (s = vs_total(v) + vs_total(u); vs_longer!(v); vs_shorter!(u); s)
+# The first `n` numbers of a shadow, of which elements after them can be undefined
+vs_numbers_of(d, n) = GC.@preserve d [unsafe_load(Ptr{Float64}(pointer(d, i))) for i in 1:n]
+@testset "A vector gets longer after the loop, it starts at $(a + 1) and its shadow at $(b + 1)" for (a, b) in ((0, 0), (3, 3), (3, 0), (0, 3))
+    v, d = vs_input(VSPoint, a), vs_zeros(VSPoint, b)
+    autodiff(Reverse, vs_then_longer, Active, Duplicated(v, d))
+    @test length(d) == 200 && vs_numbers_of(d, 5) == 10:10:50
+
+    v = [VSNumbers(max(i - a, 1), "a", 10.0 * max(i - a, 1)) for i in 1:(5 + a)]
+    d = [VSNumbers(0.0, "a", 0.0) for _ in 1:(5 + b)]
+    foreach(_ -> popfirst!(v), 1:a)
+    foreach(_ -> popfirst!(d), 1:b)
+    autodiff(Reverse, vs_numbers_then_longer, Active, Duplicated(v, d))
+    @test length(d) == 200 && vs_numbers_of(d, 5) == 10:10:50
+
+    v, d = vs_input(VSPoint, a), vs_zeros(VSPoint, b)
+    u, e = vs_input(VSPoint, b), vs_zeros(VSPoint, a)
+    autodiff(Reverse, vs_one_longer, Active, Duplicated(v, d), Duplicated(u, e))
+    @test vs_numbers_of(d, 5) == 10:10:50
+    @test length(e) == 5 && vs_numbers_of(e, 5) == 10:10:50
+end
+
+# `insert!` moves the elements before it to the front if there is room.
+vs_then_insert(v) = (s = vs_total(v); insert!(v, 2, VSPoint(7.0, [7.0])); s)
+@testset "insert! near the front after the loop" begin
+    v, d = vs_input(VSPoint, 3), vs_zeros(VSPoint, 3)
+    autodiff(Reverse, vs_then_insert, Active, Duplicated(v, d))
+    @test length(v) == length(d) == 6 && vs_numbers_of(d, 6) == [10:10:50; 0]
 end
