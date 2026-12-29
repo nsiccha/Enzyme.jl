@@ -20,7 +20,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     can end up in other elements.
   - Elements that also hold a `BigFloat`, a `BFloat16` or a number in a small union, such as `Union{Float64, Missing}`,
     are not covered. Their derivatives can still be wrong without an error.
-  - If an element holds a `Float16` right beside a `Float32`, Enzyme can still stop with an error.
+  - If an element holds a `Float16` right beside a `Float32`, Enzyme can still end the Julia process with a failed assertion
+    while it compiles, also without a change of the length.
 
   This needs the libEnzyme build that this version declares.
   Check for `number_and_reference_records` with `Enzyme.has_dogfood_repair`.

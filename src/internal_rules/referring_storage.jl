@@ -9,7 +9,7 @@
 # The numbers in the elements follow the rules for vectors of numbers. The incoming ones are seeds for the final positions, so they
 # stay where they are when the elements move. Reverse moves the derivatives back to where the numbers were.
 @static if VERSION >= v"1.11-"
-    import .Compiler: clear_numbers!, move_numbers!, add_numbers!, numbers_are_zero
+    import .Compiler: clear_numbers!, move_numbers!, return_numbers!, numbers_are_zero
 
     struct ReferringStorage{T}
         shadow::Vector{T}
@@ -64,12 +64,14 @@
         return nothing
     end
 
-    # Whether the operation has put all `n` elements into another part of the same `Memory`, away from their old places. These then
-    # still hold the elements, too.
-    function leaves_old_places(before, after, n::Int, prefix::Int, width::Int)
-        width >= 0 && (prefix == 0 || prefix == n) || return false
-        moved = Base.memoryrefoffset(after) - Base.memoryrefoffset(before) + (prefix == 0 ? width : 0)
-        return abs(moved) >= n
+    # Clear the numbers at the places of the `n` elements before the operation that are not places of the `count` elements after it.
+    # The seeds do not belong there, and another array can still read the elements that were there.
+    function clear_left_places!(before::MemoryRef, after::MemoryRef, n::Int, count::Int)
+        start, stop = Base.memoryrefoffset(before), Base.memoryrefoffset(before) + n
+        first, last = Base.memoryrefoffset(after), Base.memoryrefoffset(after) + count
+        clear_numbers!(before.mem, start, clamp(first - start, 0, n))
+        clear_numbers!(before.mem, max(start, last), min(n, stop - last))
+        return nothing
     end
 
     function change_referring_storage!(shadow::Vector{T}, f, args, inactive::Bool) where {T}
@@ -93,8 +95,7 @@
         after = shadow.ref
         if after.mem === before.mem
             check_changed_references(changed, n, prefix, width, before, after)
-            # The seeds do not belong to the old places, where another array can read the elements.
-            leaves_old_places(before, after, n, prefix, width) && clear_numbers!(before.mem, Base.memoryrefoffset(before), n)
+            clear_left_places!(before, after, n, n + width)
         else
             saved = Memory{T}(undef, 0)
             # Reverse adds the derivatives to the old memory, which another array can use, too.
@@ -120,16 +121,11 @@
         length(shadow) == final_length && Enzyme.Compiler.remember_grown_vector!(shadow, final_length)
         rest = prefix - min(width, 0)
         dst, src = Base.memoryrefoffset(before), Base.memoryrefoffset(after)
-        if before.mem === after.mem && !leaves_old_places(before, after, n, prefix, width)
-            # At most one of the two parts has moved.
-            move_numbers!(before.mem, dst, after.mem, src, prefix)
-            move_numbers!(before.mem, dst + rest, after.mem, src + rest + width, n - rest)
-        else
-            # The old places have the derivatives of what another array did with the numbers there. New elements can lie on them.
-            clear_numbers!(after.mem, src + prefix, max(width, 0))
-            add_numbers!(before.mem, dst, after.mem, src, prefix)
-            add_numbers!(before.mem, dst + rest, after.mem, src + rest + width, n - rest)
-        end
+        # The old places have the derivatives of what another array did with the numbers there. New elements can lie on them.
+        clear_numbers!(after.mem, src + prefix, max(width, 0))
+        # Inside one `Memory`, at most one of the two parts has moved.
+        return_numbers!(before.mem, dst, after.mem, src, prefix)
+        return_numbers!(before.mem, dst + rest, after.mem, src + rest + width, n - rest)
         # The deleted elements have not had a derivative since then.
         clear_numbers!(before.mem, dst + prefix, rest - prefix)
         if !isempty(saved)
