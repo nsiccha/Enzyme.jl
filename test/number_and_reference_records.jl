@@ -490,6 +490,28 @@ nar_prepend!(v, first, shrink) = (prepend!(v, (x for x in (v[2], v[1]))); nothin
         @test nar_number.(d) == [0, 0, 0, 0, 0, 0, 3 + 1 + 7, 5]
     end
 
+    # The same with the arrays in the elements. Julia leaves the references in the old places.
+    function nar_old_elements(v)
+        m = reshape(v, 1, :)
+        for _ in 1:6
+            popfirst!(v)
+        end
+        push!(v, v[1])
+        return 3 * nar_total(m[7]) * nar_total(v[1]) + nar_total(v[3])^2
+    end
+    @testset "another array reads the old elements, room $room, weights $weighted, $T" for T in (NARPoint, NARMiddle), room in 0:3,
+            weighted in (false, true)
+
+        v, weights = nar_elements(T, 1.0:8.0, fill(0.5, 8)), weighted ? collect(1.0:8.0) : zeros(8)
+        d = nar_elements(T, weights, zeros(8))
+        darrays = nar_array.(d)
+        nar_with_room!(d, room)
+        autodiff(Reverse, nar_old_elements, Active, Duplicated(v, d))
+        # 4 t^2 with t = 7.0 * 0.5. The final vector has the elements 7, 8 and 7.
+        @test nar_number.(d[1:8]) == [0, 0, 0, 0, 0, 0, 14 + weights[1] + weights[3], weights[2]]
+        @test first.(darrays) == [0, 0, 0, 0, 0, 0, 196, 0]
+    end
+
     # Two forward parts for the same vector, and a vector that the caller makes longer between the two halves.
     @testset "split mode with other lengths" begin
         types = (ReverseSplitNoPrimal, Const{typeof(nar_push)}, Active, Duplicated{Vector{NARPoint}})
