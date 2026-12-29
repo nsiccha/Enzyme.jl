@@ -347,6 +347,14 @@ end
     # It has no shadow, so that the derivatives of what is stored there would be lost.
     @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Reverse, mnc_weighted, Active, Const(mnc_through_buffer), Duplicated([1.5, 2.5], zeros(2)))
 end
+mnc_into(c, x) = (copyto!(c, 1, mnc_handles(x), 1, 2); mnc_weighted(identity, c))
+mnc_appended(c, x) = mnc_weighted(identity, append!(c, mnc_handles(x)))
+@testset "a constant argument that receives copies with $f" for f in (mnc_into, mnc_appended)
+    @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Reverse, f, Active, Const(copy(MNC_KEPT)), Duplicated([1.5, 2.5], zeros(2)))
+    c, dc, d = copy(MNC_KEPT), [MNCHandle(0.0, C_NULL), MNCHandle(0.0, C_NULL)], zeros(2)
+    autodiff(Reverse, f, Active, Duplicated(c, dc), Duplicated([1.5, 2.5], d))
+    @test d == (f === mnc_into ? [1.0, 2.0] : [3.0, 4.0])
+end
 
 @testset "copies in Forward" begin
     for f in (mnc_copy, mnc_slice, mnc_up!), T in (MNCInteger, MNCComplex)
