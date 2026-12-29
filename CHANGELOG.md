@@ -21,8 +21,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Check for `array_grow_dynamic_shadow_address` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.11 and later, Reverse no longer clears derivatives of another array when it makes a shadow longer. That happened
   without an error if a function makes a vector longer whose shadow shares its memory with another shadow, such as that of `m`
-  for `w = vec(m); pop!(w)` and then `push!(w, x)` in the function. If the memory behind the shadow is in use, the shadow now
-  takes new memory, as the vector does, and no longer shares it with the other one after the call.
+  for `w = vec(m); pop!(w)` and then `push!(w, x)` in the function. After the call, the shadow now has new memory if the vector
+  has moved to new memory, and otherwise stays in its own. So the two shadows share memory if the two arrays do, also for the
+  next call.
   Check for `grown_shadow_memory` with `Enzyme.has_dogfood_repair`.
 - Reverse now gives the right gradient if a function changes the length of a vector whose elements hold numbers beside
   references, such as `Vector{P}` for `struct P; w::Float64; v::Vector{Float64}; end`. The derivatives of the numbers got

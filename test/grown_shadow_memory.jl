@@ -39,6 +39,46 @@ using Enzyme, Test
     grow_end(w, m, x) = (push!(w, x[]); 2 * number_of(m[1]) + 3 * number_of(m[4]) + number_of(w[4]))
     grow_local(w, x) = (v = vec(reshape(w, 1, :)); push!(v, x); 2 * number_of(w[1]) + 3 * number_of(w[2]))
 
+    grow_and_reserve(w, m, x) = (push!(w, x[]); sizehint!(w, 40); 2 * number_of(m[1]) + 3 * number_of(m[4]) + number_of(w[4]))
+    # The result needs `x` only if `w` and `m` share their memory.
+    store_in_shared(w, m, x) = (w[1] = x[]; number_of(m[1])^2)
+
+    @testset "The shadows share their memory after the call as the arrays do, $T, $f" for T in (Float32, Float64, ComplexF64, GrownPair, GrownCount),
+            f in (grow_front, grow_end, grow_and_reserve)
+        w, m = shared_memory(grown.(T, [1.0, 2.0, 3.0, 4.0]))
+        dw, dm = shared_memory(fill(zero_of(T), 4))
+        for _ in 1:3
+            autodiff(Reverse, f, Active, Duplicated(w, dw), Duplicated(m, dm), Duplicated(Ref(grown(T, 5.0)), Ref(zero_of(T))))
+            @test length(dw) == length(w)
+            @test (dw.ref.mem === dm.ref.mem) == (w.ref.mem === m.ref.mem)
+            dx = Ref(zero_of(T))
+            fill!(dw, zero_of(T))
+            fill!(dm, zero_of(T))
+            autodiff(Reverse, store_in_shared, Active, Duplicated(w, dw), Duplicated(m, dm), Duplicated(Ref(grown(T, 5.0)), dx))
+            @test number_of(dx[]) == (w.ref.mem === m.ref.mem ? 10 : 0)
+        end
+    end
+
+    push_one(w, x) = (push!(w, x[]); number_of(w[end])^2)
+    push_five(w, x) = (empty!(w); foreach(_ -> push!(w, x[]), 1:5); sum(e -> number_of(e)^2, w))
+    @testset "The memory of the shadow does not grow with each call, $T, $lanes shadows" for T in (Float64, GrownPair, GrownCount), lanes in (1, 2)
+        for (f, want) in ((push_one, 4), (push_five, 20))
+            w, dws = [grown(T, 1.0)], ntuple(_ -> [zero_of(T)], lanes)
+            for _ in 1:40
+                x, dxs = Ref(grown(T, 2.0)), ntuple(_ -> Ref(zero_of(T)), lanes)
+                if lanes == 1
+                    autodiff(Reverse, f, Active, Duplicated(w, dws[1]), Duplicated(x, dxs[1]))
+                else
+                    autodiff(Reverse, f, Active, BatchDuplicated(w, dws), BatchDuplicated(x, dxs))
+                end
+                @test all(dx -> number_of(dx[]) == want, dxs)
+                resize!(w, 1)
+                foreach(dw -> resize!(dw, 1), dws)
+            end
+            @test all(dw -> length(dw.ref.mem) <= 40, dws)
+        end
+    end
+
     @testset "A shadow that gets longer leaves other arrays alone, $T" for T in (Float32, Float64, ComplexF64, GrownPair, GrownCount)
         make(x) = grown.(T, x)
         for (f, dm_want, dx_want) in ((grow_front, [7, 0, 0, 3], 1), (grow_end, [2, 0, 0, 0], 4))

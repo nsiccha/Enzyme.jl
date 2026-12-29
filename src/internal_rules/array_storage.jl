@@ -130,6 +130,8 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
     function restore_array_storage_shadow(tape, final_length)
         before, dims, shadow, after, gap, inactive, together, saved = tape
         inactive === true && return nothing
+        # An operation that moves the vector to new memory counts too, for the shadow has to do the same at the end.
+        (dims[1] < final_length || before.mem !== after.mem) && Enzyme.Compiler.remember_grown_vector!(shadow, final_length)
         if gap === nothing && together && before.mem === after.mem
             return_storage_range!(before, after, 0, 0, dims[1])
         elseif gap !== nothing && together && before.mem === after.mem
@@ -154,7 +156,6 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
                 @inbounds shadow[j] = storage_move(records[i], shadow[j])
             end
         end
-        dims[1] < final_length && Enzyme.Compiler.remember_grown_vector!(shadow, final_length)
         return nothing
     end
 
