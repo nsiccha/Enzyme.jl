@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse differentiates structs that hold a `Float16` right beside a `Float32`, such as
+  `struct S; h::Float16; f::Float32; v::Vector{Float64}; end`. If a function copied such a struct, as in `v[1] = v[2]`, a swap or
+  a filter, Enzyme could end the Julia process while it compiled, with the failed assertion `ty == ty2`. LLVM copies both numbers
+  as one integer, and libEnzyme can give an integer only one number type. Enzyme now cuts the integer into its numbers before.
+  `push!` into an empty vector can still stop with an `IllegalTypeAnalysisException` or an `EnzymeNoTypeError` if the struct
+  has more numbers beside these two. On Julia 1.10, other programs with such structs can also still stop with an error, such as
+  a swap of two elements or a loop that looks for the greatest one. Check for `packed_floats` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse now gives the right gradient if a function reads a vector and then moves it to new storage with a
   call that Julia only finds when the program runs, such as `push!(r[], x)` for `r = Ref{Any}(v)`. The derivatives of what the
   function had read before got lost without an error, and Enzyme wrote to freed memory. That happened in split mode, and in
@@ -29,8 +36,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   - The gradient can still be wrong without an error if another array shares the memory of the vector, and `push!`, `insert!`
     or a similar function moves only one of the vector and its shadow to new memory. That happens if only one of them has
     reserved memory.
-  - If an element holds a `Float16` right beside a `Float32`, Enzyme can still end the Julia process with a failed assertion
-    while it compiles, also without a change of the length.
 
   This needs the libEnzyme build that this version declares.
   Check for `number_and_reference_records` with `Enzyme.has_dogfood_repair`.

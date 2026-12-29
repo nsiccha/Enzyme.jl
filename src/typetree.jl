@@ -307,6 +307,17 @@ function _get_offsets_typed(@nospecialize(T::Type))::OffsetCollection
     return OffsetEntry[(sT::API.CConcreteType, Int(sO)) for (sT, sO) in offs]
 end
 
+# The offset in `offs` of the part of a type that has the byte at `offset`, or -1 if there is none. The entries do not have the size
+# of an integer. A number of another type ends after its size, and the bytes behind it can be padding.
+function entry_at_offset(offs::OffsetCollection, offset::Int)::Int
+    at, type = -1, API.DT_Unknown
+    for (sT, sO) in offs
+        at < sO <= offset && ((at, type) = (sO, sT))
+    end
+    size = type == API.DT_Half || type == API.DT_BFloat16 ? 2 : type == API.DT_Float ? 4 : type == API.DT_Double ? 8 : typemax(Int) - at
+    return at + size > offset ? at : -1
+end
+
 """
     fullmd_entries(world, T, offset, lim)
     fullmd_entries(world, ET, offset, lim, sz_et)
@@ -318,16 +329,9 @@ function fullmd_entries(world::UInt, @nospecialize(T::Type), offset::Int, lim::I
     entries = OffsetEntry[]
     offs = Core._call_in_world_total(world, _get_offsets_typed, T)::OffsetCollection
 
-    minoff = -1
-    for (sT, sO) in offs
-        if sO >= offset
-            if sO == offset
-                minoff = sO
-            end
-        else
-            minoff = max(minoff, sO)
-        end
-    end
+    minoff = entry_at_offset(offs, offset)
+    # Nothing in padding has a derivative, as in an integer.
+    minoff == -1 && !isempty(offs) && push!(entries, (API.DT_Integer, 0))
 
     for (sT, sO) in offs
         if sO != minoff && (sO < offset)
@@ -349,16 +353,9 @@ function fullmd_entries(world::UInt, @nospecialize(ET::Type), offset::Int, lim::
     end_off = offset + lim
     nel = cld(end_off, sz_et)
 
-    minoff = -1
-    for (_, sO) in offs
-        if sO >= offset
-            if sO == offset
-                minoff = sO
-            end
-        else
-            minoff = max(minoff, sO)
-        end
-    end
+    minoff = entry_at_offset(offs, offset)
+    # Nothing in padding has a derivative, as in an integer.
+    minoff == -1 && push!(entries, (API.DT_Integer, 0))
 
     for (sT, sO) in offs
         if sO != minoff && sO < offset
