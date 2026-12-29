@@ -1,0 +1,2 @@
+summary = "Sums, running totals and reductions of values that may each be a `Float32` or a `Float64` differentiate, in Forward and Reverse: each read of such a value, which LLVM carries as integers or in a stack slot stored as one type and read as the other, takes a value of the type its tag names, and the elements of an array of both, copied ones included, are read and stored as the float that their tag names, through one data pointer per type"
+tests = ["test/mixed_float_payloads.jl"]

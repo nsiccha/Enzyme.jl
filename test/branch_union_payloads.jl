@@ -518,16 +518,9 @@ end
     check_payload_gradient(payload_loop, payload_loop_gradient, xs, active)
     check_payload_gradient(payload_branch, payload_branch_gradient, xs, active)
     check_payload_gradient(payload_counted, payload_counted_gradient, xs, active)
-    if VERSION >= v"1.11-"
-        # A `Float32` fills half of the union's slot. LLVM 18 and later keep the other
-        # half from the previous iteration and carry the slot around the loop, which
-        # leaves one value that is half a `Float64` and half a `Float32` (Enzyme todo
-        # 0dnj80r).
-        dxs = zero(xs)
-        @test_broken (autodiff(Reverse, payload_float32, Active, Duplicated(xs, dxs), Const(active)); dxs ≈ payload_float32_gradient(xs, active))
-    else
-        check_payload_gradient(payload_float32, payload_float32_gradient, xs, active)
-    end
+    # A `Float32` fills half of the union's slot. LLVM 18 and later keep the other half from the
+    # previous iteration and carry the slot around the loop.
+    check_payload_gradient(payload_float32, payload_float32_gradient, xs, active)
     @test autodiff(Reverse, payload_scalar, Active, Active(2.0), Const(true))[1][1] ≈ 2.0
     @test autodiff(Reverse, payload_scalar, Active, Active(-2.0), Const(false))[1][1] ≈ 1.0
     @test autodiff(Forward, payload_scalar, Duplicated(2.0, 1.0), Const(true))[1] ≈ 2.0
