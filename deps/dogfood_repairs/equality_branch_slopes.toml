@@ -1,0 +1,2 @@
+summary = "A branch entered by a == 1 (or !=, === or another number than 0) has the slope of the side that is taken, as it is written, in Forward and Reverse; the number was read as a constant there, and its derivative was silently 0 or too small"
+tests = ["test/equality_branch_slopes.jl"]

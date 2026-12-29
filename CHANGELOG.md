@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A branch entered by `a == 1` now has the slope of the side that is taken, as it is written,
+  in Forward and Reverse. `a == 1 ? 2 * sin(a) : sin(a) + sin(a)` had the slope 0 at 1 without
+  an error, where it is `2 * cos(1)`. LLVM and Julia read the constant in place of `a` behind
+  such a test, and its derivative was lost, in whole or in part. The same held for `!=`,
+  `isone`, `===`, `1 <= a <= 1` and every other number than 0; for 0 only `===` was affected.
+  Check with `Enzyme.has_dogfood_repair(:equality_branch_slopes)`.
+
 - Reverse can differentiate a function that uses an array in a `try` and later copies a number from
   one array into another, as in `u[k] = get(v, i, x)`. It raised `EnzymeNoTypeError`, because an array
   that Julia reads back from a stack slot after a `try` lost the type of its elements. Check for

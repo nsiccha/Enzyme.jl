@@ -2420,6 +2420,14 @@ else
     end
 end
 
+# Whether a call of `===` compares a real or complex floating-point number with a constant one.
+function compares_float_with_constant(argtypes::Vector{Any})::Bool
+    length(argtypes) == 3 || return false
+    (argtypes[2] isa Core.Const) != (argtypes[3] isa Core.Const) || return false
+    T = widenconst(argtypes[2])
+    return T === widenconst(argtypes[3]) && T <: Union{Base.IEEEFloat, Complex{<:Base.IEEEFloat}}
+end
+
 function enzyme_abstract_call_known(
         interp::EnzymeInterpreter{Handler},
         @nospecialize(f),
@@ -2429,6 +2437,13 @@ function enzyme_abstract_call_known(
         sv::AbsIntState,
         max_methods::Int,
     ) where {Handler}
+
+    # Where `a === 1.0` holds, inference reads the constant in place of `a`, whose derivative is
+    # then lost (repair `equality_branch_slopes`, src/compiler/float_equalities.jl). It cannot tell
+    # which variable was compared without the expressions of the arguments.
+    if f === (===) && compares_float_with_constant(arginfo.argtypes)
+        arginfo = ArgInfo(nothing, arginfo.argtypes)
+    end
 
     (; fargs, argtypes) = arginfo
 
