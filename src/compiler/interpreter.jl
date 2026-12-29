@@ -1733,6 +1733,7 @@ include("concatenation.jl")
 include("foreach.jl")
 include("tuple_map.jl")
 include("tuple_foldl.jl")
+include("field_copies.jl")
 
 @static if VERSION >= v"1.11-"
     # A Julia method signature cannot restrict T in Vector{T} to numeric
@@ -2631,6 +2632,12 @@ function enzyme_abstract_call_known(
         end
     end
 
+    if f === unsafe_copyto! && interp.reverse_rules
+        replacement = field_copy_rewrite(interp, argtypes, sv)
+        if replacement !== nothing
+            return infer_replacement(interp, replacement, arginfo, si, vtypes, sv, max_methods)
+        end
+    end
     @static if VERSION < v"1.11.0-"
     else
         if f === Base.unsafe_copyto! && length(argtypes) == 4 &&

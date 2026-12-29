@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse now gives right derivatives when an array of plain structs is copied whose numbers follow an
+  integer or have several types, for example `struct S; n::Int; x::Float64; end`. With `w = v[1:end]`, `vcat`,
+  `copyto!` or a copy inside one array, the derivative of `x` was lost without an error. For a `Float32` before a
+  `Float64` it was a wrong number, also with `copy`. Such arrays are now copied field by field in Reverse; arrays
+  with one type of number are copied as before. A direct call of `memmove` for such structs still has the fault.
+  Check for `mixed_number_copies` with `Enzyme.has_dogfood_repair`.
+
 - On Julia 1.12 and 1.13, Reverse can now differentiate sums of floating-point
   values stored in a `Vector{Any}`. When Julia could not infer the type
   of a value, `Base.reduce_first(Base.add_sum, value)` could raise

@@ -1,0 +1,2 @@
+summary = "Reverse copies each number of a plain struct with its own type, so a slice, copy, vcat or copyto! of an array of structs with an integer before a number, or with numbers of several types, gives right derivatives"
+tests = ["test/mixed_number_copies.jl"]

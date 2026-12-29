@@ -337,12 +337,14 @@ end
 """
     numbers_in_new_copy(orig)::Union{Nothing, StoredNumbers}
 
-The numbers in the elements that `orig` copies, if they lie beside references or in a union.
-`nothing` for other elements, which `arraycopy_common` treats as one kind of data all through.
+The numbers in the elements that `orig` copies, if they lie beside data of another type or in a
+union. `nothing` for other elements, which `arraycopy_common` treats as one kind of data all through.
 """
 function numbers_in_new_copy(orig::LLVM.CallInst)::Union{Nothing, StoredNumbers}
     legal, arty, _ = abs_typeof(orig.operands[1], enzyme_context())
-    (legal && isconcretetype(arty) && !isbitstype(eltype(arty))) || return nothing
+    (legal && isconcretetype(arty)) || return nothing
+    T = eltype(arty)
+    isbitstype(T) && !Interpreter.holds_mixed_numbers(T) && return nothing
     numbers = stored_numbers(arty, enzyme_world())
     return numbers === nothing || isempty(numbers.numbers) ? nothing : numbers
 end
