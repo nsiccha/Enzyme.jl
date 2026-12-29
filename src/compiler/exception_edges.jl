@@ -572,6 +572,8 @@ function reference_origins(address::Address, known::KnownFunctions)::Vector{Addr
         return Address[Address(base.operands[2], inside, deep), Address(base.operands[3], inside, deep)]
     elseif isa(base, LLVM.GetElementPtrInst)
         return Address[Address(base.operands[1], ANYWHERE, deep)]
+    elseif called_function_name(base) == DATA_AT_DISTANCE
+        return Address[Address(base.arguments[2], ANYWHERE, deep)]
     elseif is_address_call(base)
         return Address[Address(last(base.arguments), inside, deep)]
     elseif isa(base, LLVM.Argument) && is_passed_by_reference(base)
