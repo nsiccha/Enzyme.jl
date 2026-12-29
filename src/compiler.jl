@@ -4282,6 +4282,8 @@ function enzyme!(
     end
     runtimeActivity || mark_constant_storage!(mod, primalf, args_activity, read_later)
     mark_overwritten_reads!(mod, primalf, args_activity)
+    # The analyses above follow an address, but not the calls that this makes.
+    separate_data_distances!(mod)
 
     # The return of createprimal and gradient has this ABI
     #  It returns a struct containing the following values
@@ -8706,7 +8708,6 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         has_growth_rule = force_recompute!(mod)
         API.EnzymeDetectReadonlyOrThrow(mod)
         mark_field_readers!(mod, enzyme_ctx)
-        separate_data_distances!(mod)
 
         adjointf, augmented_primalf, TapeType = enzyme!(
             job,
@@ -8727,7 +8728,6 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             removedRoots,
             enzyme_ctx,
         )
-        lower_data_distances!(mod)
         # The activity hints that must not reach an outer differentiation of the result.
         strip_activity_inactive_md!(mod)
         strip_shared_callee_marks!(mod)
@@ -8740,6 +8740,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             link_split_existing!(mod, otherMod)
         end
         empty!(enzyme_ctx.modules_to_link)
+        # The derivative of this derivative needs the distances of its own shadows. It also could not tell a distance that the
+        # reverse pass reads back from a pointer. So the outermost derivative replaces the calls.
+        enzyme_ctx.without_growth_frame || lower_data_distances!(mod)
         if primal_target isa GPUCompiler.NativeCompilerTarget && mode != API.DEM_ForwardMode && !enzyme_ctx.without_growth_frame
             adjointf = protect_growth_frame!(mod, adjointf, mode, has_growth_rule, params.ABI <: FFIABI)
             if augmented_primalf !== nothing

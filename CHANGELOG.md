@@ -19,7 +19,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     `EnzymeNoDerivativeError`, and the shadow does not get longer. If the shadow holds derivatives before the call, they
     can end up in other elements.
   - Elements that also hold a `BigFloat`, a `BFloat16` or a number in a small union, such as `Union{Float64, Missing}`,
-    are not covered. Their derivatives can still be wrong without an error.
+    are not covered. Their derivatives can still be wrong without an error. Neither are elements that hold a vector of
+    their own type.
   - If an element holds a `Float16` right beside a `Float32`, Enzyme can still end the Julia process with a failed assertion
     while it compiles, also without a change of the length.
 
@@ -29,7 +30,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   at different places in their memory. That is so after `popfirst!(v)` and `dv = make_zero(v)`. It happened without an error if
   a loop read a number and an array from each element, as in `s += x.w * x.v[1]` for
   `struct P; w::Float64; v::Vector{Float64}; end`. Reverse wrote some derivatives in front of or behind the shadow, and Forward
-  read tangents from there. Check for `vector_shadow_starts` with `Enzyme.has_dogfood_repair`.
+  read tangents from there. These cases can still give a wrong derivative without an error if the starts differ:
+  - The function asks for the start of the vector itself, with `Base.memoryrefoffset(v.ref)`.
+  - The elements are small unions, such as `Union{Float64, Missing}`. Enzyme can then also write outside the shadow.
+  - You take a second derivative, such as Forward over Reverse. If the starts are the same, it is right.
+  - `push!` or a similar function moves the shadow to new memory, but not the vector, as that has reserved some.
+  - The function moves the start itself, with `setfield!(v, :ref, …)`, after a loop with `eachindex(v)`. That is so for equal
+    starts, too.
+
+  Check for `vector_shadow_starts` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.11 and later, Reverse now gives the right gradient if a function removes or inserts elements of a vector
   while another array shares its memory, such as `m = reshape(w, 2, :)` and then `popfirst!(w)`. The derivative of
   `m[1]` ended up in another element of `w`, without an error. The repair is for vectors of floating-point numbers, of

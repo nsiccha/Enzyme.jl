@@ -1604,7 +1604,7 @@ end
 const OBJECT_ID_CALLS = ("jl_object_id", "jl_object_id_")
 
 # Calls that only give another pointer to the array, which the walk follows.
-const ARRAY_POINTER_CALLS = ("julia.gc_loaded", "julia.pointer_from_objref", ARRAY_RESHAPES...)
+const ARRAY_POINTER_CALLS = ("julia.gc_loaded", "julia.pointer_from_objref", DATA_AT_DISTANCE, ARRAY_RESHAPES...)
 
 # Whether `fn` is the C function that compares two pieces of memory, as `==` does for arrays of integers, also under
 # the name of a call site (`known_blas_routine`). It stores nothing, and how they compare has no derivative.
@@ -2137,9 +2137,10 @@ function becomes_pointer(@nospecialize(address::LLVM.Value), seen::Set{LLVM.Valu
     return true
 end
 
-# Whether `val` is how far apart two addresses in the array are, from which Julia 1.12 computes an index.
+# Whether `val` is how far apart two addresses in the array are, from which Julia 1.12 computes an index, or how far behind the
+# start of its memory an array starts (`data_distance!`).
 is_distance(name::NamedArray, @nospecialize(val::LLVM.Value))::Bool =
-    isa(val, LLVM.Instruction) && val.opcode == LLVM.Opcode.Sub && all(Base.Fix1(is_address_in, name), val.operands)
+    isa(val, LLVM.SubInst) && (haskey(val.metadata, DATA_DISTANCE) || all(Base.Fix1(is_address_in, name), val.operands))
 is_address_in(name::NamedArray, @nospecialize(val::LLVM.Value))::Bool =
     isa(val, LLVM.PtrToIntInst) && reaches_numbers(name, val.operands[1])
 

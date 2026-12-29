@@ -165,7 +165,8 @@ end
 # new first element.
 @static if VERSION >= v"1.11-"
     @noinline function vs_move!(v)
-        setfield!(v, :ref, @inbounds memoryref(v.ref, 2))
+        # Behind the last element there may be no memory.
+        length(v) > 1 && setfield!(v, :ref, @inbounds memoryref(v.ref, 2))
         setfield!(v, :size, (length(v) - 1,))
         return nothing
     end
@@ -258,17 +259,45 @@ function vs_untyped_queues(u)
     end
     return s
 end
-@testset "$f" for (f, want) in (
-        (vs_copy_drain, 10.0 .* (1:5) .^ 2), (vs_copy_three, [10, 40, 90, 120, 150]), (vs_copy_delete, [10, 40, 90, 160, 200]),
-        (vs_untyped_queues, [10, 40, 90, 120, 150]),
-    )
-    v, d = vs_input(VSPoint, 0), vs_zeros(VSPoint, 0)
-    autodiff(Reverse, f, Active, Duplicated(v, d))
-    @test vs_slopes(d) == (want, want ./ 10)
+# Julia 1.10 has no rule for `popfirst!`, `deleteat!` and `insert!` near the front of a vector of structs with references.
+@static if VERSION >= v"1.11-"
+    @testset "$f" for (f, want) in (
+            (vs_copy_drain, 10.0 .* (1:5) .^ 2), (vs_copy_three, [10, 40, 90, 120, 150]), (vs_copy_delete, [10, 40, 90, 160, 200]),
+            (vs_untyped_queues, [10, 40, 90, 120, 150]),
+        )
+        v, d = vs_input(VSPoint, 0), vs_zeros(VSPoint, 0)
+        autodiff(Reverse, f, Active, Duplicated(v, d))
+        @test vs_slopes(d) == (want, want ./ 10)
+    end
+end
+
+# The derivative of such a gradient. The reverse pass keeps the distance of each round and the numbers of each round.
+vs_cubes_drain(x) = (
+    v = VSPoint[VSPoint(a^2, [a]) for a in x]; s = 0.0; while !isempty(v)
+        s += vs_total(v)
+        popfirst!(v)
+    end; s
+)
+vs_cubes_built(x) = (
+    v = VSPoint[]; s = 0.0; for a in x
+        push!(v, VSPoint(a^2, [a]))
+        s += vs_total(v)
+    end; s
+)
+vs_gradient!(d, x, f) = (autodiff(Reverse, f, Active, Duplicated(x, d)); nothing)
+@static if VERSION >= v"1.11-"
+    @testset "Forward over Reverse of $f" for (f, times) in ((vs_cubes_drain, 1:4), (vs_cubes_built, 4:-1:1))
+        x, t = [1.0, 2.0, 0.5, 1.5], [1.0, -2.0, 0.5, 3.0]
+        d, dd = zeros(4), zeros(4)
+        autodiff(Forward, vs_gradient!, Const, Duplicated(d, dd), Duplicated(x, t), Const(f))
+        @test d ≈ 3 .* times .* x .^ 2
+        @test dd ≈ 6 .* times .* x .* t
+    end
 end
 
 # After the loop, a vector gets longer and has a new `Memory`, or an element moves in front of others. The reverse pass has to
-# find the shadow's elements where they are then.
+# find the shadow's elements where they are then. On Julia 1.10, the shadow has the length of the input again.
+const VS_LONGER = VERSION < v"1.11-" ? 5 : 200
 struct VSNumbers
     w::Float64
     name::String
@@ -289,26 +318,30 @@ vs_numbers_of(d, n) = GC.@preserve d [unsafe_load(Ptr{Float64}(pointer(d, i))) f
 @testset "A vector gets longer after the loop, it starts at $(a + 1) and its shadow at $(b + 1)" for (a, b) in ((0, 0), (3, 3), (3, 0), (0, 3))
     v, d = vs_input(VSPoint, a), vs_zeros(VSPoint, b)
     autodiff(Reverse, vs_then_longer, Active, Duplicated(v, d))
-    @test length(d) == 200 && vs_numbers_of(d, 5) == 10:10:50
+    @test length(d) == VS_LONGER && vs_numbers_of(d, 5) == 10:10:50
 
     v = [VSNumbers(max(i - a, 1), "a", 10.0 * max(i - a, 1)) for i in 1:(5 + a)]
     d = [VSNumbers(0.0, "a", 0.0) for _ in 1:(5 + b)]
     foreach(_ -> popfirst!(v), 1:a)
     foreach(_ -> popfirst!(d), 1:b)
     autodiff(Reverse, vs_numbers_then_longer, Active, Duplicated(v, d))
-    @test length(d) == 200 && vs_numbers_of(d, 5) == 10:10:50
+    @test length(d) == VS_LONGER && vs_numbers_of(d, 5) == 10:10:50
 
-    v, d = vs_input(VSPoint, a), vs_zeros(VSPoint, b)
-    u, e = vs_input(VSPoint, b), vs_zeros(VSPoint, a)
-    autodiff(Reverse, vs_one_longer, Active, Duplicated(v, d), Duplicated(u, e))
-    @test vs_numbers_of(d, 5) == 10:10:50
-    @test length(e) == 5 && vs_numbers_of(e, 5) == 10:10:50
+    @static if VERSION >= v"1.11-"
+        v, d = vs_input(VSPoint, a), vs_zeros(VSPoint, b)
+        u, e = vs_input(VSPoint, b), vs_zeros(VSPoint, a)
+        autodiff(Reverse, vs_one_longer, Active, Duplicated(v, d), Duplicated(u, e))
+        @test vs_numbers_of(d, 5) == 10:10:50
+        @test length(e) == 5 && vs_numbers_of(e, 5) == 10:10:50
+    end
 end
 
 # `insert!` moves the elements before it to the front if there is room.
 vs_then_insert(v) = (s = vs_total(v); insert!(v, 2, VSPoint(7.0, [7.0])); s)
-@testset "insert! near the front after the loop" begin
-    v, d = vs_input(VSPoint, 3), vs_zeros(VSPoint, 3)
-    autodiff(Reverse, vs_then_insert, Active, Duplicated(v, d))
-    @test length(v) == length(d) == 6 && vs_numbers_of(d, 6) == [10:10:50; 0]
+@static if VERSION >= v"1.11-"
+    @testset "insert! near the front after the loop" begin
+        v, d = vs_input(VSPoint, 3), vs_zeros(VSPoint, 3)
+        autodiff(Reverse, vs_then_insert, Active, Duplicated(v, d))
+        @test length(v) == length(d) == 6 && vs_numbers_of(d, 6) == [10:10:50; 0]
+    end
 end

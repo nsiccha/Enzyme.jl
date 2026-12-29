@@ -260,6 +260,34 @@ using Enzyme, Test
     end
 
     # The caller's seeds belong to the final positions. A derivative by the seeds does too, also where they are zero.
+    # The shadow has free places where the vector has none, so only the vector needs a new memory. A store into it must not take the
+    # derivatives of the other array.
+    function smr_store_after_growth(w)
+        m = reshape(w, 1, :)
+        push!(w, w[1])
+        w[2] = 0.0
+        return m[2]^2 + 3 * w[1] + 5 * w[5]
+    end
+    function smr_drop_after_growth(w)
+        m = reshape(w, 1, :)
+        push!(w, w[1])
+        popfirst!(w)
+        return m[1] * w[1] + m[2]^2
+    end
+    @testset "a new memory only for the vector, room $front and $back, weight $weight, $f" for (front, back) in ((0, 0), (0, 3), (3, 0), (3, 3)),
+            weight in (0.0, 1.0), (f, want) in (
+                (smr_store_after_growth, weight == 0 ? [3 + 5, 6, 0, 0] : [3 + 5 + 1, 6, 1, 1]),
+                (smr_drop_after_growth, weight == 0 ? [3, 2 + 6, 0, 0] : [3 + 1, 2 + 6 + 1, 1, 0] .+ [0, 0, 0, 1]),
+            )
+        w, d = [2.0, 3.0, 5.0, 7.0], fill(weight, 4)
+        foreach(_ -> pushfirst!(d, 0.0), 1:front)
+        foreach(_ -> push!(d, 0.0), 1:back)
+        foreach(_ -> pop!(d), 1:back)
+        foreach(_ -> popfirst!(d), 1:front)
+        autodiff(Reverse, f, Active, Duplicated(w, d))
+        @test d[1:4] == want
+    end
+
     @testset "derivatives by the seeds, all $seed, $f!" for seed in (0.0, 1.0), (f!, back, forth) in (
                 (w -> (popfirst!(w); nothing), [0.0, 1.0, 2.0, 3.0], [10.0, 100.0, 0.0, 0.0]),
                 (w -> (deleteat!(w, 2); nothing), [1.0, 0.0, 2.0, 3.0], [1.0, 100.0, 0.0, 0.0]),

@@ -2,7 +2,7 @@
 #
 # As for the vectors of numbers in `array_storage.jl`, the reverse pass has to find the shadow as it was before the operation: it
 # loads the arrays of an element from there. The references move with their elements, in the shadow as in the vector itself. So the
-# shadow gets the same operation, and Reverse puts back the header and those references that the operation has changed. Julia
+# shadow changes as the vector has, and Reverse puts back the header and those references that the operation has changed. Julia
 # deletes the references of removed elements, and moves others inside the same `Memory`. If it takes a new one, the old one keeps
 # its references.
 #
@@ -19,7 +19,7 @@
         # The elements after the first `prefix` ones have moved by `width` positions. Those between are new, or deleted.
         prefix::Int
         width::Int
-        # The elements from position `first` on, as they were before the operation.
+        # What was in the `Memory` from the place `first` on, before the operation.
         first::Int
         saved::Memory{T}
         inactive::Bool
@@ -31,82 +31,85 @@
     storage_change(::typeof(sizehint!), n::Int, args) = (n, 0)
     storage_change(f, n::Int, args) = storage_gap(f, args)
 
-    # The positions whose references the operation changes, unless it takes a new `Memory`.
-    function changed_references(f, v::Vector, args)
-        n, offset, capacity = length(v), Base.memoryrefoffset(v.ref), length(v.ref.mem)
-        if f === Base._growend!
-            return offset + n + Int(args[1]) - 1 <= capacity ? (1:0) : (1:n)
-        elseif f === Base._growbeg!
-            return Int(args[1]) <= offset - 1 ? (1:0) : (1:n)
-        elseif f === Base._growat!
-            i = Int(args[1])
-            i == 1 && return changed_references(Base._growbeg!, v, (args[2],))
-            i == n + 1 && return changed_references(Base._growend!, v, (args[2],))
-            return i <= div(n, 2) ? (1:(i - 1)) : (i:n)
-        elseif f === Base._deletebeg!
-            return 1:Int(args[1])
-        elseif f === Base._deleteend!
-            return (n - Int(args[1]) + 1):n
-        elseif f === Base._deleteat!
-            i, width = Int(args[1]), Int(args[2])
-            return 2 * i + width <= n ? (1:(i + width - 1)) : (i:n)
-        else
-            return may_move(sizehint!, v, args; shrink = false) ? (1:n) : (1:0)
+    # The places in the `Memory` whose references change if the elements stay in it: the first `prefix` of the `n` elements from
+    # `start` on move by `shift` places, those after the gap by `shift + width`. The deleted ones go.
+    function changed_places(start::Int, n::Int, prefix::Int, width::Int, shift::Int)
+        rest, stop = prefix - min(width, 0), start + n
+        # Nothing moves and nothing is deleted at the end.
+        first, last = rest > prefix ? (start + prefix, start + rest - 1) : (typemax(Int), 0)
+        if shift != 0 && prefix > 0
+            first, last = min(first, start, start + shift), max(last, start + prefix - 1, start + shift + prefix - 1)
         end
+        if shift + width != 0 && rest < n
+            first = min(first, start + rest, start + rest + shift + width)
+            last = max(last, stop - 1, stop - 1 + shift + width)
+        end
+        return first > last ? (1:0) : (first:last)
     end
-    # This follows how Julia 1.11 to 1.13 move the elements. Do not go on with wrong references if another version does it differently.
-    function check_changed_references(changed, n::Int, prefix::Int, width::Int, before, after)
-        moved = Base.memoryrefoffset(after) - Base.memoryrefoffset(before)
-        rest = prefix - min(width, 0)
-        (moved == 0 || prefix == 0 || first(changed) <= 1 && last(changed) >= prefix) &&
-            (moved + width == 0 || rest == n || first(changed) <= rest + 1 && last(changed) >= n) ||
-            error("Enzyme does not know how this version of Julia moves the elements of a vector")
+
+    place_in_memory(mem::Memory, start::Int) = start == 1 ? memoryref(mem) : memoryref(memoryref(mem), start)
+
+    function unset_places!(mem::Memory, places::UnitRange{Int})
+        for place in places
+            Base._unsetindex!(place_in_memory(mem, place))
+        end
         return nothing
     end
 
-    # Clear the numbers at the places of the `n` elements before the operation that are not places of the `count` elements after it.
-    # The seeds do not belong there, and another array can still read the elements that were there.
-    function clear_left_places!(before::MemoryRef, after::MemoryRef, n::Int, count::Int)
-        start, stop = Base.memoryrefoffset(before), Base.memoryrefoffset(before) + n
-        first, last = Base.memoryrefoffset(after), Base.memoryrefoffset(after) + count
-        clear_numbers!(before.mem, start, clamp(first - start, 0, n))
-        clear_numbers!(before.mem, max(start, last), min(n, stop - last))
+    # Move the elements inside their `Memory`, see `changed_places`. The places that they leave hold nothing then. Neither does a gap
+    # between them. New elements at an end can have what another array has stored there.
+    function move_in_memory!(mem::Memory, start::Int, n::Int, prefix::Int, width::Int, shift::Int)
+        rest, first, last = prefix - min(width, 0), start + shift, start + shift + n + width - 1
+        # If both parts move to the right, the second one makes room for the first.
+        for part in (shift > 0 ? (2, 1) : (1, 2))
+            from, by, count = part == 1 ? (start, shift, prefix) : (start + rest, shift + width, n - rest)
+            by == 0 || count == 0 || Base.unsafe_copyto!(mem, from + by, mem, from, count)
+        end
+        unset_places!(mem, start:min(start + n - 1, first - 1))
+        unset_places!(mem, max(start, last + 1):(start + n - 1))
+        width > 0 && 0 < prefix < n && unset_places!(mem, (first + prefix):(first + prefix + width - 1))
         return nothing
     end
 
-    function change_referring_storage!(shadow::Vector{T}, f, args, inactive::Bool) where {T}
+    # Change the shadow as the operation has changed the vector, whose elements began at `old` and begin at `new` now. The shadow can
+    # have other room than the vector: `push!` has reserved some in a shadow that it has built. If the shadow stayed in its `Memory`
+    # while the vector took a new one, it would delete references that another array on the old `Memory` still needs. So the shadow
+    # takes a new one whenever the vector does, and also if there is no room for the same move.
+    function change_referring_storage!(shadow::Vector{T}, f, args, (old, new), inactive::Bool) where {T}
         before, n = shadow.ref, length(shadow)
         prefix, width = storage_change(f, n, args)
         inactive && return ReferringStorage{T}(shadow, before, before, n, prefix, width, 1, Memory{T}(undef, 0), true)
+        rest, count = prefix - min(width, 0), n + width
+        0 <= prefix && rest <= n || throw(DimensionMismatch("the shadow of a vector has only $n elements, too few for this operation"))
         width < 0 && Enzyme.Compiler.hide_output_seeds!(shadow, nothing, -width)
+        mem, start = before.mem, Base.memoryrefoffset(before)
         # The elements after the gap get other positions, but the seeds do not.
-        rest = prefix - min(width, 0)
         seeds = Memory{T}(undef, rest < n && width != 0 && has_output_seeds(shadow) ? n : 0)
-        isempty(seeds) || Base.unsafe_copyto!(seeds, 1, before.mem, Base.memoryrefoffset(before), n)
-        changed = changed_references(f, shadow, args)
+        isempty(seeds) || Base.unsafe_copyto!(seeds, 1, mem, start, n)
+        shift = Base.memoryrefoffset(new) - Base.memoryrefoffset(old)
+        stays = old.mem === new.mem && 1 <= start + shift <= max(length(mem), 1) && start + shift + count - 1 <= length(mem)
+        changed = stays ? changed_places(start, n, prefix, width, shift) : (1:0)
         saved = Memory{T}(undef, length(changed))
-        isempty(changed) || Base.unsafe_copyto!(saved, 1, before.mem, Base.memoryrefoffset(before) + first(changed) - 1, length(changed))
-        if f === sizehint!
-            # Reserve at the end, and never shrink: a caller's shadow can have more memory than the vector.
-            sizehint!(shadow, args[1]; shrink = false)
+        if stays
+            isempty(changed) || Base.unsafe_copyto!(saved, 1, mem, first(changed), length(changed))
+            move_in_memory!(mem, start, n, prefix, width, shift)
+            after = place_in_memory(mem, start + shift)
         else
-            f(shadow, args...)
-        end
-        after = shadow.ref
-        if after.mem === before.mem
-            check_changed_references(changed, n, prefix, width, before, after)
-            clear_left_places!(before, after, n, n + width)
-        else
-            saved = Memory{T}(undef, 0)
+            after = place_in_memory(Memory{T}(undef, length(new.mem)), Base.memoryrefoffset(new))
+            offset = Base.memoryrefoffset(after)
+            prefix == 0 || Base.unsafe_copyto!(after.mem, offset, mem, start, prefix)
+            rest == n || Base.unsafe_copyto!(after.mem, offset + rest + width, mem, start + rest, n - rest)
             # Reverse adds the derivatives to the old memory, which another array can use, too.
-            clear_numbers!(before.mem, Base.memoryrefoffset(before), n)
+            clear_numbers!(mem, start, n)
         end
         offset = Base.memoryrefoffset(after)
         clear_numbers!(after.mem, offset + prefix, max(width, 0))
+        setfield!(shadow, :ref, after)
+        setfield!(shadow, :size, (count,))
         if !isempty(seeds)
-            kept = min(n, n + width)
+            kept = min(n, count)
             move_numbers!(after.mem, offset, seeds, 1, kept)
-            clear_numbers!(after.mem, offset + kept, n + width - kept)
+            clear_numbers!(after.mem, offset + kept, count - kept)
         end
         width > 0 && Enzyme.Compiler.restore_output_seeds!(shadow, nothing, width)
         return ReferringStorage{T}(shadow, before, after, n, prefix, width, first(changed), saved, false)
@@ -128,9 +131,8 @@
         # The deleted elements have not had a derivative since then.
         clear_numbers!(before.mem, dst + prefix, rest - prefix)
         if !isempty(saved)
-            start = dst + change.first - 1
-            move_numbers!(saved, 1, before.mem, start, length(saved))
-            Base.unsafe_copyto!(before.mem, start, saved, 1, length(saved))
+            move_numbers!(saved, 1, before.mem, change.first, length(saved))
+            Base.unsafe_copyto!(before.mem, change.first, saved, 1, length(saved))
         end
         setfield!(shadow, :ref, before)
         setfield!(shadow, :size, (n,))
