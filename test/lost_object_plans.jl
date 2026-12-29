@@ -528,6 +528,51 @@ end
     end
 end
 
+# The direct store in lop_called_store does not reach the element that is read.
+# Its range alone cannot tell what the helper overwrote.
+@noinline lop_write_second(x) = (x[2] = 2 * x[2]; nothing)
+@noinline lop_read_second(p) = unsafe_load(p, 2)
+function lop_called_store(p, x)
+    x[1] = 2 * x[1]
+    lop_write_second(x)
+    return x[1] * unsafe_load(p, 2)^2
+end
+function lop_called_load(p, x)
+    x[2] = 2 * x[2]
+    return x[1] * lop_read_second(p)^2
+end
+function lop_choose_pointer(p, q, x, use_p)
+    x[2] = 2 * x[2]
+    return x[1] * unsafe_load(use_p ? p : q, 2)^2
+end
+function lop_called_gradient(mode, f, shared, shadow)
+    x, y = [1.0, 2.0, 1.5], [0.5, 2.5, 3.0]
+    dx, dy = zero(x), zero(y)
+    a, da = shared ? (x, dx) : (y, dy)
+    GC.@preserve x y dx dy begin
+        p = Const(pointer(a))
+        q = Duplicated(pointer(a), pointer(da))
+        if f == lop_choose_pointer
+            autodiff(mode, f, Active, p, q, Duplicated(x, dx), Const(!shadow))
+        else
+            autodiff(mode, f, Active, shadow ? q : p, Duplicated(x, dx))
+        end
+    end
+    return dx, dy
+end
+
+@testset "A helper writes or reads, or a branch picks the pointer" for mode in (Reverse, set_runtime_activity(Reverse))
+    for f in (lop_called_store, lop_called_load, lop_choose_pointer)
+        # Without runtime activity Enzyme already rejects mixing active and constant pointers.
+        mode == Reverse && f == lop_choose_pointer && continue
+        k = f == lop_called_store ? 2 : 1
+        @test_throws LOPError lop_called_gradient(mode, f, true, false)
+        @test lop_called_gradient(mode, f, true, true) == (k * [16, 16, 0], zeros(3))
+        @test lop_called_gradient(mode, f, false, false) == (k * [6.25, 0, 0], zeros(3))
+        @test lop_called_gradient(mode, f, false, true) == (k * [6.25, 0, 0], k * [0, 5, 0])
+    end
+end
+
 # The elements of the array hold a reference beside the number.
 mutable struct LOPRows{E}
     scale::Float64

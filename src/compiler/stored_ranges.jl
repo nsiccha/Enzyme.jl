@@ -337,25 +337,41 @@ function raw_pointer_load(inst::LLVM.LoadInst)::Bool
     return length(ops) >= 2 && md_node_name(ops[2]) == "jtbaa_data"
 end
 
-# Compare the bytes actually read with stores through the differentiated arguments.
-# There is no extent to infer from a Ptr, and it may already point into an array.
-function raw_pointer_sites(fn::LLVM.Function, writers::Vector{ArgumentArray})::Vector{RangeSite}
-    sites = RangeSite[]
-    isempty(writers) && return sites
-    dl = fn.parent.datalayout
-    for bb in fn.blocks, inst in bb.instructions
-        isa(inst, LLVM.LoadInst) && raw_pointer_load(inst) || continue
-        bytes = LLVM.ConstantInt(LLVM.Int64Type(), Int(LLVM.storage_size(dl, inst.value_type)))
-        push!(sites, RangeSite(inst, 0, false, inst.operands[1], bytes))
+# The functions that may read through a raw pointer, including callers. Only if the
+# notes cover every writer may the object search disregard these loads.
+mutable struct RawPointerReads
+    const readers::Set{LLVM.Function}
+    const loads::Vector{LLVM.LoadInst}
+    covered::Bool
+end
+
+function raw_pointer_reads(fn::LLVM.Function, writers::Vector{ArgumentArray})::Union{Nothing, RawPointerReads}
+    isempty(writers) && return nothing
+    readers = Set{LLVM.Function}()
+    for f in fn.parent.functions
+        for bb in f.blocks, inst in bb.instructions
+            isa(inst, LLVM.LoadInst) && raw_pointer_load(inst) || continue
+            push!(readers, f)
+            break
+        end
     end
-    isempty(sites) && return sites
+    isempty(readers) && return nothing
+    todo = collect(readers)
+    while !isempty(todo)
+        for use in pop!(todo).uses
+            call = use.user
+            isa(call, LLVM.CallInst) || continue
+            caller = call.parent.parent
+            caller in readers && continue
+            push!(readers, caller)
+            push!(todo, caller)
+        end
+    end
+    fn in readers || return nothing
     walk = ArrayWalk(true, may_catch_errors(fn))
     name = NamedArray(fn, ArrayRoots(writers), walk.summaries)
-    for access in array_accesses(fn, name, true, nothing, walk)
-        isa(access.inst, LLVM.StoreInst) && access.ptr !== nothing || continue
-        push!(sites, RangeSite(access.inst, 0, true, access.ptr, LLVM.ConstantInt(LLVM.Int64Type(), access.bytes)))
-    end
-    return last(sites).writes ? sites : empty!(sites)
+    isempty(array_accesses(fn, name, true, nothing, walk)) && return nothing
+    return RawPointerReads(readers, LLVM.LoadInst[], true)
 end
 
 # State of `note_stored_ranges!`. `stores` counts the stores that got a number. The function may read an array in
@@ -420,9 +436,6 @@ function note_access!(
         words = (pair_word(rw.layout, k), ranges_word(rw.layout, writer))
         call = range_call!(rw, B, NOTE_READ_RANGE, LLVM.Value[notes, LLVM.ConstantInt(i64, words[1]), LLVM.ConstantInt(i64, words[2]), place...])
         if reader == 0
-            # The derivative checks the pointer's activity on the note. The object search
-            # needs to know which loads it covers, even when the note precedes the loop.
-            site.inst.metadata[NOTED_RAW_READ] = LLVM.MDNode(LLVM.Metadata[])
             call.metadata[NOTED_RAW_READ] = LLVM.MDNode(LLVM.Metadata[])
         end
     end
@@ -468,22 +481,44 @@ too. Where neither can tell the bytes, the whole array counts. `derived` are the
 function note_stored_ranges!(
         rw::RangeWalk, fn::LLVM.Function, notes::LLVM.Value, readers::Vector{ArrayRoots}, writers::Vector{ArrayRoots},
         derived::DerivedValues, handed::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:(length(readers) + length(writers))];
-        sites::Vector{RangeSite} = RangeSite[],
+        raw::Union{Nothing, RawPointerReads} = nothing,
     )::Nothing
     push!(rw.active, fn)
     in_readers = NamedArray[NamedArray(fn, roots, rw.walk.summaries) for roots in readers]
     in_writers = NamedArray[NamedArray(fn, roots, rw.walk.summaries) for roots in writers]
     # All of `fn` is looked at before it changes.
+    sites = RangeSite[]
     inner = NotedCall[]
     entered = Dict{LLVM.Instruction, Bool}()
     for (writes, names) in ((false, in_readers), (true, in_writers)), (i, name) in enumerate(names)
-        constant = writes && stores_through_constant(rw, i)
-        writes && add_moves!(sites, fn, name, i)
+        # The last writer groups all differentiated arrays for the raw reads.
+        grouped = writes && i > length(rw.layout.writers)
+        constant = writes && !grouped && stores_through_constant(rw, i)
+        writes && !grouped && add_moves!(sites, fn, name, i)
         for access in array_accesses(fn, name, writes, constant ? derived : nothing, constant ? rw.constant_walk : rw.walk)
             # Nothing stores through what the differentiated function returns before it ends.
             writes && length(rw.active) == 1 && is_only_returned(access) && continue
             access.later && is_handed_back(fn, access.inst, handed[writes ? length(in_readers) + i : i]) && continue
-            add_range_sites!(rw, sites, inner, entered, access, i, writes, in_readers, in_writers, handed)
+            add_range_sites!(rw, sites, inner, entered, access, grouped ? 0 : i, writes, in_readers, in_writers, handed, raw)
+        end
+    end
+    if raw !== nothing
+        # A callee can read through a pointer without getting any array.
+        dl = fn.parent.datalayout
+        for bb in fn.blocks, inst in bb.instructions
+            if isa(inst, LLVM.LoadInst) && raw_pointer_load(inst)
+                bytes = LLVM.ConstantInt(LLVM.Int64Type(), Int(LLVM.storage_size(dl, inst.value_type)))
+                push!(sites, RangeSite(inst, 0, false, inst.operands[1], bytes))
+                push!(raw.loads, inst)
+            elseif isa(inst, LLVM.CallInst) && inst.called_operand in raw.readers && !haskey(entered, inst)
+                if takes_notes!(rw, inst)
+                    push!(inner, NotedCall(inst, in_readers, in_writers, handed))
+                else
+                    raw.covered = false
+                end
+            elseif isa(inst, LLVM.CallInst) && only_moves(inst) && any(Base.Fix1(reaches_array, last(in_writers)), inst.arguments)
+                raw.covered = false
+            end
         end
     end
     place_notes!(rw, fn, notes, sites, LLVM.BasicBlock[one.call.parent for one in inner])
@@ -491,7 +526,7 @@ function note_stored_ranges!(
         given = derived_arguments(derived, one.call)
         copied = pass_notes!(one.call, notes)
         in_copy = callee_activity(derived, copied, push!(given, false), rw.constant_walk)
-        note_stored_ranges!(rw, copied, last(copied.parameters), one.readers, one.writers, in_copy, one.handed)
+        note_stored_ranges!(rw, copied, last(copied.parameters), one.readers, one.writers, in_copy, one.handed; raw)
     end
     delete!(rw.active, fn)
     return nothing
@@ -543,7 +578,7 @@ end
 function add_range_sites!(
         rw::RangeWalk, sites::Vector{RangeSite}, inner::Vector{NotedCall}, entered::Dict{LLVM.Instruction, Bool},
         access::ArrayAccess, number::Int, writes::Bool, readers::Vector{NamedArray}, writers::Vector{NamedArray},
-        handed::Vector{Vector{Int}},
+        handed::Vector{Vector{Int}}, raw::Union{Nothing, RawPointerReads},
     )::Nothing
     inst = access.inst
     i64 = LLVM.Int64Type()
@@ -557,13 +592,19 @@ function add_range_sites!(
             push!(sites, RangeSite(inst, number, writes, inst.arguments[writes ? 1 : 2], inst.arguments[3]))
             return nothing
         end
-        !access.later && add_blas_sites!(sites, inst, (writes ? writers : readers)[number], number, writes) && return nothing
+        name = number == 0 ? last(writers) : (writes ? writers : readers)[number]
+        !access.later && add_blas_sites!(sites, inst, name, number, writes) && return nothing
         # The notes in a copy of the callee say when it reads and writes.
         if !haskey(entered, inst)
             entered[inst] = takes_notes!(rw, inst)
             entered[inst] && push!(inner, NotedCall(inst, readers, writers, handed))
         end
         entered[inst] && return nothing
+    end
+    if number == 0
+        # With no array header there is no whole-array range to use instead.
+        raw.covered = false
+        return nothing
     end
     if access.later && !writes
         push!(rw.late_readers, number)
@@ -908,19 +949,21 @@ end
 """
     add_range_notes!(mod, fn, constants, shadoweds, given, builder, raw)
 
-Make `fn` note what it stores through `shadoweds` and reads through `constants`, for the pairs of them of which it
-may read elements through the first after it stored some through the second (`late_pairs`). `builder` is right after
-the call that asks for the check of the arguments (`mark_overwritten_reads!`).
+Make `fn` note the bytes read and stored for the pairs in `late_pairs`. For `raw`, compare
+loads through pointers with stores through any differentiated array. A pointer can
+already point into an array, so it has no extent to compare at entry. `builder` is right
+after the call that asks for the check of the arguments (`mark_overwritten_reads!`).
 """
 function add_range_notes!(
         mod::LLVM.Module, fn::LLVM.Function, constants::Vector{ArgumentArray}, shadoweds::Vector{ArgumentArray},
-        given::Vector{Bool}, builder::LLVM.IRBuilder, raw::Vector{RangeSite},
+        given::Vector{Bool}, builder::LLVM.IRBuilder, raw::Union{Nothing, RawPointerReads},
     )::Nothing
     separate = is_for_separate_arrays(mod)
-    separate && isempty(raw) && return nothing
+    separate && raw === nothing && return nothing
     # What the notes do cannot be differentiated. So a derivative that is differentiated again compares whole arrays
     # (`takes_range_notes`).
     haskey(LLVM.flags(mod), "enzyme_no_tape_arena") && return nothing
+    grouped = raw === nothing ? nothing : ArrayRoots(shadoweds)
     constants, shadoweds = filter(!is_behind_object, constants), filter(!is_behind_object, shadoweds)
     derived = DerivedValues(fn, given)
     pairs = LatePair[]
@@ -930,10 +973,10 @@ function add_range_notes!(
         filter!(is_noted_pair, pairs)
         length(pairs) > MAX_NOTED_PAIRS && empty!(pairs)
     end
-    isempty(pairs) && isempty(raw) && return nothing
+    isempty(pairs) && raw === nothing && return nothing
     i64 = LLVM.Int64Type()
     layout = RangeLayout(pairs)
-    isempty(raw) || push!(layout.pairs, (0, 0))
+    raw === nothing || push!(layout.pairs, (0, 0))
     haskey(LLVM.flags(mod), RANGE_NOTES_FLAG) || (
         LLVM.flags(mod)[RANGE_NOTES_FLAG, LLVM.API.LLVMModuleFlagBehaviorWarning] = LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
     )
@@ -955,7 +998,14 @@ function add_range_notes!(
     walk = ArrayWalk(true, catches; escapes = any(escape_counts, layout.writers))
     rw = RangeWalk(layout, walk, ArrayWalk(true, catches; escapes = false), calls, Set{LLVM.Function}(), Set{Int}(), Dict{LLVM.Function, Bool}(), 0, 0)
     notes = range_call!(rw, builder, RANGE_NOTES, LLVM.Value[LLVM.ConstantInt(i64, 0); layout_operands(layout)])
-    note_stored_ranges!(rw, fn, notes, map(ArrayRoots, layout.readers), map(ArrayRoots, layout.writers), derived; sites = raw)
+    writers = map(ArrayRoots, layout.writers)
+    grouped === nothing || push!(writers, grouped)
+    note_stored_ranges!(rw, fn, notes, map(ArrayRoots, layout.readers), writers, derived; raw)
+    if raw !== nothing && raw.covered
+        for load in raw.loads
+            load.metadata[NOTED_RAW_READ] = LLVM.MDNode(LLVM.Metadata[])
+        end
+    end
     B = IRBuilder()
     for bb in fn.blocks
         isa(bb.terminator, LLVM.RetInst) || continue
@@ -1074,9 +1124,13 @@ function keep_range_note!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.C
         id == 0 || is_noted_active(gutils, orig.parent.parent, id) || return nothing
         (new_from_original(gutils, orig)::LLVM.CallInst).arguments[3] = LLVM.ConstantInt(i64, STORE_HAS_DERIVATIVE)
     elseif name == NOTE_READ_RANGE && haskey(orig.metadata, NOTED_RAW_READ)
-        # A pointer with its own shadow already carries the derivative.
-        if !is_constant_value(gutils, orig.arguments[4])
-            (new_from_original(gutils, orig)::LLVM.CallInst).arguments[1] = LLVM.ConstantInt(i64, 0)
+        # A pointer with its own shadow already carries the derivative. With runtime
+        # activity the pointer can be chosen between a Const and a Duplicated.
+        ptr = orig.arguments[4]
+        if !is_constant_value(gutils, ptr)
+            call = new_from_original(gutils, orig)::LLVM.CallInst
+            zero = LLVM.ConstantInt(i64, 0)
+            call.arguments[1] = get_runtime_activity(gutils) ? LLVM.select!(B, lacks_shadow!(B, gutils, ptr), call.arguments[1], zero) : zero
         end
     elseif name == RAISE_LOST_READS
         note_moved_arrays!(B, gutils, orig)

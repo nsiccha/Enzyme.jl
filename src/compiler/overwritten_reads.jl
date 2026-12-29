@@ -2708,8 +2708,8 @@ function mark_overwritten_reads!(
         append!(shadowed ? shadoweds : constants, arrays)
         push!(shadowed ? writers : readers, primalf.parameters[i])
     end
-    raw = raw_pointer_sites(primalf, shadoweds)
-    isempty(raw) && !may_lose_derivative(primalf, ArraysBySource(mod, constants, shadoweds)) && return nothing
+    raw = raw_pointer_reads(primalf, shadoweds)
+    raw === nothing && !may_lose_derivative(primalf, ArraysBySource(mod, constants, shadoweds)) && return nothing
     check, fty = get_function!(
         mod, OVERWRITTEN_READ_CHECK, LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[]; vararg = true),
         LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), only_inaccessible_memory()],
