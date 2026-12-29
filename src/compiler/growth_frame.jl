@@ -53,6 +53,8 @@ struct GrowthActive end
 const GrowthHead = Union{PendingGrowth, Nothing}
 mutable struct OutputSeeds
     data::IdDict{Vector, Vector}
+    # Vectors of records without seeds (see `has_output_seeds`).
+    zeros::Base.IdSet{Vector}
     lock::Threads.SpinLock
 end
 struct SeedCallee
@@ -105,7 +107,7 @@ end
     state = growth_state()
     state isa OutputSeeds && return state
     state isa GrowthActive || return nothing
-    seeds = OutputSeeds(IdDict{Vector, Vector}(), Threads.SpinLock())
+    seeds = OutputSeeds(IdDict{Vector, Vector}(), Base.IdSet{Vector}(), Threads.SpinLock())
     set_growth_state!(seeds)
     return seeds
 end
@@ -154,10 +156,25 @@ end
     state isa OutputSeeds || return nothing
     saved = (Base.@lock state.lock get(state.data, shadow, nothing))::Union{Nothing, typeof(shadow)}
     saved === nothing && return nothing
+    Base.@lock state.lock delete!(state.zeros, shadow)
     for i in (length(shadow) - added + 1):min(length(shadow), length(saved))
         put_seed!(shadow, saved, i)
     end
     return nothing
+end
+
+# Whether the caller has put seeds into the elements of `shadow`, a vector of records. The forward pass writes no other numbers
+# there, so it looks through a long vector only once: a program can take one element after the other from a queue.
+@static if VERSION >= v"1.11-"
+    @noinline function has_output_seeds(shadow::Vector)
+        length(shadow) > 32 || return !numbers_are_zero(shadow)
+        seeds = shared_output_seeds!()
+        seeds === nothing && return !numbers_are_zero(shadow)
+        (Base.@lock seeds.lock shadow in seeds.zeros) && return false
+        numbers_are_zero(shadow) || return true
+        Base.@lock seeds.lock push!(seeds.zeros, shadow)
+        return false
+    end
 end
 
 @noinline function remember_grown_vector!(v::Union{Vector, RecordWorkspace}, n::Int)

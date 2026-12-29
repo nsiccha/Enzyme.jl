@@ -346,6 +346,8 @@ function nar_shared_program!(v, pool, ops)
             s += op[4] * nar_number(x) + 2 * op[4] * nar_array(x)[1]
         elseif op[1] == 13
             m[op[2]] = pool[op[3]]
+        elseif op[1] == 14
+            resize!(v, length(v) + 1)
         else
             s += nar_program!(v, pool, (op,))
         end
@@ -363,7 +365,7 @@ function nar_shared_check(::Type{T}, seed, mode, weighted) where {T}
     read!(x, a, b) = (i = Int(nar_number(x)); numbers[i] += a; arrays[i] += b)
     for _ in 1:rand(rng, 1:20)
         len = length(v)
-        kind = rand(rng, len == 0 ? (2, 5, 11, 12, 13) : (1, 2, 4, 4, 5, 6, 7, 7, 8, 9, 12, 12, 12, 13, 13))
+        kind = rand(rng, len == 0 ? (2, 5, 11, 12, 13, 14) : (1, 2, 4, 4, 5, 6, 7, 7, 8, 9, 12, 12, 12, 13, 13, 14, 14, 14))
         i, j, c = rand(rng, 1:max(len, 1)), rand(rng, 1:k), rand(rng, 1:3)
         if kind == 12
             i = rand(rng, 1:n)
@@ -372,6 +374,10 @@ function nar_shared_check(::Type{T}, seed, mode, weighted) where {T}
         elseif kind == 13
             i = rand(rng, 1:n)
             m[i] = pool[j]
+        elseif kind == 14
+            # `v` can take back a place where only `m` has an element.
+            i = div(pointer(v) - pointer(m), Base.elsize(v)) + len + 1
+            1 <= i <= n && isassigned(m, i) || continue
         elseif kind == 1
             read!(v[i], c, 2c)
         elseif kind == 9
@@ -380,7 +386,7 @@ function nar_shared_check(::Type{T}, seed, mode, weighted) where {T}
             j = rand(rng, 1:len)
         end
         op = (kind, i, j, c)
-        kind in (12, 13) || nar_program!(v, pool, (op,))
+        kind in (12, 13) || nar_shared_program!(v, pool, (op,))
         push!(ops, op)
     end
     weights = weighted ? Float64.(rand(rng, 1:4, n)) : zeros(n)
