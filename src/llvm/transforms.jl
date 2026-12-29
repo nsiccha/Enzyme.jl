@@ -3378,12 +3378,6 @@ function join_data_distances!(
     return phi
 end
 
-# `separate_data_distances!` replaces the distances by calls of these two functions. The first gives the distance of a data pointer
-# from the start of the memory, in the type of a plain pointer. libEnzyme takes the second for a `julia.gc_loaded`, which returns
-# its second operand: it gives the address at such a distance from the start.
-const DISTANCE_FROM_START = "enzymejl_distance_from_start"
-const DATA_AT_DISTANCE = "enzymejl_data_at_distance"
-
 function data_distance_function!(mod::LLVM.Module, name::String)::Tuple{LLVM.Function, LLVM.FunctionType}
     pointer = LLVM.PointerType(LLVM.IntType(8))
     FT = LLVM.FunctionType(pointer, LLVM.LLVMType[pointer, pointer])
