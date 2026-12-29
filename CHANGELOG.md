@@ -64,6 +64,45 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
   This needs the libEnzyme build that this version declares.
   Check for `shared_memory_resize` with `Enzyme.has_dogfood_repair`.
+- Reverse now gives right derivatives when an array of plain structs is copied whose numbers follow an
+  integer or have several types, for example `struct S; n::Int; x::Float64; end`. With `w = v[1:end]`, `vcat`,
+  `copyto!` or a copy inside one array, the derivative of `x` was lost without an error. For a `Float32` before a
+  `Float64` it was a wrong number, also with `copy`. Such arrays are now copied field by field in Reverse; arrays
+  with one type of number are copied as before. On Julia 1.11 and later, `filter!`, `insert!` and `deleteat!` now also give
+  right derivatives if the number stands beside a `Char`, an enum or a raw pointer. `filter!` gave them to other elements
+  without an error, and the others could stop with an `EnzymeNoTypeError`. For structs with two fields of 32 bits or less
+  side by side, `insert!` and `filter!` can still stop with an error.
+  - These copies still have the fault for such structs: a direct call of `memmove` or `memcpy`, and `unsafe_copyto!` if
+    Julia does not know the type of the count or of the pointers when it compiles.
+  - On Julia 1.10, a second derivative with Forward over Reverse can still be 0 without an error.
+  - Elements with a raw pointer (`Ptr`) that come from constant memory now need runtime activity: on Julia 1.10, and on
+    later versions with `unsafe_copyto!(p, q, n)` for pointers `p` and `q`.
+  - Elements with a primitive type of an odd size, such as 24 bits, before a number now stop with an error.
+
+  Check for `mixed_number_copies` with `Enzyme.has_dogfood_repair`.
+
+- On Julia 1.10, Reverse now gives the right derivative of a number in a small struct if a `Bool`, an `Int8` or a `UInt8`
+  comes before it, such as `struct W; flag::Bool; x::Float64; end`. If a call at run time made the struct, because Julia did
+  not know the type of a field, a function that returned the struct or stored it in another one lost the derivative of `x`
+  without an error. Newer Julia versions were right.
+  Check for `whole_struct_copies` with `Enzyme.has_dogfood_repair`.
+- A Reverse gradient no longer searches everything that an object holds for overwritten arrays
+  when the function puts the object in an array or a list. It follows only the references that
+  the function loads. This matters for an object that keeps much else beside its arrays, such as
+  a compiled model with the expressions it was made from. In a small example with 1,000 such
+  expressions, a gradient takes 9,000 instructions instead of 8 million. In one compiled
+  model it takes half as many as before. Nothing changes for a function that calls code Enzyme
+  cannot see, such as most C functions, starts a task or a threaded loop, or gives an object to a
+  custom rule, as that code may load any reference. The same holds for a function that gets a raw
+  pointer or loads one from an object, as that pointer may lead to any array.
+  Check with `Enzyme.has_dogfood_repair(:typed_object_walks)`.
+
+- On Julia 1.12 and 1.13, Reverse can now differentiate sums of floating-point
+  values stored in a `Vector{Any}`. When Julia could not infer the type
+  of a value, `Base.reduce_first(Base.add_sum, value)` could raise
+  `IllegalTypeAnalysisException` during differentiation.
+  Check for `Enzyme.has_dogfood_repair(:runtime_box_layouts)`.
+
 - A package that adds a method to `Base.sizeof` for one of its types no longer makes Julia discard
   a large part of Enzyme's compiled code. The first derivative after loading such a package had to compile
   that code again. Derivatives were right.
@@ -82,7 +121,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   such a test, and its derivative was lost, in whole or in part. The same held for `!=`,
   `isone`, `===`, `1 <= a <= 1` and every other number than 0; for 0 only `===` was affected.
   Check with `Enzyme.has_dogfood_repair(:equality_branch_slopes)`.
-
 - Reverse can differentiate a function that uses an array in a `try` and later copies a number from
   one array into another, as in `u[k] = get(v, i, x)`. It raised `EnzymeNoTypeError`, because an array
   that Julia reads back from a stack slot after a `try` lost the type of its elements. Check for
