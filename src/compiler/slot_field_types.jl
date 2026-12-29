@@ -115,11 +115,11 @@ function slot_field_call!(
             return true
         end
         # What libEnzyme makes of a slot before differentiating, where
-        # `constant_slot_load` reads it: renamed lifetime markers and, for a slot it moves
+        # `constant_slot_load` reads it: renamed lifetime markers (`names_slot_mark`) and, for a slot it moves
         # to the heap (`enzyme_fromstack`), a write barrier per pointer stored into it,
         # which writes nothing into it, and a call that zeroes it.
         nm = callee.name
-        (nm == "llvm.enzyme.lifetime_start" || nm == "llvm.enzyme.lifetime_end") && return true
+        names_slot_mark(nm) && return true
         (nm == "julia.write_barrier" && args[1] == ptr) && return true
         if haskey(call.metadata, "enzyme_zerostack")
             (args[1] == ptr && isa(args[3], LLVM.ConstantInt)) || return false

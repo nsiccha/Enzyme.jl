@@ -437,7 +437,7 @@ function call_only_reads(
         return false
     end
     nm = callee.name
-    (nm == "llvm.enzyme.lifetime_start" || nm == "llvm.enzyme.lifetime_end") && return true
+    names_slot_mark(nm) && return true
     (nm == "julia.write_barrier" || nm == "llvm.julia.gc_preserve_begin" || nm == "llvm.julia.gc_preserve_end") && return true
     nm in OBJECT_ID_FUNCTIONS && return true
     # The same object, or the address of its data.
@@ -614,7 +614,7 @@ function slot_call_loads!(
     # it): renamed lifetime markers, and for a slot it moves to the heap a write barrier per
     # pointer stored into it and a call that zeroes it (`enzyme_zerostack`), none of which
     # reads a field.
-    (nm == "llvm.enzyme.lifetime_start" || nm == "llvm.enzyme.lifetime_end") && return true
+    names_slot_mark(nm) && return true
     if nm == "julia.write_barrier"
         # The slot as the parent of a store; as a stored child it escapes.
         args = call.arguments
@@ -1068,7 +1068,7 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
         return read_plan_follow_slot_range!(p, base, field, sz, n, off, depth, true)
     end
     nm = LLVM.name(callee)
-    (nm == "llvm.enzyme.lifetime_start" || nm == "llvm.enzyme.lifetime_end") && return nothing
+    names_slot_mark(nm) && return nothing
     (nm in (CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK) || nm in RANGE_NOTE_CALLS) && return nothing
     (nm == "julia.write_barrier" || nm == "llvm.julia.gc_preserve_begin" || nm == "llvm.julia.gc_preserve_end") && return nothing
     nm in OBJECT_ID_FUNCTIONS && return nothing
@@ -1211,7 +1211,7 @@ function param_layout_matches(
     end
     if read_plan_is_aggregate(prm_ty)
         return isconcretetype(source_typ) && !ismutabletype(source_typ) &&
-            Int(LLVM.abi_size(dl, prm_ty)) == sizeof(source_typ)
+            Int(LLVM.abi_size(dl, prm_ty)) == Core.sizeof(source_typ)
     end
     if prm_ty isa LLVM.PointerType
         return ismutabletype(source_typ) || !isconcretetype(source_typ)

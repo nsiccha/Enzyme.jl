@@ -732,6 +732,7 @@ include("compiler/invariant_branch_unswitching.jl")
 include("compiler/simd_loops.jl")
 include("compiler/doubled_products.jl")
 include("compiler/object_comparisons.jl")
+include("compiler/float_equalities.jl")
 include("compiler/loop_write_barriers.jl")
 
 const JuliaGlobalNameMap = Dict{String, Any}(
@@ -4044,6 +4045,7 @@ include("compiler/fold_type_tests.jl")
 include("compiler/shared_union_boxes.jl")
 include("compiler/conditioned_selects.jl")
 include("compiler/union_payload_slots.jl")
+include("compiler/mixed_float_payloads.jl")
 include("compiler/constant_fields.jl")
 include("compiler/array_writes.jl")
 include("compiler/shared_callees.jl")
@@ -4062,6 +4064,7 @@ include("compiler/slot_field_types.jl")
 include("compiler/field_readers.jl")
 include("compiler/argument_copies.jl")
 include("compiler/forward_slot_fields.jl")
+include("compiler/returned_slots.jl")
 include("compiler/memory_lengths.jl")
 include("compiler/undefined_shadow_stores.jl")
 include("compiler/bitcode_wrappers.jl")
@@ -4122,6 +4125,9 @@ function enzyme!(
     # Each member of an unboxed union returned through a payload slot gets its own place in
     # it (repair `split_union_float_returns`).
     split_union_payload_slots!(mod, enzyme_ctx)
+    # A read of a value that may be a `Float32` or a `Float64` gets a value of its own type
+    # (repair `mixed_float_payloads`).
+    split_mixed_float_payloads!(mod, enzyme_ctx)
     seen = TypeTreeTable()
     narrow_tuple_fields!(mod, enzyme_ctx, seen)
     relax_empty_array_types!(mod, enzyme_ctx)
@@ -4286,6 +4292,11 @@ function enzyme!(
         mark_constant_storage!(mod, primalf, args_activity, read_later, runtimeActivity)
     mark_caught_error_stores!(mod, primalf, args_activity, read_later, runtimeActivity)
     mark_overwritten_reads!(mod, primalf, args_activity)
+    # Last, so that the passes above see each slot as the function uses it. Not for a derivative that may
+    # be differentiated again (see above), nor for a split one, whose tape type this may change.
+    if mode == API.DEM_ReverseModeCombined && !haskey(LLVM.flags(mod), "enzyme_no_tape_arena")
+        mark_returned_slot_reads!(mod)
+    end
 
     # The return of createprimal and gradient has this ABI
     #  It returns a struct containing the following values
@@ -4556,6 +4567,7 @@ function enzyme!(
         end
         unmark_constant_storage!(mod, mode)
         unmark_lost_updates!(mod)
+        unmark_returned_slot_reads!(mod)
         LLVM.verify(mod)
 
         API.EnzymeLogicErasePreprocessedFunctions(logic)
@@ -7452,7 +7464,7 @@ function type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
         known && cc == GPUCompiler.BITS_VALUE && PT <: Ptr && isconcretetype(PT) || continue
         ET = eltype(PT)
         width = LLVM.storage_size(layout, ty)
-        isconcretetype(ET) && allocatedinline(ET) && 0 <= offset && offset + width <= sizeof(ET) || continue
+        isconcretetype(ET) && allocatedinline(ET) && 0 <= offset && offset + width <= Core.sizeof(ET) || continue
         tree = copy(typetree_in_world(enzyme_ctx.world, ET, ctx, dl, seen))
         shift!(tree, dl, offset, width, 0)
         ld.metadata["enzyme_type"] = to_md(tree, ctx)
@@ -8165,6 +8177,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if bitcode_replacement() &&
             API.EnzymeBitcodeReplacement(mod, disableFallback, found) != 0
         inline_bitcode_wrappers!(wrapper_candidates, found)
+        # The passes of this block run before `optimize!` (repair `equality_branch_slopes`).
+        hide_float_equalities!(mod)
         run!(InstCombinePass(), mod)
         toremove = String[]
         for f in mod.functions
@@ -8214,6 +8228,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         end
         @safe_warn "Using fallback BLAS replacements for ($found), performance may be degraded"
         run!(GlobalOptPass(), mod)
+        show_float_equalities!(mod)
     end
 
     custom, state = set_module_types!(interp, mod, primalf, job, edges, params.run_enzyme, mode, enzyme_ctx)
@@ -8375,7 +8390,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     optimize!(mod, target_machine, enzyme_ctx, target_info)
 
     if process_module
+        # For Metal this runs InstCombine (repair `equality_branch_slopes`).
+        hide_float_equalities!(mod)
         GPUCompiler.optimize_module!(primal_job, mod)
+        show_float_equalities!(mod)
     end
     restore_shared_callee_linkage!(mod)
 
@@ -10005,6 +10023,7 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 # So is one that calls the grow-storage helpers directly for a vector read from a place that
 # is not declared as one vector type (see `grown_shadow_relocation`).
 # So is one that notes which elements of shared arrays are stored and read (`takes_range_notes`).
+# So is one that keeps fields of a returned struct, which have no type there (`returned_slot_reads`).
 # A growth wrapper maintains task-local state for the caller after Reverse.
 # Import the adjoint itself, keeping its tape layout and omitting that bookkeeping.
 uses_tape_arena(mod::LLVM.Module) =
@@ -10012,6 +10031,7 @@ uses_tape_arena(mod::LLVM.Module) =
     calls_shared_callees(mod) || takes_range_notes(mod) ||
     haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees") ||
     haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot") ||
+    haskey(LLVM.flags(mod), RETURNED_SLOT_READS_KEPT) ||
     needs_growth_recompile(mod)
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation

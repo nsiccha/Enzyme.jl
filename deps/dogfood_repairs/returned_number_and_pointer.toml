@@ -1,0 +1,3 @@
+summary = "C/C++ plugin and LLVM code called from Julia: where a function that is not inlined returns a number beside a pointer, such as struct { double v; double *next; }, and its caller uses both, the number keeps its derivative instead of stopping with an error; a recursive function that takes a number beside a pointer in one argument no longer gets a derivative for each depth"
+libenzyme_build = "19bb53a953defc72b10b3b15ed9a682f80309393"
+tests = ["test/returned_number_and_pointer.jl"]

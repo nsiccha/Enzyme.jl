@@ -680,6 +680,20 @@ function union_tested_access(domains, @nospecialize(value), @nospecialize(tag), 
     return union_access_for_tags(tags, tag, slots)
 end
 
+# The test of a returned type index that is known to be `taken` where `condition` is, and that
+# index: `condition` itself, or a part of it where Julia joins the test with another.
+function decided_union_tag_test(@nospecialize(condition::LLVM.Value), taken::Bool, slots, depth::Int = 4)
+    tag = union_tag_leaf(condition, slots)
+    tag === nothing || return (condition, tag)
+    joined = taken ? condition isa LLVM.AndInst : condition isa LLVM.OrInst
+    joined && depth > 0 && condition.value_type == LLVM.Int1Type() || return nothing
+    for part in condition.operands
+        found = decided_union_tag_test(part, taken, slots, depth - 1)
+        found === nothing || return found
+    end
+    return nothing
+end
+
 # The type test closest above `block`: walk up while each block has one predecessor, and
 # return the member that the first branch or switch on a returned type index proves.
 function guarded_union_access(block::LLVM.BasicBlock, slots, domains, predecessors)
@@ -692,11 +706,12 @@ function guarded_union_access(block::LLVM.BasicBlock, slots, domains, predecesso
             condition = term.condition
             successors = LLVM.successors(term)
             if successors[1] != successors[2]
-                tag = union_tag_leaf(condition, slots)
-                if tag !== nothing
-                    taken = successors[1] == block
+                taken = successors[1] == block
+                decided = decided_union_tag_test(condition, taken, slots)
+                if decided !== nothing
+                    test, tag = decided
                     targets = LLVM.ConstantInt[LLVM.ConstantInt(LLVM.Int1Type(), taken)]
-                    return union_tested_access(domains, condition, tag, targets, slots)
+                    return union_tested_access(domains, test, tag, targets, slots)
                 end
             end
         elseif term isa LLVM.SwitchInst
@@ -1004,6 +1019,45 @@ function place_union_slot_pointer!(builder, @nospecialize(pointer::LLVM.Value), 
     return nothing
 end
 
+# LLVM may copy a member that is a float as the integer with its bits, which hides its type from
+# the code that differentiates the copy. Give the value stored, or the value loaded, the type
+# `layout` of the member.
+function type_union_slot_access!(builder::IRBuilder, access::LLVM.Instruction, @nospecialize(layout::LLVM.LLVMType))
+    ty = union_access_type(access)
+    layout isa LLVM.FloatingPointType && ty isa LLVM.IntegerType || return nothing
+    index = access isa LLVM.LoadInst ? 1 : 2
+    pointer = access.operands[index]
+    position!(builder, LLVM.before(access))
+    pointer = bitcast!(builder, pointer, LLVM.PointerType(layout, LLVM.addrspace(pointer.value_type)))
+    if access isa LLVM.LoadInst
+        typed = load!(builder, layout, pointer)
+        LLVM.replace_uses!(access, bitcast!(builder, typed, ty))
+    else
+        typed = store!(builder, bitcast!(builder, access.operands[1], layout), pointer)
+    end
+    LLVM.alignment!(typed, LLVM.alignment(access))
+    for (kind, node) in LLVM.metadata(access)
+        # What these say is about the integer.
+        kind == LLVM.MDKind("enzyme_type") || kind == LLVM.MDKind("range") || (LLVM.metadata(typed)[kind] = node)
+    end
+    LLVM.erase!(access)
+    return nothing
+end
+
+# Do so for the accesses of several slots, once each: an access may choose between two of them.
+# All must be in place already.
+function type_union_slot_accesses!(plans::Vector{Tuple{UnionSlotUses, Vector{UnionSlotAccess}}})
+    typed = Set{LLVM.Instruction}()
+    builder = IRBuilder()
+    for (found, assigned) in plans, (access, member) in zip(found.accesses, assigned)
+        access in typed && continue
+        push!(typed, access)
+        type_union_slot_access!(builder, access, member.layout)
+    end
+    dispose(builder)
+    return nothing
+end
+
 function place_union_slot_accesses!(found::UnionSlotUses, assigned::Vector{UnionSlotAccess}, offsets, @nospecialize(base::LLVM.Value))
     builder = IRBuilder()
     for (access, member) in zip(found.accesses, assigned)
@@ -1101,6 +1155,27 @@ function fold_union_tag_tests!(fn::LLVM.Function, slots, domains)
     return length(tests)
 end
 
+# Julia compares the address of a returned union with null before it reads it. Once the fold above
+# has left only the slot there, the answer is known, but LLVM does not look through the cast to
+# Julia's address space for it, and the comparison would count as another use of the slot.
+function fold_union_slot_null_tests!(fn::LLVM.Function)
+    tests = Tuple{LLVM.ICmpInst, Bool}[]
+    for bb in fn.blocks, inst in bb.instructions
+        inst isa LLVM.ICmpInst || continue
+        predicate = LLVM.API.LLVMGetICmpPredicate(inst)
+        predicate == LLVM.API.LLVMIntEQ || predicate == LLVM.API.LLVMIntNE || continue
+        a, b = inst.operands
+        a isa LLVM.PointerNull && ((a, b) = (b, a))
+        b isa LLVM.PointerNull && pointer_cast_source(a) isa LLVM.AllocaInst || continue
+        push!(tests, (inst, predicate == LLVM.API.LLVMIntNE))
+    end
+    for (test, answer) in tests
+        LLVM.replace_uses!(test, LLVM.ConstantInt(LLVM.Int1Type(), answer))
+        LLVM.erase!(test)
+    end
+    return length(tests)
+end
+
 # A stack slot of one function, not passed to a call, whose accesses each belong to one
 # member by a test of a returned type index: a copy of a union's payload made after the call.
 function split_union_stack_slot!(slot::LLVM.AllocaInst, slots, domains, dl)
@@ -1125,6 +1200,7 @@ function split_union_stack_slot!(slot::LLVM.AllocaInst, slots, domains, dl)
     length(offsets) >= 2 || return false
     base = widen_union_stack_slot!(slot, size)
     place_union_slot_accesses!(found, assigned, offsets, base)
+    type_union_slot_accesses!([(found, assigned)])
     return true
 end
 
@@ -1151,6 +1227,7 @@ function split_union_payload_slots!(mod::LLVM.Module, enzyme_ctx)
     for fn in mod.functions
         isempty(fn.blocks) && continue
         folded += fold_union_tag_tests!(fn, slots, domains)
+        folded += fold_union_slot_null_tests!(fn)
     end
     if folded != 0
         run!(SimplifyCFGPass(), mod)
@@ -1158,6 +1235,9 @@ function split_union_payload_slots!(mod::LLVM.Module, enzyme_ctx)
         empty!(domains)
     end
     changed += folded
+    for fn in mod.functions
+        isempty(fn.blocks) || (changed += test_returned_tags_alone!(fn, slots, domains))
+    end
     for (fn, (index, members)) in slots
         union_slot_callers_direct(fn, index) || continue
         # Every call passes a stack slot of its own, filled only by calls to `fn`, whose
@@ -1188,14 +1268,17 @@ function split_union_payload_slots!(mod::LLVM.Module, enzyme_ctx)
         assigned === nothing && continue
         offsets, size = union_slot_offsets(members.layouts, dl)
         place_union_slot_accesses!(found, assigned, offsets, parameter)
+        placed = [(found, assigned)]
         set_union_slot_size!(fn.parameter_attributes[index], size)
         for (slot, slot_uses, slot_assigned) in plans
             base = widen_union_stack_slot!(slot, size)
             place_union_slot_accesses!(slot_uses, slot_assigned, offsets, base)
+            push!(placed, (slot_uses, slot_assigned))
             for call in slot_uses.calls
                 set_union_slot_size!(call.argument_attributes[index], size)
             end
         end
+        type_union_slot_accesses!(placed)
         changed += 1 + length(plans)
     end
     for fn in mod.functions

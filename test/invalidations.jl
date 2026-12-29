@@ -508,6 +508,16 @@ end
             "actual_size" => (Enzyme.Compiler.actual_size, (Type,)),
             "typed_fieldoffset" => (Enzyme.typed_fieldoffset, (Type, Int)),
             "typetree_inner" => (Enzyme.typetree_inner, (Type, LLVM.Context, String, Enzyme.TypeTreeTable)),
+            "union_load_payload_type" => (Enzyme.Compiler.union_load_payload_type, (Type,)),
+            "literal_object_at" => (Enzyme.Compiler.literal_object_at, (Enzyme.EnzymeContext, UInt)),
+            "reference_type_at" => (Enzyme.Compiler.reference_type_at, (DataType, Int)),
+            "leads_to_numbers" => (Enzyme.Compiler.leads_to_numbers, (Any, Vector{Any})),
+            "by_pointer_argument" => (Enzyme.Compiler.by_pointer_argument, (Type,)),
+            "store_plain_fields!" => (
+                Enzyme.Compiler.store_plain_fields!,
+                (Vector{Any}, DataType, Symbol, Symbol, Int),
+            ),
+            "opaque_closure_at" => (Enzyme.Compiler.opaque_closure_at, (Type, Int)),
         ]
         sret_sizeof_specs = Any[
             "emit_allocobj!" => (Enzyme.Compiler.emit_allocobj!, (LLVM.IRBuilder, DataType, String)),

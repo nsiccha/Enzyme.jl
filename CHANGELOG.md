@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A package that adds a method to `Base.sizeof` for one of its types no longer makes Julia discard
+  a large part of Enzyme's compiled code. The first derivative after loading such a package had to compile
+  that code again. Derivatives were right.
+
 - A loop that reads a `Ref` or a field of a mutable struct and changes it later in the same round now gives
   the right value and derivative, for example `r = Ref(x); for i in 1:n; s += r[]; grow!(r, x); end` with a
   function `grow!` that is not inlined. From the second round on, Enzyme used the value from before the
@@ -15,6 +19,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `ForwardWithPrimal` return could be wrong too. On Julia 1.10 this also happened to a tuple that a loop in
   a `try` replaces. C and C++ code can have the same fault. This needs the libEnzyme build that this version
   declares. Check for `loop_variable_changes` with `Enzyme.has_dogfood_repair`.
+- A branch entered by `a == 1` now has the slope of the side that is taken, as it is written,
+  in Forward and Reverse. `a == 1 ? 2 * sin(a) : sin(a) + sin(a)` had the slope 0 at 1 without
+  an error, where it is `2 * cos(1)`. LLVM and Julia read the constant in place of `a` behind
+  such a test, and its derivative was lost, in whole or in part. The same held for `!=`,
+  `isone`, `===`, `1 <= a <= 1` and every other number than 0; for 0 only `===` was affected.
+  Check with `Enzyme.has_dogfood_repair(:equality_branch_slopes)`.
+
 - Reverse can differentiate a function that uses an array in a `try` and later copies a number from
   one array into another, as in `u[k] = get(v, i, x)`. It raised `EnzymeNoTypeError`, because an array
   that Julia reads back from a stack slot after a `try` lost the type of its elements. Check for
@@ -48,6 +59,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   data with missing values, and for `copyto!` between such arrays that does not start at the first
   element. Both are right now. Check for `union_element_copies` with
   `Enzyme.has_dogfood_repair`.
+- A C or C++ function that returns a number beside a pointer, such as
+  `struct { double v; double *next; }`, keeps the derivative of the number if it is not inlined and
+  its caller uses both. Since libEnzyme `26c3539c` this stopped with "No derivative available for the
+  number in the result of a call whose pointer is used, too", and before that the derivative was lost
+  without an error. The same holds for such a function in LLVM code that Julia calls with `llvmcall`.
+  It still stops with the error if the function ends in a call that has to be a tail call.
+  A recursive function that takes a number beside a pointer in one argument no longer gets about a
+  hundred derivatives, or a compilation that does not end if one recursive call uses the result of
+  another. Check with `Enzyme.has_dogfood_repair(:returned_number_and_pointer)`.
+  Reverse over Reverse met the same error in calls that are not inlined. It works again for most of
+  them, but still stops with an error where the values kept for the reverse pass include a number
+  themselves, as with bounds checks forced on in Julia 1.12.
+
 - Reverse and Forward now give an infinite slope of `log1p` the right sign. The derivative
   of `-log1p(x)` at `x = -1`, and of `log1p(-x)` at `x = 1`, was `Inf` instead of `-Inf`.
   Enzyme let LLVM ignore the sign of a zero in derivatives, also where the derivative
@@ -123,6 +147,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and 1.13 could report `IllegalTypeAnalysisException` when clearing the
   record. With `--check-bounds=yes`, `insert!` could fail the same way.
   Check for `Enzyme.has_dogfood_repair(:inline_record_clears)`.
+- Forward and Reverse can differentiate arithmetic on values that may each be a `Float32` or a
+  `Float64`, such as `f(x[1]) + f(x[2])` with `f(a) = a > 0.5 ? Float32(a) : a * a`, a running
+  total of such values, and `sum` or `maximum` of a `Vector{Union{Float32, Float64}}`. They raised
+  `IllegalTypeAnalysisException`. On Julia 1.12 and 1.13 they can also differentiate a loop with
+  a declared local that is a `Float64` or a `Float32`, such as
+  `y::Float64 = active[i] ? exp(x[i]) : 1.5f0`, which raised `EnzymeNoTypeError`. A loop that
+  copies the elements of such an array to another keeps their derivative in Reverse, which could
+  be lost without an error. Not covered are `copy` and `copyto!` of the whole array, copying an
+  element to a field of a struct that may hold either type, and values that may be a float or an
+  integer. Check with
+  `Enzyme.has_dogfood_repair(:mixed_float_payloads)`.
 
 - After a floating-point work vector grows, Reverse leaves its gradient
   buffer large enough for another call. On Julia 1.10, reusing the pair
@@ -180,6 +215,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   LLVM keeps a small array that a function creates on the stack, such as `[3x, 0.2]`, and the function
   reads one of several addresses after an `if` or in a loop: of that array, of another one on the stack,
   of an array on the heap, or of an argument. Check for `stack_array_address_merges` with `Enzyme.has_dogfood_repair`.
+- A warm Reverse gradient no longer allocates in functions such as `copyto!(out, view(a, inds))` with
+  a matrix of indices. Julia copies the view if it may overlap `out`, and since `view_aliasing` the
+  derivative has that branch too. It allocated two objects for the copy on each call, 64 to 96 bytes,
+  also where nothing overlapped. Enzyme now keeps the fields it reads from the copy instead, and does
+  so for other structs that a call returns, unless a loop reads them or they hold a `Ptr` or a
+  `MemoryRef`. An inner derivative of a nested one allocates as before, and so does a split derivative
+  (`autodiff_thunk`). Gradients do not change. Check with
+  `Enzyme.has_dogfood_repair(:returned_slot_reads)`.
 - Reverse can differentiate matrix literals that mix numbers with dense array blocks,
   such as `[s .* A v; 0.0 0.0 1.0]` with constant `A` and `v`. Julia 1.10 could report
   an activity error and Julia 1.12 could fail type analysis. Check for `mixed_hvcat`
@@ -4707,7 +4750,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     branch, one load per side, when reads prove both outcomes.
   `Enzyme.has_dogfood_repair(:branch_union_payloads)` reports it. Not covered:
   on Julia 1.12 and 1.13, a `Float32` constant beside a `Float64` inside a loop
-  (`y::Float64 = c ? exp(x) : 1.5f0`) still fails, now with `EnzymeNoTypeError`;
+  (`y::Float64 = c ? exp(x) : 1.5f0`) needs `mixed_float_payloads` as well;
   on Julia 1.12 under `--check-bounds=yes`, two array reads
   (`c ? xs[i] : counts[i]`) still raise `IllegalTypeAnalysisException`.
 - An unannotated callable that holds a matrix and multiplies by it twice,
