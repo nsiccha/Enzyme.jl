@@ -259,6 +259,34 @@ using Enzyme, Test
         @test vcat(dw[1:6], r[1][2]) ≈ want rtol = 1.0e-6
     end
 
+    # `push!` moves a vector without free places behind it to the front of its memory. The shadow has some, so it could stay.
+    function smr_store_after_move(w)
+        m = reshape(w, 1, :)
+        foreach(_ -> popfirst!(w), 1:6)
+        m[3] = 2w[2]
+        push!(w, w[1])
+        return m[3] * w[1] + 5w[3]
+    end
+    function smr_read_after_move(w)
+        m = reshape(w, 1, :)
+        foreach(_ -> popfirst!(w), 1:6)
+        push!(w, w[1])
+        return m[7] * w[2] + 5 * m[3] * m[1]
+    end
+    @testset "only the vector moves inside its memory, room $room, split $split, $f" for room in (0, 3, 40), split in (false, true),
+            f in (smr_store_after_move, smr_read_after_move)
+        w, d = [2.0, 3.0, 5.0, 7.0, 1.5, 0.5, 1.0, 2.0], zeros(8)
+        room == 0 || sizehint!(d, 8 + room)
+        if split
+            forward, reverse = autodiff_thunk(ReverseSplitNoPrimal, Const{typeof(f)}, Active, Duplicated{Vector{Float64}})
+            tape = forward(Const(f), Duplicated(copy(w), d))[1]
+            reverse(Const(f), Duplicated(copy(w), d), 1.0, tape)
+        else
+            autodiff(Reverse, f, Active, Duplicated(copy(w), d))
+        end
+        @test d[1:8] ≈ smr_differences(f ∘ copy, w) rtol = 1.0e-6
+    end
+
     # The caller's seeds belong to the final positions. A derivative by the seeds does too, also where they are zero.
     # The shadow has free places where the vector has none, so only the vector needs a new memory. A store into it must not take the
     # derivatives of the other array.

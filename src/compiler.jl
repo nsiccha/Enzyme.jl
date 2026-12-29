@@ -8836,6 +8836,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     else
         adjointf = primalf
         augmented_primalf = nothing
+        # A function that always throws an error can have a derivative inside.
+        enzyme_ctx.without_growth_frame || lower_data_distances!(mod)
     end
 
     LLVM.@dispose pb = LLVM.PassBuilder() begin

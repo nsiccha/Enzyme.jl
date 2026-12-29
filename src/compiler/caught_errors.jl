@@ -337,7 +337,7 @@ function pointed_object(@nospecialize(ptr::LLVM.Value))::Union{Nothing, LLVM.Val
             return isa(base, LLVM.Instruction) || isa(base, LLVM.Argument) ? base : nothing
         end
         if isa(base, LLVM.CallInst)
-            next = same_memory(base)
+            next = pointer_into(base)
             next === nothing && return nothing
             if called_function_name(base) == "julia.gc_loaded"
                 # The address may come from memory that is no object, and the `Memory` that has the elements is there, too.
