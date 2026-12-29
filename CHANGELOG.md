@@ -17,7 +17,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   side by side, `insert!` and `filter!` can still stop with an error.
   - These copies still have the fault for such structs: a direct call of `memmove` or `memcpy`, and `unsafe_copyto!` if
     Julia does not know the type of the count or of the pointers when it compiles.
-  - On Julia 1.10, a second derivative with Forward over Reverse can still be 0 without an error.
+  - A second derivative with Forward over Reverse can still be 0 without an error if the function calls
+    `autodiff_deferred` itself. `Enzyme.hvp` is right.
   - Elements with a raw pointer (`Ptr`) that come from constant memory now need runtime activity: on Julia 1.10, and on
     later versions with `unsafe_copyto!(p, q, n)` for pointers `p` and `q`.
   - Elements with a primitive type of an odd size, such as 24 bits, before a number now stop with an error.

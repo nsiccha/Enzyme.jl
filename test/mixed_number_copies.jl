@@ -310,6 +310,39 @@ end
     end
 end
 
+# Records in a global that a function only copies from. Julia's runtime makes the copy if they hold a raw pointer.
+struct MNCHandle
+    x::Float64
+    p::Ptr{Cvoid}
+end
+const MNC_KEPT = [MNCHandle(1.0, C_NULL), MNCHandle(1.0, C_NULL)]
+const MNC_BUFFER = [MNCHandle(1.0, C_NULL), MNCHandle(1.0, C_NULL)]
+mnc_handles(x) = [MNCHandle(x[i], C_NULL) for i in eachindex(x)]
+mnc_after_kept(x) = vcat(MNC_KEPT, mnc_handles(x))
+mnc_before_kept(x) = append!(mnc_handles(x), MNC_KEPT)
+mnc_beside_kept(x) = (w = similar(MNC_KEPT, 4); copyto!(w, 1, MNC_KEPT, 1, 2); copyto!(w, 3, mnc_handles(x), 1, 2); w)
+mnc_through_buffer(x) = (copyto!(MNC_BUFFER, 1, mnc_handles(x), 1, 2); MNC_BUFFER)
+function mnc_weighted(f, x)
+    w = f(x)
+    s = 0.0
+    for i in eachindex(w)
+        s += i * w[i].x
+    end
+    return s
+end
+@testset "copies of a constant global with $f" for (f, expected) in
+    ((mnc_after_kept, [3.0, 4.0]), (mnc_before_kept, [1.0, 2.0]), (mnc_beside_kept, [3.0, 4.0]))
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        d = zeros(2)
+        autodiff(mode, mnc_weighted, Active, Const(f), Duplicated([1.5, 2.5], d))
+        @test d == expected
+    end
+end
+@testset "a global that receives copies" begin
+    # It has no shadow, so that the derivatives of what is stored there would be lost.
+    @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Reverse, mnc_weighted, Active, Const(mnc_through_buffer), Duplicated([1.5, 2.5], zeros(2)))
+end
+
 @testset "copies in Forward" begin
     for f in (mnc_copy, mnc_slice, mnc_up!), T in (MNCInteger, MNCComplex)
         v, d = mnc_array(T, 6), mnc_array(T, 6)
