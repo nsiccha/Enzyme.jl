@@ -59,6 +59,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
   This needs the libEnzyme build that this version declares.
   Check for `shared_memory_resize` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.11 and later, Reverse no longer loses derivatives after `sizehint!` with a keyword, as in
+  `sizehint!(v, n; first = true)`, on a vector of complex numbers, or of tuples or structs with numbers. They got lost without
+  an error if the call made the memory smaller, or if the shadow held derivatives before the call and the function then removed
+  one element and added another. Check for `record_size_hints` with `Enzyme.has_dogfood_repair`.
 - The derivatives of LogExpFunctions' `xlog1py(x, y)` and `xexpy(x, y)` by `x` are now right
   at `x = 0`, in Forward and Reverse. They were 0 without an error, where they are `log1p(y)`
   and `exp(y)`. The slope of a `Beta(a, b)` log density by `b` was therefore wrong at `b = 1`.
