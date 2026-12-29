@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- CPU `autodiff_deferred` in Reverse and Forward could silently return an old
+  derivative after a callee changed or a `ccall` library constant was redefined.
+  This happened when the first call used an older Julia world after the change.
+  Each call now uses the definitions visible in its world. Check for
+  `Enzyme.has_dogfood_repair(:deferred_inference_worlds)`.
+
 - On Julia 1.10, reading `weights[i]` from a tuple could make Enzyme lose track
   of a `Const` array in another field of the tuple. Storing that array alongside
   an active array then raised `EnzymeRuntimeActivityError`. Reverse and Forward
