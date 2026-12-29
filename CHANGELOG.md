@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.13, Reverse can now differentiate `copyto!(dest, 1, view(m, inds), 1, n)` when
+  `inds` is a matrix of indices. It stopped with an `EnzymeInternalError` while it compiled
+  the derivative. `copyto!` first copies the view if it may overlap `dest`, and LLVM read the
+  arrays of the view and of its copy through one address that Enzyme could not move.
+  Check with `Enzyme.has_dogfood_repair(:merged_reference_slots)`.
+
 - The derivatives of LogExpFunctions' `xlog1py(x, y)` and `xexpy(x, y)` by `x` are now right
   at `x = 0`, in Forward and Reverse. They were 0 without an error, where they are `log1p(y)`
   and `exp(y)`. The slope of a `Beta(a, b)` log density by `b` was therefore wrong at `b = 1`.
