@@ -74,7 +74,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   side by side, `insert!` and `filter!` can still stop with an error.
   - These copies still have the fault for such structs: a direct call of `memmove` or `memcpy`, and `unsafe_copyto!` if
     Julia does not know the type of the count or of the pointers when it compiles.
-  - On Julia 1.10, a second derivative with Forward over Reverse can still be 0 without an error.
+  - A second derivative with Forward over Reverse can still be 0 without an error if the function calls
+    `autodiff_deferred` itself. `Enzyme.hvp` is right.
   - Elements with a raw pointer (`Ptr`) that come from constant memory now need runtime activity: on Julia 1.10, and on
     later versions with `unsafe_copyto!(p, q, n)` for pointers `p` and `q`.
   - Elements with a primitive type of an odd size, such as 24 bits, before a number now stop with an error.
@@ -86,6 +87,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   not know the type of a field, a function that returned the struct or stored it in another one lost the derivative of `x`
   without an error. Newer Julia versions were right.
   Check for `whole_struct_copies` with `Enzyme.has_dogfood_repair`.
+  A vector literal of such structs with a `Float32`, such as `[f(x), f(2x)]`, still stops with an
+  `EnzymeNoShadowError` in Reverse if Julia runs with bounds checks on, as before.
 - A Reverse gradient no longer searches everything that an object holds for overwritten arrays
   when the function puts the object in an array or a list. It follows only the references that
   the function loads. This matters for an object that keeps much else beside its arrays, such as
