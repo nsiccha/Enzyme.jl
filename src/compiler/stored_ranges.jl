@@ -330,7 +330,7 @@ const NOTED_RAW_READ = "enzymejl_raw_read"
 
 # Julia marks unsafe_load with the data tag. The address itself can have come
 # from an integer. No reference need lead from its argument to the array it reads.
-function raw_pointer_load(inst::LLVM.LoadInst)::Bool
+function raw_pointer_load(inst::LLVM.LoadInst, parameters::Dict{LLVM.Argument, Bool})::Bool
     ptr = inst.operands[1]
     LLVM.addrspace(ptr.value_type) == 0 && is_float_data(inst.value_type) || return false
     if haskey(inst.metadata, "tbaa")
@@ -339,12 +339,18 @@ function raw_pointer_load(inst::LLVM.LoadInst)::Bool
     end
     # fixup_metadata! strips the tag from loads through pointer arguments.
     # The original Ptr type still distinguishes them from by-reference arguments.
-    while isa(ptr, LLVM.GetElementPtrInst) || isa(ptr, LLVM.BitCastInst)
+    while isa(ptr, LLVM.GetElementPtrInst) || isa(ptr, LLVM.BitCastInst) || isa(ptr, LLVM.AddrSpaceCastInst)
         ptr = ptr.operands[1]
     end
     isa(ptr, LLVM.Argument) || return false
-    T, byref = enzyme_extract_parm_type(ptr.parent, source_number(ptr.parent, ptr), false)
-    return T !== nothing && byref == GPUCompiler.BITS_VALUE && T <: Ptr
+    # Look up the types once per function, only if a load needs them.
+    if isempty(parameters)
+        for (i, arg) in enumerate(ptr.parent.parameters)
+            T, byref = enzyme_extract_parm_type(ptr.parent, i, false)
+            parameters[arg] = T !== nothing && byref == GPUCompiler.BITS_VALUE && T <: Ptr
+        end
+    end
+    return parameters[ptr]
 end
 
 # The functions that may read through a raw pointer, including callers. Only if the
@@ -364,8 +370,9 @@ function raw_pointer_reads(fn::LLVM.Function, writers::Vector{ArgumentArray})::U
     todo = LLVM.Function[fn]
     while !isempty(todo)
         f = pop!(todo)
+        parameters = Dict{LLVM.Argument, Bool}()
         for bb in f.blocks, inst in bb.instructions
-            if isa(inst, LLVM.LoadInst) && raw_pointer_load(inst)
+            if isa(inst, LLVM.LoadInst) && raw_pointer_load(inst, parameters)
                 push!(readers, f)
             elseif isa(inst, LLVM.CallInst)
                 called = inst.called_operand
@@ -526,8 +533,9 @@ function note_stored_ranges!(
     if raw !== nothing
         # A callee can read through a pointer without getting any array.
         dl = fn.parent.datalayout
+        parameters = Dict{LLVM.Argument, Bool}()
         for bb in fn.blocks, inst in bb.instructions
-            if isa(inst, LLVM.LoadInst) && raw_pointer_load(inst)
+            if isa(inst, LLVM.LoadInst) && raw_pointer_load(inst, parameters)
                 bytes = LLVM.ConstantInt(LLVM.Int64Type(), Int(LLVM.storage_size(dl, inst.value_type)))
                 push!(sites, RangeSite(inst, 0, false, inst.operands[1], bytes))
                 push!(raw.loads, inst)

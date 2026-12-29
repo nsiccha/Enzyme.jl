@@ -171,7 +171,8 @@ function only_noted_reads(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value} 
             haskey(user.metadata, NOTED_RAW_READ) || return false
         elseif isa(user, LLVM.CallInst)
             called_function_name(user) in (NOTE_READ_RANGE, RANGES_MEET) || return false
-        elseif isa(user, LLVM.IntToPtrInst) || isa(user, LLVM.BitCastInst) || isa(user, LLVM.GetElementPtrInst)
+        elseif isa(user, LLVM.IntToPtrInst) || isa(user, LLVM.BitCastInst) || isa(user, LLVM.GetElementPtrInst) ||
+                isa(user, LLVM.AddrSpaceCastInst)
             only_noted_reads(user, seen) || return false
         elseif !isa(user, LLVM.ICmpInst)
             return false
