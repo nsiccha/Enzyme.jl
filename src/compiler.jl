@@ -732,6 +732,7 @@ include("compiler/invariant_branch_unswitching.jl")
 include("compiler/simd_loops.jl")
 include("compiler/doubled_products.jl")
 include("compiler/object_comparisons.jl")
+include("compiler/float_equalities.jl")
 include("compiler/loop_write_barriers.jl")
 
 const JuliaGlobalNameMap = Dict{String, Any}(
@@ -4045,6 +4046,7 @@ include("compiler/fold_type_tests.jl")
 include("compiler/shared_union_boxes.jl")
 include("compiler/conditioned_selects.jl")
 include("compiler/union_payload_slots.jl")
+include("compiler/mixed_float_payloads.jl")
 include("compiler/constant_fields.jl")
 include("compiler/array_writes.jl")
 include("compiler/shared_callees.jl")
@@ -4123,6 +4125,9 @@ function enzyme!(
     # Each member of an unboxed union returned through a payload slot gets its own place in
     # it (repair `split_union_float_returns`).
     split_union_payload_slots!(mod, enzyme_ctx)
+    # A read of a value that may be a `Float32` or a `Float64` gets a value of its own type
+    # (repair `mixed_float_payloads`).
+    split_mixed_float_payloads!(mod, enzyme_ctx)
     seen = TypeTreeTable()
     narrow_tuple_fields!(mod, enzyme_ctx, seen)
     relax_empty_array_types!(mod, enzyme_ctx)
@@ -8198,6 +8203,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if bitcode_replacement() &&
             API.EnzymeBitcodeReplacement(mod, disableFallback, found) != 0
         inline_bitcode_wrappers!(wrapper_candidates, found)
+        # The passes of this block run before `optimize!` (repair `equality_branch_slopes`).
+        hide_float_equalities!(mod)
         run!(InstCombinePass(), mod)
         toremove = String[]
         for f in mod.functions
@@ -8247,6 +8254,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         end
         @safe_warn "Using fallback BLAS replacements for ($found), performance may be degraded"
         run!(GlobalOptPass(), mod)
+        show_float_equalities!(mod)
     end
 
     custom, state = set_module_types!(interp, mod, primalf, job, edges, params.run_enzyme, mode, enzyme_ctx)
@@ -8408,7 +8416,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     optimize!(mod, target_machine, enzyme_ctx, target_info)
 
     if process_module
+        # For Metal this runs InstCombine (repair `equality_branch_slopes`).
+        hide_float_equalities!(mod)
         GPUCompiler.optimize_module!(primal_job, mod)
+        show_float_equalities!(mod)
     end
     restore_shared_callee_linkage!(mod)
 

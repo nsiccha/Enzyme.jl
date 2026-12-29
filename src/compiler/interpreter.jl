@@ -2453,6 +2453,39 @@ else
     end
 end
 
+# Whether `T` is a floating-point number, or a tuple or other record of plain bits with one.
+function holds_float(@nospecialize(T))::Bool
+    T <: Base.IEEEFloat && return true
+    T isa DataType && isbitstype(T) || return false
+    for i in 1:fieldcount(T)
+        holds_float(fieldtype(T, i)) && return true
+    end
+    return false
+end
+
+# Where `a === 1.0` holds, inference reads the constant in place of `a`, whose derivative is then lost
+# (repair `equality_branch_slopes`, src/compiler/float_equalities.jl). Keep only the type of `a`.
+struct ForgetEqualNumber end
+
+function (::ForgetEqualNumber)(ret::CallMeta, @nospecialize(interp::AbstractInterpreter), sv::AbsIntState)
+    rt = ret.rt
+    rt isa Core.Compiler.Conditional && rt.thentype isa Core.Const || return ret
+    T = widenconst(rt.thentype)
+    holds_float(T) || return ret
+    @static if hasfield(Core.Compiler.Conditional, :isdefined)
+        rt = Core.Compiler.Conditional(rt.slot, T, rt.elsetype; rt.isdefined)
+    else
+        rt = Core.Compiler.Conditional(rt.slot, T, rt.elsetype)
+    end
+    @static if hasfield(CallMeta, :refinements)
+        return CallMeta(rt, ret.exct, ret.effects, ret.info, ret.refinements)
+    elseif VERSION >= v"1.11-"
+        return CallMeta(rt, ret.exct, ret.effects, ret.info)
+    else
+        return CallMeta(rt, ret.effects, ret.info)
+    end
+end
+
 function enzyme_abstract_call_known(
         interp::EnzymeInterpreter{Handler},
         @nospecialize(f),
@@ -2462,6 +2495,15 @@ function enzyme_abstract_call_known(
         sv::AbsIntState,
         max_methods::Int,
     ) where {Handler}
+
+    if f === (===)
+        ret = invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
+        @static if isdefined(Core.Compiler, :Future) # if stackless inference
+            return Core.Compiler.Future{Core.Compiler.CallMeta}(ForgetEqualNumber(), ret, interp, sv)
+        else
+            return ForgetEqualNumber()(ret, interp, sv)
+        end
+    end
 
     (; fargs, argtypes) = arginfo
 
