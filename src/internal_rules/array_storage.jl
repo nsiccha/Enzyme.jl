@@ -215,8 +215,9 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
     end
 
     # A shadow of zeros moves in its `Memory` as far as the vector has moved, from `old` to `new`, and then has `n` elements.
-    # Return its new start, or 0 if it needs new memory: the vector has some too, there is no such place, or one that the shadow
-    # takes holds something. That can be the derivative of another array.
+    # Return its new start, or 0 if it needs new memory: the vector has some too, there is no such place, or one in front of the
+    # shadow that it takes holds something. That can be the derivative of another array. What is behind the end does not count,
+    # because Julia leaves anything there: old derivatives after `pop!`, and what was in new memory before after `push!`.
     function start_beside(shadow, (old, new), n)
         old.mem === new.mem || return 0
         mem, first = shadow.ref.mem, Base.memoryrefoffset(shadow.ref)
@@ -225,15 +226,18 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         for i in start:min(first - 1, start + n - 1)
             is_zero_storage(@inbounds mem[i]) || return 0
         end
-        for i in max(first + length(shadow), start):(start + n - 1)
-            is_zero_storage(@inbounds mem[i]) || return 0
-        end
         return start
     end
 
-    # Another array can use the same `Memory`, so write nothing there.
+    # Another array can use the same `Memory`, so write nothing there but zeros for the elements that the shadow gets at its end.
     function change_zero_storage!(shadow::Vector{T}, start, new, n) where {T}
-        setfield!(shadow, :ref, start == 0 ? zeros_like_memory(T, new, n) : memory_start(shadow.ref.mem, start))
+        mem, stop = shadow.ref.mem, Base.memoryrefoffset(shadow.ref) + length(shadow)
+        if start != 0
+            for i in max(stop, start):(start + n - 1)
+                @inbounds mem[i] = Enzyme.Compiler.workspace_zero(T)
+            end
+        end
+        setfield!(shadow, :ref, start == 0 ? zeros_like_memory(T, new, n) : memory_start(mem, start))
         setfield!(shadow, :size, (n,))
         return nothing
     end

@@ -445,4 +445,49 @@ using Enzyme, Test
         @test da == [(i in (1, 8) ? x[7] * x[8] + 5 * x[7] : 0.0) + old for i in 1:8]
         @test d == [i == 7 ? x[8] + 5 : i == 8 ? x[7] : 0.0 for i in 1:8]
     end
+
+    # Behind the end of a shadow there can be anything: the caller has removed elements, or Julia has not set the memory.
+    smr_squares(w) = sum(abs2, w)
+    smr_insert(w) = (m = reshape(w, 1, :); insert!(w, 4, w[1] * 0 + 0.5); m[1] = 3 * w[2]; w[1])
+    function smr_rest!(w, d, how)
+        if how === :pop
+            autodiff(Reverse, smr_squares, Active, Duplicated(w, d))
+            pop!(w)
+            pop!(d)
+        elseif how === :resize
+            autodiff(Reverse, smr_squares, Active, Duplicated(w, d))
+            resize!(w, 4)
+            resize!(d, 4)
+        else
+            # As fresh memory can be.
+            pop!(w)
+            sizehint!(w, 20)
+            pop!(d)
+            sizehint!(d, 20)
+            for i in 5:length(d.ref.mem)
+                d.ref.mem[i] = convert(eltype(d), 0.7)
+            end
+        end
+        return fill!(d, 0)
+    end
+    @testset "leftovers behind the end after $how, $T, split $split" for how in (:pop, :resize, :sizehint), T in (Float64, Float32), split in (false, true)
+        w = T[1.3, 0.7, 2.1, 0.9, 0.3]
+        d = smr_rest!(w, zeros(T, 5), how)
+        if split
+            forward, reverse = autodiff_thunk(ReverseSplitNoPrimal, Const{typeof(smr_insert)}, Active, Duplicated{Vector{T}})
+            tape = forward(Const(smr_insert), Duplicated(w, d))[1]
+            reverse(Const(smr_insert), Duplicated(w, d), one(T), tape)
+        else
+            autodiff(Reverse, smr_insert, Active, Duplicated(w, d))
+        end
+        @test d[1:4] == T[0, 3, 0, 0]
+    end
+    @testset "leftovers behind the end of one of two shadows" begin
+        w = [1.3, 0.7, 2.1, 0.9, 0.3]
+        d = smr_rest!(w, zeros(5), :pop)
+        e = zeros(4)
+        sizehint!(e, 5)
+        autodiff(Reverse, smr_insert, Active, BatchDuplicated(w, (d, e)))
+        @test d[1:4] == e[1:4] == [0.0, 3.0, 0.0, 0.0]
+    end
 end
