@@ -111,14 +111,18 @@ function pkf_gradient(f, ::Type{T}) where {T}
     v, d, e = [pkf_make(T, x...) for x in PKF_VALUES], [pkf_make(T, 0, 0, 0) for _ in PKF_VALUES], [pkf_make(T, 0, 0, 0) for _ in PKF_VALUES]
     value = autodiff(ReverseWithPrimal, f, Active, Duplicated(v, d))[2]
     v = [pkf_make(T, x...) for x in PKF_VALUES]
-    autodiff(Reverse, f, Active, BatchDuplicated(v, (e, [pkf_make(T, 0, 0, 0) for _ in PKF_VALUES])))
+    if f === pkf_reduce && VERSION >= v"1.11-"
+        # With two shadows, libEnzyme ends the process for `reduce` with a function that returns one of two structs, also for a
+        # struct of two `Float64`.
+        autodiff(Reverse, f, Active, Duplicated(v, e))
+    else
+        autodiff(Reverse, f, Active, BatchDuplicated(v, (e, [pkf_make(T, 0, 0, 0) for _ in PKF_VALUES])))
+    end
     return value, reduce(vcat, pkf_numbers.(d)), reduce(vcat, pkf_numbers.(e))
 end
 # These stop with an error, most of them also with `Float64` or before `packed_floats`: `push!` into an empty vector for structs with
 # more numbers, and some programs on Julia 1.10.
 const PKF_LEFT_OUT = Any[(pkf_push, S) for S in (PKFThree, PKFNested, PKFWide, PKFCount)]
-# With two directions, libEnzyme ends the process for this one, also with `Float64`.
-VERSION >= v"1.11-" && push!(PKF_LEFT_OUT, (pkf_reduce, PKFWide))
 VERSION < v"1.11-" && append!(
     PKF_LEFT_OUT, [
         (pkf_greatest, PKFNumbers), (pkf_greatest, PKFCount), (pkf_swap, PKFWide), (pkf_pick, PKFWide), (pkf_filter, PKFWide),
