@@ -11346,7 +11346,8 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
     min_world = Ref{UInt}(typemin(UInt))
     max_world = Ref{UInt}(typemax(UInt))
 
-    mi = my_methodinstance(Mode == API.DEM_ForwardMode ? Forward : Reverse, ft, primal_tt, world, min_world, max_world)
+    interp = primal_interp_world(Mode == API.DEM_ForwardMode ? Forward : Reverse, world)
+    mi = my_methodinstance(interp, ft, primal_tt, min_world, max_world)
 
     mi === nothing && return stub(world, source, :(throw(MethodError($ft, $primal_tt, $world))))
 
@@ -11354,7 +11355,7 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
 
     target = EnzymeTarget()
     rt2 = if A isa UnionAll
-        rrt = primal_return_type_world(Mode == API.DEM_ForwardMode ? Forward : Reverse, world, mi)
+        rrt = return_type(interp, mi, max_world)
 
         # Don't error here but default to nothing return since in cuda context we don't use the device overrides
         if rrt == Union{}
@@ -11372,6 +11373,17 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
         instantiate_annotation(A, rrt, Width)
     else
         @assert A isa DataType
+        # The CPU trampoline captures job.world. Even with a concrete annotation,
+        # the primal's callees or global bindings may differ in a later world.
+        # Consult only cached code: the caller may have inferred the return through
+        # a device method table. On a miss Julia widens the bound at the present
+        # world and follows the edges below, but keeps an older job in its world.
+        lock_enzyme_inference()
+        try
+            bound_by_inference!(interp, mi, max_world)
+        finally
+            unlock_enzyme_inference()
+        end
         A
     end
 

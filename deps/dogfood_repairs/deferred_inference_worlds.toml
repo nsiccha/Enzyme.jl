@@ -1,0 +1,2 @@
+summary = "CPU deferred Reverse and Forward respect changes to callees and global bindings when first compiled in an older world"
+tests = ["test/deferred_worlds.jl"]

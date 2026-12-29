@@ -23,6 +23,17 @@ else
     code_instance_max_world(ci::Core.CodeInstance) = ci.max_world
 end
 
+# A callee may already have changed even though the lookup of mi still holds.
+# Backedges cover future changes, but cannot invalidate an older world's wrapper
+# retroactively. Without inferred code we only know it is valid in that world.
+# The caller holds the inference lock.
+function bound_by_inference!(interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodInstance, max_world::Base.RefValue{UInt})
+    ci = Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
+    bound = ci === nothing ? Interpreter.get_inference_world(interp) : Interpreter.uncapped_world(code_instance_max_world(ci))
+    max_world[] = min(max_world[], bound)
+    return nothing
+end
+
 function _return_type_impl(
         interp::Core.Compiler.AbstractInterpreter,
         mi::Core.MethodInstance,
@@ -45,15 +56,8 @@ function _return_type_impl(
             something(Base.inferencebarrier(Core.Compiler.typeinf_type)(interp, mi)::Union{Nothing, Type}, Any)
         end
 
-        # A callee may already have changed even though the lookup of mi still holds.
-        # Backedges cover future changes, but cannot invalidate an older world's wrapper
-        # retroactively. Intersect its lookup bound with the validity of the inferred code.
-        if max_world !== nothing
-            world = Interpreter.get_inference_world(interp)
-            if world < Base.get_world_counter()
-                ci = Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
-                max_world[] = min(max_world[], ci === nothing ? world : Interpreter.uncapped_world(code_instance_max_world(ci)))
-            end
+        if max_world !== nothing && Interpreter.get_inference_world(interp) < Base.get_world_counter()
+            bound_by_inference!(interp, mi, max_world)
         end
         return rt
     finally

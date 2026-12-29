@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- CPU `autodiff_deferred` in Reverse and Forward could silently return an old
+  derivative after a callee changed or a `ccall` library constant was redefined.
+  This happened when the first call used an older Julia world after the change.
+  Each call now uses the definitions visible in its world. Check for
+  `Enzyme.has_dogfood_repair(:deferred_inference_worlds)`.
+
 - Differentiating a `ccall` that names a library such as `Mod.lib` no longer makes
   Julia 1.12 warn about reading the binding before its definition. Enzyme resolves
   the name in the world of the code being differentiated. Check with
