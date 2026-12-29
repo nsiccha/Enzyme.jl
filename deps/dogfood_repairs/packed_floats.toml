@@ -1,0 +1,2 @@
+summary = "Reverse differentiates copies of structs that hold a Float16 right beside a Float32, such as struct S; h::Float16; f::Float32; v::Vector{Float64}; end; LLVM copies both numbers as one integer, and Enzyme could end the Julia process while it compiled, with the failed assertion ty == ty2"
+tests = ["test/packed_floats.jl"]

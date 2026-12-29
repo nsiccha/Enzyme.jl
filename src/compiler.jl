@@ -4052,6 +4052,7 @@ include("compiler/array_writes.jl")
 include("compiler/shared_callees.jl")
 include("compiler/empty_array_types.jl")
 include("compiler/record_merges.jl")
+include("compiler/packed_floats.jl")
 include("compiler/retained_shadows.jl")
 include("compiler/unwritten_references.jl")
 include("compiler/const_storage.jl")
@@ -4133,6 +4134,7 @@ function enzyme!(
     narrow_tuple_fields!(mod, enzyme_ctx, seen)
     relax_empty_array_types!(mod, enzyme_ctx)
     if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
+        split_packed_floats!(mod)
         split_record_merges!(mod)
         split_record_loads!(mod)
         read_argument_copies!(mod)
@@ -7423,7 +7425,7 @@ function loadstore_entries(world::UInt, inst::Union{LLVM.LoadInst, LLVM.StoreIns
     end
     size = Int(LLVM.storage_size(dl, ty))
     entries = memtransfer_entries(world, ptr, size, enzyme_ctx, 0, 0)
-    entries === nothing && return nothing
+    entries === nothing && return packed_element_entries(world, ptr, size, enzyme_ctx)
     for (ct, _) in entries
         if ct != API.DT_Integer && ct != API.DT_Anything && ct != API.DT_Unknown
             return entries
