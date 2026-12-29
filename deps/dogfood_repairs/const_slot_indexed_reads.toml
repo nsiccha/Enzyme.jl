@@ -1,0 +1,2 @@
+summary = "A Const array read from a fixed field of a stack tuple keeps its activity when another field is read at a run-time index"
+tests = ["test/const_slot_reloads.jl"]
