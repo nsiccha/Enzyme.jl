@@ -1936,7 +1936,8 @@ end
 function is_array_size(@nospecialize(value::LLVM.Value), array::Tuple{LLVM.Value, Int}, depth::Int = 4)::Bool
     data = array[1]
     is_merged_array(array) || return array_size_field(value, data)
-    depth > 0 && value isa LLVM.PHIInst && value.parent == data.parent || return false
+    depth > 0 && value isa LLVM.PHIInst && data isa LLVM.PHIInst || return false
+    (value.parent::LLVM.BasicBlock) == (data.parent::LLVM.BasicBlock) || return false
     for (incoming, from) in data.incoming
         size = nothing
         for (candidate, block) in value.incoming
