@@ -110,7 +110,7 @@ function pkf_gradient(f, ::Type{T}) where {T}
 end
 # These stop with an error, most of them also with `Float64` or before `packed_floats`: `push!` into an empty vector for structs with
 # more numbers, and some programs on Julia 1.10.
-const PKF_LEFT_OUT = [(pkf_push, S) for S in (PKFThree, PKFNested, PKFWide, PKFCount)]
+const PKF_LEFT_OUT = Any[(pkf_push, S) for S in (PKFThree, PKFNested, PKFWide, PKFCount)]
 VERSION < v"1.11-" && append!(
     PKF_LEFT_OUT, [
         (pkf_greatest, PKFNumbers), (pkf_greatest, PKFCount), (pkf_swap, PKFWide), (pkf_pick, PKFWide), (pkf_filter, PKFWide),
