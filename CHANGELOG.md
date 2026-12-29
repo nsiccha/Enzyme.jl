@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.13, Reverse can now differentiate `copyto!(dest, 1, view(m, inds), 1, n)` when
+  `inds` is a matrix of indices. It stopped with an `EnzymeInternalError` while it compiled
+  the derivative. `copyto!` first copies the view if it may overlap `dest`, and LLVM read the
+  arrays of the view and of its copy through one address that Enzyme could not move.
+  Check with `Enzyme.has_dogfood_repair(:merged_reference_slots)`.
+
 - Reverse no longer stops with "type Const has no field dval" (on Julia 1.12
   "FieldError: type Const has no field `dval`") in a function that builds a matrix
   literal of integers, such as the index matrix in `x[[2 1; 1 2]]`.
@@ -34,6 +40,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   that is kept in a list, a `Ref` or a field of a mutable struct, if the program writes there after the `catch` block.
   The derivative can still be lost without an error there.
   Check with `Enzyme.has_dogfood_repair(:caught_error_storage)`.
+
 - The derivatives of LogExpFunctions' `xlog1py(x, y)` and `xexpy(x, y)` by `x` are now right
   at `x = 0`, in Forward and Reverse. They were 0 without an error, where they are `log1p(y)`
   and `exp(y)`. The slope of a `Beta(a, b)` log density by `b` was therefore wrong at `b = 1`.

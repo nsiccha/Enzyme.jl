@@ -29,9 +29,8 @@ literal_beside_active(x) = sum(abs2, [x[1] x[2]; 3 x[1]][[2 1; 1 2]])
         literal_gather => [2.0, 2.0, 0.0, 0.0, 0.0],
         literal_argument => argument_gradient,
         literal_mixed => [2.0, 2.0, 0.0, 0.0, 0.0],
+        literal_copied => copied_gradient,
     ]
-    # On Julia 1.13 Enzyme cannot compile this `copyto!`, with or without a literal.
-    VERSION < v"1.13-" && push!(cases, literal_copied => copied_gradient)
 
     for mode in (Reverse, ReverseWithPrimal, set_runtime_activity(Reverse))
         for (f, gradient) in cases
