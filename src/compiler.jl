@@ -4120,7 +4120,7 @@ function enzyme!(
     end
     # A variable that holds an array or a number has the layout of both (repair `shared_union_boxes`).
     separate_union_boxes!(mod)
-    simplify_conditioned_selects!(mod)
+    simplify_conditioned_selects!(mod, enzyme_ctx)
     # Copies that a `try` leaves in stack slots and nothing reads (repair `unread_try_slots`).
     remove_unread_try_slots!(mod)
     # Each member of an unboxed union returned through a payload slot gets its own place in

@@ -14,6 +14,11 @@
 # PHI can also join two layouts when it chooses between a stack slot and a box.
 # Two boxed members can also share a PHI that forwards each reference to
 # a different successor on a repeat of the branch that chose it.
+#
+# A PHI of two objects of different types is read the same way. A function that
+# returns its argument, a view, or else a new vector merges them, and each repeat
+# of its test hands the object to the method for its type. The objects exist only
+# in their arms, so each reader gets a PHI of the edges of its own outcome.
 
 function select_condition_expression(@nospecialize(value::LLVM.Value))
     return value isa LLVM.ICmpInst || value isa LLVM.TruncInst ||
@@ -327,6 +332,25 @@ function forwarded_reference(phi::LLVM.PHIInst)
     return seen_left && seen_right
 end
 
+# Whether a PHI merges objects of different types, such as a view and a new vector.
+# Only edges whose object has a known concrete type count: references that may well
+# share one layout keep their PHI.
+function mixed_object_types(phi::LLVM.PHIInst, enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
+    ty = phi.value_type
+    ty isa LLVM.PointerType && ty.addrspace == Tracked || return false
+    known = nothing
+    previous = nothing
+    for (value, _) in phi.incoming
+        value == previous && continue
+        previous = value
+        legal, T, _ = abs_typeof(value, enzyme_ctx)
+        legal && Base.isconcretetype(T) || continue
+        known === nothing || known === T || return true
+        known = T
+    end
+    return false
+end
+
 # The conditional branch of a closed diamond: its two successors are the only
 # predecessors of `merge`, each entered by the branch alone and each ending in a
 # jump to `merge`.
@@ -453,6 +477,9 @@ end
 # Recognize a merge whose PHIs have the same selection condition as a select,
 # even when calls or stores prevent LLVM from folding the branch itself.
 #
+# The recorded flag tells whether a use may read the PHI by its edges when the
+# selected input is not available there: only for a merge of two layouts.
+#
 # Every PHI of a closed diamond is recorded. For the union layouts above,
 # also accept a merge where every predecessor lies behind one edge of the
 # same conditional branch, with at least one predecessor on each edge:
@@ -462,7 +489,7 @@ end
 # can arrive through an arm's predecessor, because it has to enter the arm first,
 # and only the branch enters it. The merge therefore runs with the decision the
 # branch made last, also inside a loop.
-function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, edges, tree)
+function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, edges, tree, enzyme_ctx::Union{EnzymeContext, Nothing})
     has_phi = false
     for inst in merge.instructions
         has_phi = inst isa LLVM.PHIInst
@@ -477,7 +504,7 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
         sides = Bool[first_taken, !first_taken]
         for phi in merge.instructions
             phi isa LLVM.PHIInst || break
-            phis[phi] = (condition, preds, sides, number_payload(phi))
+            phis[phi] = (condition, preds, sides, number_payload(phi) || mixed_object_types(phi, enzyme_ctx))
         end
         return
     end
@@ -486,7 +513,7 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
     payloads = false
     for phi in merge.instructions
         phi isa LLVM.PHIInst || break
-        if number_payload(phi) || stack_union_payload(phi) || forwarded_reference(phi)
+        if number_payload(phi) || stack_union_payload(phi) || forwarded_reference(phi) || mixed_object_types(phi, enzyme_ctx)
             payloads = true
             break
         end
@@ -510,9 +537,9 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
         condition = LLVM.Value(LLVM.API.LLVMGetCondition(branch))
         for phi in merge.instructions
             phi isa LLVM.PHIInst || break
-            number = number_payload(phi)
-            if number || stack_union_payload(phi) || forwarded_reference(phi)
-                phis[phi] = (condition, preds, sides, number)
+            mixed = number_payload(phi) || mixed_object_types(phi, enzyme_ctx)
+            if mixed || stack_union_payload(phi) || forwarded_reference(phi)
+                phis[phi] = (condition, preds, sides, mixed)
             end
         end
         return
@@ -757,7 +784,7 @@ end
 # Returns how many loads it put back on a branch (only with `split_loads`, and
 # then nothing else was done: the caller runs it again on the new blocks), how
 # many operands it specialized, and whether a branch condition became a constant.
-function simplify_conditioned_selects!(fn::LLVM.Function, split_loads::Bool)
+function simplify_conditioned_selects!(fn::LLVM.Function, split_loads::Bool, enzyme_ctx::Union{EnzymeContext, Nothing})
     original_instructions = LLVM.Instruction[]
     has_control = false
     for bb in fn.blocks, inst in bb.instructions
@@ -786,7 +813,7 @@ function simplify_conditioned_selects!(fn::LLVM.Function, split_loads::Bool)
     # Without a two-way branch there is no tree, and no PHI to read by its edge.
     if tree !== nothing
         for bb in fn.blocks
-            record_conditioned_phis!(phis, bb, predecessors, edges, tree)
+            record_conditioned_phis!(phis, bb, predecessors, edges, tree, enzyme_ctx)
         end
     end
     changed = 0
@@ -815,14 +842,14 @@ function simplify_conditioned_selects!(fn::LLVM.Function, split_loads::Bool)
     return (0, changed, cfg_changed)
 end
 
-function simplify_conditioned_selects!(mod::LLVM.Module)
+function simplify_conditioned_selects!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing} = nothing)
     changed = 0
     cfg_changed = false
     for fn in mod.functions
         isempty(fn.blocks) && continue
-        split, specialized, folded = simplify_conditioned_selects!(fn, true)
+        split, specialized, folded = simplify_conditioned_selects!(fn, true, enzyme_ctx)
         if split != 0
-            _, specialized, folded = simplify_conditioned_selects!(fn, false)
+            _, specialized, folded = simplify_conditioned_selects!(fn, false, enzyme_ctx)
         end
         changed += split + specialized
         cfg_changed |= folded

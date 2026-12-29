@@ -1,0 +1,2 @@
+summary = "Differentiate code that merges two objects of different types, such as a view and a new vector, and tests the condition that chose between them again before it reads each as its own type, instead of raising `IllegalTypeAnalysisException`"
+tests = ["test/mixed_object_merges.jl"]

@@ -485,7 +485,7 @@ end
         C.conditioned_edge_side, C.conditioned_edge_value, C.conditioned_edge_phi!,
         C.recast_conditioned_value!, C.record_conditioned_tests!, C.conditioned_select_load,
         C.split_conditioned_select_loads!, C.number_payload, C.number_bitcast, C.payload_read,
-        C.payload_write, C.stack_union_payload,
+        C.payload_write, C.stack_union_payload, C.mixed_object_types,
     )
     x = [0.3, -0.2, 0.1]
     @test autodiff(Reverse, selects_branchy, Active(2.0))[1][1] ≈ 0.5
