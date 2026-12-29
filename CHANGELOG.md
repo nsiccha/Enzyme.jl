@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A package that adds a method to `Base.sizeof` for one of its types no longer makes Julia discard
+  a large part of Enzyme's compiled code. The first derivative after loading such a package had to compile
+  that code again. Derivatives were right.
+
 - Enzyme no longer crashes Julia with a segmentation fault while it compiles the derivative of a function
   in which a loop replaces a small object or array in one branch of an `if`, as in
   `k = Box([2x, 2x])`, and the function reads it after the loop. On Julia 1.12, it also crashed

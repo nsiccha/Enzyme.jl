@@ -58,7 +58,7 @@ function by_pointer_argument(@nospecialize(T::Type))::Bool
     T isa DataType && isconcretetype(T) || return false
     GPUCompiler.deserves_argbox(T) && return false
     references = datatype_npointers(T)
-    sizeof(T) - references * sizeof(Ptr{Cvoid}) >= BY_POINTER_MIN_SIZE || return false
+    Core.sizeof(T) - references * sizeof(Ptr{Cvoid}) >= BY_POINTER_MIN_SIZE || return false
     return STORES_REFERENCES || references == 0
 end
 
@@ -224,7 +224,7 @@ function store_plain_fields!(
         F = fieldtype(T, i)
         Base.allocatedinline(F) || continue
         F isa DataType || return false
-        sizeof(F) == 0 && continue
+        Core.sizeof(F) == 0 && continue
         field = :(getfield($value, $i))
         at = offset + Int(fieldoffset(T, i))
         if datatype_npointers(F) == 0

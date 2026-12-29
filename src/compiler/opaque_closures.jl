@@ -70,7 +70,7 @@ at any depth. Return `nothing` if the byte is in no closure.
 function opaque_closure_at(@nospecialize(T::Type), offset::Int)::Union{Nothing, Tuple{DataType, Int}}
     while T isa DataType
         if T <: Core.OpaqueClosure
-            (isconcretetype(T) && 0 <= offset < sizeof(T)) || return nothing
+            (isconcretetype(T) && 0 <= offset < Core.sizeof(T)) || return nothing
             return (T, offset)
         end
         # Only a concrete type has a layout to look into.
@@ -80,7 +80,7 @@ function opaque_closure_at(@nospecialize(T::Type), offset::Int)::Union{Nothing, 
             FT = fieldtype(T, i)
             (FT isa DataType && Base.allocatedinline(FT)) || continue
             start = Int(fieldoffset(T, i))
-            if start <= offset < start + sizeof(FT)
+            if start <= offset < start + Core.sizeof(FT)
                 inner = FT
                 offset -= start
                 break

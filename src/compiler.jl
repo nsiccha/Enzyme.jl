@@ -7452,7 +7452,7 @@ function type_inline_memory_copies!(mod, enzyme_ctx, dl, ctx, seen)
         known && cc == GPUCompiler.BITS_VALUE && PT <: Ptr && isconcretetype(PT) || continue
         ET = eltype(PT)
         width = LLVM.storage_size(layout, ty)
-        isconcretetype(ET) && allocatedinline(ET) && 0 <= offset && offset + width <= sizeof(ET) || continue
+        isconcretetype(ET) && allocatedinline(ET) && 0 <= offset && offset + width <= Core.sizeof(ET) || continue
         tree = copy(typetree_in_world(enzyme_ctx.world, ET, ctx, dl, seen))
         shift!(tree, dl, offset, width, 0)
         ld.metadata["enzyme_type"] = to_md(tree, ctx)

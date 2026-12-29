@@ -746,7 +746,7 @@ end
 function union_load_payload_type(@nospecialize(T::Type))::Type
     if T isa Union
         return Union{union_load_payload_type(T.a), union_load_payload_type(T.b)}
-    elseif isbitstype(T) && sizeof(T) == 0
+    elseif isbitstype(T) && Core.sizeof(T) == 0
         return Union{}
     end
     return T
