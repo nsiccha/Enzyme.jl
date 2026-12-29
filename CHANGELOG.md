@@ -14,8 +14,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Enzyme now cuts the integer into its numbers before.
   Some programs with such structs still stop with an error: `push!` into an empty vector if the struct has more numbers beside
   these two, `sort!` and `filter!` on Julia 1.11 and later, `filter` and `reduce` for some structs on Julia 1.13, `@atomicswap`,
-  and on Julia 1.10 others too, such as a swap of two elements or a loop that looks for the greatest one. A loop on Julia 1.10 that also carries a `Bool` of the struct can still end
-  the process. Check for `packed_floats` with `Enzyme.has_dogfood_repair`.
+  and on Julia 1.10 others too, such as a swap of two elements or a loop that looks for the greatest one. A loop on Julia 1.10
+  that also carries a `Bool` of the struct can still end the process. Check for `packed_floats` with
+  `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse now gives the right gradient if a function reads a vector and then moves it to new storage with a
   call that Julia only finds when the program runs, such as `push!(r[], x)` for `r = Ref{Any}(v)`. The derivatives of what the
   function had read before got lost without an error, and Enzyme wrote to freed memory. That happened in split mode, and in
