@@ -8166,7 +8166,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if bitcode_replacement() &&
             API.EnzymeBitcodeReplacement(mod, disableFallback, found) != 0
         inline_bitcode_wrappers!(wrapper_candidates, found)
+        # Repair `equality_branch_slopes`: `optimize!` hides them only later.
+        hide_float_equalities!(mod)
         run!(InstCombinePass(), mod)
+        show_float_equalities!(mod)
         toremove = String[]
         for f in mod.functions
             if !haskey(f.function_attributes, :alwaysinline)

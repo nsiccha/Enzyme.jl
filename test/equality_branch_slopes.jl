@@ -1,5 +1,6 @@
 using Enzyme, Test
 using LLVM
+using LinearAlgebra: BLAS
 
 # A branch entered by `a == 1`. Where the comparison holds, LLVM may read the constant 1.0 in place
 # of `a`, and inference does so for `a === 1.0`. The value of the program stays the same, but its
@@ -29,6 +30,10 @@ function ebs_loop(x)
     end
     return s
 end
+
+# Enzyme puts its own code in the place of `asum`, and folds the result before the other passes run.
+ebs_beside_blas(a) = 3 * ifelse(a == 1, a, one(a)) * BLAS.asum(2, [3.0, 4.0], 1)
+ebs_only_blas(a) = 3 * a * BLAS.asum(2, [3.0, 4.0], 1)
 
 ebs_reverse(f::F, x) where {F} = autodiff(Reverse, Const(f), Active, Active(x))[1][1]
 ebs_forward(f::F, x) where {F} = autodiff(Forward, Const(f), Duplicated(x, one(x)))[1]
@@ -60,6 +65,13 @@ end
     dx = zero(x)
     autodiff(Reverse, Const(ebs_loop), Active, Duplicated(x, dx))
     @test dx == [2.0, 12.0, 2.0, 27.0]
+end
+
+@testset "beside a BLAS call" begin
+    for f in (ebs_beside_blas, ebs_only_blas)
+        @test ebs_reverse(f, 1.0) ≈ 21.0
+        @test ebs_forward(f, 1.0) ≈ 21.0
+    end
 end
 
 @testset "second derivative" begin
