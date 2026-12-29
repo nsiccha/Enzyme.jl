@@ -99,7 +99,7 @@ function split_record_merges!(mod::LLVM.Module)
             empty!(pending)
             # Fold field reads through record construction, including reads on
             # a backedge between two formerly aggregate PHIs.
-            changed && run!(InstSimplifyPass(), f)
+            changed && simplify_before_ad!(f)
         end
     end
     return nothing
@@ -233,7 +233,7 @@ function split_record_loads!(mod::LLVM.Module)
             end
             empty!(pending)
             # Fold field reads of the rebuilt record into the loads of those fields.
-            changed && run!(InstSimplifyPass(), f)
+            changed && simplify_before_ad!(f)
         end
     end
     return nothing

@@ -732,6 +732,7 @@ include("compiler/invariant_branch_unswitching.jl")
 include("compiler/simd_loops.jl")
 include("compiler/doubled_products.jl")
 include("compiler/object_comparisons.jl")
+include("compiler/float_equalities.jl")
 include("compiler/loop_write_barriers.jl")
 
 const JuliaGlobalNameMap = Dict{String, Any}(
@@ -8169,6 +8170,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if bitcode_replacement() &&
             API.EnzymeBitcodeReplacement(mod, disableFallback, found) != 0
         inline_bitcode_wrappers!(wrapper_candidates, found)
+        # The passes of this block run before `optimize!` (repair `equality_branch_slopes`).
+        hide_float_equalities!(mod)
         run!(InstCombinePass(), mod)
         toremove = String[]
         for f in mod.functions
@@ -8218,6 +8221,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         end
         @safe_warn "Using fallback BLAS replacements for ($found), performance may be degraded"
         run!(GlobalOptPass(), mod)
+        show_float_equalities!(mod)
     end
 
     custom, state = set_module_types!(interp, mod, primalf, job, edges, params.run_enzyme, mode, enzyme_ctx)
@@ -8379,7 +8383,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     optimize!(mod, target_machine, enzyme_ctx, target_info)
 
     if process_module
+        # For Metal this runs InstCombine (repair `equality_branch_slopes`).
+        hide_float_equalities!(mod)
         GPUCompiler.optimize_module!(primal_job, mod)
+        show_float_equalities!(mod)
     end
     restore_shared_callee_linkage!(mod)
 

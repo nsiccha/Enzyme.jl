@@ -49,6 +49,16 @@ function add_gvn!(fpm)
     return
 end
 
+# Before differentiation, GVN must not learn a number from a comparison (see
+# `hide_float_equalities!`). InstCombine can have made a new comparison for equality, and GVN can
+# find the constant that a hidden number is. Register `HideFloatEqualitiesPass()` as well.
+function add_gvn_before_ad!(fpm)
+    add!(fpm, HideFloatEqualitiesPass())
+    add_gvn!(fpm)
+    add!(fpm, HideFloatEqualitiesPass())
+    return
+end
+
 # SCCP tracks a lattice value for every (instruction, struct field) pair.
 # A helper returning a tape or one adjoint per argument can build an N-field
 # struct with N insertvalues. Each visits all N fields and LLVM 15 can queue
@@ -160,6 +170,7 @@ const UnswitchBeforeMathInlining = Ref(true)
 function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enzyme_ctx::Union{EnzymeContext, Nothing}, tti = nothing)
     inline_zero_fills!(mod)
     hide_object_comparisons!(mod, enzyme_ctx)
+    hide_float_equalities!(mod)
     @dispose pb = PassBuilder() begin
         if tti !== nothing
             LLVM.target_transform_info!(pb, tti)
@@ -209,6 +220,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             LLVM.target_transform_info!(pb, tti)
         end
         register!(pb, StripUnsafeLoadInvariantGroups())
+        register!(pb, HideFloatEqualitiesPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -218,7 +230,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             add!(mpm, CPUFeaturesPass()) # why is this duplicated?
             add!(mpm, GlobalOptPass())
             add!(mpm, FunctionPassManager()) do fpm
-                add_gvn!(fpm)
+                add_gvn_before_ad!(fpm)
             end
         end
         run!(pb, mod, tm)
@@ -239,6 +251,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             register!(pb, StashGCAllocTypes())
             register!(pb, RestoreAllocaType())
             register!(pb, StripUnsafeLoadInvariantGroups())
+            register!(pb, HideFloatEqualitiesPass())
             register!(pb, FoldObjectComparisonsPass())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
             register!(pb, MarkSimdLoopsPass())
@@ -255,6 +268,8 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                 add!(mpm, CPUFeaturesPass()) # why is this duplicated?
 
                 add!(mpm, FunctionPassManager()) do fpm
+                    # Inlining and GVN have found more constants.
+                    add!(fpm, HideFloatEqualitiesPass())
                     add!(fpm, InstCombinePass())
                     add!(fpm, JLInstSimplifyPass())
                     add!(fpm, SimplifyCFGPass())
@@ -312,7 +327,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     add!(fpm, AllocOptPass())
                     add!(fpm, RestoreAllocaType())
                     add!(fpm, SROAPass())
-                    add_gvn!(fpm)
+                    add_gvn_before_ad!(fpm)
 
                     # This InstCombine needs to be after GVN
                     # Otherwise it will generate load chains in GPU code...
@@ -372,6 +387,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             LLVM.target_transform_info!(pb, tti)
         end
         register!(pb, StripUnsafeLoadInvariantGroups())
+        register!(pb, HideFloatEqualitiesPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -380,7 +396,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         add!(pb, ModulePassManager()) do mpm
             add!(mpm, GlobalOptPass())
             add!(mpm, FunctionPassManager()) do fpm
-                add_gvn!(fpm)
+                add_gvn_before_ad!(fpm)
             end
         end
         run!(pb, mod, tm)
@@ -398,6 +414,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
 
     # No pass below uses what a comparison says about its operands.
     show_object_comparisons!(mod)
+    show_float_equalities!(mod)
     for f in mod.functions
         isempty(f.blocks) && continue
         unfold_field_phi_loads!(f)
