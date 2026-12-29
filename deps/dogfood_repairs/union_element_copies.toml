@@ -1,0 +1,2 @@
+summary = "Reverse keeps the derivative of a number copied between arrays with elements such as Union{Missing, Float64} or Union{Nothing, Float64}; it was lost without an error, because the copied value had no type. Forward on Julia 1.11 and later copies the derivatives of such elements to the right place, and zeros for constant data"
+tests = ["test/union_element_copies.jl"]

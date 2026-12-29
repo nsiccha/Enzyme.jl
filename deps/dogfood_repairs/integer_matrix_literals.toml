@@ -1,0 +1,2 @@
+summary = "Reverse differentiates functions that build a matrix literal without a derivative, such as the index matrix in x[[2 1; 1 2]]; before, the reverse pass stopped with \"type Const has no field dval\""
+tests = ["test/integer_matrix_literals.jl"]
