@@ -1,0 +1,2 @@
+summary = "Reverse and Forward raise EnzymeRuntimeActivityError where a function writes differentiated values through an error that it caught, such as the array in a BoundsError; their derivative was lost"
+tests = ["test/caught_error_storage.jl"]
