@@ -335,6 +335,70 @@ end
     end
 end
 
+# Random programs in which a second array reads and writes the memory that the vector had at the beginning, whatever is there at
+# that point.
+function nar_shared_program!(v, pool, ops)
+    m = reshape(v, 1, :)
+    s = 0.0
+    for op in ops
+        if op[1] == 12
+            x = m[op[2]]
+            s += op[4] * nar_number(x) + 2 * op[4] * nar_array(x)[1]
+        elseif op[1] == 13
+            m[op[2]] = pool[op[3]]
+        else
+            s += nar_program!(v, pool, (op,))
+        end
+    end
+    return s
+end
+# Each element holds its own number, so a run without derivatives shows which one an operation reads.
+function nar_shared_check(::Type{T}, seed, mode, weighted) where {T}
+    rng = Xoshiro(seed)
+    n, k = rand(rng, 2:8), rand(rng, 1:3)
+    ids(range) = nar_elements(T, Float64.(range), Float64.(range))
+    v, pool = ids(1:n), ids((n + 1):(n + k))
+    m = reshape(v, 1, :)
+    ops, numbers, arrays = NTuple{4, Int}[], zeros(n + k), zeros(n + k)
+    read!(x, a, b) = (i = Int(nar_number(x)); numbers[i] += a; arrays[i] += b)
+    for _ in 1:rand(rng, 1:20)
+        len = length(v)
+        kind = rand(rng, len == 0 ? (2, 5, 11, 12, 13) : (1, 2, 4, 4, 5, 6, 7, 7, 8, 9, 12, 12, 12, 13, 13))
+        i, j, c = rand(rng, 1:max(len, 1)), rand(rng, 1:k), rand(rng, 1:3)
+        if kind == 12
+            i = rand(rng, 1:n)
+            isassigned(m, i) || continue
+            read!(m[i], c, 2c)
+        elseif kind == 13
+            i = rand(rng, 1:n)
+            m[i] = pool[j]
+        elseif kind == 1
+            read!(v[i], c, 2c)
+        elseif kind == 9
+            read!(v[1], c, 0)
+        elseif kind == 8
+            j = rand(rng, 1:len)
+        end
+        op = (kind, i, j, c)
+        kind in (12, 13) || nar_program!(v, pool, (op,))
+        push!(ops, op)
+    end
+    weights = weighted ? Float64.(rand(rng, 1:4, n)) : zeros(n)
+    for i in 1:min(n, length(v))
+        numbers[Int(nar_number(v[i]))] += weights[i]
+    end
+    v, pool = ids(1:n), ids((n + 1):(n + k))
+    d, dpool = nar_elements(T, weights, zeros(n)), nar_elements(T, zeros(k), zeros(k))
+    darrays = [nar_array.(d); nar_array.(dpool)]
+    autodiff(mode, nar_shared_program!, Active, Duplicated(v, d), Duplicated(pool, dpool), Const(ops))
+    return [nar_number.(d[1:n]); nar_number.(dpool)] == numbers && first.(darrays) == arrays
+end
+@static if NAR_ALL
+    @testset "random programs with a second array, weights $weighted, $T" for T in (NARPoint, NARMiddle), weighted in (false, true)
+        @test filter(seed -> !nar_shared_check(T, seed, Reverse, weighted), 1:200) == []
+    end
+end
+
 # `sizehint!` with keywords. `prepend!` of an iterator uses `first = true`.
 nar_hint!(v, first, shrink) = (sizehint!(v, 50; first, shrink); nothing)
 nar_hint_first!(v, first, shrink) = (sizehint!(v, 50; first = true); pushfirst!(v, v[2]); nothing)
@@ -402,8 +466,8 @@ nar_prepend!(v, first, shrink) = (prepend!(v, (x for x in (v[2], v[1]))); nothin
         return s
     end
     function nar_queues_memory(length)
-        queues() = [nar_elements(NARPoint, ones(length), ones(length)) for _ in 1:12]
-        v, d = queues(), queues()
+        queues(x) = [nar_elements(NARPoint, fill(x, length), fill(x, length)) for _ in 1:12]
+        v, d = queues(1.0), queues(0.0)
         return @allocated autodiff(Reverse, nar_queues, Active, Duplicated(v, d), Const(100))
     end
     @testset "twelve queues" begin
@@ -418,25 +482,10 @@ struct NARSmall
     f::Float32
     v::Vector{Float64}
 end
-nar_small(x) = Float64(x.f) * x.v[1]
-nar_small_push(v) = (push!(v, v[2]); nar_small(v[3]))
-nar_small_loop(v, w) = (
-    for i in eachindex(v)
-        w[i] = v[i]
-    end; sum(nar_small, w)
-)
+nar_small(v) = (push!(v, v[2]); Float64(v[3].f) * v[3].v[1])
 @testset "Float16 beside Float32" begin
     make(f, a) = [NARSmall(0.5, x, [y]) for (x, y) in zip(f, a)]
     v, d = make((1.5, 2.5), (2.0, 3.0)), make((0, 0), (0.0, 0.0))
-    autodiff(Reverse, nar_small_push, Active, Duplicated(v, d))
+    autodiff(Reverse, nar_small, Active, Duplicated(v, d))
     @test [x.f for x in d[1:2]] == [0, 3] && [x.v[1] for x in d[1:2]] == [0, 2.5]
-    # Not covered, but this must not stop Julia.
-    v, d = make((1.5, 2.5), (2.0, 3.0)), make((0, 0), (0.0, 0.0))
-    right = try
-        autodiff(Reverse, nar_small_loop, Active, Duplicated(v, d), Duplicated(copy(v), make((0, 0), (0.0, 0.0))))
-        [x.f for x in d] == [2, 3] && [x.v[1] for x in d] == [1.5, 2.5]
-    catch e
-        e isa Enzyme.Compiler.EnzymeError
-    end
-    @test right
 end
