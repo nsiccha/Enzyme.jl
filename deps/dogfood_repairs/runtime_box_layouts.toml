@@ -1,0 +1,3 @@
+summary = "Keep the layouts of boxed integers and floating-point values separate in Julia reductions over values of unknown type"
+libenzyme_build = "e7b05493dc2d76f49c102153c6813e934e90298b"
+tests = ["test/runtime_box_layouts.jl"]
