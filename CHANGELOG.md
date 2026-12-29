@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward work through a function that returns either a view or a new vector, as
+  `axes(x, 1) == Base.OneTo(n) ? x : ones(n) .* x` does, when Julia inlines it and the caller reads
+  two such results. The compiled code keeps the view and the vector in one variable and repeats the
+  test to choose a method for each. Enzyme gave both the same layout and raised
+  `IllegalTypeAnalysisException`. It now follows the repeated test back to the object it chose,
+  for any two objects whose types are known and differ. Check for `mixed_object_merges` with
+  `Enzyme.has_dogfood_repair`.
+
 - On Julia 1.10, reading `weights[i]` from a tuple could make Enzyme lose track
   of a `Const` array in another field of the tuple. Storing that array alongside
   an active array then raised `EnzymeRuntimeActivityError`. Reverse and Forward
