@@ -19,6 +19,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   function had read before got lost without an error, and Enzyme wrote to freed memory. That happened in split mode, and in
   plain Reverse if another function called the one with that call. This needs the libEnzyme build that this version declares.
   Check for `array_grow_dynamic_shadow_address` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.11 and later, Reverse no longer clears derivatives of another array when it makes a shadow longer. That happened
+  without an error if a function makes a vector longer whose shadow shares its memory with another shadow, such as that of `m`
+  for `w = vec(m); pop!(w)` and then `push!(w, x)` in the function. If the memory behind the shadow is in use, the shadow now
+  takes new memory, as the vector does, and no longer shares it with the other one after the call.
+  Check for `grown_shadow_memory` with `Enzyme.has_dogfood_repair`.
 - Reverse now gives the right gradient if a function changes the length of a vector whose elements hold numbers beside
   references, such as `Vector{P}` for `struct P; w::Float64; v::Vector{Float64}; end`. The derivatives of the numbers got
   lost or ended up in another element, often without an error. The numbers must be `Float16`, `Float32` or `Float64`, also
@@ -61,7 +66,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   - The vector holds structs with an integer.
   - `push!` or a similar function moves only one of `w` and its shadow to new memory. That happens if `w` has reserved
     memory, as after an earlier `push!`, and its shadow is `zeros(length(w))` or `make_zero(w)`, which have none.
-  - The function makes a vector longer whose shadow shares its memory with another shadow that you passed.
   - The vector grows over elements of the other array whose derivatives were not zero before the call.
   - The memory in front of the shadow's first element is not zero, and the function inserts elements there. That happens
     after `popfirst!` on both `w` and its shadow if the derivatives were not zero, and after `pushfirst!` on both, because
