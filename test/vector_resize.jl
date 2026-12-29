@@ -71,9 +71,9 @@ function spare_output(x)
     return copyto!(v, x)
 end
 
-# If the function makes the vector longer, the shadow gets longer after Reverse: in its own memory if the vector still starts at
-# the same place, and otherwise in new memory, even if its own has room. So it shares memory with other shadows only where the
-# vector does with other arrays. If the vector is not longer, the shadow stays where it is.
+# If the function makes the vector longer, the shadow gets longer after Reverse. In these programs the vector either starts at the
+# same place, and the shadow stays in its memory, or it has new memory, and so has the shadow, even if its own has room. (See
+# `extend_workspace!` for a vector that moves inside its memory.) If the vector is not longer, the shadow stays where it is.
 function output_grads(op, x, y, seed, want)
     for v in (copy(y), spare_output(y))
         dx, dy = zero(x), spare_output(seed)

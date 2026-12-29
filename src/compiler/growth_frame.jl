@@ -267,11 +267,15 @@ workspace_zero(::Type{T}) where {T <: Union{Base.IEEEFloat, Base.BitInteger, Boo
 end
 
 # The memory behind the shadow can belong to another shadow that the caller passed, as for w = vec(m); pop!(w). A longer
-# vector stays in its memory if that has room, and then its new elements are those of the other array. In the forward pass,
-# the shadow stays exactly if the vector does and has room. So at the end, too: if it stayed, its new elements are the next
-# ones in its memory, with the derivatives that the other array has there. Without another array, they are zero, because
-# a growth sets them to zero, and Reverse has taken the derivative of each store from them. If it moved, it gets new memory
-# with zeros. How much depends only on the number of elements, so that it does not grow with each call.
+# vector stays in its memory if that has room, and then its new elements are those of the other array. So the shadow stays if it
+# was at the same place after the forward pass. Its new elements are the next ones in its memory, with the derivatives that the
+# other array has there. Without another array, they are zero, because a growth sets them to zero, and Reverse has taken the
+# derivative of each store from them. Otherwise it gets new memory with zeros. How much depends only on the number of elements,
+# so that it does not grow with each call.
+#
+# If the vector has moved inside its memory, no place is right for both arrays: the derivative of an element belongs to where the
+# element was at first, and the shadow should be where the vector is now. Then a shadow with only zeros behind its end stays, so
+# that a loop does not take new memory in each call.
 @static if VERSION >= v"1.11-"
     # The address of the `Memory` and the position of the first element there. The shadow has its first `Memory` again at the end,
     # and that is alive all the time, so no other one has its address.
@@ -300,7 +304,7 @@ function extend_workspace!(entry::RecordWorkspace, n::Int, place)
     len < n || return nothing
     @static if VERSION >= v"1.11-"
         if final !== nothing
-            extend_with_references!(shadow, final, len, n)
+            extend_with_references!(shadow, final, stride, len, n, stays_in_memory(shadow, n, place, Returns(false)))
         elseif stays_in_memory(shadow, n, place, OnlyZeroBytes(stride))
             setfield!(shadow, :size, (n,))
         else
@@ -344,20 +348,38 @@ function (zeros::OnlyZeroBytes)(v::Vector, n::Int)
 end
 
 @static if VERSION >= v"1.11-"
-    # Only the workspace has the `Memory` with the final elements, so the shadow takes it. Other arrays can use what is behind the
-    # elements in the old one. There is no call here that depends on the element type.
-    function extend_with_references!(@nospecialize(shadow::Vector), @nospecialize(final), len::Int, n::Int)
+    # What the new elements refer to is in the workspace. If the shadow stays in its memory, it takes only that from there, since the
+    # numbers of the new elements can be the derivatives of another array. Otherwise it takes the `Memory` of the workspace. No other
+    # array has that. There is no call here that depends on the element type.
+    function extend_with_references!(
+            @nospecialize(shadow::Vector), @nospecialize(final), stride::Int, len::Int, n::Int, stays::Bool,
+        )
         GC.@preserve shadow final begin
             # A vector and a `MemoryRef` begin with the pointer to the first element and the `Memory`.
-            from = ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), shadow)
-            to = ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), final)
-            ccall(
-                :jl_genericmemory_copyto, Cvoid, (Any, Ptr{Cvoid}, Any, Ptr{Cvoid}, Csize_t),
-                unsafe_load(Ptr{Any}(to), 2), unsafe_load(to), unsafe_load(Ptr{Any}(from), 2), unsafe_load(from), len,
-            )
+            own = ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), shadow)
+            other = ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), final)
+            if stays
+                own_data, other_data = unsafe_load(own), unsafe_load(other)
+                for (offset, F) in number_places(typeof(shadow).parameters[1]::DataType), k in len:(n - 1)
+                    at = stride * k + offset
+                    ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), other_data + at, own_data + at, Core.sizeof(F)::Int)
+                end
+                copy_elements!(own, other, stride * len, n - len)
+            else
+                copy_elements!(other, own, 0, len)
+            end
         end
-        setfield!(shadow, :ref, final)
+        stays || setfield!(shadow, :ref, final)
         setfield!(shadow, :size, (n,))
+        return nothing
+    end
+
+    # Copy `count` elements that begin `start` bytes behind the one that `to` and `from` point to.
+    function copy_elements!(to::Ptr{Ptr{Cvoid}}, from::Ptr{Ptr{Cvoid}}, start::Int, count::Int)
+        ccall(
+            :jl_genericmemory_copyto, Cvoid, (Any, Ptr{Cvoid}, Any, Ptr{Cvoid}, Csize_t),
+            unsafe_load(Ptr{Any}(to), 2), unsafe_load(to) + start, unsafe_load(Ptr{Any}(from), 2), unsafe_load(from) + start, count,
+        )
         return nothing
     end
 end

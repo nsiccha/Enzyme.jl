@@ -471,6 +471,8 @@ function objects_at!(
             at = offset === nothing || at + offset < 0 ? -1 : at + offset
             ptr = ptr.operands[1]
         elseif is_address_call(ptr)
+            # The other argument of this call is a distance.
+            called_function_name(ptr) == DATA_AT_DISTANCE && (at = -1)
             ptr = last(ptr.arguments)
         else
             break

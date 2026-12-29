@@ -13,8 +13,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   failed assertion `ty == ty2`. LLVM copies both numbers as one integer, and libEnzyme can give an integer only one number type.
   Enzyme now cuts the integer into its numbers before.
   Some programs with such structs still stop with an error: `push!` into an empty vector if the struct has more numbers beside
-  these two, `sort!` and `filter!` on Julia 1.11 and later, `@atomicswap`, and on Julia 1.10 others too, such as a swap of two
-  elements or a loop that looks for the greatest one. A loop on Julia 1.10 that also carries a `Bool` of the struct can still end
+  these two, `sort!` and `filter!` on Julia 1.11 and later, `filter` and `reduce` for some structs on Julia 1.13, `@atomicswap`,
+  and on Julia 1.10 others too, such as a swap of two elements or a loop that looks for the greatest one. A loop on Julia 1.10 that also carries a `Bool` of the struct can still end
   the process. Check for `packed_floats` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse now gives the right gradient if a function reads a vector and then moves it to new storage with a
   call that Julia only finds when the program runs, such as `push!(r[], x)` for `r = Ref{Any}(v)`. The derivatives of what the
@@ -23,13 +23,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Check for `array_grow_dynamic_shadow_address` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.11 and later, Reverse no longer changes derivatives of another array when it makes a shadow longer. That happened
   without an error if a function makes a vector longer and moves it to new memory while its shadow shares memory with another
-  shadow, such as that of `m` for `w = vec(m); pop!(w)` and then `pushfirst!(w, x)` in the function. The shadow now gets longer
-  in its own memory if the vector still starts at the same place after the call, and otherwise gets new memory. So the two
-  shadows still share memory after the call if the two arrays do.
-  - If a function moves such a vector but leaves it as long as before or shorter, as `push!(w, popfirst!(w))` does, the shadow
-    stays where it is, as before. A second call with the same shadows can then give a wrong gradient without an error, because
-    the shadows share other elements than the arrays. Before that call, make new shadows that share memory as the arrays do.
-    `make_zero` does not do that.
+  shadow, such as that of `m` for `w = vec(m); pop!(w)` and then `pushfirst!(w, x)` in the function. The longer shadow now
+  stays in its memory only if it has room there and was at the same place after the forward pass, as for `push!(w, x)` with
+  room, or if it has only zeros behind its end. Otherwise it gets new memory. So it never shares memory with another shadow
+  where the arrays do not.
+  - If a function moves such a vector inside its memory, as `popfirst!` does, and `pushfirst!` if there is room in front of the
+    vector, the two shadows can share other elements than the arrays after the call, or none. A second call with the same
+    shadows can then give a wrong gradient without an error, as before. Before that call, make new shadows that share memory as
+    the arrays do. `make_zero` does not do that.
   Check for `grown_shadow_memory` with `Enzyme.has_dogfood_repair`.
 - Reverse now gives the right gradient if a function changes the length of a vector whose elements hold numbers beside
   references, such as `Vector{P}` for `struct P; w::Float64; v::Vector{Float64}; end`. The derivatives of the numbers got

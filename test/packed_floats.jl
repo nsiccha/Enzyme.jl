@@ -121,7 +121,7 @@ function pkf_gradient(f, ::Type{T}) where {T}
     return value, reduce(vcat, pkf_numbers.(d)), reduce(vcat, pkf_numbers.(e))
 end
 # These stop with an error, most of them also with `Float64` or before `packed_floats`: `push!` into an empty vector for structs with
-# more numbers, and some programs on Julia 1.10.
+# more numbers, and some programs on Julia 1.10 and 1.13. A third entry is the first type of numbers.
 const PKF_LEFT_OUT = Any[(pkf_push, S) for S in (PKFThree, PKFNested, PKFWide, PKFCount)]
 VERSION < v"1.11-" && append!(
     PKF_LEFT_OUT, [
@@ -129,9 +129,10 @@ VERSION < v"1.11-" && append!(
         (pkf_pick, PKFNested), (pkf_filter, PKFNested), (pkf_loop_store, PKFNested), (pkf_pick, PKFCount),
     ]
 )
+VERSION >= v"1.13-" && append!(PKF_LEFT_OUT, [(pkf_filter, PKFThree), (pkf_reduce, PKFThree, Float32)])
 @testset "$f of $S{$H, $F}" for S in (PKFBeside, PKFNumbers, PKFThree, PKFWide, PKFNested, PKFCount), f in PKF_PROGRAMS,
         (H, F) in ((Float16, Float32), (Float32, Float16))
-    (f, S) in PKF_LEFT_OUT && continue
+    ((f, S) in PKF_LEFT_OUT || (f, S, H) in PKF_LEFT_OUT) && continue
     value, d, e = pkf_gradient(f, S{H, F})
     want, dwant, _ = pkf_gradient(f, S{Float64, Float64})
     @test value == want

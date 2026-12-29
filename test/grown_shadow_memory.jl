@@ -12,9 +12,14 @@ using Enzyme, Test
         a::Float64
         n::Int
     end
+    struct GrownRecord
+        a::Float64
+        v::Vector{Float64}
+    end
     grown(::Type{T}, x) where {T <: Number} = T(x)
     grown(::Type{GrownPair}, x) = GrownPair(x, 2x)
     grown(::Type{GrownCount}, x) = GrownCount(x, 7)
+    grown(::Type{GrownRecord}, x) = GrownRecord(x, [2x])
     # The number of an element that carries the derivative
     number_of(x::Number) = real(x)
     number_of(x) = x.a
@@ -23,7 +28,8 @@ using Enzyme, Test
     function shared_memory(z)
         m = reshape(copy(z), 2, 2)
         w = vec(m)
-        pop!(w)
+        # `pop!` would also take the references of the last element of `m`.
+        setfield!(w, :size, (3,))
         return w, m
     end
     function front_room(z)
@@ -43,8 +49,8 @@ using Enzyme, Test
     # The result needs `x` only if `w` and `m` share their memory.
     store_in_shared(w, m, x) = (w[1] = x[]; number_of(m[1])^2)
 
-    @testset "The shadows share their memory after the call as the arrays do, $T, $f" for T in (Float32, Float64, ComplexF64, GrownPair, GrownCount),
-            f in (grow_front, grow_end, grow_and_reserve)
+    @testset "The shadows share their memory after the call as the arrays do, $T, $f" for
+        T in (Float32, Float64, ComplexF64, GrownPair, GrownCount, GrownRecord), f in (grow_front, grow_end, grow_and_reserve)
         w, m = shared_memory(grown.(T, [1.0, 2.0, 3.0, 4.0]))
         dw, dm = shared_memory(fill(zero_of(T), 4))
         for _ in 1:3
@@ -59,9 +65,32 @@ using Enzyme, Test
         end
     end
 
+    # The new element refers to the array of `x`. That of `m` in the same memory has the derivative of what it held before.
+    read_and_grow(w, m, x) = (s = 3 * number_of(m[4]); push!(w, x[]); s + number_of(w[4]) * w[4].v[1] + 5 * m[1].v[1])
+    @testset "New elements with references stay in the memory of the shadow, $lanes shadows" for lanes in (1, 2)
+        w, m = shared_memory(grown.(GrownRecord, [1.0, 2.0, 3.0, 4.0]))
+        shadows = ntuple(_ -> shared_memory(grown.(GrownRecord, zeros(4))), lanes)
+        x, dxs = Ref(GrownRecord(5.0, [7.0])), ntuple(_ -> Ref(GrownRecord(0.0, [0.0])), lanes)
+        dws, dms = first.(shadows), last.(shadows)
+        places = map(dw -> dw.ref, dws)
+        if lanes == 1
+            autodiff(Reverse, read_and_grow, Active, Duplicated(w, dws[1]), Duplicated(m, dms[1]), Duplicated(x, dxs[1]))
+        else
+            autodiff(Reverse, read_and_grow, Active, BatchDuplicated(w, dws), BatchDuplicated(m, dms), BatchDuplicated(x, dxs))
+        end
+        for (dw, dm, dx, place) in zip(dws, dms, dxs, places)
+            @test dw.ref === place
+            @test length(dw) == 4
+            @test [e.a for e in dm] == [0 0; 0 3]
+            @test (dx[].a, dx[].v) == (7, [5])
+            @test dw[4].v === dm[4].v === dx[].v
+            @test dw[1].v === dm[1].v == [5]
+        end
+    end
+
     push_one(w, x) = (push!(w, x[]); number_of(w[end])^2)
     push_five(w, x) = (empty!(w); foreach(_ -> push!(w, x[]), 1:5); sum(e -> number_of(e)^2, w))
-    @testset "The memory of the shadow does not grow with each call, $T, $lanes shadows" for T in (Float64, GrownPair, GrownCount), lanes in (1, 2)
+    @testset "The memory of the shadow does not grow with each call, $T, $lanes shadows" for T in (Float64, GrownPair, GrownCount, GrownRecord), lanes in (1, 2)
         for (f, want) in ((push_one, 4), (push_five, 20))
             w, dws = [grown(T, 1.0)], ntuple(_ -> [zero_of(T)], lanes)
             for _ in 1:40
@@ -79,7 +108,8 @@ using Enzyme, Test
         end
     end
 
-    @testset "A shadow that gets longer leaves other arrays alone, $T" for T in (Float32, Float64, ComplexF64, GrownPair, GrownCount)
+    @testset "A shadow that gets longer leaves other arrays alone, $T" for
+        T in (Float32, Float64, ComplexF64, GrownPair, GrownCount, GrownRecord)
         make(x) = grown.(T, x)
         for (f, dm_want, dx_want) in ((grow_front, [7, 0, 0, 3], 1), (grow_end, [2, 0, 0, 0], 4))
             w, m = shared_memory(make([1.0, 2.0, 3.0, 4.0]))

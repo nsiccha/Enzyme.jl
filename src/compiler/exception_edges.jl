@@ -552,7 +552,7 @@ const ARRAY_COPIES = ("jl_array_copy", "ijl_array_copy")
 
 # Whether `val` is a call that returns the address in its last argument.
 is_address_call(@nospecialize(val::LLVM.Value))::Bool =
-    isa(val, LLVM.CallInst) && called_function_name(val) in ("julia.gc_loaded", "julia.pointer_from_objref")
+    isa(val, LLVM.CallInst) && called_function_name(val) in (DATA_ADDRESS_CALLS..., "julia.pointer_from_objref")
 
 # What the reference `address.inside` the memory at `address.value` comes from.
 function reference_origins(address::Address, known::KnownFunctions)::Vector{Address}
