@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward now give an infinite slope of `log1p` the right sign. The derivative
+  of `-log1p(x)` at `x = -1`, and of `log1p(-x)` at `x = 1`, was `Inf` instead of `-Inf`.
+  Enzyme let LLVM ignore the sign of a zero in derivatives, also where the derivative
+  divides by that zero. In C and C++, `-atanh(x)` at `x = 1` had the same fault. The repair
+  is in libEnzyme. Check for `signed_zero_divisors` with `Enzyme.has_dogfood_repair`.
+
 - On Julia 1.13, Reverse can now differentiate `copyto!(dest, 1, view(m, inds), 1, n)` when
   `inds` is a matrix of indices. It stopped with an `EnzymeInternalError` while it compiled
   the derivative. `copyto!` first copies the view if it may overlap `dest`, and LLVM read the
