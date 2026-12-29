@@ -15,8 +15,8 @@
 #
 # A loop gets its calls before it if the bytes that it reaches can be computed there (`value_bounds`).
 #
-# The derivative that `autodiff` runs for arguments that share no memory needs none of this
-# (`relies_on_separate_arrays!`).
+# The derivative for separate arrays needs no notes for those arrays (`relies_on_separate_arrays!`).
+# A raw pointer may still read from any of them, including from the middle of one.
 
 # What the notes say about the reads of a pair.
 const READ_LOST = UInt(1)
@@ -39,6 +39,9 @@ What the notes hold, as words:
 - for each of `pairs`, a reader and a writer, whether it shares memory, whether a read was lost (`READ_LOST`) or may come
   at any time (`READ_LATER`), and the address of the message about it;
 - for each writer, where the ranges begin and end that were stored (`note_stored_range`).
+
+The last pair may be (0, 0) for reads through raw pointers. It has no array headers. Its
+stores use one extra set of ranges, after the writers with known headers.
 """
 struct RangeLayout
     readers::Vector{ArgumentArray}
@@ -48,8 +51,7 @@ end
 array_word(layout::RangeLayout, i::Int, writes::Bool)::Int = 2 * (i - 1 + (writes ? length(layout.readers) : 0))
 pair_word(layout::RangeLayout, k::Int)::Int = 2 * (length(layout.readers) + length(layout.writers)) + 3 * (k - 1)
 ranges_word(layout::RangeLayout, writer::Int)::Int =
-    pair_word(layout, length(layout.pairs) + 1) + 2 * RANGES_PER_WRITER * (writer - 1)
-word_count(layout::RangeLayout)::Int = ranges_word(layout, length(layout.writers) + 1)
+    pair_word(layout, length(layout.pairs) + 1) + 2 * RANGES_PER_WRITER * (writer == 0 ? length(layout.writers) : writer - 1)
 
 # Whether the bytes that a function stores and reads can be compared for this pair.
 is_noted_pair(pair::LatePair)::Bool = pair[3].kind == LATE_READ && !has_object(pair) &&
@@ -86,12 +88,17 @@ end
 
 # The pairs that the notes given by `call` are about, by the places of their arrays, in order.
 const PlacePair = NTuple{4, Int}
+const RAW_POINTER_PAIR = (0, 0, 0, 0)
 place_pair(pair::LatePair)::PlacePair = (pair[1].position, pair[1].at, pair[2].position, pair[2].at)
 function noted_places(call::LLVM.CallInst)::Vector{PlacePair}
     words = Int[convert(Int, op::LLVM.ConstantInt) for op in Iterators.drop(call.arguments, 1)]
     readers, writers = words[1], words[2]
     found = PlacePair[]
     for at in (3 + 2 * (readers + writers)):2:length(words)
+        if words[at] == 0
+            push!(found, RAW_POINTER_PAIR)
+            continue
+        end
         r, w = 1 + 2 * words[at], 1 + 2 * (readers + words[at + 1])
         push!(found, (words[r], words[r + 1], words[w], words[w + 1]))
     end
@@ -319,6 +326,38 @@ end
 RangeSite(inst::LLVM.Instruction, number::Int, writes::Bool, ptr::Union{Nothing, LLVM.Value} = nothing, bytes::Union{Nothing, LLVM.Value} = nothing) =
     RangeSite(inst, number, writes, ptr, bytes, READ_BEFORE_STORES)
 
+const NOTED_RAW_READ = "enzymejl_raw_read"
+
+# Julia marks unsafe_load with the data tag. The address itself can have come
+# from an integer. No reference need lead from its argument to the array it reads.
+function raw_pointer_load(inst::LLVM.LoadInst)::Bool
+    LLVM.addrspace(inst.operands[1].value_type) == 0 && is_float_data(inst.value_type) || return false
+    haskey(inst.metadata, "tbaa") || return false
+    ops = inst.metadata["tbaa"].operands
+    return length(ops) >= 2 && md_node_name(ops[2]) == "jtbaa_data"
+end
+
+# Compare the bytes actually read with stores through the differentiated arguments.
+# There is no extent to infer from a Ptr, and it may already point into an array.
+function raw_pointer_sites(fn::LLVM.Function, writers::Vector{ArgumentArray})::Vector{RangeSite}
+    sites = RangeSite[]
+    isempty(writers) && return sites
+    dl = fn.parent.datalayout
+    for bb in fn.blocks, inst in bb.instructions
+        isa(inst, LLVM.LoadInst) && raw_pointer_load(inst) || continue
+        bytes = LLVM.ConstantInt(LLVM.Int64Type(), Int(LLVM.storage_size(dl, inst.value_type)))
+        push!(sites, RangeSite(inst, 0, false, inst.operands[1], bytes))
+    end
+    isempty(sites) && return sites
+    walk = ArrayWalk(true, may_catch_errors(fn))
+    name = NamedArray(fn, ArrayRoots(writers), walk.summaries)
+    for access in array_accesses(fn, name, true, nothing, walk)
+        isa(access.inst, LLVM.StoreInst) && access.ptr !== nothing || continue
+        push!(sites, RangeSite(access.inst, 0, true, access.ptr, LLVM.ConstantInt(LLVM.Int64Type(), access.bytes)))
+    end
+    return last(sites).writes ? sites : empty!(sites)
+end
+
 # State of `note_stored_ranges!`. `stores` counts the stores that got a number. The function may read an array in
 # `late_readers` at any time after some instruction. `constant_walk` is the walk for stores through `Const` arguments.
 mutable struct RangeWalk
@@ -379,9 +418,13 @@ function note_access!(
             continue
         end
         words = (pair_word(rw.layout, k), ranges_word(rw.layout, writer))
-        range_call!(
-            rw, B, NOTE_READ_RANGE, LLVM.Value[notes, LLVM.ConstantInt(i64, words[1]), LLVM.ConstantInt(i64, words[2]), place...],
-        )
+        call = range_call!(rw, B, NOTE_READ_RANGE, LLVM.Value[notes, LLVM.ConstantInt(i64, words[1]), LLVM.ConstantInt(i64, words[2]), place...])
+        if reader == 0
+            # The derivative checks the pointer's activity on the note. The object search
+            # needs to know which loads it covers, even when the note precedes the loop.
+            site.inst.metadata[NOTED_RAW_READ] = LLVM.MDNode(LLVM.Metadata[])
+            call.metadata[NOTED_RAW_READ] = LLVM.MDNode(LLVM.Metadata[])
+        end
     end
     return nothing
 end
@@ -389,7 +432,7 @@ end
 whole_array(rw::RangeWalk, site::RangeSite)::Vector{LLVM.Value} =
     LLVM.Value[LLVM.ConstantInt(LLVM.Int64Type(), array_word(rw.layout, site.number, site.writes))]
 
-stores_through_constant(rw::RangeWalk, writer::Int)::Bool = rw.layout.writers[writer].source == FROM_CONST
+stores_through_constant(rw::RangeWalk, writer::Int)::Bool = writer != 0 && rw.layout.writers[writer].source == FROM_CONST
 
 # A number for the store of `site`, by which the derivative finds out whether what it stores has one (`is_noted_active`).
 # Through a `Const` argument, only stores are noted that have one (`DerivedValues`). The activity analysis calls them constant,
@@ -424,13 +467,13 @@ too. Where neither can tell the bytes, the whole array counts. `derived` are the
 """
 function note_stored_ranges!(
         rw::RangeWalk, fn::LLVM.Function, notes::LLVM.Value, readers::Vector{ArrayRoots}, writers::Vector{ArrayRoots},
-        derived::DerivedValues, handed::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:(length(readers) + length(writers))],
+        derived::DerivedValues, handed::Vector{Vector{Int}} = Vector{Int}[Int[] for _ in 1:(length(readers) + length(writers))];
+        sites::Vector{RangeSite} = RangeSite[],
     )::Nothing
     push!(rw.active, fn)
     in_readers = NamedArray[NamedArray(fn, roots, rw.walk.summaries) for roots in readers]
     in_writers = NamedArray[NamedArray(fn, roots, rw.walk.summaries) for roots in writers]
     # All of `fn` is looked at before it changes.
-    sites = RangeSite[]
     inner = NotedCall[]
     entered = Dict{LLVM.Instruction, Bool}()
     for (writes, names) in ((false, in_readers), (true, in_writers)), (i, name) in enumerate(names)
@@ -863,7 +906,7 @@ function note_loop!(
 end
 
 """
-    add_range_notes!(mod, fn, constants, shadoweds, builder)
+    add_range_notes!(mod, fn, constants, shadoweds, given, builder, raw)
 
 Make `fn` note what it stores through `shadoweds` and reads through `constants`, for the pairs of them of which it
 may read elements through the first after it stored some through the second (`late_pairs`). `builder` is right after
@@ -871,19 +914,26 @@ the call that asks for the check of the arguments (`mark_overwritten_reads!`).
 """
 function add_range_notes!(
         mod::LLVM.Module, fn::LLVM.Function, constants::Vector{ArgumentArray}, shadoweds::Vector{ArgumentArray},
-        given::Vector{Bool}, builder::LLVM.IRBuilder,
+        given::Vector{Bool}, builder::LLVM.IRBuilder, raw::Vector{RangeSite},
     )::Nothing
-    is_for_separate_arrays(mod) && return nothing
+    separate = is_for_separate_arrays(mod)
+    separate && isempty(raw) && return nothing
     # What the notes do cannot be differentiated. So a derivative that is differentiated again compares whole arrays
     # (`takes_range_notes`).
     haskey(LLVM.flags(mod), "enzyme_no_tape_arena") && return nothing
     constants, shadoweds = filter(!is_behind_object, constants), filter(!is_behind_object, shadoweds)
     derived = DerivedValues(fn, given)
-    pairs = [late_pairs(fn, constants, shadoweds, nothing); late_pairs(fn, shadoweds, constants, derived)]
-    filter!(is_noted_pair, pairs)
-    (isempty(pairs) || length(pairs) > MAX_NOTED_PAIRS) && return nothing
+    pairs = LatePair[]
+    if !separate
+        append!(pairs, late_pairs(fn, constants, shadoweds, nothing))
+        append!(pairs, late_pairs(fn, shadoweds, constants, derived))
+        filter!(is_noted_pair, pairs)
+        length(pairs) > MAX_NOTED_PAIRS && empty!(pairs)
+    end
+    isempty(pairs) && isempty(raw) && return nothing
     i64 = LLVM.Int64Type()
     layout = RangeLayout(pairs)
+    isempty(raw) || push!(layout.pairs, (0, 0))
     haskey(LLVM.flags(mod), RANGE_NOTES_FLAG) || (
         LLVM.flags(mod)[RANGE_NOTES_FLAG, LLVM.API.LLVMModuleFlagBehaviorWarning] = LLVM.Metadata(LLVM.ConstantInt(Int32(1)))
     )
@@ -905,7 +955,7 @@ function add_range_notes!(
     walk = ArrayWalk(true, catches; escapes = any(escape_counts, layout.writers))
     rw = RangeWalk(layout, walk, ArrayWalk(true, catches; escapes = false), calls, Set{LLVM.Function}(), Set{Int}(), Dict{LLVM.Function, Bool}(), 0, 0)
     notes = range_call!(rw, builder, RANGE_NOTES, LLVM.Value[LLVM.ConstantInt(i64, 0); layout_operands(layout)])
-    note_stored_ranges!(rw, fn, notes, map(ArrayRoots, layout.readers), map(ArrayRoots, layout.writers), derived)
+    note_stored_ranges!(rw, fn, notes, map(ArrayRoots, layout.readers), map(ArrayRoots, layout.writers), derived; sites = raw)
     B = IRBuilder()
     for bb in fn.blocks
         isa(bb.terminator, LLVM.RetInst) || continue
@@ -960,10 +1010,20 @@ function start_range_notes!(
     fn = check.parent.parent
     arrays = convert(Int, call.arguments[2]::LLVM.ConstantInt) + convert(Int, call.arguments[3]::LLVM.ConstantInt)
     writers = convert(Int, call.arguments[3]::LLVM.ConstantInt)
-    count = 2 * arrays + 3 * length(places) + 2 * RANGES_PER_WRITER * writers
+    raw = last(places) == RAW_POINTER_PAIR
+    count = 2 * arrays + 3 * length(places) + 2 * RANGES_PER_WRITER * (writers + raw)
     ty = LLVM.ArrayType(i64, count)
     values = Pair{Int, LLVM.Value}[]
     enabled = nothing
+    if raw
+        at = 2 * arrays + 3 * (length(places) - 1)
+        message = globalstring_ptr!(
+            B, OVERWRITTEN_READ_HEADLINE * "\n\nA raw pointer without a shadow reads a value stored through a differentiated argument. " *
+                "Use the same shadow for both references to the data.", "enz_exception",
+        )
+        push!(values, at => LLVM.ConstantInt(i64, 1), at + 2 => LLVM.ptrtoint!(B, message, i64))
+        enabled = LLVM.ConstantInt(true)
+    end
     left = LatePair[]
     for pair in pairs
         k = is_noted_pair(pair) ? findfirst(==(place_pair(pair)), places) : nothing
@@ -1013,6 +1073,11 @@ function keep_range_note!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.C
         id == STORE_HAS_DERIVATIVE && return nothing
         id == 0 || is_noted_active(gutils, orig.parent.parent, id) || return nothing
         (new_from_original(gutils, orig)::LLVM.CallInst).arguments[3] = LLVM.ConstantInt(i64, STORE_HAS_DERIVATIVE)
+    elseif name == NOTE_READ_RANGE && haskey(orig.metadata, NOTED_RAW_READ)
+        # A pointer with its own shadow already carries the derivative.
+        if !is_constant_value(gutils, orig.arguments[4])
+            (new_from_original(gutils, orig)::LLVM.CallInst).arguments[1] = LLVM.ConstantInt(i64, 0)
+        end
     elseif name == RAISE_LOST_READS
         note_moved_arrays!(B, gutils, orig)
         given = LLVM.Value[new_from_original(gutils, orig.arguments[1]), orig.arguments[2], orig.arguments[3]]

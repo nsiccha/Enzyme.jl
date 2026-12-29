@@ -359,7 +359,7 @@ lop_scaled(a) = LOPScaled(0.25, lop_expressions(3), a)
 function lop_apart_gradient(read, a, x, make = lop_scaled)
     dx = zero(x)
     h = LOPScaledHolder(make(a))
-    autodiff(set_runtime_activity(Reverse), lop_reads_apart, Active, Const(read), Const(h), Duplicated(x, dx))
+    GC.@preserve a autodiff(set_runtime_activity(Reverse), lop_reads_apart, Active, Const(read), Const(h), Duplicated(x, dx))
     return dx
 end
 
@@ -381,7 +381,6 @@ mutable struct LOPPointed{P}
     const at::P
 end
 lop_pointed(a) = LOPPointed(0.25, lop_expressions(3), a, pointer(a))
-lop_pointed_in_list(a) = LOPPointed(0.25, lop_expressions(3), a, [pointer(a)])
 lop_pointed_inline(a) = LOPPointed(0.25, lop_expressions(3), a, (length(a), pointer(a)))
 lop_first_pointer(p::Ptr) = p
 lop_first_pointer(p) = last(p)
@@ -420,7 +419,7 @@ end
 const LOP_RAW_READS = [(lop_by_pointer, lop_pointed), (lop_by_pointer, lop_pointed_inline), (lop_by_returned_address, lop_scaled)]
 # Before, a `Ptr` is a number in the compiled code, and Enzyme does not take one for the address of an object.
 if VERSION >= v"1.12-"
-    push!(LOP_RAW_READS, (lop_by_pointer, lop_pointed_in_list), (lop_by_address, lop_scaled), (lop_by_object_address, lop_scaled))
+    push!(LOP_RAW_READS, (lop_by_address, lop_scaled), (lop_by_object_address, lop_scaled))
 end
 
 @testset "The code reads the array through a raw pointer: $read, $make" for (read, make) in LOP_RAW_READS
@@ -439,17 +438,94 @@ function lop_reads_given(p, h, x)
     end
     return x[1] * lop_nth(v, 1).scale + x[1] * unsafe_load(p, 2)^2
 end
-function lop_given_gradient(a, x)
+
+# The pointer and the unused field can name different arrays. Keep both alive even
+# when no argument to the differentiated function holds a reference to the target.
+function lop_pointer_gradient(mode, in_list, start, shared, holds_x, shadow)
+    x, y = [1.0, 2.0, 1.5], [0.5, 2.5, 3.0]
+    dx, dy = zero(x), zero(y)
+    a, da = shared ? (x, dx) : (y, dy)
+    held, dheld = holds_x ? (x, dx) : (y, dy)
+    GC.@preserve x y dx dy begin
+        p, dp = pointer(a, start), pointer(da, start)
+        if in_list
+            @assert start == 1 && length(a) == length(x)
+            h = LOPScaledHolder(LOPPointed(0.25, shadow ? Any[] : lop_expressions(3), held, [p]))
+            dh = LOPScaledHolder(LOPPointed(0.0, Any[], dheld, [dp]))
+            arg = shadow ? Duplicated(h, dh) : Const(h)
+            autodiff(mode, lop_reads_apart, Active, Const(lop_by_pointer), arg, Duplicated(x, dx))
+        else
+            @assert checkbounds(Bool, a, start + 1)
+            h = LOPScaledHolder(lop_scaled(held))
+            arg = shadow ? Duplicated(p, dp) : Const(p)
+            autodiff(mode, lop_reads_given, Active, arg, Const(h), Duplicated(x, dx))
+        end
+    end
+    return dx, dy
+end
+
+@testset "A pointer in a list or supplied directly" for mode in (Reverse, set_runtime_activity(Reverse)), holds_x in (false, true)
+    # Each row gives the start of the pointer, dx when shared, and dx and dy when separate.
+    for (in_list, start, shared, separate, dy) in (
+            (true, 1, [74.5, 32, 24], [31.5, 0, 0], [2, 10, 12]),
+            (false, 1, [32.5, 32, 0], [13.0, 0, 0], [0, 10, 0]),
+            (false, 2, [18.5, 0, 24], [18.5, 0, 0], [0, 0, 12]),
+        )
+        @test lop_pointer_gradient(mode, in_list, start, false, holds_x, false) == (separate, zeros(3))
+        @test_throws LOPError lop_pointer_gradient(mode, in_list, start, true, holds_x, false)
+        @test lop_pointer_gradient(mode, in_list, start, false, holds_x, true) == (separate, dy)
+        @test lop_pointer_gradient(mode, in_list, start, true, holds_x, true) == (shared, zeros(3))
+    end
+end
+
+function lop_partial(p, x)
+    x[1] = 2 * x[1]
+    return x[1] * unsafe_load(p)^2
+end
+function lop_before(p, x)
+    c = unsafe_load(p)
+    x[1] = 2 * x[1]
+    return x[1] * c^2
+end
+function lop_constant(p, x)
+    x[1] = 2.0
+    return x[2] * unsafe_load(p)^2
+end
+function lop_both(p, x, y)
+    x[1] = 2 * x[1]
+    return x[1] * unsafe_load(p)^2 + y[1]^2
+end
+function lop_single_load(mode, f, i)
+    x = [1.0, 2.0, 1.5]
     dx = zero(x)
-    h = LOPScaledHolder(lop_scaled(a))
-    autodiff(set_runtime_activity(Reverse), lop_reads_given, Active, Const(pointer(a)), Const(h), Duplicated(x, dx))
+    GC.@preserve x autodiff(mode, f, Active, Const(pointer(x, i)), Duplicated(x, dx))
     return dx
 end
-@testset "The function gets a raw pointer to the array" begin
-    x, y = [1.0, 2.0, 1.5], [0.5, 2.5, 3.0]
-    @test lop_given_gradient(y, copy(x)) ≈ [2 * y[2]^2 + 0.5, 0.0, 0.0]
-    # Later versions do not look for the array of such a pointer, with or without a plan.
-    VERSION < v"1.11-" && @test_throws LOPError lop_given_gradient(x, x)
+
+@testset "Only a later read of the differentiated store loses a derivative" for mode in (Reverse, set_runtime_activity(Reverse))
+    @test_throws LOPError lop_single_load(mode, lop_partial, 1)
+    @test lop_single_load(mode, lop_partial, 2) == [8, 0, 0]
+    @test lop_single_load(mode, lop_before, 1) == [2, 0, 0]
+    @test lop_single_load(mode, lop_constant, 1) == [0, 4, 0]
+end
+
+@testset "A raw read and an ordinary array read in the same function" for mode in (Reverse, set_runtime_activity(Reverse))
+    for (i, shared) in ((1, false), (2, true), (2, false))
+        x = [1.0, 2.0, 1.5]
+        dx = zero(x)
+        y = shared ? x : copy(x)
+        GC.@preserve x begin
+            args = (Const(pointer(x, i)), Duplicated(x, dx), Const(y))
+            if i == 1
+                @test_throws "A raw pointer without a shadow" autodiff(mode, lop_both, Active, args...)
+            elseif shared
+                @test_throws LOPError autodiff(mode, lop_both, Active, args...)
+            else
+                autodiff(mode, lop_both, Active, args...)
+                @test dx == [8, 0, 0]
+            end
+        end
+    end
 end
 
 # The elements of the array hold a reference beside the number.
