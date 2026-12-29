@@ -334,6 +334,29 @@ end
 # `jl_genericmemory_copy_slice` (1.11). The rules make the shadow of such a copy even where the
 # original is its own shadow, so the two never share storage.
 
+# The type of the array that `orig` copies, or `nothing`. A branch or a loop can have chosen the array.
+function copied_array_type(orig::LLVM.CallInst)::Union{Nothing, DataType}
+    found = nothing
+    todo, seen = LLVM.Value[orig.operands[1]], Set{LLVM.Value}()
+    while !isempty(todo)
+        val = pop!(todo)
+        val in seen && continue
+        push!(seen, val)
+        if val isa LLVM.PHIInst
+            for (value, _) in val.incoming
+                push!(todo, value)
+            end
+        elseif val isa LLVM.SelectInst
+            push!(todo, val.operands[2], val.operands[3])
+        elseif !(val isa Union{LLVM.UndefValue, LLVM.PoisonValue})
+            legal, T, _ = abs_typeof(val, enzyme_context())
+            legal && T isa DataType && isconcretetype(T) && (found === nothing || found === T) || return nothing
+            found = T
+        end
+    end
+    return found
+end
+
 """
     numbers_in_new_copy(orig)::Union{Nothing, StoredNumbers}
 
@@ -341,8 +364,8 @@ The numbers in the elements that `orig` copies, if they lie beside data of anoth
 union. `nothing` for other elements, which `arraycopy_common` treats as one kind of data all through.
 """
 function numbers_in_new_copy(orig::LLVM.CallInst)::Union{Nothing, StoredNumbers}
-    legal, arty, _ = abs_typeof(orig.operands[1], enzyme_context())
-    (legal && isconcretetype(arty)) || return nothing
+    arty = copied_array_type(orig)
+    arty === nothing && return nothing
     T = eltype(arty)
     isbitstype(T) && !Interpreter.holds_mixed_numbers(T) && return nothing
     numbers = stored_numbers(arty, enzyme_world())
@@ -351,8 +374,8 @@ end
 
 # Whether `orig` copies elements that hold references, and numbers in places the type does not tell.
 function copies_unknown_numbers(orig::LLVM.CallInst)::Bool
-    legal, arty, _ = abs_typeof(orig.operands[1], enzyme_context())
-    (legal && isconcretetype(arty) && elements_hold_references(eltype(arty))) || return false
+    arty = copied_array_type(orig)
+    (arty !== nothing && elements_hold_references(eltype(arty))) || return false
     return stored_numbers(arty, enzyme_world()) === nothing
 end
 

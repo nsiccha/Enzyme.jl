@@ -211,6 +211,8 @@ end
 # pass to make_zero here.
 workspace_zero(::Type{T}) where {T <: Union{Base.IEEEFloat, Base.BitInteger, Bool}} = zero(T)
 @generated function workspace_zero(::Type{T}) where {T}
+    # Other plain data, such as a Char or a raw pointer
+    isprimitivetype(T) && return sizeof(T) == 1 ? :(Core.Intrinsics.bitcast(T, 0x00)) : :(Core.Intrinsics.zext_int(T, 0x00))
     fields = Any[:(workspace_zero($(fieldtype(T, i)))) for i in 1:fieldcount(T)]
     return Expr(:new, T, fields...)
 end

@@ -4,28 +4,17 @@
 # Julia copies the elements of an array with such a call. Copy each field with its own type
 # instead if the elements hold data of several types.
 
-# Data of one type in an element: `count` values one after another from `offset` on.
-struct DataRun
-    offset::Int
-    type::DataType
-    count::Int
-end
-
-function add_data_runs!(runs::Vector{DataRun}, @nospecialize(T), offset::Int)
+# The types of the plain data in a `T`, each once.
+function data_types!(types::Vector{DataType}, @nospecialize(T))
     if isprimitivetype(T)
-        if !isempty(runs)
-            run = runs[end]
-            if run.type === T && run.offset + run.count * sizeof(T) == offset
-                runs[end] = DataRun(run.offset, T, run.count + 1)
-                return runs
-            end
-        end
-        return push!(runs, DataRun(offset, T, 1))
+        T in types || push!(types, T)
+        return types
     end
     for i in 1:fieldcount(T)
-        add_data_runs!(runs, fieldtype(T, i), offset + Int(fieldoffset(T, i)))
+        i > 1 && fieldtype(T, i) === fieldtype(T, i - 1) && continue
+        data_types!(types, fieldtype(T, i))
     end
-    return runs
+    return types
 end
 
 """
@@ -35,65 +24,78 @@ Whether a `T` is plain data that holds a floating-point number and data of anoth
 """
 function holds_mixed_numbers(@nospecialize(T))::Bool
     isbitstype(T) && !isprimitivetype(T) || return false
-    runs = add_data_runs!(DataRun[], T, 0)
-    float = mixed = false
-    for run in runs
-        float |= run.type <: AbstractFloat
-        mixed |= run.type !== runs[1].type
-    end
-    return float && mixed
-end
-
-# Whether a `T` that `holds_mixed_numbers` holds a raw pointer too.
-function holds_raw_pointer(@nospecialize(T))::Bool
-    for run in add_data_runs!(DataRun[], T, 0)
-        run.type <: Ptr && return true
+    types = data_types!(DataType[], T)
+    length(types) > 1 || return false
+    for F in types
+        F <: AbstractFloat && return true
     end
     return false
 end
 
-# The statements that copy the data of one element, in the order of `memmove`: up from the first byte, or down from the last.
-function field_copy_statements(runs::Vector{DataRun}, up::Bool)
+# Whether the plain data `T` holds a raw pointer.
+function holds_raw_pointer(@nospecialize(T))::Bool
+    for F in data_types!(DataType[], T)
+        F <: Ptr && return true
+    end
+    return false
+end
+
+# Statements that copy a `T` at the byte offset `at`, in the order of `memmove`: up from the first byte, or down from the last.
+function field_copy_statements(@nospecialize(T), @nospecialize(at), up::Bool)::Expr
+    if isprimitivetype(T)
+        # An integer of 24 bits, for example, has no derivative rule.
+        ispow2(sizeof(T)) || return repeated_copy_statements(UInt8, sizeof(T), 1, at, up)
+        return :(unsafe_store!(Ptr{$T}(to + $at), unsafe_load(Ptr{$T}(from + $at))))
+    end
+    n = fieldcount(T)
+    if n > 1 && fieldtype(T, 1) === fieldtype(T, n)
+        repeats = true
+        for i in 2:(n - 1)
+            repeats &= fieldtype(T, i) === fieldtype(T, 1)
+        end
+        repeats && return repeated_copy_statements(fieldtype(T, 1), n, Int(fieldoffset(T, 2)), at, up)
+    end
     statements = Expr(:block)
-    for run in (up ? runs : reverse(runs))
-        F, size = run.type, sizeof(run.type)
-        if run.count > 4
-            last = run.count - 1
-            push!(
-                statements.args, quote
-                    k = 0
-                    while k < $(run.count)
-                        at = $(run.offset) + $size * $(up ? :k : :($last - k))
-                        unsafe_store!(Ptr{$F}(to + at), unsafe_load(Ptr{$F}(from + at)))
-                        k += 1
-                    end
-                end
-            )
-            continue
-        end
-        for k in (up ? (0:(run.count - 1)) : ((run.count - 1):-1:0))
-            at = run.offset + size * k
-            push!(statements.args, :(unsafe_store!(Ptr{$F}(to + $at), unsafe_load(Ptr{$F}(from + $at)))))
-        end
+    for i in (up ? (1:n) : (n:-1:1))
+        push!(statements.args, field_copy_statements(fieldtype(T, i), :($at + $(Int(fieldoffset(T, i)))), up))
     end
     return statements
 end
 
+# The same for `count` values of the type `F`, each `stride` bytes after the one before.
+function repeated_copy_statements(@nospecialize(F), count::Int, stride::Int, @nospecialize(at), up::Bool)::Expr
+    if count <= 4
+        statements = Expr(:block)
+        for k in (up ? (0:(count - 1)) : ((count - 1):-1:0))
+            push!(statements.args, field_copy_statements(F, :($at + $(stride * k)), up))
+        end
+        return statements
+    end
+    k = gensym(:k)
+    place = up ? :($at + $stride * $k) : :($at + $stride * ($(count - 1) - $k))
+    return quote
+        $k = 0
+        while $k < $count
+            $(field_copy_statements(F, place, up))
+            $k += 1
+        end
+    end
+end
+
 @generated function copy_fields!(dest::Ptr{T}, src::Ptr{T}, n::Int) where {T}
-    runs = add_data_runs!(DataRun[], T, 0)
     size = Base.aligned_sizeof(T)
     return quote
         i = 0
         if dest <= src || dest >= src + n * $size
             while i < n
                 from, to = src + i * $size, dest + i * $size
-                $(field_copy_statements(runs, true))
+                $(field_copy_statements(T, 0, true))
                 i += 1
             end
         else
             while i < n
                 from, to = src + (n - 1 - i) * $size, dest + (n - 1 - i) * $size
-                $(field_copy_statements(runs, false))
+                $(field_copy_statements(T, 0, false))
                 i += 1
             end
         end
@@ -139,6 +141,23 @@ else
     const ELEMENT_COPY_METHODS = (
         which(unsafe_copyto!, (Ptr{Int}, Ptr{Int}, Int)), which(unsafe_copyto!, (Vector{Int}, Int, Vector{Int}, Int, Int)),
     )
+
+    # The rule for Julia's own copy of an array has to know the type of the elements from the LLVM code.
+    function copy_array_fields(x::Array{T}) where {T}
+        y = similar(x)
+        GC.@preserve x y copy_fields!(pointer(y), pointer(x), length(x))
+        return y
+    end
+    const ARRAY_COPY_METHOD = which(copy, (Vector{Int},))
+
+    function array_copy_rewrite(interp::EnzymeInterpreter, argtypes, sv::AbsIntState)
+        length(argtypes) == 2 || return nothing
+        A = widenconst(argtypes[2])
+        A isa DataType && isconcretetype(A) && A <: Array || return nothing
+        # A constant array with raw pointers would need runtime activity here.
+        holds_mixed_numbers(eltype(A)) && !holds_raw_pointer(eltype(A)) || return nothing
+        return checked_method_rewrite(interp, copy, Tuple{typeof(copy), A}, sv, (ARRAY_COPY_METHOD, copy_array_fields))
+    end
 end
 
 function field_copy_rewrite(interp::EnzymeInterpreter, argtypes, sv::AbsIntState)

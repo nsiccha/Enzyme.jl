@@ -1750,15 +1750,18 @@ include("field_copies.jl")
         which(sizehint!, (Vector, Integer)),
     )
 
-    # Bit 0 marks a floating field, bit 1 an integer. A zero result
-    # rejects the whole record, including unions and pointer fields.
+    # Bit 0 marks a floating field, bit 1 an integer or other plain data, such
+    # as a Char, an enum or a raw pointer. A zero result rejects the whole
+    # record, including unions and references.
     function storage_fields(@nospecialize(T))
         T isa DataType && isbitstype(T) || return 0
         T <: Base.IEEEFloat && return 1
-        T <: Union{Base.BitInteger, Bool} && return 2
+        isprimitivetype(T) && return T <: AbstractFloat ? 0 : 2
         fields = 0
         for i in 1:fieldcount(T)
-            component = storage_fields(fieldtype(T, i))
+            F = fieldtype(T, i)
+            F isa DataType && isbitstype(F) && sizeof(F) == 0 && continue
+            component = storage_fields(F)
             component == 0 && return 0
             fields |= component
         end
@@ -1797,6 +1800,8 @@ include("field_copies.jl")
         T isa DataType && !isprimitivetype(T) || return nothing
         fields = storage_fields(T)
         isodd(fields) || return nothing
+        # A loop that stores a raw pointer of a constant array would need runtime activity.
+        (f === copy || f === copyto!) && holds_raw_pointer(T) && return nothing
         replacement = if f === copy
             fields == 3 && length(argtypes) == 2 || return nothing
             (COPY_RECORD_VECTOR, copy_record_vector)
@@ -2636,6 +2641,14 @@ function enzyme_abstract_call_known(
         replacement = field_copy_rewrite(interp, argtypes, sv)
         if replacement !== nothing
             return infer_replacement(interp, replacement, arginfo, si, vtypes, sv, max_methods)
+        end
+    end
+    @static if VERSION < v"1.11-"
+        if f === copy && interp.reverse_rules
+            replacement = array_copy_rewrite(interp, argtypes, sv)
+            if replacement !== nothing
+                return infer_replacement(interp, replacement, arginfo, si, vtypes, sv, max_methods)
+            end
         end
     end
     @static if VERSION < v"1.11.0-"
