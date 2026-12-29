@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can differentiate a function that uses an array in a `try` and later copies a number from
+  one array into another, as in `u[k] = get(v, i, x)`. It raised `EnzymeNoTypeError`, because an array
+  that Julia reads back from a stack slot after a `try` lost the type of its elements. Check for
+  `array_types_after_try` with `Enzyme.has_dogfood_repair`.
+- Reverse no longer raises `EnzymeInternalError` with "Illegal cached pointer" on Julia 1.13 where a
+  short `if` picks one of two mutable objects after a `try`. Check for `object_selects` with
+  `Enzyme.has_dogfood_repair`.
 - Enzyme no longer crashes Julia with a segmentation fault while it compiles the derivative of a function
   in which a loop replaces a small object or array in one branch of an `if`, as in
   `k = Box([2x, 2x])`, and the function reads it after the loop. On Julia 1.12, it also crashed

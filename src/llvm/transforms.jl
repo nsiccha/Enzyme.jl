@@ -3279,6 +3279,44 @@ function unfold_field_phi_loads!(builder::LLVM.IRBuilder, phi::LLVM.PHIInst, loa
     return
 end
 
+# Select between objects instead of between the addrspace(11) pointers derived from them.
+#
+# LLVM turns the merge after a short branch into a `select`. If the two pointers were derived
+# in the branches (GVN moves a repeated cast there), the `select` takes derived pointers, for
+# which a phi would have been replaced by `nodecayed_phis!`. Enzyme fails with "Illegal cached
+# pointer" when the reverse pass needs such a pointer: it cannot keep a derived pointer on the
+# tape, only the object. This runs after the phis are replaced, whose casts it looks through.
+function nodecayed_selects!(f::LLVM.Function)::Nothing
+    offty = LLVM.IntType(8 * sizeof(Int))
+    i8 = LLVM.IntType(8)
+    b = IRBuilder()
+    for bb in f.blocks, sel in collect(bb.instructions)
+        isa(sel, LLVM.SelectInst) || continue
+        ty = sel.value_type
+        (isa(ty, LLVM.PointerType) && ty.addrspace == Derived) || continue
+        lhs, loff = get_base_and_offset(sel.operands[2]; inst = sel)
+        rhs, roff = get_base_and_offset(sel.operands[3]; inst = sel)
+        (is_tracked_pointer(lhs.value_type) && is_tracked_pointer(rhs.value_type)) || continue
+        position!(b, LLVM.before(sel))
+        lhs.value_type == rhs.value_type || (rhs = bitcast!(b, rhs, lhs.value_type))
+        cond = sel.operands[1]
+        # Even for an undefined condition, the object and the offset must be from the same side.
+        loff == roff || (cond = freeze!(b, cond))
+        obj = select!(b, cond, lhs, rhs)
+        ptr = addrspacecast!(b, obj, LLVM.PointerType(i8, Derived))
+        if loff != 0 || roff != 0
+            off = loff == roff ? LLVM.ConstantInt(offty, loff) :
+                select!(b, cond, LLVM.ConstantInt(offty, loff), LLVM.ConstantInt(offty, roff))
+            ptr = gep!(b, i8, ptr, LLVM.Value[off])
+        end
+        ptr.value_type == ty || (ptr = bitcast!(b, ptr, ty))
+        replace_uses!(sel, ptr)
+        LLVM.erase!(sel)
+    end
+    dispose(b)
+    return nothing
+end
+
 function nodecayed_phis!(mod::LLVM.Module)
     # Simple handler to fix addrspace 11
     #complex handler for addrspace 13, which itself comes from a load of an
@@ -3539,6 +3577,7 @@ function nodecayed_phis!(mod::LLVM.Module)
                 nodecayed_cut_failed!(f, failed)
             end
         end
+        nodecayed_selects!(f)
     end
     return nothing
 end
