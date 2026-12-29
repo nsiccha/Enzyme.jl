@@ -44,6 +44,14 @@ function holds_mixed_numbers(@nospecialize(T))::Bool
     return float && mixed
 end
 
+# Whether a `T` that `holds_mixed_numbers` holds a raw pointer too.
+function holds_raw_pointer(@nospecialize(T))::Bool
+    for run in add_data_runs!(DataRun[], T, 0)
+        run.type <: Ptr && return true
+    end
+    return false
+end
+
 # The statements that copy the data of one element, in the order of `memmove`: up from the first byte, or down from the last.
 function field_copy_statements(runs::Vector{DataRun}, up::Bool)
     statements = Expr(:block)
@@ -104,6 +112,17 @@ end
         return dest
     end
 
+    # For a raw pointer in constant memory, a loop that stores it in other memory would need runtime
+    # activity. The copy of Julia's runtime has a rule, which copies the pointers of the shadow.
+    @inline function copy_with_runtime!(dest::MemoryRef{T}, src::MemoryRef{T}, n) where {T}
+        ccall(
+            :jl_genericmemory_copyto, Cvoid, (Any, Ptr{Cvoid}, Any, Ptr{Cvoid}, Int),
+            getfield(dest, :mem), getfield(dest, :ptr_or_offset), getfield(src, :mem), getfield(src, :ptr_or_offset), Int(n)
+        )
+        return dest
+    end
+    element_copy(@nospecialize(S)) = S <: MemoryRef && holds_raw_pointer(eltype(S)) ? copy_with_runtime! : copy_mixed_elements!
+
     const CopiedStorage = Union{Ptr, MemoryRef}
     const ELEMENT_COPY_METHODS = (
         which(unsafe_copyto!, (Ptr{Int}, Ptr{Int}, Int)), which(unsafe_copyto!, (MemoryRef{Int}, MemoryRef{Int}, Int)),
@@ -113,6 +132,8 @@ else
         GC.@preserve dest src copy_fields!(pointer(dest, doffs), pointer(src, soffs), Int(n))
         return dest
     end
+
+    element_copy(@nospecialize(S)) = copy_mixed_elements!
 
     const CopiedStorage = Union{Ptr, Array}
     const ELEMENT_COPY_METHODS = (
@@ -127,5 +148,5 @@ function field_copy_rewrite(interp::EnzymeInterpreter, argtypes, sv::AbsIntState
     holds_mixed_numbers(eltype(dest)) || return nothing
     sig = Core.Compiler.argtypes_to_type(argtypes)
     Base.isdispatchtuple(sig) || return nothing
-    return checked_method_rewrite(interp, unsafe_copyto!, sig, sv, (ELEMENT_COPY_METHODS, copy_mixed_elements!))
+    return checked_method_rewrite(interp, unsafe_copyto!, sig, sv, (ELEMENT_COPY_METHODS, element_copy(dest)))
 end

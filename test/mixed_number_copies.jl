@@ -186,6 +186,41 @@ end
     end
 end
 
+# A raw pointer beside a number. The shadow of the copy has to hold those of the shadow.
+function mnc_pointers(v)
+    w = v[1:end]
+    s = 0.0
+    for i in eachindex(w)
+        s += unsafe_load(w[i].p) * w[i].x
+    end
+    return s
+end
+function mnc_pointers_and_constant(c, x)
+    w = c[1:end]
+    w[2] = MNCPointer(C_NULL, x)
+    u = vcat(w, c)
+    return u[2].x^2 * u[1].x + u[length(c) + 2].x
+end
+@testset "copies with raw pointers" begin
+    a, da = [2.0, 3.0], [0.0, 0.0]
+    GC.@preserve a da begin
+        v = [MNCPointer(pointer(a, i), 5.0 * i) for i in 1:2]
+        d = [MNCPointer(pointer(da, i), 0.0) for i in 1:2]
+        autodiff(Reverse, mnc_pointers, Active, Duplicated(v, d))
+        @test da == [5.0, 10.0]
+        @test [e.x for e in d] == [2.0, 3.0]
+        @test [e.p for e in d] == [pointer(da, i) for i in 1:2]
+    end
+    c = mnc_array(MNCPointer, 4)
+    @test autodiff(set_runtime_activity(Reverse), mnc_pointers_and_constant, Active, Const(c), Active(3.0))[1][2] == 6.0
+    if VERSION >= v"1.11-"
+        @test autodiff(Reverse, mnc_pointers_and_constant, Active, Const(c), Active(3.0))[1][2] == 6.0
+    else
+        # The loop stores the pointers of a constant array in other memory.
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Reverse, mnc_pointers_and_constant, Active, Const(c), Active(3.0))
+    end
+end
+
 @testset "copies in Forward" begin
     for f in (mnc_copy, mnc_slice, mnc_up!), T in (MNCInteger, MNCComplex)
         v, d = mnc_array(T, 6), mnc_array(T, 6)

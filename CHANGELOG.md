@@ -12,6 +12,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `copyto!` or a copy inside one array, the derivative of `x` was lost without an error. For a `Float32` before a
   `Float64` it was a wrong number, also with `copy`. Such arrays are now copied field by field in Reverse; arrays
   with one type of number are copied as before. A direct call of `memmove` for such structs still has the fault.
+  On Julia 1.10, elements with a raw pointer (`Ptr`) that come from a constant array now need runtime activity.
   Check for `mixed_number_copies` with `Enzyme.has_dogfood_repair`.
 
 - On Julia 1.12 and 1.13, Reverse can now differentiate sums of floating-point
