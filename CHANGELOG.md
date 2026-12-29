@@ -21,6 +21,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   - Elements that also hold a `BigFloat`, a `BFloat16` or a number in a small union, such as `Union{Float64, Missing}`,
     are not covered. Their derivatives can still be wrong without an error. Neither are elements that hold a vector of
     their own type.
+  - The gradient can still be wrong without an error if another array shares the memory of the vector, and `push!`, `insert!`
+    or a similar function moves only one of the vector and its shadow to new memory. That happens if only one of them has
+    reserved memory.
   - If an element holds a `Float16` right beside a `Float32`, Enzyme can still end the Julia process with a failed assertion
     while it compiles, also without a change of the length.
 

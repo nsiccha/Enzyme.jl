@@ -196,7 +196,26 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         return !nonzero
     end
 
-    function change_zero_storage!(shadow, f, args, kwargs)
+    # Whether the vector has moved inside its `Memory`, from `old` to `new`.
+    moves_inside((old, new)) = old.mem === new.mem && Base.memoryrefoffset(old) != Base.memoryrefoffset(new)
+
+    # If the vector has moved inside its `Memory`, move a shadow of zeros as far. With other room than the vector, it can be in
+    # another place, and then another array would have its derivatives beside those of the same numbers in the vector.
+    function follow_in_memory!(shadow::Vector, before, moved)
+        now = shadow.ref
+        moves_inside(moved) && now.mem === before.mem || return nothing
+        old, new = moved
+        start = Base.memoryrefoffset(before) + Base.memoryrefoffset(new) - Base.memoryrefoffset(old)
+        start != Base.memoryrefoffset(now) && 1 <= start && start + length(shadow) - 1 <= length(now.mem) || return nothing
+        setfield!(shadow, :ref, start == 1 ? memoryref(now.mem) : memoryref(memoryref(now.mem), start))
+        for i in eachindex(shadow)
+            @inbounds shadow[i] = Enzyme.Compiler.workspace_zero(eltype(shadow))
+        end
+        return nothing
+    end
+
+    function change_zero_storage!(shadow, f, args, kwargs, moved)
+        before = shadow.ref
         n = length(shadow)
         gap = storage_gap(f, args)
         start = gap === nothing ? n : gap[1]
@@ -205,17 +224,18 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         for i in (start + 1):(start + length(shadow) - n)
             @inbounds shadow[i] = Enzyme.Compiler.workspace_zero(eltype(shadow))
         end
+        follow_in_memory!(shadow, before, moved)
         return nothing
     end
 
     # Change a shadow just as the primal if it holds no seeds, and return whether it did. Another array can share the
     # Memory, such as reshape(v, 2, :), and its elements stay where they are when popfirst! moves the start of v, or
     # push! moves v to the front.
-    @noinline function move_zero_storage!(shadow, f, args, kwargs)
+    @noinline function move_zero_storage!(shadow, f, args, kwargs, moved)
         # An integer in a record belongs to its position, so a record with integers cannot move.
         has_integer_fields(eltype(shadow)) && return false
-        may_move(f, shadow, args; kwargs...) && has_only_zeros(shadow) || return false
-        change_zero_storage!(shadow, f, args, kwargs)
+        (may_move(f, shadow, args; kwargs...) || moves_inside(moved)) && has_only_zeros(shadow) || return false
+        change_zero_storage!(shadow, f, args, kwargs, moved)
         return true
     end
 
@@ -223,32 +243,33 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
     # final position too. Forward sees it. Reverse finds it only later, so nothing moves together there.
     function EnzymeRules.forward(
             config::EnzymeRules.FwdConfig, ::Const{typeof(move_zero_storage!)}, ::Type{RT},
-            shadow::Annotation{<:Vector}, f::Const, args::Const, kwargs::Const,
+            shadow::Annotation{<:Vector}, f::Const, args::Const, kwargs::Const, moved::Annotation,
         ) where {RT}
         together = false
-        if !has_integer_fields(eltype(shadow.val)) && may_move(f.val, shadow.val, args.val; kwargs.val...)
+        if !has_integer_fields(eltype(shadow.val)) &&
+                (may_move(f.val, shadow.val, args.val; kwargs.val...) || moves_inside(moved.val))
             together = has_only_zeros(shadow.val) && all(has_only_zeros, array_storage_shadows(shadow))
         end
         if together
-            change_zero_storage!(shadow.val, f.val, args.val, kwargs.val)
+            change_zero_storage!(shadow.val, f.val, args.val, kwargs.val, moved.val)
             for tangent in array_storage_shadows(shadow)
-                tangent === shadow.val || change_zero_storage!(tangent, f.val, args.val, kwargs.val)
+                tangent === shadow.val || change_zero_storage!(tangent, f.val, args.val, kwargs.val, moved.val)
             end
         end
         return EnzymeRules.needs_primal(config) ? together : nothing
     end
     function EnzymeRules.augmented_primal(
             config::EnzymeRules.RevConfig, ::Const{typeof(move_zero_storage!)}, ::Type{RT},
-            shadow::Annotation{<:Vector}, f::Const, args::Const, kwargs::Const,
+            shadow::Annotation{<:Vector}, f::Const, args::Const, kwargs::Const, moved::Annotation,
         ) where {RT}
         primal = EnzymeRules.needs_primal(config) ? false : nothing
         return EnzymeRules.AugmentedReturn(primal, nothing, nothing)
     end
     function EnzymeRules.reverse(
             ::EnzymeRules.RevConfig, ::Const{typeof(move_zero_storage!)}, ::Type{RT}, tape,
-            shadow::Annotation{<:Vector}, f::Const, args::Const, kwargs::Const,
+            shadow::Annotation{<:Vector}, f::Const, args::Const, kwargs::Const, moved::Annotation,
         ) where {RT}
-        return (nothing, nothing, nothing, nothing)
+        return (nothing, nothing, nothing, nothing, nothing)
     end
 
     # If the vector has taken a new `Memory` and its shadow has not, as it had more room, another array can still use the old one.
@@ -271,7 +292,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
     function resize_storage_shadow!(shadow, f, args, kwargs, moved, gap)
         before = shadow.ref
         n = length(shadow)
-        if move_zero_storage!(shadow, f, args, kwargs)
+        if move_zero_storage!(shadow, f, args, kwargs, moved)
             follow_to_new_memory!(shadow, before, moved)
             # An earlier deletion can have hidden seeds.
             length(shadow) > n && Enzyme.Compiler.restore_output_seeds!(shadow, nothing, length(shadow) - n)
