@@ -1647,7 +1647,7 @@ function constant_argument_data(
                 isa(ptr, LLVM.BitCastInst) || isa(ptr, LLVM.AddrSpaceCastInst) ||
                 isa(ptr, LLVM.ExtractValueInst) || isa(ptr, LLVM.FreezeInst)
             ptr = ptr.operands[1]
-        elseif called_function_name(ptr) == "julia.gc_loaded"
+        elseif called_function_name(ptr) in ("julia.gc_loaded", DATA_AT_DISTANCE)
             ptr = ptr.operands[2]
         else
             return false
@@ -2185,7 +2185,7 @@ end
 # Calls that neither allocate nor run the garbage collector, besides LLVM intrinsics.
 const NONCOLLECTING_JULIA_CALLS = (
     "julia.gc_loaded", "julia.pointer_from_objref", "julia.typeof", "julia.get_pgcstack",
-    OBJECT_WRITE_BARRIERS...,
+    OBJECT_WRITE_BARRIERS..., DISTANCE_FROM_START, DATA_AT_DISTANCE,
 )
 
 # Whether the instruction `inst` may run the garbage collector.

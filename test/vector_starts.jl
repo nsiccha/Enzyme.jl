@@ -345,3 +345,11 @@ vs_then_insert(v) = (s = vs_total(v); insert!(v, 2, VSPoint(7.0, [7.0])); s)
         @test length(v) == length(d) == 6 && vs_numbers_of(d, 6) == [10:10:50; 0]
     end
 end
+
+# Enzyme does not differentiate a function that always throws an error, but compiles the derivative that it calls.
+vs_squares(x) = vs_total([VSPoint(a, [a]) for a in x])
+vs_throws(x) = (d = zero(x); autodiff(Reverse, vs_squares, Active, Duplicated(x, d)); throw(ArgumentError(string(d))))
+vs_throws_deferred(x) = (d = zero(x); autodiff_deferred(Reverse, Const(vs_squares), Active, Duplicated(x, d)); throw(ArgumentError(string(d))))
+@testset "$f in $(nameof(typeof(mode)))" for f in (vs_throws, vs_throws_deferred), mode in (Reverse, Forward)
+    @test_throws ArgumentError("[2.0, 4.0]") autodiff(mode, Const(f), Const, Duplicated([1.0, 2.0], [0.0, 0.0]))
+end

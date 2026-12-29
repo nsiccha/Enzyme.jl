@@ -568,3 +568,36 @@ nar_small(v) = (push!(v, v[2]); Float64(v[3].f) * v[3].v[1])
     autodiff(Reverse, nar_small, Active, Duplicated(v, d))
     @test [x.f for x in d[1:2]] == [0, 3] && [x.v[1] for x in d[1:2]] == [0, 2.5]
 end
+
+# The structs hold an array that the caller passes as `Const`. A new vector has the empty `Memory` that all vectors of its type
+# share, so other functions of the module use the same address.
+nar_total(o) = (
+    s = 0.0; for y in o
+        s += y.w^2 * y.v[1]
+    end; s
+)
+nar_const_pushed(x, u) = (o = NARPoint[]; push!(o, NARPoint(x[1], u)); nar_total(o))
+nar_const_loop(x, u) = (
+    o = NARPoint[]; for i in 1:5
+        push!(o, NARPoint(i * x[1], u))
+    end; nar_total(o)
+)
+nar_const_front(x, u) = (o = NARPoint[]; pushfirst!(o, NARPoint(x[1], u)); nar_total(o))
+nar_const_appended(x, u) = (o = NARPoint[]; append!(o, [NARPoint(x[1], u), NARPoint(2 * x[1], u)]); nar_total(o))
+nar_const_queue(x, u) = (
+    o = NARPoint[]; for i in 1:5
+        push!(o, NARPoint(i * x[1], u))
+    end; s = 0.0; while !isempty(o)
+        s += o[1].w^2 * o[end].v[1]; popfirst!(o)
+    end; s
+)
+@testset "$f, a new vector of structs with a constant array, $mode" for (f, factor) in (
+            (nar_const_pushed, 1.0), (nar_const_loop, 55.0), (nar_const_front, 1.0), (nar_const_appended, 5.0), (nar_const_queue, 55.0),
+        ), mode in (Reverse, set_runtime_activity(Reverse))
+    # Julia 1.10 has no rule for these two.
+    VERSION < v"1.11-" && f in (nar_const_front, nar_const_queue) && continue
+    d, u = [0.0], [0.5]
+    autodiff(mode, Const(f), Active, Duplicated([1.3], d), Const(u))
+    @test d ≈ [factor * 2 * 1.3 * 0.5]
+    @test u == [0.5]
+end

@@ -17,7 +17,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     `deleteat!`, `resize!` and `sizehint!`.
   - On Julia 1.10, it holds for `push!`, `append!`, `pop!` and `resize!`. The other functions still stop with an
     `EnzymeNoDerivativeError`, and the shadow does not get longer. If the shadow holds derivatives before the call, they
-    can end up in other elements.
+    can get lost or end up in other elements, without an error.
   - Elements that also hold a `BigFloat`, a `BFloat16` or a number in a small union, such as `Union{Float64, Missing}`,
     are not covered. Their derivatives can still be wrong without an error. Neither are elements that hold a vector of
     their own type.
