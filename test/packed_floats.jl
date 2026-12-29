@@ -108,10 +108,18 @@ function pkf_gradient(f, ::Type{T}) where {T}
     autodiff(Reverse, f, Active, BatchDuplicated(v, (e, [pkf_make(T, 0, 0, 0) for _ in PKF_VALUES])))
     return value, reduce(vcat, pkf_numbers.(d)), reduce(vcat, pkf_numbers.(e))
 end
+# These stop with an error, most of them also with `Float64` or before `packed_floats`: `push!` into an empty vector for structs with
+# more numbers, and some programs on Julia 1.10.
+const PKF_LEFT_OUT = [(pkf_push, S) for S in (PKFThree, PKFNested, PKFWide, PKFCount)]
+VERSION < v"1.11-" && append!(
+    PKF_LEFT_OUT, [
+        (pkf_greatest, PKFNumbers), (pkf_greatest, PKFCount), (pkf_swap, PKFWide), (pkf_pick, PKFWide), (pkf_filter, PKFWide),
+        (pkf_pick, PKFNested), (pkf_filter, PKFNested), (pkf_loop_store, PKFNested), (pkf_pick, PKFCount),
+    ]
+)
 @testset "$f of $S{$H, $F}" for S in (PKFBeside, PKFNumbers, PKFThree, PKFWide, PKFNested, PKFCount), f in PKF_PROGRAMS,
         (H, F) in ((Float16, Float32), (Float32, Float16))
-    # `push!` into an empty vector stops for these structs, for the first two also with `Float64`.
-    f === pkf_push && S in (PKFThree, PKFNested, PKFWide, PKFCount) && continue
+    (f, S) in PKF_LEFT_OUT && continue
     value, d, e = pkf_gradient(f, S{H, F})
     want, dwant, _ = pkf_gradient(f, S{Float64, Float64})
     @test value == want

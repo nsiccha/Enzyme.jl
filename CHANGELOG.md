@@ -12,7 +12,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   a filter, Enzyme could end the Julia process while it compiled, with the failed assertion `ty == ty2`. LLVM copies both numbers
   as one integer, and libEnzyme can give an integer only one number type. Enzyme now cuts the integer into its numbers before.
   `push!` into an empty vector can still stop with an `IllegalTypeAnalysisException` or an `EnzymeNoTypeError` if the struct
-  has more numbers beside these two. Check for `packed_floats` with `Enzyme.has_dogfood_repair`.
+  has more numbers beside these two. On Julia 1.10, other programs with such structs can also still stop with an error, such as
+  a swap of two elements or a loop that looks for the greatest one. Check for `packed_floats` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse now gives the right gradient if a function reads a vector and then moves it to new storage with a
   call that Julia only finds when the program runs, such as `push!(r[], x)` for `r = Ref{Any}(v)`. The derivatives of what the
   function had read before got lost without an error, and Enzyme wrote to freed memory. That happened in split mode, and in
