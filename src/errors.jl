@@ -2182,6 +2182,12 @@ function extract_member_shadow!(
     return res
 end
 
+# `separate_data_distances!` replaces the distances by calls of these two functions. The first gives the distance of a data pointer
+# from the start of the memory, in the type of a plain pointer. libEnzyme takes the second for a `julia.gc_loaded`, which returns
+# its second operand: it gives the address at such a distance from the start.
+const DISTANCE_FROM_START = "enzymejl_distance_from_start"
+const DATA_AT_DISTANCE = "enzymejl_data_at_distance"
+
 # Calls that neither allocate nor run the garbage collector, besides LLVM intrinsics.
 const NONCOLLECTING_JULIA_CALLS = (
     "julia.gc_loaded", "julia.pointer_from_objref", "julia.typeof", "julia.get_pgcstack",
