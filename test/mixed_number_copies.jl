@@ -100,7 +100,11 @@ mnc_moved(v) = (w = copy(v); copyto!(w, 3, v, 1, length(v) - 2); w)
 mnc_up!(v) = copyto!(v, 2, v, 1, length(v) - 1)
 mnc_down!(v) = copyto!(v, 1, v, 3, length(v) - 2)
 # Each round copies the copy of the round before.
-mnc_doubled(v) = (w = copyto!(similar(v), v); for _ in 1:2; w = append!(copy(w), w); end; w)
+mnc_doubled(v) = (
+    w = copyto!(similar(v), v); for _ in 1:2
+        w = append!(copy(w), w)
+    end; w
+)
 mnc_none(v) = (w = copy(v); copyto!(w, 1, v, 1, 0); w)
 function mnc_pointers!(v)
     GC.@preserve v unsafe_copyto!(pointer(v, 3), pointer(v, 1), length(v) - 2)

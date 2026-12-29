@@ -2917,8 +2917,13 @@ struct ObjectPlans
     caught::Dict{LLVM.Function, Bool}
     roots::Dict{Union{Int, GlobalArray}, BuildReadNode}
     emitted::Dict{Tuple{ArgumentArray, Bool}, Tuple{LLVM.Value, LLVM.Value}}
+    # For the objects that a plan lost (`narrow_lost!`).
+    references::ReferenceSearch
 end
-ObjectPlans() = ObjectPlans(fieldtype(ObjectPlans, 1)(), fieldtype(ObjectPlans, 2)(), fieldtype(ObjectPlans, 3)())
+function ObjectPlans()
+    caught = Dict{LLVM.Function, Bool}()
+    return ObjectPlans(caught, fieldtype(ObjectPlans, 2)(), fieldtype(ObjectPlans, 3)(), ReferenceSearch(caught, nothing))
+end
 
 function object_plan!(plans::ObjectPlans, fn::LLVM.Function, array::ArgumentArray)::BuildReadNode
     reached = array.reached
@@ -2933,6 +2938,27 @@ function object_plan!(plans::ObjectPlans, fn::LLVM.Function, array::ArgumentArra
         root = object_plan(reached, planner)
     end
     return plans.roots[key] = root
+end
+
+# The part of that plan for what is behind `array` (`plan_behind`).
+function plan_behind!(plans::ObjectPlans, fn::LLVM.Function, array::ArgumentArray, writes::Bool)::BuildReadNode
+    behind = plan_behind(object_plan!(plans, fn, array), array.at, writes)
+    array.reached === nothing || return behind
+    T, _ = enzyme_extract_parm_type(fn, array.position, false)
+    if array.at >= 0
+        isa(T, DataType) || return behind
+        found = reference_type_at(T, array.at)
+        found === nothing && return behind
+        T = something(found)
+    else
+        # The plan itself, which the next question needs as it is.
+        found = behind
+        behind = BuildReadNode()
+        read_plan_merge_build!(behind, found, 0)
+    end
+    # The search for late reads found an array there. If the types tell of none, they do not tell enough.
+    narrow_lost!(behind, T, plans.references, fn) && !writes_somewhere(behind) && return read_all_plan()
+    return behind
 end
 
 # Whether the code can change the length of the vector it gets from this global.
@@ -2960,7 +2986,7 @@ function object_and_plan!(
     pair === nothing || return pair
     i64 = LLVM.Int64Type()
     words = Int[]
-    behind = plan_behind(object_plan!(plans, fn, array), array.at, writes)
+    behind = plan_behind!(plans, fn, array, writes)
     add_plan_words!(words, behind, writes)
     reached = array.reached
     writes && reached !== nothing && may_grow_vector(reached) && (words[1] |= PLAN_MAY_GROW)
@@ -3066,7 +3092,7 @@ function overwritten_behind!(
         plans::ObjectPlans,
     )::LLVM.Value
     if array.T !== Nothing && length(pairs) <= PAIRS_WITHOUT_TABLE
-        behind = plan_behind(object_plan!(plans, fn, array), array.at, writes)
+        behind = plan_behind!(plans, fn, array, writes)
         fields = plain_array_fields(array.T, behind, writes, PAIRS_WITHOUT_TABLE ÷ length(pairs))
         fields === nothing || return array_fields_overlap!(B, gutils, fn, array, writes, pairs, fields)
     end
