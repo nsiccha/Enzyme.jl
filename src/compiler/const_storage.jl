@@ -403,7 +403,8 @@ rests_on_open(open::OpenSummaries)::Bool = !isempty(open.rests_on) && open.rests
 # pointers into the objects for which such a question is open: data that comes from one of them, or
 # goes there, is looked at in its own walk (`in_walked`). `met_walked` says that an answer rests on
 # that, so that it does not hold for another object. `leading` has the parameters that the result of a
-# callee may lead to (`leading_operands`).
+# callee may lead to (`leading_operands`), and `catches` whether the program may go on after an error, once
+# that is known (`goes_on_after_error`).
 struct ActiveOrigins
     active::Set{LLVM.Value}
     constant::Set{LLVM.Value}
@@ -416,11 +417,12 @@ struct ActiveOrigins
     walked::Vector{Dict{LLVM.Value, StoragePath}}
     met_walked::Base.RefValue{Bool}
     leading::Dict{LLVM.Function, Vector{Int}}
+    catches::Base.RefValue{Union{Nothing, Bool}}
 end
 ActiveOrigins() = ActiveOrigins(
     Set{LLVM.Value}(), Set{LLVM.Value}(), LLVM.Value[], KnownStorageUses(), OpenSummaries(), Set{LLVM.Function}(),
     Dict{Tuple{LLVM.Value, Int}, Int}(), Dict{LLVM.Value, Bool}(), Dict{LLVM.Value, StoragePath}[], Ref(false),
-    Dict{LLVM.Function, Vector{Int}}(),
+    Dict{LLVM.Function, Vector{Int}}(), Ref{Union{Nothing, Bool}}(nothing),
 )
 
 # Whether `ptr` points into an object that is walked already to see where numbers come from.
@@ -876,12 +878,15 @@ const NOTE_MOVED_ARRAY = "julia.enzyme.note_moved_array"
 const FIND_LOST_READ = "julia.enzyme.find_lost_read"
 const RANGE_NOTE_CALLS = (NOTE_STORED_RANGE, NOTE_READ_RANGE, NOTE_LATE_READS, RANGES_MEET, RAISE_LOST_READS)
 
+# (object, object): how much of the data of the second is part of the first, a caught error (`caught_share`)
+const CAUGHT_SHARE = "enzymejl_caught_share"
+
 # Calls that take a pointer without reading or writing what it points to.
 const STORAGE_NEUTRAL_CALLS = (
     "julia.write_barrier", "julia.write_barrier_binding", "julia.typeof",
     "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
     "julia.gc_preserve_begin", "julia.gc_preserve_end",
-    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS...,
+    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS..., CAUGHT_SHARE,
 )
 
 # Whether a call of the function named `nm` neither reads nor writes the memory its
@@ -1045,13 +1050,14 @@ end
 
 # What `made_of_constants` has met: `sources` are the values still to look at, from which numbers or
 # pointers come, and `memory` the pointers into memory that the function makes whose uses are still to
-# look at. `copied` says that what such memory holds goes elsewhere, and `elements_hold` that the
-# elements of an array may be pointers.
+# look at. `catches` says whether the program may go on after an error (`goes_on_after_error`), `copied` that what
+# such memory holds goes elsewhere, and `elements_hold` that the elements of an array may be pointers.
 mutable struct ConstantMemory
     const sources::Vector{LLVM.Value}
     const met::Set{LLVM.Value}
     const memory::Vector{LLVM.Value}
     const reached::Set{LLVM.Value}
+    const catches::Bool
     copied::Bool
     elements_hold::Bool
 end
@@ -1070,7 +1076,11 @@ those known here. With any other one, such as a call of code without a body, lib
 function made_of_constants(
         gutils::GradientUtils, @nospecialize(val::LLVM.Value), summaries::StorageSummaries, origins::ActiveOrigins,
     )::Bool
-    walk = ConstantMemory(LLVM.Value[val], Set{LLVM.Value}((val,)), LLVM.Value[], Set{LLVM.Value}(), false, false)
+    isa(val, LLVM.Instruction) || return false
+    walk = ConstantMemory(
+        LLVM.Value[val], Set{LLVM.Value}((val,)), LLVM.Value[], Set{LLVM.Value}(),
+        goes_on_after_error(origins, val.parent.parent.parent), false, false,
+    )
     while true
         length(walk.met) + length(walk.reached) > MAX_CONSTANT_SOURCES && return false
         if !isempty(walk.sources)
@@ -1078,12 +1088,41 @@ function made_of_constants(
         elseif !isempty(walk.memory)
             gets_known_uses!(walk, pop!(walk.memory)) || return false
         else
-            # Another pointer to what the elements refer to is not followed.
+            # Another pointer to what the elements refer to is not followed. A write through a caught error
+            # that names the memory raises where it happens (`mark_caught_error_stores!`).
             return !(walk.copied && walk.elements_hold)
         end
     end
     return
 end
+
+# Whether a function of `mod` may go on after an error, and so read what was written before a `throw`.
+function goes_on_after_error(origins::ActiveOrigins, mod::LLVM.Module)::Bool
+    known = origins.catches[]
+    known === nothing || return known
+    return origins.catches[] = goes_on_after_error(mod)
+end
+
+function goes_on_after_error(mod::LLVM.Module)::Bool
+    # Most programs have no handler at all.
+    fns = mod.functions
+    found = false
+    for names in (EXCEPTION_HANDLER_PUSHES, EXCEPTION_HANDLER_ENTRIES), nm in names
+        found |= haskey(fns, nm) && !isempty(fns[nm].uses)
+    end
+    found || return false
+    for fn in fns
+        !isempty(fn.blocks) && resumes_after_exception(fn) && return true
+    end
+    return false
+end
+
+# Whether `inst` is in a block that ends in a `throw`.
+before_throw(inst::LLVM.Instruction)::Bool = isa(inst.parent.terminator, LLVM.UnreachableInst)
+
+# Whether `call` is what throws: the last call of such a block. It may name its arguments in the error, but
+# writes nothing.
+throws_error(call::LLVM.CallInst)::Bool = before_throw(call) && LLVM.next(call) == call.parent.terminator
 
 function add_source!(walk::ConstantMemory, @nospecialize(val::LLVM.Value))::Nothing
     val in walk.met && return nothing
@@ -1123,7 +1162,7 @@ function is_constant_source!(
         from = addressed_by(cur)
         foreach_source!(walk, from)
         return !isempty(from)
-    elseif isa(cur, LLVM.AllocaInst) || is_made_memory(cur)
+    elseif is_stack_slot(cur) || is_made_memory(cur)
         add_memory!(walk, cur)
     elseif isa(cur, LLVM.CallInst)
         same = same_memory(cur)
@@ -1185,7 +1224,7 @@ function gets_known_uses!(walk::ConstantMemory, @nospecialize(ptr::LLVM.Value)):
             if holds_pointer(stored.value_type)
                 # The pointer can be loaded again wherever that memory is known.
                 holder = pointed_memory(address)
-                header = isa(holder, LLVM.AllocaInst) || is_fresh_object(holder)
+                header = is_stack_slot(holder) || is_fresh_object(holder)
                 header || holder in walk.reached || return false
                 add_memory!(walk, holder)
                 header || (walk.elements_hold = true)
@@ -1233,8 +1272,9 @@ function known_call!(walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(pt
     ptr in call.arguments || return true
     nm = called_function_name(call)
     is_storage_neutral_call(nm) && return true
-    # A call that throws an error, such as a bounds error, which gets the array to name it.
-    startswith(nm, "llvm.") || !isa(call.parent.terminator, LLVM.UnreachableInst) || return true
+    # An error such as a bounds error names the array. What comes before it is seen by nobody if no one goes on.
+    throws_error(call) && return true
+    !walk.catches && !startswith(nm, "llvm.") && before_throw(call) && return true
     if same_memory(call) !== nothing
         add_memory!(walk, call)
         return true
@@ -1245,11 +1285,14 @@ function known_call!(walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(pt
         if call.arguments[2] == ptr
             # The pointers in an object itself are other ones than those in the elements of an array.
             from = pointed_memory(ptr)
-            (isa(from, LLVM.AllocaInst) || is_fresh_object(from) && !has_plain_elements(from)) && return false
+            (is_stack_slot(from) || is_fresh_object(from) && !has_plain_elements(from)) && return false
             walk.copied = true
         end
         return true
-    elseif copies_array(call) || only_reads(call, ptr)
+    elseif before_throw(call) && is_inactive_call(call)
+        # Such as one for the text of the error.
+        return true
+    elseif copies_array(call) || only_reads(call, ptr, Set{LLVM.Argument}(), walk.catches)
         walk.copied = true
         holds_pointer(call.value_type) && !copies_array(call) && may_return(call, ptr) && add_memory!(walk, call)
         return true
@@ -1259,7 +1302,7 @@ function known_call!(walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(pt
     (differentiates_body(called) && length(call.arguments) <= length(called.parameters)) || return false
     for (i, op) in enumerate(call.arguments)
         if op == ptr
-            only_gets_numbers(called.parameters[i], Set{LLVM.Argument}()) || return false
+            only_gets_numbers(walk, called.parameters[i], Set{LLVM.Argument}()) || return false
         elseif !(isa(op, LLVM.Constant) || haskey(called.parameter_attributes[i], :swiftself))
             add_source!(walk, op)
         end
@@ -1271,7 +1314,7 @@ end
 # Whether a function only reads the memory that its parameter `param` leads to, puts numbers there and
 # returns pointers into it. It may not put a pointer there or store one from there anywhere, such as in a
 # global variable, or hand one to code that is not known: then others could write there, too.
-function only_gets_numbers(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
+function only_gets_numbers(walk::ConstantMemory, param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
     param in seen && return true
     push!(seen, param)
     pointers = Set{LLVM.Value}((param,))
@@ -1284,11 +1327,17 @@ function only_gets_numbers(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
             (isa(user, LLVM.ICmpInst) || isa(user, LLVM.RetInst)) && continue
             if isa(user, LLVM.StoreInst)
                 # Also if it is `ptr` that is stored.
-                holds_pointer(user.operands[1].value_type) && return false
+                holds_pointer(user.operands[1].value_type) || continue
+                holder = thrown_object(user)
+                holder === nothing && return false
+                holder in pointers && continue
+                push!(pointers, holder)
+                push!(todo, holder)
+                continue
             elseif isa(user, LLVM.PtrToIntInst)
                 only_computed_with(user, Set{LLVM.Value}()) || return false
             elseif isa(user, LLVM.CallInst)
-                same_memory(user) !== nothing || only_hands_numbers(user, ptr, seen) || return false
+                same_memory(user) !== nothing || only_hands_numbers(walk, user, ptr, seen) || return false
             elseif !(
                     isa(user, LLVM.LoadInst) || isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
                         isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
@@ -1304,8 +1353,18 @@ function only_gets_numbers(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
     return true
 end
 
+# The object that `store` fills if its block makes it and then throws an error, or `nothing`. With forced
+# bounds checks, Julia 1.12 makes a `GenericMemoryRef` this way, to name in the error the place that was read.
+function thrown_object(store::LLVM.StoreInst)::Union{Nothing, LLVM.CallInst}
+    isa(store.parent.terminator, LLVM.UnreachableInst) || return nothing
+    holder = pointed_memory(store.operands[2])
+    return is_fresh_object(holder) && holder.parent == store.parent ? holder : nothing
+end
+
 # The same for `call`, which gets `ptr` in such a function.
-function only_hands_numbers(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Argument})::Bool
+function only_hands_numbers(
+        walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Argument},
+    )::Bool
     (call.called_operand == ptr || rooted_call_operand(call, ptr) === nothing) && return false
     ptr in call.arguments || return true
     nm = called_function_name(call)
@@ -1313,11 +1372,12 @@ function only_hands_numbers(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value),
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
         return is_pointerfree_copy(call, enzyme_context())
     end
-    (!startswith(nm, "llvm.") && isa(call.parent.terminator, LLVM.UnreachableInst) || only_reads(call, ptr)) && return true
+    before_throw(call) && (!walk.catches || throws_error(call) || is_inactive_call(call)) && return true
+    only_reads(call, ptr, Set{LLVM.Argument}(), walk.catches) && return true
     called = call.called_operand
     (differentiates_body(called) && length(call.arguments) <= length(called.parameters)) || return false
     for (i, op) in enumerate(call.arguments)
-        op == ptr && (only_gets_numbers(called.parameters[i], seen) || return false)
+        op == ptr && (only_gets_numbers(walk, called.parameters[i], seen) || return false)
     end
     return true
 end
@@ -4470,8 +4530,10 @@ function follow_slots!(
             summaries.dispatched && hand_slot_to_dispatch!(use, slot, held, gutils, summaries, dead)
             (unseen === nothing || summaries.dispatched && is_dispatch(unseen)) && continue
             # A second walk follows these (`follow_memory!`).
-            (isa(unseen, LLVM.StoreInst) || startswith(called_function_name(unseen), "llvm.mem")) &&
-                (summaries.met_header[] = true)
+            (
+                isa(unseen, LLVM.StoreInst) || startswith(called_function_name(unseen), "llvm.mem") ||
+                    (isa(unseen, LLVM.LoadInst) && loads_element_address(unseen))
+            ) && (summaries.met_header[] = true)
             for (_, path) in held
                 # Of a block, the copy is a read already, and a pointer that is passed on is read there.
                 slot in block_slots ? record_access!(use.reads, below(path), unseen) : record_lost!(use, below(path), unseen)
@@ -4573,7 +4635,9 @@ function follow_memory!(
         to = isa(size, LLVM.ConstantInt) ? from + convert(Int, size) : typemax(Int)
     end
     for (at, path) in collect(held)
-        if isa(inst, LLVM.LoadInst) || isa(inst, LLVM.ExtractValueInst)
+        if at == ANY_OFFSET && isa(inst, LLVM.LoadInst) && loads_element_address(inst)
+            changed |= hold!(slots, inst, ANY_OFFSET, path)
+        elseif isa(inst, LLVM.LoadInst) || isa(inst, LLVM.ExtractValueInst)
             (offsets_overlap(at, from) && !isempty(path.via)) || continue
             changed |= hold!(slots, inst, path.via[1], with_via(path, path.via[2:end]))
         elseif isa(inst, LLVM.InsertValueInst)
@@ -4808,7 +4872,7 @@ end
 # Whether `call` does nothing but read what `ptr`, one of its operands, points to or leads to.
 function only_reads(
         call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value),
-        seen::Set{LLVM.Argument} = Set{LLVM.Argument}(),
+        seen::Set{LLVM.Argument} = Set{LLVM.Argument}(), catches::Bool = false,
     )::Bool
     called = call.called_operand
     isa(called, LLVM.Function) || return false
@@ -4819,7 +4883,7 @@ function only_reads(
             (is_readonly_parameter(call, called, i) && !holds_pointer(call.value_type)) || return false
         elseif !(called.parameters[i] in seen)
             push!(seen, called.parameters[i])
-            is_only_read(called.parameters[i], seen) || return false
+            is_only_read(called.parameters[i], seen, catches) || return false
         end
     end
     return true
@@ -4847,7 +4911,8 @@ function may_return(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Bool
     return false
 end
 
-function is_only_read(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
+# With `catches`, what comes before a `throw` counts, too: the program may go on after the error.
+function is_only_read(param::LLVM.Argument, seen::Set{LLVM.Argument}, catches::Bool)::Bool
     pointers = Set{LLVM.Value}((param,))
     todo = LLVM.Value[param]
     while !isempty(todo)
@@ -4855,10 +4920,24 @@ function is_only_read(param::LLVM.Argument, seen::Set{LLVM.Argument})::Bool
         for u in ptr.uses
             user = u.user
             isa(user, LLVM.Instruction) || return false
-            (isa(user, LLVM.ICmpInst) || isa(user, LLVM.RetInst) || isa(user.parent.terminator, LLVM.UnreachableInst)) && continue
+            (isa(user, LLVM.ICmpInst) || isa(user, LLVM.RetInst)) && continue
+            if before_throw(user)
+                catches || continue
+                # The error may name the array, and its text may have what is in it.
+                isa(user, LLVM.CallInst) && (throws_error(user) || is_inactive_call(user)) && continue
+                isa(user, LLVM.InsertValueInst) && continue
+                if isa(user, LLVM.StoreInst)
+                    holder = thrown_object(user)
+                    holder === nothing && return false
+                    user.operands[1] == ptr && !(holder in pointers) || continue
+                    push!(pointers, holder)
+                    push!(todo, holder)
+                    continue
+                end
+            end
             if isa(user, LLVM.CallInst)
                 is_storage_neutral_call(called_function_name(user)) && continue
-                same_memory(user) !== nothing || only_reads(user, ptr, seen) || return false
+                same_memory(user) !== nothing || only_reads(user, ptr, seen, catches) || return false
             elseif isa(user, LLVM.PtrToIntInst)
                 only_computed_with(user, Set{LLVM.Value}()) || return false
             elseif isa(user, LLVM.InsertValueInst)
@@ -5010,6 +5089,48 @@ function follow_dict_store!(
     return changed
 end
 
+# Whether `addr` is where a `Memory` has the address of its elements. From Julia 1.11 on, small memory has its elements
+# right behind that address. A pointer at an unknown byte of a `Memory` is in one of the elements, never there, so what is
+# loaded from there leads to memory that holds the pointer and is not the pointer itself.
+function is_element_address(@nospecialize(addr::LLVM.Value))::Bool
+    @static if VERSION < v"1.11-"
+        return false
+    else
+        base, off = constant_field_pointer(addr)
+        while isa(base, LLVM.CallInst) && same_memory(base) !== nothing
+            base, before = constant_field_pointer(same_memory(base)::LLVM.Value)
+            off += before
+        end
+        return off == ELEMENT_POINTER_OFFSET && LLVM.addrspace(base.value_type) == Tracked && is_memory(base)
+    end
+end
+
+# Whether `val` is a `Memory`, or one of several of them: a list that grows may keep its own or get a new one.
+function is_memory(@nospecialize(val::LLVM.Value))::Bool
+    found = false
+    todo = LLVM.Value[val]
+    seen = Set{LLVM.Value}()
+    while !isempty(todo)
+        cur = strip_pointer_casts(pop!(todo))
+        # Nothing reads through a value that is not defined.
+        (cur in seen || isa(cur, LLVM.UndefValue) || isa(cur, LLVM.PoisonValue)) && continue
+        push!(seen, cur)
+        if isa(cur, LLVM.PHIInst) || isa(cur, LLVM.SelectInst)
+            append!(todo, choices(cur))
+            continue
+        end
+        legal, T, _ = abs_typeof(cur, enzyme_context())
+        (legal && isa(T, DataType) && is_memory_type(T)) || return false
+        found = true
+    end
+    return found
+end
+
+is_memory_type(@nospecialize(T::DataType))::Bool = @static VERSION < v"1.11-" ? false : T <: GenericMemory
+
+loads_element_address(load::LLVM.LoadInst)::Bool =
+    isa(load.value_type, LLVM.PointerType) && is_element_address(load.operands[1])
+
 # Whether `val` is an address that was loaded, such as that of the elements of an array.
 is_loaded_address(@nospecialize(val::LLVM.Value))::Bool =
     isa(val, LLVM.LoadInst) || (isa(val, LLVM.CallInst) && same_memory(val) !== nothing)
@@ -5061,13 +5182,12 @@ function put_pointer!(
         return put_in_memory!(use, slots, paths, inst, addr, off, path, fn, gutils, summaries, summary)
     root, offsets = memory_root(addr, paths)
     offsets[end] = add_offsets(offsets[end], off)
-    places = Tuple{LLVM.Value, Vector{Int}}[]
-    add_memory_place!(places, root, append!(offsets, path.via))
+    places = Tuple{LLVM.Value, Vector{Int}}[(root, append!(offsets, path.via))]
     changed = false
     n = 0
     while n < length(places) && n < MAX_MEMORY_PLACES
         n += 1
-        if n == 1 && places[1] == (root, offsets)
+        if n == 1
             changed |= put_in_memory!(use, slots, paths, inst, addr, off, path, fn, gutils, summaries, summary)
         else
             root, offsets = places[n]
@@ -5081,39 +5201,6 @@ end
 
 # How many names `put_pointer!` follows for one place in memory.
 const MAX_MEMORY_PLACES = 64
-
-# Add the place that `offsets` lead to from `root` to `places`. An unknown byte of a small `Memory`, which has its
-# elements right behind its length and their address, is one of an element.
-function add_memory_place!(
-        places::Vector{Tuple{LLVM.Value, Vector{Int}}}, @nospecialize(root::LLVM.Value), offsets::Vector{Int},
-    )::Nothing
-    n = offsets[1] == ANY_OFFSET ? inline_elements(root) : 0
-    if n == 0 || n > MAX_MEMORY_PLACES ÷ 2
-        (root, offsets) in places || push!(places, (root, offsets))
-        return nothing
-    end
-    by_address = pushfirst!(copy(offsets), ELEMENT_POINTER_OFFSET)
-    (root, by_address) in places || push!(places, (root, by_address))
-    for i in 1:n
-        place = (root, [(i + 1) * sizeof(Int); offsets[2:end]])
-        place in places || push!(places, place)
-    end
-    return nothing
-end
-
-# How many references the `Memory` that `val` makes has room for in itself, or 0 if `val` does not make one.
-function inline_elements(@nospecialize(val::LLVM.Value))::Int
-    @static if VERSION < v"1.11-"
-        return 0
-    else
-        (is_fresh_object(val) && called_function_name(val) == "julia.gc_alloc_obj") || return 0
-        size = val.arguments[2]
-        isa(size, LLVM.ConstantInt) || return 0
-        legal, T, _ = abs_typeof(val, enzyme_context())
-        (legal && isa(T, DataType) && T <: GenericMemory && !Base.allocatedinline(eltype(T))) || return 0
-        return max(convert(Int, size) ÷ sizeof(Int) - 2, 0)
-    end
-end
 
 # Add to `places` where else the memory is that `offsets` lead to from `root` (`memory_root`), if the function puts a
 # pointer in between: from the memory which that pointer leads to, the rest of the way. That may be another array with
@@ -5147,7 +5234,8 @@ function other_places!(
             loaded && push!(before, 0)
         end
         before[end] = add_offsets(add_offsets(before[end], behind), offsets[n + 1])
-        add_memory_place!(places, other, append!(before, offsets[(n + 2):end]))
+        place = (other, append!(before, offsets[(n + 2):end]))
+        place in places || push!(places, place)
     end
     return nothing
 end
@@ -5189,6 +5277,7 @@ function stored_pointers(
                 (user.operands[2] == ptr && isa(pointer.value_type, LLVM.PointerType)) || continue
                 from, way = memory_root(ptr, paths)
                 (from == root && length(way) < length(offsets) && all(splat(offsets_overlap), zip(way, offsets))) || continue
+                offsets[length(way)] == ANY_OFFSET && is_element_address(ptr) && continue
                 (pointer, length(way)) in found || push!(found, (pointer, length(way)))
             elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst) ||
                     (isa(user, LLVM.LoadInst) && isa(user.value_type, LLVM.PointerType)) ||
@@ -5367,7 +5456,9 @@ function slot_uses!(
             for (at, path) in held
                 exact = at == ANY_OFFSET || (stride == 0 ? at == offset : mod(at - offset, stride) == 0)
                 exact || reaches_pointer(at, offset, stride, len) || continue
-                if exact && isa(ty, LLVM.PointerType)
+                if at == ANY_OFFSET && stride == 0 && loads_element_address(user)
+                    moved === nothing ? (found = user) : push!(moved, (user, offset))
+                elseif exact && isa(ty, LLVM.PointerType)
                     if isempty(path.via)
                         reach!(paths, todo, user, path)
                     elseif moved !== nothing
@@ -6215,6 +6306,10 @@ const CHECK_SELECTED = 5
 # (or the parent of the selected view) with an array in the constant argument.
 const CHECK_BUFFER = 6
 const CHECK_VIEW_PARENT = 7
+# For the store that comes next, through an error that the program caught (`mark_caught_error_stores!`), and for an
+# operand of the dynamic call that comes next (`caught_operand_share`).
+const CHECK_CAUGHT = 8
+const CHECK_CAUGHT_OPERAND = 9
 storage_check_kind(check::LLVM.CallInst)::Int = convert(Int, check.arguments[2]::LLVM.ConstantInt)
 
 # Whether the function of `param` asks for a check of it (`mark_constant_storage!`).
@@ -7594,7 +7689,7 @@ function constant_storage_message(
 end
 
 """
-    mark_constant_storage!(mod, primalf, args_activity, read_later = Pair{Int, Tuple}[])
+    mark_constant_storage!(mod, primalf, args_activity, read_later = Pair{Int, Tuple}[], only_read_later = false)
 
 Ask for a check of every `Const` argument of `primalf`, the function to differentiate,
 that it may use as temporary storage for differentiated values.
@@ -7618,11 +7713,11 @@ calls of that function store what nothing reads, it gets a copy of its own (`cop
 A method that a dynamic call reaches is differentiated on its own, when the program runs. A call that
 gets such an argument which may be read afterwards says so (`read_later_operands`), and `read_later`
 has the parameters of `primalf` for which such a call has said it, with the places that are read
-(`ReadLaterArg`): every store that such a read may see is checked.
+(`ReadLaterArg`): every store that such a read may see is checked. With `only_read_later`, nothing else is.
 """
 function mark_constant_storage!(
         mod::LLVM.Module, primalf::LLVM.Function, args_activity::Vector{API.CDIFFE_TYPE},
-        read_later::Vector{Pair{Int, Tuple}} = Pair{Int, Tuple}[],
+        read_later::Vector{Pair{Int, Tuple}} = Pair{Int, Tuple}[], only_read_later::Bool = false,
     )::Nothing
     summaries = StorageSummaries(true)
     by_value = StorageSummaries(true; copies_only = true)
@@ -7645,13 +7740,14 @@ function mark_constant_storage!(
         copies_only = !isa(p.value_type, LLVM.PointerType)
         # What the caller may read there afterwards.
         places = read_places(read_later, n)
+        only_read_later && isempty(places) && continue
         if dispatched !== nothing
             handed = storage_use(LLVM.Value[p], primalf, nothing, dispatched)
             add_late_stores!(late, seen_dispatched, p, handed, false, false, copies_only, dispatched)
             add_read_later!(late, seen_dispatched, p, handed, places, copies_only, dispatched)
         end
         use = storage_use(LLVM.Value[p], primalf, nothing, copies_only ? by_value : summaries)
-        isempty(use.misused) || (marked[p] = copies_only)
+        isempty(use.misused) || only_read_later || (marked[p] = copies_only)
         copies_only || !isempty(places) || continue
         copies_only || (use = storage_use(LLVM.Value[p], primalf, nothing, by_value))
         if !by_value.met_rule[]
@@ -7675,17 +7771,12 @@ function mark_constant_storage!(
         isempty(late.addresses) && isempty(late.dispatches) && return nothing
     # The full check decides for a function that both walks met.
     for walk in (by_value, summaries), ((fn, direct, held), use) in walk.known
-        (!may_misuse(use) || !isempty(held) || length(direct) != 1) && continue
+        (only_read_later || !may_misuse(use) || !isempty(held) || length(direct) != 1) && continue
         (fn == primalf || haskey(fn.function_attributes, "enzyme_math")) && continue
         marked[fn.parameters[direct[1][1]]] = walk.copies_only
     end
     copy_late_callees!(late, marked, primalf)
-    # Variadic, so that it takes a pointer of any type. It may write memory no other
-    # code sees, which keeps the call until libEnzyme meets it.
-    check, fty = get_function!(
-        mod, CONSTANT_STORAGE_CHECK, LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[]; vararg = true),
-        LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), only_inaccessible_memory()],
-    )
+    check, fty = constant_storage_check!(mod)
     builder = IRBuilder()
     checked = Set{LLVM.Function}()
     # In the order of the module, so that the derivative is the same every time.
@@ -7749,6 +7840,13 @@ function mark_constant_storage!(
     withdraw_checked_callees!(checked, primalf)
     return nothing
 end
+
+# The function to call for a check, and its type. It is variadic, so that it takes a pointer of any type. It may
+# write memory no other code sees, which keeps the call until libEnzyme meets it.
+constant_storage_check!(mod::LLVM.Module) = get_function!(
+    mod, CONSTANT_STORAGE_CHECK, LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[]; vararg = true),
+    LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), EnumAttribute(:nofree), only_inaccessible_memory()],
+)
 
 # The places in parameter `n` that `read_later` has (`mark_constant_storage!`).
 function read_places(read_later::Vector{Pair{Int, Tuple}}, n::Int)::Vector{StoragePath}
@@ -8564,7 +8662,7 @@ end
 function checked_store(check::LLVM.CallInst)::Union{Nothing, LLVM.Instruction}
     inst = LLVM.next(check)
     while inst !== nothing
-        isa(inst, LLVM.StoreInst) && return inst
+        (isa(inst, LLVM.StoreInst) || isa(inst, LLVM.AtomicRMWInst) || isa(inst, LLVM.AtomicCmpXchgInst)) && return inst
         if isa(inst, LLVM.CallInst)
             # Another check of the same store, a note of what it stores, or a note for the debugger.
             name = called_function_name(inst)
@@ -8582,6 +8680,9 @@ const RAISES_FOR_STORE = "enzymejl_raises_for_store"
 # is temporary storage for differentiated values.
 function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst)::Nothing
     data = orig.arguments[1]
+    kind = storage_check_kind(orig)
+    kind == CHECK_CAUGHT_OPERAND && return nothing
+    kind == CHECK_CAUGHT && return check_caught_error_store!(B, gutils, orig)
     # A function that several calls share may get active data from another one.
     is_constant_value(gutils, data) || return nothing
     roots = storage_roots(data)
@@ -8591,7 +8692,6 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
         held = held.operands[1]
     end
     held != data && isa(held, LLVM.Argument) && (roots = LLVM.Value[held])
-    kind = storage_check_kind(orig)
     if kind == CHECK_SELECTED
         may_be_active(gutils, orig.arguments[3], StorageSummaries(true; copies_only = true)) || return nothing
         same = new_from_original(gutils, orig.arguments[4])
@@ -8633,6 +8733,12 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
             store = raising_store(use, checked, kind, gutils)
         end
     end
+    if store === nothing && kind >= CHECK_STORE && isa(checked, LLVM.StoreInst) && get_runtime_activity(gutils)
+        # The argument went through a stack slot, whose shadow has the argument itself with runtime activity.
+        message = constant_storage_message(data, checked, nothing, instruction_backtrace(checked))
+        raise_overwritten_read!(B, orig, message, lacks_shadow!(B, gutils, checked.operands[2]))
+        return nothing
+    end
     if kind >= CHECK_STORE
         store === nothing && return nothing
     else
@@ -8645,6 +8751,11 @@ function check_constant_storage!(B::LLVM.IRBuilder, gutils::GradientUtils, orig:
         return nothing
     end
     last === nothing || (last.metadata[RAISES_FOR_STORE] = LLVM.MDNode(LLVM.Metadata[]))
+    raise_constant_storage!(B, orig, message)
+    return nothing
+end
+
+function raise_constant_storage!(B::LLVM.IRBuilder, orig::LLVM.CallInst, message::String)::Nothing
     mi, world = mixed_activity_method(orig)
     if mi === nothing
         emit_error(B, nothing, message, EnzymeRuntimeActivityError{Cstring, Nothing, Nothing})

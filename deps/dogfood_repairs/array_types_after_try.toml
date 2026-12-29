@@ -1,0 +1,2 @@
+summary = "Reverse can copy a number from one array into another after a `try` that used them, instead of raising `EnzymeNoTypeError`; arrays that come back from a stack slot keep the type of their elements"
+tests = ["test/arrays_after_try.jl"]

@@ -1264,7 +1264,9 @@ Choose the global LLVM fast-math flags for derivative arithmetic while
 compiler's default is `fast_math_flags!(nsz = true, contract = true)`: LLVM may ignore
 the sign of a zero (so an adjoint's `+ 0.0` folds away) and fuse a multiply and an
 add into one rounding, without globally permitting reassociation or assumptions about
-NaN or infinity. `fast_math_flags!()` clears these global permissions. Independently,
+NaN or infinity. A division and the arithmetic that computes its divisor never get
+`nsz` this way, because the sign of a zero divisor decides the sign of the infinite
+result. `fast_math_flags!()` clears these global permissions. Independently,
 an eligible primal additive reduction with explicit `reassoc` permission (for example,
 a Julia `@simd` sum) grants that permission to proven independent adjoint sums of
 loop-invariant values. Enzyme also permits regrouping the coefficient gradient of

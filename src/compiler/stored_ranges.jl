@@ -1139,9 +1139,10 @@ function address_word!(B::LLVM.IRBuilder, @nospecialize(ptr::LLVM.Value))::LLVM.
     i64 = LLVM.Int64Type()
     isa(ptr.value_type, LLVM.PointerType) || return ptr
     LLVM.addrspace(ptr.value_type) == 0 && return LLVM.ptrtoint!(B, ptr, i64)
-    slot = entry_alloca!(B, ptr.value_type)
-    LLVM.store!(B, ptr, slot)
-    return LLVM.load!(B, i64, LLVM.pointercast!(B, slot, LLVM.PointerType(i64)))
+    # The slot is one for an integer: Julia's garbage collector takes what is in one for such a pointer for an object.
+    slot = entry_alloca!(B, i64)
+    LLVM.store!(B, ptr, LLVM.pointercast!(B, slot, LLVM.PointerType(ptr.value_type)))
+    return LLVM.load!(B, i64, slot)
 end
 
 # A pointer to word `at` of the notes at the address `notes`.

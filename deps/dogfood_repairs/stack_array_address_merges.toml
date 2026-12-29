@@ -1,0 +1,2 @@
+summary = "Forward and Reverse on Julia 1.12 keep the contribution of a small array that LLVM moved to the stack when its address is merged with another address, of the stack or of an object, after a branch or in a loop; the shadow address was computed from the address of the primal, and the contribution was lost without an error, or the derivative crashed"
+tests = ["test/stack_array_address_merges.jl"]

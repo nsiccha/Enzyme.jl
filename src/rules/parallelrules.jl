@@ -36,12 +36,14 @@ struct AugmentedPFor{ThunkTy, FT, AnyJL, byRef, TT, S, Rederived}
     thunk::ThunkTy
     ft::FT
     tapes::TT
+    seeds::Union{Nothing, OutputSeeds}
 end
 
 struct ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, Rederived}
     thunk::ThunkTy
     ft::FT
     tapes::TT
+    pending::Vector{GrowthHead}
 end
 
 """
@@ -185,7 +187,13 @@ function (st::ForwardPFor{ThunkTy, FT, S, true})(tid_args...) where {ThunkTy, FT
 end
 
 function (st::AugmentedPFor{ThunkTy, FT, AnyJL, byRef, TT, S, false})(tid) where {ThunkTy, FT, AnyJL, byRef, TT, S}
-    return pfor_augmented(st.thunk, st.ft, st.tapes, Val(AnyJL), Val(byRef), tid)
+    previous = growth_state()
+    st.seeds === nothing || set_growth_state!(SeedCallee(st.seeds))
+    try
+        return pfor_augmented(st.thunk, st.ft, st.tapes, Val(AnyJL), Val(byRef), tid)
+    finally
+        st.seeds === nothing || set_growth_state!(previous)
+    end
 end
 
 function (st::AugmentedPFor{ThunkTy, FT, AnyJL, byRef, TT, S, true})(tid) where {ThunkTy, FT, AnyJL, byRef, TT, S}
@@ -196,7 +204,9 @@ end
 
 function (st::ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, false})(tid) where {ThunkTy, FT, AnyJL, byRef, TT, S}
     enter_loop_task!(st.tapes)
+    pass_growth_frame!()
     pfor_reverse(st.thunk, st.ft, loop_tapes(st.tapes), Val(AnyJL), Val(byRef), tid)
+    st.pending[tid] = take_task_growth!(current_task())
     leave_loop_task!(st.tapes)
     return nothing
 end
@@ -205,6 +215,8 @@ function (st::ReversePFor{ThunkTy, FT, AnyJL, byRef, TT, S, true})(tid) where {T
     adjoint = rederived_split(ThunkTy, Val(S))[2]
     rederived_tape_check(adjoint, loop_tapes(TT))
     enter_loop_task!(st.tapes)
+    # Imported adjoints omit the growth frame. Leave this worker's slot
+    # at nothing so the outer derivative never has to trace task storage.
     pfor_reverse(adjoint, st.ft, loop_tapes(st.tapes), Val(AnyJL), Val(byRef), tid)
     leave_loop_task!(st.tapes)
     return nothing
@@ -241,7 +253,7 @@ function runtime_pfor_augfwd(
     end
 
     Base.Threads.threading_run(
-        AugmentedPFor{ThunkTy, FT, AnyJL, byRef, typeof(tapes), S, false}(thunk, ft, tapes),
+        AugmentedPFor{ThunkTy, FT, AnyJL, byRef, typeof(tapes), S, false}(thunk, ft, tapes, shared_output_seeds!()),
         threading_args...,
     )
     return tapes
@@ -257,10 +269,13 @@ function runtime_pfor_rev(
         threading_args...,
     ) where {ThunkTy, FT, AnyJL, byRef, S}
     loop = is_below_plain(S) ? TeamLoop(tapes) : tapes
+    # One writer per loop slot. The parent reads these only after the join.
+    pending = Vector{GrowthHead}(nothing, Threads.threadpoolsize())
     Base.Threads.threading_run(
-        ReversePFor{ThunkTy, FT, AnyJL, byRef, typeof(loop), S, false}(thunk, ft, loop),
+        ReversePFor{ThunkTy, FT, AnyJL, byRef, typeof(loop), S, false}(thunk, ft, loop, pending),
         threading_args...,
     )
+    collect_worker_growth!(pending)
     if !AnyJL
         Libc.free(tapes)
     end
@@ -301,6 +316,7 @@ struct AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT <: Union{Task, Tu
     tape::TapeRef
     adjoint::AdjointRef
     shadow::ShadowT
+    seeds::Union{Nothing, OutputSeeds}
 end
 
 # `waits` counts the waits for the task (`count_wait!`).
@@ -382,7 +398,7 @@ rederived_body(::Type{ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, false}}) 
 rederived_body(::Type{TeamReverse{R}}) where {R} = TeamReverse{rederived_body(R)}
 
 @inline task_fields(st::ForwardTask) = (st.thunk, st.ft, st.shadow, st.claimed)
-@inline task_fields(st::AugmentedTask) = (st.thunk, st.ft, st.tape, st.adjoint, st.shadow)
+@inline task_fields(st::AugmentedTask) = (st.thunk, st.ft, st.tape, st.adjoint, st.shadow, st.seeds)
 @inline task_fields(st::ReverseTask) = (st.thunk, st.ft, st.tape, st.adjoint, st.waits)
 
 """
@@ -491,7 +507,13 @@ function (st::ForwardTask{ThunkTy, FT, ShadowT, S, true})() where {ThunkTy, FT, 
 end
 
 function (st::AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S, false})() where {ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S}
-    return task_augmented(st.thunk, st.ft, st.tape, st.adjoint, st.shadow)
+    previous = growth_state()
+    st.seeds === nothing || set_growth_state!(SeedCallee(st.seeds))
+    try
+        return task_augmented(st.thunk, st.ft, st.tape, st.adjoint, st.shadow)
+    finally
+        st.seeds === nothing || set_growth_state!(previous)
+    end
 end
 
 function (st::AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S, true})() where {ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S}
@@ -501,12 +523,14 @@ function (st::AugmentedTask{ThunkTy, FT, TapeRef, AdjointRef, ShadowT, S, true})
 end
 
 function (st::ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, false})() where {ThunkTy, FT, TapeRef, AdjointRef, S}
+    pass_growth_frame!()
     return task_reverse(st.thunk, st.ft, st.tape, st.adjoint)
 end
 
 function (st::ReverseTask{ThunkTy, FT, TapeRef, AdjointRef, S, true})() where {ThunkTy, FT, TapeRef, AdjointRef, S}
     adjoint = task_split(ThunkTy, Val(S))[2]
     rederived_tape_check(adjoint, TapeRef)
+    # As in the rederived loop body, the imported adjoint has no frame.
     return task_reverse(adjoint, st.ft, st.tape, st.adjoint)
 end
 
@@ -803,6 +827,33 @@ end
     return nothing
 end
 
+# Only a standalone reverse pass registers vectors. Keep the join and the
+# dynamic caller's saved state opaque when importing that pass, just like
+# the task accounting below. The worker lists stay inside the join.
+@noinline function collect_worker_growth!(pending::Vector{GrowthHead})
+    for head in pending
+        collect_task_growth!(head)
+    end
+    return nothing
+end
+
+@noinline function collect_worker_growth!(task::Task)
+    collect_task_growth!(take_task_growth!(task))
+    return nothing
+end
+
+EnzymeRules.inactive(::typeof(collect_worker_growth!), args...) = nothing
+EnzymeRules.inactive(::typeof(pass_growth_frame!), args...) = nothing
+EnzymeRules.inactive(::typeof(pass_output_seeds!), args...) = nothing
+EnzymeRules.inactive(::typeof(consume_output_seeds!), args...) = nothing
+# This field of AugmentedPFor and AugmentedTask belongs to the enclosing
+# forward pass. A rederived worker never reads it. Treat the field like
+# its producer so copying the worker does not require a tangent table.
+EnzymeRules.inactive_type(::Type{OutputSeeds}) = true
+EnzymeRules.inactive(::typeof(shared_output_seeds!), args...) = nothing
+EnzymeRules.inactive(::typeof(hide_output_seeds!), args...) = nothing
+EnzymeRules.inactive(::typeof(restore_output_seeds!), args...) = nothing
+EnzymeRules.inactive(::typeof(reclaim_growth_frame!), args...) = nothing
 EnzymeRules.inactive(::typeof(claim!), args...) = nothing
 EnzymeRules.inactive(::typeof(count_wait!), args...) = nothing
 EnzymeRules.inactive(::typeof(last_wait!), args...) = nothing
@@ -843,6 +894,9 @@ function runtime_enq_work_rev(task::Task)
     end
     await_reverse!(task)
     wait(task)
+    # This is the reverse of task creation. The reverse of a wait can
+    # run on a different task, which need not be the creator.
+    collect_worker_growth!(task)
     return nothing
 end
 
@@ -1010,10 +1064,20 @@ function newtask_split(
     rtask = new_task(is_below_plain(S) ? TeamReverse(reverse, ReverseMember()) : reverse, post, ssize)
     shadow = reverse_shadow(rtask, post, ssize, Val(width))
     ftask = new_task(
-        AugmentedTask{AugT, FT, TapeRef, AdjointRef, Core.Typeof(shadow), S, false}(forward, ft, tape, dres, shadow),
+        AugmentedTask{AugT, FT, TapeRef, AdjointRef, Core.Typeof(shadow), S, false}(forward, ft, tape, dres, shadow, shared_output_seeds!()),
         post, ssize,
     )
     return task_and_shadow(ftask, shadow)
+end
+
+function link_loop_body!(mod, body, enzyme_ctx, value_table, job)
+    merge_julia_value_table!(enzyme_ctx, body, value_table)
+    # _thunk resolved the worker's Julia slots for this process. In a package
+    # image the parent needs their names again, before LLVM can fold a load
+    # (e.g. the GrowthCallee type check) into a process-local address.
+    retains_derivatives(job) && make_slots_symbolic!(body, enzyme_ctx)
+    LLVM.link!(mod, body)
+    return nothing
 end
 
 @inline function threadsfor_common(orig, gutils, B, mode, enzyme_ctx, tape = nothing)
@@ -1155,8 +1219,7 @@ end
 
             cmod, edges, fwdmodenm, _, _, _, value_table = _thunk(ejob, false) #=postopt=#
 
-            merge_julia_value_table!(enzyme_ctx, cmod, value_table)
-            LLVM.link!(mod, cmod)
+            link_loop_body!(mod, cmod, enzyme_ctx, value_table, ejob)
 
             push!(attributes, StringAttribute("enzymejl_forward", fwdmodenm))
             push!(
@@ -1217,8 +1280,7 @@ end
 
             cmod, edges, adjointnm, augfwdnm, TapeType, _, value_table = _thunk(ejob, false) #=postopt=#
 
-            merge_julia_value_table!(enzyme_ctx, cmod, value_table)
-            LLVM.link!(mod, cmod)
+            link_loop_body!(mod, cmod, enzyme_ctx, value_table, ejob)
 
             push!(attributes, StringAttribute("enzymejl_augforward", augfwdnm))
             push!(
@@ -1393,21 +1455,16 @@ end
         if pdupClosure
 
             if !isghostty(ppfuncT)
-                dv = invert_pointer(gutils, orig.operands[1], B)
-
-                fwdbuilder = if mode == API.DEM_ReverseModeGradient
-                    B2 = LLVM.IRBuilder()
-                    position!(B2, LLVM.before(new_from_original(gutils, orig)))
-                    B2
-                else
-                    B
-                end
+                # Inverting an inactive pointer can emit the tuple of
+                # lane pointers. Build it where we unpack the closure,
+                # before its forward uses, even for the reverse rule.
+                dv = invert_pointer(gutils, orig.operands[1], fwdbuilder)
 
                 spllty = LLVM.LLVMType(API.EnzymeGetShadowType(width, pllty))
                 pv = nothing
 
                 dv2 = if !boxed && inline_roots_type(ppfuncT) != 0
-                    invert_pointer(gutils, orig.operands[2], B)
+                    invert_pointer(gutils, orig.operands[2], fwdbuilder)
                 end
 
                 # The closure's tracked pointers live in the roots array, so its bits
@@ -1699,6 +1756,7 @@ end
         return
     end
 
+    require_growth_frame!(mod)
     common = threadsfor_common(orig, gutils, B, API.DEM_ReverseModeGradient, enzyme_ctx, tape)
     if common === nothing
         threadsfor_dynamic(orig, runtime_generic_rev, Nothing, gutils, B, true, enzyme_ctx; tape)
@@ -1986,6 +2044,7 @@ end
 
 @register_rev function enq_work_rev(B, orig, gutils, tape)
     is_constant_task(gutils, orig) && return nothing
+    require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
     emit_task_rule!(B, orig, gutils, runtime_enq_work_rev, lookup_reverse_task(B, gutils, orig))
     return nothing
 end

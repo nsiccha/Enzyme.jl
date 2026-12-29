@@ -1228,6 +1228,42 @@ import Core.Compiler:
 
 @static if VERSION < v"1.11.0-"
 else
+    const UNSET_INLINE_METHOD = which(Base._unsetindex!, (MemoryRef,))
+
+    # Base clears every word in an inline record containing GC references
+    # with an atomic null-pointer store. That gives the numerical fields a
+    # conflicting pointer type when the bounds check preserves their types.
+    # Store the same bits at the same width and ordering, without imposing
+    # a pointer type on the cleared storage.
+    Base.@propagate_inbounds function clear_inline_record(a::MemoryRef)
+        @boundscheck Base.memoryref(a, 1)
+        # Keep the typed MemoryRef argument visible to Enzyme. Inlining
+        # this loop into _growat! can leave only an untyped data pointer
+        # once Julia has removed the bounds checks.
+        return @noinline clear_inline_words(a)
+    end
+
+    function clear_inline_words(a::MemoryRef)
+        mem = a.mem
+        GC.@preserve mem begin
+            ptr = Ptr{UInt}(@inbounds pointer(a))
+            for offset in 0:sizeof(UInt):(Base.elsize(mem) - 1)
+                Core.Intrinsics.atomic_pointerset(ptr + offset, zero(UInt), :monotonic)
+            end
+        end
+        return a
+    end
+
+    function unset_inline_rewrite(interp, argtypes, sv)
+        length(argtypes) == 2 || return nothing
+        A = widenconst(argtypes[2])
+        A isa DataType && isconcretetype(A) && A <: MemoryRef || return nothing
+        T = eltype(A)
+        T isa DataType && isconcretetype(T) && Base.allocatedinline(T) && !Base.datatype_pointerfree(T) || return nothing
+        sig = Core.Compiler.argtypes_to_type(argtypes)
+        return checked_method_rewrite(interp, Base._unsetindex!, sig, sv, (UNSET_INLINE_METHOD, clear_inline_record))
+    end
+
     @inline function myunsafe_copyto!(dest::MemoryRef{T}, src::MemoryRef{T}, n) where {T}
         Base.@_terminates_globally_notaskstate_meta
         # if dest.length < n
@@ -1697,6 +1733,88 @@ include("concatenation.jl")
 include("foreach.jl")
 include("tuple_map.jl")
 include("tuple_foldl.jl")
+
+@static if VERSION >= v"1.11-"
+    # A Julia method signature cannot restrict T in Vector{T} to numeric
+    # isbits records. Keep ordinary rule lookup for vectors of references,
+    # unions, and records with pointers, and for user-defined methods.
+    struct RecordStorage{F} end
+    @noinline (::RecordStorage{F})(v, n) where {F} = invoke(F, Tuple{Vector, Integer}, v, n)
+    @noinline (::RecordStorage{F})(v, i, n) where {F} = invoke(F, Tuple{Vector, Integer, Integer}, v, i, n)
+
+    const STORAGE_METHODS = (
+        which(Base._growend!, (Vector, Integer)), which(Base._growbeg!, (Vector, Integer)),
+        which(Base._growat!, (Vector, Integer, Integer)), which(Base._deleteend!, (Vector, Integer)),
+        which(Base._deletebeg!, (Vector, Integer)), which(Base._deleteat!, (Vector, Integer, Integer)),
+        which(sizehint!, (Vector, Integer)),
+    )
+
+    # Bit 0 marks a floating field, bit 1 an integer. A zero result
+    # rejects the whole record, including unions and pointer fields.
+    function storage_fields(@nospecialize(T))
+        T isa DataType && isbitstype(T) || return 0
+        T <: Base.IEEEFloat && return 1
+        T <: Union{Base.BitInteger, Bool} && return 2
+        fields = 0
+        for i in 1:fieldcount(T)
+            component = storage_fields(fieldtype(T, i))
+            component == 0 && return 0
+            fields |= component
+        end
+        return fields
+    end
+
+    # Julia's general iterator copy and byte-wise memmove can lose the
+    # distinction between integer and floating fields of the same size.
+    # Give Enzyme typed element loads and stores for these two Base copies.
+    const COPY_RECORD_VECTOR = which(copy, (Vector,))
+    const COPY_RECORD_TUPLE = which(copyto!, (Vector, Int, Tuple, Int, Int))
+
+    function copy_record_vector(x::Vector{T}) where {T}
+        y = Vector{T}(undef, length(x))
+        for i in eachindex(x)
+            @inbounds y[i] = x[i]
+        end
+        return y
+    end
+
+    @generated function copy_record_tuple!(v, i, src::NTuple{N, T}, start, n) where {N, T}
+        stores = Any[:(@inbounds v[i + $(j - 1)] = src[$j]) for j in 1:N]
+        return quote
+            last = i + n - 1
+            i in eachindex(v) && last in eachindex(v) || throw(BoundsError(v, i:last))
+            $(stores...)
+            return v
+        end
+    end
+
+    function record_storage_rewrite(interp, f, argtypes, sv)
+        length(argtypes) >= 2 || return nothing
+        A = widenconst(argtypes[2])
+        A isa DataType && isconcretetype(A) && A <: Vector || return nothing
+        T = eltype(A)
+        T isa DataType && !isprimitivetype(T) || return nothing
+        fields = storage_fields(T)
+        isodd(fields) || return nothing
+        replacement = if f === copy
+            fields == 3 && length(argtypes) == 2 || return nothing
+            (COPY_RECORD_VECTOR, copy_record_vector)
+        elseif f === copyto!
+            fields == 3 && length(argtypes) == 6 && widenconst(argtypes[3]) === Int || return nothing
+            items = widenconst(argtypes[4])
+            items isa DataType && isconcretetype(items) && items <: Tuple{Vararg{T}} || return nothing
+            n = fieldcount(items)
+            1 <= n <= 16 && argtypes[5] === Core.Const(1) && argtypes[6] === Core.Const(n) || return nothing
+            (COPY_RECORD_TUPLE, copy_record_tuple!)
+        else
+            length(argtypes) in (3, 4) || return nothing
+            (STORAGE_METHODS, RecordStorage{f}())
+        end
+        sig = Core.Compiler.argtypes_to_type(argtypes)
+        Base.isdispatchtuple(sig) || return nothing
+        return checked_method_rewrite(interp, f, sig, sv, replacement)
+    end
+end
 
 @static if VERSION >= v"1.13-"
     import LinearAlgebra: lmul!, rmul!
@@ -2394,8 +2512,18 @@ function enzyme_abstract_call_known(
         if f === plain_array_property
             replacement = plain_property_rewrite(interp, argtypes, sv)
         end
+        @static if VERSION >= v"1.11-"
+            if replacement === nothing && interp.reverse_rules && (f isa Enzyme.ArrayStorageChange || f === copy || f === copyto!)
+                replacement = record_storage_rewrite(interp, f, argtypes, sv)
+            end
+        end
         if replacement === nothing && f === getindex
             replacement = boxed_index_rewrite(interp, argtypes, sv)
+        end
+        @static if VERSION >= v"1.11-"
+            if replacement === nothing && f === Base._unsetindex!
+                replacement = unset_inline_rewrite(interp, argtypes, sv)
+            end
         end
         if replacement === nothing
             replacement = foreach_rewrite(interp, f, argtypes, sv)
