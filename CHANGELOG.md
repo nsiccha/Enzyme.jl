@@ -24,6 +24,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Splatting a vector into a dynamic call on Julia 1.12 and 1.13 and differentiating
   `cumsum(A; dims = 2)` for a matrix on Julia 1.13 can raise `EnzymeRuntimeActivityError`.
 
+- Reverse could silently lose gradient terms when a function wrote through a `Duplicated`
+  array and then read the same bytes with `unsafe_load` through a `Const` pointer. For
+  floating-point loads and array stores that Enzyme can see, this now raises
+  `EnzymeRuntimeActivityError` with or without runtime activity. The pointer can be a
+  separate argument or come from a list. Give it the corresponding pointer into the
+  array's shadow to get the full gradient. A pointer into separate constant data can
+  stay `Const`. Check with `Enzyme.has_dogfood_repair(:raw_pointer_reads)`.
+
 - A Reverse gradient no longer searches everything that an object holds for overwritten arrays
   when the function puts the object in an array or a list. It follows only the references that
   the function loads. This matters for an object that keeps much else beside its arrays, such as
@@ -31,8 +39,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   expressions, a gradient takes 9,000 instructions instead of 8 million. In one compiled
   model it takes half as many as before. Nothing changes for a function that calls code Enzyme
   cannot see, such as most C functions, starts a task or a threaded loop, or gives an object to a
-  custom rule, as that code may load any reference. The same holds for a function that gets a raw
-  pointer or loads one from an object, as that pointer may lead to any array.
+  custom rule, as that code may load any reference. A raw pointer may lead to any array.
+  The search stays conservative unless the check above covers its reads and the writes.
   Check with `Enzyme.has_dogfood_repair(:typed_object_walks)`.
 
 - On Julia 1.12 and 1.13, Reverse can now differentiate sums of floating-point
