@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A loop that reads a `Ref` or a field of a mutable struct and changes it later in the same round now gives
+  the right value and derivative, for example `r = Ref(x); for i in 1:n; s += r[]; grow!(r, x); end` with a
+  function `grow!` that is not inlined. From the second round on, Enzyme used the value from before the
+  loop. Forward gave a wrong derivative without an error. So did Reverse where the derivative depends on
+  that variable, such as a counter `c` in `s += x^c[]`. The value that `ReverseWithPrimal` and
+  `ForwardWithPrimal` return could be wrong too. On Julia 1.10 this also happened to a tuple that a loop in
+  a `try` replaces. C and C++ code can have the same fault. This needs the libEnzyme build that this version
+  declares. Check for `loop_variable_changes` with `Enzyme.has_dogfood_repair`.
 - A branch entered by `a == 1` now has the slope of the side that is taken, as it is written,
   in Forward and Reverse. `a == 1 ? 2 * sin(a) : sin(a) + sin(a)` had the slope 0 at 1 without
   an error, where it is `2 * cos(1)`. LLVM and Julia read the constant in place of `a` behind
