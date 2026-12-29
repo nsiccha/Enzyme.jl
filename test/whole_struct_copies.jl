@@ -51,10 +51,14 @@ const WSC_FUNCTIONS = (
     wsc_result, wsc_element, wsc_nested, wsc_in_tuple, wsc_set_field, wsc_set_element, wsc_at_index, wsc_after_number,
 )
 
+# With bounds checks, Julia 1.10 copies the two new structs of this program into the vector as integers. Reverse stops there with
+# an `EnzymeNoShadowError`, whatever type the first field has.
+wsc_stops(f, F) = VERSION < v"1.11-" && Base.JLOptions().check_bounds == 1 && f === wsc_element && F === Float32
+
 @testset "$f with $I and $F" for f in WSC_FUNCTIONS, I in (Bool, Int8, UInt8, Int32), F in (Float64, Float32)
     @test f(I, F(3)) == 9
-    @test autodiff(Reverse, f, Active, Const(I), Active(F(3)))[1][2] == 6
-    @test autodiff(set_runtime_activity(Reverse), f, Active, Const(I), Active(F(3)))[1][2] == 6
+    @test autodiff(Reverse, f, Active, Const(I), Active(F(3)))[1][2] == 6 broken = wsc_stops(f, F)
+    @test autodiff(set_runtime_activity(Reverse), f, Active, Const(I), Active(F(3)))[1][2] == 6 broken = wsc_stops(f, F)
     @test autodiff(Forward, f, Const(I), Duplicated(F(3), F(1)))[1] == 6
     @test collect(autodiff(Forward, f, Const(I), BatchDuplicated(F(3), (F(1), F(2))))[1]) == [6, 12]
 end
