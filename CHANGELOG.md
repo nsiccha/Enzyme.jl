@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer loses the derivative of a number that is copied between arrays with missing
+  values, as in `u[i] = v[i]` for elements of `Union{Missing, Float64}` or `Union{Nothing, Float64}`.
+  There was no error. Not repaired: copies between arrays of `Union{Int, Float64}` and other unions of
+  several types with data, copies of elements wider than 8 bytes, such as `ComplexF64`, on Julia 1.13,
+  copies from an array that is chosen at run time, and functions that also sort such numbers. On
+  Julia 1.11 and later, Forward gave wrong derivatives without an error for `copy(v)` of constant
+  data with missing values, and for `copyto!` between such arrays that does not start at the first
+  element. Both are right now. Check for `union_element_copies` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse and Forward now give an infinite slope of `log1p` the right sign. The derivative
   of `-log1p(x)` at `x = -1`, and of `log1p(-x)` at `x = 1`, was `Inf` instead of `-Inf`.
   Enzyme let LLVM ignore the sign of a zero in derivatives, also where the derivative

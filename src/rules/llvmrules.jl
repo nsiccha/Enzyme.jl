@@ -2310,6 +2310,42 @@ end
     return nothing
 end
 
+# Forward copies elements of constant data as if they were their own shadow. For elements of a union
+# without references, such as `Union{Missing, Float64}`, that leaves the numbers of the data in the
+# shadow of the copy, where the function would read them as derivatives. Clear them in the elements
+# that a runtime copy with the arguments `args` has written. `numbers` tells where they are; with
+# `nothing`, only the element does.
+function clear_constant_numbers!(
+        B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, numbers::Union{Nothing, StoredNumbers},
+        args::Vector{LLVM.Value},
+    )
+    T_size = LLVM.IntType(8 * sizeof(Int))
+    none = LLVM.ConstantInt(T_size, 0)
+    mem, n = args[1], args[5]
+    if get_runtime_activity(gutils)
+        # A shadow that is the primal marks constant data.
+        n = unless_own_shadow(B, new_from_original(gutils, orig.operands[1]), mem, n, none)
+        if !is_constant_value(gutils, orig.operands[3])
+            constant = icmp!(B, LLVM.IntPredicate.EQ, new_from_original(gutils, orig.operands[3]), args[3])
+            n = select!(B, constant, n, none)
+        end
+    end
+    position = new_from_original(gutils, orig.operands[2])
+    if numbers !== nothing
+        elements = runtime_elements(B, mem, position, numbers)
+        call_stored_numbers_function!(B, :give_apart, numbers, elements, LLVM.null(elements.value_type), n, LLVM.Value[mem])
+        return nothing
+    end
+    position.value_type isa LLVM.PointerType && (position = ptrtoint!(B, position, T_size))
+    first = add!(B, position, LLVM.ConstantInt(T_size, 1))
+    emit_apply_generic!(
+        B, LLVM.Value[
+            unsafe_to_llvm(B, zero_copied_references!), mem, emit_box_int64!(B, first), emit_box_int64!(B, n),
+        ]
+    )
+    return nothing
+end
+
 @register_fwd function genericmemory_copyto_fwd(B, orig, gutils, normalR, shadowR)
     enzyme_ctx = enzyme_context()
     if is_constant_inst(gutils, orig)
@@ -2321,6 +2357,13 @@ end
     zero_references = is_constant_value(gutils, orig.operands[3]) && legal &&
         clear_constant_copy(gutils, legal, dest_ty, post_genericmemcpy_memset) in
         (post_copy_zero_references, post_copy_zero_elements)
+    # The runtime takes the index of an element of a bits union, not its address.
+    indexed = legal && isconcretetype(dest_ty) && Base.isbitsunion(eltype(dest_ty))
+    # The rule for Reverse keeps the numbers in the shadow of the destination.
+    clear_numbers = indexed && get_mode(gutils) in (API.DEM_ForwardMode, API.DEM_ForwardModeSplit) &&
+        (is_constant_value(gutils, orig.operands[3]) || get_runtime_activity(gutils)) &&
+        !guaranteed_const_nongen(eltype(dest_ty), enzyme_world())
+    numbers = clear_numbers ? stored_numbers(dest_ty, enzyme_world()) : nothing
 
     if !legal
         emit_error(B, orig, "Enzyme: could not deduce element type of value within generic_memory_copyto of " * string(first(orig.operands)) * " within " * string(orig))
@@ -2337,8 +2380,12 @@ end
     end
 
     args = LLVM.Value[]
-    for a in @view orig.operands[1:4]
-        v = invert_pointer(gutils, a, B)
+    for (i, a) in enumerate(@view orig.operands[1:4])
+        v = if indexed && iseven(i)
+            same_in_every_lane(B, new_from_original(gutils, a), width)
+        else
+            invert_pointer(gutils, a, B)
+        end
         push!(args, v)
     end
     push!(args, new_from_original(gutils, orig.operands[5]))
@@ -2356,6 +2403,7 @@ end
         debug_from_orig!(gutils, cal, orig)
         cal.callconv = orig.callconv
         zero_references && post_reference_copy(B, cal, vargs, nothing)
+        clear_numbers && clear_constant_numbers!(B, gutils, orig, numbers, vargs)
     else
         shadowres =
             UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
@@ -2370,6 +2418,7 @@ end
             debug_from_orig!(gutils, cal, orig)
             cal.callconv = orig.callconv
             zero_references && post_reference_copy(B, cal, vargs, nothing)
+            clear_numbers && clear_constant_numbers!(B, gutils, orig, numbers, vargs)
         end
     end
 
