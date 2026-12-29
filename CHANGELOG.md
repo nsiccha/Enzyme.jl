@@ -84,6 +84,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   right derivatives if the number stands beside a `Char`, an enum or a raw pointer. `filter!` gave them to other elements
   without an error, and the others could stop with an `EnzymeNoTypeError`. For structs with two fields of 32 bits or less
   side by side, `insert!` and `filter!` can still stop with an error.
+  On Julia 1.10, `sort` and `sort!` now also give right derivatives for structs with several numbers before a small field,
+  such as `{Float64, Float64, Int8}`. All numbers but the first lost their derivatives without an error if that field was a
+  `Bool` or an `Int8`, and Reverse stopped with an `EnzymeNoTypeError` if it was a larger integer.
   - These copies still have the fault for such structs: a direct call of `memmove` or `memcpy`, and `unsafe_copyto!` if
     Julia does not know the type of the count or of the pointers when it compiles.
   - A second derivative with Forward over Reverse can still be 0 without an error if the function calls
