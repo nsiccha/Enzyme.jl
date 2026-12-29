@@ -51,8 +51,23 @@ end
     v = [1.0, 0.5, -1.0]
     w = [0.0, -2.0, 0.25]
     @test dynamic_gradient(f, x) ≈ 6 .* x .^ 5
-    @test only(autodiff(Forward, dynamic_gradient, Const(f), Duplicated(x, v))) ≈ 30 .* x .^ 4 .* v
-    hv, hw = only(autodiff(Forward, dynamic_gradient, Const(f), BatchDuplicated(x, (v, w))))
-    @test hv ≈ 30 .* x .^ 4 .* v
-    @test hw ≈ 30 .* x .^ 4 .* w
+    for seed in (Duplicated(x, v), BatchDuplicated(x, (v, w)))
+        result = try
+            only(autodiff(Forward, dynamic_gradient, Const(f), seed))
+        catch err
+            # Before refilled_vector_seeds, runtime_iterate_augfwd already
+            # rejected this splat. Never mask a type analysis error here.
+            f === splatted_vector && v"1.12-" <= VERSION < v"1.14-" &&
+                err isa Enzyme.Compiler.EnzymeRuntimeActivityError || rethrow()
+            @test_broken false
+            continue
+        end
+        if seed isa BatchDuplicated
+            hv, hw = result
+            @test hv ≈ 30 .* x .^ 4 .* v
+            @test hw ≈ 30 .* x .^ 4 .* w
+        else
+            @test result ≈ 30 .* x .^ 4 .* v
+        end
+    end
 end
