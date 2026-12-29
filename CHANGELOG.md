@@ -12,6 +12,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the name in the world of the code being differentiated. Check with
   `Enzyme.has_dogfood_repair(:ccall_world_age)`.
 
+- On Julia 1.10, reading `weights[i]` from a tuple could make Enzyme lose track
+  of a `Const` array in another field of the tuple. Storing that array alongside
+  an active array then raised `EnzymeRuntimeActivityError`. Reverse and Forward
+  now recognize the constant field even when `i` is known only at run time.
+  Check for `Enzyme.has_dogfood_repair(:const_slot_indexed_reads)`.
+
 - A combined Reverse gradient that reads arrays inside a `Const` list of structs, such as
   `fits::Vector{Fit}` with arrays in each `Fit`, no longer walks all the storage it reads before
   every call. The check that the arguments share no memory then took longer than the derivative of

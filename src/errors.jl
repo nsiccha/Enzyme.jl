@@ -1678,7 +1678,10 @@ function constant_slot_load(
     loads = Tuple{LLVM.LoadInst, Int}[]
     writes = Tuple{Int, Int, Union{Nothing, Bool, LLVM.Value}}[]
     dl = slot.parent.parent.parent.datalayout
-    dynamic_loads = dynamic ? LLVM.LoadInst[] : nothing
+    # Even for a fixed field, another load may index the same slot at run time.
+    # Collect those reads so the walk accepts them. A write or escape through
+    # the indexed pointer still fails the walk.
+    dynamic_loads = LLVM.LoadInst[]
     # Accesses on paths that end in `unreachable` cannot reach `ld` on another path.
     dead = guaranteed_unreachable(ld.parent.parent)
     ld.parent in dead && (dead = nothing)
