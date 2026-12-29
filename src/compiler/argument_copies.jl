@@ -182,6 +182,9 @@ end
 # Julia can pass the references in a tuple separately. In (rows, size(x, 2)) only the
 # second word is then copied into the slot. The preceding word in x can be another size.
 # Passing both words from x makes type analysis see that size as the pointer to rows.
+# The same goes for padding. Of (x, a, s) with Float32 numbers a and s, the slot (x, a) holds
+# 12 of its 16 bytes. The callee takes the last 4 for padding, which has no derivative. In
+# the argument they are s, whose derivative would be lost without an error.
 # Check that the writes cover the read. `redundant_copy` puts them in address order and
 # `only_copy` has checked that every overlapping write comes from the same argument.
 function writes_cover(writes::Vector{SlotWrite}, read::SlotRead)::Bool

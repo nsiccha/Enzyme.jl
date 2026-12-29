@@ -83,6 +83,42 @@ module ArgumentCopies
     @noinline gather_rows!(out, x, rows) = take_rows!(out, x, Base.to_indices(x, (rows, :)))
     row_sum!(out, x, rows) = sum(abs2, gather_rows!(out, x, rows))
 
+    # Each passes the first two fields of its argument on as a record of its own. That record ends
+    # in padding, and there the argument has its next number, `s`.
+    struct Head{A, B}
+        x::A
+        a::B
+    end
+    struct Whole{A, B, C}
+        x::A
+        a::B
+        s::C
+    end
+    @inline function misfit(x::AbstractVector, a)
+        r = 0.0
+        @inbounds for e in x
+            r += abs2(Float64(e) - Float64(a))
+        end
+        return r
+    end
+    @inline misfit(x::Number, a) = abs2(Float64(x) - Float64(a))
+    @noinline misfit(p::Tuple) = misfit(p[1], p[2])
+    @noinline misfit(p::Head) = misfit(p.x, p.a)
+    head(t::Tuple) = (t[1], t[2])
+    head(t::Whole) = Head(t.x, t.a)
+    last_number(t::Tuple) = t[3]
+    last_number(t::Whole) = t.s
+    @noinline function added(t)
+        l = log(last_number(t))
+        p = misfit(head(t))
+        return oftype(l, p) - l
+    end
+    @noinline multiplied(t) = misfit(head(t)) * Float64(last_number(t)) + log(Float64(last_number(t)))
+    @noinline function on_one_path(t)
+        l = log(last_number(t))
+        return misfit(head(t)) > 0 ? -l : last_number(t)^2
+    end
+
     one(f::F, part::P) where {F, P} = (X, c) -> total(f(c, part(X)))
     product(f::F, part::P, other::Q) where {F, P, Q} = (X, c) -> total(f(c, part(X), other(X)))
     scaled(f::F, part::P) where {F, P} = (X, c) -> total(f(c, part(X), 1.5))
@@ -132,7 +168,7 @@ end
     @test Enzyme.has_dogfood_repair(:partial_argument_copies)
 end
 
-# On Julia 1.13 the second word of the index tuple comes from size(x, 2).
+# On Julia 1.12 and 1.13 the second word of the index tuple comes from size(x, 2).
 # Passing both sizes of x as the tuple made the first size conflict with the
 # pointer to the row indices, which Julia passes separately.
 @testset "Reverse through rows of a reshaped view" begin
@@ -146,6 +182,50 @@ end
     @test out == x[rows, :]
     @test draw == [0, 2, 4, 12, 8, 10, 24, 0]
     @test raw == collect(0.0:7.0)
+end
+
+# Only the bytes before the padding are copied into the record that is passed on. With the address
+# of the whole argument in its place, the callee had the number `s` in its padding, and the slope of
+# `s` was 0 without an error, or Reverse stopped.
+@testset "a number behind the part that is passed on keeps its slope" begin
+    number(x) = x isa AbstractFloat ? Active(x) : Const(x)
+    # The slopes of `f` at (x, a, s) in all that is active, beside the exact ones.
+    function check(f::F, wrap::W, x, a, s; constant = false) where {F, W}
+        g(x, a, s) = f(wrap(x, a, s))
+        misfit = sum(abs2, Float64.(x) .- Float64(a))
+        weight, last = f === AC.added ? (1.0, -1 / Float64(s)) :
+            f === AC.multiplied ? (Float64(s), misfit + 1 / Float64(s)) : (0.0, -1 / Float64(s))
+        dx = 2 * weight .* (Float64.(x) .- Float64(a))
+        shadow = x isa Vector ? zero(x) : nothing
+        first = x isa Vector ? (constant ? Const(copy(x)) : Duplicated(copy(x), shadow)) : number(x)
+        slopes = Enzyme.autodiff(Reverse, Const(g), Active, first, number(a), number(s))[1]
+        tolerance = 8 * max(eps(typeof(s)), eps(Float32))
+        @test slopes[3] ≈ last rtol = tolerance
+        a isa AbstractFloat && @test slopes[2] ≈ -sum(dx) rtol = tolerance atol = tolerance
+        x isa Vector && !constant && @test shadow ≈ dx rtol = tolerance
+        x isa AbstractFloat && @test slopes[1] ≈ dx rtol = tolerance
+        return nothing
+    end
+    tuple3(x, a, s) = (x, a, s)
+    @testset "$f" for f in (AC.added, AC.multiplied, AC.on_one_path)
+        x = Float32[0.1, -0.2, 0.3, 1.4]
+        @testset "an array first, $T" for T in (Float32, Float64)
+            check(f, tuple3, T.(x), T(0.3), T(1.5))
+            check(f, tuple3, T.(x), T(0.3), T(1.5); constant = true)
+        end
+        @testset "a struct" begin
+            check(f, AC.Whole, x, 0.3f0, 1.5f0)
+        end
+        @testset "a number first: $(typeof(first))" for first in (2, 2.0)
+            check(f, tuple3, first, 0.3f0, 1.5f0)
+        end
+        @testset "$(typeof(a)) in the middle" for a in (Int32(3), true)
+            check(f, tuple3, x, a, 1.5f0)
+        end
+        @testset "$(typeof(s)) last" for s in (Float16(1.5), 1.5)
+            check(f, tuple3, x, 0.3f0, s)
+        end
+    end
 end
 
 @testset "a warm gradient does not allocate a copy of a view" begin

@@ -1,2 +1,2 @@
-summary = "Reverse can gather rows of a reshaped view on Julia 1.13 without confusing the first dimension with the pointer to the row indices"
+summary = "Reverse keeps the derivative of a number that lies right behind the part of a tuple or struct that a function passes on, such as s in (x, a, s) with Float32 numbers a and s, where another function gets (x, a); it was 0 without an error, or Reverse stopped. Also, Reverse can gather rows of a reshaped view on Julia 1.12 and 1.13 without confusing the first dimension with the pointer to the row indices"
 tests = ["test/argument_copies.jl"]
