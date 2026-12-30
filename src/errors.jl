@@ -2072,6 +2072,39 @@ function paths_overlap(a::Vector{Cuint}, b::Vector{Cuint})::Bool
     return true
 end
 
+# Julia can copy the data of a stack record whose references travel separately as
+# GC roots. The words left for them in the data have no stores. When libEnzyme
+# splits an aggregate copy into word loads and stores, it can take such a word
+# for a constant reference stored beside active data.
+#
+# Follow the extracted member back to its load. Require a private stack slot
+# with known accesses and no write to even one byte of the word.
+function unwritten_slot_word(word::LLVM.ExtractValueInst)::Bool
+    ty = word.value_type
+    ty isa LLVM.IntegerType && LLVM.width(ty) == Sys.WORD_SIZE || return false
+    path = aggregate_indices(word)
+    record = word.operands[1]
+    while record isa LLVM.InsertValueInst
+        indices = aggregate_indices(record)
+        if paths_overlap(path, indices)
+            path == indices || return false
+            ld = record.operands[2]
+            ld isa LLVM.LoadInst && !ld.volatile && !LLVM.isatomic(ld) || return false
+            slot, off = constant_field_pointer(ld.operands[1])
+            slot isa LLVM.AllocaInst || return false
+            accesses = SlotAccesses()
+            dl = ld.parent.parent.parent.datalayout
+            slot_field_accesses!(accesses.loads, accesses.writes, slot, 0, dl) || return false
+            for (at, len, _) in accesses.writes
+                at < off + sizeof(Int) && off < at + len && return false
+            end
+            return true
+        end
+        record = record.operands[1]
+    end
+    return false
+end
+
 # Where the member that `inst` inserts ends up in the value `fn` returns: its index
 # path, or `nothing` unless the aggregate only passes through `insertvalue`s to a
 # `ret` of `fn`.
@@ -2824,6 +2857,13 @@ function julia_error(
             if !constant_store_misused(gutils, val, data2)
                 return make_batched(new_from_original(gutils, data2), b).ref
             end
+        end
+
+        # An unwritten word has no reference to shadow. Leave the primal copy
+        # alone and put a null word in its shadow.
+        if val isa LLVM.StoreInst && data2 isa LLVM.ExtractValueInst &&
+                val.operands[1] == data2 && unwritten_slot_word(data2)
+            return make_batched(LLVM.null(data2.value_type), b).ref
         end
 
         if isa(val, LLVM.InsertValueInst) && tape_member_never_read(val)

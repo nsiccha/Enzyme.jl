@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.12, static Reverse could raise `EnzymeRuntimeActivityError` when copying a
+  reshaped view into a nested broadcast. Julia passes the array reference separately,
+  leaving its word in the stack copy unwritten. Enzyme now checks that no write touches
+  the word before giving it a zero shadow. Check for `unwritten_slot_words` with
+  `Enzyme.has_dogfood_repair`.
 - `autodiff_deferred` and `autodiff_deferred_thunk` inside a kernel use custom rules, as `autodiff` does outside of one:
   `EnzymeRules.augmented_primal`, `reverse`, `forward` and `inactive`. Before, the compiler of the kernel inlined a function that has a rule like any other,
   and Enzyme differentiated its code instead, without an error. So if a rule gives another derivative than the code, as for a
