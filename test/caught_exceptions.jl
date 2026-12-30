@@ -338,6 +338,82 @@ changed_unused(x, k, n) = (
 
 central(f, x, args...) = (f(x + 1.0e-6, args...) - f(x - 1.0e-6, args...)) / 2.0e-6
 
+struct Refusal{T} <: Exception
+    value::T
+    code::Int
+    message::String
+end
+
+function read_number(x, k)
+    try
+        k > 1 && throw(Refusal(x * x, 2, "stop"))
+        return x * x
+    catch err
+        return (err::Refusal{Float64}).value + x
+    end
+end
+
+@noinline function reject_array(w, x)
+    w[1] *= x
+    throw(Refusal(w, 2, "stop"))
+end
+
+function read_array(x)
+    w = [x, 1.0]
+    try
+        reject_array(w, x)
+    catch err
+        return (err::Refusal{Vector{Float64}}).value[1] + x
+    end
+end
+
+function read_code(x)
+    try
+        throw(Refusal(x * x, 2, "stop"))
+    catch err
+        code = (err::Refusal{Float64}).code
+        return xor(code, typemin(Int)) < 0 ? 2x : x
+    end
+end
+
+function read_message(x)
+    w = [x * x, 1.0]
+    try
+        throw(Refusal(w, 2, "stop"))
+    catch err
+        err isa Refusal{Vector{Float64}} || rethrow()
+        return w[1] + (err.code + length(err.message)) * x
+    end
+end
+
+@testset "floating-point data in a caught exception" begin
+    err = Enzyme.Compiler.EnzymeExceptionPayloadError
+    @test_throws err autodiff(Reverse, read_number, Active, Active(3.0), Const(5))
+    @test_throws err autodiff(Forward, read_number, Duplicated(3.0, 1.0), Const(5))
+    @test_throws err autodiff(Reverse, read_array, Active, Active(3.0))
+    @test_throws err autodiff(Forward, read_array, Duplicated(3.0, 1.0))
+    @test autodiff(Reverse, read_number, Active, Active(3.0), Const(1))[1][1] == 6.0
+    @test autodiff(Forward, read_number, Duplicated(3.0, 1.0), Const(1))[1] == 6.0
+    @test autodiff(Reverse, read_code, Active, Active(3.0))[1][1] == 2.0
+    @test autodiff(Forward, read_code, Duplicated(3.0, 1.0))[1] == 2.0
+    @test autodiff(Reverse, read_message, Active, Active(3.0))[1][1] == 12.0
+    @test autodiff(Forward, read_message, Duplicated(3.0, 1.0))[1] == 12.0
+end
+
+# Reverse does not need the value of square to compute its derivative. It still
+# has to run the call before leaving the handler that catches its exception.
+function caught_square(x, k)
+    return try
+        square(x, k)
+    catch
+        2x
+    end
+end
+@testset "a call whose value only the primal needs" for k in (1, 5)
+    dx = autodiff(Reverse, caught_square, Active, Active(0.7), Const(k))[1][1]
+    @test dx ≈ (k == 1 ? 1.4 : 2.0)
+end
+
 @testset "exception in a try: $(nameof(f)), k = $k" for f in FORMS, k in (1, 5)
     x = 0.7
     value, slope = f(x, k), central(f, x, k)
@@ -493,6 +569,78 @@ buffers(::Type{Holder}) = Holder([0.0], 1.0)
 buffers(::Type{Model}) = Model([1.5], [0.0])
 buffers(::Type{Pair2}) = Pair2(buffers(Holder), buffers(Model))
 buffers(::Type{Loose}) = Loose([0.0])
+
+# On Julia 1.13, reloading the shadows after a jump to the catch could crash
+# with two directions, even when the argument was only read after the try.
+function changed_before_jump(w, k)
+    s = w[2]
+    try
+        w[1] *= s
+        inactive_fail(k)
+    catch
+        s += 2w[1]
+    end
+    return s * w[2]
+end
+
+function read_after_jump(m, k)
+    s = 1.0
+    try
+        inactive_fail(k)
+    catch
+        s = 2.0
+    end
+    return s * m.params[1]
+end
+
+mutable struct BoxedFields
+    a
+    b
+    c
+end
+function read_in_catch(p)
+    s = 0.0
+    try
+        (p.b::Float64) > 1 && error("stop")
+    catch
+        s = (p.a::Float64) * (p.c::Float64)
+    end
+    return s
+end
+function write_then_read(p)
+    s = 0.0
+    try
+        s = 3.0 * (p.a::Float64)
+        p.a = 2.0 * (p.b::Float64)
+        (p.b::Float64) > 1 && error("stop")
+        p.a = 0.0
+    catch
+        s = (p.a::Float64) * (p.c::Float64)
+    end
+    return s + (p.a::Float64)
+end
+
+@testset "both shadows survive a caught exception" begin
+    for k in (1, 5)
+        dw = (zeros(2), zeros(2))
+        autodiff(Reverse, changed_before_jump, Active, BatchDuplicated([0.9, 0.7], dw), Const(k))
+        dm = (make_zero(buffers(Model)), make_zero(buffers(Model)))
+        autodiff(Reverse, read_after_jump, Active, BatchDuplicated(buffers(Model), dm), Const(k))
+        for i in 1:2
+            @test dw[i] ≈ (k == 1 ? [0.0, 1.4] : [0.98, 3.92])
+            @test dm[i].params == [k == 1 ? 1.0 : 2.0]
+            @test dm[i].cache == [0.0]
+        end
+    end
+    for (f, expected) in ((read_in_catch, [0.75, 0.0, 1.5]), (write_then_read, [0.0, 3.5, 5.0])), n in (1, 2)
+        p = BoxedFields(1.5, 2.5, 0.75)
+        dp = ntuple(_ -> make_zero(p), n)
+        autodiff(Reverse, Const(f), Active, n == 1 ? Duplicated(p, only(dp)) : BatchDuplicated(p, dp))
+        for d in dp
+            @test [d.a[], d.b[], d.c[]] == expected
+        end
+    end
+end
 
 @noinline fill_in!(u, x, k) = (u[1] += x; k > 1 && throw(ArgumentError("k")); u[1] += 3x; nothing)
 Base.@assume_effects :nothrow @noinline quiet!(u, x) = (@inbounds u[1] += x; nothing)
@@ -1089,7 +1237,7 @@ as_view(x) = view([x, 0.3, x], 1:2)
         @test_throws LostUpdate reverse(in_called, 5)
     else
         @test reverse(in_called, 5) ≈ slope(in_called, 5) atol = 1.0e-7
-        # With `Reverse`, the exception can leave the program: `2026-12-28T09-52-25-315-0f9f4p1`.
+        @test reverse(unneeded, 5) ≈ slope(unneeded, 5) atol = 1.0e-7
         both = autodiff(ReverseWithPrimal, unneeded, Active, Const(f), Const(make), Active(0.7), Const(5))
         @test both[1][3] ≈ slope(unneeded, 5) atol = 1.0e-7
         @test both[2] ≈ unneeded(f, make, 0.7, 5)
@@ -1317,6 +1465,96 @@ end
 @noinline fill_first!(t, s, k) = (@inbounds t[1] = s; fail(k); t[1])
 @noinline copied(p) = (copy(p), 1.0)
 @noinline worker(p, x) = Worker(p, [x, x])
+# The caller uses the array again. Clearing an element in the callee
+# has to clear its adjoint before the caller undoes the initial store.
+@noinline function reset_on_failure!(w, k)
+    try
+        fail(k)
+    catch
+        w[2] = 1.5
+    end
+    return nothing
+end
+@noinline function reset_after_try!(w, k)
+    try
+        fail(k)
+    catch
+    end
+    w[2] = 0.0
+    return nothing
+end
+function sum_after_reset(x, k, reset!)
+    w = [x, x]
+    reset!(w, k)
+    return sum(w)
+end
+
+function clear_cache(x, m, k)
+    s = 0.3x
+    try
+        s = work!(m, s, k)
+    catch
+        s = 2x
+    end
+    m.cache[1] = 0.0
+    return s * m.params[1]
+end
+
+@testset "overwriting an element with a constant, k = $k" for k in (1, 5)
+    for reset! in (reset_on_failure!, reset_after_try!)
+        dx = autodiff(Reverse, sum_after_reset, Active, Active(0.7), Const(k), Const(reset!))[1][1]
+        @test dx == (reset! === reset_on_failure! && k == 1 ? 2.0 : 1.0)
+    end
+    m = Worker([1.5, 0.5], zeros(2))
+    dm = make_zero(m)
+    dx = autodiff(Reverse, clear_cache, Active, Active(0.7), Duplicated(m, dm), Const(k))[1][1]
+    @test dx ≈ (k == 1 ? 0.675 : 3.0)
+    @test dm.params ≈ [k == 1 ? 0.63 : 1.4, 0.0]
+    @test dm.cache == zeros(2)
+end
+
+@noinline add_step!(w, s) = (@inbounds w[1] += s; s)
+function try_each_step(x, k)
+    a = Any[[x, x]]
+    s = 0.3x
+    for i in 1:3
+        try
+            add_step!(a[1]::Vector{Float64}, s)
+            inactive_fail(k)
+        catch
+            s += 2x
+        end
+    end
+    return s + (a[1]::Vector{Float64})[1]
+end
+
+@testset "a loop with an array in an Any slot" begin
+    @test autodiff(Reverse, try_each_step, Active, Active(0.7), Const(1))[1][1] ≈ 2.2
+    try
+        dx = autodiff(Reverse, try_each_step, Active, Active(0.7), Const(5))[1][1]
+        @test dx ≈ 14.2
+    catch err
+        @test err isa LostUpdate
+    end
+end
+
+function reassign_before_failure(x, k)
+    w = [x]
+    other = [3x]
+    try
+        k > 1 && (w = other)
+        fail(k)
+    catch
+        w[1] *= 2
+    end
+    return w[1]
+end
+
+@testset "a try can replace the saved reference" for k in (1, 5)
+    dx = autodiff(Reverse, reassign_before_failure, Active, Active(0.7), Const(k))[1][1]
+    @test dx == (k == 1 ? 1.0 : 6.0)
+end
+
 module Unneeded
     import ..Worker, ..work!, ..work_on!, ..fill_first!, ..copied, ..worker
     using LinearAlgebra: mul!

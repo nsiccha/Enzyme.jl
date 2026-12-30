@@ -1667,6 +1667,9 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
                 depth -= popped_handlers(inst)
                 depth <= 0 && break
                 if depth == 1 && may_throw(inst)
+                    # The return value may be unused in Reverse, but whether the call throws
+                    # selects the path. Don't move it past the pop of its handler.
+                    forward || push!(inst.function_attributes, StringAttribute("enzyme_split_reverse"))
                     if forward
                         # Next to the program, only the code that always throws is missing.
                         isempty(before) || !never_returns(inst) ||

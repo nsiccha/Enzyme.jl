@@ -579,11 +579,18 @@ The `catch` block does run, up to its end. Enzyme then raises its error again, a
 If the `catch` block throws an exception of its own, that one reaches the caller, and Julia shows Enzyme's error as its cause.
 
 The function's own exceptions are caught as usual, and Enzyme differentiates what really ran: the part of the `try` before the exception, then the `catch` block.
-One case differs: if nothing needs the value of the call that throws, `Reverse` can raise the function's own exception although the function catches it. `ReverseWithPrimal` gives the right derivative then.
 
 This also holds for a function that calls `autodiff` in a `try` and is itself differentiated: it cannot catch the errors of the inner call.
 
-An exception does not carry derivatives. A number or an array that the `catch` block reads from the exception, such as `e.value`, counts as a constant in both modes, without an error. Keep it in a variable of the function as well, and read that one:
+### `EnzymeExceptionPayloadError`
+
+The exception object has no derivative. Forward and Reverse raise `EnzymeExceptionPayloadError`
+when they detect a direct floating-point read from the exception, such as
+`(e::Rejected).value` or `(e::Rejected).array[1]`. Checking the type, an integer code or a
+message is fine. Enzyme cannot tell whether data returned by an arbitrary function came
+from the exception. An indirect read can still silently lose the derivative.
+
+Keep the value in a variable and read it directly in the `catch` block.
 
 ```julia
 function f(x)

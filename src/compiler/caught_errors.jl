@@ -273,6 +273,8 @@ function mark_caught_error_stores!(
     set_merged_origins!(walk)
     add_callers_stores!(walk)
     checked = Set{LLVM.Function}()
+    # The walk can copy a helper that catches exceptions of its own.
+    check_caught_reads!(caught_exception_reads(mod), checked)
     if !isempty(walk.stores) || !isempty(walk.operands)
         check, fty = constant_storage_check!(mod)
         i32 = LLVM.Int32Type()
@@ -315,6 +317,43 @@ function mark_caught_error_stores!(
     end
     drop_unused_origins!(walk)
     isempty(checked) || withdraw_checked_callees!(checked, primalf)
+    return nothing
+end
+
+raise_caught_read()::Union{} = throw(EnzymeExceptionPayloadError())
+
+# jl_current_exception has no shadow. Follow field and element addresses
+# to the load of the number, which may be after the end of the catch. A
+# call taking the object could return a copy or unrelated data. Only the
+# address intrinsics are known to return the same storage.
+function check_caught_reads!(reads::Vector{LLVM.Value}, checked::Set{LLVM.Function})::Nothing
+    isempty(reads) && return nothing
+    seen = Set{LLVM.Value}()
+    @dispose builder = LLVM.IRBuilder() begin
+        while !isempty(reads)
+            ptr = pop!(reads)
+            ptr in seen && continue
+            push!(seen, ptr)
+            for use in ptr.uses
+                user = use.user
+                if isa(user, LLVM.LoadInst) || isa(user, LLVM.BitCastInst)
+                    if is_float_data(user.value_type) || moves_number(user)
+                        position!(builder, LLVM.before(user))
+                        call_lost_update_check!(builder, raise_caught_read, LLVM.ConstantInt(LLVM.Int1Type(), 1))
+                        push!(checked, user.parent.parent)
+                    elseif isa(user.value_type, LLVM.PointerType) || isa(user.value_type, LLVM.IntegerType)
+                        # Julia can load the bits of a number as an integer.
+                        # Wait for the cast, since the field can be an integer too.
+                        push!(reads, user)
+                    end
+                elseif isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.IntToPtrInst) ||
+                        isa(user, LLVM.GetElementPtrInst) && user.operands[1] == ptr ||
+                        is_address_call(user) && last(user.arguments) == ptr
+                    push!(reads, user)
+                end
+            end
+        end
+    end
     return nothing
 end
 

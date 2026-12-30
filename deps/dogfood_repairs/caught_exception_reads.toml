@@ -1,0 +1,2 @@
+summary = "Forward and Reverse raise EnzymeExceptionPayloadError on direct floating-point loads from a caught exception or its array fields."
+tests = ["test/caught_exceptions.jl", "test/caught_error_storage.jl"]

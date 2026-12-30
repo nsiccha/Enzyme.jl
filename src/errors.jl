@@ -890,6 +890,15 @@ struct EnzymeMutabilityException <: EnzymeError
     msg::Cstring
 end
 
+struct EnzymeExceptionPayloadError <: EnzymeError end
+
+function Base.showerror(io::IO, err::EnzymeExceptionPayloadError)
+    return print(
+        io, "Enzyme cannot differentiate floating-point data read from a caught exception. ",
+        "Keep the value in a variable and read that variable in the catch block."
+    )
+end
+
 # Enzyme cannot follow what a `try` changed before an exception.
 struct EnzymeCaughtExceptionError <: EnzymeError
     # Whether Forward raised it.
