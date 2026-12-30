@@ -365,10 +365,24 @@ function filled_with_literals(obj::LLVM.CallInst)::Bool
     return !(walk.copied && walk.elements_hold)
 end
 
-# jl_current_exception has no shadow. Follow field and element addresses
-# to the load of the number, which may be after the end of the catch. A
-# call taking the object could return a copy or unrelated data. Only the
-# address intrinsics are known to return the same storage.
+# Julia 1.10 can dispatch e.a at run time even when the catch asserts
+# the array type and loads an element directly from the result.
+function reads_caught_field(@nospecialize(inst::LLVM.Value), @nospecialize(obj::LLVM.Value))::Bool
+    isa(inst, LLVM.CallInst) || return false
+    name = called_function_name(inst)
+    args = inst.arguments
+    name in NTH_FIELD_CALLS && return first(args) == obj
+    name in GETFIELD_CALLS && return length(args) >= 3 && args[2] == obj
+    name in BUILTIN_CALLS && length(args) >= 4 && args[3] == obj || return false
+    isa(args[1], LLVM.Function) && args[1].name in GETFIELD_CALLS && return true
+    dynamic_call_operands(inst) == (2, false) || return false
+    known, fn = absint(args[2], enzyme_context())
+    return known && fn === getproperty
+end
+
+# jl_current_exception has no shadow. Follow field reads and element
+# addresses to the load of the number, which may be after the end of
+# the catch. Other calls can return a copy or unrelated data.
 function check_caught_reads!(reads::Vector{LLVM.Value}, checked::Set{LLVM.Function})::Nothing
     isempty(reads) && return nothing
     array = length(reads) == 1 ? constant_error_array(only(reads)) : nothing
@@ -395,7 +409,7 @@ function check_caught_reads!(reads::Vector{LLVM.Value}, checked::Set{LLVM.Functi
                     end
                 elseif isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.IntToPtrInst) ||
                         isa(user, LLVM.GetElementPtrInst) && user.operands[1] == ptr ||
-                        is_address_call(user) && last(user.arguments) == ptr
+                        is_address_call(user) && last(user.arguments) == ptr || reads_caught_field(user, ptr)
                     push!(reads, user)
                 end
             end

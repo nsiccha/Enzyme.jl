@@ -369,6 +369,16 @@ end
 
 @noinline read_at(w, i) = w[i]
 
+function read_bounds_array(x, access)
+    w = [3.0, x[1]]
+    try
+        read_at(w, 5)
+    catch err
+        return (access(err, :a)::Vector{Float64})[2] * x[1]
+    end
+    return 0.0
+end
+
 function read_after_write(x)
     w = [3.0, 4.0]
     try
@@ -405,6 +415,18 @@ end
     @test_throws err autodiff(Forward, read_number, Duplicated(3.0, 1.0), Const(5))
     @test_throws err autodiff(Reverse, read_array, Active, Active(3.0))
     @test_throws err autodiff(Forward, read_array, Duplicated(3.0, 1.0))
+    # The array already holds an active number when the BoundsError is thrown.
+    for access in (getproperty, getfield)
+        @test read_bounds_array([0.6], access) ≈ 0.36
+        # Forward can reject the builtin getfield before loading the number.
+        failure = access === getfield ? Union{err, Enzyme.Compiler.EnzymeRuntimeActivityError} : err
+        for mode in (Reverse, set_runtime_activity(Reverse))
+            @test_throws err autodiff(mode, read_bounds_array, Active, Duplicated([0.6], [0.0]), Const(access))
+        end
+        for mode in (Forward, set_runtime_activity(Forward))
+            @test_throws failure autodiff(mode, read_bounds_array, Duplicated([0.6], [1.0]), Const(access))
+        end
+    end
     @test_throws err autodiff(Reverse, read_after_write, Active, Active(3.0))
     @test_throws err autodiff(Forward, read_after_write, Duplicated(3.0, 1.0))
     @test autodiff(Reverse, read_number, Active, Active(3.0), Const(1))[1][1] == 6.0
