@@ -189,6 +189,49 @@ end
 
 @compiler_workload
 
+# A derivative in a kernel. The methods with which Enzyme compiles one (`compiler/kernel_rules.jl`)
+# apply to jobs and to an interpreter of GPUCompiler, so Julia discards what the image of
+# GPUCompiler holds for these. Without this workload each session that compiles a kernel, also one
+# without a derivative, compiles that code again. Nothing here runs the kernel or needs a device.
+# Enzyme does not load if a workload fails, so this one keeps to the Julia versions it is tested on.
+@static if VERSION < v"1.14-"
+    # The parameters of a back-end that leaves everything to the defaults of GPUCompiler.
+    struct WorkloadKernelParams <: GPUCompiler.AbstractCompilerParams end
+
+    @setup_workload begin
+        kernel_module = @eval module $(gensym())
+        using ..Enzyme: Active, Const, Reverse, autodiff_deferred
+        @inline branched(x) = x > 1 ? x * x : 3 * x
+        kernel(out, x) = (unsafe_store!(out, branched(x)); nothing)
+        function kernel_slope(out, x)
+            slope = autodiff_deferred(Reverse, Const(branched), Active, Active(x))[1][1]
+            unsafe_store!(out, slope)
+            return nothing
+        end
+        end
+        config = GPUCompiler.CompilerConfig(
+            GPUCompiler.SPIRVCompilerTarget(), WorkloadKernelParams(); kernel = true, libraries = false, validate = false,
+        )
+
+        # As in `compiler_workload`: these derivatives serve no other purpose, and the caches they
+        # fill must not get into the image.
+        Compiler.RetainDerivatives[] = false
+        Compiler.MarkImages[] = false
+        PrecompileTools.@compile_workload begin
+            for f in (kernel_module.kernel, kernel_module.kernel_slope)
+                source = GPUCompiler.methodinstance(typeof(f), Tuple{Ptr{Float64}, Float64})
+                GPUCompiler.JuliaContext() do ctx
+                    mod, _ = GPUCompiler.compile(:llvm, GPUCompiler.CompilerJob(source, config))
+                    LLVM.dispose(mod)
+                end
+            end
+        end
+        Compiler.RetainDerivatives[] = true
+        Compiler.MarkImages[] = true
+        Compiler.clear_caches!()
+    end
+end
+
 # `make_zero` of values whose types are known only at run time: the code all structs share.
 @setup_workload begin
     for copy_if_inactive in (Val(false), Val(true))

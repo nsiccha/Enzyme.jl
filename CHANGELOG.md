@@ -17,6 +17,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   active numbers from a caught exception or an array it carries. Those reads used to
   give a silent zero derivative. Indirect reads through other calls can still lose the
   derivative (`caught_exception_reads`).
+- `autodiff_deferred` and `autodiff_deferred_thunk` inside a kernel use custom rules, as `autodiff` does outside of one:
+  `EnzymeRules.augmented_primal`, `reverse`, `forward` and `inactive`. Before, the compiler of the kernel inlined a function that has a rule like any other,
+  and Enzyme differentiated its code instead, without an error. So if a rule gives another derivative than the code, as for a
+  function with `inactive`, **a gradient that such a kernel computes now changes**. If the function was not inlined, or was
+  the differentiated function itself, compilation stopped with an `InvalidIRError` about `julia.get_pgcstack`, because Enzyme
+  compiled the rule for the processor. It now compiles the rule for the device, so a rule can only do there what a kernel can.
+  A rule that calls BLAS, allocates or uses a `Dict` stops the compilation of the kernel with an error, where the code of the
+  function may have compiled before. The rules that Enzyme has itself, as for `hypot`, also apply. A derivative of a derivative
+  inside a kernel still does not compile. The first kernel of a session with Enzyme and its first derivative in a kernel
+  together take about 9 s to compile on Julia 1.12, before 14 s. On Julia 1.10 they take 8 s as before, of which a second has
+  moved from the derivative to the kernel. Check for `kernel_custom_rules` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse can differentiate through a function that returns a copy of a
+  `Const` array together with a reshape of that copy. If the function was not inlined,
+  even reading only the copy could raise `EnzymeNoDerivativeError` at `ijl_reshape_array`.
+  Check with `Enzyme.has_dogfood_repair(:constant_copy_reshape)`.
 - Reverse no longer ends the Julia process with a segmentation fault (Julia 1.10 and 1.12), or stops with an
   `IllegalTypeAnalysisException` (Julia 1.13), if a function that is not inlined reads the addresses of several mutable objects
   at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows the first of them, and the
@@ -99,6 +114,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and the function has more than four other arrays to compare it with. Enzyme had searched the object in a general way then. It
   now compares the array that the object holds at that time directly with any number of others. Check for
   `inline_array_fields_beside_many` with `Enzyme.has_dogfood_repair`.
+- Forward and Reverse now run a package's own method for a dotted expression such as `f.(u)`. A package can add one to hand
+  the whole array to a library, for example
+  `Base.copyto!(y::Vector{Float64}, bc::Broadcasted{DefaultArrayStyle{1}, <:Any, typeof(f)})`. Enzyme computed such an
+  expression with a loop of its own and never asked which method Julia runs. So the value and the derivatives were those of
+  `f` for each number, without an error. This holds for methods of `copyto!`, `copy`, `similar`, `instantiate` and
+  `materialize` for a `Broadcasted`, also if they are added after a first derivative, and for a rule for one of these calls.
+  Enzyme needs a rule if such a method calls C code that it cannot differentiate, and then gives an error without one.
+  Three other expressions now give what Julia gives: `f.(x)` for an `x` whose indices do not start at one, such as an
+  OffsetArray, had wrong values and read and wrote outside its arrays, and storing into the result of `identity.(x)` failed for
+  a range or a `Symmetric` matrix. Check for `broadcast_copy_methods` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse differentiate structs that hold a `Float16` right beside a `Float32`, such as
   `struct S; h::Float16; f::Float32; v::Vector{Float64}; end`. If a function copied such a struct, as in `v[1] = v[2]`, a swap or
   a filter, or chose one of two, as in `c ? a : b` or `reduce`, Enzyme could end the Julia process while it compiled, with the

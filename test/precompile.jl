@@ -539,7 +539,9 @@ end
                  length(C.RuleAnswerCache),
                  length(C.Interpreter.SigCache), length(C.ActivityCache),
                  length(C.JIT.hnd_string_map), length(C.JIT.hnd_int_map))
-        print(sum(sizes), " ", Enzyme.autodiff(Reverse, x -> x * x, Active(4.0))[1][1])
+        # Julia 1.10 has no cache for the code of a kernel, so Enzyme keeps some of its own.
+        kernels = sum(n -> isdefined(C, n) ? length(getfield(C, n)) : 0, (:KERNEL_CACHES, :KernelRuleCaches))
+        print(sum(sizes) + kernels, " ", Enzyme.autodiff(Reverse, x -> x * x, Active(4.0))[1][1])
         """
         ok, fields = run_child(load_path, code)
         @test ok
@@ -592,11 +594,11 @@ end
 # holding any for the forwarding method, as Julia 1.12 and 1.13 do for `lower_convention`.
 const PRECOMPILED_SPECIALIZATIONS = """
 body_method(m) = isempty(Base.kwarg_decl(m)) ? m : only(methods(Base.bodyfunction(m)))
-function precompiled_specializations(f)
+function precompiled_specializations(f, wanted = Returns(true))
     world = Base.get_world_counter()
     n = 0
     for m in methods(f), mi in Base.specializations(body_method(m))
-        mi isa Core.MethodInstance && isdefined(mi, :cache) || continue
+        mi isa Core.MethodInstance && isdefined(mi, :cache) && wanted(mi) || continue
         ci = mi.cache
         while true
             if ci.min_world <= world <= ci.max_world && ci.invoke != C_NULL
@@ -636,6 +638,28 @@ const PRECOMPILED_COMPILER = PRECOMPILED_SPECIALIZATIONS * """
                 @test all(n -> parse(Int, n) > 0, fields[1:4])
                 @test parse(Float64, fields[5]) ≈ 8.0
             end
+        end
+    end
+end
+
+@testset "loading Enzyme leaves GPUCompiler precompiled" begin
+    # The methods with which Enzyme compiles a derivative in a kernel apply to jobs and to an
+    # interpreter of GPUCompiler. They discard the native code that GPUCompiler's image holds to
+    # compile any kernel, also one without a derivative. Enzyme's workload compiles a kernel, so
+    # that its own image holds this code again.
+    precompile_test_harness() do load_path
+        code = PRECOMPILED_SPECIALIZATIONS * """
+            using Enzyme
+            const G = Enzyme.GPUCompiler
+            infers_kernels(mi) = Base.unwrap_unionall(mi.specTypes).parameters[2] <: G.GPUInterpreter
+            print(precompiled_specializations(G.irgen), " ", precompiled_specializations(G.emit_llvm), " ",
+                  precompiled_specializations(Core.Compiler.typeinf, infers_kernels))
+            """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        if ok
+            @test length(fields) == 3
+            @test all(n -> parse(Int, n) > 0, fields)
         end
     end
 end
