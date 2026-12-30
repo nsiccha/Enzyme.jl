@@ -233,6 +233,14 @@ end
 # The block a pointer at `path` points into and every block reached from it.
 below(path::StoragePath)::StoragePath = StoragePath(path, path.fields, ANY_OFFSET, true)
 
+# The address loaded from a pointer field.
+loaded_pointer(at::StoragePath)::StoragePath = at.deep ? at : StoragePath(at, add_field(at.fields, at.offset), 0, false)
+
+# Everything reached through the pointer stored at byte `off` of `at`.
+function through_pointer(at::StoragePath, off::Int = 0)::StoragePath
+    return at.deep ? at : StoragePath(at, add_field(at.fields, add_offsets(at.offset, off)), ANY_OFFSET, true)
+end
+
 """
     StorageAccesses(per_block, latest)
 
@@ -1830,7 +1838,7 @@ function storage_use(
     placed_pointers = Tuple{StoragePath, LLVM.StoreInst}[]
     # In a walk that asks where numbers come from, the copies into the object, each with its place
     # and what it copies from. Decided once every pointer is known.
-    copied_blocks = Tuple{StoragePath, LLVM.CallInst, LLVM.Value}[]
+    copied_blocks = Tuple{StoragePath, LLVM.Instruction, LLVM.Value}[]
     # Loads of data from the object, when `summaries.direct`.
     data_loads = LLVM.LoadInst[]
     # What the stack slots get that an argument passed by value is spilled to, and the pointers
@@ -1897,12 +1905,19 @@ function storage_use(
                     end
                     ty = user.value_type
                     if isa(ty, LLVM.PointerType)
-                        loaded = at.deep ? at : StoragePath(at, add_field(at.fields, at.offset), 0, false)
-                        reach!(paths, todo, user, loaded)
+                        reach!(paths, todo, user, loaded_pointer(at))
+                    elseif ty isa LLVM.IntegerType && LLVM.width(ty) == 8 * sizeof(Int)
+                        # Julia 1.10 and 1.13 can load a Ptr as an integer and cast it back at unsafe_load.
+                        for u in user.uses
+                            ptr = u.user
+                            ptr isa LLVM.IntToPtrInst || continue
+                            reach!(paths, todo, ptr, loaded_pointer(at))
+                        end
                     elseif read_plan_is_aggregate(ty) && holds_pointer(ty)
                         reach!(paths, todo, user, at)
                     end
-                    bits = isa(ty, LLVM.IntegerType) && isa(user, LLVM.LoadInst) && taken_as_float(user)
+                    bits = isa(ty, LLVM.IntegerType) && isa(user, LLVM.LoadInst) &&
+                        (taken_as_float(user) || haskey(user.metadata, COPIED_ADDRESS))
                     if summaries.direct && isa(user, LLVM.LoadInst) && (bits || is_float_data(ty))
                         # Decided once every pointer is known (`only_fed_back`).
                         push!(data_loads, user)
@@ -1955,6 +1970,15 @@ function storage_use(
                         end
                         # Decided once every pointer is known (`stored_back`).
                         push!(stored_pointers, (path, user))
+                    elseif isa(stored, LLVM.LoadInst) && haskey(stored.metadata, COPIED_ADDRESS)
+                        # As for a memcpy, ask about the memory the word came from. The integer itself
+                        # can be marked inactive even when it holds the address of differentiated data.
+                        source = stored.operands[1]
+                        if gutils === nothing && asks_for_origins(summaries)
+                            push!(copied_blocks, (path, user, source))
+                        elseif may_be_active(gutils, source, summaries)
+                            record_copy!(use, path, user, path)
+                        end
                     elseif (holds_float(stored.value_type) || holds_float_bits(stored) || moves_number(user)) &&
                             may_be_active(gutils, stored, summaries)
                         record_access!(use.stores, path, user)
@@ -2060,15 +2084,16 @@ function storage_use(
         (haskey(paths, source) || in_walked(summaries.origins, source)) && !comes_from_other(source, paths, slots) &&
             continue
         leads_to_active(source, paths, summaries, summaries.origins::ActiveOrigins) || continue
+        written = copy isa LLVM.StoreInst ? at : whole_block(at)
         if summary
             # The caller knows what the function gets to copy from.
             from = leading_parameters(source, fn, paths, summaries.origins::ActiveOrigins)
             if !isempty(from)
-                push!(use.placed, (whole_block(at), copy, from, false))
+                record_copy!(use, at, copy, written, from)
                 continue
             end
         end
-        record_access!(use.stores, whole_block(at), copy)
+        record_copy!(use, at, copy, written)
     end
     for (at, store) in placed_pointers
         put = store.operands[1]
@@ -2078,7 +2103,7 @@ function storage_use(
         !summary && summaries.direct && summaries.copies_only && !at.deep && at.copy == 0 &&
             unread_replacement(store) && continue
         # What is read through the new pointer is not the object's, but its derivative is as lost.
-        into = at.deep ? at : StoragePath(at, add_field(at.fields, at.offset), ANY_OFFSET, true)
+        into = through_pointer(at)
         if gutils === nothing && summaries.direct
             # Without activity, only what the function gets may be active.
             from = leading_parameters(put, fn, paths, summaries.origins::ActiveOrigins)
@@ -4197,13 +4222,16 @@ function copied_block(copy::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), dead:
     return copies_integers(copy, dead, Set{LLVM.Value}()) ? 0 : size
 end
 
-# Whether the Julia layout of what `copy` moves (`memtransfer_truetype`) says that the word at byte `at` is no pointer,
-# such as the size of an array.
-function moves_no_pointer(copy::LLVM.CallInst, at::Int)::Bool
-    haskey(copy.metadata, "enzyme_truetype") || return false
+# Pairs of kinds and byte offsets from the Julia layout of what `copy` moves (`memtransfer_truetype`).
+function copy_entries(copy::LLVM.CallInst)
+    haskey(copy.metadata, "enzyme_truetype") || return ()
     types = copy.metadata["enzyme_truetype"]
-    isa(types, LLVM.MDNode) || return false
-    entries = types.operands
+    return types isa LLVM.MDNode ? types.operands : ()
+end
+
+# Whether that layout says that the word at byte `at` is no pointer, such as the size of an array.
+function moves_no_pointer(copy::LLVM.CallInst, at::Int)::Bool
+    entries = copy_entries(copy)
     for i in 1:2:(length(entries) - 1)
         kind, offset = entries[i], entries[i + 1]
         (isa(kind, LLVM.MDString) && isa(offset, LLVM.ConstantAsMetadata)) || return false
@@ -6817,7 +6845,7 @@ end
 
 # Whether `copy`, a `memcpy` or `memmove`, moves nothing that has a derivative or leads to one, as the Julia type says
 # (`memory_without_derivative`). Julia copies a struct of two words or more this way, such as a handle of a C library
-# with a number. A load or a store of a single word shows what it is by its LLVM type.
+# with a number. A copy by integer loads and stores uses `COPIED_ADDRESS` instead.
 copies_no_derivative(copy::LLVM.Instruction)::Bool = haskey(copy.metadata, COPY_WITHOUT_DERIVATIVE)
 
 # Whether `copy`, a `memcpy` or `memmove`, copies into a stack slot from which only numbers
@@ -6924,6 +6952,46 @@ function byte_copy_store(path::StoragePath, @nospecialize(ptr::LLVM.Value))::Sto
     return whole_block(path)
 end
 
+function record_copy_at!(use::StorageUse, at::StoragePath, copy::LLVM.Instruction, from::Union{Nothing, Vector{Int}})::Nothing
+    if from === nothing
+        record_access!(use.stores, at, copy)
+    else
+        push!(use.placed, (at, copy, from, false))
+    end
+    return nothing
+end
+
+# A later copy can read the bytes themselves. A load through a copied pointer reads a different
+# block. Include only the pointers in the copy, so other fields of the object stay independent.
+function record_copy!(
+        use::StorageUse, path::StoragePath, copy::LLVM.Instruction, written::StoragePath,
+        from::Union{Nothing, Vector{Int}} = nothing,
+    )::Nothing
+    record_copy_at!(use, written, copy, from)
+    (written.deep || in_own_block(path)) && return nothing
+    if copy isa LLVM.StoreInst
+        # A single word marked with COPIED_ADDRESS.
+        record_copy_at!(use, through_pointer(path), copy, from)
+    elseif copy isa LLVM.CallInst
+        entries = copy_entries(copy)
+        pointers = 0
+        for i in 1:2:(length(entries) - 1)
+            kind, offset = entries[i], entries[i + 1]
+            (kind isa LLVM.MDString && offset isa LLVM.ConstantAsMetadata) || break
+            convert(String, kind) == "Pointer" || continue
+            # Bound the number of paths even for a copy of many inline elements.
+            pointers += 1
+            if pointers > MAX_STORAGE_PLACES
+                record_copy_at!(use, through_pointer(path, ANY_OFFSET), copy, from)
+                break
+            end
+            off = convert(Int, LLVM.Value(offset)::LLVM.ConstantInt)
+            record_copy_at!(use, through_pointer(path, off), copy, from)
+        end
+    end
+    return nothing
+end
+
 # Where an array (Julia 1.10) or a `Memory` keeps the pointer to its elements.
 const ELEMENT_POINTER_OFFSET = VERSION < v"1.11-" ? 0 : sizeof(Int)
 
@@ -6960,7 +7028,7 @@ function runtime_copy_use!(
     args = call.arguments
     if nm == "jl_array_copy"
         # The copy of an array has a header like that of the array.
-        elements = path.deep ? path : StoragePath(path, add_field(path.fields, path.offset), 0, false)
+        elements = loaded_pointer(path)
         copied = copied_block(summaries, call, elements)
         record_access!(use.reads, whole_block(elements), call)
         record_access!(use.loads, whole_block(elements), call)
@@ -7021,7 +7089,7 @@ function call_storage_use!(
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
         if user.operands[1] == cur && !copies_no_derivative(user) && !(gutils === nothing && asks_for_origins(summaries)) &&
                 may_be_active(gutils, user.operands[2], summaries)
-            record_access!(use.stores, byte_copy_store(path, cur), user)
+            record_copy!(use, path, user, byte_copy_store(path, cur))
         end
         if user.operands[2] == cur
             if direct && copies_integers(user, dead, Set{LLVM.Value}())
