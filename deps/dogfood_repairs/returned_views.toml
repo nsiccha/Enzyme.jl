@@ -1,0 +1,2 @@
+summary = "In C and C++, a function that is called through a pointer or a virtual method can return an address beside a number, like std::span"
+libenzyme_build = "a1bc1739ce57928c6a2a34b61c38c9a202cf274a"

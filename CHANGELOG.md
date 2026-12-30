@@ -7,6 +7,36 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A new libEnzyme repairs these faults. Check for each with `Enzyme.has_dogfood_repair`. They need the libEnzyme build that this
+  version declares.
+  - A copy of constant data ends the derivative of the number that it overwrites, also if a struct has an integer before that
+    number, as in `copyto!(s, TABLE)` for `struct S; n::Int; v::Float64; end`. Reverse kept the old derivative without an error.
+    `set_runtime_activity(Reverse)` no longer sets an array of the program to zero, if the array has no derivative and the
+    program copies constant data into it or calls `fill!(y, 0.0)`. `set_runtime_activity(Forward)` no longer does that for a
+    copy inside of one array, such as `copyto!(y, 2, y, 1, n)` (`copied_constant_data`).
+  - Reverse no longer ends Julia 1.12 and later for an array of constant length whose elements have two or more integers in a
+    row, as in `v = [(p[i], i, i) for i in 1:6]; copy(v)` (`aligned_shadow_parts`).
+  - Reverse with several shadows no longer ends Julia 1.12 and later while it compiles `reduce` over a vector of structs with
+    numbers (`replaced_batch_shadows`).
+  - In C and C++, a loop can read one buffer, write another and then swap them. The gradient was wrong without a warning if the
+    program keeps the addresses in variables, also if a function reads or writes the buffers. The same happened with `restrict`
+    arguments of a function that Clang inlines into a loop, as in `step(u + (t + 1) % 2 * n, u + t % 2 * n)`. Reverse now keeps
+    the values that a later round overwrites. No Julia program with this fault is known (`swapped_loop_buffers`).
+  - In C and C++, Reverse could read such a buffer after the program's own `free`. It now frees the buffer after the reverse
+    pass. If a program has the addresses of its buffers in memory and a function gets them from there, this can keep all
+    buffers of a loop without need: 16 kB for each round with two buffers of 8 kB (`freed_loop_buffers`).
+  - In C and C++, a buffer of pointers that the reverse pass fills again in a loop got all pointers in one element of its shadow
+    (`refilled_loop_buffers`).
+  - In C and C++, a value can hold numbers of several types, such as a struct of a `float` and a `double`, or a number at an
+    unusual place, as in a packed struct. Where a program uses such a value twice, the sum of the derivatives was wrong without
+    a warning, or the compiler stopped with an assertion. Each number now gets its own sum. If the compiler has moved a part of
+    a number elsewhere and uses it twice, Enzyme stops with "Cannot add to a part of a number". If it does not know what some
+    bytes hold, it warns with "Cannot deduce type of the bytes from" or "Cannot deduce type of a part of" and says what it
+    assumes (`values_with_number_types`).
+  - In C and C++, a function that is called through a pointer or a virtual method can return an address beside a number, as
+    `std::span` and `std::string_view` do. Enzyme stopped with "Cannot deduce type of insertvalue" (`returned_views`).
+  - With several shadows, a loop keeps the shadow of a pointer once for each round of the outer loop. It kept it for each round
+    of the inner loop, which only needed more memory.
 - Forward and Reverse differentiate structs that hold a `Float16` right beside a `Float32`, such as
   `struct S; h::Float16; f::Float32; v::Vector{Float64}; end`. If a function copied such a struct, as in `v[1] = v[2]`, a swap or
   a filter, or chose one of two, as in `c ? a : b` or `reduce`, Enzyme could end the Julia process while it compiled, with the

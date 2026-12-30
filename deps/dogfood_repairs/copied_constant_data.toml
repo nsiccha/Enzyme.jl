@@ -1,0 +1,3 @@
+summary = "A copy of constant data ends the derivative of the number that it overwrites, also if a struct has an integer before that number, and with runtime activity neither Reverse nor Forward overwrites an array of the program that has no derivative"
+libenzyme_build = "a1bc1739ce57928c6a2a34b61c38c9a202cf274a"
+tests = ["test/constant_data_copies.jl"]
