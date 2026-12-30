@@ -281,6 +281,32 @@ ref_to_dictionary(h) = 3 * (deepcopy(h).r[]::Dict{Symbol, Vector{Float64}})[:a][
 ref_to_weighted(h) = 3 * ((deepcopy(h).r[]::Weighted).a::Float64)
 # A number beside another type in a field of a value without a number that Enzyme knows of.
 nested_union(d) = 3 * (((deepcopy(d)[:a]::Weighted).a::Settings).tolerance::Float64)
+# Julia stores these immutable values as objects, although their type is concrete.
+struct Node
+    x::Float64
+    next::Union{Nothing, Node}
+end
+struct Unfinished
+    x::Float64
+    v::Vector{Float64}
+    Unfinished(x) = new(x)
+    Unfinished(x, v) = new(x, v)
+end
+struct Lazy
+    x::Float64
+    d::Dict{Symbol, Vector{Float64}}
+    Lazy(x) = new(x)
+    Lazy(x, d) = new(x, d)
+end
+dictionary_in_lazy(y) = (v = [Lazy(1.0, Dict(:a => y))]; 3 * deepcopy(v)[1].d[:a][1])
+copy_from_lazies(v) = 3 * deepcopy(v)[1].d[:a][1] + 2 * v[1].d[:a][1]
+built_node(x) = (d = Dict{Symbol, Node}(); d[:a] = Node(x, Node(2x, nothing)); c = deepcopy(d)[:a]; 5 * c.x + 3 * (c.next::Node).x)
+built_node_before_copy(x) = (d = Dict{Symbol, Node}(); d[:a] = Node(x, Node(2x, nothing)); c = deepcopy(d); u = d[:a]; 5 * u.x + 3 * (u.next::Node).x + length(c))
+copied_node(x) = 5 * (deepcopy(Node(x, nothing))::Node).x
+read_other_node(d) = 7 * d[:a].x + 5 * deepcopy(d)[:b].x
+read_both_nodes(d) = (u = d[:a]; c = deepcopy(d)[:a]; 7 * u.x + 5 * c.x + 3 * (c.next::Node).x + 2 * (u.next::Node).x)
+nodes_after_store(d, y) = (c = deepcopy(d); d[:a] = Node(y[1], nothing); 3 * c[:a].x + 5 * d[:a].x)
+of_unfinished(d) = (c = deepcopy(d); 7 * d[:a].x + 3 * c[:a].x + 2 * c[:b].x * c[:b].v[1])
 # A field whose name is only known at run time. Julia finds it without a call if all fields have the same type.
 mutable struct Record
     n::Float64
@@ -292,6 +318,8 @@ struct Beside
     t::Float64
 end
 by_name(p, name) = (s = getfield(p, name)::Weighted; 3 * (s.a::Float64) + 5 * s.t)
+first_number(t) = t[1].a::Float64
+splat_beside(d) = Base.inferencebarrier(first_number)((d[:a], d[:b]...))::Float64
 by_index(p, i) = (s = getfield(p, i)::Weighted; 3 * (s.a::Float64) + 5 * s.t)
 copy_by_name(p, name) = (s = deepcopy(getfield(p, name)::Weighted); 3 * (s.a::Float64) + 5 * s.t)
 array_by_name(p, name) = (s = getfield(p, name)::Beside; 3 * s.v[1] + 5 * s.t)
@@ -415,7 +443,48 @@ of_mixed(t) = (c = deepcopy(t); c[1] * c[2][:a][1])
     dd = make_zero(d)
     autodiff(Reverse, Const(nested_union), Active, Duplicated(d, dd))
     @test dd[:a].a.tolerance == 3.0
+    # Enzyme gives the derivative of a value that the function makes the wrong type, so the copy cannot have a derivative.
+    @test_throws "as objects of their own" autodiff(Reverse, Const(built_node), Active, Active(2.0))
+    @test autodiff(Reverse, Const(built_node_before_copy), Active, Active(2.0))[1][1] == 11.0
+    # On Julia 1.10 the rule for the array stops first, with another message.
+    @test_throws AssertionError autodiff(Reverse, Const(dictionary_in_lazy), Active, Duplicated([2.0], [0.0]))
+    # The call of `deepcopy` can stop before the rule does.
+    @test_throws Union{AssertionError, UndefRefError} autodiff(Reverse, Const(copied_node), Active, Active(2.0))
+    # With runtime activity, only the same object is inactive, and not another one with the same content.
+    n, other = Base.inferencebarrier(Node)(0.0, nothing), Base.inferencebarrier(Node)(0.0, nothing)
+    @test_throws "as objects of their own" Enzyme.accumulate_copy!(other, Ref(Node(5.0, nothing)), n, Val(true))
+    @test Enzyme.accumulate_copy!(n, Ref(Node(5.0, nothing)), n, Val(true)) === nothing
+    @test_throws "as objects of their own" Enzyme.accumulate_copy!(Ref(other), Ref(Node(5.0, nothing)), n, Val(false))
+    v = [Lazy(1.0, Dict(:a => [2.0]))]
+    dv = make_zero(v)
+    autodiff(Reverse, Const(copy_from_lazies), Active, Duplicated(v, dv))
+    @test dv[1].d[:a] == [5.0]
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        d = Dict(:a => Node(1.0, Node(2.0, nothing)), :b => Node(3.0, nothing))
+        dd = make_zero(d)
+        autodiff(mode, Const(read_other_node), Active, Duplicated(d, dd))
+        @test (dd[:a].x, dd[:b].x) == (7.0, 5.0)
+        dd = make_zero(d)
+        autodiff(mode, Const(read_both_nodes), Active, Duplicated(d, dd))
+        @test (dd[:a].x, (dd[:a].next::Node).x) == (12.0, 5.0)
+        d = Dict(:a => Unfinished(1.0), :b => Unfinished(2.0, [3.0]))
+        dd = make_zero(d)
+        autodiff(mode, Const(of_unfinished), Active, Duplicated(d, dd))
+        @test (dd[:a].x, dd[:b].x, dd[:b].v) == (10.0, 6.0, [4.0])
+    end
+    # The derivative of the copied value stays in its own shadow, as for an array.
+    d, y, sy = Dict(:a => Node(1.0, nothing)), [4.0], [0.0]
+    dd = make_zero(d)
+    shadow = dd[:a]
+    autodiff(Reverse, Const(nodes_after_store), Active, Duplicated(d, dd), Duplicated(y, sy))
+    @test shadow.x == 3.0 && sy == [5.0]
     # The second call adds to the derivative of the first.
+    d = Dict{Symbol, Any}(:a => Weighted(2.0, 1.0), :b => (1.0, 2.0))
+    dd = make_zero(d)
+    for i in 1:2
+        autodiff(Reverse, Const(splat_beside), Active, Duplicated(d, dd))
+        @test dd[:a] == Weighted(1.0 * i, 0.0) && dd[:b] == (0.0, 0.0)
+    end
     for (f, key) in ((by_name, :s), (by_index, 2), (copy_by_name, :s))
         p = Record(1.0, Weighted(2.0, 1.0), 1)
         dp = make_zero(p)

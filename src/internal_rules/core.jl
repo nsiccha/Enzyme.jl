@@ -247,12 +247,21 @@ struct CopiedObjects
 end
 CopiedObjects() = CopiedObjects(Any[], Any[], Any[], Any[])
 
+# The shadow of the copy of a value whose own shadow is a `Ref` without content (`has_content`).
+struct WithoutContent
+    from::Any
+end
+
 # Whether the deep copy of a value of type `T` can hold a dictionary with a derivative.
 @inline may_hold_dictionary(::Type{T}) where {T} = !(isbitstype(T) || Enzyme.Compiler.guaranteed_const(T)) &&
     (!(T <: PlainMemory) || may_hold_dictionary(eltype(T)))
 
 # What is in a `Ref` that Enzyme uses for the derivative of `primal`, but not in one of the program, such as a `Ref{Any}`.
-unboxed_shadow(shadow, primal::T) where {T} = shadow isa Base.RefValue{T} ? shadow[] : shadow
+unboxed_shadow(shadow, primal::T) where {T} = shadow isa Base.RefValue{T} && has_content(T) ? shadow[] : shadow
+# Whether a `Ref` that Enzyme uses for the derivative of a value of type `T` holds such a value. Enzyme also gives the memory
+# of a value that the program makes the type `Ref{T}`. If Julia stores values of type `T` as objects of their own, that memory
+# is the value itself, and its first number is not a reference. Compiled code reads it by the type that it expects.
+has_content(::Type{T}) where {T} = Base.allocatedinline(T) || ismutabletype(T)
 
 # Note the dictionaries in `primal`. `into` is its shadow, `copied` its deep copy or `nothing`, and `from` the shadow of that.
 function note_dictionaries!(
@@ -263,6 +272,12 @@ function note_dictionaries!(
     may_hold_dictionary(T) || return nothing
     # The shadow of a value that holds numbers beside references can be a `Ref`.
     into, from = unboxed_shadow(into, primal), unboxed_shadow(from, primal)
+    # `accumulate_copy!` has the shadow of the whole copy.
+    from isa Base.RefValue{T} && return nothing
+    if into isa Base.RefValue{T}
+        push!(noted, WithoutContent(from))
+        return nothing
+    end
     if ismutabletype(T)
         ((rtact && into === primal) || into in seen) && return nothing
         push!(seen, into)
@@ -289,11 +304,12 @@ end
 # The reverse pass of a store clears the numbers in a slot, so numbers alone need no copy of their table.
 noted_table(table) = table === nothing || isbitstype(eltype(table)) ? table : copy(table)
 
-# Whether the derivative of `x`, the value of a `Dict`, is in the slot of the table. If the table holds references, the
-# reverse pass puts a new object into the slot for a value that can be active (`boxed_memory_reverse`), and changes the
-# object itself for all others.
+# Whether the derivative of `x`, the value of a `Dict`, is in the slot of the table. If the element type of a table of
+# references is not concrete, the reverse pass puts a new object into the slot for a value that can be active
+# (`boxed_memory_reverse`). It changes the object itself for all others, also for an immutable value of a concrete type that
+# Julia does not store in the table, such as a struct that refers to its own type.
 is_slot_value(::Type{E}, @nospecialize(x)) where {E} =
-    Base.allocatedinline(E) || !(ismutable(x) || Enzyme.Compiler.guaranteed_nonactive(Core.Typeof(x)))
+    Base.allocatedinline(E) || !(isconcretetype(E) || ismutable(x) || Enzyme.Compiler.guaranteed_nonactive(Core.Typeof(x)))
 
 # Enzyme makes the shadow of a dictionary that the program builds, and only its values are sure to be right there. So a
 # place in `into` is the place in `primal`.
@@ -400,7 +416,7 @@ function add_slot!(slots::CopiedSlots{A}, i::Int, j::Int, x::T, seen::IdDict, rt
         move_kept_numbers!(into, from, x, seen, rtact)
         slots.from[j] = res[2]
         now = isassigned(slots.into, i) ? slots.into[i] : into
-        now isa Base.RefValue{T} && (now = now[])
+        now = unboxed_shadow(now, x)
     end
     # The program can have stored another value there, whose turn in the reverse pass is over. The slot keeps the references
     # of that value, because the dictionary still has it.
@@ -503,7 +519,7 @@ function with_numbers(x::T, numbers::T, inline::Bool)::T where {T}
         isdefined(x, i) || break
         field = getfield(x, i)
         number = isdefined(numbers, i) ? getfield(numbers, i) : field
-        field isa Base.RefValue{typeof(number)} && !inline && (field = field[])
+        inline || (field = unboxed_shadow(field, number))
         same = typeof(field) === typeof(number) && is_number_field(fieldtype(T, i), field, inline)
         push!(fields, same ? with_numbers(field, number, inline || is_kept(field)) : field)
     end
@@ -516,13 +532,15 @@ function loses_number(x::T, numbers::T, inline::Bool)::Bool where {T}
         F, number = fieldtype(T, i), getfield(numbers, i)
         is_number_field(F, number, inline) || continue
         field = isdefined(x, i) ? getfield(x, i) : nothing
-        field isa Base.RefValue{typeof(number)} && (field = field[])
+        field = unboxed_shadow(field, number)
         same, only = typeof(field) === typeof(number), inline || is_kept(number)
         (same ? loses_number(field, number, only) : has_nonzero_number(number, only)) && return true
     end
     return false
 end
 
+# `check_unmatched` stops for these if they have a derivative.
+add_values!(::WithoutContent, ::IdDict, ::Val)::Nothing = nothing
 function add_values!(objects::CopiedObjects, seen::IdDict, rtact::Val{active})::Nothing where {active}
     into, from, primal = objects.into, objects.from, objects.primal
     GC.@preserve into from primal for i in eachindex(into)
@@ -554,6 +572,21 @@ function check_unmatched(objects::CopiedObjects)::Nothing
     end
     return nothing
 end
+check_unmatched(copied::WithoutContent)::Nothing = check_content(copied.from)
+# Stop if the copy `from` has a derivative, because the shadow of its value is a `Ref` without content (`has_content`).
+function check_content(@nospecialize(from))::Nothing
+    lost = Enzyme.Compiler.lost_shadows(from, nothing, nothing)
+    Enzyme.Compiler.lost_derivative(lost) == 1 && throw_without_content(typeof(from))
+    return nothing
+end
+@noinline throw_without_content(@nospecialize(T)) = throw(
+    AssertionError(
+        "Reverse cannot add the derivative of a value of type `$T` in the result of `deepcopy`. Julia stores values of " *
+            "this type as objects of their own, because the type refers to itself or a value can have undefined fields, " *
+            "and Enzyme cannot tell yet where the derivative of such a value is. Use the original value instead of its " *
+            "copy, or put it into a dictionary outside of the function and copy the dictionary."
+    )
+)
 function check_moved(@nospecialize(from))::Nothing
     lost = Enzyme.Compiler.lost_shadows(from, nothing, nothing)
     Enzyme.Compiler.lost_derivative(lost) == 1 && throw(
@@ -700,6 +733,10 @@ function accumulate_into(
     )::Tuple{Base.RefValue{RT}, RT} where {RT}
     # Three objects of the program, such as a `Ref{Any}`, also fit this method.
     isconcretetype(RT) || return accumulate_fields(into, seen, from, primal, rtact)
+    if !has_content(RT)
+        check_content(from)
+        return (into, from)
+    end
     old = into[]
     res = accumulate_into(old, seen, from, primal, rtact)
     move_untyped_numbers!(old, from, primal, seen, Val(true))
@@ -814,6 +851,8 @@ end
 end
 
 
+value_address(@nospecialize(x)) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
+
 # Add the derivative `from` of a deep copy to the shadow `into` of the copied value `primal`, and clear it. For a boxed value
 # that holds differentiable numbers directly, both shadows are a `Ref` of its type (see `deepcopy_shadow`).
 @inline function accumulate_copy!(into, from, primal::RT, rtact::Val{active}) where {RT, active}
@@ -821,10 +860,16 @@ end
     if from isa Base.RefValue{RT}
         if active && !(into isa Base.RefValue{RT})
             # With runtime activity, a shadow that is its primal marks an inactive argument: it has no shadow box, and the
-            # derivative of the copy goes nowhere.
-            @assert into === primal
-            return nothing
+            # derivative of the copy goes nowhere. Values that Julia stores as objects can be equal and not the same object.
+            if has_content(RT)
+                @assert into === primal
+                return nothing
+            elseif value_address(into) == value_address(primal)
+                return nothing
+            end
         end
+        # A read of the copy can have changed the reference in this `Ref`, so do not use it.
+        has_content(RT) || throw_without_content(RT)
         from[] = accumulate_into(into::Base.RefValue{RT}, seen, from[], primal, rtact)[2]
         return nothing
     end

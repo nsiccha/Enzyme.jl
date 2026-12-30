@@ -16,16 +16,20 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - Reverse keeps the derivative of what a function reads from `deepcopy(d)` of a `Dict` or an `IdDict`. On Julia 1.11 and
   later it was zero without an error, also for a `Memory` in a struct. On Julia 1.10 Reverse could change keys of `d` that
   are arrays, or give a derivative to another key. The derivative belongs to the value that was copied, also if the
-  function later stores another value for its key in either `Dict`. Reverse stops with an error in two cases. One is a
+  function later stores another value for its key in either `Dict`. Reverse stops with an error in three cases. One is a
   value with a derivative for which the copy has another key: a mutable key without its own `==`, an immutable struct
   without its own `==` that holds such an object or an array, and in an `IdDict` each key that is or holds a mutable
-  object. The other is a number with a derivative that was in `d`, alone or in a field of an immutable value that also
-  holds a number directly, if the function stores something else than a number of that type in its place. A `deepcopy` of
-  an immutable struct also keeps the numbers of an immutable value in a field without a concrete type. Check for
-  `deepcopied_dictionaries` with `Enzyme.has_dogfood_repair`. Not repaired, with or without `deepcopy`: a number that a
-  function reads from a `Dict` for `Any` loses its derivative if the function then stores another value for the key. So
-  does a number in a field without a concrete type of an immutable value, if the `Dict` holds such values inline or the
-  value holds no number directly. If it deletes the key after reading a number or an array, Reverse stops with an error.
+  object. Another is a number with a derivative that was in `d`, alone or in a field of an immutable value that also holds
+  a number directly, if the function stores something else than a number of that type in its place. The third is an
+  immutable struct that refers to its own type or that can have undefined fields, if the function calls `deepcopy` on the
+  struct alone, or if its copy has a derivative and the function itself makes the struct or reads it from a place without
+  a concrete type, such as a `Vector{Any}`. Before, the result could be zero. A `deepcopy` of an immutable struct also
+  keeps the numbers of an immutable value in a field without a concrete type. Check for `deepcopied_dictionaries` with
+  `Enzyme.has_dogfood_repair`. Not repaired, with or without `deepcopy`: a number that a function reads from a `Dict` for
+  `Any` loses its derivative if the function then stores another value for the key. So does a number in an immutable
+  struct that refers to its own type, and a number in a field without a concrete type of an immutable value, if the `Dict`
+  holds such values inline or the value holds no number directly. In these cases the derivative is in the shadow of the
+  value that was replaced. If it deletes the key after reading a number or an array, Reverse stops with an error.
 - Reverse no longer mixes up or repeats derivatives if a function reads an immutable struct with a number from an array or
   a `Dict` whose element type is not concrete, such as `Any`, or from a field whose name or index is only known at run
   time. If the struct also has a number in a field without a concrete type, all reads from arrays and dictionaries used
