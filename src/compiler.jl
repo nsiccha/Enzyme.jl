@@ -10477,6 +10477,10 @@ function clear_caches!()
         # not hold them. The `CodeInstance`s carry `invoke` and `specptr` addresses.
         empty!(GLOBAL_FWD_CACHE.dict)
         empty!(GLOBAL_REV_CACHE.dict)
+        @lock KERNEL_CACHES_LOCK empty!(KERNEL_CACHES)
+        @static if !HAS_GPUCOMPILER_2
+            @lock KernelRuleCachesLock empty!(KernelRuleCaches)
+        end
     end
     return nothing
 end
