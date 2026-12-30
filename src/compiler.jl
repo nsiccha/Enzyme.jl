@@ -7571,6 +7571,45 @@ else
     end
 end
 
+# Whether `ptr` is an address in the element storage of a Julia array. If the elements are not stored
+# inline, that storage holds references to them. A `Ptr{T}` from elsewhere can point to the fields of a `T`,
+# which is how `unsafe_load` reads it.
+function is_address_in_array(@nospecialize(ptr::LLVM.Value), enzyme_ctx::EnzymeContext)::Bool
+    while ptr isa Union{LLVM.GetElementPtrInst, LLVM.BitCastInst}
+        ptr = ptr.operands[1]
+    end
+    boxed_storage_type(ptr, enzyme_ctx) === nothing || return true
+    @static if VERSION >= v"1.11-"
+        # `pointer(v)` loads the data pointer and uses it without `julia.gc_loaded`.
+        ptr isa LLVM.LoadInst || return false
+        holder, offset = get_base_and_offset(ptr.operands[1])
+        known, T, byref = abs_typeof(holder, enzyme_ctx)
+        return known && byref != GPUCompiler.BITS_VALUE && has_data_pointer_at(T, offset)
+    else
+        return false
+    end
+end
+
+@static if VERSION >= v"1.11-"
+    # Whether an object of the type `T` has the data pointer of a `Memory` or `MemoryRef` at `offset`,
+    # which can be in a field stored inline, as in an `Array`.
+    function has_data_pointer_at(@nospecialize(T), offset::Int)::Bool
+        while T isa DataType && isconcretetype(T)
+            T <: GenericMemory && return offset == fieldoffset(T, 2)
+            T <: GenericMemoryRef && return offset == 0
+            field = 0
+            for i in 1:fieldcount(T)
+                fieldoffset(T, i) <= offset && (field = i)
+            end
+            field == 0 && return false
+            offset -= Int(fieldoffset(T, field))
+            T = fieldtype(T, field)
+            allocatedinline(T) || return false
+        end
+        return false
+    end
+end
+
 function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes::Union{Int, Nothing}, enzyme_ctx::EnzymeContext, extra_offset::Int, depth::Int)
     base, offset = get_base_and_offset(ptr)
     offset += extra_offset
@@ -7593,6 +7632,11 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
     if byref == GPUCompiler.BITS_VALUE && jTy <: Ptr
         ET = eltype(jTy)
         if Base.isconcretetype(ET)
+            if !allocatedinline(ET) && is_address_in_array(base, enzyme_ctx)
+                nbytes === nothing && return nothing
+                slot = sizeof(Ptr{Cvoid})
+                return fullmd_entries(world, Ptr{Cvoid}, Base.mod(offset, slot), nbytes, slot)
+            end
             sz_et = allocatedinline(ET) ? Base.aligned_sizeof(ET) : actual_size(ET)
             if sz_et > 0
                 jTy = ET

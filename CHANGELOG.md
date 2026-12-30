@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer ends the Julia process with a segmentation fault if a function that is not inlined reads the addresses of
+  several mutable objects at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows one
+  of them, and the type of the objects starts with a floating-point number, as in
+  `mutable struct S; scale::Float64; n::Int; a::Vector{Float64}; end`. An address read as an integer, as in
+  `unsafe_load(Ptr{UInt}(pointer(v)))`, no longer stops it with an `IllegalTypeAnalysisException`. An array of mutable objects
+  holds references to them, but Enzyme took the copied bytes for the fields of an object, so it treated an address as a number.
+  Check for `boxed_slot_copies` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer gives a wrong gradient without an error if one array is passed as both `Duplicated` and `Const`, the function
   stores into it, and another function that is not inlined then reads those elements through the `Const` argument, as in
   `f(x, z, b) = (z .= 2 .* x; dot_called(b, z))` with `z === b` and `@noinline dot_called(b, z) = …`. It now raises
