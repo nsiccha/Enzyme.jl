@@ -3075,30 +3075,53 @@ end
 
 # The object itself can be missing (array_holder!), as can its array field.
 # Use the same backing storage as the walk, including the whole Memory on Julia 1.11+.
-@inline function array_field_overlap(object, ::Val{I}, start::UInt, stop::UInt) where {I}
-    object === nothing && return false
-    isdefined(object, I) || return false
-    return DisjointCheck.ranges_overlap(DisjointCheck.plain_range(getfield(object, I)), (start, stop))
+@inline function array_field_range(object, ::Val{I})::Tuple{UInt, UInt} where {I}
+    (object === nothing || !isdefined(object, I)) && return (UInt(0), UInt(0))
+    return DisjointCheck.plain_range(getfield(object, I))
+end
+@inline array_field_overlap(object, field::Val, start::UInt, stop::UInt) =
+    DisjointCheck.ranges_overlap(array_field_range(object, field), (start, stop))
+
+# The same for any of `count` other arrays. `known` has where the elements of each begin and end.
+function array_field_overlap(object, field::Val, known::Ptr{UInt}, count::Int)
+    start, stop = array_field_range(object, field)
+    # One without elements shares nothing.
+    start < stop || return false
+    overlap = false
+    @simd for k in 1:count
+        other, other_stop = unsafe_load(known, 2k - 1), unsafe_load(known, 2k)
+        overlap |= (other < other_stop) & (start < other_stop) & (other < stop)
+    end
+    return overlap
 end
 EnzymeRules.inactive(::typeof(array_field_overlap), args...) = true
 
+# Whether one of these `fields` of the object of `array` shares memory with an array that `pairs` has beside it. A few
+# are compared one by one, more of them in a loop over a table.
 function array_fields_overlap!(
         B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray, writes::Bool,
         pairs::Vector{LatePair}, fields::Vector{Int},
     )::LLVM.Value
     object = array_holder!(B, gutils, fn, array)
+    words = LLVM.Value[]
+    for (reader, writer, _) in pairs
+        other = writes ? reader : writer
+        val = argument_array!(B, given_argument(gutils, fn, other), other, fn.parent.datalayout)
+        start, stop, _ = array_extent!(B, val, other)
+        push!(words, start, stop)
+    end
+    one_by_one = length(pairs) * length(fields) <= PAIRS_WITHOUT_TABLE
+    others = one_by_one ? Vector{LLVM.Value}[words[k:(k + 1)] for k in 1:2:length(words)] :
+        Vector{LLVM.Value}[[word_table!(B, words), LLVM.ConstantInt(LLVM.Int64Type(), length(pairs))]]
     mode = get_mode(gutils)
     lost = LLVM.ConstantInt(false)
     for i in fields
-        tt = Tuple{Union{Nothing, array.T}, Val{i}, UInt, UInt}
+        tt = one_by_one ? Tuple{Union{Nothing, array.T}, Val{i}, UInt, UInt} : Tuple{Union{Nothing, array.T}, Val{i}, Ptr{UInt}, Int}
         mi = my_methodinstance(mode == API.DEM_ForwardMode ? Forward : Reverse, typeof(array_field_overlap), tt, enzyme_world())
         callee = nested_codegen!(mode, fn.parent, mi, true)
         push!(callee.function_attributes, StringAttribute("enzyme_inactive"))
-        for (reader, writer, _) in pairs
-            other = writes ? reader : writer
-            val = argument_array!(B, given_argument(gutils, fn, other), other, fn.parent.datalayout)
-            start, stop, _ = array_extent!(B, val, other)
-            call = call_with_addresses!(B, callee, LLVM.Value[object, start, stop])
+        for args in others
+            call = call_with_addresses!(B, callee, LLVM.Value[object, args...])
             lost = LLVM.or!(B, lost, LLVM.icmp!(B, LLVM.API.LLVMIntNE, call, LLVM.null(call.value_type)))
         end
     end
@@ -3111,9 +3134,9 @@ function overwritten_behind!(
         B::LLVM.IRBuilder, gutils::GradientUtils, fn::LLVM.Function, array::ArgumentArray, writes::Bool, pairs::Vector{LatePair},
         plans::ObjectPlans,
     )::LLVM.Value
-    if array.T !== Nothing && length(pairs) <= PAIRS_WITHOUT_TABLE
+    if array.T !== Nothing
         behind = plan_behind!(plans, fn, array, writes)
-        fields = plain_array_fields(array.T, behind, writes, PAIRS_WITHOUT_TABLE ÷ length(pairs))
+        fields = plain_array_fields(array.T, behind, writes, PAIRS_WITHOUT_TABLE)
         fields === nothing || return array_fields_overlap!(B, gutils, fn, array, writes, pairs, fields)
     end
     i64 = LLVM.Int64Type()
