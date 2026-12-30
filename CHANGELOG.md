@@ -11,6 +11,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the function also tests the bits of a `Float32` and a `Float64`. On Julia 1.12 a bounds
   check could then cause `IllegalTypeAnalysisException` even for an index in bounds.
   Check for `mixed_float_integer_stores` with `Enzyme.has_dogfood_repair`.
+- Copies between arrays of structs and several C and C++ derivatives need the new libEnzyme build.
+  Use `Enzyme.has_dogfood_repair` to check for each repair.
+  - After `copyto!(a, 1, b, 1, n)` with a run-time count, Reverse could leave the gradient of `b` at zero,
+    even with two `Duplicated` arrays. A copy from a constant array could leave a derivative on the numbers it
+    overwrote. Enzyme now follows the numeric fields in each record when it knows the layout, including an
+    integer followed by a tuple of numbers (`record_array_transfers`).
+  - In C and C++, Reverse through `a[i] = b[j]` could lose the derivatives of four doubles followed by a
+    pointer or integer when both indices were known only at run time (`indexed_record_copies`).
+    A byte count that groups several records together can still give a wrong gradient without a warning
+    if the compiler cannot identify the later fields. A copy from constant storage can stop with
+    “Mismatched activity” even when the program ignores a pointer in the record.
+  - Split Forward in C and C++ keeps the shadow of a buffer in the loop iteration that allocates and frees
+    it (`split_forward_buffers`). When the function fills the buffer and then overwrites it with zeros or
+    constant data, the old numbers no longer contribute to the derivative (`split_forward_constants`).
+    A copy from constant data can still give a wrong derivative if only the caller fills the buffer.
+  - On LLVM 15, optimization could turn several derivatives computed together into zeros if the original
+    function accessed memory only through its arguments (`batch_argument_memory`).
+  - Split Forward reports an unsupported indirect call when a callback passes its own address to another
+    function. The compiler could abort while building the callback table (`split_callback_diagnostic`).
 - A new libEnzyme repairs these faults. Check for each with `Enzyme.has_dogfood_repair`. They need the libEnzyme build that this
   version declares.
   - On Julia 1.10, Reverse now updates the correct array when a recursive call swaps two arguments and returns one of them
