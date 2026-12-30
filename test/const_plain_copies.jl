@@ -17,11 +17,16 @@ struct PlainIntegers
     a::Int
     b::UInt64
 end
+primitive type PlainFlags 32 end  # such as an enum of a C library
 struct PlainNested
     name::Symbol
     handle::PlainHandle
+    flags::PlainFlags
     sizes::NTuple{3, Int}
 end
+plain_nested(name, id) = PlainNested(
+    name, PlainHandle(Ptr{PlainContextData}(8 * id), id), reinterpret(PlainFlags, UInt32(id)), (id, 2id, 3id),
+)
 # These may, or may lead to one: a C function gets data of any type as a `Ptr{Cvoid}`, and the pointers of a GPU package
 # are primitive types.
 struct PlainAddress
@@ -95,10 +100,7 @@ end
             (PlainHandle(context(0), 0), PlainHandle(context(16), 7)),
             (PlainIntegers(0, 0), PlainIntegers(1, 7)),
             ((0, 0, 0), (1, 2, 3)),
-            (
-                PlainNested(:a, PlainHandle(context(0), 0), (0, 0, 0)),
-                PlainNested(:b, PlainHandle(context(16), 7), (1, 2, 3)),
-            ),
+            (plain_nested(:a, 0), plain_nested(:b, 7)),
         )
         @testset "$(typeof(first))" begin
             dx, array = plain_gradient(first, second)

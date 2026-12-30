@@ -7698,7 +7698,7 @@ function may_hide_address(@nospecialize(T::Type), seen::Base.IdSet{Type})::Bool
     T isa Union && return may_hide_address(T.a, seen) || may_hide_address(T.b, seen)
     T <: Union{Symbol, String, Module, DataType} && return false
     T <: Ptr && return opaque_pointer(T) || may_hide_address(eltype(T), seen)
-    Base.isprimitivetype(T) && return !(T <: Union{Integer, AbstractChar, Enum})
+    Base.isprimitivetype(T) && return sizeof(T) >= sizeof(Ptr{Cvoid}) && !(T <: Union{Integer, AbstractChar, Enum})
     T <: Array && return may_hide_address(eltype(T), seen)
     @static if VERSION >= v"1.11-"
         T <: GenericMemory && return may_hide_address(eltype(T), seen)
