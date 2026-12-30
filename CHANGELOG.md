@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse now run a package's own method for a dotted expression such as `f.(u)`. A package can add one to hand
+  the whole array to a library, for example
+  `Base.copyto!(y::Vector{Float64}, bc::Broadcasted{DefaultArrayStyle{1}, <:Any, typeof(f)})`. Enzyme computed such an
+  expression with a loop of its own and never asked which method Julia runs. So the value and the derivatives were those of
+  `f` for each number, without an error. This holds for methods of `copyto!`, `copy`, `similar`, `instantiate` and
+  `materialize` for a `Broadcasted`, also if they are added after a first derivative, and for a rule for one of these calls.
+  Enzyme needs a rule if such a method calls C code that it cannot differentiate, and then gives an error without one.
+  Three other expressions now give what Julia gives: `f.(x)` for an `x` whose indices do not start at one, such as an
+  OffsetArray, had wrong values and read and wrote outside its arrays, and storing into the result of `identity.(x)` failed for
+  a range or a `Symmetric` matrix. Check for `broadcast_copy_methods` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse differentiate structs that hold a `Float16` right beside a `Float32`, such as
   `struct S; h::Float16; f::Float32; v::Vector{Float64}; end`. If a function copied such a struct, as in `v[1] = v[2]`, a swap or
   a filter, or chose one of two, as in `c ? a : b` or `reduce`, Enzyme could end the Julia process while it compiled, with the
