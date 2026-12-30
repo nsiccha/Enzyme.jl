@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer gives a wrong gradient without an error if one array is passed as both `Duplicated` and `Const`, the function
+  stores into it, and another function that is not inlined then reads those elements through the `Const` argument, as in
+  `f(x, z, b) = (z .= 2 .* x; dot_called(b, z))` with `z === b` and `@noinline dot_called(b, z) = …`. It now raises
+  `EnzymeRuntimeActivityError`, as it did before if the reads were inlined. Enzyme had run the whole call in the reverse pass,
+  after it had checked what was stored and read. The same holds if that function reads the elements with `unsafe_load`. Arrays
+  that share no memory gave the right gradient and still do. Check for
+  `overwritten_called_reads` with `Enzyme.has_dogfood_repair`.
+- Checking for an overwritten array on each derivative call is faster if a small mutable object such as a `Ref` holds the array
+  and the function has more than four other arrays to compare it with. Enzyme had searched the object in a general way then. It
+  now compares the array that the object holds at that time directly with any number of others. Check for
+  `inline_array_fields_beside_many` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse differentiate structs that hold a `Float16` right beside a `Float32`, such as
   `struct S; h::Float16; f::Float32; v::Vector{Float64}; end`. If a function copied such a struct, as in `v[1] = v[2]`, a swap or
   a filter, or chose one of two, as in `c ? a : b` or `reduce`, Enzyme could end the Julia process while it compiled, with the
