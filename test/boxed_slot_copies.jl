@@ -83,29 +83,63 @@ end
     end
 end
 
-# The types that a copy of 16 bytes at an argument of the type `Ptr{T}` gets
-function bsc_types_behind_pointer(@nospecialize(T::Type))
-    return LLVM.Context() do ctx
-        mod = LLVM.Module("behind_pointer")
-        fn = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType(), [LLVM.PointerType(LLVM.Int8Type())]))
-        address = string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(Ptr{T})))
-        attributes = LLVM.parameter_attributes(fn)[1]
-        push!(attributes, LLVM.StringAttribute("enzymejl_parmtype", address))
-        push!(attributes, LLVM.StringAttribute("enzymejl_parmtype_ref", string(UInt(Enzyme.Compiler.GPUCompiler.BITS_VALUE))))
-        world = Base.get_world_counter()
-        found = Enzyme.Compiler.memtransfer_entries(
-            world, LLVM.parameters(fn)[1], 16, Enzyme.Compiler.EnzymeContext(world), 0, 0,
-        )
-        LLVM.dispose(mod)
-        found
-    end
+# These hold no floating-point number in the first 16 bytes. Only the first leads to one.
+mutable struct BSCIntegersFirst
+    n::Int
+    m::Int
+    a::Vector{Float64}
+end
+mutable struct BSCCounts
+    n::Int
+    m::Int
 end
 
-# `unsafe_load` of a `Ptr` to a mutable type reads the fields of an object, not references.
-@testset "a Ptr that is not from an array" begin
-    if Sys.WORD_SIZE == 64
-        double, integer = Enzyme.API.DT_Double, Enzyme.API.DT_Integer
-        @test bsc_types_behind_pointer(BSCFloatFirst) == [(double, 0), (integer, 8)]
-        @test bsc_types_behind_pointer(BSCIntFirst) == [(integer, 0), (double, 8)]
+# What Enzyme says of a copy of 16 bytes at `address(builder, parameter)`, in a function with one parameter of the
+# type `P`: the types of the bytes, and whether they hold no derivative and lead to none.
+function bsc_copied_bytes(address::F, @nospecialize(P::Type), llvm_type, convention) where {F}
+    mod = LLVM.Module("copied_bytes")
+    fn = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType(), [llvm_type]))
+    attributes = LLVM.parameter_attributes(fn)[1]
+    push!(attributes, LLVM.StringAttribute("enzymejl_parmtype", string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(P)))))
+    push!(attributes, LLVM.StringAttribute("enzymejl_parmtype_ref", string(UInt(convention))))
+    ptr = LLVM.IRBuilder() do builder
+        LLVM.position!(builder, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+        address(builder, LLVM.parameters(fn)[1])
+    end
+    world = Base.get_world_counter()
+    enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
+    types = Enzyme.Compiler.memtransfer_entries(world, ptr, 16, enzyme_ctx, 0, 0)
+    constant = Enzyme.Compiler.memory_without_derivative(world, ptr, LLVM.ConstantInt(Int64(16)), enzyme_ctx)
+    LLVM.dispose(mod)
+    return types, constant
+end
+
+# The data pointer of an array, as `pointer(v)` loads it
+const BSCStorage = VERSION >= v"1.11-" ? Memory : Vector
+const BSC_DATA_OFFSET = VERSION >= v"1.11-" ? Int(fieldoffset(Memory{Int}, 2)) : 0
+function bsc_data_pointer(builder, array)
+    bytes = LLVM.PointerType(LLVM.Int8Type())
+    at = LLVM.bitcast!(builder, array, LLVM.PointerType(LLVM.Int8Type(), 10))
+    at = LLVM.gep!(builder, LLVM.Int8Type(), at, [LLVM.ConstantInt(Int64(BSC_DATA_OFFSET))])
+    return LLVM.load!(builder, bytes, LLVM.bitcast!(builder, at, LLVM.PointerType(bytes, 10)))
+end
+
+if Sys.WORD_SIZE == 64
+    @testset "what a copy of 16 bytes holds" begin
+        double, integer, pointer = Enzyme.API.DT_Double, Enzyme.API.DT_Integer, Enzyme.API.DT_Pointer
+        LLVM.Context() do ctx
+            object = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), 10)
+            in_array(T) = bsc_copied_bytes(bsc_data_pointer, BSCStorage{T}, object, Enzyme.Compiler.GPUCompiler.MUT_REF)
+            # References, whose objects decide whether they lead to a derivative
+            for (T, constant) in ((BSCFloatFirst, false), (BSCIntFirst, false), (BSCIntegersFirst, false), (BSCCounts, true))
+                @test in_array(T) == ([(pointer, 0), (pointer, 8)], constant)
+            end
+            # `unsafe_load` of a `Ptr` to a mutable type from elsewhere reads the fields of an object.
+            bytes = LLVM.PointerType(LLVM.Int8Type())
+            behind(T) = bsc_copied_bytes((_, ptr) -> ptr, Ptr{T}, bytes, Enzyme.Compiler.GPUCompiler.BITS_VALUE)
+            @test behind(BSCFloatFirst) == ([(double, 0), (integer, 8)], false)
+            @test behind(BSCIntFirst) == ([(integer, 0), (double, 8)], false)
+            @test behind(BSCIntegersFirst) == ([(integer, 0), (integer, 8)], true)
+        end
     end
 end
