@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `make_zero(d)` for a `Dict` or an `IdDict` puts each value at the place of the table where `d` has it. It had inserted the
+  entries again, which can give them other places. The derivative of `d[k]` uses the place from `d`, so with
+  `Duplicated(d, make_zero(d))` derivatives came to other keys without an error. This happened to about one in eight random
+  dictionaries with 8 entries and to half of those with 150, and also after `delete!` or `sizehint!`. The shadow of an `IdDict`
+  now has the keys of the original, so that `dd[k]` finds the derivative also if `k` is an array. `make_zero!` and
+  `remake_zero!` leave the places as they are. Check for `dictionary_shadows` with `Enzyme.has_dogfood_repair`.
+- Reverse keeps the derivative of what a function reads from `deepcopy(d)` of a `Dict` or an `IdDict`. On Julia 1.11 and later
+  it was zero without an error, also for a `Memory` in a struct. On Julia 1.10 Reverse could change keys of `d` that are arrays,
+  or give a derivative to another key. If the copy of an `IdDict` has a new object as the key, as for an array, Reverse stops
+  with an error. Check for `deepcopied_dictionaries` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse no longer crashes Julia after a function waits for a timer, as with `sleep` in a task that it starts.
   Enzyme gives calls in a `try` an exception handler of their own, also in Julia's code for that wait. Leaving the one around
   the call that takes Julia's lock for files and timers released the lock at once, and releasing it again later broke the list

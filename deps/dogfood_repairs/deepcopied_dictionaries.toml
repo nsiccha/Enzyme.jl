@@ -1,0 +1,2 @@
+summary = "Keep the derivative of what Reverse reads from the `deepcopy` of a `Dict`, `IdDict` or `Memory`, and leave the keys alone"
+tests = ["test/dictionary_shadows.jl"]

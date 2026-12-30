@@ -1,0 +1,2 @@
+summary = "Put each value in the `make_zero` shadow of a `Dict` or `IdDict` at the place of the table where the original has it, under the same key"
+tests = ["test/dictionary_shadows.jl", "test/iddict_zero.jl"]

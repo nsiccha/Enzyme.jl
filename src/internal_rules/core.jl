@@ -245,13 +245,20 @@ function EnzymeRules.augmented_primal(
 end
 
 
+# What `deepcopy` copies element by element. Julia 1.11 and later have the tables of dictionaries in a `Memory`.
+@static if VERSION < v"1.11-"
+    const PlainMemory = Array
+else
+    const PlainMemory = Union{Array, Memory}
+end
+
 @inline function accumulate_into(
         into::RT,
         seen::IdDict,
         from::RT,
         primal::RT,
         ::Val{rtact},
-    )::Tuple{RT, RT} where {RT <: Array, rtact}
+    )::Tuple{RT, RT} where {RT <: PlainMemory, rtact}
     if Enzyme.Compiler.guaranteed_const(RT)
         return (into, from)
     end
@@ -275,6 +282,51 @@ end
         end
     end
     return seen[into]
+end
+
+# Equal entries can be at different places in the tables of a dictionary and of its deep copy, so find each value by its
+# key. A key has no derivative: the shadow has the keys of the dictionary itself.
+@inline function accumulate_into(
+        into::RT,
+        seen::IdDict,
+        from::RT,
+        primal::RT,
+        ::Val{rtact},
+    )::Tuple{RT, RT} where {RT <: Union{Dict, IdDict}, rtact}
+    if Enzyme.Compiler.guaranteed_const(RT)
+        return (into, from)
+    end
+    if rtact && into === primal
+        return (into, from)
+    end
+    if !haskey(seen, into)
+        seen[into] = (into, from)
+        for (k, added) in from
+            if !haskey(primal, k) || !haskey(into, k)
+                # The program put this entry into the copy later. Its derivative goes to what was put there.
+                is_same_key(from, deepcopy(k), k) && continue
+                throw(AssertionError("Unimplemented accumulate_into for a key of type $(typeof(k)) that differs from its deep copy, in $RT"))
+            end
+            tup = accumulate_into(into[k], seen, added, primal[k], Val(rtact))
+            replace_value!(into, k, tup[1])
+            replace_value!(from, k, tup[2])
+        end
+    end
+    return seen[into]
+end
+
+is_same_key(::Dict, @nospecialize(a), @nospecialize(b))::Bool = isequal(a, b)
+is_same_key(::IdDict, @nospecialize(a), @nospecialize(b))::Bool = a === b
+
+# Set the value of a key that the dictionary has. This leaves the key itself and the places of all entries.
+@inline function replace_value!(d::Dict, @nospecialize(k), @nospecialize(v))
+    d.vals[Base.ht_keyindex(d, k)] = v
+    return nothing
+end
+@inline function replace_value!(d::IdDict, @nospecialize(k), @nospecialize(v))
+    # `setindex!` can move the entries after many deletions.
+    ccall(:jl_eqtable_put, Any, (Any, Any, Any, Ptr{Cint}), d.ht, k, v, Ref{Cint}(0))
+    return nothing
 end
 
 @inline function accumulate_into(
