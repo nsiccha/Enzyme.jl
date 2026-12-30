@@ -7571,9 +7571,9 @@ else
     end
 end
 
-function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes::Union{Int, Nothing}, enzyme_ctx::EnzymeContext, extra_offset::Int, depth::Int)
-    base, offset = get_base_and_offset(ptr)
-    offset += extra_offset
+# The Julia type that `abs_typeof` knows for the memory behind `base`: whether it is known, the type, how `base`
+# refers to it, and the offset in it of what lies `offset` bytes behind `base`.
+function typed_memory(@nospecialize(base::LLVM.Value), offset::Int, enzyme_ctx::EnzymeContext)
     legal, jTy, byref = abs_typeof(base, enzyme_ctx)
     if !legal && base isa LLVM.GetElementPtrInst
         # A GEP with a dynamic index into the elements of a `Ptr{T}`, with trailing constant
@@ -7584,12 +7584,13 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
             offset += inner
         end
     end
-    if !legal
-        if base isa LLVM.AllocaInst && nbytes !== nothing && offset >= 0 && depth < 4
-            return alloca_memtransfer_entries(world, base, offset, nbytes, enzyme_ctx, depth)
-        end
-        return nothing
-    end
+    return legal, jTy, byref, offset
+end
+
+# What `nbytes` bytes at `offset` in the memory of `typed_memory` are part of: a Julia type, their offset in it,
+# their number, and the distance between the elements if they go past the first one (otherwise 0). `nothing` if the
+# type does not tell.
+function copied_layout(@nospecialize(jTy), byref, offset::Int, nbytes::Union{Int, Nothing})::Union{Nothing, Tuple{Type, Int, Int, Int}}
     if byref == GPUCompiler.BITS_VALUE && jTy <: Ptr
         ET = eltype(jTy)
         if Base.isconcretetype(ET)
@@ -7599,7 +7600,7 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
                 byref = GPUCompiler.MUT_REF
                 offset = Base.mod(offset, sz_et)
                 if nbytes !== nothing && offset + nbytes > sz_et && allocatedinline(ET)
-                    return fullmd_entries(world, ET, offset, nbytes, sz_et)
+                    return (ET, offset, nbytes, sz_et)
                 end
             end
         end
@@ -7621,12 +7622,92 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
     @assert offset >= 0
     # With BITS_VALUE, `ptr` is itself the value of type `jTy`, not a pointer to one.
     if byref != GPUCompiler.BITS_VALUE && offset < size && nbytes !== nothing && size - offset >= nbytes
-        return fullmd_entries(world, jTy, offset, nbytes)
+        return (jTy, offset, nbytes, 0)
     elseif byref == GPUCompiler.BITS_VALUE && jTy <: Ptr && eltype(jTy) == Any
         # Todo generalize this
-        return fullmd_entries(world, jTy, 0, sizeof(Ptr{Cvoid}))
+        return (jTy, 0, sizeof(Ptr{Cvoid}), 0)
     end
     return nothing
+end
+
+function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes::Union{Int, Nothing}, enzyme_ctx::EnzymeContext, extra_offset::Int, depth::Int)
+    base, offset = get_base_and_offset(ptr)
+    legal, jTy, byref, offset = typed_memory(base, offset + extra_offset, enzyme_ctx)
+    if !legal
+        if base isa LLVM.AllocaInst && nbytes !== nothing && offset >= 0 && depth < 4
+            return alloca_memtransfer_entries(world, base, offset, nbytes, enzyme_ctx, depth)
+        end
+        return nothing
+    end
+    layout = copied_layout(jTy, byref, offset, nbytes)
+    layout === nothing && return nothing
+    T, offset, nbytes, stride = layout
+    return stride == 0 ? fullmd_entries(world, T, offset, nbytes) : fullmd_entries(world, T, offset, nbytes, stride)
+end
+
+# On a `memcpy` or `memmove`: the Julia type of the bytes that it copies says that they hold no derivative and lead to
+# none.
+const COPY_WITHOUT_DERIVATIVE = "enzymejl_copy_without_derivative"
+
+# Whether the Julia type of the `sz` bytes at `ptr` says that they hold no derivative and lead to none, such as integers,
+# a pointer to an object of a C library or a `String`. `nothing` if no type is known for them.
+function memory_without_derivative(world::UInt, @nospecialize(ptr::LLVM.Value), @nospecialize(sz::LLVM.Value), enzyme_ctx::EnzymeContext)::Union{Nothing, Bool}
+    sz isa LLVM.ConstantInt || return nothing
+    base, offset = get_base_and_offset(ptr)
+    legal, jTy, byref, offset = typed_memory(base, offset, enzyme_ctx)
+    legal || return nothing
+    # Code that copies the bytes of any data casts its address to a `Ptr{UInt8}` or a `Ptr{UInt64}`.
+    byref == GPUCompiler.BITS_VALUE && jTy <: Ptr && Base.isprimitivetype(eltype(jTy)) && return nothing
+    layout = copied_layout(jTy, byref, offset, convert(Int, sz))
+    layout === nothing && return nothing
+    T, offset, nbytes, stride = layout
+    return stride == 0 ? bytes_without_derivative(T, offset, nbytes, world) : type_without_derivative(T, world)
+end
+
+# The same for what `copy`, a `memcpy` or `memmove`, copies: by the type of where that goes, or else of where it is from.
+function copy_without_derivative(world::UInt, copy::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Bool
+    into, from, size = copy.operands[1], copy.operands[2], copy.operands[3]
+    known = memory_without_derivative(world, into, size, enzyme_ctx)
+    known === nothing && (known = memory_without_derivative(world, from, size, enzyme_ctx))
+    return known === true
+end
+
+# Whether no field of a `T` with a byte in the `nbytes` bytes at `offset` holds a derivative or leads to one.
+function bytes_without_derivative(@nospecialize(T::Type), offset::Int, nbytes::Int, world::UInt)::Bool
+    type_without_derivative(T, world) && return true
+    (Base.isconcretetype(T) && Base.isstructtype(T) && !is_reference_typetree(T)) || return false
+    for f in 1:fieldcount(T)
+        at = Int(fieldoffset(T, f))
+        size = Int(Base.DataTypeFieldDesc(T)[f].size)
+        (at < offset + nbytes && offset < at + size) || continue
+        FT = typed_fieldtype(T, f)
+        type_without_derivative(FT, world) && continue
+        (allocatedinline(FT) && bytes_without_derivative(FT, offset - at, nbytes, world)) || return false
+    end
+    return true
+end
+
+type_without_derivative(@nospecialize(T::Type), world::UInt)::Bool =
+    guaranteed_const_nongen(T, world) && !may_hide_address(T, Base.IdSet{Type}())
+
+# Whether a `T`, which `guaranteed_const_nongen` says has no derivative, may have the address of data of another type,
+# which may have one: in an `opaque_pointer`, or in a primitive type of a package, such as the `CuPtr` of CUDA.
+function may_hide_address(@nospecialize(T::Type), seen::Base.IdSet{Type})::Bool
+    T in seen && return false
+    push!(seen, T)
+    T isa Union && return may_hide_address(T.a, seen) || may_hide_address(T.b, seen)
+    T <: Union{Symbol, String, Module, DataType} && return false
+    T <: Ptr && return opaque_pointer(T) || may_hide_address(eltype(T), seen)
+    Base.isprimitivetype(T) && return !(T <: Union{Integer, AbstractChar, Enum})
+    T <: Array && return may_hide_address(eltype(T), seen)
+    @static if VERSION >= v"1.11-"
+        T <: GenericMemory && return may_hide_address(eltype(T), seen)
+    end
+    (Base.isconcretetype(T) && Base.isstructtype(T)) || return true
+    for f in 1:fieldcount(T)
+        may_hide_address(typed_fieldtype(T, f), seen) && return true
+    end
+    return false
 end
 
 """
@@ -8678,6 +8759,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 end
                 if md !== nothing
                     inst.metadata["enzyme_truetype"] = md
+                end
+                if intr != LLVM.Intrinsic("llvm.memset") && copy_without_derivative(job.world, inst, enzyme_ctx)
+                    inst.metadata[COPY_WITHOUT_DERIVATIVE] = MDNode(LLVM.Metadata[])
                 end
             end
         end

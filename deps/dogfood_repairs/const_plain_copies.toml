@@ -1,0 +1,2 @@
+summary = "Reverse accepts a Const object into which a function copies a struct without a derivative, such as a handle of a C library with a number; copyto! between CUDA arrays with a constant source stopped with 'Constant data is used as temporary storage for differentiated values' with CUDA 6.6"
+tests = ["test/const_plain_copies.jl"]

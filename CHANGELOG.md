@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer refuses a `Const` object because a function copies a struct without a derivative into it, such as a handle
+  of a C library with a number, or a few integers. It stopped with the error "Constant data is used as temporary storage for
+  differentiated values". That happened for `copyto!(dst, src)` between two CUDA arrays with `Const(src)`: a `CuArray` also
+  says which stream used it last, and CUDA 6.6 keeps that as such a struct. Enzyme now looks at the Julia type of the
+  copied bytes. A struct with a number, with a reference to one or with a `Ptr{Float64}` still counts, as before. Check for
+  `const_plain_copies` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer gives a wrong gradient without an error if one array is passed as both `Duplicated` and `Const`, the function
   stores into it, and another function that is not inlined then reads those elements through the `Const` argument, as in
   `f(x, z, b) = (z .= 2 .* x; dot_called(b, z))` with `z === b` and `@noinline dot_called(b, z) = …`. It now raises

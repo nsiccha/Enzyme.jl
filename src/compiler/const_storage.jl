@@ -2034,7 +2034,7 @@ function storage_use(
     end
     relocating = Set{LLVM.Instruction}()
     for (at, move) in moves
-        relocates_block!(relocating, move, at, paths, dead) && continue
+        (relocates_block!(relocating, move, at, paths, dead) || copies_no_derivative(move)) && continue
         record_access!(use.reads, below(at), move)
         record_access!(use.loads, whole_block(at), move)
     end
@@ -2381,11 +2381,12 @@ end
 # Whether the walk only asks where the numbers in memory that the function makes come from.
 asks_for_origins(summaries::StorageSummaries)::Bool = summaries.origins !== nothing && !summaries.direct
 
-# What `call` copies from, if it copies a block of memory or references to where `ptr` points.
+# What `call` copies from, if it copies a block of memory or references to where `ptr` points, and what it copies may
+# have a derivative.
 function copied_into(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Union{Nothing, LLVM.Value}
     nm = called_function_name(call)
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
-        return call.arguments[1] == ptr ? call.arguments[2] : nothing
+        return call.arguments[1] == ptr && !copies_no_derivative(call) ? call.arguments[2] : nothing
     end
     public_runtime_name(nm) in REFERENCE_COPIES || return nothing
     return (call.arguments[1] == ptr || call.arguments[2] == ptr) ? call.arguments[3] : nothing
@@ -6811,6 +6812,11 @@ function reach!(
     return nothing
 end
 
+# Whether `copy`, a `memcpy` or `memmove`, moves nothing that has a derivative or leads to one, as the Julia type says
+# (`memory_without_derivative`). Julia copies a struct of two words or more this way, such as a handle of a C library
+# with a number. A load or a store of a single word shows what it is by its LLVM type.
+copies_no_derivative(copy::LLVM.Instruction)::Bool = haskey(copy.metadata, COPY_WITHOUT_DERIVATIVE)
+
 # Whether `copy`, a `memcpy` or `memmove`, copies into a stack slot from which only numbers
 # are read that stay integers (`only_integers_read`).
 function copies_integers(copy::LLVM.CallInst, dead::Set{LLVM.BasicBlock}, seen::Set{LLVM.Value})::Bool
@@ -6979,7 +6985,7 @@ function call_storage_use!(
     direct = summaries.direct
     nm = called_function_name(user)
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
-        if user.operands[1] == cur && !(gutils === nothing && asks_for_origins(summaries)) &&
+        if user.operands[1] == cur && !copies_no_derivative(user) && !(gutils === nothing && asks_for_origins(summaries)) &&
                 may_be_active(gutils, user.operands[2], summaries)
             record_access!(use.stores, whole_block(path), user)
         end
@@ -6989,7 +6995,7 @@ function call_storage_use!(
             elseif user.operands[1] != cur && !path.deep && path.offset == 0 && !isempty(path.fields)
                 # Possibly the move of the block to new memory (`relocates_block!`).
                 push!(moves, (path, user))
-            else
+            elseif !copies_no_derivative(user)
                 record_access!(use.reads, below(path), user)
                 record_access!(use.loads, whole_block(path), user)
             end
