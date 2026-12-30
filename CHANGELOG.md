@@ -82,6 +82,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   to differentiated numbers into a `Const` object and read the numbers back through it. Reverse now raises
   `EnzymeRuntimeActivityError` for a direct read through the copy and when Julia 1.13 copies the pointer as an integer.
   Check for `const_copied_addresses` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse silently lost part or all of a gradient when a called function wrote
+  differentiated numbers through a pointer into a `Const` array and the caller read them back.
+  Reverse now raises `EnzymeRuntimeActivityError` for both a single store and a bulk copy.
+  Check for `const_pointer_writes` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer gives a wrong gradient without an error if one array is passed as both `Duplicated` and `Const`, the function
   stores into it, and another function that is not inlined then reads those elements through the `Const` argument, as in
   `f(x, z, b) = (z .= 2 .* x; dot_called(b, z))` with `z === b` and `@noinline dot_called(b, z) = …`. It now raises
