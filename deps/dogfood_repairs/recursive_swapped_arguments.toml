@@ -1,0 +1,3 @@
+summary = "On Julia 1.10, Reverse follows the array returned by a recursive call that swaps its arguments"
+libenzyme_build = "22b9389bfdac9e030bc1c230ce1a0180b8c14a25"
+tests = ["test/recursive_swapped_arguments.jl"]

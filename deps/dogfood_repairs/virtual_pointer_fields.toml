@@ -1,0 +1,2 @@
+summary = "In C and C++, a method called through a pointer can read constant data whose address another method stored in an active object"
+libenzyme_build = "22b9389bfdac9e030bc1c230ce1a0180b8c14a25"
