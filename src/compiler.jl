@@ -159,8 +159,20 @@ if isdefined(GPUCompiler, :llvm_targetinfo)
     GPUCompiler.llvm_targetinfo(target::EnzymeTarget) = GPUCompiler.llvm_targetinfo(target.target)
 end
 GPUCompiler.nest_target(::EnzymeTarget, other::AbstractCompilerTarget) = EnzymeTarget(other)
+# The function that contains the derivative can be compiled for a derivative itself, see
+# `kernel_rule_config`.
+GPUCompiler.nest_target(::EnzymeTarget, other::EnzymeTarget) = other
 GPUCompiler.have_fma(target::EnzymeTarget, T::Type) = GPUCompiler.have_fma(target.target, T)
 GPUCompiler.dwarf_version(target::EnzymeTarget) = GPUCompiler.dwarf_version(target.target)
+GPUCompiler.julia_datalayout(target::EnzymeTarget) = GPUCompiler.julia_datalayout(target.target)
+# Functions of the target that only later versions of GPUCompiler have.
+for name in (:backend_llvm_version, :llvm_library, :optimization_options, :syncscope_memory)
+    isdefined(GPUCompiler, name) || continue
+    @eval GPUCompiler.$name(target::EnzymeTarget) = GPUCompiler.$name(target.target)
+end
+if isdefined(GPUCompiler, :llvm_syncscope)
+    GPUCompiler.llvm_syncscope(target::EnzymeTarget, name::String) = GPUCompiler.llvm_syncscope(target.target, name)
+end
 
 module Runtime end
 
@@ -561,7 +573,16 @@ else
     # rule or not inlining a rev mode rule. Otherwise, all caches can be re-used.
     const GLOBAL_FWD_CACHE = GPUCompiler.CodeCache()
     const GLOBAL_REV_CACHE = GPUCompiler.CodeCache()
+    # Code for a kernel calls the kernel's methods, so each set of method tables has its own cache.
+    const KERNEL_CACHES = Dict{Tuple{Bool, Tuple}, GPUCompiler.CodeCache}()
+    const KERNEL_CACHES_LOCK = ReentrantLock()
     function enzyme_ci_cache(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
+        target = job.config.target
+        target isa EnzymeTarget && (target = target.target)
+        if !(target isa GPUCompiler.NativeCompilerTarget)
+            key = (job.config.params.mode == API.DEM_ForwardMode, method_tables(GPUCompiler.method_table_view(job)))
+            return @lock KERNEL_CACHES_LOCK get!(GPUCompiler.CodeCache, KERNEL_CACHES, key)
+        end
         return if job.config.params.mode == API.DEM_ForwardMode
             GLOBAL_FWD_CACHE
         else
@@ -589,6 +610,7 @@ end
 
 import ..Enzyme: @safe_debug, @safe_info, @safe_warn, @safe_error
 
+include("compiler/kernel_rules.jl")
 include("compiler/utils.jl")
 
 # Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
@@ -2639,13 +2661,29 @@ function nested_codegen!(
 
     # 3) Use the MI to create the correct augmented fwd/reverse
     # TODO:
-    #  - GPU support
     #  - When OrcV2 only use a MaterializationUnit to avoid mutation of the module here
 
-    target = DefaultCompilerTarget()
-    params = PrimalCompilerParams(mode)
-    job = CompilerJob(funcspec, CompilerConfig(target, params; kernel = false, libraries = true, toplevel = true, optimize = false, cleanup = false, only_entry = false, validate = false, entry_abi = :specfunc), world)
+    # Each job has a type of its own. The one for the host is concrete, so Julia can compile
+    # `emit_nested!` for it, and what that calls, before the first derivative.
+    kernel = enzyme_ctx.kernel
+    decl = if kernel isa KernelContext
+        emit_nested!(mode, mod, funcspec, kernel_function_job(kernel, funcspec, world), alwaysinline, enzyme_ctx)
+    else
+        emit_nested!(mode, mod, funcspec, host_function_job(mode, funcspec, world), alwaysinline, enzyme_ctx)
+    end
+    enzyme_ctx.nested_cache[cache_key] = decl.name
+    return decl
+end
 
+# Compile `funcspec` with `job` into a module of its own, and declare it in `mod`.
+function emit_nested!(
+        mode::API.CDerivativeMode,
+        mod::LLVM.Module,
+        funcspec::Core.MethodInstance,
+        job::CompilerJob,
+        alwaysinline::Bool,
+        enzyme_ctx::EnzymeContext,
+    )
     GPUCompiler.prepare_job!(job)
     otherMod_any, meta = emit_unresolved_llvm(job)
     otherMod = otherMod_any::LLVM.Module
@@ -2691,7 +2729,13 @@ function nested_codegen!(
 
     # Apply first stage of optimization's so that this module is at the same stage as `mod`
     record_literal_objects!(enzyme_ctx, otherMod)
-    optimize!(otherMod, JIT.get_tm(), enzyme_ctx)
+    if enzyme_ctx.kernel === nothing
+        optimize!(otherMod, JIT.get_tm(), enzyme_ctx)
+    else
+        target_machine = GPUCompiler.llvm_machine(job.config.target)
+        target_info = @static isdefined(GPUCompiler, :llvm_targetinfo) ? GPUCompiler.llvm_targetinfo(job.config.target) : nothing
+        optimize!(otherMod, target_machine, enzyme_ctx, target_info)
+    end
 
     if DumpPostNestedOpt[]
         API.EnzymeDumpModuleRef(otherMod.ref)
@@ -2741,12 +2785,10 @@ function nested_codegen!(
     end
 
     lfn.linkage = LLVM.Linkage.External
-    decl = declare_nested!(mod, lfn)
-    enzyme_ctx.nested_cache[cache_key] = decl.name
-    return decl
+    return declare_nested!(mod, lfn)
 end
 
-# Declare `lfn`, a function that `nested_codegen!` compiled into a module of its own, in `mod`.
+# Declare `lfn`, a function that `emit_nested!` compiled into a module of its own, in `mod`.
 # The declaration is bound to it by name when the modules are linked.
 function declare_nested!(mod::LLVM.Module, lfn::LLVM.Function)::LLVM.Function
     name = LLVM.name(lfn)
@@ -7571,6 +7613,52 @@ else
     end
 end
 
+# Whether `ptr` is an address in the element storage of a Julia array. If the elements are not stored
+# inline, that storage holds references to them. A `Ptr{T}` from elsewhere can point to the fields of a `T`,
+# which is how `unsafe_load` reads it.
+function is_address_in_array(@nospecialize(ptr::LLVM.Value), enzyme_ctx::EnzymeContext)::Bool
+    while ptr isa Union{LLVM.GetElementPtrInst, LLVM.BitCastInst}
+        ptr = ptr.operands[1]
+    end
+    boxed_storage_type(ptr, enzyme_ctx) === nothing || return true
+    @static if VERSION >= v"1.11-"
+        # `pointer(v)` loads the data pointer and uses it without `julia.gc_loaded`.
+        ptr isa LLVM.LoadInst || return false
+        holder, offset = get_base_and_offset(ptr.operands[1])
+        known, T, byref = abs_typeof(holder, enzyme_ctx)
+        return known && byref != GPUCompiler.BITS_VALUE && has_data_pointer_at(T, offset)
+    else
+        return false
+    end
+end
+
+@static if VERSION >= v"1.11-"
+    # Whether an object of the type `T` has the data pointer of a `Memory` or `MemoryRef` at `offset`,
+    # which can be in a field stored inline, as in an `Array`.
+    function has_data_pointer_at(@nospecialize(T), offset::Int)::Bool
+        while T isa DataType && isconcretetype(T)
+            T <: GenericMemory && return offset == fieldoffset(T, 2)
+            T <: GenericMemoryRef && return offset == 0
+            field = 0
+            for i in 1:fieldcount(T)
+                fieldoffset(T, i) <= offset && (field = i)
+            end
+            field == 0 && return false
+            offset -= Int(fieldoffset(T, field))
+            T = fieldtype(T, field)
+            allocatedinline(T) || return false
+        end
+        return false
+    end
+end
+
+# Whether the memory of `typed_memory` holds references to objects of the type `eltype(jTy)`, not their fields.
+function holds_references(@nospecialize(base::LLVM.Value), @nospecialize(jTy), byref, enzyme_ctx::EnzymeContext)::Bool
+    byref == GPUCompiler.BITS_VALUE && jTy <: Ptr || return false
+    ET = eltype(jTy)
+    return Base.isconcretetype(ET) && !allocatedinline(ET) && is_address_in_array(base, enzyme_ctx)
+end
+
 # The Julia type that `abs_typeof` knows for the memory behind `base`: whether it is known, the type, how `base`
 # refers to it, and the offset in it of what lies `offset` bytes behind `base`.
 function typed_memory(@nospecialize(base::LLVM.Value), offset::Int, enzyme_ctx::EnzymeContext)
@@ -7639,6 +7727,11 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
         end
         return nothing
     end
+    if holds_references(base, jTy, byref, enzyme_ctx)
+        nbytes === nothing && return nothing
+        slot = sizeof(Ptr{Cvoid})
+        return fullmd_entries(world, Ptr{Cvoid}, Base.mod(offset, slot), nbytes, slot)
+    end
     layout = copied_layout(jTy, byref, offset, nbytes)
     layout === nothing && return nothing
     T, offset, nbytes, stride = layout
@@ -7649,6 +7742,11 @@ end
 # none.
 const COPY_WITHOUT_DERIVATIVE = "enzymejl_copy_without_derivative"
 
+# Julia 1.13 can copy a struct one machine word at a time. An integer load followed by a store
+# then copies a pointer just as a memcpy would. Remember which pointers can lead to differentiated
+# data while the Julia field type still distinguishes an opaque address from a library handle.
+const COPIED_ADDRESS = "enzymejl_copied_address"
+
 # Whether the Julia type of the `sz` bytes at `ptr` says that they hold no derivative and lead to none, such as integers,
 # a pointer to an object of a C library or a `String`. `nothing` if no type is known for them.
 function memory_without_derivative(world::UInt, @nospecialize(ptr::LLVM.Value), @nospecialize(sz::LLVM.Value), enzyme_ctx::EnzymeContext)::Union{Nothing, Bool}
@@ -7658,6 +7756,7 @@ function memory_without_derivative(world::UInt, @nospecialize(ptr::LLVM.Value), 
     legal || return nothing
     # Code that copies the bytes of any data casts its address to a `Ptr{UInt8}` or a `Ptr{UInt64}`.
     byref == GPUCompiler.BITS_VALUE && jTy <: Ptr && Base.isprimitivetype(eltype(jTy)) && return nothing
+    holds_references(base, jTy, byref, enzyme_ctx) && return type_without_derivative(eltype(jTy), world)
     layout = copied_layout(jTy, byref, offset, convert(Int, sz))
     layout === nothing && return nothing
     T, offset, nbytes, stride = layout
@@ -8155,13 +8254,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     primal_target = (job.config.target::EnzymeTarget).target
     primal_params = params.params
-    if primal_target isa GPUCompiler.NativeCompilerTarget
-        if !(primal_params isa PrimalCompilerParams)
-            # XXX: This means mode is not propagated and rules are not applied for GPU code.
-            @safe_debug "NativeCompilerTarget without primal compiler params" primal_params
-        end
-    else
-        # XXX: This means mode is not propagated and rules are not applied for GPU code.
+    if primal_target isa GPUCompiler.NativeCompilerTarget && !(primal_params isa PrimalCompilerParams)
+        # XXX: This means mode is not propagated and rules are not applied.
+        @safe_debug "NativeCompilerTarget without primal compiler params" primal_params
     end
     primal_config = CompilerConfig(
         primal_target,
@@ -8177,9 +8272,15 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         entry_abi = :specfunc,
     )
     primal_job = CompilerJob(primal, primal_config, job.world)
-    @safe_debug "Emit LLVM with" primal_job
-    GPUCompiler.prepare_job!(primal_job)
-    mod, meta = emit_unresolved_llvm(primal_job)
+    # The job that keeps the calls with a rule. For the host, the parameters of the job do that.
+    rule_job = primal_job
+    if !(primal_target isa GPUCompiler.NativeCompilerTarget)
+        rule_job = CompilerJob(primal, kernel_rule_config(primal_config, mode), job.world)
+        enzyme_ctx.kernel = KernelContext(rule_job.config, GPUCompiler.get_interpreter(job))
+    end
+    @safe_debug "Emit LLVM with" rule_job
+    GPUCompiler.prepare_job!(rule_job)
+    mod, meta = emit_unresolved_llvm(rule_job)
     # `emit_llvm` is not concretely inferred, so without this assertion every
     # subsequent use of `mod` (e.g. `LLVM.context(mod)`) is a dynamic dispatch
     # through jl_apply_generic, which forces boxing and GC-rooting across it.
@@ -8188,7 +8289,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     make_slots_symbolic!(mod, enzyme_ctx)
     edges = enzyme_ctx.edges
 
-    primal_interp = GPUCompiler.get_interpreter(primal_job)
+    primal_interp = GPUCompiler.get_interpreter(rule_job)
     invoke_error_only_callees!(mod, primal_job, meta, primal_interp, enzyme_ctx)
     prepare_llvm(primal_interp, mod, primal_job, meta, enzyme_ctx)
     for f in mod.functions
@@ -8697,6 +8798,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                     inst.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
                     if isa(inst, LLVM.LoadInst)
                         mark_load_dereferenceable!(inst, source_typ, byref)
+                        if codegen_typ isa LLVM.IntegerType && byref == GPUCompiler.BITS_VALUE &&
+                                source_typ <: Ptr && !type_without_derivative(source_typ, job.world)
+                            for user in inst.users
+                                user isa LLVM.StoreInst && user.operands[1] == inst || continue
+                                inst.metadata[COPIED_ADDRESS] = MDNode(LLVM.Metadata[])
+                                break
+                            end
+                        end
                     end
 
                     @static if VERSION < v"1.11-"
@@ -10381,6 +10490,10 @@ function clear_caches!()
         # not hold them. The `CodeInstance`s carry `invoke` and `specptr` addresses.
         empty!(GLOBAL_FWD_CACHE.dict)
         empty!(GLOBAL_REV_CACHE.dict)
+        @lock KERNEL_CACHES_LOCK empty!(KERNEL_CACHES)
+        @static if !HAS_GPUCOMPILER_2
+            @lock KernelRuleCachesLock empty!(KernelRuleCaches)
+        end
     end
     return nothing
 end

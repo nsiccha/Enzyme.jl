@@ -1,0 +1,2 @@
+summary = "autodiff_deferred inside a kernel uses custom rules, where it ignored them without an error or stopped with InvalidIRError at julia.get_pgcstack"
+tests = ["test/kernel_rules.jl", "test/integration/OpenCL/runtests.jl"]

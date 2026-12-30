@@ -128,6 +128,23 @@ case("make_zero") do
     z.a == [0.0, 0.0] && z.b[1] == 0.0 && z.b[2] == [0.0]
 end
 
+# A tuple containing a Ref needs both tuple construction and a mutable field write.
+case("make_zero of a tuple holding a Ref") do
+    v = [2.0]
+    cache = (Ref(v),)
+    direct = make_zero(v)
+    shadow = make_zero(cache)
+    direct == [0.0] && direct !== v &&
+        shadow isa typeof(cache) && shadow[1] !== cache[1] &&
+        shadow[1][] == [0.0] && shadow[1][] !== v && shadow[1][] !== direct &&
+        cache[1][] === v && v == [2.0]
+end
+case("make_zero! of a Ref holding a tuple") do
+    r = Ref((2.0,))
+    make_zero!(r)
+    r[] === (0.0,)
+end
+
 # A broadcast, through Enzyme's broadcast overrides.
 case("broadcast") do
     dx = zero(x)
@@ -166,6 +183,8 @@ const SOURCE_LOADED_CASES = [
     "forward gradient",
     "split mode",
     "make_zero",
+    "make_zero of a tuple holding a Ref",
+    "make_zero! of a Ref holding a tuple",
     "broadcast",
     "non-generated ABI reverse",
     "non-generated ABI forward",

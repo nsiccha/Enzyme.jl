@@ -262,3 +262,5 @@ end
     @test occursin("BoundsError", msg)
     @test !occursin("Enzyme", msg)
 end
+
+include("custom_rules.jl")

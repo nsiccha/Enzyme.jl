@@ -248,6 +248,9 @@ mutable struct EnzymeContext
     # The addresses of the objects in the code before LLVM optimizes it, in order. Before Julia 1.12 they are
     # numbers, and LLVM adds the offset of a field to them; see `Compiler.literal_object_at`.
     literal_objects::Vector{UInt}
+    # For a derivative that is linked into a kernel, a `Compiler.KernelContext`: what the functions
+    # that Enzyme adds to it are compiled with. `nothing` for the host.
+    kernel::Any
     # The world age in which the compiler itself is running (as opposed to `world`, which
     # is the world of the user code being differentiated). Restored in C -> Julia
     # `@cfunction` callbacks so they stay in the compiler's world (e.g. a `FrozenWorld` or
@@ -282,6 +285,7 @@ mutable struct EnzymeContext
         IdDict{Any, Any}(),
         Base.IdSet{Any}(),
         UInt[],
+        nothing,
         ccall(:jl_get_tls_world_age, UInt, ())
     )
 end

@@ -33,6 +33,10 @@ struct PlainAddress
     at::Ptr{Cvoid}
     id::UInt64
 end
+struct PlainByteAddress
+    id::UInt64
+    at::Ptr{UInt8}
+end
 primitive type PlainDevicePointer{T} 64 end
 struct PlainDeviceMemory
     at::PlainDevicePointer{Cvoid}
@@ -113,16 +117,29 @@ end
     end
 end
 
-# What the array gets may be a number that depends on `x`.
-@testset "copies of what may be differentiated" begin
-    @test_throws PlainCopyError plain_gradient(PlainNumbers(0, 0), PlainNumbers(1, 7))
-    @test_throws PlainCopyError plain_gradient(PlainMixed(0, 0), PlainMixed(1, 7))
-    @test_throws PlainCopyError plain_gradient(PlainRawNumbers(C_NULL, 0), PlainRawNumbers(Ptr{Float64}(16), 7))
+# These types could carry differentiated data, but the values here are independent of `x`.
+# If Enzyme accepts the copy, the two calls add 6 to x[1] and the gradient must be the same as above.
+@testset "copies of values independent of the input" begin
     device(address) = PlainDeviceMemory(reinterpret(PlainDevicePointer{Cvoid}, UInt64(address)), address)
-    @test_throws PlainCopyError plain_gradient(device(0), device(16))
+    for (a, b) in (
+            (PlainNumbers(0, 0), PlainNumbers(1, 7)),
+            (PlainMixed(0, 0), PlainMixed(1, 7)),
+            (PlainRawNumbers(C_NULL, 0), PlainRawNumbers(Ptr{Float64}(16), 7)),
+            (device(0), device(16)),
+        )
+        @testset "$(typeof(a))" begin
+            result = try
+                first(plain_gradient(a, b))
+            catch err
+                err isa PlainCopyError || rethrow()
+                err
+            end
+            @test result isa PlainCopyError || result == [5.0, 8.0]
+        end
+    end
 end
 
-# Here it does, and is read back: without the error, its derivative would be lost.
+# Here the stored data depends on `x` and is read back. Without the error its derivative would be lost.
 struct PlainReference
     data::Vector{Float64}
     id::UInt64
@@ -131,10 +148,15 @@ plain_made(::Type{PlainNumbers}, x) = PlainNumbers(x[1], x[2])
 plain_made(::Type{PlainMixed}, x) = PlainMixed(1, x[1])
 plain_made(::Type{PlainReference}, x) = PlainReference(x, 1)
 plain_made(::Type{PlainAddress}, x) = PlainAddress(Ptr{Cvoid}(pointer(x)), 1)
+plain_made(::Type{PlainByteAddress}, x) = PlainByteAddress(1, Ptr{UInt8}(pointer(x)))
+plain_made(::Type{PlainRawNumbers}, x) = PlainRawNumbers(pointer(x), 1)
 @noinline plain_value(n::PlainNumbers) = n.a * n.b
 @noinline plain_value(n::PlainMixed) = n.b * n.b
 @noinline plain_value(n::PlainReference) = n.data[1] * n.data[2]
-@noinline plain_value(n::PlainAddress) = unsafe_load(Ptr{Float64}(n.at), 1) * unsafe_load(Ptr{Float64}(n.at), 2)
+@noinline function plain_value(n::Union{PlainAddress, PlainByteAddress, PlainRawNumbers})
+    p = Ptr{Float64}(n.at)
+    return unsafe_load(p, 1) * unsafe_load(p, 2)
+end
 @noinline plain_fill!(owner, holder) = (owner.now = holder.now; nothing)
 function plain_through(owner::PlainOwner{T}, holder::PlainHolder{T}, x) where {T}
     holder.now = plain_made(T, x)
@@ -142,21 +164,39 @@ function plain_through(owner::PlainOwner{T}, holder::PlainHolder{T}, x) where {T
     owner.before = owner.now
     return GC.@preserve x plain_value(owner.before)
 end
-function plain_through_gradient(::Type{T}) where {T}
-    first = plain_made(T, [1.0, 1.0])
+function plain_direct(owner::PlainOwner{T}, holder::PlainHolder{T}, x) where {T}
+    holder.now = plain_made(T, x)
+    plain_fill!(owner, holder)
+    p = Ptr{Float64}(owner.now.at)
+    return GC.@preserve x unsafe_load(p, 1) * unsafe_load(p, 2)
+end
+function plain_unread(owner::PlainOwner{T}, holder::PlainHolder{T}, x) where {T}
+    holder.now = plain_made(T, x)
+    plain_fill!(owner, holder)
+    return unsafe_load(Ptr{Float64}(owner.before.at)) * x[1] * x[2]
+end
+function plain_through_gradient(::Type{T}, f = plain_through) where {T}
+    initial = [1.0, 1.0]
+    first = plain_made(T, initial)
     holder = PlainHolder(first)
     x = [2.0, 5.0]
     dx = zero(x)
-    autodiff(
-        Reverse, plain_through, Active, Const(PlainOwner(first, first, 0, 0.0)),
+    GC.@preserve initial autodiff(
+        Reverse, f, Active, Const(PlainOwner(first, first, 0, 0.0)),
         Duplicated(holder, make_zero(holder)), Duplicated(x, dx),
     )
     return dx
 end
 
 @testset "differentiated values copied through a constant object" begin
-    for T in (PlainNumbers, PlainMixed, PlainReference, PlainAddress)
+    # Julia 1.13 can copy each word separately. Test the pointer in both the first and the second word.
+    @testset "$T" for T in (PlainNumbers, PlainMixed, PlainReference, PlainAddress, PlainByteAddress, PlainRawNumbers)
         @test_throws PlainCopyError plain_through_gradient(T)
+    end
+    @testset "read directly through $T" for T in (PlainAddress, PlainByteAddress, PlainRawNumbers)
+        @test_throws PlainCopyError plain_through_gradient(T, plain_direct)
+        # A read through the untouched pointer in the same object is fine.
+        @test plain_through_gradient(T, plain_unread) == [5.0, 2.0]
     end
 end
 
