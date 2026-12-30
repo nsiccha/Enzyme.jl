@@ -13,11 +13,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and to half of those with 150, and also after `delete!` or `sizehint!`. The shadow of an `IdDict` now has the keys of the
   original, so that `dd[k]` finds the derivative also if `k` is an array. `make_zero!` and `remake_zero!` keep the places and
   the keys. Check for `dictionary_shadows` with `Enzyme.has_dogfood_repair`.
-- Reverse keeps the derivative of what a function reads from `deepcopy(d)` of a `Dict` or an `IdDict`, also if the function
-  then replaces or deletes entries of `d` or of the copy. On Julia 1.11 and later it was zero without an error, also for a
-  `Memory` in a struct. On Julia 1.10 Reverse could change keys of `d` that are arrays, or give a derivative to another key.
-  If the copy has another key for a value with a derivative, Reverse stops with an error. That happens for an array as the
-  key of an `IdDict`, and for a mutable struct without its own `==` as a key. Check for `deepcopied_dictionaries` with
+- Reverse keeps the derivative of what a function reads from `deepcopy(d)` of a `Dict` or an `IdDict`. On Julia 1.11 and later
+  it was zero without an error, also for a `Memory` in a struct. On Julia 1.10 Reverse could change keys of `d` that are
+  arrays, or give a derivative to another key. The derivative belongs to the value that was copied, also if the function
+  later stores another value for its key in either `Dict`. A number that the function reads from a `Dict` for `Any` before it
+  replaces it there still loses its derivative, with or without `deepcopy`. If a value has a derivative and the copy has
+  another key for it, Reverse stops with an error. That happens for a mutable key without its own `==`, for an immutable key
+  that holds such an object or an array, and for each mutable key of an `IdDict`. Check for `deepcopied_dictionaries` with
   `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse no longer crashes Julia after a function waits for a timer, as with `sleep` in a task that it starts.
   Enzyme gives calls in a `try` an exception handler of their own, also in Julia's code for that wait. Leaving the one around
