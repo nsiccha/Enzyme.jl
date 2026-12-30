@@ -7,6 +7,35 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse now gives right derivatives when an array of plain structs is copied whose numbers follow an
+  integer or have several types, for example `struct S; n::Int; x::Float64; end`. With `w = v[1:end]`, `vcat`,
+  `copyto!` or a copy inside one array, the derivative of `x` was lost without an error. For a `Float32` before a
+  `Float64` it was a wrong number, also with `copy`. Such arrays are now copied field by field in Reverse; arrays
+  with one type of number are copied as before. On Julia 1.11 and later, `filter!`, `insert!` and `deleteat!` now also give
+  right derivatives if the number stands beside a `Char`, an enum or a raw pointer. `filter!` gave them to other elements
+  without an error, and the others could stop with an `EnzymeNoTypeError`. For structs with two fields of 32 bits or less
+  side by side, `insert!` and `filter!` can still stop with an error.
+  `sort` and `sort!` now also give right derivatives for structs with several numbers before another field, such as
+  `{Float64, Float64, Int8}`. On Julia 1.10, all numbers but the first lost their derivatives without an error if that field
+  was a `Bool` or an `Int8`, and Reverse stopped with an `EnzymeNoTypeError` if it was a larger integer. On Julia 1.12, Reverse
+  stopped with this error for all of them.
+  - These copies still have the fault for such structs: a direct call of `memmove` or `memcpy`, and `unsafe_copyto!` if
+    Julia does not know the type of the count or of the pointers when it compiles.
+  - A second derivative with Forward over Reverse can still be 0 without an error if the function calls
+    `autodiff_deferred` itself. `Enzyme.hvp` is right.
+  - Elements with a raw pointer (`Ptr`) that come from constant memory now need runtime activity: on Julia 1.10, and on
+    later versions with `unsafe_copyto!(p, q, n)` for pointers `p` and `q`.
+  - Elements with a primitive type of an odd size, such as 24 bits, before a number now stop with an error.
+
+  Check for `mixed_number_copies` with `Enzyme.has_dogfood_repair`.
+
+- On Julia 1.10, Reverse now gives the right derivative of a number in a small struct if a `Bool`, an `Int8` or a `UInt8`
+  comes before it, such as `struct W; flag::Bool; x::Float64; end`. If a call at run time made the struct, because Julia did
+  not know the type of a field, a function that returned the struct or stored it in another one lost the derivative of `x`
+  without an error. Newer Julia versions were right.
+  Check for `whole_struct_copies` with `Enzyme.has_dogfood_repair`.
+  A vector literal of such structs with a `Float32`, such as `[f(x), f(2x)]`, still stops with an
+  `EnzymeNoShadowError` in Reverse if Julia runs with bounds checks on, as before.
 - Reverse and Forward work through a function that returns either a view or a new vector, as
   `axes(x, 1) == Base.OneTo(n) ? x : ones(n) .* x` does, when Julia inlines it and the caller reads
   two such results. The compiled code keeps the view and the vector in one variable and repeats the

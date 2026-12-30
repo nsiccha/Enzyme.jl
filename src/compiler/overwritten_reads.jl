@@ -1780,6 +1780,23 @@ end
 is_result_slot_attr(attr::LLVM.Attribute)::Bool = is_sret_like_attr(attr) && attr.kind != "enzymejl_rooted_typ"
 is_marked_readonly(attrs)::Bool = haskey(attrs, "enzyme_ReadOnlyOrThrow") || haskey(attrs, "enzyme_LocalReadOnlyOrThrow")
 
+# The arguments through which `call` may read elements, or with `writes` store some. Where Julia's runtime copies
+# elements without references, it only reads the source and only stores in the destination. References lead from the
+# copy to the same arrays, so both sides count for those.
+function accessed_arguments(call::LLVM.CallInst, writes::Bool)::UnitRange{Int}
+    arguments = call.arguments
+    all = 1:length(arguments)
+    @static if VERSION >= v"1.11-"
+        public_runtime_name(called_function_name(call)) == "jl_genericmemory_copyto" && length(all) == 5 || return all
+        for memory in (arguments[3], arguments[1])
+            known, T, _ = abs_typeof(memory, enzyme_context())
+            known && T isa DataType && T <: GenericMemory && isconcretetype(T) || continue
+            return isbitstype(eltype(T)) || Base.isbitsunion(eltype(T)) ? (writes ? (1:2) : (3:4)) : all
+        end
+    end
+    return all
+end
+
 # When `call` reads elements of the array through `name`, or with `writes` stores some that may
 # carry a derivative.
 function call_accesses(
@@ -1843,8 +1860,9 @@ function call_accesses(
         when === nothing || return when
     end
     taken = reached = false
-    for (i, op) in enumerate(call.arguments)
-        reaches_array(name, op) || continue
+    arguments = call.arguments
+    for i in accessed_arguments(call, writes)
+        reaches_array(name, arguments[i]) || continue
         reached = true
         writes && isa(called, LLVM.Function) && i <= length(called.parameters) &&
             is_readonly_parameter(call, called, i) && continue

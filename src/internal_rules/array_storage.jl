@@ -44,8 +44,8 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
     # a derivative belongs to the destination and must not be accumulated
     # or cleared along with it.
     storage_move(dst::Base.IEEEFloat, src) = src
-    storage_move(dst::Union{Base.BitInteger, Bool}, src) = dst
     @generated function storage_move(dst::T, src) where {T}
+        isprimitivetype(T) && return :dst
         fields = Any[:(storage_move(getfield(dst, $i), getfield(src, $i))) for i in 1:fieldcount(T)]
         return Expr(:new, T, fields...)
     end
