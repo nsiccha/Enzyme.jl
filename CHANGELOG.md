@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse keep integer array indices intact when a branch chooses the index and
+  the function also tests the bits of a `Float32` and a `Float64`. On Julia 1.12 a bounds
+  check could then cause `IllegalTypeAnalysisException` even for an index in bounds.
+  Check for `mixed_float_integer_stores` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse differentiate structs that hold a `Float16` right beside a `Float32`, such as
   `struct S; h::Float16; f::Float32; v::Vector{Float64}; end`. If a function copied such a struct, as in `v[1] = v[2]`, a swap or
   a filter, or chose one of two, as in `c ? a : b` or `reduce`, Enzyme could end the Julia process while it compiled, with the
