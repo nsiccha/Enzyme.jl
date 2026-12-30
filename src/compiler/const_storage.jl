@@ -233,6 +233,9 @@ end
 # The block a pointer at `path` points into and every block reached from it.
 below(path::StoragePath)::StoragePath = StoragePath(path, path.fields, ANY_OFFSET, true)
 
+# The address loaded from a pointer field.
+loaded_pointer(at::StoragePath)::StoragePath = at.deep ? at : StoragePath(at, add_field(at.fields, at.offset), 0, false)
+
 # Everything reached through the pointer stored at byte `off` of `at`.
 function through_pointer(at::StoragePath, off::Int = 0)::StoragePath
     return at.deep ? at : StoragePath(at, add_field(at.fields, add_offsets(at.offset, off)), ANY_OFFSET, true)
@@ -1902,8 +1905,14 @@ function storage_use(
                     end
                     ty = user.value_type
                     if isa(ty, LLVM.PointerType)
-                        loaded = at.deep ? at : StoragePath(at, add_field(at.fields, at.offset), 0, false)
-                        reach!(paths, todo, user, loaded)
+                        reach!(paths, todo, user, loaded_pointer(at))
+                    elseif ty isa LLVM.IntegerType && LLVM.width(ty) == 8 * sizeof(Int)
+                        # Julia 1.10 and 1.13 can load a Ptr as an integer and cast it back at unsafe_load.
+                        for u in user.uses
+                            ptr = u.user
+                            ptr isa LLVM.IntToPtrInst || continue
+                            reach!(paths, todo, ptr, loaded_pointer(at))
+                        end
                     elseif read_plan_is_aggregate(ty) && holds_pointer(ty)
                         reach!(paths, todo, user, at)
                     end
@@ -7019,7 +7028,7 @@ function runtime_copy_use!(
     args = call.arguments
     if nm == "jl_array_copy"
         # The copy of an array has a header like that of the array.
-        elements = path.deep ? path : StoragePath(path, add_field(path.fields, path.offset), 0, false)
+        elements = loaded_pointer(path)
         copied = copied_block(summaries, call, elements)
         record_access!(use.reads, whole_block(elements), call)
         record_access!(use.loads, whole_block(elements), call)
