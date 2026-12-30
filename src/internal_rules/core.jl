@@ -613,14 +613,14 @@ function add_object!(into::Base.RefValue{T}, from::T, primal::T, ::Ptr{Cvoid}, c
     return nothing
 end
 # Clear the numbers of the value `x`, whose memory is `object`, but nothing behind a reference.
-function clear_numbers!(object::Ptr{Cvoid}, x::T)::Nothing where {T}
+function clear_copied_numbers!(object::Ptr{Cvoid}, x::T)::Nothing where {T}
     if T <: AbstractFloat
         unsafe_store!(Ptr{T}(object), zero(T))
         return nothing
     end
     for i in 1:fieldcount(T)
         Base.allocatedinline(fieldtype(T, i)) && isdefined(x, i) || continue
-        clear_numbers!(object + fieldoffset(T, i), getfield(x, i))
+        clear_copied_numbers!(object + fieldoffset(T, i), getfield(x, i))
     end
     return nothing
 end
@@ -892,7 +892,7 @@ function move_untyped_numbers!(into::RT, from::RT, primal::RT, seen::IdDict, ::V
             continue
         elseif !isbits(x) && getfield(into, i) isa Base.RefValue{typeof(x)}
             # `accumulate_into` has added these, so only clear them.
-            GC.@preserve from clear_numbers!(untyped_number(from, i), getfield(from, i))
+            GC.@preserve from clear_copied_numbers!(untyped_number(from, i), getfield(from, i))
         elseif !isbits(x)
             move_object_numbers!(into, from, primal, i, x, seen, Val(rtact))
         elseif Compiler.make_zero_boxes(fieldtype(RT, i))
