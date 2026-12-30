@@ -1,0 +1,2 @@
+summary = "In C and C++, a buffer that the reverse pass fills again in a loop gets the shadow pointers of the right round, and with several derivatives a shadow of each"
+libenzyme_build = "a1bc1739ce57928c6a2a34b61c38c9a202cf274a"

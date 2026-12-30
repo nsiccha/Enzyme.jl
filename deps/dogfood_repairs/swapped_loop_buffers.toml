@@ -1,0 +1,3 @@
+summary = "In C and C++, the gradient is right for loops that read one buffer and write another and then swap them, and for restrict arguments of a function that is inlined into a loop; it was wrong without a warning"
+libenzyme_build = "a1bc1739ce57928c6a2a34b61c38c9a202cf274a"
+tests = ["test/loop_swapped_buffers.jl"]
