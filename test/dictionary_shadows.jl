@@ -249,6 +249,13 @@ of_built_settings(x) = (d = Dict{Symbol, Any}(); d[:a] = Settings(x, [1.0]); 3 *
 read_and_replaced(d, y, v) = (c = deepcopy(d); s = 3 * number(c[:a]); d[:a] = v isa Tuple{Float64, Vector{Float64}} ? (1.0, y) : (y,); s)
 between_copies(d, y) = (b = deepcopy(d); d[:a] = (y[1], y); c = deepcopy(d); number(b[:a]) + 10 * number(c[:a]))
 other_type(d, y) = (c = deepcopy(d); d[:a] = y; 3 * (c[:a]::Float64))
+struct Weighted
+    a::Any
+    t::Float64
+end
+of_weighted(d) = (s = deepcopy(d)[:a]::Weighted; 3 * (s.a::Float64) + 5 * s.t)
+both_weighted(d) = (c = deepcopy(d); 7 * ((d[:a]::Weighted).a::Float64) + 3 * ((c[:a]::Weighted).a::Float64) + 2 * (d[:a]::Weighted).t)
+other_field(d, y) = (c = deepcopy(d); d[:a] = Settings(nothing, y); 3 * (c[:a].tolerance::Float64))
 read_twice(d) = 7 * (d[:a].a::Float64) + 5 * (deepcopy(d)[:a].a::Float64)
 in_tuple(x) = (
     d = Dict{Symbol, Any}(); d[:p] = (x, Dict(:y => [x]));
@@ -302,6 +309,14 @@ of_mixed(t) = (c = deepcopy(t); c[1] * c[2][:a][1])
         autodiff(Reverse, Const(between_copies), Active, Duplicated(d, dd), Duplicated(y, sy))
         @test table[at][1] == 3.0 && shadow[2] == [2.0] && sy == [80.0]
     end
+    for E in (Weighted, Any), (f, want) in ((of_weighted, (3.0, 5.0)), (both_weighted, (10.0, 2.0)))
+        d = Dict{Symbol, E}(:a => Weighted(2.0, 1.0))
+        dd = make_zero(d)
+        autodiff(Reverse, Const(f), Active, Duplicated(d, dd))
+        @test (dd[:a].a, dd[:a].t) == want && d[:a] == Weighted(2.0, 1.0)
+    end
+    d, y = Dict(:a => Settings(2.0, [1.0])), [4.0]
+    @test_throws "value of another type" autodiff(Reverse, Const(other_field), Active, Duplicated(d, make_zero(d)), Duplicated(y, [0.0]))
     d, y = Dict{Symbol, Any}(:a => 2.0), [4.0]
     @test_throws "value of another type" autodiff(Reverse, Const(other_type), Active, Duplicated(d, make_zero(d)), Duplicated(y, [0.0]))
     t = Tagged(ones(1, 1), Dict(:a => [3.0]))

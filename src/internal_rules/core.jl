@@ -379,7 +379,15 @@ function add_slot!(slots::CopiedSlots, i::Int, j::Int, x::T, seen::IdDict, rtact
     source = given[i]
     # The program has put this value there, and its derivative is in a `Ref`.
     boxed = source isa Base.RefValue{T}
-    into = boxed ? source[] : slot_value(slots.into, i, source::T, active && is_same_object(slots.into, slots.primal, i))
+    replaced = is_replaced(slots.primal, values, i)
+    into = if boxed
+        source[]
+    elseif replaced && !(active && is_same_object(slots.into, slots.primal, i)) && isassigned(slots.into, i) && slots.into[i] isa T
+        # An earlier turn of this method can have put a number there already.
+        with_numbers(source::T, slots.into[i]::T)
+    else
+        slot_value(slots.into, i, source::T, replaced)
+    end
     res = accumulate_into(into, seen, from, x, rtact)
     move_untyped_numbers!(into, from, x, rtact)
     if boxed
@@ -388,7 +396,7 @@ function add_slot!(slots::CopiedSlots, i::Int, j::Int, x::T, seen::IdDict, rtact
         throw(
             AssertionError(
                 "Reverse cannot add the derivative of a number that was in a dictionary when it was copied with `deepcopy`, " *
-                    "because the function then stored a value of another type for the same key. Store it for another key."
+                    "because the function later stored a value of another type in its place. Store it for another key."
             )
         )
     end
@@ -408,37 +416,53 @@ is_replaced(table::A, was::A, i::Int) where {A} =
     !Base.allocatedinline(eltype(A)) && isassigned(table, i) && !is_same_object(table, was, i)
 is_replaced(::Nothing, ::Nothing, ::Int) = false
 
-# The derivative of `was`, the value that was in slot `i`. Its numbers are in the slot, and its references are those that it
-# had: the reverse pass does not put them back if the program has stored another value. If the slot has an object that
-# belongs to another value (`replaced`), or that is no longer there, nothing has changed the numbers.
+# The derivative of `was`, the value that was in slot `i`. In a table that holds the values themselves, the numbers are in
+# the slot, but the references are those of `was`: the reverse pass does not put them back if the program has stored another
+# value. In a table of references, the reverse pass can have put a new object with all of it into the slot. If the program
+# has `replaced` or removed the object, nothing has changed the derivative.
 function slot_value(table::A, i::Int, was::T, replaced::Bool)::T where {A, T}
     checkbounds(table, i)
     if Base.allocatedinline(eltype(A))
         return GC.@preserve table read_numbers(was, Ptr{Cvoid}(pointer(table, i)))
-    elseif replaced || !isassigned(table, i) || !(table[i] isa T)
-        return was
     end
-    return with_numbers(was, table[i]::T)
+    return !replaced && isassigned(table, i) && table[i] isa T ? table[i]::T : was
 end
+
 # Put `numbers` into slot `i`. The program can have stored another value there, whose turn in the reverse pass is over. The
 # slot keeps the references of that value, because the dictionary still has it. Only an empty slot gets those of `was`.
 # The result is `false` if a value of another type is there.
 function store_slot!(table::A, i::Int, was::T, numbers::T)::Bool where {A, T}
     E = eltype(A)
     if Base.allocatedinline(E)
-        isconcretetype(E) && isassigned(table, i) || (table[i] = was)
+        if !isconcretetype(E) || !isassigned(table, i)
+            table[i] = was
+        elseif !is_same_layout(table[i], numbers)
+            return false
+        end
         GC.@preserve table store_numbers!(Ptr{Cvoid}(pointer(table, i)), numbers)
         return true
     end
     now = isassigned(table, i) ? table[i] : was
     now isa Base.RefValue{T} && (now = now[])
-    now isa T || return false
+    now isa T && is_same_layout(now, numbers) || return false
     table[i] = with_numbers(now, numbers)
+    return true
+end
+
+# Whether the fields of two values that can hold numbers or something else have the same types.
+function is_same_layout(a::T, b::T)::Bool where {T}
+    for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
+        (Base.allocatedinline(F) && isdefined(a, i) && isdefined(b, i)) || continue
+        x, y = getfield(a, i), getfield(b, i)
+        typeof(x) === typeof(y) && is_same_layout(x, y) || return false
+    end
     return true
 end
 
 # `x` with the numbers that are in `numbers`, but with its own references.
 function with_numbers(x::T, numbers::T)::T where {T}
+    is_same_layout(x, numbers) || return x
     isbitstype(T) && return numbers
     object = Any[numbers]
     return GC.@preserve object read_numbers(x, object_address(object, 1))
@@ -737,7 +761,8 @@ function move_untyped_numbers!(into::RT, from::RT, primal::RT, ::Val{rtact}) whe
         elseif !isbits(x)
             move_untyped_numbers!(getfield(into, i), getfield(from, i), x, Val(rtact))
             # The numbers of a value with an object of its own.
-            Base.allocatedinline(fieldtype(RT, i)) || move_own_numbers!(getfield(into, i), getfield(from, i), x, into, from, primal, i, Val(rtact))
+            (Base.allocatedinline(fieldtype(RT, i)) || !Compiler.has_own_number(typeof(x))) ||
+                move_own_numbers!(getfield(into, i), getfield(from, i), x, into, from, primal, i, Val(rtact))
         elseif Compiler.make_zero_boxes(fieldtype(RT, i))
             object = untyped_number(into, i)
             inactive = rtact && object == untyped_number(primal, i)
