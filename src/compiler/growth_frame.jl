@@ -275,7 +275,7 @@ end
 #
 # If the vector has moved inside its memory, no place is right for both arrays: the derivative of an element belongs to where the
 # element was at first, and the shadow should be where the vector is now. Then a shadow with only zeros behind its end stays, so
-# that a loop does not take new memory in each call.
+# that a loop does not take new memory in each call. One with references gets new memory.
 @static if VERSION >= v"1.11-"
     # The address of the `Memory` and the position of the first element there. The shadow has its first `Memory` again at the end,
     # and that is alive all the time, so no other one has its address.

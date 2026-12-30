@@ -30,8 +30,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   where the arrays do not.
   - If a function moves such a vector inside its memory, as `popfirst!` does, and `pushfirst!` if there is room in front of the
     vector, the two shadows can share other elements than the arrays after the call, or none. A second call with the same
-    shadows can then give a wrong gradient without an error, as before. Before that call, make new shadows that share memory as
-    the arrays do. `make_zero` does not do that.
+    shadows can then give a wrong gradient without an error. For vectors of numbers, and of structs with only numbers, that is
+    as before. For elements that also hold references it is new, because their shadow now has the elements of the input at
+    their old positions again after the call. Before a second call, make new shadows that share memory as the arrays do.
+    `make_zero` does not do that.
   Check for `grown_shadow_memory` with `Enzyme.has_dogfood_repair`.
 - Reverse now gives the right gradient if a function changes the length of a vector whose elements hold numbers beside
   references, such as `Vector{P}` for `struct P; w::Float64; v::Vector{Float64}; end`. The derivatives of the numbers got
