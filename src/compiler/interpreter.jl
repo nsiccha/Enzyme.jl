@@ -59,6 +59,9 @@ end
     $(Expr(:meta, :generated, rule_backedge_holder_generator))
 end
 
+# A method table view that looks up everything in its field `table`.
+abstract type WrappedMethodTableView <: Core.Compiler.MethodTableView end
+
 # Concrete wrapper around an arbitrary `Core.Compiler.MethodTableView` so
 # `EnzymeInterpreter{T}` stays a single non-MT-parameterized type (avoiding
 # duplicate `Core.Compiler` / `Enzyme.Compiler` specializations per backend
@@ -69,18 +72,32 @@ end
 # to infer as `Any`, turning `1:length(thismatches)` into `(:)(::Int, ::Real)` ->
 # `promote` -> `Base.sametype_error` -> `Base.show(::IO, ::Type)` and invalidating
 # `Core.Compiler` + `EnzymeInterpreter` on any `Base.show(::IO, ::Type{T})` definition.
-struct EnzymeMethodTableView <: Core.Compiler.MethodTableView
+struct EnzymeMethodTableView <: WrappedMethodTableView
     table::Core.Compiler.MethodTableView
 end
 EnzymeMethodTableView(view::EnzymeMethodTableView) = view
 
-Core.Compiler.isoverlayed(view::EnzymeMethodTableView)::Bool =
+"""
+    KernelRuleView(table, forward)
+
+The methods a kernel sees (`table`), for the interpreter that infers a function whose derivative
+is linked into that kernel (`KernelInterpreter`). Back-ends compile with GPUCompiler's
+`GPUInterpreter`, whose type names its method table view. This view is what tells that
+interpreter to leave the calls that have a rule alone, for forward or for reverse mode.
+"""
+struct KernelRuleView{V <: Core.Compiler.MethodTableView} <: WrappedMethodTableView
+    table::V
+    forward::Bool
+end
+const KernelInterpreter = GPUCompiler.GPUInterpreter{<:KernelRuleView}
+
+Core.Compiler.isoverlayed(view::WrappedMethodTableView)::Bool =
     Core.Compiler.isoverlayed(view.table)::Bool
 
 @static if VERSION >= v"1.14.0-DEV.3088"
     function Core.Compiler.findall(
             @nospecialize(sig::Type),
-            view::EnzymeMethodTableView;
+            view::WrappedMethodTableView;
             limit::Int = -1,
             include_ambiguous::Bool = false,
         )::Union{Nothing, Core.Compiler.MethodLookupResult}
@@ -89,7 +106,7 @@ Core.Compiler.isoverlayed(view::EnzymeMethodTableView)::Bool =
 elseif HAS_INTEGRATED_CACHE
     function Core.Compiler.findall(
             @nospecialize(sig::Type),
-            view::EnzymeMethodTableView;
+            view::WrappedMethodTableView;
             limit::Int = -1,
         )::Union{Nothing, Core.Compiler.MethodLookupResult}
         return Core.Compiler.findall(sig, view.table; limit)::Union{Nothing, Core.Compiler.MethodLookupResult}
@@ -97,7 +114,7 @@ elseif HAS_INTEGRATED_CACHE
 else
     function Core.Compiler.findall(
             @nospecialize(sig::Type),
-            view::EnzymeMethodTableView;
+            view::WrappedMethodTableView;
             limit::Int = -1,
         )::Union{Nothing, Core.Compiler.MethodMatchResult}
         return Core.Compiler.findall(sig, view.table; limit)::Union{Nothing, Core.Compiler.MethodMatchResult}
@@ -107,36 +124,36 @@ end
 @static if HAS_INTEGRATED_CACHE
     function Core.Compiler.findsup(
             @nospecialize(sig::Type),
-            view::EnzymeMethodTableView,
+            view::WrappedMethodTableView,
         )::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange}
         return Core.Compiler.findsup(sig, view.table)::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange}
     end
 else
     function Core.Compiler.findsup(
             @nospecialize(sig::Type),
-            view::EnzymeMethodTableView,
+            view::WrappedMethodTableView,
         )::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange, Bool}
         return Core.Compiler.findsup(sig, view.table)::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange, Bool}
     end
 end
 
-method_tables(view::EnzymeMethodTableView) = method_tables(view.table)
-@inline Enzyme.has_method(@nospecialize(sig::Type), world::UInt, view::EnzymeMethodTableView) =
+method_tables(view::WrappedMethodTableView) = method_tables(view.table)
+@inline Enzyme.has_method(@nospecialize(sig::Type), world::UInt, view::WrappedMethodTableView) =
     Enzyme.has_method(sig, world, view.table)
 @inline Enzyme.lookup_world(
     @nospecialize(sig::Type),
     world::UInt,
-    view::EnzymeMethodTableView,
+    view::WrappedMethodTableView,
     min_world::Ref{UInt},
     max_world::Ref{UInt},
 ) = Enzyme.lookup_world(sig, world, view.table, min_world, max_world)
 
 @static if isdefined(GPUCompiler, :method_table_view_world)
-    GPUCompiler.method_table_view_world(view::EnzymeMethodTableView) =
+    GPUCompiler.method_table_view_world(view::WrappedMethodTableView) =
         GPUCompiler.method_table_view_world(view.table)
 end
 @static if isdefined(GPUCompiler, :overlay_tables)
-    GPUCompiler.overlay_tables(view::EnzymeMethodTableView) =
+    GPUCompiler.overlay_tables(view::WrappedMethodTableView) =
         GPUCompiler.overlay_tables(view.table)
 end
 
@@ -390,6 +407,11 @@ function EnzymeInterpreter(
     )
 end
 
+# The interpreters that leave the calls with a rule alone.
+const RuleInterpreter = Union{EnzymeInterpreter, KernelInterpreter}
+has_rules(@nospecialize(interp::EnzymeInterpreter)) = interp.forward_rules || interp.reverse_rules
+has_rules(@nospecialize(interp::KernelInterpreter)) = true
+
 Core.Compiler.InferenceParams(@nospecialize(interp::EnzymeInterpreter)) = interp.inf_params
 Core.Compiler.OptimizationParams(@nospecialize(interp::EnzymeInterpreter)) = interp.opt_params
 get_inference_world(@nospecialize(interp::EnzymeInterpreter)) = interp.world
@@ -526,8 +548,8 @@ end
 # Even a noinline call can disappear if Julia uses the constant calling convention.
 # A rule can give a constant floating-point result a nonzero derivative. Keep the
 # result type, but withhold the value before inference caches it and tells callers.
-function preserve_rule_result!(frame::InferenceState, @nospecialize(interp::EnzymeInterpreter))
-    interp.forward_rules || interp.reverse_rules || return
+function preserve_rule_result!(frame::InferenceState, @nospecialize(interp::RuleInterpreter))
+    has_rules(interp) || return
     rt = frame.bestguess
     rt isa Core.Const && rt.val isa AbstractFloat || return
     kind = enzyme_call_kind(interp, simplify_kw(frame.linfo.specTypes))
@@ -539,10 +561,20 @@ end
 
 # Before Julia 1.12 the method of `Core.Compiler.finish` above does this.
 @static if !isdefined(Core.Compiler, :finishinfer!)
+    function Core.Compiler.finish(me::Core.Compiler.InferenceState, interp::KernelInterpreter)
+        preserve_rule_result!(me, interp)
+        return @invoke Core.Compiler.finish(
+            me::Core.Compiler.InferenceState, interp::GPUCompiler.GPUInterpreter,
+        )
+    end
 elseif hasmethod(Core.Compiler.finishinfer!, Tuple{InferenceState, AbstractInterpreter, Int})
     function Core.Compiler.finishinfer!(frame::InferenceState, interp::EnzymeInterpreter, cycleid::Int)
         preserve_rule_result!(frame, interp)
         return @invoke Core.Compiler.finishinfer!(frame, interp::AbstractInterpreter, cycleid)
+    end
+    function Core.Compiler.finishinfer!(frame::InferenceState, interp::KernelInterpreter, cycleid::Int)
+        preserve_rule_result!(frame, interp)
+        return @invoke Core.Compiler.finishinfer!(frame, interp::GPUCompiler.GPUInterpreter, cycleid)
     end
 else
     function Core.Compiler.finishinfer!(
@@ -551,6 +583,13 @@ else
         )
         preserve_rule_result!(frame, interp)
         return @invoke Core.Compiler.finishinfer!(frame, interp::AbstractInterpreter, cycleid, opt_cache)
+    end
+    function Core.Compiler.finishinfer!(
+            frame::InferenceState, interp::KernelInterpreter, cycleid::Int,
+            opt_cache::Core.Compiler.IdDict{MethodInstance, Core.CodeInstance},
+        )
+        preserve_rule_result!(frame, interp)
+        return @invoke Core.Compiler.finishinfer!(frame, interp::GPUCompiler.GPUInterpreter, cycleid, opt_cache)
     end
 end
 
@@ -765,7 +804,7 @@ end
     function Core.Compiler.compileable_specialization(
             code::Core.CodeInstance, effects::Core.Compiler.Effects,
             et::Core.Compiler.InliningEdgeTracker, @nospecialize(info::CallInfo),
-            state::Core.Compiler.InliningState{<:EnzymeInterpreter},
+            state::Core.Compiler.InliningState{<:RuleInterpreter},
         )
         CC = Core.Compiler
         result = @invoke CC.compileable_specialization(
@@ -793,7 +832,7 @@ elseif VERSION < v"1.11-"
     # one `compileable_specialization` already recorded as the backedge.
     # (`handle_modifyfield!_call!`, the fourth caller, keeps Julia's target.)
     function keep_inferred_invoke(
-            case, mi::MethodInstance, state::Core.Compiler.InliningState{<:EnzymeInterpreter},
+            case, mi::MethodInstance, state::Core.Compiler.InliningState{<:RuleInterpreter},
         )
         CC = Core.Compiler
         if case isa CC.InvokeCase && case.invoke !== mi && can_reuse_inferred_invoke(mi, case.info)
@@ -809,7 +848,7 @@ elseif VERSION < v"1.11-"
     function Core.Compiler.resolve_todo(
             mi::MethodInstance, result::Union{Core.MethodMatch, Core.Compiler.InferenceResult},
             argtypes::Vector{Any}, @nospecialize(info::CallInfo), flag::UInt8,
-            state::Core.Compiler.InliningState{<:EnzymeInterpreter};
+            state::Core.Compiler.InliningState{<:RuleInterpreter};
             invokesig::Union{Nothing, Vector{Any}} = nothing,
         )
         CC = Core.Compiler
@@ -823,7 +862,7 @@ elseif VERSION < v"1.11-"
 
     function Core.Compiler.semiconcrete_result_item(
             result::Core.Compiler.SemiConcreteResult, @nospecialize(info::CallInfo), flag::UInt8,
-            state::Core.Compiler.InliningState{<:EnzymeInterpreter},
+            state::Core.Compiler.InliningState{<:RuleInterpreter},
         )
         CC = Core.Compiler
         case = @invoke CC.semiconcrete_result_item(
@@ -834,7 +873,7 @@ elseif VERSION < v"1.11-"
 
     function Core.Compiler.concrete_result_item(
             result::Core.Compiler.ConcreteResult, @nospecialize(info::CallInfo),
-            state::Core.Compiler.InliningState{<:EnzymeInterpreter};
+            state::Core.Compiler.InliningState{<:RuleInterpreter};
             invokesig::Union{Nothing, Vector{Any}} = nothing,
         )
         CC = Core.Compiler
@@ -951,6 +990,19 @@ function enzyme_call_kind(@nospecialize(interp::EnzymeInterpreter), @nospecializ
         return :frule
     elseif interp.reverse_rules && cached_has_rrule(specTypes, interp.world, method_table)
         return :rrule
+    end
+    return nothing
+end
+
+# In a kernel only the rules matter: the back-end has its own versions of the functions that Enzyme
+# differentiates itself, such as `sin`, and finds them after they are inlined.
+function enzyme_call_kind(@nospecialize(interp::KernelInterpreter), @nospecialize(specTypes))::Union{Nothing, Symbol}
+    view = interp.method_table_view
+    cached_is_inactive(specTypes, interp.world, view) && return :inactive
+    if view.forward
+        cached_has_frule(specTypes, interp.world, view) && return :frule
+    else
+        cached_has_rrule(specTypes, interp.world, view) && return :rrule
     end
     return nothing
 end
@@ -1079,6 +1131,54 @@ end
         )
         return Core.Compiler.Future{Core.Compiler.CallMeta}(FutureCallinfoByType(atype), ret, interp, sv)
     end
+
+    function Core.Compiler.abstract_call_gf_by_type(
+            @nospecialize(interp::KernelInterpreter),
+            @nospecialize(f),
+            arginfo::ArgInfo,
+            si::StmtInfo,
+            @nospecialize(atype),
+            @nospecialize(vtypes::Union{Core.Compiler.VarTable, Nothing}),
+            sv::AbsIntState,
+            max_methods::Int,
+        )
+        ret = @invoke Core.Compiler.abstract_call_gf_by_type(
+            interp::GPUCompiler.GPUInterpreter,
+            f::Any,
+            arginfo::ArgInfo,
+            si::StmtInfo,
+            atype::Any,
+            vtypes::Union{Core.Compiler.VarTable, Nothing},
+            sv::AbsIntState,
+            max_methods::Int,
+        )
+        return Core.Compiler.Future{Core.Compiler.CallMeta}(FutureCallinfoByType(atype), ret, interp, sv)
+    end
+end
+
+function Core.Compiler.abstract_call_gf_by_type(
+        @nospecialize(interp::KernelInterpreter),
+        @nospecialize(f),
+        arginfo::ArgInfo,
+        si::StmtInfo,
+        @nospecialize(atype),
+        sv::AbsIntState,
+        max_methods::Int,
+    )
+    ret = @invoke Core.Compiler.abstract_call_gf_by_type(
+        interp::GPUCompiler.GPUInterpreter,
+        f::Any,
+        arginfo::ArgInfo,
+        si::StmtInfo,
+        atype::Any,
+        sv::AbsIntState,
+        max_methods::Int,
+    )
+    @static if isdefined(Core.Compiler, :Future) # if stackless inference
+        return Core.Compiler.Future{Core.Compiler.CallMeta}(FutureCallinfoByType(atype), ret, interp, sv)
+    else
+        return FutureCallinfoByType(atype)(ret, interp, sv)
+    end
 end
 
 function Core.Compiler.abstract_call_gf_by_type(
@@ -1168,6 +1268,8 @@ let # overload `inlining_policy`
             argtypes::Vector{Any},
         )
     end
+    kernel_sigs_ex = Expr(:tuple, :(@nospecialize(interp::KernelInterpreter)), sigs_ex.args[2:end]...)
+    kernel_args_ex = Expr(:tuple, :(interp::GPUCompiler.GPUInterpreter), args_ex.args[2:end]...)
     @static if isdefined(Core.Compiler, :inlining_policy)
         @eval function Core.Compiler.inlining_policy($(sigs_ex.args...))
             if info isa NoInlineCallInfo
@@ -1187,6 +1289,10 @@ let # overload `inlining_policy`
                 return src
             end
             return @invoke Core.Compiler.inlining_policy($(args_ex.args...))
+        end
+        @eval function Core.Compiler.inlining_policy($(kernel_sigs_ex.args...))
+            info isa NoInlineCallInfo && return nothing
+            return @invoke Core.Compiler.inlining_policy($(kernel_args_ex.args...))
         end
     else
         @eval function Core.Compiler.src_inlining_policy($(sigs_ex.args...))
@@ -1209,6 +1315,10 @@ let # overload `inlining_policy`
                 return true
             end
             return @invoke Core.Compiler.src_inlining_policy($(args_ex.args...))
+        end
+        @eval function Core.Compiler.src_inlining_policy($(kernel_sigs_ex.args...))
+            info isa NoInlineCallInfo && return false
+            return @invoke Core.Compiler.src_inlining_policy($(kernel_args_ex.args...))
         end
     end
 end
