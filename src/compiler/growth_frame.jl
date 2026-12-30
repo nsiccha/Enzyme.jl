@@ -279,15 +279,16 @@ end
 @static if VERSION >= v"1.11-"
     # The address of the `Memory` and the position of the first element there. The shadow has its first `Memory` again at the end,
     # and that is alive all the time, so no other one has its address.
-    memory_address(ref) = reinterpret(UInt, ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), getfield(ref, :mem)))
-    function final_place(shadow::Vector)
+    @inline memory_address(ref) = reinterpret(UInt, ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), getfield(ref, :mem)))
+    @inline function final_place(shadow::Vector)
         ref = getfield(shadow, :ref)
         return memory_address(ref), Core.memoryrefoffset(ref)::Int
     end
     final_place(::RecordWorkspace) = (UInt(0), 0)
 
     # Whether the shadow can take the next elements in its memory. `only_zeros` says so if its start has moved inside the memory.
-    function stays_in_memory(shadow::Vector, n::Int, (memory, start)::Tuple{UInt, Int}, only_zeros::F) where {F}
+    # For records, the element type is not known where this is called. It is inlined, so that there is no call that depends on it.
+    @inline function stays_in_memory(shadow::Vector, n::Int, (memory, start)::Tuple{UInt, Int}, only_zeros::F) where {F}
         ref = getfield(shadow, :ref)
         memory_address(ref) == memory || return false
         first = Core.memoryrefoffset(ref)::Int
@@ -336,7 +337,7 @@ end
 struct OnlyZeroBytes
     stride::Int
 end
-function (zeros::OnlyZeroBytes)(v::Vector, n::Int)
+function (zeros::OnlyZeroBytes)(@nospecialize(v::Vector), n::Int)
     len = getfield(v, :size)[1]
     GC.@preserve v begin
         p = ccall(:jl_array_ptr, Ptr{UInt8}, (Any,), v)
