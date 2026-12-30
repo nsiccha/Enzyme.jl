@@ -1950,20 +1950,25 @@ replaces_method(method::Method, expected::Method) = method === expected
 replaces_method(method::Method, expected::Tuple) = method in expected
 
 function checked_method_rewrite(interp::EnzymeInterpreter, f, sig, sv::AbsIntState, replacement)
+    return selects_method(interp, f, sig, sv, first(replacement)) ? last(replacement) : nothing
+end
+
+# Whether every call of `f` with the signature `sig` runs the method `expected`, or one of them, and no rule.
+function selects_method(interp::EnzymeInterpreter, f, sig, sv::AbsIntState, expected)::Bool
     # Keep user rules and more-specific methods authoritative, and invalidate
     # rewritten callers when method selection changes.
-    enzyme_call_kind(interp, simplify_kw(sig)) === nothing || return nothing
+    enzyme_call_kind(interp, simplify_kw(sig)) === nothing || return false
 
     result = Core.Compiler.findall(sig, Core.Compiler.method_table(interp); limit = 1)
-    (result === nothing || result === missing) && return nothing
+    (result === nothing || result === missing) && return false
     @static if isdefined(Core.Compiler, :MethodMatchResult)
         matches = result.matches
     else
         matches = result
     end
-    Core.Compiler.length(matches) == 1 || return nothing
+    Core.Compiler.length(matches) == 1 || return false
     match = Core.Compiler.getindex(matches, 1)
-    replaces_method(match.method, first(replacement)) || return nothing
+    match.fully_covers && replaces_method(match.method, expected) || return false
     @static if isdefined(Core.Compiler, :add_mt_backedge!)
         Core.Compiler.add_mt_backedge!(sv, typeof(f).name.mt, sig)
         Core.Compiler.add_backedge!(sv, Core.Compiler.specialize_method(match))
@@ -1971,7 +1976,43 @@ function checked_method_rewrite(interp::EnzymeInterpreter, f, sig, sv::AbsIntSta
         info = Core.Compiler.MethodMatchInfo(matches, Core.methodtable, sig, true)
         Core.Compiler.add_edges!(sv.edges, info)
     end
-    return last(replacement)
+    return true
+end
+
+# The methods with which Base materializes a dotted expression whose style is a `DefaultArrayStyle`.
+const MATERIALIZE_METHOD = which(Base.materialize, Tuple{Base.Broadcast.Broadcasted})
+const INSTANTIATE_METHOD = which(Base.Broadcast.instantiate, Tuple{Base.Broadcast.Broadcasted})
+const BROADCAST_COPY_METHOD = which(copy, Tuple{Base.Broadcast.Broadcasted})
+const BROADCAST_SIMILAR_METHOD = which(similar, Tuple{Base.Broadcast.Broadcasted, Type{Float64}})
+const BROADCAST_SIMILAR_DIMS_METHODS = (
+    which(similar, Tuple{Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}}, Type{Float64}, Any}),
+    which(similar, Tuple{Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1}}, Type{Bool}, Any}),
+)
+const BROADCAST_COPYTO_METHOD = which(copyto!, Tuple{AbstractArray, Base.Broadcast.Broadcasted})
+const BROADCAST_COPYTO_LOOP_METHODS = (
+    which(copyto!, Tuple{AbstractArray, Base.Broadcast.Broadcasted{Nothing}}),
+    which(copyto!, Tuple{BitArray, Base.Broadcast.Broadcasted{Nothing}}),
+)
+
+# Whether Julia materializes a dotted expression of the type `BC` with elements `ElType` by Base's methods alone, which
+# `OverrideBCMaterialize` stands for. Another method for one of these calls, such as a `copyto!` that hands the operands of one
+# function to a library, or a rule for it has to run instead. The type of the axes is not known here. So this asks about
+# all of them, and a method for only some axes also counts.
+function materializes_by_base(interp::EnzymeInterpreter, @nospecialize(BC::Type), @nospecialize(ElType::Type), sv::AbsIntState)::Bool
+    Style, _, F, Args = BC.parameters
+    N = Style.parameters[1]
+    N isa Int || return false
+    Broadcasted = Base.Broadcast.Broadcasted
+    Ready = Broadcasted{Style, <:Any, F, Args}
+    Loop = Broadcasted{Nothing, <:Any, F, Args}
+    Dest = broadcast_result_type(ElType, N)
+    return selects_method(interp, Base.materialize, Tuple{typeof(Base.materialize), BC}, sv, MATERIALIZE_METHOD) &&
+        selects_method(interp, Base.Broadcast.instantiate, Tuple{typeof(Base.Broadcast.instantiate), BC}, sv, INSTANTIATE_METHOD) &&
+        selects_method(interp, copy, Tuple{typeof(copy), Ready}, sv, BROADCAST_COPY_METHOD) &&
+        selects_method(interp, similar, Tuple{typeof(similar), Ready, Type{ElType}}, sv, BROADCAST_SIMILAR_METHOD) &&
+        selects_method(interp, similar, Tuple{typeof(similar), Ready, Type{ElType}, Tuple}, sv, BROADCAST_SIMILAR_DIMS_METHODS) &&
+        selects_method(interp, copyto!, Tuple{typeof(copyto!), Dest, Ready}, sv, BROADCAST_COPYTO_METHOD) &&
+        selects_method(interp, copyto!, Tuple{typeof(copyto!), Dest, Loop}, sv, BROADCAST_COPYTO_LOOP_METHODS)
 end
 
 @generated function same_sized(x::Tuple)
@@ -2084,15 +2125,29 @@ macro simdloop()
     return Expr(:loopinfo, Symbol("julia.simdloop"), nothing)
 end
 
+# The array that Base makes for the result of a dotted expression with one-based axes.
+@inline broadcast_result_type(::Type{ElType}, N::Int) where {ElType} = ElType === Bool ? BitArray{N} : Array{ElType, N}
+
 struct OverrideBCMaterialize{ElType}
 end
 
-@inline function (::OverrideBCMaterialize{ElType})(bc) where {ElType}
+@inline function (::OverrideBCMaterialize{ElType})(
+        bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}}
+    ) where {ElType, N}
     if bc.args isa Tuple{AbstractArray} && bc.f === Base.identity
-        return copy(bc.args[1])
+        # Not for a range or a `Symmetric`, whose copy is not an array that can store any element.
+        whole = copy(bc.args[1])
+        whole isa broadcast_result_type(ElType, N) && return whole
     end
     dest = @inline similar(bc, ElType)
-    if same_sized(bc.args)
+    if Base.has_offset_axes(dest)
+        # Such as an OffsetArray. The loops below count from one.
+        src = @inline Base.Broadcast.preprocess(nothing, bc)
+        @inbounds @simd for I in Base.eachindex(src)
+            dest[I] = src[I]
+        end
+        return dest
+    elseif same_sized(bc.args)
         # dest = @inline similar(first_array(bc.args), ElType)
         @inbounds for I in 1:length(bc)
             val = overload_broadcast_getindex(bc, I)
@@ -2413,7 +2468,8 @@ else
         (; ret, ElType, si, vtypes, max_methods, f, arginfo) = bcr
         isready(ElType) || return false
         ElType = ElType[]
-        retFuture = if ElType !== Union{} && Base.isconcretetype(ElType)
+        retFuture = if ElType !== Union{} && Base.isconcretetype(ElType) &&
+                materializes_by_base(interp, widenconst(arginfo.argtypes[2]), ElType, sv)
             fn2 = Enzyme.Compiler.Interpreter.OverrideBCMaterialize{ElType}()
             infer_replacement(interp, fn2, arginfo, si, vtypes, sv, max_methods)
         else
@@ -2640,7 +2696,10 @@ function enzyme_abstract_call_known(
             if widenconst(argtypes[2]) <: Array &&
                     widenconst(argtypes[3]) <: Base.Broadcast.Broadcasted{Nothing}
 
-                return infer_replacement(interp, Enzyme.Compiler.Interpreter.override_bc_copyto!, arginfo, si, vtypes, sv, max_methods)
+                sig = Core.Compiler.argtypes_to_type(argtypes)
+                if selects_method(interp, copyto!, sig, sv, BROADCAST_COPYTO_LOOP_METHODS)
+                    return infer_replacement(interp, Enzyme.Compiler.Interpreter.override_bc_copyto!, arginfo, si, vtypes, sv, max_methods)
+                end
             end
         end
 
@@ -2706,7 +2765,8 @@ function enzyme_abstract_call_known(
                 bc_or_array_or_number_ty(bcty) && has_array(bcty)
             ElType = ty_broadcast_getindex_eltype((; interp, sv, max_methods), bcty)
             if VERSION < v"1.12"
-                if ElType !== Union{} && Base.isconcretetype(ElType)
+                if ElType !== Union{} && Base.isconcretetype(ElType) &&
+                        materializes_by_base(interp, bcty, ElType, sv)
                     fn2 = Enzyme.Compiler.Interpreter.OverrideBCMaterialize{ElType}()
                     return infer_replacement(interp, fn2, arginfo, si, vtypes, sv, max_methods)
                 end
