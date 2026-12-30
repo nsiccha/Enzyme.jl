@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer ends the Julia process with a segmentation fault (Julia 1.10 and 1.12), or stops with an
+  `IllegalTypeAnalysisException` (Julia 1.13), if a function that is not inlined reads the addresses of several mutable objects
+  at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows the first of them, and the
+  type of the objects starts with a floating-point number, as in
+  `mutable struct S; scale::Float64; n::Int; a::Vector{Float64}; end`. An address read as an integer, as in
+  `unsafe_load(Ptr{UInt}(pointer(v)))`, stopped it with an `IllegalTypeAnalysisException` on every version. An array of mutable
+  objects holds references to them, but Enzyme took the copied bytes for the fields of an object, so it treated an address as a
+  number. Check for `boxed_slot_copies` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse keep integer array indices intact when a branch chooses the index and
   the function also tests the bits of a `Float32` and a `Float64`. On Julia 1.12 a bounds
   check could then cause `IllegalTypeAnalysisException` even for an index in bounds.
