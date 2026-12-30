@@ -164,17 +164,24 @@ function plain_through(owner::PlainOwner{T}, holder::PlainHolder{T}, x) where {T
     owner.before = owner.now
     return GC.@preserve x plain_value(owner.before)
 end
+function plain_direct(owner::PlainOwner{T}, holder::PlainHolder{T}, x) where {T}
+    holder.now = plain_made(T, x)
+    plain_fill!(owner, holder)
+    p = Ptr{Float64}(owner.now.at)
+    return GC.@preserve x unsafe_load(p, 1) * unsafe_load(p, 2)
+end
 function plain_unread(owner::PlainOwner{T}, holder::PlainHolder{T}, x) where {T}
     holder.now = plain_made(T, x)
     plain_fill!(owner, holder)
-    return x[1] * x[2]
+    return unsafe_load(Ptr{Float64}(owner.before.at)) * x[1] * x[2]
 end
 function plain_through_gradient(::Type{T}, f = plain_through) where {T}
-    first = plain_made(T, [1.0, 1.0])
+    initial = [1.0, 1.0]
+    first = plain_made(T, initial)
     holder = PlainHolder(first)
     x = [2.0, 5.0]
     dx = zero(x)
-    autodiff(
+    GC.@preserve initial autodiff(
         Reverse, f, Active, Const(PlainOwner(first, first, 0, 0.0)),
         Duplicated(holder, make_zero(holder)), Duplicated(x, dx),
     )
@@ -186,7 +193,11 @@ end
     @testset "$T" for T in (PlainNumbers, PlainMixed, PlainReference, PlainAddress, PlainByteAddress, PlainRawNumbers)
         @test_throws PlainCopyError plain_through_gradient(T)
     end
-    @test plain_through_gradient(PlainAddress, plain_unread) == [5.0, 2.0]
+    @testset "read directly through $T" for T in (PlainAddress, PlainByteAddress, PlainRawNumbers)
+        @test_throws PlainCopyError plain_through_gradient(T, plain_direct)
+        # A read through the untouched pointer in the same object is fine.
+        @test plain_through_gradient(T, plain_unread) == [5.0, 2.0]
+    end
 end
 
 # The address of numbers may be cast to that of integers of the same size, or of bytes.
