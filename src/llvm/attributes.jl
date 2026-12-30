@@ -70,6 +70,8 @@ const nofreefns = Set{String}(
         "jl_array_ptr_copy",
         "ijl_array_copy",
         "jl_array_copy",
+        "ijl_reshape_array",
+        "jl_reshape_array",
         "ijl_genericmemory_slice",
         "jl_genericmemory_slice",
         "ijl_genericmemory_copy_slice",
