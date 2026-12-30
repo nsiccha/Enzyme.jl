@@ -41,8 +41,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the call that takes Julia's lock for files and timers released the lock at once, and releasing it again later broke the list
   of locks. Such calls no longer get a handler.
   Check for `handler_state_calls` with `Enzyme.has_dogfood_repair`.
+- Forward and Reverse keep integer array indices intact when a branch chooses the index and
+  the function also tests the bits of a `Float32` and a `Float64`. On Julia 1.12 a bounds
+  check could then cause `IllegalTypeAnalysisException` even for an index in bounds.
+  Check for `mixed_float_integer_stores` with `Enzyme.has_dogfood_repair`.
 - A new libEnzyme repairs these faults. Check for each with `Enzyme.has_dogfood_repair`. They need the libEnzyme build that this
   version declares.
+  - On Julia 1.10, Reverse now updates the correct array when a recursive call swaps two arguments and returns one of them
+    (`recursive_swapped_arguments`).
+  - Reverse handles early returns from `GC.@preserve`, including a return inside a `catch`. It reports an error for regions
+    it cannot reverse safely (`gc_preserve_return`).
+  - In C and C++, Reverse now includes contributions from floating-point fields passed as integer bits to `enzyme_out`
+    (`integer_argument_lanes`) and from a mutable file-local static variable written by a caller and read by a callee
+    (`static_scalar_loads`).
+  - Reverse keeps a constant array intact when one virtual method stores its address in an active object and another
+    reads it (`virtual_pointer_fields`).
+  - Separate forward and reverse passes now use the original pointers from a masked load even when the program later
+    overwrites them (`masked_pointer_tapes`).
   - A copy of constant data ends the derivative of the number that it overwrites, also if a struct has an integer before that
     number, as in `copyto!(s, TABLE)` for `struct S; n::Int; v::Float64; end`. Reverse kept the old derivative without an error.
     `set_runtime_activity(Reverse)` no longer sets an array of the program to zero, if the array has no derivative and the
@@ -76,6 +91,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - On Julia 1.12, the second derivative of a call such as `ccall((:cos, library()), Float64, (Float64,), x)` works again if `library()`
   computes the name, and evaluates `library()` only once together with the first derivative. The repair of vectors of structs had
   broken this: it stopped with an `IllegalTypeAnalysisException`.
+- Reverse now raises `EnzymeRuntimeActivityError` when `copyto!(w, v)` copies references to differentiated arrays or mutable
+  objects into `Const(w)` and the function reads their numbers through `w`. It silently gave a zero gradient. Pass
+  `Duplicated(w, dw)` for that work array. Check for `const_copied_references` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer refuses a `Const` object because a function copies a struct without a derivative into it or out of it, such
   as a handle of a C library with a number, or a few integers. It stopped with the error "Constant data is used as temporary
   storage for differentiated values". Enzyme now looks at the Julia type of the copied bytes. A struct with a number, with a
