@@ -208,6 +208,288 @@ end
 @inline (lane::DeepcopyShadow{Declared})(::Int) where {Declared} =
     deepcopy_shadow(Declared, lane.source, lane.copy_if_inactive)
 
+# What `deepcopy` copies element by element. Julia 1.11 and later have the tables of dictionaries in a `Memory`.
+@static if VERSION < v"1.11-"
+    const PlainMemory = Array
+else
+    const PlainMemory = Union{Array, Memory}
+end
+
+# Which values of a dictionary and of its deep copy belong together. Equal keys can be at different places in the two
+# tables, and the program can change either dictionary later, so this is noted when the program makes the copy.
+
+# Values whose derivative is in the slot of a table: numbers, and other immutable values. `A` is the type of the tables.
+struct CopiedSlots{A}
+    # The tables of the shadows of the dictionary and of its copy.
+    into::A
+    from::A
+    # The tables of the dictionary and of its copy. The reverse pass does not change them, so they tell what the program
+    # has replaced. There is no copy if the program does not use it.
+    primal::A
+    copied::Union{Nothing, A}
+    # What was in the tables `into`, `from`, `primal` and `copied`.
+    given::NTuple{3, A}
+    copies::Union{Nothing, A}
+    # The places of a value in `into`, and of its copy in `from`.
+    places::Vector{NTuple{2, Int}}
+    # The places in `from` of copies whose key the dictionary does not have. An array as the key of an `IdDict` has a copy
+    # that is another key.
+    unmatched::Vector{Int}
+end
+
+# The objects that were in the tables, for values whose derivative stays in an object.
+struct CopiedObjects
+    into::Vector{Any}
+    from::Vector{Any}
+    primal::Vector{Any}
+    # The derivatives of copies whose key the dictionary does not have.
+    unmatched::Vector{Any}
+end
+CopiedObjects() = CopiedObjects(Any[], Any[], Any[], Any[])
+
+# Whether the deep copy of a value of type `T` can hold a dictionary with a derivative.
+@inline may_hold_dictionary(::Type{T}) where {T} = !(isbitstype(T) || Enzyme.Compiler.guaranteed_const(T)) &&
+    (!(T <: DenseArray) || may_hold_dictionary(eltype(T)))
+
+# Note the dictionaries in `primal`. `into` is its shadow, `copied` its deep copy or `nothing`, and `from` the shadow of that.
+function note_dictionaries!(
+        noted::Vector{Any}, seen::Base.IdSet{Any},
+        @nospecialize(into), @nospecialize(from), @nospecialize(primal), @nospecialize(copied), rtact::Bool
+    )::Nothing
+    T = typeof(primal)
+    may_hold_dictionary(T) || return nothing
+    if ismutabletype(T)
+        ((rtact && into === primal) || into in seen) && return nothing
+        push!(seen, into)
+    end
+    if T <: Union{Dict, IdDict}
+        note_copied_values!(noted, seen, into, from, primal, copied, rtact)
+    elseif T <: PlainMemory
+        for i in 1:(length(primal)::Int)
+            isassigned(primal, i)::Bool && isassigned(into, i)::Bool && isassigned(from, i)::Bool || continue
+            note_dictionaries!(noted, seen, into[i], from[i], primal[i], copied === nothing ? nothing : copied[i], rtact)
+        end
+    else
+        for i in 1:fieldcount(T)
+            isdefined(primal, i) && isdefined(into, i) && isdefined(from, i) || continue
+            note_dictionaries!(
+                noted, seen, getfield(into, i), getfield(from, i), getfield(primal, i),
+                copied === nothing ? nothing : getfield(copied, i), rtact
+            )
+        end
+    end
+    return nothing
+end
+
+# The reverse pass of a store clears the numbers in a slot, so numbers alone need no copy of their table.
+noted_table(table) = table === nothing || isbitstype(eltype(table)) ? table : copy(table)
+
+# The reverse pass puts a new object into the slot of a `Dict` for an immutable value (`boxed_memory_reverse`).
+is_slot_value(::Type{E}, @nospecialize(x)) where {E} = Base.allocatedinline(E) || !ismutable(x)
+
+# Enzyme makes the shadow of a dictionary that the program builds, and only its values are sure to be right there. So a
+# place in `into` is the place in `primal`.
+function note_copied_values!(
+        noted::Vector{Any}, seen::Base.IdSet{Any}, into::D, from::D, primal::D, copied::Union{Nothing, D}, rtact::Bool
+    )::Nothing where {D <: Dict}
+    table = copied === nothing ? nothing : copied.vals
+    slots = CopiedSlots(
+        into.vals, from.vals, primal.vals, table,
+        (noted_table(into.vals), noted_table(from.vals), noted_table(primal.vals)), noted_table(table),
+        NTuple{2, Int}[], Int[]
+    )
+    objects = CopiedObjects()
+    push!(noted, slots, objects)
+    for (key, value) in from
+        Enzyme.Compiler.guaranteed_const(Core.Typeof(value)) && continue
+        i, j = Base.ht_keyindex(primal, key), Base.ht_keyindex(from, key)
+        found = i > 0 && isassigned(into.vals, i)
+        if !is_slot_value(valtype(D), value)
+            found ? note_objects!(objects, into.vals[i], value, primal.vals[i]) : push!(objects.unmatched, value)
+        elseif found
+            push!(slots.places, (i, j))
+        else
+            push!(slots.unmatched, j)
+        end
+        found && note_dictionaries!(noted, seen, into.vals[i], value, primal.vals[i], table === nothing ? nothing : table[j], rtact)
+    end
+    return nothing
+end
+function note_copied_values!(
+        noted::Vector{Any}, seen::Base.IdSet{Any}, into::D, from::D, primal::D, copied::Union{Nothing, D}, rtact::Bool
+    )::Nothing where {D <: IdDict}
+    objects = CopiedObjects()
+    push!(noted, objects)
+    for (key, value) in from
+        Enzyme.Compiler.guaranteed_const(Core.Typeof(value)) && continue
+        given, x = table_value(into.ht, key), table_value(primal.ht, key)
+        if given === nothing
+            push!(objects.unmatched, table_value(from.ht, key))
+        else
+            note_objects!(objects, given, table_value(from.ht, key), x)
+            note_dictionaries!(noted, seen, given, value, x, copied === nothing ? nothing : table_value(copied.ht, key), rtact)
+        end
+    end
+    return nothing
+end
+table_value(table, @nospecialize(key)) = ccall(:jl_eqtable_get, Any, (Any, Any, Any), table, key, nothing)
+
+# The objects themselves, also those of numbers, and never copies of them.
+function note_objects!(objects::CopiedObjects, @nospecialize(into), @nospecialize(from), @nospecialize(primal))::Nothing
+    push!(objects.into, into)
+    push!(objects.from, from)
+    push!(objects.primal, primal)
+    return nothing
+end
+
+# Add the derivatives of the copies to the shadows of the values, and clear them.
+function add_copied_values!(noted::Vector{Any}, rtact::Val)::Nothing
+    seen = IdDict()
+    for copied in noted
+        add_values!(copied, seen, rtact)
+    end
+    return nothing
+end
+@inline add_copied_values!(::Nothing, ::Val)::Nothing = nothing
+
+function add_values!(slots::CopiedSlots{A}, seen::IdDict, rtact::Val)::Nothing where {A}
+    for (i, j) in slots.places
+        if isbitstype(eltype(A))
+            slots.into[i], slots.from[j] = accumulate_into(slots.into[i], seen, slots.from[j], slots.given[3][i], rtact)
+        elseif !is_replaced(slots.copied, slots.copies, j)
+            add_slot!(slots, i, j, slots.given[3][i], seen, rtact)
+        end
+    end
+    for j in slots.unmatched
+        is_replaced(slots.copied, slots.copies, j) || check_unmatched(slot_value(slots.from, slots.given[2], j))
+    end
+    return nothing
+end
+
+function add_slot!(slots::CopiedSlots, i::Int, j::Int, x::T, seen::IdDict, rtact::Val{active})::Nothing where {T, active}
+    given, _, values = slots.given
+    # With runtime activity, an inactive value shares its object with the shadow.
+    active && is_same_object(given, values, i) && return nothing
+    from = slot_value(slots.from, slots.given[2], j)
+    from isa T || return nothing
+    source = given[i]
+    if source isa Base.RefValue{T}
+        # The program has put the value there, and its derivative is in a `Ref`.
+        source[], slots.from[j] = accumulate_into(source[], seen, from, x, rtact)
+        return nothing
+    end
+    into = slot_value(slots.into, given, i)
+    # What the program has put there later has had its turn in the reverse pass, so the derivative of the copied value
+    # can have its slot back.
+    if !(into isa T) || (active && is_same_object(slots.into, slots.primal, i))
+        into = source
+    end
+    slots.into[i], slots.from[j] = accumulate_into(into::T, seen, from, x, rtact)
+    return nothing
+end
+
+# Whether the slots `i` of two tables hold the same object.
+function is_same_object(a::A, b::A, i::Int)::Bool where {A}
+    Base.allocatedinline(eltype(A)) && return false
+    checkbounds(a, i)
+    checkbounds(b, i)
+    return GC.@preserve a b unsafe_load(Ptr{Ptr{Cvoid}}(pointer(a)), i) == unsafe_load(Ptr{Ptr{Cvoid}}(pointer(b)), i)
+end
+# Whether the program has put another object into slot `i` of `table` since it was `was`.
+is_replaced(table::A, was::A, i::Int) where {A} =
+    !Base.allocatedinline(eltype(A)) && isassigned(table, i) && !is_same_object(table, was, i)
+is_replaced(::Nothing, ::Nothing, ::Int) = false
+
+# The derivative in slot `i`. The program can have removed the value: then the references are those that `was` has, and
+# the slot has only the numbers.
+function slot_value(table::A, was::A, i::Int) where {A}
+    isassigned(table, i) && return table[i]
+    checkbounds(table, i)
+    Base.allocatedinline(eltype(A)) || return was[i]
+    return GC.@preserve table with_numbers(was[i], Ptr{Cvoid}(pointer(table, i)))
+end
+function with_numbers(x::T, slot::Ptr{Cvoid})::T where {T}
+    isbitstype(T) && return unsafe_load(Ptr{T}(slot))
+    Base.allocatedinline(T) || return x
+    fields = Any[]
+    for i in 1:fieldcount(T)
+        isdefined(x, i) || break
+        F = fieldtype(T, i)
+        push!(fields, F isa Union || !Base.allocatedinline(F) ? getfield(x, i) : with_numbers(getfield(x, i), slot + fieldoffset(T, i)))
+    end
+    return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, fields, length(fields))::T
+end
+
+function add_values!(objects::CopiedObjects, seen::IdDict, rtact::Val{active})::Nothing where {active}
+    into, from, primal = objects.into, objects.from, objects.primal
+    GC.@preserve into from primal for i in eachindex(into)
+        active && is_same_object(into, primal, i) && continue
+        add_object!(into[i], from[i], primal[i], object_address(into, i), object_address(from, i), seen, rtact)
+    end
+    foreach(check_unmatched, objects.unmatched)
+    return nothing
+end
+object_address(objects::Vector{Any}, i::Int) = unsafe_load(Ptr{Ptr{Cvoid}}(pointer(objects)), i)
+
+function check_unmatched(@nospecialize(from))::Nothing
+    lost = Enzyme.Compiler.lost_shadows(from, nothing, nothing)
+    Enzyme.Compiler.lost_derivative(lost) == 1 && throw(
+        AssertionError(
+            "Reverse cannot add the derivative of a value in the deep copy of a dictionary, because the dictionary has " *
+                "another key for it. `deepcopy` also copies the keys, such as an array that is the key of an `IdDict`. " *
+                "Copy the values alone, or use keys that stay the same, such as symbols."
+        )
+    )
+    return nothing
+end
+
+# As for a field without a concrete type (`move_untyped_numbers!`), change the numbers in their objects.
+function add_object!(into::T, from::T, primal::T, object::Ptr{Cvoid}, copied::Ptr{Cvoid}, seen::IdDict, rtact::Val)::Nothing where {T}
+    res = accumulate_into(into, seen, from, primal, rtact)
+    ismutabletype(T) && return nothing
+    isbitstype(T) || move_untyped_numbers!(into, from, primal, rtact)
+    store_numbers!(object, res[1])
+    store_numbers!(copied, res[2])
+    return nothing
+end
+function add_object!(into::Base.RefValue{T}, from::T, primal::T, ::Ptr{Cvoid}, copied::Ptr{Cvoid}, seen::IdDict, rtact::Val)::Nothing where {T}
+    into[], cleared = accumulate_into(into[], seen, from, primal, rtact)
+    store_numbers!(copied, cleared)
+    return nothing
+end
+function store_numbers!(object::Ptr{Cvoid}, x::T)::Nothing where {T}
+    if isbitstype(T)
+        unsafe_store!(Ptr{T}(object), x)
+        return nothing
+    end
+    for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
+        (Base.allocatedinline(F) && !Enzyme.Compiler.guaranteed_const(F)) || continue
+        F isa Union && throw(AssertionError("Unimplemented accumulate_into for a field of type $F in the value of a dictionary"))
+        store_numbers!(object + fieldoffset(T, i), getfield(x, i))
+    end
+    return nothing
+end
+
+# What `accumulate_copy!` gets as the shadow of `primal`, without the box around it.
+unboxed_shadow(shadow::T, primal::T) where {T} = shadow
+unboxed_shadow(shadow::Base.RefValue{T}, primal::T) where {T} = shadow[]
+
+@inline function copied_dictionaries(
+        config::EnzymeRules.RevConfig, x::Annotation, shadow, copied
+    )
+    (EnzymeRules.needs_shadow(config) && !(x isa Const) && may_hold_dictionary(Core.Typeof(x.val))) || return nothing
+    noted = Any[]
+    for i in 1:EnzymeRules.width(config)
+        into, from = EnzymeRules.width(config) == 1 ? (x.dval, shadow) : (x.dval[i], shadow[i])
+        note_dictionaries!(
+            noted, Base.IdSet{Any}(), unboxed_shadow(into, x.val), unboxed_shadow(from, x.val), x.val, copied,
+            EnzymeRules.runtime_activity(config)
+        )
+    end
+    return noted
+end
+
 function EnzymeRules.augmented_primal(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(Base.deepcopy)},
@@ -241,16 +523,10 @@ function EnzymeRules.augmented_primal(
         nothing
     end
 
-    return EnzymeRules.augmented_rule_return_type(config, RT)(primal, shadow, shadow)
+    tape = (shadow, copied_dictionaries(config, x, shadow, primal))
+    return EnzymeRules.augmented_rule_return_type(config, RT)(primal, shadow, tape)
 end
 
-
-# What `deepcopy` copies element by element. Julia 1.11 and later have the tables of dictionaries in a `Memory`.
-@static if VERSION < v"1.11-"
-    const PlainMemory = Array
-else
-    const PlainMemory = Union{Array, Memory}
-end
 
 @inline function accumulate_into(
         into::RT,
@@ -284,8 +560,7 @@ end
     return seen[into]
 end
 
-# Equal entries can be at different places in the tables of a dictionary and of its deep copy, so find each value by its
-# key. A key has no derivative: the shadow has the keys of the dictionary itself.
+# The derivatives of the values of a dictionary are moved by `add_copied_values!`.
 @inline function accumulate_into(
         into::RT,
         seen::IdDict,
@@ -293,40 +568,7 @@ end
         primal::RT,
         ::Val{rtact},
     )::Tuple{RT, RT} where {RT <: Union{Dict, IdDict}, rtact}
-    if Enzyme.Compiler.guaranteed_const(RT)
-        return (into, from)
-    end
-    if rtact && into === primal
-        return (into, from)
-    end
-    if !haskey(seen, into)
-        seen[into] = (into, from)
-        for (k, added) in from
-            if !haskey(primal, k) || !haskey(into, k)
-                # The program put this entry into the copy later. Its derivative goes to what was put there.
-                is_same_key(from, deepcopy(k), k) && continue
-                throw(AssertionError("Unimplemented accumulate_into for a key of type $(typeof(k)) that differs from its deep copy, in $RT"))
-            end
-            tup = accumulate_into(into[k], seen, added, primal[k], Val(rtact))
-            replace_value!(into, k, tup[1])
-            replace_value!(from, k, tup[2])
-        end
-    end
-    return seen[into]
-end
-
-is_same_key(::Dict, @nospecialize(a), @nospecialize(b))::Bool = isequal(a, b)
-is_same_key(::IdDict, @nospecialize(a), @nospecialize(b))::Bool = a === b
-
-# Set the value of a key that the dictionary has. This leaves the key itself and the places of all entries.
-@inline function replace_value!(d::Dict, @nospecialize(k), @nospecialize(v))
-    d.vals[Base.ht_keyindex(d, k)] = v
-    return nothing
-end
-@inline function replace_value!(d::IdDict, @nospecialize(k), @nospecialize(v))
-    # `setindex!` can move the entries after many deletions.
-    ccall(:jl_eqtable_put, Any, (Any, Any, Any, Ptr{Cint}), d.ht, k, v, Ref{Cint}(0))
-    return nothing
+    return (into, from)
 end
 
 @inline function accumulate_into(
@@ -511,7 +753,7 @@ function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(Base.deepcopy)},
         ::Type{RT},
-        shadow,
+        tape,
         x::Annotation{Ty},
     ) where {RT, Ty}
     if x isa Active
@@ -526,6 +768,8 @@ function EnzymeRules.reverse(
     # derivative accumulated there is not that of anything differentiated.
     if EnzymeRules.needs_shadow(config) && !(x isa Const)
         rtact = Val(EnzymeRules.runtime_activity(config))
+        shadow, dictionaries = tape
+        add_copied_values!(dictionaries, rtact)
         if EnzymeRules.width(config) == 1
             accumulate_copy!(x.dval, shadow, x.val, rtact)
         else
@@ -543,7 +787,7 @@ function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(Base.deepcopy)},
         dret::Active,
-        shadow,
+        tape,
         x::Active,
     )
     return (dret.val,)
@@ -558,10 +802,12 @@ function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(Base.deepcopy)},
         dret::Active{Ty},
-        shadow,
+        tape,
         x::MixedDuplicated{Ty},
     ) where {Ty}
-    accumulate_mixed_copy!(x.dval, dret.val, x.val, Val(EnzymeRules.runtime_activity(config)))
+    rtact = Val(EnzymeRules.runtime_activity(config))
+    add_copied_values!(tape[2], rtact)
+    accumulate_mixed_copy!(x.dval, dret.val, x.val, rtact)
     return (nothing,)
 end
 
@@ -569,10 +815,11 @@ function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(Base.deepcopy)},
         dret::NTuple{N, Active{Ty}},
-        shadow,
+        tape,
         x::BatchMixedDuplicated{Ty, N},
     ) where {Ty, N}
     rtact = Val(EnzymeRules.runtime_activity(config))
+    add_copied_values!(tape[2], rtact)
     for i in 1:N
         accumulate_mixed_copy!(x.dval[i], dret[i].val, x.val, rtact)
     end

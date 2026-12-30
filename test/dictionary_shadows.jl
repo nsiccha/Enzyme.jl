@@ -1,13 +1,25 @@
 using Enzyme, Random, Test
 
-# A shadow from `make_zero` must have each value at the place of the table where the original has it: the derivative of
-# `d[k]` takes the place from the original. It was made by inserting the entries again, so derivatives came to other keys.
+# The shadow of a `Dict` from `make_zero` must have each value at the place of the table where the original has it: the
+# derivative of `d[k]` takes the place from the original. It was made by inserting the entries again, so derivatives came to
+# other keys. A lookup in an `IdDict` finds the value by its key.
 place(k) = Base.ht_keyindex(Dict(k => 1.0), k)
 keys_at(p, n) = first(Iterators.filter(k -> place(k) == p, 1:10_000), n)
-weighted(d, ks) = (s = 0.0; for i in eachindex(ks); s += i * d[ks[i]]; end; s)
+function weighted(d, ks)
+    s = 0.0
+    for i in eachindex(ks)
+        s += i * d[ks[i]]
+    end
+    return s
+end
 weighted_copy(d, ks) = weighted(copy(d), ks)
-squares(d, ks) = (s = 0.0; for i in eachindex(ks); s += i * d[ks[i]][1]^2; end; s)
-squares_copy(d, ks) = squares(copy(d), ks)
+function squares(d, ks)
+    s = 0.0
+    for i in eachindex(ks)
+        s += i * d[ks[i]][1]^2
+    end
+    return s
+end
 squares_deepcopy(d, ks) = squares(deepcopy(d), ks)
 
 function shadow_after(f, d, ks)
@@ -51,9 +63,27 @@ right_squares(dd, d, ks) = all(i -> dd[ks[i]] == [2 * i * d[ks[i]][1]], eachinde
     rng = Xoshiro(1)
     for n in (8, 40, 150)
         @test all(1:50) do _
-            ks = unique(rand(rng, 1:10^6, n))
+            ks = unique(rand(rng, 1:(10^6), n))
             right(shadow_after(weighted, D(k => rand(rng) for k in ks), ks), ks)
         end
+    end
+end
+
+@testset "a reset leaves the places in an IdDict" begin
+    d = IdDict{Any, Any}(k => 1.0 * k for k in 1:10)
+    dd = make_zero(d)
+    # So many deletions that the next `setindex!` would insert all entries again.
+    while dd.ndel < (3 * length(dd.ht)) >> 2
+        dd[1] = 0.0
+        pop!(dd, 1)
+    end
+    for reset! in (make_zero!, remake_zero!)
+        table, places = dd.ht, collect(keys(dd))
+        foreach(k -> setindex!(dd.ht, 7.0, 2 * findfirst(j -> isassigned(table, 2j - 1) && table[2j - 1] === k, 1:(length(table) >> 1))), places)
+        @test all(==(7.0), values(dd))
+        reset!(dd)
+        @test dd.ht === table && collect(keys(dd)) == places == collect(keys(dd))
+        @test length(places) == 9 && all(iszero, values(dd))
     end
 end
 
@@ -95,8 +125,116 @@ end
     @test k == [1.5] && dh.dict[k] == [6.0]
     # The copy of an `IdDict` has another key, so nothing can find the value that belongs to it.
     h = HasKey(k, IdDict(k => [3.0]))
-    @test_throws "differs from its deep copy" autodiff(Reverse, Const(through_copied_key), Active, Duplicated(h, make_zero(h)))
+    @test_throws "another key" autodiff(Reverse, Const(through_copied_key), Active, Duplicated(h, make_zero(h)))
     @test k == [1.5]
+    # No error if no derivative is lost.
+    counted(h) = length(deepcopy(h).dict) * h.key[1]
+    dh = make_zero(h)
+    autodiff(Reverse, Const(counted), Active, Duplicated(h, dh))
+    @test dh.key == [1.0] && dh.dict[k] == [0.0]
+    constant = HasKey([2.0], IdDict{Any, Any}(k => 1))
+    from_key(h) = deepcopy(h).key[1]^2
+    dh = make_zero(constant)
+    autodiff(Reverse, Const(from_key), Active, Duplicated(constant, dh))
+    @test dh.key == [4.0]
+end
+
+# Either dictionary can change after the copy. The derivative belongs to what was copied.
+number(x) = x isa Vector{Float64} ? x[1] : x isa Tuple{Float64, Vector{Float64}} ? x[1] * x[2][1] : x::Float64
+from_vector(::Vector{Float64}, y) = y
+from_vector(::Float64, y) = y[1]
+from_vector(::Tuple, y) = (y[1], [1.0])
+replaced_in_copy(d, y, v) = (c = deepcopy(d); c[:a] = from_vector(v, y); 3 * number(c[:a]) + 5 * number(d[:a]))
+replaced_in_original(d, y, v) = (c = deepcopy(d); d[:a] = from_vector(v, y); 3 * number(c[:a]) + 5 * number(d[:a]))
+added_to_both(d, y, v) = (c = deepcopy(d); c[:b] = from_vector(v, y); d[:b] = v; 3 * number(c[:b]) + 5 * number(c[:a]))
+grown(d, y, v) = (
+    c = deepcopy(d); for i in 1:20
+        c[Symbol(:k, i)] = from_vector(v, y)
+    end; 3 * number(c[:a]) + 5 * number(c[:k7])
+)
+deleted_in_original(d, y, v) = (c = deepcopy(d); delete!(d, :a); 3 * number(c[:a]) + 5 * y[1])
+taken_from_copy(d, y, v) = (c = deepcopy(d); x = pop!(c, :a); 3 * number(x) + 5 * y[1])
+constant_in_copy(d, y, v) = (c = deepcopy(d); c[:a] = v; 3 * number(c[:a]) + 5 * y[1] + 0 * number(c[:z]))
+constant_in_original(d, y, v) = (c = deepcopy(d); d[:a] = v; 3 * number(c[:a]) + 5 * y[1])
+copied_twice(d, y, v) = (b = deepcopy(d); c = deepcopy(d); d[:a] = from_vector(v, y); 1 * number(b[:a]) + 2 * number(c[:a]) + 5 * number(d[:a]))
+derivative(x::Float64) = x
+derivative(x::Vector{Float64}) = x[1]
+# The number in the tuple. The array beside it holds 1.
+derivative(x::Tuple{Float64, Vector{Float64}}) = x[1]
+@testset "changes after the deepcopy, $f with $E values $(typeof(a)), $mode" for (f, da, dy) in (
+            (replaced_in_copy, 5.0, 3.0), (replaced_in_original, 3.0, 5.0), (added_to_both, 5.0, 3.0), (grown, 3.0, 5.0),
+            (deleted_in_original, 3.0, 5.0), (taken_from_copy, 3.0, 5.0), (constant_in_copy, 0.0, 5.0),
+            (constant_in_original, 3.0, 5.0), (copied_twice, 3.0, 5.0),
+        ),
+        (E, a) in ((Float64, 2.0), (Any, 2.0), (Vector{Float64}, [2.0]), (Any, [2.0]), (Tuple{Float64, Vector{Float64}}, (2.0, [1.0])), (Any, (2.0, [1.0]))),
+        mode in (Reverse, set_runtime_activity(Reverse))
+    # Enzyme stops with an error if the program reads a slot of a table for `Any` and clears it later, also without a copy.
+    f === taken_from_copy && E === Any && continue
+    d, y = Dict{Symbol, E}(:a => a, :z => deepcopy(a)), [4.0]
+    dd, sy = make_zero(d), [0.0]
+    table, at, object = dd.vals, Base.ht_keyindex(d, :a), dd[:a]
+    autodiff(mode, Const(f), Active, Duplicated(d, dd), Duplicated(y, sy), Const(deepcopy(a)))
+    @test sy == [dy]
+    # The slot has the derivative of a number, also after a `delete!`.
+    @test derivative(a isa Vector ? object : table[at]) == da
+end
+
+# The copy of such a key is another key.
+mutable struct Key
+    name::Int
+end
+struct ByKey{E}
+    key::Key
+    dict::Dict{Key, E}
+end
+value_of_key(h) = (c = deepcopy(h); 3 * number(c.dict[c.key]))
+@testset "keys that are other objects in the copy, $E values $(typeof(a))" for (E, a) in (
+        (Float64, 2.0), (Any, 2.0), (Vector{Float64}, [2.0]), (Tuple{Float64, Vector{Float64}}, (2.0, [1.0])),
+    )
+    key = Key(1)
+    h = ByKey{E}(key, Dict{Key, E}(key => a))
+    @test_throws "another key" autodiff(Reverse, Const(value_of_key), Active, Duplicated(h, make_zero(h)))
+end
+
+struct Holder
+    list::Vector{Dict{Symbol, Any}}
+    pair::Tuple{Float64, Dict{Symbol, Vector{Float64}}}
+end
+nested(h) = (c = deepcopy(h); (c.list[1][:in]::Dict{Symbol, Float64})[:x] * c.pair[2][:y][1])
+built(x) = (d = Dict(:a => [x], :b => [2x]); c = deepcopy(d); c[:a][1] * c[:b][1])
+built_numbers(x) = (d = Dict{Symbol, Any}(:a => x, :b => 2x); c = deepcopy(d); (c[:a]::Float64) * (c[:b]::Float64))
+tuples(d) = (c = deepcopy(d); c[:a][1] * c[:a][2][1])
+@testset "dictionaries inside of other values" begin
+    inner = Dict{Symbol, Float64}(:x => 3.0)
+    h = Holder([Dict{Symbol, Any}(:in => inner)], (1.0, Dict(:y => [5.0])))
+    dh = make_zero(h)
+    autodiff(Reverse, Const(nested), Active, Duplicated(h, dh))
+    @test dh.list[1][:in][:x] == 5.0 && dh.pair[2][:y] == [3.0]
+    @test autodiff(Reverse, Const(built), Active, Active(3.0))[1][1] == 12.0
+    @test autodiff(Reverse, Const(built_numbers), Active, Active(3.0))[1][1] == 12.0
+    # A number beside an array, in the table and in an object of its own.
+    for d in (Dict(:a => (3.0, [5.0])), Dict{Symbol, Any}(:a => (3.0, [5.0])))
+        f = valtype(d) === Any ? (d -> (t = deepcopy(d)[:a]::Tuple{Float64, Vector{Float64}}; t[1] * t[2][1])) : tuples
+        dd = make_zero(d)
+        autodiff(Reverse, Const(f), Active, Duplicated(d, dd))
+        @test dd[:a] == (5.0, [3.0])
+    end
+end
+@testset "several shadows and runtime activity" begin
+    d = Dict(:a => [3.0])
+    dd = (make_zero(d), make_zero(d))
+    autodiff(Reverse, Const(squares_deepcopy), Active, BatchDuplicated(d, dd), Const([:a]))
+    @test all(x -> x[:a] == [6.0], dd)
+    for d in (Dict{Symbol, Any}(:a => 3.0, :b => 4.0), IdDict{Symbol, Any}(:a => 3.0, :b => 4.0))
+        dd = make_zero(d)
+        # The shadow of an inactive value is the value.
+        b = d[:b]
+        dd[:b] = d[:b]
+        f(d) = (c = deepcopy(d); (c[:a]::Float64)^2 * (c[:b]::Float64))
+        autodiff(set_runtime_activity(Reverse), Const(f), Active, Duplicated(d, dd))
+        @test dd[:a] == 24.0
+        @test d[:a] == 3.0 && d[:b] == 4.0
+    end
 end
 @testset "an entry that the program adds to the copy" begin
     d = Dict(:a => [3.0])
