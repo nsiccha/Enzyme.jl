@@ -342,6 +342,48 @@ end
 mfp_pointer(ctx, T) = LLVM.supports_typed_pointers(ctx) ? "$T*" : "ptr"
 mfp_loads(fn) = [inst for bb in fn.blocks for inst in bb.instructions if inst isa LLVM.LoadInst]
 
+# Both stores take an integer PHI. Only the second carries a float, and one of its
+# incoming values is itself a constant. The tag rules out the Float32 on that path.
+@testset "Constant integers beside a float payload" begin
+    LLVM.Context() do ctx
+        words = mfp_pointer(ctx, "i64")
+        mod = parse(
+            LLVM.Module, """
+            define void @test(i8 %choice, float %x, double %y, $words %out, $words %data) {
+            entry:
+                switch i8 %choice, label %single [ i8 1, label %full
+                                                  i8 2, label %zero ]
+            single:
+                %low = bitcast float %x to i32
+                %wide = zext i32 %low to i64
+                br label %merge
+            full:
+                %bits = bitcast double %y to i64
+                br label %merge
+            zero:
+                br label %merge
+            merge:
+                %index = phi i64 [ 1, %single ], [ 2, %full ], [ 4, %zero ]
+                %payload = phi i64 [ %wide, %single ], [ %bits, %full ], [ 0, %zero ]
+                %isdouble = phi i1 [ false, %single ], [ true, %full ], [ true, %zero ]
+                store i64 %index, $words %out
+                br i1 %isdouble, label %write, label %exit
+            write:
+                store i64 %payload, $words %data
+                br label %exit
+            exit:
+                ret void
+            }
+            """
+        )
+        @test mixed_float_changes(mod) == 1
+        LLVM.verify(mod)
+        index, payload = [inst.operands[1] for bb in mod.functions["test"].blocks for inst in bb.instructions if inst isa LLVM.StoreInst]
+        @test index isa LLVM.PHIInst && index.value_type == LLVM.Int64Type()
+        @test payload isa LLVM.BitCastInst && payload.operands[1].value_type == LLVM.DoubleType()
+    end
+end
+
 # A payload in a slot that a call fills, loaded once as an integer from `place` and read behind the
 # tag. `before` stands before the load, and `between` between the load and the reads.
 function slot_fixture(ctx, between; before = "", place = "%slot")
@@ -941,6 +983,28 @@ end
     end
 end
 
+# The two bit tests bring both float types into the pass. On Julia 1.12 the bounds
+# check stores the column in the tuple it would pass to throw_boundserror.
+function mfp_pick_index(x, a)
+    (issubnormal(x) || issubnormal(Float64(x) + 1)) && return -x
+    if x > 1
+        a[1] > 0 || return -x
+        col = 1
+    else
+        a[2] > 0 || return zero(x)
+        col = 2
+    end
+    return x * Float32(a[1, col])
+end
+
+@testset "Bounds checks keep integer indices" begin
+    a = [3.0 5.0]
+    for (x, slope) in ((2.5f0, 3.0f0), (0.5f0, 5.0f0))
+        @test only(autodiff(Forward, mfp_pick_index, Duplicated(x, 1.0f0), Const(a))) == slope
+        @test only(autodiff(Reverse, mfp_pick_index, Active, Active(x), Const(a)))[1] == slope
+    end
+end
+
 # The same bytes read as numbers of two types have no derivative with respect to either:
 # the array is not one of a union, and Reverse must go on refusing it.
 function mfp_reinterpreted(x)
@@ -959,4 +1023,5 @@ end
 
 @testset "The repair is registered" begin
     @test Enzyme.has_dogfood_repair(:mixed_float_payloads)
+    @test Enzyme.has_dogfood_repair(:mixed_float_integer_stores)
 end

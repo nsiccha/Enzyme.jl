@@ -15,6 +15,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `unsafe_load(Ptr{UInt}(pointer(v)))`, stopped it with an `IllegalTypeAnalysisException` on every version. An array of mutable
   objects holds references to them, but Enzyme took the copied bytes for the fields of an object, so it treated an address as a
   number. Check for `boxed_slot_copies` with `Enzyme.has_dogfood_repair`.
+- Forward and Reverse keep integer array indices intact when a branch chooses the index and
+  the function also tests the bits of a `Float32` and a `Float64`. On Julia 1.12 a bounds
+  check could then cause `IllegalTypeAnalysisException` even for an index in bounds.
+  Check for `mixed_float_integer_stores` with `Enzyme.has_dogfood_repair`.
 - A new libEnzyme repairs these faults. Check for each with `Enzyme.has_dogfood_repair`. They need the libEnzyme build that this
   version declares.
   - A copy of constant data ends the derivative of the number that it overwrites, also if a struct has an integer before that
