@@ -240,6 +240,15 @@ struct Untyped
     a::Any
     v::Vector{Float64}
 end
+struct Settings
+    tolerance::Union{Nothing, Float64}
+    v::Vector{Float64}
+end
+of_untyped_pair(d) = 3 * (deepcopy(d)[:a].a::Tuple{Float64, Vector{Float64}})[1]
+of_built_settings(x) = (d = Dict{Symbol, Any}(); d[:a] = Settings(x, [1.0]); 3 * ((deepcopy(d)[:a]::Settings).tolerance::Float64))
+read_and_replaced(d, y, v) = (c = deepcopy(d); s = 3 * number(c[:a]); d[:a] = v isa Tuple{Float64, Vector{Float64}} ? (1.0, y) : (y,); s)
+between_copies(d, y) = (b = deepcopy(d); d[:a] = (y[1], y); c = deepcopy(d); number(b[:a]) + 10 * number(c[:a]))
+other_type(d, y) = (c = deepcopy(d); d[:a] = y; 3 * (c[:a]::Float64))
 read_twice(d) = 7 * (d[:a].a::Float64) + 5 * (deepcopy(d)[:a].a::Float64)
 in_tuple(x) = (
     d = Dict{Symbol, Any}(); d[:p] = (x, Dict(:y => [x]));
@@ -257,10 +266,6 @@ struct Shared
     by::IdDict{Vector{Float64}, Vector{Float64}}
 end
 of_shared(p) = sum(abs2, deepcopy(p).w)
-struct Settings
-    tolerance::Union{Nothing, Float64}
-    v::Vector{Float64}
-end
 of_settings(d) = (deepcopy(d)[:a]::Settings).v[1]^2
 union_in_copy(d) = (c = deepcopy(d); v = c[:a]::Float64; c[:a] = missing; 3 * v)
 union_in_original(d) = (c = deepcopy(d); d[:a] = missing; 3 * (c[:a]::Float64))
@@ -273,7 +278,32 @@ of_mixed(t) = (c = deepcopy(t); c[1] * c[2][:a][1])
     dd = make_zero(d)
     autodiff(Reverse, Const(read_twice), Active, Duplicated(d, dd))
     @test dd[:a].a == 12.0 && d[:a].a == 2.0
+    for D in (Dict, IdDict)
+        d = D(:a => Untyped((2.0, [1.0]), [1.0]))
+        dd = make_zero(d)
+        autodiff(Reverse, Const(of_untyped_pair), Active, Duplicated(d, dd))
+        @test dd[:a].a == (3.0, [0.0]) && d[:a].a == (2.0, [1.0])
+    end
     @test autodiff(Reverse, Const(in_tuple), Active, Active(3.0))[1][1] == 6.0
+    @test autodiff(Reverse, Const(of_built_settings), Active, Active(2.0))[1][1] == 3.0
+    # The shadows fit the dictionaries after the call, so a second one is right too.
+    for a in (([2.0],), (2.0, [1.0])), E in (typeof(a), Any)
+        d, y, sy = Dict{Symbol, E}(:a => a), [4.0], [0.0]
+        dd = make_zero(d)
+        for want in (0.0, 3.0)
+            autodiff(Reverse, Const(read_and_replaced), Active, Duplicated(d, dd), Duplicated(y, sy), Const(a))
+            @test sy == [want]
+        end
+    end
+    for E in (Tuple{Float64, Vector{Float64}}, Any)
+        d, y, sy = Dict{Symbol, E}(:a => (2.0, [3.0])), [4.0], [0.0]
+        dd = make_zero(d)
+        table, at, shadow = dd.vals, Base.ht_keyindex(d, :a), dd[:a]
+        autodiff(Reverse, Const(between_copies), Active, Duplicated(d, dd), Duplicated(y, sy))
+        @test table[at][1] == 3.0 && shadow[2] == [2.0] && sy == [80.0]
+    end
+    d, y = Dict{Symbol, Any}(:a => 2.0), [4.0]
+    @test_throws "value of another type" autodiff(Reverse, Const(other_type), Active, Duplicated(d, make_zero(d)), Duplicated(y, [0.0]))
     t = Tagged(ones(1, 1), Dict(:a => [3.0]))
     dt = make_zero(t)
     autodiff(Reverse, Const(tagged), Active, Duplicated(t, dt))

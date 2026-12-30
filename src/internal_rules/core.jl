@@ -289,8 +289,11 @@ end
 # The reverse pass of a store clears the numbers in a slot, so numbers alone need no copy of their table.
 noted_table(table) = table === nothing || isbitstype(eltype(table)) ? table : copy(table)
 
-# The reverse pass puts a new object into the slot of a `Dict` for an immutable value (`boxed_memory_reverse`).
-is_slot_value(::Type{E}, @nospecialize(x)) where {E} = Base.allocatedinline(E) || !ismutable(x)
+# Whether the derivative of `x`, the value of a `Dict`, is in the slot of the table. If the table holds references, the
+# reverse pass puts a new object into the slot for a value that can be active (`boxed_memory_reverse`), and changes the
+# object itself for all others.
+is_slot_value(::Type{E}, @nospecialize(x)) where {E} =
+    Base.allocatedinline(E) || !(ismutable(x) || Enzyme.Compiler.guaranteed_nonactive(Core.Typeof(x)))
 
 # Enzyme makes the shadow of a dictionary that the program builds, and only its values are sure to be right there. So a
 # place in `into` is the place in `primal`.
@@ -379,9 +382,16 @@ function add_slot!(slots::CopiedSlots, i::Int, j::Int, x::T, seen::IdDict, rtact
     into = boxed ? source[] : slot_value(slots.into, i, source::T, active && is_same_object(slots.into, slots.primal, i))
     res = accumulate_into(into, seen, from, x, rtact)
     move_untyped_numbers!(into, from, x, rtact)
-    # What the program has put into the slot later has had its turn in the reverse pass, so the copied value can have its
-    # slot back.
-    boxed ? (source[] = with_numbers(into, res[1])) : store_slot!(slots.into, i, into, res[1])
+    if boxed
+        source[] = with_numbers(into, res[1])
+    elseif !store_slot!(slots.into, i, into, res[1]) && Enzyme.Compiler.is_nonzero(from)
+        throw(
+            AssertionError(
+                "Reverse cannot add the derivative of a number that was in a dictionary when it was copied with `deepcopy`, " *
+                    "because the function then stored a value of another type for the same key. Store it for another key."
+            )
+        )
+    end
     store_slot!(slots.from, j, from, res[2])
     return nothing
 end
@@ -410,14 +420,21 @@ function slot_value(table::A, i::Int, was::T, replaced::Bool)::T where {A, T}
     end
     return with_numbers(was, table[i]::T)
 end
-function store_slot!(table::A, i::Int, was::T, numbers::T)::Nothing where {A, T}
-    if Base.allocatedinline(eltype(A))
-        table[i] = was
+# Put `numbers` into slot `i`. The program can have stored another value there, whose turn in the reverse pass is over. The
+# slot keeps the references of that value, because the dictionary still has it. Only an empty slot gets those of `was`.
+# The result is `false` if a value of another type is there.
+function store_slot!(table::A, i::Int, was::T, numbers::T)::Bool where {A, T}
+    E = eltype(A)
+    if Base.allocatedinline(E)
+        isconcretetype(E) && isassigned(table, i) || (table[i] = was)
         GC.@preserve table store_numbers!(Ptr{Cvoid}(pointer(table, i)), numbers)
-    else
-        table[i] = with_numbers(was, numbers)
+        return true
     end
-    return nothing
+    now = isassigned(table, i) ? table[i] : was
+    now isa Base.RefValue{T} && (now = now[])
+    now isa T || return false
+    table[i] = with_numbers(now, numbers)
+    return true
 end
 
 # `x` with the numbers that are in `numbers`, but with its own references.
@@ -464,7 +481,12 @@ function check_unmatched(slots::CopiedSlots)::Nothing
     end
     return nothing
 end
-check_unmatched(objects::CopiedObjects)::Nothing = foreach(check_moved, objects.unmatched)
+function check_unmatched(objects::CopiedObjects)::Nothing
+    for from in objects.unmatched
+        check_moved(from)
+    end
+    return nothing
+end
 function check_moved(@nospecialize(from))::Nothing
     lost = Enzyme.Compiler.lost_shadows(from, nothing, nothing)
     Enzyme.Compiler.lost_derivative(lost) == 1 && throw(
@@ -492,7 +514,7 @@ function add_object!(into::Base.RefValue{T}, from::T, primal::T, ::Ptr{Cvoid}, c
     return nothing
 end
 function store_numbers!(object::Ptr{Cvoid}, x::T)::Nothing where {T}
-    if isbitstype(T)
+    if isbitstype(T) && fieldcount(T) == 0
         unsafe_store!(Ptr{T}(object), x)
         return nothing
     end
@@ -714,11 +736,24 @@ function move_untyped_numbers!(into::RT, from::RT, primal::RT, ::Val{rtact}) whe
             continue
         elseif !isbits(x)
             move_untyped_numbers!(getfield(into, i), getfield(from, i), x, Val(rtact))
+            # The numbers of a value with an object of its own.
+            Base.allocatedinline(fieldtype(RT, i)) || move_own_numbers!(getfield(into, i), getfield(from, i), x, into, from, primal, i, Val(rtact))
         elseif Compiler.make_zero_boxes(fieldtype(RT, i))
             object = untyped_number(into, i)
             inactive = rtact && object == untyped_number(primal, i)
             GC.@preserve into from move_number!(object, untyped_number(from, i), x, inactive)
         end
+    end
+    return nothing
+end
+# `into`, `from` and `primal` are the objects in the fields `i` of the other three. Their arrays have been moved already.
+@noinline function move_own_numbers!(into::T, from::T, primal::T, @nospecialize(a), @nospecialize(b), @nospecialize(c), i::Int, rtact::Val{active})::Nothing where {T, active}
+    object = untyped_number(a, i)
+    active && object == untyped_number(c, i) && return nothing
+    res = accumulate_into(into, IdDict(), from, primal, rtact)
+    GC.@preserve a b begin
+        store_numbers!(object, res[1])
+        store_numbers!(untyped_number(b, i), res[2])
     end
     return nothing
 end
